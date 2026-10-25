@@ -2131,6 +2131,8 @@ mod tests {
             receive_families: vec![AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST],
             extended_next_hop_receive: vec![AddressFamily::IPV4_UNICAST],
             extended_next_hop_send: vec![AddressFamily::IPV4_UNICAST],
+            add_path_receive: Vec::new(),
+            add_path_send: Vec::new(),
             peer_capabilities: Vec::new(),
         };
         let mut report = PeerReport {
@@ -2237,6 +2239,8 @@ mod tests {
                 receive_families: vec![v4, v6],
                 extended_next_hop_receive: Vec::new(),
                 extended_next_hop_send: Vec::new(),
+                add_path_receive: Vec::new(),
+                add_path_send: Vec::new(),
                 peer_capabilities: Vec::new(),
             }),
             updates_in: 7,
