@@ -294,10 +294,27 @@ Config {
             local_address: Some(
                 192.0.2.1,
             ),
+            add_path_receive: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+            ],
+            add_path_send: [
+                (
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    Best(
+                        3,
+                    ),
+                ),
+            ],
         },
         Neighbor {
             pos: Pos {
-                line: 58,
+                line: 60,
                 col: 1,
             },
             addr: 2001:db8::2,
@@ -357,6 +374,21 @@ Config {
                 255,
             ),
             local_address: None,
+            add_path_receive: [
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            add_path_send: [
+                (
+                    AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                    All,
+                ),
+            ],
         },
     ],
 }

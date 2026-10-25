@@ -8,7 +8,8 @@
 //! (`extended-next-hop` qualifies a configured family); RFC 4271 §6.7
 //! (`maximum-prefix` bounds a configured family); RFC 6811 §3 (`set rpki`
 //! only where the state is used: import). A neighbor's `local-address`
-//! is an address of its family a session can run from.
+//! is an address of its family a session can run from. RFC 7911 §4
+//! (`add-path` qualifies a configured family).
 
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -122,6 +123,26 @@ fn neighbor(n: &Neighbor, err: &mut impl FnMut(Pos, String)) {
                 n.pos,
                 format!(
                     "neighbor {}: extended-next-hop needs the {family} family (RFC 8950 §4)",
+                    n.addr
+                ),
+            );
+        }
+    }
+    // RFC 7911 §4: the ADD-PATH tuple is for a family the session
+    // exchanges (RFC 4760 §8), so one for a family that is not
+    // configured could never be negotiated.
+    let send = n.add_path_send.iter().map(|(f, _)| f);
+    for (what, family) in n
+        .add_path_receive
+        .iter()
+        .map(|f| ("receive", f))
+        .chain(send.map(|f| ("send", f)))
+    {
+        if !n.families.contains(family) {
+            err(
+                n.pos,
+                format!(
+                    "neighbor {}: add-path {what} for {family}, which is not in its families",
                     n.addr
                 ),
             );
