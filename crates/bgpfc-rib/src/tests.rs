@@ -27,6 +27,7 @@ mod adj_rib_in;
 mod nexthop;
 mod reimport;
 mod roles;
+mod roles_add_path;
 mod validation;
 
 /// The routes the Adj-RIB-In holds for `prefix`, candidates first, each
