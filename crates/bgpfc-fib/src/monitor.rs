@@ -567,6 +567,16 @@ mod root_tests {
         assert!(status.success(), "ip {args:?}: {status}");
     }
 
+    /// Keep IPv6 off the interfaces made from here on in this namespace,
+    /// for a test that counts routes: the kernel gives each interface that
+    /// comes up a link-local route. A kernel without IPv6 has no such file.
+    fn no_ipv6() {
+        let file = "/proc/sys/net/ipv6/conf/default/disable_ipv6";
+        if std::path::Path::new(file).exists() {
+            std::fs::write(file, "1").expect("disable IPv6");
+        }
+    }
+
     /// Run `test` on a thread in a namespace of its own, failing if it
     /// fails or takes longer than 20 s: the monitor blocks in `recv`.
     fn in_namespace(test: impl FnOnce() + Send + 'static) {
@@ -612,6 +622,7 @@ mod root_tests {
     #[ignore = "needs CAP_SYS_ADMIN and CAP_NET_ADMIN: joins a network namespace and changes it"]
     fn netns_events_follow_route_changes() {
         in_namespace(|| {
+            no_ipv6();
             let mut monitor = Monitor::open(RTPROT_BGP).unwrap();
             let first = monitor.snapshot().unwrap();
             assert!(first.mirror.is_empty(), "a new namespace has no route");
@@ -862,6 +873,7 @@ mod root_tests {
     #[ignore = "needs CAP_SYS_ADMIN and CAP_NET_ADMIN: joins a network namespace and changes it"]
     fn netns_the_copy_follows_routes_that_share_a_destination() {
         in_namespace(|| {
+            no_ipv6();
             ip("link set lo up");
             ip("link add sh0 type veth peer name sh1");
             ip("addr add 10.1.0.1/24 dev sh0");
@@ -996,6 +1008,78 @@ mod root_tests {
             let flushed = next.sync().unwrap();
             assert!(flushed.iter().all(|a| a.result.is_ok()) && flushed.len() == 1);
             assert_eq!(routes_to("203.0.113.0/24"), "");
+        });
+    }
+
+    /// The same of an IPv6 route, whose hops the kernel keeps as routes
+    /// of their own: a set replaces the whole of the one before, and a
+    /// delete leaves none. A kernel without IPv6 has nothing to test.
+    #[test]
+    #[ignore = "needs CAP_SYS_ADMIN and CAP_NET_ADMIN: joins a network namespace and changes it"]
+    fn netns_an_ipv6_multipath_route_follows_its_hops() {
+        if !std::path::Path::new("/proc/net/if_inet6").exists() {
+            eprintln!("skipped: this kernel has no IPv6");
+            return;
+        }
+        in_namespace(|| {
+            ip("link set lo up");
+            for i in 1..=3 {
+                ip(&format!("link add mp{i} type veth peer name mq{i}"));
+                ip(&format!("addr add 2001:db8:{i}::1/64 dev mp{i} nodad"));
+                ip(&format!("link set mp{i} up"));
+                ip(&format!("link set mq{i} up"));
+            }
+            let mut fib = Fib::new(Mode::Install, RT_TABLE_MAIN, RTPROT_BGP);
+            fib.open().unwrap();
+            let shown = || {
+                let out = Command::new("ip")
+                    .args(["-6", "route", "show", "2001:db8:ffff::/48"])
+                    .output()
+                    .expect("ip(8)");
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            let mut set = |hops: &[(u8, u16)]| {
+                let hop = crate::Hops::new(
+                    hops.iter()
+                        .map(|&(i, weight)| crate::Weighted {
+                            hop: crate::Hop {
+                                gateway: format!("2001:db8:{i}::2").parse().unwrap(),
+                                oif: Some(index_of(&format!("mp{i}"))),
+                                onlink: false,
+                            },
+                            weight,
+                        })
+                        .collect(),
+                );
+                let done = fib.set(Change {
+                    prefix: "2001:db8:ffff::/48".parse().unwrap(),
+                    hop,
+                    previous: None,
+                });
+                assert!(done.unwrap().result.is_ok());
+                let mut out = Vec::new();
+                let found = fib.verify(&mut out).unwrap();
+                assert!(found.is_empty() && out.is_empty(), "{found:?}");
+                shown()
+            };
+            for hops in [
+                &[(1, 1), (2, 4), (3, 256)][..],
+                &[(1, 1), (3, 1)],
+                &[(2, 1)],
+                &[(2, 3), (3, 1)],
+                &[(1, 1), (2, 1), (3, 1)],
+            ] {
+                let text = set(hops);
+                for i in 1..=3 {
+                    let way = format!("via 2001:db8:{i}::2 dev mp{i} ");
+                    let given = hops.iter().find(|(h, _)| *h == i);
+                    assert_eq!(text.contains(&way), given.is_some(), "{text}");
+                    if let (Some((_, weight)), true) = (given, hops.len() > 1) {
+                        assert!(text.contains(&format!("{way}weight {weight} ")), "{text}");
+                    }
+                }
+            }
+            assert_eq!(set(&[]), "");
         });
     }
 
