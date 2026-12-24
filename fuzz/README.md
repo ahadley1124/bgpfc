@@ -19,7 +19,9 @@ cargo +nightly fuzz run update corpus/update seeds/update -- -max_total_time=600
 [`seeds/`](seeds/README.md), which `cargo test` replays as well; what each
 must hold is in `checks/`, shared by both. For a long campaign add
 `-max_len=65535`, the largest message, and `-rss_limit_mb=512`, so that
-memory that grows without bound is a finding.
+memory that grows without bound is a finding. With that limit set
+`ASAN_OPTIONS=quarantine_size_mb=32` as well: AddressSanitizer otherwise
+keeps up to 256 MB of freed memory, which counts towards it.
 
 Each target also asserts a round trip for inputs the decoder accepts, so
 a crash means either a panic in the decoder or an encode/decode asymmetry.

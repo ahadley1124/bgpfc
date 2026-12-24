@@ -85,7 +85,12 @@ jobs:
           key: fuzz-${{ runner.os }}-${{ hashFiles('fuzz/Cargo.lock', 'rust-toolchain.toml') }}
       - run: command -v cargo-fuzz || cargo install cargo-fuzz
       - run: cargo +nightly fuzz build --fuzz-dir fuzz
-      - run: |
+      - env:
+          # AddressSanitizer keeps up to 256 MB of freed memory by default,
+          # which counts towards libFuzzer's limit below: a fast target
+          # would run out of memory that nothing holds.
+          ASAN_OPTIONS: quarantine_size_mb=32
+        run: |
           for target in $(cargo +nightly fuzz list --fuzz-dir fuzz); do
             mkdir -p "fuzz/corpus/$target"
             seeds=$(ls -d "fuzz/seeds/$target" 2>/dev/null || true)
