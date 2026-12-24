@@ -49,6 +49,10 @@ pub struct ConfigDiff {
     /// Neighbors whose `graceful-shutdown` changed: they are drained, or no
     /// longer, without a reset (RFC 8326 §4.2).
     pub graceful_shutdown_changed: Vec<IpAddr>,
+    /// Neighbors in both, not reset, whose `bfd` changed, or whether it is
+    /// multihop: bgpfcd changes the BFD session beside the running BGP one.
+    /// Which file a key is in is a change; what is in it, bgpfcd compares.
+    pub bfd_changed: Vec<IpAddr>,
     /// Neighbors in both with only a description change, or none.
     pub unchanged: Vec<IpAddr>,
     /// Which global settings changed.
@@ -180,6 +184,10 @@ impl ConfigDiff {
             if shutdown {
                 d.graceful_shutdown_changed.push(n.addr);
             }
+            let bfd = o.bfd != n.bfd || old.bfd_multihop(o) != new.bfd_multihop(n);
+            if bfd {
+                d.bfd_changed.push(n.addr);
+            }
             if policy {
                 d.policy_changed.push(n.addr);
             }
@@ -195,7 +203,7 @@ impl ConfigDiff {
             if limit {
                 d.prefix_limit_changed.push(n.addr);
             }
-            if !policy && !interval && !limit && !paths && !shutdown {
+            if !policy && !interval && !limit && !paths && !shutdown && !bfd {
                 d.unchanged.push(n.addr);
             }
         }
@@ -213,6 +221,7 @@ impl ConfigDiff {
             &mut self.prefix_limit_changed,
             &mut self.add_path_send_changed,
             &mut self.graceful_shutdown_changed,
+            &mut self.bfd_changed,
             &mut self.unchanged,
         ] {
             list.retain(|a| *a != addr);
@@ -233,6 +242,7 @@ impl ConfigDiff {
             && self.prefix_limit_changed.is_empty()
             && self.add_path_send_changed.is_empty()
             && self.graceful_shutdown_changed.is_empty()
+            && self.bfd_changed.is_empty()
             && self.global.is_empty()
     }
 }
@@ -295,6 +305,19 @@ mod tests {
         let d = ConfigDiff::between(&a, &b);
         assert!(d.is_empty(), "{d:?}");
         assert_eq!(d.unchanged, vec![addr("192.0.2.2"), addr("192.0.2.3")]);
+    }
+
+    #[test]
+    fn bfd_changes_without_a_reset() {
+        let a = cfg(BASE);
+        let with =
+            |bfd: &str| cfg(&BASE.replace("remote-as 65002;", &format!("remote-as 65002; {bfd}")));
+        let d = ConfigDiff::between(&a, &with("bfd yes;"));
+        assert_eq!(d.bfd_changed, vec![addr("192.0.2.3")]);
+        assert_eq!(d.unchanged, vec![addr("192.0.2.2")]);
+        assert_eq!(d.reset, Vec::<IpAddr>::new());
+        let d = ConfigDiff::between(&with("bfd yes;"), &with("bfd { multiplier 3; }"));
+        assert_eq!(d.bfd_changed, Vec::<IpAddr>::new());
     }
 
     /// Which file the key is in is no change by itself: bgpfcd compares the

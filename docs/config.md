@@ -137,6 +137,12 @@ set          = "local-pref" u32
 op           = "add" | "remove" | "replace" ;
 action       = "accept" | "reject" | "next" ;
 
+bfd-option   = "interval" u32 ";"                    (* milliseconds, 50-60000; default 300 *)
+             | "multiplier" u8 ";"                   (* 1-255; default 3 *)
+             | "multihop" yes-no ";"                 (* default: see "BFD" *)
+             | "password-file" path ";"              (* keyed SHA1; default no authentication *)
+             | "password-id" u8 ";"                  (* 0-255; default 1; needs password-file *)
+             | "meticulous" yes-no ";" ;             (* default yes; needs password-file *)
 tcp-ao       = "tcp-ao" name "{" ao-key { ao-key } "}" ;     (* a key chain; see "Signed sessions" *)
 ao-key       = "key" u8 "{" { ao-item } "}" ;                (* the number is both IDs by default *)
 ao-item      = "secret-file" path ";"                (* required *)
@@ -167,6 +173,8 @@ neighbor-item
              | "local-address" ip ";"                (* the neighbor's family; default the kernel's choice *)
              | "password-file" path ";"              (* TCP MD5; not with tcp-ao *)
              | "tcp-ao" name ";"                     (* a tcp-ao block; not with password-file *)
+             | "bfd" yes-no ";"                      (* default no *)
+             | "bfd" "{" { bfd-option } "}"          (* on, with these *)
              | "add-path" "receive" family yes-no ";"                  (* once per family; default no *)
              | "add-path" "send" family ( u32 | "all" | "off" ) ";"    (* once per family; u32 is 1-4294967295; default off *)
              | "graceful-restart" yes-no ";"         (* default no *)
@@ -459,6 +467,71 @@ Configuration Change.
 RFC 5925 §7.7 recommends graceful restart with TCP-AO: a restarted router
 has lost the keys of the old connection and cannot reset it, so the
 neighbor waits for its hold time.
+
+**BFD.**
+
+```
+neighbor 198.51.100.1 {
+  remote-as 65001; import IN; export OUT;
+  bfd yes;                                     # 300 ms, fails after 3 lost
+}
+neighbor 203.0.113.9 {
+  remote-as 65002; import IN; export OUT;
+  multihop 4;
+  bfd {
+    interval 500; multiplier 5;
+    password-file "/etc/bgpfc/bfd.key"; password-id 7;
+  }
+}
+```
+
+With `bfd`, bgpfcd and the neighbor exchange small packets several times a
+second (Bidirectional Forwarding Detection, RFC 5880), so that a path that
+fails without a link going down, behind a switch say, ends the BGP session
+in under a second and not after the hold time. The neighbor needs BFD for
+its session with bgpfcd as well: `neighbor A bfd` in FRR, `bfd on` and a
+`protocol bfd` in BIRD.
+
+- `interval` is how often bgpfcd sends, and the most often it wants to
+  receive; the two ends use the slower of what either asks for. The
+  session has failed after `multiplier` intervals with no packet: 900 ms
+  with the defaults. Below about 100 ms a busy host may miss its turn, and
+  the failure is then of the host and not of the path.
+- `multihop` says which kind of session it is (RFC 5883, on UDP port 4784;
+  a single hop, RFC 5881, is on 3784 and takes only packets with a TTL of
+  255). Both ends must agree. By default it is multihop for an internal
+  neighbor, one with `multihop`, and one with `ttl-security` of more than
+  1, as in FRR and BIRD.
+- `password-file` has the key, one line of 1 to 20 octets, to sign the
+  packets with: Meticulous Keyed SHA1, or Keyed SHA1 with `meticulous no`.
+  Anyone who can send bgpfcd a packet with the neighbor's address can
+  otherwise end a multihop session, so RFC 5883 §5 recommends it there.
+  BIRD has it (`authentication meticulous keyed sha1; password "..." { id
+  7; };`); FRR does not. The file is read as those of **Signed sessions**
+  are.
+
+BFD starts once the BGP session is up, from the address that session runs
+from, and never keeps one from coming up: a neighbor without BFD, or with
+another key, has its BGP session as before, and `show neighbor` says `bfd
+Down`. The strict mode of draft-ietf-idr-bgp-bfd-strict-mode, which holds
+BGP back until BFD is up, is not there.
+Once both ends are up and the path then fails, bgpfcd ends the BGP session
+with Cease / BFD Down (RFC 9384), deletes the neighbor's routes, whether it
+has `graceful-restart` or not, and connects again as after any other
+failure: later each time, and not at all once `restart-limit` is reached. A
+path that comes and goes is therefore not used again every time it comes.
+
+BFD that is turned off is no failed path: `bfd no` and a reload leave the
+BGP session up, and so does a neighbor that says it is turning BFD off (RFC
+5882 §4.2). FRR 8.4 does not say so when `no neighbor A bfd` is entered,
+and ends the BGP session when bgpfcd does. A reload that changes the
+timers or the key changes them on the running session, and like every
+reload reads the key file again; change a key at both ends within a
+detection time, or the session fails.
+
+bgpfcd runs BFD in a thread of its own and not in the kernel, so a host
+that stops for longer than the detection time fails its sessions. Demand
+mode and the Echo function are not offered.
 
 An external neighbor more than one hop away without `multihop` never
 comes up, and it shows:
@@ -1800,8 +1873,8 @@ it fails, the running configuration stays and the errors are logged.
 Otherwise the daemon applies the difference: new neighbors start, removed
 ones stop with Cease / Peer De-configured, neighbors whose session
 parameters changed (anything but `description`, `import`, `export`,
-`advertisement-interval`, `maximum-prefix` and `graceful-shutdown`, and
-the number of paths `add-path send` sends; `restart-limit`, `multihop`,
+`advertisement-interval`, `maximum-prefix`, `graceful-shutdown` and `bfd`,
+and the number of paths `add-path send` sends; `restart-limit`, `multihop`,
 `ttl-security`, `local-address`,
 `role`, `role-strict`, `route-reflector-client`, `graceful-restart`, `restart-time`, `stale-time`,
 `enhanced-refresh` and `refresh-stale-time` included, and so are the families `add-path` is on for, since the
@@ -1824,8 +1897,8 @@ capability they come back when the neighbor sends them again, or after
 `bgpfcctl clear neighbor`. A changed `export` policy sends each neighbor
 the difference, with no route refresh. A changed
 `advertisement-interval` applies to the running session at once, also
-without a reset. So does a changed `graceful-shutdown` (see **Graceful
-shutdown**), and a changed `maximum-prefix`:
+without a reset. So do a changed `graceful-shutdown` (see **Graceful
+shutdown**) and a changed `bfd` (see **BFD**), and a changed `maximum-prefix`:
 a session that already holds more routes than its new limit ends as if it
 had just exceeded it, and a raised limit does not start a neighbor the old
 one stopped (`bgpfcctl clear neighbor` does). A changed `router-id` or

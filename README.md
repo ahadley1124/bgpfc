@@ -87,6 +87,10 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
 - Signed sessions, per neighbor: TCP MD5 (RFC 2385) with `password-file`,
   tested with BIRD and FRR, and TCP-AO (RFC 5925) with `tcp-ao`, whose keys
   change with the session up; it needs Linux 6.7 with `CONFIG_TCP_AO`.
+- BFD (RFC 5880 to 5883) for a neighbor's session, one hop or several, with
+  `bfd`: a path that fails with every link up ends the session in under a
+  second. Works with FRR's `bfdd` and BIRD's `protocol bfd`, with SHA1
+  authentication where the neighbor has it.
 - Graceful shutdown (RFC 8326): `bgpfcctl graceful-shutdown ADDR` marks the
   routes of a session, both ways, so that traffic moves to other paths while
   it still works, then closes it and keeps it down until told otherwise.
@@ -331,6 +335,7 @@ crates/
   bgpfc-policy   prefix lists, AS-path regex engine, match/set actions
   bgpfc-config   config DSL lexer, parser, validation
   bgpfc-fib      rtnetlink message encoding + FIB sync logic
+  bgpfc-bfd      BFD (RFC 5880): packets, authentication, sessions (no I/O, time injected)
   bgpfc-sys      the ONLY crate with `unsafe`: hand-written extern "C" decls
   bgpfc-log      leveled stderr logger
   bgpfc-control  Unix-socket protocol, HTTP/1.1 server, JSON writer

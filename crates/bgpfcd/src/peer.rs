@@ -47,6 +47,7 @@ use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::{DecodeContext, PeerKind, UpdateMessage};
 
 use crate::auth::PeerAuth;
+use crate::bfd::Bfd;
 use crate::drain::Drain;
 use crate::malformed::Malformed;
 use crate::messages::{
@@ -62,6 +63,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// A blocked write to a peer that stopped reading is reported as a TCP
 /// failure after this long (RFC 9687 motivates not waiting forever).
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How soon a blocked write notices that the path has failed: the peer's
+/// window stays full then, and BFD is there to find out in less than a
+/// second.
+const WRITE_LOOK_UP: Duration = Duration::from_millis(50);
 
 /// How long a neighbor whose thread panicked stays without a session: a
 /// message that brought the panic about may well come again.
@@ -150,6 +156,8 @@ pub(crate) struct PeerHandle {
     /// peer thread sends their ROUTE-REFRESH after its current input (RFC
     /// 2918 §4), as it ends the session for [`PeerHandle::prefix_limit`].
     pub(crate) refresh: Arc<Mutex<Vec<AddressFamily>>>,
+    /// See [`PeerHandle::path_failed`].
+    path_failure: Arc<Mutex<Option<String>>>,
 }
 
 /// UPDATEs the RIB thread has encoded and the peer thread has not written
@@ -194,7 +202,26 @@ impl PeerHandle {
             state: Arc::default(),
             prefix_limit: Arc::default(),
             refresh: Arc::default(),
+            path_failure: Arc::default(),
         }
+    }
+
+    /// BFD says that the path to the neighbor has failed, and why: its
+    /// session, if there is one, ends (RFC 5882 §4.2). Said here and not in
+    /// the queue, which may be full.
+    pub(crate) fn path_failed(&self, why: String) {
+        if let Ok(mut failure) = self.path_failure.lock() {
+            *failure = Some(why);
+        }
+        // A wake-up; a thread whose queue is full is awake.
+        let _ = self.tx.try_send(PeerInput::Updates);
+    }
+
+    /// Why the path failed, if BFD said so and the peer thread has not seen
+    /// it.
+    #[cfg(test)]
+    pub(crate) fn path_failure(&self) -> Option<String> {
+        self.path_failure.lock().unwrap().take()
     }
 
     /// Sign the neighbor's sessions with the keys of `auth`, the running one
@@ -240,6 +267,12 @@ struct Conn {
     stream: TcpStream,
     extended: Arc<AtomicBool>,
     initiator: Initiator,
+    /// Whether nothing more can be written on it: the path failed in the
+    /// middle of a message.
+    broken: bool,
+    /// Whether BFD says that its path has failed: nothing waits long to be
+    /// written then.
+    path_failed: bool,
     /// Whether the session came up on it: a socket error it closes with
     /// before then is the peer's last error.
     up: bool,
@@ -299,6 +332,10 @@ pub(crate) struct Peer {
     outbox_state: Arc<Outbox>,
     prefix_limit: Arc<Mutex<Option<(AddressFamily, u32)>>>,
     refresh: Arc<Mutex<Vec<AddressFamily>>>,
+    /// See [`PeerHandle::path_failed`].
+    path_failure: Arc<Mutex<Option<String>>>,
+    /// The BFD thread, to be told of each session.
+    bfd: Option<Bfd>,
     /// What the next OPEN says of a restart, kept by the FIB and RIB
     /// threads (RFC 4724 §3).
     /// See [`PeerHandle::rekey`].
@@ -337,6 +374,7 @@ pub(crate) fn prepare(
     let prefix_limit = Arc::new(Mutex::new(None));
     let refresh = Arc::default();
     let new_auth = Arc::default();
+    let path_failure = Arc::default();
     let handle = PeerHandle {
         addr: cfg.addr,
         tx: tx.clone(),
@@ -349,6 +387,7 @@ pub(crate) fn prepare(
         state: Arc::clone(&state),
         prefix_limit: Arc::clone(&prefix_limit),
         refresh: Arc::clone(&refresh),
+        path_failure: Arc::clone(&path_failure),
     };
     let fsm = Fsm::new(cfg.fsm.clone());
     let peer = Peer {
@@ -369,6 +408,8 @@ pub(crate) fn prepare(
         outbox_state: state,
         prefix_limit,
         refresh,
+        path_failure,
+        bfd: None,
         new_auth,
         restart,
         drain: Drain::Off,
@@ -389,6 +430,12 @@ impl Peer {
     /// that is down stays down.
     pub(crate) fn drained(mut self, state: Drain) -> Peer {
         self.drain = state;
+        self
+    }
+
+    /// The peer, telling `bfd` of its sessions.
+    pub(crate) fn watched_by(mut self, bfd: &Bfd) -> Peer {
+        self.bfd = Some(bfd.clone());
         self
     }
 
@@ -591,6 +638,11 @@ impl Peer {
                         session,
                         settings: self.cfg.settings,
                     });
+                    // RFC 5882 §10.2: BGP starts the BFD session, "after"
+                    // which it knows both addresses.
+                    if let Some(bfd) = &self.bfd {
+                        bfd.established(self.cfg.addr, local_addr);
+                    }
                 }
                 Action::SessionDown { retain } => {
                     #[cfg(feature = "profiling")]
@@ -791,6 +843,7 @@ impl Peer {
                         .or(self.cfg.local),
                     ttl: self.cfg.ttl,
                     min_ttl: self.cfg.min_ttl,
+                    bfd: self.bfd.as_ref().and_then(|b| b.report(self.cfg.addr)),
                     auth: self
                         .cfg
                         .auth
@@ -862,6 +915,9 @@ impl Peer {
         if let Some(auth) = auth {
             self.rekey(auth);
         }
+        // Before what waits to be written, and after it for a failure that
+        // cut that short.
+        self.check_path(now);
         let families = self
             .refresh
             .lock()
@@ -875,6 +931,7 @@ impl Peer {
             self.prefix_limit(family, limit, now);
         }
         self.write_outbox(now);
+        self.check_path(now);
         if self.outbox_state.overrun.swap(false, Ordering::Relaxed)
             && self.fsm.state() == State::Established
         {
@@ -889,6 +946,34 @@ impl Peer {
                 now,
             );
         }
+    }
+
+    /// End the session if BFD said that the path has failed. RFC 5882
+    /// §4.3.2: with Graceful Restart too, since our BFD shares the fate of
+    /// the control plane (the C bit is clear) and the neighbor cannot have
+    /// kept its forwarding state through a failure of the path. A failure
+    /// outside Established is of no session: the next one finds out by
+    /// itself whether it can come up.
+    fn check_path(&mut self, now: Instant) {
+        let failure = self.path_failure.lock().ok().and_then(|mut f| f.take());
+        let Some(why) = failure else { return };
+        if self.fsm.state() != State::Established {
+            return;
+        }
+        bgpfc_log::error!(
+            "path to the neighbor failed, closing session",
+            peer = self.cfg.addr,
+            bfd = why
+        );
+        // What cannot be written at once will not be.
+        if let Some(c) = &mut self.conn {
+            c.path_failed = true;
+        }
+        // RFC 9384 §3; §4 for the Hard Reset around it, and "BGP speakers
+        // SHOULD provide this reason as part of their operational state".
+        let cease = self.hard_if_suggested(NotificationMessage::cease(CeaseSubcode::BfdDown));
+        self.event(Event::AutomaticStop(cease), now);
+        self.last_error = Some((format!("BFD session down: {why}"), now));
     }
 
     /// The RIB dropped this peer's routes for exceeding its `maximum-prefix`
@@ -1060,13 +1145,15 @@ impl Peer {
     fn new_conn_untracked(&mut self, stream: TcpStream, initiator: Initiator) -> Conn {
         let id = self.next_conn;
         self.next_conn += 1;
-        let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(WRITE_LOOK_UP));
         let _ = stream.set_nodelay(true);
         Conn {
             id,
             stream,
             extended: Arc::new(AtomicBool::new(false)),
             initiator,
+            broken: false,
+            path_failed: false,
             up: false,
         }
     }
@@ -1239,15 +1326,21 @@ impl Peer {
     }
 
     fn write_raw(&mut self, bytes: &[u8]) {
-        let Some(c) = &mut self.conn else {
+        let Some(c) = self.conn.as_mut().filter(|c| !c.broken) else {
             return;
         };
         // Counted as attempted: a failed write ends the session anyway.
         #[cfg(feature = "profiling")]
         bgpfc_prof::metrics::BYTES_SENT.add(bytes.len());
-        if let Err(e) = c.stream.write_all(bytes) {
-            bgpfc_log::warn!("write failed", peer = self.cfg.addr, error = e);
-            self.write_failed = true;
+        let (known, failure) = (c.path_failed, &self.path_failure);
+        let failed = || known || failure.lock().is_ok_and(|f| f.is_some());
+        match write_whole(&mut c.stream, bytes, failed) {
+            Ok(true) => {}
+            Ok(false) => c.broken = true,
+            Err(e) => {
+                bgpfc_log::warn!("write failed", peer = self.cfg.addr, error = e);
+                self.write_failed = true;
+            }
         }
     }
 
@@ -1583,12 +1676,42 @@ fn reset_events(message: Option<&str>, hard_reset: bool) -> [Event; 2] {
     [Event::ManualStop(cease), Event::ManualStart]
 }
 
+/// Write `bytes` on `stream`, whose writes block for [`WRITE_LOOK_UP`] at
+/// most, within [`WRITE_TIMEOUT`]. `false` if one blocked and `path_failed`
+/// says that waiting on is no use.
+fn write_whole(
+    stream: &mut TcpStream,
+    mut bytes: &[u8],
+    path_failed: impl Fn() -> bool,
+) -> io::Result<bool> {
+    let start = Instant::now();
+    while !bytes.is_empty() {
+        match stream.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = bytes.get(n..).unwrap_or_default(),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if path_failed() {
+                    return Ok(false);
+                }
+                if start.elapsed() >= WRITE_TIMEOUT {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
 /// `cease` wrapped in a Hard Reset where RFC 8538 §5.1 suggests one and
 /// `exchanged` says the peer can read it: Maximum Number of Prefixes
 /// Reached, Administrative Shutdown and Peer De-configured end a session
 /// for good, or for long, so "there is no realistic hope that forwarding
 /// can continue or that the session will be re-established within the
-/// deadline". The others (Other Configuration Change, Collision
+/// deadline". BFD Down is one of ours: the path that failed carries the
+/// traffic too, so the routes must go (RFC 5882 §4.3.2, RFC 9384 §4). The
+/// others (Other Configuration Change, Collision
 /// Resolution, Out of Resources, Administrative Reset) stay graceful
 /// Ceases; Administrative Reset is the operator's choice.
 fn suggested_hard_reset(cease: NotificationMessage, exchanged: bool) -> NotificationMessage {
@@ -1598,6 +1721,7 @@ fn suggested_hard_reset(cease: NotificationMessage, exchanged: bool) -> Notifica
             CeaseSubcode::MaxPrefixesReached,
             CeaseSubcode::AdministrativeShutdown,
             CeaseSubcode::PeerDeconfigured,
+            CeaseSubcode::BfdDown,
         ]
         .iter()
         .any(|s| *s as u8 == cease.subcode);
@@ -1921,6 +2045,8 @@ mod tests {
             (CeaseSubcode::MaxPrefixesReached, true),
             (CeaseSubcode::AdministrativeShutdown, true),
             (CeaseSubcode::PeerDeconfigured, true),
+            // RFC 9384 §4.
+            (CeaseSubcode::BfdDown, true),
             (CeaseSubcode::AdministrativeReset, false),
             (CeaseSubcode::ConnectionRejected, false),
             (CeaseSubcode::OtherConfigurationChange, false),
@@ -2232,6 +2358,49 @@ mod tests {
             assert!(Instant::now() < deadline, "the neighbor stays idle");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// RFC 5882 §4.2, RFC 9384 §3.
+    #[test]
+    fn a_failed_path_ends_the_session_with_bfd_down() {
+        let caps = refresh_caps(false);
+        let (mut peer, rib, mut theirs) = established(&caps, &caps);
+        let failure = Arc::clone(&peer.path_failure);
+        let fail = || *failure.lock().unwrap() = Some("a test".to_owned());
+        fail();
+        peer.check_path(Instant::now());
+        assert_ne!(peer.fsm.state(), State::Established);
+        assert_eq!(received(&mut theirs).pop().unwrap(), (3, vec![6, 10]));
+        assert!(matches!(
+            rib.try_iter().last(),
+            Some(RibMsg::PeerDown { retain: None, .. })
+        ));
+        let (error, _) = peer.last_error.clone().unwrap();
+        assert_eq!(error, "BFD session down: a test");
+        // Without a session there is nothing to end, now or later.
+        fail();
+        peer.check_path(Instant::now());
+        assert_eq!(*failure.lock().unwrap(), None);
+    }
+
+    /// The neighbor's window is full, as it is once the path to it is gone:
+    /// a write that waits gives up when BFD says so.
+    #[test]
+    fn a_failed_path_interrupts_a_write() {
+        let caps = refresh_caps(false);
+        let (mut peer, _rib, _theirs) = established(&caps, &caps);
+        let failure = Arc::clone(&peer.path_failure);
+        let teller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            *failure.lock().unwrap() = Some("a test".to_owned());
+        });
+        let start = Instant::now();
+        peer.write_raw(&vec![0; 64 << 20]);
+        teller.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(peer.conn.as_ref().unwrap().broken);
+        peer.check_path(Instant::now());
+        assert_ne!(peer.fsm.state(), State::Established);
     }
 
     /// RFC 7606 §6: every malformed UPDATE of the session is counted, and

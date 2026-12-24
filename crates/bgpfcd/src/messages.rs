@@ -152,6 +152,8 @@ pub(crate) struct PeerReport {
     pub(crate) min_ttl: Option<NonZeroU8>,
     /// How its sessions are signed, if they are.
     pub(crate) auth: Option<crate::auth::AuthReport>,
+    /// How its BFD session does, with `bfd`.
+    pub(crate) bfd: Option<crate::bfd::BfdReport>,
     /// Where its graceful shutdown stands.
     pub(crate) drain: crate::drain::Drain,
     /// The last connection error and how long ago it was, until a session

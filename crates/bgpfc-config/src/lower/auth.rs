@@ -13,7 +13,7 @@ use crate::ast::{AoAlgorithm, AoChain, AoKey, Authentication};
 use crate::parser::Statement;
 
 impl Lowerer {
-    fn path(&mut self, t: &Statement) -> Option<PathBuf> {
+    pub(super) fn path(&mut self, t: &Statement) -> Option<PathBuf> {
         let a = self.arg(t)?;
         if a.value.is_empty() {
             self.err(a.pos, format!("`{}` needs the path of a file", t.keyword));
