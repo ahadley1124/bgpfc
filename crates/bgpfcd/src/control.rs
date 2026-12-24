@@ -552,17 +552,20 @@ fn status(ctx: &Ctx) -> Result<Reply, String> {
         .send(FibMsg::Mode(tx))
         .ok()
         .and_then(|()| rx.recv_timeout(QUERY_TIMEOUT).ok());
-    Ok(render_status(&StatusReport {
-        local_as: ctx.local_as,
-        router_id: ctx.router_id,
-        neighbors: reports.len(),
-        established,
-        fib_mode,
-        restart: rib_restart(ctx).ok(),
-        // Over CoordMsg::Rpki, as `show rpki` asks: the control threads
-        // read no shared state (AGENTS.md §3).
-        rpki: rpki_report(ctx).ok(),
-    }))
+    Ok(render_status(
+        &StatusReport {
+            local_as: ctx.local_as,
+            router_id: ctx.router_id,
+            neighbors: reports.len(),
+            established,
+            fib_mode,
+            restart: rib_restart(ctx).ok(),
+            // Over CoordMsg::Rpki, as `show rpki` asks: the control threads
+            // read no shared state (AGENTS.md §3).
+            rpki: rpki_report(ctx).ok(),
+        },
+        Instant::now(),
+    ))
 }
 
 /// The alarms `show status` raises, as `GET /v1/status` names them: what
@@ -577,9 +580,14 @@ fn status(ctx: &Ctx) -> Result<Reply, String> {
 /// to happen silently. The next reload starts it again
 /// (`Rpki::in_effect`).
 ///
+/// Issue #73: data that is not refreshed any more, or that a validator
+/// which runs but no longer validates keeps serving, is an alarm while it
+/// still lasts, as validation ends with it (RFC 8210 §6); and so is data
+/// that has expired.
+///
 /// And so does an `aspa` that verifies nothing, as the cache speaks no
 /// version of RTR that carries ASPA records ([`aspa_without_records`]).
-fn alarms(r: &RpkiReport) -> Vec<(&'static str, String)> {
+fn alarms(r: &RpkiReport, now: Instant) -> Vec<(&'static str, String)> {
     let mut alarms = Vec::new();
     if r.status.is_none() {
         match (r.config.mode, &r.sidecar) {
@@ -600,6 +608,36 @@ fn alarms(r: &RpkiReport) -> Vec<(&'static str, String)> {
         alarms.push((
             "rpki-sidecar-failed",
             format!("rpki sidecar failed: {} in a row", failures(n)),
+        ));
+    }
+    if let Some(s) = &r.sidecar
+        && let Some(age) = s.status.validation.overdue(r.config.sidecar.refresh, now)
+    {
+        alarms.push((
+            "rpki-sidecar-not-validating",
+            format!(
+                "rpki sidecar not validating: no validation run has ended for {}s",
+                age.as_secs()
+            ),
+        ));
+    }
+    if let Some((late, left)) = r.status.as_ref().and_then(|s| s.overdue(now)) {
+        alarms.push((
+            "rpki-data-stale",
+            format!(
+                "rpki data stale: no refresh, due {}s ago, and it expires in {}s",
+                late.as_secs(),
+                left.as_secs()
+            ),
+        ));
+    }
+    if r.status
+        .as_ref()
+        .is_some_and(bgpfc_rtr::client::Status::expired)
+    {
+        alarms.push((
+            "rpki-data-expired",
+            "rpki data expired: every route is not-found".to_owned(),
         ));
     }
     if aspa_without_records(r) {
@@ -662,11 +700,11 @@ fn deferred_lines(restart: Option<&RestartReport>) -> Vec<String> {
 
 /// `show status`: the daemon, its neighbors, the FIB mode, where route
 /// origin validation stands, and the alarms: the one reply a monitoring
-/// system needs to poll (m14 design §4.6; not a health check, issue #73).
+/// system needs to poll (m14 design §4.6).
 /// A thread that did not answer is reported as unknown: `null` in the
 /// JSON, the alarms included, since none can be ruled out.
-fn render_status(s: &StatusReport) -> Reply {
-    let alarms = s.rpki.as_ref().map(alarms);
+fn render_status(s: &StatusReport, now: Instant) -> Reply {
+    let alarms = s.rpki.as_ref().map(|r| alarms(r, now));
     let mut j = Json::new();
     j.begin_object()
         .field_str("version", env!("CARGO_PKG_VERSION"))
@@ -916,7 +954,7 @@ fn listed_caches(r: &RpkiReport) -> Vec<(RpkiCache, bool)> {
 
 /// The two lines on Routinator: where supervision stands, with the alarm
 /// in upper case, and its RTR address and history.
-fn sidecar_lines(s: &SidecarReport, now: Instant) -> [String; 2] {
+fn sidecar_lines(s: &SidecarReport, now: Instant) -> Vec<String> {
     let st = &s.status;
     let state = match st.state {
         SidecarState::Running { pid, since } => {
@@ -935,7 +973,7 @@ fn sidecar_lines(s: &SidecarReport, now: Instant) -> [String; 2] {
         SidecarState::ShuttingDown { pid: Some(pid) } => format!("shutting-down pid {pid}"),
         other => other.name().to_owned(),
     };
-    [
+    let mut lines = vec![
         format!(
             "sidecar {state}, routinator {} ({})",
             s.version,
@@ -951,7 +989,21 @@ fn sidecar_lines(s: &SidecarReport, now: Instant) -> [String; 2] {
                 one_line(&e.to_string())
             ))
         ),
+    ];
+    let runs = st.validation;
+    let parts: Vec<_> = [
+        runs.completed
+            .map(|at| format!("last validation {}s ago", seconds_between(at, now))),
+        runs.started
+            .map(|at| format!("validating for {}s", seconds_between(at, now))),
     ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !parts.is_empty() {
+        lines.push(format!("sidecar {}", parts.join(", ")));
+    }
+    lines
 }
 
 fn rpki_lines(r: &RpkiReport, now: Instant) -> Vec<String> {
@@ -1090,6 +1142,14 @@ fn write_sidecar(j: &mut Json, s: &SidecarReport, now: Instant) {
         .field_num("restarts", st.restarts)
         .field_num("consecutive_failures", st.consecutive_failures)
         .field_opt("last_exit", st.last_exit.as_ref())
+        .field_opt_num(
+            "last_validation_seconds_ago",
+            st.validation.completed.map(|at| seconds_between(at, now)),
+        )
+        .field_opt_num(
+            "validating_seconds",
+            st.validation.started.map(|at| seconds_between(at, now)),
+        )
         .field_display("rtr", st.rtr)
         .field_display("binary", s.binary.display())
         .field_display("version", &s.version)
@@ -4634,6 +4694,7 @@ mod tests {
                 serial: Some(17),
                 synced_at: now.checked_sub(Duration::from_secs(12)),
                 last_commit: now.checked_sub(Duration::from_secs(12)),
+                refresh_due: Some(now + Duration::from_secs(3_588)),
                 expires_at: Some(now + Duration::from_secs(7_188)),
                 vrps: Some(Arc::new(set)),
                 aspas: None,
@@ -4943,6 +5004,7 @@ mod tests {
                     core_dumped: false,
                 }),
                 rtr: "127.0.0.1:41234".parse().unwrap(),
+                validation: bgpfc_sidecar::ValidationRuns::default(),
             },
             version: bgpfc_sidecar::TESTED_VERSION,
             binary: "/usr/bin/routinator".into(),
@@ -5013,6 +5075,7 @@ mod tests {
                 r#""sidecar":{"state":"running","alarm":false,"pid":4242,"#,
                 r#""running_seconds":312,"retry_in_seconds":null,"restarts":1,"#,
                 r#""consecutive_failures":0,"last_exit":"killed by signal 9 (SIGKILL)","#,
+                r#""last_validation_seconds_ago":null,"validating_seconds":null,"#,
                 r#""rtr":"127.0.0.1:41234","binary":"/usr/bin/routinator","#,
                 r#""version":"0.15.3"},"#,
                 r#""caches":[{"host":"127.0.0.1","port":41234,"preference":0,"#,
@@ -5041,8 +5104,10 @@ mod tests {
             ]
         );
         assert!(
-            r.json.contains(r#""last_exit":null,"rtr":"[::1]:3323""#)
-                && r.json.contains(r#""caches":[{"host":"::1","port":3323,"#),
+            r.json.contains(concat!(
+                r#""last_exit":null,"last_validation_seconds_ago":null,"#,
+                r#""validating_seconds":null,"rtr":"[::1]:3323""#
+            )) && r.json.contains(r#""caches":[{"host":"::1","port":3323,"#),
             "{}",
             r.json
         );
@@ -5153,6 +5218,7 @@ mod tests {
                 r#""sidecar":{"state":"failed","alarm":true,"pid":null,"#,
                 r#""running_seconds":null,"retry_in_seconds":280,"restarts":6,"#,
                 r#""consecutive_failures":7,"last_exit":"exited with status 1","#,
+                r#""last_validation_seconds_ago":null,"validating_seconds":null,"#,
                 r#""rtr":"127.0.0.1:41234","binary":"/usr/bin/routinator","#,
                 r#""version":"0.15.3"},"#
             )),
@@ -5185,6 +5251,7 @@ mod tests {
         assert!(
             r.json.contains(concat!(
                 r#""last_exit":"could not be started: Routinator 0.16.0 is not supported:\nneeds 0.15","#,
+                r#""last_validation_seconds_ago":null,"validating_seconds":null,"#,
                 r#""rtr":"127.0.0.1:41234","binary":"/opt/rout\ninator""#
             )),
             "{}",
@@ -5381,7 +5448,7 @@ mod tests {
         assert!(r.lines.contains(&"aspas 1".to_owned()), "{:?}", r.lines);
         assert!(r.json.contains(r#""aspa":"monitor","#), "{}", r.json);
         assert!(r.json.contains(r#""aspas":1,"#), "{}", r.json);
-        assert_eq!(alarms(&report), []);
+        assert_eq!(alarms(&report, now), []);
         let shown = render_aspa(&report, Asn(64_496));
         assert_eq!(shown.lines, ["AS64496: providers AS64500 AS64511"]);
         assert_eq!(
@@ -5403,15 +5470,15 @@ mod tests {
             "{:?}",
             r.lines
         );
-        assert_eq!(alarms(&report)[0].0, "rpki-aspa-no-records");
+        assert_eq!(alarms(&report, now)[0].0, "rpki-aspa-no-records");
         let shown = render_aspa(&report, Asn(64_496));
         assert_eq!(shown.lines, ["AS64496: no ASPA records in use"]);
         assert!(shown.json.contains(r#""records":false"#), "{}", shown.json);
         // Before the first data, or with `aspa off`, that is no alarm.
         report.status.as_mut().unwrap().vrps = None;
-        assert_eq!(alarms(&report), []);
+        assert_eq!(alarms(&report, now), []);
         let off = rpki_report(now, &[]);
-        assert_eq!(alarms(&off), []);
+        assert_eq!(alarms(&off, now), []);
         assert!(
             render_rpki(&off, now)
                 .lines
@@ -5473,6 +5540,71 @@ mod tests {
         }
     }
 
+    /// Issue #73: data that is not refreshed is an alarm from half way
+    /// between the refresh it missed and its end, and once it has expired;
+    /// a Routinator that runs without ending a validation run is one too.
+    #[test]
+    fn data_that_ages_is_an_alarm() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut r = sidecar_report(
+            t0,
+            SidecarState::Running {
+                pid: 4242,
+                since: t0,
+            },
+        );
+        // Refresh due at 3588 s, expiry at 7188 s.
+        assert_eq!(alarms(&r, at(5_387)), []);
+        assert_eq!(
+            alarms(&r, at(5_400)),
+            [(
+                "rpki-data-stale",
+                "rpki data stale: no refresh, due 1812s ago, and it expires in 1788s".to_owned()
+            )]
+        );
+        if let Some(s) = &mut r.status {
+            s.expires_at = None;
+        }
+        assert_eq!(
+            alarms(&r, at(7_200)),
+            [(
+                "rpki-data-expired",
+                "rpki data expired: every route is not-found".to_owned()
+            )]
+        );
+
+        let mut r = sidecar_report(
+            t0,
+            SidecarState::Running {
+                pid: 4242,
+                since: t0,
+            },
+        );
+        if let Some(s) = &mut r.sidecar {
+            s.status.validation.completed = Some(t0);
+            s.status.validation.started = Some(at(600));
+        }
+        assert_eq!(alarms(&r, at(3_000)), []);
+        let shown = render_rpki(&r, at(3_600));
+        assert!(
+            shown
+                .lines
+                .contains(&"sidecar last validation 3600s ago, validating for 3000s".to_owned()),
+            "{:?}",
+            shown.lines
+        );
+        let json = r#""last_validation_seconds_ago":3600,"validating_seconds":3000,"#;
+        assert!(shown.json.contains(json), "{}", shown.json);
+        assert_eq!(
+            alarms(&r, at(3_600)),
+            [(
+                "rpki-sidecar-not-validating",
+                "rpki sidecar not validating: no validation run has ended for 3600s".to_owned()
+            )]
+        );
+    }
+
     #[test]
     fn status_lists_the_sidecar_alarm() {
         // Issue #70: a Routinator that keeps failing is an operational
@@ -5486,7 +5618,7 @@ mod tests {
                 failures: 7,
             },
         );
-        let r = render_status(&status_report(Some(failed)));
+        let r = render_status(&status_report(Some(failed)), now);
         assert_eq!(
             r.lines,
             [
@@ -5519,7 +5651,7 @@ mod tests {
             },
         );
         assert_eq!(
-            render_status(&status_report(Some(one))).lines[5],
+            render_status(&status_report(Some(one)), now).lines[5],
             "alarm rpki sidecar failed: 1 failure in a row"
         );
         // Below the threshold, or running again, there is no alarm, and
@@ -5532,7 +5664,7 @@ mod tests {
             SidecarState::Running { pid: 7, since: now },
             SidecarState::Starting,
         ] {
-            let r = render_status(&status_report(Some(sidecar_report(now, state))));
+            let r = render_status(&status_report(Some(sidecar_report(now, state))), now);
             assert_eq!(r.lines.len(), 5, "{:?}", r.lines);
             assert_eq!(r.lines[4], "rpki sidecar, validation active");
             assert!(
@@ -5619,7 +5751,7 @@ mod tests {
                 "alarm rpki client not running: validation is off",
             ),
         ] {
-            let r = render_status(&status_report(Some(report)));
+            let r = render_status(&status_report(Some(report)), Instant::now());
             assert_eq!(
                 r.lines[4..],
                 [format!("rpki {mode}, validation off"), line.to_owned()]
@@ -5632,13 +5764,16 @@ mod tests {
         // as a client that is not running.
         let mut no_client = sidecar_report(Instant::now(), SidecarState::Starting);
         no_client.status = None;
-        let r = render_status(&status_report(Some(no_client)));
+        let r = render_status(&status_report(Some(no_client)), Instant::now());
         assert_eq!(
             r.lines[5],
             "alarm rpki client not running: validation is off"
         );
         // `mode disabled` wants no validation: no alarm.
-        let r = render_status(&status_report(Some(off("rpki { mode disabled; }"))));
+        let r = render_status(
+            &status_report(Some(off("rpki { mode disabled; }"))),
+            Instant::now(),
+        );
         assert_eq!(r.lines.len(), 5, "{:?}", r.lines);
         assert!(r.json.ends_with(r#""alarms":[]}"#), "{}", r.json);
     }
@@ -5673,17 +5808,20 @@ mod tests {
                 r#""rpki":{"mode":"disabled","validation":"off"},"alarms":[]}"#,
             ),
         ] {
-            let r = render_status(&status_report(Some(report)));
+            let r = render_status(&status_report(Some(report)), now);
             assert_eq!(r.lines[4..], [line]);
             assert!(r.json.ends_with(json), "{}", r.json);
         }
         // A coordinator busy with a long reload: not known, rather than no
         // alarm; and so for a FIB thread that does not answer.
-        let r = render_status(&StatusReport {
-            fib_mode: None,
-            restart: None,
-            ..status_report(None)
-        });
+        let r = render_status(
+            &StatusReport {
+                fib_mode: None,
+                restart: None,
+                ..status_report(None)
+            },
+            Instant::now(),
+        );
         assert_eq!(
             r.lines[3..],
             [

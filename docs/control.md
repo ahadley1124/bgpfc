@@ -146,6 +146,7 @@ Example objects:
 {"mode":"sidecar","enforcement":"drop-invalid","startup":"accept","aspa":"monitor","validation":"active","waiting_seconds":null,
  "sidecar":{"state":"failed","alarm":true,"pid":null,"running_seconds":null,"retry_in_seconds":280,
             "restarts":6,"consecutive_failures":7,"last_exit":"exited with status 1",
+            "last_validation_seconds_ago":1302,"validating_seconds":null,
             "rtr":"127.0.0.1:41234","binary":"/usr/bin/routinator","version":"0.15.3"},
  "caches":[{"host":"127.0.0.1","port":41234,"preference":0,"in_use":true,"current":true}],
  "running":true,"state":"connecting","connected":false,"version":1,"session_id":4242,
@@ -761,6 +762,7 @@ aspa monitor
 validation active
 sidecar running pid 4242 for 312s, routinator 0.15.3 (/usr/bin/routinator)
 sidecar rtr 127.0.0.1:41234, restarts 1, failures 0, last exit: killed by signal 9 (SIGKILL)
+sidecar last validation 142s ago
 cache 127.0.0.1:41234 (sidecar) preference 0, in use, current
 state idle, connected, version 2
 session-id 4242 serial 17
@@ -797,9 +799,10 @@ Without a client, in `mode disabled`, every member but `mode`,
 `false` or 0, and the text lists only those six. The members are the same in every
 mode.
 
-The `sidecar` object and its two lines, `sidecar STATE, routinator VERSION
-(BINARY)` and `sidecar rtr ADDRESS, restarts N, failures N, last exit:
-REASON`, come from the sidecar at each request:
+The `sidecar` object and its lines, `sidecar STATE, routinator VERSION
+(BINARY)`, `sidecar rtr ADDRESS, restarts N, failures N, last exit:
+REASON` and, once Routinator has said when it validates, `sidecar last
+validation Ns ago, validating for Ns`, come from the sidecar at each request:
 
 | Member | Line | Meaning |
 |---|---|---|
@@ -811,14 +814,19 @@ REASON`, come from the sidecar at each request:
 | `restarts` | `restarts` | how often it was started again after it failed, since bgpfcd started it; a reload that changes the `sidecar` block starts it afresh |
 | `consecutive_failures` | `failures` | its failures in a row: those since it last ran for `stable-after` seconds |
 | `last_exit` | `last exit` | how it last ended: `exited with status N`, `killed by signal N (NAME)`, or `could not be started: REASON`, as when a replaced binary is of another release; `null`, and no text, before it first ended. The text escapes any control character |
+| `last_validation_seconds_ago` | `last validation` | how long ago a validation run last ended, over all its restarts; `null`, and no text, before one did or while its log does not say (`docs/config.md`, `global-args`) |
+| `validating_seconds` | `validating for` | how long the run under way has taken; `null`, and no text, between runs |
 | `rtr` | `sidecar rtr` | where it serves RTR: the `rtr-listen` address, with the port bgpfcd picked when that is 0 |
 | `binary`, `version` | `routinator VERSION (BINARY)` | the binary the `sidecar` block names, and the version it reported when last checked: at start, and before a restart once the binary was replaced |
 
-A Routinator that has failed `failure-threshold` times in a row is
-`failed`: `FAILED` in upper case, and `alarm` true (issue #70: repeated
+A Routinator that has failed `failure-threshold` times in a row, or once
+in a way another start cannot mend (`docs/config.md`,
+`failure-threshold`), is `failed`: `FAILED` in upper case, and `alarm` true (issue #70: repeated
 failures surface as an operational error, not only as log lines);
 `show status` lists it among the [alarms](#alarms). bgpfcd also logs each of these failures at error (`RPKI sidecar keeps failing;
-the validator is not running, retrying at the backoff cap`), and keeps
+the validator is not running, retrying at the backoff cap`, or `RPKI
+sidecar cannot run as it is installed or configured; retrying at the
+backoff cap`), and keeps
 starting it at the `restart-backoff` cap. While such a retry runs, the
 state is `running` and `failures` keeps its count; once Routinator has run
 `stable-after` seconds, the count is 0 again and bgpfcd logs `RPKI sidecar
@@ -833,13 +841,16 @@ Routinator is not restarted by a reload that leaves its block alone.
 `show status` and `GET /v1/status` end with what needs an operator now:
 a line `alarm ...` for each alarm, and their names in `alarms`, an empty
 array when there is none. They are the one reply a monitoring system
-needs to poll; this is not a health check. These are the alarms:
+needs to poll. These are the alarms:
 
 | Name | Line | Raised while |
 |---|---|---|
-| `rpki-sidecar-failed` | `alarm rpki sidecar failed: N failures in a row` | Routinator has failed `failure-threshold` times in a row and waits for its next start: the `failed` state of `show rpki` (see [RPKI](#rpki)) |
+| `rpki-sidecar-failed` | `alarm rpki sidecar failed: N failures in a row` | Routinator has failed `failure-threshold` times in a row, or once in a way another start cannot mend, and waits for its next start: the `failed` state of `show rpki` (see [RPKI](#rpki)) |
 | `rpki-sidecar-not-running` | `alarm rpki sidecar not running: validation is off` | the `rpki` block has `mode sidecar`, but a reload could not start Routinator: `sidecar not running` in `show rpki`, and every route `disabled` while enforcement is expected (issue #71). The next reload starts it again, also from an unchanged file (`docs/config.md`, "Reload") |
 | `rpki-client-not-running` | `alarm rpki client not running: validation is off` | the same for an RTR client that a reload could not start, with `mode external` |
+| `rpki-sidecar-not-validating` | `alarm rpki sidecar not validating: no validation run has ended for Ns` | Routinator runs, but no validation run has ended for three times `refresh`, and an hour at least: it goes on serving the VRPs of the last one, older with each refresh (issue #73) |
+| `rpki-data-stale` | `alarm rpki data stale: no refresh, due Ns ago, and it expires in Ns` | no cache has refreshed the data in use, and more than half of the time between the refresh it was due and its end has passed (RFC 8210 §6) |
+| `rpki-data-expired` | `alarm rpki data expired: every route is not-found` | the data in use has expired, and no cache has sent any since |
 | `rpki-aspa-no-records` | `alarm rpki aspa has no records: no path is verified` | `aspa` is on, but the cache in use speaks no RTR version that carries ASPA records (see [Path verification](#path-verification)) |
 
 Before the alarms, `show status` says `rpki MODE, validation STATE`, with

@@ -531,6 +531,7 @@ fn the_sidecar_is_started_wired_and_validates() {
             "--tal=arin",
             "--tal=lacnic",
             "--tal=ripe",
+            "--verbose",
             "--strict",
             "server",
             rtr_arg.as_str(),

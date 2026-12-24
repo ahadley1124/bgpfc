@@ -11,6 +11,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 use std::time::Instant;
 
+use crate::report::ValidationRuns;
+
 /// Where supervision stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SidecarState {
@@ -190,6 +192,8 @@ pub struct SidecarStatus {
     pub last_exit: Option<ExitReason>,
     /// The address Routinator serves RTR on.
     pub rtr: SocketAddr,
+    /// When it validated, as far as its log says.
+    pub validation: ValidationRuns,
 }
 
 #[cfg(test)]

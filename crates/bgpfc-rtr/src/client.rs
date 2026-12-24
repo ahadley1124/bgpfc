@@ -370,6 +370,11 @@ pub struct Status {
     pub synced_at: Option<Instant>,
     /// When the client last published a change.
     pub last_commit: Option<Instant>,
+    /// When the published data was due to be refreshed: the Refresh
+    /// Interval after the last End of Data it came with (RFC 8210 §6). As
+    /// [`Status::expires_at`], it stays with data held from a cache the
+    /// client moved away from; `None` for data an earlier client had.
+    pub refresh_due: Option<Instant>,
     /// When the published data expires unless a cache refreshes it.
     pub expires_at: Option<Instant>,
     /// The published data: what the RIB validates with. `None` before the
@@ -408,6 +413,27 @@ pub struct Status {
 }
 
 impl Status {
+    /// For how long the published data has gone without the refresh it was
+    /// due, and how long it still lasts, if half the time between the two
+    /// has passed at `now` (issue #73: "Track the age of the last
+    /// successful End of Data and alarm on it"). A cache that misses one
+    /// refresh is no news; data about to expire is, since validation then
+    /// ends (RFC 8210 §6).
+    #[must_use]
+    pub fn overdue(&self, now: Instant) -> Option<(Duration, Duration)> {
+        let (due, expires) = (self.refresh_due?, self.expires_at?);
+        let late = now.saturating_duration_since(due);
+        let left = expires.saturating_duration_since(now);
+        (late > Duration::ZERO && late >= left).then_some((late, left))
+    }
+
+    /// Whether the published data expired and nothing has replaced it: the
+    /// set in use is empty, and every route is `not-found`.
+    #[must_use]
+    pub fn expired(&self) -> bool {
+        self.vrps.is_some() && self.expires_at.is_none()
+    }
+
     /// What a client started after this one must keep using:
     /// [`Status::vrps`] until [`Status::expires_at`]. `None` if this client
     /// never published, in which case the RIB has no data from it.
@@ -844,6 +870,9 @@ struct Worker<S> {
     /// has moved away from (RFC 8210 §10: kept until another cache has a
     /// full set; §6: not past its Expire Interval).
     held_expires: Option<Instant>,
+    /// When `published` was due to be refreshed; see
+    /// [`Status::refresh_due`].
+    refresh_due: Option<Instant>,
     /// Since when no connection has been in sync, after one was.
     down_since: Option<Instant>,
     /// When to look again for a cache more preferred than the one the
@@ -882,6 +911,7 @@ impl<S: ValidationSink> Worker<S> {
             serial: None,
             synced_at: None,
             last_commit: None,
+            refresh_due: None,
             expires_at: None,
             vrps: None,
             aspas: None,
@@ -918,6 +948,7 @@ impl<S: ValidationSink> Worker<S> {
             source: None,
             counts: (0, 0),
             held_expires: None,
+            refresh_due: None,
             down_since: None,
             look_at: None,
             last_commit: None,
@@ -1361,6 +1392,8 @@ impl<S: ValidationSink> Worker<S> {
 
     fn on_sync(&mut self, now: Instant) {
         self.synced_on_conn = true;
+        let refresh = Duration::from_secs(u64::from(self.session.intervals().refresh));
+        self.refresh_due = now.checked_add(refresh);
         if self.look_at.is_none() {
             self.schedule_look(now);
         }
@@ -1569,6 +1602,7 @@ impl<S: ValidationSink> Worker<S> {
             serial: self.session.serial(),
             synced_at: self.session.synced_at(),
             last_commit: self.last_commit,
+            refresh_due: self.refresh_due,
             expires_at: self.expires_at(),
             vrps: self.published.as_ref().map(|data| Arc::clone(&data.vrps)),
             aspas: self.published.as_ref().and_then(|data| data.aspas.clone()),
