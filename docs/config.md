@@ -52,6 +52,7 @@ global       = "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
              | "control" "{" { control-item } "}"
              | "rpki" "{" { rpki-item } "}"      (* none: validation disabled *)
              | "mrt" "{" { mrt-item } "}"        (* once; none: nothing is written *)
+             | "bmp-station" name "{" { bmp-item } "}"   (* repeatable; each name once *)
              | "netns" netns ";" ;               (* once; default: the namespace
                                                     bgpfcd is started in *)
 
@@ -62,6 +63,13 @@ mrt-item     = "updates" mrt-file [ "rotate" mrt-period ] ";"     (* once; defau
 mrt-file     = argument ;                        (* an absolute path; `%Y`, `%m`, `%d`,
                                                     `%H`, `%M`, `%S` and `%%` *)
 mrt-period   = u32 ;                             (* seconds, 60 to 86400 *)
+
+bmp-item     = "address" ip ";"                  (* required *)
+             | "port" u16 ";"                    (* required; 1 to 65535 *)
+             | "monitor" bmp-view { bmp-view } ";"    (* default post-policy loc-rib *)
+             | "statistics-interval" u32 ";" ;   (* seconds, 0 to 86400; default 300;
+                                                    0: no reports *)
+bmp-view     = "pre-policy" | "post-policy" | "adj-rib-out" | "loc-rib" ;
 
 level        = "error" | "warn" | "info" | "debug" | "trace" ;    (* default info *)
 
@@ -1820,6 +1828,57 @@ The files are written as the user bgpfcd runs as, after the privilege
 drop, into directories that must exist; `contrib/bgpfcd.service` has
 `/var/lib/bgpfc`. bgpfcd never deletes one. A changed block applies at a
 reload with no session reset.
+
+**Monitoring stations.** Each `bmp-station` block has bgpfcd connect to a
+BGP Monitoring Protocol (BMP, RFC 7854) station, such as pmacct's `pmbmpd`
+or OpenBMP, and tell it of every session and route from then on:
+
+```
+bmp-station noc {
+    address 192.0.2.50;
+    port 11019;
+    monitor pre-policy post-policy loc-rib;
+    statistics-interval 60;
+}
+```
+
+BMP has no port of its own, so `port` is required. `monitor` says which
+routes the station gets, one or more of:
+
+- `pre-policy`: what each neighbor sent, before import policy. While the
+  session with the station is up that is every route a neighbor sends, one
+  bgpfcd ignores included, such as one with our own AS in its path. The
+  tables sent when the station connects have only what bgpfcd keeps: not
+  the routes import policy rejected (see **Reload**), or that were ignored.
+- `post-policy`: the routes of each neighbor that import policy accepted,
+  with the attributes it gave them, held and stale ones included.
+- `adj-rib-out`: what each neighbor was sent (RFC 8671).
+- `loc-rib`: the routes chosen, one for each destination (RFC 9069), as a
+  neighbor of its own of peer type 3, called `global`. With
+  `maximum-paths` it is still the one best route.
+
+A station is told of the sessions whatever it monitors. When it connects
+it gets the Peer Up of each, then the tables a part at a time, each with an
+End-of-RIB marker at its end, while what changes meanwhile goes out at once.
+bgpfcd does not remember when a route came, so those of the tables have no
+time; the changes have the time bgpfcd handled them. A Statistics Report on
+each neighbor and the Loc-RIB goes out every `statistics-interval` seconds.
+Route Mirroring, and the Adj-RIB-Out before policy, are not offered.
+
+bgpfcd always makes the connection. If it fails or ends, bgpfcd tries
+again after 30 seconds, then after twice as long each time, up to 12
+minutes; a session that lasted longer than the wait before it starts that
+over. A station that does not keep up never holds BGP up: once 64 MiB wait
+for it, bgpfcd ends its session, logs it, and tells it everything anew on
+the next. `bgpfcctl show bmp` has the state of each.
+
+**The session is not protected.** BMP is plain TCP with no authentication
+(RFC 7854 §11): whoever is on the way can read every route and pose as the
+station. Keep the station on loopback or a network you trust, or put IPsec
+or a tunnel between the two.
+
+A changed block starts the session with that station over at a reload;
+other stations and the BGP sessions are left alone.
 
 **Network namespace.** `netns NAME;` makes bgpfcd join the network
 namespace `/run/netns/NAME`, the file `ip netns add NAME` creates

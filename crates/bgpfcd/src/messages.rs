@@ -513,6 +513,9 @@ pub(crate) enum RibMsg {
         /// What the file says of the neighbor that the RIB reads when its
         /// session comes up.
         settings: NeighborSettings,
+        /// The connection and the OPENs, for the monitoring stations
+        /// (RFC 7854 §4.10).
+        transport: Box<bgpfc_bmp::Session>,
     },
     /// A decoded UPDATE (announcements, withdrawals, treat-as-withdraw, and
     /// the families an incorrect MP attribute disabled, RFC 4760 §7).
@@ -565,7 +568,11 @@ pub(crate) enum RibMsg {
         peer: IpAddr,
         /// The routes to keep, if any.
         retain: Option<bgpfc_fsm::Retain>,
+        /// Why, for the monitoring stations (RFC 7854 §4.9).
+        why: bgpfc_bmp::Down,
     },
+    /// What a monitoring station asks for.
+    Bmp(crate::bmp::Request),
     /// A control-plane question.
     Query(RibQuery, SyncSender<RibReply>),
     /// New policies after a reload: `reexport` lists the peers whose

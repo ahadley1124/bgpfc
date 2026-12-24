@@ -150,6 +150,11 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
   and every change of a session's state, in a file per quarter of an hour or
   another period, and the Adj-RIBs-In as a table every so often or at
   `bgpfcctl dump mrt FILE`. Tested with `bgpdump`.
+- BGP Monitoring Protocol (RFC 7854, RFC 8671, RFC 9069), off unless there
+  is a `bmp-station` block ([`docs/config.md`](docs/config.md), "Monitoring
+  stations"): sessions, the Adj-RIBs-In before and after import policy, what
+  each neighbor was sent, the Loc-RIB, and statistics, to any number of
+  stations, none of which can hold BGP up. Tested with pmacct's `pmbmpd`.
 - RPKI route origin validation (RFC 6811): a validation state on every
   route, from VRPs fetched over RTR (RFC 8210, falling back to RFC 6810) from
   the caches of an `rpki` block, with failover in order of preference, or
@@ -342,6 +347,7 @@ crates/
   bgpfc-fib      rtnetlink message encoding + FIB sync logic
   bgpfc-bfd      BFD (RFC 5880): packets, authentication, sessions (no I/O, time injected)
   bgpfc-mrt      MRT (RFC 6396, RFC 8050): writer and reader of the records (no I/O)
+  bgpfc-bmp      BMP (RFC 7854, RFC 8671, RFC 9069): writer and reader of the messages (no I/O)
   bgpfc-sys      the ONLY crate with `unsafe`: hand-written extern "C" decls
   bgpfc-log      leveled stderr logger
   bgpfc-control  Unix-socket protocol, HTTP/1.1 server, JSON writer

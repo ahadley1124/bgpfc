@@ -78,6 +78,9 @@ pub enum GlobalChange {
     Control,
     /// The `mrt` block: the files are changed at once.
     Mrt,
+    /// A `bmp-station`: the BMP sessions of those that changed start over,
+    /// and no BGP session notices.
+    Bmp,
     /// The `netns` statement: the network namespace bgpfcd joined at
     /// startup, whose sockets it holds, so the change waits for the next
     /// restart.
@@ -133,6 +136,7 @@ impl ConfigDiff {
             (old.log_level != new.log_level, GlobalChange::Log),
             (old.control != new.control, GlobalChange::Control),
             (old.mrt != new.mrt, GlobalChange::Mrt),
+            (old.bmp_stations != new.bmp_stations, GlobalChange::Bmp),
             (old.netns != new.netns, GlobalChange::Netns),
             (!old.rpki.same_as(&new.rpki), GlobalChange::Rpki),
             (
@@ -378,6 +382,21 @@ mod tests {
     /// one rule serves both.
     /// RFC 8326 §4.2 is for a running session, so the statement is no session
     /// parameter; a change of it is a change all the same.
+    #[test]
+    fn a_monitoring_station_changes_without_a_reset() {
+        let with = |b: &str| {
+            cfg(&format!(
+                "{BASE} bmp-station a {{ address 192.0.2.9; port 1790; {b} }}"
+            ))
+        };
+        let d = ConfigDiff::between(&cfg(BASE), &with(""));
+        assert_eq!(d.global, vec![GlobalChange::Bmp]);
+        assert_eq!(d.reset, Vec::<IpAddr>::new());
+        // The defaults, written out and in another order.
+        let same = with("monitor loc-rib post-policy; statistics-interval 300;");
+        assert_eq!(ConfigDiff::between(&with(""), &same).global, vec![]);
+    }
+
     #[test]
     fn mrt_changes_without_a_reset() {
         let a = cfg(BASE);

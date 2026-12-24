@@ -75,6 +75,8 @@ pub struct Config {
     pub rpki: Rpki,
     /// `mrt { ... }`; nothing is written without one.
     pub mrt: Mrt,
+    /// `bmp-station NAME { ... }` blocks, in file order.
+    pub bmp_stations: Vec<BmpStation>,
     /// `netns`: the file of the network namespace bgpfcd joins at startup,
     /// as [`netns_path`](crate::netns_path) resolves it; `None` runs it in
     /// the namespace it is started in.
@@ -198,6 +200,49 @@ pub struct MrtFile {
 
 /// The `rotate` of an `updates` that has none, in seconds.
 pub const DEFAULT_MRT_ROTATE: u32 = 900;
+
+/// `bmp-station NAME { ... }`: a station that bgpfcd connects to and tells
+/// of its sessions and routes (RFC 7854).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BmpStation {
+    /// Its name, for the log and `show bmp`.
+    pub name: String,
+    /// Where it listens. There is no default port: RFC 7854 §3.2 leaves it
+    /// to the configuration.
+    pub address: SocketAddr,
+    /// The tables it is told of, sorted, each once.
+    pub monitor: Vec<BmpView>,
+    /// Seconds between Statistics Reports; 0 for none.
+    pub statistics_interval: u32,
+}
+
+/// A table that a monitoring station can be told of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BmpView {
+    /// `pre-policy`: the Adj-RIBs-In as received (RFC 7854 §5).
+    PrePolicy,
+    /// `post-policy`: the Adj-RIBs-In as import policy left them (RFC 7854
+    /// §5).
+    PostPolicy,
+    /// `adj-rib-out`: what the neighbors were sent (RFC 8671 §5.1).
+    AdjRibOut,
+    /// `loc-rib`: the routes chosen (RFC 9069).
+    LocRib,
+}
+
+impl std::fmt::Display for BmpView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            BmpView::PrePolicy => "pre-policy",
+            BmpView::PostPolicy => "post-policy",
+            BmpView::AdjRibOut => "adj-rib-out",
+            BmpView::LocRib => "loc-rib",
+        })
+    }
+}
+
+/// The `statistics-interval` of a station that has none, in seconds.
+pub const DEFAULT_BMP_STATISTICS: u32 = 300;
 
 /// The `fib` block.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -47,6 +47,7 @@ use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 
 use crate::auth::AuthReport;
 use crate::bfd::BfdReport;
+use crate::bmp::Bmp;
 use crate::coordinator::PeerTable;
 use crate::drain::{Action, Drain, Order};
 use crate::malformed::MalformedReport;
@@ -89,6 +90,7 @@ pub(crate) struct Ctx {
     pub(crate) fib: SyncSender<FibMsg>,
     pub(crate) coord: SyncSender<CoordMsg>,
     pub(crate) mrt: Mrt,
+    pub(crate) bmp: Bmp,
     pub(crate) local_as: Asn,
     pub(crate) router_id: RouterId,
     /// `writes yes;` for the HTTP API.
@@ -140,6 +142,8 @@ pub(crate) enum Command {
     ShowAspa(Asn),
     /// The files of the `mrt` block.
     ShowMrt,
+    /// The monitoring stations.
+    ShowBmp,
     /// Write the Adj-RIBs-In to a file (RFC 6396 §4.3); only over the Unix
     /// socket.
     DumpMrt(PathBuf),
@@ -217,6 +221,7 @@ impl Command {
             }),
             ["show", "rpki", "aspa", a] => Ok(Command::ShowAspa(parse_asn(a)?)),
             ["show", "mrt"] => Ok(Command::ShowMrt),
+            ["show", "bmp"] => Ok(Command::ShowBmp),
             ["dump", "mrt", path] if path.starts_with('/') => {
                 Ok(Command::DumpMrt(PathBuf::from(path)))
             }
@@ -293,6 +298,7 @@ impl Command {
             ("GET", ["v1", "fib"]) => Ok(Command::ShowFib),
             ("GET", ["v1", "nexthops"]) => Ok(Command::ShowNextHops),
             ("GET", ["v1", "mrt"]) => Ok(Command::ShowMrt),
+            ("GET", ["v1", "bmp"]) => Ok(Command::ShowBmp),
             ("GET", ["v1", "rpki"]) => Ok(Command::ShowRpki),
             ("GET", ["v1", "rpki", "transitions"]) => Ok(Command::ShowRpkiTransitions),
             ("GET", ["v1", "rpki", "validate"]) => {
@@ -503,6 +509,7 @@ fn reply(ctx: &Ctx, cmd: &Command) -> Result<Reply, String> {
             message,
         } => clear_neighbor(ctx, *addr, *clear, message.as_deref()),
         Command::ShowMrt => Ok(render_mrt(&ctx.mrt.report())),
+        Command::ShowBmp => Ok(render_bmp(&ctx.bmp.report())),
         Command::DumpMrt(path) => {
             let written = ctx.mrt.dump(path)?;
             Ok(ok_reply(&format!("wrote {written}")))
@@ -2317,6 +2324,59 @@ fn render_mrt(r: &crate::mrt::Report) -> Reply {
     }
 }
 
+/// `show bmp`: each station, whether it is connected, what it was sent and
+/// what keeps it from being sent more.
+fn render_bmp(stations: &[crate::bmp::Report]) -> Reply {
+    let mut lines = Vec::new();
+    let mut j = Json::new();
+    j.begin_object().key("stations").begin_array();
+    for s in stations {
+        let since = s.connected.map(|at| {
+            let mut time = String::new();
+            bgpfc_log::push_timestamp(&mut time, at);
+            time
+        });
+        let state = if since.is_some() { "up" } else { "down" };
+        lines.push(format!("{} {} {state}", s.config.name, s.config.address));
+        lines.push(format!("  since {}", since.as_deref().unwrap_or("-")));
+        let views: Vec<String> = s.config.monitor.iter().map(ToString::to_string).collect();
+        lines.push(format!("  monitor {}", views.join(" ")));
+        lines.push(format!(
+            "  sent {} messages, {} octets; {} octets wait",
+            s.messages, s.octets, s.queued
+        ));
+        lines.push(format!("  sessions lost for being too slow {}", s.overruns));
+        if let Some(e) = &s.error {
+            lines.push(format!("  error {e}"));
+        }
+        j.begin_object()
+            .field_str("name", &s.config.name)
+            .field_display("address", s.config.address)
+            .field_str("state", state)
+            .field_opt("since", since)
+            .key("monitor")
+            .begin_array();
+        for v in views {
+            j.string(&v);
+        }
+        j.end_array()
+            .field_num("messages", s.messages)
+            .field_num("octets", s.octets)
+            .field_num("octets_waiting", s.queued)
+            .field_num("overruns", s.overruns)
+            .field_opt("error", s.error.as_deref())
+            .end_object();
+    }
+    if lines.is_empty() {
+        lines.push("no bmp-station".to_owned());
+    }
+    j.end_array().end_object();
+    Reply {
+        lines,
+        json: j.finish(),
+    }
+}
+
 /// `show nexthops`: each next hop the routes use, whether it resolves,
 /// the gateway and interface the routes through it are installed with,
 /// the kernel route it resolves through and how many routes use it; then
@@ -3948,6 +4008,69 @@ mod tests {
         );
         // Files are written only at the word of who has the socket.
         assert!(Command::from_http(&request("POST /v1/mrt/dump?file=/tmp/rib")).is_err());
+    }
+
+    #[test]
+    fn monitoring_stations_are_shown() {
+        use bgpfc_config::ast::{BmpStation, BmpView};
+        let request = |line: &str| {
+            http::Request::read_from(&mut format!("{line} HTTP/1.1\r\n\r\n").as_bytes()).unwrap()
+        };
+        assert_eq!(Command::parse(&words("show bmp")), Ok(Command::ShowBmp));
+        assert!(!Command::ShowBmp.is_write());
+        assert_eq!(
+            Command::from_http(&request("GET /v1/bmp")),
+            Ok(Command::ShowBmp)
+        );
+        assert_eq!(render_bmp(&[]).lines, ["no bmp-station"]);
+        assert_eq!(render_bmp(&[]).json, r#"{"stations":[]}"#);
+        let up = crate::bmp::Report {
+            config: BmpStation {
+                name: "noc".to_owned(),
+                address: "192.0.2.9:11019".parse().unwrap(),
+                monitor: vec![BmpView::PostPolicy, BmpView::LocRib],
+                statistics_interval: 300,
+            },
+            connected: Some(std::time::SystemTime::UNIX_EPOCH),
+            messages: 3,
+            octets: 200,
+            queued: 7,
+            overruns: 1,
+            error: None,
+        };
+        let down = crate::bmp::Report {
+            connected: None,
+            error: Some("connection refused".to_owned()),
+            ..up.clone()
+        };
+        let r = render_bmp(&[up, down]);
+        assert_eq!(
+            r.lines,
+            [
+                "noc 192.0.2.9:11019 up",
+                "  since 1970-01-01T00:00:00.000Z",
+                "  monitor post-policy loc-rib",
+                "  sent 3 messages, 200 octets; 7 octets wait",
+                "  sessions lost for being too slow 1",
+                "noc 192.0.2.9:11019 down",
+                "  since -",
+                "  monitor post-policy loc-rib",
+                "  sent 3 messages, 200 octets; 7 octets wait",
+                "  sessions lost for being too slow 1",
+                "  error connection refused",
+            ]
+        );
+        assert_eq!(
+            r.json,
+            concat!(
+                r#"{"stations":[{"name":"noc","address":"192.0.2.9:11019","state":"up","#,
+                r#""since":"1970-01-01T00:00:00.000Z","monitor":["post-policy","loc-rib"],"#,
+                r#""messages":3,"octets":200,"octets_waiting":7,"overruns":1,"error":null},"#,
+                r#"{"name":"noc","address":"192.0.2.9:11019","state":"down","since":null,"#,
+                r#""monitor":["post-policy","loc-rib"],"messages":3,"octets":200,"#,
+                r#""octets_waiting":7,"overruns":1,"error":"connection refused"}]}"#
+            )
+        );
     }
 
     #[test]
@@ -6263,12 +6386,14 @@ mod tests {
         let (rib, _) = sync_channel(1);
         let id = RouterId::new(0xC000_0201).unwrap();
         let mrt = Mrt::start(id, rib.clone()).unwrap();
+        let rib2 = rib.clone();
         let ctx = Ctx {
             peers: PeerTable::default(),
             rib,
             fib,
             coord,
             mrt,
+            bmp: Bmp::new(rib2),
             local_as: Asn(65_000),
             router_id: RouterId::new(0xC000_0201).unwrap(),
             writes: false,

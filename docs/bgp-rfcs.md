@@ -20,13 +20,13 @@ PS is Proposed Standard and DS is Draft Standard.
 | `done` | Implemented. For an RFC in COMPLIANCE.md, every MUST row is `done`; open SHOULD and MAY rows are named in the notes. |
 | `partial` | Some of it is implemented; the notes say what is missing. |
 | `later` | Named as later work in README.md, AGENTS.md §9 or RESOURCES.md. Out of scope until the maintainer says otherwise. |
-| `no` | Not planned: outside what bgpfc is for (MPLS, VPN signalling, Flowspec, BGP-LS, Segment Routing, BMP, ...). |
+| `no` | Not planned: outside what bgpfc is for (MPLS, VPN signalling, Flowspec, BGP-LS, Segment Routing, ...). |
 | `n/a` | Nothing to implement: obsoleted, historic, informational, an IANA procedure or operator practice. |
 
 ## Where bgpfc stands
 
-Of the 154 RFCs below, 26 are `done`, 7 `partial`,
-13 `later`, 47 `no` and 61 `n/a`.
+Of the 154 RFCs below, 33 are `done`, 7 `partial`,
+11 `later`, 41 `no` and 62 `n/a`.
 
 **Done:** 1997, 2918, 4360, 4456, 4486, 4760, 5396, 5492, 5668, 6286, 6608, 6793, 6811, 7606, 7607, 7911, 8092, 8212, 8326, 8538, 8654, 8950, 9003, 9072, 9687, 9774.
 
@@ -243,15 +243,15 @@ These come from GROW, SIDR/SIDROPS, L3VPN/BESS, IDR-adjacent work and BCPs. This
 
 | RFC | Title | IETF status | bgpfc | Notes |
 |---|---|---|---|---|
-| [2385](https://datatracker.ietf.org/doc/html/rfc2385) | Protection of BGP Sessions via the TCP MD5 Signature Option | PS; obsoleted by 5925; updated by 6691 | `yes` | `password-file` per neighbor; TCP-AO (RFC 5925, RFC 5926) with `tcp-ao`. |
+| [2385](https://datatracker.ietf.org/doc/html/rfc2385) | Protection of BGP Sessions via the TCP MD5 Signature Option | PS; obsoleted by 5925; updated by 6691 | `done` | `password-file` per neighbor; TCP-AO (RFC 5925, RFC 5926) with `tcp-ao`. |
 | [3562](https://datatracker.ietf.org/doc/html/rfc3562) | Key Management Considerations for the TCP MD5 Signature Option | Informational | `n/a` |  |
-| [7854](https://datatracker.ietf.org/doc/html/rfc7854) | BGP Monitoring Protocol (BMP) | PS; updated by 8671, 9069, 9515, 9736 | `no` |  |
-| [8671](https://datatracker.ietf.org/doc/html/rfc8671) | Support for Adj-RIB-Out in the BGP Monitoring Protocol (BMP) | PS; updated by 9736 | `no` |  |
-| [9069](https://datatracker.ietf.org/doc/html/rfc9069) | Support for Local RIB in the BGP Monitoring Protocol (BMP) | PS; updated by 9736 | `no` |  |
-| [9515](https://datatracker.ietf.org/doc/html/rfc9515) | Revision to Registration Procedures for Multiple BMP Registries | PS | `no` |  |
-| [9736](https://datatracker.ietf.org/doc/html/rfc9736) | The BGP Monitoring Protocol (BMP) Peer Up Message Namespace | PS | `no` |  |
+| [7854](https://datatracker.ietf.org/doc/html/rfc7854) | BGP Monitoring Protocol (BMP) | PS; updated by 8671, 9069, 9515, 9736 | `done` | `bmp-station`: Peer Up and Down, the Adj-RIBs-In before and after policy, statistics. Open: Route Mirroring (NOT RECOMMENDED, §6), the passive side of the connection (§3.2). |
+| [8671](https://datatracker.ietf.org/doc/html/rfc8671) | Support for Adj-RIB-Out in the BGP Monitoring Protocol (BMP) | PS; updated by 9736 | `done` | `monitor adj-rib-out`, after policy. Open: before policy (§5.2), which the RIB does not keep. |
+| [9069](https://datatracker.ietf.org/doc/html/rfc9069) | Support for Local RIB in the BGP Monitoring Protocol (BMP) | PS; updated by 9736 | `done` | `monitor loc-rib`. Open: throttling (§5.4.2, SHOULD). |
+| [9515](https://datatracker.ietf.org/doc/html/rfc9515) | Revision to Registration Procedures for Multiple BMP Registries | PS | `n/a` | An IANA procedure. |
+| [9736](https://datatracker.ietf.org/doc/html/rfc9736) | The BGP Monitoring Protocol (BMP) Peer Up Message Namespace | PS | `done` | The one Peer Up TLV sent is the table name (RFC 9069 §5.2.1). |
 | [9972](https://datatracker.ietf.org/doc/html/rfc9972) | Advanced BGP Monitoring Protocol (BMP) Statistics Types | PS | `no` |  |
-| [6397](https://datatracker.ietf.org/doc/html/rfc6397) | Multi-Threaded Routing Toolkit (MRT) Border Gateway Protocol (BGP) Routing Information Export Format with Geo-Location Extensions | PS | `no` | `bgpfc-bench` reads RFC 6396 `TABLE_DUMP_V2` dumps for benchmarks; the daemon has no MRT export. |
+| [6397](https://datatracker.ietf.org/doc/html/rfc6397) | Multi-Threaded Routing Toolkit (MRT) Border Gateway Protocol (BGP) Routing Information Export Format with Geo-Location Extensions | PS | `no` | `bgpfc-bench` reads RFC 6396 `TABLE_DUMP_V2` dumps for benchmarks; the daemon writes RFC 6396 files without geo-location. |
 | [6811](https://datatracker.ietf.org/doc/html/rfc6811) | BGP Prefix Origin Validation | PS; updated by 8481, 8893 | `done` | Every route is validated on arrival and again when the VRPs change (§2, §4), against VRPs fetched over RTR (RFC 8210); policy matches and sets the state (§3); `enforcement drop-invalid` (the default), `prefer-valid` or `off` acts on it, and `startup hold` holds every route until the first full set, only where configured (§2). A route not validated reads `disabled` rather than NotFound (§2 SHOULD, deviates, issue #52). |
 | [8097](https://datatracker.ietf.org/doc/html/rfc8097) | BGP Prefix Origin Validation State Extended Community | PS | `later` | RPKI. Matchable today as a hex extended community. |
 | [8481](https://datatracker.ietf.org/doc/html/rfc8481) | Clarifications to BGP Origin Validation Based on Resource Public Key Infrastructure (RPKI) | PS; updated by 9324 | `partial` | Every route is validated whatever its source (§4). §5 (MUST) deviates: `mode external` drops Invalid routes unless `enforcement` says otherwise (issue #61). |

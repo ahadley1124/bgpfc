@@ -73,6 +73,7 @@ Config {
         table: None,
         updates: None,
     },
+    bmp_stations: [],
     netns: None,
     prefix_lists: [],
     policies: [

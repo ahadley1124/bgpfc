@@ -95,6 +95,7 @@ Config {
         table: None,
         updates: None,
     },
+    bmp_stations: [],
     netns: Some(
         "/run/netns/blue",
     ),

@@ -87,6 +87,10 @@ wider list of BGP RFCs, with how far bgpfc implements each.
 
 - [RFC 6396 - Multi-Threaded Routing Toolkit (MRT) Routing Information Export Format](https://datatracker.ietf.org/doc/html/rfc6396)
 - [RFC 8050 - Multi-Threaded Routing Toolkit (MRT) Routing Information Export Format with BGP Additional Path Extensions](https://datatracker.ietf.org/doc/html/rfc8050)
+- [RFC 7854 - BGP Monitoring Protocol (BMP)](https://datatracker.ietf.org/doc/html/rfc7854)
+- [RFC 8671 - Support for Adj-RIB-Out in the BGP Monitoring Protocol (BMP)](https://datatracker.ietf.org/doc/html/rfc8671)
+- [RFC 9069 - Support for Local RIB in the BGP Monitoring Protocol (BMP)](https://datatracker.ietf.org/doc/html/rfc9069)
+- [RFC 9736 - The BGP Monitoring Protocol (BMP) Peer Up Message Namespace](https://datatracker.ietf.org/doc/html/rfc9736)
 
 ## Linux kernel interfaces (for `bgpfc-sys` / `bgpfc-fib`)
 
