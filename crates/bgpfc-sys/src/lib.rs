@@ -31,6 +31,9 @@
 //!
 //! And it gives sockets their TCP MD5 (RFC 2385) and TCP-AO (RFC 5925)
 //! keys; the kernel does the signing.
+//!
+//! And it tells the TTL and the destination of the UDP datagrams it
+//! receives, and sends some with a TTL and a DS field, for BFD (RFC 5881).
 #![cfg(target_os = "linux")]
 
 #[cfg(feature = "profiling")]
@@ -47,6 +50,7 @@ mod privilege;
 mod process;
 mod signal;
 mod tcp;
+mod udp;
 
 pub use auth::{
     AoAlgorithm, AoKey, AoState, Secret, TcpAuth, ao_state, change_ao_keys, check_auth,
@@ -65,3 +69,4 @@ pub use process::wait_for_exit;
 pub use process::{ChildSignal, send_signal, set_parent_death_signal};
 pub use signal::{Signal, Signals};
 pub use tcp::{TcpKeepalive, set_tcp_keepalive, tcp_keepalive};
+pub use udp::{Datagram, UdpReceiver, udp_sender};

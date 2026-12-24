@@ -189,7 +189,7 @@ impl Family {
 
 /// Set the TTL of the socket `fd`, of the family of `addr` (either end's
 /// address: they are of one family).
-fn set_ttl_on(fd: BorrowedFd<'_>, addr: IpAddr, ttl: NonZeroU8) -> io::Result<()> {
+pub(crate) fn set_ttl_on(fd: BorrowedFd<'_>, addr: IpAddr, ttl: NonZeroU8) -> io::Result<()> {
     let value = c_int::from(ttl.get());
     let family = Family::of(addr);
     if matches!(family, Family::V6 | Family::Mapped) {
@@ -216,7 +216,7 @@ fn set_min_ttl_on(fd: BorrowedFd<'_>, addr: IpAddr, min: NonZeroU8) -> io::Resul
 
 /// A socket address as `bind(2)` and `connect(2)` take it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RawAddr {
+pub(crate) enum RawAddr {
     V4(ffi::sockaddr_in),
     V6(ffi::sockaddr_in6),
 }
@@ -225,7 +225,7 @@ impl RawAddr {
     /// `addr` in the kernel's layout: port and address in network order.
     /// An IPv6 address keeps its flow information and scope, 0 for every
     /// address built from an [`IpAddr`].
-    fn of(addr: SocketAddr) -> RawAddr {
+    pub(crate) fn of(addr: SocketAddr) -> RawAddr {
         match addr {
             SocketAddr::V4(a) => RawAddr::V4(ffi::sockaddr_in {
                 sin_family: family_field(ffi::AF_INET),
@@ -244,7 +244,7 @@ impl RawAddr {
     }
 
     /// The `AF_*` family, for `socket(2)`.
-    fn family(&self) -> c_int {
+    pub(crate) fn family(&self) -> c_int {
         match self {
             RawAddr::V4(_) => ffi::AF_INET,
             RawAddr::V6(_) => ffi::AF_INET6,
@@ -278,16 +278,19 @@ fn family_field(af: c_int) -> ffi::sa_family_t {
 }
 
 /// `socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)`.
-#[allow(unsafe_code, reason = "FFI call with integer arguments")]
 pub(crate) fn socket(family: c_int) -> io::Result<OwnedFd> {
+    open(family, ffi::SOCK_STREAM | ffi::SOCK_NONBLOCK)
+}
+
+/// `socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0)`.
+pub(crate) fn datagram_socket(family: c_int) -> io::Result<OwnedFd> {
+    open(family, ffi::SOCK_DGRAM)
+}
+
+#[allow(unsafe_code, reason = "FFI call with integer arguments")]
+fn open(family: c_int, kind: c_int) -> io::Result<OwnedFd> {
     // SAFETY: plain integer arguments; the result is checked before use.
-    let raw = unsafe {
-        ffi::socket(
-            family,
-            ffi::SOCK_STREAM | ffi::SOCK_CLOEXEC | ffi::SOCK_NONBLOCK,
-            0,
-        )
-    };
+    let raw = unsafe { ffi::socket(family, kind | ffi::SOCK_CLOEXEC, 0) };
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -298,7 +301,7 @@ pub(crate) fn socket(family: c_int) -> io::Result<OwnedFd> {
 
 /// `bind(fd, addr)`.
 #[allow(unsafe_code, reason = "FFI call with a borrowed address")]
-fn bind(fd: BorrowedFd<'_>, addr: &RawAddr) -> io::Result<()> {
+pub(crate) fn bind(fd: BorrowedFd<'_>, addr: &RawAddr) -> io::Result<()> {
     // SAFETY: `fd` is borrowed for the call, so it stays open; `addr` is
     // a fully initialised address of the length given, borrowed for the
     // call, which the kernel only reads.
