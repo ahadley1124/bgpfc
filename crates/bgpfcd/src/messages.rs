@@ -86,8 +86,16 @@ pub(crate) enum PeerInput {
     /// and end the thread.
     Stop(CeaseSubcode),
     /// Reset the session: Cease / Administrative Reset, with a shutdown
-    /// communication when given (RFC 9003), then start again.
-    Reset(Option<String>),
+    /// communication when given (RFC 9003), then start again. A Hard Reset
+    /// (RFC 8538 §3) carries that Cease in the data of another, which has
+    /// the peer delete our routes at once instead of keeping them as stale
+    /// ones, where the peer sent the Graceful Notification bit.
+    Reset {
+        /// The Shutdown Communication.
+        message: Option<String>,
+        /// Send a Hard Reset.
+        hard: bool,
+    },
     /// Soft reset: ask the peer for its routes again with ROUTE-REFRESH
     /// (RFC 2918 §4) for every negotiated family; the RIB re-sends ours.
     SoftReset,
@@ -140,6 +148,9 @@ pub(crate) struct PeerReport {
     pub(crate) admin_down: bool,
     /// Left Idle by the restart limit (RFC 4486 §4) until cleared.
     pub(crate) restart_limit_reached: bool,
+    /// The Restart Time we advertise, for a neighbor with `graceful-restart
+    /// yes` (RFC 4724 §3).
+    pub(crate) restart_time: Option<bgpfc_wire::types::RestartTime>,
 }
 
 /// What the RIB thread tells the FIB thread, and what the control plane
@@ -159,13 +170,20 @@ pub(crate) enum FibMsg {
         more: bool,
     },
     /// Switch between dry-run and install. Sent by the RIB thread only
-    /// (`RibMsg::FibMode`): going to install, its routes follow as
-    /// `Reconcile`; either way `ReconcileEnd` ends the switch.
+    /// (`RibMsg::FibMode`): going to install, a reconcile of its routes
+    /// follows; either way `ReconcileEnd` ends the switch.
     SetMode(bgpfc_fib::Mode),
+    /// Begin reconciling the routes of one family, or of all for `None`,
+    /// against the RIB's, which follow as `Reconcile`; one in progress ends
+    /// first. Sent for a switch to install, and when the RIB's route
+    /// selection for a family stops being deferred (RFC 4724 §4.1), which
+    /// removes the routes kept across a restart and not learned again.
+    ReconcileFamily(Option<bgpfc_wire::types::Afi>),
     /// The RIB's routes, continuing in prefix order those sent since
-    /// `SetMode`.
+    /// `ReconcileFamily`.
     Reconcile(Vec<(Prefix, bgpfc_fib::Hop)>),
-    /// The end of a switch; the reply says how many operations it took.
+    /// The end of a reconcile; the reply says how many operations it and
+    /// the ones before it since `SetMode` took.
     ReconcileEnd(SyncSender<usize>),
     /// Report the mode on the sender.
     Mode(SyncSender<bgpfc_fib::Mode>),
@@ -231,6 +249,10 @@ pub(crate) enum RibQuery {
     /// Every next hop the routes use, and what it resolves to (RFC 4271
     /// §9.1.2).
     NextHops,
+    /// Graceful Restart: the families whose route selection waits for
+    /// End-of-RIB markers, and the peers whose routes are kept as stale
+    /// ones (RFC 4724 §4.1, §4.2).
+    Restart,
 }
 
 /// One route in a reply: of the Loc-RIB, a candidate, or a route held
@@ -248,6 +270,9 @@ pub(crate) struct RouteReport {
     pub(crate) path_id: Option<bgpfc_wire::types::PathId>,
     /// Whether it is the chosen route.
     pub(crate) best: bool,
+    /// Its peer's session ended and the route is kept until the peer
+    /// sends it again (RFC 4724 §4.2).
+    pub(crate) stale: bool,
     /// Its RFC 6811 §2 origin validation state, judged on the route as
     /// received; `Disabled` while there is no validation source.
     pub(crate) rov: bgpfc_rib::RovState,
@@ -271,6 +296,8 @@ pub(crate) enum RibReply {
     Transitions(TransitionsReport),
     /// Answer to [`RibQuery::NextHops`].
     NextHops(NextHopsReport),
+    /// Answer to [`RibQuery::Restart`].
+    Restart(RestartReport),
 }
 
 /// The next hops the RIB's routes use, and the size of its copy of the
@@ -311,6 +338,25 @@ pub(crate) struct TransitionsReport {
     pub(crate) unrecorded: u64,
     /// The changes kept, oldest first.
     pub(crate) entries: Vec<Recorded>,
+}
+
+/// A peer whose routes are kept as stale ones, and how many per family.
+#[derive(Clone, Debug)]
+pub(crate) struct StaleReport {
+    /// What the RIB knows of it.
+    pub(crate) peer: bgpfc_rib::StalePeer,
+    /// Stale routes held, for each family that has some.
+    pub(crate) routes: Vec<(AddressFamily, usize)>,
+}
+
+/// The Graceful Restart state of the RIB (RFC 4724 §4.1, §4.2).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RestartReport {
+    /// Families whose route selection is deferred, with how many peers
+    /// are waited for and for how much longer at most.
+    pub(crate) deferred: Vec<(AddressFamily, usize, Duration)>,
+    /// Peers with stale routes.
+    pub(crate) stale: Vec<StaleReport>,
 }
 
 /// What the coordinator reports about the `rpki` block.
@@ -375,6 +421,9 @@ pub(crate) enum RibMsg {
         local_addr: IpAddr,
         /// Negotiated parameters.
         session: Session,
+        /// The neighbor's `stale-time` (RFC 8538 §4.1) when it has
+        /// `graceful-restart yes`.
+        stale_time: Option<Duration>,
     },
     /// A decoded UPDATE (announcements, withdrawals, treat-as-withdraw, and
     /// the families an incorrect MP attribute disabled, RFC 4760 §7).
@@ -395,10 +444,22 @@ pub(crate) enum RibMsg {
         /// The family.
         family: AddressFamily,
     },
-    /// The session left Established: delete its routes.
+    /// The peer sent its End-of-RIB marker for a family (RFC 4724 §2): the
+    /// initial update of the family is complete.
+    EndOfRib {
+        /// Peer address.
+        peer: IpAddr,
+        /// The family.
+        family: AddressFamily,
+    },
+    /// The session left Established: delete its routes, or keep those the
+    /// FSM names as stale ones until the peer is back (RFC 4724 §4.2,
+    /// RFC 8538 §4).
     PeerDown {
         /// Peer address.
         peer: IpAddr,
+        /// The routes to keep, if any.
+        retain: Option<bgpfc_fsm::Retain>,
     },
     /// A control-plane question.
     Query(RibQuery, SyncSender<RibReply>),

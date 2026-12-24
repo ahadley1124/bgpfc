@@ -19,7 +19,7 @@ use crate::nexthop::{
 };
 use crate::{Held, Imported, PathLimit, Policies, Verdict};
 
-fn connected(prefix: &str, oif: u32) -> KernelRoute {
+pub(super) fn connected(prefix: &str, oif: u32) -> KernelRoute {
     KernelRoute {
         prefix: p(prefix),
         metric: 0,
@@ -52,7 +52,7 @@ fn blackhole(prefix: &str) -> KernelRoute {
 }
 
 /// A whole table, with interfaces 2 (`eth0`) and 3 (`eth1`).
-fn table(routes: &[KernelRoute]) -> KernelUpdate {
+pub(super) fn table(routes: &[KernelRoute]) -> KernelUpdate {
     KernelUpdate::Table {
         routes: routes.to_vec(),
         links: vec![(2, "eth0".to_owned()), (3, "eth1".to_owned())],

@@ -134,12 +134,12 @@ fn vrp(prefix: &str, max_len: u8, asn: u32) -> Vrp {
     Vrp::new(p(prefix), max_len, Asn(asn)).unwrap()
 }
 
-fn vrps(list: &[(&str, u8, u32)]) -> VrpSet {
+pub(super) fn vrps(list: &[(&str, u8, u32)]) -> VrpSet {
     list.iter().map(|&(p, m, a)| vrp(p, m, a)).collect()
 }
 
 /// Switch to `set`, every route affected.
-fn all(set: VrpSet) -> ValidationChange {
+pub(super) fn all(set: VrpSet) -> ValidationChange {
     ValidationChange {
         source: Arc::new(set),
         affected: AffectedPrefixes::All,

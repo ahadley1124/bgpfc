@@ -23,7 +23,7 @@ adds a Hard Reset Cease subcode that opts out.
 | BIRD 3.4 | yes | helper ("aware") by default; full GR with `graceful restart on` and `bird -R`; no RFC 8538 |
 | FRR 10.9-dev | yes | `bgpd`: helper by default; restarting mode, per-peer modes, RFC 8538 on by default |
 | GoBGP 4.11 | yes | helper and restarting (`gobgpd -r`), RFC 8538 opt-in with Hard Reset |
-| bgpfc | out of scope | AGENTS.md §9 out-of-scope list |
+| bgpfc | yes | `graceful-restart yes` per neighbor, off by default; helper and restarting speaker, RFC 8538 with Hard Reset |
 
 ## BIRD
 
@@ -123,18 +123,37 @@ makes gobgpd send NOTIFICATIONs, so helpers do not start GR. Sources:
 
 ## bgpfc
 
-`out of scope`: "graceful restart" is on AGENTS.md §9's out-of-scope list
-and README.md "Later". bgpfcd does not advertise capability 64; a received
-one is kept as an unknown capability (`crates/bgpfc-wire/src/capability.rs`
-test `unknown_capabilities_are_kept_not_rejected`), so peers see a speaker
-without GR and withdraw its routes when the session drops. At startup the
-FIB thread removes routes left by a previous run (AGENTS.md §3, "FIB").
+`graceful-restart yes;` per neighbor, off by default, with `restart-time`
+(120 s) and `stale-time` (360 s). bgpfcd then advertises capability 64 with
+the N bit, ends each initial update with End-of-RIB, and keeps the routes of a
+session that ended as stale ones. The stale routes are still judged by origin
+validation, import policy and next-hop resolution. After a crash in install
+mode the kernel keeps the routes, and bgpfcd defers route selection until its
+neighbors' End-of-RIB or the longest `restart-time`, then reconciles.
+`bgpfcctl clear neighbor ADDR hard-reset` sends a Hard Reset, and so do a
+shutdown and an exceeded prefix limit. `SIGTERM` is an administrative
+shutdown that removes the routes, not a planned restart. Sources:
+`docs/config.md` ("Graceful Restart"), `docs/control.md`,
+`crates/bgpfc-rib/src/restart.rs`, `crates/bgpfcd/src/restart.rs`.
+
+```
+neighbor 192.0.2.2 {
+  remote-as 65002;
+  import ALL;
+  export ALL;
+  graceful-restart yes;
+  restart-time 120;
+  stale-time 360;
+}
+```
 
 ## Differences that matter
 
 - Default role: BIRD (`aware`) and FRR (global helper) help neighbors out
-  of the box; GoBGP does nothing until `graceful-restart.enabled` is set.
-- RFC 8538: on by default in FRR, opt-in in GoBGP, absent in BIRD. Against
+  of the box; GoBGP does nothing until `graceful-restart.enabled` is set, and
+  bgpfc nothing without `graceful-restart yes`.
+- RFC 8538: on by default in FRR, with graceful restart in bgpfc, opt-in in
+  GoBGP, absent in BIRD. Against
   BIRD, a NOTIFICATION always flushes routes.
 - Restart signalling: BIRD uses the `graceful restart` CLI command plus
   `-R`, GoBGP `-r`, FRR `-K` plus `bgp graceful-restart`.

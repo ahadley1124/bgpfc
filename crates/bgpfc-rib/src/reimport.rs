@@ -31,7 +31,7 @@ use crate::{Output, PeerState, Rib, Sink};
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reimport {
     /// The peers whose routes were imported again: those named that are
-    /// up, in the order named.
+    /// up, or whose routes are kept as stale ones, in the order named.
     pub peers: Vec<IpAddr>,
     /// Their routes held in the Adj-RIBs-In, each put through import
     /// policy again, as received, with the validation state it has.
@@ -92,7 +92,10 @@ impl Rib {
     /// it asks for the family again. Families it cannot ask for are
     /// reported as [`Reimport::missing`].
     ///
-    /// Peers that are not up are skipped; nothing happens when none is.
+    /// The stale routes of a peer whose session ended gracefully (RFC 4724
+    /// §4.2) are imported again too, and that peer is asked for nothing.
+    /// Other peers that are not up are skipped; nothing happens when none
+    /// is.
     /// Export changes need nothing of this: what peers are sent comes
     /// from the Loc-RIB ([`Rib::set_policies`]).
     pub fn reimport(&mut self, peers: &[IpAddr], now: Instant, out: &mut impl Sink) {
@@ -107,6 +110,13 @@ impl Rib {
                 continue;
             }
             report.peers.push(addr);
+            if self.s.peer(id).leaving {
+                // RFC 4724 §4.2: the session is down and its routes are
+                // kept as stale ones. There is nobody to ask, and nothing
+                // is missing: the peer sends everything again when it is
+                // back, and what comes meets the policy then in use.
+                continue;
+            }
             let families = to_ask(self.s.peer_mut(id), &mut report);
             if !families.is_empty() {
                 requests.push(Output::RequestRoutes {
