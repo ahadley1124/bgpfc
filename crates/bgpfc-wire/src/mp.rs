@@ -65,7 +65,8 @@ impl NextHop {
         }
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
+    /// Append the address or addresses, [`NextHop::wire_len`] octets.
+    pub fn encode(&self, out: &mut Vec<u8>) {
         match self {
             NextHop::Ipv4(a) => out.put_bytes(&a.octets()),
             NextHop::Ipv6 { global, link_local } => {

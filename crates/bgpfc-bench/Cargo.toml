@@ -12,6 +12,7 @@ description = "Load generator, benchmark harness and micro-benchmarks for bgpfcd
 # it lives under crates/ and check-deps.sh covers it.
 [dependencies]
 bgpfc-log.workspace = true
+bgpfc-mrt.workspace = true
 bgpfc-prof.workspace = true
 bgpfc-rib.workspace = true
 bgpfc-wire.workspace = true

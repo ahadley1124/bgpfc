@@ -1,0 +1,18 @@
+[package]
+name = "bgpfc-mrt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "The MRT export format (RFC 6396, RFC 8050): table dumps and logs of BGP messages"
+
+[dependencies]
+bgpfc-wire.workspace = true
+
+# AGENTS.md §1.2: verification only; never a normal dependency.
+[dev-dependencies]
+proptest = "1.11"
+
+[lints]
+workspace = true
