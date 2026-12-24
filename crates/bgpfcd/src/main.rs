@@ -20,6 +20,7 @@ mod control;
 mod coordinator;
 mod fib;
 mod kernel;
+mod malformed;
 mod messages;
 mod netns;
 mod owner;

@@ -145,6 +145,8 @@ pub(crate) struct PeerReport {
     pub(crate) updates_in: u64,
     /// UPDATE batches sent.
     pub(crate) updates_out: u64,
+    /// The malformed UPDATEs among those received (RFC 7606 §6).
+    pub(crate) malformed: crate::malformed::MalformedReport,
     /// Administratively stopped (a `ManualStop` with no restart).
     pub(crate) admin_down: bool,
     /// Left Idle by the restart limit (RFC 4486 §4) until cleared.

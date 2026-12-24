@@ -1,0 +1,181 @@
+//! Malformed UPDATEs (RFC 7606 §6) as the operator sees them: what the
+//! daemon, as a process, logs and shows of those a stub speaker on
+//! localhost sends it, where no privilege is needed.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{BufReader, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use bgpfc_control::proto::{Request, Response};
+use bgpfc_wire::capability::Capability;
+use bgpfc_wire::header::{MessageType, frame};
+use bgpfc_wire::keepalive::KEEPALIVE;
+use bgpfc_wire::open::OpenMessage;
+use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The daemon, killed when the test ends.
+struct Daemon {
+    child: Child,
+    dir: PathBuf,
+}
+
+impl Daemon {
+    /// Start it with one neighbor, 127.0.0.1 on `port`, which it connects
+    /// to. It listens on a loopback address of its own, on a free port.
+    fn start(port: u16) -> Daemon {
+        let dir = std::env::temp_dir().join(format!("bgpfcd-malformed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let free = TcpListener::bind("127.0.0.6:0").unwrap();
+        let listen = free.local_addr().unwrap().port();
+        drop(free);
+        fs::write(
+            dir.join("bgpfcd.conf"),
+            format!(
+                "router-id 192.0.2.1;\nlocal-as 65535;\nlog {{ level warn; }}\n\
+                 listen {{ address 127.0.0.6; port {listen}; }}\n\
+                 fib {{ mode dry-run; }}\ncontrol {{ socket {}; }}\n\
+                 policy ANY {{ term all {{ action accept; }} }}\n\
+                 neighbor 127.0.0.1 {{ remote-as 65001; port {port};\n\
+                   families ipv4-unicast; import ANY; export ANY; }}\n",
+                dir.join("ctl.sock").display()
+            ),
+        )
+        .unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_bgpfcd"))
+            .arg("-c")
+            .arg(dir.join("bgpfcd.conf"))
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(dir.join("bgpfcd.log")).unwrap())
+            .spawn()
+            .unwrap();
+        Daemon { child, dir }
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.dir.join("bgpfcd.log")).unwrap_or_default()
+    }
+
+    /// The answer to `show neighbor 127.0.0.1` once `done` holds of it.
+    fn neighbor(&self, done: impl Fn(&str) -> bool) -> String {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let mut answer = String::new();
+            if let Ok(mut s) = UnixStream::connect(self.dir.join("ctl.sock")) {
+                let words = ["show", "neighbor", "127.0.0.1"].map(str::to_owned);
+                s.write_all(Request::format(&words).as_bytes()).unwrap();
+                answer = Response::read_from(&mut BufReader::new(s))
+                    .unwrap()
+                    .lines
+                    .join("\n");
+            }
+            if done(&answer) {
+                return answer;
+            }
+            assert!(Instant::now() < deadline, "{answer}\n{}", self.log());
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Wait for the daemon to connect and bring the session up.
+fn establish(listener: &TcpListener, d: &Daemon) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((s, _)) => break s,
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Err(e) => panic!("the daemon never connected: {e}\n{}", d.log()),
+        }
+    };
+    stream.set_nonblocking(false).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let open = OpenMessage::new(
+        Asn(65_001),
+        HoldTime::new(90).unwrap(),
+        RouterId::new(0xc000_0202).unwrap(),
+        vec![Capability::Multiprotocol(AddressFamily::IPV4_UNICAST)],
+    );
+    stream
+        .write_all(&frame(MessageType::Open, &open.encode().unwrap()).unwrap())
+        .unwrap();
+    stream.write_all(&KEEPALIVE).unwrap();
+    // Its OPEN has come, so the socket works both ways.
+    stream.read_exact(&mut [0u8; 19]).unwrap();
+    stream
+}
+
+/// An UPDATE announcing `third.0/24` of 192.0 along AS 65001, whose ORIGIN
+/// has the undefined value 9: treat-as-withdraw (RFC 7606 §7.1).
+fn bad_origin(third: u8) -> Vec<u8> {
+    let body = [
+        0, 0, 0, 20, 0x40, 1, 1, 9, 0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xe9, 0x40, 3, 4, 127, 0, 0, 1,
+        24, 192, 0, third,
+    ];
+    frame(MessageType::Update, &body).unwrap()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().fold(String::new(), |mut s, b| {
+        // Writing to a `String` cannot fail.
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+#[test]
+fn the_log_and_show_neighbor_have_the_routes_and_the_whole_message() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let d = Daemon::start(listener.local_addr().unwrap().port());
+    let mut stream = establish(&listener, &d);
+    d.neighbor(|a| a.contains("Established"));
+    assert!(!d.neighbor(|_| true).contains("malformed"));
+    for third in 0..100 {
+        stream.write_all(&bad_origin(third)).unwrap();
+    }
+    let shown = d.neighbor(|a| a.contains("malformed updates 100,"));
+    assert!(shown.contains("Established"), "{shown}");
+    assert!(
+        shown.contains("treat-as-withdraw (Invalid ORIGIN Attribute (3/6))"),
+        "{shown}"
+    );
+    assert!(shown.contains("nlri 192.0.99.0/24"), "{shown}");
+    let last = format!("update {}", hex(&bad_origin(99)));
+    assert!(shown.contains(&last), "{shown}");
+    // The first in the log, whole, and no line for the flood after it.
+    let log = d.log();
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("msg=\"malformed update\""))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    let expected = format!(
+        " ERROR msg=\"malformed update\" peer=127.0.0.1 action=treat-as-withdraw \
+         error=\"Invalid ORIGIN Attribute (3/6)\" prefixes=1 nlri=192.0.0.0/24 unlogged=0 \
+         update={}",
+        hex(&bad_origin(0))
+    );
+    assert!(lines[0].ends_with(&expected), "{}\n{expected}", lines[0]);
+    // The configuration's warning (RFC 7300 §5) was logged at the start.
+    assert!(
+        log.contains("msg=\"configuration\" line=2 warning=\"AS 65535 is reserved"),
+        "{log}"
+    );
+}
