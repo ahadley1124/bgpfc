@@ -2,7 +2,8 @@
 
 cargo-fuzz targets for every decoder in `bgpfc-wire`, the configuration
 parser, the AS-path regex engine, and the RTR PDU decoder, framer and
-client session in `bgpfc-rtr` (AGENTS.md §5). This
+client session in `bgpfc-rtr`, and the BFD packets and sessions of
+`bgpfc-bfd` (AGENTS.md §5). This
 crate is deliberately outside the workspace: `libfuzzer-sys` and
 `arbitrary` are allowed here and nowhere else (AGENTS.md §1.2).
 
@@ -15,7 +16,7 @@ mkdir -p corpus/update
 cargo +nightly fuzz run update corpus/update seeds/update -- -max_total_time=600
 ```
 
-`update`, `rtr_pdu` and `rtr_session` start from the inputs in
+`update`, `rtr_pdu`, `rtr_session` and `bfd` start from the inputs in
 [`seeds/`](seeds/README.md), which `cargo test` replays as well; what each
 must hold is in `checks/`, shared by both. For a long campaign add
 `-max_len=65535`, the largest message, and `-rss_limit_mb=512`, so that

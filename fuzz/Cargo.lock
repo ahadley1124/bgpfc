@@ -12,6 +12,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bgpfc-bfd"
+version = "1.1.0"
+
+[[package]]
 name = "bgpfc-config"
 version = "1.1.0"
 dependencies = [
@@ -25,6 +29,7 @@ name = "bgpfc-fuzz"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "bgpfc-bfd",
  "bgpfc-config",
  "bgpfc-policy",
  "bgpfc-rpki",

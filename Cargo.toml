@@ -24,6 +24,7 @@ bgpfc-log = { path = "crates/bgpfc-log" }
 bgpfc-policy = { path = "crates/bgpfc-policy" }
 bgpfc-prof = { path = "crates/bgpfc-prof" }
 bgpfc-rib = { path = "crates/bgpfc-rib" }
+bgpfc-bfd = { path = "crates/bgpfc-bfd" }
 bgpfc-rpki = { path = "crates/bgpfc-rpki" }
 bgpfc-rtr = { path = "crates/bgpfc-rtr" }
 bgpfc-sidecar = { path = "crates/bgpfc-sidecar" }
