@@ -89,7 +89,7 @@ sections.
 
 | Feature | BIRD | FRR | GoBGP | bgpfc | Key standards |
 |---|---|---|---|---|---|
-| [Route refresh and soft reconfiguration](bgp-route-refresh/) | yes | yes | partial | partial | RFC 2918, RFC 7313, RFC 4271 §3 |
+| [Route refresh and soft reconfiguration](bgp-route-refresh/) | yes | yes | partial | yes | RFC 2918, RFC 7313, RFC 4271 §3 |
 | [Outbound Route Filtering (ORF)](bgp-outbound-route-filtering/) | no | yes | no | not planned | RFC 5291, RFC 5292 |
 | [BGP graceful restart](bgp-graceful-restart/) | yes | yes | yes | yes | RFC 4724, RFC 8538 |
 | [Long-lived graceful restart (LLGR)](bgp-long-lived-graceful-restart/) | yes | yes | yes | not planned | RFC 9494 |

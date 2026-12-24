@@ -23,7 +23,7 @@ routes the neighbor did not resend.
 | BIRD 3.4 | yes | RFC 2918 and 7313 on by default; `import table` keeps the Adj-RIB-In |
 | FRR 10.9-dev | yes | `bgpd`: both capabilities always advertised; `soft-reconfiguration inbound` per neighbor |
 | GoBGP 4.11 | partial | answers ROUTE-REFRESH and always keeps the Adj-RIB-In, but never sends ROUTE-REFRESH and does not advertise RFC 7313 |
-| bgpfc | partial | RFC 2918 done (COMPLIANCE.md "RFC 2918"); RFC 7313 not implemented; Adj-RIB-In kept except routes import policy rejected |
+| bgpfc | yes | RFC 2918; RFC 7313 on by default; Adj-RIB-In kept except routes import policy rejected |
 
 ## BIRD
 
@@ -107,23 +107,28 @@ configuration knob. Sources: `gobgp pkg/server/server.go` (`softResetIn`,
 
 ## bgpfc
 
-`partial`. RFC 2918 is done (COMPLIANCE.md, "RFC 2918 — Route Refresh"):
-the capability is advertised, a received ROUTE-REFRESH resends the family's
-Adj-RIB-Out (`crates/bgpfc-rib/src/lib.rs` `refresh`), and `bgpfcctl clear
-neighbor ADDR soft` sends ROUTE-REFRESH for every negotiated family
-(`docs/control.md`). The RIB keeps every route it accepted, held ones
-included, so a reload that changes import policy re-imports them with no
-ROUTE-REFRESH (RFC 4271 §3 row, `crates/bgpfc-rib/src/reimport.rs`); routes
-import policy rejected are not kept, so for each family where policy dropped
-one bgpfcd sends a ROUTE-REFRESH. RFC 7313 is not implemented: a
-`NOTE(interop)` in `crates/bgpfc-wire/src/route_refresh.rs` keeps Bad
-Message Length for a malformed ROUTE-REFRESH until it is, and there is no
-option to keep rejected routes.
+The Route Refresh capability (RFC 2918) is advertised, a received
+ROUTE-REFRESH resends the family's Adj-RIB-Out
+(`crates/bgpfc-rib/src/lib.rs` `refresh`), and `bgpfcctl clear neighbor ADDR
+soft` sends ROUTE-REFRESH for every negotiated family (`docs/control.md`).
+The RIB keeps every route it accepted, held ones included, so a reload that
+changes import policy re-imports them with no ROUTE-REFRESH (RFC 4271 §3 row,
+`crates/bgpfc-rib/src/reimport.rs`); routes import policy rejected are not
+kept, so for each family where policy dropped one bgpfcd sends a
+ROUTE-REFRESH. There is no option to keep rejected routes.
+
+Enhanced Route Refresh (RFC 7313) is advertised unless the neighbor has
+`enhanced-refresh no;`, and used where both sides advertised it: a table
+bgpfcd sends again goes between BoRR and EoRR, and the routes a neighbor's
+refresh does not send again are removed at its EoRR, or after
+`refresh-stale-time` (360 s) if none comes
+(`crates/bgpfc-rib/src/refresh.rs`, `docs/config.md`, "Enhanced Route
+Refresh"). Towards a neighbor without the capability a refresh is RFC 2918's.
 
 ## Differences that matter
 
-- BIRD and FRR advertise RFC 7313 by default; GoBGP and bgpfc do not, so
-  against them a refresh cannot flush stale routes with EoRR.
+- BIRD, FRR and bgpfc advertise RFC 7313 by default; GoBGP does not, so
+  against it a refresh cannot flush stale routes with EoRR.
 - GoBGP never asks a neighbor to resend; it relies on its always-on
   Adj-RIB-In. FRR and BIRD keep no Adj-RIB-In unless configured
   (`soft-reconfiguration inbound`, `import table`).

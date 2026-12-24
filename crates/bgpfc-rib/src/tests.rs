@@ -25,6 +25,7 @@ use crate::{FibChange, Output, Rib};
 mod add_path;
 mod adj_rib_in;
 mod nexthop;
+mod refresh;
 mod reimport;
 mod restart;
 mod roles;
@@ -129,6 +130,7 @@ pub(crate) fn peer(addr: &str, remote_as: u32, router_id: u32) -> PeerInfo {
         add_path_send: Vec::new(),
         role: None,
         restart: None,
+        enhanced_refresh: None,
     }
 }
 
