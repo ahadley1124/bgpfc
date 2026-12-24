@@ -211,6 +211,7 @@ Config {
             local_address: None,
             add_path_receive: [],
             add_path_send: [],
+            role: None,
         },
     ],
 }

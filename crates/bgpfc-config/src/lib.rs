@@ -16,7 +16,8 @@
 //! only as configured). Issues #26 and #70-#72: the
 //! `sidecar` block, Routinator's settings within the bounds of
 //! `bgpfc-sidecar`. The `netns` statement: the network namespace bgpfcd
-//! joins, named as iproute2 names them ([`netns_path`]).
+//! joins, named as iproute2 names them ([`netns_path`]). RFC 9234 §4, §4.2
+//! (`role`, `role-strict`).
 //!
 //! ```
 //! let text = "router-id 192.0.2.1; local-as 65000;

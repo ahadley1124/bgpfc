@@ -307,3 +307,24 @@ value-errors.conf:88:19: `nowhere` is not an IP address
 value-errors.conf:89:5: `local-address` is given more than once
       local-address 192.0.2.1;
       ^
+value-errors.conf:91:65: `boss` is not a BGP role: expected provider, rs, rs-client, customer or peer
+  neighbor 192.0.2.40 { remote-as 65040; import A; export A; role boss; }
+                                                                  ^
+value-errors.conf:92:75: `role` is given more than once
+  neighbor 192.0.2.41 { remote-as 65041; import A; export A; role provider; role peer; }
+                                                                            ^
+value-errors.conf:93:72: `maybe` is not `yes` or `no`
+  neighbor 192.0.2.42 { remote-as 65042; import A; export A; role-strict maybe; role; }
+                                                                         ^
+value-errors.conf:93:79: `role` takes one argument, found 0
+  neighbor 192.0.2.42 { remote-as 65042; import A; export A; role-strict maybe; role; }
+                                                                                ^
+value-errors.conf:94:60: neighbor 192.0.2.43: `role-strict yes` needs a `role` (RFC 9234 §4.2)
+  neighbor 192.0.2.43 { remote-as 65043; import A; export A; role-strict yes; }
+                                                             ^
+value-errors.conf:96:77: `role-strict` is given more than once
+  neighbor 192.0.2.45 { remote-as 65045; import A; export A; role-strict yes; role-strict yes; role Customer; }
+                                                                              ^
+value-errors.conf:96:99: `Customer` is not a BGP role: expected provider, rs, rs-client, customer or peer
+  neighbor 192.0.2.45 { remote-as 65045; import A; export A; role-strict yes; role-strict yes; role Customer; }
+                                                                                                    ^

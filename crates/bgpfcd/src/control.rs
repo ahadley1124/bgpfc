@@ -1263,9 +1263,9 @@ fn write_neighbor(
                 .field_num("keepalive_time", s.keepalive_time.as_secs())
                 .field_bool("four_octet_as", s.four_octet_as)
                 .field_bool("extended_messages", s.extended_messages)
-                .field_bool("route_refresh", s.route_refresh)
-                .key("families")
-                .begin_array();
+                .field_bool("route_refresh", s.route_refresh);
+            write_role(j, s);
+            j.key("families").begin_array();
             for f in &s.families {
                 j.display(f);
             }
@@ -1312,6 +1312,29 @@ fn write_neighbor(
     j.end_object();
 }
 
+/// The `role` member of a session: our BGP Role and the one the neighbor
+/// sent (RFC 9234 §4.1), `null` without a Role of ours.
+fn write_role(j: &mut Json, s: &bgpfc_fsm::Session) {
+    j.key("role");
+    let Some(local) = s.role else {
+        j.null();
+        return;
+    };
+    j.begin_object().field_display("local", local).key("remote");
+    match peer_role(s) {
+        Some(r) => j.display(r),
+        None => j.null(),
+    };
+    j.end_object();
+}
+
+/// The Role the neighbor advertised, if it did (RFC 9234 §4.1). Several,
+/// which the session would not have come up with unless they agree, are
+/// the first.
+fn peer_role(s: &bgpfc_fsm::Session) -> Option<bgpfc_wire::role::Role> {
+    bgpfc_wire::capability::roles(&s.peer_capabilities).next()
+}
+
 fn render_neighbors(
     reports: &[PeerReport],
     stats: &[(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)],
@@ -1341,6 +1364,76 @@ fn render_neighbors(
         lines,
         json: j.finish(),
     }
+}
+
+/// The lines of `show neighbor ADDR` for a session that is up; `limits` are
+/// the paths of a prefix it is sent, per ADD-PATH family.
+fn session_lines(
+    lines: &mut Vec<String>,
+    s: &bgpfc_fsm::Session,
+    limits: &[(AddressFamily, bgpfc_rib::PathLimit)],
+) {
+    lines.push(format!("  router-id {}", s.peer_router_id));
+    lines.push(format!(
+        "  hold-time {}s keepalive {}s",
+        s.hold_time.secs(),
+        s.keepalive_time.as_secs()
+    ));
+    lines.push(format!(
+        "  capabilities four-octet-as={} extended-messages={} route-refresh={}",
+        s.four_octet_as, s.extended_messages, s.route_refresh
+    ));
+    if let Some(local) = s.role {
+        lines.push(format!(
+            "  role {local} (neighbor sent {})",
+            peer_role(s).map_or("none".to_owned(), |r| r.to_string())
+        ));
+    }
+    if !s.extended_next_hop_receive.is_empty() || !s.extended_next_hop_send.is_empty() {
+        let list = |families: &[AddressFamily]| {
+            if families.is_empty() {
+                "none".to_owned()
+            } else {
+                families
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }
+        };
+        lines.push(format!(
+            "  extended-next-hop receive {} send {}",
+            list(&s.extended_next_hop_receive),
+            list(&s.extended_next_hop_send)
+        ));
+    }
+    if !s.add_path_receive.is_empty() || !s.add_path_send.is_empty() {
+        let receive: Vec<String> = s.add_path_receive.iter().map(ToString::to_string).collect();
+        let send: Vec<String> = limits
+            .iter()
+            .map(|(f, l)| format!("{f}={}", send_limit(*l)))
+            .collect();
+        let list = |v: Vec<String>| {
+            if v.is_empty() {
+                "none".to_owned()
+            } else {
+                v.join(",")
+            }
+        };
+        lines.push(format!(
+            "  add-path receive {} send {}",
+            list(receive),
+            list(send)
+        ));
+    }
+    lines.push(format!(
+        "  families {}",
+        s.families
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
 }
 
 fn render_neighbor(r: &PeerReport, stats: &[(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)]) -> Reply {
@@ -1384,61 +1477,7 @@ fn render_neighbor(r: &PeerReport, stats: &[(bgpfc_rib::PeerInfo, bgpfc_rib::Pee
         lines.push("  restart limit reached: idle until `bgpfcctl clear neighbor`".to_owned());
     }
     if let Some(s) = &r.session {
-        lines.push(format!("  router-id {}", s.peer_router_id));
-        lines.push(format!(
-            "  hold-time {}s keepalive {}s",
-            s.hold_time.secs(),
-            s.keepalive_time.as_secs()
-        ));
-        lines.push(format!(
-            "  capabilities four-octet-as={} extended-messages={} route-refresh={}",
-            s.four_octet_as, s.extended_messages, s.route_refresh
-        ));
-        if !s.extended_next_hop_receive.is_empty() || !s.extended_next_hop_send.is_empty() {
-            let list = |families: &[AddressFamily]| {
-                if families.is_empty() {
-                    "none".to_owned()
-                } else {
-                    families
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                }
-            };
-            lines.push(format!(
-                "  extended-next-hop receive {} send {}",
-                list(&s.extended_next_hop_receive),
-                list(&s.extended_next_hop_send)
-            ));
-        }
-        if !s.add_path_receive.is_empty() || !s.add_path_send.is_empty() {
-            let receive: Vec<String> = s.add_path_receive.iter().map(ToString::to_string).collect();
-            let send: Vec<String> = send_limits(stats, r.addr)
-                .into_iter()
-                .map(|(f, l)| format!("{f}={}", send_limit(l)))
-                .collect();
-            let list = |v: Vec<String>| {
-                if v.is_empty() {
-                    "none".to_owned()
-                } else {
-                    v.join(",")
-                }
-            };
-            lines.push(format!(
-                "  add-path receive {} send {}",
-                list(receive),
-                list(send)
-            ));
-        }
-        lines.push(format!(
-            "  families {}",
-            s.families
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(" ")
-        ));
+        session_lines(&mut lines, s, &send_limits(stats, r.addr));
     }
     let mut j = Json::new();
     write_neighbor(&mut j, r, stats);
@@ -1544,8 +1583,9 @@ fn render_routes(routes: &[RouteReport]) -> Reply {
 }
 
 /// One route of `show routes`: `*` marks the best, `!` a held route. A
-/// Path Identifier the neighbor sent (RFC 7911 §3) follows the peer, and
-/// then the reason a route is held: `held by` the RPKI rule that holds it,
+/// Path Identifier the neighbor sent (RFC 7911 §3) follows the peer, then
+/// the AS of the Only to Customer attribute (RFC 9234 §5), and then the
+/// reason a route is held: `held by` the RPKI rule that holds it,
 /// or `next hop unresolvable` (RFC 4271 §9.1.2). The `rov` column
 /// has the state the lookup gave the route (RFC 6811 §2) and, after `>`,
 /// the one import policy set (RFC 6811 §3), which the route is used with;
@@ -1560,7 +1600,7 @@ fn route_line(r: &RouteReport) -> String {
     // `Prefix` and `Origin` write themselves without the padding a width
     // asks for, so they are padded as strings.
     format!(
-        "{}{:<43} {:<40} {:<8} {:>5} {:>7} {:<9} {} via {}{}{}",
+        "{}{:<43} {:<40} {:<8} {:>5} {:>7} {:<9} {} via {}{}{}{}",
         match (r.best, r.held) {
             (true, _) => "*",
             (false, Some(_)) => "!",
@@ -1580,6 +1620,7 @@ fn route_line(r: &RouteReport) -> String {
         r.peer,
         r.path_id
             .map_or(String::new(), |id| format!(" id {}", id.0)),
+        a.otc.map_or(String::new(), |asn| format!(" otc {}", asn.0)),
         match r.held {
             None => String::new(),
             Some(Held::NextHop) => " next hop unresolvable".to_owned(),
@@ -1596,6 +1637,7 @@ fn route_json(j: &mut Json, r: &RouteReport) {
         .field_display("origin", a.origin)
         .field_opt_num("local_pref", a.local_pref)
         .field_opt_num("med", a.med)
+        .field_opt_num("otc", a.otc.map(|asn| asn.0))
         .field_display("peer", r.peer);
     // RFC 7911 §3: the identifier its peer sent it with, for the families
     // the peer sends them for.
@@ -2202,6 +2244,7 @@ mod tests {
             extended_next_hop_send: vec![AddressFamily::IPV4_UNICAST],
             add_path_receive: Vec::new(),
             add_path_send: Vec::new(),
+            role: None,
             peer_capabilities: Vec::new(),
         };
         let mut report = PeerReport {
@@ -2323,6 +2366,7 @@ mod tests {
             extended_next_hop_send: Vec::new(),
             add_path_receive: vec![v4],
             add_path_send: vec![v4, v6],
+            role: None,
             peer_capabilities: Vec::new(),
         };
         let report = PeerReport {
@@ -2358,6 +2402,7 @@ mod tests {
                 (v4, bgpfc_rib::PathLimit::All),
                 (v6, bgpfc_rib::PathLimit::Best(2)),
             ],
+            role: None,
         };
         let stats = bgpfc_rib::PeerStats {
             received: vec![(v4, 2), (v6, 0)],
@@ -2420,6 +2465,7 @@ mod tests {
             prefix_limits: vec![(v4, 1000)],
             add_path_receive: Vec::new(),
             add_path_send: Vec::new(),
+            role: None,
         };
         let stats = bgpfc_rib::PeerStats {
             received: vec![(v4, 12), (v6, 3)],
@@ -2449,6 +2495,7 @@ mod tests {
                 extended_next_hop_send: Vec::new(),
                 add_path_receive: Vec::new(),
                 add_path_send: Vec::new(),
+                role: None,
                 peer_capabilities: Vec::new(),
             }),
             updates_in: 7,
@@ -2928,6 +2975,7 @@ mod tests {
                 ext_communities: Box::default(),
                 large_communities: Box::default(),
                 unknown: Box::default(),
+                otc: None,
             }),
             path_id: None,
             best: false,
@@ -2935,6 +2983,120 @@ mod tests {
             rov_set: None,
             held: None,
         }
+    }
+
+    #[test]
+    fn neighbor_detail_shows_the_roles() {
+        use bgpfc_wire::capability::Capability;
+        use bgpfc_wire::role::Role;
+        use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
+        let session = bgpfc_fsm::Session {
+            peer_as: Asn(65_001),
+            peer_router_id: RouterId::new(2).unwrap(),
+            peer: bgpfc_wire::update::PeerKind::External,
+            hold_time: HoldTime::new(90).unwrap(),
+            keepalive_time: Duration::from_secs(30),
+            four_octet_as: true,
+            extended_messages: false,
+            route_refresh: true,
+            families: vec![AddressFamily::IPV4_UNICAST],
+            receive_families: vec![AddressFamily::IPV4_UNICAST],
+            extended_next_hop_receive: Vec::new(),
+            extended_next_hop_send: Vec::new(),
+            add_path_receive: Vec::new(),
+            add_path_send: Vec::new(),
+            role: Some(Role::Customer),
+            peer_capabilities: vec![Capability::Role(Role::Provider)],
+        };
+        let mut report = PeerReport {
+            addr: "192.0.2.2".parse().unwrap(),
+            remote_as: Asn(65_001),
+            state: bgpfc_fsm::State::Established,
+            since: Duration::from_secs(5),
+            session: Some(session.clone()),
+            updates_in: 0,
+            updates_out: 0,
+            admin_down: false,
+            restart_limit_reached: false,
+            ttl: None,
+            local_addr: None,
+            last_error: None,
+        };
+        // RFC 9234 §4.1: our Role and the one the neighbor sent.
+        let r = render_neighbor(&report, &[]);
+        assert!(
+            r.lines
+                .contains(&"  role customer (neighbor sent provider)".to_owned()),
+            "{:?}",
+            r.lines
+        );
+        assert!(
+            r.json
+                .contains(r#""role":{"local":"customer","remote":"provider"}"#),
+            "{}",
+            r.json
+        );
+        // A neighbor that sent none (RFC 9234 §4.2 lets the session go on).
+        report.session = Some(bgpfc_fsm::Session {
+            peer_capabilities: Vec::new(),
+            ..session.clone()
+        });
+        let r = render_neighbor(&report, &[]);
+        assert!(
+            r.lines
+                .contains(&"  role customer (neighbor sent none)".to_owned()),
+            "{:?}",
+            r.lines
+        );
+        assert!(
+            r.json
+                .contains(r#""role":{"local":"customer","remote":null}"#),
+            "{}",
+            r.json
+        );
+        // No Role of ours: no line, and `null`.
+        report.session = Some(bgpfc_fsm::Session {
+            role: None,
+            ..session
+        });
+        let r = render_neighbor(&report, &[]);
+        assert!(!r.lines.iter().any(|l| l.contains("role")));
+        assert!(r.json.contains(r#""role":null"#), "{}", r.json);
+    }
+
+    #[test]
+    fn routes_show_the_only_to_customer_attribute() {
+        use bgpfc_wire::types::Asn;
+        let mut with = route("192.0.2.0/24", "198.51.100.1", &[64_511], Some(100), None);
+        Arc::make_mut(&mut with.attrs).otc = Some(Asn(64_511));
+        let without = route(
+            "198.51.100.0/24",
+            "198.51.100.1",
+            &[64_511],
+            Some(100),
+            None,
+        );
+        let r = render_routes(&[with, without]);
+        assert!(
+            r.lines[1].ends_with("64511 via 198.51.100.1 otc 64511"),
+            "{}",
+            r.lines[1]
+        );
+        assert!(
+            r.lines[2].ends_with("64511 via 198.51.100.1"),
+            "{}",
+            r.lines[2]
+        );
+        assert!(
+            r.json.contains(r#""med":null,"otc":64511,"peer""#),
+            "{}",
+            r.json
+        );
+        assert!(
+            r.json.contains(r#""med":null,"otc":null,"peer""#),
+            "{}",
+            r.json
+        );
     }
 
     #[test]
@@ -2973,17 +3135,17 @@ mod tests {
                 ),
             ]
         );
-        // docs/control.md: `local_pref` and `med` are numbers, or null;
-        // `rov` is the state's name; nothing set or held.
+        // docs/control.md: `local_pref`, `med` and `otc` are numbers, or
+        // null; `rov` is the state's name; nothing set or held.
         assert_eq!(
             r.json,
             concat!(
                 r#"[{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","#,
-                r#""local_pref":100,"med":null,"peer":"198.51.100.1","best":true,"#,
+                r#""local_pref":100,"med":null,"otc":null,"peer":"198.51.100.1","best":true,"#,
                 r#""rov":"valid","rov_set":null,"held":null,"as_path":[64511,64496],"#,
                 r#""communities":["64511:100"],"large_communities":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","#,
-                r#""local_pref":null,"med":50,"peer":"198.51.100.2","best":false,"#,
+                r#""local_pref":null,"med":50,"otc":null,"peer":"198.51.100.2","best":false,"#,
                 r#""rov":"invalid","rov_set":null,"held":null,"as_path":[64497],"#,
                 r#""communities":["64511:100"],"large_communities":[]}]"#
             )
@@ -3045,15 +3207,15 @@ mod tests {
             r.json,
             concat!(
                 r#"[{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","#,
-                r#""local_pref":null,"med":null,"peer":"198.51.100.1","best":true,"#,
+                r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.1","best":true,"#,
                 r#""rov":"invalid","rov_set":"valid","held":null,"as_path":[64496],"#,
                 r#""communities":["64511:100"],"large_communities":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","#,
-                r#""local_pref":null,"med":null,"peer":"198.51.100.2","best":false,"#,
+                r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.2","best":false,"#,
                 r#""rov":"invalid","rov_set":null,"held":"enforcement","as_path":[64497],"#,
                 r#""communities":["64511:100"],"large_communities":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.3","origin":"igp","#,
-                r#""local_pref":null,"med":null,"peer":"198.51.100.3","best":false,"#,
+                r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.3","best":false,"#,
                 r#""rov":"not-found","rov_set":null,"held":"policy","as_path":[64498],"#,
                 r#""communities":["64511:100"],"large_communities":[]}]"#
             )
@@ -3097,6 +3259,7 @@ mod tests {
             prefix_limits: Vec::new(),
             add_path_receive: Vec::new(),
             add_path_send: Vec::new(),
+            role: None,
         };
         let stats = bgpfc_rib::PeerStats {
             received: vec![(v4, 7)],
