@@ -67,8 +67,9 @@ use bgpfc_wire::update::PeerKind;
 
 use crate::coordinator::PeerTable;
 use crate::messages::{
-    FibMsg, Intervals, NextHopsReport, PAGE, PeerInput, Recorded, RefreshingReport, RestartReport,
-    RibMsg, RibQuery, RibReply, RibSettings, RouteReport, StaleReport, TransitionsReport,
+    FibMsg, Intervals, NeighborSettings, NextHopsReport, PAGE, PeerInput, Recorded,
+    RefreshingReport, RestartReport, RibMsg, RibQuery, RibReply, RibSettings, RouteReport,
+    StaleReport, TransitionsReport,
 };
 use crate::peer::SendError;
 use crate::restart::{self, RestartState};
@@ -180,8 +181,7 @@ fn handle(
             peer,
             local_addr,
             session,
-            stale_time,
-            refresh_stale_time,
+            settings: neighbor,
         } => {
             let info = session_up(
                 settings,
@@ -189,8 +189,7 @@ fn handle(
                     peer,
                     local_addr,
                     session: &session,
-                    stale_time,
-                    refresh_stale_time,
+                    neighbor,
                 },
             );
             rib.peer_up(info, now, out);
@@ -297,10 +296,7 @@ struct SessionUp<'a> {
     peer: IpAddr,
     local_addr: IpAddr,
     session: &'a Session,
-    /// `stale-time` (RFC 8538 §4.1), with `graceful-restart yes`.
-    stale_time: Option<Duration>,
-    /// `refresh-stale-time` (RFC 7313 §4), with `enhanced-refresh yes`.
-    refresh_stale_time: Option<Duration>,
+    neighbor: NeighborSettings,
 }
 
 /// What the RIB is told of a session that came up, with the settings its
@@ -310,8 +306,7 @@ fn session_up(settings: &RibSettings, up: &SessionUp<'_>) -> PeerInfo {
         peer,
         local_addr,
         session,
-        stale_time,
-        refresh_stale_time,
+        neighbor,
     } = *up;
     let interval = advertisement_interval(configured(&settings.intervals, peer), session.peer);
     let limits = prefix_limits(settings, peer);
@@ -334,12 +329,18 @@ fn session_up(settings: &RibSettings, up: &SessionUp<'_>) -> PeerInfo {
         role = session
             .role
             .map_or_else(|| "none".to_owned(), |r| r.to_string()),
+        route_reflector = match neighbor.reflector {
+            None => "no",
+            Some(r) if r.client => "client",
+            Some(_) => "non-client",
+        },
         advertisement_interval = interval.as_secs()
     );
     let mut info = peer_info(peer, local_addr, session, interval);
     info.prefix_limits = limits;
-    info.restart = restart::rib_restart(session, stale_time);
-    info.enhanced_refresh = enhanced_refresh(session, refresh_stale_time);
+    info.restart = restart::rib_restart(session, neighbor.stale_time);
+    info.reflector = neighbor.reflector;
+    info.enhanced_refresh = enhanced_refresh(session, neighbor.refresh_stale_time);
     info.add_path_send = add_path_send(settings, peer, &session.add_path_send);
     if !info.add_path_receive.is_empty() || !info.add_path_send.is_empty() {
         bgpfc_log::info!(
@@ -738,6 +739,7 @@ fn peer_info(peer: IpAddr, local_addr: IpAddr, s: &Session, interval: Duration) 
         role: s.role,
         restart: None,
         enhanced_refresh: None,
+        reflector: None,
     }
 }
 
@@ -1629,8 +1631,7 @@ mod tests {
             peer: ip(peer),
             local_addr: ip("192.0.2.254"),
             session: session(peer_as, kind),
-            stale_time: None,
-            refresh_stale_time: None,
+            settings: NeighborSettings::default(),
         }
     }
 
@@ -1865,8 +1866,7 @@ mod tests {
                 peer: ip(peer),
                 local_addr: ip("192.0.2.254"),
                 session: s,
-                stale_time: None,
-                refresh_stale_time: None,
+                settings: NeighborSettings::default(),
             };
             handle(&mut rib, &mut settings, msg, now);
         }
@@ -2117,8 +2117,7 @@ mod tests {
             min_ttl: None,
             local: None,
             single_hop: false,
-            stale_time: None,
-            refresh_stale_time: None,
+            settings: NeighborSettings::default(),
         };
         let (rib_tx, rib_rx) = sync_channel(64);
         let (h, peer) = crate::peer::prepare(cfg, rib_tx, Arc::default());
@@ -2193,8 +2192,7 @@ mod tests {
             min_ttl: None,
             local: None,
             single_hop: false,
-            stale_time: None,
-            refresh_stale_time: None,
+            settings: NeighborSettings::default(),
         };
         let (rib_tx, rib_rx) = sync_channel(64);
         let (h, peer) = crate::peer::prepare(cfg, rib_tx, Arc::default());
@@ -2433,8 +2431,7 @@ mod tests {
             min_ttl: None,
             local: None,
             single_hop: false,
-            stale_time: None,
-            refresh_stale_time: None,
+            settings: NeighborSettings::default(),
         };
         let (rib_tx, rib_rx) = sync_channel(64);
         let (h, peer) = crate::peer::prepare(cfg, rib_tx, Arc::default());
@@ -2576,8 +2573,10 @@ mod tests {
             peer: ip(peer),
             local_addr: ip("192.0.2.254"),
             session: s,
-            stale_time: Some(Duration::from_secs(200)),
-            refresh_stale_time: None,
+            settings: NeighborSettings {
+                stale_time: Some(Duration::from_secs(200)),
+                ..NeighborSettings::default()
+            },
         }
     }
 
@@ -2608,8 +2607,10 @@ mod tests {
             peer: ip(peer),
             local_addr: ip("192.0.2.254"),
             session: s,
-            stale_time: None,
-            refresh_stale_time: Some(Duration::from_secs(90)),
+            settings: NeighborSettings {
+                refresh_stale_time: Some(Duration::from_secs(90)),
+                ..NeighborSettings::default()
+            },
         }
     }
 

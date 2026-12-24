@@ -1618,6 +1618,11 @@ fn malformed_lines(m: &MalformedReport) -> Vec<String> {
     ]
 }
 
+/// What a neighbor is to us as a route reflector (RFC 4456 §6).
+fn reflector_text(r: bgpfc_rib::Reflector) -> &'static str {
+    if r.client { "client" } else { "non-client" }
+}
+
 fn write_neighbor(
     j: &mut Json,
     r: &PeerReport,
@@ -1632,7 +1637,8 @@ fn write_neighbor(
         .field_num("since_seconds", r.since.as_secs())
         .field_opt("local_address", r.local_addr)
         .field_opt_num("ttl", r.ttl.map(NonZeroU8::get))
-        .field_opt_num("min_ttl", r.min_ttl.map(NonZeroU8::get));
+        .field_opt_num("min_ttl", r.min_ttl.map(NonZeroU8::get))
+        .field_opt("route_reflector", r.reflector.map(reflector_text));
     write_drain(j, r.drain);
     j.field_opt("last_error", r.last_error.as_ref().map(|(e, _)| e))
         .field_opt_num(
@@ -2059,6 +2065,10 @@ fn render_neighbor(
         ),
         ttl_line(r),
     ];
+    lines.extend(
+        r.reflector
+            .map(|r| format!("  route-reflector {}", reflector_text(r))),
+    );
     lines.extend(drain_line(r.drain, Instant::now()));
     // docs/config.md, "Neighbors": why the session does not come up.
     if let Some((error, ago)) = &r.last_error {
@@ -2198,7 +2208,8 @@ fn render_routes(routes: &[RouteReport]) -> Reply {
 
 /// One route of `show routes`: `*` marks the best, `!` a held route. A
 /// Path Identifier the neighbor sent (RFC 7911 §3) follows the peer, then
-/// the AS of the Only to Customer attribute (RFC 9234 §5), and then the
+/// the AS of the Only to Customer attribute (RFC 9234 §5), then what route
+/// reflection says of the route (RFC 4456 §8), and then the
 /// ASPA verdict on a path that was verified, and then the
 /// reason a route is held: `held by` the RPKI rule that holds it,
 /// or `next hop unresolvable` (RFC 4271 §9.1.2). The `rov` column
@@ -2215,7 +2226,7 @@ fn route_line(r: &RouteReport) -> String {
     // `Prefix` and `Origin` write themselves without the padding a width
     // asks for, so they are padded as strings.
     format!(
-        "{}{:<43} {:<40} {:<8} {:>5} {:>7} {:<9} {} via {}{}{}{}{}{}",
+        "{}{:<43} {:<40} {:<8} {:>5} {:>7} {:<9} {} via {}{}{}{}{}{}{}",
         match (r.best, r.held) {
             (true, _) => "*",
             (false, Some(_)) => "!",
@@ -2236,6 +2247,9 @@ fn route_line(r: &RouteReport) -> String {
         r.path_id
             .map_or(String::new(), |id| format!(" id {}", id.0)),
         a.otc.map_or(String::new(), |asn| format!(" otc {}", asn.0)),
+        a.reflection
+            .as_ref()
+            .map_or(String::new(), |r| reflection_text(r)),
         match r.aspa {
             AspaState::Disabled => String::new(),
             verdict => format!(" aspa {verdict}"),
@@ -2249,6 +2263,20 @@ fn route_line(r: &RouteReport) -> String {
         // until the peer sends it again.
         if r.stale { " stale" } else { "" }
     )
+}
+
+/// `originator ID` and `clusters ID,ID`, the last cluster first, each only
+/// if there (RFC 4456 §8).
+fn reflection_text(r: &bgpfc_rib::Reflection) -> String {
+    let mut text = r
+        .originator
+        .map_or(String::new(), |id| format!(" originator {id}"));
+    if !r.clusters.is_empty() {
+        let clusters: Vec<_> = r.clusters.iter().map(ToString::to_string).collect();
+        text.push_str(" clusters ");
+        text.push_str(&clusters.join(","));
+    }
+    text
 }
 
 fn route_json(j: &mut Json, r: &RouteReport) {
@@ -2283,6 +2311,18 @@ fn route_json(j: &mut Json, r: &RouteReport) {
     }
     j.end_array().key("large_communities").begin_array();
     for c in &a.large_communities {
+        j.display(c);
+    }
+    // RFC 4456 §8.
+    let (originator, clusters) = a
+        .reflection
+        .as_ref()
+        .map_or((None, &[][..]), |r| (r.originator, &r.clusters[..]));
+    j.end_array()
+        .field_opt("originator_id", originator)
+        .key("cluster_list")
+        .begin_array();
+    for c in clusters {
         j.display(c);
     }
     j.end_array().end_object();
@@ -2889,6 +2929,7 @@ mod tests {
             admin_down: false,
             restart_limit_reached: false,
             restart_time: None,
+            reflector: None,
         };
         let r = render_neighbor(&report, &[], &RestartReport::default());
         assert!(
@@ -2976,47 +3017,15 @@ mod tests {
 
     #[test]
     fn neighbor_detail_shows_the_add_path_families_and_how_many_paths_go() {
-        use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
+        use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
         let v4 = AddressFamily::IPV4_UNICAST;
         let v6 = AddressFamily::IPV6_UNICAST;
         let addr: IpAddr = "192.0.2.2".parse().unwrap();
-        let session = bgpfc_fsm::Session {
-            peer_as: Asn(65_001),
-            peer_router_id: RouterId::new(2).unwrap(),
-            peer: bgpfc_wire::update::PeerKind::External,
-            hold_time: HoldTime::new(90).unwrap(),
-            keepalive_time: Duration::from_secs(30),
-            four_octet_as: true,
-            extended_messages: true,
-            route_refresh: bgpfc_fsm::RouteRefresh::Supported,
-            families: vec![v4, v6],
-            receive_families: vec![v4, v6],
-            extended_next_hop_receive: Vec::new(),
-            extended_next_hop_send: Vec::new(),
-            add_path_receive: vec![v4],
-            add_path_send: vec![v4, v6],
-            role: None,
-            restart: None,
-            peer_capabilities: Vec::new(),
-        };
-        let report = PeerReport {
-            addr,
-            remote_as: Asn(65_001),
-            state: bgpfc_fsm::State::Established,
-            since: Duration::from_secs(5),
-            session: Some(session),
-            updates_in: 0,
-            malformed: crate::malformed::MalformedReport::default(),
-            updates_out: 0,
-            admin_down: false,
-            restart_limit_reached: false,
-            ttl: None,
-            min_ttl: None,
-            drain: crate::drain::Drain::Off,
-            local_addr: None,
-            last_error: None,
-            restart_time: None,
-        };
+        let mut report = enhanced_neighbor(bgpfc_fsm::RouteRefresh::Supported, addr);
+        if let Some(s) = &mut report.session {
+            s.add_path_receive = vec![v4];
+            s.add_path_send = vec![v4, v6];
+        }
         let info = bgpfc_rib::PeerInfo {
             addr,
             local_addr: "192.0.2.1".parse().unwrap(),
@@ -3039,6 +3048,7 @@ mod tests {
             role: None,
             restart: None,
             enhanced_refresh: None,
+            reflector: None,
         };
         let stats = bgpfc_rib::PeerStats {
             received: vec![(v4, 2), (v6, 0)],
@@ -3104,6 +3114,7 @@ mod tests {
             role: None,
             restart: None,
             enhanced_refresh: None,
+            reflector: None,
         };
         let stats = bgpfc_rib::PeerStats {
             received: vec![(v4, 12), (v6, 3)],
@@ -3145,6 +3156,7 @@ mod tests {
             admin_down: false,
             restart_limit_reached: false,
             restart_time: None,
+            reflector: None,
         };
         let r = render_neighbor(&report, &[(info, stats)], &RestartReport::default());
         // RFC 4271 §6.7: what the limit counts, next to the limit, with
@@ -3269,6 +3281,7 @@ mod tests {
             admin_down: false,
             restart_limit_reached: false,
             restart_time: None,
+            reflector: None,
         };
         let r = render_neighbor(&report, &[], &RestartReport::default());
         assert!(
@@ -3288,7 +3301,7 @@ mod tests {
         );
         assert!(
             r.json.contains(
-                r#""local_address":null,"ttl":null,"min_ttl":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":null,"last_error_seconds_ago":null"#
+                r#""local_address":null,"ttl":null,"min_ttl":null,"route_reflector":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":null,"last_error_seconds_ago":null"#
             ),
             "{}",
             r.json
@@ -3312,7 +3325,7 @@ mod tests {
         );
         assert!(
             r.json.contains(
-                r#""local_address":"10.255.7.2","ttl":1,"min_ttl":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":"No route to host (os error 113)","last_error_seconds_ago":12"#
+                r#""local_address":"10.255.7.2","ttl":1,"min_ttl":null,"route_reflector":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":"No route to host (os error 113)","last_error_seconds_ago":12"#
             ),
             "{}",
             r.json
@@ -3345,6 +3358,7 @@ mod tests {
             admin_down: false,
             restart_limit_reached: false,
             restart_time: None,
+            reflector: None,
         };
         let r = render_neighbor(&report, &[], &RestartReport::default());
         assert!(!r.lines.iter().any(|l| l.contains("restart limit")));
@@ -3389,6 +3403,7 @@ mod tests {
             admin_down: false,
             restart_limit_reached: false,
             restart_time: None,
+            reflector: None,
         };
         let r = render_neighbors(&[report], &[], &RestartReport::default());
         assert_eq!(
@@ -3708,12 +3723,14 @@ mod tests {
                 local_pref,
                 atomic_aggregate: false,
                 policy_med: false,
+                policy_next_hop: false,
                 aggregator: None,
                 communities: vec![Community(0xFBFF_0064)].into(),
                 ext_communities: Box::default(),
                 large_communities: Box::default(),
                 unknown: Box::default(),
                 otc: None,
+                reflection: None,
             }),
             path_id: None,
             best: false,
@@ -3759,6 +3776,7 @@ mod tests {
             admin_down: false,
             restart_limit_reached: false,
             restart_time: None,
+            reflector: None,
             ttl: None,
             min_ttl: None,
             drain: crate::drain::Drain::Off,
@@ -3912,6 +3930,7 @@ mod tests {
             local_addr: None,
             last_error: None,
             restart_time: None,
+            reflector: None,
         };
         // RFC 9234 §4.1: our Role and the one the neighbor sent.
         let r = render_neighbor(&report, &[], &RestartReport::default());
@@ -4000,6 +4019,7 @@ mod tests {
             admin_down: false,
             restart_limit_reached: false,
             restart_time: Some(RestartTime::new(120).unwrap()),
+            reflector: None,
             ttl: None,
             min_ttl: None,
             drain: crate::drain::Drain::Off,
@@ -4064,6 +4084,7 @@ mod tests {
             admin_down: false,
             restart_limit_reached: false,
             restart_time: Some(RestartTime::new(120).unwrap()),
+            reflector: None,
             ttl: None,
             min_ttl: None,
             drain: crate::drain::Drain::Off,
@@ -4118,6 +4139,47 @@ mod tests {
                 .any(|l| l.contains("graceful") || l.contains("stale"))
         );
         assert!(r.json.contains(r#""graceful_restart":null"#), "{}", r.json);
+    }
+
+    #[test]
+    fn a_reflected_route_shows_its_originator_and_clusters() {
+        // RFC 4456 §8; a CLUSTER_LIST can come alone, and an ORIGINATOR_ID
+        // is alone on what a reflector's client sent it.
+        use bgpfc_wire::types::{ClusterId, RouterId};
+        let originator = RouterId::new(0x0a00_0001);
+        let clusters: Box<[ClusterId]> = Box::new([ClusterId(0x0a00_0009), ClusterId(8)]);
+        for (originator, clusters, line, json) in [
+            (
+                originator,
+                clusters.clone(),
+                " originator 10.0.0.1 clusters 10.0.0.9,0.0.0.8",
+                r#""originator_id":"10.0.0.1","cluster_list":["10.0.0.9","0.0.0.8"]}"#,
+            ),
+            (
+                originator,
+                Box::default(),
+                " originator 10.0.0.1",
+                r#""originator_id":"10.0.0.1","cluster_list":[]}"#,
+            ),
+            (
+                None,
+                clusters,
+                " clusters 10.0.0.9,0.0.0.8",
+                r#""originator_id":null,"cluster_list":["10.0.0.9","0.0.0.8"]}"#,
+            ),
+        ] {
+            let mut r = route("192.0.2.0/24", "198.51.100.1", &[64_511], None, None);
+            Arc::make_mut(&mut r.attrs).reflection = Some(Box::new(bgpfc_rib::Reflection {
+                originator,
+                clusters,
+            }));
+            let text = route_line(&r);
+            assert!(text.ends_with(&format!("198.51.100.1{line}")), "{text}");
+            let mut j = Json::new();
+            route_json(&mut j, &r);
+            let text = j.finish();
+            assert!(text.ends_with(json), "{text}");
+        }
     }
 
     #[test]
@@ -4223,11 +4285,11 @@ mod tests {
                 r#"[{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","#,
                 r#""local_pref":100,"med":null,"otc":null,"peer":"198.51.100.1","best":true,"#,
                 r#""rov":"valid","rov_set":null,"aspa":"disabled","held":null,"stale":false,"as_path":[64511,64496],"#,
-                r#""communities":["64511:100"],"large_communities":[]},"#,
+                r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","#,
                 r#""local_pref":null,"med":50,"otc":null,"peer":"198.51.100.2","best":false,"#,
                 r#""rov":"invalid","rov_set":null,"aspa":"disabled","held":null,"stale":true,"as_path":[64497],"#,
-                r#""communities":["64511:100"],"large_communities":[]}]"#
+                r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]}]"#
             )
         );
         // Every state, by its name, both ways.
@@ -4289,15 +4351,15 @@ mod tests {
                 r#"[{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","#,
                 r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.1","best":true,"#,
                 r#""rov":"invalid","rov_set":"valid","aspa":"disabled","held":null,"stale":false,"as_path":[64496],"#,
-                r#""communities":["64511:100"],"large_communities":[]},"#,
+                r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","#,
                 r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.2","best":false,"#,
                 r#""rov":"invalid","rov_set":null,"aspa":"disabled","held":"enforcement","stale":false,"as_path":[64497],"#,
-                r#""communities":["64511:100"],"large_communities":[]},"#,
+                r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.3","origin":"igp","#,
                 r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.3","best":false,"#,
                 r#""rov":"not-found","rov_set":null,"aspa":"disabled","held":"policy","stale":false,"as_path":[64498],"#,
-                r#""communities":["64511:100"],"large_communities":[]}]"#
+                r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]}]"#
             )
         );
         // RFC 4724 §4.2 and RFC 6811 §5 together: a stale route can be held
@@ -4358,6 +4420,7 @@ mod tests {
             role: None,
             restart: None,
             enhanced_refresh: None,
+            reflector: None,
         };
         let stats = bgpfc_rib::PeerStats {
             received: vec![(v4, 7)],
@@ -4381,6 +4444,7 @@ mod tests {
             admin_down: false,
             restart_limit_reached: false,
             restart_time: None,
+            reflector: None,
         };
         let all = [(info, stats)];
         let r = render_neighbors(

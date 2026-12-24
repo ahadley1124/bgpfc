@@ -59,6 +59,7 @@ fn info(limit: u32) -> PeerInfo {
         role: None,
         restart: None,
         enhanced_refresh: None,
+        reflector: None,
     }
 }
 

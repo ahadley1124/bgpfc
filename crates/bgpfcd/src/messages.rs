@@ -15,6 +15,7 @@ use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime};
 
 use bgpfc_fsm::Session;
+use bgpfc_rib::Reflector;
 use bgpfc_wire::error::{CeaseSubcode, DecodeError};
 use bgpfc_wire::notification::NotificationMessage;
 use bgpfc_wire::open::OpenMessage;
@@ -170,6 +171,9 @@ pub(crate) struct PeerReport {
     /// The Restart Time we advertise, for a neighbor with `graceful-restart
     /// yes` (RFC 4724 §3).
     pub(crate) restart_time: Option<bgpfc_wire::types::RestartTime>,
+    /// What we are to it as a route reflector (RFC 4456 §6); `None` if we
+    /// are none, or the neighbor is external.
+    pub(crate) reflector: Option<Reflector>,
 }
 
 /// What the RIB thread tells the FIB thread, and what the control plane
@@ -445,6 +449,21 @@ pub(crate) struct RibSettings {
     pub(crate) add_path_send: AddPathLimits,
 }
 
+/// The settings of a neighbor that its peer thread hands the RIB with each
+/// session: session parameters, so a change of one resets it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NeighborSettings {
+    /// `stale-time`, with `graceful-restart yes` (RFC 8538 §4.1): the RIB
+    /// bounds the wait for the End-of-RIB marker with it.
+    pub(crate) stale_time: Option<Duration>,
+    /// `refresh-stale-time`, with `enhanced-refresh yes` (RFC 7313 §4): the
+    /// RIB bounds the wait for an `EoRR` with it.
+    pub(crate) refresh_stale_time: Option<Duration>,
+    /// What we are to the neighbor as a route reflector (RFC 4456 §6);
+    /// `None` if we are none, or the neighbor is external.
+    pub(crate) reflector: Option<Reflector>,
+}
+
 /// What peer threads tell the RIB thread.
 #[derive(Debug)]
 pub(crate) enum RibMsg {
@@ -457,12 +476,9 @@ pub(crate) enum RibMsg {
         local_addr: IpAddr,
         /// Negotiated parameters.
         session: Session,
-        /// The neighbor's `stale-time` (RFC 8538 §4.1) when it has
-        /// `graceful-restart yes`.
-        stale_time: Option<Duration>,
-        /// The neighbor's `refresh-stale-time` (RFC 7313 §4) when it has
-        /// `enhanced-refresh yes`.
-        refresh_stale_time: Option<Duration>,
+        /// What the file says of the neighbor that the RIB reads when its
+        /// session comes up.
+        settings: NeighborSettings,
     },
     /// A decoded UPDATE (announcements, withdrawals, treat-as-withdraw, and
     /// the families an incorrect MP attribute disabled, RFC 4760 §7).

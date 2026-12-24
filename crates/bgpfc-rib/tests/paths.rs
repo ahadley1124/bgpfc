@@ -71,6 +71,7 @@ fn peers() -> Vec<PeerInfo> {
             role: None,
             restart: None,
             enhanced_refresh: None,
+            reflector: None,
         })
         .collect()
 }

@@ -291,11 +291,20 @@ operator's policy that keeps it from a provider (the `partial` row of
 [`COMPLIANCE.md`](COMPLIANCE.md), RFC 9234 §3.1). Tested against BIRD 2.14
 (`interop/tests/roles.rs`).
 
+### Route reflection
+
+`route-reflector-client yes;` on an internal neighbor makes bgpfcd a route
+reflector (RFC 4456, [`docs/config.md`](docs/config.md), "Route
+reflection"), with `cluster-id` for redundant ones and
+`client-to-client-reflection no;` for clients that are meshed. As a client
+it needs no configuration: ORIGINATOR_ID and CLUSTER_LIST take part in
+route selection, and a route of its own that a reflector sends back is
+ignored. Tested against FRR and BIRD
+(`interop/tests/route_reflector.rs`).
+
 ### Later
 
-Origin validation on export (RFC 8893),
-route reflection (RFC 4456), multipath, and
-TCP-MD5/TCP-AO.
+Origin validation on export (RFC 8893), multipath, and TCP-MD5/TCP-AO.
 
 The full reference list is in [`RESOURCES.md`](RESOURCES.md).
 

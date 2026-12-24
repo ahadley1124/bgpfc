@@ -40,6 +40,8 @@ config       = { global | prefix-list | policy | neighbor } ;
 
 global       = "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
              | "local-as" asn ";"                (* required; never 0 *)
+             | "cluster-id" ipv4 ";"             (* default the router-id; not 0.0.0.0 *)
+             | "client-to-client-reflection" yes-no ";"   (* default yes *)
              | "log" "{" [ "level" level ";" ] "}"
              | "listen" "{" "address" ip ";" [ "port" u16 ";" ] "}"   (* repeatable *)
              | "fib" "{" { fib-item } "}"
@@ -124,7 +126,7 @@ set          = "local-pref" u32
              | "ext-community" op ext-community { ext-community }
              | "large-community" op large-community { large-community }
              | "as-path" "prepend" asn { asn }
-             | "next-hop" "self"
+             | "next-hop" "self" [ "all" ]                  (* all: also on reflected routes *)
              | "rpki" ( "valid" | "invalid" | "not-found" ) ;   (* import policies only *)
 op           = "add" | "remove" | "replace" ;
 action       = "accept" | "reject" | "next" ;
@@ -156,6 +158,7 @@ neighbor-item
              | "enhanced-refresh" yes-no ";"         (* default yes *)
              | "refresh-stale-time" u16 ";"          (* 1-65535; default 360; not with enhanced-refresh no *)
              | "graceful-shutdown" yes-no ";"        (* default no; external sessions only *)
+             | "route-reflector-client" yes-no ";"   (* default no; internal sessions only *)
              | "role" role ";"                       (* default none; external sessions only *)
              | "role-strict" yes-no ";"              (* default no; needs a role *)
              | "passive" yes-no ";"                  (* default no *)
@@ -252,7 +255,9 @@ session rewriting of RFC 4271 §5.1 (our AS is prepended after a policy's
 `as-path prepend`; the next hop of a route to an external peer is our
 address on the session, see `extended-next-hop` below for IPv4 routes on an
 IPv6 session). `next-hop self` is therefore only meaningful in export
-policies towards internal peers. `set med N` in an export policy is sent to
+policies towards internal peers, and there not on a route a route
+reflector reflects, unless it says `set next-hop self all` (see **Route
+reflection**). `set med N` in an export policy is sent to
 internal and external peers alike; a MED that was received, or that an
 import policy set, goes to internal peers only (RFC 4271 §5.1.4: a received
 MED "MUST NOT be propagated to other neighboring ASes"). `set med none`
@@ -666,6 +671,50 @@ with no BoRR before it, and a message of a Message Subtype other than 0, 1
 or 2 (§5). A BoRR or EoRR that is not four octets long is answered with a
 NOTIFICATION, ROUTE-REFRESH Message Error / Invalid Message Length,
 carrying the message, or as much of it as a NOTIFICATION can hold (§5).
+
+**Route reflection.** An internal neighbor with `route-reflector-client
+yes;` is a client of ours, which makes bgpfcd a route reflector (RFC 4456):
+every other internal neighbor is a non-client. A route learned from a
+client goes to all internal neighbors but that client, one learned from a
+non-client to the clients (§6); external neighbors, and the routes learned
+from them, are as without it. The clients need no configuration for it. A
+neighbor whose `remote-as` is not our own cannot be a client.
+
+A reflected route carries two attributes that keep it from looping (§8):
+ORIGINATOR_ID, the BGP Identifier of the router that brought it into the
+AS, and CLUSTER_LIST, the clusters it was reflected through, to which
+bgpfcd adds its own. That is `cluster-id`, by default the `router-id`. Two
+reflectors of the same clients may share one: each then ignores what the
+other reflected, which saves memory, but one that loses its session to a
+client loses the client's routes too, since it takes them from no other
+(§7). With a `cluster-id` each, the default, they keep each other's paths
+as a backup. bgpfcd, a reflector or not, ignores a route with its own
+`router-id` as the ORIGINATOR_ID, and a reflector one with its cluster in
+the CLUSTER_LIST. Neither is logged, as a network that works has them.
+
+`client-to-client-reflection no;` keeps the routes of clients from other
+clients, for clients that are fully meshed. It and `cluster-id` do nothing
+while no neighbor is a client.
+
+A reflector leaves the NEXT_HOP, AS_PATH, LOCAL_PREF and MED of what it
+reflects as they are (§10: their modification "could potentially result in
+routing loops"): what an export policy sets of them applies to the routes
+learned from external neighbors only, while its `reject` and its
+communities apply to all. The next hop is so the border router's, which
+every client must be able to reach, usually through an IGP. Where it
+cannot, and the traffic of all clients runs through this router anyway,
+`set next-hop self all;` in the export policy sets it on reflected routes
+too. Import policies are not restricted, as they act before the route
+selection; the four values an import policy gives a route are what is
+reflected. No policy reaches the ORIGINATOR_ID and the CLUSTER_LIST.
+
+A reflector sends its one best path of a prefix, so that clients lose sight
+of the others. `add-path send` towards the clients gives them back (see
+**ADD-PATH**). A reflector that forwards no traffic itself wants `fib {
+mode dry-run; }`, the default. A reload that makes bgpfcd a reflector, or
+none, or changes the `cluster-id` or `client-to-client-reflection`, resets
+the sessions of all internal neighbors, and one that only changes which
+neighbors are clients resets those.
 
 **BGP Roles.** `role customer;` says that our Role on the session is
 Customer: the neighbor is our transit provider (RFC 9234 §4). The names
@@ -1371,10 +1420,13 @@ applied in the order specified"; issue #47):
    does not take the metric of the kernel route a next hop resolves
    through for one, so every route ties, as with BIRD and FRR when they
    know no IGP metric.
-8. f): the lowest BGP Identifier of the neighbor.
-9. g): the lowest neighbor address.
+8. f): the lowest BGP Identifier of the neighbor, or the ORIGINATOR_ID of
+   a route that a route reflector sent (RFC 4456 §9).
+9. RFC 4456 §9: the shortest CLUSTER_LIST, a route without one counting as
+   0.
+10. g): the lowest neighbor address.
 
-Steps 2 to 9 are RFC 4271's, unchanged. `prefer-valid` puts the state
+Steps 2 to 10 are the RFCs', unchanged. `prefer-valid` puts the state
 first, as the most significant part of the degree of preference that RFC
 4271 §9.1.1 lets local policy compute: below LOCAL_PREF, a forged origin
 heard from a customer, whose routes usually have the highest LOCAL_PREF,
@@ -1564,7 +1616,8 @@ name or an absolute path (above); timer
 constraints above; `extended-next-hop` only with `ipv4-unicast` in
 `families`; `maximum-prefix` and `add-path` only for a family in
 `families`; a `role` only on an external session, and `role-strict yes`
-only with a `role`; `restart-time` and `stale-time` only with
+only with a `role`; `route-reflector-client yes` only on an internal
+session; `restart-time` and `stale-time` only with
 `graceful-restart yes`; `refresh-stale-time` not with
 `enhanced-refresh no`; `multihop` from 1 to 255; `ttl-security` from 1 to
 254 and not with `multihop`; `graceful-shutdown yes` only on an external
@@ -1600,7 +1653,7 @@ parameters changed (anything but `description`, `import`, `export`,
 `advertisement-interval`, `maximum-prefix` and `graceful-shutdown`, and
 the number of paths `add-path send` sends; `restart-limit`, `multihop`,
 `ttl-security`, `local-address`,
-`role`, `role-strict`, `graceful-restart`, `restart-time`, `stale-time`,
+`role`, `role-strict`, `route-reflector-client`, `graceful-restart`, `restart-time`, `stale-time`,
 `enhanced-refresh` and `refresh-stale-time` included, and so are the families `add-path` is on for, since the
 capability is in the OPEN) reset with
 Cease / Other Configuration Change and start again, and
@@ -1625,7 +1678,9 @@ shutdown**), and a changed `maximum-prefix`:
 a session that already holds more routes than its new limit ends as if it
 had just exceeded it, and a raised limit does not start a neighbor the old
 one stopped (`bgpfcctl clear neighbor` does). A changed `router-id` or
-`local-as` resets every session.
+`local-as` resets every session, and a changed `cluster-id` or
+`client-to-client-reflection`, or the first client, those of the internal
+neighbors (see **Route reflection**).
 
 A changed `netns`, added or removed, takes effect at the next restart,
 as a changed `listen` or `control` block, `fib { table }` or `fib {

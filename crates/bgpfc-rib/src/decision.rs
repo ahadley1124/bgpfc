@@ -1,5 +1,6 @@
 //! Phase 2 of the decision process: choosing the best route to a
-//! destination among the eligible ones (RFC 4271 §9.1.2, §9.1.2.2).
+//! destination among the eligible ones (RFC 4271 §9.1.2, §9.1.2.2, with
+//! the changes of RFC 4456 §9).
 //!
 //! Route selection is an explicit list of steps, [`ORDER`] (issue #47),
 //! applied as RFC 4271 §9.1.2.2 describes it: "The tie-breaking algorithm
@@ -27,10 +28,13 @@
 //!    received via IBGP.
 //! 8. [`Step::InteriorCost`]: §9.1.2.2 e), skipped: there is no IGP to give
 //!    a cost.
-//! 9. [`Step::RouterId`]: §9.1.2.2 f), the lowest BGP Identifier.
-//! 10. [`Step::PeerAddress`]: §9.1.2.2 g), the lowest peer address.
+//! 9. [`Step::RouterId`]: §9.1.2.2 f), the lowest BGP Identifier, that of
+//!    the route's originator where a route reflector says who that is (RFC
+//!    4456 §9).
+//! 10. [`Step::ClusterList`]: RFC 4456 §9, the shortest `CLUSTER_LIST`.
+//! 11. [`Step::PeerAddress`]: §9.1.2.2 g), the lowest peer address.
 //!
-//! Steps 3 to 10 are the RFC's own, in its order, applied as written, so
+//! Steps 3 to 11 are the RFCs' own, in their order, applied as written, so
 //! that bgpfcd chooses as every BGP speaker of the AS that follows the
 //! RFC does (§9.1.2.2: "all the BGP speakers within an autonomous system
 //! ... follow the same route selection algorithm").
@@ -70,7 +74,7 @@ use std::cmp::{Ordering, Reverse};
 use std::net::IpAddr;
 
 use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RovState};
-use bgpfc_wire::types::Asn;
+use bgpfc_wire::types::{Asn, RouterId};
 use bgpfc_wire::update::PeerKind;
 
 use crate::attrs::PathAttrs;
@@ -155,6 +159,26 @@ impl Candidate<'_> {
         self.attrs.local_pref.unwrap_or(DEFAULT_LOCAL_PREF)
     }
 
+    /// The BGP Identifier of the speaker the route came from: the peer, or
+    /// the `ORIGINATOR_ID` the route carries (RFC 4456 §9).
+    #[must_use]
+    pub fn originator(&self) -> u32 {
+        self.attrs
+            .reflection
+            .as_ref()
+            .and_then(|r| r.originator)
+            .map_or(self.from.router_id, RouterId::to_u32)
+    }
+
+    /// How many clusters reflected the route (RFC 4456 §9).
+    #[must_use]
+    pub fn cluster_list_length(&self) -> usize {
+        self.attrs
+            .reflection
+            .as_ref()
+            .map_or(0, |r| r.clusters.len())
+    }
+
     /// The neighboring AS the route came through, for MED comparison
     /// (RFC 4271 §9.1.2.2 c): the leftmost AS in `AS_PATH`, else the
     /// peer's own AS (a route the peer originated).
@@ -218,8 +242,15 @@ pub enum Step {
     /// costs". NOTE(interop): BIRD and FRR fall through likewise when no
     /// IGP metric is known.
     InteriorCost,
-    /// RFC 4271 §9.1.2.2 f): the lowest BGP Identifier.
+    /// RFC 4271 §9.1.2.2 f): the lowest BGP Identifier. RFC 4456 §9: "If a
+    /// route carries the `ORIGINATOR_ID` attribute, then in Step f) the
+    /// `ORIGINATOR_ID` SHOULD be treated as the BGP Identifier of the BGP
+    /// speaker that has advertised the route."
     RouterId,
+    /// RFC 4456 §9, "between Steps f) and g)": the shortest
+    /// `CLUSTER_LIST`, whose length "is zero if a route does not carry the
+    /// `CLUSTER_LIST` attribute".
+    ClusterList,
     /// RFC 4271 §9.1.2.2 g): the lowest peer address.
     PeerAddress,
     /// The lowest Path Identifier. RFC 4271 §9.1.2.2 ends at g), and RFC
@@ -233,7 +264,8 @@ pub enum Step {
 
 /// The steps of route selection, in the order they apply. RFC 4271
 /// §9.1.2.2: "The criteria MUST be applied in the order specified."
-pub const ORDER: [Step; 11] = [
+/// RFC 4456 §9 puts [`Step::ClusterList`] between two of them.
+pub const ORDER: [Step; 12] = [
     Step::Validation,
     Step::PathVerification,
     Step::DegreeOfPreference,
@@ -243,6 +275,7 @@ pub const ORDER: [Step; 11] = [
     Step::External,
     Step::InteriorCost,
     Step::RouterId,
+    Step::ClusterList,
     Step::PeerAddress,
     Step::PathId,
 ];
@@ -297,7 +330,8 @@ impl Step {
             Step::AsPathLength => with.key(|c| Reverse(path_length(c.attrs))),
             Step::Origin => with.key(|c| Reverse(c.attrs.origin)),
             Step::External => with.key(|c| c.from.kind == PeerKind::External),
-            Step::RouterId => with.key(|c| Reverse(c.from.router_id)),
+            Step::RouterId => with.key(|c| Reverse(c.originator())),
+            Step::ClusterList => with.key(|c| Reverse(c.cluster_list_length())),
             Step::PeerAddress => with.key(|c| Reverse(c.from.addr)),
             Step::PathId => with.key(|c| Reverse(c.path_id)),
             Step::Med | Step::InteriorCost => return None,

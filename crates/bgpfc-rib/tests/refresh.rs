@@ -53,6 +53,7 @@ fn info(last: u8, paths: bool, refresh: bool) -> PeerInfo {
         add_path_send: Vec::new(),
         role: None,
         restart: None,
+        reflector: None,
         enhanced_refresh: refresh.then_some(EnhancedRefresh {
             stale_time: STALE,
             peer_graceful_restart: false,
@@ -73,12 +74,14 @@ fn attrs(extra: u8) -> PathAttrs {
         local_pref: None,
         atomic_aggregate: false,
         policy_med: false,
+        policy_next_hop: false,
         aggregator: None,
         communities: Box::default(),
         ext_communities: Box::default(),
         large_communities: Box::default(),
         unknown: Box::default(),
         otc: None,
+        reflection: None,
     }
 }
 

@@ -4,7 +4,8 @@
 //! Implements: RFC 4271 §5.1.2 (`AS_PATH` prepend on external sessions),
 //! §5.1.3 (`NEXT_HOP` to external peers), §5.1.4 (MED is not propagated to
 //! other neighboring ASes), §5.1.5 (`LOCAL_PREF` only to internal peers),
-//! §9.2 (no internal-to-internal redistribution), §9.2 and §4.1 (message
+//! §9.2 (internal-to-internal redistribution only by RFC 4456
+//! reflection, see [`crate::reflection`]), §9.2 and §4.1 (message
 //! size); RFC 1997 (`NO_EXPORT`, `NO_ADVERTISE`); RFC 4360 §6
 //! (non-transitive extended communities stay in the AS); RFC 2545 §3
 //! (IPv6 next hops, never with a link-local address, as bgpfc cannot tell
@@ -35,6 +36,7 @@ use crate::attrs::PathAttrs;
 use crate::decision::DEFAULT_LOCAL_PREF;
 use crate::otc;
 use crate::peer::PeerInfo;
+use crate::reflection;
 
 /// Where a Loc-RIB route came from, for the export rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,11 +45,25 @@ pub struct Source {
     pub peer: IpAddr,
     /// Internal or external.
     pub kind: PeerKind,
+    /// It is a route reflector client of ours (RFC 4456 §6).
+    pub client: bool,
+}
+
+impl Source {
+    /// The routes of the peer `info` describes.
+    #[must_use]
+    pub fn of(info: &PeerInfo) -> Source {
+        Source {
+            peer: info.addr,
+            kind: info.kind,
+            client: info.reflector.is_some_and(|r| r.client),
+        }
+    }
 }
 
 /// Whether a route from `source` may be advertised to `to` at all,
 /// before any policy: the family is negotiated, it is not the source peer,
-/// and it is not internal-to-internal.
+/// and it is not internal-to-internal, unless we reflect it (RFC 4456 §6).
 #[must_use]
 pub fn eligible(family: AddressFamily, source: Source, to: &PeerInfo) -> bool {
     if !to.speaks(family) {
@@ -60,8 +76,10 @@ pub fn eligible(family: AddressFamily, source: Source, to: &PeerInfo) -> bool {
         return false;
     }
     // RFC 4271 §9.2: a route learned from an internal peer is not
-    // redistributed to other internal peers (no route reflection).
-    !(source.kind == PeerKind::Internal && to.kind == PeerKind::Internal)
+    // redistributed to other internal peers, unless RFC 4456 §6 has us
+    // reflect it. §6 reflects a client's route to "the Client peers other
+    // than the originator", which the test above sees to.
+    reflection::redistributes(source, to)
 }
 
 /// The attributes to advertise to `to`, or `None` when the route is not
@@ -150,6 +168,8 @@ pub fn rewrite(
     // The mark has done its work once `sent_med` has read it: whose MED it
     // was is no part of what is sent.
     out.policy_med = false;
+    out.policy_next_hop = false;
+    out.reflection = reflection::send(out.reflection, to);
     match to.kind {
         PeerKind::External => {
             // RFC 4271 §5.1.2 c): prepend our AS. RFC 9774 §5: as a
@@ -272,6 +292,7 @@ pub fn same_rewrite(
         }
         PeerKind::Internal => {
             a.med == b.med
+                && (to.reflector.is_none() || a.reflection == b.reflection)
                 && a.ext_communities == b.ext_communities
                 && a.local_pref.unwrap_or(DEFAULT_LOCAL_PREF)
                     == b.local_pref.unwrap_or(DEFAULT_LOCAL_PREF)

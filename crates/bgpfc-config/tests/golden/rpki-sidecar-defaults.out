@@ -5,6 +5,8 @@ Config {
     local_as: Asn(
         65000,
     ),
+    cluster_id: None,
+    client_to_client: true,
     log_level: Info,
     listen: [
         [::]:179,

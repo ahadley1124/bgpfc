@@ -470,7 +470,7 @@ fn prepare_peer(
     table: &PeerTable,
     restart: &Arc<RestartState>,
 ) -> peer::Peer {
-    let cfg = wiring::peer_config(config.local_as, config.router_id, n);
+    let cfg = wiring::peer_config(config, n);
     bgpfc_log::info!(
         "neighbor configured",
         peer = cfg.addr,

@@ -74,6 +74,7 @@ pub mod pacing;
 pub mod peer;
 #[cfg(feature = "profiling")]
 pub mod profiling;
+pub mod reflection;
 mod refresh;
 mod reimport;
 mod restart;
@@ -96,7 +97,7 @@ use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::role::Role;
 use bgpfc_wire::route_refresh::RouteRefreshMessage;
-use bgpfc_wire::types::{AddressFamily, Asn, PathId};
+use bgpfc_wire::types::{AddressFamily, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 
 pub use attrs::{Interner, PathAttrs};
@@ -104,6 +105,7 @@ pub use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RouteOrigin, RovState, St
 pub use decision::{Candidate, Neighbor, Ranking};
 pub use export::{Batch, Source};
 pub use peer::{EnhancedRefresh, PathLimit, PeerInfo};
+pub use reflection::{Reflection, Reflector};
 pub use refresh::{RefreshIgnored, RefreshReport};
 pub use reimport::Reimport;
 pub use restart::{Deferral, PeerRestart, Restart, Retention, StaleEnd, StalePeer};
@@ -632,6 +634,9 @@ struct Sessions {
 /// What import and export apply to a route.
 struct Context {
     local_as: Asn,
+    /// Our BGP Identifier, which an `ORIGINATOR_ID` may name (RFC 4456
+    /// §8).
+    router_id: Option<RouterId>,
     policies: Arc<Local>,
     interner: Interner,
     /// Where validation states come from (issue #56): [`NullSource`],
@@ -831,6 +836,7 @@ impl Rib {
             s: Sessions {
                 cx: Context {
                     local_as,
+                    router_id: None,
                     policies: Arc::new(Local::new(policies)),
                     interner: Interner::default(),
                     validation: Arc::new(NullSource),
@@ -865,6 +871,13 @@ impl Rib {
     /// the default, applies none.
     pub fn set_jitter_seed(&mut self, seed: u64) {
         self.s.jitter = Jitter::new(seed);
+    }
+
+    /// Our BGP Identifier. A route with it as its `ORIGINATOR_ID` is one
+    /// we brought into the AS, sent back by a route reflector, and is
+    /// ignored (RFC 4456 §8). Until it is set, no route is.
+    pub fn set_router_id(&mut self, id: RouterId) {
+        self.s.cx.router_id = Some(id);
     }
 
     /// Replace the policies, and send the peers in `reexport` (those
@@ -2362,15 +2375,18 @@ impl Sessions {
         to: PeerId,
     ) -> Option<Exported> {
         let best = best?;
-        let from = self.peer(best.peer).neighbor;
-        let source = Source {
-            peer: from.addr,
-            kind: from.kind,
-        };
+        let source = Source::of(&self.peer(best.peer).info);
         let to = &self.peer(to).info;
         // The route is not offered to the policy at all when §9.2 rules
         // it out, so a policy cannot override those.
         if !export::eligible(family, source, to) {
+            return None;
+        }
+        let reflected = reflection::reflected(source, to);
+        // RFC 4456 §8: no route is reflected without an ORIGINATOR_ID. One
+        // kept from a session before we were a reflector (a stale route,
+        // RFC 4724 §4.2) has none yet.
+        if reflected && best.attrs.reflection.is_none() {
             return None;
         }
         let policies = policies.unwrap_or(&*self.cx.policies);
@@ -2386,6 +2402,10 @@ impl Sessions {
                 // preserved unchanged": whatever a policy made of the
                 // route, the attribute is the route's own.
                 a.otc = best.attrs.otc;
+                a.reflection.clone_from(&best.attrs.reflection);
+                if reflected {
+                    reflection::keep(&best.attrs, &mut a);
+                }
                 export::permitted(family, &a, to).then_some(Exported::Changed(a))
             }
         }
@@ -2844,8 +2864,10 @@ enum Refused {
     /// RFC 9234 §5: they are route leaks, with this AS in the Only to
     /// Customer attribute.
     Leak(Asn),
-    /// RFC 4271 §9.1.2, §6.3: an AS loop, or the wrong leftmost AS.
-    AsPath(Arc<PathAttrs>),
+    /// RFC 4271 §9.1.2, §6.3: an AS loop, or the wrong leftmost AS. RFC
+    /// 4456 §8: a route a reflector sent back to where it came from. Routine
+    /// on a network that works, so not reported.
+    Looped(Arc<PathAttrs>),
 }
 
 impl Refused {
@@ -2873,7 +2895,7 @@ impl Refused {
                 first,
             }),
             (Refused::Leak(_), None) => {}
-            (Refused::AsPath(attrs), _) => scratch.released.push(attrs),
+            (Refused::Looped(attrs), _) => scratch.released.push(attrs),
         }
     }
 }
@@ -2899,6 +2921,7 @@ fn admit(
     // kept, as for the checks below: no import policy may make it eligible
     // ("The operator MUST NOT have the ability to modify the procedures").
     otc::receive(info, &mut built).map_err(Refused::Leak)?;
+    reflection::receive(info, &mut built);
     let attrs = cx.interner.intern(built);
     // RFC 4271 §9.1.2: a route whose AS_PATH contains our AS is an AS loop
     // and is excluded from Phase 2. RFC 4271 §6.3 and RFC 7606 §7.2: on an
@@ -2914,8 +2937,11 @@ fn admit(
             .as_path
             .first_asn()
             .is_some_and(|asn| asn == info.remote_as || info.role == Some(Role::RouteServerClient));
-    if attrs.as_path.contains(cx.local_as) || !leftmost_ok {
-        return Err(Refused::AsPath(attrs));
+    if attrs.as_path.contains(cx.local_as)
+        || !leftmost_ok
+        || reflection::looped(cx.router_id, info, &attrs)
+    {
+        return Err(Refused::Looped(attrs));
     }
     Ok(attrs)
 }
@@ -3266,6 +3292,10 @@ fn judge(
             a.otc = attrs.otc;
             // The mark of a MED export policy set (RFC 4271 §5.1.4).
             a.policy_med = false;
+            // Nor does it reach the reflection attributes (RFC 4456 §10),
+            // and the next hop's mark is export policy's too.
+            a.policy_next_hop = false;
+            a.reflection.clone_from(&attrs.reflection);
             interner.intern(a)
         }
         Verdict::Reject => {

@@ -25,10 +25,10 @@ PS is Proposed Standard and DS is Draft Standard.
 
 ## Where bgpfc stands
 
-Of the 154 RFCs below, 25 are `done`, 7 `partial`,
-14 `later`, 47 `no` and 61 `n/a`.
+Of the 154 RFCs below, 26 are `done`, 7 `partial`,
+13 `later`, 47 `no` and 61 `n/a`.
 
-**Done:** 1997, 2918, 4360, 4486, 4760, 5396, 5492, 5668, 6286, 6608, 6793, 6811, 7606, 7607, 7911, 8092, 8212, 8326, 8538, 8654, 8950, 9003, 9072, 9687, 9774.
+**Done:** 1997, 2918, 4360, 4456, 4486, 4760, 5396, 5492, 5668, 6286, 6608, 6793, 6811, 7606, 7607, 7911, 8092, 8212, 8326, 8538, 8654, 8950, 9003, 9072, 9687, 9774.
 
 **Partial, with what is left:**
 
@@ -66,7 +66,7 @@ Of the 154 RFCs below, 25 are `done`, 7 `partial`,
   that through the attribute, so a route learned over a session with no
   Role is the operator's policy to keep from a provider.
 
-**Later** (needs the maintainer's go-ahead): 2385, 4364, 4456, 4659, 4684, 5065, 6514, 7432, 7705, 7947, 8097, 8893, 9494, 10005.
+**Later** (needs the maintainer's go-ahead): 2385, 4364, 4659, 4684, 5065, 6514, 7432, 7705, 7947, 8097, 8893, 9494, 10005.
 
 Not in the list but used by bgpfc: RFC 8210 and RFC 6810 (RTR, which
 `bgpfc-rtr` speaks to fetch VRPs), the Internet-Drafts
@@ -179,7 +179,7 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 |---|---|---|---|---|
 | [1966](https://datatracker.ietf.org/doc/html/rfc1966) | BGP Route Reflection An alternative to full mesh IBGP | Experimental; obsoleted by 4456; updated by 2796 | `n/a` |  |
 | [2796](https://datatracker.ietf.org/doc/html/rfc2796) | BGP Route Reflection - An Alternative to Full Mesh IBGP | PS; obsoleted by 4456 | `n/a` |  |
-| [4456](https://datatracker.ietf.org/doc/html/rfc4456) | BGP Route Reflection: An Alternative to Full Mesh Internal BGP (IBGP) | DS; updated by 7606 | `later` | AGENTS.md §9. |
+| [4456](https://datatracker.ietf.org/doc/html/rfc4456) | BGP Route Reflection: An Alternative to Full Mesh Internal BGP (IBGP) | DS; updated by 7606 | `done` | `route-reflector-client`, `cluster-id`; AGENTS.md §9 step 22. |
 | [9107](https://datatracker.ietf.org/doc/html/rfc9107) | BGP Optimal Route Reflection (BGP ORR) | PS | `no` | Builds on route reflection. |
 | [1965](https://datatracker.ietf.org/doc/html/rfc1965) | Autonomous System Confederations for BGP | Experimental; obsoleted by 3065 | `n/a` |  |
 | [3065](https://datatracker.ietf.org/doc/html/rfc3065) | Autonomous System Confederations for BGP | PS; obsoleted by 5065 | `n/a` |  |

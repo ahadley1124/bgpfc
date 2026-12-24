@@ -94,6 +94,7 @@ fn peers() -> Vec<PeerInfo> {
                 .flatten(),
             restart: None,
             enhanced_refresh: None,
+            reflector: None,
         })
         .collect()
 }

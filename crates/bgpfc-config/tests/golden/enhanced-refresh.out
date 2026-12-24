@@ -5,6 +5,8 @@ Config {
     local_as: Asn(
         65000,
     ),
+    cluster_id: None,
+    client_to_client: true,
     log_level: Info,
     listen: [
         [::]:179,
@@ -132,6 +134,7 @@ Config {
             ),
             role: None,
             graceful_shutdown: Off,
+            client: No,
         },
         Neighbor {
             pos: Pos {
@@ -184,6 +187,7 @@ Config {
             ),
             role: None,
             graceful_shutdown: Off,
+            client: No,
         },
         Neighbor {
             pos: Pos {
@@ -232,6 +236,7 @@ Config {
             enhanced_refresh: None,
             role: None,
             graceful_shutdown: Off,
+            client: No,
         },
         Neighbor {
             pos: Pos {
@@ -284,6 +289,7 @@ Config {
             ),
             role: None,
             graceful_shutdown: Off,
+            client: No,
         },
         Neighbor {
             pos: Pos {
@@ -336,6 +342,7 @@ Config {
             ),
             role: None,
             graceful_shutdown: Off,
+            client: No,
         },
         Neighbor {
             pos: Pos {
@@ -388,6 +395,7 @@ Config {
             ),
             role: None,
             graceful_shutdown: Off,
+            client: No,
         },
     ],
     warnings: [],

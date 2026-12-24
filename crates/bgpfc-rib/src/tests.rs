@@ -14,7 +14,7 @@ use bgpfc_wire::header::HEADER_LEN;
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::role::Role;
-use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
+use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, RouterId};
 use bgpfc_wire::update::{DecodeContext, DecodedUpdate, PeerKind, UpdateMessage};
 
 use crate::attrs::{PathAttrs, announced};
@@ -22,11 +22,13 @@ use crate::decision::{Candidate, Neighbor, ORDER, Step, best};
 use crate::export::{Source, export};
 use crate::nexthop::Hop;
 use crate::peer::PeerInfo;
+use crate::reflection::{Reflection, Reflector};
 use crate::{FibChange, Output, Rib};
 
 mod add_path;
 mod adj_rib_in;
 mod nexthop;
+mod reflection;
 mod refresh;
 mod reimport;
 mod restart;
@@ -95,12 +97,14 @@ pub(crate) fn attrs(path: &[u32], next_hop: &str) -> PathAttrs {
         local_pref: None,
         atomic_aggregate: false,
         policy_med: false,
+        policy_next_hop: false,
         aggregator: None,
         communities: Box::default(),
         ext_communities: Box::default(),
         large_communities: Box::default(),
         unknown: Box::default(),
         otc: None,
+        reflection: None,
     }
 }
 
@@ -135,6 +139,7 @@ pub(crate) fn peer(addr: &str, remote_as: u32, router_id: u32) -> PeerInfo {
         role: None,
         restart: None,
         enhanced_refresh: None,
+        reflector: None,
     }
 }
 
@@ -511,6 +516,12 @@ fn preferred_by(
         // §9.1.2.2 e): no IGP, so no route is ever preferred by it.
         Step::InteriorCost => {}
         Step::RouterId => info.router_id = RouterId::new(if preferred { 1 } else { 9 }).unwrap(),
+        Step::ClusterList => {
+            a.reflection = Some(Box::new(Reflection {
+                originator: None,
+                clusters: vec![ClusterId(1); if preferred { 1 } else { 3 }].into(),
+            }));
+        }
         Step::PeerAddress => info.addr = ip(if preferred { "10.0.0.1" } else { "10.0.0.9" }),
         Step::PathId => *path_id = if preferred { 1 } else { 9 },
     }
@@ -670,10 +681,7 @@ fn export_to_external_peer_prepends_and_rewrites() {
     let mut a = attrs(&[65_001, 3], "10.0.0.1");
     a.med = Some(5);
     a.local_pref = Some(300);
-    let src = Source {
-        peer: from.addr,
-        kind: from.kind,
-    };
+    let src = Source::of(&from);
     let e = export(LOCAL_AS, V4, src, &a, &to).unwrap();
     assert_eq!(
         e.as_path.asns().collect::<Vec<_>>(),
@@ -696,10 +704,7 @@ fn export_to_internal_peer_keeps_attributes_and_sets_local_pref() {
     let to = peer("10.0.0.2", 65_000, 2);
     let mut a = attrs(&[65_001], "10.0.0.1");
     a.med = Some(5);
-    let src = Source {
-        peer: from.addr,
-        kind: from.kind,
-    };
+    let src = Source::of(&from);
     let e = export(LOCAL_AS, V4, src, &a, &to).unwrap();
     assert_eq!(e.as_path, a.as_path);
     assert_eq!(e.next_hop, a.next_hop);
@@ -707,10 +712,7 @@ fn export_to_internal_peer_keeps_attributes_and_sets_local_pref() {
     assert_eq!(e.local_pref, Some(100));
     // Internal to internal: never.
     let ifrom = peer("10.0.0.3", 65_000, 3);
-    let isrc = Source {
-        peer: ifrom.addr,
-        kind: ifrom.kind,
-    };
+    let isrc = Source::of(&ifrom);
     assert!(export(LOCAL_AS, V4, isrc, &a, &to).is_none());
 }
 
@@ -720,10 +722,7 @@ fn non_transitive_extended_communities_stay_in_the_as() {
     let from = peer("10.0.0.1", 65_001, 1);
     let ext = peer("10.0.0.2", 65_002, 2);
     let int = peer("10.0.0.3", 65_000, 3);
-    let src = Source {
-        peer: from.addr,
-        kind: from.kind,
-    };
+    let src = Source::of(&from);
     let mut a = attrs(&[65_001], "10.0.0.1");
     let transitive = ExtendedCommunity::two_octet_as(2, true, 1, 1);
     let local_only = ExtendedCommunity::two_octet_as(2, false, 1, 2);
@@ -740,10 +739,7 @@ fn well_known_communities_limit_export() {
     let from = peer("10.0.0.1", 65_001, 1);
     let ext = peer("10.0.0.2", 65_002, 2);
     let int = peer("10.0.0.3", 65_000, 3);
-    let src = Source {
-        peer: from.addr,
-        kind: from.kind,
-    };
+    let src = Source::of(&from);
     let mut a = attrs(&[65_001], "10.0.0.1");
     a.communities = vec![Community::NO_EXPORT].into();
     a.normalise();
@@ -758,10 +754,7 @@ fn well_known_communities_limit_export() {
 fn ipv6_next_hop_self_and_v4_over_v6_session() {
     let from = peer("2001:db8::1", 65_001, 1);
     let to = peer("2001:db8::2", 65_002, 2);
-    let src = Source {
-        peer: from.addr,
-        kind: from.kind,
-    };
+    let src = Source::of(&from);
     let a = attrs(&[65_001], "2001:db8::1");
     let e = export(LOCAL_AS, V6, src, &a, &to).unwrap();
     assert_eq!(
@@ -783,10 +776,7 @@ fn link_local_next_hops_are_never_passed_on() {
     // the next hop and the peer, which bgpfc cannot tell; §3 lets it go
     // towards an internal peer.
     let from = peer("2001:db8::1", 65_001, 1);
-    let src = Source {
-        peer: from.addr,
-        kind: from.kind,
-    };
+    let src = Source::of(&from);
     let mut a = attrs(&[65_001], "2001:db8::1");
     a.next_hop = v6_next_hop("2001:db8:1::1", "fe80::1");
     let global = NextHop::Ipv6 {
@@ -845,10 +835,7 @@ fn v6_next_hop(global: &str, link_local: &str) -> NextHop {
 #[test]
 fn rfc8950_export_rules() {
     let from = enh(peer("2001:db8::1", 65_001, 1));
-    let src = Source {
-        peer: from.addr,
-        kind: from.kind,
-    };
+    let src = Source::of(&from);
     let ext6_enh = enh(peer("2001:db8::2", 65_002, 2));
     let ext6 = peer("2001:db8::3", 65_003, 3);
     let ext4 = peer("10.0.0.4", 65_004, 4);

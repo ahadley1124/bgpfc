@@ -31,7 +31,7 @@ failure, 2 on a usage error.
 | `show status` | version, local AS, router ID, neighbor counts, FIB mode, the families whose route selection waits for End-of-RIB markers after a restart (see [Graceful Restart](#graceful-restart)), the `rpki` mode with whether validation is off, waiting or active, and the alarms (see [Alarms](#alarms)) |
 | `show neighbors` | one line per configured neighbor: AS, FSM state, time in state, routes received and advertised |
 | `show neighbor ADDR` | the same in detail: the session's `local address` (the connection's, else the configured `local-address`, else `-`), the `ttl` bgpfcd sends the neighbor with (`1` for an external neighbor without `multihop`, the `multihop` value, `255` with `ttl-security`, and then the least TTL taken from it, or `system default`), where its [graceful shutdown](#graceful-shutdown) stands, and until a session comes up the `last error` of a connection, with how long ago it was (a failed connect, or a socket error a connection closed with, such as the `No route to host` of a neighbor TTL 1 does not reach: `docs/config.md`, "Neighbors"); routes received, held and advertised per family next to the family's `maximum-prefix` (received is what the RFC 4271 §6.7 limit counts; held is how many of those are held for their validation state or an unresolvable next hop, see [Validation state](#validation-state) and [Next hops](#next-hops)), the negotiated session (router ID, timers, capabilities (Route Refresh, and Enhanced Route Refresh where both sides advertised it, RFC 7313), families, our BGP Role and the one the neighbor sent (RFC 9234), and the families whose routes may carry an IPv6 next hop under RFC 8950, from the neighbor and to it, and the ADD-PATH families of RFC 7911 negotiated: those the neighbor sends several paths for, and those we send it several for, with how many paths of a prefix each gets), and whether the `restart-limit` left the neighbor Idle (RFC 4486 §4), and, for a neighbor with `graceful-restart yes`, what it advertised and the stale routes kept from it (see [Graceful Restart](#graceful-restart)), and the route refresh the neighbor has begun and not ended (see [Enhanced Route Refresh](#enhanced-route-refresh)) |
-| `show routes [ipv4\|ipv6] [PREFIX] [held]` | the Loc-RIB of a family; with a prefix, every route the Adj-RIBs-In hold for it: the candidates, the chosen one marked `*`, then the held routes, marked `!`: those held for their validation state followed by `held by enforcement`, `held by startup` or `held by policy`, and those whose next hop does not resolve by `next hop unresolvable` (see [Next hops](#next-hops)); with `held`, only the held routes, of the family or of the prefix. Each route has its origin validation state (`rov`), and after `>` the state import policy set (see [Validation state](#validation-state)). `id N` after the neighbor is the Path Identifier it sent the route under (RFC 7911 §3), which tells apart the several paths one neighbor has to a prefix, and `otc ASN` the AS in its Only to Customer attribute (see [Only to Customer](#only-to-customer)); a route kept from a session that ended, or one a route refresh of the neighbor has not sent again yet, ends in `stale` (see [Graceful Restart](#graceful-restart), [Enhanced Route Refresh](#enhanced-route-refresh)) |
+| `show routes [ipv4\|ipv6] [PREFIX] [held]` | the Loc-RIB of a family; with a prefix, every route the Adj-RIBs-In hold for it: the candidates, the chosen one marked `*`, then the held routes, marked `!`: those held for their validation state followed by `held by enforcement`, `held by startup` or `held by policy`, and those whose next hop does not resolve by `next hop unresolvable` (see [Next hops](#next-hops)); with `held`, only the held routes, of the family or of the prefix. Each route has its origin validation state (`rov`), and after `>` the state import policy set (see [Validation state](#validation-state)). `id N` after the neighbor is the Path Identifier it sent the route under (RFC 7911 §3), which tells apart the several paths one neighbor has to a prefix, and `otc ASN` the AS in its Only to Customer attribute (see [Only to Customer](#only-to-customer)); `originator ID` and `clusters ID,ID` are what route reflection says of it (see [Route reflection](#route-reflection)); a route kept from a session that ended, or one a route refresh of the neighbor has not sent again yet, ends in `stale` (see [Graceful Restart](#graceful-restart), [Enhanced Route Refresh](#enhanced-route-refresh)) |
 | `show fib` | FIB mode and every desired route, with its gateway (followed by `onlink` for a gateway on the interface's link that no route covers) and the index of its interface (`oif`, `-` when unknown), `installed` when the FIB has it through that gateway and interface or `pending`, and every installed route not desired as `stale`, in prefix order |
 | `show nexthops` | every next hop the routes use, whether it resolves in the kernel's routing table, the gateway and interface the routes through it are installed with, the kernel route it resolves through, and how many routes use it; then how many routes the copy of the kernel's table holds (see [Next hops](#next-hops)) |
 | `show rpki` | the `rpki` mode and enforcement, whether validation is off, waiting for its first data or active, Routinator's state with `mode sidecar`, the cache list with the cache in use, and where the RTR client stands with it (see [RPKI](#rpki)) |
@@ -104,7 +104,7 @@ Example objects:
  "rpki":{"mode":"sidecar","validation":"active"},"alarms":["rpki-sidecar-failed"]}
 
 [{"address":"198.51.100.1","remote_as":64511,"state":"Established","since_seconds":120,
-  "local_address":"198.51.100.2","ttl":1,"min_ttl":null,
+  "local_address":"198.51.100.2","ttl":1,"min_ttl":null,"route_reflector":null,
   "graceful_shutdown":null,"closes_in_seconds":null,
   "last_error":null,"last_error_seconds_ago":null,
   "admin_down":false,"restart_limit_reached":false,"updates_in":4,"updates_out":2,
@@ -124,10 +124,12 @@ Example objects:
 
 [{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","local_pref":100,"med":null,
   "otc":64511,"peer":"198.51.100.1","path_id":7,"best":true,"rov":"valid","rov_set":null,"aspa":"unknown","held":null,
-  "stale":false,"as_path":[64511],"communities":[],"large_communities":[]},
+  "stale":false,"as_path":[64511],"communities":[],"large_communities":[],
+  "originator_id":null,"cluster_list":[]},
  {"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","local_pref":null,"med":null,
   "otc":null,"peer":"198.51.100.2","best":false,"rov":"invalid","rov_set":null,"aspa":"disabled","held":"enforcement",
-  "stale":false,"as_path":[64497],"communities":[],"large_communities":[]}]
+  "stale":false,"as_path":[64497],"communities":[],"large_communities":[],
+  "originator_id":"198.51.100.9","cluster_list":["198.51.100.2"]}]
 
 {"mode":"install","routes":[{"prefix":"192.0.2.0/24","gateway":"198.51.100.1","oif":3,"installed":true}]}
 
@@ -712,6 +714,23 @@ rest; at `debug` each has a line of its own (`rib: next hop changed`,
 with its `gateway`, `oif`, `interface`, the kernel route it resolves
 `through`, and its `routes`). The routes it moves show in the FIB
 thread's `fib: changes` lines, never a line a route at info.
+## Route reflection
+
+A route's `originator_id` member (an `originator ID` suffix on its line) is
+its ORIGINATOR_ID (RFC 4456 §8), the BGP Identifier of the router that
+brought it into the AS, or `null`; its `cluster_list` member (`clusters
+ID,ID`) is its CLUSTER_LIST, the last cluster first, or empty. They are as
+the RIB holds the route: as received, and on a route reflector with the
+neighbor's own identifier where a route from an internal neighbor came
+without one. The cluster of this router, which a reflected route is sent
+with, is not shown. A route ignored because it has been here before (§8) is
+not in the RIB and in no list.
+
+A neighbor's `route_reflector` member (`route-reflector client` or
+`route-reflector non-client` in `show neighbor`) is what the neighbor is to
+this router as a reflector, or `null` (no line) for an external neighbor
+and where this router is none (`docs/config.md`, "Route reflection").
+
 ## Only to Customer
 
 A neighbor with a `role` (`docs/config.md`, "BGP Roles") takes part in the

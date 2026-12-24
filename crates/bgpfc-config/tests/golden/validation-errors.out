@@ -70,3 +70,6 @@ validation-errors.conf:38:1: neighbor 192.0.2.24: `ttl-security` and `multihop` 
 validation-errors.conf:39:1: neighbor 192.0.2.25: `graceful-shutdown yes` needs an external session, but remote-as 65000 is our own AS (RFC 8326 §4)
   neighbor 192.0.2.25 { remote-as 65000; import A; export A; graceful-shutdown yes; }
   ^
+validation-errors.conf:40:1: neighbor 192.0.2.26: `route-reflector-client yes` needs an internal session, but remote-as 65001 is not our own AS (RFC 4456 §6)
+  neighbor 192.0.2.26 { remote-as 65001; import A; export A; route-reflector-client yes; }
+  ^

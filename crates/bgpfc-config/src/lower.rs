@@ -31,10 +31,10 @@ use bgpfc_rpki::{AspaMode, Enforcement, RovState, Startup};
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::role::{LocalRole, Role};
-use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RestartTime, RouterId};
+use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, RouterId};
 
 use crate::ast::{
-    Action, AddPathSend, CommunityOp, Config, Control, DEFAULT_REFRESH_STALE_TIME,
+    Action, AddPathSend, Client, CommunityOp, Config, Control, DEFAULT_REFRESH_STALE_TIME,
     DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME, EnhancedRefresh, Fib, FibMode,
     GracefulRestart, GracefulShutdown, Http, Match, Neighbor, Policy, PrefixEntry, PrefixList,
     Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar, SendHoldTime, SetAction, Term,
@@ -226,6 +226,8 @@ impl Lowerer {
     fn file(&mut self, statements: &[Statement]) -> Option<Config> {
         let mut router_id = Once::new("router-id");
         let mut local_as = Once::new("local-as");
+        let mut cluster_id = Once::new("cluster-id");
+        let mut client_to_client = Once::new("client-to-client-reflection");
         let mut log_level = Once::new("log");
         let mut fib = Once::new("fib");
         let mut control = Once::new("control");
@@ -238,20 +240,20 @@ impl Lowerer {
         for s in statements {
             match s.keyword.as_str() {
                 "router-id" => {
-                    let v = self.arg(s).and_then(|a| {
-                        let ip: std::net::Ipv4Addr = self.parse(a, "an IPv4 address")?;
-                        // RFC 4271 §4.2, §6.2: the BGP Identifier is non-zero.
-                        let r = RouterId::new(u32::from(ip));
-                        if r.is_none() {
-                            self.err(a.pos, "router-id must not be 0.0.0.0");
-                        }
-                        r
-                    });
+                    let v = self.router_id(s);
                     router_id.set(self, s.pos, v);
                 }
                 "local-as" => {
                     let v = self.arg(s).and_then(|a| self.speaker_asn(a));
                     local_as.set(self, s.pos, v);
+                }
+                "cluster-id" => {
+                    let v = self.cluster_id(s);
+                    cluster_id.set(self, s.pos, v);
+                }
+                "client-to-client-reflection" => {
+                    let v = self.yes_no(s);
+                    client_to_client.set(self, s.pos, v);
                 }
                 "log" => {
                     let v = self.log(s);
@@ -271,11 +273,7 @@ impl Lowerer {
                     rpki.set(self, s.pos, v);
                 }
                 "netns" => {
-                    let v = self.arg(s).and_then(|a| {
-                        crate::netns_path(&a.value)
-                            .map_err(|e| self.err(a.pos, format!("`netns` {e}")))
-                            .ok()
-                    });
+                    let v = self.netns(s);
                     netns.set(self, s.pos, v);
                 }
                 "prefix-list" => {
@@ -313,6 +311,8 @@ impl Lowerer {
         Some(Config {
             router_id: router_id.value?,
             local_as: local_as.value?,
+            cluster_id: cluster_id.value,
+            client_to_client: client_to_client.value.unwrap_or(true),
             log_level: log_level.value.unwrap_or(bgpfc_log::Level::Info),
             listen,
             fib: fib.value.unwrap_or_default(),
@@ -324,6 +324,31 @@ impl Lowerer {
             neighbors,
             warnings: std::mem::take(&mut self.warnings),
         })
+    }
+
+    fn netns(&mut self, s: &Statement) -> Option<std::path::PathBuf> {
+        let a = self.arg(s)?;
+        crate::netns_path(&a.value)
+            .map_err(|e| self.err(a.pos, format!("`netns` {e}")))
+            .ok()
+    }
+
+    /// `router-id` and `cluster-id`: four octets written as an IPv4
+    /// address, not all zero (RFC 4271 §4.2, §6.2).
+    fn router_id(&mut self, s: &Statement) -> Option<RouterId> {
+        let a = self.arg(s)?;
+        let ip: std::net::Ipv4Addr = self.parse(a, "an IPv4 address")?;
+        let id = RouterId::new(u32::from(ip));
+        if id.is_none() {
+            self.err(a.pos, format!("{} must not be 0.0.0.0", s.keyword));
+        }
+        id
+    }
+
+    /// `cluster-id`: "a 4-byte `CLUSTER_ID`" (RFC 4456 §7), by default a BGP
+    /// Identifier and held to the same form.
+    fn cluster_id(&mut self, s: &Statement) -> Option<ClusterId> {
+        self.router_id(s).map(ClusterId::from)
     }
 
     fn log(&mut self, s: &Statement) -> Option<bgpfc_log::Level> {
@@ -1209,6 +1234,20 @@ impl Lowerer {
         args.iter().map(|a| self.parse(a, what)).collect()
     }
 
+    /// `set next-hop self [all]`.
+    fn next_hop(&mut self, kind: &Arg, rest: &[Arg]) -> Option<SetAction> {
+        let words: Vec<_> = rest.iter().map(|a| a.value.as_str()).collect();
+        match words[..] {
+            ["self"] => Some(SetAction::NextHopSelf { all: false }),
+            ["self", "all"] => Some(SetAction::NextHopSelf { all: true }),
+            _ => {
+                let pos = rest.first().map_or(kind.pos, |a| a.pos);
+                self.err(pos, "only `set next-hop self [all]` is supported");
+                None
+            }
+        }
+    }
+
     fn set_action(&mut self, s: &Statement) -> Option<SetAction> {
         if s.block.is_some() {
             self.err(s.pos, "`set` does not take a block");
@@ -1273,15 +1312,7 @@ impl Lowerer {
                     .collect::<Option<Vec<_>>>()
                     .map(SetAction::AsPathPrepend)
             }
-            "next-hop" => {
-                let a = one(self)?;
-                if a.value == "self" {
-                    Some(SetAction::NextHopSelf)
-                } else {
-                    self.err(a.pos, "only `set next-hop self` is supported");
-                    None
-                }
-            }
+            "next-hop" => self.next_hop(kind, rest),
             "rpki" => {
                 // RFC 6811 §3: policy sets the validation state. `disabled`
                 // says that no lookup was made, which is not policy's to
@@ -1826,6 +1857,7 @@ struct NeighborBuilder {
     multihop: Once<NonZeroU8>,
     ttl_security: Once<NonZeroU8>,
     graceful_shutdown: Once<bool>,
+    client: Once<bool>,
     local_address: Once<IpAddr>,
     /// `add-path receive FAMILY yes|no`, each family once, whichever way.
     add_path_receive: Vec<(AddressFamily, bool)>,
@@ -1872,6 +1904,7 @@ impl NeighborBuilder {
             multihop: Once::new("multihop"),
             ttl_security: Once::new("ttl-security"),
             graceful_shutdown: Once::new("graceful-shutdown"),
+            client: Once::new("route-reflector-client"),
             local_address: Once::new("local-address"),
             add_path_receive: Vec::new(),
             add_path_send: Vec::new(),
@@ -1966,6 +1999,10 @@ impl NeighborBuilder {
             "graceful-shutdown" => {
                 let v = l.yes_no(t);
                 self.graceful_shutdown.set(l, t.pos, v);
+            }
+            "route-reflector-client" => {
+                let v = l.yes_no(t);
+                self.client.set(l, t.pos, v);
             }
             "ttl-security" => {
                 // RFC 5082 §3: directly connected unless said otherwise.
@@ -2334,6 +2371,11 @@ impl NeighborBuilder {
                 GracefulShutdown::On
             } else {
                 GracefulShutdown::Off
+            },
+            client: if self.client.value.unwrap_or(false) {
+                Client::Yes
+            } else {
+                Client::No
             },
         })
     }
