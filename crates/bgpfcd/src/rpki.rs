@@ -1651,6 +1651,7 @@ mod tests {
         tx.send(RibMsg::PeerDown {
             peer: "192.0.2.2".parse().unwrap(),
             retain: None,
+            why: bgpfc_bmp::Down::RemoteClosed,
         })
         .unwrap();
         let mut rpki = Rpki::start(&cfg.rpki, cfg.router_id, tx).unwrap();
@@ -2300,6 +2301,7 @@ mod tests {
             listeners: Vec::new(),
             drains: crate::drain::Drains::default(),
             mrt: crate::mrt::Mrt::start(cfg_id, rib_tx.clone()).unwrap(),
+            bmp: crate::bmp::Bmp::new(rib_tx.clone()),
             rib_tx,
             fib_tx,
             rpki,

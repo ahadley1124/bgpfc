@@ -32,7 +32,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId};
 use bgpfc_wire::update::{AddPathFamilies, EncodeContext, PathIds, PeerKind, UpdateMessage};
 
-use crate::attrs::PathAttrs;
+use crate::attrs::{PathAttrs, add_paths};
 use crate::decision::DEFAULT_LOCAL_PREF;
 use crate::otc;
 use crate::peer::PeerInfo;
@@ -405,15 +405,58 @@ impl Batch {
             // RFC 8950 §4; export already keeps such routes from a peer
             // without it, and the encoder refuses them as well.
             extended_next_hop: to.extended_next_hop.contains(&AddressFamily::IPV4_UNICAST),
-            add_path: if with_ids {
-                AddPathFamilies::of(&[family])
-            } else {
-                AddPathFamilies::NONE
-            },
+            add_path: add_path(family, with_ids),
         };
+        let max = to.max_message_len();
+        self.encode_with(
+            family,
+            ctx,
+            (max, max),
+            |attrs| rewrite(local_as, family, attrs, to),
+            PathAttrs::to_update,
+        )
+    }
+
+    /// Encode as framed UPDATE messages that say what the routes are,
+    /// without the session rewrite: with four-octet AS numbers, and with
+    /// Path Identifiers if the batch has them. No longer than 4096 octets,
+    /// but for attributes that take more.
+    ///
+    /// # Errors
+    /// [`EncodeError`] if an attribute set cannot be encoded at all.
+    pub fn describe(&self, family: AddressFamily) -> Result<Vec<Vec<u8>>, EncodeError> {
+        let with_ids = !(self.withdraw_ids.is_empty() && self.announce_ids.is_empty());
+        let ctx = EncodeContext {
+            four_octet_as: true,
+            extended_next_hop: true,
+            add_path: add_path(family, with_ids),
+        };
+        // RFC 4271 §4.1, and RFC 8654 §4 for the rest.
+        self.encode_with(
+            family,
+            ctx,
+            (4096, 65_535),
+            PathAttrs::clone,
+            PathAttrs::describe,
+        )
+    }
+
+    /// Encode as framed UPDATE messages as `ctx` says, each no longer than
+    /// the first of `max`, or than the second where attributes leave no
+    /// room in the first. Each set goes through `prepare` once, for all its
+    /// prefixes, and `build` puts it in a message.
+    fn encode_with(
+        &self,
+        family: AddressFamily,
+        ctx: EncodeContext,
+        max: (usize, usize),
+        prepare: impl Fn(&PathAttrs) -> PathAttrs,
+        build: impl Fn(&PathAttrs, AddressFamily, Vec<Prefix>) -> UpdateMessage,
+    ) -> Result<Vec<Vec<u8>>, EncodeError> {
+        let with_ids = ctx.add_path.contains(family);
         // RFC 7911 §3: four octets more per prefix.
         let extra = if with_ids { PATH_ID_OCTETS } else { 0 };
-        let max_body = to.max_message_len() - HEADER_LEN;
+        let (max_body, largest) = (max.0 - HEADER_LEN, max.1 - HEADER_LEN);
         let mut out = Vec::new();
         for range in chunks(&self.withdraw, max_body - WITHDRAW_OVERHEAD, extra) {
             let withdrawn = self.withdraw[range.clone()].to_vec();
@@ -450,16 +493,19 @@ impl Batch {
             out.push(frame(MessageType::Update, &m.encode(&ctx)?)?);
         }
         for (n, (attrs, prefixes)) in self.announce.iter().enumerate() {
-            let attrs = rewrite(local_as, family, attrs, to);
             // Size the attributes once, then fill each message with as
             // many prefixes as fit.
-            let empty = attrs.to_update(family, Vec::new()).encode(&ctx)?;
-            let room = max_body
-                .checked_sub(empty.len() + ANNOUNCE_OVERHEAD)
+            let attrs = prepare(attrs);
+            let empty = build(&attrs, family, Vec::new()).encode(&ctx)?;
+            let room = [max_body, largest]
+                .into_iter()
+                .filter_map(|max| max.checked_sub(empty.len() + ANNOUNCE_OVERHEAD))
+                // An IPv6 prefix with a Path Identifier.
+                .find(|room| *room >= PATH_ID_OCTETS + 17)
                 .ok_or(EncodeError::TooLong {
                     what: "path attributes",
                     len: empty.len(),
-                    max: max_body,
+                    max: largest,
                 })?;
             for range in chunks(prefixes, room, extra) {
                 let chunk = prefixes[range.clone()].to_vec();
@@ -469,14 +515,23 @@ impl Batch {
                         .get(n)
                         .and_then(|v| v.get(range))
                         .ok_or(EncodeError::PathIdsMissing(family))?;
-                    attrs.to_update_paths(family, chunk, ids.to_vec())
+                    add_paths(build(&attrs, family, chunk), ids.to_vec())
                 } else {
-                    attrs.to_update(family, chunk)
+                    build(&attrs, family, chunk)
                 };
                 out.push(frame(MessageType::Update, &m.encode(&ctx)?)?);
             }
         }
         Ok(out)
+    }
+}
+
+/// The families with Path Identifiers: `family` if `with_ids`, or none.
+fn add_path(family: AddressFamily, with_ids: bool) -> AddPathFamilies {
+    if with_ids {
+        AddPathFamilies::of(&[family])
+    } else {
+        AddPathFamilies::NONE
     }
 }
 

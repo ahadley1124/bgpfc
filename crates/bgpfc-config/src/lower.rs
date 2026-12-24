@@ -23,6 +23,7 @@
 
 mod auth;
 mod bfd;
+mod bmp;
 mod mrt;
 
 use std::net::{IpAddr, SocketAddr};
@@ -304,6 +305,7 @@ impl Lowerer {
         let mut control = Once::new("control");
         let mut rpki = Once::new("rpki");
         let mut mrt = Once::new("mrt");
+        let mut bmp_stations = Vec::new();
         let mut netns = Once::new("netns");
         let mut listen = Vec::new();
         let mut prefix_lists: Vec<PrefixList> = Vec::new();
@@ -345,6 +347,7 @@ impl Lowerer {
                     let v = self.mrt(s);
                     mrt.set(self, s.pos, v);
                 }
+                "bmp-station" => self.bmp_station(s, &mut bmp_stations),
                 "netns" => {
                     let v = self.netns(s);
                     netns.set(self, s.pos, v);
@@ -378,6 +381,7 @@ impl Lowerer {
             control: control.value.unwrap_or_default(),
             rpki: rpki.value.unwrap_or_else(Rpki::implicit),
             mrt: mrt.value.unwrap_or_default(),
+            bmp_stations,
             netns: netns.value,
             prefix_lists,
             policies,

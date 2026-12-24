@@ -563,6 +563,57 @@ tests are in `tests.rs`, and "interop mrt" is `interop/tests/mrt.rs`, where
 | 8050 3 | Messages with Path Identifiers have subtypes of their own | info | done (an UPDATE with NLRI of a family that has them) | mrt/write.rs `message` | mrt tests `the_subtype_says_whether_there_are_path_identifiers`, interop mrt `bgpdump_reads_what_was_received` |
 | 8050 4.1 | RIB entries with the Path Identifier after the Originated Time | info | done (a destination with routes of both kinds has a record of each) | mrt/write.rs `ribs` | mrt tests `routes_with_and_without_path_identifiers_have_records_of_their_own`, interop mrt `bgpdump_reads_what_was_received` |
 
+## RFC 7854 / 8671 / 9069 / 9736 — BGP Monitoring Protocol
+
+Sent to each `bmp-station`. "bmp" below is `bgpfc-bmp` ("bmp tests" are its
+`tests.rs`), "feed" is `bgpfcd/bmp/feed.rs` ("feed tests" are
+`bgpfcd/bmp/feed/tests.rs`), "station tests" are `bgpfcd/bmp/tests.rs`, and
+"interop bmp" is `interop/tests/bmp.rs`, where pmacct's `pmbmpd` is the
+station.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 7854 3.2 | What the station sends is discarded | MAY | done | bgpfcd/bmp.rs `Link::look` | station tests `a_session_begins_and_ends_as_it_must` |
+| 7854 3.2 | Retries back off, from 30 s to 720 s | MUST | done | bgpfcd/bmp.rs `backoff` | station tests `the_backoff_doubles` |
+| 7854 3.2 | The passive side restricts addresses, connections and their rate | MAY / SHOULD / MUST | n/a (bgpfcd always connects) | | |
+| 7854 3.3, 4.3 | An Initiation message first, with sysDescr and sysName | MUST | done (the program, its version and the system; the host's name) | bgpfcd/bmp.rs `Station::session`, bmp/write.rs `initiation` | station tests `a_session_begins_and_ends_as_it_must`, interop bmp `pmbmpd_follows_the_sessions_and_the_routes` |
+| 7854 3.3 | Then a Peer Up for each peer that is Established | info | done | feed `Feed::subscribe` | feed tests `a_station_gets_the_views_it_asked_for` |
+| 7854 3.3, 5 | An End-of-RIB marker after the table of each peer | MUST | done (for each view and family) | feed `Feed::page` | feed tests `a_station_gets_the_views_it_asked_for` |
+| 7854 3.3 | Statistics Reports periodically | MAY | done (`statistics-interval`) | feed `Feed::statistics` | feed tests `statistics_are_those_of_the_rib`, interop bmp `pmbmpd_follows_the_sessions_and_the_routes` |
+| 7854 3.3, 4.5 | A Termination message before the end, with its reason, and nothing after it | RECOMMENDED / REQUIRED / MUST | done (but where a message was cut short, which it could not follow) | bgpfcd/bmp.rs `Station::serve` | station tests `a_session_begins_and_ends_as_it_must`, `a_stop_says_goodbye` |
+| 7854 4.1 | Version 0 is not sent | MUST NOT | done (3) | bmp/write.rs | bmp tests |
+| 7854 4.2 | Where `AS_PATH` is reformatted to four octets, no `AS4_PATH` or `AS4_AGGREGATOR` | SHOULD NOT | done (the A flag is set for what a two-octet neighbor was sent, which is passed on as it was) | feed `Feed::received`, `Feed::sent_update` | feed tests `the_dump_and_the_changes_give_the_tables_as_they_are` |
+| 7854 4.2 | Reserved flags are 0 | MUST | done | bmp/write.rs | bmp tests |
+| 7854 4.4 | Strings keep their order | MUST | done | bmp/write.rs, bmp/read.rs | bmp tests |
+| 7854 4.7, 6 | Route Mirroring | NOT RECOMMENDED | n/a (not offered) | | |
+| 7854 4.8 | A Statistics Report has at least one statistic | MUST | done | feed `Feed::statistics` | feed tests `statistics_are_those_of_the_rib` |
+| 7854 4.8 | Unknown statistics, messages and data are ignored on receipt | MUST | n/a (a station's rule) | | |
+| 7854 4.9 | Peer Down with its reason; the withdrawals it implies may be left out | MAY | done (left out) | bgpfcd/peer.rs `ended_by`, `down_reason`, feed `Feed::session_down` | feed tests `the_dump_and_the_changes_give_the_tables_as_they_are`, interop bmp `pmbmpd_follows_the_sessions_and_the_routes` |
+| 7854 4.10 | Peer Up with the addresses, the ports and both OPENs as they were | info | done | bgpfcd/peer.rs `session_up`, `keep_open` | interop bmp `pmbmpd_follows_the_sessions_and_the_routes` |
+| 7854 5 | The L flag is clear before policy and set after it | MUST | done | bmp/write.rs `route_monitoring` | bmp tests, interop bmp `pmbmpd_follows_the_sessions_and_the_routes` |
+| 7854 5 | The time a route came, or 0 where that is not known | MAY / MUST | done (0 in the tables; the changes have the time they were handled) | feed `Feed::page`, `Feed::update` | bmp tests |
+| 7854 5 | A withdrawal goes out in each view the route was announced in | MUST | done | feed `Feed::changes`, `Feed::received` | feed tests `routes_before_policy_are_those_the_neighbor_sent` |
+| 7854 5 | Routes may be grouped into one UPDATE | MAY | done (those of one input with equal attributes) | feed `Feed::changes` | |
+| 7854 8.2 | Locally sourced routes are sent from the router's own address | RECOMMENDED | n/a (none are; see RFC 9069) | | |
+| 7854 11 | The stations are configured by hand | SHOULD | done | config/lower/bmp.rs | config golden `bmp.conf` |
+| 7854 11, 8671 8, 9069 7 | Sessions only with trusted stations | SHOULD | done (configured by address; docs/config.md warns that the transport is not protected) | config/lower/bmp.rs | config golden `bmp.conf` |
+| 8671 4 | Reserved flags are 0 | MUST | done | bmp/write.rs | bmp tests |
+| 8671 5.1 | The Adj-RIB-Out after policy is what the peer was sent, with the L flag set | MUST | done (the very messages; the table is encoded as they are) | feed `Tee`, `Feed::sent_update` | feed tests `the_dump_and_the_changes_give_the_tables_as_they_are`, interop bmp `pmbmpd_follows_the_sessions_and_the_routes` |
+| 8671 5.2 | The Adj-RIB-Out before policy, with the L flag clear | MUST | n/a (not offered: the RIB does not keep it) | | |
+| 8671 6.1 | The O flag tells Adj-RIB-Out from Adj-RIB-In | MUST | done | bmp/write.rs `route_monitoring` | bmp tests, interop bmp `pmbmpd_follows_the_sessions_and_the_routes` |
+| 8671 6.2 | Statistics have the O flag clear | MUST | done | bmp/write.rs `statistics` | bmp tests |
+| 8671 6.3.1 | Admin Label | OPTIONAL | n/a (none sent) | | |
+| 8671 7, 9069 6.1.3 | A change of what is monitored restarts the peers | MUST | done (the whole BMP session) | bgpfcd/bmp.rs `Bmp::configure` | station tests `a_session_begins_and_ends_as_it_must`, interop bmp `pmbmpd_follows_the_sessions_and_the_routes` |
+| 9069 4.2 | Locally sourced routes have the Loc-RIB peer type | MUST | n/a (bgpfcd originates none) | | |
+| 9069 4.2, 6.1.2 | The F flag where the Loc-RIB is filtered | MUST | n/a (it is sent whole) | | |
+| 9069 5.1 | The per-peer header of the Loc-RIB: type 3, address 0, our AS and BGP Identifier | MUST | done | bmp/write.rs | bmp tests, feed tests `the_loc_rib_comes_up_with_an_open_of_our_own` |
+| 9069 5.2 | A fabricated OPEN with the 4-octet AS and the capabilities the routes need, no other | MUST | done (both families and an IPv6 next hop for IPv4 routes) | feed `open_of` | feed tests `the_loc_rib_comes_up_with_an_open_of_our_own` |
+| 9069 5.2.1 | The table name, `global` | MUST | done | bmp/write.rs `loc_rib_up` | feed tests `the_loc_rib_comes_up_with_an_open_of_our_own` |
+| 9069 5.3 | Peer Down of the Loc-RIB has reason 6 and the table name | MUST | done (bgpfcd has no occasion to send one: the Loc-RIB is there as long as it is) | bmp/write.rs `loc_rib_down` | bmp tests |
+| 9069 5.4.1 | Four-octet AS numbers | MUST | done | feed `Feed::changes` | feed tests `the_dump_and_the_changes_give_the_tables_as_they_are` |
+| 9069 5.4.2 | State compression and throttling | SHOULD | partial (one message for what an input changed; none for changes that follow each other) | feed `Feed::changes` | |
+| 9736 3 | Peer Up Information TLVs have a namespace of their own | info | done (type 3, the table name, is the only one sent) | bmp/write.rs `loc_rib_up` | bmp tests |
+
 ## RFC 8212 — Default External BGP route propagation without policies
 
 | RFC § | Requirement (short) | Level | Status | Code | Test |

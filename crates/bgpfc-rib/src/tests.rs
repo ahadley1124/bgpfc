@@ -27,6 +27,7 @@ use crate::{FibChange, Hops, Output, Rib};
 
 mod add_path;
 mod adj_rib_in;
+mod monitor;
 mod multipath;
 mod nexthop;
 mod reflection;

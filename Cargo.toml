@@ -22,6 +22,7 @@ bgpfc-control = { path = "crates/bgpfc-control" }
 bgpfc-fib = { path = "crates/bgpfc-fib" }
 bgpfc-fsm = { path = "crates/bgpfc-fsm" }
 bgpfc-log = { path = "crates/bgpfc-log" }
+bgpfc-bmp = { path = "crates/bgpfc-bmp" }
 bgpfc-mrt = { path = "crates/bgpfc-mrt" }
 bgpfc-policy = { path = "crates/bgpfc-policy" }
 bgpfc-prof = { path = "crates/bgpfc-prof" }

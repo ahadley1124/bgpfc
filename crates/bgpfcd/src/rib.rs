@@ -65,6 +65,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::PeerKind;
 
+use crate::bmp::Feed;
 use crate::coordinator::PeerTable;
 use crate::messages::{
     AdjRibsInRoute, FibMsg, Intervals, NeighborSettings, NextHopsReport, PAGE, PeerInput, Recorded,
@@ -83,11 +84,14 @@ pub(crate) fn spawn(
     peers: PeerTable,
     fib: SyncSender<FibMsg>,
     restart: Arc<RestartState>,
+    feed: Feed,
 ) {
     thread::Builder::new()
         .name("rib".to_owned())
         .spawn(move || {
-            crate::vital::run("rib", || run(rib, settings, &rx, &peers, &fib, &restart));
+            crate::vital::run("rib", || {
+                run(rib, settings, feed, &rx, &peers, &fib, &restart);
+            });
         })
         .expect("spawning the rib thread");
 }
@@ -95,6 +99,7 @@ pub(crate) fn spawn(
 fn run(
     mut rib: Rib,
     mut settings: RibSettings,
+    mut feed: Feed,
     rx: &Receiver<RibMsg>,
     peers: &PeerTable,
     fib: &SyncSender<FibMsg>,
@@ -123,20 +128,26 @@ fn run(
         #[cfg(feature = "profiling")]
         let seen = msg.as_ref().map(|m| loads.before(m));
         if let Some(msg) = msg {
-            handle(
-                &mut rib,
-                &mut settings,
-                &mut transitions,
-                msg,
-                now,
-                fib,
-                &mut out,
-            );
+            feed.before(&rib, &msg);
+            if let RibMsg::Bmp(request) = msg {
+                feed.request(&mut rib, request);
+            } else {
+                handle(
+                    &mut rib,
+                    &mut settings,
+                    &mut transitions,
+                    msg,
+                    now,
+                    fib,
+                    &mut feed.tee(&mut out),
+                );
+            }
         }
         // RFC 4271 §9.2.1.1: release what is due. After a message too, so
         // that a busy channel cannot starve the deadlines.
-        rib.flush(now, &mut out);
+        rib.flush(now, &mut feed.tee(&mut out));
         out.flush();
+        feed.after(&mut rib);
         selection_done(&rib, &mut out, restart);
         #[cfg(feature = "profiling")]
         if let Some(seen) = seen {
@@ -182,6 +193,7 @@ fn handle(
             local_addr,
             session,
             settings: neighbor,
+            transport: _,
         } => {
             let info = session_up(
                 settings,
@@ -219,7 +231,11 @@ fn handle(
             bgpfc_log::info!("rib: route refresh ends", peer = peer, family = family);
             rib.refresh_end(peer, family, now, out);
         }
-        RibMsg::PeerDown { peer, retain } => peer_down(rib, peer, retain.as_ref(), now, out),
+        RibMsg::PeerDown { peer, retain, .. } => {
+            peer_down(rib, peer, retain.as_ref(), now, out);
+        }
+        // `run` hands these to the feed.
+        RibMsg::Bmp(_) => {}
         RibMsg::Query(q, reply) => {
             let _ = reply.send(answer(rib, transitions, &q));
         }
@@ -246,16 +262,12 @@ fn handle(
         }
         RibMsg::Resend { peer } => resend(rib, peer, now, out),
         RibMsg::Validation(change) => {
-            bgpfc_log::debug!(
-                "rib: validation change",
-                affected = describe_affected(&change.affected)
-            );
             let mut out = Recording {
                 transitions,
                 out,
                 when: now,
             };
-            rib.validation_changed(change, now, &mut out);
+            validation_changed(rib, change, now, &mut out);
         }
         RibMsg::SetEnforcement(mode) => {
             bgpfc_log::debug!("rib: rpki enforcement", mode = mode);
@@ -277,6 +289,20 @@ fn handle(
         // After the changes of the table it follows, which went first.
         RibMsg::VerifyFib => verify_fib(fib),
     }
+}
+
+/// Judge the routes a change of the validation source affects again.
+fn validation_changed(
+    rib: &mut Rib,
+    change: bgpfc_rpki::ValidationChange,
+    now: Instant,
+    out: &mut impl Sink,
+) {
+    bgpfc_log::debug!(
+        "rib: validation change",
+        affected = describe_affected(&change.affected)
+    );
+    rib.validation_changed(change, now, out);
 }
 
 /// Use as many routes to a destination as a reload says.
@@ -1660,6 +1686,7 @@ mod tests {
             local_addr: ip("192.0.2.254"),
             session: session(peer_as, kind),
             settings: NeighborSettings::default(),
+            transport: Box::new(crate::bmp::transport()),
         }
     }
 
@@ -1895,6 +1922,7 @@ mod tests {
                 local_addr: ip("192.0.2.254"),
                 session: s,
                 settings: NeighborSettings::default(),
+                transport: Box::new(crate::bmp::transport()),
             };
             handle(&mut rib, &mut settings, msg, now);
         }
@@ -2537,6 +2565,7 @@ mod tests {
         let down = || RibMsg::PeerDown {
             peer: ip("192.0.2.1"),
             retain: None,
+            why: bgpfc_bmp::Down::RemoteClosed,
         };
         tx.send(down()).unwrap();
         assert!(matches!(next(&rx, None), Ok(Some(RibMsg::PeerDown { .. }))));
@@ -2608,6 +2637,7 @@ mod tests {
                 stale_time: Some(Duration::from_secs(200)),
                 ..NeighborSettings::default()
             },
+            transport: Box::new(crate::bmp::transport()),
         }
     }
 
@@ -2642,6 +2672,7 @@ mod tests {
                 refresh_stale_time: Some(Duration::from_secs(90)),
                 ..NeighborSettings::default()
             },
+            transport: Box::new(crate::bmp::transport()),
         }
     }
 
@@ -2858,6 +2889,7 @@ mod tests {
             RibMsg::PeerDown {
                 peer,
                 retain: Some(retain()),
+                why: bgpfc_bmp::Down::RemoteClosed,
             },
             now,
         );
@@ -2919,7 +2951,11 @@ mod tests {
         handle(
             &mut rib,
             &mut settings,
-            RibMsg::PeerDown { peer, retain: None },
+            RibMsg::PeerDown {
+                peer,
+                retain: None,
+                why: bgpfc_bmp::Down::RemoteClosed,
+            },
             t1,
         );
         assert_eq!(rib.loc_rib(V4).count(), 0);
@@ -3148,6 +3184,7 @@ mod tests {
             PeerTable::default(),
             fib_tx,
             Arc::default(),
+            Feed::new(Asn(65_000), RouterId::new(1).unwrap()),
         );
         let query = |tx: &SyncSender<RibMsg>| {
             let (reply, answer) = sync_channel(1);

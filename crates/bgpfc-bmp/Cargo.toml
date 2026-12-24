@@ -1,0 +1,18 @@
+[package]
+name = "bgpfc-bmp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "The BGP Monitoring Protocol (RFC 7854, RFC 8671, RFC 9069): its messages"
+
+[dependencies]
+bgpfc-wire.workspace = true
+
+# AGENTS.md §1.2: verification only; never a normal dependency.
+[dev-dependencies]
+proptest = "1.11"
+
+[lints]
+workspace = true

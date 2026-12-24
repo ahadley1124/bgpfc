@@ -1,0 +1,36 @@
+bmp-errors.conf:4:1: `bmp-station` takes 1 argument before its block, found 0
+  bmp-station { address 192.0.2.10; port 1790; }
+  ^
+bmp-errors.conf:5:1: `bmp-station` needs an `address`
+  bmp-station a { monitor loc-rib; }
+  ^
+bmp-errors.conf:5:1: `bmp-station` needs a `port`
+  bmp-station a { monitor loc-rib; }
+  ^
+bmp-errors.conf:7:13: `collector.example.net` is not an IP address
+      address collector.example.net;
+              ^
+bmp-errors.conf:8:10: `0` is not a port number (1-65535)
+      port 0;
+           ^
+bmp-errors.conf:9:32: `loc-rib` is listed twice
+      monitor loc-rib pre-policy loc-rib;
+                                 ^
+bmp-errors.conf:10:25: `86401` is not a number of seconds (0-86400)
+      statistics-interval 86401;
+                          ^
+bmp-errors.conf:11:5: unknown statement `mirror` in `bmp-station`
+      mirror yes;
+      ^
+bmp-errors.conf:13:48: `monitor` takes one or more of `pre-policy`, `post-policy`, `adj-rib-out` and `loc-rib`
+  bmp-station c { address 192.0.2.10; port 1790; monitor; }
+                                                 ^
+bmp-errors.conf:14:56: `adj-rib-in` is not `pre-policy`, `post-policy`, `adj-rib-out` or `loc-rib`
+  bmp-station d { address 192.0.2.10; port 1790; monitor adj-rib-in; }
+                                                         ^
+bmp-errors.conf:15:1: bmp-station `d` is defined twice
+  bmp-station d { address 192.0.2.11; port 1790; }
+  ^
+bmp-errors.conf:16:1: `bmp-station` needs a `{ ... }` block
+  bmp-station e;
+  ^

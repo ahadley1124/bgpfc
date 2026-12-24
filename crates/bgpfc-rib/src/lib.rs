@@ -68,6 +68,7 @@ mod addpath;
 pub mod attrs;
 pub mod decision;
 pub mod export;
+pub mod monitor;
 pub mod multipath;
 pub mod nexthop;
 pub mod otc;
@@ -105,6 +106,7 @@ pub use attrs::{Interner, PathAttrs};
 pub use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RouteOrigin, RovState, Startup};
 pub use decision::{Candidate, Neighbor, Ranking};
 pub use export::{Batch, Source};
+pub use monitor::{Change, Watch};
 pub use multipath::{Hops, Multipath};
 pub use peer::{EnhancedRefresh, PathLimit, PeerInfo};
 pub use reflection::{Reflection, Reflector};
@@ -545,6 +547,8 @@ struct PeerState {
     /// Enhanced Route Refresh: the families whose End-of-RIB has not come,
     /// for which a `BoRR` is ignored (RFC 7313 §4). Empty otherwise.
     awaiting_end_of_rib: Vec<AddressFamily>,
+    /// What became of the session's UPDATEs.
+    input: InputCounters,
 }
 
 impl PeerState {
@@ -579,6 +583,36 @@ pub struct PeerStats {
     pub held: Vec<(AddressFamily, usize)>,
     /// Routes advertised to the peer, per negotiated family.
     pub advertised: Vec<(AddressFamily, usize)>,
+    /// What became of its UPDATEs.
+    pub input: InputCounters,
+}
+
+/// What became of the UPDATEs of one session, as RFC 7854 §4.8 counts it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputCounters {
+    /// Routes import policy rejected.
+    pub rejected: u64,
+    /// Announcements of a route the RIB had, with nothing changed.
+    pub duplicate_announcements: u64,
+    /// Sets of routes with our `CLUSTER_ID` in their `CLUSTER_LIST` (RFC
+    /// 4456 §8).
+    pub cluster_loops: u64,
+    /// Sets of routes with our AS in their `AS_PATH` (RFC 4271 §9.1.2).
+    pub as_loops: u64,
+    /// Sets of routes with our BGP Identifier as `ORIGINATOR_ID` (RFC 4456
+    /// §8).
+    pub originator_loops: u64,
+}
+
+impl InputCounters {
+    /// Add `more` to them.
+    fn add(&mut self, more: &InputCounters) {
+        self.rejected += more.rejected;
+        self.duplicate_announcements += more.duplicate_announcements;
+        self.cluster_loops += more.cluster_loops;
+        self.as_loops += more.as_loops;
+        self.originator_loops += more.originator_loops;
+    }
 }
 
 /// A wake-up for one destination of one peer (RFC 4271 §9.2.1.1): a held
@@ -642,6 +676,9 @@ struct Sessions {
     /// The next hops the routes use, what they resolve to, and the
     /// destinations of each (RFC 4271 §9.1.2).
     nexthops: NextHops,
+    /// The destinations another route was chosen for, while someone wants
+    /// to know ([`Rib::watch`]).
+    chosen: Option<Vec<(AddressFamily, Prefix)>>,
 }
 
 /// What import and export apply to a route.
@@ -761,6 +798,11 @@ struct Scratch {
     /// UPDATE changed.
     ignored: Vec<Output>,
     batches: Batches,
+    /// The routes that look different after import policy, while someone
+    /// wants to know ([`Rib::watch`]). Outlives the input.
+    touched: Option<Vec<monitor::Touched>>,
+    /// What becomes of the UPDATE.
+    input: InputCounters,
 }
 
 impl Scratch {
@@ -806,6 +848,7 @@ impl Scratch {
             *n = n.saturating_add_signed(*d);
             *d = 0;
         }
+        state.input.add(&std::mem::take(&mut self.input));
     }
 
     /// Entries a buffer keeps room for between inputs: more than the
@@ -877,6 +920,7 @@ impl Rib {
                 at: Now::default(),
                 jitter: Jitter::new(0),
                 nexthops: NextHops::default(),
+                chosen: None,
             },
             scratch: Scratch::default(),
         }
@@ -976,6 +1020,7 @@ impl Rib {
             stale: None,
             refreshing: Vec::new(),
             awaiting_end_of_rib,
+            input: InputCounters::default(),
         };
         // The routes the peer sent before stay in the tables under its
         // slot, which the new session takes over with their count.
@@ -2066,6 +2111,15 @@ impl Rib {
         out
     }
 
+    /// Whether an incorrect multiprotocol attribute disabled `family` for
+    /// the session of `addr` (RFC 4760 §7): what it sends of it is ignored.
+    #[must_use]
+    pub fn family_disabled(&self, addr: IpAddr, family: AddressFamily) -> bool {
+        self.s
+            .up_id(addr)
+            .is_some_and(|id| self.s.peer(id).disabled.contains(&family))
+    }
+
     /// Route counts for `addr`.
     #[must_use]
     pub fn peer_stats(&self, addr: IpAddr) -> Option<PeerStats> {
@@ -2089,6 +2143,7 @@ impl Rib {
                 .advertised
                 .push((*family, p.advertised.get(*family).copied().unwrap_or(0)));
         }
+        stats.input = p.input;
         Some(stats)
     }
 
@@ -2391,6 +2446,9 @@ impl Sessions {
                 next_hop,
                 previous,
             }));
+        }
+        if route_changed && let Some(chosen) = &mut self.chosen {
+            chosen.push((family, prefix));
         }
         if route_changed || state_changed {
             self.disseminate(family, prefix, old, new, batches);
@@ -2869,6 +2927,7 @@ fn drop_routes(
             let old = dest.best().cloned();
             // A peer sent with ADD-PATH has a route for each path.
             loop {
+                scratch.note_touched((id, dest.id(i)), (family, prefix), true);
                 let removed = dest.remove(i);
                 let key = removed.next_hop();
                 nexthops.unlink(key, prefix, !dest.has_next_hop(key, None));
@@ -2947,6 +3006,7 @@ fn receive(
         // policy that may take it asks the peer for it (RFC 2918,
         // `Rib::reimport`).
         scratch.note_filtered(family);
+        scratch.input.rejected += 1;
         if let Some(table) = tables.get_mut(family) {
             let from = (part.peer, path);
             withdraw(decide, nexthops, table, family, prefix, from, scratch);
@@ -2965,7 +3025,18 @@ enum Refused {
     /// RFC 4271 §9.1.2, §6.3: an AS loop, or the wrong leftmost AS. RFC
     /// 4456 §8: a route a reflector sent back to where it came from. Routine
     /// on a network that works, so not reported.
-    Looped(Arc<PathAttrs>),
+    Looped(Arc<PathAttrs>, Option<Loop>),
+}
+
+/// What says that a route has been here before.
+#[derive(Clone, Copy)]
+enum Loop {
+    /// Our AS in its `AS_PATH`.
+    As,
+    /// Our `CLUSTER_ID` in its `CLUSTER_LIST`.
+    Cluster,
+    /// Our BGP Identifier as its `ORIGINATOR_ID`.
+    Originator,
 }
 
 impl Refused {
@@ -2993,7 +3064,17 @@ impl Refused {
                 first,
             }),
             (Refused::Leak(_), None) => {}
-            (Refused::Looped(attrs), _) => scratch.released.push(attrs),
+            (Refused::Looped(attrs, by), _) => {
+                scratch.released.push(attrs);
+                let input = &mut scratch.input;
+                match by {
+                    Some(Loop::As) => input.as_loops += 1,
+                    Some(Loop::Cluster) => input.cluster_loops += 1,
+                    Some(Loop::Originator) => input.originator_loops += 1,
+                    // The wrong leftmost AS.
+                    None => {}
+                }
+            }
         }
     }
 }
@@ -3035,11 +3116,13 @@ fn admit(
             .as_path
             .first_asn()
             .is_some_and(|asn| asn == info.remote_as || info.role == Some(Role::RouteServerClient));
-    if attrs.as_path.contains(cx.local_as)
-        || !leftmost_ok
-        || reflection::looped(cx.router_id, info, &attrs)
-    {
-        return Err(Refused::Looped(attrs));
+    let by = if attrs.as_path.contains(cx.local_as) {
+        Some(Loop::As)
+    } else {
+        reflection::looped(cx.router_id, info, &attrs)
+    };
+    if by.is_some() || !leftmost_ok {
+        return Err(Refused::Looped(attrs, by));
     }
     Ok(attrs)
 }
@@ -3099,6 +3182,7 @@ fn withdraw_in<K: Ord>(
     };
     let old = dest.best().cloned();
     let removed = dest.remove(i);
+    scratch.touch((id, path), (family, prefix), Some(&removed), None);
     let key = removed.next_hop();
     nexthops.unlink(key, prefix, !dest.has_next_hop(key, None));
     scratch.note_removed(family, &removed);
@@ -3153,6 +3237,7 @@ fn announce_in<K: Ord>(
             let new = route.held.is_none().then(|| route.clone());
             nexthops.link(route.next_hop(), prefix, true);
             scratch.note_added(family, &route);
+            scratch.touch((route.peer, path), (family, prefix), None, Some(&route));
             slot.insert(Destination::single(route, path));
             (None, new)
         }
@@ -3171,6 +3256,7 @@ fn announce_in<K: Ord>(
                     && !r.stale
                 {
                     // An implicit re-announcement of the same route.
+                    scratch.input.duplicate_announcements += 1;
                     return;
                 }
                 scratch.note_added(family, &route);
@@ -3181,6 +3267,8 @@ fn announce_in<K: Ord>(
                     nexthops.link(key, prefix, !dest.has_next_hop(key, Some(i)));
                     nexthops.unlink(was, prefix, !dest.has_next_hop(was, Some(i)));
                 }
+                let from = (route.peer, path);
+                scratch.touch(from, (family, prefix), Some(dest.route(i)), Some(&route));
                 let replaced = dest.replace(i, route);
                 scratch.note_removed(family, &replaced);
                 scratch.released.push(replaced.attrs);
@@ -3189,6 +3277,7 @@ fn announce_in<K: Ord>(
                 let key = route.next_hop();
                 nexthops.link(key, prefix, !dest.has_next_hop(key, None));
                 scratch.note_added(family, &route);
+                scratch.touch((route.peer, path), (family, prefix), None, Some(&route));
                 dest.push(route, path);
             }
             decide.run(dest);

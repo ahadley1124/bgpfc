@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bgpfc_bmp::Down;
 use bgpfc_fsm::{Action, Event, Fsm, Session, State};
 use bgpfc_log::Level;
 use bgpfc_wire::error::{CeaseSubcode, DecodeError, ErrorCode, OpenSubcode};
@@ -269,6 +270,11 @@ struct Conn {
     initiator: Initiator,
     /// Our address on it.
     local: Option<IpAddr>,
+    /// The two ports, ours first.
+    ports: (u16, u16),
+    /// The OPENs sent and received on it, framed.
+    sent_open: Vec<u8>,
+    received_open: Vec<u8>,
     /// Whether nothing more can be written on it: the path failed in the
     /// middle of a message.
     broken: bool,
@@ -498,6 +504,10 @@ impl Peer {
             self.rib_send(RibMsg::PeerDown {
                 peer: self.cfg.addr,
                 retain: None,
+                why: pdu(&NotificationMessage::cease(
+                    CeaseSubcode::AdministrativeReset,
+                ))
+                .map_or(Down::LocalEvent(0), Down::LocalNotification),
             });
         }
     }
@@ -554,6 +564,7 @@ impl Peer {
             self.fsm.set_restart_advert(self.restart.advert());
         }
         let number = event.number();
+        let why = ended_by(&event);
         let actions = self.fsm.handle(event, now);
         let after = self.fsm.state();
         if before == after {
@@ -574,7 +585,7 @@ impl Peer {
                 event = number
             );
         }
-        self.apply(actions, now);
+        self.apply(actions, why);
         if self.write_failed {
             self.write_failed = false;
             if self.conn.is_some() {
@@ -590,12 +601,15 @@ impl Peer {
         }
     }
 
-    fn apply(&mut self, actions: Vec<Action>, _now: Instant) {
+    /// Execute what the FSM asks for. `why` is why a session ends, if one
+    /// does without a NOTIFICATION of ours.
+    fn apply(&mut self, actions: Vec<Action>, why: Down) {
         // The session is over by the time the connection is dropped (the
         // `SessionDown` action comes first), so whether the NOTIFICATION
         // ends an Established session is settled here.
         let was_up = self.session.is_some();
         let mut notified = false;
+        let mut why = down_reason(&actions, why);
         for action in actions {
             match action {
                 Action::Connect if self.lingering.is_some() => self.connect_waits = true,
@@ -609,7 +623,14 @@ impl Peer {
                     #[cfg(feature = "profiling")]
                     self.open_timer.open();
                     match open.encode() {
-                        Ok(body) => self.write_message(MessageType::Open, &body),
+                        Ok(body) => {
+                            if let (Some(c), Ok(m)) =
+                                (&mut self.conn, frame(MessageType::Open, &body))
+                            {
+                                c.sent_open = m;
+                            }
+                            self.write_message(MessageType::Open, &body);
+                        }
                         Err(e) => {
                             bgpfc_log::error!(
                                 "cannot encode OPEN",
@@ -621,41 +642,7 @@ impl Peer {
                 }
                 Action::SendKeepalive => self.write_raw(&KEEPALIVE),
                 Action::SendNotification(n) => notified |= self.send_notification(&n),
-                Action::SessionUp(session) => {
-                    #[cfg(feature = "profiling")]
-                    self.open_timer.established();
-                    bgpfc_log::info!(
-                        "session established",
-                        peer = self.cfg.addr,
-                        remote_as = session.peer_as,
-                        router_id = session.peer_router_id,
-                        hold = session.hold_time,
-                        families = session.families.len()
-                    );
-                    if let Some(c) = &mut self.conn {
-                        c.extended
-                            .store(session.extended_messages, Ordering::Relaxed);
-                        c.up = true;
-                    }
-                    self.last_error = None;
-                    self.session = Some(session.clone());
-                    let local_addr = self
-                        .conn
-                        .as_ref()
-                        .and_then(|c| c.local)
-                        .unwrap_or(self.cfg.addr);
-                    self.rib_send(RibMsg::PeerUp {
-                        peer: self.cfg.addr,
-                        local_addr,
-                        session,
-                        settings: self.cfg.settings,
-                    });
-                    // RFC 5882 §10.2: BGP starts the BFD session, "after"
-                    // which it knows both addresses.
-                    if let Some(bfd) = &self.bfd {
-                        bfd.established(self.cfg.addr, local_addr);
-                    }
-                }
+                Action::SessionUp(session) => self.session_up(session),
                 Action::SessionDown { retain } => {
                     #[cfg(feature = "profiling")]
                     bgpfc_prof::metrics::SESSIONS_DROPPED.inc();
@@ -668,6 +655,7 @@ impl Peer {
                     self.rib_send(RibMsg::PeerDown {
                         peer: self.cfg.addr,
                         retain,
+                        why: std::mem::replace(&mut why, Down::LocalEvent(0)),
                     });
                 }
                 Action::LogError(msg) => bgpfc_log::error!(msg, peer = self.cfg.addr),
@@ -685,6 +673,49 @@ impl Peer {
                         .unwrap_or_default()
                 ),
             }
+        }
+    }
+
+    /// The session reached Established: tell who has to know.
+    fn session_up(&mut self, session: Session) {
+        #[cfg(feature = "profiling")]
+        self.open_timer.established();
+        bgpfc_log::info!(
+            "session established",
+            peer = self.cfg.addr,
+            remote_as = session.peer_as,
+            router_id = session.peer_router_id,
+            hold = session.hold_time,
+            families = session.families.len()
+        );
+        if let Some(c) = &mut self.conn {
+            c.extended
+                .store(session.extended_messages, Ordering::Relaxed);
+            c.up = true;
+        }
+        self.last_error = None;
+        self.session = Some(session.clone());
+        let conn = self.conn.as_ref();
+        let local_addr = conn.and_then(|c| c.local).unwrap_or(self.cfg.addr);
+        let (local_port, remote_port) = conn.map_or((0, 0), |c| c.ports);
+        let transport = bgpfc_bmp::Session {
+            local: local_addr,
+            local_port,
+            remote_port,
+            sent_open: conn.map(|c| c.sent_open.clone()).unwrap_or_default(),
+            received_open: conn.map(|c| c.received_open.clone()).unwrap_or_default(),
+        };
+        self.rib_send(RibMsg::PeerUp {
+            peer: self.cfg.addr,
+            local_addr,
+            session,
+            settings: self.cfg.settings,
+            transport: Box::new(transport),
+        });
+        // RFC 5882 §10.2: BGP starts the BFD session, "after"
+        // which it knows both addresses.
+        if let Some(bfd) = &self.bfd {
+            bfd.established(self.cfg.addr, local_addr);
         }
     }
 
@@ -799,6 +830,7 @@ impl Peer {
             PeerInput::Incoming(stream) => self.accept_stream(stream, Initiator::Remote, now),
             PeerInput::Message { conn, message } => {
                 self.log_message(conn, &message);
+                self.keep_open(conn, &message);
                 if self.conn.as_ref().is_some_and(|c| c.id == conn) {
                     self.primary_message(message, now);
                 } else if self.pending.as_ref().is_some_and(|c| c.id == conn) {
@@ -1164,6 +1196,12 @@ impl Peer {
         Conn {
             id,
             local: local.map(|a| crate::coordinator::canonical(a.ip())),
+            ports: (
+                local.map_or(0, |a| a.port()),
+                stream.peer_addr().map_or(0, |a| a.port()),
+            ),
+            sent_open: Vec::new(),
+            received_open: Vec::new(),
             stream,
             extended: Arc::new(AtomicBool::new(false)),
             initiator,
@@ -1374,6 +1412,18 @@ impl Peer {
             local_as: self.cfg.fsm.local_as,
             peer: self.cfg.addr,
             local: conn.and_then(|c| c.local),
+        }
+    }
+
+    /// Keep the OPEN received on a connection as it came: Peer Up has "the
+    /// full OPEN message received" (RFC 7854 §4.10).
+    fn keep_open(&mut self, conn: ConnId, message: &Result<Inbound, DecodeError>) {
+        let Ok(Inbound::Open(_, body)) = message else {
+            return;
+        };
+        let mut conns = self.conn.iter_mut().chain(&mut self.pending);
+        if let (Some(c), Ok(m)) = (conns.find(|c| c.id == conn), frame(MessageType::Open, body)) {
+            c.received_open = m;
         }
     }
 
@@ -1686,6 +1736,32 @@ impl Peer {
             close_with_cease(pending, CeaseSubcode::ConnectionCollisionResolution);
         }
     }
+}
+
+/// A NOTIFICATION with its header, as a monitoring station gets it.
+fn pdu(n: &NotificationMessage) -> Option<Vec<u8>> {
+    let body = n.encode(true).ok()?;
+    frame(MessageType::Notification, &body).ok()
+}
+
+/// Why `event` ends a session, if it does and no NOTIFICATION of ours
+/// follows (RFC 7854 §4.9).
+fn ended_by(event: &Event) -> Down {
+    match event {
+        Event::NotifMsg(n) => pdu(n).map_or(Down::RemoteClosed, Down::RemoteNotification),
+        Event::TcpConnectionFails => Down::RemoteClosed,
+        other => Down::LocalEvent(other.number().into()),
+    }
+}
+
+/// Why the session that `actions` ends does: with the NOTIFICATION in them,
+/// else as `why` says.
+fn down_reason(actions: &[Action], why: Down) -> Down {
+    let ours = actions.iter().find_map(|a| match a {
+        Action::SendNotification(n) => pdu(n),
+        _ => None,
+    });
+    ours.map_or(why, Down::LocalNotification)
 }
 
 /// What an external neighbor without `multihop` is told when it cannot be
@@ -2334,7 +2410,7 @@ mod tests {
             }
             actions.push(Action::SessionDown { retain: None });
             actions.push(Action::DropConnection);
-            peer.apply(actions, Instant::now());
+            peer.apply(actions, Down::LocalEvent(0));
             let case = (gr, up, notified);
             assert_eq!(peer.lingering.is_some(), lingers, "{case:?}");
             assert_eq!(

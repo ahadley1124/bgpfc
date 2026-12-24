@@ -18,6 +18,7 @@
 mod args;
 mod auth;
 mod bfd;
+mod bmp;
 mod control;
 mod coordinator;
 mod drain;
@@ -281,13 +282,8 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
     let listeners = open_listeners(&config, &table, &auths);
     let (coord_tx, coord_rx) = sync_channel::<CoordMsg>(16);
     // Its files are opened once it is configured, after the privilege drop.
-    let mrt = match mrt::Mrt::start(config.router_id, rib_tx.clone()) {
-        Ok(m) => m,
-        Err(e) => {
-            bgpfc_log::error!("cannot start the mrt threads", error = e);
-            std::process::exit(1);
-        }
-    };
+    let mrt = start_mrt(&config, &rib_tx);
+    let bmp = bmp::Bmp::new(rib_tx.clone());
     start_control(
         &config,
         control::Ctx {
@@ -296,6 +292,7 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
             fib: fib_tx.clone(),
             coord: coord_tx.clone(),
             mrt: mrt.clone(),
+            bmp: bmp.clone(),
             local_as: config.local_as,
             router_id: config.router_id,
             writes: config.control.http.as_ref().is_some_and(|h| h.writes),
@@ -329,7 +326,9 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
         Arc::clone(&table),
         fib_tx.clone(),
         Arc::clone(&restart),
+        bmp::Feed::new(config.local_as, config.router_id),
     );
+    bmp.configure(&config.bmp_stations);
     kernel::spawn(kernel, rib_tx.clone());
     // After the privilege drop, so that Routinator, with `mode sidecar`,
     // is born with the service user's credentials and no capabilities
@@ -361,6 +360,7 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
         auths,
         bfd,
         mrt,
+        bmp,
         listeners,
         rib_tx,
         fib_tx,
@@ -368,6 +368,17 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
         restart,
     };
     coord.run(&coord_rx);
+}
+
+/// The threads that write MRT files. Exits if they cannot start.
+fn start_mrt(config: &bgpfc_config::Config, rib: &SyncSender<RibMsg>) -> mrt::Mrt {
+    match mrt::Mrt::start(config.router_id, rib.clone()) {
+        Ok(m) => m,
+        Err(e) => {
+            bgpfc_log::error!("cannot start the mrt threads", error = e);
+            std::process::exit(1);
+        }
+    }
 }
 
 /// The kernel's routing table, which next hops resolve against (RFC 4271
@@ -604,6 +615,7 @@ struct Coordinator<'a> {
     bfd: bfd::Bfd,
     /// The `mrt` block at work.
     mrt: mrt::Mrt,
+    bmp: bmp::Bmp,
     /// The BGP listeners, opened at startup and kept as they are.
     listeners: Vec<coordinator::Listener>,
     rib_tx: SyncSender<RibMsg>,
@@ -724,7 +736,20 @@ impl Coordinator<'_> {
         let _ = self.rib_tx.send(RibMsg::PeerDown {
             peer: addr,
             retain: None,
+            why: bgpfc_bmp::Down::Deconfigured,
         });
+    }
+
+    /// The MRT files or the monitoring stations changed, neither of which
+    /// touches a session.
+    fn observers(&self, change: GlobalChange, new: &bgpfc_config::Config) -> String {
+        if change == GlobalChange::Mrt {
+            self.mrt.configure(&new.mrt);
+            "mrt files changed".to_owned()
+        } else {
+            self.bmp.configure(&new.bmp_stations);
+            "bmp stations changed".to_owned()
+        }
     }
 
     /// Re-read the configuration file and apply the difference
@@ -760,10 +785,7 @@ impl Coordinator<'_> {
                 // in rather than the file's last value, which no reload
                 // applied.
                 GlobalChange::Rpki | GlobalChange::RpkiKeepalive | GlobalChange::Netns => {}
-                GlobalChange::Mrt => {
-                    self.mrt.configure(&new.mrt);
-                    notes.push("mrt files changed".to_owned());
-                }
+                GlobalChange::Mrt | GlobalChange::Bmp => notes.push(self.observers(*g, &new)),
                 // Sent to the RIB thread below, after the policies.
                 GlobalChange::RpkiEnforcement => {
                     notes.push(format!("rpki enforcement {}", new.rpki.enforcement));
@@ -994,6 +1016,7 @@ impl Coordinator<'_> {
         // they have: FRR takes the end of BFD for one of its own.
         self.bfd.stop();
         self.mrt.stop();
+        self.bmp.stop();
         let (done_tx, done_rx) = sync_channel(1);
         if self.fib_tx.send(FibMsg::Shutdown(done_tx)).is_ok() {
             let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));

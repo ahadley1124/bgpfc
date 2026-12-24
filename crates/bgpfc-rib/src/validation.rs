@@ -756,7 +756,15 @@ impl Pass<'_> {
         let mut dropped: Vec<(PeerId, u32)> = Vec::new();
         for i in 0..dest.len() {
             let id = dest.id(i);
+            let from = (dest.route(i).peer, id);
+            let watched = self.scratch.touched.is_some();
+            let was = watched.then(|| crate::monitor::look(dest.route(i)));
             let r = self.route(prefix, dest.route_mut(i), id, &mut dropped);
+            // One no state admits any more is held until it goes, below.
+            if was.is_some_and(|was| was != crate::monitor::look(dest.route(i))) {
+                self.scratch
+                    .note_touched(from, (self.family, prefix), false);
+            }
             done.restated |= r.restated;
             done.changed |= r.changed;
             done.outcome = done.outcome.max(r.outcome);

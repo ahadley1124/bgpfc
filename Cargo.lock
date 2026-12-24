@@ -48,6 +48,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bgpfc-bmp"
+version = "1.1.0"
+dependencies = [
+ "bgpfc-wire",
+ "proptest",
+]
+
+[[package]]
 name = "bgpfc-config"
 version = "1.1.0"
 dependencies = [
@@ -166,6 +174,7 @@ version = "1.1.0"
 dependencies = [
  "bgpfc-bench",
  "bgpfc-bfd",
+ "bgpfc-bmp",
  "bgpfc-config",
  "bgpfc-control",
  "bgpfc-fib",
