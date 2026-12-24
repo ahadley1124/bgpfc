@@ -9,12 +9,17 @@ use bgpfc_rib::{Output, PathLimit, Policies, Reflector, Rib};
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, NextHopEncoding};
 use bgpfc_wire::types::{Afi, Asn};
 
+use crate::auth::PeerAuth;
 use crate::messages::{AddPathLimits, Intervals, NeighborSettings, PrefixLimits, RibSettings};
 use crate::peer::PeerConfig;
 use crate::rpki;
 
 /// The per-peer configuration for `n`.
-pub(crate) fn peer_config(config: &bgpfc_config::Config, n: &Neighbor) -> PeerConfig {
+pub(crate) fn peer_config(
+    config: &bgpfc_config::Config,
+    n: &Neighbor,
+    auth: Option<&PeerAuth>,
+) -> PeerConfig {
     let (local_as, router_id) = (config.local_as, config.router_id);
     let mut fsm = Config::new(local_as, router_id, n.remote_as);
     fsm.hold_time = n.hold_time;
@@ -96,6 +101,7 @@ pub(crate) fn peer_config(config: &bgpfc_config::Config, n: &Neighbor) -> PeerCo
         ttl: ttls.sent,
         min_ttl: ttls.least,
         local: n.local_address,
+        auth: auth.cloned(),
         single_hop: ttls.single_hop,
     }
 }
@@ -310,7 +316,7 @@ mod tests {
             .unwrap();
             cfg.neighbors
                 .iter()
-                .map(|n| peer_config(&cfg, n).settings.reflector)
+                .map(|n| peer_config(&cfg, n, None).settings.reflector)
                 .collect()
         };
         let us = |cluster_id: u32, client: bool, client_to_client: bool| {
@@ -358,7 +364,7 @@ mod tests {
              neighbor 192.0.2.3 { remote-as 65001; import A; export A; send-hold-time off; }",
         )
         .unwrap();
-        let p = peer_config(&cfg, &cfg.neighbors[0]);
+        let p = peer_config(&cfg, &cfg.neighbors[0], None);
         assert_eq!(p.addr, "192.0.2.2".parse::<IpAddr>().unwrap());
         assert_eq!(p.port, 1179);
         assert!(p.allow_as_set);
@@ -384,7 +390,7 @@ mod tests {
             ]
         );
         assert_ne!(p.fsm.jitter_seed, 0);
-        let q = peer_config(&cfg, &cfg.neighbors[1]);
+        let q = peer_config(&cfg, &cfg.neighbors[1], None);
         assert_eq!(q.fsm.send_hold_time, SendHoldTime::Disabled);
         // The config crate's default is the FSM's.
         assert_eq!(
@@ -420,7 +426,7 @@ mod tests {
         let least: Vec<Option<u8>> = cfg
             .neighbors
             .iter()
-            .map(|n| peer_config(&cfg, n).min_ttl)
+            .map(|n| peer_config(&cfg, n, None).min_ttl)
             .map(|t| t.map(NonZeroU8::get))
             .collect();
         // RFC 5082 §3: 255 from a neighbor one hop away, and one less for
@@ -431,7 +437,7 @@ mod tests {
             .neighbors
             .iter()
             .map(|n| {
-                let p = peer_config(&cfg, n);
+                let p = peer_config(&cfg, n, None);
                 (p.ttl.map(NonZeroU8::get), p.single_hop, p.local)
             })
             .collect();
@@ -463,7 +469,7 @@ mod tests {
              neighbor 192.0.2.3 { remote-as 65001; import A; export A; }",
         )
         .unwrap();
-        let p = peer_config(&cfg, &cfg.neighbors[0]);
+        let p = peer_config(&cfg, &cfg.neighbors[0], None);
         // RFC 4724 §3: advertised with the Restart Time configured.
         assert_eq!(
             p.fsm.graceful_restart.map(|g| g.restart_time.secs()),
@@ -471,7 +477,7 @@ mod tests {
         );
         assert_eq!(p.settings.stale_time, Some(Duration::from_secs(200)));
         // Off by default: no capability, nothing kept.
-        let q = peer_config(&cfg, &cfg.neighbors[1]);
+        let q = peer_config(&cfg, &cfg.neighbors[1], None);
         assert_eq!(q.fsm.graceful_restart, None);
         assert_eq!(q.settings.stale_time, None);
     }
@@ -486,7 +492,7 @@ mod tests {
              neighbor 192.0.2.3 { remote-as 65001; import A; export A; enhanced-refresh no; }",
         )
         .unwrap();
-        let on = peer_config(&cfg, &cfg.neighbors[0]);
+        let on = peer_config(&cfg, &cfg.neighbors[0], None);
         // RFC 7313 §3.1: capability 70, with the stale time for the RIB.
         assert!(
             on.fsm
@@ -497,7 +503,7 @@ mod tests {
             on.settings.refresh_stale_time,
             Some(Duration::from_secs(90))
         );
-        let off = peer_config(&cfg, &cfg.neighbors[1]);
+        let off = peer_config(&cfg, &cfg.neighbors[1], None);
         assert!(
             !off.fsm
                 .capabilities
@@ -521,7 +527,7 @@ mod tests {
         let roles: Vec<_> = cfg
             .neighbors
             .iter()
-            .map(|n| peer_config(&cfg, n).fsm.role)
+            .map(|n| peer_config(&cfg, n, None).fsm.role)
             .collect();
         assert_eq!(
             roles,
@@ -550,14 +556,14 @@ mod tests {
         )
         .unwrap();
         // RFC 8950 §4 / §6.1: <1, 1, 2> after the other capabilities.
-        let p = peer_config(&cfg, &cfg.neighbors[0]);
+        let p = peer_config(&cfg, &cfg.neighbors[0], None);
         assert_eq!(
             p.fsm.capabilities.last(),
             Some(&Capability::ExtendedNextHop(vec![
                 NextHopEncoding::IPV4_UNICAST_VIA_IPV6
             ]))
         );
-        let q = peer_config(&cfg, &cfg.neighbors[1]);
+        let q = peer_config(&cfg, &cfg.neighbors[1], None);
         assert!(
             !q.fsm
                 .capabilities
@@ -584,7 +590,7 @@ mod tests {
         .unwrap();
         // RFC 7911 §4: <1, 1, 3> for the family we do both for, <2, 1, 2>
         // for the one we only send, in one capability after the others.
-        let p = peer_config(&cfg, &cfg.neighbors[0]);
+        let p = peer_config(&cfg, &cfg.neighbors[0], None);
         assert_eq!(
             p.fsm.capabilities.last(),
             Some(&Capability::AddPath(vec![
@@ -598,7 +604,7 @@ mod tests {
                 },
             ]))
         );
-        let q = peer_config(&cfg, &cfg.neighbors[1]);
+        let q = peer_config(&cfg, &cfg.neighbors[1], None);
         assert_eq!(
             q.fsm.capabilities.last(),
             Some(&Capability::AddPath(vec![AddPathTuple {
@@ -607,7 +613,7 @@ mod tests {
             }]))
         );
         // Neither: the capability is not sent at all.
-        let r = peer_config(&cfg, &cfg.neighbors[2]);
+        let r = peer_config(&cfg, &cfg.neighbors[2], None);
         assert!(
             !r.fsm
                 .capabilities

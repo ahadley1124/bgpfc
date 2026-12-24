@@ -21,6 +21,8 @@
 //! ([`netns_path`](crate::netns_path)). RFC 9234 §4 (`role`,
 //! `role-strict`).
 
+mod auth;
+
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU8;
 use std::path::{Path, PathBuf};
@@ -34,11 +36,11 @@ use bgpfc_wire::role::{LocalRole, Role};
 use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, RouterId};
 
 use crate::ast::{
-    Action, AddPathSend, Client, CommunityOp, Config, Control, DEFAULT_REFRESH_STALE_TIME,
-    DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME, EnhancedRefresh, Fib, FibMode,
-    GracefulRestart, GracefulShutdown, Http, Match, Multipath, Neighbor, Policy, PrefixEntry,
-    PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar, SendHoldTime, SetAction,
-    Term,
+    Action, AddPathSend, Authentication, Client, CommunityOp, Config, Control,
+    DEFAULT_REFRESH_STALE_TIME, DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME,
+    EnhancedRefresh, Fib, FibMode, GracefulRestart, GracefulShutdown, Http, Match, Multipath,
+    Neighbor, Policy, PrefixEntry, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode,
+    RpkiSidecar, SendHoldTime, SetAction, Term,
 };
 use crate::error::{ConfigError, Pos};
 use crate::parser::{Arg, Statement};
@@ -258,6 +260,7 @@ impl Lowerer {
         let mut listen = Vec::new();
         let mut prefix_lists: Vec<PrefixList> = Vec::new();
         let mut policies: Vec<Policy> = Vec::new();
+        let mut ao_chains = Vec::new();
         let mut neighbors = Vec::new();
         for s in statements {
             match s.keyword.as_str() {
@@ -307,6 +310,7 @@ impl Lowerer {
                     netns.set(self, s.pos, v);
                 }
                 "prefix-list" | "policy" => self.named(s, &mut prefix_lists, &mut policies),
+                "tcp-ao" => ao_chains.extend(self.ao_chain(s)),
                 "neighbor" => neighbors.extend(self.neighbor(s)),
                 _ => self.unknown(s, "the file"),
             }
@@ -338,6 +342,7 @@ impl Lowerer {
             netns: netns.value,
             prefix_lists,
             policies,
+            ao_chains,
             neighbors,
             warnings: std::mem::take(&mut self.warnings),
         })
@@ -1945,6 +1950,9 @@ struct NeighborBuilder {
     /// Where `refresh-stale-time` stands, for the error when Enhanced Route
     /// Refresh is off.
     refresh_options_at: Option<Pos>,
+    authentication: Option<Authentication>,
+    password_at: Option<Pos>,
+    tcp_ao_at: Option<Pos>,
 }
 
 impl NeighborBuilder {
@@ -1984,6 +1992,9 @@ impl NeighborBuilder {
             enhanced_refresh: Once::new("enhanced-refresh"),
             refresh_stale_time: Once::new("refresh-stale-time"),
             refresh_options_at: None,
+            authentication: None,
+            password_at: None,
+            tcp_ao_at: None,
         }
     }
 
@@ -2080,6 +2091,7 @@ impl NeighborBuilder {
                 let v = l.parse_arg::<IpAddr>(t, "an IP address");
                 self.local_address.set(l, t.pos, v);
             }
+            "password-file" | "tcp-ao" => self.authentication(l, t),
             "add-path" => self.add_path(l, t),
             "graceful-restart" | "restart-time" | "stale-time" => self.graceful_restart(l, t),
             "enhanced-refresh" | "refresh-stale-time" => self.enhanced_refresh(l, t),
@@ -2403,6 +2415,7 @@ impl NeighborBuilder {
             multihop: self.multihop.value,
             ttl_security: self.ttl_security.value,
             local_address: self.local_address.value,
+            authentication: self.authentication,
             add_path_receive: self
                 .add_path_receive
                 .into_iter()

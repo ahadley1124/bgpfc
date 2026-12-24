@@ -81,6 +81,8 @@ pub struct Config {
     pub prefix_lists: Vec<PrefixList>,
     /// `policy NAME { ... }` blocks, in file order.
     pub policies: Vec<Policy>,
+    /// `tcp-ao NAME { ... }` blocks, in file order.
+    pub ao_chains: Vec<AoChain>,
     /// `neighbor ADDR { ... }` blocks, in file order.
     pub neighbors: Vec<Neighbor>,
     /// What the file says that is allowed and probably not meant, in the
@@ -93,6 +95,12 @@ impl Config {
     #[must_use]
     pub fn prefix_list(&self, name: &str) -> Option<&PrefixList> {
         self.prefix_lists.iter().find(|p| p.name == name)
+    }
+
+    /// The `tcp-ao` key chain called `name`.
+    #[must_use]
+    pub fn ao_chain(&self, name: &str) -> Option<&AoChain> {
+        self.ao_chains.iter().find(|c| c.name == name)
     }
 
     /// The policy called `name`.
@@ -1045,6 +1053,9 @@ pub struct Neighbor {
     /// another of its addresses. `None` lets the kernel choose the source
     /// by route, and accepts a connection on any local address.
     pub local_address: Option<IpAddr>,
+    /// `password-file` or `tcp-ao`: how the kernel signs the session's
+    /// segments and checks the neighbor's. `None` signs nothing.
+    pub authentication: Option<Authentication>,
     /// `add-path receive FAMILY yes`: the families to accept several paths
     /// per prefix for (RFC 7911 §4, §5), in file order. Empty by default.
     pub add_path_receive: Vec<AddressFamily>,
@@ -1102,6 +1113,65 @@ pub enum GracefulShutdown {
     On,
 }
 
+/// How the segments of a neighbor's sessions are signed (RFC 4271,
+/// "Security Considerations").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Authentication {
+    /// `password-file PATH`: the TCP MD5 signature option (RFC 2385), with
+    /// the key the file holds.
+    Md5 {
+        /// The file.
+        file: PathBuf,
+    },
+    /// `tcp-ao NAME`: the TCP Authentication Option (RFC 5925), with the
+    /// keys of a chain.
+    Ao {
+        /// The name of the [`AoChain`].
+        chain: String,
+    },
+}
+
+/// `tcp-ao NAME { key ... }`: the keys sessions are signed with (RFC 5925),
+/// the first of them the one the neighbor is asked to use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AoChain {
+    /// Where the block starts.
+    pub pos: Pos,
+    /// Its name.
+    pub name: String,
+    /// `key ID { ... }` blocks, in file order; at least one.
+    pub keys: Vec<AoKey>,
+}
+
+/// `key ID { ... }`: a master key tuple (RFC 5925 §3.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AoKey {
+    /// `send-id`: the `SendID`; the block's ID by default.
+    pub send_id: u8,
+    /// `recv-id`: the `RecvID`; the block's ID by default.
+    pub recv_id: u8,
+    /// `algorithm`.
+    pub algorithm: AoAlgorithm,
+    /// `include-tcp-options`: the TCP option flag; on by default.
+    pub include_options: bool,
+    /// `secret-file`: the file that holds the master key.
+    pub secret_file: PathBuf,
+    /// `secret-format hex`: the file has it in hexadecimal (RFC 5926 §3.1.1).
+    pub hex: bool,
+}
+
+/// `algorithm` of a TCP-AO key, by the names RFC 5926 §3.1.1.3 has user
+/// interfaces give the key derivation functions. HMAC-SHA-1 is the default
+/// as it says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AoAlgorithm {
+    /// `sha1`: HMAC-SHA-1-96 with `KDF_HMAC_SHA1`.
+    #[default]
+    HmacSha1,
+    /// `aes128`: AES-128-CMAC-96 with `KDF_AES_128_CMAC`.
+    Aes128Cmac,
+}
+
 /// The `restart-limit` of a neighbor that sets none: the same figure as
 /// `bgpfc_fsm::DEFAULT_RESTART_LIMIT`, which this crate does not depend on.
 pub const DEFAULT_RESTART_LIMIT: u32 = 10;
@@ -1117,7 +1187,9 @@ impl Neighbor {
     /// families `add-path` is on for are: the capability says so in the
     /// OPEN (RFC 7911 §4). So are `multihop`, `ttl-security` and
     /// `local-address`: the local address of a connection cannot change,
-    /// and one rule serves them all. What route reflection makes of the
+    /// and one rule serves them all. `authentication` is left out, since
+    /// the secrets are in files this crate does not read: bgpfcd compares
+    /// what they hold. What route reflection makes of the
     /// session is one too, but not the neighbor's alone:
     /// [`Config::reflector`] says it, and
     /// [`ConfigDiff`](crate::ConfigDiff) compares it.

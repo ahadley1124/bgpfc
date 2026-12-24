@@ -450,6 +450,36 @@ initial update of a session is no route refresh and has no brackets.
 | 3 | Trusted and Unknown packets are not dropped | MUST NOT | partial (a connection whose SYN the kernel answered with a SYN cookie has no TTL on record, and is closed; the neighbor tries again) | bgpfcd/coordinator.rs | bgpfcd/coordinator.rs `ttl_security_looks_at_the_syn_and_then_at_every_segment` |
 | 3 | Dangerous packets may be dropped | MAY | done | sys/connect.rs `set_min_ttl` | interop multihop `ttl_security_takes_only_neighbors_near_enough` |
 
+## RFC 2385 / 5925 / 5926 — TCP MD5 and the TCP Authentication Option
+
+The Linux kernel signs and checks the segments; bgpfc gives it the keys and
+says what became of them. Rows whose code is the kernel's are marked so.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 4271 App. E, Security Considerations | Support TCP MD5 (RFC 2385), activated per peer | MUST | done (`password-file`) | sys/auth.rs, bgpfcd/auth.rs, config/lower/auth.rs | sys/auth.rs `md5_sessions_need_the_same_key_at_both_ends`, interop authentication `md5_signs_the_sessions_of_bird_and_frr_both_ways` |
+| 2385 §2.0 | A segment that fails the check is dropped with no response; logging is advisable | must | done (the kernel's; it counts and logs them, and bgpfcd says with a timeout that it may be the key) | bgpfcd/peer.rs `SIGNED_HINT` | sys/auth.rs `md5_sessions_need_the_same_key_at_both_ends`, bgpfcd/peer.rs, interop authentication |
+| 2385 §4.5 | Keys of up to 80 printable ASCII octets | recommended | done | sys/auth.rs `Secret`, bgpfcd/auth.rs `secret_of` | sys/auth.rs `a_secret_has_one_to_eighty_octets_and_is_not_shown`, bgpfcd/auth.rs `a_key_file_has_one_line` |
+| 5925 §1.2 | An implementation with TCP MD5 has TCP-AO, and uses it by preference where the neighbor has it | MUST/SHOULD | done (`tcp-ao`; which one a neighbor has is the operator's to say, and docs/config.md recommends TCP-AO) | sys/auth.rs, bgpfcd/auth.rs | sys/auth.rs `ao_sessions_need_a_key_in_common` |
+| 5925 §2.2, §8 | Not both TCP-AO and TCP MD5 on a connection | MUST NOT | done (refused in the configuration, and by the kernel) | config/lower/auth.rs `authentication` | config golden `authentication-errors` |
+| 5925 §2.2 | A segment with several options, or one of a wrong length, is discarded | MUST | done (the kernel's) | | |
+| 5925 §3.1 | Key IDs of any value 0-255, set for each direction | MUST | done (`key`, `send-id`, `recv-id`) | config/lower/auth.rs `ao_key` | config golden `authentication` |
+| 5925 §3.1 | The IDs of keys for one connection do not overlap | MUST NOT | done | config/lower/auth.rs `ao_chain` | config golden `authentication-errors` |
+| 5925 §3.1 | The components of a key do not change during a connection | MUST NOT | done (a key that is another under the same ID resets the session) | bgpfcd/auth.rs `change` | bgpfcd/auth.rs `only_tcp_ao_keys_change_under_a_session`, interop authentication `tcp_ao_keys_change_under_a_running_session` |
+| 5925 §3.1, §7.1 | The set of keys may change during a connection | MAY/MUST | done (at a reload) | sys/auth.rs `change_ao_keys`, bgpfcd/peer.rs `rekey` | sys/auth.rs `ao_keys_change_under_a_connection`, interop authentication `tcp_ao_keys_change_under_a_running_session` |
+| 5925 §3.1 | A key says whether the other TCP options are covered; they are by default | info | done (`include-tcp-options`) | sys/auth.rs `AoKey` | config golden `authentication` |
+| 5925 §7.1 | The status of a connection has its keys, and the KeyID and RNextKeyID received last | SHOULD/MUST | partial (`show neighbor` has the current and the next key and the counts of segments; the kernel reports the IDs through those two and not by themselves) | sys/auth.rs `ao_state`, bgpfcd/control.rs `auth_line`, `write_auth` | bgpfcd/control.rs `neighbor_detail_shows_how_the_session_is_signed`, interop authentication |
+| 5925 §7.2 | Segments that do not validate are silently discarded | MUST | done (the kernel's) | | sys/auth.rs `ao_sessions_need_a_key_in_common` |
+| 5925 §7.2 | Segments signed with a key we do not have are accepted or discarded as configured | MUST | done (the kernel's: discarded from a neighbor with keys, accepted from one without) | | sys/auth.rs `ao_sessions_need_a_key_in_common` |
+| 5925 §7.2 | Discards are signaled as warnings and reachable through the status | SHOULD/MUST | done (`segments bad` in `show neighbor`; the kernel's counters and rate-limited log) | bgpfcd/control.rs `auth_line` | bgpfcd/control.rs `neighbor_detail_shows_how_the_session_is_signed` |
+| 5925 §7.5 | The first SYN of a connection is checked too, and an unsigned one from a neighbor with keys discarded | MUST | done (the listener has the keys before it serves a new neighbor; a connection it took before that gets them or is closed) | sys/auth.rs `set_listener_auth`, `set_accepted_auth`, bgpfcd/coordinator.rs `listen`, `admit` | sys/auth.rs `an_unsigned_connection_cannot_become_an_ao_one`, `a_connection_older_than_the_key_goes_no_further`, bgpfcd/coordinator.rs `a_connection_older_than_the_key_is_held_to_it` |
+| 5925 §7.7 | Keepalives, those of TCP or of BGP | SHOULD | done (BGP's; a `hold-time 0` turns them off) | fsm/machine.rs | fsm tests |
+| 5925 §7.7 | Graceful restart is required with TCP-AO, or the traffic keys are saved across a reboot | SHOULD | deviates (docs/config.md recommends `graceful-restart yes`; it is not enforced, since the neighbor may lack it, and the kernel has no way to save traffic keys) | docs/config.md | |
+| 5925 §7.8 | ICMP hard errors are ignored on a TCP-AO connection by default | MUST | done (the kernel's default, which bgpfc leaves) | | |
+| 5926 §2.1 | HMAC-SHA-1-96 and AES-128-CMAC-96, with their key derivation functions | MUST | done (`algorithm`; the kernel's) | sys/auth.rs `AoAlgorithm` | sys/auth.rs `ao_sessions_need_a_key_in_common`, interop authentication `tcp_ao_keys_change_under_a_running_session` |
+| 5926 §3.1.1 | Keys configured as ASCII strings, and in hexadecimal | MUST/SHOULD | done (`secret-format`) | bgpfcd/auth.rs `secret_of` | bgpfcd/auth.rs `a_key_file_has_one_line` |
+| 5926 §3.1.1.3 | User interfaces say SHA1 and AES128, and SHA1 is the default | SHOULD | done (`sha1`, `aes128`) | config/lower/auth.rs `ao_algorithm` | config golden `authentication` |
+
 ## RFC 8212 — Default External BGP route propagation without policies
 
 | RFC § | Requirement (short) | Level | Status | Code | Test |
@@ -636,7 +666,7 @@ are marked NOTE(interop) in the rows of RFC 4724 §4, RFC 8538 §4 and RFC 8538
 | 4724 §5 | Established, with a capability of one or more families received: Event 16 or 17 retains the routes, releases the other resources, drops the TCP connection, sets ConnectRetryCounter to zero, starts the ConnectRetryTimer and goes to Connect | MUST | done | fsm/machine.rs `in_established` | fsm tests `a_new_connection_from_a_restarting_peer_ends_the_old_session` |
 | 4724 §5 | Established without such a capability: a second connection is tracked until its OPEN, as before | MUST | done | fsm/machine.rs `in_established` | fsm tests `a_new_connection_from_a_restarting_peer_ends_the_old_session` |
 | 4724 §5 | A NOTIFICATION, or a TCP failure without such a capability, deletes the routes of the connection and goes to Idle; a TCP failure with it retains them | MUST | done (a NOTIFICATION keeps them only with the N bit, RFC 8538 §4) | fsm/machine.rs `Fsm::retain`, `session_end` | fsm tests `which_endings_keep_the_routes` |
-| 4724 §7 | A connection from the peer replaces the old one: no authentication beyond TCP | info | n/a (the same exposure as RFC 4271; TCP-MD5 and TCP-AO are out of scope) | | |
+| 4724 §7 | A connection from the peer replaces the old one: no authentication beyond TCP | info | n/a (the same exposure as RFC 4271; `password-file` or `tcp-ao` closes it) | | |
 | 8538 §2 | The Graceful Notification bit is the second most significant of the Restart Flags | MUST | done | wire/capability.rs `GracefulRestart::notification` | capability.rs `graceful_restart_follows_rfc_4724_section_3` |
 | 8538 §2 | New parameters in a new OPEN apply once the session is Established | info | done (a session's parameters are read when it comes up) | fsm/machine.rs `negotiate_restart` | fsm tests `the_session_remembers_the_peers_capability` |
 | 8538 §3 | The Hard Reset is Cease subcode 9 | MUST | done | wire/error.rs `CeaseSubcode::HardReset` | notification.rs `hard_reset_encapsulates_another_notification` |

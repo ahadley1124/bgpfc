@@ -46,6 +46,7 @@ use bgpfc_wire::route_refresh::{RefreshSubtype, RouteRefreshMessage};
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::{DecodeContext, PeerKind, UpdateMessage};
 
+use crate::auth::PeerAuth;
 use crate::drain::Drain;
 use crate::malformed::Malformed;
 use crate::messages::{
@@ -101,6 +102,8 @@ pub(crate) struct PeerConfig {
     /// `local-address`: our connections are bound to it, and accepted
     /// ones to another local address refused.
     pub(crate) local: Option<IpAddr>,
+    /// `password-file` or `tcp-ao`: the keys its sessions are signed with.
+    pub(crate) auth: Option<PeerAuth>,
     /// An external neighbor without `multihop`, sent TTL 1: one that
     /// cannot be reached may simply be more than one hop away, which the
     /// log then says.
@@ -125,6 +128,13 @@ pub(crate) struct PeerHandle {
     /// The only local address the listener takes a connection from the
     /// neighbor on ([`PeerConfig::local`]).
     pub(crate) local: Option<IpAddr>,
+    /// The keys a connection from the neighbor is signed with
+    /// ([`PeerConfig::auth`]).
+    pub(crate) auth: Option<PeerAuth>,
+    /// TCP-AO keys a reload changed, for the peer thread to give the running
+    /// session after its current input: here and not in the queue, which may
+    /// be full.
+    new_auth: Arc<Mutex<Option<PeerAuth>>>,
     /// UPDATEs for the peer, from the RIB thread: see [`Outbox`].
     outbox: Sender<Vec<Vec<u8>>>,
     /// Shared with the peer thread.
@@ -178,11 +188,24 @@ impl PeerHandle {
             ttl: None,
             min_ttl: None,
             local: None,
+            auth: None,
+            new_auth: Arc::default(),
             outbox: channel().0,
             state: Arc::default(),
             prefix_limit: Arc::default(),
             refresh: Arc::default(),
         }
+    }
+
+    /// Sign the neighbor's sessions with the keys of `auth`, the running one
+    /// included ([`crate::auth::Change::Keys`]).
+    pub(crate) fn rekey(&mut self, auth: PeerAuth) {
+        self.auth = Some(auth.clone());
+        if let Ok(mut new) = self.new_auth.lock() {
+            *new = Some(auth);
+        }
+        // A wake-up; a thread whose queue is full is awake.
+        let _ = self.tx.try_send(PeerInput::Updates);
     }
 
     /// Queue UPDATEs for the peer thread to write, in order. Never blocks
@@ -278,6 +301,8 @@ pub(crate) struct Peer {
     refresh: Arc<Mutex<Vec<AddressFamily>>>,
     /// What the next OPEN says of a restart, kept by the FIB and RIB
     /// threads (RFC 4724 §3).
+    /// See [`PeerHandle::rekey`].
+    new_auth: Arc<Mutex<Option<PeerAuth>>>,
     restart: Arc<RestartState>,
     /// Where the neighbor's graceful shutdown stands (RFC 8326).
     drain: Drain,
@@ -311,12 +336,15 @@ pub(crate) fn prepare(
     let state = Arc::new(Outbox::default());
     let prefix_limit = Arc::new(Mutex::new(None));
     let refresh = Arc::default();
+    let new_auth = Arc::default();
     let handle = PeerHandle {
         addr: cfg.addr,
         tx: tx.clone(),
         ttl: cfg.ttl,
         min_ttl: cfg.min_ttl,
         local: cfg.local,
+        auth: cfg.auth.clone(),
+        new_auth: Arc::clone(&new_auth),
         outbox: outbox_tx,
         state: Arc::clone(&state),
         prefix_limit: Arc::clone(&prefix_limit),
@@ -341,6 +369,7 @@ pub(crate) fn prepare(
         outbox_state: state,
         prefix_limit,
         refresh,
+        new_auth,
         restart,
         drain: Drain::Off,
         start_at: None,
@@ -762,6 +791,11 @@ impl Peer {
                         .or(self.cfg.local),
                     ttl: self.cfg.ttl,
                     min_ttl: self.cfg.min_ttl,
+                    auth: self
+                        .cfg
+                        .auth
+                        .as_ref()
+                        .map(|a| a.report(self.conn.as_ref().map(|c| &c.stream))),
                     drain: self.drain,
                     last_error: self
                         .last_error
@@ -802,9 +836,32 @@ impl Peer {
         suggested_hard_reset(cease, self.graceful_notification())
     }
 
+    /// Sign with the keys of `auth` from now on (RFC 5925 §4). A connection
+    /// that cannot be given them goes on as it is until the neighbor drops
+    /// its key.
+    fn rekey(&mut self, auth: PeerAuth) {
+        let old = self.cfg.auth.replace(auth);
+        let (Some(old), Some(new)) = (&old, &self.cfg.auth) else {
+            return;
+        };
+        for c in self.conn.iter().chain(&self.pending) {
+            if let Err(e) = crate::auth::rekey(&c.stream, old, new) {
+                bgpfc_log::error!(
+                    "cannot change the keys of the session",
+                    peer = self.cfg.addr,
+                    error = e
+                );
+            }
+        }
+    }
+
     /// What the RIB thread flagged because the queue was full when it had
-    /// something to say.
+    /// something to say, and the keys a reload changed.
     fn flags(&mut self, now: Instant) {
+        let auth = self.new_auth.lock().ok().and_then(|mut a| a.take());
+        if let Some(auth) = auth {
+            self.rekey(auth);
+        }
         let families = self
             .refresh
             .lock()
@@ -1026,6 +1083,7 @@ impl Peer {
             ttl: self.cfg.ttl,
             min_ttl: self.cfg.min_ttl,
             local: self.cfg.local,
+            auth: self.cfg.auth.as_ref().map(|a| a.keys.clone()),
         };
         let spawned = thread::Builder::new()
             .name(format!("connect-{}", self.cfg.addr))
@@ -1083,7 +1141,12 @@ impl Peer {
     fn connection_failed(&mut self, msg: &str, key: &'static str, error: &io::Error, now: Instant) {
         let text = error.to_string();
         let previous = self.last_error.as_ref().map(|(e, _)| e.as_str());
-        let (level, hint) = failure(previous, error, self.cfg.single_hop);
+        let (level, hint) = failure(
+            previous,
+            error,
+            self.cfg.single_hop,
+            self.cfg.auth.is_some(),
+        );
         let mut fields = vec![
             ("peer", self.cfg.addr.to_string()),
             (key, text.clone()),
@@ -1457,17 +1520,25 @@ impl Peer {
 /// reached (`docs/config.md`, "Neighbors").
 pub(crate) const MULTIHOP_HINT: &str = "external neighbor: more than one hop away needs multihop";
 
+/// What is said when a connection that is signed gets no answer: RFC 2385
+/// §2.0 and RFC 5925 §7.5 have the neighbor drop what is signed wrongly
+/// without a word.
+pub(crate) const SIGNED_HINT: &str =
+    "signed session: also what a different key at the neighbor, or none, looks like";
+
 /// How a connection error is logged: at warn when it differs from the
 /// `previous` one, at debug when it repeats it, so that a neighbor that
 /// stays unreachable gives one warning and not one per retry; and with
 /// [`MULTIHOP_HINT`] when the neighbor is sent TTL 1 (`single_hop`) and the
 /// error is what an expired TTL gives: an ICMP Time Exceeded makes Linux
 /// fail a connect with `EHOSTUNREACH`, a router may answer
-/// `ENETUNREACH`, and one that answers nothing leaves a timeout.
+/// `ENETUNREACH`, and one that answers nothing leaves a timeout. A timeout
+/// of a `signed` session has [`SIGNED_HINT`] instead.
 fn failure(
     previous: Option<&str>,
     error: &io::Error,
     single_hop: bool,
+    signed: bool,
 ) -> (Level, Option<&'static str>) {
     let repeated = previous.is_some_and(|p| p == error.to_string());
     let level = if repeated { Level::Debug } else { Level::Warn };
@@ -1477,7 +1548,12 @@ fn failure(
             | io::ErrorKind::NetworkUnreachable
             | io::ErrorKind::TimedOut
     );
-    (level, (single_hop && ttl_expired).then_some(MULTIHOP_HINT))
+    let hint = if signed && error.kind() == io::ErrorKind::TimedOut {
+        Some(SIGNED_HINT)
+    } else {
+        (single_hop && ttl_expired).then_some(MULTIHOP_HINT)
+    };
+    (level, hint)
 }
 
 /// A neighbor's TTL as the log and `show neighbor` write it.
@@ -1637,22 +1713,36 @@ mod tests {
         let hint = Some(MULTIHOP_HINT);
         // The first of its kind: a warning, with the hint for a
         // single-hop neighbor and the errors an expired TTL gives.
-        assert_eq!(failure(None, &unreachable, true), (Level::Warn, hint));
-        assert_eq!(failure(None, &no_network, true), (Level::Warn, hint));
-        assert_eq!(failure(None, &timed_out, true), (Level::Warn, hint));
-        assert_eq!(failure(None, &refused, true), (Level::Warn, None));
+        assert_eq!(
+            failure(None, &unreachable, true, false),
+            (Level::Warn, hint)
+        );
+        assert_eq!(failure(None, &no_network, true, false), (Level::Warn, hint));
+        assert_eq!(failure(None, &timed_out, true, false), (Level::Warn, hint));
+        assert_eq!(
+            failure(None, &timed_out, true, true),
+            (Level::Warn, Some(SIGNED_HINT))
+        );
+        assert_eq!(failure(None, &unreachable, true, true), (Level::Warn, hint));
+        assert_eq!(failure(None, &refused, true, false), (Level::Warn, None));
         // With `multihop`, or an internal neighbor: no hint.
-        assert_eq!(failure(None, &unreachable, false), (Level::Warn, None));
+        assert_eq!(
+            failure(None, &unreachable, false, false),
+            (Level::Warn, None)
+        );
         // The same again: debug, hint and all.
         let same = unreachable.to_string();
         assert_eq!(
-            failure(Some(&same), &unreachable, true),
+            failure(Some(&same), &unreachable, true, false),
             (Level::Debug, hint)
         );
         // Another error: a warning again.
-        assert_eq!(failure(Some(&same), &refused, true), (Level::Warn, None));
         assert_eq!(
-            failure(Some(&refused.to_string()), &unreachable, true),
+            failure(Some(&same), &refused, true, false),
+            (Level::Warn, None)
+        );
+        assert_eq!(
+            failure(Some(&refused.to_string()), &unreachable, true, false),
             (Level::Warn, hint)
         );
         assert_eq!(ttl_text(NonZeroU8::new(1)), "1");
@@ -1903,6 +1993,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             local: None,
+            auth: None,
             single_hop: false,
         };
         let (rib, _) = sync_channel(4);
@@ -2069,6 +2160,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             local: None,
+            auth: None,
             single_hop: false,
         };
         let (rib_tx, rib) = sync_channel(16);

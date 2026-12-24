@@ -24,11 +24,12 @@ use std::num::NonZeroU8;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
+use crate::auth::{TcpAuth, before_connect};
 use crate::ffi;
 use crate::tcp::{get_int, set_int};
 
 /// How to open an outgoing TCP connection (`tcp(7)`, `ip(7)`, `ipv6(7)`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TcpConnect {
     /// `IP_TTL` / `IPV6_UNICAST_HOPS` for every segment the connection
     /// sends, the SYN included; `None` keeps the system default.
@@ -40,6 +41,9 @@ pub struct TcpConnect {
     /// Address bound before connecting, with port 0 (the kernel picks the
     /// port); `None` lets the kernel choose the source by route.
     pub local: Option<IpAddr>,
+    /// The key or keys the connection is signed with, the SYN included;
+    /// `None` signs nothing.
+    pub auth: Option<TcpAuth>,
 }
 
 impl TcpConnect {
@@ -83,6 +87,9 @@ impl TcpConnect {
         }
         if let Some(local) = self.local {
             bind(fd.as_fd(), &RawAddr::of(SocketAddr::new(local, 0)))?;
+        }
+        if let Some(auth) = &self.auth {
+            before_connect(fd.as_fd(), to.ip(), auth)?;
         }
         if start_connect(fd.as_fd(), &target)? {
             wait_connected(fd.as_fd(), deadline)?;
@@ -272,7 +279,7 @@ fn family_field(af: c_int) -> ffi::sa_family_t {
 
 /// `socket(family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)`.
 #[allow(unsafe_code, reason = "FFI call with integer arguments")]
-fn socket(family: c_int) -> io::Result<OwnedFd> {
+pub(crate) fn socket(family: c_int) -> io::Result<OwnedFd> {
     // SAFETY: plain integer arguments; the result is checked before use.
     let raw = unsafe {
         ffi::socket(
@@ -475,6 +482,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             local: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            auth: None,
         };
         let e = mixed.connect(to, Duration::from_secs(1)).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
@@ -518,6 +526,7 @@ mod socket_tests {
                 ttl: Some(ttl7()),
                 min_ttl: None,
                 local: None,
+                auth: None,
             };
             let mut near = builder
                 .connect(listener.local_addr().unwrap(), TIMEOUT)
@@ -563,6 +572,7 @@ mod socket_tests {
                 ttl: Some(NonZeroU8::MAX),
                 min_ttl: Some(NonZeroU8::MAX),
                 local: None,
+                auth: None,
             };
             let e = gtsm.connect(to, Duration::from_millis(300)).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{host}: {e}");
@@ -617,6 +627,7 @@ mod socket_tests {
             ttl: None,
             min_ttl: None,
             local: Some(local),
+            auth: None,
         };
         let near = builder
             .connect(listener.local_addr().unwrap(), TIMEOUT)
@@ -668,6 +679,7 @@ mod socket_tests {
             ttl: Some(ttl7()),
             min_ttl: None,
             local: Some("192.0.2.123".parse().unwrap()),
+            auth: None,
         };
         let e = foreign
             .connect(listener.local_addr().unwrap(), TIMEOUT)
@@ -677,6 +689,7 @@ mod socket_tests {
             ttl: None,
             min_ttl: None,
             local: Some("::1".parse().unwrap()),
+            auth: None,
         };
         let e = mixed
             .connect(listener.local_addr().unwrap(), TIMEOUT)

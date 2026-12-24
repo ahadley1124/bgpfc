@@ -1,0 +1,236 @@
+Config {
+    router_id: RouterId(
+        3221225985,
+    ),
+    local_as: Asn(
+        65000,
+    ),
+    cluster_id: None,
+    client_to_client: true,
+    multipath: Multipath {
+        external: 1,
+        internal: 1,
+        relax: false,
+    },
+    log_level: Info,
+    listen: [
+        [::]:179,
+    ],
+    fib: Fib {
+        mode: DryRun,
+        table: 254,
+        protocol: 186,
+    },
+    control: Control {
+        socket: None,
+        http: None,
+    },
+    rpki: Rpki {
+        mode: Disabled,
+        enforcement: DropInvalid,
+        startup: Accept,
+        aspa: Off,
+        caches: [],
+        sidecar: RpkiSidecar {
+            pos: None,
+            binary: "/usr/bin/routinator",
+            repository_dir: "/var/lib/bgpfc/rpki",
+            rtr_listen: 127.0.0.1:0,
+            rir_tals: true,
+            tals: [],
+            extra_tals_dir: None,
+            accept_arin_rpa: false,
+            refresh: 600s,
+            config_file: None,
+            global_args: [],
+            server_args: [],
+            restart_initial: 1s,
+            restart_cap: 300s,
+            stable_after: 300s,
+            stop_timeout: 10s,
+            failure_threshold: 5,
+        },
+        version: 1,
+        connect_timeout: 10s,
+        response_timeout: 60s,
+        reply_timeout: 1800s,
+        max_expire: 172800s,
+        max_vrps: 4000000,
+        backoff_min: 1s,
+        backoff_max: 600s,
+        tcp_keepalive: RpkiKeepalive {
+            idle: 60s,
+            interval: 10s,
+            count: 6,
+        },
+    },
+    netns: None,
+    prefix_lists: [],
+    policies: [
+        Policy {
+            pos: Pos {
+                line: 3,
+                col: 1,
+            },
+            name: "ANY",
+            terms: [
+                Term {
+                    pos: Pos {
+                        line: 3,
+                        col: 14,
+                    },
+                    name: "all",
+                    matches: [],
+                    sets: [],
+                    action: Accept,
+                },
+            ],
+        },
+    ],
+    ao_chains: [
+        AoChain {
+            pos: Pos {
+                line: 5,
+                col: 1,
+            },
+            name: "BACKBONE",
+            keys: [
+                AoKey {
+                    send_id: 2,
+                    recv_id: 2,
+                    algorithm: Aes128Cmac,
+                    include_options: true,
+                    secret_file: "/etc/bgpfc/ao-2.key",
+                    hex: false,
+                },
+                AoKey {
+                    send_id: 10,
+                    recv_id: 11,
+                    algorithm: HmacSha1,
+                    include_options: false,
+                    secret_file: "/etc/bgpfc/ao-1.key",
+                    hex: true,
+                },
+            ],
+        },
+    ],
+    neighbors: [
+        Neighbor {
+            pos: Pos {
+                line: 17,
+                col: 1,
+            },
+            addr: 192.0.2.2,
+            remote_as: Asn(
+                65001,
+            ),
+            description: None,
+            port: 179,
+            hold_time: HoldTime(
+                90,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Default,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "ANY",
+            export: "ANY",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: None,
+            extended_next_hop: [],
+            restart_limit: Some(
+                10,
+            ),
+            maximum_prefix: [],
+            multihop: None,
+            ttl_security: None,
+            local_address: None,
+            authentication: Some(
+                Md5 {
+                    file: "/etc/bgpfc/peer.key",
+                },
+            ),
+            add_path_receive: [],
+            add_path_send: [],
+            graceful_restart: None,
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+        },
+        Neighbor {
+            pos: Pos {
+                line: 21,
+                col: 1,
+            },
+            addr: 2001:db8::2,
+            remote_as: Asn(
+                65002,
+            ),
+            description: None,
+            port: 179,
+            hold_time: HoldTime(
+                90,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Default,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "ANY",
+            export: "ANY",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: None,
+            extended_next_hop: [],
+            restart_limit: Some(
+                10,
+            ),
+            maximum_prefix: [],
+            multihop: None,
+            ttl_security: None,
+            local_address: None,
+            authentication: Some(
+                Ao {
+                    chain: "BACKBONE",
+                },
+            ),
+            add_path_receive: [],
+            add_path_send: [],
+            graceful_restart: None,
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+        },
+    ],
+    warnings: [],
+}

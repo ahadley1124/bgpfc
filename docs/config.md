@@ -36,7 +36,7 @@ statement repeated where it may appear only once, and any wrong number of
 arguments is an error.
 
 ```ebnf
-config       = { global | prefix-list | policy | neighbor } ;
+config       = { global | prefix-list | policy | tcp-ao | neighbor } ;
 
 global       = "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
              | "local-as" asn ";"                (* required; never 0 *)
@@ -137,6 +137,15 @@ set          = "local-pref" u32
 op           = "add" | "remove" | "replace" ;
 action       = "accept" | "reject" | "next" ;
 
+tcp-ao       = "tcp-ao" name "{" ao-key { ao-key } "}" ;     (* a key chain; see "Signed sessions" *)
+ao-key       = "key" u8 "{" { ao-item } "}" ;                (* the number is both IDs by default *)
+ao-item      = "secret-file" path ";"                (* required *)
+             | "secret-format" ( "text" | "hex" ) ";"        (* default text *)
+             | "algorithm" ( "sha1" | "aes128" ) ";"         (* default sha1 *)
+             | "send-id" u8 ";"
+             | "recv-id" u8 ";"
+             | "include-tcp-options" yes-no ";" ;    (* default yes *)
+
 neighbor     = "neighbor" ip "{" { neighbor-item } "}" ;
 neighbor-item
              = "remote-as" asn ";"                   (* required *)
@@ -156,6 +165,8 @@ neighbor-item
              | "multihop" [ u8 ] ";"                 (* 1-255, bare 255; default 1 external, the system's internal *)
              | "ttl-security" [ u8 ] ";"             (* hops to the neighbor, 1-254, bare 1; default off; not with multihop *)
              | "local-address" ip ";"                (* the neighbor's family; default the kernel's choice *)
+             | "password-file" path ";"              (* TCP MD5; not with tcp-ao *)
+             | "tcp-ao" name ";"                     (* a tcp-ao block; not with password-file *)
              | "add-path" "receive" family yes-no ";"                  (* once per family; default no *)
              | "add-path" "send" family ( u32 | "all" | "off" ) ";"    (* once per family; u32 is 1-4294967295; default off *)
              | "graceful-restart" yes-no ";"         (* default no *)
@@ -368,6 +379,86 @@ send 255. It goes with external and internal neighbors alike, and not with
 - What the kernel sends for itself, a reset for a connection it does not
   know or an ICMP error, has the system's TTL, not 255.
 - `show neighbor` says `ttl 255, ttl-security takes M or more`.
+
+**Signed sessions.** The kernel signs every segment of a session with a key
+both sides know, and drops what arrives unsigned or signed wrongly, so
+that nobody without the key can open the session, reset it or put anything
+into it. Nothing is encrypted. There are two ways, both off by default,
+and a neighbor has one of them (RFC 5925 §2.2):
+
+```
+neighbor 192.0.2.2 {
+  remote-as 65001; import ANY; export ANY;
+  password-file "/etc/bgpfc/as65001.key";      # TCP MD5
+}
+
+tcp-ao CORE {
+  key 1 { secret-file "/etc/bgpfc/core-1.key"; }
+}
+neighbor 192.0.2.3 {
+  remote-as 65002; import ANY; export ANY;
+  tcp-ao CORE;                                 # TCP-AO
+}
+```
+
+- `password-file` is the TCP MD5 signature option (RFC 2385), which every
+  BGP implementation has (RFC 4271, Appendix E): `password "..."` in BIRD,
+  `neighbor X password ...` in FRR. It has one key, and changing it resets
+  the session. MD5 is weak: prefer TCP-AO where the neighbor has it.
+- `tcp-ao` is the TCP Authentication Option (RFC 5925). It needs Linux 6.7
+  or later built with `CONFIG_TCP_AO`, on both sides if both are Linux, and
+  its keys can change with the session up.
+
+The secrets are in files of their own, so that the configuration can be
+shown and copied. A file has one line of 1 to 80 octets; the end of the
+line does not count, and everything else does, spaces included. With
+`secret-format hex` the line is the key in hexadecimal, two digits an
+octet (RFC 5926 §3.1.1). Several neighbors and keys may name one file.
+bgpfcd reads the files at the start, before it drops root, and at every
+reload, when the user it runs as must be able to read them. It warns about
+a file every user of the host has access to: `msg="every user of this host
+can reach a key file"`. The secrets are in no log, reply or error.
+
+A file that cannot be read, or a kernel without the option, **stops the
+start, or the reload**, which then changes nothing. bgpfcd never runs a
+session unsigned that should be signed. `--check` does not read the files,
+since it may run as another user.
+
+If the two sides do not have the same key, or one has none, both drop what
+the other sends without a word, so connections time out: `msg="connect
+failed" ... hint="signed session: also what a different key at the
+neighbor, or none, looks like"`. The kernel counts them
+(`TCPMD5Failure`, `TCPAOBad` and others in `nstat -a`). Keys go by the
+neighbor's address, so a neighbor behind NAT cannot use either.
+
+In a `tcp-ao` block each `key` is a master key tuple (RFC 5925 §3.1). The
+number after `key` is the ID the segments name the key by, in both
+directions; `send-id` and `recv-id` set them one by one, where the
+neighbor's `recv-id` must be our `send-id` and the other way round. No two
+keys of a chain have the same `send-id` or the same `recv-id`. `algorithm`
+is `sha1` (HMAC-SHA-1-96) or `aes128` (AES-128-CMAC-96), the two RFC 5926
+makes mandatory. `include-tcp-options no` leaves the other TCP options out
+of the signature, for a path that rewrites them; the neighbor must do the
+same.
+
+Each side asks to be sent **the first key** of its chain, with every
+segment, and the neighbor changes to it if it has it (RFC 5925 §7.5). To
+change a key with the session up:
+
+1. Add the new key after the old one, on both sides, and reload both.
+2. Put the new one first, on both sides, and reload both. `show neighbor`
+   then has its `send-id` as the one in use, on both.
+3. Remove the old one, on both sides, and reload both.
+
+A reload that adds, removes or reorders keys changes them on the running
+session. One that gives an ID another secret, algorithm or
+`include-tcp-options` resets the session, as does one that turns signing
+on or off or changes the key in a `password-file`, with Cease / Other
+Configuration Change.
+
+RFC 5925 §7.7 recommends graceful restart with TCP-AO: a restarted router
+has lost the keys of the old connection and cannot reset it, so the
+neighbor waits for its hold time.
 
 An external neighbor more than one hop away without `multihop` never
 comes up, and it shows:
@@ -1678,7 +1769,9 @@ session; `restart-time` and `stale-time` only with
 `graceful-restart yes`; `refresh-stale-time` not with
 `enhanced-refresh no`; `multihop` from 1 to 255; `ttl-security` from 1 to
 254 and not with `multihop`; `graceful-shutdown yes` only on an external
-session; a `local-address` of the neighbor's family that is not
+session; `tcp-ao` names a `tcp-ao` block, each block has a name of its own,
+and its keys have a `secret-file` and IDs of their own; not both `tcp-ao`
+and `password-file`; a `local-address` of the neighbor's family that is not
 unspecified, multicast, the neighbor's own address or IPv6 link-local, and
 that is loopback if the neighbor's address is; an `rpki`
 block has a `mode`, at least one `cache` with `mode external`, no cache
@@ -1713,7 +1806,8 @@ the number of paths `add-path send` sends; `restart-limit`, `multihop`,
 `role`, `role-strict`, `route-reflector-client`, `graceful-restart`, `restart-time`, `stale-time`,
 `enhanced-refresh` and `refresh-stale-time` included, and so are the families `add-path` is on for, since the
 capability is in the OPEN) reset with
-Cease / Other Configuration Change and start again, and
+Cease / Other Configuration Change and start again (for the keys in
+`password-file` and `tcp-ao` see **Signed sessions**), and
 neighbors whose policies, or the prefix lists those policies use, changed
 are re-evaluated without a reset. A changed `import` policy applies at
 once to the routes the neighbor sent, from those bgpfcd kept (RFC 4271

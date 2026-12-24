@@ -67,6 +67,7 @@ Config {
     netns: None,
     prefix_lists: [],
     policies: [],
+    ao_chains: [],
     neighbors: [],
     warnings: [],
 }

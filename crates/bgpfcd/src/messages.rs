@@ -150,6 +150,8 @@ pub(crate) struct PeerReport {
     pub(crate) ttl: Option<NonZeroU8>,
     /// The lowest TTL taken from it (`ttl-security`, RFC 5082).
     pub(crate) min_ttl: Option<NonZeroU8>,
+    /// How its sessions are signed, if they are.
+    pub(crate) auth: Option<crate::auth::AuthReport>,
     /// Where its graceful shutdown stands.
     pub(crate) drain: crate::drain::Drain,
     /// The last connection error and how long ago it was, until a session

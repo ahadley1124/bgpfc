@@ -28,10 +28,14 @@
 //! And it opens outgoing TCP connections with a TTL and a source address
 //! set before the SYN, and sets the TTL of an accepted one, which std
 //! cannot either, for bgpfcd's BGP sessions (`multihop`, `local-address`).
+//!
+//! And it gives sockets their TCP MD5 (RFC 2385) and TCP-AO (RFC 5925)
+//! keys; the kernel does the signing.
 #![cfg(target_os = "linux")]
 
 #[cfg(feature = "profiling")]
 pub mod alloc;
+mod auth;
 mod caps;
 mod connect;
 mod ffi;
@@ -44,6 +48,10 @@ mod process;
 mod signal;
 mod tcp;
 
+pub use auth::{
+    AoAlgorithm, AoKey, AoState, Secret, TcpAuth, ao_state, change_ao_keys, check_auth,
+    set_accepted_auth, set_listener_auth,
+};
 pub use caps::{Capability, Effective, drop_capability};
 pub use connect::{TcpConnect, min_ttl, set_min_ttl, set_ttl, ttl};
 pub use inherit::clear_ambient_capabilities;

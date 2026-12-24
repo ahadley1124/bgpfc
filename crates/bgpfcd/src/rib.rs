@@ -2130,6 +2130,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             local: None,
+            auth: None,
             single_hop: false,
             settings: NeighborSettings::default(),
         };
@@ -2205,6 +2206,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             local: None,
+            auth: None,
             single_hop: false,
             settings: NeighborSettings::default(),
         };
@@ -2444,6 +2446,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             local: None,
+            auth: None,
             single_hop: false,
             settings: NeighborSettings::default(),
         };

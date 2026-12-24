@@ -1,0 +1,36 @@
+authentication-errors.conf:6:7: `256` is not a key ID (0-255)
+    key 256 { secret-file a; }
+        ^
+authentication-errors.conf:7:3: `key` needs a `secret-file`
+    key 1 { algorithm md5; }
+    ^
+authentication-errors.conf:7:21: `md5` is not `sha1` or `aes128`
+    key 1 { algorithm md5; }
+                      ^
+authentication-errors.conf:9:3: two keys of tcp-ao `A` have send-id 3 (RFC 5925 §3.1)
+    key 3 { secret-file b; secret-format base64; }
+    ^
+authentication-errors.conf:9:40: `base64` is not `text` or `hex`
+    key 3 { secret-file b; secret-format base64; }
+                                         ^
+authentication-errors.conf:10:23: `secret-file` needs the path of a file
+    key 4 { secret-file ""; recv-id 3; secret 5; }
+                        ^
+authentication-errors.conf:10:38: unknown statement `secret` in `key`
+    key 4 { secret-file ""; recv-id 3; secret 5; }
+                                       ^
+authentication-errors.conf:11:3: unknown statement `chain` in `tcp-ao`
+    chain 5;
+    ^
+authentication-errors.conf:13:1: `tcp-ao` needs a `{ ... }` block
+  tcp-ao;
+  ^
+authentication-errors.conf:17:20: `password-file` and `tcp-ao` exclude each other (RFC 5925 §2.2)
+    password-file a; tcp-ao A;
+                     ^
+authentication-errors.conf:21:20: `password-file` is given more than once
+    password-file a; password-file b;
+                     ^
+authentication-errors.conf:25:3: `tcp-ao` takes one argument, found 0
+    tcp-ao;
+    ^

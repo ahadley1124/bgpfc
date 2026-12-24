@@ -59,14 +59,13 @@ Of the 154 RFCs below, 26 are `done`, 7 `partial`,
   2918's refresh, with no BoRR or EoRR, on those two kinds of session. And a
   ROUTE-REFRESH too long for the Data field of any NOTIFICATION (over 4075
   octets, or 65514 with Extended Message) is echoed cut to what fits (§5).
-- RFC 7454 (BCP 194): TCP-MD5 and TCP-AO (AGENTS.md §9 step 23).
 - RFC 9234: the Role capability and the Only to Customer procedures are
   done (§4, §5). The one MUST row left is §3.1: a Customer, RS-Client or
   Peer must send only routes learned from a customer, and bgpfc enforces
   that through the attribute, so a route learned over a session with no
   Role is the operator's policy to keep from a provider.
 
-**Later** (needs the maintainer's go-ahead): 2385, 4364, 4659, 4684, 5065, 6514, 7432, 7705, 7947, 8097, 8893, 9494, 10005.
+**Later** (needs the maintainer's go-ahead): 4364, 4659, 4684, 5065, 6514, 7432, 7705, 7947, 8097, 8893, 9494, 10005.
 
 Not in the list but used by bgpfc: RFC 8210 and RFC 6810 (RTR, which
 `bgpfc-rtr` speaks to fetch VRPs), the Internet-Drafts
@@ -244,7 +243,7 @@ These come from GROW, SIDR/SIDROPS, L3VPN/BESS, IDR-adjacent work and BCPs. This
 
 | RFC | Title | IETF status | bgpfc | Notes |
 |---|---|---|---|---|
-| [2385](https://datatracker.ietf.org/doc/html/rfc2385) | Protection of BGP Sessions via the TCP MD5 Signature Option | PS; obsoleted by 5925; updated by 6691 | `later` | TCP-MD5/AO, AGENTS.md §9. |
+| [2385](https://datatracker.ietf.org/doc/html/rfc2385) | Protection of BGP Sessions via the TCP MD5 Signature Option | PS; obsoleted by 5925; updated by 6691 | `yes` | `password-file` per neighbor; TCP-AO (RFC 5925, RFC 5926) with `tcp-ao`. |
 | [3562](https://datatracker.ietf.org/doc/html/rfc3562) | Key Management Considerations for the TCP MD5 Signature Option | Informational | `n/a` |  |
 | [7854](https://datatracker.ietf.org/doc/html/rfc7854) | BGP Monitoring Protocol (BMP) | PS; updated by 8671, 9069, 9515, 9736 | `no` |  |
 | [8671](https://datatracker.ietf.org/doc/html/rfc8671) | Support for Adj-RIB-Out in the BGP Monitoring Protocol (BMP) | PS; updated by 9736 | `no` |  |
@@ -262,7 +261,7 @@ These come from GROW, SIDR/SIDROPS, L3VPN/BESS, IDR-adjacent work and BCPs. This
 | [8207](https://datatracker.ietf.org/doc/html/rfc8207) | BGPsec Operational Considerations | BCP 211 | `no` |  |
 | [8208](https://datatracker.ietf.org/doc/html/rfc8208) | BGPsec Algorithms, Key Formats, and Signature Formats | PS; obsoleted by 8608 | `no` |  |
 | [8209](https://datatracker.ietf.org/doc/html/rfc8209) | A Profile for BGPsec Router Certificates, Certificate Revocation Lists, and Certification Requests | PS | `no` |  |
-| [7454](https://datatracker.ietf.org/doc/html/rfc7454) | BGP Operations and Security | BCP 194 | `partial` | Prefix and AS-path filtering are in the policy language, `maximum-prefix` sets per-neighbor limits (RFC 4271 §6.7), and `ttl-security` is GTSM (RFC 5082). Missing: TCP-MD5/AO (later). |
+| [7454](https://datatracker.ietf.org/doc/html/rfc7454) | BGP Operations and Security | BCP 194 | `partial` | Prefix and AS-path filtering are in the policy language, `maximum-prefix` sets per-neighbor limits (RFC 4271 §6.7), and `ttl-security` is GTSM (RFC 5082). `password-file` and `tcp-ao` sign the sessions (§5.1). |
 | [4384](https://datatracker.ietf.org/doc/html/rfc4384) | BGP Communities for Data Collection | BCP 114 | `n/a` |  |
 | [7999](https://datatracker.ietf.org/doc/html/rfc7999) | BLACKHOLE Community | Informational | `n/a` | Operator practice; `65535:666` can be matched and set in policy. |
 | [8326](https://datatracker.ietf.org/doc/html/rfc8326) | Graceful BGP Session Shutdown | PS | `done` | Initiator: `bgpfcctl graceful-shutdown` marks and demotes the routes of a session, then closes it, and `graceful-shutdown yes` only marks (§4.2, §4.3). Receiver: policy, `match community graceful-shutdown; set local-pref 0;` (§4.1). |

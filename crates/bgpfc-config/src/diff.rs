@@ -202,6 +202,26 @@ impl ConfigDiff {
         d
     }
 
+    /// Reset the neighbor `addr` as well, one in both configurations, for a
+    /// change this crate cannot see: that of a key in a file.
+    pub fn reset_too(&mut self, addr: IpAddr) {
+        for list in [
+            &mut self.policy_changed,
+            &mut self.import_changed,
+            &mut self.export_changed,
+            &mut self.interval_changed,
+            &mut self.prefix_limit_changed,
+            &mut self.add_path_send_changed,
+            &mut self.graceful_shutdown_changed,
+            &mut self.unchanged,
+        ] {
+            list.retain(|a| *a != addr);
+        }
+        if !self.reset.contains(&addr) {
+            self.reset.push(addr);
+        }
+    }
+
     /// Whether anything at all differs.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -275,6 +295,24 @@ mod tests {
         let d = ConfigDiff::between(&a, &b);
         assert!(d.is_empty(), "{d:?}");
         assert_eq!(d.unchanged, vec![addr("192.0.2.2"), addr("192.0.2.3")]);
+    }
+
+    /// Which file the key is in is no change by itself: bgpfcd compares the
+    /// keys, and resets the neighbor if they differ.
+    #[test]
+    fn a_neighbor_is_reset_for_its_key_only_when_told() {
+        let a = cfg(BASE);
+        let b = cfg(&BASE.replace(
+            "remote-as 65002;",
+            "remote-as 65002; password-file k; advertisement-interval 1;",
+        ));
+        let mut d = ConfigDiff::between(&a, &b);
+        assert_eq!((d.reset.len(), d.interval_changed.len()), (0, 1));
+        d.reset_too(addr("192.0.2.3"));
+        d.reset_too(addr("192.0.2.3"));
+        assert_eq!(d.reset, vec![addr("192.0.2.3")]);
+        assert_eq!(d.interval_changed, Vec::<IpAddr>::new());
+        assert_eq!(d.unchanged, vec![addr("192.0.2.2")]);
     }
 
     #[test]
