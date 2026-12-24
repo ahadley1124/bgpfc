@@ -987,3 +987,32 @@ fn paths_kept_from_a_session_with_identifiers_go_if_the_next_has_none() {
     );
     assert_eq!(routes(&rib, V4, p("192.0.2.0/24")).len(), 1);
 }
+
+#[test]
+fn a_peer_that_does_not_come_back_leaves_the_others_their_several_paths() {
+    use super::add_path::path_sender;
+    // Two peers are sent several paths (RFC 7911 §5). One restarts, sent a
+    // route itself, and does not come back in its Restart Time (RFC 4724
+    // §4.2): the other must go on hearing of every path.
+    let mut rib = Rib::new(LOCAL_AS);
+    let all = crate::PathLimit::All;
+    let gone = gr(
+        path_sender("10.0.0.1", 65_001, 1, all),
+        &[(V4, true), (V6, true)],
+    );
+    let stays = path_sender("10.0.0.2", 65_002, 2, all);
+    let source = peer("10.0.0.3", 65_003, 3);
+    let t0 = now();
+    for info in [&gone, &stays, &source] {
+        outputs(|o| rib.peer_up(info.clone(), t0, o));
+    }
+    let theirs = announce(&["192.0.2.0/24"], &attrs(&[65_001], "10.0.0.1"));
+    outputs(|o| rib.update(gone.addr, &theirs, t0, o));
+    outputs(|o| {
+        rib.peer_retain(gone.addr, &retention(false), t0, o);
+    });
+    outputs(|o| rib.flush(t0 + RESTART, o));
+    let new = announce(&["198.51.100.0/24"], &attrs(&[65_003], "10.0.0.3"));
+    let out = outputs(|o| rib.update(source.addr, &new, t0 + RESTART, o));
+    assert_eq!(sends(&out, stays.addr).len(), 1);
+}

@@ -2188,7 +2188,10 @@ impl Sessions {
     /// none of it: the attribute sets of the paths it was sent and of the
     /// destinations pacing holds for it, and the wake-ups for them.
     fn release_session(&mut self, state: &mut PeerState, id: PeerId) {
-        self.path_senders -= usize::from(!state.info.add_path_send.is_empty());
+        // Taken, like the rest: a peer whose routes were kept as stale comes
+        // here once more when those go (RFC 4724 §4.2).
+        let paths = std::mem::take(&mut state.info.add_path_send);
+        self.path_senders -= usize::from(!paths.is_empty());
         // The attribute sets of the paths it was sent.
         for sent in std::mem::take(&mut state.sent).into_values() {
             for (_, paths) in sent.into_entries() {
