@@ -26,7 +26,7 @@ use std::io::{BufRead as _, BufReader, BufWriter, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU8;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
@@ -54,6 +54,7 @@ use crate::messages::{
     FibMsg, FibReport, NextHopsReport, PAGE, PeerInput, PeerReport, RestartReport, RibMsg,
     RibQuery, RibReply, RouteReport, RpkiReport, SidecarReport, TransitionsReport,
 };
+use crate::mrt::Mrt;
 
 /// How long a request may take to arrive or a reply to be written.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -87,6 +88,7 @@ pub(crate) struct Ctx {
     pub(crate) rib: SyncSender<RibMsg>,
     pub(crate) fib: SyncSender<FibMsg>,
     pub(crate) coord: SyncSender<CoordMsg>,
+    pub(crate) mrt: Mrt,
     pub(crate) local_as: Asn,
     pub(crate) router_id: RouterId,
     /// `writes yes;` for the HTTP API.
@@ -136,6 +138,11 @@ pub(crate) enum Command {
     },
     /// The ASPA record of a customer AS, if the cache sent one.
     ShowAspa(Asn),
+    /// The files of the `mrt` block.
+    ShowMrt,
+    /// Write the Adj-RIBs-In to a file (RFC 6396 §4.3); only over the Unix
+    /// socket.
+    DumpMrt(PathBuf),
     ClearNeighbor {
         addr: IpAddr,
         clear: Clear,
@@ -158,6 +165,7 @@ impl Command {
         matches!(
             self,
             Command::ClearNeighbor { .. }
+                | Command::DumpMrt(_)
                 | Command::GracefulShutdown(_)
                 | Command::Reload
                 | Command::FibMode(_)
@@ -208,6 +216,12 @@ impl Command {
                 origin: parse_asn(a)?,
             }),
             ["show", "rpki", "aspa", a] => Ok(Command::ShowAspa(parse_asn(a)?)),
+            ["show", "mrt"] => Ok(Command::ShowMrt),
+            ["dump", "mrt", path] if path.starts_with('/') => {
+                Ok(Command::DumpMrt(PathBuf::from(path)))
+            }
+            // bgpfcd's directory is not the caller's.
+            ["dump", "mrt", path] => Err(format!("`{path}` is not an absolute path")),
             ["clear", "neighbor", a, rest @ ..] => {
                 let addr = parse_addr(a)?;
                 let (clear, rest) = match rest {
@@ -278,6 +292,7 @@ impl Command {
             }
             ("GET", ["v1", "fib"]) => Ok(Command::ShowFib),
             ("GET", ["v1", "nexthops"]) => Ok(Command::ShowNextHops),
+            ("GET", ["v1", "mrt"]) => Ok(Command::ShowMrt),
             ("GET", ["v1", "rpki"]) => Ok(Command::ShowRpki),
             ("GET", ["v1", "rpki", "transitions"]) => Ok(Command::ShowRpkiTransitions),
             ("GET", ["v1", "rpki", "validate"]) => {
@@ -487,6 +502,11 @@ fn reply(ctx: &Ctx, cmd: &Command) -> Result<Reply, String> {
             clear,
             message,
         } => clear_neighbor(ctx, *addr, *clear, message.as_deref()),
+        Command::ShowMrt => Ok(render_mrt(&ctx.mrt.report())),
+        Command::DumpMrt(path) => {
+            let written = ctx.mrt.dump(path)?;
+            Ok(ok_reply(&format!("wrote {written}")))
+        }
         Command::GracefulShutdown(order) => {
             let (tx, rx) = sync_channel(1);
             ctx.coord
@@ -2227,6 +2247,76 @@ fn gateway_text(gateway: std::net::IpAddr, onlink: bool) -> String {
     }
 }
 
+/// `show mrt`: where the updates and the tables go, what was written and
+/// lost, and what became of the last table.
+fn render_mrt(r: &crate::mrt::Report) -> Reply {
+    let mut lines = Vec::new();
+    let mut j = Json::new();
+    j.begin_object();
+    j.key("updates");
+    if let Some(f) = &r.config.updates {
+        let file = r.updates.as_ref().map(|p| p.display().to_string());
+        lines.push(format!("updates {} every {} s", f.name, f.period));
+        lines.push(format!("  file {}", file.as_deref().unwrap_or("-")));
+        j.begin_object()
+            .field_str("name", &f.name)
+            .field_num("rotate", u64::from(f.period))
+            .field_opt("file", file)
+            .end_object();
+    } else {
+        lines.push("updates none".to_owned());
+        j.null();
+    }
+    lines.push(format!(
+        "  records written {}, lost {}",
+        r.written, r.dropped
+    ));
+    j.field_num("records_written", r.written)
+        .field_num("records_lost", r.dropped)
+        .field_opt("error", r.error.as_deref());
+    if let Some(e) = &r.error {
+        lines.push(format!("  error {e}"));
+    }
+    j.key("table");
+    if let Some(f) = &r.config.table {
+        lines.push(format!("table {} every {} s", f.name, f.period));
+        j.begin_object()
+            .field_str("name", &f.name)
+            .field_num("interval", u64::from(f.period))
+            .end_object();
+    } else {
+        lines.push("table none".to_owned());
+        j.null();
+    }
+    j.key("last_table");
+    if let Some((at, done)) = &r.table {
+        let mut time = String::new();
+        bgpfc_log::push_timestamp(&mut time, *at);
+        j.begin_object().field_str("time", &time);
+        match done {
+            Ok(w) => {
+                lines.push(format!("  last {time} {w}"));
+                j.field_display("file", w.path.display())
+                    .field_num("neighbors", num(w.peers))
+                    .field_num("prefixes", num(w.prefixes))
+                    .field_num("routes", num(w.routes));
+            }
+            Err(e) => {
+                lines.push(format!("  last {time} failed: {e}"));
+                j.field_str("error", e);
+            }
+        }
+        j.end_object();
+    } else {
+        j.null();
+    }
+    j.end_object();
+    Reply {
+        lines,
+        json: j.finish(),
+    }
+}
+
 /// `show nexthops`: each next hop the routes use, whether it resolves,
 /// the gateway and interface the routes through it are installed with,
 /// the kernel route it resolves through and how many routes use it; then
@@ -3834,6 +3924,100 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn parses_mrt_commands() {
+        assert_eq!(Command::parse(&words("show mrt")), Ok(Command::ShowMrt));
+        assert!(!Command::ShowMrt.is_write());
+        let dump = Command::DumpMrt(PathBuf::from("/tmp/rib"));
+        assert!(dump.is_write());
+        assert_eq!(Command::parse(&words("dump mrt /tmp/rib")), Ok(dump));
+        assert_eq!(
+            Command::parse(&words("dump mrt rib")),
+            Err("`rib` is not an absolute path".to_owned())
+        );
+        let request = |line: &str| {
+            http::Request::read_from(&mut format!("{line} HTTP/1.1\r\n\r\n").as_bytes()).unwrap()
+        };
+        assert_eq!(
+            Command::from_http(&request("GET /v1/mrt")),
+            Ok(Command::ShowMrt)
+        );
+        // Files are written only at the word of who has the socket.
+        assert!(Command::from_http(&request("POST /v1/mrt/dump?file=/tmp/rib")).is_err());
+    }
+
+    #[test]
+    fn mrt_files_are_shown() {
+        use crate::mrt::{Report, Written};
+        use bgpfc_config::ast::MrtFile;
+        let r = render_mrt(&Report::default());
+        assert_eq!(
+            r.lines,
+            ["updates none", "  records written 0, lost 0", "table none"]
+        );
+        assert_eq!(
+            r.json,
+            r#"{"updates":null,"records_written":0,"records_lost":0,"error":null,"table":null,"last_table":null}"#
+        );
+        let file = |name: &str, period| {
+            Some(MrtFile {
+                name: name.to_owned(),
+                period,
+            })
+        };
+        let mut report = Report {
+            config: bgpfc_config::ast::Mrt {
+                table: file("/x/rib.%H", 3600),
+                updates: file("/x/up.%H", 900),
+            },
+            updates: Some(PathBuf::from("/x/up.12")),
+            written: 7,
+            dropped: 1,
+            table: Some((
+                std::time::UNIX_EPOCH,
+                Ok(Written {
+                    path: PathBuf::from("/x/rib.12"),
+                    peers: 2,
+                    prefixes: 3,
+                    routes: 4,
+                    took: Duration::from_millis(1500),
+                }),
+            )),
+            error: None,
+        };
+        let r = render_mrt(&report);
+        assert_eq!(
+            r.lines,
+            [
+                "updates /x/up.%H every 900 s",
+                "  file /x/up.12",
+                "  records written 7, lost 1",
+                "table /x/rib.%H every 3600 s",
+                "  last 1970-01-01T00:00:00.000Z /x/rib.12: 4 routes to 3 prefixes from 2 \
+                 neighbors in 1.5 s",
+            ]
+        );
+        assert_eq!(
+            r.json,
+            concat!(
+                r#"{"updates":{"name":"/x/up.%H","rotate":900,"file":"/x/up.12"},"#,
+                r#""records_written":7,"records_lost":1,"error":null,"#,
+                r#""table":{"name":"/x/rib.%H","interval":3600},"#,
+                r#""last_table":{"time":"1970-01-01T00:00:00.000Z","file":"/x/rib.12","#,
+                r#""neighbors":2,"prefixes":3,"routes":4}}"#
+            )
+        );
+        report.updates = None;
+        report.error = Some("/x/up.12: full".to_owned());
+        report.table = Some((std::time::UNIX_EPOCH, Err("no".to_owned())));
+        let r = render_mrt(&report);
+        assert_eq!(r.lines[1], "  file -");
+        assert_eq!(r.lines[3], "  error /x/up.12: full");
+        assert_eq!(r.lines[5], "  last 1970-01-01T00:00:00.000Z failed: no");
+        assert!(r.json.contains(r#""error":"/x/up.12: full""#));
+        assert!(r.json.ends_with(r#""error":"no"}}"#));
     }
 
     /// `show nexthops`: each next hop in use, resolved through a gateway
@@ -6074,11 +6258,14 @@ mod tests {
         // unknown at once.
         let (fib, _) = sync_channel(1);
         let (rib, _) = sync_channel(1);
+        let id = RouterId::new(0xC000_0201).unwrap();
+        let mrt = Mrt::start(id, rib.clone()).unwrap();
         let ctx = Ctx {
             peers: PeerTable::default(),
             rib,
             fib,
             coord,
+            mrt,
             local_as: Asn(65_000),
             router_id: RouterId::new(0xC000_0201).unwrap(),
             writes: false,

@@ -51,10 +51,17 @@ global       = "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
              | "fib" "{" { fib-item } "}"
              | "control" "{" { control-item } "}"
              | "rpki" "{" { rpki-item } "}"      (* none: validation disabled *)
+             | "mrt" "{" { mrt-item } "}"        (* once; none: nothing is written *)
              | "netns" netns ";" ;               (* once; default: the namespace
                                                     bgpfcd is started in *)
 
 paths        = u8 ;                              (* 1 to 64 *)
+
+mrt-item     = "updates" mrt-file [ "rotate" mrt-period ] ";"     (* once; default 900 *)
+             | "table" mrt-file "interval" mrt-period ";" ;       (* once *)
+mrt-file     = argument ;                        (* an absolute path; `%Y`, `%m`, `%d`,
+                                                    `%H`, `%M`, `%S` and `%%` *)
+mrt-period   = u32 ;                             (* seconds, 60 to 86400 *)
 
 level        = "error" | "warn" | "info" | "debug" | "trace" ;    (* default info *)
 
@@ -1773,6 +1780,46 @@ hundredth of a second of the first of a batch reach the RIB together, by
 their net effect: a route deleted and added again at once, as
 `ip route del` and `ip route add` in one `ip -batch`, or BIRD replacing an
 IPv6 route, changes nothing.
+
+**MRT files.** The `mrt` block has bgpfcd write what it receives to files
+in the format of RFC 6396 (and RFC 8050, for routes with Path
+Identifiers), which `bgpdump` and most collectors' tools read:
+
+```
+mrt {
+    updates /var/lib/bgpfc/updates.%Y%m%d.%H%M rotate 900;
+    table   /var/lib/bgpfc/rib.%Y%m%d.%H%M interval 7200;
+}
+```
+
+At least one of the two is needed. Each file is for a period of
+`rotate` or `interval` seconds, counted from midnight, and its name is
+the statement's with the time the period began: `%Y` year, `%m` month,
+`%d` day, `%H` hour, `%M` minute, `%S` second and `%%` a percent sign.
+All times are UTC. A name that is the same for two periods is one file:
+updates are added to it, and a table replaces the one before.
+
+- `updates` has every message received from a neighbor, as it came, with
+  the time in microseconds, and every change of a session's state. It
+  does not have the messages bgpfcd sends. Records are written within a
+  second or so. A file that is there already is added to, so a restart
+  loses nothing that was written. While the disk is too slow or the file
+  cannot be written, records are lost once 32 MiB of them wait; that is
+  logged and counted (`bgpfcctl show mrt`), and no session waits for it.
+- `table` has the Adj-RIBs-In: every route bgpfcd keeps, held and stale
+  ones included, with the attributes the neighbor sent, before import
+  policy. A route import policy rejected is not kept (see **Reload**) and
+  so is not in it. bgpfcd does not remember when a route came: the
+  Originated Time of every route is the time of the table. The first
+  table is written when the next period begins, and each gets its name
+  only when it is whole; until then `.partial` follows it. Updates go on
+  meanwhile, so the table is not one instant. `bgpfcctl dump mrt FILE`
+  writes one at any time, with or without this block.
+
+The files are written as the user bgpfcd runs as, after the privilege
+drop, into directories that must exist; `contrib/bgpfcd.service` has
+`/var/lib/bgpfc`. bgpfcd never deletes one. A changed block applies at a
+reload with no session reset.
 
 **Network namespace.** `netns NAME;` makes bgpfcd join the network
 namespace `/run/netns/NAME`, the file `ip netns add NAME` creates

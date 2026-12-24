@@ -1,0 +1,51 @@
+mrt-errors.conf:3:1: `mrt` needs a `table`, an `updates`, or both
+  mrt { }
+  ^
+mrt-errors.conf:4:1: `mrt` is given more than once
+  mrt {
+  ^
+mrt-errors.conf:5:5: `table` takes FILE interval SECONDS
+      table /rib;
+      ^
+mrt-errors.conf:6:5: `table` is given more than once
+      table /rib interval 59;
+      ^
+mrt-errors.conf:6:25: `59` is not a number of seconds (60-86400)
+      table /rib interval 59;
+                          ^
+mrt-errors.conf:7:5: `table` takes FILE interval SECONDS
+      table /rib rotate 60;
+      ^
+mrt-errors.conf:7:5: `table` is given more than once
+      table /rib rotate 60;
+      ^
+mrt-errors.conf:8:13: `updates` needs an absolute path, found `updates.%H`
+      updates updates.%H;
+              ^
+mrt-errors.conf:9:5: `updates` is given more than once
+      updates /updates.%h;
+      ^
+mrt-errors.conf:9:13: a file name takes `%Y`, `%m`, `%d`, `%H`, `%M`, `%S` and `%%`
+      updates /updates.%h;
+              ^
+mrt-errors.conf:10:5: `updates` is given more than once
+      updates /updates.%;
+      ^
+mrt-errors.conf:10:13: a file name takes `%Y`, `%m`, `%d`, `%H`, `%M`, `%S` and `%%`
+      updates /updates.%;
+              ^
+mrt-errors.conf:11:5: `updates` is given more than once
+      updates /updates rotate 86401;
+      ^
+mrt-errors.conf:11:29: `86401` is not a number of seconds (60-86400)
+      updates /updates rotate 86401;
+                              ^
+mrt-errors.conf:12:5: `updates` does not take a block
+      updates /updates { }
+      ^
+mrt-errors.conf:12:5: `updates` is given more than once
+      updates /updates { }
+      ^
+mrt-errors.conf:13:5: unknown statement `log` in `mrt`
+      log /x;
+      ^

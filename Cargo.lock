@@ -171,6 +171,7 @@ dependencies = [
  "bgpfc-fib",
  "bgpfc-fsm",
  "bgpfc-log",
+ "bgpfc-mrt",
  "bgpfc-policy",
  "bgpfc-prof",
  "bgpfc-rib",

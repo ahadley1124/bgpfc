@@ -267,6 +267,8 @@ struct Conn {
     stream: TcpStream,
     extended: Arc<AtomicBool>,
     initiator: Initiator,
+    /// Our address on it.
+    local: Option<IpAddr>,
     /// Whether nothing more can be written on it: the path failed in the
     /// middle of a message.
     broken: bool,
@@ -336,6 +338,8 @@ pub(crate) struct Peer {
     path_failure: Arc<Mutex<Option<String>>>,
     /// The BFD thread, to be told of each session.
     bfd: Option<Bfd>,
+    /// The log of the `mrt` block.
+    mrt: Option<Arc<crate::mrt::Log>>,
     /// What the next OPEN says of a restart, kept by the FIB and RIB
     /// threads (RFC 4724 §3).
     /// See [`PeerHandle::rekey`].
@@ -410,6 +414,7 @@ pub(crate) fn prepare(
         refresh,
         path_failure,
         bfd: None,
+        mrt: None,
         new_auth,
         restart,
         drain: Drain::Off,
@@ -436,6 +441,12 @@ impl Peer {
     /// The peer, telling `bfd` of its sessions.
     pub(crate) fn watched_by(mut self, bfd: &Bfd) -> Peer {
         self.bfd = Some(bfd.clone());
+        self
+    }
+
+    /// The peer, putting what it receives into `log`.
+    pub(crate) fn logged_to(mut self, log: Arc<crate::mrt::Log>) -> Peer {
+        self.mrt = Some(log);
         self
     }
 
@@ -554,6 +565,7 @@ impl Peer {
             );
         } else {
             self.state_since = now;
+            self.log_state(before, after);
             bgpfc_log::info!(
                 "session state",
                 peer = self.cfg.addr,
@@ -630,8 +642,8 @@ impl Peer {
                     let local_addr = self
                         .conn
                         .as_ref()
-                        .and_then(|c| c.stream.local_addr().ok())
-                        .map_or(self.cfg.addr, |a| crate::coordinator::canonical(a.ip()));
+                        .and_then(|c| c.local)
+                        .unwrap_or(self.cfg.addr);
                     self.rib_send(RibMsg::PeerUp {
                         peer: self.cfg.addr,
                         local_addr,
@@ -786,6 +798,7 @@ impl Peer {
             }
             PeerInput::Incoming(stream) => self.accept_stream(stream, Initiator::Remote, now),
             PeerInput::Message { conn, message } => {
+                self.log_message(conn, &message);
                 if self.conn.as_ref().is_some_and(|c| c.id == conn) {
                     self.primary_message(message, now);
                 } else if self.pending.as_ref().is_some_and(|c| c.id == conn) {
@@ -1147,8 +1160,10 @@ impl Peer {
         self.next_conn += 1;
         let _ = stream.set_write_timeout(Some(WRITE_LOOK_UP));
         let _ = stream.set_nodelay(true);
+        let local = stream.local_addr().ok();
         Conn {
             id,
+            local: local.map(|a| crate::coordinator::canonical(a.ip())),
             stream,
             extended: Arc::new(AtomicBool::new(false)),
             initiator,
@@ -1352,10 +1367,74 @@ impl Peer {
         }
     }
 
+    /// The session as the files of the `mrt` block name it, over `conn`.
+    fn mrt_session(&self, conn: Option<&Conn>) -> bgpfc_mrt::Session {
+        bgpfc_mrt::Session {
+            peer_as: self.cfg.fsm.remote_as,
+            local_as: self.cfg.fsm.local_as,
+            peer: self.cfg.addr,
+            local: conn.and_then(|c| c.local),
+        }
+    }
+
+    /// Put a message into the log of the `mrt` block. One whose framing was
+    /// wrong is no message.
+    fn log_message(&self, conn: ConnId, message: &Result<Inbound, DecodeError>) {
+        let (Some(log), Ok(message)) = (self.mrt.as_ref().filter(|l| l.on()), message) else {
+            return;
+        };
+        let conns = [&self.conn, &self.pending];
+        let Some(conn) = conns.into_iter().flatten().find(|c| c.id == conn) else {
+            return;
+        };
+        let framed = match message {
+            Inbound::Open(_, body) => frame(MessageType::Open, body),
+            Inbound::Update(body) => frame(MessageType::Update, body),
+            Inbound::Notification(n) => n
+                .encode(true)
+                .and_then(|body| frame(MessageType::Notification, &body)),
+            Inbound::Keepalive => Ok(KEEPALIVE.to_vec()),
+            Inbound::RouteRefresh(body) => frame(MessageType::RouteRefresh, body),
+        };
+        let Ok(octets) = framed else {
+            return;
+        };
+        let session = self.session.as_ref();
+        let message = bgpfc_mrt::Message {
+            octets: &octets,
+            // RFC 6793 §4.1: what an UPDATE's ASNs are. Before there is a
+            // session nothing depends on it.
+            four_octet_as: session.is_none_or(|s| s.four_octet_as),
+            add_path: session.map_or(&[], |s| &s.add_path_receive),
+        };
+        log.message(&self.mrt_session(Some(conn)), &message);
+    }
+
+    /// Put a change of state into the log of the `mrt` block, by the
+    /// numbers of RFC 6396 §4.4.1.
+    fn log_state(&self, old: State, new: State) {
+        let Some(log) = self.mrt.as_ref().filter(|l| l.on()) else {
+            return;
+        };
+        let number = |s| match s {
+            State::Idle => 1,
+            State::Connect => 2,
+            State::Active => 3,
+            State::OpenSent => 4,
+            State::OpenConfirm => 5,
+            State::Established => 6,
+        };
+        log.state(&bgpfc_mrt::StateChange {
+            session: self.mrt_session(self.conn.as_ref()),
+            old: number(old),
+            new: number(new),
+        });
+    }
+
     /// A message (or framing error) on the FSM's connection.
     fn primary_message(&mut self, message: Result<Inbound, DecodeError>, now: Instant) {
         match message {
-            Ok(Inbound::Open(open)) => {
+            Ok(Inbound::Open(open, _)) => {
                 #[cfg(feature = "profiling")]
                 self.open_timer.open();
                 self.event(Event::BgpOpen(open), now);
@@ -1566,7 +1645,7 @@ impl Peer {
     /// A message on the tracked second connection: only its OPEN matters.
     fn pending_message(&mut self, message: Result<Inbound, DecodeError>, now: Instant) {
         match message {
-            Ok(Inbound::Open(open)) => self.resolve_collision(&open, now),
+            Ok(Inbound::Open(open, _)) => self.resolve_collision(&open, now),
             other => {
                 bgpfc_log::debug!(
                     "unexpected traffic on second connection, closing",

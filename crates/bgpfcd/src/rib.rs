@@ -67,7 +67,7 @@ use bgpfc_wire::update::PeerKind;
 
 use crate::coordinator::PeerTable;
 use crate::messages::{
-    FibMsg, Intervals, NeighborSettings, NextHopsReport, PAGE, PeerInput, Recorded,
+    AdjRibsInRoute, FibMsg, Intervals, NeighborSettings, NextHopsReport, PAGE, PeerInput, Recorded,
     RefreshingReport, RestartReport, RibMsg, RibQuery, RibReply, RibSettings, RouteReport,
     StaleReport, TransitionsReport,
 };
@@ -1524,6 +1524,20 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
             }
             RibReply::Routes(page)
         }
+        RibQuery::Sources => RibReply::Sources(rib.sources().cloned().collect()),
+        RibQuery::AdjRibsIn { family, after } => RibReply::AdjRibsIn(
+            rib.adj_ribs_in_after(*family, *after)
+                .take(PAGE)
+                .map(|(prefix, routes)| {
+                    let routes = routes.map(|r| AdjRibsInRoute {
+                        peer: r.peer,
+                        path_id: r.path_id,
+                        received: Arc::clone(r.received),
+                    });
+                    (prefix, routes.collect())
+                })
+                .collect(),
+        ),
         RibQuery::FibRoutes { after } => RibReply::FibRoutes(
             rib.fib_routes_after(*after)
                 .take(PAGE)

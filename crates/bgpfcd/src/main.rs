@@ -25,6 +25,7 @@ mod fib;
 mod kernel;
 mod malformed;
 mod messages;
+mod mrt;
 mod netns;
 mod owner;
 mod peer;
@@ -279,6 +280,14 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
     }
     let listeners = open_listeners(&config, &table, &auths);
     let (coord_tx, coord_rx) = sync_channel::<CoordMsg>(16);
+    // Its files are opened once it is configured, after the privilege drop.
+    let mrt = match mrt::Mrt::start(config.router_id, rib_tx.clone()) {
+        Ok(m) => m,
+        Err(e) => {
+            bgpfc_log::error!("cannot start the mrt threads", error = e);
+            std::process::exit(1);
+        }
+    };
     start_control(
         &config,
         control::Ctx {
@@ -286,6 +295,7 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
             rib: rib_tx.clone(),
             fib: fib_tx.clone(),
             coord: coord_tx.clone(),
+            mrt: mrt.clone(),
             local_as: config.local_as,
             router_id: config.router_id,
             writes: config.control.http.as_ref().is_some_and(|h| h.writes),
@@ -295,6 +305,7 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
     if let Some(user) = &opts.user {
         privileges::drop(user, opts.group.as_deref());
     }
+    mrt.configure(&config.mrt);
 
     // No validation source yet (issue #56): every route is `disabled`
     // until the RTR client sends its first full set. The `enforcement` and
@@ -337,7 +348,7 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
         }
     };
     for peer in peers {
-        peer.watched_by(&bfd).start();
+        peer.watched_by(&bfd).logged_to(mrt.log()).start();
     }
     forward_signals(signals, coord_tx);
 
@@ -349,6 +360,7 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
         table,
         auths,
         bfd,
+        mrt,
         listeners,
         rib_tx,
         fib_tx,
@@ -590,6 +602,8 @@ struct Coordinator<'a> {
     auths: auth::Auths,
     /// The BFD thread.
     bfd: bfd::Bfd,
+    /// The `mrt` block at work.
+    mrt: mrt::Mrt,
     /// The BGP listeners, opened at startup and kept as they are.
     listeners: Vec<coordinator::Listener>,
     rib_tx: SyncSender<RibMsg>,
@@ -746,6 +760,10 @@ impl Coordinator<'_> {
                 // in rather than the file's last value, which no reload
                 // applied.
                 GlobalChange::Rpki | GlobalChange::RpkiKeepalive | GlobalChange::Netns => {}
+                GlobalChange::Mrt => {
+                    self.mrt.configure(&new.mrt);
+                    notes.push("mrt files changed".to_owned());
+                }
                 // Sent to the RIB thread below, after the policies.
                 GlobalChange::RpkiEnforcement => {
                     notes.push(format!("rpki enforcement {}", new.rpki.enforcement));
@@ -823,7 +841,7 @@ impl Coordinator<'_> {
                 let auth = self.auths.get(addr);
                 let peer = prepare_peer(&new, n, auth, &self.rib_tx, &self.table, &self.restart);
                 let peer = peer.drained(self.drains.state(*addr));
-                started.push(peer.watched_by(&self.bfd));
+                started.push(peer.watched_by(&self.bfd).logged_to(self.mrt.log()));
             }
         }
         for p in started {
@@ -975,6 +993,7 @@ impl Coordinator<'_> {
         // RFC 5880 §6.8.16, once the BGP sessions have ended for the reason
         // they have: FRR takes the end of BFD for one of its own.
         self.bfd.stop();
+        self.mrt.stop();
         let (done_tx, done_rx) = sync_channel(1);
         if self.fib_tx.send(FibMsg::Shutdown(done_tx)).is_ok() {
             let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));

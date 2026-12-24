@@ -23,6 +23,7 @@
 
 mod auth;
 mod bfd;
+mod mrt;
 
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU8;
@@ -100,6 +101,54 @@ impl<T> Once<T> {
 
 /// Where errors about the file as a whole point.
 const FILE_START: Pos = Pos { line: 1, col: 1 };
+
+/// The global statements that say how this router reflects and shares
+/// routes, as they are read.
+struct RoutingBuilder {
+    cluster_id: Once<ClusterId>,
+    client_to_client: Once<bool>,
+    maximum_paths: Once<Multipath>,
+    multipath_relax: Once<bool>,
+}
+
+impl RoutingBuilder {
+    fn new() -> RoutingBuilder {
+        RoutingBuilder {
+            cluster_id: Once::new("cluster-id"),
+            client_to_client: Once::new("client-to-client-reflection"),
+            maximum_paths: Once::new("maximum-paths"),
+            multipath_relax: Once::new("multipath-relax"),
+        }
+    }
+
+    fn statement(&mut self, l: &mut Lowerer, s: &Statement) {
+        match s.keyword.as_str() {
+            "cluster-id" => {
+                let v = l.cluster_id(s);
+                self.cluster_id.set(l, s.pos, v);
+            }
+            "client-to-client-reflection" => {
+                let v = l.yes_no(s);
+                self.client_to_client.set(l, s.pos, v);
+            }
+            "maximum-paths" => {
+                let v = l.maximum_paths(s);
+                self.maximum_paths.set(l, s.pos, v);
+            }
+            _ => {
+                let v = l.yes_no(s);
+                self.multipath_relax.set(l, s.pos, v);
+            }
+        }
+    }
+
+    fn multipath(&self) -> Multipath {
+        Multipath {
+            relax: self.multipath_relax.value.unwrap_or(false),
+            ..self.maximum_paths.value.unwrap_or_default()
+        }
+    }
+}
 
 impl Lowerer {
     fn err(&mut self, pos: Pos, message: impl Into<String>) {
@@ -249,14 +298,12 @@ impl Lowerer {
     fn file(&mut self, statements: &[Statement]) -> Option<Config> {
         let mut router_id = Once::new("router-id");
         let mut local_as = Once::new("local-as");
-        let mut cluster_id = Once::new("cluster-id");
-        let mut client_to_client = Once::new("client-to-client-reflection");
-        let mut maximum_paths = Once::new("maximum-paths");
-        let mut multipath_relax = Once::new("multipath-relax");
+        let mut routing = RoutingBuilder::new();
         let mut log_level = Once::new("log");
         let mut fib = Once::new("fib");
         let mut control = Once::new("control");
         let mut rpki = Once::new("rpki");
+        let mut mrt = Once::new("mrt");
         let mut netns = Once::new("netns");
         let mut listen = Vec::new();
         let mut prefix_lists: Vec<PrefixList> = Vec::new();
@@ -273,22 +320,10 @@ impl Lowerer {
                     let v = self.arg(s).and_then(|a| self.speaker_asn(a));
                     local_as.set(self, s.pos, v);
                 }
-                "cluster-id" => {
-                    let v = self.cluster_id(s);
-                    cluster_id.set(self, s.pos, v);
-                }
-                "client-to-client-reflection" => {
-                    let v = self.yes_no(s);
-                    client_to_client.set(self, s.pos, v);
-                }
-                "maximum-paths" => {
-                    let v = self.maximum_paths(s);
-                    maximum_paths.set(self, s.pos, v);
-                }
-                "multipath-relax" => {
-                    let v = self.yes_no(s);
-                    multipath_relax.set(self, s.pos, v);
-                }
+                "cluster-id"
+                | "client-to-client-reflection"
+                | "maximum-paths"
+                | "multipath-relax" => routing.statement(self, s),
                 "log" => {
                     let v = self.log(s);
                     log_level.set(self, s.pos, v);
@@ -305,6 +340,10 @@ impl Lowerer {
                 "rpki" => {
                     let v = self.rpki(s);
                     rpki.set(self, s.pos, v);
+                }
+                "mrt" => {
+                    let v = self.mrt(s);
+                    mrt.set(self, s.pos, v);
                 }
                 "netns" => {
                     let v = self.netns(s);
@@ -327,19 +366,18 @@ impl Lowerer {
         if let Some(rpki) = &rpki.value {
             self.warn_aspa_without_roles(rpki, &neighbors);
         }
-        let mut multipath = maximum_paths.value.unwrap_or_default();
-        multipath.relax = multipath_relax.value.unwrap_or(false);
         Some(Config {
             router_id: router_id.value?,
             local_as: local_as.value?,
-            cluster_id: cluster_id.value,
-            client_to_client: client_to_client.value.unwrap_or(true),
-            multipath,
+            cluster_id: routing.cluster_id.value,
+            client_to_client: routing.client_to_client.value.unwrap_or(true),
+            multipath: routing.multipath(),
             log_level: log_level.value.unwrap_or(bgpfc_log::Level::Info),
             listen,
             fib: fib.value.unwrap_or_default(),
             control: control.value.unwrap_or_default(),
             rpki: rpki.value.unwrap_or_else(Rpki::implicit),
+            mrt: mrt.value.unwrap_or_default(),
             netns: netns.value,
             prefix_lists,
             policies,
