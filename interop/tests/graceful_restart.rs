@@ -988,20 +988,29 @@ fn a_graceful_reset_keeps_the_routes_of_both_sides_and_a_hard_reset_deletes_them
     // the Hard Reset reaches FRR as one and the new OPEN does not meet an
     // Established session (RFC 4271 §6.8, which FRR answers with Cease /
     // Connection Collision Resolution, leaving bgpfcd Idle for seconds).
+    let ours_at_frr = || {
+        let table = p.frr.vtysh(&p.lab, "show bgp ipv4 unicast");
+        [C_V4_KEPT, C_V4_DROPPED]
+            .iter()
+            .filter(|prefix| table.contains(**prefix))
+            .count()
+    };
+    assert_eq!(ours_at_frr(), 2, "{}", p.state());
     let before = p.sessions();
     p.clear(&["hard-reset"]);
+    // The session is back within a few seconds, so both sides are watched
+    // from the start, each with one query.
+    let (mut theirs_gone, mut ours_gone) = (false, false);
+    let ok = wait_for(Duration::from_secs(10), || {
+        ours_gone = ours_gone || ours_at_frr() == 0;
+        theirs_gone =
+            theirs_gone || (routes(&p.socket, "ipv4").len() == 2 && stale(&p.socket, "ipv4") == 0);
+        ours_gone && theirs_gone
+    });
     assert!(
-        wait_for(Duration::from_secs(10), || {
-            routes(&p.socket, "ipv4").len() == 2 && stale(&p.socket, "ipv4") == 0
-        }),
-        "{}",
+        ok,
+        "after a Hard Reset, FRR's routes gone: {theirs_gone}, ours gone from FRR: {ours_gone}\n{}",
         p.state()
-    );
-    assert!(
-        wait_for(Duration::from_secs(10), || !p.at_frr(C_V4_KEPT)
-            && !p.at_frr(C_V4_DROPPED)),
-        "FRR kept our routes after a Hard Reset:\n{}",
-        p.frr.daemon.log_text()
     );
     assert!(wait_for(RECOVER, || p.recovered(before)), "{}", p.state());
 }
