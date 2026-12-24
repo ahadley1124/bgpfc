@@ -62,9 +62,10 @@ control-item = "socket" path ";"
 rpki-item    = "mode" ( "disabled" | "external" | "sidecar" ) ";"   (* required *)
              | "enforcement" ( "drop-invalid" | "prefer-valid" | "off" ) ";"   (* default drop-invalid *)
              | "startup" ( "accept" | "hold" ) ";"     (* default accept *)
+             | "aspa" ( "off" | "monitor" | "deprefer-invalid" | "drop-invalid" ) ";"   (* default off *)
              | "cache" host { cache-option } ";"       (* repeatable; options once each; not with mode sidecar *)
              | "sidecar" "{" { sidecar-item } "}"      (* once; not with mode external *)
-             | "version" ( "0" | "1" ) ";"             (* default 1 *)
+             | "version" ( "0" | "1" | "2" ) ";"       (* default 1, with aspa 2; must be 2 with aspa *)
              | "connect-timeout" u32 ";"              (* default 10 *)
              | "response-timeout" u32 ";"             (* default 60 *)
              | "reply-timeout" u32 ";"                (* default 1800 *)
@@ -772,13 +773,17 @@ policy's `accept` lets it be used, and a *held* route is what `show
 routes held` lists. `startup` applies with `mode external` and `mode
 sidecar`; with `mode disabled` no data will come, and it holds nothing.
 
+`aspa` verifies the AS_PATH of routes against ASPA records, which name the
+providers of an AS, to find route leaks (**Path verification** below). It
+is `off` unless stated.
+
 Each route goes through these steps in order:
 
 1. The checks that make a route unusable whatever the policy, such as an
    AS_PATH holding our own AS (RFC 4271 §9.1.2). A route that fails them is
    not kept.
 2. The lookup gives the route its state from its AS_PATH as received (RFC
-   6811 §2).
+   6811 §2), and with `aspa` on, its ASPA verdict from the same path.
 3. The import policy accepts the route, possibly with other attributes,
    or rejects it. It may match the state, and set the state the route is
    used with from then on (`set rpki`).
@@ -787,15 +792,16 @@ Each route goes through these steps in order:
    the state the route is used with, the one import policy set or else the
    one the lookup gave: `drop-invalid` holds an Invalid route. So `set rpki valid` in an import policy wins over
    `drop-invalid`, and `match rpki invalid; action reject;` rejects in
-   every mode.
+   every mode. Then `aspa drop-invalid` holds a route whose path is
+   Invalid, whatever its origin validation state.
 5. The Adj-RIB-In keeps the routes the import policy accepted and the ones
-   held for their state: by `startup` or `enforcement`, or because the
+   held for their state: by `startup`, `enforcement` or `aspa`, or because the
    import policy rejects them only in their current state, which it would
    accept in another. A route the import policy rejects whatever its state
    is not kept: a reload that changes the policy asks the neighbor for it
    again (see **Reload**).
 6. Route selection among the routes not held, ranking by state first under
-   `prefer-valid`.
+   `prefer-valid`, then by ASPA verdict under `aspa deprefer-invalid`.
 7. The export policy of each neighbor, which sees the state the route is
    used with, the rewriting of RFC 4271 §5.1, and the neighbor's
    `advertisement-interval`.
@@ -830,6 +836,70 @@ becomes `not-found` and every route `drop-invalid` held is used again:
 validation fails open. RFC 8210 §6 forbids keeping them ("The router MUST
 NOT retain the data past the time indicated by this parameter"), and the
 expiry is logged as an error.
+
+**Path verification.** An ASPA (Autonomous System Provider Authorization)
+is an RPKI record in which an AS names all its providers. With `aspa` on,
+bgpfcd checks the AS_PATH of routes against these records as
+draft-ietf-sidrops-aspa-verification-29 describes. A path must climb from
+its origin through providers and come down through customers; one that goes
+down and up again was leaked. `aspa` is one of:
+
+- `off`, the default. No path is verified and no record is asked for. The
+  drafts are not RFCs yet, and few ASes have a record (issue #28).
+- `monitor`. Paths are verified and the verdict shown, but nothing acts on
+  it.
+- `deprefer-invalid`. An Invalid route is used only when the destination
+  has no other: it ranks below the others before LOCAL_PREF and everything
+  after it, and only the origin validation state under `enforcement
+  prefer-valid` comes first.
+- `drop-invalid`. An Invalid route is held, as `enforcement drop-invalid`
+  holds one: kept in the Adj-RIB-In, neither installed nor advertised, and
+  used again without an UPDATE once a change of the records clears it. This
+  is what the draft recommends (§5.7).
+
+Start with `monitor`, look at the Invalid routes, then use
+`deprefer-invalid` (issue #28). A route gets one of four verdicts:
+
+- `valid`: the records attest every hop that needs it.
+- `invalid`: the records rule the path out.
+- `unknown`: too few of the ASes in the path have a record to tell. This is
+  the common case and no fault of the route. Every mode treats it as
+  `valid` (§5.7). An AS without a record has not said that it has no
+  provider.
+- `disabled`: the path was not verified, because `aspa` is off, the cache
+  sent no records, or the neighbor has no `role`.
+
+Only the paths of neighbors with a `role` are verified, since the check
+depends on what the neighbor is to us (§5.5, §5.6, §6.3). From a customer,
+a peer, a route server or its client, the path may only climb. From a
+provider (`role customer;`) it may also come down. bgpfcd warns when
+`aspa` is on and no neighbor has a `role`. Internal sessions have none, and
+their paths are not verified (§6.2). A neighbor that is a provider for some
+prefixes and a peer for others takes `role customer;`, which never calls a
+good path Invalid (§6.4).
+
+```
+rpki {
+    mode sidecar;
+    aspa monitor;
+}
+neighbor 198.51.100.1 {
+    remote-as 64511;
+    role customer;          # the neighbor is our provider
+    import policy in;
+    export policy out;
+}
+```
+
+The records come over the same RTR session as the VRPs, which must speak
+version 2. RTR was chosen over a JSON export that some validators serve
+over HTTP: it carries changes as they happen, it swaps VRPs and records in
+together, and its expiry applies to both. If the cache falls back to an
+older version, VRPs work as before, every path is `disabled`, and `show
+status` raises the alarm `rpki-aspa-no-records`. With `mode sidecar`,
+bgpfcd starts Routinator with `--enable-aspa`. An external Routinator needs
+that option too. StayRTR 0.5.1 speaks an older layout of version 2, so
+bgpfcd cannot take ASPA records from it.
 
 > **Keep the cache on the router or on a trusted network.** RTR runs over
 > plain TCP to port 323: nothing authenticates the cache to bgpfcd or
@@ -888,6 +958,10 @@ another cache answers. List a second cache to have bgpfcd move on to it.
 `version 1`, the default, offers RTR version 1 (RFC 8210) and falls back to
 version 0 (RFC 6810) for a cache that answers in version 0 (RFC 8210 §7);
 `version 0` starts with version 0, for a cache that mishandles version 1.
+`version 2`, the default once `aspa` is on, offers version 2
+(draft-ietf-sidrops-8210bis-32), the first that carries ASPA records, and
+falls back the same way. With `aspa` on, an explicit lower version is an
+error.
 The timeouts are in seconds, each at least 1. `connect-timeout` bounds a
 connection attempt, the name lookup included where the resolver allows;
 a reload or a shutdown never waits for an attempt to end.
@@ -1573,7 +1647,11 @@ route again at once under the new mode, with the new import policies: the
 routes it rules out are held, those it admits again are used, and route
 selection runs for every destination, so that what changes is installed
 and advertised, or withdrawn, with no UPDATE or route refresh (RFC 6811
-§5). The reload summary then says `rpki enforcement MODE`. A changed
+§5). The reload summary then says `rpki enforcement MODE`. A changed `aspa`
+judges every route again in the same way (`rpki aspa MODE`). Turning it on
+or off also changes the RTR version offered, unless `version` states it,
+which restarts the client, and with `mode sidecar` restarts Routinator,
+which has to be told to serve the records. A changed
 `startup` leaves the client alone as well: it acts on the routes not
 validated yet, so while they wait for the first full set it holds them, or
 uses them, at once, and otherwise it changes nothing until validation

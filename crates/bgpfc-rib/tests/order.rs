@@ -2,8 +2,8 @@
 //! same announcements and withdrawals arrive in, the best routes and the
 //! final Adj-RIBs-Out are the same (AGENTS.md §5, `bgpfc-rib` row). With
 //! policy that acts on the validation state, it is a function of the
-//! Adj-RIBs-In, policy, the enforcement mode, the startup setting and the
-//! current validation source, whatever the interleaving of UPDATEs,
+//! Adj-RIBs-In, policy, the enforcement mode, the startup setting, the ASPA
+//! mode and the current validation source, whatever the interleaving of UPDATEs,
 //! validation changes (RFC 6811 §4) and changes of mode or setting, and
 //! after a change of import policy applied from the Adj-RIBs-In (RFC 4271
 //! §3) with the ROUTE-REFRESH it asks for answered. The FIB changes on
@@ -18,14 +18,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bgpfc_rib::{
-    Enforcement, Held, Imported, Output, PathAttrs, PeerInfo, Policies, Rib, RovState, Startup,
-    Verdict,
+    AspaMode, AspaState, Enforcement, Held, Imported, Output, PathAttrs, PeerInfo, Policies, Rib,
+    RovState, Startup, Verdict,
 };
-use bgpfc_rpki::{AffectedPrefixes, ValidationChange, Vrp, VrpSet};
+use bgpfc_rpki::{AffectedPrefixes, Aspa, AspaSet, ValidationChange, ValidationData, Vrp};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
 use bgpfc_wire::community::Community;
 use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::role::Role;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 use proptest::prelude::*;
@@ -85,7 +86,12 @@ fn peers() -> Vec<PeerInfo> {
             prefix_limits: Vec::new(),
             add_path_receive: Vec::new(),
             add_path_send: Vec::new(),
-            role: None,
+            // Peer 0 is our provider and peer 1 our customer, so that
+            // their paths are verified, each in its direction.
+            role: [Some(Role::Customer), Some(Role::Provider)]
+                .get(usize::from(i))
+                .copied()
+                .flatten(),
             restart: None,
             enhanced_refresh: None,
         })
@@ -268,9 +274,9 @@ impl Policies for ByState {
     }
 }
 
-/// What acts on the state beyond policy: an enforcement mode and a
-/// startup setting.
-type Acting = (Enforcement, Startup);
+/// What acts on the verdicts beyond policy: an enforcement mode, a startup
+/// setting and an ASPA mode.
+type Acting = (Enforcement, Startup, AspaMode);
 
 fn acting() -> impl Strategy<Value = Acting> {
     (
@@ -280,13 +286,15 @@ fn acting() -> impl Strategy<Value = Acting> {
             Just(Enforcement::Off),
         ],
         prop_oneof![Just(Startup::Accept), Just(Startup::Hold)],
+        proptest::sample::select(AspaMode::ALL.to_vec()),
     )
 }
 
 /// Apply `acting` to `rib`, the enforcement mode first.
-fn set_acting(rib: &mut Rib, (enforcement, startup): Acting, now: Instant) {
+fn set_acting(rib: &mut Rib, (enforcement, startup, aspa): Acting, now: Instant) {
     outputs(|o| rib.set_enforcement(enforcement, now, o));
     outputs(|o| rib.set_startup(startup, now, o));
+    outputs(|o| rib.set_aspa(aspa, now, o));
 }
 
 /// A VRP over the prefixes the steps use: one of them, or 192.0.0.0/16
@@ -312,9 +320,46 @@ fn vrp() -> impl Strategy<Value = Vrp> {
         })
 }
 
+/// An ASPA record of one of the ASes the paths use, naming some of the
+/// others.
+fn aspa() -> impl Strategy<Value = Aspa> {
+    let ases = || proptest::sample::select(vec![1u32, 2, 3, 4, 65_000, 65_001, 65_002]);
+    (ases(), proptest::collection::btree_set(ases(), 1..4)).prop_filter_map(
+        "its own provider",
+        |(customer, providers)| {
+            Aspa::new(Asn(customer), providers.into_iter().map(Asn).collect()).ok()
+        },
+    )
+}
+
+/// What a cache may hold: VRPs, and ASPA records if it sends any.
+fn data() -> impl Strategy<Value = ValidationData> {
+    (
+        proptest::collection::vec(vrp(), 0..4),
+        proptest::option::weighted(0.9, proptest::collection::vec(aspa(), 0..5)),
+    )
+        .prop_map(|(vrps, aspas)| ValidationData {
+            vrps: Arc::new(vrps.into_iter().collect()),
+            aspas: aspas.map(|list| {
+                let mut set = AspaSet::default();
+                for aspa in list {
+                    set.insert(aspa);
+                }
+                Arc::new(set)
+            }),
+        })
+}
+
 /// One route the Adj-RIB-In holds: peer, looked-up state, the state
-/// policy set, why it is held, attributes.
-type Kept = (IpAddr, RovState, Option<RovState>, Option<Held>, PathAttrs);
+/// policy set, its ASPA verdict, why it is held, attributes.
+type Kept = (
+    IpAddr,
+    RovState,
+    Option<RovState>,
+    AspaState,
+    Option<Held>,
+    PathAttrs,
+);
 
 /// What a RIB ends with: each destination's routes, candidates and held
 /// ones, its best route, and each peer's Adj-RIB-Out.
@@ -330,7 +375,16 @@ fn outcome(rib: &Rib, infos: &[PeerInfo]) -> Outcome {
             let mut c: Vec<_> = rib
                 .routes(V4, prefix(i))
                 .iter()
-                .map(|c| (c.peer, c.rov, c.rov_set, c.held, (**c.attrs).clone()))
+                .map(|c| {
+                    (
+                        c.peer,
+                        c.rov,
+                        c.rov_set,
+                        c.aspa,
+                        c.held,
+                        (**c.attrs).clone(),
+                    )
+                })
                 .collect();
             c.sort_by_key(|c| c.0);
             c
@@ -373,13 +427,14 @@ fn check_counts(rib: &Rib, infos: &[PeerInfo]) {
 /// enforcement modes and startup settings `modes` likewise, `k` after the
 /// first `mode_at[k]` steps, after the sources due then. The first change of
 /// source affects every route, as one from the null source must; each
-/// later one only the prefixes its VRPs differ in from the last, and a
+/// later one only the prefixes its VRPs differ in from the last, and every
+/// path if its ASPA records differ, and a
 /// change marked in `merged` is held back and given together with the
 /// next, as a consumer that fell behind would (`ValidationChange`). The
 /// counts of held routes are checked after every input.
 fn interleaved(
     steps: &[Step],
-    (sources, at, merged): (&[VrpSet], &[usize], &[bool]),
+    (sources, at, merged): (&[ValidationData], &[usize], &[bool]),
     (modes, mode_at): (&[Acting], &[usize]),
 ) -> Outcome {
     let infos = peers();
@@ -388,19 +443,24 @@ fn interleaved(
     for info in &infos {
         outputs(|o| rib.peer_up(info.clone(), now, o));
     }
-    let mut pending: Option<AffectedPrefixes> = None;
+    let mut pending: Option<(AffectedPrefixes, bool)> = None;
     let (mut next, mut next_mode) = (0, 0);
     let mut give = |rib: &mut Rib, k: usize| {
-        let mut affected = if k == 0 {
-            AffectedPrefixes::All
+        let (mut affected, mut aspa) = if k == 0 {
+            (AffectedPrefixes::All, true)
         } else {
-            AffectedPrefixes::between(&sources[k - 1], &sources[k])
+            let (old, new) = (&sources[k - 1], &sources[k]);
+            (
+                AffectedPrefixes::between(&old.vrps, &new.vrps),
+                old.aspas != new.aspas,
+            )
         };
-        if let Some(earlier) = pending.take() {
+        if let Some((earlier, paths)) = pending.take() {
             affected.merge(earlier);
+            aspa |= paths;
         }
         if merged[k] && k + 1 < sources.len() {
-            pending = Some(affected);
+            pending = Some((affected, aspa));
             return;
         }
         outputs(|o| {
@@ -408,6 +468,7 @@ fn interleaved(
                 ValidationChange {
                     source: Arc::new(sources[k].clone()),
                     affected,
+                    aspa,
                 },
                 now,
                 o,
@@ -437,7 +498,7 @@ fn interleaved(
 
 /// The enforcement mode, the startup setting and the final validation
 /// source first, then the decisive steps.
-fn source_first(steps: &[Step], source: Option<&VrpSet>, mode: Acting) -> Outcome {
+fn source_first(steps: &[Step], source: Option<&ValidationData>, mode: Acting) -> Outcome {
     source_first_under(Box::new(ByState), steps, source, mode)
 }
 
@@ -445,7 +506,7 @@ fn source_first(steps: &[Step], source: Option<&VrpSet>, mode: Acting) -> Outcom
 fn source_first_under(
     policies: Box<dyn Policies>,
     steps: &[Step],
-    source: Option<&VrpSet>,
+    source: Option<&ValidationData>,
     mode: Acting,
 ) -> Outcome {
     let infos = peers();
@@ -458,6 +519,7 @@ fn source_first_under(
                 ValidationChange {
                     source: Arc::new(source.clone()),
                     affected: AffectedPrefixes::All,
+                    aspa: true,
                 },
                 now,
                 o,
@@ -551,7 +613,7 @@ impl Policies for PerPeer {
 /// checked after every input.
 fn reimported(
     steps: &[Step],
-    (source, mode): (&VrpSet, Acting),
+    (source, mode): (&ValidationData, Acting),
     before: [Variant; 4],
     after: [Variant; 4],
     changed: [bool; 4],
@@ -563,6 +625,7 @@ fn reimported(
     let source = ValidationChange {
         source: Arc::new(source.clone()),
         affected: AffectedPrefixes::All,
+        aspa: true,
     };
     outputs(|o| rib.validation_changed(source, now, o));
     for info in &infos {
@@ -617,10 +680,7 @@ proptest! {
     #[test]
     fn loc_rib_follows_the_validation_source_in_any_interleaving(
         steps in proptest::collection::vec(step(), 0..12),
-        sources in proptest::collection::vec(
-            proptest::collection::vec(vrp(), 0..4),
-            0..4,
-        ),
+        sources in proptest::collection::vec(data(), 0..4),
         at in proptest::collection::vec(0usize..13, 4),
         merged in proptest::collection::vec(any::<bool>(), 4),
         mode in acting(),
@@ -628,8 +688,6 @@ proptest! {
     ) {
         // Under each enforcement mode and startup setting, set before
         // anything arrives.
-        let sources: Vec<VrpSet> =
-            sources.into_iter().map(|v| v.into_iter().collect()).collect();
         let mut at = at[..sources.len()].to_vec();
         at.sort_unstable();
         let got = interleaved(&steps, (&sources, &at, &merged), (&[mode], &[0]));
@@ -642,10 +700,7 @@ proptest! {
     #[test]
     fn held_counts_equal_the_held_routes(
         steps in proptest::collection::vec(step(), 0..12),
-        sources in proptest::collection::vec(
-            proptest::collection::vec(vrp(), 0..4),
-            0..4,
-        ),
+        sources in proptest::collection::vec(data(), 0..4),
         at in proptest::collection::vec(0usize..13, 4),
         merged in proptest::collection::vec(any::<bool>(), 4),
         modes in proptest::collection::vec(acting(), 0..4),
@@ -654,8 +709,6 @@ proptest! {
         // Changes of mode and setting at any point too: `interleaved`
         // checks the counts after every input, and the end is what the
         // last source, mode and setting give.
-        let sources: Vec<VrpSet> =
-            sources.into_iter().map(|v| v.into_iter().collect()).collect();
         let mut at = at[..sources.len()].to_vec();
         at.sort_unstable();
         let mut mode_at = mode_at[..modes.len()].to_vec();
@@ -664,7 +717,7 @@ proptest! {
         let last = modes
             .last()
             .copied()
-            .unwrap_or((Enforcement::Off, Startup::Accept));
+            .unwrap_or((Enforcement::Off, Startup::Accept, AspaMode::Off));
         let expected = source_first(&last_words(&steps), sources.last(), last);
         prop_assert_eq!(got, expected);
     }
@@ -672,7 +725,7 @@ proptest! {
     #[test]
     fn loc_rib_after_a_reimport_equals_a_fresh_rib(
         steps in proptest::collection::vec(step(), 0..12),
-        source in proptest::collection::vec(vrp(), 0..4),
+        source in data(),
         mode in acting(),
         before in proptest::array::uniform4(variant()),
         new in proptest::array::uniform4(variant()),
@@ -683,7 +736,6 @@ proptest! {
         // for, ends as one built under the new policies from the start:
         // routes kept and held, Loc-RIB, Adj-RIBs-Out. The peers not named
         // keep their policy.
-        let source: VrpSet = source.into_iter().collect();
         let mut after = before;
         for i in 0..4 {
             if changed[i] {
@@ -703,13 +755,12 @@ proptest! {
     #[test]
     fn loc_rib_after_set_enforcement_equals_a_fresh_rib(
         steps in proptest::collection::vec(step(), 0..12),
-        source in proptest::collection::vec(vrp(), 0..4),
+        source in data(),
         from in acting(),
         to in acting(),
     ) {
         // A RIB switched to a mode and setting ends as one built under
         // them from the start: Loc-RIB, held routes and Adj-RIBs-Out.
-        let source: VrpSet = source.into_iter().collect();
         let switched = interleaved(
             &steps,
             (std::slice::from_ref(&source), &[0], &[false]),

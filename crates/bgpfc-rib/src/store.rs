@@ -29,6 +29,28 @@ impl PeerId {
     }
 }
 
+/// What validation says of a route as received: its RFC 6811 §2 state, and
+/// its ASPA verdict, `disabled` where none was made. Two bits each in one
+/// octet: a full table holds one of these per route, and a field each would
+/// make every [`Route`] eight octets larger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Verdicts(u8);
+
+impl Verdicts {
+    pub(crate) const fn new(rov: RovState, aspa: AspaState) -> Verdicts {
+        // Declaration order, as in `ALL`; each has four values.
+        Verdicts(rov as u8 | (aspa as u8) << 2)
+    }
+
+    pub(crate) fn rov(self) -> RovState {
+        RovState::ALL[usize::from(self.0 & 3)]
+    }
+
+    pub(crate) fn aspa(self) -> AspaState {
+        AspaState::ALL[usize::from(self.0 >> 2 & 3)]
+    }
+}
+
 /// One route in an Adj-RIB-In: as its peer sent it, and as import policy
 /// made it (RFC 4271 §3.2, §9.1.1), with its RFC 6811 validation state.
 #[derive(Clone, Debug)]
@@ -45,13 +67,11 @@ pub(crate) struct Route {
     pub(crate) received: Option<Arc<PathAttrs>>,
     /// The peer it came from.
     pub(crate) peer: PeerId,
-    /// Its RFC 6811 §2 validation state, judged on the route as received.
-    pub(crate) rov: RovState,
+    /// Its validation verdicts, on the route as received.
+    pub(crate) verdicts: Verdicts,
     /// The validation state import policy set, if it set one (RFC 6811
-    /// §3): the one the route is used with, in place of `rov`.
+    /// §3): the one the route is used with, in place of the one looked up.
     pub(crate) rov_set: Option<RovState>,
-    /// Its ASPA verdict (a placeholder until ASPA lands).
-    pub(crate) aspa: AspaState,
     /// Why the Adj-RIB-In holds the route but it is no candidate (RFC
     /// 6811 §2, RFC 4271 §9.1.2), if it is not one: import policy rejected
     /// it for its validation state alone, enforcement rules out the state
@@ -74,13 +94,13 @@ impl Route {
     /// Whether `other` has the same validation verdicts, and is used with
     /// the same state, which export policy may look at.
     pub(crate) fn same_state(&self, other: &Route) -> bool {
-        self.rov == other.rov && self.rov_set == other.rov_set && self.aspa == other.aspa
+        self.verdicts == other.verdicts && self.rov_set == other.rov_set
     }
 
     /// The validation state the route is used with: the one import policy
     /// set, else the one the lookup gave it.
     pub(crate) fn effective_rov(&self) -> RovState {
-        self.rov_set.unwrap_or(self.rov)
+        self.rov_set.unwrap_or(self.verdicts.rov())
     }
 
     /// The attributes as the peer sent them.
@@ -647,9 +667,8 @@ mod tests {
             }),
             received: None,
             peer: PeerId(peer),
-            rov: RovState::Disabled,
+            verdicts: Verdicts::new(RovState::Disabled, AspaState::Disabled),
             rov_set: None,
-            aspa: AspaState::Disabled,
             held: None,
             stale: false,
         }
@@ -668,6 +687,16 @@ mod tests {
 
     fn ids(d: &Destination) -> Vec<(u32, u32)> {
         d.iter().map(|(r, id)| (r.peer.0, id)).collect()
+    }
+
+    #[test]
+    fn verdicts_keep_both_states() {
+        for rov in RovState::ALL {
+            for aspa in AspaState::ALL {
+                let v = Verdicts::new(rov, aspa);
+                assert_eq!((v.rov(), v.aspa()), (rov, aspa));
+            }
+        }
     }
 
     #[test]
@@ -722,7 +751,7 @@ mod tests {
         // Equal attributes in another allocation are a different set.
         assert!(!a.same(&route(1)));
         let valid = Route {
-            rov: RovState::Valid,
+            verdicts: Verdicts::new(RovState::Valid, AspaState::Disabled),
             ..a.clone()
         };
         assert!(a.same(&valid) && !a.same_state(&valid));

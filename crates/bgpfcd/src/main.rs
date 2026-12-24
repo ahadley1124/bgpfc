@@ -684,6 +684,7 @@ impl Coordinator<'_> {
                 GlobalChange::RpkiEnforcement => {
                     notes.push(format!("rpki enforcement {}", new.rpki.enforcement));
                 }
+                GlobalChange::RpkiAspa => notes.push(format!("rpki aspa {}", new.rpki.aspa)),
                 // So is the startup setting in effect, whatever changed.
                 GlobalChange::RpkiStartup => notes.push(rpki::startup_note(&new.rpki)),
                 GlobalChange::Log => bgpfc_log::init(new.log_level),
@@ -799,6 +800,11 @@ impl Coordinator<'_> {
             let _ = self
                 .rib_tx
                 .send(RibMsg::SetEnforcement(new.rpki.enforcement));
+        }
+        // draft-ietf-sidrops-aspa-verification-29 §5.7: so does a new
+        // `aspa`.
+        if diff.global.contains(&GlobalChange::RpkiAspa) {
+            let _ = self.rib_tx.send(RibMsg::SetAspa(new.rpki.aspa));
         }
         // RFC 6811 §2: the startup setting of the block now in effect, so
         // that the routes not validated yet are held or used as it says:

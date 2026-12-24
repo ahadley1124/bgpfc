@@ -200,7 +200,7 @@ pub(crate) fn rib_settings(config: &bgpfc_config::Config) -> RibSettings {
 
 /// The RIB the RIB thread starts with: `policies`, a jitter seed for the
 /// advertisement intervals (RFC 4271 §10: they are jittered too), and the
-/// `rpki` block's `enforcement` and `startup`. RFC 6811 §2: a route leaves
+/// `rpki` block's `enforcement`, `aspa` and `startup`. RFC 6811 §2: a route leaves
 /// the decision process for its validation state only when "explicitly
 /// configured to do so", and §5 names "rejecting all "invalid" routes"
 /// among the policies; both are set before any route arrives, so that
@@ -216,6 +216,7 @@ pub(crate) fn rib(config: &bgpfc_config::Config, policies: Box<dyn Policies>) ->
     // so is dropped, as the start line already names the mode.
     let mut report = Vec::new();
     rib.set_enforcement(config.rpki.enforcement, Instant::now(), &mut report);
+    rib.set_aspa(config.rpki.aspa, Instant::now(), &mut report);
     rib.set_startup(rpki::startup(&config.rpki), Instant::now(), &mut report);
     rib.set_draining(
         crate::drain::configured(config),
@@ -226,6 +227,7 @@ pub(crate) fn rib(config: &bgpfc_config::Config, policies: Box<dyn Policies>) ->
         report.iter().all(|o| match o {
             Output::Enforcement(r) => r.routes == 0,
             Output::Startup(r) => r.routes == 0,
+            Output::Aspa(r) => r.routes == 0,
             _ => false,
         }),
         "{report:?}"
@@ -560,7 +562,7 @@ mod tests {
 
     #[test]
     fn the_rib_starts_with_the_rpki_blocks_enforcement() {
-        use bgpfc_rib::{AcceptAll, Enforcement};
+        use bgpfc_rib::{AcceptAll, AspaMode, Enforcement};
         let with = |block: &str| {
             bgpfc_config::parse_str(
                 "t",
@@ -589,9 +591,23 @@ mod tests {
             let cfg = with(block);
             let rib = rib(&cfg, Box::new(AcceptAll));
             assert_eq!(rib.enforcement(), mode, "{block}");
+            assert_eq!(rib.aspa(), AspaMode::Off, "{block}");
             assert_eq!(rib.local_as(), Asn(65_000));
             assert_eq!(rib.peers().count(), 0);
         }
+    }
+
+    #[test]
+    fn the_rib_starts_with_the_rpki_blocks_aspa() {
+        use bgpfc_rib::{AcceptAll, AspaMode};
+        let cfg = bgpfc_config::parse_str(
+            "t",
+            "router-id 192.0.2.1; local-as 65000;
+             rpki { mode external; aspa deprefer-invalid; cache 192.0.2.10; }",
+        )
+        .unwrap();
+        let rib = rib(&cfg, Box::new(AcceptAll));
+        assert_eq!(rib.aspa(), AspaMode::DepreferInvalid);
     }
 
     #[test]

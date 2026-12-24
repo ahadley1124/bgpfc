@@ -19,12 +19,18 @@ Config {
         http: None,
     },
     rpki: Rpki {
-        mode: Disabled,
+        mode: Sidecar,
         enforcement: DropInvalid,
         startup: Accept,
+        aspa: Monitor,
         caches: [],
         sidecar: RpkiSidecar {
-            pos: None,
+            pos: Some(
+                Pos {
+                    line: 3,
+                    col: 8,
+                },
+            ),
             binary: "/usr/bin/routinator",
             repository_dir: "/var/lib/bgpfc/rpki",
             rtr_listen: 127.0.0.1:0,
@@ -42,14 +48,14 @@ Config {
             stop_timeout: 10s,
             failure_threshold: 5,
         },
-        version: 1,
+        version: 2,
         connect_timeout: 10s,
         response_timeout: 60s,
         reply_timeout: 1800s,
         max_expire: 172800s,
         max_vrps: 4000000,
         backoff_min: 1s,
-        backoff_max: 600s,
+        backoff_max: 30s,
         tcp_keepalive: RpkiKeepalive {
             idle: 60s,
             interval: 10s,
@@ -61,14 +67,14 @@ Config {
     policies: [
         Policy {
             pos: Pos {
-                line: 3,
+                line: 4,
                 col: 1,
             },
             name: "A",
             terms: [
                 Term {
                     pos: Pos {
-                        line: 3,
+                        line: 4,
                         col: 12,
                     },
                     name: "t",
@@ -82,7 +88,7 @@ Config {
     neighbors: [
         Neighbor {
             pos: Pos {
-                line: 4,
+                line: 5,
                 col: 1,
             },
             addr: 192.0.2.1,
@@ -134,7 +140,7 @@ Config {
         },
         Neighbor {
             pos: Pos {
-                line: 5,
+                line: 6,
                 col: 1,
             },
             addr: 192.0.2.254,
@@ -186,7 +192,7 @@ Config {
         },
         Neighbor {
             pos: Pos {
-                line: 6,
+                line: 7,
                 col: 1,
             },
             addr: 198.51.100.1,
@@ -240,7 +246,7 @@ Config {
         },
         Neighbor {
             pos: Pos {
-                line: 7,
+                line: 8,
                 col: 1,
             },
             addr: 198.51.100.2,
@@ -301,21 +307,28 @@ Config {
         },
         ConfigError {
             pos: Pos {
-                line: 5,
+                line: 3,
+                col: 22,
+            },
+            message: "`aspa monitor` verifies the paths of neighbors with a `role`, and none has one",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 6,
                 col: 1,
             },
             message: "neighbor 192.0.2.254 has the router-id as its address, so it may be this router itself",
         },
         ConfigError {
             pos: Pos {
-                line: 5,
+                line: 6,
                 col: 34,
             },
             message: "AS 4294967295 is reserved and must not be advertised to the Internet (RFC 7300 §4)",
         },
         ConfigError {
             pos: Pos {
-                line: 7,
+                line: 8,
                 col: 1,
             },
             message: "neighbor 198.51.100.2 has the local-address of a session as its address, so it may be this router itself",

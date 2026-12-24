@@ -192,6 +192,7 @@ impl Sessions {
             from: self.peer(route.peer).neighbor,
             attrs: &route.attrs,
             rov: route.effective_rov(),
+            aspa: route.verdicts.aspa(),
             path_id: dest.id(i),
         }
     }
@@ -244,7 +245,7 @@ impl Sessions {
                 let k = decision::best(
                     rest.len(),
                     |j| self.candidate(dest, rest[j].route),
-                    self.cx.enforcement,
+                    self.cx.acting.ranking,
                 )
                 .unwrap_or(0);
                 paths.swap(at, at + k);

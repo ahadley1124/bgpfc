@@ -619,6 +619,7 @@ fn revalidation(c: &mut Criterion, routes: u32, v4: &[DecodedUpdate], v6: &[Deco
     let on = || ValidationChange {
         source: Arc::clone(&valid),
         affected: AffectedPrefixes::All,
+        aspa: false,
     };
     outputs(|o| rib.validation_changed(on(), now, o));
 
@@ -642,6 +643,7 @@ fn revalidation(c: &mut Criterion, routes: u32, v4: &[DecodedUpdate], v6: &[Deco
                 let change = ValidationChange {
                     source: Arc::clone(source),
                     affected: affected.clone(),
+                    aspa: false,
                 };
                 black_box(outputs(|o| rib.validation_changed(change, now, o)))
             });

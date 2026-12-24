@@ -7,3 +7,6 @@ rpki-errors.conf:4:1: connect-timeout 90s exceeds response-timeout 60s
 rpki-errors.conf:4:1: reply-timeout 30s is below response-timeout 60s
   rpki {
   ^
+rpki-errors.conf:8:5: `aspa monitor` needs `version 2`: RTR version 1 carries no ASPA records
+      version 1;               # carries no ASPA records
+      ^

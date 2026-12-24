@@ -56,8 +56,8 @@ use bgpfc_fsm::Session;
 use bgpfc_log::Level;
 use bgpfc_rib::nexthop::{KernelChange, KernelUpdate, NextHopsChanged, Resolution};
 use bgpfc_rib::{
-    EnhancedRefresh, FibChange, Output, PathLimit, PeerInfo, RefreshIgnored, Reimport, Rejudged,
-    Revalidation, Rib, RouteStatus, Sink, StartupChange, Transition,
+    AspaRejudged, EnhancedRefresh, FibChange, Output, PathLimit, PeerInfo, RefreshIgnored,
+    Reimport, Rejudged, Revalidation, Rib, RouteStatus, Sink, StartupChange, Transition,
 };
 use bgpfc_rpki::AffectedPrefixes;
 use bgpfc_wire::capability::Capability;
@@ -261,6 +261,10 @@ fn handle(
         RibMsg::SetEnforcement(mode) => {
             bgpfc_log::debug!("rib: rpki enforcement", mode = mode);
             rib.set_enforcement(mode, now, out);
+        }
+        RibMsg::SetAspa(mode) => {
+            bgpfc_log::debug!("rib: rpki aspa", mode = mode);
+            rib.set_aspa(mode, now, out);
         }
         RibMsg::SetStartup(startup) => {
             bgpfc_log::debug!("rib: rpki startup", startup = startup);
@@ -902,6 +906,11 @@ impl Sink for Deliver<'_> {
                 // operator's new enforcement mode, counted in one line.
                 log_line(Level::Info, ENFORCEMENT_CHANGED, &rejudged(&r));
             }
+            Output::Aspa(r) => {
+                // draft-ietf-sidrops-aspa-verification-29 §5.7: likewise
+                // for the paths, under the new `aspa`.
+                log_line(Level::Info, ASPA_CHANGED, &aspa_rejudged(&r));
+            }
             Output::Startup(r) => {
                 // RFC 6811 §2: the routes not validated yet held or used
                 // under the operator's new startup setting, in one line.
@@ -1018,20 +1027,15 @@ const REVALIDATED: &str = "rib: validation states changed";
 /// `enforcement` and import policy (RFC 6811 §2, §5), and of the routes
 /// it moved among valid, invalid and not-found, those with a line of
 /// their own at info (`logged`) and those without (`unlogged`). The first
-/// six are m11's, in m11's order, which scripts may read.
-fn revalidated(r: &Revalidation) -> [(&'static str, String); 10] {
-    let changes = r
-        .changes
-        .iter()
-        .map(|(from, to, n)| format!("{from}->{to}:{n}"))
-        .collect::<Vec<_>>()
-        .join(",");
+/// six are m11's, in m11's order, which scripts may read. If the change
+/// moved ASPA verdicts, `aspa` gives those too, as `changes` does.
+fn revalidated(r: &Revalidation) -> Vec<(&'static str, String)> {
     let logged = r.transitions.len().min(LOGGED);
     let unlogged = r.transitions.len() - logged + r.unlisted;
-    [
+    let mut fields = vec![
         ("routes", r.routes.to_string()),
         ("changed", r.changed().to_string()),
-        ("changes", changes),
+        ("changes", moves(&r.changes)),
         ("destinations", r.destinations.to_string()),
         ("prefixes", listed(&r.sample, r.destinations)),
         ("best_changed", r.best_changed.to_string()),
@@ -1039,7 +1043,20 @@ fn revalidated(r: &Revalidation) -> [(&'static str, String); 10] {
         ("released", r.released.to_string()),
         ("logged", logged.to_string()),
         ("unlogged", unlogged.to_string()),
-    ]
+    ];
+    if !r.aspa.is_empty() {
+        fields.push(("aspa", moves(&r.aspa)));
+    }
+    fields
+}
+
+/// Routes per change of state, `disabled->valid:1000,...`.
+fn moves<S: std::fmt::Display>(changes: &[(S, S, usize)]) -> String {
+    changes
+        .iter()
+        .map(|(from, to, n)| format!("{from}->{to}:{n}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// Routes a change of the validation source moved among valid, invalid
@@ -1156,7 +1173,7 @@ fn revalidation_lines(r: &Revalidation, debug: bool) -> Vec<Line> {
     lines.push(Line {
         level: Level::Info,
         msg: REVALIDATED,
-        fields: revalidated(r).into(),
+        fields: revalidated(r),
     });
     for (i, t) in r.transitions[..shown].iter().enumerate() {
         lines.push(Line {
@@ -1279,6 +1296,23 @@ fn rejudged(r: &Rejudged) -> [(&'static str, String); 6] {
         ("from", r.from.to_string()),
         ("to", r.to.to_string()),
         ("routes", r.routes.to_string()),
+        ("held", r.held.to_string()),
+        ("released", r.released.to_string()),
+        ("best_changed", r.best_changed.to_string()),
+    ]
+}
+
+/// The message of the line logged when the `aspa` setting changes.
+const ASPA_CHANGED: &str = "rib: rpki aspa changed";
+
+/// The fields of that line: as [`rejudged`], with the routes per change of
+/// verdict (`disabled->unknown:1000,...`), empty if none changed.
+fn aspa_rejudged(r: &AspaRejudged) -> [(&'static str, String); 7] {
+    [
+        ("from", r.from.to_string()),
+        ("to", r.to.to_string()),
+        ("routes", r.routes.to_string()),
+        ("changes", moves(&r.changes)),
         ("held", r.held.to_string()),
         ("released", r.released.to_string()),
         ("best_changed", r.best_changed.to_string()),
@@ -1412,6 +1446,7 @@ fn route_report(prefix: Prefix, r: &bgpfc_rib::RouteRef<'_>, best: bool) -> Rout
         best,
         rov: r.rov,
         rov_set: r.rov_set,
+        aspa: r.aspa,
         held: r.held,
         stale: r.stale,
     }
@@ -2503,6 +2538,7 @@ mod tests {
         ValidationChange {
             source: std::sync::Arc::new(set),
             affected: AffectedPrefixes::All,
+            aspa: false,
         }
     }
 
@@ -3036,6 +3072,7 @@ mod tests {
                         .collect::<bgpfc_rpki::VrpSet>(),
                 ),
                 affected: AffectedPrefixes::from_vrps([gone]),
+                aspa: false,
             },
         );
         assert_eq!(rov_changes(&out), [(Invalid, NotFound, 1)]);
@@ -3615,6 +3652,57 @@ mod tests {
     }
 
     #[test]
+    fn aspa_changes_are_logged_with_the_moves_of_verdicts() {
+        use bgpfc_rib::{AspaMode, AspaState};
+        let now = Instant::now();
+        let mut rib = Rib::new(Asn(65_000));
+        let mut settings = RibSettings::default();
+        // A reload's new mode through the channel reaches the RIB, and the
+        // same one again does nothing.
+        let mode = || RibMsg::SetAspa(AspaMode::Monitor);
+        let out = handle(&mut rib, &mut settings, mode(), now);
+        assert!(matches!(out[..], [Output::Aspa(_)]), "{out:?}");
+        assert_eq!(rib.aspa(), AspaMode::Monitor);
+        assert_eq!(handle(&mut rib, &mut settings, mode(), now), vec![]);
+        let report = AspaRejudged {
+            from: AspaMode::Monitor,
+            to: AspaMode::DropInvalid,
+            routes: 9,
+            changes: Vec::new(),
+            held: 3,
+            released: 0,
+            best_changed: 2,
+        };
+        assert_eq!(
+            formatted(Level::Info, ASPA_CHANGED, &aspa_rejudged(&report)),
+            "1970-01-01T00:00:00.000Z INFO  msg=\"rib: rpki aspa changed\" from=monitor \
+             to=drop-invalid routes=9 changes=\"\" held=3 released=0 best_changed=2\n"
+        );
+        // New records move verdicts and no RFC 6811 state: the same line
+        // as for VRPs, with the moves at its end.
+        let r = Revalidation {
+            routes: 5,
+            changes: Vec::new(),
+            aspa: vec![
+                (AspaState::Unknown, AspaState::Valid, 2),
+                (AspaState::Unknown, AspaState::Invalid, 1),
+            ],
+            destinations: 3,
+            sample: Vec::new(),
+            best_changed: 0,
+            held: 0,
+            released: 0,
+            transitions: Vec::new(),
+            unlisted: 0,
+        };
+        let line = formatted(Level::Info, REVALIDATED, &revalidated(&r));
+        assert!(
+            line.ends_with(" unlogged=0 aspa=unknown->valid:2,unknown->invalid:1\n"),
+            "{line}"
+        );
+    }
+
+    #[test]
     fn an_enforcement_change_is_one_info_line() {
         // RFC 6811 §5: the operator's mode applied to routes the RIB
         // holds. Validation on, then the mode: the invalid route of two is
@@ -3792,6 +3880,7 @@ mod tests {
                 .collect::<bgpfc_rpki::VrpSet>(),
             ),
             affected: AffectedPrefixes::from_vrps([ours, theirs]),
+            aspa: false,
         };
         let out = apply(&mut rib, change);
         let Some(Output::Revalidated(r)) = out.first() else {

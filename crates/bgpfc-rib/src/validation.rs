@@ -7,7 +7,8 @@
 //! the way an UPDATE takes them.
 //!
 //! The same walk judges every route again when the operator's
-//! enforcement mode changes ([`Rib::set_enforcement`]), every route not
+//! enforcement mode changes ([`Rib::set_enforcement`]) or the ASPA mode
+//! does ([`Rib::set_aspa`]), every route not
 //! validated yet when the startup setting changes ([`Rib::set_startup`]),
 //! and every route of the peers whose import policy changed
 //! ([`Rib::reimport`]); and visits the destinations of the next hops whose
@@ -22,25 +23,28 @@
 //! [`AffectedPrefixes`] names; §5 (a change of what acts on the state
 //! runs the decision process again for every route); §2 (routes not
 //! validated yet are held only as configured, and judged again when that
-//! changes).
+//! changes); draft-ietf-sidrops-aspa-verification-29 §5.7 (a route whose
+//! path an ASPA record made Invalid is evaluated again when the records
+//! change).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::Instant;
 
 use bgpfc_rpki::{
-    AffectedPrefixes, Enforcement, PrefixSet, RouteOrigin, RovState, Startup, ValidationChange,
-    ValidationSource,
+    AffectedPrefixes, AspaMode, AspaState, Enforcement, PathDirection, PrefixSet, RouteOrigin,
+    RovState, Startup, ValidationChange, ValidationSource,
 };
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::types::{AddressFamily, Afi, Asn};
 
 use crate::nexthop::{NextHops, Shift};
-use crate::store::{Destination, PeerId, Route, Table};
+use crate::store::{Destination, PeerId, Route, Table, Verdicts};
 use crate::{
-    Decide, Dirty, Held, Interner, Judged, Output, PeerState, Policies, Rib, Scratch, Sink, judge,
+    Acting, Decide, Dirty, Held, Interner, Judged, Output, PathAttrs, PeerInfo, PeerState,
+    Policies, Rib, Scratch, Sink, judge, verdict_on_path,
 };
 
 /// A table walks its affected destinations in one pass, rather than one
@@ -100,7 +104,9 @@ pub struct Revalidation {
     /// `(from, to, routes)` for each pair that occurred, in the order of
     /// [`RovState::ALL`] by `from`, then by `to`.
     pub changes: Vec<(RovState, RovState, usize)>,
-    /// Destinations with a route whose state changed.
+    /// How many of them moved from one ASPA verdict to another, likewise.
+    pub aspa: Vec<(AspaState, AspaState, usize)>,
+    /// Destinations with a route whose state or verdict changed.
     pub destinations: usize,
     /// The first of those destinations, at most [`Revalidation::SAMPLE`]
     /// of them, IPv4 before IPv6 and each in prefix order.
@@ -170,6 +176,30 @@ pub struct StartupChange {
     pub best_changed: usize,
 }
 
+/// What verifying the path of every route again under a new ASPA mode did
+/// (see [`Rib::set_aspa`]), for the caller to log: counts, as for a
+/// [`Rejudged`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AspaRejudged {
+    /// The mode before.
+    pub from: AspaMode,
+    /// The mode now.
+    pub to: AspaMode,
+    /// Routes held in the Adj-RIBs-In, each judged again.
+    pub routes: usize,
+    /// How many moved from one verdict to another: `(from, to, routes)`
+    /// for each pair that occurred, as for [`Revalidation::changes`].
+    pub changes: Vec<(AspaState, AspaState, usize)>,
+    /// Routes the new mode took out of use: candidates before, held after.
+    pub held: usize,
+    /// Routes the new mode put back into use: held before, candidates
+    /// after.
+    pub released: usize,
+    /// Destinations where the decision process then chose another route,
+    /// or none.
+    pub best_changed: usize,
+}
+
 impl Revalidation {
     /// The most destinations [`Revalidation::sample`] names.
     pub const SAMPLE: usize = 8;
@@ -194,6 +224,8 @@ pub(crate) struct Tally {
     pub(crate) routes: usize,
     /// Routes per (from, to), indexed by [`slot`].
     moved: [[usize; 4]; 4],
+    /// Routes per ASPA verdict (from, to), indexed by [`aspa_slot`].
+    aspa: [[usize; 4]; 4],
     destinations: usize,
     sample: Vec<Prefix>,
     pub(crate) held: usize,
@@ -212,7 +244,7 @@ pub(crate) struct Tally {
 
 impl Tally {
     /// The report, with `best_changed` from the decision process that
-    /// followed; `None` when no route changed state.
+    /// followed; `None` when no route changed state or verdict.
     fn finish(self, best_changed: usize) -> Option<Revalidation> {
         let mut changes = Vec::new();
         for from in RovState::ALL {
@@ -223,12 +255,14 @@ impl Tally {
                 }
             }
         }
-        if changes.is_empty() {
+        let aspa = self.aspa_changes();
+        if changes.is_empty() && aspa.is_empty() {
             return None;
         }
         Some(Revalidation {
             routes: self.routes,
             changes,
+            aspa,
             destinations: self.destinations,
             sample: self.sample,
             best_changed,
@@ -237,6 +271,16 @@ impl Tally {
             transitions: self.transitions,
             unlisted: self.unlisted,
         })
+    }
+
+    /// The moves from one ASPA verdict to another.
+    fn aspa_changes(&self) -> Vec<(AspaState, AspaState, usize)> {
+        AspaState::ALL
+            .into_iter()
+            .flat_map(|from| AspaState::ALL.map(|to| (from, to)))
+            .map(|(from, to)| (from, to, self.aspa[aspa_slot(from)][aspa_slot(to)]))
+            .filter(|(_, _, n)| *n > 0)
+            .collect()
     }
 }
 
@@ -249,6 +293,25 @@ fn slot(state: RovState) -> usize {
         RovState::Disabled => 3,
     }
 }
+
+/// The index of `state` in [`AspaState::ALL`].
+fn aspa_slot(state: AspaState) -> usize {
+    match state {
+        AspaState::Valid => 0,
+        AspaState::Invalid => 1,
+        AspaState::Unknown => 2,
+        AspaState::Disabled => 3,
+    }
+}
+
+/// ASPA verdicts of one walk over the tables, by the attribute set of the
+/// path and the direction it must run in (issue #80): the interner shares a
+/// set among the routes that have it, so a full table's paths are verified
+/// once for each of its sets, not once for each route. Dropped with the
+/// walk, so it never outlives the records it was made from, nor holds more
+/// than one entry for each set in the tables. Each entry holds its set, so
+/// that the address that is its key names no other while it is there.
+type PathMemo = HashMap<(usize, PathDirection), (Arc<PathAttrs>, AspaState)>;
 
 impl Rib {
     /// The validation source changed (issue #56): use `change.source` from
@@ -283,20 +346,35 @@ impl Rib {
     /// pass over every table. Either way the cost of the routes whose
     /// state changes, through import policy and the decision process,
     /// soon outweighs that of finding them.
+    ///
+    /// Where `change.aspa` says that ASPA verdicts may differ, and the
+    /// ASPA mode has paths verified, every table is walked and every path
+    /// verified again, once for each set of attributes; no index leads
+    /// from an AS to the paths through it.
     pub fn validation_changed(
         &mut self,
         change: ValidationChange,
         now: Instant,
         out: &mut impl Sink,
     ) {
-        let ValidationChange { source, affected } = change;
+        let ValidationChange {
+            source,
+            affected,
+            aspa,
+        } = change;
         self.s.cx.validation = source;
+        let aspa = aspa && self.aspa().verifies();
+        let rejudge = Rejudge::Restated {
+            rov: !affected.is_empty(),
+            aspa,
+        };
         let ranges = match &affected {
+            _ if aspa => None,
             AffectedPrefixes::All => None,
             AffectedPrefixes::CoveredBy(changed) => Some(covered_ranges(changed)),
         };
         let mut scratch = std::mem::take(&mut self.scratch);
-        let tally = self.walk(ranges.as_deref(), Rejudge::Restated, &mut scratch);
+        let tally = self.walk(ranges.as_deref(), rejudge, &mut scratch);
         if let Some(report) = tally.finish(best_changed(&scratch.dirty)) {
             out.put(Output::Revalidated(report));
         }
@@ -318,17 +396,44 @@ impl Rib {
     /// It is the walk [`Rib::validation_changed`] makes for
     /// [`AffectedPrefixes::All`], made on a reload that changes the mode.
     pub fn set_enforcement(&mut self, enforcement: Enforcement, now: Instant, out: &mut impl Sink) {
-        let from = self.s.cx.enforcement;
+        let from = self.s.cx.acting.ranking.enforcement;
         if from == enforcement {
             return;
         }
-        self.s.cx.enforcement = enforcement;
+        self.s.cx.acting.ranking.enforcement = enforcement;
         let mut scratch = std::mem::take(&mut self.scratch);
         let tally = self.walk(None, Rejudge::All, &mut scratch);
         out.put(Output::Enforcement(Rejudged {
             from,
             to: enforcement,
             routes: tally.routes,
+            held: tally.held,
+            released: tally.released,
+            best_changed: best_changed(&scratch.dirty),
+        }));
+        self.finish(&mut scratch, now, out);
+        self.scratch = scratch;
+    }
+
+    /// Use the ASPA mode `mode` from now on: verify the path of every route
+    /// held in an Adj-RIB-In again, which gives verdicts when ASPA is
+    /// turned on and takes them back when it is turned off, and judge every
+    /// route again under it. What follows comes out after one
+    /// [`Output::Aspa`] that counts it, as for [`Rib::set_enforcement`].
+    /// Nothing happens when the mode is the current one.
+    pub fn set_aspa(&mut self, mode: AspaMode, now: Instant, out: &mut impl Sink) {
+        let from = self.s.cx.acting.ranking.aspa;
+        if from == mode {
+            return;
+        }
+        self.s.cx.acting.ranking.aspa = mode;
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let tally = self.walk(None, Rejudge::Aspa, &mut scratch);
+        out.put(Output::Aspa(AspaRejudged {
+            from,
+            to: mode,
+            routes: tally.routes,
+            changes: tally.aspa_changes(),
             held: tally.held,
             released: tally.released,
             best_changed: best_changed(&scratch.dirty),
@@ -355,11 +460,11 @@ impl Rib {
     ///
     /// [`NullSource`]: bgpfc_rpki::NullSource
     pub fn set_startup(&mut self, startup: Startup, now: Instant, out: &mut impl Sink) {
-        let from = self.s.cx.startup;
+        let from = self.s.cx.acting.startup;
         if from == startup {
             return;
         }
-        self.s.cx.startup = startup;
+        self.s.cx.acting.startup = startup;
         let mut scratch = std::mem::take(&mut self.scratch);
         let tally = self.walk(None, Rejudge::Unvalidated, &mut scratch);
         out.put(Output::Startup(StartupChange {
@@ -389,6 +494,7 @@ impl Rib {
         let mut empty: Vec<Prefix> = Vec::new();
         let mut moves: Vec<Move> = Vec::new();
         let mut keys: Vec<IpAddr> = Vec::new();
+        let mut verdicts = PathMemo::new();
         // IPv4 before IPv6, whichever table came first, for the order of
         // the sample and the transitions.
         let mut tables: Vec<(AddressFamily, &mut Table)> = self.tables.iter_mut().collect();
@@ -401,7 +507,7 @@ impl Rib {
                 source: &*cx.validation,
                 peers: &mut self.s.peers,
                 policies: &*cx.policies,
-                acting: (cx.enforcement, cx.startup),
+                acting: cx.acting,
                 rejudge,
                 interner: &mut cx.interner,
                 nexthops: &mut self.s.nexthops,
@@ -410,6 +516,7 @@ impl Rib {
                 empty: &mut empty,
                 moves: &mut moves,
                 keys: &mut keys,
+                verdicts: &mut verdicts,
                 relinked: false,
                 paths: self.s.path_senders > 0,
             };
@@ -469,6 +576,7 @@ impl Rib {
     ) -> Tally {
         let mut tally = Tally::default();
         let (mut empty, mut moves, mut keys) = (Vec::new(), Vec::new(), Vec::new());
+        let mut verdicts = PathMemo::new();
         let mut tables: Vec<(AddressFamily, &mut Table)> = self.tables.iter_mut().collect();
         tables.sort_by_key(|(family, _)| *family);
         for (family, table) in tables {
@@ -479,7 +587,7 @@ impl Rib {
                 source: &*cx.validation,
                 peers: &mut self.s.peers,
                 policies: &*cx.policies,
-                acting: (cx.enforcement, cx.startup),
+                acting: cx.acting,
                 rejudge: Rejudge::NextHop(shifts),
                 interner: &mut cx.interner,
                 nexthops: &mut self.s.nexthops,
@@ -488,6 +596,7 @@ impl Rib {
                 empty: &mut empty,
                 moves: &mut moves,
                 keys: &mut keys,
+                verdicts: &mut verdicts,
                 relinked: false,
                 paths: self.s.path_senders > 0,
             };
@@ -523,9 +632,12 @@ fn same_best(a: Option<&Route>, b: Option<&Route>) -> bool {
 /// Which routes a [`Pass`] judges again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Rejudge<'a> {
-    /// Those whose state the validation source now gives differs: every
-    /// route visited is validated again first (RFC 6811 §4).
-    Restated,
+    /// Those whose verdicts the validation source now gives differ: every
+    /// route visited is first validated again (RFC 6811 §4) if `rov`, and
+    /// its path verified again if `aspa`.
+    Restated { rov: bool, aspa: bool },
+    /// Every route, with its path verified again: the ASPA mode changed.
+    Aspa,
     /// Every route, with the state it has: the enforcement mode changed.
     All,
     /// Every route used with state `disabled`, with that state: the
@@ -550,9 +662,8 @@ struct Pass<'a> {
     source: &'a dyn ValidationSource,
     peers: &'a mut Vec<Option<PeerState>>,
     policies: &'a dyn Policies,
-    /// What acts on the state beyond policy: the enforcement mode, and
-    /// the startup setting.
-    acting: (Enforcement, Startup),
+    /// What acts on the verdicts beyond policy.
+    acting: Acting,
     /// Which routes to judge again: those whose state changed, or with
     /// the state they have, every route, those not validated yet or those
     /// of some peers.
@@ -570,6 +681,8 @@ struct Pass<'a> {
     /// The next hops the destination's routes had before they were
     /// judged again, for the next-hop index.
     keys: &'a mut Vec<IpAddr>,
+    /// The ASPA verdicts the walk has made.
+    verdicts: &'a mut PathMemo,
     /// Whether a route of the destination changed next hop, or went.
     relinked: bool,
     /// Whether some peer is sent several paths of a prefix (RFC 7911 §5):
@@ -590,10 +703,22 @@ struct Move {
     to: RovState,
 }
 
+/// What a route validated again is found to be.
+struct Verdict {
+    /// Its Route Origin ASN, if its origin was looked up.
+    origin: Option<RouteOrigin>,
+    /// Its RFC 6811 state.
+    rov: RovState,
+    /// Its ASPA verdict.
+    aspa: AspaState,
+    /// Whether the RFC 6811 state is another than before.
+    moved: bool,
+}
+
 /// What validating one route again did, for its destination.
 #[derive(Clone, Copy, Default)]
 struct Redone {
-    /// Its RFC 6811 state changed.
+    /// Its RFC 6811 state or its ASPA verdict changed.
     restated: bool,
     /// It is a candidate with a new state or new attributes, or one that
     /// came or went: the decision process must run.
@@ -661,7 +786,7 @@ impl Pass<'_> {
         if done.changed {
             Decide {
                 peers: self.peers,
-                enforcement: self.acting.0,
+                ranking: self.acting.ranking,
             }
             .run(dest);
         }
@@ -685,7 +810,7 @@ impl Pass<'_> {
             }
             _ => false,
         };
-        let noted = self.rejudge == Rejudge::Restated
+        let noted = matches!(self.rejudge, Rejudge::Restated { .. })
             || !same
             || (self.paths && done.outcome != Outcome::Same);
         if (done.changed && noted) || moved {
@@ -761,28 +886,19 @@ impl Pass<'_> {
             return Redone::default();
         }
         self.tally.routes += 1;
-        // RFC 6811 §2, on the route as received, as on its arrival. A pass
-        // that judges again whatever the state keeps the states: the
-        // source is the same.
         let received = Arc::clone(route.received());
-        let origin = (self.rejudge == Rejudge::Restated)
-            .then(|| RouteOrigin::from_as_path(&received.as_path, self.local_as));
-        let (rov, aspa) = match origin {
-            Some(origin) => (
-                self.source.rov(prefix, origin),
-                self.source.aspa(&received.as_path),
-            ),
-            None => (route.rov, route.aspa),
-        };
-        if rov == route.rov && aspa == route.aspa && self.rejudge == Rejudge::Restated {
+        let Some(Verdict {
+            origin,
+            rov,
+            aspa,
+            moved,
+        }) = self.revalidate(prefix, route, &received)
+        else {
             return Redone::default();
-        }
-        let (from, restated) = (route.rov, rov != route.rov);
-        if restated {
-            self.tally.moved[slot(from)][slot(rov)] += 1;
-        }
-        route.rov = rov;
-        route.aspa = aspa;
+        };
+        let from = route.verdicts.rov();
+        let restated = moved || aspa != route.verdicts.aspa();
+        route.verdicts = Verdicts::new(rov, aspa);
         // Always found: the Adj-RIBs-In hold routes only of peers with a
         // slot, as a peer's routes go with it. A peer whose session ended
         // with its routes kept as stale keeps its slot and the session's
@@ -798,7 +914,7 @@ impl Pass<'_> {
         // from `disabled` is validation being switched on or off, which
         // moves every route: counted, not listed.
         if let Some(origin) = origin
-            && restated
+            && moved
             && from != RovState::Disabled
             && rov != RovState::Disabled
         {
@@ -820,7 +936,7 @@ impl Pass<'_> {
             &peer.info,
             (self.family, prefix),
             &received,
-            rov,
+            (rov, aspa),
         );
         let (attrs, rov_set, held, gone) = match judged {
             Judged::Accepted { attrs, rov_set } => (attrs, rov_set, None, false),
@@ -870,6 +986,69 @@ impl Pass<'_> {
 }
 
 impl Pass<'_> {
+    /// The verdicts on `route` to `prefix`, sent as `received`: looked up
+    /// again where the pass says so, on the route as received as on its
+    /// arrival (RFC 6811 §2), and counted where they changed. A pass that
+    /// judges again whatever the state keeps the states: the source is the
+    /// same. `None` when the pass is after changed verdicts only and these
+    /// did not.
+    fn revalidate(
+        &mut self,
+        prefix: Prefix,
+        route: &Route,
+        received: &Arc<PathAttrs>,
+    ) -> Option<Verdict> {
+        let origin = matches!(self.rejudge, Rejudge::Restated { rov: true, .. })
+            .then(|| RouteOrigin::from_as_path(&received.as_path, self.local_as));
+        let rov = origin.map_or(route.verdicts.rov(), |origin| {
+            self.source.rov(prefix, origin)
+        });
+        let aspa = match self.rejudge {
+            Rejudge::Aspa | Rejudge::Restated { aspa: true, .. } => {
+                self.verify(route.peer, received)
+            }
+            _ => route.verdicts.aspa(),
+        };
+        let moved = rov != route.verdicts.rov();
+        if moved {
+            self.tally.moved[slot(route.verdicts.rov())][slot(rov)] += 1;
+        }
+        let reverified = aspa != route.verdicts.aspa();
+        if reverified {
+            self.tally.aspa[aspa_slot(route.verdicts.aspa())][aspa_slot(aspa)] += 1;
+        }
+        let same = !moved && !reverified;
+        (!same || !matches!(self.rejudge, Rejudge::Restated { .. })).then_some(Verdict {
+            origin,
+            rov,
+            aspa,
+            moved,
+        })
+    }
+
+    /// The ASPA verdict for a route `peer` sent with `received`: the one
+    /// this walk has made for the same attributes and direction, if it has.
+    fn verify(&mut self, peer: PeerId, received: &Arc<PathAttrs>) -> AspaState {
+        let mode = self.acting.ranking.aspa;
+        let info: Option<&PeerInfo> = self.peers[peer.index()].as_ref().map(|p| &p.info);
+        let direction = info
+            .and_then(|i| i.role)
+            .and_then(PathDirection::for_local_role);
+        let (Some(info), Some(direction), true) = (info, direction, mode.verifies()) else {
+            return AspaState::Disabled;
+        };
+        self.verdicts
+            .entry((Arc::as_ptr(received).addr(), direction))
+            .or_insert_with(|| {
+                let path = &received.as_path;
+                (
+                    Arc::clone(received),
+                    verdict_on_path(self.source, mode, info, path),
+                )
+            })
+            .1
+    }
+
     /// Count a route judged again whose next hop went from `was` to
     /// `now`, or that is `gone`, in the next-hop index; which next hops the
     /// destination has a route through is worked out once all its routes

@@ -14,9 +14,11 @@
 //! published to the RIB through a
 //! [`ValidationSink`](bgpfc_rpki::ValidationSink).
 //!
-//! Both protocol versions are supported: version 0 (RFC 6810) and
+//! Three protocol versions are supported: version 0 (RFC 6810),
 //! version 1 (RFC 8210), which adds the Router Key PDU and the timing
-//! intervals of End of Data. Router Keys are decoded and re-encoded but
+//! intervals of End of Data, and version 2
+//! (draft-ietf-sidrops-8210bis-32, an Internet-Draft), which adds the ASPA
+//! PDU and is offered only to a cache whose ASPA records are wanted. Router Keys are decoded and re-encoded but
 //! not interpreted: path validation with router keys (RFC 8205) is out of
 //! scope.
 //!
@@ -43,5 +45,8 @@ pub mod session;
 pub use client::Client;
 pub use error::{ErrorCode, RtrError};
 pub use framer::{Framer, Received};
-pub use pdu::{ErrorReport, Intervals, MAX_PDU_LEN, Pdu, PduType, RouterKey, Version};
+pub use pdu::{
+    AspaChange, AspaPdu, ErrorReport, Intervals, MAX_PDU_LEN, Pdu, PduType, RouterKey, Timing,
+    Version,
+};
 pub use session::{Fallback, Session};

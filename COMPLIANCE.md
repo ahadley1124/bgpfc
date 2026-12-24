@@ -725,6 +725,46 @@ RPKI repository the test signs and serves itself (AGENTS.md §5).
 | 6810 §8 | Keep the previous cache's data until another cache has sent a full set | SHOULD | done (as RFC 8210 §10) | rtr/client.rs | rtr client tests `caches_fail_over_in_order_of_preference` |
 | 6810 §10 | Error codes 0–7 | MUST | done | rtr/error.rs | error.rs `codes_round_trip_and_name_the_registry`, `errors_map_to_codes` |
 
+## draft-ietf-sidrops-8210bis-32 — RTR version 2
+
+An Internet-Draft, not an RFC: the revision named here is the one the code
+follows, and a later one may differ. bgpfcd offers version 2 when `rpki {
+aspa ...; }` is on. The rows are what the draft changes from RFC 8210 for
+a router; the rest is as in the section above.
+
+| Draft § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 5.1 | A PDU is at most 65,535 octets long | MUST NOT | done | rtr/pdu.rs `Version::max_pdu_len` | pdu.rs `version_2_pdus_fit_65535_octets` |
+| 5.12 | An announced ASPA has at least one provider, in increasing order, none twice, not the customer, and AS 0 only alone; otherwise Error Code 9 | MUST | done | rpki/aspa.rs `Aspa::new`, rtr/pdu.rs `decode_aspa` | rpki aspa.rs `provider_lists_are_as_the_draft_has_them`, pdu.rs `provider_lists_are_checked` |
+| 5.12 | A withdrawal has no provider list and a Length of 12, and removes the customer's record | MUST | done | rtr/pdu.rs `decode_aspa`, rtr/session/staging.rs `apply_aspa` | staging.rs `a_serial_reply_updates_the_aspas_of_its_base` |
+| 5.12 | An announcement replaces the record of the same customer | MUST | done | rtr/session/staging.rs `apply_aspa` | staging.rs `an_aspa_replaces_the_one_before_it` |
+| 6 | The Expire Interval is larger than the Refresh and Retry Intervals | MUST (cache) | done (checked on receipt) | rtr/session.rs `on_end_of_data` | rtr session tests `a_version_2_expiry_must_exceed_the_other_intervals` |
+| 7 | Fall back to a lower version for a cache without version 2 | MUST | done (then no ASPA records, and an alarm) | rtr/session.rs `negotiate`, `negotiate_report`, bgpfcd/control.rs `aspa_without_records` | rtr session tests `a_cache_without_version_2_gives_no_aspas`, interop aspa `a_cache_without_version_2_raises_an_alarm` |
+| 10 | When the transport stalls, report Transport Failure and close | SHOULD | done | rtr/session.rs `report_stall` | rtr session tests `a_stall_in_version_2_is_a_transport_failure` |
+| 13 | A fatal error flushes all data from that cache | MUST | done | rtr/session.rs `drop_session` | rtr session tests `a_fatal_error_in_version_2_flushes_the_data` |
+| 13 | Codes 2, 4, 10 and 12 are not fatal | info | done | rtr/error.rs `ErrorCode::is_fatal` | error.rs `fatal_codes_by_version`, rtr session tests `a_cache_that_restarts_leaves_the_data` |
+
+## draft-ietf-sidrops-aspa-verification-29 — ASPA path verification
+
+An Internet-Draft as well. Off unless `rpki { aspa ...; }` says otherwise
+(issue #28). bgpfc is a relying router: what §4 asks of those who register
+records does not apply.
+
+| Draft § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 5.1 | The AS_SET and neighbor-AS checks run before ASPA verification | MUST | done (the RFC 9774 check when the UPDATE is decoded, the RFC 4271 §6.3 one before the route is judged, except from a route server) | wire/update.rs, rib/lib.rs `Rib::update` | rpki aspa.rs `a_path_with_another_segment_is_invalid`, rib tests `leftmost_as_must_be_the_external_peer`, `a_route_server_may_leave_its_as_out` |
+| 5.2 | Verify the path without its consecutive duplicate ASNs | info | done | rpki/aspa.rs `verify` | rpki tests/aspa.rs |
+| 5.3 | authorized(x, y): "No Attestation", "Provider+", "Not Provider+" | info | done | rpki/aspa.rs `AspaSet::authorized` | rpki aspa.rs `authorization_tells_no_record_from_a_record_without_the_as` |
+| 5.4, 5.5 | From a customer, peer, RS or RS-client: the upstream procedure | info | done | rpki/aspa.rs `ramp`, `verify` | rpki aspa.rs `upstream_paths_climb_all_the_way`, rpki tests/aspa.rs (proptest against the definition of §5.2) |
+| 5.4, 5.6 | From a provider: the downstream procedure | info | done | rpki/aspa.rs `ramp`, `verify` | rpki aspa.rs `downstream_paths_may_come_down_again`, rpki tests/aspa.rs |
+| 5.7 | An Invalid route is ineligible for route selection | SHOULD | done with `aspa drop-invalid`; the operator may choose `monitor` or `deprefer-invalid` instead | rib/lib.rs `judge`, rib/decision.rs `Step::PathVerification` | rib aspa tests, interop aspa `a_route_leak_is_seen_depreferred_and_dropped` |
+| 5.7 | It is kept in the Adj-RIB-In for re-evaluation | MUST | done | rib/lib.rs `Held::Aspa` | rib aspa tests `drop_invalid_holds_a_leak_until_the_records_change` |
+| 5.7 | Unknown is treated like Valid | SHOULD | done | rib/decision.rs `Step::PathVerification` | rib decision proptest |
+| 6.2 | Applied to IPv4 and IPv6 unicast, and to no other family | MUST | done (the only families bgpfc speaks) | rib/lib.rs `verdict_on_path` | rib aspa tests |
+| 6.2 | Not applied to internal sessions | info | done | rib/lib.rs `verdict_on_path` | rib aspa tests `the_role_of_the_session_says_which_way_the_path_must_run` |
+| 6.3 | The BGP Role selects the procedure | RECOMMENDED | done (without a `role` no path is verified) | rpki/aspa.rs `PathDirection::for_local_role` | rpki aspa.rs `the_local_role_gives_the_direction` |
+| 6.4 | For a complex relationship, the downstream procedure avoids false positives | MAY | n/a (the operator's choice of `role customer`; `docs/config.md` says so) | | |
+
 ## RFC 9234 — BGP roles and the Only to Customer attribute
 
 A neighbor with a `role` (`docs/config.md`, "BGP Roles") sends the BGP

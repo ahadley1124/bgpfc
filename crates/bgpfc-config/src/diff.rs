@@ -79,10 +79,11 @@ pub enum GlobalChange {
     /// when its own settings changed. A block that only spells something
     /// differently, such as a default written out, a cache's host or a
     /// moved `sidecar` block, is no change, and nor are its `enforcement`,
-    /// its `startup` and its `tcp-keepalive`, which neither uses as a
-    /// setting of its own (see [`Rpki::same_as`](crate::ast::Rpki::same_as));
+    /// its `startup`, its `aspa` and its `tcp-keepalive`, which neither uses
+    /// as a setting of its own (see [`Rpki::same_as`](crate::ast::Rpki::same_as));
     /// those are [`GlobalChange::RpkiEnforcement`],
-    /// [`GlobalChange::RpkiStartup`] and [`GlobalChange::RpkiKeepalive`].
+    /// [`GlobalChange::RpkiStartup`], [`GlobalChange::RpkiAspa`] and
+    /// [`GlobalChange::RpkiKeepalive`].
     Rpki,
     /// The `rpki` block's `enforcement`, an absent block or statement
     /// counting as the default: every route is judged again under the new
@@ -95,6 +96,11 @@ pub enum GlobalChange {
     /// acts only while validation waits for its first full set, and never
     /// with `mode disabled`. It may come with the other two in one reload.
     RpkiStartup,
+    /// The `rpki` block's `aspa`, an absent block or statement counting as
+    /// `off`: every path is verified again and every route judged under the
+    /// new mode. Turning it on or off changes the RTR version too, unless
+    /// the block states one, and so comes with [`GlobalChange::Rpki`].
+    RpkiAspa,
     /// The `rpki` block's `tcp-keepalive`, an absent block or statement
     /// counting as the defaults: the RTR client's connection in use gets
     /// the new values at once, and so does every later one, with no new
@@ -125,6 +131,7 @@ impl ConfigDiff {
                 old.rpki.startup != new.rpki.startup,
                 GlobalChange::RpkiStartup,
             ),
+            (old.rpki.aspa != new.rpki.aspa, GlobalChange::RpkiAspa),
             (
                 old.rpki.tcp_keepalive != new.rpki.tcp_keepalive,
                 GlobalChange::RpkiKeepalive,
@@ -828,6 +835,31 @@ mod tests {
         );
         let c = with("rpki { mode external; enforcement off; cache 192.0.2.11; }");
         assert_eq!(ConfigDiff::between(&a, &c).global, vec![GlobalChange::Rpki]);
+    }
+
+    #[test]
+    fn an_aspa_change_restarts_the_client_only_for_another_version() {
+        let with = |block: &str| cfg(&format!("{BASE} {block}"));
+        let mode = |statements: &str| {
+            with(&format!(
+                "rpki {{ mode external; {statements} cache 192.0.2.10; }}"
+            ))
+        };
+        let global = |a: &Config, b: &Config| ConfigDiff::between(a, b).global;
+        // On or off: the records come over RTR version 2.
+        let (off, monitor) = (mode(""), mode("aspa monitor;"));
+        assert_eq!((off.rpki.version, monitor.rpki.version), (1, 2));
+        let both = vec![GlobalChange::Rpki, GlobalChange::RpkiAspa];
+        assert_eq!(global(&off, &monitor), both);
+        assert_eq!(global(&monitor, &off), both);
+        // What the verdict does is the RIB's business alone.
+        let drop = mode("aspa drop-invalid;");
+        assert_eq!(global(&monitor, &drop), vec![GlobalChange::RpkiAspa]);
+        assert_eq!(
+            global(&mode("version 2;"), &monitor),
+            vec![GlobalChange::RpkiAspa]
+        );
+        assert_eq!(global(&off, &mode("aspa off;")), vec![]);
     }
 
     #[test]

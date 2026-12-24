@@ -298,6 +298,9 @@ pub(crate) struct RouteReport {
     /// The state import policy set, which the route is used with in
     /// place of `rov` (RFC 6811 §3), if it set one.
     pub(crate) rov_set: Option<bgpfc_rib::RovState>,
+    /// The ASPA verdict on its path as received; `Disabled` while paths are
+    /// not verified, or not those of its peer.
+    pub(crate) aspa: bgpfc_rib::AspaState,
     /// Why the Adj-RIB-In holds it while it is no candidate, if it does.
     pub(crate) held: Option<bgpfc_rib::Held>,
 }
@@ -558,6 +561,11 @@ pub(crate) enum RibMsg {
     /// every route again under it (RFC 6811 §5), holding or releasing
     /// routes and choosing again, with no UPDATE and no ROUTE-REFRESH.
     SetEnforcement(bgpfc_rpki::Enforcement),
+    /// The `rpki` block's `aspa` after a reload changed it: verify every
+    /// path again and judge every route by the verdict
+    /// (draft-ietf-sidrops-aspa-verification-29 §5.7), as for
+    /// [`RibMsg::SetEnforcement`].
+    SetAspa(bgpfc_rpki::AspaMode),
     /// The startup setting in effect (`rpki::startup`), after a reload or
     /// before validation is turned off: judge again every route not
     /// validated yet, `disabled`, holding it under `hold` and releasing it

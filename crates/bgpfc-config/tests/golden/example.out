@@ -30,6 +30,7 @@ Config {
         mode: Disabled,
         enforcement: DropInvalid,
         startup: Accept,
+        aspa: Off,
         caches: [],
         sidecar: RpkiSidecar {
             pos: None,

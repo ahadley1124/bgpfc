@@ -69,7 +69,9 @@ Of the 154 RFCs below, 25 are `done`, 7 `partial`,
 **Later** (needs the maintainer's go-ahead): 2385, 4364, 4456, 4659, 4684, 5065, 6514, 7432, 7705, 7947, 8097, 8893, 9494, 10005.
 
 Not in the list but used by bgpfc: RFC 8210 and RFC 6810 (RTR, which
-`bgpfc-rtr` speaks to fetch VRPs), RFC 6483 and RFC 9319 (tracked in
+`bgpfc-rtr` speaks to fetch VRPs), the Internet-Drafts
+draft-ietf-sidrops-8210bis-32 and draft-ietf-sidrops-aspa-verification-29
+(RTR version 2 and ASPA, tracked in COMPLIANCE.md), RFC 6483 and RFC 9319 (tracked in
 COMPLIANCE.md beside RFC 6811), RFC 6396 (MRT, read by `bgpfc-bench`),
 and for the control plane RFC 8259 (JSON), RFC 9112 (HTTP/1.1) and
 RFC 6750 (bearer tokens).

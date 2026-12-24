@@ -3,8 +3,8 @@
 //! replies, and must keep its timers in the future.
 //!
 //! The input is a script for the I/O shell around a `Session` and a
-//! `Framer`. The first octet picks the configuration: bit 0 the version
-//! offered (0 or 1), the next bits the configured expiry. Then each
+//! `Framer`. The first octet picks the configuration: modulo 3 the
+//! version offered (1, 0 or 2), by 3 the configured expiry. Then each
 //! command octet `c`, by `c % 8`:
 //!
 //! - 0: time passes, `next * 7` seconds, and the session ticks;
@@ -22,7 +22,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bgpfc_rpki::VrpSet;
+use bgpfc_rpki::ValidationData;
 use bgpfc_rtr::session::{Action, Config, Event};
 use bgpfc_rtr::{Framer, Pdu, Received, Session, Version};
 use libfuzzer_sys::fuzz_target;
@@ -34,7 +34,7 @@ struct Shell {
     /// The framer of the open connection, if one is open.
     framer: Option<Framer>,
     /// What the RIB was last given.
-    rib: Option<Arc<VrpSet>>,
+    rib: Option<ValidationData>,
     /// The octets of the PDU, or of the PDU in error, being stepped.
     received: Option<Vec<u8>>,
 }
@@ -69,17 +69,22 @@ impl Shell {
                         framer.set_version(version);
                     }
                 }
-                Action::Downgrade(version) => assert_eq!(version, Version::V0),
+                Action::Downgrade(version) => assert_ne!(version, Version::V2),
                 Action::Commit(commit) => {
-                    assert!(end_of_data || commit.vrps.is_empty());
-                    self.rib = Some(commit.vrps);
+                    let data = &commit.data;
+                    let empty =
+                        data.vrps.is_empty() && data.aspas.as_ref().is_none_or(|a| a.is_empty());
+                    assert!(end_of_data || empty);
+                    self.rib = Some(commit.data);
                 }
                 Action::Log(line) => line.write(&[]),
                 // A shell with one cache stays with it (RFC 8210 §8.3, §8.4).
                 Action::Fallback(_) => {}
             }
         }
-        assert_eq!(self.session.vrps(), self.rib.as_ref());
+        let rib = self.rib.as_ref();
+        assert_eq!(self.session.vrps(), rib.map(|d| &d.vrps));
+        assert_eq!(self.session.aspas(), rib.and_then(|d| d.aspas.as_ref()));
         // Every timer due by now has run.
         if let Some(deadline) = self.session.next_deadline() {
             assert!(deadline > self.now);
@@ -127,12 +132,12 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let config = Config {
-        version: if setup & 1 == 0 {
-            Version::V1
-        } else {
-            Version::V0
+        version: match setup % 3 {
+            0 => Version::V1,
+            1 => Version::V0,
+            _ => Version::V2,
         },
-        max_expire: Duration::from_secs(u64::from(setup >> 1) * 1_500),
+        max_expire: Duration::from_secs(u64::from(setup / 3) * 1_500),
         ..Config::default()
     };
     let now = Instant::now();

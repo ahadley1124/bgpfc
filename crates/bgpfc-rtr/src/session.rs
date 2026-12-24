@@ -71,7 +71,12 @@
 //! (keep the data while the cache is away), §12 (fatal errors drop the
 //! session; codes 1, 6 and 7);
 //! RFC 6810 §6.1 (poll at least hourly in version 0), §8 (version 0 data
-//! is deleted after twice the polling period).
+//! is deleted after twice the polling period);
+//! draft-ietf-sidrops-8210bis-32 for version 2: §5.12 (ASPA), §6 (an End
+//! of Data must give an Expire Interval above the other two), §7 (versions
+//! offered from the highest down), §9.1, §9.2 (Cache Restart and Cache
+//! Shutdown), §10 (Transport Failure), §13 (a fatal error takes the data
+//! learned from the cache with it).
 //!
 //! [`Framer`]: crate::Framer
 //! [`Framer::erroneous_pdu`]: crate::Framer::erroneous_pdu
@@ -88,19 +93,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bgpfc_log::{Field, Level};
-use bgpfc_rpki::{AffectedPrefixes, ValidationChange, Vrp, VrpSet};
+use bgpfc_rpki::{AffectedPrefixes, AspaSet, ValidationChange, ValidationData, Vrp, VrpSet};
 
 use crate::error::{ErrorCode, RtrError};
 use crate::framer::Received;
-use crate::pdu::{ErrorReport, Intervals, Pdu, Version};
-use staging::Staging;
+use crate::pdu::{AspaChange, ErrorReport, Intervals, Pdu, Timing, Version};
+use staging::{Finished, Rejected, StagedVrps, Staging};
 
 /// Settings of a [`Session`] that come from the operator rather than from
 /// the cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     /// The protocol version to offer first (RFC 8210 §7): version 1,
-    /// unless the operator pins version 0 for an old cache.
+    /// unless the operator pins version 0 for an old cache, or wants the
+    /// ASPA records that only version 2 has.
     pub version: Version,
     /// The longest the router keeps using data it cannot refresh
     /// (issue #57). The cache's Expire Interval applies when it is
@@ -128,7 +134,8 @@ pub struct Config {
     /// RFC 8210 sets no limit, but runs over unprotected TCP (§9), and
     /// without one a cache, or anyone on the path, could grow the router's
     /// memory until it fails. A reply that goes past it is refused with an
-    /// Internal Error (§12 code 1) and dropped whole.
+    /// Internal Error (§12 code 1) and dropped whole. The same number, on
+    /// its own, bounds the ASPA records and their providers together.
     pub max_vrps: usize,
 }
 
@@ -275,7 +282,7 @@ impl fmt::Display for Fallback {
     }
 }
 
-/// A complete VRP set to validate with from now on, and the routes to
+/// The complete data to validate with from now on, and the routes to
 /// validate again: the payload of a
 /// [`ValidationChange`].
 ///
@@ -285,11 +292,14 @@ impl fmt::Display for Fallback {
 /// the change between the two sets can affect.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Commit {
-    /// The new VRP set.
-    pub vrps: Arc<VrpSet>,
-    /// The routes whose validation state may differ from the previous
+    /// The new data. It has ASPA records, if only none of them, exactly
+    /// when the session speaks version 2.
+    pub data: ValidationData,
+    /// The routes whose RFC 6811 state may differ from the previous
     /// set's.
     pub affected: AffectedPrefixes,
+    /// Whether the ASPA records differ from the previous ones.
+    pub aspa: bool,
 }
 
 impl Commit {
@@ -298,8 +308,9 @@ impl Commit {
     #[must_use]
     pub fn into_change(self) -> ValidationChange {
         ValidationChange {
-            source: self.vrps,
+            source: Arc::new(self.data),
             affected: self.affected,
+            aspa: self.aspa,
         }
     }
 }
@@ -439,7 +450,7 @@ pub struct Session {
     /// from it. `Some` implies `committed` is `Some`.
     position: Option<Position>,
     /// The data the RIB validates with, as last committed.
-    committed: Option<Arc<VrpSet>>,
+    committed: Option<ValidationData>,
     /// The timing parameters in force (RFC 8210 §6).
     intervals: Intervals,
     /// When the committed data expires (RFC 8210 §6).
@@ -574,8 +585,20 @@ impl Session {
 
     /// The last committed VRP set; `None` before the first commit.
     #[must_use]
-    pub const fn vrps(&self) -> Option<&Arc<VrpSet>> {
-        self.committed.as_ref()
+    pub fn vrps(&self) -> Option<&Arc<VrpSet>> {
+        self.committed.as_ref().map(|data| &data.vrps)
+    }
+
+    /// The last committed ASPA records; `None` before the first commit,
+    /// and in a version without them.
+    #[must_use]
+    pub fn aspas(&self) -> Option<&Arc<AspaSet>> {
+        self.committed.as_ref().and_then(|data| data.aspas.as_ref())
+    }
+
+    /// VRPs committed.
+    fn vrp_count(&self) -> usize {
+        self.vrps().map_or(0, |vrps| vrps.len())
     }
 
     /// The timing intervals in force (RFC 8210 §6): the RFC defaults until
@@ -661,6 +684,7 @@ impl Session {
                         "rtr cache stopped answering"
                     };
                     self.log_stale(Level::Warn, message, now, out);
+                    self.report_stall(message, out);
                     out.push(Action::Close);
                     self.disconnect(now, false);
                 }
@@ -671,10 +695,7 @@ impl Session {
 
     /// The committed data has reached its Expire Interval.
     fn expire(&mut self, now: Instant, out: &mut Vec<Action>) {
-        let mut fields = vec![field(
-            "vrps",
-            self.committed.as_ref().map_or(0, |c| c.len()),
-        )];
+        let mut fields = vec![field("vrps", self.vrp_count())];
         if let Some(synced) = self.synced_at {
             fields.push(field("age", Secs(now.saturating_duration_since(synced))));
         }
@@ -693,10 +714,27 @@ impl Session {
         // A Serial reply under way updates data that is gone now.
         match &mut self.phase {
             Phase::Querying(Query::Serial { stale, .. }) => *stale = true,
-            Phase::Receiving(reply) if matches!(reply.staging, Staging::Delta { .. }) => {
-                reply.staging = Staging::Discard;
+            Phase::Receiving(reply) if matches!(reply.staging.vrps, StagedVrps::Delta { .. }) => {
+                reply.staging = Staging::discard();
             }
             _ => {}
+        }
+    }
+
+    /// 8210bis-32 §10: when the other side stalls, "an Error Report PDU
+    /// with Error Code 10 ("Transport Failure") SHOULD be sent and the
+    /// transport connection SHOULD be terminated". Only version 2 has the
+    /// code (§13: "MUST send errors only with error codes that were defined
+    /// by the specification that corresponds to the version").
+    fn report_stall(&self, text: &str, out: &mut Vec<Action>) {
+        if self.report_version() >= Version::V2 {
+            let report = ErrorReport::new(
+                self.report_version(),
+                ErrorCode::TransportFailure,
+                &[],
+                text,
+            );
+            out.push(Action::Send(Pdu::ErrorReport(report)));
         }
     }
 
@@ -881,12 +919,15 @@ impl Session {
             Pdu::RouterKey(_) if matches!(self.phase, Phase::Receiving(_)) => {
                 self.answer_goes_on(now);
             }
+            Pdu::Aspa(aspa) if matches!(self.phase, Phase::Receiving(_)) => {
+                self.on_aspa(aspa.change(), received, now, out);
+            }
             Pdu::EndOfData {
                 session_id,
                 serial,
-                intervals,
+                timing,
             } if matches!(self.phase, Phase::Receiving(_)) => {
-                self.on_end_of_data(*session_id, *serial, *intervals, received, now, out);
+                self.on_end_of_data(*session_id, *serial, *timing, received, now, out);
             }
             _ => self.unexpected(received, now, out),
         }
@@ -979,10 +1020,12 @@ impl Session {
             // The cache does not speak the version offered. Try the one
             // below it, as for a version 0 Error Report.
             (ErrorCode::UnsupportedProtocolVersion, Ordering::Equal)
-                if self.version == Version::V1 =>
+                if self.version.below().is_some() =>
             {
                 Self::log_report(report, out);
-                self.downgrade(Version::V0, out);
+                if let Some(below) = self.version.below() {
+                    self.downgrade(below, out);
+                }
                 self.reconnect_now(now, out);
             }
             // RFC 8210 §7: a cache that speaks version 1 may answer a
@@ -1005,12 +1048,7 @@ impl Session {
                 out.push(Action::Close);
                 self.disconnect(now, true);
             }
-            // RFC 8210 §12: every other code is fatal.
-            _ => {
-                Self::log_report(report, out);
-                out.push(Action::Close);
-                self.disconnect(now, true);
-            }
+            _ => self.report_received(report, now, out),
         }
     }
 
@@ -1037,13 +1075,50 @@ impl Session {
         if report.code() == ErrorCode::NoDataAvailable {
             self.no_data(report, now, out);
         } else {
+            self.report_received(report, now, out);
+        }
+    }
+
+    /// An Error Report that ends the session. No Error Report goes back:
+    /// RFC 8210 §5.11 "An Error Report PDU MUST NOT be sent for an Error
+    /// Report PDU."
+    fn report_received(&mut self, report: &ErrorReport, now: Instant, out: &mut Vec<Action>) {
+        if report.code().is_fatal(report.version()) {
             // RFC 8210 §12: "Errors which are considered fatal MUST cause
-            // the session to be dropped." No Error Report goes back: §5.11
-            // "An Error Report PDU MUST NOT be sent for an Error Report
-            // PDU."
+            // the session to be dropped."
             Self::log_report(report, out);
-            out.push(Action::Close);
-            self.disconnect(now, true);
+            self.drop_session(now, out);
+            return;
+        }
+        // 8210bis-32 §13: a transport failure or a cache that restarts
+        // ends the connection and leaves the data, and §9.1 has the router
+        // retry with the Retry Interval the cache gave. What it holds stays
+        // good for a Serial Query (§8.1).
+        let mut fields = self.stale_fields(now);
+        fields.push(field("code", report.code()));
+        fields.push(field("text", report.text()));
+        fields.push(field("retry_in", Secs(self.reconnect_delay())));
+        log(
+            out,
+            Level::Warn,
+            "rtr cache ended the session; keeping its data",
+            fields,
+        );
+        out.push(Action::Close);
+        self.disconnect(now, false);
+    }
+
+    /// Drop the session over a fatal error: close the connection, start the
+    /// next with a Reset Query (RFC 8210 §8.1: the router "fears that it
+    /// has otherwise lost its way"), and in version 2 "flush all data
+    /// learned from that cache" (8210bis-32 §13). Before version 2 the data
+    /// stays until it expires or a new load replaces it.
+    fn drop_session(&mut self, now: Instant, out: &mut Vec<Action>) {
+        let flush = self.report_version() >= Version::V2;
+        out.push(Action::Close);
+        self.disconnect(now, true);
+        if flush {
+            self.flush(out);
         }
     }
 
@@ -1116,6 +1191,7 @@ impl Session {
         let Phase::Querying(query) = self.phase else {
             return;
         };
+        let version = self.report_version();
         let staging = match query {
             Query::Serial { position, stale } => {
                 // RFC 8210 §5.5: "In response to a Serial Query, the Session
@@ -1127,15 +1203,15 @@ impl Session {
                     return;
                 }
                 if stale {
-                    Staging::Discard
+                    Staging::discard()
                 } else {
-                    Staging::delta(self.committed.as_deref())
+                    Staging::delta(version, self.committed.as_ref())
                 }
             }
             // RFC 8210 §5.5: "In response to a Reset Query, the new value of
             // the Session ID tells the router the instance of the cache
             // session for future confirmation."
-            Query::Reset => Staging::Full(VrpSet::new()),
+            Query::Reset => Staging::full(version),
         };
         self.connection_session_id = Some(session_id);
         self.phase = Phase::Receiving(Reply {
@@ -1188,12 +1264,45 @@ impl Session {
         let Phase::Receiving(reply) = &mut self.phase else {
             return;
         };
-        match reply.staging.apply(
-            announce,
-            vrp,
-            self.committed.as_deref(),
-            self.config.max_vrps,
-        ) {
+        let base = self.committed.as_ref().map(|data| &*data.vrps);
+        let applied = reply
+            .staging
+            .vrps
+            .apply(announce, vrp, base, self.config.max_vrps);
+        self.after_record(applied, &vrp, received, now, out);
+    }
+
+    fn on_aspa(
+        &mut self,
+        change: &AspaChange,
+        received: &Received<'_>,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) {
+        let Phase::Receiving(reply) = &mut self.phase else {
+            return;
+        };
+        let applied =
+            reply
+                .staging
+                .apply_aspa(change, self.committed.as_ref(), self.config.max_vrps);
+        let record: &dyn fmt::Display = match change {
+            AspaChange::Announce(aspa) => aspa,
+            AspaChange::Withdraw(customer) => customer,
+        };
+        self.after_record(applied, record, received, now, out);
+    }
+
+    /// Go on after a payload PDU about `record`, or refuse the reply.
+    fn after_record(
+        &mut self,
+        applied: Result<(), Rejected>,
+        record: &dyn fmt::Display,
+        received: &Received<'_>,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) {
+        match applied {
             Ok(()) => self.answer_goes_on(now),
             // RFC 8210 §5.11: "If the error is generic (e.g., "Internal
             // Error") and not associated with the PDU to which it is
@@ -1205,11 +1314,11 @@ impl Session {
             }
             Err(rejected) => {
                 // RFC 8210 §12: codes 6 and 7 are fatal, like code 0. The
-                // reply is dropped whole and the data stays as it was; §5.1
-                // says of such a discrepancy that "a router will detect the
-                // error and reset the session", which the Reset Query of the
-                // next connection does.
-                let text = format!("{}: {vrp}", rejected.reason);
+                // reply is dropped whole; §5.1 says of such a discrepancy
+                // that "a router will detect the error and reset the
+                // session", which the Reset Query of the next connection
+                // does.
+                let text = format!("{}: {record}", rejected.reason);
                 self.protocol_error(rejected.code, received, &text, now, out);
             }
         }
@@ -1219,7 +1328,7 @@ impl Session {
         &mut self,
         session_id: u16,
         serial: u32,
-        intervals: Option<Intervals>,
+        timing: Timing,
         received: &Received<'_>,
         now: Instant,
         out: &mut Vec<Action>,
@@ -1235,40 +1344,39 @@ impl Session {
             self.session_mismatch(reply.session_id, session_id, received, now, out);
             return;
         }
-        match reply.staging {
-            Staging::Discard => {
-                // The data this reply updates expired while it was under
-                // way. RFC 8210 §8.1: the Reset Query sequence is for a
-                // router that "fears that it has otherwise lost its way".
-                log(
-                    out,
-                    Level::Warn,
-                    "rtr incremental update arrived after the data expired; reloading",
-                    vec![field("serial", serial)],
-                );
-                self.position = None;
-                self.send_query(now, out);
-                return;
-            }
-            Staging::Full(set) => {
-                // Issue #59: diff the old and new sets, so that only the
-                // routes they disagree on are validated again. The first
-                // set replaces whatever source the RIB had: every route.
-                let affected = match &self.committed {
-                    Some(old) => AffectedPrefixes::between(old, &set),
-                    None => AffectedPrefixes::All,
-                };
-                if !affected.is_empty() {
-                    self.commit(set, affected, out);
-                }
-            }
-            Staging::Delta { changes, .. } => {
-                let base = self.committed.clone().unwrap_or_default();
-                if let Some((set, affected)) = staging::apply_delta(&base, changes) {
-                    self.commit(set, affected, out);
-                }
-            }
+        if let Timing::V2(i) = timing
+            && i.expire <= i.refresh.max(i.retry)
+        {
+            // 8210bis-32 §6: "Caches MUST set Expire Interval to a value
+            // larger than both the Refresh Interval and the Retry Interval.
+            // If a router receives an End of Data PDU that does not comply
+            // with this requirement, the router MUST send an Error Report
+            // PDU with Error Code 0 ("Corrupt Data")."
+            let text = format!(
+                "Expire Interval {} not above Refresh {} and Retry {}",
+                i.expire, i.refresh, i.retry
+            );
+            self.protocol_error(ErrorCode::CorruptData, received, &text, now, out);
+            return;
         }
+        let Some(finished) = reply.staging.finish(self.committed.as_ref()) else {
+            // The data this reply updates expired while it was under way.
+            // RFC 8210 §8.1: the Reset Query sequence is for a router that
+            // "fears that it has otherwise lost its way".
+            log(
+                out,
+                Level::Warn,
+                "rtr incremental update arrived after the data expired; reloading",
+                vec![field("serial", serial)],
+            );
+            self.position = None;
+            self.send_query(now, out);
+            return;
+        };
+        if finished.aspa || !finished.affected.is_empty() {
+            self.commit(finished, out);
+        }
+        let intervals = timing.intervals();
         // RFC 8210 §4: "When the router has received all data records from
         // the cache, it sets its current Serial Number to that of the
         // Serial Number in the received End of Data PDU."
@@ -1296,7 +1404,8 @@ impl Session {
             vec![
                 field("session_id", session_id),
                 field("serial", serial),
-                field("vrps", self.committed.as_ref().map_or(0, |c| c.len())),
+                field("vrps", self.vrp_count()),
+                field("aspas", AspaCount(self.aspas())),
                 field("refresh", Secs(secs(self.intervals.refresh))),
                 field("expire", Secs(self.expire_interval())),
             ],
@@ -1357,33 +1466,54 @@ impl Session {
         secs(self.intervals.expire).min(self.config.max_expire)
     }
 
-    fn commit(&mut self, set: VrpSet, affected: AffectedPrefixes, out: &mut Vec<Action>) {
-        let vrps = Arc::new(set);
+    fn commit(&mut self, finished: Finished, out: &mut Vec<Action>) {
+        let Finished {
+            data,
+            affected,
+            aspa,
+        } = finished;
         log(
             out,
             Level::Info,
             "rtr validation data committed",
             vec![
-                field("vrps", vrps.len()),
+                field("vrps", data.vrps.len()),
                 field("affected", AffectedCount(&affected)),
+                field("aspas", AspaCount(data.aspas.as_ref())),
+                field("aspas_changed", aspa),
             ],
         );
-        self.committed = Some(Arc::clone(&vrps));
-        out.push(Action::Commit(Commit { vrps, affected }));
+        self.committed = Some(data.clone());
+        out.push(Action::Commit(Commit {
+            data,
+            affected,
+            aspa,
+        }));
     }
 
-    /// Drop every VRP learned from the cache: commit an empty set, against
-    /// which RFC 6811 §2 finds every route `NotFound`.
+    /// Drop everything learned from the cache: commit an empty set, against
+    /// which RFC 6811 §2 finds every route `NotFound`, and no ASPA record,
+    /// with which a path is Unknown at worst.
     fn flush(&mut self, out: &mut Vec<Action>) {
         self.expire_at = None;
         self.position = None;
-        if let Some(old) = self.committed.clone()
-            && !old.is_empty()
-        {
-            let empty = VrpSet::new();
-            let affected = AffectedPrefixes::between(&old, &empty);
-            self.commit(empty, affected, out);
+        let Some(old) = &self.committed else {
+            return;
+        };
+        let had_aspas = old.aspas.as_ref().is_some_and(|set| !set.is_empty());
+        if old.vrps.is_empty() && !had_aspas {
+            return;
         }
+        let empty = VrpSet::new();
+        let finished = Finished {
+            affected: AffectedPrefixes::between(&old.vrps, &empty),
+            aspa: had_aspas,
+            data: ValidationData {
+                vrps: Arc::new(empty),
+                aspas: old.aspas.as_ref().map(|_| Arc::default()),
+            },
+        };
+        self.commit(finished, out);
     }
 
     // ------------------------------------------------------------ errors
@@ -1442,17 +1572,14 @@ impl Session {
             let report = ErrorReport::new(self.report_version(), code, received.octets, text);
             out.push(Action::Send(Pdu::ErrorReport(report)));
         }
-        // RFC 8210 §12: every code but No Data Available is fatal and
-        // "MUST cause the session to be dropped". The next connection
-        // starts with a Reset Query (§8.1): the router "fears that it has
-        // otherwise lost its way".
-        out.push(Action::Close);
-        self.disconnect(now, true);
+        // RFC 8210 §12: every code the router reports a PDU with is fatal
+        // and "MUST cause the session to be dropped".
+        self.drop_session(now, out);
     }
 
     /// The router cannot go on for a reason of its own: report it as an
     /// Internal Error about no PDU, and drop the session (RFC 8210 §12 code
-    /// 1, fatal). The data stays as it was.
+    /// 1, fatal). Before version 2 the data stays as it was.
     fn internal_error(&mut self, text: &str, now: Instant, out: &mut Vec<Action>) {
         let mut fields = self.stale_fields(now);
         fields.push(field("error", text));
@@ -1464,8 +1591,7 @@ impl Session {
         );
         let report = ErrorReport::new(self.report_version(), ErrorCode::InternalError, &[], text);
         out.push(Action::Send(Pdu::ErrorReport(report)));
-        out.push(Action::Close);
-        self.disconnect(now, true);
+        self.drop_session(now, out);
     }
 
     fn on_decode_error(
@@ -1492,8 +1618,7 @@ impl Session {
             out.push(Action::Send(Pdu::ErrorReport(report)));
         }
         // RFC 8210 §12: every error the decoder reports is fatal.
-        out.push(Action::Close);
-        self.disconnect(now, true);
+        self.drop_session(now, out);
     }
 
     /// The version of an Error Report the router sends: the connection's,
@@ -1529,7 +1654,7 @@ impl Session {
     /// before its first commit what the shell holds from elsewhere.
     fn stale_fields(&self, now: Instant) -> Vec<(&'static str, String)> {
         let (vrps, expires_at) = match &self.committed {
-            Some(committed) => (committed.len(), self.expire_at),
+            Some(committed) => (committed.vrps.len(), self.expire_at),
             None => self.held,
         };
         let mut fields = vec![field("serving_vrps", vrps)];
@@ -1617,6 +1742,18 @@ impl fmt::Display for AffectedCount<'_> {
         match self.0 {
             AffectedPrefixes::All => f.write_str("all"),
             AffectedPrefixes::CoveredBy(prefixes) => write!(f, "{}", prefixes.len()),
+        }
+    }
+}
+
+/// How many ASPA records there are, or `none` in a version without them.
+struct AspaCount<'a>(Option<&'a Arc<AspaSet>>);
+
+impl fmt::Display for AspaCount<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(set) => write!(f, "{}", set.len()),
+            None => f.write_str("none"),
         }
     }
 }

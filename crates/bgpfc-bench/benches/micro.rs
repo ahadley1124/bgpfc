@@ -21,7 +21,7 @@ use bgpfc_bench::table::Table;
 use bgpfc_rib::attrs::announced;
 use bgpfc_rib::decision::{Candidate, Neighbor, best};
 use bgpfc_rib::pacing::default_interval;
-use bgpfc_rib::{Enforcement, Interner, PathAttrs, PeerInfo, Rib, RovState};
+use bgpfc_rib::{AspaState, Enforcement, Interner, PathAttrs, PeerInfo, Rib, RovState};
 use bgpfc_wire::header::HEADER_LEN;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
@@ -303,9 +303,10 @@ fn decision(filter: Option<&str>, update: &DecodedUpdate) {
                             from: neighbors[i],
                             attrs: &attrs,
                             rov: RovState::Disabled,
+                            aspa: AspaState::Disabled,
                             path_id: 0,
                         },
-                        Enforcement::Off,
+                        Enforcement::Off.into(),
                     ));
                 }
                 10_000

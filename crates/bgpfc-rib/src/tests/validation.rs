@@ -11,6 +11,7 @@ use bgpfc_wire::update::EncodeContext;
 use super::*;
 use crate::{Held, Imported, Policies, Rejudged, Revalidation, RouteOrigin, RouteStatus, Verdict};
 
+mod aspa;
 mod enforcement;
 mod startup;
 
@@ -143,6 +144,7 @@ pub(super) fn all(set: VrpSet) -> ValidationChange {
     ValidationChange {
         source: Arc::new(set),
         affected: AffectedPrefixes::All,
+        aspa: false,
     }
 }
 
@@ -150,6 +152,7 @@ pub(super) fn all(set: VrpSet) -> ValidationChange {
 fn delta(old: &VrpSet, new: VrpSet) -> ValidationChange {
     ValidationChange {
         affected: AffectedPrefixes::between(old, &new),
+        aspa: false,
         source: Arc::new(new),
     }
 }
@@ -158,7 +161,7 @@ fn delta(old: &VrpSet, new: VrpSet) -> ValidationChange {
 fn held(rib: &Rib, family: AddressFamily, prefix: &str) -> Vec<(IpAddr, RovState)> {
     routes(rib, family, p(prefix))
         .into_iter()
-        .map(|(peer, r)| (peer, r.rov))
+        .map(|(peer, r)| (peer, r.verdicts.rov()))
         .collect()
 }
 
@@ -410,6 +413,7 @@ fn only_the_affected_routes_are_validated_again_in_place() {
             ValidationChange {
                 source: Arc::new(new.clone()),
                 affected: AffectedPrefixes::from_vrps([vrp("198.51.100.0/24", 24, 64_497)]),
+                aspa: false,
             },
             now(),
             o,
@@ -449,6 +453,7 @@ fn only_the_affected_routes_are_validated_again_in_place() {
             ValidationChange {
                 source: Arc::new(new),
                 affected: AffectedPrefixes::CoveredBy([p("203.0.0.0/16")].into_iter().collect()),
+                aspa: false,
             },
             now(),
             o,
@@ -468,6 +473,7 @@ fn only_the_affected_routes_are_validated_again_in_place() {
             ValidationChange {
                 source: Arc::new(old),
                 affected: AffectedPrefixes::none(),
+                aspa: false,
             },
             now(),
             o,
@@ -821,6 +827,7 @@ fn a_small_delta_against_a_large_table_finds_exactly_its_routes() {
                 ValidationChange {
                     source: Arc::new(set),
                     affected: AffectedPrefixes::CoveredBy(changed.clone()),
+                    aspa: false,
                 },
                 now(),
                 o,
@@ -853,6 +860,7 @@ fn a_small_delta_against_a_large_table_finds_exactly_its_routes() {
                 ValidationChange {
                     source: Arc::new(VrpSet::new()),
                     affected: AffectedPrefixes::CoveredBy(changed),
+                    aspa: false,
                 },
                 now(),
                 o,
@@ -1026,7 +1034,7 @@ fn routes_change_places_between_candidates_and_held_routes() {
     let order = |rib: &Rib| -> Vec<(IpAddr, RovState, Option<Held>)> {
         routes(rib, V4, p("192.0.2.0/24"))
             .into_iter()
-            .map(|(peer, r)| (peer, r.rov, r.held))
+            .map(|(peer, r)| (peer, r.verdicts.rov(), r.held))
             .collect()
     };
     let policy = Some(Held::Policy);

@@ -158,7 +158,7 @@ pub(crate) fn check_config(config: &bgpfc_config::Config) -> Vec<ConfigError> {
     if rpki.mode != RpkiMode::Sidecar {
         return Vec::new();
     }
-    match sidecar_config(&rpki.sidecar).validate() {
+    match sidecar_config(rpki).validate() {
         Ok(()) => Vec::new(),
         Err(e) => {
             // The configuration crate places every `mode sidecar` block;
@@ -169,13 +169,25 @@ pub(crate) fn check_config(config: &bgpfc_config::Config) -> Vec<ConfigError> {
     }
 }
 
-/// The `sidecar` block as the sidecar crate takes it. Pure.
+/// Whether the client asks for ASPA records, and so whether Routinator has
+/// to serve them: they come with RTR version 2 only
+/// (draft-ietf-sidrops-8210bis-32 §5.12).
+const fn serves_aspa(rpki: &ast::Rpki) -> bool {
+    rpki.version >= 2
+}
+
+/// Whether a Routinator that runs for `old` can go on running for `new`.
+fn same_sidecar(old: &ast::Rpki, new: &ast::Rpki) -> bool {
+    old.sidecar.same_as(&new.sidecar) && serves_aspa(old) == serves_aspa(new)
+}
+
+/// The `sidecar` block of `rpki` as the sidecar crate takes it. Pure.
 ///
 /// The block's durations are whole seconds, so they meet the crate's
 /// floors below a second ([`SidecarConfig::MIN_BACKOFF`],
 /// [`SidecarConfig::MIN_BACKOFF_CAP`]) by construction; the configuration
 /// crate's bounds are the crate's others.
-pub(crate) fn sidecar_config(s: &ast::RpkiSidecar) -> SidecarConfig {
+pub(crate) fn sidecar_config(rpki: &ast::Rpki) -> SidecarConfig {
     // Destructured, so that a new setting cannot be left out.
     let ast::RpkiSidecar {
         pos: _,
@@ -195,7 +207,7 @@ pub(crate) fn sidecar_config(s: &ast::RpkiSidecar) -> SidecarConfig {
         stable_after,
         stop_timeout,
         failure_threshold,
-    } = s;
+    } = &rpki.sidecar;
     SidecarConfig {
         binary: binary.clone(),
         rtr_listen: *rtr_listen,
@@ -206,6 +218,7 @@ pub(crate) fn sidecar_config(s: &ast::RpkiSidecar) -> SidecarConfig {
             extra_dir: extra_tals_dir.clone(),
         },
         accept_arin_rpa: *accept_arin_rpa,
+        aspa: serves_aspa(rpki),
         refresh: *refresh,
         config_file: config_file.clone(),
         extra_global_args: global_args.iter().map(OsString::from).collect(),
@@ -252,16 +265,13 @@ fn preflight_as(old: &ast::Rpki, new: &ast::Rpki, root: bool) -> Result<(), Stri
     match new.mode {
         RpkiMode::Disabled => Ok(()),
         RpkiMode::External => resolve(new),
-        RpkiMode::Sidecar if old.mode == RpkiMode::Sidecar && old.sidecar.same_as(&new.sidecar) => {
-            Ok(())
-        }
+        RpkiMode::Sidecar if old.mode == RpkiMode::Sidecar && same_sidecar(old, new) => Ok(()),
         RpkiMode::Sidecar => {
             if let Some(refused) = privileges::sidecar_as_root(root, None, new.mode) {
                 return Err(format!("{refused}: {}", privileges::SIDECAR_AS_ROOT_HINT));
             }
             create_repository_dir(&new.sidecar.repository_dir)?;
-            Sidecar::check(&sidecar_config(&new.sidecar))
-                .map_err(|e| format!("rpki sidecar: {e}"))?;
+            Sidecar::check(&sidecar_config(new)).map_err(|e| format!("rpki sidecar: {e}"))?;
             Ok(())
         }
     }
@@ -362,11 +372,11 @@ pub(crate) fn client_config(
     // schedule can be reproduced.
     config.jitter_seed = u64::from(router_id.to_u32());
     config.session = session::Config {
-        // RFC 8210 §7: offer version 1 and fall back, unless pinned to 0.
-        version: if rpki.version == 0 {
-            Version::V0
-        } else {
-            Version::V1
+        // RFC 8210 §7: the version offered first; the client falls back.
+        version: match rpki.version {
+            0 => Version::V0,
+            1 => Version::V1,
+            _ => Version::V2,
         },
         max_expire: rpki.max_expire,
         response_timeout: rpki.response_timeout,
@@ -469,15 +479,16 @@ fn create_repository_dir(path: &Path) -> Result<(), String> {
         })
 }
 
-/// Start Routinator as `s` says: a warning if the owner check of its port
+/// Start Routinator as `rpki` says: a warning if the owner check of its port
 /// is weaker where bgpfcd runs ([`owner::warn_if_weaker`]), its repository
 /// directory, then [`Sidecar::start`], which checks the binary's version
 /// (issue #72: a mismatch is reported at startup), picks the RTR port if
-/// `s` leaves it to bgpfcd, and starts supervising.
+/// the block leaves it to bgpfcd, and starts supervising.
 ///
 /// # Errors
 /// What failed, for `cannot start rpki` or a reload's notes.
-fn start_sidecar(s: &ast::RpkiSidecar) -> Result<Sidecar, String> {
+fn start_sidecar(rpki: &ast::Rpki) -> Result<Sidecar, String> {
+    let s = &rpki.sidecar;
     // RFC 8210 §9, §13: whether the client can tell Routinator from
     // another server of its port as well here as COMPLIANCE.md says.
     owner::warn_if_weaker();
@@ -488,7 +499,7 @@ fn start_sidecar(s: &ast::RpkiSidecar) -> Result<Sidecar, String> {
         repository_dir = s.repository_dir.display(),
         rtr_listen = s.rtr_listen
     );
-    Sidecar::start(sidecar_config(s)).map_err(|e| format!("rpki sidecar: {e}"))
+    Sidecar::start(sidecar_config(rpki)).map_err(|e| format!("rpki sidecar: {e}"))
 }
 
 /// The line logged when a client starts with no data to hold, so that the
@@ -595,7 +606,7 @@ impl Rpki {
             waiting: Arc::default(),
         };
         if config.mode == RpkiMode::Sidecar {
-            rpki.sidecar = Some(start_sidecar(&config.sidecar)?);
+            rpki.sidecar = Some(start_sidecar(config)?);
         }
         // On an error `rpki` is dropped, and with it the sidecar, which
         // stops it.
@@ -626,7 +637,7 @@ impl Rpki {
                 .join(","),
             version = config.version,
             tcp_keepalive = config.tcp_keepalive,
-            held_vrps = held.as_ref().map_or(0, |h| h.vrps.len())
+            held_vrps = held.as_ref().map_or(0, |h| h.data.vrps.len())
         );
         if held.is_none() {
             self.wait_for_data(config);
@@ -714,14 +725,14 @@ impl Rpki {
         let sidecar = new.mode == RpkiMode::Sidecar;
         let had_sidecar = self.sidecar.is_some();
         // Also when an earlier start failed and none runs.
-        let starting = sidecar && (!had_sidecar || !old.sidecar.same_as(&new.sidecar));
+        let starting = sidecar && (!had_sidecar || !same_sidecar(old, new));
         let ran = self.client.is_some();
         let held = self.stop_client();
         if starting || !sidecar {
             self.stop_sidecar();
         }
         if starting {
-            match start_sidecar(&new.sidecar) {
+            match start_sidecar(new) {
                 Ok(started) => self.sidecar = Some(started),
                 Err(e) => {
                     self.disable();
@@ -939,7 +950,7 @@ mod tests {
     use bgpfc_config::diff::GlobalChange;
     use bgpfc_config::{Config, ConfigDiff};
     use bgpfc_rpki::{AffectedPrefixes, RouteOrigin, RovState, Vrp};
-    use bgpfc_rtr::{Framer, Intervals, Pdu};
+    use bgpfc_rtr::{Framer, Intervals, Pdu, Timing};
     use bgpfc_sidecar::{SidecarState, TESTED_VERSION};
     use bgpfc_wire::types::Asn;
 
@@ -1069,7 +1080,7 @@ mod tests {
             Pdu::EndOfData {
                 session_id: SID,
                 serial: 1,
-                intervals: Some(Intervals::DEFAULT),
+                timing: Timing::new(version, Intervals::DEFAULT),
             }
             .encode_into(&mut out);
             stream.write_all(&out).unwrap();
@@ -1129,6 +1140,10 @@ mod tests {
                 max_vrps: 1_000,
             }
         );
+        // ASPA records come with version 2, so `aspa` asks for it.
+        let cfg = config("rpki { mode external; aspa monitor; cache 192.0.2.10; }");
+        let c = client_config(&cfg.rpki, router_id, None, &keepalive(&cfg.rpki)).unwrap();
+        assert_eq!(c.session.version, Version::V2);
         // The block's defaults are the client's.
         let cfg = config("rpki { mode external; cache 192.0.2.10; }");
         let c = client_config(&cfg.rpki, router_id, None, &keepalive(&cfg.rpki)).unwrap();
@@ -1205,6 +1220,7 @@ mod tests {
                 extra_dir: Some("/etc/bgpfc/tals".into()),
             },
             accept_arin_rpa: true,
+            aspa: false,
             refresh: Duration::from_secs(300),
             config_file: Some("/etc/bgpfc/routinator.conf".into()),
             extra_global_args: vec![
@@ -1223,7 +1239,7 @@ mod tests {
             stop_timeout: Duration::from_secs(20),
             failure_threshold: 3,
         };
-        assert_eq!(sidecar_config(&cfg.rpki.sidecar), expected);
+        assert_eq!(sidecar_config(&cfg.rpki), expected);
     }
 
     /// The defaults and bounds of the `sidecar` block are those of the
@@ -1232,12 +1248,12 @@ mod tests {
     fn the_sidecar_defaults_are_the_sidecar_crates() {
         use bgpfc_config::ast::RpkiSidecar as S;
         assert_eq!(
-            sidecar_config(&S::default()),
+            sidecar_config(&ast::Rpki::defaults(RpkiMode::Sidecar)),
             SidecarConfig::new(S::DEFAULT_BINARY, S::DEFAULT_REPOSITORY_DIR)
         );
         let cfg = bgpfc_config::parse_str("defaults", DEFAULT_SIDECAR).unwrap();
         assert_eq!(
-            sidecar_config(&cfg.rpki.sidecar),
+            sidecar_config(&cfg.rpki),
             SidecarConfig::new(S::DEFAULT_BINARY, S::DEFAULT_REPOSITORY_DIR)
         );
         assert_eq!(S::DEFAULT_REFRESH, SidecarConfig::DEFAULT_REFRESH);
@@ -1270,9 +1286,9 @@ mod tests {
             let cfg = config(&format!(
                 "rpki {{ mode sidecar; sidecar {{ {settings} }} }}"
             ));
-            assert_eq!(sidecar_config(&cfg.rpki.sidecar).validate(), Ok(()));
+            assert_eq!(sidecar_config(&cfg.rpki).validate(), Ok(()));
         }
-        let mut past = sidecar_config(&S::default());
+        let mut past = sidecar_config(&ast::Rpki::defaults(RpkiMode::Sidecar));
         past.refresh = S::MAX_REFRESH + Duration::from_secs(1);
         assert!(past.validate().is_err());
     }
@@ -1570,7 +1586,7 @@ mod tests {
         Pdu::EndOfData {
             session_id: SID,
             serial: 1,
-            intervals: Some(Intervals::DEFAULT),
+            timing: Timing::new(version, Intervals::DEFAULT),
         }
         .encode_into(&mut out);
         conn.write_all(&out).unwrap();
@@ -2490,6 +2506,28 @@ mod tests {
         assert!(r.rx.try_recv().is_err(), "nothing changed for the RIB");
         r.rpki.stop();
         assert!(!alive(pid));
+    }
+
+    /// Routinator serves ASPA records only if told to when it starts, so
+    /// asking for them restarts it, and nothing else about `aspa` does.
+    #[test]
+    fn turning_aspa_on_restarts_the_sidecar_to_serve_the_records() {
+        let mut r = Running::new("aspa");
+        let on = r.with("aspa monitor;", "");
+        assert!(!sidecar_config(&r.cfg.rpki).aspa && sidecar_config(&on.rpki).aspa);
+        assert_eq!(preflight_as(&r.cfg.rpki, &on.rpki, false), Ok(()));
+        let done = r.rpki.reconfigure(&r.cfg.rpki, &on.rpki);
+        assert_eq!(done, Ok("rpki: sidecar restarted"));
+        assert_ne!(routinator_pid(&r.rpki), r.pid);
+        assert_eq!(r.vrps(), Some(1), "the data is held");
+        let (_conn, query) = r.cache.accept();
+        assert_eq!(query.version(), Version::V2);
+        let dropping = r.with("aspa drop-invalid;", "");
+        assert_eq!(
+            r.rpki.reconfigure(&on.rpki, &dropping.rpki),
+            Ok("rpki unchanged")
+        );
+        r.rpki.stop();
     }
 
     /// From `mode external` the external cache's data stays in use until

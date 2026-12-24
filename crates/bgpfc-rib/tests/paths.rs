@@ -12,7 +12,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
 use bgpfc_rib::decision::{Candidate, Neighbor, best};
-use bgpfc_rib::{Output, PeerInfo, Rib};
+use bgpfc_rib::{AspaState, Output, PeerInfo, Rib};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
 use bgpfc_wire::prefix::Prefix;
@@ -202,10 +202,11 @@ fn run(steps: &[Step]) -> Vec<Prefixes> {
                         from: Neighbor::of(info),
                         attrs: c.attrs,
                         rov: c.effective_rov(),
+                        aspa: AspaState::Disabled,
                         path_id: c.path_id.map_or(0, |p| p.0),
                     }
                 },
-                rib.enforcement(),
+                rib.enforcement().into(),
             );
             let in_rib = rib.loc_rib(V4).find(|(p, _)| *p == prefix(i));
             assert_eq!(

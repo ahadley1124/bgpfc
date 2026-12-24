@@ -39,7 +39,7 @@ use bgpfc_control::json::Json;
 use bgpfc_control::proto;
 use bgpfc_fib::{Hop, Mode};
 use bgpfc_rib::nexthop::Resolution;
-use bgpfc_rib::{Held, RouteStatus};
+use bgpfc_rib::{AspaState, Held, RouteStatus};
 use bgpfc_rpki::{RouteOrigin, RovState, Startup, Vrp, VrpSet};
 use bgpfc_sidecar::SidecarState;
 use bgpfc_wire::prefix::Prefix;
@@ -132,6 +132,8 @@ pub(crate) enum Command {
         prefix: Prefix,
         origin: Asn,
     },
+    /// The ASPA record of a customer AS, if the cache sent one.
+    ShowAspa(Asn),
     ClearNeighbor {
         addr: IpAddr,
         clear: Clear,
@@ -203,6 +205,7 @@ impl Command {
                 prefix: p.parse().map_err(|_| format!("`{p}` is not a prefix"))?,
                 origin: parse_asn(a)?,
             }),
+            ["show", "rpki", "aspa", a] => Ok(Command::ShowAspa(parse_asn(a)?)),
             ["clear", "neighbor", a, rest @ ..] => {
                 let addr = parse_addr(a)?;
                 let (clear, rest) = match rest {
@@ -284,6 +287,12 @@ impl Command {
                     .map_err(|_| (400, format!("bad prefix {p}")))?;
                 let origin = parse_asn(a).map_err(|e| (400, e))?;
                 Ok(Command::ValidateRpki { prefix, origin })
+            }
+            ("GET", ["v1", "rpki", "aspa"]) => {
+                let Some(a) = r.param("asn") else {
+                    return Err((400, "needs asn".to_owned()));
+                };
+                Ok(Command::ShowAspa(parse_asn(a).map_err(|e| (400, e))?))
             }
             ("POST", ["v1", "reload"]) => Ok(Command::Reload),
             ("POST", ["v1", "neighbors", a, "clear"]) => {
@@ -470,6 +479,7 @@ fn reply(ctx: &Ctx, cmd: &Command) -> Result<Reply, String> {
         Command::ValidateRpki { prefix, origin } => {
             Ok(render_validation(&rpki_report(ctx)?, *prefix, *origin))
         }
+        Command::ShowAspa(customer) => Ok(render_aspa(&rpki_report(ctx)?, *customer)),
         Command::ClearNeighbor {
             addr,
             clear,
@@ -566,6 +576,9 @@ fn status(ctx: &Ctx) -> Result<Reply, String> {
 /// is `disabled` while enforcement is expected, which issue #71 forbids
 /// to happen silently. The next reload starts it again
 /// (`Rpki::in_effect`).
+///
+/// And so does an `aspa` that verifies nothing, as the cache speaks no
+/// version of RTR that carries ASPA records ([`aspa_without_records`]).
 fn alarms(r: &RpkiReport) -> Vec<(&'static str, String)> {
     let mut alarms = Vec::new();
     if r.status.is_none() {
@@ -589,7 +602,25 @@ fn alarms(r: &RpkiReport) -> Vec<(&'static str, String)> {
             format!("rpki sidecar failed: {} in a row", failures(n)),
         ));
     }
+    if aspa_without_records(r) {
+        alarms.push((
+            "rpki-aspa-no-records",
+            "rpki aspa has no records: no path is verified".to_owned(),
+        ));
+    }
     alarms
+}
+
+/// Whether paths are to be verified and cannot be: the data in use came
+/// over an RTR version without ASPA records (draft-ietf-sidrops-8210bis-32
+/// §5.12), to which the client fell back. Not the wait for the first data,
+/// which `validation` shows, nor a cache that serves version 2 with no
+/// record at all, which is an answer.
+fn aspa_without_records(r: &RpkiReport) -> bool {
+    r.config.aspa.verifies()
+        && r.status
+            .as_ref()
+            .is_some_and(|s| s.vrps.is_some() && s.aspas.is_none())
 }
 
 /// The `graceful_restart` member of the status: the families whose routes
@@ -929,6 +960,7 @@ fn rpki_lines(r: &RpkiReport, now: Instant) -> Vec<String> {
         format!("mode {}", r.config.mode),
         format!("enforcement {}", r.config.enforcement),
         format!("startup {}", r.config.startup),
+        format!("aspa {}", r.config.aspa),
         match Validation::of(r) {
             Validation::Waiting(since) => format!(
                 "validation waiting {}s for the first full set: {}; enforcement acts once \
@@ -993,6 +1025,14 @@ fn rpki_lines(r: &RpkiReport, now: Instant) -> Vec<String> {
     } else {
         "vrps none yet: every route is disabled".to_owned()
     });
+    if let Some(aspas) = &s.aspas {
+        lines.push(format!("aspas {}", aspas.len()));
+    } else if aspa_without_records(r) {
+        lines.push(
+            "aspas none: the cache's RTR version carries no records, and every path is disabled"
+                .to_owned(),
+        );
+    }
     lines.push(format!("failures {}", s.failures));
     if let (Some(e), Some(at)) = (&s.last_error, s.last_error_at) {
         lines.push(format!(
@@ -1063,6 +1103,7 @@ fn write_rpki(j: &mut Json, r: &RpkiReport, now: Instant) {
         .field_display("mode", r.config.mode)
         .field_display("enforcement", r.config.enforcement)
         .field_display("startup", r.config.startup)
+        .field_display("aspa", r.config.aspa)
         .field_str("validation", validation.as_str())
         .field_opt_num(
             "waiting_seconds",
@@ -1101,6 +1142,7 @@ fn write_rpki(j: &mut Json, r: &RpkiReport, now: Instant) {
             "synced_seconds_ago",
             "expires_in_seconds",
             "vrps",
+            "aspas",
         ] {
             j.key(key).null();
         }
@@ -1142,13 +1184,19 @@ fn write_rpki(j: &mut Json, r: &RpkiReport, now: Instant) {
     } else {
         j.null();
     }
-    j.field_num("failures", s.failures)
-        .field_opt("last_error", s.last_error.as_deref())
-        .field_opt_num(
-            "last_error_seconds_ago",
-            s.last_error_at.map(|at| seconds_between(at, now)),
-        )
-        .end_object();
+    j.field_opt_num(
+        "aspas",
+        s.aspas
+            .as_ref()
+            .map(|a| u64::try_from(a.len()).unwrap_or(u64::MAX)),
+    )
+    .field_num("failures", s.failures)
+    .field_opt("last_error", s.last_error.as_deref())
+    .field_opt_num(
+        "last_error_seconds_ago",
+        s.last_error_at.map(|at| seconds_between(at, now)),
+    )
+    .end_object();
 }
 
 /// Ask the RIB thread for the routes whose state changed last.
@@ -1276,6 +1324,42 @@ fn render_validation(r: &RpkiReport, prefix: Prefix, origin: Asn) -> Reply {
     j.end_array().end_object();
     Reply {
         lines,
+        json: j.finish(),
+    }
+}
+
+/// `show rpki aspa`: the providers `customer` attests in the ASPA records
+/// the RIB verifies paths with. That it attests none is not a denial
+/// (draft-ietf-sidrops-aspa-verification-29 §4: "No Attestation"), and
+/// having no records at all is a third answer.
+fn render_aspa(r: &RpkiReport, customer: Asn) -> Reply {
+    let aspas = r.status.as_ref().and_then(|s| s.aspas.as_deref());
+    let providers = aspas.and_then(|a| a.providers(customer));
+    let line = match (aspas, providers) {
+        (None, _) => format!("{customer}: no ASPA records in use"),
+        (Some(_), None) => format!("{customer}: no ASPA"),
+        (Some(_), Some(p)) => {
+            let p: Vec<_> = p.iter().map(ToString::to_string).collect();
+            format!("{customer}: providers {}", p.join(" "))
+        }
+    };
+    let mut j = Json::new();
+    j.begin_object()
+        .field_num("customer", customer.0)
+        .field_bool("records", aspas.is_some())
+        .key("providers");
+    if let Some(providers) = providers {
+        j.begin_array();
+        for p in providers {
+            j.number(p.0);
+        }
+        j.end_array();
+    } else {
+        j.null();
+    }
+    j.end_object();
+    Reply {
+        lines: vec![line],
         json: j.finish(),
     }
 }
@@ -2055,6 +2139,7 @@ fn render_routes(routes: &[RouteReport]) -> Reply {
 /// One route of `show routes`: `*` marks the best, `!` a held route. A
 /// Path Identifier the neighbor sent (RFC 7911 §3) follows the peer, then
 /// the AS of the Only to Customer attribute (RFC 9234 §5), and then the
+/// ASPA verdict on a path that was verified, and then the
 /// reason a route is held: `held by` the RPKI rule that holds it,
 /// or `next hop unresolvable` (RFC 4271 §9.1.2). The `rov` column
 /// has the state the lookup gave the route (RFC 6811 §2) and, after `>`,
@@ -2070,7 +2155,7 @@ fn route_line(r: &RouteReport) -> String {
     // `Prefix` and `Origin` write themselves without the padding a width
     // asks for, so they are padded as strings.
     format!(
-        "{}{:<43} {:<40} {:<8} {:>5} {:>7} {:<9} {} via {}{}{}{}{}",
+        "{}{:<43} {:<40} {:<8} {:>5} {:>7} {:<9} {} via {}{}{}{}{}{}",
         match (r.best, r.held) {
             (true, _) => "*",
             (false, Some(_)) => "!",
@@ -2091,6 +2176,10 @@ fn route_line(r: &RouteReport) -> String {
         r.path_id
             .map_or(String::new(), |id| format!(" id {}", id.0)),
         a.otc.map_or(String::new(), |asn| format!(" otc {}", asn.0)),
+        match r.aspa {
+            AspaState::Disabled => String::new(),
+            verdict => format!(" aspa {verdict}"),
+        },
         match r.held {
             None => String::new(),
             Some(Held::NextHop) => " next hop unresolvable".to_owned(),
@@ -2120,6 +2209,7 @@ fn route_json(j: &mut Json, r: &RouteReport) {
     j.field_bool("best", r.best)
         .field_str("rov", r.rov.as_str())
         .field_opt("rov_set", r.rov_set.map(RovState::as_str))
+        .field_str("aspa", r.aspa.as_str())
         .field_opt("held", r.held.map(Held::as_str))
         .field_bool("stale", r.stale)
         .key("as_path")
@@ -3570,6 +3660,7 @@ mod tests {
             stale: false,
             rov: RovState::Disabled,
             rov_set: None,
+            aspa: AspaState::Disabled,
             held: None,
         }
     }
@@ -4071,11 +4162,11 @@ mod tests {
             concat!(
                 r#"[{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","#,
                 r#""local_pref":100,"med":null,"otc":null,"peer":"198.51.100.1","best":true,"#,
-                r#""rov":"valid","rov_set":null,"held":null,"stale":false,"as_path":[64511,64496],"#,
+                r#""rov":"valid","rov_set":null,"aspa":"disabled","held":null,"stale":false,"as_path":[64511,64496],"#,
                 r#""communities":["64511:100"],"large_communities":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","#,
                 r#""local_pref":null,"med":50,"otc":null,"peer":"198.51.100.2","best":false,"#,
-                r#""rov":"invalid","rov_set":null,"held":null,"stale":true,"as_path":[64497],"#,
+                r#""rov":"invalid","rov_set":null,"aspa":"disabled","held":null,"stale":true,"as_path":[64497],"#,
                 r#""communities":["64511:100"],"large_communities":[]}]"#
             )
         );
@@ -4137,15 +4228,15 @@ mod tests {
             concat!(
                 r#"[{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","#,
                 r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.1","best":true,"#,
-                r#""rov":"invalid","rov_set":"valid","held":null,"stale":false,"as_path":[64496],"#,
+                r#""rov":"invalid","rov_set":"valid","aspa":"disabled","held":null,"stale":false,"as_path":[64496],"#,
                 r#""communities":["64511:100"],"large_communities":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","#,
                 r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.2","best":false,"#,
-                r#""rov":"invalid","rov_set":null,"held":"enforcement","stale":false,"as_path":[64497],"#,
+                r#""rov":"invalid","rov_set":null,"aspa":"disabled","held":"enforcement","stale":false,"as_path":[64497],"#,
                 r#""communities":["64511:100"],"large_communities":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.3","origin":"igp","#,
                 r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.3","best":false,"#,
-                r#""rov":"not-found","rov_set":null,"held":"policy","stale":false,"as_path":[64498],"#,
+                r#""rov":"not-found","rov_set":null,"aspa":"disabled","held":"policy","stale":false,"as_path":[64498],"#,
                 r#""communities":["64511:100"],"large_communities":[]}]"#
             )
         );
@@ -4545,6 +4636,7 @@ mod tests {
                 last_commit: now.checked_sub(Duration::from_secs(12)),
                 expires_at: Some(now + Duration::from_secs(7_188)),
                 vrps: Some(Arc::new(set)),
+                aspas: None,
                 source: Some(Cache {
                     preference: 10,
                     ..Cache::new("rtr.example.net")
@@ -4573,6 +4665,7 @@ mod tests {
                 "mode external",
                 "enforcement drop-invalid",
                 "startup accept",
+                "aspa off",
                 "validation active",
                 "cache 127.0.0.1:3323 preference 0",
                 "cache rtr.example.net:323 preference 10, in use, current",
@@ -4587,7 +4680,7 @@ mod tests {
         assert_eq!(
             r.json,
             concat!(
-                r#"{"mode":"external","enforcement":"drop-invalid","startup":"accept","validation":"active","#,
+                r#"{"mode":"external","enforcement":"drop-invalid","startup":"accept","aspa":"off","validation":"active","#,
                 r#""waiting_seconds":null,"sidecar":null,"caches":["#,
                 r#"{"host":"127.0.0.1","port":3323,"preference":0,"in_use":false,"#,
                 r#""current":false},"#,
@@ -4596,7 +4689,7 @@ mod tests {
                 r#""running":true,"state":"idle","connected":true,"version":1,"#,
                 r#""session_id":4242,"serial":17,"synced_seconds_ago":12,"#,
                 r#""expires_in_seconds":7188,"#,
-                r#""vrps":{"ipv4":2,"ipv6":1,"from":{"host":"rtr.example.net","port":323}},"#,
+                r#""vrps":{"ipv4":2,"ipv6":1,"from":{"host":"rtr.example.net","port":323}},"aspas":null,"#,
                 r#""failures":0,"#,
                 r#""last_error":"rtr cache connection timed out cache=127.0.0.1:3323","#,
                 r#""last_error_seconds_ago":30}"#
@@ -4618,12 +4711,12 @@ mod tests {
         report.waiting_since = now.checked_sub(Duration::from_secs(3));
         let r = render_rpki(&report, now);
         assert!(
-            r.lines[3].starts_with("validation waiting 3s "),
+            r.lines[4].starts_with("validation waiting 3s "),
             "{:?}",
             r.lines
         );
         assert_eq!(
-            r.lines[6..],
+            r.lines[7..],
             [
                 "state connecting, version 1",
                 "session-id - serial -",
@@ -4634,7 +4727,7 @@ mod tests {
         );
         assert!(
             r.json.contains(
-                r#""session_id":null,"serial":null,"synced_seconds_ago":null,"expires_in_seconds":null,"vrps":null,"failures":3,"last_error":null"#
+                r#""session_id":null,"serial":null,"synced_seconds_ago":null,"expires_in_seconds":null,"vrps":null,"aspas":null,"failures":3,"last_error":null"#
             ),
             "{}",
             r.json
@@ -4644,7 +4737,7 @@ mod tests {
             s.running = false;
         }
         assert_eq!(
-            render_rpki(&report, now).lines[6],
+            render_rpki(&report, now).lines[7],
             "state stopped, version 1"
         );
         // Disabled: the configured caches, nothing else, every member there.
@@ -4661,6 +4754,7 @@ mod tests {
                 "mode disabled",
                 "enforcement drop-invalid",
                 "startup accept",
+                "aspa off",
                 "validation off",
                 "cache 192.0.2.10:323 preference 0"
             ]
@@ -4668,13 +4762,13 @@ mod tests {
         assert_eq!(
             r.json,
             concat!(
-                r#"{"mode":"disabled","enforcement":"drop-invalid","startup":"accept","validation":"off","#,
+                r#"{"mode":"disabled","enforcement":"drop-invalid","startup":"accept","aspa":"off","validation":"off","#,
                 r#""waiting_seconds":null,"sidecar":null,"#,
                 r#""caches":[{"host":"192.0.2.10","port":323,"#,
                 r#""preference":0,"in_use":false,"current":false}],"#,
                 r#""running":false,"state":null,"#,
                 r#""connected":false,"version":null,"session_id":null,"serial":null,"#,
-                r#""synced_seconds_ago":null,"expires_in_seconds":null,"vrps":null,"#,
+                r#""synced_seconds_ago":null,"expires_in_seconds":null,"vrps":null,"aspas":null,"#,
                 r#""failures":0,"last_error":null,"last_error_seconds_ago":null}"#
             )
         );
@@ -4690,6 +4784,7 @@ mod tests {
                 "mode disabled",
                 "enforcement drop-invalid",
                 "startup accept",
+                "aspa off",
                 "validation off"
             ]
         );
@@ -4714,7 +4809,7 @@ mod tests {
         }
         let r = render_rpki(&report, now);
         assert_eq!(
-            r.lines[4..10],
+            r.lines[5..11],
             [
                 "cache 127.0.0.1:3323 preference 0, current",
                 "cache rtr.example.net:323 preference 10, in use",
@@ -4745,7 +4840,7 @@ mod tests {
             r.lines
         );
         assert_eq!(
-            r.lines[9],
+            r.lines[10],
             "vrps ipv4 2 ipv6 1 from 192.0.2.99:323, expire in 7188s"
         );
         assert!(
@@ -4761,7 +4856,7 @@ mod tests {
              cache RTR.Example.NET. preference 10; }",
         );
         assert_eq!(
-            render_rpki(&respelled, now).lines[5],
+            render_rpki(&respelled, now).lines[6],
             "cache RTR.Example.NET.:323 preference 10, in use, current"
         );
         // Held data that expired is no cache's: every route not-found.
@@ -4771,7 +4866,7 @@ mod tests {
             (s.vrps_ipv4, s.vrps_ipv6, s.expires_at) = (0, 0, None);
         }
         let r = render_rpki(&report, now);
-        assert_eq!(r.lines[9], "vrps ipv4 0 ipv6 0");
+        assert_eq!(r.lines[10], "vrps ipv4 0 ipv6 0");
         assert!(
             r.json.contains(r#""vrps":{"ipv4":0,"ipv6":0,"from":null}"#),
             "{}",
@@ -4808,7 +4903,7 @@ mod tests {
                 assert_eq!(r.lines[1], format!("enforcement {mode}"), "{block}");
                 assert!(
                     r.json.contains(&format!(
-                        r#""enforcement":"{mode}","startup":"accept","validation":"#
+                        r#""enforcement":"{mode}","startup":"accept","aspa":"off","validation":"#
                     )),
                     "{}",
                     r.json
@@ -4897,6 +4992,7 @@ mod tests {
                 "mode sidecar",
                 "enforcement drop-invalid",
                 "startup accept",
+                "aspa off",
                 "validation active",
                 "sidecar running pid 4242 for 312s, routinator 0.15.3 (/usr/bin/routinator)",
                 "sidecar rtr 127.0.0.1:41234, restarts 1, failures 0, \
@@ -4912,7 +5008,7 @@ mod tests {
         assert_eq!(
             r.json,
             concat!(
-                r#"{"mode":"sidecar","enforcement":"drop-invalid","startup":"accept","validation":"active","#,
+                r#"{"mode":"sidecar","enforcement":"drop-invalid","startup":"accept","aspa":"off","validation":"active","#,
                 r#""waiting_seconds":null,"#,
                 r#""sidecar":{"state":"running","alarm":false,"pid":4242,"#,
                 r#""running_seconds":312,"retry_in_seconds":null,"restarts":1,"#,
@@ -4924,7 +5020,7 @@ mod tests {
                 r#""running":true,"state":"idle","connected":true,"version":1,"#,
                 r#""session_id":4242,"serial":17,"synced_seconds_ago":12,"#,
                 r#""expires_in_seconds":7188,"#,
-                r#""vrps":{"ipv4":2,"ipv6":1,"from":{"host":"127.0.0.1","port":41234}},"#,
+                r#""vrps":{"ipv4":2,"ipv6":1,"from":{"host":"127.0.0.1","port":41234}},"aspas":null,"#,
                 r#""failures":0,"last_error":null,"last_error_seconds_ago":null}"#
             )
         );
@@ -4938,7 +5034,7 @@ mod tests {
         }
         let r = render_rpki(&fresh, now);
         assert_eq!(
-            r.lines[5..7],
+            r.lines[6..8],
             [
                 "sidecar rtr [::1]:3323, restarts 0, failures 0",
                 "cache [::1]:3323 (sidecar) preference 0",
@@ -5017,7 +5113,7 @@ mod tests {
         for (state, line, pid, running, retry) in cases {
             let r = render_rpki(&sidecar_report(now, state), now);
             assert_eq!(
-                r.lines[4],
+                r.lines[5],
                 format!("sidecar {line}, routinator 0.15.3 (/usr/bin/routinator)")
             );
             let alarm = matches!(state, SidecarState::Failed { .. });
@@ -5044,7 +5140,7 @@ mod tests {
         }
         let r = render_rpki(&report, now);
         assert_eq!(
-            r.lines[4..6],
+            r.lines[5..7],
             [
                 "sidecar FAILED after 7 failures in a row, next attempt in 280s, \
                  routinator 0.15.3 (/usr/bin/routinator)",
@@ -5074,16 +5170,16 @@ mod tests {
         }
         let r = render_rpki(&report, now);
         assert!(
-            r.lines[4].ends_with(r"(/opt/rout\ninator)"),
+            r.lines[5].ends_with(r"(/opt/rout\ninator)"),
             "{}",
-            r.lines[4]
+            r.lines[5]
         );
         assert!(
-            r.lines[5].ends_with(
+            r.lines[6].ends_with(
                 r"last exit: could not be started: Routinator 0.16.0 is not supported:\nneeds 0.15"
             ),
             "{}",
-            r.lines[5]
+            r.lines[6]
         );
         assert!(r.lines.iter().all(|l| !l.chars().any(char::is_control)));
         assert!(
@@ -5119,15 +5215,16 @@ mod tests {
         }
         let r = render_rpki(&report, now);
         assert_eq!(
-            r.lines[2..4],
+            r.lines[2..5],
             [
                 "startup accept",
+                "aspa off",
                 "validation waiting 95s for the first full set: every route is disabled \
                  and used unvalidated; enforcement acts once it arrives"
             ]
         );
         assert_eq!(
-            r.lines[6..],
+            r.lines[7..],
             [
                 "cache 127.0.0.1:41234 (sidecar) preference 0, current",
                 "state connecting, version 1",
@@ -5148,9 +5245,9 @@ mod tests {
         external.waiting_since = Some(now);
         let r = render_rpki(&external, now);
         assert!(
-            r.lines[3].starts_with("validation waiting 0s for the first full set: "),
+            r.lines[4].starts_with("validation waiting 0s for the first full set: "),
             "{}",
-            r.lines[3]
+            r.lines[4]
         );
         assert!(
             r.json
@@ -5174,24 +5271,28 @@ mod tests {
         report.waiting_since = now.checked_sub(Duration::from_secs(7));
         let r = render_rpki(&report, now);
         assert_eq!(
-            r.lines[1..4],
+            r.lines[1..5],
             [
                 "enforcement drop-invalid",
                 "startup hold",
+                "aspa off",
                 "validation waiting 7s for the first full set: every route is disabled \
                  and held (startup hold); enforcement acts once it arrives",
             ]
         );
         assert!(
             r.json.contains(
-                r#""enforcement":"drop-invalid","startup":"hold","validation":"waiting","waiting_seconds":7,"#
+                r#""enforcement":"drop-invalid","startup":"hold","aspa":"off","validation":"waiting","waiting_seconds":7,"#
             ),
             "{}",
             r.json
         );
         report.waiting_since = None;
         let r = render_rpki(&report, now);
-        assert_eq!(r.lines[2..4], ["startup hold", "validation active"]);
+        assert_eq!(
+            r.lines[2..5],
+            ["startup hold", "aspa off", "validation active"]
+        );
     }
 
     #[test]
@@ -5210,11 +5311,11 @@ mod tests {
         assert_eq!(
             r.json,
             concat!(
-                r#"{"mode":"disabled","enforcement":"drop-invalid","startup":"accept","validation":"off","#,
+                r#"{"mode":"disabled","enforcement":"drop-invalid","startup":"accept","aspa":"off","validation":"off","#,
                 r#""waiting_seconds":null,"sidecar":null,"caches":[],"#,
                 r#""running":false,"state":null,"#,
                 r#""connected":false,"version":null,"session_id":null,"serial":null,"#,
-                r#""synced_seconds_ago":null,"expires_in_seconds":null,"vrps":null,"#,
+                r#""synced_seconds_ago":null,"expires_in_seconds":null,"vrps":null,"aspas":null,"#,
                 r#""failures":0,"last_error":null,"last_error_seconds_ago":null}"#
             )
         );
@@ -5231,6 +5332,7 @@ mod tests {
                 "mode sidecar",
                 "enforcement drop-invalid",
                 "startup accept",
+                "aspa off",
                 "validation off",
                 "sidecar not running",
             ]
@@ -5253,10 +5355,109 @@ mod tests {
             render_rpki(&waiting, now),
         ];
         let expected = members(&r.json);
-        assert_eq!(expected.len(), 19, "{expected:?}");
+        assert_eq!(expected.len(), 21, "{expected:?}");
         for shape in shapes {
             assert_eq!(members(&shape.json), expected, "{}", shape.json);
         }
+    }
+
+    /// The `aspa` mode, the records in use and what they say of a customer
+    /// AS; and three answers kept apart: no attestation, no records, and
+    /// nothing asked for.
+    #[test]
+    fn aspa_records_are_shown_and_their_absence_is_an_alarm() {
+        use bgpfc_rpki::{Aspa, AspaSet};
+        let now = Instant::now();
+        let mut report = rpki_report(now, &[]);
+        report.config = rpki_block("rpki { mode external; aspa monitor; cache 192.0.2.10; }");
+        let set = |r: &mut RpkiReport, aspas| {
+            r.status.as_mut().unwrap().aspas = aspas;
+        };
+        let mut records = AspaSet::new();
+        records.insert(Aspa::new(Asn(64_496), vec![Asn(64_500), Asn(64_511)]).unwrap());
+        set(&mut report, Some(Arc::new(records)));
+        let r = render_rpki(&report, now);
+        assert_eq!(r.lines[3], "aspa monitor");
+        assert!(r.lines.contains(&"aspas 1".to_owned()), "{:?}", r.lines);
+        assert!(r.json.contains(r#""aspa":"monitor","#), "{}", r.json);
+        assert!(r.json.contains(r#""aspas":1,"#), "{}", r.json);
+        assert_eq!(alarms(&report), []);
+        let shown = render_aspa(&report, Asn(64_496));
+        assert_eq!(shown.lines, ["AS64496: providers AS64500 AS64511"]);
+        assert_eq!(
+            shown.json,
+            r#"{"customer":64496,"records":true,"providers":[64500,64511]}"#
+        );
+        let none = render_aspa(&report, Asn(64_497));
+        assert_eq!(none.lines, ["AS64497: no ASPA"]);
+        assert_eq!(
+            none.json,
+            r#"{"customer":64497,"records":true,"providers":null}"#
+        );
+
+        // A cache that answers in version 1 has none to send.
+        set(&mut report, None);
+        let r = render_rpki(&report, now);
+        assert!(
+            r.lines.iter().any(|l| l.starts_with("aspas none: ")),
+            "{:?}",
+            r.lines
+        );
+        assert_eq!(alarms(&report)[0].0, "rpki-aspa-no-records");
+        let shown = render_aspa(&report, Asn(64_496));
+        assert_eq!(shown.lines, ["AS64496: no ASPA records in use"]);
+        assert!(shown.json.contains(r#""records":false"#), "{}", shown.json);
+        // Before the first data, or with `aspa off`, that is no alarm.
+        report.status.as_mut().unwrap().vrps = None;
+        assert_eq!(alarms(&report), []);
+        let off = rpki_report(now, &[]);
+        assert_eq!(alarms(&off), []);
+        assert!(
+            render_rpki(&off, now)
+                .lines
+                .iter()
+                .all(|l| !l.starts_with("aspas"))
+        );
+    }
+
+    #[test]
+    fn aspa_commands_parse() {
+        let parsed = Command::parse(&words("show rpki aspa AS64496"));
+        assert_eq!(parsed, Ok(Command::ShowAspa(Asn(64_496))));
+        assert!(Command::parse(&words("show rpki aspa")).is_err());
+        assert!(Command::parse(&words("show rpki aspa x")).is_err());
+        let get = |path: &str| {
+            let request = format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n");
+            Command::from_http(&http::Request::read_from(&mut request.as_bytes()).unwrap())
+        };
+        assert_eq!(
+            get("/v1/rpki/aspa?asn=64496"),
+            Ok(Command::ShowAspa(Asn(64_496)))
+        );
+        assert!(matches!(get("/v1/rpki/aspa"), Err((400, _))));
+        assert!(matches!(get("/v1/rpki/aspa?asn=x"), Err((400, _))));
+    }
+
+    /// A verified path shows its verdict after the peer, and what held it.
+    #[test]
+    fn routes_show_the_verdict_on_a_verified_path() {
+        let mut r = route("192.0.2.0/24", "198.51.100.1", &[64_496], None, None);
+        r.aspa = AspaState::Invalid;
+        let out = render_routes(std::slice::from_ref(&r));
+        assert!(
+            out.lines[1].ends_with(" via 198.51.100.1 aspa invalid"),
+            "{}",
+            out.lines[1]
+        );
+        assert!(out.json.contains(r#""aspa":"invalid""#), "{}", out.json);
+        (r.best, r.held) = (false, Some(Held::Aspa));
+        let out = render_routes(&[r]);
+        assert!(
+            out.lines[1].ends_with(" aspa invalid held by aspa"),
+            "{}",
+            out.lines[1]
+        );
+        assert!(out.json.contains(r#""held":"aspa""#), "{}", out.json);
     }
 
     /// Two neighbors, one established, the FIB in dry-run, and `rpki`.

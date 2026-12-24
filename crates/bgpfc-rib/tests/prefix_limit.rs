@@ -236,6 +236,7 @@ fn the_prefix_limit_counts_held_routes_and_never_moves_with_enforcement() {
     let change = |vrps: Vec<Vrp>| ValidationChange {
         source: Arc::new(vrps.into_iter().collect::<VrpSet>()),
         affected: AffectedPrefixes::All,
+        aspa: false,
     };
     // Prefixes 0 and 1 may come from AS 64511 only: Invalid.
     let other = || {

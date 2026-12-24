@@ -22,6 +22,7 @@ use bgpfc_wire::prefix::Prefix;
 
 use crate::RpkiError;
 use crate::affected::AffectedPrefixes;
+use crate::aspa::PathDirection;
 use crate::origin::RouteOrigin;
 use crate::set::VrpSet;
 use crate::state::{AspaState, RovState};
@@ -39,11 +40,12 @@ pub trait ValidationSource: Send + Sync {
     /// [`RouteOrigin::from_as_path`]).
     fn rov(&self, prefix: Prefix, origin: RouteOrigin) -> RovState;
 
-    /// The ASPA verdict for a route with `path`. ASPA is planned for
-    /// v1.1.0; a source that does not implement it returns
-    /// [`AspaState::Disabled`].
-    fn aspa(&self, path: &AsPath) -> AspaState {
-        let _ = path;
+    /// The ASPA verdict for a route with `path` that must run in
+    /// `direction` (draft-ietf-sidrops-aspa-verification-29 §5; see
+    /// [`AspaSet::verify`](crate::AspaSet::verify)). A source without ASPA
+    /// records returns [`AspaState::Disabled`].
+    fn aspa(&self, path: &AsPath, direction: PathDirection) -> AspaState {
+        let _ = (path, direction);
         AspaState::Disabled
     }
 }
@@ -60,7 +62,7 @@ impl ValidationSource for NullSource {
         RovState::Disabled
     }
 
-    fn aspa(&self, _path: &AsPath) -> AspaState {
+    fn aspa(&self, _path: &AsPath, _direction: PathDirection) -> AspaState {
         AspaState::Disabled
     }
 }
@@ -92,6 +94,10 @@ pub struct ValidationChange {
     pub source: Arc<dyn ValidationSource>,
     /// The routes whose verdict may differ from the previous source's.
     pub affected: AffectedPrefixes,
+    /// Whether the ASPA verdicts may differ too. A record acts on the
+    /// `AS_PATH`, which no index finds the routes by, so then the path of
+    /// every route is verified again.
+    pub aspa: bool,
 }
 
 impl ValidationChange {
@@ -101,6 +107,7 @@ impl ValidationChange {
         ValidationChange {
             source: Arc::new(NullSource),
             affected: AffectedPrefixes::All,
+            aspa: true,
         }
     }
 }
@@ -226,7 +233,10 @@ mod tests {
             }
         }
         for path in paths() {
-            assert_eq!(source.aspa(&path), AspaState::Disabled);
+            assert_eq!(
+                source.aspa(&path, PathDirection::Upstream),
+                AspaState::Disabled
+            );
         }
         // Disabled is not NotFound (issue #52), even for the null source.
         assert_ne!(
@@ -254,7 +264,10 @@ mod tests {
         }
         assert_eq!(source.rov(p("192.0.2.0/24"), by(64_496)), RovState::Valid);
         for path in paths() {
-            assert_eq!(source.aspa(&path), AspaState::Disabled);
+            assert_eq!(
+                source.aspa(&path, PathDirection::Upstream),
+                AspaState::Disabled
+            );
         }
     }
 
@@ -285,6 +298,7 @@ mod tests {
             sink.publish(ValidationChange {
                 source: Arc::new(VrpSet::new()),
                 affected: AffectedPrefixes::none(),
+                aspa: false,
             })
             .unwrap();
         }
@@ -306,6 +320,7 @@ mod tests {
             sink.publish(ValidationChange {
                 source: Arc::new(set),
                 affected: AffectedPrefixes::All,
+                aspa: false,
             })?;
             sink.publish(ValidationChange::disabled())
         });
