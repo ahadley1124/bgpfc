@@ -6,7 +6,8 @@
 //! connection is closed), §6.8 (collision resolution between this peer's two
 //! connections), §8.2.1 (one FSM per connection; a second connection is
 //! tracked until its OPEN), §8.2.2 (Idle refuses connections); RFC 4760 §7
-//! (AFI/SAFI disable is reported to the RIB, the session kept); RFC 2918
+//! (AFI/SAFI disable is reported to the RIB, the session kept); RFC 7606
+//! §6 (a malformed UPDATE is logged whole, see `malformed`); RFC 2918
 //! §4 (ROUTE-REFRESH for an unadvertised family is ignored); RFC 9003 §2
 //! (a received Shutdown Communication is logged); RFC 4724 §2, §4.2, §5 and
 //! RFC 8538 §4 (the End-of-RIB marker goes to the RIB, a session that ends
@@ -44,6 +45,7 @@ use bgpfc_wire::route_refresh::{RefreshSubtype, RouteRefreshMessage};
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::{DecodeContext, PeerKind, UpdateMessage};
 
+use crate::malformed::Malformed;
 use crate::messages::{ConnId, Inbound, Initiator, PeerInput, PeerReport, RibMsg};
 use crate::reader;
 use crate::restart::RestartState;
@@ -274,6 +276,8 @@ pub(crate) struct Peer {
     last_error: Option<(String, Instant)>,
     updates_in: u64,
     updates_out: u64,
+    /// The malformed ones among `updates_in` (RFC 7606 §6).
+    malformed: Malformed,
     #[cfg(feature = "profiling")]
     open_timer: crate::profiling::OpenTimer,
 }
@@ -325,6 +329,7 @@ pub(crate) fn prepare(
         last_error: None,
         updates_in: 0,
         updates_out: 0,
+        malformed: Malformed::default(),
         #[cfg(feature = "profiling")]
         open_timer: crate::profiling::OpenTimer::default(),
     };
@@ -645,6 +650,7 @@ impl Peer {
                     session: self.session.clone(),
                     updates_in: self.updates_in,
                     updates_out: self.updates_out,
+                    malformed: self.malformed.report(now),
                     admin_down: self.fsm.is_admin_down(),
                     restart_limit_reached: !self.fsm.automatic_start_allowed(),
                     restart_time: self.cfg.fsm.graceful_restart.map(|g| g.restart_time),
@@ -1200,6 +1206,7 @@ impl Peer {
                 self.event(Event::UpdateMsg, now);
                 if established {
                     self.updates_in += 1;
+                    self.malformed.decoded(self.cfg.addr, &decoded, body, now);
                     for d in &decoded.disabled {
                         // RFC 4760 §7: the RIB drops the family and the
                         // session stays; the rest of the UPDATE is used.
@@ -1220,13 +1227,6 @@ impl Peer {
                             "ignoring routes of a family we did not advertise",
                             peer = self.cfg.addr,
                             family = family
-                        );
-                    }
-                    if let Some(e) = &decoded.treated_as_withdraw {
-                        bgpfc_log::warn!(
-                            "update treated as withdraw",
-                            peer = self.cfg.addr,
-                            error = e
                         );
                     }
                     for d in &decoded.discarded {
@@ -1267,7 +1267,11 @@ impl Peer {
                 }
             }
             // RFC 7606 §2: session reset.
-            Err(e) => self.event(Event::UpdateMsgErr(e.notification), now),
+            Err(e) => {
+                self.malformed
+                    .reset(self.cfg.addr, &e.notification, body, now);
+                self.event(Event::UpdateMsgErr(e.notification), now);
+            }
         }
     }
 
@@ -1942,6 +1946,38 @@ mod tests {
         }
     }
 
+    /// RFC 7606 §6: every malformed UPDATE of the session is counted, and
+    /// the last one kept whole, over the reset it causes.
+    #[test]
+    fn a_malformed_update_is_kept_with_its_routes_and_octets() {
+        use crate::malformed::Approach;
+        let caps = refresh_caps(false);
+        let (mut peer, rib, _theirs) = established(&caps, &caps);
+        let now = Instant::now();
+        // ORIGIN 9 (RFC 7606 §7.1), AS_PATH 65001, NEXT_HOP 198.51.100.1,
+        // announcing 192.0.2.0/24.
+        let bad_origin = [
+            0, 0, 0, 20, 0x40, 1, 1, 9, 0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xe9, 0x40, 3, 4, 198, 51,
+            100, 1, 24, 192, 0, 2,
+        ];
+        peer.primary_message(Ok(Inbound::Update(bad_origin.to_vec())), now);
+        assert!(matches!(rib.try_recv(), Ok(RibMsg::Update { .. })));
+        let r = peer.malformed.report(now);
+        let (last, _) = r.last.unwrap();
+        assert_eq!((r.count, last.approach), (1, Approach::TreatAsWithdraw));
+        assert_eq!(last.nlri_text(), "192.0.2.0/24");
+        assert_eq!(last.error, "Invalid ORIGIN Attribute (3/6)");
+        assert_eq!(last.message[19..], bad_origin);
+        // A prefix length of 33 resets the session (RFC 7606 §5.3, §3 j).
+        let bad_nlri = [0, 0, 0, 0, 33, 192, 0, 2, 0, 0];
+        peer.primary_message(Ok(Inbound::Update(bad_nlri.to_vec())), now);
+        let r = peer.malformed.report(now);
+        let (last, _) = r.last.unwrap();
+        assert_eq!((r.count, last.approach), (2, Approach::SessionReset));
+        assert_eq!(last.message[19..], bad_nlri);
+        assert_ne!(peer.fsm.state(), State::Established);
+    }
+
     fn refresh_caps(enhanced: bool) -> Vec<Capability> {
         let mut caps = vec![
             Capability::Multiprotocol(AddressFamily::IPV4_UNICAST),
@@ -2117,6 +2153,7 @@ mod tests {
             med: None,
             local_pref: None,
             atomic_aggregate: false,
+            policy_med: false,
             aggregator: None,
             communities: Box::default(),
             ext_communities: Box::default(),

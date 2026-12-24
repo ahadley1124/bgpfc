@@ -17,7 +17,7 @@
 //! (error subcodes; a next hop is a valid IP host address); RFC 7606 §3,
 //! §4, §5.1–§5.3, §7, §7.1–§7.8, §7.11, §7.12, §7.14; RFC 4760 §3 (the next
 //! hop rules hold for `MP_REACH_NLRI`), §4, §7; RFC 6793 §4.2.2, §4.2.3,
-//! §6; RFC 7607 §2;
+//! §6; RFC 7607 §2; RFC 5065 §5 (confederation segments are malformed);
 //! RFC 9774 §3; RFC 8092 §6; RFC 8950 §3, §4 (IPv6 next hops for IPv4
 //! NLRI, only when negotiated); RFC 7911 §3, §5 (a Path Identifier before
 //! each NLRI tuple of the Withdrawn Routes field, the NLRI field,
@@ -864,6 +864,11 @@ fn decode_as_path(raw: &RawAttribute<'_>, four_octet: bool, allow_as_set: bool) 
         Err(_) => malformed(),
         // RFC 7607 §2: AS 0 is malformed, handled per RFC 7606 §3 e).
         Ok(p) if p.contains_as0() => malformed(),
+        // RFC 5065 §5: confederation segments from a neighbor "not located
+        // in the same confederation" are a malformed AS_PATH, which RFC
+        // 7606 §7.2 treats as a withdrawal. bgpfc is in no confederation,
+        // so no neighbor, internal or external, is in the same one.
+        Ok(p) if p.contains_confed() => malformed(),
         // RFC 9774 §3: AS_SET is treat-as-withdraw unless configured.
         Ok(p) if p.contains_set() && !allow_as_set => malformed(),
         Ok(p) => Outcome::Keep(PathAttribute::AsPath(p)),
@@ -1160,6 +1165,7 @@ impl DecodedUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::as_path::{AsPathSegment, SegmentType};
     use crate::community::{Community, LargeCommunity};
     use crate::error::ErrorCode;
     use crate::mp::NextHop;
@@ -1794,6 +1800,40 @@ mod tests {
         let d = UpdateMessage::decode(&wire, &lenient).unwrap();
         assert_eq!(d.treated_as_withdraw, None);
         assert_eq!(d.message.as_path(), Some(&set));
+        // RFC 5065 §5: confederation segments, alone or beside others, from
+        // an external and an internal neighbor alike.
+        for kind in [SegmentType::ConfedSequence, SegmentType::ConfedSet] {
+            let confed = AsPathSegment {
+                kind,
+                asns: vec![Asn(65_001)],
+            };
+            let sequence = AsPathSegment {
+                kind: SegmentType::Sequence,
+                asns: vec![Asn(65_001)],
+            };
+            for segments in [
+                vec![confed.clone()],
+                vec![confed.clone(), sequence.clone()],
+                vec![sequence, confed],
+            ] {
+                m.attributes[1] = PathAttribute::AsPath(AsPath::from_segments(&segments));
+                m.attributes.push(PathAttribute::LocalPref(100));
+                let wire = m.encode(&ENC4).unwrap();
+                m.attributes.pop();
+                for peer in [PeerKind::External, PeerKind::Internal] {
+                    let ctx = DecodeContext {
+                        peer,
+                        allow_as_set: true,
+                        ..EBGP4
+                    };
+                    let d = UpdateMessage::decode(&wire, &ctx).unwrap();
+                    assert_eq!(
+                        d.treated_as_withdraw.unwrap().subcode,
+                        UpdateSubcode::MalformedAsPath as u8
+                    );
+                }
+            }
+        }
         // RFC 7606 §7.2: malformed segment.
         let mut bad = ANNOUNCE.to_vec();
         bad[11] = 7;

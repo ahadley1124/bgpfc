@@ -28,6 +28,7 @@ fn attrs(path: &[u32]) -> PathAttrs {
         med: None,
         local_pref: None,
         atomic_aggregate: false,
+        policy_med: false,
         aggregator: None,
         communities: vec![Community::new(65_001, 1)].into(),
         ext_communities: Box::default(),
@@ -207,7 +208,16 @@ fn set_actions_modify_a_copy() {
         panic!("expected a modification");
     };
     assert_eq!(m.med, Some(3));
+    assert!(m.policy_med);
     assert!(m.has_community(Community::new(65_000, 1)));
+    // RFC 4271 §5.1.4: a MED can be removed from a route.
+    let s = set("policy N { term t { set med none; action accept; } }");
+    let mut with_med = attrs(&[65_001]);
+    with_med.med = Some(5);
+    let Verdict::Modified(m) = s.evaluate("N", &route("203.0.113.0/24", &with_med)) else {
+        panic!("expected a modification");
+    };
+    assert_eq!((m.med, m.policy_med), (None, false));
 }
 
 #[test]

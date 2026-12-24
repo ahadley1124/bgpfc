@@ -16,7 +16,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::role::LocalRole;
 use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RestartTime, RouterId};
 
-use crate::error::Pos;
+use crate::error::{ConfigError, Pos};
 
 /// A whole configuration file, after validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +45,9 @@ pub struct Config {
     pub policies: Vec<Policy>,
     /// `neighbor ADDR { ... }` blocks, in file order.
     pub neighbors: Vec<Neighbor>,
+    /// What the file says that is allowed and probably not meant, in the
+    /// order of the file (`docs/config.md`, "Validation").
+    pub warnings: Vec<ConfigError>,
 }
 
 impl Config {
@@ -786,8 +789,9 @@ pub enum CommunityOp {
 pub enum SetAction {
     /// `set local-pref N`.
     LocalPref(u32),
-    /// `set med N`.
-    Med(u32),
+    /// `set med N`, or `None` for `set med none`, which removes the attribute
+    /// (RFC 4271 §5.1.4).
+    Med(Option<u32>),
     /// `set community add|remove|replace C...`.
     Community(CommunityOp, Vec<Community>),
     /// `set ext-community add|remove|replace C...`.

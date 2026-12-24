@@ -8,7 +8,9 @@
 //! (`extended-next-hop` qualifies a configured family); RFC 4271 §6.7
 //! (`maximum-prefix` bounds a configured family); RFC 6811 §3 (`set rpki`
 //! only where the state is used: import). A neighbor's `local-address`
-//! is an address of its family a session can run from. RFC 7911 §4
+//! is an address of its family a session can run from, and the neighbor's
+//! own one a session can run to (RFC 4271 §8.2.1). RFC 7300 §4, §5: a
+//! warning for the reserved last AS numbers. RFC 7911 §4
 //! (`add-path` qualifies a configured family). RFC 9234 §4 (a BGP Role is
 //! for an external session).
 
@@ -85,8 +87,38 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
     errors
 }
 
+/// What is allowed and probably not meant about the neighbors' addresses.
+pub(crate) fn warnings(cfg: &Config) -> Vec<ConfigError> {
+    let ours: HashSet<IpAddr> = cfg
+        .neighbors
+        .iter()
+        .filter_map(|n| n.local_address)
+        .collect();
+    let mut warnings = Vec::new();
+    for n in &cfg.neighbors {
+        let same = if n.addr == IpAddr::V4(cfg.router_id.to_u32().into()) {
+            "the router-id"
+        } else if ours.contains(&n.addr) {
+            "the local-address of a session"
+        } else {
+            continue;
+        };
+        warnings.push(ConfigError::new(
+            n.pos,
+            format!(
+                "neighbor {} has {same} as its address, so it may be this router itself",
+                n.addr
+            ),
+        ));
+    }
+    warnings
+}
+
 /// The checks of one neighbor's own statements against each other.
 fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
+    if let Some(problem) = neighbor_address_problem(n.addr) {
+        err(n.pos, format!("neighbor {} {problem}", n.addr));
+    }
     let hold = Duration::from_secs(u64::from(n.hold_time.secs()));
     // RFC 4271 §10: a KeepaliveTime of at least the Hold Time would
     // let the peer's HoldTimer expire.
@@ -186,6 +218,24 @@ fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
     }
 }
 
+/// Why no session can come up with a neighbor at `addr`, if none can: a
+/// session is a TCP connection (RFC 4271 §8.2.1) to one host.
+fn neighbor_address_problem(addr: IpAddr) -> Option<&'static str> {
+    match addr {
+        _ if addr.is_unspecified() => Some("is the unspecified address, which is no host's"),
+        _ if addr.is_multicast() => Some("is a multicast address; a session needs a unicast one"),
+        IpAddr::V4(v4) if v4.is_broadcast() => {
+            Some("is the broadcast address; a session needs a unicast one")
+        }
+        // Connecting to one needs the interface it is on (ipv6(7),
+        // `sin6_scope_id`).
+        IpAddr::V6(v6) if v6.is_unicast_link_local() => {
+            Some("is link-local, which needs an interface bgpfcd cannot be given")
+        }
+        _ => None,
+    }
+}
+
 /// Why `local` cannot be the address a session with `neighbor` runs
 /// from, if it cannot. A connection is bound to it before connecting, so
 /// it must be a unicast address of the neighbor's family that a socket
@@ -207,6 +257,12 @@ fn local_address_problem(neighbor: IpAddr, local: IpAddr) -> Option<String> {
     }
     if local.is_multicast() {
         return Some(format!("local-address {local} is a multicast address"));
+    }
+    // A loopback address is this host: nothing but it has one.
+    if neighbor.is_loopback() && !local.is_loopback() {
+        return Some(format!(
+            "local-address {local} is not a loopback address, and the neighbor's is"
+        ));
     }
     if local == neighbor {
         return Some(format!(
@@ -240,7 +296,7 @@ mod tests {
             ("192.0.2.2", "169.254.0.1"),
             ("2001:db8::2", "2001:db8::1"),
             ("2001:db8::2", "fd00::1"),
-            ("fe80::2", "2001:db8::1"),
+            ("127.0.0.2", "127.0.0.1"),
         ] {
             assert_eq!(
                 local_address_problem(ip(neighbor), ip(local)),
@@ -257,6 +313,8 @@ mod tests {
             ("2001:db8::2", "ff02::2", "is a multicast address"),
             ("192.0.2.2", "192.0.2.2", "is the neighbor's own address"),
             ("2001:db8::2", "fe80::1", "is link-local"),
+            ("127.0.0.2", "192.0.2.1", "is not a loopback address"),
+            ("::1", "2001:db8::1", "is not a loopback address"),
         ] {
             let got = local_address_problem(ip(neighbor), ip(local));
             assert!(

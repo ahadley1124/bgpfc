@@ -45,7 +45,10 @@ use crate::parser::{Arg, Statement};
 /// Build a [`Config`] from top-level statements. On any error, `None` and
 /// at least one error.
 pub(crate) fn lower(statements: &[Statement]) -> Result<Config, Vec<ConfigError>> {
-    let mut l = Lowerer { errors: Vec::new() };
+    let mut l = Lowerer {
+        errors: Vec::new(),
+        warnings: Vec::new(),
+    };
     let cfg = l.file(statements);
     if l.errors.is_empty() {
         // invariant: `file` only returns `None` after pushing an error.
@@ -57,6 +60,7 @@ pub(crate) fn lower(statements: &[Statement]) -> Result<Config, Vec<ConfigError>
 
 struct Lowerer {
     errors: Vec<ConfigError>,
+    warnings: Vec<ConfigError>,
 }
 
 /// One optional statement that may appear at most once.
@@ -165,6 +169,32 @@ impl Lowerer {
         Some(Asn(n))
     }
 
+    /// The AS of a speaker, ours or a neighbor's. RFC 6793 §9 reserves
+    /// `AS_TRANS`: it stands for an AS that does not fit two octets, and is
+    /// nobody's own.
+    fn speaker_asn(&mut self, a: &Arg) -> Option<Asn> {
+        let asn = self.asn(a)?;
+        if asn == Asn::TRANS {
+            self.err(
+                a.pos,
+                "AS 23456 is AS_TRANS, which no speaker has (RFC 6793 §9)",
+            );
+            return None;
+        }
+        // RFC 7300 §4 reserves the last AS number of the two-octet and of
+        // the four-octet range; §5 lets an implementation warn of them.
+        if matches!(asn, Asn(65_535 | 4_294_967_295)) {
+            self.warnings.push(ConfigError::new(
+                a.pos,
+                format!(
+                    "AS {} is reserved and must not be advertised to the Internet (RFC 7300 §4)",
+                    asn.0
+                ),
+            ));
+        }
+        Some(asn)
+    }
+
     fn secs(&mut self, s: &Statement) -> Option<Duration> {
         let a = self.arg(s)?;
         let n: u32 = self.parse(a, "a number of seconds")?;
@@ -217,7 +247,7 @@ impl Lowerer {
                     router_id.set(self, s.pos, v);
                 }
                 "local-as" => {
-                    let v = self.arg(s).and_then(|a| self.asn(a));
+                    let v = self.arg(s).and_then(|a| self.speaker_asn(a));
                     local_as.set(self, s.pos, v);
                 }
                 "log" => {
@@ -286,6 +316,7 @@ impl Lowerer {
             prefix_lists,
             policies,
             neighbors,
+            warnings: std::mem::take(&mut self.warnings),
         })
     }
 
@@ -1113,6 +1144,17 @@ impl Lowerer {
         }
     }
 
+    /// A MED to set, or `none` to remove it: RFC 4271 §5.1.4, "a mechanism
+    /// (based on local configuration) that allows the `MULTI_EXIT_DISC`
+    /// attribute to be removed from a route".
+    fn med(&mut self, a: &Arg) -> Option<SetAction> {
+        if a.value == "none" {
+            return Some(SetAction::Med(None));
+        }
+        self.parse(a, "a number or `none`")
+            .map(|v| SetAction::Med(Some(v)))
+    }
+
     fn values<T: FromStr>(&mut self, kind: &Arg, args: &[Arg], what: &str) -> Option<Vec<T>> {
         if args.is_empty() {
             self.err(
@@ -1152,7 +1194,7 @@ impl Lowerer {
             }
             "med" => {
                 let a = one(self)?;
-                self.parse(a, "a number").map(SetAction::Med)
+                self.med(a)
             }
             "community" | "ext-community" | "large-community" => {
                 let Some(op) = rest.first() else {
@@ -1780,7 +1822,7 @@ impl NeighborBuilder {
     fn statement(&mut self, l: &mut Lowerer, t: &Statement) {
         match t.keyword.as_str() {
             "remote-as" => {
-                let v = l.arg(t).and_then(|a| l.asn(a));
+                let v = l.arg(t).and_then(|a| l.speaker_asn(a));
                 self.remote_as.set(l, t.pos, v);
             }
             "description" => {

@@ -101,6 +101,7 @@ Example objects:
 [{"address":"198.51.100.1","remote_as":64511,"state":"Established","since_seconds":120,
   "local_address":"198.51.100.2","ttl":1,"last_error":null,"last_error_seconds_ago":null,
   "admin_down":false,"restart_limit_reached":false,"updates_in":4,"updates_out":2,
+  "malformed":{"count":0,"last":null},
   "received":2,"held":1,"advertised":1,
   "prefixes":[{"family":"ipv4-unicast","received":2,"held":1,"advertised":1,"limit":1000},
               {"family":"ipv6-unicast","received":0,"held":0,"advertised":0,"limit":null}],
@@ -285,6 +286,50 @@ line `msg="rib: stale routes removed"` with `why` `end-of-refresh` or
 `refresh timer`), and logs a BoRR it ignores because the neighbor, which
 advertised Graceful Restart, has not sent its End-of-RIB for the family
 (an error, as RFC 7313 §4 asks), and an EoRR with no BoRR (a warning).
+
+## Malformed UPDATEs
+
+An UPDATE with an error in it is handled as RFC 7606 says, and what came is
+kept so that the cause can be found (RFC 7606 §6). The daemon logs one line
+at the `error` level with the routes involved and the whole message, header
+included, in hexadecimal:
+
+```
+2026-10-03T12:34:56.789Z ERROR msg="malformed update" peer=198.51.100.1 action=treat-as-withdraw error="Invalid ORIGIN Attribute (3/6)" prefixes=1 nlri=192.0.2.0/24 unlogged=0 update=ffffffffffffffffffffffffffffffff002f0200000014...
+```
+
+| `action` | What was done (RFC 7606 §2) |
+|---|---|
+| `session-reset` | The session ended with a NOTIFICATION. `nlri` is `-`: the routes could not be read |
+| `afi-safi-disable` | The family named in `error` is ignored for the rest of the session |
+| `treat-as-withdraw` | The routes in `nlri` were withdrawn |
+| `attribute-discard` | The attribute was dropped, and the routes in `nlri` used without it |
+
+With several errors in one message, `action` is the strongest and `error`
+has them all. An attribute that is well formed and only not for this
+session, such as a `LOCAL_PREF` from an external neighbor, is not an error;
+it is dropped with a line at `debug`.
+
+A message can be 65535 octets, so the lines are bounded: the first
+malformed UPDATE of a neighbor is logged, and after it at most one a
+minute. `unlogged` counts those that came since the line before without one
+of their own. `show neighbor ADDR` always has the total and the last
+message, over all the neighbor's sessions since the daemon started or the
+neighbor was added:
+
+```
+  malformed updates 3, the last 12s ago: treat-as-withdraw (Invalid ORIGIN Attribute (3/6))
+    nlri 192.0.2.0/24
+    update ffffffffffffffffffffffffffffffff002f0200000014...
+```
+
+`GET /v1/neighbors/{addr}` has the same as `malformed`, with `last` `null`
+while there was none:
+
+```json
+"malformed":{"count":3,"last":{"seconds_ago":12,"action":"treat-as-withdraw",
+ "error":"Invalid ORIGIN Attribute (3/6)","nlri":["192.0.2.0/24"],"update":"ffffffff..."}}
+```
 
 ## Validation state
 

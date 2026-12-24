@@ -107,7 +107,8 @@ is `done`.
 | 5.1.3 | `NEXT_HOP` to an internal peer unchanged | SHOULD | done | rib/export.rs `export` | rib tests `export_to_internal_peer_keeps_attributes_and_sets_local_pref` |
 | 5.1.3 | `NEXT_HOP` to an external peer: the local address of the session (next-hop-self) | MUST (the "shall" cases) | done; third-party next hops on a shared subnet (MAY) are not used | rib/export.rs `export` | rib tests `export_to_external_peer_prepends_and_rewrites`, `ipv6_next_hop_self_and_v4_over_v6_session`, interop `routes_are_relayed_withdrawn_and_refreshed` |
 | 5.1.3 | Never use the peer's own address or an address of the sending speaker's peer as `NEXT_HOP` (MUST NOT) | MUST | done (next-hop-self only) | rib/export.rs `export` | rib tests `export_to_external_peer_prepends_and_rewrites` |
-| 5.1.4 | MED received from a neighboring AS not propagated to other neighboring ASes; passed on to internal peers | MUST / SHOULD | done | rib/export.rs `export` | rib tests `export_to_external_peer_prepends_and_rewrites`, `export_to_internal_peer_keeps_attributes_and_sets_local_pref` |
+| 5.1.4 | A MED received from a neighboring AS not propagated to other neighboring ASes; passed on to internal peers. One that export policy set is sent to either | MUST / SHOULD | done (`PathAttrs::policy_med` marks a MED of export policy; no other goes to an external peer) | rib/export.rs `sent_med`, `rewrite`, `same_rewrite` | rib tests `export_to_external_peer_prepends_and_rewrites`, `export_to_internal_peer_keeps_attributes_and_sets_local_pref`, `a_med_goes_to_an_external_peer_only_when_export_policy_set_it`, `a_reload_that_changes_only_the_exported_med_sends_one_update`; interop bird `export_policy_filters_and_sets` |
+| 5.1.4 | A mechanism, by local configuration, to remove the MED from a route, before the degree of preference and route selection | MUST | done (`set med none` in an import policy) | config/lower.rs `med`, policy/lib.rs `SetAction::Med` | config golden `full.conf`, policy tests `set_actions_modify_a_copy`, rib tests `a_med_removed_on_import_takes_no_part_in_route_selection` |
 | 5.1.5 | `LOCAL_PREF` included to internal peers, never to external peers | MUST | done | rib/export.rs `export` | rib tests `export_to_internal_peer_keeps_attributes_and_sets_local_pref` |
 | 5.1.5 | Ignore `LOCAL_PREF` from an external peer | MUST | done | wire/update.rs `decode_one` | update.rs `local_pref_depends_on_the_peer_kind` |
 | 5.1.6 | `ATOMIC_AGGREGATE` is passed on; no de-aggregation | MUST | done (no aggregation is performed) | rib/attrs.rs `to_attributes` | rib tests `attributes_round_trip_through_an_update` |
@@ -215,6 +216,18 @@ is `done`.
 | 6 | Malformed `AS4_PATH` / `AS4_AGGREGATOR` → attribute discard | MUST | done | wire/update.rs `decode_as4_path` | update.rs |
 | 6 | `AS4_*` between NEW speakers: discard and continue, log | MUST / SHOULD | done (reported as `FromNewSpeaker` for the log) | wire/update.rs `decode_one` | update.rs `as4_path_is_generated_for_old_peers_and_merged_on_receipt` |
 | 6 | Confederation segments in a received `AS4_PATH` are discarded | MUST | done | wire/update.rs `decode_as4_path` | as_path.rs `counting_and_predicates` |
+| 9 | AS 23456 is reserved as `AS_TRANS`, so it is no speaker's own | info | done (`local-as` and `remote-as` refuse it) | config/lower.rs `speaker_asn` | config golden `value-errors.conf` |
+
+## RFC 5065 — Autonomous System Confederations (what a speaker outside one must do)
+
+bgpfc is in no confederation and has no configuration for one, so every
+neighbor is outside its own.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 5 | An `AS_PATH` with `AS_CONFED_SEQUENCE` or `AS_CONFED_SET` from a neighbor outside the confederation is malformed | SHALL | done (treat-as-withdraw, RFC 7606 §7.2) | wire/update.rs `decode_as_path` | update.rs `as_path_rules` |
+| 5 | Never send those segments to a neighbor outside the confederation | MUST | done (none is accepted, and none is made) | wire/update.rs `decode_as_path` | rib tests `a_path_with_confederation_segments_enters_no_table` |
+| 5.3 | Confederation segments do not count in the length of the path | MUST | done in the codec; no route with one is kept | wire/as_path.rs `path_length` | as_path.rs `counting_and_predicates` |
 
 ## RFC 4760 — Multiprotocol Extensions
 
@@ -318,6 +331,7 @@ initial update of a session is no route refresh and has no brackets.
 | 5.2 | No reachable NLRI plus attributes other than `MP_UNREACH_NLRI` and a non-discard error → session reset | MUST | done (AFI/SAFI disable is such an error; any attribute other than `MP_UNREACH_NLRI` counts, one withdrawn, discarded or unparseable too; an `MP_REACH_NLRI` too broken to decode still encodes reachable NLRI) | wire/update.rs `decode` | update.rs `no_reachable_nlri_escalates_withdraw_to_reset`, `an_incorrect_mp_unreach_among_other_attributes_resets` |
 | 5.3 | NLRI syntax: length over the family size, or overrun | SHALL | done | wire/prefix.rs `decode_prefixes` | prefix.rs `field_decoding_and_syntax_errors` |
 | 5.3 | MP attribute incorrect: bad NLRI, inconsistent flags, `MP_UNREACH` < 3 or `MP_REACH` < 5 | SHALL | done | wire/mp.rs, wire/update.rs `decode_one` | mp.rs `reach_errors`, update.rs `mp_attribute_errors_disable_the_family` |
+| 6 | Log an error with the NLRI involved and the entire malformed UPDATE | must (lower case) | done (one line at once, then at most one a minute for each neighbor with the count of the others; the last message is always in `show neighbor`) | bgpfcd/malformed.rs `Malformed`, bgpfcd/control.rs `malformed_lines` | bgpfcd/malformed.rs `the_strongest_approach_and_every_error_are_told`, `a_flood_gets_one_line_a_minute_and_is_counted`, bgpfcd/peer.rs `a_malformed_update_is_kept_with_its_routes_and_octets`, crates/bgpfcd/tests/malformed.rs `the_log_and_show_neighbor_have_the_routes_and_the_whole_message` |
 | 7.1 | ORIGIN: length 1 and defined value, else treat-as-withdraw | SHALL | done | wire/update.rs | update.rs `bad_origin_is_treat_as_withdraw` |
 | 7.2 | `AS_PATH`: unknown segment type, overrun, underrun, zero length → treat-as-withdraw | SHALL | done | wire/as_path.rs `decode` | as_path.rs `malformations_per_rfc7606` |
 | 7.2 | Leftmost-AS check failure → treat-as-withdraw (reset if configured) | SHOULD / MAY | done (treat-as-withdraw; no reset option) | rib/lib.rs `Rib::update` | rib tests `leftmost_as_must_be_the_external_peer` |
@@ -550,7 +564,6 @@ are marked NOTE(interop) in the rows of RFC 4724 §4, RFC 8538 §4 and RFC 8538
 | 8538 §6 | A Hard Reset reported to management MUST be reported as Cease and Hard Reset; the data SHOULD be reported | MUST | done (the log and `bgpfcctl` name it `Cease/Hard Reset` with the NOTIFICATION inside) | wire/notification.rs `Display` | notification.rs `hard_reset_encapsulates_another_notification` |
 | 8538 §9 | The stale timer is mandatory, against repeated resets | MUST | done | rib/restart.rs `resume_stale` | rib restart `repeated_resets_do_not_restart_the_stale_timer` |
 
-## RFC 6811 / 6483 / 9319 — BGP prefix origin validation
 ## RFC 6811 / 8481 / 6483 / 9319 — BGP prefix origin validation
 
 Every route the Adj-RIBs-In hold is validated on arrival and again when the

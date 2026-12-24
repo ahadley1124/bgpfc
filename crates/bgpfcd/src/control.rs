@@ -46,6 +46,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 
 use crate::coordinator::PeerTable;
+use crate::malformed::MalformedReport;
 use crate::messages::{
     FibMsg, FibReport, NextHopsReport, PAGE, PeerInput, PeerReport, RestartReport, RibMsg,
     RibQuery, RibReply, RouteReport, RpkiReport, SidecarReport, TransitionsReport,
@@ -1312,6 +1313,47 @@ fn send_limits(
         .unwrap_or_default()
 }
 
+/// The `malformed` member of a neighbor (`docs/control.md`, "Malformed
+/// UPDATEs").
+fn write_malformed(j: &mut Json, m: &MalformedReport) {
+    j.key("malformed")
+        .begin_object()
+        .field_num("count", m.count);
+    j.key("last");
+    if let Some((u, ago)) = &m.last {
+        j.begin_object()
+            .field_num("seconds_ago", ago.as_secs())
+            .field_display("action", u.approach)
+            .field_str("error", &u.error);
+        j.key("nlri").begin_array();
+        for p in &u.nlri {
+            j.display(p);
+        }
+        j.end_array().field_str("update", &u.hex()).end_object();
+    } else {
+        j.null();
+    }
+    j.end_object();
+}
+
+/// The same for `show neighbor`: nothing while no UPDATE was malformed.
+fn malformed_lines(m: &MalformedReport) -> Vec<String> {
+    let Some((u, ago)) = &m.last else {
+        return Vec::new();
+    };
+    vec![
+        format!(
+            "  malformed updates {}, the last {}s ago: {} ({})",
+            m.count,
+            ago.as_secs(),
+            u.approach,
+            u.error
+        ),
+        format!("    nlri {}", u.nlri_text()),
+        format!("    update {}", u.hex()),
+    ]
+}
+
 fn write_neighbor(
     j: &mut Json,
     r: &PeerReport,
@@ -1334,8 +1376,9 @@ fn write_neighbor(
         .field_bool("admin_down", r.admin_down)
         .field_bool("restart_limit_reached", r.restart_limit_reached)
         .field_num("updates_in", r.updates_in)
-        .field_num("updates_out", r.updates_out)
-        .field_num("received", num(all.received))
+        .field_num("updates_out", r.updates_out);
+    write_malformed(j, &r.malformed);
+    j.field_num("received", num(all.received))
         .field_num("held", num(all.held))
         .field_num("advertised", num(all.advertised));
     j.key("prefixes").begin_array();
@@ -1749,6 +1792,7 @@ fn render_neighbor(
             limit.map_or(String::new(), |l| format!(" maximum-prefix {l}"))
         ));
     }
+    lines.extend(malformed_lines(&r.malformed));
     if r.admin_down {
         lines.push("  administratively down".to_owned());
     }
@@ -2544,6 +2588,7 @@ mod tests {
             last_error: None,
             session: Some(session.clone()),
             updates_in: 0,
+            malformed: crate::malformed::MalformedReport::default(),
             updates_out: 0,
             admin_down: false,
             restart_limit_reached: false,
@@ -2665,6 +2710,7 @@ mod tests {
             since: Duration::from_secs(5),
             session: Some(session),
             updates_in: 0,
+            malformed: crate::malformed::MalformedReport::default(),
             updates_out: 0,
             admin_down: false,
             restart_limit_reached: false,
@@ -2794,6 +2840,7 @@ mod tests {
                 peer_capabilities: Vec::new(),
             }),
             updates_in: 7,
+            malformed: crate::malformed::MalformedReport::default(),
             updates_out: 1,
             admin_down: false,
             restart_limit_reached: false,
@@ -2837,6 +2884,7 @@ mod tests {
             last_error: None,
             session: None,
             updates_in: 0,
+            malformed: crate::malformed::MalformedReport::default(),
             updates_out: 0,
             admin_down: false,
             restart_limit_reached: false,
@@ -2910,6 +2958,7 @@ mod tests {
             last_error: None,
             session: None,
             updates_in: 0,
+            malformed: crate::malformed::MalformedReport::default(),
             updates_out: 0,
             admin_down: false,
             restart_limit_reached: false,
@@ -2951,6 +3000,7 @@ mod tests {
             last_error: None,
             session: None,
             updates_in: 0,
+            malformed: crate::malformed::MalformedReport::default(),
             updates_out: 0,
             admin_down: false,
             restart_limit_reached: false,
@@ -3273,6 +3323,7 @@ mod tests {
                 med,
                 local_pref,
                 atomic_aggregate: false,
+                policy_med: false,
                 aggregator: None,
                 communities: vec![Community(0xFBFF_0064)].into(),
                 ext_communities: Box::default(),
@@ -3318,6 +3369,7 @@ mod tests {
                 peer_capabilities: Vec::new(),
             }),
             updates_in: 0,
+            malformed: crate::malformed::MalformedReport::default(),
             updates_out: 0,
             admin_down: false,
             restart_limit_reached: false,
@@ -3463,6 +3515,7 @@ mod tests {
             since: Duration::from_secs(5),
             session: Some(session.clone()),
             updates_in: 0,
+            malformed: crate::malformed::MalformedReport::default(),
             updates_out: 0,
             admin_down: false,
             restart_limit_reached: false,
@@ -3553,6 +3606,7 @@ mod tests {
             since: Duration::from_secs(5),
             session: Some(session),
             updates_in: 0,
+            malformed: crate::malformed::MalformedReport::default(),
             updates_out: 0,
             admin_down: false,
             restart_limit_reached: false,
@@ -3614,6 +3668,7 @@ mod tests {
             since: Duration::from_secs(5),
             session: None,
             updates_in: 0,
+            malformed: crate::malformed::MalformedReport::default(),
             updates_out: 0,
             admin_down: false,
             restart_limit_reached: false,
@@ -3926,6 +3981,7 @@ mod tests {
             last_error: None,
             session: None,
             updates_in: 0,
+            malformed: crate::malformed::MalformedReport::default(),
             updates_out: 0,
             admin_down: false,
             restart_limit_reached: false,

@@ -70,9 +70,8 @@ fn segment_type(confed: bool) -> impl Strategy<Value = SegmentType> {
     }
 }
 
-/// `confed`: allow confederation segments. A two-octet session cannot round
-/// trip them next to non-mappable ASNs (RFC 6793 §4.2.2 strips them from
-/// `AS4_PATH`), so the two-octet properties generate paths without them.
+/// `confed`: allow confederation segments, which the attribute's codec
+/// round-trips and an UPDATE may not carry (RFC 5065 §5).
 fn as_path(confed: bool) -> impl Strategy<Value = AsPath> {
     vec(
         (segment_type(confed), vec(asn(), 1..=6))
@@ -339,7 +338,9 @@ fn optional_attributes() -> impl Strategy<Value = Vec<PathAttribute>> {
         })
 }
 
-fn update_message(confed: bool) -> impl Strategy<Value = UpdateMessage> {
+/// Paths have no confederation segments: a neighbor's UPDATE with one is
+/// malformed (RFC 5065 §5).
+fn update_message() -> impl Strategy<Value = UpdateMessage> {
     (
         vec(prefix_v4(), 0..=5),
         vec(prefix_v4(), 0..=5),
@@ -350,7 +351,7 @@ fn update_message(confed: bool) -> impl Strategy<Value = UpdateMessage> {
             Just(Origin::Egp),
             Just(Origin::Incomplete)
         ],
-        as_path(confed),
+        as_path(false),
         host_v4(),
         optional_attributes(),
     )
@@ -804,7 +805,7 @@ proptest! {
     }
 
     #[test]
-    fn ipv6_next_hop_for_ipv4_only_when_negotiated(m in update_message(true)) {
+    fn ipv6_next_hop_for_ipv4_only_when_negotiated(m in update_message()) {
         // RFC 8950 §4 on send, RFC 7606 §7.11 on receipt: without the
         // capability an IPv4 MP_REACH_NLRI with an IPv6 next hop is
         // neither encoded nor accepted, and IPv4 unicast is disabled (RFC
@@ -848,7 +849,7 @@ proptest! {
     }
 
     #[test]
-    fn update_round_trip_four_octet(m in update_message(true)) {
+    fn update_round_trip_four_octet(m in update_message()) {
         let wire = m.encode(&ENC4).unwrap();
         let d = UpdateMessage::decode(&wire, &IBGP4).unwrap();
         prop_assert_eq!(&d.treated_as_withdraw, &None);
@@ -864,7 +865,7 @@ proptest! {
 
     #[test]
     fn update_with_path_ids_round_trip(
-        m in update_message(true),
+        m in update_message(),
         on in add_path_families(),
         pool in vec(any::<u32>(), 1..8),
     ) {
@@ -902,7 +903,7 @@ proptest! {
 
     #[test]
     fn a_family_with_add_path_needs_an_identifier_for_each_prefix(
-        m in update_message(true),
+        m in update_message(),
         pool in vec(any::<u32>(), 1..8),
     ) {
         // RFC 7911 §5: "the speaker MUST generate a route update for the
@@ -933,7 +934,7 @@ proptest! {
 
     #[test]
     fn a_route_treated_as_withdrawn_is_withdrawn_by_its_path_identifier(
-        m in update_message(true),
+        m in update_message(),
         on in add_path_families(),
         pool in vec(any::<u32>(), 1..8),
         bad in non_host_v4(),
@@ -974,7 +975,7 @@ proptest! {
     }
 
     #[test]
-    fn update_round_trip_two_octet(m in update_message(false)) {
+    fn update_round_trip_two_octet(m in update_message()) {
         // RFC 6793 §4.2.2 / §4.2.3: AS4_PATH and AS4_AGGREGATOR carry the
         // four-octet information across a two-octet session and are merged
         // back on receipt, so the decoded message equals the original.
@@ -987,7 +988,7 @@ proptest! {
     }
 
     #[test]
-    fn update_attributes_are_in_type_order(m in update_message(true)) {
+    fn update_attributes_are_in_type_order(m in update_message()) {
         let wire = m.encode(&ENC4).unwrap();
         let w = withdrawn_len(&wire);
         let attrs_len = usize::from(u16::from_be_bytes([wire[2 + w], wire[3 + w]]));
@@ -1005,7 +1006,7 @@ proptest! {
     }
 
     #[test]
-    fn a_next_hop_that_is_no_host_withdraws_the_routes(m in update_message(true), bad in non_host_v4()) {
+    fn a_next_hop_that_is_no_host_withdraws_the_routes(m in update_message(), bad in non_host_v4()) {
         // RFC 4271 §6.3 with RFC 7606 §3 e): treat-as-withdraw, but only
         // when NEXT_HOP serves routes in the NLRI field (RFC 4760 §3).
         let mut m = m;
@@ -1030,7 +1031,7 @@ proptest! {
 
     #[test]
     fn only_to_customer_is_four_octets_or_the_routes_are_withdrawn(
-        m in update_message(true),
+        m in update_message(),
         value in vec(any::<u8>(), 0..=9),
     ) {
         // RFC 9234 §5: an OTC attribute of any length other than 4 is
@@ -1085,7 +1086,7 @@ proptest! {
 
     #[test]
     fn an_mp_reach_next_hop_that_is_no_host_withdraws_the_routes(
-        (m, bad) in update_message(true)
+        (m, bad) in update_message()
             .prop_filter("an MP_REACH_NLRI", |m| m.mp_reach.is_some())
             .prop_flat_map(|m| {
                 let nh = m.mp_reach.as_ref().map(|r| r.next_hop);
@@ -1162,7 +1163,7 @@ proptest! {
 
     #[test]
     fn corrupted_updates_never_panic(
-        m in update_message(true),
+        m in update_message(),
         flips in vec((any::<usize>(), any::<u8>()), 1..=4),
         truncate in any::<Option<usize>>(),
     ) {

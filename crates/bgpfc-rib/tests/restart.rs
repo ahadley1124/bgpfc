@@ -93,6 +93,7 @@ fn announce(last: u8, prefixes: &BTreeMap<u8, u8>) -> Vec<DecodedUpdate> {
                 med: None,
                 local_pref: None,
                 atomic_aggregate: false,
+                policy_med: false,
                 aggregator: None,
                 communities: Box::default(),
                 ext_communities: Box::default(),

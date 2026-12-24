@@ -118,7 +118,7 @@ match        = "prefix" prefix-entry
              | "rpki" rov-state ;
 rov-state    = "valid" | "invalid" | "not-found" | "disabled" ;
 set          = "local-pref" u32
-             | "med" u32
+             | "med" ( u32 | "none" )
              | "community" op community { community }
              | "ext-community" op ext-community { ext-community }
              | "large-community" op large-community { large-community }
@@ -237,7 +237,15 @@ session rewriting of RFC 4271 §5.1 (our AS is prepended after a policy's
 `as-path prepend`; the next hop of a route to an external peer is our
 address on the session, see `extended-next-hop` below for IPv4 routes on an
 IPv6 session). `next-hop self` is therefore only meaningful in export
-policies towards internal peers. A policy cannot advertise a route to the
+policies towards internal peers. `set med N` in an export policy is sent to
+internal and external peers alike; a MED that was received, or that an
+import policy set, goes to internal peers only (RFC 4271 §5.1.4: a received
+MED "MUST NOT be propagated to other neighboring ASes"). `set med none`
+removes the MED. In an import policy that comes before the decision process,
+as §5.1.4 asks, and is the form to prefer: every router of the AS then
+compares the route alike, while a MED taken off on export to an internal
+peer leaves that peer to compare the route as one with MED 0 (§9.1.2.2 c).
+A policy cannot advertise a route to the
 peer it came from, nor an internal route to another internal peer.
 
 **AS-path regular expressions.** The pattern is matched against the
@@ -1388,7 +1396,11 @@ caches by address, or use a resolver the namespace reaches.
 
 **Validation.** After parsing, these checks run and every failure is
 reported with the position of the item at fault: every `prefix-list` and
-`policy` reference resolves; no neighbor is defined twice; every neighbor
+`policy` reference resolves; no neighbor is defined twice; a neighbor's
+address is one a TCP session can go to, so not unspecified, multicast, the
+IPv4 broadcast address or IPv6 link-local (there is no way yet to name the
+interface it is on); `local-as` and `remote-as` are not 23456, `AS_TRANS`
+(RFC 6793 §9); every neighbor
 has `remote-as`, `import` and `export`; no neighbor's `export` policy has
 `set rpki`; the HTTP listen address is a loopback address; `netns` is a
 name or an absolute path (above); timer
@@ -1398,7 +1410,8 @@ constraints above; `extended-next-hop` only with `ipv4-unicast` in
 only with a `role`; `restart-time` and `stale-time` only with
 `graceful-restart yes`; `refresh-stale-time` not with
 `enhanced-refresh no`; `multihop` from 1 to 255; a `local-address` of the neighbor's family that is not
-unspecified, multicast, the neighbor's own address or IPv6 link-local; an `rpki`
+unspecified, multicast, the neighbor's own address or IPv6 link-local, and
+that is loopback if the neighbor's address is; an `rpki`
 block has a `mode`, at least one `cache` with `mode external`, no cache
 twice, `connect-timeout` ≤ `response-timeout` ≤ `reply-timeout`,
 `max-vrps` at least 1, a `backoff` MAX no lower than its MIN, no `cache`
@@ -1410,6 +1423,15 @@ CAP no lower than INITIAL, `stable-after` in 1–86400, `stop-timeout` in
 `global-args` and `server-args`. With `mode sidecar`, bgpfcd adds the
 checks of Routinator's settings described under **The Routinator
 sidecar**.
+
+Some things are allowed and probably not meant. Each gives a warning with
+its position and stops nothing: `bgpfcd --check` prints `FILE:LINE:COL
+warning: ...`, and bgpfcd logs `msg="configuration" line=... warning=...` at
+the start and at each reload. They are a neighbor whose address is our
+`router-id` or the `local-address` of a session, so probably this router
+itself, and a `local-as` or `remote-as` of 65535 or 4294967295, the last AS
+number of each range, which "MUST NOT be advertised to the global Internet"
+(RFC 7300 §4, §5).
 
 **Reload.** On `SIGHUP` or `bgpfcctl reload` the file is parsed again. If
 it fails, the running configuration stays and the errors are logged.

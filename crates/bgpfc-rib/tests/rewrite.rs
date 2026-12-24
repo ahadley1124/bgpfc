@@ -79,7 +79,12 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
             .collect::<Box<[_]>>()
     });
     (
-        (0u8..2, as_path(), next_hop, proptest::option::of(0u32..2)),
+        (
+            0u8..2,
+            as_path(),
+            next_hop,
+            (proptest::option::of(0u32..2), any::<bool>()),
+        ),
         (
             proptest::option::of(prop_oneof![Just(100u32), Just(200)]),
             any::<bool>(),
@@ -100,7 +105,7 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
     )
         .prop_map(
             |(
-                (origin, as_path, next_hop, med),
+                (origin, as_path, next_hop, (med, policy_med)),
                 (local_pref, atomic, aggregator),
                 (c, e, l, u, otc),
             )| {
@@ -111,6 +116,7 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
                     med,
                     local_pref,
                     atomic_aggregate: atomic,
+                    policy_med,
                     aggregator,
                     communities: c,
                     ext_communities: e,
@@ -202,6 +208,7 @@ fn mix(a: &PathAttrs, b: &PathAttrs, mask: u16) -> PathAttrs {
     }
     if take(3) {
         m.med = b.med;
+        m.policy_med = b.policy_med;
     }
     if take(4) {
         m.local_pref = b.local_pref;
