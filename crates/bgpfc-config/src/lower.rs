@@ -1113,6 +1113,17 @@ impl Lowerer {
         }
     }
 
+    /// A MED to set, or `none` to remove it: RFC 4271 §5.1.4, "a mechanism
+    /// (based on local configuration) that allows the `MULTI_EXIT_DISC`
+    /// attribute to be removed from a route".
+    fn med(&mut self, a: &Arg) -> Option<SetAction> {
+        if a.value == "none" {
+            return Some(SetAction::Med(None));
+        }
+        self.parse(a, "a number or `none`")
+            .map(|v| SetAction::Med(Some(v)))
+    }
+
     fn values<T: FromStr>(&mut self, kind: &Arg, args: &[Arg], what: &str) -> Option<Vec<T>> {
         if args.is_empty() {
             self.err(
@@ -1152,7 +1163,7 @@ impl Lowerer {
             }
             "med" => {
                 let a = one(self)?;
-                self.parse(a, "a number").map(SetAction::Med)
+                self.med(a)
             }
             "community" | "ext-community" | "large-community" => {
                 let Some(op) = rest.first() else {

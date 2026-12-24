@@ -3273,6 +3273,7 @@ mod tests {
                 med,
                 local_pref,
                 atomic_aggregate: false,
+                policy_med: false,
                 aggregator: None,
                 communities: vec![Community(0xFBFF_0064)].into(),
                 ext_communities: Box::default(),

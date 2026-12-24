@@ -786,8 +786,9 @@ pub enum CommunityOp {
 pub enum SetAction {
     /// `set local-pref N`.
     LocalPref(u32),
-    /// `set med N`.
-    Med(u32),
+    /// `set med N`, or `None` for `set med none`, which removes the attribute
+    /// (RFC 4271 §5.1.4).
+    Med(Option<u32>),
     /// `set community add|remove|replace C...`.
     Community(CommunityOp, Vec<Community>),
     /// `set ext-community add|remove|replace C...`.

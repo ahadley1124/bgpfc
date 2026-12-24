@@ -147,6 +147,9 @@ pub fn rewrite(
     to: &PeerInfo,
 ) -> PathAttrs {
     let mut out = attrs.clone();
+    // The mark has done its work once `sent_med` has read it: whose MED it
+    // was is no part of what is sent.
+    out.policy_med = false;
     match to.kind {
         PeerKind::External => {
             // RFC 4271 §5.1.2 c): prepend our AS. RFC 9774 §5: as a
@@ -177,8 +180,10 @@ pub fn rewrite(
                 _ => attrs.next_hop,
             };
             // RFC 4271 §5.1.4: a MED received from a neighboring AS is not
-            // propagated to other neighboring ASes.
-            out.med = None;
+            // propagated to other neighboring ASes. One export policy set
+            // is no received one, and is what the attribute is for: "to
+            // discriminate among multiple exit or entry points".
+            out.med = sent_med(attrs);
             // RFC 4271 §5.1.5: LOCAL_PREF is never sent to external peers.
             out.local_pref = None;
             // RFC 4360 §6: non-transitive extended communities stay in
@@ -217,6 +222,12 @@ pub fn rewrite(
     out
 }
 
+/// The MED an external peer is sent: the one export policy set, never a
+/// received one (RFC 4271 §5.1.4).
+fn sent_med(attrs: &PathAttrs) -> Option<u32> {
+    attrs.med.filter(|_| attrs.policy_med)
+}
+
 /// `next_hop` without its link-local address, if any (RFC 2545 §3).
 fn global_only(next_hop: NextHop) -> NextHop {
     match next_hop {
@@ -253,10 +264,11 @@ pub fn same_rewrite(
     kept && match to.kind {
         PeerKind::External => {
             let transitive = |x: &&ExtendedCommunity| x.is_transitive();
-            a.ext_communities
-                .iter()
-                .filter(transitive)
-                .eq(b.ext_communities.iter().filter(transitive))
+            sent_med(a) == sent_med(b)
+                && a.ext_communities
+                    .iter()
+                    .filter(transitive)
+                    .eq(b.ext_communities.iter().filter(transitive))
         }
         PeerKind::Internal => {
             a.med == b.med

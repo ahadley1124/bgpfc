@@ -346,7 +346,7 @@ fn export_policy_filters_and_sets() {
                         term rest { match as-path \"^65001$\"; set local-pref 150; action accept; }
                     }
                     policy OUT {
-                        term tag { set community add 65000:42; set as-path prepend 65000; action accept; }
+                        term tag { set med 7; set community add 65000:42; set as-path prepend 65000; action accept; }
                     }"
             .to_owned(),
             args: Vec::new(),
@@ -385,6 +385,8 @@ fn export_policy_filters_and_sets() {
         "{routes}"
     );
     assert!(routes.contains("(65000,42)"), "{routes}");
+    // RFC 4271 §5.1.4: a MED of our own policy reaches another AS.
+    assert!(routes.contains("BGP.med: 7"), "{routes}");
 }
 
 /// Install mode: relayed routes land in the kernel table of bgpfcd's

@@ -167,7 +167,9 @@ Config {
                             200,
                         ),
                         Med(
-                            10,
+                            Some(
+                                10,
+                            ),
                         ),
                         Community(
                             Add,
@@ -212,7 +214,11 @@ Config {
                     },
                     name: "b",
                     matches: [],
-                    sets: [],
+                    sets: [
+                        Med(
+                            None,
+                        ),
+                    ],
                     action: Accept,
                 },
             ],

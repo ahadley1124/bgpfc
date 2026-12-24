@@ -91,6 +91,7 @@ pub(crate) fn attrs(path: &[u32], next_hop: &str) -> PathAttrs {
         med: None,
         local_pref: None,
         atomic_aggregate: false,
+        policy_med: false,
         aggregator: None,
         communities: Box::default(),
         ext_communities: Box::default(),
@@ -1805,6 +1806,188 @@ fn reexport_sends_only_the_difference() {
     assert!(rib.peer(ip("10.9.9.9")).is_none());
     let out = outputs(|o| rib.set_policies(Box::new(DropOdd), &[ip("10.9.9.9")], now(), o));
     assert_eq!(out.len(), 0);
+}
+
+// --- RFC 4271 §5.1.4 MULTI_EXIT_DISC ---------------------------------------
+
+/// What a policy does to the MED.
+#[derive(Clone, Copy)]
+enum Med {
+    Keep,
+    /// `set med none`.
+    Remove,
+    Set(u32),
+}
+
+impl Med {
+    fn apply(self, a: &PathAttrs) -> crate::Verdict {
+        let med = match self {
+            Med::Keep => return crate::Verdict::Accept,
+            Med::Remove => None,
+            Med::Set(v) => Some(v),
+        };
+        let mut m = a.clone();
+        m.med = med;
+        m.policy_med = med.is_some();
+        crate::Verdict::Modified(m)
+    }
+}
+
+/// Policies that change nothing but the MED.
+struct SetMed {
+    import: Med,
+    export: Med,
+}
+
+impl crate::Policies for SetMed {
+    fn import(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        a: &PathAttrs,
+        _: RovState,
+    ) -> crate::Imported {
+        self.import.apply(a).into()
+    }
+
+    fn export(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        a: &PathAttrs,
+        _: RovState,
+    ) -> crate::Verdict {
+        self.export.apply(a)
+    }
+}
+
+/// The MED in each UPDATE sent to `to`.
+fn meds_sent(out: &[Output], to: &PeerInfo) -> Vec<Option<u32>> {
+    let sent = sends(out, to.addr);
+    sent.iter()
+        .flat_map(|m| decode_sent(m, to))
+        .filter(|m| !m.nlri.is_empty())
+        .map(|m| {
+            m.attributes.iter().find_map(|a| match a {
+                bgpfc_wire::attribute::PathAttribute::MultiExitDisc(v) => Some(*v),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn a_med_goes_to_an_external_peer_only_when_export_policy_set_it() {
+    let from = peer("10.0.0.1", 65_001, 1);
+    let ext = peer("10.0.0.2", 65_002, 2);
+    let int = peer("10.0.0.3", 65_000, 3);
+    let mut received = attrs(&[65_001], "10.0.0.1");
+    received.med = Some(5);
+    let set = |import, export| SetMed { import, export };
+    for (policies, external, internal) in [
+        (set(Med::Keep, Med::Keep), None, Some(5)),
+        (set(Med::Keep, Med::Set(7)), Some(7), Some(7)),
+        // The same value as received, set by policy, is policy's.
+        (set(Med::Keep, Med::Set(5)), Some(5), Some(5)),
+        (set(Med::Keep, Med::Remove), None, None),
+        // Import policy's MED is for our own AS.
+        (set(Med::Set(9), Med::Keep), None, Some(9)),
+        (set(Med::Remove, Med::Keep), None, None),
+    ] {
+        let mut rib = Rib::with_policies(LOCAL_AS, Box::new(policies));
+        for p in [&from, &ext, &int] {
+            outputs(|o| rib.peer_up(p.clone(), now(), o));
+        }
+        let out = outputs(|o| {
+            rib.update(from.addr, &announce(&["192.0.2.0/24"], &received), now(), o);
+        });
+        assert_eq!(meds_sent(&out, &ext), [external]);
+        assert_eq!(meds_sent(&out, &int), [internal]);
+    }
+}
+
+#[test]
+fn a_reload_that_changes_only_the_exported_med_sends_one_update() {
+    let from = peer("10.0.0.1", 65_001, 1);
+    let ext = peer("10.0.0.2", 65_002, 2);
+    let mut rib = Rib::new(LOCAL_AS);
+    outputs(|o| rib.peer_up(from.clone(), now(), o));
+    outputs(|o| rib.peer_up(ext.clone(), now(), o));
+    let mut received = attrs(&[65_001], "10.0.0.1");
+    received.med = Some(7);
+    outputs(|o| rib.update(from.addr, &announce(&["192.0.2.0/24"], &received), now(), o));
+    let mut reload = |export| {
+        let policies = SetMed {
+            import: Med::Keep,
+            export,
+        };
+        let out = outputs(|o| rib.set_policies(Box::new(policies), &[ext.addr], now(), o));
+        meds_sent(&out, &ext)
+    };
+    assert_eq!(reload(Med::Set(7)), [Some(7)]);
+    assert_eq!(reload(Med::Set(7)), [], "the same again");
+    assert_eq!(reload(Med::Set(8)), [Some(8)]);
+    assert_eq!(reload(Med::Keep), [None]);
+    assert_eq!(reload(Med::Remove), [], "removing what was not sent");
+}
+
+#[test]
+fn a_med_removed_on_import_takes_no_part_in_route_selection() {
+    let (one, two) = (peer("10.0.0.1", 65_001, 1), peer("10.0.0.2", 65_001, 2));
+    let winner = |import| {
+        let policies = SetMed {
+            import,
+            export: Med::Keep,
+        };
+        let mut rib = Rib::with_policies(LOCAL_AS, Box::new(policies));
+        for (from, med) in [(&one, 50), (&two, 10)] {
+            outputs(|o| rib.peer_up(from.clone(), now(), o));
+            let mut a = attrs(&[65_001], &from.addr.to_string());
+            a.med = Some(med);
+            outputs(|o| rib.update(from.addr, &announce(&["192.0.2.0/24"], &a), now(), o));
+        }
+        rib.loc_rib(V4).next().unwrap().1.peer
+    };
+    assert_eq!(winner(Med::Keep), two.addr, "the lower MED (§9.1.2.2 c)");
+    assert_eq!(winner(Med::Remove), one.addr, "the lower BGP Identifier");
+}
+
+/// RFC 5065 §5: "MUST NOT transmit updates containing `AS_CONFED_SET` or
+/// `AS_CONFED_SEQUENCE`": none enters, so none leaves.
+#[test]
+fn a_path_with_confederation_segments_enters_no_table() {
+    use bgpfc_wire::as_path::{AsPathSegment, SegmentType};
+    let from = peer("10.0.0.1", 65_001, 1);
+    let ext = peer("10.0.0.2", 65_002, 2);
+    let mut rib = Rib::new(LOCAL_AS);
+    outputs(|o| rib.peer_up(from.clone(), now(), o));
+    outputs(|o| rib.peer_up(ext.clone(), now(), o));
+    let mut a = attrs(&[65_001], "10.0.0.1");
+    a.as_path = AsPath::from_segments(&[AsPathSegment {
+        kind: SegmentType::ConfedSequence,
+        asns: vec![Asn(65_001)],
+    }]);
+    let wire = announce(&["192.0.2.0/24"], &a)
+        .message
+        .encode(&bgpfc_wire::update::EncodeContext {
+            four_octet_as: true,
+            extended_next_hop: false,
+            add_path: bgpfc_wire::update::AddPathFamilies::NONE,
+        })
+        .unwrap();
+    let ctx = DecodeContext {
+        four_octet_as: true,
+        peer: PeerKind::External,
+        allow_as_set: true,
+        extended_next_hop: false,
+        add_path: bgpfc_wire::update::AddPathFamilies::NONE,
+    };
+    let u = UpdateMessage::decode(&wire, &ctx).unwrap();
+    let out = outputs(|o| rib.update(from.addr, &u, now(), o));
+    assert_eq!(sends(&out, ext.addr).len(), 0);
+    assert!(rib.loc_rib(V4).next().is_none());
 }
 
 // --- RFC 4271 §6.7 prefix limit -------------------------------------------

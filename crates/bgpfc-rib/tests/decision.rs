@@ -111,6 +111,7 @@ fn build(i: usize, d: &Drawn) -> (Neighbor, PathAttrs, RovState) {
         med: d.med,
         local_pref: d.local_pref,
         atomic_aggregate: false,
+        policy_med: false,
         aggregator: None,
         communities: Box::default(),
         ext_communities: Box::default(),

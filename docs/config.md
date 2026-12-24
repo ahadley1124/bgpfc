@@ -118,7 +118,7 @@ match        = "prefix" prefix-entry
              | "rpki" rov-state ;
 rov-state    = "valid" | "invalid" | "not-found" | "disabled" ;
 set          = "local-pref" u32
-             | "med" u32
+             | "med" ( u32 | "none" )
              | "community" op community { community }
              | "ext-community" op ext-community { ext-community }
              | "large-community" op large-community { large-community }
@@ -237,7 +237,15 @@ session rewriting of RFC 4271 §5.1 (our AS is prepended after a policy's
 `as-path prepend`; the next hop of a route to an external peer is our
 address on the session, see `extended-next-hop` below for IPv4 routes on an
 IPv6 session). `next-hop self` is therefore only meaningful in export
-policies towards internal peers. A policy cannot advertise a route to the
+policies towards internal peers. `set med N` in an export policy is sent to
+internal and external peers alike; a MED that was received, or that an
+import policy set, goes to internal peers only (RFC 4271 §5.1.4: a received
+MED "MUST NOT be propagated to other neighboring ASes"). `set med none`
+removes the MED. In an import policy that comes before the decision process,
+as §5.1.4 asks, and is the form to prefer: every router of the AS then
+compares the route alike, while a MED taken off on export to an internal
+peer leaves that peer to compare the route as one with MED 0 (§9.1.2.2 c).
+A policy cannot advertise a route to the
 peer it came from, nor an internal route to another internal peer.
 
 **AS-path regular expressions.** The pattern is matched against the

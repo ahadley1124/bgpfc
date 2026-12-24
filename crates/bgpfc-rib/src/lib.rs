@@ -3171,6 +3171,8 @@ fn judge(
             // RFC 9234 §5: the ingress procedure has run, and no policy may
             // undo it or change the attribute (see `exported`).
             a.otc = attrs.otc;
+            // The mark of a MED export policy set (RFC 4271 §5.1.4).
+            a.policy_med = false;
             interner.intern(a)
         }
         Verdict::Reject => {

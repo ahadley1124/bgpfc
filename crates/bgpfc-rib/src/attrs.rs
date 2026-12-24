@@ -45,6 +45,12 @@ pub struct PathAttrs {
     pub next_hop: NextHop,
     /// `MULTI_EXIT_DISC`.
     pub med: Option<u32>,
+    /// Whether export policy set `med` for the session the set is sent on.
+    /// RFC 4271 §5.1.4 bars a *received* MED from other neighboring ASes,
+    /// not one this router's policy chose, so [`rewrite`](crate::export::rewrite)
+    /// sends an external peer a MED only with this mark. No part of what is
+    /// received; import policy never leaves it set.
+    pub policy_med: bool,
     /// `LOCAL_PREF`; present on routes from internal peers (RFC 4271
     /// §5.1.5) and set by policy otherwise.
     pub local_pref: Option<u32>,
@@ -127,6 +133,7 @@ impl PathAttrs {
             med: None,
             local_pref: None,
             atomic_aggregate: false,
+            policy_med: false,
             aggregator: None,
             communities: Box::default(),
             ext_communities: Box::default(),

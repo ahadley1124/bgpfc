@@ -318,7 +318,13 @@ fn apply(set: &SetAction, a: &mut PathAttrs, route: &Route<'_>) {
         // and in its `rov`: it sets no attribute.
         SetAction::Rpki(_) => {}
         SetAction::LocalPref(v) => a.local_pref = Some(*v),
-        SetAction::Med(v) => a.med = Some(*v),
+        SetAction::Med(v) => {
+            a.med = *v;
+            // RFC 4271 §5.1.4: this one is policy's, not a neighboring
+            // AS's, so an external peer may be sent it. (On import the RIB
+            // drops the mark: there it is a preference of this AS.)
+            a.policy_med = v.is_some();
+        }
         SetAction::Community(op, vals) => edit(&mut a.communities, *op, vals),
         SetAction::ExtCommunity(op, vals) => edit(&mut a.ext_communities, *op, vals),
         SetAction::LargeCommunity(op, vals) => edit(&mut a.large_communities, *op, vals),

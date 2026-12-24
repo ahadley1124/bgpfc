@@ -50,14 +50,17 @@ value-errors.conf:17:28: an as-path regex must be a quoted string
       term u { match as-path ^65000$; }
                              ^
 value-errors.conf:18:18: expected `set as-path prepend ASN...`
-      term v { set as-path 65000; set next-hop peer; set local-pref x; action accept; }
+      term v { set as-path 65000; set next-hop peer; set local-pref x; set med nothing; action accept; }
                    ^
 value-errors.conf:18:46: only `set next-hop self` is supported
-      term v { set as-path 65000; set next-hop peer; set local-pref x; action accept; }
+      term v { set as-path 65000; set next-hop peer; set local-pref x; set med nothing; action accept; }
                                                ^
 value-errors.conf:18:67: `x` is not a number
-      term v { set as-path 65000; set next-hop peer; set local-pref x; action accept; }
+      term v { set as-path 65000; set next-hop peer; set local-pref x; set med nothing; action accept; }
                                                                     ^
+value-errors.conf:18:78: `nothing` is not a number or `none`
+      term v { set as-path 65000; set next-hop peer; set local-pref x; set med nothing; action accept; }
+                                                                               ^
 value-errors.conf:19:25: `unknown` is not `valid`, `invalid`, `not-found` or `disabled`
       term w { match rpki unknown; match rpki valid invalid; set rpki disabled; set rpki maybe; action accept; }
                           ^

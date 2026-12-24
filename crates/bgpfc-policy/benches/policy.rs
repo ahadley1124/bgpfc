@@ -35,6 +35,7 @@ fn attrs() -> PathAttrs {
         med: None,
         local_pref: None,
         atomic_aggregate: false,
+        policy_med: false,
         aggregator: None,
         communities: vec![Community::new(3356, 3), Community::new(3356, 22)].into(),
         ext_communities: Box::default(),
