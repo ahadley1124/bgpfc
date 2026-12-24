@@ -46,6 +46,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 
 use crate::coordinator::PeerTable;
+use crate::drain::{Action, Drain, Order};
 use crate::malformed::MalformedReport;
 use crate::messages::{
     FibMsg, FibReport, NextHopsReport, PAGE, PeerInput, PeerReport, RestartReport, RibMsg,
@@ -71,6 +72,8 @@ pub(crate) enum CoordMsg {
     Signal(bgpfc_sys::Signal),
     /// Reload the configuration; the reply is a summary or an error.
     Reload(SyncSender<Result<String, String>>),
+    /// `graceful-shutdown`; the reply says what was done, or why nothing.
+    GracefulShutdown(Order, SyncSender<Result<String, String>>),
     /// Report the `rpki` block and its RTR client.
     Rpki(SyncSender<RpkiReport>),
 }
@@ -134,6 +137,9 @@ pub(crate) enum Command {
         clear: Clear,
         message: Option<String>,
     },
+    /// Drain neighbors and close their sessions, or take that back (RFC
+    /// 8326 §4.2).
+    GracefulShutdown(Order),
     Reload,
     FibMode(Mode),
     /// The profiling report line (`docs/PROFILING.md`); profiling builds
@@ -147,7 +153,10 @@ impl Command {
     pub(crate) const fn is_write(&self) -> bool {
         matches!(
             self,
-            Command::ClearNeighbor { .. } | Command::Reload | Command::FibMode(_)
+            Command::ClearNeighbor { .. }
+                | Command::GracefulShutdown(_)
+                | Command::Reload
+                | Command::FibMode(_)
         )
     }
 
@@ -214,6 +223,9 @@ impl Command {
                     clear,
                     message,
                 })
+            }
+            ["graceful-shutdown", target, rest @ ..] => {
+                parse_shutdown(target, rest).map(Command::GracefulShutdown)
             }
             ["reload"] => Ok(Command::Reload),
             ["fib", "mode", "dry-run"] => Ok(Command::FibMode(Mode::DryRun)),
@@ -298,12 +310,75 @@ impl Command {
                     message,
                 })
             }
+            ("POST", ["v1", "neighbors", a, "graceful-shutdown"]) => http_shutdown(a, r)
+                .map(Command::GracefulShutdown)
+                .map_err(|e| (400, e)),
             ("POST", ["v1", "fib", "mode", "install"]) => Ok(Command::FibMode(Mode::Install)),
             ("POST", ["v1", "fib", "mode", "dry-run"]) => Ok(Command::FibMode(Mode::DryRun)),
             ("GET" | "POST", _) => Err(not_found()),
             _ => Err((405, "only GET and POST".to_owned())),
         }
     }
+}
+
+/// The neighbor `graceful-shutdown` names: `None` for `all`.
+fn parse_target(target: &str) -> Result<Option<IpAddr>, String> {
+    if target == "all" {
+        Ok(None)
+    } else {
+        parse_addr(target).map(Some)
+    }
+}
+
+fn parse_wait(secs: &str) -> Result<Duration, String> {
+    secs.parse::<u32>()
+        .map(|s| Duration::from_secs(s.into()))
+        .map_err(|_| format!("`{secs}` is not a number of seconds"))
+}
+
+/// `graceful-shutdown TARGET cancel`, or `[wait SECONDS] [message TEXT]`.
+fn parse_shutdown(target: &str, options: &[&str]) -> Result<Order, String> {
+    let neighbor = parse_target(target)?;
+    if options == ["cancel"] {
+        return Ok(Order {
+            neighbor,
+            action: Action::Cancel,
+        });
+    }
+    let (wait, rest) = match options {
+        ["wait", secs, rest @ ..] => (parse_wait(secs)?, rest),
+        rest => (crate::drain::DEFAULT_WAIT, rest),
+    };
+    let message = match rest {
+        [] => None,
+        ["message", m] => Some(check_communication(m)?),
+        _ => {
+            return Err(
+                "graceful-shutdown takes `cancel`, or `[wait SECONDS] [message TEXT]`".to_owned(),
+            );
+        }
+    };
+    let action = Action::Begin { wait, message };
+    Ok(Order { neighbor, action })
+}
+
+/// The same from `POST /v1/neighbors/{addr|all}/graceful-shutdown`.
+fn http_shutdown(target: &str, r: &http::Request) -> Result<Order, String> {
+    let neighbor = parse_target(target)?;
+    let action = if matches!(r.param("cancel"), Some("1" | "true" | "yes")) {
+        if r.param("wait").is_some() || r.param("message").is_some() {
+            return Err("cancel takes no wait and no message".to_owned());
+        }
+        Action::Cancel
+    } else {
+        Action::Begin {
+            wait: r
+                .param("wait")
+                .map_or(Ok(crate::drain::DEFAULT_WAIT), parse_wait)?,
+            message: r.param("message").map(check_communication).transpose()?,
+        }
+    };
+    Ok(Order { neighbor, action })
 }
 
 fn parse_addr(a: &str) -> Result<IpAddr, String> {
@@ -400,6 +475,16 @@ fn reply(ctx: &Ctx, cmd: &Command) -> Result<Reply, String> {
             clear,
             message,
         } => clear_neighbor(ctx, *addr, *clear, message.as_deref()),
+        Command::GracefulShutdown(order) => {
+            let (tx, rx) = sync_channel(1);
+            ctx.coord
+                .send(CoordMsg::GracefulShutdown(order.clone(), tx))
+                .map_err(|_| "coordinator gone".to_owned())?;
+            let done = rx
+                .recv_timeout(Duration::from_secs(60))
+                .map_err(|_| "the coordinator did not answer".to_owned())??;
+            Ok(ok_reply(&done))
+        }
         Command::Reload => {
             let (tx, rx) = sync_channel(1);
             ctx.coord
@@ -625,6 +710,16 @@ fn clear_neighbor(
         .get(&addr)
         .cloned()
         .ok_or_else(|| format!("no neighbor {addr}"))?;
+    let (tx, rx) = sync_channel(1);
+    let down = handle.tx.try_send(PeerInput::Report(tx)).is_ok()
+        && rx
+            .recv_timeout(QUERY_TIMEOUT)
+            .is_ok_and(|r| r.drain == Drain::Down);
+    if down {
+        return Err(format!(
+            "neighbor {addr} is shut down: `graceful-shutdown {addr} cancel` brings it back"
+        ));
+    }
     let input = match clear {
         Clear::Soft => PeerInput::SoftReset,
         Clear::Session | Clear::Hard => PeerInput::Reset {
@@ -1336,6 +1431,31 @@ fn write_malformed(j: &mut Json, m: &MalformedReport) {
     j.end_object();
 }
 
+/// Where the neighbor's graceful shutdown stands (RFC 8326 §4.2).
+fn drain_line(drain: Drain, now: Instant) -> Option<String> {
+    match drain {
+        Drain::Off => None,
+        Drain::Draining(None) => Some("  graceful shutdown: draining".to_owned()),
+        Drain::Draining(Some(at)) => Some(format!(
+            "  graceful shutdown: draining, closing in {}s",
+            at.saturating_duration_since(now).as_secs()
+        )),
+        Drain::Down => Some(
+            "  graceful shutdown: down until `bgpfcctl graceful-shutdown ... cancel`".to_owned(),
+        ),
+    }
+}
+
+/// The TTL a neighbor is sent, and with `ttl-security` the lowest one
+/// taken from it (RFC 5082 §3).
+fn ttl_line(r: &PeerReport) -> String {
+    let sent = crate::peer::ttl_text(r.ttl);
+    match r.min_ttl {
+        Some(min) => format!("  ttl {sent}, ttl-security takes {min} or more"),
+        None => format!("  ttl {sent}"),
+    }
+}
+
 /// The same for `show neighbor`: nothing while no UPDATE was malformed.
 fn malformed_lines(m: &MalformedReport) -> Vec<String> {
     let Some((u, ago)) = &m.last else {
@@ -1368,7 +1488,9 @@ fn write_neighbor(
         .field_num("since_seconds", r.since.as_secs())
         .field_opt("local_address", r.local_addr)
         .field_opt_num("ttl", r.ttl.map(NonZeroU8::get))
-        .field_opt("last_error", r.last_error.as_ref().map(|(e, _)| e))
+        .field_opt_num("min_ttl", r.min_ttl.map(NonZeroU8::get));
+    write_drain(j, r.drain);
+    j.field_opt("last_error", r.last_error.as_ref().map(|(e, _)| e))
         .field_opt_num(
             "last_error_seconds_ago",
             r.last_error.as_ref().map(|(_, ago)| ago.as_secs()),
@@ -1451,6 +1573,27 @@ fn write_neighbor(
     write_graceful_restart(j, r, restart);
     write_refreshing(j, r, restart);
     j.end_object();
+}
+
+/// Where a neighbor's graceful shutdown stands (RFC 8326 §4.2).
+fn write_drain(j: &mut Json, drain: Drain) {
+    j.field_opt(
+        "graceful_shutdown",
+        match drain {
+            Drain::Off => None,
+            Drain::Draining(_) => Some("draining"),
+            Drain::Down => Some("down"),
+        },
+    )
+    .field_opt_num(
+        "closes_in_seconds",
+        match drain {
+            Drain::Draining(Some(at)) => {
+                Some(at.saturating_duration_since(Instant::now()).as_secs())
+            }
+            _ => None,
+        },
+    );
 }
 
 /// The `refreshing` member of a neighbor: the route refreshes it has begun
@@ -1770,8 +1913,9 @@ fn render_neighbor(
             r.local_addr
                 .map_or_else(|| "-".to_owned(), |a| a.to_string())
         ),
-        format!("  ttl {}", crate::peer::ttl_text(r.ttl)),
+        ttl_line(r),
     ];
+    lines.extend(drain_line(r.drain, Instant::now()));
     // docs/config.md, "Neighbors": why the session does not come up.
     if let Some((error, ago)) = &r.last_error {
         lines.push(format!("  last error {error} ({}s ago)", ago.as_secs()));
@@ -2585,6 +2729,8 @@ mod tests {
             since: Duration::from_secs(5),
             local_addr: None,
             ttl: None,
+            min_ttl: None,
+            drain: crate::drain::Drain::Off,
             last_error: None,
             session: Some(session.clone()),
             updates_in: 0,
@@ -2715,6 +2861,8 @@ mod tests {
             admin_down: false,
             restart_limit_reached: false,
             ttl: None,
+            min_ttl: None,
+            drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
             restart_time: None,
@@ -2819,6 +2967,8 @@ mod tests {
             since: Duration::from_secs(5),
             local_addr: None,
             ttl: None,
+            min_ttl: None,
+            drain: crate::drain::Drain::Off,
             last_error: None,
             session: Some(bgpfc_fsm::Session {
                 peer_as: Asn(65_001),
@@ -2870,6 +3020,84 @@ mod tests {
         assert!(r.json.contains(r#""prefixes":[]"#), "{}", r.json);
     }
 
+    #[test]
+    fn graceful_shutdown_reads_the_same_on_the_socket_and_over_http() {
+        let begin = |neighbor: Option<&str>, secs, message: Option<&str>| {
+            Command::GracefulShutdown(Order {
+                neighbor: neighbor.map(|a| a.parse().unwrap()),
+                action: Action::Begin {
+                    wait: Duration::from_secs(secs),
+                    message: message.map(str::to_owned),
+                },
+            })
+        };
+        let cancel = Command::GracefulShutdown(Order {
+            neighbor: None,
+            action: Action::Cancel,
+        });
+        let post = |path: &str| {
+            let request = format!(
+                "POST {path} HTTP/1.1
+
+"
+            );
+            Command::from_http(&http::Request::read_from(&mut request.as_bytes()).unwrap())
+        };
+        for (words, path, want) in [
+            (
+                &["10.0.0.1"][..],
+                "10.0.0.1/graceful-shutdown",
+                begin(Some("10.0.0.1"), 300, None),
+            ),
+            (
+                &["all", "wait", "0", "message", "fibre works"],
+                "all/graceful-shutdown?wait=0&message=fibre%20works",
+                begin(None, 0, Some("fibre works")),
+            ),
+            (&["all", "cancel"], "all/graceful-shutdown?cancel=1", cancel),
+        ] {
+            let line: Vec<String> = std::iter::once("graceful-shutdown")
+                .chain(words.iter().copied())
+                .map(str::to_owned)
+                .collect();
+            assert!(want.is_write());
+            assert_eq!(post(&format!("/v1/neighbors/{path}")), Ok(want.clone()));
+            assert_eq!(Command::parse(&line), Ok(want));
+        }
+        for bad in [
+            "x",
+            "all wait",
+            "all wait x",
+            "all cancel now",
+            "all message a b",
+            "all 5",
+        ] {
+            assert!(Command::parse(&words(&format!("graceful-shutdown {bad}"))).is_err());
+        }
+        for bad in [
+            "x/graceful-shutdown",
+            "all/graceful-shutdown?cancel=1&wait=3",
+        ] {
+            assert_eq!(post(&format!("/v1/neighbors/{bad}")).unwrap_err().0, 400);
+        }
+    }
+
+    #[test]
+    fn neighbor_detail_shows_the_graceful_shutdown() {
+        let now = Instant::now();
+        let at = now + Duration::from_secs(90);
+        assert_eq!(drain_line(Drain::Off, now), None);
+        assert_eq!(
+            drain_line(Drain::Draining(Some(at)), now).unwrap(),
+            "  graceful shutdown: draining, closing in 90s"
+        );
+        assert!(
+            drain_line(Drain::Down, now)
+                .unwrap()
+                .contains(" down until ")
+        );
+    }
+
     /// docs/config.md, "Neighbors": the address the session runs from, its
     /// TTL, and why it does not come up.
     #[test]
@@ -2881,6 +3109,8 @@ mod tests {
             since: Duration::from_secs(5),
             local_addr: None,
             ttl: None,
+            min_ttl: None,
+            drain: crate::drain::Drain::Off,
             last_error: None,
             session: None,
             updates_in: 0,
@@ -2908,7 +3138,7 @@ mod tests {
         );
         assert!(
             r.json.contains(
-                r#""local_address":null,"ttl":null,"last_error":null,"last_error_seconds_ago":null"#
+                r#""local_address":null,"ttl":null,"min_ttl":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":null,"last_error_seconds_ago":null"#
             ),
             "{}",
             r.json
@@ -2932,7 +3162,7 @@ mod tests {
         );
         assert!(
             r.json.contains(
-                r#""local_address":"10.255.7.2","ttl":1,"last_error":"No route to host (os error 113)","last_error_seconds_ago":12"#
+                r#""local_address":"10.255.7.2","ttl":1,"min_ttl":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":"No route to host (os error 113)","last_error_seconds_ago":12"#
             ),
             "{}",
             r.json
@@ -2955,6 +3185,8 @@ mod tests {
             since: Duration::from_secs(5),
             local_addr: None,
             ttl: None,
+            min_ttl: None,
+            drain: crate::drain::Drain::Off,
             last_error: None,
             session: None,
             updates_in: 0,
@@ -2997,6 +3229,8 @@ mod tests {
             since: Duration::from_secs(5),
             local_addr: None,
             ttl: None,
+            min_ttl: None,
+            drain: crate::drain::Drain::Off,
             last_error: None,
             session: None,
             updates_in: 0,
@@ -3375,6 +3609,8 @@ mod tests {
             restart_limit_reached: false,
             restart_time: None,
             ttl: None,
+            min_ttl: None,
+            drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
         }
@@ -3520,6 +3756,8 @@ mod tests {
             admin_down: false,
             restart_limit_reached: false,
             ttl: None,
+            min_ttl: None,
+            drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
             restart_time: None,
@@ -3612,6 +3850,8 @@ mod tests {
             restart_limit_reached: false,
             restart_time: Some(RestartTime::new(120).unwrap()),
             ttl: None,
+            min_ttl: None,
+            drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
         };
@@ -3674,6 +3914,8 @@ mod tests {
             restart_limit_reached: false,
             restart_time: Some(RestartTime::new(120).unwrap()),
             ttl: None,
+            min_ttl: None,
+            drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
         };
@@ -3978,6 +4220,8 @@ mod tests {
             since: Duration::from_secs(5),
             local_addr: None,
             ttl: None,
+            min_ttl: None,
+            drain: crate::drain::Drain::Off,
             last_error: None,
             session: None,
             updates_in: 0,

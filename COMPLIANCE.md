@@ -37,7 +37,8 @@ One row per MUST / SHOULD / MAY in each in-scope RFC (AGENTS.md §6).
   `crates/bgpfc-rib/tests/refresh.rs`, "bgpfcd enhanced refresh"
   `crates/bgpfcd/tests/enhanced_refresh.rs` (stub speakers on localhost),
   and "interop refresh" `interop/tests/route_refresh.rs` (BIRD 2.14 and
-  FRR 8.4).
+  FRR 8.4). "rib shutdown tests" are `crates/bgpfc-rib/src/tests/shutdown.rs`
+  and "interop shutdown" is `interop/tests/graceful_shutdown.rs`.
 
 The README must not claim compliance with an RFC until every MUST row for it
 is `done`.
@@ -359,11 +360,13 @@ initial update of a session is no route refresh and has no brackets.
 | 5 | NOTIFICATION to a non-extended peer at most 4096 octets | MUST | done | wire/notification.rs `encode` | notification.rs `notification_size_limit_depends_on_extended_messages` |
 | 4 | Shrink or withhold an over-size UPDATE for a non-extended neighbour | SHOULD | done (prefixes are split across UPDATEs; an attribute set that fits in no message is reported, not sent) | rib/export.rs `Batch::encode`, `chunks` | rib tests `large_batches_are_packed_within_the_message_limit` |
 
-## RFC 1997 / 4360 / 8092 — Communities
+## RFC 1997 / 4360 / 8092 / 8642 — Communities
 
 | RFC § | Requirement (short) | Level | Status | Code | Test |
 |---|---|---|---|---|---|
 | 1997 | COMMUNITIES type 8, optional transitive, set of four-octet values | MUST | done | wire/community.rs, wire/attribute.rs | community.rs `standard_communities` |
+| 8642 §6 | Document what the `set` directive does to well-known communities | MUST | done (docs/config.md, "Policies": `replace` removes them all) | docs/config.md | |
+| 8642 §6 | It does not change for a community that becomes well-known | MUST | done (`replace` treats none specially) | policy/lib.rs | policy tests `replacing_communities_spares_no_well_known_one` |
 | 1997 | `NO_EXPORT`, `NO_ADVERTISE`, `NO_EXPORT_SUBCONFED` recognised | MUST | done (values; export rules are the RIB's) | wire/community.rs `Community` consts | community.rs `standard_communities` |
 | 1997 | Routes with the well-known communities are not advertised as each specifies | MUST | done | rib/export.rs `export` | rib tests `well_known_communities_limit_export` |
 | 4360 §2 | Extended Communities type 16, optional transitive, eight-octet values; equal only when all octets equal | MUST | done | wire/community.rs `ExtendedCommunity` | community.rs `extended_communities` |
@@ -429,6 +432,39 @@ initial update of a session is no route refresh and has no brackets.
 | 9072 §2 | Non-Ext OP Type 255 on send; 255 on receipt selects extended | MUST | done | wire/open.rs | open.rs `extended_parameters_are_chosen_when_needed_and_accepted_always` |
 | 9072 §3 | Type 255 elsewhere is an unrecognised parameter | MUST | done | wire/open.rs `decode_parameters` | open.rs `parameter_errors` |
 | 6286 §2.1 | BGP Identifier is any non-zero 4-octet value | MUST | done | wire/types.rs `RouterId::new` | types.rs `router_id_rejects_zero_only` |
+| 6286 §2.2 | An OPEN with our own identifier from an internal peer → Bad BGP Identifier | MUST | done | fsm/machine.rs `accept_open` | fsm tests `an_internal_peer_with_our_identifier_is_refused` |
+| 6286 §2.3 | Collision between equal identifiers: the connection the speaker with the larger AS number initiated is kept | MUST | done | bgpfcd/peer.rs `preserved_initiator`, `resolve_collision` | bgpfcd/peer.rs `both_sides_of_a_collision_keep_the_same_connection` |
+
+## RFC 5082 — The Generalized TTL Security Mechanism (GTSM)
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 2 | GTSM is optional and configured per peer | OPTIONAL | done (`ttl-security`) | config/lower.rs, bgpfcd/wiring.rs `ttls` | config golden `ttl-security`, bgpfcd/coordinator.rs `ttl_security_looks_at_the_syn_and_then_at_every_segment` |
+| 3 | Not enabled by default | SHOULD | done | config/lower.rs | config golden `full` |
+| 3 | Every packet of a protected session is sent with TTL 255 | MUST | partial (every segment of the connection, the SYN and the SYN-ACK included; what the kernel sends for itself, ICMP errors and resets for no connection, has the system's TTL, which the socket cannot set) | sys/connect.rs `TcpConnect`, sys/listen.rs `set_listener_ttl`, bgpfcd/coordinator.rs `secure_ttl` | sys/connect.rs `connects_with_the_ttl_given_and_reads_it_back`, sys/listen.rs `a_dual_stack_listener_answers_both_families_with_its_ttl`, interop multihop `ttl_security_takes_only_neighbors_near_enough`, interop shutdown |
+| 3 | The TTL is not decremented on the way out of the sender | MUST NOT | n/a (the Linux kernel does not decrement what it originates) | | |
+| 3 | Dangerous packets do not compete with others for resources | SHOULD | done (the kernel drops them before the socket's queue; a SYN is judged by its TTL when the connection is accepted, before a peer thread sees it) | sys/connect.rs `set_min_ttl`, sys/listen.rs `syn_ttl`, bgpfcd/coordinator.rs | sys/connect.rs `segments_below_the_least_ttl_are_dropped`, sys/listen.rs `an_accepted_connection_tells_the_ttl_of_its_syn` |
+| 3 | Trusted and Unknown packets are not dropped | MUST NOT | partial (a connection whose SYN the kernel answered with a SYN cookie has no TTL on record, and is closed; the neighbor tries again) | bgpfcd/coordinator.rs | bgpfcd/coordinator.rs `ttl_security_looks_at_the_syn_and_then_at_every_segment` |
+| 3 | Dangerous packets may be dropped | MAY | done | sys/connect.rs `set_min_ttl` | interop multihop `ttl_security_takes_only_neighbors_near_enough` |
+
+## RFC 8212 — Default External BGP route propagation without policies
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 3 | Routes from an external peer are not eligible without an explicit import policy | SHALL NOT | done (every neighbor must name one, and a route no term decides is rejected) | config/lower.rs, policy/lib.rs `Engine` | config golden `value-errors`, policy tests `terms_run_in_order_and_undecided_rejects` |
+| 3 | Routes are not added to an external peer's Adj-RIB-Out without an explicit export policy | SHALL NOT | done (likewise) | config/lower.rs, policy/lib.rs `Engine` | config golden `value-errors`, policy tests `terms_run_in_order_and_undecided_rejects` |
+| 3 | An option to deviate from this | MAY | n/a (none offered; a policy that accepts everything says so in the file) | | |
+
+## RFC 8326 — Graceful BGP session shutdown
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 4 | `LOCAL_PREF` of the paths of the session is lower than any alternative's; 0 is recommended | SHOULD / RECOMMENDED | done | rib/shutdown.rs `Local` | rib shutdown tests `draining_a_peer_tags_what_it_is_sent_and_demotes_what_it_sent` |
+| 4.1 | Receiver: an inbound policy matches `GRACEFUL_SHUTDOWN` and lowers `LOCAL_PREF` | info | done (the operator's policy: `match community graceful-shutdown;` docs/config.md, contrib/bgpfc.conf) | wire/community.rs `GRACEFUL_SHUTDOWN` | community.rs `standard_communities` |
+| 4.2 | Initiator: tag what is sent, and tag and demote what was received, wait, then shut down, optionally with a Shutdown Communication | info | done | rib/shutdown.rs `set_draining`, bgpfcd/drain.rs `Drains`, bgpfcd/peer.rs `set_drain` | rib shutdown tests, bgpfcd/drain.rs `a_session_is_drained_then_down_until_cancelled`, interop shutdown `a_session_is_drained_closed_and_brought_back` |
+| 4.2 | Shutdown of the whole router: also tag the routes it originates | info | n/a (bgpfcd originates none); `graceful-shutdown all` covers the external sessions | | |
+| 4.3 | Configuration knobs to inform neighbors before a shutdown | SHOULD | done (`bgpfcctl graceful-shutdown`, the HTTP API, `graceful-shutdown yes`) | bgpfcd/control.rs `parse_shutdown`, config/lower.rs | bgpfcd/control.rs `graceful_shutdown_reads_the_same_on_the_socket_and_over_http`, interop shutdown `the_file_drains_a_session_without_closing_it` |
+| 6 | An ISP that does not tolerate its use for traffic engineering monitors it | SHOULD | n/a (the operator's; `show routes` shows the community) | | |
 
 ## RFC 7911 — Advertisement of Multiple Paths (ADD-PATH)
 

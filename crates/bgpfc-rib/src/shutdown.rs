@@ -1,0 +1,143 @@
+//! The graceful shutdown of sessions with external peers: what the RIB adds
+//! to policy for a peer whose session is about to go, so that everyone
+//! moves off the paths through it before they are withdrawn.
+//!
+//! Implements: RFC 8326 §4.2, both of the initiator's steps before the
+//! session closes. "tags the paths propagated over the session with the
+//! `GRACEFUL_SHUTDOWN` community" after export policy, so that no policy can
+//! leave it out, and "tags the paths received over the session with the
+//! `GRACEFUL_SHUTDOWN` community and sets `LOCAL_PREF` to a low value" after
+//! import policy: 0, the value §4 recommends. The routes are sent and
+//! decided again when a peer starts or stops draining, paced like any other
+//! change (RFC 4271 §9.2.1.1). When the session closes is the caller's
+//! business.
+
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use bgpfc_rpki::RovState;
+use bgpfc_wire::community::Community;
+use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::types::AddressFamily;
+
+use crate::{Imported, PathAttrs, PeerInfo, PeerKind, Policies, Rib, Sink, Verdict};
+
+/// The operator's policies, and the peers being drained on top of them.
+pub(crate) struct Local {
+    policies: Arc<dyn Policies>,
+    draining: BTreeSet<IpAddr>,
+}
+
+impl Local {
+    /// `policies`, with no peer being drained.
+    pub(crate) fn new(policies: Box<dyn Policies>) -> Local {
+        Local {
+            policies: Arc::from(policies),
+            draining: BTreeSet::new(),
+        }
+    }
+
+    /// Other policies for the same peers being drained.
+    pub(crate) fn with_policies(&self, policies: Box<dyn Policies>) -> Local {
+        Local {
+            draining: self.draining.clone(),
+            ..Local::new(policies)
+        }
+    }
+
+    /// Whether the session with `peer` is being drained. RFC 8326 §4 is
+    /// about EBGP sessions, and an internal peer that found the community on
+    /// everything we send it would drain the whole of this router.
+    fn drains(&self, peer: &PeerInfo) -> bool {
+        !self.draining.is_empty()
+            && peer.kind == PeerKind::External
+            && self.draining.contains(&peer.addr)
+    }
+}
+
+/// `verdict` on a route with the attributes `attrs`, `mark`ed if it accepts
+/// the route.
+fn marked(verdict: Verdict, attrs: &PathAttrs, mark: impl FnOnce(&mut PathAttrs)) -> Verdict {
+    let mut attrs = match verdict {
+        Verdict::Reject => return Verdict::Reject,
+        Verdict::Accept => attrs.clone(),
+        Verdict::Modified(a) => a,
+    };
+    if !attrs.has_community(Community::GRACEFUL_SHUTDOWN) {
+        let mut communities = std::mem::take(&mut attrs.communities).into_vec();
+        communities.push(Community::GRACEFUL_SHUTDOWN);
+        attrs.communities = communities.into();
+        attrs.normalise();
+    }
+    mark(&mut attrs);
+    Verdict::Modified(attrs)
+}
+
+impl Policies for Local {
+    fn import(
+        &self,
+        peer: &PeerInfo,
+        family: AddressFamily,
+        prefix: Prefix,
+        attrs: &PathAttrs,
+        rov: RovState,
+    ) -> Imported {
+        let mut imported = self.policies.import(peer, family, prefix, attrs, rov);
+        if self.drains(peer) {
+            // RFC 8326 §4: "The RECOMMENDED value is 0."
+            imported.verdict = marked(imported.verdict, attrs, |a| a.local_pref = Some(0));
+        }
+        imported
+    }
+
+    fn export(
+        &self,
+        peer: &PeerInfo,
+        family: AddressFamily,
+        prefix: Prefix,
+        attrs: &PathAttrs,
+        rov: RovState,
+    ) -> Verdict {
+        let verdict = self.policies.export(peer, family, prefix, attrs, rov);
+        if self.drains(peer) {
+            marked(verdict, attrs, |_| {})
+        } else {
+            verdict
+        }
+    }
+
+    fn import_reads_rov(&self, peer: &PeerInfo) -> bool {
+        self.policies.import_reads_rov(peer)
+    }
+}
+
+impl Rib {
+    /// Drain the sessions with the external peers in `peers`, and no
+    /// others (RFC 8326 §4.2). A peer that joins the set is sent its routes
+    /// again with the `GRACEFUL_SHUTDOWN` community, and those it sent are
+    /// used with it and with `LOCAL_PREF` 0; one that leaves it, without
+    /// again. The peers need not be up: the set applies to their next
+    /// sessions, and outlives [`Rib::set_policies`]. Internal peers in it
+    /// change nothing.
+    pub fn set_draining(&mut self, peers: BTreeSet<IpAddr>, now: Instant, out: &mut impl Sink) {
+        let current = &self.s.cx.policies;
+        let changed: Vec<IpAddr> = current
+            .draining
+            .symmetric_difference(&peers)
+            .copied()
+            .filter(|addr| {
+                self.peer(*addr)
+                    .is_some_and(|p| p.kind == PeerKind::External)
+            })
+            .collect();
+        let new = Arc::new(Local {
+            policies: Arc::clone(&current.policies),
+            draining: peers,
+        });
+        let old = std::mem::replace(&mut self.s.cx.policies, new);
+        self.reexport_all(&*old, &changed, now, out);
+        self.import_again(&changed, false, now, out);
+    }
+}

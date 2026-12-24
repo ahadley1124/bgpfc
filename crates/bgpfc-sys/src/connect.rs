@@ -3,7 +3,9 @@
 //! or hop limit (IPv6 `IPV6_UNICAST_HOPS`, `ipv6(7)`) every segment is sent
 //! with, the SYN included, and the source address the socket is bound to
 //! (`bind(2)`) before it connects. And the TTL of a connection already
-//! made, such as an accepted one, which std can set only for IPv4.
+//! made, such as an accepted one, which std can set only for IPv4. And the
+//! lowest TTL the kernel takes a segment with (`IP_MINTTL`,
+//! `IPV6_MINHOPCOUNT`), the receiving side of GTSM (RFC 5082 §3).
 //!
 //! The connect is non-blocking and waited for with `poll(2)`, as std's own
 //! `connect_timeout` does (`connect(2)`, "EINPROGRESS"), so that the wait
@@ -31,6 +33,10 @@ pub struct TcpConnect {
     /// `IP_TTL` / `IPV6_UNICAST_HOPS` for every segment the connection
     /// sends, the SYN included; `None` keeps the system default.
     pub ttl: Option<NonZeroU8>,
+    /// `IP_MINTTL` / `IPV6_MINHOPCOUNT`: the kernel drops a segment that
+    /// arrives with a lower TTL, the SYN-ACK included ([`set_min_ttl`]);
+    /// `None` takes any.
+    pub min_ttl: Option<NonZeroU8>,
     /// Address bound before connecting, with port 0 (the kernel picks the
     /// port); `None` lets the kernel choose the source by route.
     pub local: Option<IpAddr>,
@@ -71,6 +77,9 @@ impl TcpConnect {
         let fd = socket(target.family())?;
         if let Some(ttl) = self.ttl {
             set_ttl_on(fd.as_fd(), to.ip(), ttl)?;
+        }
+        if let Some(min) = self.min_ttl {
+            set_min_ttl_on(fd.as_fd(), to.ip(), min)?;
         }
         if let Some(local) = self.local {
             bind(fd.as_fd(), &RawAddr::of(SocketAddr::new(local, 0)))?;
@@ -116,6 +125,37 @@ pub fn ttl(stream: &TcpStream) -> io::Result<u8> {
     })
 }
 
+/// Have the kernel drop every segment that arrives on `stream` with a TTL
+/// (`IP_MINTTL`) or hop limit (`IPV6_MINHOPCOUNT`) below `min`, before TCP
+/// sees it: the receiving side of GTSM (RFC 5082 §3). An IPv4-mapped peer
+/// gets both, as with [`set_ttl`].
+///
+/// # Errors
+/// The `getsockname(2)` or `setsockopt(2)` failure.
+pub fn set_min_ttl(stream: &TcpStream, min: NonZeroU8) -> io::Result<()> {
+    set_min_ttl_on(stream.as_fd(), stream.local_addr()?.ip(), min)
+}
+
+/// The lowest TTL the kernel takes a segment on `stream` with
+/// ([`set_min_ttl`]); 0, the default, is any.
+///
+/// # Errors
+/// The `getsockname(2)` or `getsockopt(2)` failure;
+/// [`io::ErrorKind::InvalidData`] for a value no TTL can have.
+pub fn min_ttl(stream: &TcpStream) -> io::Result<u8> {
+    let fd = stream.as_fd();
+    let value = match Family::of(stream.local_addr()?.ip()) {
+        Family::V6 => get_int(fd, ffi::IPPROTO_IPV6, ffi::IPV6_MINHOPCOUNT)?,
+        Family::V4 | Family::Mapped => get_int(fd, ffi::IPPROTO_IP, ffi::IP_MINTTL)?,
+    };
+    u8::try_from(value).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the kernel reports a least ttl of {value}"),
+        )
+    })
+}
+
 /// Which options carry the TTL of a socket whose own address is `local`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
@@ -150,6 +190,19 @@ fn set_ttl_on(fd: BorrowedFd<'_>, addr: IpAddr, ttl: NonZeroU8) -> io::Result<()
     }
     if matches!(family, Family::V4 | Family::Mapped) {
         set_int(fd, ffi::IPPROTO_IP, ffi::IP_TTL, value)?;
+    }
+    Ok(())
+}
+
+/// Set the lowest TTL the socket `fd` takes, of the family of `addr`.
+fn set_min_ttl_on(fd: BorrowedFd<'_>, addr: IpAddr, min: NonZeroU8) -> io::Result<()> {
+    let value = c_int::from(min.get());
+    let family = Family::of(addr);
+    if matches!(family, Family::V6 | Family::Mapped) {
+        set_int(fd, ffi::IPPROTO_IPV6, ffi::IPV6_MINHOPCOUNT, value)?;
+    }
+    if matches!(family, Family::V4 | Family::Mapped) {
+        set_int(fd, ffi::IPPROTO_IP, ffi::IP_MINTTL, value)?;
     }
     Ok(())
 }
@@ -420,6 +473,7 @@ mod tests {
         let to = SocketAddr::from((Ipv4Addr::LOCALHOST, 179));
         let mixed = TcpConnect {
             ttl: None,
+            min_ttl: None,
             local: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
         };
         let e = mixed.connect(to, Duration::from_secs(1)).unwrap_err();
@@ -436,7 +490,7 @@ mod tests {
 mod socket_tests {
     use super::*;
 
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::net::{Ipv4Addr, TcpListener};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -462,6 +516,7 @@ mod socket_tests {
             let listener = TcpListener::bind((host, 0)).unwrap();
             let builder = TcpConnect {
                 ttl: Some(ttl7()),
+                min_ttl: None,
                 local: None,
             };
             let mut near = builder
@@ -496,6 +551,49 @@ mod socket_tests {
         }
     }
 
+    /// RFC 5082 §3: a segment with a TTL below the least one taken never
+    /// reaches TCP, so a connect whose SYN-ACK comes with the system's TTL
+    /// waits in vain, and one answered with 255 is made.
+    #[test]
+    fn segments_below_the_least_ttl_are_dropped() {
+        for host in hosts() {
+            let listener = TcpListener::bind((host, 0)).unwrap();
+            let to = listener.local_addr().unwrap();
+            let gtsm = TcpConnect {
+                ttl: Some(NonZeroU8::MAX),
+                min_ttl: Some(NonZeroU8::MAX),
+                local: None,
+            };
+            let e = gtsm.connect(to, Duration::from_millis(300)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{host}: {e}");
+            crate::set_listener_ttl(&listener, NonZeroU8::MAX).unwrap();
+            let mut near = gtsm.connect(to, TIMEOUT).unwrap();
+            assert_eq!(min_ttl(&near).unwrap(), 255, "{host}");
+            near.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            // The first connection, half open, may be in the queue too.
+            let far = loop {
+                let (far, from) = listener.accept().unwrap();
+                if from == near.local_addr().unwrap() {
+                    break far;
+                }
+            };
+            assert_eq!(min_ttl(&far).unwrap(), 0, "{host}");
+            // What the far end sends from a hop too far away is not read,
+            // and is once it is sent again with 255.
+            set_ttl(&far, NonZeroU8::new(254).unwrap()).unwrap();
+            (&far).write_all(b"x").unwrap();
+            let mut octet = [0; 1];
+            assert!(near.read(&mut octet).is_err(), "{host}");
+            set_ttl(&far, NonZeroU8::MAX).unwrap();
+            near.set_read_timeout(Some(TIMEOUT)).unwrap();
+            near.read_exact(&mut octet).unwrap();
+            assert_eq!(&octet, b"x", "{host}");
+            set_min_ttl(&near, NonZeroU8::MIN).unwrap();
+            assert_eq!(min_ttl(&near).unwrap(), 1, "{host}");
+        }
+    }
+
     #[test]
     fn without_a_ttl_the_system_default_is_used() {
         for host in hosts() {
@@ -517,6 +615,7 @@ mod socket_tests {
         let local: IpAddr = "127.0.0.2".parse().unwrap();
         let builder = TcpConnect {
             ttl: None,
+            min_ttl: None,
             local: Some(local),
         };
         let near = builder
@@ -567,6 +666,7 @@ mod socket_tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let foreign = TcpConnect {
             ttl: Some(ttl7()),
+            min_ttl: None,
             local: Some("192.0.2.123".parse().unwrap()),
         };
         let e = foreign
@@ -575,6 +675,7 @@ mod socket_tests {
         assert_eq!(e.raw_os_error(), Some(EADDRNOTAVAIL), "{e}");
         let mixed = TcpConnect {
             ttl: None,
+            min_ttl: None,
             local: Some("::1".parse().unwrap()),
         };
         let e = mixed

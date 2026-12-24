@@ -31,6 +31,7 @@ mod restart;
 mod roles;
 mod roles_add_path;
 mod rov_restart;
+mod shutdown;
 mod validation;
 
 /// The routes the Adj-RIB-In holds for `prefix`, candidates first, each

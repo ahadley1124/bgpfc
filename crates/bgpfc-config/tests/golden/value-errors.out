@@ -295,13 +295,13 @@ value-errors.conf:83:1: `netns` is given more than once
 value-errors.conf:83:7: `netns` takes a name in /run/netns or an absolute path, not an empty string
   netns "";
         ^
-value-errors.conf:86:14: `multihop` takes 1-255
+value-errors.conf:86:14: `multihop` takes 1-255, not `0`
       multihop 0;
                ^
 value-errors.conf:87:5: `multihop` is given more than once
       multihop 256;
       ^
-value-errors.conf:87:14: `256` is not a TTL (1-255)
+value-errors.conf:87:14: `multihop` takes 1-255, not `256`
       multihop 256;
                ^
 value-errors.conf:88:5: `multihop` takes no argument or one, found 2
@@ -340,3 +340,15 @@ value-errors.conf:97:99: `Customer` is not a BGP role: expected provider, rs, rs
 value-errors.conf:98:33: AS 23456 is AS_TRANS, which no speaker has (RFC 6793 §9)
   neighbor 192.0.2.23 { remote-as 23456; import A; export A; }
                                   ^
+value-errors.conf:99:73: `ttl-security` takes 1-254, not `255`
+  neighbor 192.0.2.24 { remote-as 65001; import A; export A; ttl-security 255; }
+                                                                          ^
+value-errors.conf:100:73: `ttl-security` takes 1-254, not `0`
+  neighbor 192.0.2.25 { remote-as 65001; import A; export A; ttl-security 0; ttl-security 1 2; }
+                                                                          ^
+value-errors.conf:100:76: `ttl-security` takes no argument or one, found 2
+  neighbor 192.0.2.25 { remote-as 65001; import A; export A; ttl-security 0; ttl-security 1 2; }
+                                                                             ^
+value-errors.conf:100:76: `ttl-security` is given more than once
+  neighbor 192.0.2.25 { remote-as 65001; import A; export A; ttl-security 0; ttl-security 1 2; }
+                                                                             ^

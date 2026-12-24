@@ -18,6 +18,7 @@
 mod args;
 mod control;
 mod coordinator;
+mod drain;
 mod fib;
 mod kernel;
 mod malformed;
@@ -37,15 +38,17 @@ mod wiring;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use bgpfc_config::ast::GracefulShutdown;
 use bgpfc_config::diff::{ConfigDiff, GlobalChange};
 use bgpfc_wire::error::CeaseSubcode;
 
 use crate::control::CoordMsg;
 use crate::coordinator::PeerTable;
+use crate::drain::{Drain, Drains};
 use crate::messages::{FibMsg, PeerInput, RibMsg};
 use crate::restart::RestartState;
 
@@ -251,12 +254,7 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
     for n in &config.neighbors {
         peers.push(prepare_peer(&config, n, &rib_tx, &table, &restart));
     }
-    for addr in &config.listen {
-        if let Err(e) = coordinator::listen(*addr, Arc::clone(&table)) {
-            bgpfc_log::error!("cannot listen", address = addr, error = e);
-            std::process::exit(1);
-        }
-    }
+    let listeners = open_listeners(&config, &table);
     let (coord_tx, coord_rx) = sync_channel::<CoordMsg>(16);
     start_control(
         &config,
@@ -314,39 +312,16 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
     let mut coord = Coordinator {
         opts,
         joined: Joined(config.netns.clone()),
+        drains: Drains::new(&config),
         config,
         table,
+        listeners,
         rib_tx,
         fib_tx,
         rpki,
         restart,
     };
-    while let Ok(msg) = coord_rx.recv() {
-        match msg {
-            CoordMsg::Signal(bgpfc_sys::Signal::Hup) => match coord.reload() {
-                Ok(summary) => bgpfc_log::info!("reloaded", summary = summary),
-                Err(e) => bgpfc_log::error!("reload failed; running configuration kept", error = e),
-            },
-            CoordMsg::Signal(sig) => {
-                bgpfc_log::info!("shutting down", signal = format!("{sig:?}"));
-                coord.shutdown();
-                return;
-            }
-            CoordMsg::Rpki(reply) => {
-                let _ = reply.send(coord.rpki_report());
-            }
-            CoordMsg::Reload(reply) => {
-                let r = coord.reload();
-                match &r {
-                    Ok(summary) => bgpfc_log::info!("reloaded", summary = summary),
-                    Err(e) => {
-                        bgpfc_log::error!("reload failed; running configuration kept", error = e);
-                    }
-                }
-                let _ = reply.send(r);
-            }
-        }
-    }
+    coord.run(&coord_rx);
 }
 
 /// The kernel's routing table, which next hops resolve against (RFC 4271
@@ -507,7 +482,37 @@ fn prepare_peer(
     if let Ok(mut t) = table.write() {
         t.insert(handle.addr, handle);
     }
-    peer
+    peer.drained(match n.graceful_shutdown {
+        GracefulShutdown::On => Drain::Draining(None),
+        GracefulShutdown::Off => Drain::Off,
+    })
+}
+
+/// Open a listener on each `listen` address, or end bgpfcd.
+fn open_listeners(config: &bgpfc_config::Config, table: &PeerTable) -> Vec<coordinator::Listener> {
+    let mut listeners = Vec::new();
+    for addr in &config.listen {
+        match coordinator::listen(*addr, Arc::clone(table)) {
+            Ok(listener) => listeners.push(listener),
+            Err(e) => {
+                bgpfc_log::error!("cannot listen", address = addr, error = e);
+                std::process::exit(1);
+            }
+        }
+    }
+    secure_listeners(config, &listeners);
+    listeners
+}
+
+/// Prepare the listeners for `ttl-security` (RFC 5082) once a neighbor has
+/// it. A reload that takes it from the last one leaves them prepared: a
+/// SYN-ACK with TTL 255 and a kept SYN harm no other neighbor.
+fn secure_listeners(config: &bgpfc_config::Config, listeners: &[coordinator::Listener]) {
+    if config.neighbors.iter().any(|n| n.ttl_security.is_some()) {
+        for listener in listeners {
+            listener.secure_ttl();
+        }
+    }
 }
 
 /// The main thread's state: the running configuration and what reload
@@ -519,6 +524,10 @@ struct Coordinator<'a> {
     joined: Joined,
     config: bgpfc_config::Config,
     table: PeerTable,
+    /// The neighbors being drained or shut down.
+    drains: Drains,
+    /// The BGP listeners, opened at startup and kept as they are.
+    listeners: Vec<coordinator::Listener>,
     rib_tx: SyncSender<RibMsg>,
     fib_tx: SyncSender<FibMsg>,
     /// The `rpki` block at work: the RTR client and Routinator, if they
@@ -529,6 +538,96 @@ struct Coordinator<'a> {
 }
 
 impl Coordinator<'_> {
+    /// Serve `inbox` until bgpfcd is told to stop.
+    fn run(&mut self, inbox: &std::sync::mpsc::Receiver<CoordMsg>) {
+        loop {
+            self.follow_drains(Instant::now());
+            match inbox.recv_timeout(self.idle_for(Instant::now())) {
+                Ok(msg) => match msg {
+                    CoordMsg::GracefulShutdown(order, reply) => {
+                        let done = self.drains.order(&order, &self.config, Instant::now());
+                        if done.is_ok() {
+                            let _ = self.rib_tx.send(RibMsg::SetDraining(self.drains.peers()));
+                        }
+                        let _ = reply.send(done);
+                    }
+                    CoordMsg::Signal(bgpfc_sys::Signal::Hup) => match self.reload() {
+                        Ok(summary) => bgpfc_log::info!("reloaded", summary = summary),
+                        Err(e) => bgpfc_log::error!(
+                            "reload failed; running configuration kept",
+                            error = e
+                        ),
+                    },
+                    CoordMsg::Signal(sig) => {
+                        bgpfc_log::info!("shutting down", signal = format!("{sig:?}"));
+                        self.shutdown();
+                        return;
+                    }
+                    CoordMsg::Rpki(reply) => {
+                        let _ = reply.send(self.rpki_report());
+                    }
+                    CoordMsg::Reload(reply) => {
+                        let r = self.reload();
+                        match &r {
+                            Ok(summary) => bgpfc_log::info!("reloaded", summary = summary),
+                            Err(e) => {
+                                bgpfc_log::error!(
+                                    "reload failed; running configuration kept",
+                                    error = e
+                                );
+                            }
+                        }
+                        let _ = reply.send(r);
+                    }
+                },
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    /// How long nothing is due: until a drained session is to close, or a
+    /// peer thread whose queue was full is tried again.
+    fn idle_for(&self, now: Instant) -> Duration {
+        if !self.drains.untold.is_empty() {
+            return Duration::from_millis(200);
+        }
+        self.drains
+            .next_deadline()
+            .map_or(Duration::from_secs(3600), |at| {
+                at.saturating_duration_since(now)
+            })
+    }
+
+    /// Close the drained sessions whose time has come, and tell the peer
+    /// threads where their graceful shutdown stands. Never blocks on one:
+    /// a thread that does not read its queue is told later.
+    fn follow_drains(&mut self, now: Instant) {
+        self.drains.close_due(now);
+        let Ok(table) = self.table.read() else {
+            return;
+        };
+        let told: Vec<IpAddr> = self
+            .drains
+            .untold
+            .iter()
+            .copied()
+            .filter(|addr| {
+                let Some(handle) = table.get(addr) else {
+                    return true;
+                };
+                let input = PeerInput::Drain {
+                    state: self.drains.state(*addr),
+                    message: self.drains.message(*addr),
+                };
+                !matches!(handle.tx.try_send(input), Err(TrySendError::Full(_)))
+            })
+            .collect();
+        for addr in told {
+            self.drains.untold.remove(&addr);
+        }
+    }
+
     fn stop_peer(&self, addr: IpAddr, subcode: CeaseSubcode) {
         let handle = self.table.write().ok().and_then(|mut t| t.remove(&addr));
         if let Some(h) = handle {
@@ -631,17 +730,20 @@ impl Coordinator<'_> {
         for addr in &diff.reset {
             self.stop_peer(*addr, CeaseSubcode::OtherConfigurationChange);
         }
+        self.drains.configure(&new);
+        if !diff.graceful_shutdown_changed.is_empty() {
+            notes.push(format!(
+                "graceful-shutdown changed for {}",
+                diff.graceful_shutdown_changed.len()
+            ));
+        }
         self.reload_rib(&new, engine, &diff);
+        secure_listeners(&new, &self.listeners);
         let mut started = Vec::new();
         for addr in diff.added.iter().chain(&diff.reset) {
             if let Some(n) = new.neighbor(*addr) {
-                started.push(prepare_peer(
-                    &new,
-                    n,
-                    &self.rib_tx,
-                    &self.table,
-                    &self.restart,
-                ));
+                let peer = prepare_peer(&new, n, &self.rib_tx, &self.table, &self.restart);
+                started.push(peer.drained(self.drains.state(*addr)));
             }
         }
         for p in started {
@@ -688,6 +790,8 @@ impl Coordinator<'_> {
             reimport: diff.import_changed.clone(),
             reexport: diff.export_changed.clone(),
         });
+        // RFC 8326 §4.2: on top of the new policies.
+        let _ = self.rib_tx.send(RibMsg::SetDraining(self.drains.peers()));
         // RFC 6811 §5: a new `enforcement` judges every route again, under
         // the new import policies, with no restart of the RTR client.
         if diff.global.contains(&GlobalChange::RpkiEnforcement) {

@@ -97,6 +97,15 @@ pub(crate) enum PeerInput {
         /// Send a Hard Reset.
         hard: bool,
     },
+    /// Where the neighbor's graceful shutdown stands (`crate::drain`): going
+    /// down closes the session with Cease / Administrative Shutdown (RFC
+    /// 4486 §4) and keeps it closed; coming back from there starts it.
+    Drain {
+        /// The state from here on.
+        state: crate::drain::Drain,
+        /// The Shutdown Communication to close with (RFC 9003).
+        message: Option<String>,
+    },
     /// Soft reset: ask the peer for its routes again with ROUTE-REFRESH
     /// (RFC 2918 §4) for every negotiated family; the RIB re-sends ours.
     SoftReset,
@@ -135,6 +144,10 @@ pub(crate) struct PeerReport {
     pub(crate) local_addr: Option<IpAddr>,
     /// The TTL sent to the neighbor; `None` for the system's.
     pub(crate) ttl: Option<NonZeroU8>,
+    /// The lowest TTL taken from it (`ttl-security`, RFC 5082).
+    pub(crate) min_ttl: Option<NonZeroU8>,
+    /// Where its graceful shutdown stands.
+    pub(crate) drain: crate::drain::Drain,
     /// The last connection error and how long ago it was, until a session
     /// comes up: a failed connect, or a socket error a connection closed
     /// with before its session was up (`docs/config.md`, "Neighbors").
@@ -523,6 +536,9 @@ pub(crate) enum RibMsg {
     /// the number of paths it now says, without a reset (RFC 7911 §5);
     /// which families have ADD-PATH is a session parameter and resets.
     SetAddPathLimits(AddPathLimits),
+    /// The neighbors being drained (RFC 8326 §4.2), these and no others:
+    /// their routes are marked, both ways.
+    SetDraining(std::collections::BTreeSet<IpAddr>),
     /// Re-send the Adj-RIB-Out of every family to `peer` in full (a soft
     /// reset, RFC 2918 §4).
     Resend {

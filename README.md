@@ -74,6 +74,12 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
   sessions are sent with TTL 1 unless `multihop` says otherwise, as with BIRD
   and FRR, and `local-address` runs a session from an address of the host.
   bgpfcd also joins a network namespace by itself (`netns`, `--netns`).
+- TTL security (GTSM, RFC 5082), per neighbor with `ttl-security`: packets
+  from further away than the neighbor are dropped by the kernel. Works with
+  FRR's `ttl-security hops` and BIRD's `ttl security`.
+- Graceful shutdown (RFC 8326): `bgpfcctl graceful-shutdown ADDR` marks the
+  routes of a session, both ways, so that traffic moves to other paths while
+  it still works, then closes it and keeps it down until told otherwise.
 - `bgpfcctl` over a Unix socket and a loopback HTTP/JSON API, including reload
   with a configuration diff ([`docs/control.md`](docs/control.md)); a changed
   import policy applies at once to the routes already received. Routes an
@@ -248,9 +254,9 @@ bgpfcd's own: a route whose next hop does not resolve is held, and comes
 back with no UPDATE when it resolves, and routes are installed through the
 immediate gateway and interface. `netns` or `--netns` names the network
 namespace bgpfcd joins at startup ("Network namespace" under "Run").
-Checking the TTL of what neighbors send (GTSM, RFC 5082), the RFC 4271
-§6.3 b subnet check and an interior cost from the kernel's metrics come
-later.
+`ttl-security` checks the TTL of what a neighbor sends (GTSM, RFC 5082).
+The RFC 4271 §6.3 b subnet check and an interior cost from the kernel's
+metrics come later.
 
 ### BGP roles and Only to Customer
 
@@ -272,7 +278,7 @@ operator's policy that keeps it from a provider (the `partial` row of
 ### Later
 
 ASPA (planned for v1.1.0), origin validation on export (RFC 8893),
-RFC 8212 default policy, route reflection (RFC 4456), multipath, and
+route reflection (RFC 4456), multipath, and
 TCP-MD5/TCP-AO.
 
 The full reference list is in [`RESOURCES.md`](RESOURCES.md).
@@ -374,6 +380,13 @@ prefix-list BOGONS {
 
 policy UPSTREAM-IN {
     term no-bogons { match prefix-list BOGONS; action reject; }
+    # A neighbor about to shut the session down asks for other paths to be
+    # used first (RFC 8326 §4.1).
+    term graceful-shutdown {
+        match community graceful-shutdown;
+        set local-pref 0;
+        action accept;
+    }
     # With the rpki block: Valid routes before the others (RFC 6811 §5;
     # docs/config.md, "Route selection").
     # term valid   { match rpki valid; set local-pref 110; action accept; }
@@ -633,6 +646,8 @@ bgpfcctl show nexthops
 bgpfcctl show rpki
 bgpfcctl show rpki transitions
 bgpfcctl clear neighbor 198.51.100.1 [soft]
+bgpfcctl graceful-shutdown 198.51.100.1 [wait SECONDS] [message TEXT]
+bgpfcctl graceful-shutdown 198.51.100.1 cancel
 bgpfcctl reload
 bgpfcctl fib mode install
 ```

@@ -239,16 +239,11 @@ fn handle(
             settings.add_path_send = new;
             follow_add_path_limits(rib, settings, now, out);
         }
-        RibMsg::Resend { peer } => {
-            let families: Vec<_> = rib
-                .peer(peer)
-                .map(|p| p.families.clone())
-                .unwrap_or_default();
-            for family in families {
-                bgpfc_log::info!("rib: resend", peer = peer, family = family);
-                rib.refresh(peer, family, now, out);
-            }
+        RibMsg::SetDraining(peers) => {
+            bgpfc_log::debug!("rib: graceful shutdown", neighbors = peers.len());
+            rib.set_draining(peers, now, out);
         }
+        RibMsg::Resend { peer } => resend(rib, peer, now, out),
         RibMsg::Validation(change) => {
             bgpfc_log::debug!(
                 "rib: validation change",
@@ -275,6 +270,18 @@ fn handle(
         RibMsg::Kernel(update) => kernel(rib, update, now, out),
         // After the changes of the table it follows, which went first.
         RibMsg::VerifyFib => verify_fib(fib),
+    }
+}
+
+/// Send `peer` every family of its session again (a soft reset).
+fn resend(rib: &mut Rib, peer: IpAddr, now: Instant, out: &mut impl Sink) {
+    let families: Vec<_> = rib
+        .peer(peer)
+        .map(|p| p.families.clone())
+        .unwrap_or_default();
+    for family in families {
+        bgpfc_log::info!("rib: resend", peer = peer, family = family);
+        rib.refresh(peer, family, now, out);
     }
 }
 
@@ -2070,6 +2077,7 @@ mod tests {
             fsm,
             allow_as_set: false,
             ttl: None,
+            min_ttl: None,
             local: None,
             single_hop: false,
             stale_time: None,
@@ -2145,6 +2153,7 @@ mod tests {
             fsm,
             allow_as_set: false,
             ttl: None,
+            min_ttl: None,
             local: None,
             single_hop: false,
             stale_time: None,
@@ -2384,6 +2393,7 @@ mod tests {
             fsm,
             allow_as_set: false,
             ttl: None,
+            min_ttl: None,
             local: None,
             single_hop: false,
             stale_time: None,

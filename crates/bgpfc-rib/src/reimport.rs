@@ -99,6 +99,19 @@ impl Rib {
     /// Export changes need nothing of this: what peers are sent comes
     /// from the Loc-RIB ([`Rib::set_policies`]).
     pub fn reimport(&mut self, peers: &[IpAddr], now: Instant, out: &mut impl Sink) {
+        self.import_again(peers, true, now, out);
+    }
+
+    /// [`Rib::reimport`], asking the peers for what import policy dropped
+    /// earlier only when `ask`: what changed otherwise takes no route that
+    /// was not taken before.
+    pub(crate) fn import_again(
+        &mut self,
+        peers: &[IpAddr],
+        ask: bool,
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
         let mut selected = vec![false; self.s.peers.len()];
         let mut report = Reimport::default();
         let mut requests = Vec::new();
@@ -110,8 +123,8 @@ impl Rib {
                 continue;
             }
             report.peers.push(addr);
-            if self.s.peer(id).leaving {
-                // RFC 4724 §4.2: the session is down and its routes are
+            if !ask || self.s.peer(id).leaving {
+                // Not asked to, or, RFC 4724 §4.2, the session is down and its routes are
                 // kept as stale ones. There is nobody to ask, and nothing
                 // is missing: the peer sends everything again when it is
                 // back, and what comes meets the policy then in use.

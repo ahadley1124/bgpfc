@@ -33,9 +33,16 @@ wider list of BGP RFCs, with how far bgpfc implements each.
 - [RFC 4360 - BGP Extended Communities Attribute](https://datatracker.ietf.org/doc/html/rfc4360)
 - [RFC 8092 - BGP Large Communities Attribute](https://datatracker.ietf.org/doc/html/rfc8092)
 
+## v1: operations and hardening
+
+- [RFC 5082 - The Generalized TTL Security Mechanism (GTSM)](https://datatracker.ietf.org/doc/html/rfc5082)
+- [RFC 6286 - Autonomous-System-Wide Unique BGP Identifier for BGP-4](https://datatracker.ietf.org/doc/html/rfc6286)
+- [RFC 8212 - Default External BGP (EBGP) Route Propagation Behavior without Policies](https://datatracker.ietf.org/doc/html/rfc8212)
+- [RFC 8326 - Graceful BGP Session Shutdown](https://datatracker.ietf.org/doc/html/rfc8326)
+- [RFC 8642 - Policy Behavior for Well-Known BGP Communities](https://datatracker.ietf.org/doc/html/rfc8642)
+
 ## Later: routing security
 
-- [RFC 8212 - Default External BGP (EBGP) Route Propagation Behavior without Policies](https://datatracker.ietf.org/doc/html/rfc8212)
 - [RFC 9234 - Route Leak Prevention and Detection Using Roles in UPDATE and OPEN Messages](https://datatracker.ietf.org/doc/html/rfc9234)
 - [RFC 6811 - BGP Prefix Origin Validation](https://datatracker.ietf.org/doc/html/rfc6811)
 - [RFC 8481 - Clarifications to BGP Origin Validation Based on RPKI](https://datatracker.ietf.org/doc/html/rfc8481)
@@ -51,7 +58,6 @@ wider list of BGP RFCs, with how far bgpfc implements each.
 - [RFC 4456 - BGP Route Reflection: An Alternative to Full Mesh Internal BGP (IBGP)](https://datatracker.ietf.org/doc/html/rfc4456) (obsoletes RFC 2796)
 - [RFC 5065 - Autonomous System Confederations for BGP](https://datatracker.ietf.org/doc/html/rfc5065)
 - [RFC 7705 - Autonomous System Migration Mechanisms and Their Effects on the BGP AS_PATH Attribute](https://datatracker.ietf.org/doc/html/rfc7705)
-- [RFC 6286 - Autonomous-System-Wide Unique BGP Identifier for BGP-4](https://datatracker.ietf.org/doc/html/rfc6286)
 - [RFC 7947 - Internet Exchange BGP Route Server](https://datatracker.ietf.org/doc/html/rfc7947)
 - [RFC 4364 - BGP/MPLS IP Virtual Private Networks (VPNs)](https://datatracker.ietf.org/doc/html/rfc4364)
 

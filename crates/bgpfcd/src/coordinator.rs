@@ -6,10 +6,13 @@
 //! refused since `AcceptConnectionsUnconfiguredPeers` is not supported).
 //! A connection is given the neighbor's TTL before anything is sent on it,
 //! and refused when the neighbor has a `local-address` and the connection
-//! reached another of ours (`docs/config.md`, "Neighbors").
+//! reached another of ours (`docs/config.md`, "Neighbors"). RFC 5082 §3: a
+//! connection from a neighbor with `ttl-security` is refused when its SYN
+//! came from too far away.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::num::NonZeroU8;
 use std::sync::Arc;
 use std::sync::mpsc::TrySendError;
 use std::thread;
@@ -22,17 +25,38 @@ use crate::peer::PeerHandle;
 /// holds it for longer than a lookup.
 pub(crate) type PeerTable = Arc<std::sync::RwLock<HashMap<IpAddr, PeerHandle>>>;
 
+/// The coordinator's hold on a listening socket, which a thread of
+/// [`listen`] serves.
+#[derive(Debug)]
+pub(crate) struct Listener(TcpListener);
+
+impl Listener {
+    /// Make the listener fit for neighbors with `ttl-security`: its
+    /// SYN-ACKs leave with TTL 255 (RFC 5082 §3: "all IP packets"), for
+    /// such a neighbor drops any other, and the SYNs are kept for
+    /// [`admit`]. The listener serves every neighbor, so those without
+    /// `ttl-security` get a SYN-ACK with TTL 255 too.
+    pub(crate) fn secure_ttl(&self) {
+        if let Err(e) = bgpfc_sys::set_listener_ttl(&self.0, NonZeroU8::MAX)
+            .and_then(|()| bgpfc_sys::save_syns(&self.0))
+        {
+            bgpfc_log::error!("cannot prepare the listener for ttl-security", error = e);
+        }
+    }
+}
+
 /// Bind `addr` and serve it on a new thread.
 ///
 /// # Errors
 /// The bind error, so the daemon can refuse to start.
-pub(crate) fn listen(addr: SocketAddr, peers: PeerTable) -> std::io::Result<()> {
+pub(crate) fn listen(addr: SocketAddr, peers: PeerTable) -> std::io::Result<Listener> {
     let listener = TcpListener::bind(addr)?;
+    let handle = Listener(listener.try_clone()?);
     bgpfc_log::info!("listening", address = addr);
     thread::Builder::new()
         .name(format!("listen-{addr}"))
         .spawn(move || accept_loop(&listener, &peers))?;
-    Ok(())
+    Ok(handle)
 }
 
 fn accept_loop(listener: &TcpListener, peers: &PeerTable) {
@@ -99,6 +123,11 @@ fn admit(stream: &TcpStream, peer: &PeerHandle) -> bool {
             }
         }
     }
+    if let Some(least) = peer.min_ttl
+        && !secured(stream, peer.addr, least)
+    {
+        return false;
+    }
     if let Some(ttl) = peer.ttl
         && let Err(e) = bgpfc_sys::set_ttl(stream, ttl)
     {
@@ -106,6 +135,33 @@ fn admit(stream: &TcpStream, peer: &PeerHandle) -> bool {
         return false;
     }
     true
+}
+
+/// Whether a connection from `peer`, which has `ttl-security`, came from
+/// near enough (RFC 5082 §3), with the kernel told to drop what arrives on
+/// it with a TTL below `least` from now on. Its SYN was there before the
+/// socket was, so its TTL is looked at here; what the peer sent since the
+/// SYN came the same way. Without a SYN to look at, from a connection that
+/// was being made while a reload turned `ttl-security` on, the peer has to
+/// connect again.
+fn secured(stream: &TcpStream, peer: IpAddr, least: NonZeroU8) -> bool {
+    let checked = bgpfc_sys::set_min_ttl(stream, least).and_then(|()| bgpfc_sys::syn_ttl(stream));
+    match checked {
+        Ok(Some(ttl)) if ttl >= least.get() => true,
+        Ok(ttl) => {
+            bgpfc_log::warn!(
+                "connection from further away than ttl-security allows, closing",
+                peer = peer,
+                ttl = ttl.map_or_else(|| "unknown".to_owned(), |t| t.to_string()),
+                least = least
+            );
+            false
+        }
+        Err(e) => {
+            bgpfc_log::warn!("cannot check the ttl, closing", peer = peer, error = e);
+            false
+        }
+    }
 }
 
 /// An IPv4 peer reaching a dual-stack listener shows up as `::ffff:a.b.c.d`;
@@ -122,7 +178,6 @@ mod tests {
     use super::*;
 
     use std::io::Read;
-    use std::num::NonZeroU8;
     use std::sync::mpsc::{Receiver, sync_channel};
     use std::time::Duration;
 
@@ -140,6 +195,7 @@ mod tests {
         set(&mut handle);
         let table: PeerTable = Arc::new(std::sync::RwLock::new(HashMap::from([(peer, handle)])));
         let listener = TcpListener::bind(at).unwrap();
+        Listener(listener.try_clone().unwrap()).secure_ttl();
         let addr = listener.local_addr().unwrap();
         thread::spawn(move || accept_loop(&listener, &table));
         (addr, rx)
@@ -159,11 +215,40 @@ mod tests {
         let (addr, rx) = serve("127.0.0.1:0", peer, |h| h.ttl = NonZeroU8::new(5));
         let _near = TcpStream::connect(addr).unwrap();
         assert_eq!(bgpfc_sys::ttl(&incoming(&rx)).unwrap(), 5);
-        // Without one, the system's.
         let (addr, rx) = serve("127.0.0.1:0", peer, |_| {});
-        let near = TcpStream::connect(addr).unwrap();
-        let system = bgpfc_sys::ttl(&near).unwrap();
-        assert_eq!(bgpfc_sys::ttl(&incoming(&rx)).unwrap(), system);
+        let _near = TcpStream::connect(addr).unwrap();
+        // The listener's, which `serve` prepared for `ttl-security`.
+        assert_eq!(bgpfc_sys::ttl(&incoming(&rx)).unwrap(), 255);
+    }
+
+    /// RFC 5082 §3: a connection whose SYN came with a TTL below 256 less
+    /// the hops is closed before its thread sees it, and on one that is
+    /// taken the kernel drops what comes from too far away.
+    #[test]
+    fn ttl_security_looks_at_the_syn_and_then_at_every_segment() {
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let (addr, rx) = serve("127.0.0.1:0", peer, |h| {
+            h.ttl = NonZeroU8::new(255);
+            h.min_ttl = NonZeroU8::new(254);
+        });
+        let connect = |ttl| {
+            bgpfc_sys::TcpConnect {
+                ttl: NonZeroU8::new(ttl),
+                // The SYN-ACK comes with 255.
+                min_ttl: NonZeroU8::new(255),
+                local: None,
+            }
+            .connect(addr, Duration::from_secs(5))
+            .unwrap()
+        };
+        let mut far = connect(253);
+        far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(far.read(&mut [0; 1]).unwrap(), 0, "closed");
+        assert!(rx.try_recv().is_err());
+        let _near = connect(254);
+        let accepted = incoming(&rx);
+        assert_eq!(bgpfc_sys::min_ttl(&accepted).unwrap(), 254);
+        assert_eq!(bgpfc_sys::ttl(&accepted).unwrap(), 255);
     }
 
     /// docs/config.md, "Neighbors": with a `local-address`, a connection

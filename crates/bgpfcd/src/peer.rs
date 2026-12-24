@@ -42,9 +42,10 @@ use bgpfc_wire::keepalive::KEEPALIVE;
 use bgpfc_wire::notification::{NotificationMessage, max_data_len};
 use bgpfc_wire::open::OpenMessage;
 use bgpfc_wire::route_refresh::{RefreshSubtype, RouteRefreshMessage};
-use bgpfc_wire::types::AddressFamily;
+use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::{DecodeContext, PeerKind, UpdateMessage};
 
+use crate::drain::Drain;
 use crate::malformed::Malformed;
 use crate::messages::{ConnId, Inbound, Initiator, PeerInput, PeerReport, RibMsg};
 use crate::reader;
@@ -87,6 +88,9 @@ pub(crate) struct PeerConfig {
     /// The TTL every segment to the neighbor is sent with, on our
     /// connections and on accepted ones; `None` keeps the system's.
     pub(crate) ttl: Option<NonZeroU8>,
+    /// `ttl-security`: the lowest TTL a segment from the neighbor is taken
+    /// with (RFC 5082 §3); `None` takes any.
+    pub(crate) min_ttl: Option<NonZeroU8>,
     /// `local-address`: our connections are bound to it, and accepted
     /// ones to another local address refused.
     pub(crate) local: Option<IpAddr>,
@@ -112,6 +116,9 @@ pub(crate) struct PeerHandle {
     /// The TTL the listener sets on a connection from the neighbor
     /// ([`PeerConfig::ttl`]).
     pub(crate) ttl: Option<NonZeroU8>,
+    /// The lowest TTL the listener takes a connection from the neighbor
+    /// with ([`PeerConfig::min_ttl`]).
+    pub(crate) min_ttl: Option<NonZeroU8>,
     /// The only local address the listener takes a connection from the
     /// neighbor on ([`PeerConfig::local`]).
     pub(crate) local: Option<IpAddr>,
@@ -166,6 +173,7 @@ impl PeerHandle {
             addr,
             tx,
             ttl: None,
+            min_ttl: None,
             local: None,
             outbox: channel().0,
             state: Arc::default(),
@@ -268,6 +276,8 @@ pub(crate) struct Peer {
     /// What the next OPEN says of a restart, kept by the FIB and RIB
     /// threads (RFC 4724 §3).
     restart: Arc<RestartState>,
+    /// Where the neighbor's graceful shutdown stands (RFC 8326).
+    drain: Drain,
     /// When the FSM last changed state.
     state_since: Instant,
     /// The last connection error, and when it happened: a failed
@@ -299,6 +309,7 @@ pub(crate) fn prepare(
         addr: cfg.addr,
         tx: tx.clone(),
         ttl: cfg.ttl,
+        min_ttl: cfg.min_ttl,
         local: cfg.local,
         outbox: outbox_tx,
         state: Arc::clone(&state),
@@ -325,6 +336,7 @@ pub(crate) fn prepare(
         prefix_limit,
         refresh,
         restart,
+        drain: Drain::Off,
         state_since: Instant::now(),
         last_error: None,
         updates_in: 0,
@@ -337,7 +349,15 @@ pub(crate) fn prepare(
 }
 
 impl Peer {
-    /// Start the peer thread; it begins with a `ManualStart`.
+    /// The peer with its graceful shutdown at `state` before it starts: one
+    /// that is down stays down.
+    pub(crate) fn drained(mut self, state: Drain) -> Peer {
+        self.drain = state;
+        self
+    }
+
+    /// Start the peer thread; it begins with a `ManualStart`, unless the
+    /// neighbor is shut down.
     pub(crate) fn start(self) {
         let name = format!("peer-{}", self.cfg.addr);
         thread::Builder::new()
@@ -347,7 +367,9 @@ impl Peer {
     }
 
     fn run(mut self) {
-        self.event(Event::ManualStart, Instant::now());
+        if self.drain != Drain::Down {
+            self.event(Event::ManualStart, Instant::now());
+        }
         loop {
             let now = Instant::now();
             let deadline = [
@@ -521,6 +543,41 @@ impl Peer {
         }
     }
 
+    /// The neighbor's graceful shutdown is now at `state`. RFC 8326 §4.2:
+    /// once drained, the operator "shuts down the EBGP session, optionally
+    /// using RFC 8203 to communicate the reason", now RFC 9003.
+    fn set_drain(&mut self, state: Drain, message: Option<&str>, now: Instant) {
+        let was = std::mem::replace(&mut self.drain, state);
+        match (was, state) {
+            (Drain::Down, Drain::Down) | (Drain::Off, Drain::Off) => {}
+            (_, Drain::Down) => {
+                bgpfc_log::info!("graceful shutdown: closing", peer = self.cfg.addr);
+                let plain = NotificationMessage::cease(CeaseSubcode::AdministrativeShutdown);
+                let cease = message
+                    .and_then(|m| {
+                        NotificationMessage::shutdown(CeaseSubcode::AdministrativeShutdown, m).ok()
+                    })
+                    .unwrap_or(plain);
+                let cease = self.hard_if_suggested(cease);
+                self.event(Event::ManualStop(cease), now);
+                self.connect_waits = false;
+                if let Some(c) = self.pending.take() {
+                    let _ = c.stream.shutdown(Shutdown::Both);
+                }
+            }
+            (Drain::Down, _) => {
+                bgpfc_log::info!("graceful shutdown: cancelled", peer = self.cfg.addr);
+                self.event(Event::ManualStart, now);
+            }
+            (_, Drain::Draining(_)) => {
+                bgpfc_log::info!("graceful shutdown: draining", peer = self.cfg.addr);
+            }
+            (Drain::Draining(_), Drain::Off) => {
+                bgpfc_log::info!("graceful shutdown: cancelled", peer = self.cfg.addr);
+            }
+        }
+    }
+
     /// Write a NOTIFICATION on the FSM's connection. Whether it was framed
     /// and written.
     fn send_notification(&mut self, n: &NotificationMessage) -> bool {
@@ -543,6 +600,35 @@ impl Peer {
                 );
                 false
             }
+        }
+    }
+
+    /// Reset the session as the operator asked, by a Hard Reset if `hard`.
+    /// Not one that is shut down, which the reset would start again.
+    fn reset(&mut self, message: Option<&str>, hard: bool, now: Instant) {
+        if self.drain == Drain::Down {
+            bgpfc_log::warn!("shut down, not reset", peer = self.cfg.addr);
+            return;
+        }
+        // RFC 8538 §4: a Hard Reset goes only to a peer that sent
+        // the Graceful Notification bit ("SHOULD NOT" otherwise);
+        // any other NOTIFICATION ends the session the old way for
+        // a peer that did not, which is what a Hard Reset is for.
+        let hard_reset = hard && self.graceful_notification();
+        bgpfc_log::info!(
+            "session reset by operator",
+            peer = self.cfg.addr,
+            hard_reset = hard_reset
+        );
+        if hard && !hard_reset {
+            bgpfc_log::info!(
+                "the neighbor did not exchange the graceful notification bit, so the \
+                 reset is the usual one",
+                peer = self.cfg.addr
+            );
+        }
+        for event in reset_events(message, hard_reset) {
+            self.event(event, now);
         }
     }
 
@@ -598,28 +684,8 @@ impl Peer {
                 self.finish_linger();
                 return false;
             }
-            PeerInput::Reset { message, hard } => {
-                // RFC 8538 §4: a Hard Reset goes only to a peer that sent
-                // the Graceful Notification bit ("SHOULD NOT" otherwise);
-                // any other NOTIFICATION ends the session the old way for
-                // a peer that did not, which is what a Hard Reset is for.
-                let hard_reset = hard && self.graceful_notification();
-                bgpfc_log::info!(
-                    "session reset by operator",
-                    peer = self.cfg.addr,
-                    hard_reset = hard_reset
-                );
-                if hard && !hard_reset {
-                    bgpfc_log::info!(
-                        "the neighbor did not exchange the graceful notification bit, so the \
-                         reset is the usual one",
-                        peer = self.cfg.addr
-                    );
-                }
-                for event in reset_events(message.as_deref(), hard_reset) {
-                    self.event(event, now);
-                }
-            }
+            PeerInput::Drain { state, message } => self.set_drain(state, message.as_deref(), now),
+            PeerInput::Reset { message, hard } => self.reset(message.as_deref(), hard, now),
             PeerInput::SoftReset => {
                 if self.request_routes(None, now) {
                     self.rib_send(RibMsg::Resend {
@@ -643,6 +709,8 @@ impl Peer {
                         .map(|a| crate::coordinator::canonical(a.ip()))
                         .or(self.cfg.local),
                     ttl: self.cfg.ttl,
+                    min_ttl: self.cfg.min_ttl,
+                    drain: self.drain,
                     last_error: self
                         .last_error
                         .as_ref()
@@ -893,6 +961,7 @@ impl Peer {
         let tx = self.tx.clone();
         let connect = bgpfc_sys::TcpConnect {
             ttl: self.cfg.ttl,
+            min_ttl: self.cfg.min_ttl,
             local: self.cfg.local,
         };
         let spawned = thread::Builder::new()
@@ -1290,18 +1359,17 @@ impl Peer {
         }
     }
 
-    /// RFC 4271 §6.8: keep the connection initiated by the speaker with the
-    /// higher BGP Identifier; on a tie keep the existing one.
+    /// RFC 4271 §6.8: keep one of the two connections, as
+    /// [`preserved_initiator`] says.
     fn resolve_collision(&mut self, open: &OpenMessage, now: Instant) {
         let Some(pending) = self.pending.take() else {
             return;
         };
-        let local = self.fsm.config().router_id.to_u32();
-        let remote = open.router_id.to_u32();
-        let keep_pending = match pending.initiator {
-            Initiator::Local => local > remote,
-            Initiator::Remote => local < remote,
-        };
+        let config = self.fsm.config();
+        let keep_pending = preserved_initiator(
+            (config.router_id, config.local_as),
+            (open.router_id, open.asn()),
+        ) == Some(pending.initiator);
         bgpfc_log::info!(
             "connection collision",
             peer = self.cfg.addr,
@@ -1398,6 +1466,21 @@ fn suggested_hard_reset(cease: NotificationMessage, exchanged: bool) -> Notifica
         NotificationMessage::hard_reset(&cease)
     } else {
         cease
+    }
+}
+
+/// Whose connection of two colliding ones is kept, of the speakers `local`
+/// and `remote`: RFC 4271 §6.8, the one "initiated by the BGP speaker with
+/// the higher-valued BGP Identifier"; between equal identifiers, RFC 6286
+/// §2.3, the one "initiated by the BGP speaker with the larger AS number".
+/// Both speakers so keep the same connection. `None` when the AS numbers are
+/// equal too, which the FSM refuses in the OPEN (RFC 6286 §2.2).
+fn preserved_initiator(local: (RouterId, Asn), remote: (RouterId, Asn)) -> Option<Initiator> {
+    let value = |(id, asn): (RouterId, Asn)| (id.to_u32(), asn.0);
+    match value(local).cmp(&value(remote)) {
+        std::cmp::Ordering::Greater => Some(Initiator::Local),
+        std::cmp::Ordering::Less => Some(Initiator::Remote),
+        std::cmp::Ordering::Equal => None,
     }
 }
 
@@ -1542,6 +1625,25 @@ mod tests {
         m.withdrawn.clear();
         assert_eq!(unadvertised(&m, &[]), vec![v6]);
         assert_eq!(unadvertised(&UpdateMessage::default(), &[]), vec![]);
+    }
+
+    /// Two speakers keep the same connection, whichever opened it: the
+    /// larger BGP Identifier's (RFC 4271 §6.8), then the larger AS's (RFC
+    /// 6286 §2.3).
+    #[test]
+    fn both_sides_of_a_collision_keep_the_same_connection() {
+        let speaker = |id, asn| (RouterId::new(id).unwrap(), Asn(asn));
+        for (winner, loser) in [
+            (speaker(2, 65_001), speaker(1, 65_002)),
+            (speaker(0x8000_0000, 1), speaker(0x7fff_ffff, 2)),
+            (speaker(1, 65_002), speaker(1, 65_001)),
+            (speaker(1, 4_200_000_000), speaker(1, 65_001)),
+        ] {
+            assert_eq!(preserved_initiator(winner, loser), Some(Initiator::Local));
+            assert_eq!(preserved_initiator(loser, winner), Some(Initiator::Remote));
+        }
+        let one = speaker(1, 65_001);
+        assert_eq!(preserved_initiator(one, one), None);
     }
 
     #[test]
@@ -1736,6 +1838,7 @@ mod tests {
             allow_as_set: false,
             stale_time: None,
             ttl: None,
+            min_ttl: None,
             local: None,
             single_hop: false,
             refresh_stale_time: None,
@@ -1903,6 +2006,7 @@ mod tests {
             stale_time: None,
             refresh_stale_time: None,
             ttl: None,
+            min_ttl: None,
             local: None,
             single_hop: false,
         };

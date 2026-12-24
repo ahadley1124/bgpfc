@@ -36,8 +36,8 @@ use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RestartTime, RouterId};
 use crate::ast::{
     Action, AddPathSend, CommunityOp, Config, Control, DEFAULT_REFRESH_STALE_TIME,
     DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME, EnhancedRefresh, Fib, FibMode,
-    GracefulRestart, Http, Match, Neighbor, Policy, PrefixEntry, PrefixList, Rpki, RpkiCache,
-    RpkiKeepalive, RpkiMode, RpkiSidecar, SendHoldTime, SetAction, Term,
+    GracefulRestart, GracefulShutdown, Http, Match, Neighbor, Policy, PrefixEntry, PrefixList,
+    Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar, SendHoldTime, SetAction, Term,
 };
 use crate::error::{ConfigError, Pos};
 use crate::parser::{Arg, Statement};
@@ -1759,6 +1759,8 @@ struct NeighborBuilder {
     restart_limit: Once<Option<u32>>,
     maximum_prefix: Vec<(AddressFamily, u32)>,
     multihop: Once<NonZeroU8>,
+    ttl_security: Once<NonZeroU8>,
+    graceful_shutdown: Once<bool>,
     local_address: Once<IpAddr>,
     /// `add-path receive FAMILY yes|no`, each family once, whichever way.
     add_path_receive: Vec<(AddressFamily, bool)>,
@@ -1803,6 +1805,8 @@ impl NeighborBuilder {
             restart_limit: Once::new("restart-limit"),
             maximum_prefix: Vec::new(),
             multihop: Once::new("multihop"),
+            ttl_security: Once::new("ttl-security"),
+            graceful_shutdown: Once::new("graceful-shutdown"),
             local_address: Once::new("local-address"),
             add_path_receive: Vec::new(),
             add_path_send: Vec::new(),
@@ -1889,8 +1893,20 @@ impl NeighborBuilder {
             "restart-limit" => self.restart_limit(l, t),
             "maximum-prefix" => self.maximum_prefix(l, t),
             "multihop" => {
-                let v = multihop(l, t);
+                // The bare keyword is the most a TTL can be; 0 would never
+                // leave the host.
+                let v = hops(l, t, NonZeroU8::MAX, NonZeroU8::MAX);
                 self.multihop.set(l, t.pos, v);
+            }
+            "graceful-shutdown" => {
+                let v = l.yes_no(t);
+                self.graceful_shutdown.set(l, t.pos, v);
+            }
+            "ttl-security" => {
+                // RFC 5082 §3: directly connected unless said otherwise.
+                // 255 hops would take any TTL, so no security.
+                let v = hops(l, t, NonZeroU8::MIN, MAX_SECURED_HOPS);
+                self.ttl_security.set(l, t.pos, v);
             }
             "local-address" => {
                 let v = l.parse_arg::<IpAddr>(t, "an IP address");
@@ -2217,6 +2233,7 @@ impl NeighborBuilder {
                 .unwrap_or(Some(DEFAULT_RESTART_LIMIT)),
             maximum_prefix: self.maximum_prefix,
             multihop: self.multihop.value,
+            ttl_security: self.ttl_security.value,
             local_address: self.local_address.value,
             add_path_receive: self
                 .add_path_receive
@@ -2248,6 +2265,11 @@ impl NeighborBuilder {
                 role,
                 strict: self.role_strict.value.unwrap_or(false),
             }),
+            graceful_shutdown: if self.graceful_shutdown.value.unwrap_or(false) {
+                GracefulShutdown::On
+            } else {
+                GracefulShutdown::Off
+            },
         })
     }
 }
@@ -2277,28 +2299,36 @@ fn send_hold_time(l: &mut Lowerer, t: &Statement) -> Option<SendHoldTime> {
     })
 }
 
-/// `multihop [TTL]`: the TTL as written, from 1 to 255; the bare keyword
-/// is 255, the most a TTL can be.
-fn multihop(l: &mut Lowerer, t: &Statement) -> Option<NonZeroU8> {
+/// The most hops `ttl-security` can allow and still refuse some TTL.
+// invariant: 254 is not zero.
+const MAX_SECURED_HOPS: NonZeroU8 = NonZeroU8::new(254).unwrap();
+
+/// `KEYWORD [N]`, `multihop` or `ttl-security`: N as written, from 1 to
+/// `max`, or `bare` without one.
+fn hops(l: &mut Lowerer, t: &Statement, bare: NonZeroU8, max: NonZeroU8) -> Option<NonZeroU8> {
+    let kw = &t.keyword;
     if t.block.is_some() {
-        l.err(t.pos, "`multihop` does not take a block");
+        l.err(t.pos, format!("`{kw}` does not take a block"));
         return None;
     }
     match t.args.as_slice() {
-        [] => Some(NonZeroU8::MAX),
+        [] => Some(bare),
         [a] => {
-            let ttl: u8 = l.parse(a, "a TTL (1-255)")?;
-            let ttl = NonZeroU8::new(ttl);
-            if ttl.is_none() {
-                // A TTL of 0 would never leave the host.
-                l.err(a.pos, "`multihop` takes 1-255");
+            let n = a
+                .value
+                .parse::<u8>()
+                .ok()
+                .and_then(NonZeroU8::new)
+                .filter(|n| *n <= max);
+            if n.is_none() {
+                l.err(a.pos, format!("`{kw}` takes 1-{max}, not `{}`", a.value));
             }
-            ttl
+            n
         }
         args => {
             l.err(
                 t.pos,
-                format!("`multihop` takes no argument or one, found {}", args.len()),
+                format!("`{kw}` takes no argument or one, found {}", args.len()),
             );
             None
         }

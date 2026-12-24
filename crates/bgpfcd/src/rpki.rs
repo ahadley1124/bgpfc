@@ -2278,6 +2278,8 @@ mod tests {
             joined: crate::Joined(None),
             config: cfg,
             table: crate::coordinator::PeerTable::default(),
+            listeners: Vec::new(),
+            drains: crate::drain::Drains::default(),
             rib_tx,
             fib_tx,
             rpki,

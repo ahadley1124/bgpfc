@@ -297,6 +297,7 @@ Config {
             multihop: Some(
                 2,
             ),
+            ttl_security: None,
             local_address: Some(
                 192.0.2.1,
             ),
@@ -329,6 +330,7 @@ Config {
                     strict: true,
                 },
             ),
+            graceful_shutdown: Off,
         },
         Neighbor {
             pos: Pos {
@@ -391,6 +393,7 @@ Config {
             multihop: Some(
                 255,
             ),
+            ttl_security: None,
             local_address: None,
             add_path_receive: [
                 AddressFamily {
@@ -419,6 +422,7 @@ Config {
                     strict: false,
                 },
             ),
+            graceful_shutdown: Off,
         },
         Neighbor {
             pos: Pos {
@@ -459,6 +463,7 @@ Config {
             ),
             maximum_prefix: [],
             multihop: None,
+            ttl_security: None,
             local_address: None,
             add_path_receive: [],
             add_path_send: [],
@@ -474,6 +479,7 @@ Config {
                     strict: false,
                 },
             ),
+            graceful_shutdown: Off,
         },
     ],
     warnings: [],

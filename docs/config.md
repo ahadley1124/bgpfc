@@ -145,6 +145,7 @@ neighbor-item
              | "restart-limit" ( u32 | "off" ) ";"  (* default 10 *)
              | "maximum-prefix" family u32 ";"     (* once per family; default none *)
              | "multihop" [ u8 ] ";"                 (* 1-255, bare 255; default 1 external, the system's internal *)
+             | "ttl-security" [ u8 ] ";"             (* hops to the neighbor, 1-254, bare 1; default off; not with multihop *)
              | "local-address" ip ";"                (* the neighbor's family; default the kernel's choice *)
              | "add-path" "receive" family yes-no ";"                  (* once per family; default no *)
              | "add-path" "send" family ( u32 | "all" | "off" ) ";"    (* once per family; u32 is 1-4294967295; default off *)
@@ -153,6 +154,7 @@ neighbor-item
              | "stale-time" u16 ";"                  (* 1-65535; default 360; needs graceful-restart yes *)
              | "enhanced-refresh" yes-no ";"         (* default yes *)
              | "refresh-stale-time" u16 ";"          (* 1-65535; default 360; not with enhanced-refresh no *)
+             | "graceful-shutdown" yes-no ";"        (* default no; external sessions only *)
              | "role" role ";"                       (* default none; external sessions only *)
              | "role-strict" yes-no ";"              (* default no; needs a role *)
              | "passive" yes-no ";"                  (* default no *)
@@ -166,11 +168,11 @@ Value syntax:
 
 | Token | Form |
 |---|---|
-| `asn` | decimal, 1–4294967295 (RFC 6793 "asplain"; AS 0 is rejected, RFC 7607) |
+| `asn` | decimal, 1–4294967295 (the "asplain" of RFC 5396 §2, four octets, RFC 6793; AS 0 is rejected, RFC 7607) |
 | `ipv4`, `ip` | dotted quad; `ip` also accepts an IPv6 address |
 | `host` | an `ip` (IPv6 without brackets), or a host name: dot-separated labels of letters, digits and hyphens, none starting or ending with a hyphen, the last not all digits (RFC 1123 §2.1), optionally ending in `.` |
 | `prefix` | `address/length`; host bits are zeroed |
-| `community` | `asn:value` with 16-bit halves, or `no-export`, `no-advertise`, `no-export-subconfed` |
+| `community` | `asn:value` with 16-bit halves, or a well-known one by name: `no-export`, `no-advertise`, `no-export-subconfed` (RFC 1997), `no-peer` (RFC 3765), `accept-own` (RFC 7611), `blackhole` (RFC 7999), `graceful-shutdown` (RFC 8326), `llgr-stale`, `no-llgr` (RFC 9494). Output uses the names too; bgpfcd acts by itself on the first three only |
 | `ext-community` | `as2:SUB:ASN:LOCAL`, `as4:SUB:ASN:LOCAL`, `ipv4:SUB:ADDR:LOCAL` (prefix the kind with `nt-` for non-transitive), or `0x` and 16 hex digits |
 | `large-community` | `global:local1:local2`, each 32-bit |
 | `name` | any word |
@@ -190,6 +192,18 @@ clauses always applies). An applying term runs its `set` actions in order and
 then its action: `accept` and `reject` decide the route, `next` continues
 with the following term keeping the modifications. If no term decides, the
 route is rejected (AGENTS.md §3, "Policy").
+
+`set community add` adds the values the route does not carry, `remove`
+takes the named values away, and `replace` leaves the route with the
+values it names and no others (RFC 8642 §6 asks that this be documented).
+`replace` treats no community specially: it takes away the well-known ones
+as well, `no-export`, `no-advertise`, `no-export-subconfed` and
+`graceful-shutdown` among them, and one that becomes well-known later will
+be taken away just the same. To keep one, name it in the list, or use
+`remove` and `add`. Each of the three kinds is a list of its own: `set
+community replace` leaves extended and large communities as they are, and
+`set ext-community replace` and `set large-community replace` the other
+two.
 
 Match clauses: `prefix` and `prefix-list` compare the route's NLRI;
 `as-path` is a regular expression over AS numbers (below); the three
@@ -309,13 +323,39 @@ with N at least the number of hops to it, or a bare `multihop` for 255. An inter
 neighbor needs no `multihop`, since it keeps the system's TTL, as BIRD's
 and FRR's internal sessions do; `multihop N` there sets N all the same.
 `multihop` sets only what bgpfcd sends and checks nothing of what it
-receives: checking the TTL of arriving packets is the Generalized TTL
-Security Mechanism (GTSM, RFC 5082), which bgpfcd does not implement.
+receives; `ttl-security`, below, does.
 
 A connection the neighbor opens gets the neighbor's TTL as soon as bgpfcd
 accepts it, so from bgpfcd's first segment on it, its OPEN. The SYN-ACK
 that answered the neighbor's SYN has left by then with the listener's TTL,
-the system's: one listener serves every neighbor.
+the system's, or 255 once a neighbor has `ttl-security`: one listener
+serves every neighbor.
+
+`ttl-security;` or `ttl-security N;` protects the session with the
+Generalized TTL Security Mechanism (GTSM, RFC 5082): bgpfcd sends the
+neighbor everything with TTL (IPv6 hop limit) 255, and takes nothing that
+arrives with less than 256 - N, N being how many hops away the neighbor
+is, 1 without a number. Every router lowers the TTL by one, so a packet
+from further away cannot arrive with that much, whatever it was sent with.
+It is off by default (RFC 5082 §3), and **the neighbor must send with 255
+as well**, which it does when it has the same configured: `neighbor X
+ttl-security hops N` in FRR, `ttl security on` in BIRD (with `multihop N`
+for more than one hop). The two sides need not both check, but both must
+send 255. It goes with external and internal neighbors alike, and not with
+`multihop`, which it replaces: for a neighbor two hops away write
+`ttl-security 2`.
+
+- The kernel drops the segments with too low a TTL (`IP_MINTTL`,
+  `IPV6_MINHOPCOUNT`), so they reach neither the session nor bgpfcd.
+- A connection the neighbor opens is judged by the TTL its SYN came with,
+  before bgpfcd reads anything from it, and closed if it is too low:
+  `msg="connection from further away than ttl-security allows, closing"
+  peer=P ttl=T least=M`. A SYN the kernel answered with a SYN cookie, as
+  it does when the listener's queue overflows, leaves no TTL to judge, and
+  that connection is closed too; the neighbor tries again.
+- What the kernel sends for itself, a reset for a connection it does not
+  know or an ICMP error, has the system's TTL, not 255.
+- `show neighbor` says `ttl 255, ttl-security takes M or more`.
 
 An external neighbor more than one hop away without `multihop` never
 comes up, and it shows:
@@ -474,6 +514,39 @@ bound. Nor do the operator's own stops and resets, or a connection that
 loses a collision (RFC 4271 §6.8), after which the session goes on with the
 other one; neither counts toward the limit or ends a run. `0` never
 restarts after a damped failure; `off` always does.
+
+**Graceful shutdown.** Before a session is taken down, its routes can be
+marked so that both sides move their traffic to other paths while the
+old one still works (RFC 8326). `bgpfcctl graceful-shutdown ADDR` does
+that and then closes the session ([`control.md`](control.md), "Graceful
+shutdown"). `graceful-shutdown yes;` on a neighbor does the first half and
+leaves the session up for as long as it is in the file, over restarts too:
+
+- every route sent to the neighbor, after `export` policy, has the
+  `graceful-shutdown` community (65535:0) added;
+- every route the neighbor sent, after `import` policy, has the community
+  added and `LOCAL_PREF` set to 0, so that any other path is preferred.
+
+It applies to a running session at a reload, without a reset, and undoes
+itself the same way. It is for external neighbors only (RFC 8326 §4).
+
+The other half is what the neighbors do with the community, and what
+bgpfcd does with a neighbor's. bgpfcd does nothing with it unless policy
+says so: RFC 8326 §4.1 wants a term like this first in the `import` policy
+of every external neighbor,
+
+```
+term graceful-shutdown {
+    match community graceful-shutdown;
+    set local-pref 0;
+    action accept;
+}
+```
+
+after those that reject routes, since it accepts what it matches (with
+`action next` later terms go on, and may set `local-pref` again). A
+neighbor can use it to steer traffic away from a link at will (RFC 8326
+§6).
 
 **Graceful Restart.** `graceful-restart yes;` makes the neighbor take part
 in Graceful Restart (RFC 4724) with the Graceful Notification of RFC 8538:
@@ -1409,7 +1482,9 @@ constraints above; `extended-next-hop` only with `ipv4-unicast` in
 `families`; a `role` only on an external session, and `role-strict yes`
 only with a `role`; `restart-time` and `stale-time` only with
 `graceful-restart yes`; `refresh-stale-time` not with
-`enhanced-refresh no`; `multihop` from 1 to 255; a `local-address` of the neighbor's family that is not
+`enhanced-refresh no`; `multihop` from 1 to 255; `ttl-security` from 1 to
+254 and not with `multihop`; `graceful-shutdown yes` only on an external
+session; a `local-address` of the neighbor's family that is not
 unspecified, multicast, the neighbor's own address or IPv6 link-local, and
 that is loopback if the neighbor's address is; an `rpki`
 block has a `mode`, at least one `cache` with `mode external`, no cache
@@ -1438,8 +1513,9 @@ it fails, the running configuration stays and the errors are logged.
 Otherwise the daemon applies the difference: new neighbors start, removed
 ones stop with Cease / Peer De-configured, neighbors whose session
 parameters changed (anything but `description`, `import`, `export`,
-`advertisement-interval` and `maximum-prefix`, and the number of paths
-`add-path send` sends; `restart-limit`, `multihop`, `local-address`,
+`advertisement-interval`, `maximum-prefix` and `graceful-shutdown`, and
+the number of paths `add-path send` sends; `restart-limit`, `multihop`,
+`ttl-security`, `local-address`,
 `role`, `role-strict`, `graceful-restart`, `restart-time`, `stale-time`,
 `enhanced-refresh` and `refresh-stale-time` included, and so are the families `add-path` is on for, since the
 capability is in the OPEN) reset with
@@ -1460,7 +1536,8 @@ capability they come back when the neighbor sends them again, or after
 `bgpfcctl clear neighbor`. A changed `export` policy sends each neighbor
 the difference, with no route refresh. A changed
 `advertisement-interval` applies to the running session at once, also
-without a reset. So does a changed `maximum-prefix`:
+without a reset. So does a changed `graceful-shutdown` (see **Graceful
+shutdown**), and a changed `maximum-prefix`:
 a session that already holds more routes than its new limit ends as if it
 had just exceeded it, and a raised limit does not start a neighbor the old
 one stopped (`bgpfcctl clear neighbor` does). A changed `router-id` or

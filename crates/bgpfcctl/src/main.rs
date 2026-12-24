@@ -30,6 +30,8 @@ commands:
   clear neighbor ADDR [MESSAGE]
   clear neighbor ADDR soft
   clear neighbor ADDR hard-reset [MESSAGE]
+  graceful-shutdown ADDR|all [wait SECONDS] [message TEXT]
+  graceful-shutdown ADDR|all cancel
   reload
   fib mode dry-run|install
   stats                     (bgpfcd built with --features profiling)

@@ -119,6 +119,7 @@ Config {
             ),
             maximum_prefix: [],
             multihop: None,
+            ttl_security: None,
             local_address: None,
             add_path_receive: [],
             add_path_send: [],
@@ -129,6 +130,7 @@ Config {
                 },
             ),
             role: None,
+            graceful_shutdown: Off,
         },
         Neighbor {
             pos: Pos {
@@ -169,6 +171,7 @@ Config {
             ),
             maximum_prefix: [],
             multihop: None,
+            ttl_security: None,
             local_address: None,
             add_path_receive: [],
             add_path_send: [],
@@ -186,6 +189,7 @@ Config {
                 },
             ),
             role: None,
+            graceful_shutdown: Off,
         },
         Neighbor {
             pos: Pos {
@@ -226,6 +230,7 @@ Config {
             ),
             maximum_prefix: [],
             multihop: None,
+            ttl_security: None,
             local_address: None,
             add_path_receive: [],
             add_path_send: [],
@@ -243,6 +248,7 @@ Config {
                 },
             ),
             role: None,
+            graceful_shutdown: Off,
         },
         Neighbor {
             pos: Pos {
@@ -283,6 +289,7 @@ Config {
             ),
             maximum_prefix: [],
             multihop: None,
+            ttl_security: None,
             local_address: None,
             add_path_receive: [],
             add_path_send: [],
@@ -293,6 +300,7 @@ Config {
                 },
             ),
             role: None,
+            graceful_shutdown: Off,
         },
         Neighbor {
             pos: Pos {
@@ -333,6 +341,7 @@ Config {
             ),
             maximum_prefix: [],
             multihop: None,
+            ttl_security: None,
             local_address: None,
             add_path_receive: [],
             add_path_send: [],
@@ -350,6 +359,7 @@ Config {
                 },
             ),
             role: None,
+            graceful_shutdown: Off,
         },
     ],
     warnings: [],

@@ -77,7 +77,7 @@ pub(crate) fn peer_config(local_as: Asn, router_id: RouterId, n: &Neighbor) -> P
     });
     // RFC 4271 §10: jitter from something that differs per process.
     fsm.jitter_seed = jitter_seed(&n.addr);
-    let (ttl, single_hop) = ttl(local_as, n);
+    let ttls = ttls(local_as, n);
     PeerConfig {
         addr: n.addr,
         port: n.port,
@@ -85,23 +85,47 @@ pub(crate) fn peer_config(local_as: Asn, router_id: RouterId, n: &Neighbor) -> P
         allow_as_set: n.allow_as_set,
         stale_time: n.graceful_restart.map(|gr| gr.stale_time),
         refresh_stale_time: n.enhanced_refresh.map(|e| e.stale_time),
-        ttl,
+        ttl: ttls.sent,
+        min_ttl: ttls.least,
         local: n.local_address,
-        single_hop,
+        single_hop: ttls.single_hop,
     }
 }
 
-/// The TTL `n` is sent with, and whether it is an external neighbor held
-/// to one hop. As FRR and BIRD do: an external neighbor is taken to be
-/// directly connected, TTL 1, unless `multihop` says otherwise; an
-/// internal one keeps the system's TTL (`None`) unless `multihop` sets
-/// one (`docs/config.md`, "Neighbors").
-fn ttl(local_as: Asn, n: &Neighbor) -> (Option<NonZeroU8>, bool) {
+/// The TTLs of a neighbor's connections.
+struct Ttls {
+    /// What everything to it is sent with; `None` for the system's.
+    sent: Option<NonZeroU8>,
+    /// The least taken from it; `None` for any.
+    least: Option<NonZeroU8>,
+    /// Whether it is an external neighbor held to one hop.
+    single_hop: bool,
+}
+
+/// The TTLs for `n`. As FRR and BIRD do: an external neighbor is taken to
+/// be directly connected, TTL 1, unless `multihop` says otherwise; an
+/// internal one keeps the system's TTL (`None`) unless `multihop` sets one
+/// (`docs/config.md`, "Neighbors"). With `ttl-security HOPS`, RFC 5082 §3:
+/// 255 is sent, and a packet from HOPS away arrives with at least 256 -
+/// HOPS, as each router on the way takes one off.
+fn ttls(local_as: Asn, n: &Neighbor) -> Ttls {
+    if let Some(hops) = n.ttl_security {
+        return Ttls {
+            sent: Some(NonZeroU8::MAX),
+            least: NonZeroU8::new(255 - (hops.get() - 1)),
+            single_hop: false,
+        };
+    }
     let external = n.remote_as != local_as;
-    match n.multihop {
+    let (sent, single_hop) = match n.multihop {
         Some(ttl) => (Some(ttl), false),
         None if external => (Some(NonZeroU8::MIN), true),
         None => (None, false),
+    };
+    Ttls {
+        sent,
+        least: None,
+        single_hop,
     }
 }
 
@@ -193,6 +217,11 @@ pub(crate) fn rib(config: &bgpfc_config::Config, policies: Box<dyn Policies>) ->
     let mut report = Vec::new();
     rib.set_enforcement(config.rpki.enforcement, Instant::now(), &mut report);
     rib.set_startup(rpki::startup(&config.rpki), Instant::now(), &mut report);
+    rib.set_draining(
+        crate::drain::configured(config),
+        Instant::now(),
+        &mut report,
+    );
     debug_assert!(
         report.iter().all(|o| match o {
             Output::Enforcement(r) => r.routes == 0,
@@ -294,9 +323,21 @@ mod tests {
              neighbor 192.0.2.7 { remote-as 65000; import A; export A; multihop 3; }
              neighbor 192.0.2.8 {
                  remote-as 65001; import A; export A; local-address 192.0.2.1;
-             }",
+             }
+             neighbor 192.0.2.9 { remote-as 65001; import A; export A; ttl-security; }
+             neighbor 192.0.2.10 { remote-as 65000; import A; export A; ttl-security 3; }",
         )
         .unwrap();
+        let least: Vec<Option<u8>> = cfg
+            .neighbors
+            .iter()
+            .map(|n| peer_config(cfg.local_as, cfg.router_id, n).min_ttl)
+            .map(|t| t.map(NonZeroU8::get))
+            .collect();
+        // RFC 5082 §3: 255 from a neighbor one hop away, and one less for
+        // each router between.
+        assert_eq!(least[..7], [None; 7]);
+        assert_eq!(least[7..], [Some(255), Some(253)]);
         let sent: Vec<(Option<u8>, bool, Option<IpAddr>)> = cfg
             .neighbors
             .iter()
@@ -316,6 +357,8 @@ mod tests {
                 (Some(255), false, None),
                 (Some(3), false, None),
                 (Some(1), true, Some(local)),
+                (Some(255), false, None),
+                (Some(255), false, None),
             ]
         );
     }
