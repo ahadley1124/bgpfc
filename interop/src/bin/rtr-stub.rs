@@ -14,17 +14,26 @@
 //! Routinator does the same.
 //!
 //! ```text
-//! rtr-stub BIND SESSION-ID VRP...
+//! rtr-stub BIND SESSION-ID VRP|ASPA...
 //! ```
 //!
 //! `BIND` is the address and port to listen on, `SESSION-ID` the Session
 //! ID of this run, and each `VRP` is written `PREFIX-MAXLEN-ASN`, such as
-//! `192.0.2.0/24-24-65001`. The stub serves those VRPs as serial 1 of the
-//! session to every router that connects, in the protocol version of the
-//! router's query (RFC 8210 §7):
+//! `192.0.2.0/24-24-65001`. An `ASPA` is written `aspa:CUSTOMER:PROVIDER,...`,
+//! such as `aspa:65001:65002,65003`, the providers in order, with 0 for a
+//! customer without providers. The stub serves them as serial 1 of the
+//! session to every router that connects, in the protocol version of the router's query (RFC 8210 §7);
+//! the ASPA records in version 2 alone, which draft-ietf-sidrops-8210bis-32
+//! describes. No released cache but Routinator speaks that version as the
+//! draft now has it: `StayRTR` 0.5.1 lays the ASPA PDU out as an earlier
+//! draft did.
 //!
-//! - a Reset Query gets a Cache Response, a Prefix PDU per VRP and an End
-//!   of Data (§8.1);
+//! `BGPFC_STUB_MAX_VERSION=1` in the environment makes it a cache that knows
+//! no version 2, and answers a query of that version with an Error Report,
+//! code 4 (§7).
+//!
+//! - a Reset Query gets a Cache Response, a Prefix PDU per VRP, an ASPA PDU
+//!   per record and an End of Data (§8.1);
 //! - a Serial Query for serial 1 of this session gets a Cache Response and
 //!   an End of Data, since nothing changed (§8.2);
 //! - any other Serial Query, such as one for the session of an earlier
@@ -40,9 +49,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread;
 
-use bgpfc_rpki::Vrp;
-use bgpfc_rtr::{Framer, Intervals, Pdu, Version};
+use bgpfc_rpki::{Aspa, Vrp};
+use bgpfc_rtr::{AspaPdu, ErrorCode, ErrorReport, Framer, Intervals, Pdu, Timing, Version};
 use bgpfc_wire::types::Asn;
+
+/// The environment variable with the highest version the stub speaks.
+const MAX_VERSION: &str = "BGPFC_STUB_MAX_VERSION";
 
 /// The one serial the stub serves.
 const SERIAL: u32 = 1;
@@ -51,14 +63,22 @@ const SERIAL: u32 = 1;
 struct Data {
     session_id: u16,
     vrps: Vec<Vrp>,
+    aspas: Vec<Aspa>,
+    max_version: u8,
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (bind, session_id, vrps) = match parse(&args) {
+    let max_version = std::env::var(MAX_VERSION)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    let (bind, session_id, records) = match parse(&args) {
         Ok(parsed) => parsed,
         Err(e) => {
-            eprintln!("rtr-stub: {e}\nusage: rtr-stub BIND SESSION-ID PREFIX-MAXLEN-ASN...");
+            eprintln!(
+                "rtr-stub: {e}\nusage: rtr-stub BIND SESSION-ID PREFIX-MAXLEN-ASN|aspa:CUSTOMER:PROVIDER..."
+            );
             return ExitCode::from(2);
         }
     };
@@ -69,11 +89,18 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let (vrps, aspas) = records;
     eprintln!(
-        "listening on {bind}: session {session_id} serial {SERIAL}, {} VRPs",
-        vrps.len()
+        "listening on {bind}: session {session_id} serial {SERIAL}, {} VRPs, {} ASPAs",
+        vrps.len(),
+        aspas.len()
     );
-    let data = Arc::new(Data { session_id, vrps });
+    let data = Arc::new(Data {
+        session_id,
+        vrps,
+        aspas,
+        max_version,
+    });
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
@@ -86,19 +113,36 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// The arguments: where to listen, the Session ID and the VRPs.
-fn parse(args: &[String]) -> Result<(&str, u16, Vec<Vrp>), String> {
-    let [bind, session_id, vrps @ ..] = args else {
+/// What the stub serves: VRPs and ASPA records.
+type Records = (Vec<Vrp>, Vec<Aspa>);
+
+/// The arguments: where to listen, the Session ID and the records.
+fn parse(args: &[String]) -> Result<(&str, u16, Records), String> {
+    let [bind, session_id, records @ ..] = args else {
         return Err("too few arguments".to_owned());
     };
     let session_id = session_id
         .parse()
         .map_err(|e| format!("Session ID {session_id}: {e}"))?;
-    let vrps = vrps
-        .iter()
-        .map(|arg| vrp(arg).ok_or_else(|| format!("bad VRP {arg}")))
-        .collect::<Result<_, _>>()?;
-    Ok((bind, session_id, vrps))
+    let (mut vrps, mut aspas) = (Vec::new(), Vec::new());
+    for arg in records {
+        if let Some(record) = arg.strip_prefix("aspa:") {
+            aspas.push(aspa(record).ok_or_else(|| format!("bad ASPA {arg}"))?);
+        } else {
+            vrps.push(vrp(arg).ok_or_else(|| format!("bad VRP {arg}"))?);
+        }
+    }
+    Ok((bind, session_id, (vrps, aspas)))
+}
+
+/// `CUSTOMER:PROVIDER,...` as an ASPA record.
+fn aspa(record: &str) -> Option<Aspa> {
+    let (customer, providers) = record.split_once(':')?;
+    let providers = providers
+        .split(',')
+        .map(|p| p.parse().ok().map(Asn))
+        .collect::<Option<_>>()?;
+    Aspa::new(Asn(customer.parse().ok()?), providers).ok()
 }
 
 /// `PREFIX-MAXLEN-ASN` as a VRP.
@@ -158,6 +202,17 @@ fn serve(mut stream: TcpStream, data: &Data) {
 /// for a PDU that is not a query.
 fn answer(query: &Pdu, data: &Data) -> Option<(Vec<u8>, String)> {
     let version = query.version();
+    if version.to_u8() > data.max_version {
+        // draft-ietf-sidrops-8210bis-32 §7: a cache that does not support
+        // the router's version answers with an Error Report in its own.
+        let own = Version::from_u8(data.max_version)?;
+        let code = ErrorCode::UnsupportedProtocolVersion;
+        let report = ErrorReport::new(own, code, &query.encode(), "");
+        return Some((
+            Pdu::ErrorReport(report).encode(),
+            format!("Error Report, version {own} at most"),
+        ));
+    }
     let current = match *query {
         Pdu::ResetQuery { .. } => false,
         Pdu::SerialQuery {
@@ -184,6 +239,11 @@ fn answer(query: &Pdu, data: &Data) -> Option<(Vec<u8>, String)> {
     // set; one to a Serial Query, the changes since, of which there are
     // none.
     let vrps: &[Vrp] = if current { &[] } else { &data.vrps };
+    let aspas: &[Aspa] = if current || version != Version::V2 {
+        &[]
+    } else {
+        &data.aspas
+    };
     for &vrp in vrps {
         Pdu::Prefix {
             version,
@@ -192,18 +252,25 @@ fn answer(query: &Pdu, data: &Data) -> Option<(Vec<u8>, String)> {
         }
         .encode_into(&mut out);
     }
+    for aspa in aspas {
+        Pdu::Aspa(AspaPdu::announce(aspa.clone())?).encode_into(&mut out);
+    }
     Pdu::EndOfData {
         session_id: data.session_id,
         serial: SERIAL,
-        // RFC 8210 §5.8: the intervals are in version 1 only.
-        intervals: (version == Version::V1).then_some(Intervals::DEFAULT),
+        timing: Timing::new(version, Intervals::DEFAULT),
     }
     .encode_into(&mut out);
     Some((
         out,
         format!(
-            "Cache Response, {} VRPs, End of Data session {} serial {SERIAL}",
+            "Cache Response, {} VRPs, {}End of Data session {} serial {SERIAL}",
             vrps.len(),
+            if version == Version::V2 {
+                format!("{} ASPAs, ", aspas.len())
+            } else {
+                String::new()
+            },
             data.session_id
         ),
     ))

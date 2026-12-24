@@ -53,6 +53,10 @@ const ROAS: [(&str, u8, u32); 2] = [
     ("198.51.100.0/24", 24, 64_999),
 ];
 
+/// The ASPA of the local repository in the test of ASPA: customer and
+/// providers.
+const ASPA: (u32, [u32; 2]) = (BIRD_AS, [64_900, BGPFC_AS]);
+
 /// What RFC 6811 §2 makes of BIRD's routes with [`ROAS`]: Matched;
 /// Covered, but longer than the max length (RFC 9319 §3); Covered for
 /// another origin AS; not Covered.
@@ -201,10 +205,17 @@ impl Run {
     /// Publish the local repository, start BIRD, and start bgpfcd with a
     /// block that sets every option bgpfcd derives Routinator's command
     /// line from: the config file, the TALs (all nine bundled ones and a
-    /// directory), the refresh, and both escape hatches.
-    fn start() -> Run {
-        let lab = Lab::new("rr", 37);
-        let rpki = LocalRpki::publish(&lab, &lab.a, &ROAS);
+    /// directory), the refresh, and both escape hatches. With `aspa`, the
+    /// repository also has [`ASPA`], the block says `aspa monitor`,
+    /// and bgpfcd is BIRD's provider.
+    fn start(tag: &str, subnet: u8, aspa: bool) -> Run {
+        let lab = Lab::new(tag, subnet);
+        let rpki = if aspa {
+            let (customer, providers) = ASPA;
+            LocalRpki::publish_with_aspa(&lab, &lab.a, &ROAS, &[(customer, &providers)])
+        } else {
+            LocalRpki::publish(&lab, &lab.a, &ROAS)
+        };
         let bird = start_bird(&lab);
         // Routinator's directory belongs to nobody, so that bgpfcd,
         // dropped to nobody, can create the repository directory in it.
@@ -228,16 +239,20 @@ impl Run {
         let repository = dir.join("repository");
         let socket = lab.dir.join("ctl.sock");
         let block = format!(
-            "rpki {{ mode sidecar; sidecar {{ binary \"{ROUTINATOR}\"; repository-dir \"{}\"; \
+            "rpki {{ mode sidecar; aspa {}; sidecar {{ binary \"{ROUTINATOR}\"; repository-dir \"{}\"; \
              accept-arin-rpa yes; tals apnic-testbed arin-ote ripe-pilot nlnetlabs-testbed; \
              extra-tals-dir \"{}\"; refresh 60; config-file \"{}\"; global-args \"--strict\"; \
              server-args \"--rtr-tcp-keepalive=30\"; }} }}",
+            if aspa { "monitor" } else { "off" },
             repository.display(),
             rpki.tals.display(),
             config.display()
         );
-        let mut opts =
-            BgpfcdOpts::single(BGPFC_AS, lab.a_addr, NeighborOpts::new(lab.b_addr, BIRD_AS));
+        let mut neighbor = NeighborOpts::new(lab.b_addr, BIRD_AS);
+        if aspa {
+            neighbor.extra.push_str("role provider;");
+        }
+        let mut opts = BgpfcdOpts::single(BGPFC_AS, lab.a_addr, neighbor);
         opts.extra = format!("control {{ socket {}; }}\n{block}", socket.display());
         opts.args = vec!["--user".to_owned(), "nobody".to_owned()];
         let ns_a = lab.a.clone();
@@ -315,17 +330,18 @@ impl Run {
     }
 
     /// Wait for the RTR client to sync with Routinator: the two VRPs of
-    /// the local repository, over RTR version 1 (RFC 8210 §7), from the
+    /// the local repository, over RTR version `rtr` (RFC 8210 §7), from the
     /// sidecar's address and nothing else. `show rpki` names the
     /// Routinator `version` says, which bgpfcd's version check accepted
     /// (issue #72).
-    fn wait_for_sync(&self, version: &str) -> Sidecar {
+    fn wait_for_sync(&self, version: &str, rtr: u8) -> Sidecar {
+        let state = format!("state idle, connected, version {rtr}\n");
         let mut out = String::new();
         assert!(
             wait_for(ESTABLISH, || {
                 out = self.ctl(&["show", "rpki"]);
                 out.contains("validation active\n")
-                    && out.contains("state idle, connected, version 1")
+                    && out.contains(&state)
                     && out.contains("vrps ipv4 2 ipv6 0")
             }),
             "{}",
@@ -347,8 +363,7 @@ impl Run {
             .and_then(|p| p.parse().ok())
             .unwrap_or_else(|| panic!("{rtr}"));
         for line in [
-            "mode sidecar\nenforcement drop-invalid\nstartup accept\nvalidation active\n"
-                .to_owned(),
+            "mode sidecar\nenforcement drop-invalid\nstartup accept\n".to_owned(),
             format!("sidecar running pid {pid} for "),
             format!(", routinator {version} ({ROUTINATOR})\n"),
             format!("sidecar rtr {rtr}, restarts 0, failures 0\n"),
@@ -555,8 +570,8 @@ impl Run {
 #[ignore = "needs root, routinator 0.15, openssl, rsync, bird, curl and iproute2"]
 fn the_real_routinator_is_started_wired_and_validates() {
     let version = routinator_version();
-    let mut run = Run::start();
-    let sidecar = run.wait_for_sync(&version);
+    let mut run = Run::start("rr", 37, false);
+    let sidecar = run.wait_for_sync(&version, 1);
     run.assert_command_line_taken(&sidecar);
     // Issue #70: started after the privilege drop, as nobody with no
     // capability at all, neither effective, permitted nor ambient.
@@ -568,5 +583,32 @@ fn the_real_routinator_is_started_wired_and_validates() {
     }
     run.assert_wired_on_loopback(&sidecar);
     run.assert_routes_validated();
+    run.stop(&sidecar);
+}
+
+/// Issue #80 with the real Routinator: `aspa` starts it with
+/// `--enable-aspa` and has the client ask in RTR version 2, which the two
+/// implementations lay out alike (draft-ietf-sidrops-8210bis-32 §5.12): the
+/// record arrives whole, and the paths of BIRD, a customer, are verified.
+#[test]
+#[ignore = "needs root, routinator 0.15, openssl, rsync, bird, curl and iproute2"]
+fn the_real_routinator_serves_aspa_records() {
+    let version = routinator_version();
+    let mut run = Run::start("ry", 49, true);
+    let sidecar = run.wait_for_sync(&version, 2);
+    let args = cmdline(sidecar.pid);
+    assert!(args.contains(&"--enable-aspa".to_owned()), "{args:?}");
+    let rpki = run.ctl(&["show", "rpki"]);
+    assert!(rpki.contains("aspa monitor\n"), "{rpki}");
+    assert!(rpki.contains("aspas 1\n"), "{}", run.report());
+    let (customer, [a, b]) = ASPA;
+    let shown = run.ctl(&["show", "rpki", "aspa", &customer.to_string()]);
+    assert_eq!(
+        shown.trim_end(),
+        format!("AS{customer}: providers AS{a} AS{b}")
+    );
+    run.assert_routes_validated();
+    let routes = run.ctl(&["show", "routes", ROUTES[0]]);
+    assert!(routes.contains(" aspa valid"), "{routes}");
     run.stop(&sidecar);
 }

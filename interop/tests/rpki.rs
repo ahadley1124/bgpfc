@@ -1073,7 +1073,7 @@ fn with_mode_disabled_no_cache_is_asked() {
     let (out, ok) = s.ctl(&["show", "rpki"]);
     assert!(
         ok && out
-            == "mode disabled\nenforcement off\nstartup accept\nvalidation off\n\
+            == "mode disabled\nenforcement off\nstartup accept\naspa off\nvalidation off\n\
                    cache 127.0.0.1:3323 preference 0\n",
         "{out}"
     );
@@ -1859,7 +1859,9 @@ fn policy_matches_the_state_and_overrides_it() {
     );
     let body = s.http("/v1/routes?family=ipv4&prefix=198.51.100.0/24");
     assert!(
-        body.contains("\"rov\":\"invalid\",\"rov_set\":\"valid\",\"held\":null"),
+        body.contains(
+            "\"rov\":\"invalid\",\"rov_set\":\"valid\",\"aspa\":\"disabled\",\"held\":null"
+        ),
         "{body}"
     );
     // The overridden route is used like a Valid one: relayed.
@@ -1945,7 +1947,7 @@ fn startup_hold_holds_every_route_until_the_first_full_set() {
     let (out, ok) = s.ctl(&["show", "rpki"]);
     assert!(
         ok && out.starts_with(
-            "mode external\nenforcement drop-invalid\nstartup hold\nvalidation waiting "
+            "mode external\nenforcement drop-invalid\nstartup hold\naspa off\nvalidation waiting "
         ) && out.contains(
             "s for the first full set: every route is disabled and held (startup hold); \
              enforcement acts once it arrives\n"
@@ -1955,7 +1957,7 @@ fn startup_hold_holds_every_route_until_the_first_full_set() {
     let body = s.http("/v1/rpki");
     assert!(
         body.contains(
-            "\"enforcement\":\"drop-invalid\",\"startup\":\"hold\",\"validation\":\"waiting\""
+            "\"enforcement\":\"drop-invalid\",\"startup\":\"hold\",\"aspa\":\"off\",\"validation\":\"waiting\""
         ),
         "{body}"
     );
@@ -1999,7 +2001,7 @@ fn startup_hold_holds_every_route_until_the_first_full_set() {
     );
     let (out, ok) = s.ctl(&["show", "rpki"]);
     assert!(
-        ok && out.contains("\nstartup hold\nvalidation active\n"),
+        ok && out.contains("\nstartup hold\naspa off\nvalidation active\n"),
         "{out}"
     );
     assert_eq!(s.updates_from_bird(), updates, "{}", s.report());

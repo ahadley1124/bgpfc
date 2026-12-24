@@ -1335,11 +1335,37 @@ impl RtrStub {
         session_id: u16,
         vrps: &[(&str, u8, u32)],
     ) -> RtrStub {
+        RtrStub::start_with_aspa(lab, ns, bind, session_id, vrps, &[], None)
+    }
+
+    /// [`RtrStub::start`], serving `aspas` too, (customer AS, provider
+    /// ASes), to a router that asks in RTR version 2; and speaking no
+    /// version above `max_version`, if given.
+    ///
+    /// # Panics
+    /// If the binary is missing or the stub does not start listening.
+    #[must_use]
+    pub fn start_with_aspa(
+        lab: &Lab,
+        ns: &str,
+        bind: &str,
+        session_id: u16,
+        vrps: &[(&str, u8, u32)],
+        aspas: &[(u32, &[u32])],
+        max_version: Option<u8>,
+    ) -> RtrStub {
         let port = bind.rsplit(':').next().unwrap_or(bind);
         let mut cmd = lab.exec(ns, rtr_stub_path().to_str().expect("path"));
         cmd.arg(bind).arg(session_id.to_string());
         for (prefix, max_len, asn) in vrps {
             cmd.arg(format!("{prefix}-{max_len}-{asn}"));
+        }
+        for (customer, providers) in aspas {
+            let providers: Vec<_> = providers.iter().map(ToString::to_string).collect();
+            cmd.arg(format!("aspa:{customer}:{}", providers.join(",")));
+        }
+        if let Some(version) = max_version {
+            cmd.env("BGPFC_STUB_MAX_VERSION", version.to_string());
         }
         let stub = RtrStub {
             daemon: Daemon::start(
@@ -1618,6 +1644,10 @@ const RPKI_POLICY: &str = "1.3.6.1.5.5.7.14.2";
 /// The eContentType of a ROA, id-ct-routeOriginAuthz (RFC 9582 §3).
 const CT_ROA: &str = "1.2.840.113549.1.9.16.1.24";
 
+/// The eContentType of an ASPA, id-ct-ASPA
+/// (draft-ietf-sidrops-aspa-profile-24 §2).
+const CT_ASPA: &str = "1.2.840.113549.1.9.16.1.49";
+
 /// The eContentType of a manifest, id-ct-rpkiManifest (RFC 9286 §4.1).
 const CT_MANIFEST: &str = "1.2.840.113549.1.9.16.1.26";
 
@@ -1631,7 +1661,7 @@ const LOCAL_RPKI_DAYS: &str = "36500";
 
 /// An RPKI repository of the test's own, for the real Routinator: one
 /// trust anchor that holds every address and AS number, and a ROA for each
-/// VRP a test asks for, signed with `openssl` when the test starts and
+/// VRP and an ASPA for each record a test asks for, signed with `openssl` when the test starts and
 /// published by an `rsync` daemon on `127.0.0.1:873` in a lab namespace.
 /// Routinator, given the trust anchor locator in [`LocalRpki::tals`] and
 /// allowed the loopback host name ([`LOCAL_RPKI_BASE`]), validates it
@@ -1648,6 +1678,9 @@ const LOCAL_RPKI_DAYS: &str = "36500";
 ///   one-time-use EE certificate: the ROA's holds exactly its prefix
 ///   (RFC 9582 §5), the manifest's inherits every resource and is valid
 ///   from its thisUpdate to its nextUpdate (RFC 9286 §5.1);
+/// - an ASPA for each record, the same way, whose EE certificate holds
+///   exactly the customer's AS number (draft-ietf-sidrops-aspa-profile-24
+///   §4);
 /// - names that are a `CommonName` in a `PrintableString` (RFC 6487 §4.4,
 ///   §4.5), which `openssl` writes only when told to.
 ///
@@ -1672,6 +1705,21 @@ impl LocalRpki {
     /// parse, or a file cannot be written.
     #[must_use]
     pub fn publish(lab: &Lab, ns: &str, vrps: &[(&str, u8, u32)]) -> LocalRpki {
+        LocalRpki::publish_with_aspa(lab, ns, vrps, &[])
+    }
+
+    /// [`LocalRpki::publish`], with an ASPA for each of `aspas`, (customer
+    /// AS, provider ASes in order), too.
+    ///
+    /// # Panics
+    /// As [`LocalRpki::publish`].
+    #[must_use]
+    pub fn publish_with_aspa(
+        lab: &Lab,
+        ns: &str,
+        vrps: &[(&str, u8, u32)],
+        aspas: &[(u32, &[u32])],
+    ) -> LocalRpki {
         let root = lab.dir.join("rpki");
         let public = root.join("public");
         let point = public.join("repo");
@@ -1689,6 +1737,11 @@ impl LocalRpki {
         for (i, &(prefix, max_len, asn)) in vrps.iter().enumerate() {
             let file = format!("roa-{i}.roa");
             ca.roa(&point.join(&file), prefix, max_len, asn);
+            files.push(file);
+        }
+        for (i, &(customer, providers)) in aspas.iter().enumerate() {
+            let file = format!("aspa-{i}.asa");
+            ca.aspa(&point.join(&file), customer, providers);
             files.push(file);
         }
         ca.manifest(&point, &files);
@@ -1998,20 +2051,31 @@ impl Issuer {
     fn roa(&self, out: &Path, prefix: &str, max_len: u8, asn: u32) {
         let (addr, len) = parse_prefix(prefix);
         let family = if addr.is_ipv4() { "IPv4" } else { "IPv6" };
-        let name = out
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .expect("roa file name");
-        let file = out
-            .file_name()
-            .and_then(|s| s.to_str())
-            .expect("roa file name");
-        self.end_entity(
-            name,
-            file,
-            &format!("sbgp-ipAddrBlock = critical, {family}:{prefix}\n"),
-        );
-        self.sign(name, CT_ROA, &roa_econtent(asn, addr, len, max_len), out);
+        let resources = format!("sbgp-ipAddrBlock = critical, {family}:{prefix}\n");
+        let content = roa_econtent(asn, addr, len, max_len);
+        self.signed_object(out, CT_ROA, &resources, &content);
+    }
+
+    /// An ASPA at `out` in which `customer` attests `providers`. Its EE
+    /// certificate holds exactly that AS number, neither `inherit` nor
+    /// addresses (draft-ietf-sidrops-aspa-profile-24 §4).
+    fn aspa(&self, out: &Path, customer: u32, providers: &[u32]) {
+        let resources = format!("sbgp-autonomousSysNum = critical, AS:{customer}\n");
+        let content = aspa_econtent(customer, providers);
+        self.signed_object(out, CT_ASPA, &resources, &content);
+    }
+
+    /// `content` signed as `out`, with an EE certificate of its own that
+    /// holds `resources`, both named after the file.
+    fn signed_object(&self, out: &Path, content_type: &str, resources: &str, content: &[u8]) {
+        let text = |s: Option<&std::ffi::OsStr>| {
+            s.and_then(|s| s.to_str())
+                .expect("object file name")
+                .to_owned()
+        };
+        let name = text(out.file_stem());
+        self.end_entity(&name, &text(out.file_name()), resources);
+        self.sign(&name, content_type, content, out);
     }
 
     /// The manifest `ta.mft` in the publication point `point`, listing
@@ -2145,6 +2209,17 @@ fn roa_econtent(asn: u32, addr: IpAddr, len: u8, max_len: u8) -> Vec<u8> {
     der_sequence(&[der_uint(u64::from(asn)), der_sequence(&[family])])
 }
 
+/// The eContent of an ASPA (draft-ietf-sidrops-aspa-profile-24 §3):
+/// `version`, `[0] EXPLICIT` and 1, the customer AS and the providers.
+fn aspa_econtent(customer: u32, providers: &[u32]) -> Vec<u8> {
+    let providers: Vec<_> = providers.iter().map(|&p| der_uint(u64::from(p))).collect();
+    der_sequence(&[
+        der(0xa0, &der_uint(1)),
+        der_uint(u64::from(customer)),
+        der_sequence(&providers),
+    ])
+}
+
 /// The eContent of a manifest (RFC 9286 §4.2): `number`, the two times as
 /// `GeneralizedTime`, SHA-256, and each file's name with its hash.
 fn manifest_econtent(
@@ -2269,7 +2344,7 @@ mod tests {
             serving.log_text()
         );
         assert!(
-            serving.log_text().ends_with(", 1 VRPs\n"),
+            serving.log_text().ends_with(", 1 VRPs, 0 ASPAs\n"),
             "{}",
             serving.log_text()
         );
