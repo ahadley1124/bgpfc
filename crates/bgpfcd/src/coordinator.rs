@@ -237,6 +237,7 @@ mod tests {
                 // The SYN-ACK comes with 255.
                 min_ttl: NonZeroU8::new(255),
                 local: None,
+                auth: None,
             }
             .connect(addr, Duration::from_secs(5))
             .unwrap()

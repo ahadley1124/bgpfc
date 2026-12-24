@@ -71,6 +71,13 @@ pub(crate) const TCP_KEEPINTVL: c_int = 5;
 pub(crate) const TCP_KEEPCNT: c_int = 6;
 pub(crate) const TCP_SAVE_SYN: c_int = 27;
 pub(crate) const TCP_SAVED_SYN: c_int = 28;
+pub(crate) const TCP_MD5SIG: c_int = 14;
+pub(crate) const TCP_AO_ADD_KEY: c_int = 38;
+pub(crate) const TCP_AO_DEL_KEY: c_int = 39;
+pub(crate) const TCP_AO_INFO: c_int = 40;
+/// `TCP_MD5SIG_MAXKEYLEN` and `TCP_AO_MAXKEYLEN`.
+pub(crate) const TCP_MAXKEYLEN: usize = 80;
+pub(crate) const TCP_AO_KEYF_EXCLUDE_OPT: u8 = 1 << 1;
 // <asm-generic/signal.h>
 pub(crate) const SIGHUP: c_int = 1;
 pub(crate) const SIGINT: c_int = 2;
@@ -174,6 +181,88 @@ pub(crate) struct sockaddr_in6 {
     pub(crate) sin6_flowinfo: u32,
     pub(crate) sin6_addr: [u8; 16],
     pub(crate) sin6_scope_id: u32,
+}
+
+/// `struct __kernel_sockaddr_storage`, `<linux/socket.h>`: room for an
+/// address of any family, aligned as a pointer, held as its octets.
+#[repr(C, align(8))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct sockaddr_storage {
+    pub(crate) octets: [u8; 128],
+}
+
+/// `struct tcp_md5sig`, `<linux/tcp.h>`.
+#[repr(C)]
+pub(crate) struct tcp_md5sig {
+    pub(crate) tcpm_addr: sockaddr_storage,
+    pub(crate) tcpm_flags: u8,
+    pub(crate) tcpm_prefixlen: u8,
+    pub(crate) tcpm_keylen: u16,
+    pub(crate) tcpm_ifindex: c_int,
+    pub(crate) tcpm_key: [u8; TCP_MAXKEYLEN],
+}
+
+/// `struct tcp_ao_add`, `<linux/tcp.h>`. The bit fields are one `__u32`:
+/// see [`bit_field`].
+#[repr(C, align(8))]
+pub(crate) struct tcp_ao_add {
+    pub(crate) addr: sockaddr_storage,
+    pub(crate) alg_name: [u8; 64],
+    pub(crate) ifindex: i32,
+    /// `set_current`, `set_rnext`.
+    pub(crate) flags: u32,
+    pub(crate) reserved2: u16,
+    pub(crate) prefix: u8,
+    pub(crate) sndid: u8,
+    pub(crate) rcvid: u8,
+    pub(crate) maclen: u8,
+    pub(crate) keyflags: u8,
+    pub(crate) keylen: u8,
+    pub(crate) key: [u8; TCP_MAXKEYLEN],
+}
+
+/// `struct tcp_ao_del`, `<linux/tcp.h>`.
+#[repr(C, align(8))]
+pub(crate) struct tcp_ao_del {
+    pub(crate) addr: sockaddr_storage,
+    pub(crate) ifindex: i32,
+    /// `set_current`, `set_rnext`, `del_async`.
+    pub(crate) flags: u32,
+    pub(crate) reserved2: u16,
+    pub(crate) prefix: u8,
+    pub(crate) sndid: u8,
+    pub(crate) rcvid: u8,
+    pub(crate) current_key: u8,
+    pub(crate) rnext: u8,
+    pub(crate) keyflags: u8,
+}
+
+/// `struct tcp_ao_info_opt`, `<linux/tcp.h>`.
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct tcp_ao_info_opt {
+    /// `set_current`, `set_rnext`, `ao_required`, `set_counters`,
+    /// `accept_icmps`.
+    pub(crate) flags: u32,
+    pub(crate) reserved2: u16,
+    pub(crate) current_key: u8,
+    pub(crate) rnext: u8,
+    pub(crate) pkt_good: u64,
+    pub(crate) pkt_bad: u64,
+    pub(crate) pkt_key_not_found: u64,
+    pub(crate) pkt_ao_required: u64,
+    pub(crate) pkt_dropped_icmp: u64,
+}
+
+/// The `n`th one-bit field of a `__u32`, as the C ABI of Linux lays bit
+/// fields out: from the least significant bit on a little-endian machine,
+/// from the most significant on a big-endian one.
+pub(crate) const fn bit_field(n: u32) -> u32 {
+    if cfg!(target_endian = "big") {
+        1 << (31 - n)
+    } else {
+        1 << n
+    }
 }
 
 /// `struct pollfd`, `<asm-generic/poll.h>`.
@@ -315,6 +404,29 @@ mod tests {
         assert_eq!(align_of::<sockaddr_in>(), 4);
         assert_eq!(offset_of!(sockaddr_in, sin_port), 2);
         assert_eq!(offset_of!(sockaddr_in, sin_addr), 4);
+        // sizeof(struct __kernel_sockaddr_storage) == 128.
+        assert_eq!(size_of::<sockaddr_storage>(), 128);
+        assert_eq!(align_of::<sockaddr_storage>(), 8);
+        // sizeof(struct tcp_md5sig) == 216.
+        assert_eq!(size_of::<tcp_md5sig>(), 216);
+        assert_eq!(align_of::<tcp_md5sig>(), 8);
+        assert_eq!(offset_of!(tcp_md5sig, tcpm_keylen), 130);
+        assert_eq!(offset_of!(tcp_md5sig, tcpm_key), 136);
+        // sizeof(struct tcp_ao_add) == 288, tcp_ao_del 144,
+        // tcp_ao_info_opt 48.
+        assert_eq!(size_of::<tcp_ao_add>(), 288);
+        assert_eq!(align_of::<tcp_ao_add>(), 8);
+        assert_eq!(offset_of!(tcp_ao_add, flags), 196);
+        assert_eq!(offset_of!(tcp_ao_add, prefix), 202);
+        assert_eq!(offset_of!(tcp_ao_add, key), 208);
+        assert_eq!(size_of::<tcp_ao_del>(), 144);
+        assert_eq!(align_of::<tcp_ao_del>(), 8);
+        assert_eq!(offset_of!(tcp_ao_del, prefix), 138);
+        assert_eq!(offset_of!(tcp_ao_del, keyflags), 143);
+        assert_eq!(size_of::<tcp_ao_info_opt>(), 48);
+        assert_eq!(align_of::<tcp_ao_info_opt>(), 8);
+        assert_eq!(offset_of!(tcp_ao_info_opt, current_key), 6);
+        assert_eq!(offset_of!(tcp_ao_info_opt, pkt_good), 8);
         // sizeof(struct sockaddr_in6) == 28 on every Linux target.
         assert_eq!(size_of::<sockaddr_in6>(), 28);
         assert_eq!(align_of::<sockaddr_in6>(), 4);

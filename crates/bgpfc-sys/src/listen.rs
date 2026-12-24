@@ -129,6 +129,7 @@ mod socket_tests {
                     ttl: NonZeroU8::new(ttl),
                     min_ttl: None,
                     local: None,
+                    auth: None,
                 };
                 let near = c.connect(to, Duration::from_secs(5)).unwrap();
                 (near, listener.accept().unwrap().0)

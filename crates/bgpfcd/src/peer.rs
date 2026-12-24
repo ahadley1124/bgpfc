@@ -1026,6 +1026,7 @@ impl Peer {
             ttl: self.cfg.ttl,
             min_ttl: self.cfg.min_ttl,
             local: self.cfg.local,
+            auth: None,
         };
         let spawned = thread::Builder::new()
             .name(format!("connect-{}", self.cfg.addr))
