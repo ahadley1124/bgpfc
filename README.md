@@ -7,8 +7,8 @@ per-neighbor import/export policy, and installs best paths into the Linux kernel
 routing table over rtnetlink. It also ships with `bgpfcctl`, a command-line
 client, and a small localhost HTTP/JSON API for inspecting the running daemon.
 
-> **Status:** v1 feature-complete and exercised against BIRD, FRR and GoBGP in
-> CI, but young: it has not run in production anywhere.
+> **Status:** 1.0.0. Tested against BIRD, FRR and GoBGP, but young: it has not
+> run in production anywhere.
 > [`COMPLIANCE.md`](COMPLIANCE.md) tracks every MUST, SHOULD and MAY. Every MUST
 > row is `done` for RFC 4760, 8950, 5492, 6793, 2918, 7606, 8654, 1997, 4360,
 > 8092, 4486, 6608, 9003, 7607, 9072, 9687, 9774, 6811, 7911
