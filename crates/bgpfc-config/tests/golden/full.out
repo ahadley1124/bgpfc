@@ -5,6 +5,13 @@ Config {
     local_as: Asn(
         4200000000,
     ),
+    cluster_id: None,
+    client_to_client: true,
+    multipath: Multipath {
+        external: 1,
+        internal: 1,
+        relax: false,
+    },
     log_level: Debug,
     listen: [
         10.0.0.1:179,
@@ -201,7 +208,9 @@ Config {
                                 ),
                             ],
                         ),
-                        NextHopSelf,
+                        NextHopSelf {
+                            all: false,
+                        },
                         Rpki(
                             Valid,
                         ),
@@ -332,6 +341,7 @@ Config {
                 },
             ),
             graceful_shutdown: Off,
+            client: No,
         },
         Neighbor {
             pos: Pos {
@@ -424,6 +434,7 @@ Config {
                 },
             ),
             graceful_shutdown: Off,
+            client: No,
         },
         Neighbor {
             pos: Pos {
@@ -481,6 +492,7 @@ Config {
                 },
             ),
             graceful_shutdown: Off,
+            client: No,
         },
     ],
     warnings: [],

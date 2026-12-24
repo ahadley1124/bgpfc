@@ -1,0 +1,126 @@
+//! Route reflection: which internal peers' routes go to which others, and
+//! the two attributes that keep reflected routes from looping.
+//!
+//! Implements: RFC 4456 §6 (what a route reflector sends to whom), §7 (the
+//! cluster), §8 (`ORIGINATOR_ID` and `CLUSTER_LIST`, and the routes
+//! ignored for them), §10 (what a reflector leaves alone). The change to
+//! route selection of §9 is in [`decision`](crate::decision).
+//!
+//! A router that is no reflector does the receiving half all the same: it
+//! ignores its own routes when a reflector sends them back, and compares
+//! routes by who originated them.
+
+use bgpfc_wire::types::{ClusterId, RouterId};
+use bgpfc_wire::update::PeerKind;
+
+use crate::attrs::PathAttrs;
+use crate::export::Source;
+use crate::peer::PeerInfo;
+
+/// Where a route entered the AS and the clusters it was reflected through
+/// (RFC 4456 §8). The two are kept together, out of line: only routes from
+/// internal peers have them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Reflection {
+    /// `ORIGINATOR_ID`: "the BGP Identifier of the originator of the route
+    /// in the local AS". On a route reflector it is there on every route
+    /// from an internal peer, the peer's own identifier where the route
+    /// came without the attribute: what it is sent with if it is reflected.
+    /// `None` otherwise for a route that came with a `CLUSTER_LIST` alone.
+    pub originator: Option<RouterId>,
+    /// `CLUSTER_LIST`, the last cluster first; empty if the route came
+    /// without the attribute.
+    pub clusters: Box<[ClusterId]>,
+}
+
+/// What a route reflector is to an internal peer (RFC 4456 §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reflector {
+    /// Our `CLUSTER_ID` (RFC 4456 §7).
+    pub cluster_id: ClusterId,
+    /// The peer is a client of ours; a non-client otherwise.
+    pub client: bool,
+    /// Routes of one client go to the others (RFC 4456 §6). Off where the
+    /// clients are fully meshed and have them already.
+    pub client_to_client: bool,
+}
+
+/// Whether a route from `source` may go to `to` as far as RFC 4271 §9.2 and
+/// RFC 4456 §6 are concerned. Internal to internal only by reflection:
+///
+/// - from a client: "Reflect to all the Non-Client peers and also to the
+///   Client peers";
+/// - from a non-client: "Reflect to all the Clients".
+#[must_use]
+pub fn redistributes(source: Source, to: &PeerInfo) -> bool {
+    if source.kind == PeerKind::External || to.kind == PeerKind::External {
+        return true;
+    }
+    match to.reflector {
+        Some(r) if source.client && r.client => r.client_to_client,
+        Some(r) => source.client || r.client,
+        None => false,
+    }
+}
+
+/// Whether a route from `source` is reflected on its way to `to`.
+#[must_use]
+pub fn reflected(source: Source, to: &PeerInfo) -> bool {
+    source.kind == PeerKind::Internal && to.kind == PeerKind::Internal
+}
+
+/// Give a route received from `from` the `ORIGINATOR_ID` it is reflected
+/// with, if we are a reflector: "it will be created by an RR in reflecting
+/// a route", with the identifier of the peer it came from, but not "if one
+/// already exists" (RFC 4456 §8).
+pub(crate) fn receive(from: &PeerInfo, attrs: &mut PathAttrs) {
+    if from.reflector.is_some() {
+        attrs
+            .reflection
+            .get_or_insert_default()
+            .originator
+            .get_or_insert(from.router_id);
+    }
+}
+
+/// Whether a route received from `from` has been here before (RFC 4456 §8):
+/// its `ORIGINATOR_ID` is ours (`local_id`), so we brought it into the AS,
+/// or its `CLUSTER_LIST` has our `CLUSTER_ID`. Both "SHOULD" be ignored,
+/// and are. Only a reflector has a `CLUSTER_ID`: a client may well have a
+/// router ID that an operator gave a cluster.
+pub(crate) fn looped(local_id: Option<RouterId>, from: &PeerInfo, attrs: &PathAttrs) -> bool {
+    attrs.reflection.as_ref().is_some_and(|r| {
+        (r.originator.is_some() && r.originator == local_id)
+            || from
+                .reflector
+                .is_some_and(|us| r.clusters.contains(&us.cluster_id))
+    })
+}
+
+/// What `reflection` becomes on the way to `to`: "When an RR reflects a
+/// route, it MUST prepend the local `CLUSTER_ID` to the `CLUSTER_LIST`" (RFC
+/// 4456 §8). Neither attribute leaves the AS: an external peer is no
+/// reflector's peer.
+pub(crate) fn send(reflection: Option<Box<Reflection>>, to: &PeerInfo) -> Option<Box<Reflection>> {
+    let (mut r, us) = (reflection?, to.reflector?);
+    r.clusters = std::iter::once(us.cluster_id)
+        .chain(r.clusters.iter().copied())
+        .collect();
+    Some(r)
+}
+
+/// Undo what export policy made of the attributes a reflector leaves alone:
+/// "when a RR reflects a route, it SHOULD NOT modify the following path
+/// attributes: `NEXT_HOP`, `AS_PATH`, `LOCAL_PREF`, and MED. Their modification
+/// could potentially result in routing loops" (RFC 4456 §10). `set next-hop
+/// self all`, the operator's word that this router is in the forwarding
+/// path of all its clients, is the exception. `ORIGINATOR_ID` and
+/// `CLUSTER_LIST` are out of policy's reach altogether, as §10 has it.
+pub(crate) fn keep(own: &PathAttrs, policy: &mut PathAttrs) {
+    if !policy.policy_next_hop {
+        policy.next_hop = own.next_hop;
+    }
+    policy.as_path.clone_from(&own.as_path);
+    policy.local_pref = own.local_pref;
+    policy.med = own.med;
+}

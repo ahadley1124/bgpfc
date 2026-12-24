@@ -3,8 +3,8 @@
 //! kernel has (AGENTS.md §3, "FIB"; README, "FIB dry-run").
 //!
 //! Routes carry our protocol number in one table; nothing else is ever
-//! touched. Each goes through a [`Hop`]: the gateway, and the interface
-//! when the caller knows it. In dry-run mode every operation is computed
+//! touched. Each goes through [`Hops`]: a gateway, and the interface when
+//! the caller knows it, or several of these that share the traffic. In dry-run mode every operation is computed
 //! and reported but not sent. The socket comes from `bgpfc-sys`;
 //! everything else here is `#![forbid(unsafe_code)]`.
 //!
@@ -19,6 +19,7 @@
 //! against (RFC 4271 §9.1.2, §9.1.2.1).
 #![forbid(unsafe_code)]
 
+pub mod hops;
 pub mod kernel;
 pub mod mirror;
 #[cfg(not(miri))]
@@ -33,7 +34,8 @@ use std::fmt;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Afi;
 
-pub use reconcile::{Check, Found, Hop, Merge, Op, Routes, Table};
+pub use hops::{Hop, Hops, Weighted};
+pub use reconcile::{Check, Found, Merge, Op, Routes, Table};
 pub use route::RouteMsg;
 
 /// Whether operations are sent to the kernel.
@@ -121,14 +123,14 @@ pub struct Applied {
 }
 
 /// A change of the RIB's route for one prefix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     /// The destination.
     pub prefix: Prefix,
     /// The hop now, or `None` when the RIB has no route.
-    pub hop: Option<Hop>,
+    pub hop: Option<Hops>,
     /// The hop before, or `None` when the RIB had no route.
-    pub previous: Option<Hop>,
+    pub previous: Option<Hops>,
 }
 
 /// `ESRCH`, `<asm-generic/errno-base.h>`: what the kernel answers a delete
@@ -218,7 +220,7 @@ impl Fib {
     /// At most `limit` of the routes believed installed, after `from`, in
     /// prefix order.
     #[must_use]
-    pub fn installed_after(&self, from: Option<Prefix>, limit: usize) -> Vec<(Prefix, Hop)> {
+    pub fn installed_after(&self, from: Option<Prefix>, limit: usize) -> Vec<(Prefix, Hops)> {
         self.routes.installed_after(from).take(limit).collect()
     }
 
@@ -263,18 +265,11 @@ impl Fib {
             for r in self.dump(afi)? {
                 if r.protocol == self.protocol
                     && r.table == self.table
-                    && let Some(gateway) = r.gateway
+                    && let Some(hops) = r.hops()
                 {
                     // The kernel reports the interface, which a delete
                     // may name.
-                    installed.insert(
-                        r.dst,
-                        Hop {
-                            gateway,
-                            oif: r.oif,
-                            onlink: r.onlink(),
-                        },
-                    );
+                    installed.insert(r.dst, hops);
                 }
             }
         }
@@ -349,7 +344,7 @@ impl Fib {
             self.routes.installed(&prefix)
         };
         match (hop, reference) {
-            (Some(d), i) if i != Some(d) => Some(Op::Set { prefix, hop: d }),
+            (Some(d), i) if i.as_ref() != Some(&d) => Some(Op::Set { prefix, hop: d }),
             (None, Some(i)) => Some(Op::Delete { prefix, hop: i }),
             _ => None,
         }
@@ -369,7 +364,7 @@ impl Fib {
     pub fn reconcile(
         &mut self,
         merge: &mut Merge,
-        routes: &[(Prefix, Hop)],
+        routes: &[(Prefix, Hops)],
         out: &mut Vec<Applied>,
     ) {
         let mut ops = std::mem::take(&mut self.pending);
@@ -470,15 +465,15 @@ impl Fib {
                 // A batch changes a prefix once at most, so what is
                 // installed is what the operation finds.
                 Op::Set { prefix, hop } if self.routes.installed(prefix).is_some() => {
-                    RouteMsg::unicast(*prefix, *hop, self.table, self.protocol)
+                    RouteMsg::unicast(*prefix, hop, self.table, self.protocol)
                         .encode_set_with(seq, ack)
                 }
                 Op::Set { prefix, hop } => {
-                    RouteMsg::unicast(*prefix, *hop, self.table, self.protocol)
+                    RouteMsg::unicast(*prefix, hop, self.table, self.protocol)
                         .encode_add_with(seq, ack)
                 }
                 Op::Delete { prefix, hop } => {
-                    RouteMsg::unicast(*prefix, *hop, self.table, self.protocol)
+                    RouteMsg::unicast(*prefix, hop, self.table, self.protocol)
                         .encode_delete_with(seq, ack)
                 }
             });
@@ -579,14 +574,9 @@ impl Fib {
                 if r.protocol == protocol
                     && r.table == table
                     && r.dst.afi() == afi
-                    && let Some(gateway) = r.gateway
+                    && let Some(hops) = r.hops()
                 {
-                    let hop = Hop {
-                        gateway,
-                        oif: r.oif,
-                        onlink: r.onlink(),
-                    };
-                    check.kernel_has(r.dst, hop);
+                    check.kernel_has(r.dst, hops);
                 }
             })?;
         }
@@ -676,12 +666,17 @@ mod tests {
     }
 
     /// A hop through `gateway`, with no interface.
-    fn h(gateway: &str) -> Hop {
+    fn hop(gateway: &str) -> Hop {
         Hop {
             gateway: ip(gateway),
             oif: None,
             onlink: false,
         }
+    }
+
+    /// [`hop`] as what a route goes through.
+    fn h(gateway: &str) -> Hops {
+        hop(gateway).into()
     }
 
     fn ch(prefix: &str, hop: Option<&str>, previous: Option<&str>) -> Change {
@@ -740,7 +735,7 @@ mod tests {
         let mut one = Fib::new(Mode::DryRun, route::RT_TABLE_MAIN, route::RTPROT_BGP);
         let expected: Vec<Op> = changes
             .iter()
-            .filter_map(|&c| one.set(c))
+            .filter_map(|c| one.set(c.clone()))
             .map(|a| a.op)
             .collect();
         assert_eq!(expected.len(), 4);
@@ -841,7 +836,7 @@ mod tests {
             oif: Some(2),
             onlink: false,
         };
-        fib.reconcile(&mut merge, &[(p("2001:db8::/32"), ll)], &mut out);
+        fib.reconcile(&mut merge, &[(p("2001:db8::/32"), ll.into())], &mut out);
         fib.reconcile_end(merge, &mut out);
         assert_eq!(out.len(), 2);
         assert!(
@@ -902,11 +897,11 @@ mod tests {
         // sees the first carried out.
         changes.push(Change {
             hop: Some(h("192.0.2.2")),
-            ..changes[260]
+            ..changes[260].clone()
         });
         changes.push(Change {
             hop: None,
-            ..changes[261]
+            ..changes[261].clone()
         });
         let mut out = Vec::new();
         fib.set_all(changes.clone(), &mut out);
@@ -916,22 +911,23 @@ mod tests {
         assert!(matches!(out[100].result, Err(FibError::Kernel(_))));
         // The kernel reports the interface we let it choose.
         let strip = |t: Table| -> Table {
+            let any = |hop| Hop { oif: None, ..hop };
             t.into_iter()
-                .map(|(p, hop)| (p, Hop { oif: None, ..hop }))
+                .map(|(p, hops)| (p, any(hops.iter().next().unwrap().hop).into()))
                 .collect()
         };
-        let kernel = installed();
-        assert_eq!(strip(kernel.clone()), fib.installed());
+        let kernel = strip(installed());
+        assert_eq!(kernel, fib.installed());
         assert_eq!(kernel.len(), 298);
         assert_eq!(
-            kernel.get(&changes[260].prefix).map(|h| h.gateway),
-            Some(ip("192.0.2.2"))
+            kernel.get(&changes[260].prefix).cloned(),
+            Some(h("192.0.2.2"))
         );
         // A reconcile in two parts to the first ten routes, one of them
         // with another gateway: the rest are removed.
         let mut want: Table = fib.installed().into_iter().take(10).collect();
         want.insert(changes[3].prefix, h("192.0.2.3"));
-        let want: Vec<(Prefix, Hop)> = want.into_iter().collect();
+        let want: Vec<(Prefix, Hops)> = want.into_iter().collect();
         let mut merge = Merge::default();
         let mut out = Vec::new();
         fib.reconcile(&mut merge, &want[..4], &mut out);
@@ -958,7 +954,7 @@ mod tests {
         let gone = fib.set(Change {
             prefix: want[0].0,
             hop: None,
-            previous: Some(want[0].1),
+            previous: Some(want[0].1.clone()),
         });
         let gone = gone.unwrap();
         assert!(gone.result.is_ok() && gone.already_gone, "{gone:?}");
@@ -973,7 +969,7 @@ mod tests {
     #[test]
     fn a_dump_that_ends_with_an_error_fails() {
         let payload = |code: i32| code.to_ne_bytes();
-        let ours = RouteMsg::unicast(p("192.0.2.0/24"), h("10.0.0.1"), 254, 186);
+        let ours = RouteMsg::unicast(p("192.0.2.0/24"), &h("10.0.0.1"), 254, 186);
         let mut part = ours.encode_set(5);
         // A part of a dump: NLM_F_MULTI, the type of the routes it lists.
         part[6..8].copy_from_slice(&netlink::NLM_F_MULTI.to_ne_bytes());

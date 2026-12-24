@@ -335,7 +335,10 @@ fn apply(set: &SetAction, a: &mut PathAttrs, route: &Route<'_>) {
                 a.as_path = a.as_path.prepend(*asn);
             }
         }
-        SetAction::NextHopSelf => {
+        SetAction::NextHopSelf { all } => {
+            // RFC 4456 §10: a reflector leaves the next hop of what it
+            // reflects alone, whatever this makes of it, unless told `all`.
+            a.policy_next_hop = *all;
             a.next_hop = match (route.family, route.local_addr) {
                 (AddressFamily::IPV4_UNICAST, IpAddr::V4(v4)) => NextHop::Ipv4(v4),
                 // RFC 8950 §5: our own address is of the session's

@@ -17,7 +17,7 @@ use crate::nexthop::{
     Hop, Kernel, KernelChange, KernelRoute, KernelUpdate, NextHopReport, NextHopsChanged,
     Resolution, Via,
 };
-use crate::{Held, Imported, PathLimit, Policies, Verdict};
+use crate::{Held, Hops, Imported, Multipath, PathLimit, Policies, Verdict};
 
 pub(super) fn connected(prefix: &str, oif: u32) -> KernelRoute {
     KernelRoute {
@@ -65,6 +65,11 @@ fn hop(gateway: &str, oif: Option<u32>) -> Hop {
         oif,
         onlink: false,
     }
+}
+
+/// [`hop`] as what a route goes through.
+fn hops(gateway: &str, oif: Option<u32>) -> Hops {
+    hop(gateway, oif).into()
 }
 
 fn kernel(rib: &mut Rib, update: KernelUpdate) -> Vec<Output> {
@@ -171,7 +176,7 @@ fn without_a_kernel_table_every_next_hop_resolves_to_itself() {
         vec![FibChange {
             family: V4,
             prefix: p("192.0.2.0/24"),
-            next_hop: Some(hop("203.0.113.99", None)),
+            next_hop: Some(hops("203.0.113.99", None)),
             previous: None,
         }]
     );
@@ -191,7 +196,7 @@ fn without_a_kernel_table_every_next_hop_resolves_to_itself() {
     assert_eq!(rib.kernel_routes(), None);
     assert_eq!(
         rib.fib_routes().collect::<Vec<_>>(),
-        vec![(p("192.0.2.0/24"), hop("203.0.113.99", None))]
+        vec![(p("192.0.2.0/24"), hops("203.0.113.99", None))]
     );
 }
 
@@ -230,7 +235,7 @@ fn unresolvable_next_hops_are_held_and_never_win() {
         vec![FibChange {
             family: V4,
             prefix: p("192.0.2.0/24"),
-            next_hop: Some(hop("10.0.0.3", Some(2))),
+            next_hop: Some(hops("10.0.0.3", Some(2))),
             previous: None,
         }]
     );
@@ -284,7 +289,7 @@ fn a_route_comes_back_when_its_next_hop_resolves() {
         vec![FibChange {
             family: V4,
             prefix: p("192.0.2.0/24"),
-            next_hop: Some(hop("10.0.0.9", Some(2))),
+            next_hop: Some(hops("10.0.0.9", Some(2))),
             previous: None,
         }]
     );
@@ -307,7 +312,7 @@ fn a_route_comes_back_when_its_next_hop_resolves() {
             family: V4,
             prefix: p("192.0.2.0/24"),
             next_hop: None,
-            previous: Some(hop("10.0.0.9", Some(2))),
+            previous: Some(hops("10.0.0.9", Some(2))),
         }]
     );
     assert_eq!(sent(&out, &e2), (vec![], vec![p("192.0.2.0/24")]));
@@ -381,8 +386,8 @@ fn resolution_takes_the_longest_match_and_the_lowest_metric() {
         vec![FibChange {
             family: V4,
             prefix: p("198.51.101.0/24"),
-            next_hop: Some(hop("10.0.0.9", Some(2))),
-            previous: Some(hop("10.0.0.8", Some(3))),
+            next_hop: Some(hops("10.0.0.9", Some(2))),
+            previous: Some(hops("10.0.0.8", Some(3))),
         }]
     );
     assert_eq!(rib.kernel_routes(), Some(3));
@@ -458,9 +463,9 @@ fn install_goes_through_the_immediate_gateway_and_interface() {
     assert_eq!(
         rib.fib_routes().collect::<Vec<_>>(),
         vec![
-            (p("198.51.100.0/24"), hop("10.0.0.1", Some(2))),
-            (p("198.51.101.0/24"), hop("10.0.0.9", Some(3))),
-            (p("2001:db8:1::/48"), hop("fe80::1", Some(3))),
+            (p("198.51.100.0/24"), hops("10.0.0.1", Some(2))),
+            (p("198.51.101.0/24"), hops("10.0.0.9", Some(3))),
+            (p("2001:db8:1::/48"), hops("fe80::1", Some(3))),
         ]
     );
     assert_eq!(
@@ -504,8 +509,8 @@ fn an_onlink_gateway_is_installed_onlink() {
     assert_eq!(
         rib.fib_routes().collect::<Vec<_>>(),
         vec![
-            (p("198.51.100.0/24"), hop("10.0.0.1", Some(3))),
-            (p("203.0.113.0/24"), through),
+            (p("198.51.100.0/24"), hops("10.0.0.1", Some(3))),
+            (p("203.0.113.0/24"), through.into()),
         ]
     );
     let report = rib
@@ -551,8 +556,8 @@ fn a_moved_next_hop_changes_the_fib_and_sends_nothing() {
         [Output::Fib(FibChange {
             family: V4,
             prefix: p("198.51.100.0/24"),
-            next_hop: Some(hop("10.0.0.8", Some(3))),
-            previous: Some(hop("10.0.0.9", Some(2))),
+            next_hop: Some(hops("10.0.0.8", Some(3))),
+            previous: Some(hops("10.0.0.9", Some(2))),
         })]
     );
     // A more specific route through the same hop changes what resolves
@@ -692,7 +697,7 @@ fn the_next_hop_is_the_one_import_policy_set() {
     kernel(&mut rib, table(&[connected("10.0.0.0/24", 2)]));
     let (e1, _) = two_peers(&mut rib);
     let out = send(&mut rib, &e1, &["192.0.2.0/24"], &[65_001], "203.0.113.99");
-    assert_eq!(fib(&out)[0].next_hop, Some(hop("10.0.0.254", Some(2))));
+    assert_eq!(fib(&out)[0].next_hop, Some(hops("10.0.0.254", Some(2))));
     let addrs: Vec<IpAddr> = rib.next_hops().iter().map(|r| r.addr).collect();
     assert_eq!(addrs, vec![ip("10.0.0.254")]);
     // The connected network goes: held, with the policy's next hop.
@@ -802,10 +807,10 @@ fn dry_run_previous_is_the_hop_the_fib_was_given() {
     let mut rib = Rib::new(LOCAL_AS);
     kernel(&mut rib, table(&[via("192.0.2.0/24", "10.0.0.9", 2, 0)]));
     let (e1, _) = two_peers(&mut rib);
-    let mut given: BTreeMap<Prefix, Hop> = BTreeMap::new();
+    let mut given: BTreeMap<Prefix, Hops> = BTreeMap::new();
     let mut follow = |out: &[Output]| {
         for c in fib(out) {
-            assert_eq!(c.previous, given.get(&c.prefix).copied(), "{c:?}");
+            assert_eq!(c.previous, given.get(&c.prefix).cloned(), "{c:?}");
             match c.next_hop {
                 Some(h) => given.insert(c.prefix, h),
                 None => given.remove(&c.prefix),
@@ -1087,6 +1092,8 @@ enum Input {
     /// Import policy sets the next hop to the session's local address, or
     /// leaves it, from now on.
     SelfPolicy(bool),
+    /// How many routes the FIB gets.
+    Multipath(Multipath),
 }
 
 const NEXT_HOPS: [&str; 5] = [
@@ -1117,6 +1124,9 @@ fn input() -> impl Strategy<Value = Input> {
         3 => (0usize..6, any::<bool>()).prop_map(|(route, add)| Input::Kernel { route, add }),
         1 => any::<u8>().prop_map(Input::Table),
         1 => any::<bool>().prop_map(Input::SelfPolicy),
+        1 => (1u8..4, 1u8..4, any::<bool>()).prop_map(|(external, internal, relax)| {
+            Input::Multipath(Multipath { external, internal, relax })
+        }),
     ]
 }
 
@@ -1168,7 +1178,7 @@ fn index_prefix(i: u8) -> String {
 /// is held, and the FIB's routes.
 type Ending = (
     Vec<(Prefix, IpAddr, IpAddr, Option<Held>)>,
-    Vec<(Prefix, Hop)>,
+    Vec<(Prefix, Hops)>,
 );
 
 /// What a RIB holds after `inputs`: every route with its peer, next hop
@@ -1178,11 +1188,11 @@ fn run_inputs(inputs: &[Input], first: Option<&[KernelRoute]>) -> Ending {
     let infos = index_peers();
     let t = Instant::now();
     let mut rib = Rib::with_policies(LOCAL_AS, Box::new(MaybeSelf(false)));
-    let mut given: BTreeMap<Prefix, Hop> = BTreeMap::new();
+    let mut given: BTreeMap<Prefix, Hops> = BTreeMap::new();
     let mut follow = |out: Vec<Output>| {
         for o in out {
             if let Output::Fib(c) = o {
-                assert_eq!(c.previous, given.get(&c.prefix).copied(), "{c:?}");
+                assert_eq!(c.previous, given.get(&c.prefix).cloned(), "{c:?}");
                 match c.next_hop {
                     Some(h) => given.insert(c.prefix, h),
                     None => given.remove(&c.prefix),
@@ -1253,11 +1263,15 @@ fn run_inputs(inputs: &[Input], first: Option<&[KernelRoute]>) -> Ending {
                 rib.reimport(&addrs, t, &mut out);
                 out
             }
+            Input::Multipath(multipath) => outputs(|o| {
+                rib.set_multipath(*multipath, o);
+            }),
         };
         follow(out);
         rib.check_next_hops();
+        rib.check_multipath();
     }
-    let fib: Vec<(Prefix, Hop)> = rib.fib_routes().collect();
+    let fib: Vec<(Prefix, Hops)> = rib.fib_routes().collect();
     assert_eq!(given.into_iter().collect::<Vec<_>>(), fib);
     let mut held = Vec::new();
     for i in 0..4u8 {
@@ -1374,14 +1388,14 @@ fn a_destination_another_program_leaves_is_offered_again() {
             },
         ],
     );
-    let hop = hop("10.0.0.1", Some(2));
+    let through = hops("10.0.0.1", Some(2));
     assert_eq!(
         out,
         [Output::Fib(FibChange {
             family: V4,
             prefix: igp.prefix,
-            next_hop: Some(hop),
-            previous: Some(hop),
+            next_hop: Some(through.clone()),
+            previous: Some(through),
         })]
     );
     // A route that comes changes no place.
@@ -1432,7 +1446,7 @@ fn each_path_of_a_peer_is_held_for_its_own_next_hop() {
     assert_eq!(ids(&rib)[0], (1, None));
     assert_eq!(
         rib.fib_routes().collect::<Vec<_>>(),
-        vec![(p("192.0.2.0/24"), hop("10.9.0.1", Some(3)))]
+        vec![(p("192.0.2.0/24"), hops("10.9.0.1", Some(3)))]
     );
     // Withdrawing one of the two that share a next hop leaves the index
     // naming the destination for the other.

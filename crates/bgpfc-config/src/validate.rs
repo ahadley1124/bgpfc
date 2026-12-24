@@ -144,6 +144,20 @@ fn external_only(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String))
     }
 }
 
+/// RFC 4456 §6: "The internal peers of an RR are divided into two groups:
+/// 1) Client peers 2) Non-Client peers".
+fn internal_only(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
+    if n.client == crate::ast::Client::Yes && n.remote_as != local_as {
+        err(
+            n.pos,
+            format!(
+                "neighbor {}: `route-reflector-client yes` needs an internal session, but remote-as {} is not our own AS (RFC 4456 §6)",
+                n.addr, n.remote_as.0
+            ),
+        );
+    }
+}
+
 /// The checks of one neighbor's own statements against each other.
 fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
     if let Some(problem) = neighbor_address_problem(n.addr) {
@@ -227,6 +241,7 @@ fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
         }
     }
     external_only(n, local_as, err);
+    internal_only(n, local_as, err);
     // RFC 5082 §3 has everything sent with TTL 255, and `ttl-security` says
     // how far away the neighbor is, so `multihop` has nothing left to say.
     if n.ttl_security.is_some() && n.multihop.is_some() {

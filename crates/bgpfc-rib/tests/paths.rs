@@ -12,6 +12,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
 use bgpfc_rib::decision::{Candidate, Neighbor, best};
+use bgpfc_rib::multipath::Multipath;
 use bgpfc_rib::{AspaState, Output, PeerInfo, Rib};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
@@ -71,6 +72,7 @@ fn peers() -> Vec<PeerInfo> {
             role: None,
             restart: None,
             enhanced_refresh: None,
+            reflector: None,
         })
         .collect()
 }
@@ -170,6 +172,13 @@ fn run(steps: &[Step]) -> Vec<Prefixes> {
     let infos = peers();
     let now = Instant::now();
     let mut rib = Rib::new(LOCAL_AS);
+    // The FIB gets up to three paths of a prefix, of one peer or several.
+    let multipath = Multipath {
+        external: 3,
+        internal: 3,
+        relax: true,
+    };
+    rib.set_multipath(multipath, &mut Vec::new());
     for info in &infos {
         rib.peer_up(info.clone(), now, &mut Vec::new());
     }
@@ -180,7 +189,7 @@ fn run(steps: &[Step]) -> Vec<Prefixes> {
         rib.update(info.addr, &update(s, info), now, &mut out);
         for o in out {
             if let Output::Fib(c) = o {
-                assert_eq!(c.previous, fib.get(&c.prefix).copied(), "{c:?}");
+                assert_eq!(c.previous, fib.get(&c.prefix).cloned(), "{c:?}");
                 match c.next_hop {
                     Some(n) => fib.insert(c.prefix, n),
                     None => fib.remove(&c.prefix),

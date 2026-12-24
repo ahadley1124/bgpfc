@@ -68,12 +68,14 @@ mod addpath;
 pub mod attrs;
 pub mod decision;
 pub mod export;
+pub mod multipath;
 pub mod nexthop;
 pub mod otc;
 pub mod pacing;
 pub mod peer;
 #[cfg(feature = "profiling")]
 pub mod profiling;
+pub mod reflection;
 mod refresh;
 mod reimport;
 mod restart;
@@ -96,14 +98,16 @@ use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::role::Role;
 use bgpfc_wire::route_refresh::RouteRefreshMessage;
-use bgpfc_wire::types::{AddressFamily, Asn, PathId};
+use bgpfc_wire::types::{AddressFamily, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 
 pub use attrs::{Interner, PathAttrs};
 pub use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RouteOrigin, RovState, Startup};
 pub use decision::{Candidate, Neighbor, Ranking};
 pub use export::{Batch, Source};
+pub use multipath::{Hops, Multipath};
 pub use peer::{EnhancedRefresh, PathLimit, PeerInfo};
+pub use reflection::{Reflection, Reflector};
 pub use refresh::{RefreshIgnored, RefreshReport};
 pub use reimport::Reimport;
 pub use restart::{Deferral, PeerRestart, Restart, Retention, StaleEnd, StalePeer};
@@ -116,7 +120,7 @@ use nexthop::{Hop, KernelChange, KernelUpdate, NextHopReport, NextHops, NextHops
 use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
 
 use shutdown::Local;
-use store::{Destination, FamilyMap, Member, PeerId, Route, Table, Verdicts};
+use store::{Destination, FamilyMap, Member, PeerId, PrefixMap, Route, Table, Verdicts};
 
 /// What a policy decided about a route.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -279,7 +283,8 @@ impl Policies for AcceptAll {
 
 /// A Loc-RIB change the FIB must follow (RFC 4271 §9.3): another best
 /// route, or the same one through another hop (its next hop resolves
-/// through another gateway or interface, see [`nexthop`]).
+/// through another gateway or interface, see [`nexthop`]), or shared among
+/// other hops ([`multipath`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FibChange {
     /// The family.
@@ -288,10 +293,10 @@ pub struct FibChange {
     pub prefix: Prefix,
     /// The hop the route goes through now, or `None` when the destination
     /// is gone.
-    pub next_hop: Option<Hop>,
+    pub next_hop: Option<Hops>,
     /// The hop it replaces, as the FIB was last given it, or `None` when
     /// the destination is new.
-    pub previous: Option<Hop>,
+    pub previous: Option<Hops>,
 }
 
 /// What the RIB asks its owner to do after an input.
@@ -475,6 +480,9 @@ pub struct RouteRef<'a> {
     /// The session it came over ended and it is kept until its peer sends
     /// it again (RFC 4724 §4.2).
     pub stale: bool,
+    /// It shares the traffic with the best route, or is the best and
+    /// shares it with others ([`multipath`]).
+    pub shared: bool,
 }
 
 impl RouteRef<'_> {
@@ -602,6 +610,10 @@ struct Sessions {
     /// (RFC 7911 §5), so that a change to a destination looks for them
     /// only if there are any.
     path_senders: usize,
+    /// How many routes to a destination the FIB gets.
+    multipath: Multipath,
+    /// The hops of each destination the FIB was given several for.
+    several: PrefixMap<Hops>,
     /// Pending wake-ups, earliest first. Each `Pacing` knows the one live
     /// entry per destination; an entry an earlier one replaced stays
     /// until due and is then ignored, and those of a peer that went down
@@ -632,6 +644,9 @@ struct Sessions {
 /// What import and export apply to a route.
 struct Context {
     local_as: Asn,
+    /// Our BGP Identifier, which an `ORIGINATOR_ID` may name (RFC 4456
+    /// §8).
+    router_id: Option<RouterId>,
     policies: Arc<Local>,
     interner: Interner,
     /// Where validation states come from (issue #56): [`NullSource`],
@@ -831,6 +846,7 @@ impl Rib {
             s: Sessions {
                 cx: Context {
                     local_as,
+                    router_id: None,
                     policies: Arc::new(Local::new(policies)),
                     interner: Interner::default(),
                     validation: Arc::new(NullSource),
@@ -848,6 +864,8 @@ impl Rib {
                 peers: Vec::new(),
                 by_addr: HashMap::new(),
                 path_senders: 0,
+                multipath: Multipath::default(),
+                several: PrefixMap::default(),
                 deadlines: BinaryHeap::new(),
                 sweeps: BinaryHeap::new(),
                 restart_timers: BinaryHeap::new(),
@@ -865,6 +883,13 @@ impl Rib {
     /// the default, applies none.
     pub fn set_jitter_seed(&mut self, seed: u64) {
         self.s.jitter = Jitter::new(seed);
+    }
+
+    /// Our BGP Identifier. A route with it as its `ORIGINATOR_ID` is one
+    /// we brought into the AS, sent back by a route reflector, and is
+    /// ignored (RFC 4456 §8). Until it is set, no route is.
+    pub fn set_router_id(&mut self, id: RouterId) {
+        self.s.cx.router_id = Some(id);
     }
 
     /// Replace the policies, and send the peers in `reexport` (those
@@ -1615,8 +1640,9 @@ impl Rib {
         for d in &scratch.dirty {
             if !d.merged {
                 // The destination as it is now, for the peers sent several
-                // paths of it; nothing to look up if there are none.
-                let dest = if self.s.path_senders > 0 {
+                // paths of it and the FIB, if it gets several; nothing to
+                // look up if neither does.
+                let dest = if self.s.path_senders > 0 || self.s.multipath.enabled() {
                     self.tables.get(d.family).and_then(|t| t.get(d.prefix))
                 } else {
                     None
@@ -1679,12 +1705,18 @@ impl Rib {
     /// their next hop, each with why ([`RouteRef::held`]).
     #[must_use]
     pub fn routes(&self, family: AddressFamily, prefix: Prefix) -> Vec<RouteRef<'_>> {
-        self.tables
-            .get(family)
-            .and_then(|t| t.get(prefix))
-            .into_iter()
-            .flat_map(Destination::iter)
-            .map(|(r, id)| self.s.route_ref(family, r, id))
+        let Some(dest) = self.tables.get(family).and_then(|t| t.get(prefix)) else {
+            return Vec::new();
+        };
+        let mut in_use = self.s.in_use(dest);
+        if in_use.len() < 2 {
+            in_use.clear();
+        }
+        dest.iter()
+            .map(|(r, id)| RouteRef {
+                shared: in_use.iter().any(|(u, _)| std::ptr::eq(*u, r)),
+                ..self.s.route_ref(family, r, id)
+            })
             .collect()
     }
 
@@ -1734,12 +1766,12 @@ impl Rib {
     /// IPv6 unicast, each in prefix order, so in one prefix order
     /// throughout (what `bgpfc_fib::Routes::merge` takes). A best route's
     /// next hop always resolves.
-    pub fn fib_routes(&self) -> impl Iterator<Item = (Prefix, Hop)> {
+    pub fn fib_routes(&self) -> impl Iterator<Item = (Prefix, Hops)> {
         self.fib_routes_after(None)
     }
 
     /// [`Rib::fib_routes`] after `from`.
-    pub fn fib_routes_after(&self, from: Option<Prefix>) -> impl Iterator<Item = (Prefix, Hop)> {
+    pub fn fib_routes_after(&self, from: Option<Prefix>) -> impl Iterator<Item = (Prefix, Hops)> {
         self.with_hops(
             [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST]
                 .into_iter()
@@ -1749,7 +1781,7 @@ impl Rib {
     }
 
     /// [`Rib::fib_routes`] of `family` alone.
-    pub fn fib_routes_of(&self, family: AddressFamily) -> impl Iterator<Item = (Prefix, Hop)> {
+    pub fn fib_routes_of(&self, family: AddressFamily) -> impl Iterator<Item = (Prefix, Hops)> {
         self.with_hops(
             self.tables
                 .get(family)
@@ -1762,11 +1794,14 @@ impl Rib {
     fn with_hops<'a>(
         &'a self,
         routes: impl Iterator<Item = (Prefix, &'a Destination)>,
-    ) -> impl Iterator<Item = (Prefix, Hop)> {
+    ) -> impl Iterator<Item = (Prefix, Hops)> {
         // The routes of one peer share their next hop: one lookup for a
         // run of them.
         let mut last: Option<(IpAddr, Option<Hop>)> = None;
         routes.filter_map(move |(p, d)| {
+            if let Some(hops) = self.s.several.get(p) {
+                return Some((p, hops.clone()));
+            }
             let key = d.best()?.next_hop();
             let hop = match last {
                 Some((k, hop)) if k == key => hop,
@@ -1776,7 +1811,7 @@ impl Rib {
                     hop
                 }
             };
-            Some((p, hop?))
+            Some((p, Hops::One(hop?)))
         })
     }
 
@@ -1864,12 +1899,12 @@ impl Rib {
             else {
                 continue;
             };
-            if let Some(hop) = self.s.nexthops.current_hop(best.next_hop()) {
+            if let Some(hops) = self.s.given(prefix, best) {
                 out.put(Output::Fib(FibChange {
                     family,
                     prefix,
-                    next_hop: Some(hop),
-                    previous: Some(hop),
+                    next_hop: Some(hops.clone()),
+                    previous: Some(hops),
                 }));
             }
         }
@@ -1888,6 +1923,18 @@ impl Rib {
     #[must_use]
     pub fn kernel_routes(&self) -> Option<usize> {
         self.s.nexthops.kernel_routes()
+    }
+
+    /// Check that what the FIB was given for each destination is what its
+    /// routes make it, worked out anew.
+    #[cfg(test)]
+    pub(crate) fn check_multipath(&self) {
+        for (_, table) in self.tables.iter() {
+            for (prefix, dest) in table.iter() {
+                let given = dest.best().and_then(|b| self.s.given(prefix, b));
+                assert_eq!(given, self.s.hops(dest), "{prefix}");
+            }
+        }
     }
 
     /// Check the next-hop index against a scan of the tables: every next
@@ -2195,6 +2242,7 @@ impl Sessions {
             held: r.held,
             path_id: peer.info.receives_paths(family).then_some(PathId(id)),
             stale: r.stale,
+            shared: false,
         }
     }
 
@@ -2291,8 +2339,15 @@ impl Sessions {
         // both are `Some` for a route. What the FIB was last given is the
         // hop before the input being handled changed it: in dry-run it
         // reports against that.
-        let next_hop = new.and_then(|r| self.nexthops.hop(r.next_hop()));
-        let previous = old.and_then(|r| self.nexthops.hop_before(r.next_hop()));
+        let mut next_hop = None;
+        let mut previous = None;
+        if self.multipath.enabled() {
+            (previous, next_hop) = self.note_hops(prefix, dest);
+        }
+        let next_hop =
+            next_hop.or_else(|| new.and_then(|r| self.nexthops.hop(r.next_hop()).map(Hops::One)));
+        let previous = previous
+            .or_else(|| old.and_then(|r| self.nexthops.hop_before(r.next_hop()).map(Hops::One)));
         if route_changed || next_hop != previous {
             out.put(Output::Fib(FibChange {
                 family,
@@ -2362,15 +2417,18 @@ impl Sessions {
         to: PeerId,
     ) -> Option<Exported> {
         let best = best?;
-        let from = self.peer(best.peer).neighbor;
-        let source = Source {
-            peer: from.addr,
-            kind: from.kind,
-        };
+        let source = Source::of(&self.peer(best.peer).info);
         let to = &self.peer(to).info;
         // The route is not offered to the policy at all when §9.2 rules
         // it out, so a policy cannot override those.
         if !export::eligible(family, source, to) {
+            return None;
+        }
+        let reflected = reflection::reflected(source, to);
+        // RFC 4456 §8: no route is reflected without an ORIGINATOR_ID. One
+        // kept from a session before we were a reflector (a stale route,
+        // RFC 4724 §4.2) has none yet.
+        if reflected && best.attrs.reflection.is_none() {
             return None;
         }
         let policies = policies.unwrap_or(&*self.cx.policies);
@@ -2386,6 +2444,10 @@ impl Sessions {
                 // preserved unchanged": whatever a policy made of the
                 // route, the attribute is the route's own.
                 a.otc = best.attrs.otc;
+                a.reflection.clone_from(&best.attrs.reflection);
+                if reflected {
+                    reflection::keep(&best.attrs, &mut a);
+                }
                 export::permitted(family, &a, to).then_some(Exported::Changed(a))
             }
         }
@@ -2719,20 +2781,40 @@ impl Decide<'_> {
     fn pick<T: Member>(self, routes: &[T], n: usize) -> Option<usize> {
         decision::best(
             n,
-            |i| {
-                let route = routes[i].route();
-                Candidate {
-                    // invariant: a route's peer slot is occupied
-                    // (Sessions::peer).
-                    from: self.peers[route.peer.index()].as_ref().unwrap().neighbor,
-                    attrs: &route.attrs,
-                    rov: route.effective_rov(),
-                    aspa: route.verdicts.aspa(),
-                    path_id: routes[i].id(),
-                }
-            },
+            |i| self.candidate(routes[i].route(), routes[i].id()),
             self.ranking,
         )
+    }
+
+    /// `route`, sent with Path Identifier `path_id`, as Phase 2 sees it.
+    fn candidate(self, route: &Route, path_id: u32) -> Candidate<'_> {
+        Candidate {
+            // invariant: a route's peer slot is occupied (Sessions::peer).
+            from: self.peers[route.peer.index()].as_ref().unwrap().neighbor,
+            attrs: &route.attrs,
+            rov: route.effective_rov(),
+            aspa: route.verdicts.aspa(),
+            path_id,
+        }
+    }
+
+    /// The candidates of `dest` level with its best, the first of them,
+    /// in the order of the tie-breaks ([`decision::level`]); those of the
+    /// best's neighboring AS alone unless `relax`.
+    fn level(self, dest: &Destination, relax: bool) -> Vec<(&Route, u32)> {
+        let n = dest.candidates();
+        // invariant: `i` is below the count of candidates.
+        let at = |i| dest.candidate(i).unwrap();
+        let of = |i| {
+            let (route, id) = at(i);
+            self.candidate(route, id)
+        };
+        let mut level = decision::level(n, of, self.ranking);
+        if !relax && let Some(&best) = level.first() {
+            let neighbor = of(best).neighbor_as();
+            level.retain(|&i| of(i).neighbor_as() == neighbor);
+        }
+        level.into_iter().map(at).collect()
     }
 }
 
@@ -2844,8 +2926,10 @@ enum Refused {
     /// RFC 9234 §5: they are route leaks, with this AS in the Only to
     /// Customer attribute.
     Leak(Asn),
-    /// RFC 4271 §9.1.2, §6.3: an AS loop, or the wrong leftmost AS.
-    AsPath(Arc<PathAttrs>),
+    /// RFC 4271 §9.1.2, §6.3: an AS loop, or the wrong leftmost AS. RFC
+    /// 4456 §8: a route a reflector sent back to where it came from. Routine
+    /// on a network that works, so not reported.
+    Looped(Arc<PathAttrs>),
 }
 
 impl Refused {
@@ -2873,7 +2957,7 @@ impl Refused {
                 first,
             }),
             (Refused::Leak(_), None) => {}
-            (Refused::AsPath(attrs), _) => scratch.released.push(attrs),
+            (Refused::Looped(attrs), _) => scratch.released.push(attrs),
         }
     }
 }
@@ -2899,6 +2983,7 @@ fn admit(
     // kept, as for the checks below: no import policy may make it eligible
     // ("The operator MUST NOT have the ability to modify the procedures").
     otc::receive(info, &mut built).map_err(Refused::Leak)?;
+    reflection::receive(info, &mut built);
     let attrs = cx.interner.intern(built);
     // RFC 4271 §9.1.2: a route whose AS_PATH contains our AS is an AS loop
     // and is excluded from Phase 2. RFC 4271 §6.3 and RFC 7606 §7.2: on an
@@ -2914,8 +2999,11 @@ fn admit(
             .as_path
             .first_asn()
             .is_some_and(|asn| asn == info.remote_as || info.role == Some(Role::RouteServerClient));
-    if attrs.as_path.contains(cx.local_as) || !leftmost_ok {
-        return Err(Refused::AsPath(attrs));
+    if attrs.as_path.contains(cx.local_as)
+        || !leftmost_ok
+        || reflection::looped(cx.router_id, info, &attrs)
+    {
+        return Err(Refused::Looped(attrs));
     }
     Ok(attrs)
 }
@@ -3266,6 +3354,10 @@ fn judge(
             a.otc = attrs.otc;
             // The mark of a MED export policy set (RFC 4271 §5.1.4).
             a.policy_med = false;
+            // Nor does it reach the reflection attributes (RFC 4456 §10),
+            // and the next hop's mark is export policy's too.
+            a.policy_next_hop = false;
+            a.reflection.clone_from(&attrs.reflection);
             interner.intern(a)
         }
         Verdict::Reject => {

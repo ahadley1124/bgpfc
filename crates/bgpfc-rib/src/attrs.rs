@@ -6,6 +6,7 @@
 //! RFC 4760 §3 (the next hop of multiprotocol routes); RFC 8950 §3 (IPv4
 //! routes with an IPv6 next hop); RFC 1997, 4360, 8092 (communities);
 //! RFC 7911 §3 (the Path Identifiers of announced and sent prefixes);
+//! RFC 4456 §8 (`ORIGINATOR_ID` and `CLUSTER_LIST`);
 //! RFC 9234 §5 (the Only to Customer attribute, kept in the set so that it
 //! is passed on unchanged).
 
@@ -19,8 +20,10 @@ use bgpfc_wire::attribute::{Aggregator, Origin, PathAttribute, flags};
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::mp::{MpReach, NextHop};
 use bgpfc_wire::prefix::Prefix;
-use bgpfc_wire::types::{AddressFamily, Afi, Asn, PathId};
+use bgpfc_wire::types::{AddressFamily, Afi, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PathIds, UpdateMessage};
+
+use crate::reflection::Reflection;
 
 /// An optional transitive attribute this implementation does not know,
 /// kept for forwarding (RFC 4271 §5).
@@ -51,6 +54,11 @@ pub struct PathAttrs {
     /// sends an external peer a MED only with this mark. No part of what is
     /// received; import policy never leaves it set.
     pub policy_med: bool,
+    /// Whether export policy set `next_hop` with `set next-hop self all`,
+    /// which holds for a reflected route too, where RFC 4456 §10 has the
+    /// next hop left alone otherwise. A mark like `policy_med`: no part of
+    /// what is received or sent.
+    pub policy_next_hop: bool,
     /// `LOCAL_PREF`; present on routes from internal peers (RFC 4271
     /// §5.1.5) and set by policy otherwise.
     pub local_pref: Option<u32>,
@@ -74,6 +82,9 @@ pub struct PathAttrs {
     /// Attribute has been set, it MUST be preserved unchanged", so it is
     /// part of the set like any attribute passed on.
     pub otc: Option<Asn>,
+    /// `ORIGINATOR_ID` and `CLUSTER_LIST` (RFC 4456 §8), on routes from
+    /// internal peers only.
+    pub reflection: Option<Box<Reflection>>,
 }
 
 /// Sort `list` and drop repeats; the common case, already so, allocates
@@ -134,14 +145,17 @@ impl PathAttrs {
             local_pref: None,
             atomic_aggregate: false,
             policy_med: false,
+            policy_next_hop: false,
             aggregator: None,
             communities: Box::default(),
             ext_communities: Box::default(),
             large_communities: Box::default(),
             unknown: Box::default(),
             otc: None,
+            reflection: None,
         };
         let mut unknown = Vec::new();
+        let (mut originator, mut clusters) = (None, None);
         for a in &m.attributes {
             match a {
                 PathAttribute::Origin(o) => attrs.origin = *o,
@@ -156,6 +170,8 @@ impl PathAttrs {
                 }
                 PathAttribute::LargeCommunities(c) => attrs.large_communities = c.as_slice().into(),
                 PathAttribute::OnlyToCustomer(a) => attrs.otc = Some(*a),
+                PathAttribute::OriginatorId(id) => originator = Some(*id),
+                PathAttribute::ClusterList(list) => clusters = Some(list),
                 PathAttribute::Unknown { flags, code, value } => {
                     unknown.push(UnknownAttribute {
                         flags: *flags,
@@ -170,6 +186,12 @@ impl PathAttrs {
                 | PathAttribute::MpReach(_)
                 | PathAttribute::MpUnreach(_) => {}
             }
+        }
+        if originator.is_some() || clusters.is_some() {
+            attrs.reflection = Some(Box::new(Reflection {
+                originator,
+                clusters: clusters.map(|c| c.as_slice().into()).unwrap_or_default(),
+            }));
         }
         attrs.unknown = unknown.into_boxed_slice();
         attrs.normalise();
@@ -268,6 +290,12 @@ impl PathAttrs {
         }
         if !self.communities.is_empty() {
             out.push(PathAttribute::Communities(self.communities.to_vec()));
+        }
+        if let Some(r) = &self.reflection {
+            out.extend(r.originator.map(PathAttribute::OriginatorId));
+            if !r.clusters.is_empty() {
+                out.push(PathAttribute::ClusterList(r.clusters.to_vec()));
+            }
         }
         if !self.ext_communities.is_empty() {
             out.push(PathAttribute::ExtendedCommunities(
@@ -378,6 +406,17 @@ impl Hash for PathAttrs {
             Some(a) => {
                 w.put(&[1]);
                 w.put(&a.0.to_be_bytes());
+            }
+            None => w.put(&[0]),
+        }
+        match &self.reflection {
+            Some(r) => {
+                w.put(&[1]);
+                w.put(&r.originator.map_or(0, RouterId::to_u32).to_be_bytes());
+                w.len(r.clusters.len());
+                for c in &r.clusters {
+                    w.put(&c.0.to_be_bytes());
+                }
             }
             None => w.put(&[0]),
         }

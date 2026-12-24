@@ -29,12 +29,14 @@ fn attrs(path: &[u32]) -> PathAttrs {
         local_pref: None,
         atomic_aggregate: false,
         policy_med: false,
+        policy_next_hop: false,
         aggregator: None,
         communities: vec![Community::new(65_001, 1)].into(),
         ext_communities: Box::default(),
         large_communities: Box::default(),
         unknown: Box::default(),
         otc: None,
+        reflection: None,
     }
 }
 
@@ -225,6 +227,22 @@ fn set_actions_modify_a_copy() {
             link_local: None
         }
     );
+    // RFC 4456 §10: only `all` holds for a route that is reflected; the
+    // last action of the kind decides.
+    assert!(!m.policy_next_hop);
+    for (sets, all) in [
+        ("set next-hop self all;", true),
+        ("set next-hop self all; set next-hop self;", false),
+    ] {
+        let s = set(&format!(
+            "policy P {{ term t {{ {sets} action accept; }} }}"
+        ));
+        let Verdict::Modified(m) = s.evaluate("P", &route("203.0.113.0/24", &a)) else {
+            panic!("expected a modification");
+        };
+        assert_eq!(m.next_hop, NextHop::Ipv4("10.0.0.254".parse().unwrap()));
+        assert_eq!(m.policy_next_hop, all, "{sets}");
+    }
     // Modifications accumulate across `next` terms, and the later term
     // sees them.
     let s = set("policy Q {
@@ -434,6 +452,7 @@ fn engine_applies_each_neighbors_policies() {
         role: None,
         restart: None,
         enhanced_refresh: None,
+        reflector: None,
     };
     let a = attrs(&[65_001]);
     let p: Prefix = "203.0.113.0/24".parse().unwrap();
@@ -504,6 +523,7 @@ fn peer_at(addr: &str) -> PeerInfo {
         role: None,
         restart: None,
         enhanced_refresh: None,
+        reflector: None,
     }
 }
 
@@ -725,6 +745,7 @@ fn engine_tells_next_hop_self_what_the_session_negotiated() {
         role: None,
         restart: None,
         enhanced_refresh: None,
+        reflector: None,
     };
     let a = attrs(&[65_001]);
     let p: Prefix = "203.0.113.0/24".parse().unwrap();
@@ -777,6 +798,7 @@ fn engine_keeps_each_neighbors_policies_apart() {
         role: None,
         restart: None,
         enhanced_refresh: None,
+        reflector: None,
     };
     let local_pref = |v: Verdict| match v {
         Verdict::Modified(m) => m.local_pref,

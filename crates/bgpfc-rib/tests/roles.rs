@@ -62,6 +62,7 @@ fn peers(roles: &[Option<Role>]) -> Vec<PeerInfo> {
             role: if i < 5 { roles[usize::from(i)] } else { None },
             restart: None,
             enhanced_refresh: None,
+            reflector: None,
         })
         .collect()
 }

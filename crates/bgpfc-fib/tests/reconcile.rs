@@ -2,15 +2,16 @@
 //! installed table yields the desired table, for any pair of tables, and
 //! the merge the FIB runs against the RIB's routes plans the same; and a
 //! route message we send decodes back to the same route, with an IPv4 or
-//! an IPv6 gateway (`RTA_GATEWAY` or `RTA_VIA`) and with or without an
-//! interface. A hop is a gateway and an interface: one gateway on two
+//! an IPv6 gateway (`RTA_GATEWAY` or `RTA_VIA`), with or without an
+//! interface, and through one hop or several (`RTA_MULTIPATH`). A hop is a gateway and an interface: one gateway on two
 //! interfaces is two hops.
 #![cfg(not(miri))]
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use bgpfc_fib::hops::{Hop, Hops, Weighted};
 use bgpfc_fib::netlink::HEADER_LEN;
-use bgpfc_fib::reconcile::{Hop, Merge, Op, Routes, Table, apply, plan};
+use bgpfc_fib::reconcile::{Merge, Op, Routes, Table, apply, plan};
 use bgpfc_fib::route::{RT_TABLE_MAIN, RTPROT_BGP, RouteMsg};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Afi;
@@ -37,6 +38,15 @@ fn hop() -> impl Strategy<Value = Hop> {
     })
 }
 
+/// One hop, or several with weights.
+fn hops() -> impl Strategy<Value = Hops> {
+    let weighted = (hop(), 1u16..=256).prop_map(|(hop, weight)| Weighted { hop, weight });
+    prop_oneof![
+        hop().prop_map(Hops::One),
+        proptest::collection::vec(weighted, 1..5).prop_map(|v| Hops::new(v).unwrap()),
+    ]
+}
+
 fn table() -> impl Strategy<Value = Table> {
     // Both families: IPv4 and IPv6 routes are kept apart and must come out
     // in one prefix order.
@@ -49,7 +59,7 @@ fn table() -> impl Strategy<Value = Table> {
                 Prefix::new(IpAddr::V4(Ipv4Addr::new(10, i, 0, 0)), 16 + len).unwrap()
             }
         }),
-        hop(),
+        hops(),
         0..10,
     )
 }
@@ -83,9 +93,22 @@ proptest! {
         table in prop_oneof![Just(RT_TABLE_MAIN), 1u32..=u32::MAX],
     ) {
         let dst = Prefix::new(IpAddr::V4(Ipv4Addr::from(addr)), len).unwrap();
-        let r = RouteMsg::unicast(dst, Hop { gateway: gw, oif, onlink }, table, RTPROT_BGP);
+        let r = RouteMsg::unicast(dst, &Hop { gateway: gw, oif, onlink }.into(), table, RTPROT_BGP);
         let m = r.encode_set(7);
         prop_assert_eq!(RouteMsg::decode(&m[HEADER_LEN..]).unwrap(), Some(r));
+    }
+
+    /// So does a route through several hops, of either family.
+    #[test]
+    fn multipath_messages_round_trip(hops in hops(), v6 in any::<bool>()) {
+        let dst: Prefix = if v6 { "2001:db8::/32" } else { "198.51.100.0/24" }.parse().unwrap();
+        // RFC 8950 goes one way: no IPv6 route has an IPv4 gateway.
+        prop_assume!(!v6 || hops.iter().all(|h| h.hop.gateway.is_ipv6()));
+        let r = RouteMsg::unicast(dst, &hops, RT_TABLE_MAIN, RTPROT_BGP);
+        let m = r.encode_set(7);
+        let back = RouteMsg::decode(&m[HEADER_LEN..]).unwrap().unwrap();
+        prop_assert_eq!(back.hops(), Some(hops));
+        prop_assert_eq!(back, r);
     }
 
     /// Merging the desired table, cut in any places, against what is
@@ -101,7 +124,7 @@ proptest! {
         let mut r = Routes::new();
         r.set_installed(&installed);
         prop_assert_eq!(r.installed_table(), installed.clone());
-        let want: Vec<(Prefix, Hop)> = desired.iter().map(|(p, g)| (*p, *g)).collect();
+        let want: Vec<(Prefix, Hops)> = desired.iter().map(|(p, g)| (*p, g.clone())).collect();
         cuts.sort_unstable();
         let mut merge = Merge::default();
         let mut ops = Vec::new();
@@ -143,13 +166,13 @@ proptest! {
     ) {
         let afi = if v6 { Afi::Ipv6 } else { Afi::Ipv4 };
         let of = |t: &Table, afi: Afi| -> Table {
-            t.iter().filter(|(p, _)| p.afi() == afi).map(|(p, g)| (*p, *g)).collect()
+            t.iter().filter(|(p, _)| p.afi() == afi).map(|(p, g)| (*p, g.clone())).collect()
         };
         let mut r = Routes::new();
         r.set_installed(&installed);
         prop_assert_eq!(r.count(Afi::Ipv4), of(&installed, Afi::Ipv4).len());
         prop_assert_eq!(r.count(Afi::Ipv6), of(&installed, Afi::Ipv6).len());
-        let want: Vec<(Prefix, Hop)> =
+        let want: Vec<(Prefix, Hops)> =
             of(&desired, afi).into_iter().collect();
         let cut = cut.min(want.len());
         let mut merge = Merge::of(afi);
@@ -190,7 +213,7 @@ proptest! {
         let left: Table = installed
             .iter()
             .filter(|(p, _)| keep.contains(&p.afi()))
-            .map(|(p, g)| (*p, *g))
+            .map(|(p, g)| (*p, g.clone()))
             .collect();
         prop_assert_eq!(r.installed_table(), left);
     }

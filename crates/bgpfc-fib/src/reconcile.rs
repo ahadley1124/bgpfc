@@ -2,52 +2,16 @@
 //! (AGENTS.md §3, "FIB thread"). Pure, so it can be property-tested.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fmt;
-use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::ops::Bound::{Excluded, Unbounded};
 
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::types::Afi;
 
-/// What a route goes through: the immediate next hop, and the interface
-/// it is reached on when known. A BGP next hop on a connected network is
-/// its own gateway; one further away goes through the gateway of the
-/// kernel route that resolves it (RFC 4271 §9.1.2.1, BIRD's `gateway
-/// recursive`). Two routes through one gateway on different interfaces
-/// are different routes: IPv4 removes the routes through an interface
-/// that goes down without a word, and a next hop that comes back through
-/// another interface must be installed again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Hop {
-    /// The gateway (`RTA_GATEWAY`, or `RTA_VIA` for an IPv6 gateway of an
-    /// IPv4 route).
-    pub gateway: IpAddr,
-    /// The interface index (`RTA_OIF`); `None` leaves it to the kernel.
-    pub oif: Option<u32>,
-    /// Whether the gateway is on the interface's link though no route
-    /// covers it (`RTNH_F_ONLINK`), as the kernel route that resolves the
-    /// next hop says, such as an IGP's route over an unnumbered link: the
-    /// kernel refuses such a gateway without it.
-    pub onlink: bool,
-}
+use crate::hops::Hops;
 
-impl fmt::Display for Hop {
-    /// `GATEWAY`, or `GATEWAY dev OIF`, then ` onlink` if so.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.oif {
-            Some(oif) => write!(f, "{} dev {oif}", self.gateway)?,
-            None => write!(f, "{}", self.gateway)?,
-        }
-        if self.onlink {
-            f.write_str(" onlink")?;
-        }
-        Ok(())
-    }
-}
-
-/// A route: one prefix, one hop (single best path only).
-pub type Table = BTreeMap<Prefix, Hop>;
+/// Routes: what each prefix goes through.
+pub type Table = BTreeMap<Prefix, Hops>;
 
 /// One kernel operation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,14 +21,14 @@ pub enum Op {
         /// Destination.
         prefix: Prefix,
         /// What it goes through.
-        hop: Hop,
+        hop: Hops,
     },
     /// Remove the route to `prefix`.
     Delete {
         /// Destination.
         prefix: Prefix,
         /// The hop it had (the kernel matches on it).
-        hop: Hop,
+        hop: Hops,
     },
 }
 
@@ -77,11 +41,11 @@ impl Op {
         }
     }
 
-    /// The hop.
+    /// What it goes through.
     #[must_use]
-    pub fn hop(&self) -> Hop {
+    pub fn hop(&self) -> &Hops {
         match self {
-            Op::Set { hop, .. } | Op::Delete { hop, .. } => *hop,
+            Op::Set { hop, .. } | Op::Delete { hop, .. } => hop,
         }
     }
 }
@@ -96,7 +60,7 @@ pub fn plan(desired: &Table, installed: &Table) -> Vec<Op> {
         if installed.get(prefix) != Some(hop) {
             ops.push(Op::Set {
                 prefix: *prefix,
-                hop: *hop,
+                hop: hop.clone(),
             });
         }
     }
@@ -104,7 +68,7 @@ pub fn plan(desired: &Table, installed: &Table) -> Vec<Op> {
         if !desired.contains_key(prefix) {
             ops.push(Op::Delete {
                 prefix: *prefix,
-                hop: *hop,
+                hop: hop.clone(),
             });
         }
     }
@@ -115,7 +79,7 @@ pub fn plan(desired: &Table, installed: &Table) -> Vec<Op> {
 pub fn apply(installed: &mut Table, op: &Op) {
     match op {
         Op::Set { prefix, hop } => {
-            installed.insert(*prefix, *hop);
+            installed.insert(*prefix, hop.clone());
         }
         Op::Delete { prefix, .. } => {
             installed.remove(prefix);
@@ -123,53 +87,55 @@ pub fn apply(installed: &mut Table, op: &Op) {
     }
 }
 
-/// A hop's index in [`Hops`], plus one, so that an absent hop costs
+/// The index of a route's hops in [`Interned`], plus one, so that an absent hop costs
 /// nothing extra.
 type GwId = NonZeroU32;
 
-/// The distinct hops routes use, each stored once with the number of
+/// The distinct [`Hops`] routes use, each stored once with the number of
 /// uses. A full table names a handful of hops, so a route holds a 4-octet
 /// index instead of an address and an interface.
 #[derive(Debug, Default)]
-struct Hops {
-    list: Vec<Hop>,
+struct Interned {
+    list: Vec<Hops>,
     uses: Vec<u32>,
-    index: HashMap<Hop, GwId>,
+    index: HashMap<Hops, GwId>,
     free: Vec<GwId>,
     /// The hop used last: the prefixes of one UPDATE share theirs, so
     /// most lookups end here without hashing.
     last: Option<GwId>,
 }
 
-impl Hops {
+impl Interned {
     fn slot(id: GwId) -> usize {
         // invariant: ids are made from Vec indices plus one.
         usize::try_from(id.get() - 1).unwrap()
     }
 
-    fn hop(&self, id: GwId) -> Hop {
-        self.list[Hops::slot(id)]
+    fn hop(&self, id: GwId) -> Hops {
+        self.list[Interned::slot(id)].clone()
     }
 
     /// One more use of `hop`.
-    fn hold(&mut self, hop: Hop) -> GwId {
+    fn hold(&mut self, hop: Hops) -> GwId {
         let known = match self.last {
-            Some(id) if self.uses[Hops::slot(id)] > 0 && self.list[Hops::slot(id)] == hop => {
+            Some(id)
+                if self.uses[Interned::slot(id)] > 0 && self.list[Interned::slot(id)] == hop =>
+            {
                 Some(id)
             }
             _ => self.index.get(&hop).copied(),
         };
         if let Some(id) = known {
-            self.uses[Hops::slot(id)] += 1;
+            self.uses[Interned::slot(id)] += 1;
             self.last = Some(id);
             return id;
         }
         let id = if let Some(id) = self.free.pop() {
-            self.list[Hops::slot(id)] = hop;
-            self.uses[Hops::slot(id)] = 1;
+            self.list[Interned::slot(id)] = hop.clone();
+            self.uses[Interned::slot(id)] = 1;
             id
         } else {
-            self.list.push(hop);
+            self.list.push(hop.clone());
             self.uses.push(1);
             // invariant: fewer than 2^32 hops, and the length is at least
             // one after the push.
@@ -182,10 +148,10 @@ impl Hops {
 
     /// One use of `id` fewer; the slot is reused once none is left.
     fn release(&mut self, id: GwId) {
-        let uses = &mut self.uses[Hops::slot(id)];
+        let uses = &mut self.uses[Interned::slot(id)];
         *uses -= 1;
         if *uses == 0 {
-            self.index.remove(&self.list[Hops::slot(id)]);
+            self.index.remove(&self.list[Interned::slot(id)]);
             self.free.push(id);
         }
     }
@@ -210,7 +176,7 @@ pub struct Routes {
     /// table is mostly B-tree nodes, eleven keys each.
     v4: BTreeMap<Ipv4Key, GwId>,
     v6: BTreeMap<Prefix, GwId>,
-    hops: Hops,
+    hops: Interned,
 }
 
 /// How far a reconcile ([`Routes::merge`]) has come: every installed route
@@ -245,12 +211,16 @@ impl Routes {
 
     /// The hop the kernel has for `prefix`, as far as we know.
     #[must_use]
-    pub fn installed(&self, prefix: &Prefix) -> Option<Hop> {
+    pub fn installed(&self, prefix: &Prefix) -> Option<Hops> {
+        self.interned(prefix).cloned()
+    }
+
+    fn interned(&self, prefix: &Prefix) -> Option<&Hops> {
         let id = match Ipv4Key::new(*prefix) {
             Some(k) => self.v4.get(&k),
             None => self.v6.get(prefix),
         }?;
-        Some(self.hops.hop(*id))
+        Some(&self.hops.list[Interned::slot(*id)])
     }
 
     /// Routes installed.
@@ -268,7 +238,7 @@ impl Routes {
     /// Record that the kernel carried out `op`.
     pub fn apply(&mut self, op: &Op) {
         match op {
-            Op::Set { prefix, hop } => self.install(*prefix, Some(*hop)),
+            Op::Set { prefix, hop } => self.install(*prefix, Some(hop.clone())),
             Op::Delete { prefix, .. } => self.install(*prefix, None),
         }
     }
@@ -277,7 +247,7 @@ impl Routes {
     pub fn set_installed(&mut self, kernel: &Table) {
         *self = Routes::new();
         for (prefix, hop) in kernel {
-            self.install(*prefix, Some(*hop));
+            self.install(*prefix, Some(hop.clone()));
         }
     }
 
@@ -322,8 +292,9 @@ impl Routes {
     /// for the whole desired table, in prefix order. The operations are
     /// worked out from what is installed before any of them is carried
     /// out, so each prefix must come once.
-    pub fn merge(&self, merge: &mut Merge, desired: &[(Prefix, Hop)], ops: &mut Vec<Op>) {
-        for &(prefix, hop) in desired {
+    pub fn merge(&self, merge: &mut Merge, desired: &[(Prefix, Hops)], ops: &mut Vec<Op>) {
+        for (prefix, hop) in desired {
+            let prefix = *prefix;
             debug_assert!(merge.done.is_none_or(|d| d < prefix), "out of order");
             debug_assert!(
                 merge.family.is_none_or(|f| f == prefix.afi()),
@@ -338,8 +309,11 @@ impl Routes {
                     hop: self.hops.hop(id),
                 });
             }
-            if self.installed(&prefix) != Some(hop) {
-                ops.push(Op::Set { prefix, hop });
+            if self.interned(&prefix) != Some(hop) {
+                ops.push(Op::Set {
+                    prefix,
+                    hop: hop.clone(),
+                });
             }
             merge.done = Some(prefix);
         }
@@ -372,7 +346,7 @@ impl Routes {
 
     /// The installed routes after `from` (all of them for `None`), in
     /// prefix order: a long listing taken a part at a time.
-    pub fn installed_after(&self, from: Option<Prefix>) -> impl Iterator<Item = (Prefix, Hop)> {
+    pub fn installed_after(&self, from: Option<Prefix>) -> impl Iterator<Item = (Prefix, Hops)> {
         self.after(from).map(|(p, id)| (p, self.hops.hop(id)))
     }
 
@@ -445,7 +419,7 @@ impl Routes {
         ops
     }
 
-    fn install(&mut self, prefix: Prefix, hop: Option<Hop>) {
+    fn install(&mut self, prefix: Prefix, hop: Option<Hops>) {
         let new = hop.map(|h| self.hops.hold(h));
         let old = match (Ipv4Key::new(prefix), new) {
             (Some(k), Some(id)) => self.v4.insert(k, id),
@@ -474,21 +448,21 @@ pub struct Check<'a> {
     present_v4: Vec<Ipv4Key>,
     present_v6: Vec<Prefix>,
     /// Routes the kernel has through another hop, with the hop believed.
-    wrong: Vec<(Prefix, Hop)>,
+    wrong: Vec<(Prefix, Hops)>,
     /// Routes of ours the kernel has that are not believed installed.
-    unknown: Vec<(Prefix, Hop)>,
+    unknown: Vec<(Prefix, Hops)>,
 }
 
 /// What a [`Check`] found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Found {
     /// Routes believed installed that the kernel lacks, with their hop.
-    pub missing: Vec<(Prefix, Hop)>,
+    pub missing: Vec<(Prefix, Hops)>,
     /// Routes the kernel has through another hop, with the hop believed.
-    pub wrong: Vec<(Prefix, Hop)>,
+    pub wrong: Vec<(Prefix, Hops)>,
     /// Routes of ours the kernel has that are not believed installed, with
     /// the kernel's hop.
-    pub unknown: Vec<(Prefix, Hop)>,
+    pub unknown: Vec<(Prefix, Hops)>,
 }
 
 impl Found {
@@ -502,17 +476,14 @@ impl Found {
 impl Check<'_> {
     /// The kernel has a route of ours to `prefix` through `hop`. A hop
     /// believed without an interface matches the kernel's on any.
-    pub fn kernel_has(&mut self, prefix: Prefix, hop: Hop) {
+    pub fn kernel_has(&mut self, prefix: Prefix, hop: Hops) {
         match Ipv4Key::new(prefix) {
             Some(k) => self.present_v4.push(k),
             None => self.present_v6.push(prefix),
         }
-        match self.routes.installed(&prefix) {
-            Some(ours)
-                if ours.gateway == hop.gateway
-                    && ours.onlink == hop.onlink
-                    && ours.oif.is_none_or(|oif| Some(oif) == hop.oif) => {}
-            Some(ours) => self.wrong.push((prefix, ours)),
+        match self.routes.interned(&prefix) {
+            Some(ours) if ours.matches(&hop) => {}
+            Some(ours) => self.wrong.push((prefix, ours.clone())),
             None => self.unknown.push((prefix, hop)),
         }
     }
@@ -545,17 +516,24 @@ impl Check<'_> {
 mod tests {
     use super::*;
 
+    use crate::hops::Hop;
+
     fn p(s: &str) -> Prefix {
         s.parse().unwrap()
     }
 
     /// A hop through `gateway`, with no interface.
-    fn h(gateway: &str) -> Hop {
+    fn hop(gateway: &str) -> Hop {
         Hop {
             gateway: gateway.parse().unwrap(),
             oif: None,
             onlink: false,
         }
+    }
+
+    /// [`hop`] as what a route goes through.
+    fn h(gateway: &str) -> Hops {
+        hop(gateway).into()
     }
 
     #[test]
@@ -588,7 +566,7 @@ mod tests {
             ]
         );
         assert_eq!(ops[1].prefix(), p("10.2.0.0/16"));
-        assert_eq!(ops[1].hop(), h("3.3.3.3"));
+        assert_eq!(ops[1].hop(), &h("3.3.3.3"));
         let mut now = installed;
         for op in &ops {
             apply(&mut now, op);
@@ -603,32 +581,32 @@ mod tests {
     fn one_gateway_on_two_interfaces_is_two_routes() {
         let on = |oif| Hop {
             oif: Some(oif),
-            ..h("192.0.2.1")
+            ..hop("192.0.2.1")
         };
-        let installed: Table = [(p("10.0.0.0/8"), on(2))].into_iter().collect();
-        let desired: Table = [(p("10.0.0.0/8"), on(3))].into_iter().collect();
+        let installed: Table = [(p("10.0.0.0/8"), on(2).into())].into_iter().collect();
+        let desired: Table = [(p("10.0.0.0/8"), on(3).into())].into_iter().collect();
         assert_eq!(
             plan(&desired, &installed),
             vec![Op::Set {
                 prefix: p("10.0.0.0/8"),
-                hop: on(3)
+                hop: on(3).into()
             }]
         );
         let mut r = Routes::new();
         r.apply(&Op::Set {
             prefix: p("10.0.0.0/8"),
-            hop: on(2),
+            hop: on(2).into(),
         });
         r.apply(&Op::Set {
             prefix: p("10.1.0.0/16"),
-            hop: on(3),
+            hop: on(3).into(),
         });
         r.apply(&Op::Set {
             prefix: p("10.2.0.0/16"),
             hop: h("192.0.2.1"),
         });
         assert_eq!(r.hops(), 3);
-        assert_eq!(r.installed(&p("10.1.0.0/16")), Some(on(3)));
+        assert_eq!(r.installed(&p("10.1.0.0/16")), Some(on(3).into()));
         assert_eq!(on(3).to_string(), "192.0.2.1 dev 3");
         assert_eq!(h("192.0.2.1").to_string(), "192.0.2.1");
     }
@@ -719,14 +697,14 @@ mod tests {
         let mut r = Routes::new();
         let on = |gateway: &str, oif| Hop {
             oif: Some(oif),
-            ..h(gateway)
+            ..hop(gateway)
         };
         for (prefix, hop) in [
-            ("10.0.0.0/8", on("192.0.2.1", 2)),
-            ("10.1.0.0/16", on("192.0.2.1", 2)),
+            ("10.0.0.0/8", on("192.0.2.1", 2).into()),
+            ("10.1.0.0/16", on("192.0.2.1", 2).into()),
             ("10.2.0.0/16", h("192.0.2.1")),
-            ("2001:db8::/32", on("fe80::1", 3)),
-            ("2001:db8:1::/48", on("fe80::1", 3)),
+            ("2001:db8::/32", on("fe80::1", 3).into()),
+            ("2001:db8:1::/48", on("fe80::1", 3).into()),
         ] {
             r.apply(&Op::Set {
                 prefix: p(prefix),
@@ -736,20 +714,20 @@ mod tests {
         let mut check = r.check();
         // Through another gateway; a hop believed with no interface
         // matches the kernel's on any; one not believed at all.
-        check.kernel_has(p("10.1.0.0/16"), on("192.0.2.9", 2));
-        check.kernel_has(p("10.2.0.0/16"), on("192.0.2.1", 7));
-        check.kernel_has(p("2001:db8:1::/48"), on("fe80::1", 3));
-        check.kernel_has(p("172.16.0.0/12"), on("192.0.2.1", 2));
+        check.kernel_has(p("10.1.0.0/16"), on("192.0.2.9", 2).into());
+        check.kernel_has(p("10.2.0.0/16"), on("192.0.2.1", 7).into());
+        check.kernel_has(p("2001:db8:1::/48"), on("fe80::1", 3).into());
+        check.kernel_has(p("172.16.0.0/12"), on("192.0.2.1", 2).into());
         let found = check.finish();
         assert_eq!(
             found,
             Found {
                 missing: vec![
-                    (p("10.0.0.0/8"), on("192.0.2.1", 2)),
-                    (p("2001:db8::/32"), on("fe80::1", 3)),
+                    (p("10.0.0.0/8"), on("192.0.2.1", 2).into()),
+                    (p("2001:db8::/32"), on("fe80::1", 3).into()),
                 ],
-                wrong: vec![(p("10.1.0.0/16"), on("192.0.2.1", 2))],
-                unknown: vec![(p("172.16.0.0/12"), on("192.0.2.1", 2))],
+                wrong: vec![(p("10.1.0.0/16"), on("192.0.2.1", 2).into())],
+                unknown: vec![(p("172.16.0.0/12"), on("192.0.2.1", 2).into())],
             }
         );
         let ops = r.repair(found);
@@ -757,7 +735,10 @@ mod tests {
         assert!(matches!(ops[0], Op::Set { .. }) && matches!(ops[3], Op::Delete { .. }));
         // The lost ones are no longer believed installed: they go in anew.
         assert_eq!(r.installed(&p("10.0.0.0/8")), None);
-        assert_eq!(r.installed(&p("10.1.0.0/16")), Some(on("192.0.2.1", 2)));
+        assert_eq!(
+            r.installed(&p("10.1.0.0/16")),
+            Some(on("192.0.2.1", 2).into())
+        );
         assert_eq!(r.len(), 3);
         // All there, and an onlink one that is so in the kernel too.
         let mut whole = Routes::new();
@@ -767,16 +748,16 @@ mod tests {
         };
         whole.apply(&Op::Set {
             prefix: p("203.0.113.0/24"),
-            hop: onlink,
+            hop: onlink.into(),
         });
         let mut check = whole.check();
-        check.kernel_has(p("203.0.113.0/24"), onlink);
+        check.kernel_has(p("203.0.113.0/24"), onlink.into());
         let found = check.finish();
         assert!(found.is_empty(), "{found:?}");
         assert_eq!(whole.repair(found), []);
         // The same gateway without onlink is another hop.
         let mut check = whole.check();
-        check.kernel_has(p("203.0.113.0/24"), on("192.168.77.1", 3));
+        check.kernel_has(p("203.0.113.0/24"), on("192.168.77.1", 3).into());
         assert_eq!(check.finish().wrong.len(), 1);
     }
 }

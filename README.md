@@ -99,7 +99,7 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
   and `add-path send FAMILY N` or `all` sends a neighbor the N best paths of
   each prefix, or every path export policy accepts, each under an identifier
   of bgpfcd's own that stays with it while it is sent. The kernel still gets
-  the one best path. `bgpfcctl show routes PREFIX` and the HTTP API show the
+  the one best path unless `maximum-paths` is set. `bgpfcctl show routes PREFIX` and the HTTP API show the
   identifier a path came with. Sessions that do not use it pay nothing for it.
   Interop tests run it in both directions against BIRD and FRR.
 - BGP Roles and the Only to Customer attribute (RFC 9234, `role` per neighbor),
@@ -191,8 +191,8 @@ against.
 | Kernel FIB | rtnetlink, a dedicated route protocol number, main table, dry-run toggle |
 | Control | `bgpfcctl` over a Unix socket, plus a read-only-by-default HTTP/JSON API on localhost |
 
-Only a single best path goes to the kernel, with no ECMP, also on sessions
-that exchange several paths (ADD-PATH, RFC 7911, added after v1). Linux only.
+v1 gives the kernel a single best path; `maximum-paths`, added since, gives
+it several. Linux only.
 
 ### RPKI route origin validation
 
@@ -291,11 +291,30 @@ operator's policy that keeps it from a provider (the `partial` row of
 [`COMPLIANCE.md`](COMPLIANCE.md), RFC 9234 §3.1). Tested against BIRD 2.14
 (`interop/tests/roles.rs`).
 
+### Route reflection
+
+`route-reflector-client yes;` on an internal neighbor makes bgpfcd a route
+reflector (RFC 4456, [`docs/config.md`](docs/config.md), "Route
+reflection"), with `cluster-id` for redundant ones and
+`client-to-client-reflection no;` for clients that are meshed. As a client
+it needs no configuration: ORIGINATOR_ID and CLUSTER_LIST take part in
+route selection, and a route of its own that a reflector sends back is
+ignored. Tested against FRR and BIRD
+(`interop/tests/route_reflector.rs`).
+
+### Multipath
+
+`maximum-paths external N internal N;` installs up to N routes to a
+destination that only a tie-break separates ([`docs/config.md`](docs/config.md),
+"Multipath"), those of one neighboring AS unless `multipath-relax yes;`.
+Traffic is shared equally, or by the Link Bandwidth extended communities
+(RFC 10005) if every route has one. Off by default. One best route is
+advertised as ever. Tested against BIRD and FRR
+(`interop/tests/multipath.rs`).
+
 ### Later
 
-Origin validation on export (RFC 8893),
-route reflection (RFC 4456), multipath, and
-TCP-MD5/TCP-AO.
+Origin validation on export (RFC 8893), and TCP-MD5/TCP-AO.
 
 The full reference list is in [`RESOURCES.md`](RESOURCES.md).
 

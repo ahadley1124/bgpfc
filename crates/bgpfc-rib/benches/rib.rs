@@ -84,6 +84,7 @@ fn peer(i: u8) -> PeerInfo {
         role: None,
         restart: None,
         enhanced_refresh: None,
+        reflector: None,
     }
 }
 

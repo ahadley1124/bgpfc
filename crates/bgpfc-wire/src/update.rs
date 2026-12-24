@@ -15,7 +15,7 @@
 //!
 //! Implements: RFC 4271 §4.3 (format), §5 (attribute categories), §6.3
 //! (error subcodes; a next hop is a valid IP host address); RFC 7606 §3,
-//! §4, §5.1–§5.3, §7, §7.1–§7.8, §7.11, §7.12, §7.14; RFC 4760 §3 (the next
+//! §4, §5.1–§5.3, §7, §7.1–§7.11, §7.12, §7.14; RFC 4760 §3 (the next
 //! hop rules hold for `MP_REACH_NLRI`), §4, §7; RFC 6793 §4.2.2, §4.2.3,
 //! §6; RFC 7607 §2; RFC 5065 §5 (confederation segments are malformed);
 //! RFC 9774 §3; RFC 8092 §6; RFC 8950 §3, §4 (IPv6 next hops for IPv4
@@ -41,7 +41,7 @@ use crate::prefix::{
     Prefix, decode_prefixes, decode_prefixes_with_ids, encode_prefixes, encode_prefixes_with_ids,
 };
 use crate::reader::{Reader, WriteBytes as _};
-use crate::types::{AddressFamily, Afi, Asn, PathId};
+use crate::types::{AddressFamily, Afi, Asn, ClusterId, PathId};
 
 /// Whether the peer is in the local AS (RFC 4271 §5: it changes which
 /// attributes are expected and which are ignored).
@@ -757,8 +757,12 @@ fn decode_one(raw: &RawAttribute<'_>, ctx: DecodeContext) -> Result<Outcome, Upd
             Some(m) => Outcome::Keep(PathAttribute::MultiExitDisc(m)),
             None => length_error(),
         },
-        // RFC 7606 §7.5; RFC 4271 §5.1.5.
-        code::LOCAL_PREF if ctx.peer == PeerKind::External => {
+        // RFC 7606 §7.5 (RFC 4271 §5.1.5), §7.9, §7.10: "discarded using
+        // the approach of 'attribute discard'" from an external neighbor,
+        // whatever they hold.
+        code::LOCAL_PREF | code::ORIGINATOR_ID | code::CLUSTER_LIST
+            if ctx.peer == PeerKind::External =>
+        {
             Outcome::Discard(DiscardReason::FromExternalPeer)
         }
         code::LOCAL_PREF => match u32_value(v) {
@@ -777,6 +781,20 @@ fn decode_one(raw: &RawAttribute<'_>, ctx: DecodeContext) -> Result<Outcome, Upd
         code::COMMUNITIES => match decode_communities(v) {
             Ok(cs) => Outcome::Keep(PathAttribute::Communities(cs)),
             Err(_) => length_error(),
+        },
+        // RFC 7606 §7.9: "if received from an internal neighbor, it SHALL be
+        // considered malformed if its length is not equal to 4", which is
+        // treat-as-withdraw. The value is not checked: RFC 4456 §8 names no
+        // rule for it.
+        code::ORIGINATOR_ID => match u32_value(v) {
+            Some(id) => Outcome::Keep(PathAttribute::OriginatorId(Ipv4Addr::from(id).into())),
+            None => length_error(),
+        },
+        // RFC 7606 §7.10: malformed "if its length is not a non-zero
+        // multiple of 4", which is treat-as-withdraw.
+        code::CLUSTER_LIST => match cluster_list(v) {
+            Some(list) => Outcome::Keep(PathAttribute::ClusterList(list)),
+            None => length_error(),
         },
         code::MP_REACH_NLRI => match MpReach::decode_with(v, ctx.extended_next_hop, ctx.add_path) {
             Ok((m, ids)) => Outcome::KeepMp(PathAttribute::MpReach(m), ids),
@@ -823,6 +841,17 @@ fn decode_one(raw: &RawAttribute<'_>, ctx: DecodeContext) -> Result<Outcome, Upd
         },
         // `expected_flags` knows no other codes.
         _ => Outcome::Ignore,
+    })
+}
+
+/// A `CLUSTER_LIST` value (RFC 4456 §8), if its length is a non-zero
+/// multiple of four (RFC 7606 §7.10).
+fn cluster_list(value: &[u8]) -> Option<Vec<ClusterId>> {
+    let (ids, rest) = value.as_chunks::<4>();
+    (rest.is_empty() && !ids.is_empty()).then(|| {
+        ids.iter()
+            .map(|id| ClusterId(u32::from_be_bytes(*id)))
+            .collect()
     })
 }
 
@@ -1055,7 +1084,8 @@ pub enum DiscardReason {
     Malformed(DecodeError),
     /// A second occurrence of an attribute (RFC 7606 §3 g).
     Duplicate,
-    /// `LOCAL_PREF` from an external peer (RFC 7606 §7.5).
+    /// `LOCAL_PREF`, `ORIGINATOR_ID` or `CLUSTER_LIST` from an external peer
+    /// (RFC 7606 §7.5, §7.9, §7.10).
     FromExternalPeer,
     /// `AS4_PATH` or `AS4_AGGREGATOR` on a four-octet session (RFC 6793 §6).
     FromNewSpeaker,
@@ -1940,6 +1970,75 @@ mod tests {
         wire.splice(at..at, attr.iter().copied());
         wire[3] += u8::try_from(attr.len()).unwrap();
         wire
+    }
+
+    #[test]
+    fn reflection_attributes_round_trip() {
+        // RFC 4456 §8: optional non-transitive, type codes 9 (four octets)
+        // and 10 (a sequence of four-octet CLUSTER_IDs).
+        let originator = PathAttribute::OriginatorId(Ipv4Addr::new(192, 0, 2, 7).into());
+        let clusters = PathAttribute::ClusterList(vec![ClusterId(0x0a00_0001), ClusterId(2)]);
+        let mut m = announce();
+        m.attributes.extend([originator.clone(), clusters.clone()]);
+        let wire = m.encode(&ENC4).unwrap();
+        let attrs = [
+            0x80, 9, 4, 192, 0, 2, 7, // ORIGINATOR_ID
+            0x80, 10, 8, 10, 0, 0, 1, 0, 0, 0, 2, // CLUSTER_LIST
+        ];
+        assert!(wire.windows(attrs.len()).any(|w| w == attrs), "{wire:?}");
+        let d = UpdateMessage::decode(&wire, &IBGP4).unwrap();
+        assert_eq!(d.message, m);
+        assert_eq!(d.treated_as_withdraw, None);
+        assert_eq!(d.discarded, vec![]);
+    }
+
+    #[test]
+    fn reflection_attributes_from_an_external_peer_are_discarded() {
+        // RFC 7606 §7.9, §7.10: attribute discard, malformed or not, and
+        // the routes stay.
+        for attr in [
+            &[0x80, 9, 4, 192, 0, 2, 7][..],
+            &[0x80, 9, 3, 192, 0, 2],
+            &[0x80, 10, 4, 0, 0, 0, 1],
+            &[0x80, 10, 0],
+        ] {
+            let d = UpdateMessage::decode(&announce_with(attr), &EBGP4).unwrap();
+            assert_eq!(d.treated_as_withdraw, None, "{attr:?}");
+            assert_eq!(d.message, announce());
+            assert_eq!(
+                d.discarded,
+                vec![DiscardedAttribute {
+                    code: attr[1],
+                    reason: DiscardReason::FromExternalPeer,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_reflection_attributes_are_treat_as_withdraw() {
+        // RFC 7606 §7.9: a length other than 4. §7.10: one that is not a
+        // non-zero multiple of 4. The Data field is the attribute.
+        for attr in [
+            &[0x80, 9, 0][..],
+            &[0x80, 9, 3, 1, 2, 3],
+            &[0x80, 9, 8, 1, 2, 3, 4, 5, 6, 7, 8],
+            &[0x80, 10, 0],
+            &[0x80, 10, 5, 1, 2, 3, 4, 5],
+        ] {
+            let d = UpdateMessage::decode(&announce_with(attr), &IBGP4).unwrap();
+            let e = d.treated_as_withdraw.clone().unwrap();
+            assert_eq!(e.subcode, UpdateSubcode::AttributeLengthError as u8);
+            assert_eq!(e.data, attr);
+            assert_eq!(d.announcements().count(), 0);
+        }
+        // RFC 7606 §3 c): both are optional non-transitive.
+        let attr = [0xc0, 9, 4, 1, 2, 3, 4];
+        let d = UpdateMessage::decode(&announce_with(&attr), &IBGP4).unwrap();
+        assert_eq!(
+            d.treated_as_withdraw.unwrap().subcode,
+            UpdateSubcode::AttributeFlagsError as u8
+        );
     }
 
     #[test]

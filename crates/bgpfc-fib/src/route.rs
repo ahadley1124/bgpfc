@@ -11,8 +11,8 @@ use std::net::IpAddr;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Afi;
 
+use crate::hops::{Hop, Hops, Weighted};
 use crate::netlink::{self, Attr, NetlinkError};
-use crate::reconcile::Hop;
 
 /// `RTM_NEWROUTE`.
 pub const RTM_NEWROUTE: u16 = 24;
@@ -48,6 +48,8 @@ pub(crate) const RTA_DST: u16 = 1;
 pub(crate) const RTA_OIF: u16 = 4;
 pub(crate) const RTA_GATEWAY: u16 = 5;
 pub(crate) const RTA_PRIORITY: u16 = 6;
+/// A run of `struct rtnexthop`.
+pub(crate) const RTA_MULTIPATH: u16 = 9;
 pub(crate) const RTA_TABLE: u16 = 15;
 pub(crate) const RTA_VIA: u16 = 18;
 
@@ -60,6 +62,10 @@ pub(crate) const AF_INET6: u8 = 10;
 /// and `__kernel_sa_family_t` is an `unsigned short` in host byte order
 /// (`<linux/socket.h>`).
 const RTVIA_ADDR_OFFSET: usize = 2;
+
+/// `sizeof(struct rtnexthop)`: `rtnh_len` u16, `rtnh_flags` u8,
+/// `rtnh_hops` u8, `rtnh_ifindex` int; its attributes follow.
+const RTNEXTHOP_LEN: usize = 8;
 
 /// `sizeof(struct rtmsg)`.
 pub(crate) const RTMSG_LEN: usize = 12;
@@ -80,7 +86,8 @@ pub struct RouteMsg {
     pub table: u32,
     /// `rtm_protocol`.
     pub protocol: u8,
-    /// The gateway, if any (a connected route has none).
+    /// The gateway, if any (a connected route has none, nor one with
+    /// several next hops).
     pub gateway: Option<IpAddr>,
     /// `RTA_OIF`, if present.
     pub oif: Option<u32>,
@@ -90,28 +97,51 @@ pub struct RouteMsg {
     pub kind: u8,
     /// `rtm_flags`.
     pub flags: u32,
+    /// The gateways of a route with several next hops
+    /// (`RTA_MULTIPATH`), which then has none of its own.
+    pub multipath: Option<Hops>,
 }
 
 impl RouteMsg {
-    /// A unicast route to `dst` through `hop` (its gateway, and its
-    /// interface as `RTA_OIF` when it has one, `RTNH_F_ONLINK` when the
-    /// gateway is on its link though no route covers it) with our metric.
+    /// A unicast route to `dst` through `hops`, with our metric: of one
+    /// hop its gateway, its interface as `RTA_OIF` when it has one, and
+    /// `RTNH_F_ONLINK` when the gateway is on its link though no route
+    /// covers it; several as `RTA_MULTIPATH`.
     #[must_use]
-    pub fn unicast(dst: Prefix, hop: Hop, table: u32, protocol: u8) -> RouteMsg {
+    pub fn unicast(dst: Prefix, hops: &Hops, table: u32, protocol: u8) -> RouteMsg {
+        let one = match hops {
+            Hops::One(hop) => Some(*hop),
+            Hops::Several(_) => None,
+        };
         RouteMsg {
             dst,
             table,
             protocol,
-            gateway: Some(hop.gateway),
-            oif: hop.oif,
+            gateway: one.map(|h| h.gateway),
+            oif: one.and_then(|h| h.oif),
             priority: Some(METRIC),
             kind: RTN_UNICAST,
-            flags: if hop.onlink {
+            flags: if one.is_some_and(|h| h.onlink) {
                 u32::from(RTNH_F_ONLINK)
             } else {
                 0
             },
+            multipath: one.is_none().then(|| hops.clone()),
         }
+    }
+
+    /// What the route goes through; `None` for one with no gateway, which
+    /// is none of ours.
+    #[must_use]
+    pub fn hops(&self) -> Option<Hops> {
+        if let Some(hops) = &self.multipath {
+            return Some(hops.clone());
+        }
+        Some(Hops::One(Hop {
+            gateway: self.gateway?,
+            oif: self.oif,
+            onlink: self.onlink(),
+        }))
     }
 
     /// Whether the route's gateway is on its interface's link though no
@@ -148,14 +178,14 @@ impl RouteMsg {
         p.extend_from_slice(&self.flags.to_ne_bytes());
         netlink::push_attr(&mut p, RTA_DST, &addr_bytes(self.dst.addr()));
         if let Some(gw) = self.gateway {
-            match (self.dst.afi(), gw) {
-                // RFC 8950 §3: an IPv6 next hop for IPv4 NLRI. RTA_GATEWAY
-                // only holds an address of the route's family, so the kernel
-                // takes this one as RTA_VIA, as `ip route add ... via inet6`
-                // sends it.
-                (Afi::Ipv4, IpAddr::V6(_)) => netlink::push_attr(&mut p, RTA_VIA, &encode_via(gw)),
-                _ => netlink::push_attr(&mut p, RTA_GATEWAY, &addr_bytes(gw)),
+            push_gateway(&mut p, self.dst.afi(), gw);
+        }
+        if let Some(hops) = &self.multipath {
+            let mut run = Vec::new();
+            for h in hops.iter() {
+                push_nexthop(&mut run, self.dst.afi(), h);
             }
+            netlink::push_attr(&mut p, RTA_MULTIPATH, &run);
         }
         if let Some(oif) = self.oif {
             netlink::push_attr(&mut p, RTA_OIF, &oif.to_ne_bytes());
@@ -272,6 +302,7 @@ impl RouteMsg {
         let mut gateway = None;
         let mut oif = None;
         let mut priority = None;
+        let mut multipath = None;
         let mut table = u32::from(table_byte);
         for Attr { ty, value } in attrs {
             match ty {
@@ -280,6 +311,7 @@ impl RouteMsg {
                 RTA_VIA => gateway = decode_via(value),
                 RTA_OIF => oif = parse_u32(value),
                 RTA_PRIORITY => priority = parse_u32(value),
+                RTA_MULTIPATH => multipath = hops_of(&parse_multipath(afi, value)?),
                 RTA_TABLE => {
                     if let Some(t) = parse_u32(value) {
                         table = t;
@@ -307,8 +339,105 @@ impl RouteMsg {
             priority,
             kind,
             flags,
+            multipath,
         }))
     }
+}
+
+/// The attribute that names `gw` as the gateway of a route of family
+/// `afi`. RFC 8950 §3: an IPv6 next hop for IPv4 NLRI. `RTA_GATEWAY` only
+/// holds an address of the route's family, so the kernel takes that one as
+/// `RTA_VIA`, as `ip route add ... via inet6` sends it.
+fn push_gateway(p: &mut Vec<u8>, afi: Afi, gw: IpAddr) {
+    match (afi, gw) {
+        (Afi::Ipv4, IpAddr::V6(_)) => netlink::push_attr(p, RTA_VIA, &encode_via(gw)),
+        _ => netlink::push_attr(p, RTA_GATEWAY, &addr_bytes(gw)),
+    }
+}
+
+/// One `struct rtnexthop` of a route of family `afi`, with its gateway.
+fn push_nexthop(run: &mut Vec<u8>, afi: Afi, h: Weighted) {
+    let mut attrs = Vec::new();
+    push_gateway(&mut attrs, afi, h.hop.gateway);
+    // invariant: a gateway takes 24 octets at most.
+    let len = u16::try_from(RTNEXTHOP_LEN + attrs.len()).unwrap();
+    run.extend_from_slice(&len.to_ne_bytes());
+    run.push(if h.hop.onlink { RTNH_F_ONLINK } else { 0 });
+    // invariant: `Hops` holds weights from 1 to 256.
+    run.push(u8::try_from(h.weight - 1).unwrap());
+    // rtnh_ifindex: an int; 0 leaves the interface to the kernel.
+    run.extend_from_slice(&h.hop.oif.unwrap_or(0).to_ne_bytes());
+    run.extend_from_slice(&attrs);
+}
+
+/// One `struct rtnexthop` as the kernel reports it.
+pub(crate) struct RawNextHop {
+    /// `RTA_GATEWAY` or `RTA_VIA`.
+    pub(crate) gateway: Option<IpAddr>,
+    /// `rtnh_ifindex`; `None` for one that is no interface's.
+    pub(crate) oif: Option<u32>,
+    /// `rtnh_flags`.
+    pub(crate) flags: u8,
+    /// `rtnh_hops`: the weight less one.
+    pub(crate) hops: u8,
+}
+
+/// Every next hop of an `RTA_MULTIPATH` value, a run of `struct
+/// rtnexthop` each followed by its attributes, in order.
+pub(crate) fn parse_multipath(
+    afi: Afi,
+    mut nexthops: &[u8],
+) -> Result<Vec<RawNextHop>, NetlinkError> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while !nexthops.is_empty() {
+        let Some((head, _)) = nexthops.split_first_chunk::<RTNEXTHOP_LEN>() else {
+            return Err(NetlinkError::BadAttribute { at });
+        };
+        let [l0, l1, flags, hops, i0, i1, i2, i3] = *head;
+        let len = usize::from(u16::from_ne_bytes([l0, l1]));
+        let Some(attrs) = nexthops.get(RTNEXTHOP_LEN..len) else {
+            return Err(NetlinkError::BadAttribute { at });
+        };
+        let mut gateway = None;
+        for Attr { ty, value } in netlink::parse_attrs(attrs)? {
+            match ty {
+                RTA_GATEWAY => gateway = parse_addr(afi, value),
+                RTA_VIA => gateway = decode_via(value),
+                _ => {}
+            }
+        }
+        out.push(RawNextHop {
+            gateway,
+            oif: u32::try_from(i32::from_ne_bytes([i0, i1, i2, i3])).ok(),
+            flags,
+            hops,
+        });
+        let next = netlink::align(len);
+        nexthops = nexthops.get(next..).unwrap_or_default();
+        at += next;
+    }
+    Ok(out)
+}
+
+/// The hops of a route with several; `None` if one has no gateway, which
+/// is no route of ours.
+fn hops_of(nexthops: &[RawNextHop]) -> Option<Hops> {
+    let hops: Option<Vec<Weighted>> = nexthops
+        .iter()
+        .map(|n| {
+            Some(Weighted {
+                hop: Hop {
+                    gateway: n.gateway?,
+                    // 0 is no interface.
+                    oif: n.oif.filter(|&i| i != 0),
+                    onlink: n.flags & RTNH_F_ONLINK != 0,
+                },
+                weight: u16::from(n.hops) + 1,
+            })
+        })
+        .collect();
+    Hops::new(hops?)
 }
 
 /// The value of an `RTA_VIA` attribute: a `struct rtvia` holding `gw`
@@ -371,12 +500,17 @@ mod tests {
     }
 
     /// A hop through `gateway`, with no interface.
-    fn h(gateway: &str) -> Hop {
+    fn hop(gateway: &str) -> Hop {
         Hop {
             gateway: ip(gateway),
             oif: None,
             onlink: false,
         }
+    }
+
+    /// [`hop`] as what a route goes through.
+    fn h(gateway: &str) -> Hops {
+        hop(gateway).into()
     }
 
     /// Replace the sequence number and flags of a framed message so a
@@ -422,7 +556,12 @@ mod tests {
 
     #[test]
     fn requests_match_iproute2_captures() {
-        let r = RouteMsg::unicast(p("192.0.2.0/24"), h("127.0.0.1"), RT_TABLE_MAIN, RTPROT_BGP);
+        let r = RouteMsg::unicast(
+            p("192.0.2.0/24"),
+            &h("127.0.0.1"),
+            RT_TABLE_MAIN,
+            RTPROT_BGP,
+        );
         assert_eq!(
             normalise(r.encode_set(5)),
             framed(RTM_NEWROUTE, &ADD4_PAYLOAD)
@@ -431,12 +570,12 @@ mod tests {
             normalise(r.encode_delete(5)),
             framed(RTM_DELROUTE, &DEL4_PAYLOAD)
         );
-        let r6 = RouteMsg::unicast(p("2001:db8:1::/48"), h("::1"), RT_TABLE_MAIN, RTPROT_BGP);
+        let r6 = RouteMsg::unicast(p("2001:db8:1::/48"), &h("::1"), RT_TABLE_MAIN, RTPROT_BGP);
         assert_eq!(
             normalise(r6.encode_set(1)),
             framed(RTM_NEWROUTE, &ADD6_PAYLOAD)
         );
-        let mut t = RouteMsg::unicast(p("203.0.113.0/24"), h("127.0.0.1"), 300, RTPROT_BGP);
+        let mut t = RouteMsg::unicast(p("203.0.113.0/24"), &h("127.0.0.1"), 300, RTPROT_BGP);
         t.priority = None;
         assert_eq!(
             normalise(t.encode_set(1)),
@@ -518,7 +657,7 @@ mod tests {
         // RFC 8950 §3 next hop in the FIB: RTA_VIA, never RTA_GATEWAY.
         let r = RouteMsg::unicast(
             p("198.51.100.0/24"),
-            h("2001:db8::1"),
+            &h("2001:db8::1"),
             RT_TABLE_MAIN,
             RTPROT_BGP,
         );
@@ -579,7 +718,7 @@ mod tests {
             ("0.0.0.0/0", "10.0.0.1", 300),
             ("::/0", "2001:db8::1", RT_TABLE_MAIN),
         ] {
-            let r = RouteMsg::unicast(p(prefix), h(gw), table, RTPROT_BGP);
+            let r = RouteMsg::unicast(p(prefix), &h(gw), table, RTPROT_BGP);
             let m = r.encode_set(1);
             let back = RouteMsg::decode(&m[netlink::HEADER_LEN..])
                 .unwrap()
@@ -587,7 +726,7 @@ mod tests {
             assert_eq!(back, r, "{prefix}");
         }
         // Not unicast, cloned, unknown family: None.
-        let r = RouteMsg::unicast(p("192.0.2.0/24"), h("10.0.0.1"), RT_TABLE_MAIN, RTPROT_BGP);
+        let r = RouteMsg::unicast(p("192.0.2.0/24"), &h("10.0.0.1"), RT_TABLE_MAIN, RTPROT_BGP);
         let mut m = r.encode_set(1);
         m[netlink::HEADER_LEN + 7] = 6; // RTN_BLACKHOLE
         assert_eq!(RouteMsg::decode(&m[netlink::HEADER_LEN..]).unwrap(), None);
@@ -615,7 +754,7 @@ mod tests {
             oif: Some(3),
             onlink: false,
         };
-        let r = RouteMsg::unicast(p("192.0.2.0/24"), hop, RT_TABLE_MAIN, RTPROT_BGP);
+        let r = RouteMsg::unicast(p("192.0.2.0/24"), &hop.into(), RT_TABLE_MAIN, RTPROT_BGP);
         assert_eq!(r.oif, Some(3));
         for m in [r.encode_set(1), r.encode_delete(1)] {
             let attrs = netlink::parse_attrs(&m[netlink::HEADER_LEN + RTMSG_LEN..]).unwrap();
@@ -652,6 +791,62 @@ mod tests {
         (payload[..RTMSG_LEN].to_vec(), attrs)
     }
 
+    /// Captured with `strace -e trace=sendmsg` from `ip route add
+    /// 203.0.113.0/24 proto 186 metric 20 nexthop via 10.1.0.2 dev a0
+    /// weight 1 nexthop via 10.2.0.2 dev a1 weight 3`, `a0` and `a1`
+    /// being interfaces 3 and 2.
+    const ADD_MULTIPATH_PAYLOAD: [u8; 64] = [
+        0x02, 0x18, 0x00, 0x00, 0xfe, 0xba, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x00, // struct rtmsg
+        0x08, 0x00, 0x01, 0x00, 0xcb, 0x00, 0x71, 0x00, // RTA_DST
+        0x08, 0x00, 0x06, 0x00, 0x14, 0x00, 0x00, 0x00, // RTA_PRIORITY
+        0x24, 0x00, 0x09, 0x00, // RTA_MULTIPATH
+        0x10, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, // struct rtnexthop: weight 1
+        0x08, 0x00, 0x05, 0x00, 0x0a, 0x01, 0x00, 0x02, // RTA_GATEWAY
+        0x10, 0x00, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, // struct rtnexthop: weight 3
+        0x08, 0x00, 0x05, 0x00, 0x0a, 0x02, 0x00, 0x02, // RTA_GATEWAY
+    ];
+
+    /// Several hops go in as `RTA_MULTIPATH`, as iproute2 sends them, with
+    /// no gateway or interface of the route's own; an IPv6 gateway of an
+    /// IPv4 route (RFC 8950 §3) as `RTA_VIA` in its next hop.
+    #[test]
+    fn several_hops_are_a_multipath_route() {
+        let on = |gateway: &str, oif, weight| Weighted {
+            hop: Hop {
+                oif: Some(oif),
+                ..hop(gateway)
+            },
+            weight,
+        };
+        let hops = Hops::new(vec![on("10.2.0.2", 2, 3), on("10.1.0.2", 3, 1)]).unwrap();
+        let r = RouteMsg::unicast(p("203.0.113.0/24"), &hops, RT_TABLE_MAIN, RTPROT_BGP);
+        let set = r.encode_set(1);
+        assert_eq!(
+            parts(&set[netlink::HEADER_LEN..]),
+            parts(&ADD_MULTIPATH_PAYLOAD)
+        );
+        let back = RouteMsg::decode(&ADD_MULTIPATH_PAYLOAD).unwrap().unwrap();
+        assert_eq!(back, r);
+        assert_eq!(back.hops(), Some(hops));
+        // Two families, and a gateway on the link though no route says so.
+        let mut onlink = on("2001:db8::1", 4, 256);
+        onlink.hop.onlink = true;
+        let hops = Hops::new(vec![onlink, on("10.1.0.2", 3, 1)]).unwrap();
+        let r = RouteMsg::unicast(p("203.0.113.0/24"), &hops, RT_TABLE_MAIN, RTPROT_BGP);
+        let set = r.encode_set(1);
+        let back = RouteMsg::decode(&set[netlink::HEADER_LEN..]).unwrap();
+        assert_eq!(back.unwrap().hops(), Some(hops));
+        // A next hop with no gateway: not a route of ours.
+        let mut device = ADD_MULTIPATH_PAYLOAD.to_vec();
+        device[42] = 0x1e; // RTA_GATEWAY to a type we do not know
+        assert_eq!(RouteMsg::decode(&device).unwrap().unwrap().hops(), None);
+        // One that runs past the attribute.
+        let mut long = ADD_MULTIPATH_PAYLOAD.to_vec();
+        long[48] = 0x20;
+        assert!(RouteMsg::decode(&long).is_err());
+    }
+
     /// A hop whose gateway the kernel route that resolves it has `onlink`
     /// goes in with `RTNH_F_ONLINK` too, as iproute2 sends it, in a set
     /// and in a delete, and back.
@@ -662,7 +857,7 @@ mod tests {
             oif: Some(3),
             onlink: true,
         };
-        let r = RouteMsg::unicast(p("203.0.113.0/24"), hop, RT_TABLE_MAIN, RTPROT_BGP);
+        let r = RouteMsg::unicast(p("203.0.113.0/24"), &hop.into(), RT_TABLE_MAIN, RTPROT_BGP);
         assert!(r.onlink());
         let set = r.encode_set(1);
         assert_eq!(
@@ -685,10 +880,11 @@ mod tests {
         // Without it, nothing in rtm_flags.
         let plain = RouteMsg::unicast(
             p("203.0.113.0/24"),
-            Hop {
+            &Hop {
                 onlink: false,
                 ..hop
-            },
+            }
+            .into(),
             RT_TABLE_MAIN,
             RTPROT_BGP,
         );

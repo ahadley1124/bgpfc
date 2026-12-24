@@ -40,6 +40,12 @@ config       = { global | prefix-list | policy | neighbor } ;
 
 global       = "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
              | "local-as" asn ";"                (* required; never 0 *)
+             | "cluster-id" ipv4 ";"             (* default the router-id; not 0.0.0.0 *)
+             | "client-to-client-reflection" yes-no ";"   (* default yes *)
+             | "maximum-paths" [ "external" paths ] [ "internal" paths ] ";"
+                                                 (* at least one of them, in
+                                                    either order; each 1 by default *)
+             | "multipath-relax" yes-no ";"      (* default no *)
              | "log" "{" [ "level" level ";" ] "}"
              | "listen" "{" "address" ip ";" [ "port" u16 ";" ] "}"   (* repeatable *)
              | "fib" "{" { fib-item } "}"
@@ -47,6 +53,8 @@ global       = "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
              | "rpki" "{" { rpki-item } "}"      (* none: validation disabled *)
              | "netns" netns ";" ;               (* once; default: the namespace
                                                     bgpfcd is started in *)
+
+paths        = u8 ;                              (* 1 to 64 *)
 
 level        = "error" | "warn" | "info" | "debug" | "trace" ;    (* default info *)
 
@@ -124,7 +132,7 @@ set          = "local-pref" u32
              | "ext-community" op ext-community { ext-community }
              | "large-community" op large-community { large-community }
              | "as-path" "prepend" asn { asn }
-             | "next-hop" "self"
+             | "next-hop" "self" [ "all" ]                  (* all: also on reflected routes *)
              | "rpki" ( "valid" | "invalid" | "not-found" ) ;   (* import policies only *)
 op           = "add" | "remove" | "replace" ;
 action       = "accept" | "reject" | "next" ;
@@ -156,6 +164,7 @@ neighbor-item
              | "enhanced-refresh" yes-no ";"         (* default yes *)
              | "refresh-stale-time" u16 ";"          (* 1-65535; default 360; not with enhanced-refresh no *)
              | "graceful-shutdown" yes-no ";"        (* default no; external sessions only *)
+             | "route-reflector-client" yes-no ";"   (* default no; internal sessions only *)
              | "role" role ";"                       (* default none; external sessions only *)
              | "role-strict" yes-no ";"              (* default no; needs a role *)
              | "passive" yes-no ";"                  (* default no *)
@@ -252,7 +261,9 @@ session rewriting of RFC 4271 §5.1 (our AS is prepended after a policy's
 `as-path prepend`; the next hop of a route to an external peer is our
 address on the session, see `extended-next-hop` below for IPv4 routes on an
 IPv6 session). `next-hop self` is therefore only meaningful in export
-policies towards internal peers. `set med N` in an export policy is sent to
+policies towards internal peers, and there not on a route a route
+reflector reflects, unless it says `set next-hop self all` (see **Route
+reflection**). `set med N` in an export policy is sent to
 internal and external peers alike; a MED that was received, or that an
 import policy set, goes to internal peers only (RFC 4271 §5.1.4: a received
 MED "MUST NOT be propagated to other neighboring ASes"). `set med none`
@@ -464,7 +475,8 @@ With `add-path receive`, each path the neighbor sends for a prefix is
 kept under the Path Identifier it came with, and every one of them takes
 part in the decision process (RFC 4271 §9.1) next to the paths of other
 neighbors; import policy runs on each, and `maximum-prefix` counts each.
-The kernel still gets the one best path per prefix. A withdrawal names a
+The kernel still gets the one best path per prefix, or several of them
+with `maximum-paths` (see **Multipath**). A withdrawal names a
 path, and one for a Path Identifier bgpfcd does not hold is ignored
 (RFC 7911 §5). Several paths from one neighbor to one prefix tie-break
 like paths from different neighbors, and then on the lowest Path
@@ -666,6 +678,50 @@ with no BoRR before it, and a message of a Message Subtype other than 0, 1
 or 2 (§5). A BoRR or EoRR that is not four octets long is answered with a
 NOTIFICATION, ROUTE-REFRESH Message Error / Invalid Message Length,
 carrying the message, or as much of it as a NOTIFICATION can hold (§5).
+
+**Route reflection.** An internal neighbor with `route-reflector-client
+yes;` is a client of ours, which makes bgpfcd a route reflector (RFC 4456):
+every other internal neighbor is a non-client. A route learned from a
+client goes to all internal neighbors but that client, one learned from a
+non-client to the clients (§6); external neighbors, and the routes learned
+from them, are as without it. The clients need no configuration for it. A
+neighbor whose `remote-as` is not our own cannot be a client.
+
+A reflected route carries two attributes that keep it from looping (§8):
+ORIGINATOR_ID, the BGP Identifier of the router that brought it into the
+AS, and CLUSTER_LIST, the clusters it was reflected through, to which
+bgpfcd adds its own. That is `cluster-id`, by default the `router-id`. Two
+reflectors of the same clients may share one: each then ignores what the
+other reflected, which saves memory, but one that loses its session to a
+client loses the client's routes too, since it takes them from no other
+(§7). With a `cluster-id` each, the default, they keep each other's paths
+as a backup. bgpfcd, a reflector or not, ignores a route with its own
+`router-id` as the ORIGINATOR_ID, and a reflector one with its cluster in
+the CLUSTER_LIST. Neither is logged, as a network that works has them.
+
+`client-to-client-reflection no;` keeps the routes of clients from other
+clients, for clients that are fully meshed. It and `cluster-id` do nothing
+while no neighbor is a client.
+
+A reflector leaves the NEXT_HOP, AS_PATH, LOCAL_PREF and MED of what it
+reflects as they are (§10: their modification "could potentially result in
+routing loops"): what an export policy sets of them applies to the routes
+learned from external neighbors only, while its `reject` and its
+communities apply to all. The next hop is so the border router's, which
+every client must be able to reach, usually through an IGP. Where it
+cannot, and the traffic of all clients runs through this router anyway,
+`set next-hop self all;` in the export policy sets it on reflected routes
+too. Import policies are not restricted, as they act before the route
+selection; the four values an import policy gives a route are what is
+reflected. No policy reaches the ORIGINATOR_ID and the CLUSTER_LIST.
+
+A reflector sends its one best path of a prefix, so that clients lose sight
+of the others. `add-path send` towards the clients gives them back (see
+**ADD-PATH**). A reflector that forwards no traffic itself wants `fib {
+mode dry-run; }`, the default. A reload that makes bgpfcd a reflector, or
+none, or changes the `cluster-id` or `client-to-client-reflection`, resets
+the sessions of all internal neighbors, and one that only changes which
+neighbors are clients resets those.
 
 **BGP Roles.** `role customer;` says that our Role on the session is
 Customer: the neighbor is our transit provider (RFC 9234 §4). The names
@@ -1371,10 +1427,13 @@ applied in the order specified"; issue #47):
    does not take the metric of the kernel route a next hop resolves
    through for one, so every route ties, as with BIRD and FRR when they
    know no IGP metric.
-8. f): the lowest BGP Identifier of the neighbor.
-9. g): the lowest neighbor address.
+8. f): the lowest BGP Identifier of the neighbor, or the ORIGINATOR_ID of
+   a route that a route reflector sent (RFC 4456 §9).
+9. RFC 4456 §9: the shortest CLUSTER_LIST, a route without one counting as
+   0.
+10. g): the lowest neighbor address.
 
-Steps 2 to 9 are RFC 4271's, unchanged. `prefer-valid` puts the state
+Steps 2 to 10 are the RFCs', unchanged. `prefer-valid` puts the state
 first, as the most significant part of the degree of preference that RFC
 4271 §9.1.1 lets local policy compute: below LOCAL_PREF, a forged origin
 heard from a customer, whose routes usually have the highest LOCAL_PREF,
@@ -1405,6 +1464,56 @@ The other common behaviours are policies:
   `match rpki invalid; action reject;` in those neighbors' import policies.
   Such routes are held for their state too (see **RPKI** above), so they
   are used again once they are no longer Invalid.
+
+**Multipath.** Route selection ends in one best route, and one alone is
+advertised; `maximum-paths` lets the kernel share the traffic among it and
+others as good (equal-cost multipath). `external N` is how many routes to
+a destination are used when the best is from an external neighbor,
+`internal N` when it is from an internal one; both are 1 by default, the
+best alone. As good is a route level with the best through step e) of
+RFC 4271 §9.1.2.2, beaten by nothing but a tie-break: the same validation
+states where they rank, preference, AS path length, origin, MED, and
+external or internal like the best. Of more than N, those the tie-breaks
+prefer are used. The set does not depend on the order the routes came in.
+
+The routes must also come from the same neighboring AS as the best, unless
+`multipath-relax yes;`. With it, traffic also takes ways whose AS path is
+not the one bgpfcd advertises, which only shows the best's. Path length
+and MED are compared as ever: relaxing changes which routes share, not
+which are level.
+
+Two routes with the same next hop are one way there and count once.
+Routes with different next hops that resolve through one gateway count
+each, and the gateway gets the share of both (see **Next hops**). The
+paths one neighbor sends with ADD-PATH may share like those of different
+neighbors.
+
+*Internal routes need care.* bgpfcd knows no interior cost (step e)), so it
+takes border routers at different distances for level. Where the others in
+the AS choose by distance, two routers can then send the same traffic to
+each other. Use `internal` above 1 only where the paths are as far, as in a
+leaf and spine network, or where the traffic is tunnelled to the next hop.
+
+Each way gets the same share, unless every route in use says how much
+bandwidth it has in a Link Bandwidth extended community (RFC 10005): the
+shares then follow the bandwidths, as weights from 1 to 256. A route
+without one, or with zero, makes all shares equal. Of several, the lowest
+counts, whichever its type; a negative one is ignored. The bandwidth never
+decides which routes are used. Import policy can give a route one, and
+export policy can send or remove one, as any extended community:
+`as2:4:ASN:VALUE`, or `nt-as2:4:ASN:VALUE` for one that stays in the AS.
+VALUE is the bytes a second as an IEEE 754 single, read as a decimal
+number: 1290693416 for 1 Gbit/s, 1318388473 for 10, 1329218487 for 25,
+1335165689 for 40 and 1345995703 for 100. Unless policy says otherwise a
+received one is passed on unchanged, also where bgpfcd sets the next hop
+to itself, but for the non-transitive ones towards external neighbors.
+
+The kernel gets such a route as one multipath route. How it spreads flows
+over the ways is the kernel's setting (`net.ipv4.fib_multipath_hash_policy`
+and its IPv6 counterpart): by addresses unless told otherwise, so that one
+flow keeps to one way. A route that leaves the set is out of the kernel's
+at once; when a link goes down, the routes whose next hops resolve through
+it do. A reload applies both statements without a session reset.
 
 **Next hops.** RFC 4271 §9.1.2 takes out of route selection a route
 whose NEXT_HOP cannot be resolved ("the BGP route MUST be excluded from
@@ -1564,7 +1673,8 @@ name or an absolute path (above); timer
 constraints above; `extended-next-hop` only with `ipv4-unicast` in
 `families`; `maximum-prefix` and `add-path` only for a family in
 `families`; a `role` only on an external session, and `role-strict yes`
-only with a `role`; `restart-time` and `stale-time` only with
+only with a `role`; `route-reflector-client yes` only on an internal
+session; `restart-time` and `stale-time` only with
 `graceful-restart yes`; `refresh-stale-time` not with
 `enhanced-refresh no`; `multihop` from 1 to 255; `ttl-security` from 1 to
 254 and not with `multihop`; `graceful-shutdown yes` only on an external
@@ -1600,7 +1710,7 @@ parameters changed (anything but `description`, `import`, `export`,
 `advertisement-interval`, `maximum-prefix` and `graceful-shutdown`, and
 the number of paths `add-path send` sends; `restart-limit`, `multihop`,
 `ttl-security`, `local-address`,
-`role`, `role-strict`, `graceful-restart`, `restart-time`, `stale-time`,
+`role`, `role-strict`, `route-reflector-client`, `graceful-restart`, `restart-time`, `stale-time`,
 `enhanced-refresh` and `refresh-stale-time` included, and so are the families `add-path` is on for, since the
 capability is in the OPEN) reset with
 Cease / Other Configuration Change and start again, and
@@ -1625,7 +1735,10 @@ shutdown**), and a changed `maximum-prefix`:
 a session that already holds more routes than its new limit ends as if it
 had just exceeded it, and a raised limit does not start a neighbor the old
 one stopped (`bgpfcctl clear neighbor` does). A changed `router-id` or
-`local-as` resets every session.
+`local-as` resets every session, and a changed `cluster-id` or
+`client-to-client-reflection`, or the first client, those of the internal
+neighbors (see **Route reflection**). A changed `maximum-paths` or
+`multipath-relax` resets none: the kernel gets the routes it changes.
 
 A changed `netns`, added or removed, takes effect at the next restart,
 as a changed `listen` or `control` block, `fib { table }` or `fib {

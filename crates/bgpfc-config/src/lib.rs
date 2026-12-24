@@ -39,7 +39,7 @@ mod validate;
 
 use std::path::{Path, PathBuf};
 
-pub use ast::Config;
+pub use ast::{Config, Multipath};
 pub use diff::ConfigDiff;
 pub use error::{ConfigError, ConfigErrors, Pos};
 

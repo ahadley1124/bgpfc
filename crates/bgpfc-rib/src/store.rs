@@ -293,6 +293,11 @@ impl Destination {
         self.len() == 0
     }
 
+    /// The candidate at `i`, with its Path Identifier.
+    pub(crate) fn candidate(&self, i: usize) -> Option<(&Route, u32)> {
+        slots!(self, s => s.get(i).map(|r| (r.route(), r.id())))
+    }
+
     /// Whether a route here, but the one at `except`, has next hop `addr`.
     pub(crate) fn has_next_hop(&self, addr: IpAddr, except: Option<usize>) -> bool {
         slots!(self, s => s
@@ -658,12 +663,14 @@ mod tests {
                 local_pref: None,
                 atomic_aggregate: false,
                 policy_med: false,
+                policy_next_hop: false,
                 aggregator: None,
                 communities: Box::default(),
                 ext_communities: Box::default(),
                 large_communities: Box::default(),
                 unknown: Box::default(),
                 otc: None,
+                reflection: None,
             }),
             received: None,
             peer: PeerId(peer),

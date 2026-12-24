@@ -64,6 +64,10 @@ pub enum GlobalChange {
     Listen,
     /// The `fib` block.
     Fib,
+    /// `maximum-paths` or `multipath-relax`, an absent statement counting
+    /// as its default: the FIB gets the destinations whose routes in use
+    /// change, and no session notices.
+    Multipath,
     /// The `log` block.
     Log,
     /// The `control` block.
@@ -119,6 +123,7 @@ impl ConfigDiff {
             (identity_changed, GlobalChange::Identity),
             (old.listen != new.listen, GlobalChange::Listen),
             (old.fib != new.fib, GlobalChange::Fib),
+            (old.multipath != new.multipath, GlobalChange::Multipath),
             (old.log_level != new.log_level, GlobalChange::Log),
             (old.control != new.control, GlobalChange::Control),
             (old.netns != new.netns, GlobalChange::Netns),
@@ -151,7 +156,12 @@ impl ConfigDiff {
                 d.added.push(n.addr);
                 continue;
             };
-            if identity_changed || !o.same_session(n) {
+            // RFC 4456 §6, §8: whether and how routes go between internal
+            // neighbors, and the ORIGINATOR_ID a reflector gives a route
+            // as it comes in. The first client added changes it for every
+            // internal neighbor.
+            let reflection = old.reflector(o) != new.reflector(n);
+            if identity_changed || reflection || !o.same_session(n) {
                 d.reset.push(n.addr);
                 continue;
             }
@@ -305,6 +315,26 @@ mod tests {
     /// RFC 8326 §4.2 is for a running session, so the statement is no session
     /// parameter; a change of it is a change all the same.
     #[test]
+    fn multipath_changes_without_a_reset() {
+        for (statement, changes) in [
+            ("maximum-paths external 4;", true),
+            ("maximum-paths internal 2;", true),
+            ("multipath-relax yes;", true),
+            ("maximum-paths external 1 internal 1;", false),
+            ("multipath-relax no;", false),
+        ] {
+            let d = ConfigDiff::between(&cfg(BASE), &cfg(&format!("{BASE}{statement}")));
+            assert!(d.reset.is_empty(), "{statement}");
+            let global: &[_] = if changes {
+                &[GlobalChange::Multipath]
+            } else {
+                &[]
+            };
+            assert_eq!(d.global, global, "{statement}");
+        }
+    }
+
+    #[test]
     fn graceful_shutdown_changes_without_a_reset() {
         let with = |statement: &str| {
             crate::parse_str(
@@ -388,6 +418,35 @@ mod tests {
         );
         let off = with("remote-as 65002; role-strict no;");
         assert!(ConfigDiff::between(&a, &off).is_empty());
+    }
+
+    #[test]
+    fn route_reflection_resets_the_internal_neighbors_it_changes() {
+        let text = |global: &str, client: &str| {
+            cfg(&format!(
+                "router-id 192.0.2.1; local-as 65000; {global}
+                 policy A {{ term t {{ action accept; }} }}
+                 neighbor 192.0.2.2 {{ remote-as 65000; import A; export A; {client} }}
+                 neighbor 192.0.2.3 {{ remote-as 65000; import A; export A; }}
+                 neighbor 192.0.2.4 {{ remote-as 65001; import A; export A; }}"
+            ))
+        };
+        let yes = "route-reflector-client yes;";
+        let internal = vec![addr("192.0.2.2"), addr("192.0.2.3")];
+        let reset = |a: &Config, b: &Config| ConfigDiff::between(a, b).reset;
+        // The first client makes us a reflector to them all, and the last
+        // one gone, none.
+        assert_eq!(reset(&text("", ""), &text("", yes)), internal);
+        assert_eq!(reset(&text("", yes), &text("", "")), internal);
+        // The cluster, and whether clients hear of each other's routes.
+        for global in ["cluster-id 192.0.2.9;", "client-to-client-reflection no;"] {
+            assert_eq!(reset(&text("", yes), &text(global, yes)), internal);
+            // Without a client they say nothing.
+            assert!(ConfigDiff::between(&text("", ""), &text(global, "")).is_empty());
+        }
+        // The default written out.
+        let explicit = "cluster-id 192.0.2.1; client-to-client-reflection yes;";
+        assert!(ConfigDiff::between(&text("", yes), &text(explicit, yes)).is_empty());
     }
 
     #[test]

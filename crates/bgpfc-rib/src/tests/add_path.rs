@@ -6,16 +6,11 @@ use bgpfc_wire::types::PathId;
 use bgpfc_wire::update::PathIds;
 
 use super::*;
-use crate::nexthop::Hop;
 use crate::{AcceptAll, Imported, Policies, Verdict};
 
 /// The hop of a next hop without a kernel table: the next hop itself.
-fn hop(gateway: &str) -> Hop {
-    Hop {
-        gateway: ip(gateway),
-        oif: None,
-        onlink: false,
-    }
+fn hop(gateway: &str) -> Hops {
+    gw(gateway)
 }
 
 /// A peer that sends us paths with identifiers for both families.

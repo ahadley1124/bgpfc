@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bgpfc_rib::{
-    AspaMode, AspaState, Enforcement, Held, Imported, Output, PathAttrs, PeerInfo, Policies, Rib,
-    RovState, Startup, Verdict,
+    AspaMode, AspaState, Enforcement, Held, Hops, Imported, Multipath, Output, PathAttrs, PeerInfo,
+    Policies, Rib, RovState, Startup, Verdict,
 };
 use bgpfc_rpki::{AffectedPrefixes, Aspa, AspaSet, ValidationChange, ValidationData, Vrp};
 use bgpfc_wire::as_path::AsPath;
@@ -94,6 +94,7 @@ fn peers() -> Vec<PeerInfo> {
                 .flatten(),
             restart: None,
             enhanced_refresh: None,
+            reflector: None,
         })
         .collect()
 }
@@ -163,11 +164,24 @@ fn step() -> impl Strategy<Value = Step> {
     })
 }
 
-/// The final state: best route per prefix and each peer's Adj-RIB-Out.
+/// How many routes the FIB gets, and of which neighboring ASes.
+fn multipath() -> impl Strategy<Value = Multipath> {
+    (1u8..4, 1u8..4, any::<bool>()).prop_map(|(external, internal, relax)| Multipath {
+        external,
+        internal,
+        relax,
+    })
+}
+
+/// What a RIB ends with: the best route per prefix, the hops the FIB
+/// has, and each peer's Adj-RIB-Out.
+type End = (Vec<(Prefix, IpAddr)>, Vec<(Prefix, Hops)>, Vec<Vec<Prefix>>);
+
+/// The final state with `multipath`, turned on after `late` steps.
 /// On the way, checks that the FIB changes chain: each names as previous
 /// the next hop the one before gave the prefix, and together they end at
 /// the routes a full reconcile gets.
-fn run(steps: &[Step]) -> (Vec<(Prefix, IpAddr)>, Vec<Vec<Prefix>>) {
+fn run(steps: &[Step], multipath: Multipath, late: usize) -> End {
     let infos = peers();
     let now = Instant::now();
     let mut rib = Rib::new(LOCAL_AS);
@@ -175,11 +189,19 @@ fn run(steps: &[Step]) -> (Vec<(Prefix, IpAddr)>, Vec<Vec<Prefix>>) {
         outputs(|o| rib.peer_up(info.clone(), now, o));
     }
     let mut fib = BTreeMap::new();
-    for s in steps {
-        let info = &infos[usize::from(s.peer)];
-        for o in outputs(|o| rib.update(info.addr, &update(s, info), now, o)) {
+    let late = late.min(steps.len());
+    for (i, s) in steps.iter().map(Some).chain([None]).enumerate() {
+        let mut out = Vec::new();
+        if i == late {
+            rib.set_multipath(multipath, &mut out);
+        }
+        if let Some(s) = s {
+            let info = &infos[usize::from(s.peer)];
+            rib.update(info.addr, &update(s, info), now, &mut out);
+        }
+        for o in out {
             if let Output::Fib(c) = o {
-                assert_eq!(c.previous, fib.get(&c.prefix).copied(), "{c:?}");
+                assert_eq!(c.previous.as_ref(), fib.get(&c.prefix), "{c:?}");
                 match c.next_hop {
                     Some(n) => fib.insert(c.prefix, n),
                     None => fib.remove(&c.prefix),
@@ -187,7 +209,8 @@ fn run(steps: &[Step]) -> (Vec<(Prefix, IpAddr)>, Vec<Vec<Prefix>>) {
             }
         }
     }
-    assert_eq!(rib.fib_routes().collect::<BTreeMap<_, _>>(), fib);
+    let hops: Vec<(Prefix, Hops)> = rib.fib_routes().collect();
+    assert_eq!(hops, fib.into_iter().collect::<Vec<_>>());
     let best = rib.loc_rib(V4).map(|(p, b)| (p, b.peer)).collect();
     let outs = infos
         .iter()
@@ -197,7 +220,7 @@ fn run(steps: &[Step]) -> (Vec<(Prefix, IpAddr)>, Vec<Vec<Prefix>>) {
             v
         })
         .collect();
-    (best, outs)
+    (best, hops, outs)
 }
 
 /// Keep only each peer's last word on each prefix, in the given order.
@@ -778,13 +801,15 @@ proptest! {
     fn loc_rib_is_independent_of_arrival_order(
         steps in proptest::collection::vec(step(), 0..12),
         seed in any::<u64>(),
+        multipath in multipath(),
+        late in 0usize..12,
     ) {
-        let reference = run(&steps);
+        let reference = run(&steps, multipath, 0);
         // The same final Adj-RIBs-In, reached by a different order of
         // the decisive updates.
         let mut shuffled = last_words(&steps);
         shuffle(&mut shuffled, seed);
-        let other = run(&shuffled);
+        let other = run(&shuffled, multipath, late);
         prop_assert_eq!(reference, other);
     }
 }

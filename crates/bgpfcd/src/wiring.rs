@@ -5,16 +5,17 @@ use std::time::{Duration, Instant};
 
 use bgpfc_config::ast::{self, Neighbor};
 use bgpfc_fsm::{Config, Damping, SendHoldTime};
-use bgpfc_rib::{Output, PathLimit, Policies, Rib};
+use bgpfc_rib::{Output, PathLimit, Policies, Reflector, Rib};
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, NextHopEncoding};
-use bgpfc_wire::types::{Afi, Asn, RouterId};
+use bgpfc_wire::types::{Afi, Asn};
 
-use crate::messages::{AddPathLimits, Intervals, PrefixLimits, RibSettings};
+use crate::messages::{AddPathLimits, Intervals, NeighborSettings, PrefixLimits, RibSettings};
 use crate::peer::PeerConfig;
 use crate::rpki;
 
 /// The per-peer configuration for `n`.
-pub(crate) fn peer_config(local_as: Asn, router_id: RouterId, n: &Neighbor) -> PeerConfig {
+pub(crate) fn peer_config(config: &bgpfc_config::Config, n: &Neighbor) -> PeerConfig {
+    let (local_as, router_id) = (config.local_as, config.router_id);
     let mut fsm = Config::new(local_as, router_id, n.remote_as);
     fsm.hold_time = n.hold_time;
     fsm.keepalive_time = n.keepalive_time;
@@ -83,8 +84,15 @@ pub(crate) fn peer_config(local_as: Asn, router_id: RouterId, n: &Neighbor) -> P
         port: n.port,
         fsm,
         allow_as_set: n.allow_as_set,
-        stale_time: n.graceful_restart.map(|gr| gr.stale_time),
-        refresh_stale_time: n.enhanced_refresh.map(|e| e.stale_time),
+        settings: NeighborSettings {
+            stale_time: n.graceful_restart.map(|gr| gr.stale_time),
+            refresh_stale_time: n.enhanced_refresh.map(|e| e.stale_time),
+            reflector: config.reflector(n).map(|r| Reflector {
+                cluster_id: r.cluster_id,
+                client: r.client,
+                client_to_client: r.client_to_client,
+            }),
+        },
         ttl: ttls.sent,
         min_ttl: ttls.least,
         local: n.local_address,
@@ -198,6 +206,31 @@ pub(crate) fn rib_settings(config: &bgpfc_config::Config) -> RibSettings {
     }
 }
 
+/// What a reload that changed `maximum-paths` or `multipath-relax` answers.
+pub(crate) fn multipath_note(config: &bgpfc_config::Config) -> String {
+    let m = config.multipath;
+    format!(
+        "maximum-paths external {} internal {}{}",
+        m.external,
+        m.internal,
+        if m.relax { ", multipath-relax" } else { "" }
+    )
+}
+
+/// `maximum-paths` and `multipath-relax` as the RIB takes them.
+pub(crate) fn multipath(config: &bgpfc_config::Config) -> bgpfc_rib::Multipath {
+    let bgpfc_config::Multipath {
+        external,
+        internal,
+        relax,
+    } = config.multipath;
+    bgpfc_rib::Multipath {
+        external,
+        internal,
+        relax,
+    }
+}
+
 /// The RIB the RIB thread starts with: `policies`, a jitter seed for the
 /// advertisement intervals (RFC 4271 §10: they are jittered too), and the
 /// `rpki` block's `enforcement`, `aspa` and `startup`. RFC 6811 §2: a route leaves
@@ -212,9 +245,12 @@ pub(crate) fn rib_settings(config: &bgpfc_config::Config) -> RibSettings {
 pub(crate) fn rib(config: &bgpfc_config::Config, policies: Box<dyn Policies>) -> Rib {
     let mut rib = Rib::with_policies(config.local_as, policies);
     rib.set_jitter_seed(jitter_seed(&"rib"));
+    // RFC 4456 §8: the ORIGINATOR_ID our own routes come back with.
+    rib.set_router_id(config.router_id);
     // With no route held, nothing is judged again: the report that says
     // so is dropped, as the start line already names the mode.
     let mut report = Vec::new();
+    rib.set_multipath(multipath(config), &mut report);
     rib.set_enforcement(config.rpki.enforcement, Instant::now(), &mut report);
     rib.set_aspa(config.rpki.aspa, Instant::now(), &mut report);
     rib.set_startup(rpki::startup(&config.rpki), Instant::now(), &mut report);
@@ -257,6 +293,57 @@ mod tests {
     use std::net::IpAddr;
 
     #[test]
+    fn a_client_makes_us_a_reflector_to_the_internal_neighbors() {
+        // RFC 4456 §6: every internal peer is a client or a non-client; §7:
+        // the cluster is our BGP Identifier unless configured.
+        let reflectors = |global: &str, client: &str| -> Vec<Option<Reflector>> {
+            let cfg = bgpfc_config::parse_str(
+                "t",
+                &format!(
+                    "router-id 192.0.2.1; local-as 65000; {global}
+                     policy A {{ term t {{ action accept; }} }}
+                     neighbor 192.0.2.2 {{ remote-as 65000; import A; export A; {client} }}
+                     neighbor 192.0.2.3 {{ remote-as 65000; import A; export A; }}
+                     neighbor 192.0.2.4 {{ remote-as 65001; import A; export A; }}"
+                ),
+            )
+            .unwrap();
+            cfg.neighbors
+                .iter()
+                .map(|n| peer_config(&cfg, n).settings.reflector)
+                .collect()
+        };
+        let us = |cluster_id: u32, client: bool, client_to_client: bool| {
+            Some(Reflector {
+                cluster_id: bgpfc_wire::types::ClusterId(cluster_id),
+                client,
+                client_to_client,
+            })
+        };
+        let client = "route-reflector-client yes;";
+        assert_eq!(reflectors("cluster-id 192.0.2.9;", ""), [None, None, None]);
+        assert_eq!(
+            reflectors("", client),
+            [
+                us(0xc000_0201, true, true),
+                us(0xc000_0201, false, true),
+                None
+            ]
+        );
+        assert_eq!(
+            reflectors(
+                "cluster-id 192.0.2.9; client-to-client-reflection no;",
+                client
+            ),
+            [
+                us(0xc000_0209, true, false),
+                us(0xc000_0209, false, false),
+                None
+            ]
+        );
+    }
+
+    #[test]
     fn neighbor_becomes_peer_config() {
         let cfg = bgpfc_config::parse_str(
             "t",
@@ -271,7 +358,7 @@ mod tests {
              neighbor 192.0.2.3 { remote-as 65001; import A; export A; send-hold-time off; }",
         )
         .unwrap();
-        let p = peer_config(cfg.local_as, cfg.router_id, &cfg.neighbors[0]);
+        let p = peer_config(&cfg, &cfg.neighbors[0]);
         assert_eq!(p.addr, "192.0.2.2".parse::<IpAddr>().unwrap());
         assert_eq!(p.port, 1179);
         assert!(p.allow_as_set);
@@ -297,7 +384,7 @@ mod tests {
             ]
         );
         assert_ne!(p.fsm.jitter_seed, 0);
-        let q = peer_config(cfg.local_as, cfg.router_id, &cfg.neighbors[1]);
+        let q = peer_config(&cfg, &cfg.neighbors[1]);
         assert_eq!(q.fsm.send_hold_time, SendHoldTime::Disabled);
         // The config crate's default is the FSM's.
         assert_eq!(
@@ -333,7 +420,7 @@ mod tests {
         let least: Vec<Option<u8>> = cfg
             .neighbors
             .iter()
-            .map(|n| peer_config(cfg.local_as, cfg.router_id, n).min_ttl)
+            .map(|n| peer_config(&cfg, n).min_ttl)
             .map(|t| t.map(NonZeroU8::get))
             .collect();
         // RFC 5082 §3: 255 from a neighbor one hop away, and one less for
@@ -344,7 +431,7 @@ mod tests {
             .neighbors
             .iter()
             .map(|n| {
-                let p = peer_config(cfg.local_as, cfg.router_id, n);
+                let p = peer_config(&cfg, n);
                 (p.ttl.map(NonZeroU8::get), p.single_hop, p.local)
             })
             .collect();
@@ -376,17 +463,17 @@ mod tests {
              neighbor 192.0.2.3 { remote-as 65001; import A; export A; }",
         )
         .unwrap();
-        let p = peer_config(cfg.local_as, cfg.router_id, &cfg.neighbors[0]);
+        let p = peer_config(&cfg, &cfg.neighbors[0]);
         // RFC 4724 §3: advertised with the Restart Time configured.
         assert_eq!(
             p.fsm.graceful_restart.map(|g| g.restart_time.secs()),
             Some(90)
         );
-        assert_eq!(p.stale_time, Some(Duration::from_secs(200)));
+        assert_eq!(p.settings.stale_time, Some(Duration::from_secs(200)));
         // Off by default: no capability, nothing kept.
-        let q = peer_config(cfg.local_as, cfg.router_id, &cfg.neighbors[1]);
+        let q = peer_config(&cfg, &cfg.neighbors[1]);
         assert_eq!(q.fsm.graceful_restart, None);
-        assert_eq!(q.stale_time, None);
+        assert_eq!(q.settings.stale_time, None);
     }
 
     #[test]
@@ -399,21 +486,24 @@ mod tests {
              neighbor 192.0.2.3 { remote-as 65001; import A; export A; enhanced-refresh no; }",
         )
         .unwrap();
-        let on = peer_config(cfg.local_as, cfg.router_id, &cfg.neighbors[0]);
+        let on = peer_config(&cfg, &cfg.neighbors[0]);
         // RFC 7313 §3.1: capability 70, with the stale time for the RIB.
         assert!(
             on.fsm
                 .capabilities
                 .contains(&Capability::EnhancedRouteRefresh)
         );
-        assert_eq!(on.refresh_stale_time, Some(Duration::from_secs(90)));
-        let off = peer_config(cfg.local_as, cfg.router_id, &cfg.neighbors[1]);
+        assert_eq!(
+            on.settings.refresh_stale_time,
+            Some(Duration::from_secs(90))
+        );
+        let off = peer_config(&cfg, &cfg.neighbors[1]);
         assert!(
             !off.fsm
                 .capabilities
                 .contains(&Capability::EnhancedRouteRefresh)
         );
-        assert_eq!(off.refresh_stale_time, None);
+        assert_eq!(off.settings.refresh_stale_time, None);
     }
 
     #[test]
@@ -431,7 +521,7 @@ mod tests {
         let roles: Vec<_> = cfg
             .neighbors
             .iter()
-            .map(|n| peer_config(cfg.local_as, cfg.router_id, n).fsm.role)
+            .map(|n| peer_config(&cfg, n).fsm.role)
             .collect();
         assert_eq!(
             roles,
@@ -460,14 +550,14 @@ mod tests {
         )
         .unwrap();
         // RFC 8950 §4 / §6.1: <1, 1, 2> after the other capabilities.
-        let p = peer_config(cfg.local_as, cfg.router_id, &cfg.neighbors[0]);
+        let p = peer_config(&cfg, &cfg.neighbors[0]);
         assert_eq!(
             p.fsm.capabilities.last(),
             Some(&Capability::ExtendedNextHop(vec![
                 NextHopEncoding::IPV4_UNICAST_VIA_IPV6
             ]))
         );
-        let q = peer_config(cfg.local_as, cfg.router_id, &cfg.neighbors[1]);
+        let q = peer_config(&cfg, &cfg.neighbors[1]);
         assert!(
             !q.fsm
                 .capabilities
@@ -494,7 +584,7 @@ mod tests {
         .unwrap();
         // RFC 7911 §4: <1, 1, 3> for the family we do both for, <2, 1, 2>
         // for the one we only send, in one capability after the others.
-        let p = peer_config(cfg.local_as, cfg.router_id, &cfg.neighbors[0]);
+        let p = peer_config(&cfg, &cfg.neighbors[0]);
         assert_eq!(
             p.fsm.capabilities.last(),
             Some(&Capability::AddPath(vec![
@@ -508,7 +598,7 @@ mod tests {
                 },
             ]))
         );
-        let q = peer_config(cfg.local_as, cfg.router_id, &cfg.neighbors[1]);
+        let q = peer_config(&cfg, &cfg.neighbors[1]);
         assert_eq!(
             q.fsm.capabilities.last(),
             Some(&Capability::AddPath(vec![AddPathTuple {
@@ -517,7 +607,7 @@ mod tests {
             }]))
         );
         // Neither: the capability is not sent at all.
-        let r = peer_config(cfg.local_as, cfg.router_id, &cfg.neighbors[2]);
+        let r = peer_config(&cfg, &cfg.neighbors[2]);
         assert!(
             !r.fsm
                 .capabilities

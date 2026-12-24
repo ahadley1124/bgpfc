@@ -361,8 +361,13 @@ mod tests {
             oif: Some(2),
             onlink: false,
         };
-        let mut part =
-            RouteMsg::unicast("192.0.2.0/24".parse().unwrap(), hop, RT_TABLE_MAIN, 4).encode_set(3);
+        let mut part = RouteMsg::unicast(
+            "192.0.2.0/24".parse().unwrap(),
+            &hop.into(),
+            RT_TABLE_MAIN,
+            4,
+        )
+        .encode_set(3);
         part[6..8].copy_from_slice(&netlink::NLM_F_MULTI.to_ne_bytes());
         let part = netlink::parse(&part).unwrap();
         let mut d = Dumps {
@@ -562,6 +567,16 @@ mod root_tests {
         assert!(status.success(), "ip {args:?}: {status}");
     }
 
+    /// Keep IPv6 off the interfaces made from here on in this namespace,
+    /// for a test that counts routes: the kernel gives each interface that
+    /// comes up a link-local route. A kernel without IPv6 has no such file.
+    fn no_ipv6() {
+        let file = "/proc/sys/net/ipv6/conf/default/disable_ipv6";
+        if std::path::Path::new(file).exists() {
+            std::fs::write(file, "1").expect("disable IPv6");
+        }
+    }
+
     /// Run `test` on a thread in a namespace of its own, failing if it
     /// fails or takes longer than 20 s: the monitor blocks in `recv`.
     fn in_namespace(test: impl FnOnce() + Send + 'static) {
@@ -607,6 +622,7 @@ mod root_tests {
     #[ignore = "needs CAP_SYS_ADMIN and CAP_NET_ADMIN: joins a network namespace and changes it"]
     fn netns_events_follow_route_changes() {
         in_namespace(|| {
+            no_ipv6();
             let mut monitor = Monitor::open(RTPROT_BGP).unwrap();
             let first = monitor.snapshot().unwrap();
             assert!(first.mirror.is_empty(), "a new namespace has no route");
@@ -721,11 +737,14 @@ mod root_tests {
                 let [a, b] = i.to_be_bytes();
                 Change {
                     prefix: Prefix::new(IpAddr::from([10, a, b, 0]), 24).unwrap(),
-                    hop: Some(crate::Hop {
-                        gateway: IpAddr::from([192, 0, 2, 1]),
-                        oif: None,
-                        onlink: false,
-                    }),
+                    hop: Some(
+                        crate::Hop {
+                            gateway: IpAddr::from([192, 0, 2, 1]),
+                            oif: None,
+                            onlink: false,
+                        }
+                        .into(),
+                    ),
                     previous: None,
                 }
             })
@@ -803,10 +822,12 @@ mod root_tests {
             let mut fib = Fib::new(Mode::Install, RT_TABLE_MAIN, RTPROT_BGP);
             fib.open().unwrap();
             let dst: Prefix = "192.0.2.40/30".parse().unwrap();
-            let hop = |last| crate::Hop {
-                gateway: IpAddr::from([10, 1, 0, last]),
-                oif: None,
-                onlink: false,
+            let hop = |last| {
+                crate::Hops::One(crate::Hop {
+                    gateway: IpAddr::from([10, 1, 0, last]),
+                    oif: None,
+                    onlink: false,
+                })
             };
             let set = |fib: &mut Fib, h, previous| {
                 fib.set(Change {
@@ -852,6 +873,7 @@ mod root_tests {
     #[ignore = "needs CAP_SYS_ADMIN and CAP_NET_ADMIN: joins a network namespace and changes it"]
     fn netns_the_copy_follows_routes_that_share_a_destination() {
         in_namespace(|| {
+            no_ipv6();
             ip("link set lo up");
             ip("link add sh0 type veth peer name sh1");
             ip("addr add 10.1.0.1/24 dev sh0");
@@ -912,6 +934,155 @@ mod root_tests {
         });
     }
 
+    /// A route through several hops goes in, is what the kernel has,
+    /// moves to another set and to one hop with no moment without a route,
+    /// and goes; one of three interfaces down leaves the route on the
+    /// others, and the check puts the third back.
+    #[test]
+    #[ignore = "needs CAP_SYS_ADMIN and CAP_NET_ADMIN: joins a network namespace and changes it"]
+    fn netns_a_multipath_route_follows_its_hops() {
+        in_namespace(|| {
+            ip("link set lo up");
+            for i in 1..=3 {
+                ip(&format!("link add mp{i} type veth peer name mq{i}"));
+                ip(&format!("addr add 10.{i}.0.1/24 dev mp{i}"));
+                ip(&format!("link set mp{i} up"));
+                ip(&format!("link set mq{i} up"));
+            }
+            let mut fib = Fib::new(Mode::Install, RT_TABLE_MAIN, RTPROT_BGP);
+            fib.open().unwrap();
+            let through = |hops: &[(u8, u16)]| {
+                crate::Hops::new(
+                    hops.iter()
+                        .map(|&(i, weight)| crate::Weighted {
+                            hop: crate::Hop {
+                                gateway: IpAddr::from([10, i, 0, 2]),
+                                oif: Some(index_of(&format!("mp{i}"))),
+                                onlink: false,
+                            },
+                            weight,
+                        })
+                        .collect(),
+                )
+            };
+            let mut set = |hop| {
+                let done = fib.set(Change {
+                    prefix: "203.0.113.0/24".parse().unwrap(),
+                    hop,
+                    previous: None,
+                });
+                assert!(done.unwrap().result.is_ok());
+                let mut out = Vec::new();
+                let found = fib.verify(&mut out).unwrap();
+                assert!(found.is_empty() && out.is_empty(), "{found:?}");
+                routes_to("203.0.113.0/24")
+            };
+            let three = set(through(&[(1, 1), (2, 4), (3, 256)]));
+            for part in [
+                "10.1.0.2 dev mp1 weight 1",
+                "10.2.0.2 dev mp2 weight 4",
+                "10.3.0.2 dev mp3 weight 256",
+            ] {
+                assert!(three.contains(part), "{three}");
+            }
+            let two = set(through(&[(1, 1), (3, 1)]));
+            assert!(!two.contains("mp2") && two.contains("mp3"), "{two}");
+            let one = set(through(&[(2, 1)]));
+            assert!(one.contains("via 10.2.0.2 dev mp2"), "{one}");
+            assert_eq!(one.lines().count(), 1, "{one}");
+            let two = set(through(&[(2, 1), (3, 1)]));
+            assert!(two.contains("mp2") && two.contains("mp3"), "{two}");
+            // Down and up again, the hop is back with its address.
+            ip("link set mp3 down");
+            ip("link set mp3 up");
+            let mut out = Vec::new();
+            fib.verify(&mut out).unwrap();
+            assert!(out.iter().all(|a| a.result.is_ok()), "{out:?}");
+            assert!(fib.verify(&mut out).unwrap().is_empty());
+            let back = routes_to("203.0.113.0/24");
+            assert!(back.contains("mp2") && back.contains("mp3"), "{back}");
+            assert!(!back.contains("dead"), "{back}");
+            // Another bgpfcd, started over it, takes it back out.
+            let mut next = Fib::new(Mode::Install, RT_TABLE_MAIN, RTPROT_BGP);
+            next.open().unwrap();
+            let flushed = next.sync().unwrap();
+            assert!(flushed.iter().all(|a| a.result.is_ok()) && flushed.len() == 1);
+            assert_eq!(routes_to("203.0.113.0/24"), "");
+        });
+    }
+
+    /// The same of an IPv6 route, whose hops the kernel keeps as routes
+    /// of their own: a set replaces the whole of the one before, and a
+    /// delete leaves none. A kernel without IPv6 has nothing to test.
+    #[test]
+    #[ignore = "needs CAP_SYS_ADMIN and CAP_NET_ADMIN: joins a network namespace and changes it"]
+    fn netns_an_ipv6_multipath_route_follows_its_hops() {
+        if !std::path::Path::new("/proc/net/if_inet6").exists() {
+            eprintln!("skipped: this kernel has no IPv6");
+            return;
+        }
+        in_namespace(|| {
+            ip("link set lo up");
+            for i in 1..=3 {
+                ip(&format!("link add mp{i} type veth peer name mq{i}"));
+                ip(&format!("addr add 2001:db8:{i}::1/64 dev mp{i} nodad"));
+                ip(&format!("link set mp{i} up"));
+                ip(&format!("link set mq{i} up"));
+            }
+            let mut fib = Fib::new(Mode::Install, RT_TABLE_MAIN, RTPROT_BGP);
+            fib.open().unwrap();
+            let shown = || {
+                let out = Command::new("ip")
+                    .args(["-6", "route", "show", "2001:db8:ffff::/48"])
+                    .output()
+                    .expect("ip(8)");
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            let mut set = |hops: &[(u8, u16)]| {
+                let hop = crate::Hops::new(
+                    hops.iter()
+                        .map(|&(i, weight)| crate::Weighted {
+                            hop: crate::Hop {
+                                gateway: format!("2001:db8:{i}::2").parse().unwrap(),
+                                oif: Some(index_of(&format!("mp{i}"))),
+                                onlink: false,
+                            },
+                            weight,
+                        })
+                        .collect(),
+                );
+                let done = fib.set(Change {
+                    prefix: "2001:db8:ffff::/48".parse().unwrap(),
+                    hop,
+                    previous: None,
+                });
+                assert!(done.unwrap().result.is_ok());
+                let mut out = Vec::new();
+                let found = fib.verify(&mut out).unwrap();
+                assert!(found.is_empty() && out.is_empty(), "{found:?}");
+                shown()
+            };
+            for hops in [
+                &[(1, 1), (2, 4), (3, 256)][..],
+                &[(1, 1), (3, 1)],
+                &[(2, 1)],
+                &[(2, 3), (3, 1)],
+                &[(1, 1), (2, 1), (3, 1)],
+            ] {
+                let text = set(hops);
+                for i in 1..=3 {
+                    let way = format!("via 2001:db8:{i}::2 dev mp{i} ");
+                    let given = hops.iter().find(|(h, _)| *h == i);
+                    assert_eq!(text.contains(&way), given.is_some(), "{text}");
+                    if let (Some((_, weight)), true) = (given, hops.len() > 1) {
+                        assert!(text.contains(&format!("{way}weight {weight} ")), "{text}");
+                    }
+                }
+            }
+            assert_eq!(set(&[]), "");
+        });
+    }
+
     /// IPv4 removes a route through an interface that goes down without a
     /// notification, and the interface may be back before anything reads
     /// the table: the FIB's check finds the loss and installs the route
@@ -927,15 +1098,15 @@ mod root_tests {
             ip("link set vf1 up");
             let mut fib = Fib::new(Mode::Install, RT_TABLE_MAIN, RTPROT_BGP);
             fib.open().unwrap();
-            let hop = crate::Hop {
+            let hop = crate::Hops::One(crate::Hop {
                 gateway: IpAddr::from([10, 1, 0, 2]),
                 oif: Some(index_of("vf0")),
                 onlink: false,
-            };
+            });
             let dst: Prefix = "203.0.113.0/24".parse().unwrap();
             let set = fib.set(Change {
                 prefix: dst,
-                hop: Some(hop),
+                hop: Some(hop.clone()),
                 previous: None,
             });
             assert!(set.is_some_and(|a| a.result.is_ok()));

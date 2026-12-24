@@ -10,13 +10,13 @@ use std::time::Duration;
 
 use bgpfc_rib::attrs::UnknownAttribute;
 use bgpfc_rib::export::{rewrite, same_rewrite};
-use bgpfc_rib::{PathAttrs, PeerInfo};
+use bgpfc_rib::{PathAttrs, PeerInfo, Reflection, Reflector};
 use bgpfc_wire::as_path::{AsPath, AsPathSegment, SegmentType};
 use bgpfc_wire::attribute::{Aggregator, Origin};
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::role::Role;
-use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
+use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, RouterId};
 use bgpfc_wire::update::PeerKind;
 use proptest::prelude::*;
 
@@ -101,13 +101,20 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
             // RFC 9234 §5: passed on unchanged, or replaced by ours where
             // a Role adds it, so ours is among the values.
             proptest::option::of(prop_oneof![Just(Asn(1)), Just(Asn(2)), Just(LOCAL_AS)]),
+            // RFC 4456 §8: on a route from an internal peer.
+            proptest::option::of((1u32..3, 0usize..3).prop_map(|(id, n)| {
+                Box::new(Reflection {
+                    originator: RouterId::new(id),
+                    clusters: vec![ClusterId(id); n].into(),
+                })
+            })),
         ),
     )
         .prop_map(
             |(
                 (origin, as_path, next_hop, (med, policy_med)),
                 (local_pref, atomic, aggregator),
-                (c, e, l, u, otc),
+                (c, e, l, u, otc, reflection),
             )| {
                 PathAttrs {
                     origin: Origin::from_u8(origin).unwrap(),
@@ -117,12 +124,14 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
                     local_pref,
                     atomic_aggregate: atomic,
                     policy_med,
+                    policy_next_hop: med.is_some(),
                     aggregator,
                     communities: c,
                     ext_communities: e,
                     large_communities: l,
                     unknown: u,
                     otc,
+                    reflection,
                 }
             },
         )
@@ -131,7 +140,7 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
 /// External over IPv4, over IPv6 without and with RFC 8950 Extended Next
 /// Hop Encoding for IPv4, or internal.
 fn peer() -> impl Strategy<Value = PeerInfo> {
-    (0u8..4, proptest::option::of(0u8..6)).prop_map(|(k, role)| PeerInfo {
+    (0u8..4, proptest::option::of(0u8..6), any::<bool>()).prop_map(|(k, role, rr)| PeerInfo {
         addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
         local_addr: if k == 1 || k == 3 {
             IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0xfe))
@@ -165,6 +174,11 @@ fn peer() -> impl Strategy<Value = PeerInfo> {
         role: role.map(Role::from_u8),
         restart: None,
         enhanced_refresh: None,
+        reflector: (k == 2 && rr).then_some(Reflector {
+            cluster_id: ClusterId(7),
+            client: true,
+            client_to_client: true,
+        }),
     })
 }
 
@@ -233,6 +247,9 @@ fn mix(a: &PathAttrs, b: &PathAttrs, mask: u16) -> PathAttrs {
     }
     if take(11) {
         m.otc = b.otc;
+    }
+    if take(12) {
+        m.reflection.clone_from(&b.reflection);
     }
     m
 }

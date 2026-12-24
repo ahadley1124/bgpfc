@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
+use bgpfc_rib::multipath::Hops;
 use bgpfc_rib::{Output, PathAttrs, PeerInfo, PeerRestart, Restart, Retention, Rib, Sink};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::Origin;
@@ -55,6 +56,7 @@ fn info(last: u8, restart: Option<Restart>) -> PeerInfo {
         role: None,
         restart,
         enhanced_refresh: None,
+        reflector: None,
     }
 }
 
@@ -94,12 +96,14 @@ fn announce(last: u8, prefixes: &BTreeMap<u8, u8>) -> Vec<DecodedUpdate> {
                 local_pref: None,
                 atomic_aggregate: false,
                 policy_med: false,
+                policy_next_hop: false,
                 aggregator: None,
                 communities: Box::default(),
                 ext_communities: Box::default(),
                 large_communities: Box::default(),
                 unknown: Box::default(),
                 otc: None,
+                reflection: None,
             };
             DecodedUpdate {
                 message: attrs.to_update(V4, nlri),
@@ -123,6 +127,14 @@ fn withdraw(prefixes: &[u8]) -> DecodedUpdate {
     }
 }
 
+/// The gateway of a route through one hop, the RIB's choice here.
+fn gateway(hops: &Hops) -> IpAddr {
+    match hops {
+        Hops::One(hop) => hop.gateway,
+        Hops::Several(_) => panic!("several hops: {hops:?}"),
+    }
+}
+
 /// What a test sees of the outputs: the FIB as they leave it.
 #[derive(Default)]
 struct Watch {
@@ -135,7 +147,7 @@ impl Sink for Watch {
         match output {
             Output::Fib(c) => {
                 match c.next_hop {
-                    Some(hop) => self.fib.insert(c.prefix, hop.gateway),
+                    Some(hop) => self.fib.insert(c.prefix, gateway(&hop)),
                     None => self.fib.remove(&c.prefix),
                 };
             }

@@ -14,9 +14,37 @@ use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::role::LocalRole;
-use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RestartTime, RouterId};
+use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, RouterId};
 
 use crate::error::{ConfigError, Pos};
+
+/// `maximum-paths` and `multipath-relax`: how many routes to a destination,
+/// level with the best through RFC 4271 §9.1.2.2 e), the FIB gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Multipath {
+    /// `external N`: routes from external neighbors, 1 by default.
+    pub external: u8,
+    /// `internal N`: routes from internal neighbors, 1 by default.
+    pub internal: u8,
+    /// `multipath-relax`: whether routes from different neighboring ASes
+    /// may be used together.
+    pub relax: bool,
+}
+
+impl Multipath {
+    /// The most `maximum-paths` takes.
+    pub const MAX: u8 = 64;
+}
+
+impl Default for Multipath {
+    fn default() -> Self {
+        Multipath {
+            external: 1,
+            internal: 1,
+            relax: false,
+        }
+    }
+}
 
 /// A whole configuration file, after validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +53,16 @@ pub struct Config {
     pub router_id: RouterId,
     /// `local-as`: our AS (RFC 4271 §4.2; never 0, RFC 7607 §2).
     pub local_as: Asn,
+    /// `cluster-id`: our `CLUSTER_ID` as a route reflector (RFC 4456 §7).
+    /// `None` takes the `router-id`: a cluster with a single reflector
+    /// "will be identified by the BGP Identifier of the RR".
+    pub cluster_id: Option<ClusterId>,
+    /// `client-to-client-reflection`: the routes of one route reflector
+    /// client go to the others (RFC 4456 §6). On by default; off where the
+    /// clients are fully meshed.
+    pub client_to_client: bool,
+    /// `maximum-paths` and `multipath-relax`.
+    pub multipath: Multipath,
     /// `log { level ...; }`.
     pub log_level: bgpfc_log::Level,
     /// `listen { ... }` blocks; `[::]:179` when none is given.
@@ -63,11 +101,36 @@ impl Config {
         self.policies.iter().find(|p| p.name == name)
     }
 
+    /// What this router is to `n` as a route reflector (RFC 4456 §6).
+    /// `None` for an external neighbor, and for every one where no
+    /// neighbor is a `route-reflector-client`: then this is no reflector.
+    #[must_use]
+    pub fn reflector(&self, n: &Neighbor) -> Option<Reflector> {
+        let any = self.neighbors.iter().any(|n| n.client == Client::Yes);
+        (any && n.remote_as == self.local_as).then(|| Reflector {
+            cluster_id: self.cluster_id.unwrap_or(self.router_id.into()),
+            client: n.client == Client::Yes,
+            client_to_client: self.client_to_client,
+        })
+    }
+
     /// The neighbor at `addr`.
     #[must_use]
     pub fn neighbor(&self, addr: IpAddr) -> Option<&Neighbor> {
         self.neighbors.iter().find(|n| n.addr == addr)
     }
+}
+
+/// A route reflector's side of a session with an internal neighbor (RFC
+/// 4456 §6): [`Config::reflector`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reflector {
+    /// The `CLUSTER_ID` it adds to the routes it reflects (RFC 4456 §8).
+    pub cluster_id: ClusterId,
+    /// The neighbor is one of its clients.
+    pub client: bool,
+    /// It reflects the routes of its clients to one another.
+    pub client_to_client: bool,
 }
 
 /// Whether kernel routes are written or only logged (README, "FIB dry-run").
@@ -814,8 +877,12 @@ pub enum SetAction {
     LargeCommunity(CommunityOp, Vec<LargeCommunity>),
     /// `set as-path prepend ASN...`.
     AsPathPrepend(Vec<Asn>),
-    /// `set next-hop self`.
-    NextHopSelf,
+    /// `set next-hop self [all]`.
+    NextHopSelf {
+        /// With `all`, on the routes a route reflector reflects too, whose
+        /// next hop RFC 4456 §10 has it leave alone otherwise.
+        all: bool,
+    },
     /// `set rpki valid|invalid|not-found`: the validation state the route
     /// is used with from then on in place of the one the lookup gave it
     /// (RFC 6811 §3). Never `disabled`, and only in import policies:
@@ -1008,6 +1075,20 @@ pub struct Neighbor {
     /// §4.2) until the file says otherwise. Validation allows it only on an
     /// external session. [`GracefulShutdown::Off`] by default.
     pub graceful_shutdown: GracefulShutdown,
+    /// `route-reflector-client yes`: the neighbor is a client of ours (RFC
+    /// 4456 §6), which makes us a route reflector. Validation allows it
+    /// only on an internal session. [`Client::No`] by default.
+    pub client: Client,
+}
+
+/// `route-reflector-client yes-no` of a neighbor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Client {
+    /// No client of ours: an external neighbor, or a non-client.
+    #[default]
+    No,
+    /// A route reflector client of ours (RFC 4456 §6).
+    Yes,
 }
 
 /// `graceful-shutdown yes-no` of a neighbor.
@@ -1036,7 +1117,10 @@ impl Neighbor {
     /// families `add-path` is on for are: the capability says so in the
     /// OPEN (RFC 7911 §4). So are `multihop`, `ttl-security` and
     /// `local-address`: the local address of a connection cannot change,
-    /// and one rule serves them all.
+    /// and one rule serves them all. What route reflection makes of the
+    /// session is one too, but not the neighbor's alone:
+    /// [`Config::reflector`] says it, and
+    /// [`ConfigDiff`](crate::ConfigDiff) compares it.
     #[must_use]
     pub fn same_session(&self, other: &Neighbor) -> bool {
         self.addr == other.addr

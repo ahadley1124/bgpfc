@@ -12,11 +12,11 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use bgpfc_rib::decision::{Candidate, Neighbor, best};
-use bgpfc_rib::{AspaMode, AspaState, Enforcement, PathAttrs, Ranking, RovState};
+use bgpfc_rib::{AspaMode, AspaState, Enforcement, PathAttrs, Ranking, Reflection, RovState};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::mp::NextHop;
-use bgpfc_wire::types::Asn;
+use bgpfc_wire::types::{Asn, ClusterId, RouterId};
 use bgpfc_wire::update::PeerKind;
 use proptest::prelude::*;
 
@@ -40,6 +40,10 @@ struct Drawn {
     neighbor: usize,
     internal: bool,
     router_id: u32,
+    /// What a route reflector says of it (RFC 4456 §8): its
+    /// `ORIGINATOR_ID`, and how long its `CLUSTER_LIST` is.
+    originator: Option<u32>,
+    clusters: usize,
     /// The state the lookup gave it, and the one import policy set.
     rov: RovState,
     set: Option<RovState>,
@@ -60,6 +64,7 @@ fn drawn() -> impl Strategy<Value = Drawn> {
             proptest::option::of(0u32..3),
         ),
         (0usize..2, any::<bool>(), 1u32..=3),
+        (proptest::option::of(1u32..=3), 0usize..3),
         (
             state(),
             proptest::option::weighted(0.2, state()),
@@ -70,6 +75,7 @@ fn drawn() -> impl Strategy<Value = Drawn> {
             |(
                 (local_pref, hops, origin, med),
                 (neighbor, internal, router_id),
+                (originator, clusters),
                 (rov, set, aspa),
             )| {
                 Drawn {
@@ -80,6 +86,8 @@ fn drawn() -> impl Strategy<Value = Drawn> {
                     neighbor,
                     internal,
                     router_id,
+                    originator,
+                    clusters,
                     rov,
                     set,
                     aspa,
@@ -130,11 +138,16 @@ fn build(i: usize, d: &Drawn) -> Built {
         local_pref: d.local_pref,
         atomic_aggregate: false,
         policy_med: false,
+        policy_next_hop: false,
         aggregator: None,
         communities: Box::default(),
         ext_communities: Box::default(),
         large_communities: Box::default(),
         otc: None,
+        reflection: Some(Box::new(Reflection {
+            originator: d.originator.and_then(RouterId::new),
+            clusters: vec![ClusterId(9); d.clusters].into(),
+        })),
         unknown: Box::default(),
     };
     (from, attrs, d.set.unwrap_or(d.rov), d.aspa)
@@ -222,7 +235,14 @@ fn model(routes: &[Drawn], ranking: Ranking) -> Option<usize> {
     // f) "Remove from consideration all routes other than the route that
     // was advertised by the BGP speaker with the lowest BGP Identifier
     // value."
-    keep_min(&mut considered, &|i| u64::from(routes[i].router_id));
+    // RFC 4456 §9: "the ORIGINATOR_ID SHOULD be treated as the BGP
+    // Identifier of the BGP speaker that has advertised the route."
+    keep_min(&mut considered, &|i| {
+        u64::from(routes[i].originator.unwrap_or(routes[i].router_id))
+    });
+    // RFC 4456 §9, between f) and g): "a BGP Speaker SHOULD prefer a route
+    // with the shorter CLUSTER_LIST length."
+    keep_min(&mut considered, &|i| routes[i].clusters as u64);
     // g) "Prefer the route received from the lowest peer address."
     considered.into_iter().min_by_key(|&i| addr(i))
 }
@@ -277,6 +297,8 @@ fn many_candidates_are_chosen_from_like_a_few() {
             neighbor: usize::try_from(i % 2).unwrap(),
             internal: i % 5 == 0,
             router_id: 1 + i % 4,
+            originator: (i % 6 == 0).then_some(1),
+            clusters: usize::try_from(i / 7 % 3).unwrap(),
             rov: RovState::ALL[usize::try_from(i % 4).unwrap()],
             set: None,
             aspa: AspaState::ALL[usize::try_from(i / 4 % 4).unwrap()],

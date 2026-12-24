@@ -533,12 +533,14 @@ mod tests {
             local_pref: None,
             atomic_aggregate: false,
             policy_med: false,
+            policy_next_hop: false,
             aggregator: None,
             communities: Box::default(),
             ext_communities: Box::default(),
             large_communities: Box::default(),
             unknown: Box::default(),
             otc: None,
+            reflection: None,
         })
     }
 
@@ -562,6 +564,7 @@ mod tests {
             role: None,
             restart: None,
             enhanced_refresh: None,
+            reflector: None,
         }
     }
 

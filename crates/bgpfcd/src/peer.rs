@@ -48,7 +48,9 @@ use bgpfc_wire::update::{DecodeContext, PeerKind, UpdateMessage};
 
 use crate::drain::Drain;
 use crate::malformed::Malformed;
-use crate::messages::{ConnId, Inbound, Initiator, PeerInput, PeerReport, RibMsg};
+use crate::messages::{
+    ConnId, Inbound, Initiator, NeighborSettings, PeerInput, PeerReport, RibMsg,
+};
 use crate::reader;
 use crate::restart::RestartState;
 
@@ -103,12 +105,8 @@ pub(crate) struct PeerConfig {
     /// cannot be reached may simply be more than one hop away, which the
     /// log then says.
     pub(crate) single_hop: bool,
-    /// `stale-time` of a neighbor with `graceful-restart yes` (RFC 8538
-    /// §4.1): the RIB bounds the wait for the End-of-RIB marker with it.
-    pub(crate) stale_time: Option<Duration>,
-    /// `refresh-stale-time` of a neighbor with `enhanced-refresh yes` (RFC
-    /// 7313 §4): the RIB bounds the wait for an `EoRR` with it.
-    pub(crate) refresh_stale_time: Option<Duration>,
+    /// The settings the RIB needs of it.
+    pub(crate) settings: NeighborSettings,
 }
 
 /// How other threads reach a peer thread.
@@ -562,8 +560,7 @@ impl Peer {
                         peer: self.cfg.addr,
                         local_addr,
                         session,
-                        stale_time: self.cfg.stale_time,
-                        refresh_stale_time: self.cfg.refresh_stale_time,
+                        settings: self.cfg.settings,
                     });
                 }
                 Action::SessionDown { retain } => {
@@ -777,6 +774,7 @@ impl Peer {
                     admin_down: self.fsm.is_admin_down(),
                     restart_limit_reached: !self.fsm.automatic_start_allowed(),
                     restart_time: self.cfg.fsm.graceful_restart.map(|g| g.restart_time),
+                    reflector: self.cfg.settings.reflector,
                 });
             }
             PeerInput::PrefixLimit { family, limit } => self.prefix_limit(family, limit, now),
@@ -1901,12 +1899,11 @@ mod tests {
             port: listener.local_addr().unwrap().port(),
             fsm,
             allow_as_set: false,
-            stale_time: None,
+            settings: NeighborSettings::default(),
             ttl: None,
             min_ttl: None,
             local: None,
             single_hop: false,
-            refresh_stale_time: None,
         };
         let (rib, _) = sync_channel(4);
         let (_, peer) = prepare(cfg, rib, Arc::default());
@@ -2068,8 +2065,7 @@ mod tests {
             port: listener.local_addr().unwrap().port(),
             fsm,
             allow_as_set: false,
-            stale_time: None,
-            refresh_stale_time: None,
+            settings: NeighborSettings::default(),
             ttl: None,
             min_ttl: None,
             local: None,
@@ -2354,12 +2350,14 @@ mod tests {
             local_pref: None,
             atomic_aggregate: false,
             policy_med: false,
+            policy_next_hop: false,
             aggregator: None,
             communities: Box::default(),
             ext_communities: Box::default(),
             large_communities: Box::default(),
             unknown: Box::default(),
             otc: None,
+            reflection: None,
         };
         let body = attrs
             .to_update(v4, vec!["192.0.2.0/24".parse().unwrap()])

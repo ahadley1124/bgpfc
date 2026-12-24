@@ -204,6 +204,7 @@ mod tests {
             role: None,
             restart: None,
             enhanced_refresh: None,
+            reflector: None,
         }
     }
 
