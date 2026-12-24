@@ -25,10 +25,10 @@ PS is Proposed Standard and DS is Draft Standard.
 
 ## Where bgpfc stands
 
-Of the 154 RFCs below, 23 are `done`, 9 `partial`,
+Of the 154 RFCs below, 25 are `done`, 7 `partial`,
 14 `later`, 47 `no` and 61 `n/a`.
 
-**Done:** 1997, 2918, 4360, 4486, 4760, 5396, 5492, 5668, 6608, 6793, 6811, 7606, 7607, 7911, 8092, 8212, 8538, 8654, 8950, 9003, 9072, 9687, 9774.
+**Done:** 1997, 2918, 4360, 4486, 4760, 5396, 5492, 5668, 6286, 6608, 6793, 6811, 7606, 7607, 7911, 8092, 8212, 8326, 8538, 8654, 8950, 9003, 9072, 9687, 9774.
 
 **Partial, with what is left:**
 
@@ -49,9 +49,6 @@ Of the 154 RFCs below, 23 are `done`, 9 `partial`,
   the operator's configuration; bgpfc drops Invalid routes once `mode
   external` is written, unless `enforcement` says otherwise (issue #61),
   and records the row as `deviates`.
-- RFC 6286: §2.2 (our own identifier from an internal peer is Bad BGP
-  Identifier) and §2.3 (equal identifiers in a collision: the larger AS
-  keeps its connection).
 - RFC 7313: Enhanced Route Refresh is done as a sender and receiver on a
   session where both sides advertised the capability and the peer advertised
   Route Refresh (AGENTS.md §9 step 19). Four MUST rows deviate. RFC 7313 §4
@@ -62,22 +59,12 @@ Of the 154 RFCs below, 23 are `done`, 9 `partial`,
   2918's refresh, with no BoRR or EoRR, on those two kinds of session. And a
   ROUTE-REFRESH too long for the Data field of any NOTIFICATION (over 4075
   octets, or 65514 with Extended Message) is echoed cut to what fits (§5).
-- RFC 7454 (BCP 194): GTSM (RFC 5082).
+- RFC 7454 (BCP 194): TCP-MD5 and TCP-AO (AGENTS.md §9 step 23).
 - RFC 9234: the Role capability and the Only to Customer procedures are
   done (§4, §5). The one MUST row left is §3.1: a Customer, RS-Client or
   Peer must send only routes learned from a customer, and bgpfc enforces
   that through the attribute, so a route learned over a session with no
   Role is the operator's policy to keep from a provider.
-- RFC 8326: an option to tag our announcements with `GRACEFUL_SHUTDOWN`.
-
-**Smaller items found in the review:**
-
-- RFC 8642 §6 (MUST): document in [`docs/config.md`](config.md) that
-  `set community replace` also drops well-known communities.
-- [`docs/config.md`](config.md) cites RFC 6793 for "asplain"; the term
-  is RFC 5396's.
-- RFC 8212 is met by design (see its row) but is still listed as later
-  work and has no rows in COMPLIANCE.md.
 
 **Later** (needs the maintainer's go-ahead): 2385, 4364, 4456, 4659, 4684, 5065, 6514, 7432, 7705, 7947, 8097, 8893, 9494, 10005.
 
@@ -140,7 +127,7 @@ RFC 4271 is the current BGP-4 specification; a revision (rfc4271bis) is a workin
 | [9072](https://datatracker.ietf.org/doc/html/rfc9072) | Extended Optional Parameters Length for BGP OPEN Message | PS | `done` |  |
 | [8654](https://datatracker.ietf.org/doc/html/rfc8654) | Extended Message Support for BGP | PS | `done` |  |
 | [7606](https://datatracker.ietf.org/doc/html/rfc7606) | Revised Error Handling for BGP UPDATE Messages | PS | `done` |  |
-| [6286](https://datatracker.ietf.org/doc/html/rfc6286) | Autonomous-System-Wide Unique BGP Identifier for BGP-4 | PS | `partial` | §2.1 (any non-zero identifier) is done. Missing: §2.2, an OPEN from an internal peer carrying our own identifier is Bad BGP Identifier; §2.3, on a collision between equal identifiers the speaker with the larger AS keeps the connection it initiated (`resolve_collision` closes the new connection either way). |
+| [6286](https://datatracker.ietf.org/doc/html/rfc6286) | Autonomous-System-Wide Unique BGP Identifier for BGP-4 | PS | `done` | §2.1 any non-zero identifier; §2.2 our own from an internal peer is refused; §2.3 a collision between equal identifiers keeps the connection of the larger AS. |
 | [4893](https://datatracker.ietf.org/doc/html/rfc4893) | BGP Support for Four-octet AS Number Space | PS; obsoleted by 6793 | `n/a` |  |
 | [6793](https://datatracker.ietf.org/doc/html/rfc6793) | BGP Support for Four-Octet Autonomous System (AS) Number Space | PS | `done` |  |
 | [7607](https://datatracker.ietf.org/doc/html/rfc7607) | Codification of AS 0 Processing | PS | `done` |  |
@@ -157,7 +144,7 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 
 | RFC | Title | IETF status | bgpfc | Notes |
 |---|---|---|---|---|
-| [1997](https://datatracker.ietf.org/doc/html/rfc1997) | BGP Communities Attribute | PS; updated by 7606, 8642 | `done` | RFC 8642 §6 asks that the `set` behavior be documented: `set community replace` also drops well-known communities, and [`docs/config.md`](config.md) does not say so yet. |
+| [1997](https://datatracker.ietf.org/doc/html/rfc1997) | BGP Communities Attribute | PS; updated by 7606, 8642 | `done` | `set community replace` also drops well-known communities, which [`docs/config.md`](config.md) documents as RFC 8642 §6 asks. |
 | [1998](https://datatracker.ietf.org/doc/html/rfc1998) | An Application of the BGP Community Attribute in Multi-home Routing | Informational | `n/a` | Expressible as import policy (`match community`, `set local-pref`). |
 | [4360](https://datatracker.ietf.org/doc/html/rfc4360) | BGP Extended Communities Attribute | PS; updated by 7153, 7606 | `done` |  |
 | [7153](https://datatracker.ietf.org/doc/html/rfc7153) | IANA Registries for BGP Extended Communities | PS; updated by 9184 | `n/a` | Registries. Policy has typed forms for the two-octet AS, IPv4 and four-octet AS types; any other value is written in hex. |
@@ -168,7 +155,7 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 | [1930](https://datatracker.ietf.org/doc/html/rfc1930) | Guidelines for creation, selection, and registration of an Autonomous System (AS) | BCP 6; updated by 6996, 7300 | `n/a` |  |
 | [6996](https://datatracker.ietf.org/doc/html/rfc6996) | Autonomous System (AS) Reservation for Private Use | BCP 6 | `n/a` |  |
 | [7300](https://datatracker.ietf.org/doc/html/rfc7300) | Reservation of Last Autonomous System (AS) Numbers | BCP 6 | `n/a` | bgpfcd warns of 65535 and 4294967295 in `local-as` and `remote-as` (§5). |
-| [5396](https://datatracker.ietf.org/doc/html/rfc5396) | Textual Representation of Autonomous System (AS) Numbers | PS | `done` | asplain in the configuration and in all output. |
+| [5396](https://datatracker.ietf.org/doc/html/rfc5396) | Textual Representation of Autonomous System (AS) Numbers | PS | `done` | asplain in the configuration ([`docs/config.md`](config.md)) and in all output. |
 | [5398](https://datatracker.ietf.org/doc/html/rfc5398) | Autonomous System (AS) Number Reservation for Documentation Use | Informational | `n/a` |  |
 | [2270](https://datatracker.ietf.org/doc/html/rfc2270) | Using a Dedicated AS for Sites Homed to a Single Provider | Informational | `n/a` |  |
 | [2519](https://datatracker.ietf.org/doc/html/rfc2519) | A Framework for Inter-Domain Route Aggregation | Informational | `n/a` | No aggregation in v1. |
@@ -273,12 +260,12 @@ These come from GROW, SIDR/SIDROPS, L3VPN/BESS, IDR-adjacent work and BCPs. This
 | [8207](https://datatracker.ietf.org/doc/html/rfc8207) | BGPsec Operational Considerations | BCP 211 | `no` |  |
 | [8208](https://datatracker.ietf.org/doc/html/rfc8208) | BGPsec Algorithms, Key Formats, and Signature Formats | PS; obsoleted by 8608 | `no` |  |
 | [8209](https://datatracker.ietf.org/doc/html/rfc8209) | A Profile for BGPsec Router Certificates, Certificate Revocation Lists, and Certification Requests | PS | `no` |  |
-| [7454](https://datatracker.ietf.org/doc/html/rfc7454) | BGP Operations and Security | BCP 194 | `partial` | Prefix and AS-path filtering are in the policy language, and `maximum-prefix` sets per-neighbor limits (RFC 4271 §6.7). Missing: GTSM (RFC 5082) and TCP-MD5/AO (later). |
+| [7454](https://datatracker.ietf.org/doc/html/rfc7454) | BGP Operations and Security | BCP 194 | `partial` | Prefix and AS-path filtering are in the policy language, `maximum-prefix` sets per-neighbor limits (RFC 4271 §6.7), and `ttl-security` is GTSM (RFC 5082). Missing: TCP-MD5/AO (later). |
 | [4384](https://datatracker.ietf.org/doc/html/rfc4384) | BGP Communities for Data Collection | BCP 114 | `n/a` |  |
 | [7999](https://datatracker.ietf.org/doc/html/rfc7999) | BLACKHOLE Community | Informational | `n/a` | Operator practice; `65535:666` can be matched and set in policy. |
-| [8326](https://datatracker.ietf.org/doc/html/rfc8326) | Graceful BGP Session Shutdown | PS | `partial` | Receiving works through policy (`match community 65535:0; set local-pref 0;`). There is no knob to tag our own announcements before a shutdown (§4.3, SHOULD). |
+| [8326](https://datatracker.ietf.org/doc/html/rfc8326) | Graceful BGP Session Shutdown | PS | `done` | Initiator: `bgpfcctl graceful-shutdown` marks and demotes the routes of a session, then closes it, and `graceful-shutdown yes` only marks (§4.2, §4.3). Receiver: policy, `match community graceful-shutdown; set local-pref 0;` (§4.1). |
 | [8327](https://datatracker.ietf.org/doc/html/rfc8327) | Mitigating the Negative Impact of Maintenance through BGP Session Culling | BCP 214 | `n/a` | Operator practice. |
-| [8212](https://datatracker.ietf.org/doc/html/rfc8212) | Default External BGP (EBGP) Route Propagation Behavior without Policies | PS | `done` | By design: every neighbor must name an import and an export policy, and a policy that decides nothing rejects. Not in COMPLIANCE.md, and README and AGENTS.md §9 still call it later work. |
+| [8212](https://datatracker.ietf.org/doc/html/rfc8212) | Default External BGP (EBGP) Route Propagation Behavior without Policies | PS | `done` | By design: every neighbor must name an import and an export policy, and a policy that decides nothing rejects. |
 | [5668](https://datatracker.ietf.org/doc/html/rfc5668) | 4-Octet AS Specific BGP Extended Community | PS | `done` | `as4:` extended communities in policy and output. |
 | [5701](https://datatracker.ietf.org/doc/html/rfc5701) | IPv6 Address Specific BGP Extended Community Attribute | PS; updated by 7153, 7606 | `no` | Passed on as an unrecognised optional transitive attribute. |
 | [3107](https://datatracker.ietf.org/doc/html/rfc3107) | Carrying Label Information in BGP-4 | PS; obsoleted by 8277; updated by 6790 | `n/a` |  |
