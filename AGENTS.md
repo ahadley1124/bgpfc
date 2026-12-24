@@ -731,6 +731,9 @@ decisions after reviewing step 14, and the answers that followed.
     - BMP is complete: `bmp-station` blocks, with the views `pre-policy`,
       `post-policy`, `adj-rib-out` and `loc-rib`. No Route Mirroring, no
       Adj-RIB-Out before policy, and bgpfcd is always the side that connects.
+    - Neighbor templates are complete: `template` blocks, resolved in
+      `bgpfc-config` (`lower/template.rs`), so that nothing else knows of
+      them.
 
 **Out of scope until the maintainer says otherwise:** BGPsec (RFC 8205), the
 protected RTR transports (RFC 8210 §9; see §4), confederations, VPN

@@ -396,17 +396,17 @@ Config {
             maximum_prefix: [
                 (
                     AddressFamily {
-                        afi: Ipv6,
-                        safi: Unicast,
-                    },
-                    250000,
-                ),
-                (
-                    AddressFamily {
                         afi: Ipv4,
                         safi: Unicast,
                     },
                     1200000,
+                ),
+                (
+                    AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                    250000,
                 ),
             ],
             multihop: Some(

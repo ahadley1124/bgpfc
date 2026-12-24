@@ -544,6 +544,33 @@ mod tests {
     }
 
     #[test]
+    fn a_template_changes_the_neighbors_that_take_what_changed() {
+        let own = cfg(&BASE.replace(
+            "remote-as 65002;",
+            "remote-as 65002; hold-time 30; add-path receive ipv6-unicast yes; \
+             add-path receive ipv4-unicast yes; maximum-prefix ipv6-unicast 10; \
+             maximum-prefix ipv4-unicast 20;",
+        ));
+        let template = BASE.replace(
+            "neighbor 192.0.2.3 { remote-as 65002; import IN;",
+            "template T { hold-time 30; add-path receive ipv6-unicast yes; import IN;
+                          maximum-prefix ipv6-unicast 10; }
+             neighbor 192.0.2.3 { template T; remote-as 65002;
+                 add-path receive ipv4-unicast yes; maximum-prefix ipv4-unicast 20;",
+        );
+        let shared = cfg(&template);
+        // Where a statement stands is no change.
+        assert!(ConfigDiff::between(&own, &shared).is_empty());
+
+        let d = ConfigDiff::between(&shared, &cfg(&template.replace("time 30", "time 60")));
+        assert_eq!(d.reset, vec![addr("192.0.2.3")]);
+        assert_eq!(d.unchanged, vec![addr("192.0.2.2")]);
+        let d = ConfigDiff::between(&shared, &cfg(&template.replace("unicast 10", "unicast 11")));
+        assert_eq!(d.prefix_limit_changed, vec![addr("192.0.2.3")]);
+        assert_eq!(d.reset, Vec::<IpAddr>::new());
+    }
+
+    #[test]
     fn policy_and_prefix_list_edits_are_policy_changes() {
         let base = cfg(BASE);
         let a = &base;

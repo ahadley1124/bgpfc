@@ -1,0 +1,640 @@
+Config {
+    router_id: RouterId(
+        3221225985,
+    ),
+    local_as: Asn(
+        65000,
+    ),
+    cluster_id: None,
+    client_to_client: true,
+    multipath: Multipath {
+        external: 1,
+        internal: 1,
+        relax: false,
+    },
+    log_level: Info,
+    listen: [
+        [::]:179,
+    ],
+    fib: Fib {
+        mode: DryRun,
+        table: 254,
+        protocol: 186,
+    },
+    control: Control {
+        socket: None,
+        http: None,
+    },
+    rpki: Rpki {
+        mode: Disabled,
+        enforcement: DropInvalid,
+        startup: Accept,
+        aspa: Off,
+        caches: [],
+        sidecar: RpkiSidecar {
+            pos: None,
+            binary: "/usr/bin/routinator",
+            repository_dir: "/var/lib/bgpfc/rpki",
+            rtr_listen: 127.0.0.1:0,
+            rir_tals: true,
+            tals: [],
+            extra_tals_dir: None,
+            accept_arin_rpa: false,
+            refresh: 600s,
+            config_file: None,
+            global_args: [],
+            server_args: [],
+            restart_initial: 1s,
+            restart_cap: 300s,
+            stable_after: 300s,
+            stop_timeout: 10s,
+            failure_threshold: 5,
+        },
+        version: 1,
+        connect_timeout: 10s,
+        response_timeout: 60s,
+        reply_timeout: 1800s,
+        max_expire: 172800s,
+        max_vrps: 4000000,
+        backoff_min: 1s,
+        backoff_max: 600s,
+        tcp_keepalive: RpkiKeepalive {
+            idle: 60s,
+            interval: 10s,
+            count: 6,
+        },
+    },
+    mrt: Mrt {
+        table: None,
+        updates: None,
+    },
+    bmp_stations: [],
+    netns: None,
+    prefix_lists: [],
+    policies: [
+        Policy {
+            pos: Pos {
+                line: 5,
+                col: 1,
+            },
+            name: "A",
+            terms: [
+                Term {
+                    pos: Pos {
+                        line: 5,
+                        col: 12,
+                    },
+                    name: "t",
+                    matches: [],
+                    sets: [],
+                    action: Accept,
+                },
+            ],
+        },
+        Policy {
+            pos: Pos {
+                line: 6,
+                col: 1,
+            },
+            name: "B",
+            terms: [
+                Term {
+                    pos: Pos {
+                        line: 6,
+                        col: 12,
+                    },
+                    name: "t",
+                    matches: [],
+                    sets: [],
+                    action: Reject,
+                },
+            ],
+        },
+    ],
+    ao_chains: [
+        AoChain {
+            pos: Pos {
+                line: 63,
+                col: 1,
+            },
+            name: "chain",
+            keys: [
+                AoKey {
+                    send_id: 1,
+                    recv_id: 1,
+                    algorithm: HmacSha1,
+                    include_options: true,
+                    secret_file: "/etc/bgpfc/ao.key",
+                    hex: false,
+                },
+            ],
+        },
+    ],
+    neighbors: [
+        Neighbor {
+            pos: Pos {
+                line: 9,
+                col: 1,
+            },
+            addr: 192.0.2.2,
+            remote_as: Asn(
+                65001,
+            ),
+            description: Some(
+                "a transit",
+            ),
+            port: 179,
+            hold_time: HoldTime(
+                60,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Default,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "A",
+            export: "B",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: None,
+            extended_next_hop: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+            ],
+            restart_limit: Some(
+                10,
+            ),
+            maximum_prefix: [
+                (
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    1000000,
+                ),
+                (
+                    AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                    300000,
+                ),
+            ],
+            multihop: Some(
+                3,
+            ),
+            ttl_security: None,
+            local_address: None,
+            authentication: Some(
+                Md5 {
+                    file: "/etc/bgpfc/transit.key",
+                },
+            ),
+            bfd: Some(
+                Bfd {
+                    interval: 100,
+                    multiplier: 3,
+                    multihop: None,
+                    auth: None,
+                },
+            ),
+            add_path_receive: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+            ],
+            add_path_send: [
+                (
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    Best(
+                        2,
+                    ),
+                ),
+            ],
+            graceful_restart: Some(
+                GracefulRestart {
+                    restart_time: RestartTime(
+                        60,
+                    ),
+                    stale_time: 360s,
+                },
+            ),
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 100s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+        },
+        Neighbor {
+            pos: Pos {
+                line: 11,
+                col: 1,
+            },
+            addr: 192.0.2.3,
+            remote_as: Asn(
+                65002,
+            ),
+            description: Some(
+                "a transit",
+            ),
+            port: 179,
+            hold_time: HoldTime(
+                30,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Default,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "B",
+            export: "B",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: None,
+            extended_next_hop: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+            ],
+            restart_limit: Some(
+                10,
+            ),
+            maximum_prefix: [
+                (
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    10,
+                ),
+                (
+                    AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                    300000,
+                ),
+            ],
+            multihop: Some(
+                3,
+            ),
+            ttl_security: None,
+            local_address: None,
+            authentication: Some(
+                Md5 {
+                    file: "/etc/bgpfc/transit.key",
+                },
+            ),
+            bfd: None,
+            add_path_receive: [],
+            add_path_send: [
+                (
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    Best(
+                        2,
+                    ),
+                ),
+            ],
+            graceful_restart: Some(
+                GracefulRestart {
+                    restart_time: RestartTime(
+                        60,
+                    ),
+                    stale_time: 360s,
+                },
+            ),
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 100s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+        },
+        Neighbor {
+            pos: Pos {
+                line: 21,
+                col: 1,
+            },
+            addr: 192.0.2.4,
+            remote_as: Asn(
+                65003,
+            ),
+            description: Some(
+                "a transit",
+            ),
+            port: 179,
+            hold_time: HoldTime(
+                60,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Default,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "A",
+            export: "B",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: None,
+            extended_next_hop: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+            ],
+            restart_limit: Some(
+                10,
+            ),
+            maximum_prefix: [
+                (
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    1000000,
+                ),
+                (
+                    AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                    300000,
+                ),
+            ],
+            multihop: None,
+            ttl_security: Some(
+                2,
+            ),
+            local_address: None,
+            authentication: Some(
+                Ao {
+                    chain: "chain",
+                },
+            ),
+            bfd: Some(
+                Bfd {
+                    interval: 100,
+                    multiplier: 3,
+                    multihop: None,
+                    auth: None,
+                },
+            ),
+            add_path_receive: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+            ],
+            add_path_send: [
+                (
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    Best(
+                        2,
+                    ),
+                ),
+            ],
+            graceful_restart: Some(
+                GracefulRestart {
+                    restart_time: RestartTime(
+                        60,
+                    ),
+                    stale_time: 360s,
+                },
+            ),
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 100s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+        },
+        Neighbor {
+            pos: Pos {
+                line: 29,
+                col: 1,
+            },
+            addr: 192.0.2.5,
+            remote_as: Asn(
+                65004,
+            ),
+            description: Some(
+                "a transit",
+            ),
+            port: 179,
+            hold_time: HoldTime(
+                60,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Default,
+            families: [
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "A",
+            export: "B",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: None,
+            extended_next_hop: [],
+            restart_limit: Some(
+                10,
+            ),
+            maximum_prefix: [
+                (
+                    AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                    300000,
+                ),
+            ],
+            multihop: Some(
+                3,
+            ),
+            ttl_security: None,
+            local_address: None,
+            authentication: Some(
+                Md5 {
+                    file: "/etc/bgpfc/transit.key",
+                },
+            ),
+            bfd: Some(
+                Bfd {
+                    interval: 100,
+                    multiplier: 3,
+                    multihop: None,
+                    auth: None,
+                },
+            ),
+            add_path_receive: [],
+            add_path_send: [],
+            graceful_restart: None,
+            enhanced_refresh: None,
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+        },
+        Neighbor {
+            pos: Pos {
+                line: 37,
+                col: 1,
+            },
+            addr: 192.0.2.6,
+            remote_as: Asn(
+                65000,
+            ),
+            description: None,
+            port: 179,
+            hold_time: HoldTime(
+                90,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Default,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "A",
+            export: "A",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: None,
+            extended_next_hop: [],
+            restart_limit: Some(
+                10,
+            ),
+            maximum_prefix: [],
+            multihop: None,
+            ttl_security: None,
+            local_address: None,
+            authentication: None,
+            bfd: None,
+            add_path_receive: [],
+            add_path_send: [],
+            graceful_restart: None,
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: Yes,
+        },
+        Neighbor {
+            pos: Pos {
+                line: 38,
+                col: 1,
+            },
+            addr: 192.0.2.7,
+            remote_as: Asn(
+                65000,
+            ),
+            description: None,
+            port: 179,
+            hold_time: HoldTime(
+                90,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Default,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "A",
+            export: "A",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: None,
+            extended_next_hop: [],
+            restart_limit: Some(
+                10,
+            ),
+            maximum_prefix: [],
+            multihop: None,
+            ttl_security: None,
+            local_address: None,
+            authentication: None,
+            bfd: None,
+            add_path_receive: [],
+            add_path_send: [],
+            graceful_restart: None,
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+        },
+    ],
+    warnings: [],
+}

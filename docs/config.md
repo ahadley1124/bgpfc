@@ -167,11 +167,13 @@ ao-item      = "secret-file" path ";"                (* required *)
              | "recv-id" u8 ";"
              | "include-tcp-options" yes-no ";" ;    (* default yes *)
 
-neighbor     = "neighbor" ip "{" { neighbor-item } "}" ;
+template     = "template" name "{" { neighbor-item } "}" ;     (* see "Templates" *)
+neighbor     = "neighbor" ip "{" [ "template" name ";" ] { neighbor-item } "}" ;
+                                                     (* template: once, anywhere in the block *)
 neighbor-item
-             = "remote-as" asn ";"                   (* required *)
-             | "import" name ";"                     (* required *)
-             | "export" name ";"                     (* required *)
+             = "remote-as" asn ";"                   (* required, here or in the template *)
+             | "import" name ";"                     (* the same *)
+             | "export" name ";"                     (* the same *)
              | "description" string ";"
              | "port" u16 ";"                        (* default 179 *)
              | "hold-time" u16 ";"                   (* 0 or >= 3; default 90 *)
@@ -402,6 +404,44 @@ send 255. It goes with external and internal neighbors alike, and not with
 - What the kernel sends for itself, a reset for a connection it does not
   know or an ICMP error, has the system's TTL, not 255.
 - `show neighbor` says `ttl 255, ttl-security takes M or more`.
+
+**Templates.** Neighbors that have much in common can share it:
+
+```
+template transit {
+    import UPSTREAM-IN;
+    export UPSTREAM-OUT;
+    maximum-prefix ipv4-unicast 1200000;
+    graceful-restart yes;
+}
+neighbor 198.51.100.1 { template transit; remote-as 64511; }
+neighbor 203.0.113.1 {
+    template transit;
+    remote-as 64512;
+    maximum-prefix ipv4-unicast 1500000;
+}
+```
+
+A neighbor is what its own block says, and for what that leaves out, what
+its template says. The order of the statements does not matter, and nor
+does whether the template stands before or after the neighbor. `bfd { ...
+}` of the neighbor replaces the template's as a whole, `maximum-prefix`
+and `add-path` replace it for the family (and direction) they name,
+`password-file` and `tcp-ao` replace each other, and so do `multihop` and
+`ttl-security`. Of what the neighbor turns off, the template's fine tuning
+is ignored as well: its `restart-time` and `stale-time` with
+`graceful-restart no`, its `refresh-stale-time` with `enhanced-refresh no`,
+and what it says about a family that the neighbor's own `families` leaves
+out.
+
+A statement that has no value for "none", such as `maximum-prefix`, `role`,
+`password-file` or `local-address`, cannot be taken back: leave it out of
+the template. A template cannot use another one. An error in it is reported
+once, where it stands; what does not fit together is checked for each
+neighbor (see **Validation**). A reload compares the neighbors as they are
+with their templates, so a changed template acts on those for which it
+changes something, and moving a statement into a template on none.
+`show neighbor` does not name the template.
 
 **Signed sessions.** The kernel signs every segment of a session with a key
 both sides know, and drops what arrives unsigned or signed wrongly, so
