@@ -103,6 +103,21 @@ impl Prefix {
         }
     }
 
+    /// The prefix of `addr` alone.
+    #[must_use]
+    pub const fn host(addr: IpAddr) -> Prefix {
+        match addr {
+            IpAddr::V4(addr) => Prefix::V4 { addr, len: 32 },
+            IpAddr::V6(addr) => Prefix::V6 { addr, len: 128 },
+        }
+    }
+
+    /// Whether `addr` is one of its addresses.
+    #[must_use]
+    pub fn covers(&self, addr: IpAddr) -> bool {
+        Prefix::new(addr, self.prefix_len()) == Some(*self)
+    }
+
     /// The default route of this prefix's family.
     #[must_use]
     pub const fn default_route(afi: Afi) -> Option<Prefix> {

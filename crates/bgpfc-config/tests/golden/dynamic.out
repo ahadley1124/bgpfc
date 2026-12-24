@@ -1,0 +1,487 @@
+Config {
+    router_id: RouterId(
+        3221225985,
+    ),
+    local_as: Asn(
+        65000,
+    ),
+    cluster_id: None,
+    client_to_client: true,
+    multipath: Multipath {
+        external: 1,
+        internal: 1,
+        relax: false,
+    },
+    log_level: Info,
+    listen: [
+        [::]:179,
+    ],
+    fib: Fib {
+        mode: DryRun,
+        table: 254,
+        protocol: 186,
+    },
+    control: Control {
+        socket: None,
+        http: None,
+    },
+    rpki: Rpki {
+        mode: Disabled,
+        enforcement: DropInvalid,
+        startup: Accept,
+        aspa: Off,
+        caches: [],
+        sidecar: RpkiSidecar {
+            pos: None,
+            binary: "/usr/bin/routinator",
+            repository_dir: "/var/lib/bgpfc/rpki",
+            rtr_listen: 127.0.0.1:0,
+            rir_tals: true,
+            tals: [],
+            extra_tals_dir: None,
+            accept_arin_rpa: false,
+            refresh: 600s,
+            config_file: None,
+            global_args: [],
+            server_args: [],
+            restart_initial: 1s,
+            restart_cap: 300s,
+            stable_after: 300s,
+            stop_timeout: 10s,
+            failure_threshold: 5,
+        },
+        version: 1,
+        connect_timeout: 10s,
+        response_timeout: 60s,
+        reply_timeout: 1800s,
+        max_expire: 172800s,
+        max_vrps: 4000000,
+        backoff_min: 1s,
+        backoff_max: 600s,
+        tcp_keepalive: RpkiKeepalive {
+            idle: 60s,
+            interval: 10s,
+            count: 6,
+        },
+    },
+    mrt: Mrt {
+        table: None,
+        updates: None,
+    },
+    bmp_stations: [],
+    netns: None,
+    prefix_lists: [],
+    policies: [
+        Policy {
+            pos: Pos {
+                line: 5,
+                col: 1,
+            },
+            name: "A",
+            terms: [
+                Term {
+                    pos: Pos {
+                        line: 5,
+                        col: 12,
+                    },
+                    name: "t",
+                    matches: [],
+                    sets: [],
+                    action: Accept,
+                },
+            ],
+        },
+    ],
+    ao_chains: [],
+    neighbors: [
+        Neighbor {
+            pos: Pos {
+                line: 18,
+                col: 1,
+            },
+            addr: 2001:db8:1::1,
+            range: None,
+            remote_as: Asn(
+                65000,
+            ),
+            description: None,
+            port: 179,
+            hold_time: HoldTime(
+                90,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Default,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "A",
+            export: "A",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: None,
+            extended_next_hop: [],
+            restart_limit: Some(
+                10,
+            ),
+            maximum_prefix: [],
+            multihop: None,
+            ttl_security: None,
+            local_address: None,
+            authentication: Some(
+                Md5 {
+                    file: "/etc/bgpfc/other.key",
+                },
+            ),
+            bfd: None,
+            add_path_receive: [],
+            add_path_send: [],
+            graceful_restart: None,
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+        },
+    ],
+    dynamic: [
+        DynamicNeighbors {
+            prefix: 10.0.0.0/16,
+            limit: 500,
+            neighbor: Neighbor {
+                pos: Pos {
+                    line: 11,
+                    col: 1,
+                },
+                addr: 10.0.0.0,
+                range: Some(
+                    10.0.0.0/16,
+                ),
+                remote_as: Asn(
+                    65001,
+                ),
+                description: None,
+                port: 1179,
+                hold_time: HoldTime(
+                    9,
+                ),
+                keepalive_time: None,
+                connect_retry_time: 120s,
+                send_hold_time: Default,
+                families: [
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                ],
+                import: "A",
+                export: "A",
+                passive: true,
+                allow_as_set: false,
+                collision_detect_established: false,
+                advertisement_interval: None,
+                extended_next_hop: [],
+                restart_limit: Some(
+                    10,
+                ),
+                maximum_prefix: [],
+                multihop: None,
+                ttl_security: None,
+                local_address: None,
+                authentication: None,
+                bfd: None,
+                add_path_receive: [],
+                add_path_send: [],
+                graceful_restart: None,
+                enhanced_refresh: Some(
+                    EnhancedRefresh {
+                        stale_time: 360s,
+                    },
+                ),
+                role: None,
+                graceful_shutdown: Off,
+                client: No,
+            },
+        },
+        DynamicNeighbors {
+            prefix: 10.0.1.0/24,
+            limit: 100,
+            neighbor: Neighbor {
+                pos: Pos {
+                    line: 12,
+                    col: 1,
+                },
+                addr: 10.0.1.0,
+                range: Some(
+                    10.0.1.0/24,
+                ),
+                remote_as: Asn(
+                    65001,
+                ),
+                description: Some(
+                    "one rack",
+                ),
+                port: 1179,
+                hold_time: HoldTime(
+                    90,
+                ),
+                keepalive_time: None,
+                connect_retry_time: 120s,
+                send_hold_time: Default,
+                families: [
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                ],
+                import: "A",
+                export: "A",
+                passive: true,
+                allow_as_set: false,
+                collision_detect_established: false,
+                advertisement_interval: None,
+                extended_next_hop: [],
+                restart_limit: Some(
+                    10,
+                ),
+                maximum_prefix: [],
+                multihop: None,
+                ttl_security: None,
+                local_address: None,
+                authentication: None,
+                bfd: None,
+                add_path_receive: [],
+                add_path_send: [],
+                graceful_restart: None,
+                enhanced_refresh: Some(
+                    EnhancedRefresh {
+                        stale_time: 360s,
+                    },
+                ),
+                role: None,
+                graceful_shutdown: Off,
+                client: No,
+            },
+        },
+        DynamicNeighbors {
+            prefix: 2001:db8:1::/64,
+            limit: 100,
+            neighbor: Neighbor {
+                pos: Pos {
+                    line: 13,
+                    col: 1,
+                },
+                addr: 2001:db8:1::,
+                range: Some(
+                    2001:db8:1::/64,
+                ),
+                remote_as: Asn(
+                    65000,
+                ),
+                description: None,
+                port: 179,
+                hold_time: HoldTime(
+                    90,
+                ),
+                keepalive_time: None,
+                connect_retry_time: 120s,
+                send_hold_time: Default,
+                families: [
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                ],
+                import: "A",
+                export: "A",
+                passive: true,
+                allow_as_set: false,
+                collision_detect_established: false,
+                advertisement_interval: None,
+                extended_next_hop: [],
+                restart_limit: Some(
+                    10,
+                ),
+                maximum_prefix: [],
+                multihop: None,
+                ttl_security: None,
+                local_address: None,
+                authentication: Some(
+                    Md5 {
+                        file: "/etc/bgpfc/rack.key",
+                    },
+                ),
+                bfd: None,
+                add_path_receive: [],
+                add_path_send: [],
+                graceful_restart: None,
+                enhanced_refresh: Some(
+                    EnhancedRefresh {
+                        stale_time: 360s,
+                    },
+                ),
+                role: None,
+                graceful_shutdown: Off,
+                client: Yes,
+            },
+        },
+        DynamicNeighbors {
+            prefix: 192.0.2.0/31,
+            limit: 100,
+            neighbor: Neighbor {
+                pos: Pos {
+                    line: 23,
+                    col: 1,
+                },
+                addr: 192.0.2.0,
+                range: Some(
+                    192.0.2.0/31,
+                ),
+                remote_as: Asn(
+                    65001,
+                ),
+                description: None,
+                port: 179,
+                hold_time: HoldTime(
+                    90,
+                ),
+                keepalive_time: None,
+                connect_retry_time: 120s,
+                send_hold_time: Default,
+                families: [
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                ],
+                import: "A",
+                export: "A",
+                passive: true,
+                allow_as_set: false,
+                collision_detect_established: false,
+                advertisement_interval: None,
+                extended_next_hop: [],
+                restart_limit: Some(
+                    10,
+                ),
+                maximum_prefix: [],
+                multihop: None,
+                ttl_security: None,
+                local_address: Some(
+                    192.0.2.0,
+                ),
+                authentication: None,
+                bfd: None,
+                add_path_receive: [],
+                add_path_send: [],
+                graceful_restart: None,
+                enhanced_refresh: Some(
+                    EnhancedRefresh {
+                        stale_time: 360s,
+                    },
+                ),
+                role: None,
+                graceful_shutdown: Off,
+                client: No,
+            },
+        },
+        DynamicNeighbors {
+            prefix: 0.0.0.0/0,
+            limit: 100,
+            neighbor: Neighbor {
+                pos: Pos {
+                    line: 28,
+                    col: 1,
+                },
+                addr: 0.0.0.0,
+                range: Some(
+                    0.0.0.0/0,
+                ),
+                remote_as: Asn(
+                    65001,
+                ),
+                description: None,
+                port: 1179,
+                hold_time: HoldTime(
+                    90,
+                ),
+                keepalive_time: None,
+                connect_retry_time: 120s,
+                send_hold_time: Default,
+                families: [
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                ],
+                import: "A",
+                export: "A",
+                passive: true,
+                allow_as_set: false,
+                collision_detect_established: false,
+                advertisement_interval: None,
+                extended_next_hop: [],
+                restart_limit: Some(
+                    10,
+                ),
+                maximum_prefix: [],
+                multihop: None,
+                ttl_security: None,
+                local_address: None,
+                authentication: None,
+                bfd: None,
+                add_path_receive: [],
+                add_path_send: [],
+                graceful_restart: None,
+                enhanced_refresh: Some(
+                    EnhancedRefresh {
+                        stale_time: 360s,
+                    },
+                ),
+                role: None,
+                graceful_shutdown: Off,
+                client: No,
+            },
+        },
+    ],
+    warnings: [
+        ConfigError {
+            pos: Pos {
+                line: 28,
+                col: 1,
+            },
+            message: "dynamic-neighbors 0.0.0.0/0 takes a session from any address, unsigned",
+        },
+    ],
+}

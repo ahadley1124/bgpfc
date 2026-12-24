@@ -1,0 +1,63 @@
+dynamic-validation.conf:3:12: term `t` of policy `A` sets the validation state, which only an import policy can do; `A` is the export policy of dynamic-neighbors 10.0.0.0/16
+  policy A { term t { set rpki valid; action accept; } }
+             ^
+dynamic-validation.conf:4:1: dynamic-neighbors 10.0.0.0/16 exports undefined policy `B`
+  dynamic-neighbors 10.0.0.0/16 { remote-as 65000; import A; export B; role peer; }
+  ^
+dynamic-validation.conf:4:1: dynamic-neighbors 10.0.0.0/16: role peer needs an external session, but remote-as 65000 is our own AS (RFC 9234 §4)
+  dynamic-neighbors 10.0.0.0/16 { remote-as 65000; import A; export B; role peer; }
+  ^
+dynamic-validation.conf:5:1: dynamic-neighbors 10.0.0.0/16: keepalive-time 5s must be below hold-time 3s
+  dynamic-neighbors 10.0.0.0/16 { remote-as 65001; import A; export A; hold-time 3; keepalive-time 5; }
+  ^
+dynamic-validation.conf:5:1: dynamic-neighbors 10.0.0.0/16 is defined twice
+  dynamic-neighbors 10.0.0.0/16 { remote-as 65001; import A; export A; hold-time 3; keepalive-time 5; }
+  ^
+dynamic-validation.conf:6:1: dynamic-neighbors 10.1.0.0/32 exports undefined policy `B`
+  dynamic-neighbors 10.1.0.0/32 { remote-as 65001; import A; export B; }
+  ^
+dynamic-validation.conf:6:1: dynamic-neighbors 10.1.0.0/32 is one address: write a `neighbor`
+  dynamic-neighbors 10.1.0.0/32 { remote-as 65001; import A; export B; }
+  ^
+dynamic-validation.conf:7:1: dynamic-neighbors 224.0.0.0/8 exports undefined policy `B`
+  dynamic-neighbors 224.0.0.0/8 { remote-as 65001; import A; export B; }
+  ^
+dynamic-validation.conf:7:1: dynamic-neighbors 224.0.0.0/8 has multicast addresses; a session needs unicast ones
+  dynamic-neighbors 224.0.0.0/8 { remote-as 65001; import A; export B; }
+  ^
+dynamic-validation.conf:8:1: dynamic-neighbors fe80::/64 exports undefined policy `B`
+  dynamic-neighbors fe80::/64 { remote-as 65001; import A; export B; }
+  ^
+dynamic-validation.conf:8:1: dynamic-neighbors fe80::/64 is link-local, which needs an interface bgpfcd cannot be given
+  dynamic-neighbors fe80::/64 { remote-as 65001; import A; export B; }
+  ^
+dynamic-validation.conf:9:1: dynamic-neighbors 10.2.0.0/16 exports undefined policy `B`
+  dynamic-neighbors 10.2.0.0/16 { remote-as 65001; import A; export B; tcp-ao c; }
+  ^
+dynamic-validation.conf:9:1: dynamic-neighbors 10.2.0.0/16 cannot have `tcp-ao`; a range is signed with `password-file`
+  dynamic-neighbors 10.2.0.0/16 { remote-as 65001; import A; export B; tcp-ao c; }
+  ^
+dynamic-validation.conf:10:1: dynamic-neighbors 10.3.0.0/16 exports undefined policy `B`
+  dynamic-neighbors 10.3.0.0/16 { remote-as 65001; import A; export B; password-file /k; }
+  ^
+dynamic-validation.conf:11:1: dynamic-neighbors 10.3.1.0/24 exports undefined policy `B`
+  dynamic-neighbors 10.3.1.0/24 { remote-as 65001; import A; export B; }
+  ^
+dynamic-validation.conf:11:1: dynamic-neighbors 10.3.1.0/24 needs a `password-file`, as it is in the range of dynamic-neighbors 10.3.0.0/16, which has one
+  dynamic-neighbors 10.3.1.0/24 { remote-as 65001; import A; export B; }
+  ^
+dynamic-validation.conf:12:1: neighbor 10.3.0.1 exports undefined policy `B`
+  neighbor 10.3.0.1 { remote-as 65001; import A; export B; }
+  ^
+dynamic-validation.conf:12:1: neighbor 10.3.0.1 needs a `password-file`, as it is in the range of dynamic-neighbors 10.3.0.0/16, which has one
+  neighbor 10.3.0.1 { remote-as 65001; import A; export B; }
+  ^
+dynamic-validation.conf:13:1: neighbor 10.3.0.2 exports undefined policy `B`
+  neighbor 10.3.0.2 { remote-as 65001; import A; export B; password-file /l; }
+  ^
+dynamic-validation.conf:14:1: dynamic-neighbors 10.4.0.0/16 exports undefined policy `B`
+  dynamic-neighbors 10.4.0.0/16 { remote-as 65001; import A; export B; local-address 2001:db8::1; }
+  ^
+dynamic-validation.conf:14:1: dynamic-neighbors 10.4.0.0/16: local-address 2001:db8::1 is IPv6, the neighbor IPv4
+  dynamic-neighbors 10.4.0.0/16 { remote-as 65001; import A; export B; local-address 2001:db8::1; }
+  ^

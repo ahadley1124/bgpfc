@@ -20,7 +20,7 @@ use std::net::IpAddr;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 
-use bgpfc_config::ast::{Action, CommunityOp, Config, Match, SetAction};
+use bgpfc_config::ast::{Action, CommunityOp, Config, Match, Neighbor, SetAction};
 use bgpfc_config::error::Pos;
 use bgpfc_rib::{Imported, PathAttrs, PeerInfo, Policies, RovState, Verdict};
 use bgpfc_wire::attribute::Origin;
@@ -383,6 +383,9 @@ pub struct Engine {
     /// (`None`: no such policy, which rejects), in the order of the
     /// addresses.
     neighbors: Vec<(IpAddr, NeighborPolicies)>,
+    /// Those of the neighbors of each `dynamic-neighbors` range, the longest
+    /// prefix first.
+    dynamic: Vec<(Prefix, NeighborPolicies)>,
     /// Where in `neighbors` the one looked up last is. The RIB asks about
     /// the routes of one UPDATE, one peer, in a row; this spares searching
     /// for its address for each. A wrong guess costs only the search.
@@ -399,18 +402,20 @@ impl Engine {
     /// As [`PolicySet::compile`].
     pub fn new(cfg: &Config) -> Result<Engine, Vec<PolicyError>> {
         let set = PolicySet::compile(cfg)?;
-        let mut neighbors: Vec<_> = cfg
-            .neighbors
-            .iter()
-            .map(|n| {
-                let index = |name: &str| set.names.get(name).copied();
-                (n.addr, (index(&n.import), index(&n.export)))
-            })
-            .collect();
+        let index = |name: &str| set.names.get(name).copied();
+        let of = |n: &Neighbor| (index(&n.import), index(&n.export));
+        // Those that are there now go by their range, like those to come.
+        let own = cfg.neighbors.iter().filter(|n| n.range.is_none());
+        let mut neighbors: Vec<_> = own.map(|n| (n.addr, of(n))).collect();
         neighbors.sort_unstable_by_key(|n| n.0);
+        let mut dynamic: Vec<_> = (cfg.dynamic.iter())
+            .map(|d| (d.prefix, of(&d.neighbor)))
+            .collect();
+        dynamic.sort_unstable_by_key(|d| std::cmp::Reverse(d.0.prefix_len()));
         Ok(Engine {
             set,
             neighbors,
+            dynamic,
             last: AtomicUsize::new(0),
         })
     }
@@ -428,10 +433,10 @@ impl Engine {
         {
             return Some(*p);
         }
-        let at = self
-            .neighbors
-            .binary_search_by_key(&peer.addr, |n| n.0)
-            .ok()?;
+        let Ok(at) = (self.neighbors).binary_search_by_key(&peer.addr, |n| n.0) else {
+            let range = self.dynamic.iter().find(|(p, _)| p.covers(peer.addr));
+            return range.map(|(_, p)| *p);
+        };
         self.last.store(at, Relaxed);
         self.neighbors.get(at).map(|n| n.1)
     }

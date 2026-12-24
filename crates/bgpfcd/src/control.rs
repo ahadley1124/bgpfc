@@ -78,6 +78,9 @@ pub(crate) enum CoordMsg {
     Reload(SyncSender<Result<String, String>>),
     /// `graceful-shutdown`; the reply says what was done, or why nothing.
     GracefulShutdown(Order, SyncSender<Result<String, String>>),
+    /// A connection from an address no peer thread is for, in the range of
+    /// a `dynamic-neighbors`.
+    Incoming(TcpStream, IpAddr),
     /// Report the `rpki` block and its RTR client.
     Rpki(SyncSender<RpkiReport>),
 }
@@ -1474,7 +1477,8 @@ fn peer_reports(ctx: &Ctx, only: Option<IpAddr>) -> Result<Vec<PeerReport>, Stri
         if h.tx.try_send(PeerInput::Report(tx)).is_err() {
             continue;
         }
-        if let Ok(r) = rx.recv_timeout(QUERY_TIMEOUT) {
+        if let Ok(mut r) = rx.recv_timeout(QUERY_TIMEOUT) {
+            r.range = h.range;
             reports.push(r);
         }
     }
@@ -1767,6 +1771,7 @@ fn write_neighbor(
         .field_opt("local_address", r.local_addr)
         .field_opt_num("ttl", r.ttl.map(NonZeroU8::get))
         .field_opt_num("min_ttl", r.min_ttl.map(NonZeroU8::get))
+        .field_opt("dynamic", r.range)
         .field_opt("route_reflector", r.reflector.map(reflector_text));
     write_auth(j, r.auth.as_ref());
     write_bfd(j, r.bfd.as_ref());
@@ -2196,6 +2201,7 @@ fn render_neighbor(
         ),
         ttl_line(r),
     ];
+    lines.extend(r.range.map(|range| format!("  dynamic, from {range}")));
     lines.extend(
         r.reflector
             .map(|r| format!("  route-reflector {}", reflector_text(r))),
@@ -3216,6 +3222,7 @@ mod tests {
             restart_limit_reached: false,
             restart_time: None,
             reflector: None,
+            range: None,
         };
         let r = render_neighbor(&report, &[], &RestartReport::default());
         assert!(
@@ -3447,6 +3454,7 @@ mod tests {
             restart_limit_reached: false,
             restart_time: None,
             reflector: None,
+            range: None,
         };
         let r = render_neighbor(&report, &[(info, stats)], &RestartReport::default());
         // RFC 4271 §6.7: what the limit counts, next to the limit, with
@@ -3678,6 +3686,7 @@ mod tests {
             restart_limit_reached: false,
             restart_time: None,
             reflector: None,
+            range: None,
         };
         let r = render_neighbor(&report, &[], &RestartReport::default());
         assert!(
@@ -3697,7 +3706,7 @@ mod tests {
         );
         assert!(
             r.json.contains(
-                r#""local_address":null,"ttl":null,"min_ttl":null,"route_reflector":null,"authentication":null,"bfd":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":null,"last_error_seconds_ago":null"#
+                r#""local_address":null,"ttl":null,"min_ttl":null,"dynamic":null,"route_reflector":null,"authentication":null,"bfd":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":null,"last_error_seconds_ago":null"#
             ),
             "{}",
             r.json
@@ -3721,7 +3730,7 @@ mod tests {
         );
         assert!(
             r.json.contains(
-                r#""local_address":"10.255.7.2","ttl":1,"min_ttl":null,"route_reflector":null,"authentication":null,"bfd":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":"No route to host (os error 113)","last_error_seconds_ago":12"#
+                r#""local_address":"10.255.7.2","ttl":1,"min_ttl":null,"dynamic":null,"route_reflector":null,"authentication":null,"bfd":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":"No route to host (os error 113)","last_error_seconds_ago":12"#
             ),
             "{}",
             r.json
@@ -3757,6 +3766,7 @@ mod tests {
             restart_limit_reached: false,
             restart_time: None,
             reflector: None,
+            range: None,
         };
         let r = render_neighbor(&report, &[], &RestartReport::default());
         assert!(!r.lines.iter().any(|l| l.contains("restart limit")));
@@ -3804,6 +3814,7 @@ mod tests {
             restart_limit_reached: false,
             restart_time: None,
             reflector: None,
+            range: None,
         };
         let r = render_neighbors(&[report], &[], &RestartReport::default());
         assert_eq!(
@@ -4395,6 +4406,7 @@ mod tests {
             restart_limit_reached: false,
             restart_time: None,
             reflector: None,
+            range: None,
             ttl: None,
             min_ttl: None,
             auth: None,
@@ -4553,6 +4565,7 @@ mod tests {
             last_error: None,
             restart_time: None,
             reflector: None,
+            range: None,
         };
         // RFC 9234 §4.1: our Role and the one the neighbor sent.
         let r = render_neighbor(&report, &[], &RestartReport::default());
@@ -4642,6 +4655,7 @@ mod tests {
             restart_limit_reached: false,
             restart_time: Some(RestartTime::new(120).unwrap()),
             reflector: None,
+            range: None,
             ttl: None,
             min_ttl: None,
             auth: None,
@@ -4709,6 +4723,7 @@ mod tests {
             restart_limit_reached: false,
             restart_time: Some(RestartTime::new(120).unwrap()),
             reflector: None,
+            range: None,
             ttl: None,
             min_ttl: None,
             auth: None,
@@ -5074,6 +5089,7 @@ mod tests {
             restart_limit_reached: false,
             restart_time: None,
             reflector: None,
+            range: None,
         };
         let all = [(info, stats)];
         let r = render_neighbors(

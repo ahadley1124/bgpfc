@@ -109,7 +109,7 @@ Example objects:
  "rpki":{"mode":"sidecar","validation":"active"},"alarms":["rpki-sidecar-failed"]}
 
 [{"address":"198.51.100.1","remote_as":64511,"state":"Established","since_seconds":120,
-  "local_address":"198.51.100.2","ttl":1,"min_ttl":null,"route_reflector":null,
+  "local_address":"198.51.100.2","ttl":1,"min_ttl":null,"dynamic":null,"route_reflector":null,
   "authentication":{"type":"tcp-ao","chain":"CORE","send_id":1,"asked_recv_id":1,
                     "segments_good":412,"segments_bad":0},
   "bfd":{"multihop":false,"authenticated":false,"state":"Up","since_seconds":119,
@@ -738,6 +738,10 @@ neighbor's own identifier where a route from an internal neighbor came
 without one. The cluster of this router, which a reflected route is sent
 with, is not shown. A route ignored because it has been here before (§8) is
 not in the RIB and in no list.
+
+A neighbor's `dynamic` member (`dynamic, from PREFIX` in `show neighbor`) is
+the range of the `dynamic-neighbors` block it comes from (`docs/config.md`,
+"Dynamic neighbors"), or `null` (no line) for one with a `neighbor` block.
 
 A neighbor's `route_reflector` member (`route-reflector client` or
 `route-reflector non-client` in `show neighbor`) is what the neighbor is to

@@ -196,6 +196,12 @@ impl Drains {
         }
     }
 
+    /// Whether `addr` is being shut down, or was, by order: which only an
+    /// order ends.
+    pub(crate) fn is_ordered(&self, addr: IpAddr) -> bool {
+        self.ordered.contains_key(&addr)
+    }
+
     /// The Shutdown Communication the session with `addr` closes with.
     pub(crate) fn message(&self, addr: IpAddr) -> Option<String> {
         self.ordered.get(&addr).and_then(|o| o.message.clone())

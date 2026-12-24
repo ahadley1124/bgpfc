@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Asn;
 
 use crate::ast::{Authentication, Config, Match, Neighbor, SendHoldTime, SetAction};
@@ -51,7 +52,7 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
     // attribute carries it to the neighbor. In an export policy `set rpki`
     // would do nothing, so say so rather than let it mislead.
     for policy in &cfg.policies {
-        let Some(n) = cfg.neighbors.iter().find(|n| n.export == policy.name) else {
+        let Some(n) = cfg.neighbor_blocks().find(|n| n.export == policy.name) else {
             continue;
         };
         for term in &policy.terms {
@@ -60,8 +61,11 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
                     term.pos,
                     format!(
                         "term `{}` of policy `{}` sets the validation state, which only an \
-                         import policy can do; `{}` is the export policy of neighbor {}",
-                        term.name, policy.name, policy.name, n.addr
+                         import policy can do; `{}` is the export policy of {}",
+                        term.name,
+                        policy.name,
+                        policy.name,
+                        n.label()
                     ),
                 );
             }
@@ -79,28 +83,29 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
     }
 
     let mut seen = HashSet::new();
-    for n in &cfg.neighbors {
+    for n in cfg.neighbor_blocks() {
         if let Some(Authentication::Ao { chain }) = &n.authentication
             && !chains.contains(chain)
         {
             err(
                 n.pos,
-                format!("neighbor {} uses undefined tcp-ao `{chain}`", n.addr),
+                format!("{} uses undefined tcp-ao `{chain}`", n.label()),
             );
         }
-        if !seen.insert(n.addr) {
+        if n.range.is_none() && !seen.insert(n.addr) {
             err(n.pos, format!("neighbor {} is defined twice", n.addr));
         }
         for (what, name) in [("import", &n.import), ("export", &n.export)] {
             if cfg.policy(name).is_none() {
                 err(
                     n.pos,
-                    format!("neighbor {} {what}s undefined policy `{name}`", n.addr),
+                    format!("{} {what}s undefined policy `{name}`", n.label()),
                 );
             }
         }
         neighbor(n, cfg.local_as, &mut err);
     }
+    dynamic(cfg, &mut err);
 
     errors
 }
@@ -129,6 +134,17 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<ConfigError> {
             ),
         ));
     }
+    for d in &cfg.dynamic {
+        if d.prefix.prefix_len() == 0 && d.neighbor.authentication.is_none() {
+            warnings.push(ConfigError::new(
+                d.neighbor.pos,
+                format!(
+                    "dynamic-neighbors {} takes a session from any address, unsigned",
+                    d.prefix
+                ),
+            ));
+        }
+    }
     warnings
 }
 
@@ -144,8 +160,10 @@ fn external_only(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String))
         err(
             n.pos,
             format!(
-                "neighbor {}: role {} needs an external session, but remote-as {} is our own AS (RFC 9234 §4)",
-                n.addr, local.role, n.remote_as.0
+                "{}: role {} needs an external session, but remote-as {} is our own AS (RFC 9234 §4)",
+                n.label(),
+                local.role,
+                n.remote_as.0
             ),
         );
     }
@@ -154,9 +172,10 @@ fn external_only(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String))
         err(
             n.pos,
             format!(
-                "neighbor {}: `graceful-shutdown yes` needs an external session, but remote-as {} \
+                "{}: `graceful-shutdown yes` needs an external session, but remote-as {} \
                  is our own AS (RFC 8326 §4)",
-                n.addr, n.remote_as.0
+                n.label(),
+                n.remote_as.0
             ),
         );
     }
@@ -169,8 +188,9 @@ fn internal_only(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String))
         err(
             n.pos,
             format!(
-                "neighbor {}: `route-reflector-client yes` needs an internal session, but remote-as {} is not our own AS (RFC 4456 §6)",
-                n.addr, n.remote_as.0
+                "{}: `route-reflector-client yes` needs an internal session, but remote-as {} is not our own AS (RFC 4456 §6)",
+                n.label(),
+                n.remote_as.0
             ),
         );
     }
@@ -178,8 +198,10 @@ fn internal_only(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String))
 
 /// The checks of one neighbor's own statements against each other.
 fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
-    if let Some(problem) = neighbor_address_problem(n.addr) {
-        err(n.pos, format!("neighbor {} {problem}", n.addr));
+    if n.range.is_none()
+        && let Some(problem) = neighbor_address_problem(n.addr)
+    {
+        err(n.pos, format!("{} {problem}", n.label()));
     }
     let hold = Duration::from_secs(u64::from(n.hold_time.secs()));
     // RFC 4271 §10: a KeepaliveTime of at least the Hold Time would
@@ -191,8 +213,8 @@ fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
         err(
             n.pos,
             format!(
-                "neighbor {}: keepalive-time {}s must be below hold-time {}s",
-                n.addr,
+                "{}: keepalive-time {}s must be below hold-time {}s",
+                n.label(),
                 k.as_secs(),
                 hold.as_secs()
             ),
@@ -205,8 +227,8 @@ fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
         err(
             n.pos,
             format!(
-                "neighbor {}: send-hold-time {s}s must exceed hold-time {}s (RFC 9687 §4.4)",
-                n.addr,
+                "{}: send-hold-time {s}s must exceed hold-time {}s (RFC 9687 §4.4)",
+                n.label(),
                 hold.as_secs()
             ),
         );
@@ -219,8 +241,8 @@ fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
             err(
                 n.pos,
                 format!(
-                    "neighbor {}: extended-next-hop needs the {family} family (RFC 8950 §4)",
-                    n.addr
+                    "{}: extended-next-hop needs the {family} family (RFC 8950 §4)",
+                    n.label()
                 ),
             );
         }
@@ -239,8 +261,8 @@ fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
             err(
                 n.pos,
                 format!(
-                    "neighbor {}: add-path {what} for {family}, which is not in its families",
-                    n.addr
+                    "{}: add-path {what} for {family}, which is not in its families",
+                    n.label()
                 ),
             );
         }
@@ -252,8 +274,8 @@ fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
             err(
                 n.pos,
                 format!(
-                    "neighbor {}: maximum-prefix for {family}, which is not in its families",
-                    n.addr
+                    "{}: maximum-prefix for {family}, which is not in its families",
+                    n.label()
                 ),
             );
         }
@@ -266,22 +288,69 @@ fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
         err(
             n.pos,
             format!(
-                "neighbor {}: `ttl-security` and `multihop` exclude each other; for a neighbor N \
+                "{}: `ttl-security` and `multihop` exclude each other; for a neighbor N \
                  hops away write `ttl-security N`",
-                n.addr
+                n.label()
             ),
         );
     }
     if let Some(local) = n.local_address
+        // The address of a range is that of no neighbor.
+        && (n.range.is_none() || local != n.addr)
         && let Some(problem) = local_address_problem(n.addr, local)
     {
-        err(n.pos, format!("neighbor {}: {problem}", n.addr));
+        err(n.pos, format!("{}: {problem}", n.label()));
+    }
+}
+
+/// The checks of the `dynamic-neighbors` blocks against each other and the
+/// neighbors.
+fn dynamic(cfg: &Config, err: &mut impl FnMut(Pos, String)) {
+    for (i, d) in cfg.dynamic.iter().enumerate() {
+        let (pos, range) = (d.neighbor.pos, d.prefix);
+        let mut problem = |what: &str| err(pos, format!("dynamic-neighbors {range} {what}"));
+        if cfg.dynamic[..i].iter().any(|e| e.prefix == range) {
+            problem("is defined twice");
+        }
+        if range == Prefix::host(range.addr()) {
+            problem("is one address: write a `neighbor`");
+        } else if range.addr().is_multicast() {
+            problem("has multicast addresses; a session needs unicast ones");
+        } else if matches!(range.addr(), IpAddr::V6(a) if a.is_unicast_link_local()) {
+            problem("is link-local, which needs an interface bgpfcd cannot be given");
+        }
+        match &d.neighbor.authentication {
+            None => {}
+            Some(Authentication::Ao { .. }) => {
+                problem("cannot have `tcp-ao`; a range is signed with `password-file`");
+            }
+            // The kernel holds every address in the range to its key, but
+            // for those that have an MD5 key of their own.
+            Some(Authentication::Md5 { .. }) => {
+                for n in cfg.neighbor_blocks() {
+                    let inside = match n.range {
+                        None => range.covers(n.addr),
+                        Some(r) => range.covers(r.addr()) && r.prefix_len() > range.prefix_len(),
+                    };
+                    if inside && !matches!(n.authentication, Some(Authentication::Md5 { .. })) {
+                        err(
+                            n.pos,
+                            format!(
+                                "{} needs a `password-file`, as it is in the range of \
+                                 dynamic-neighbors {range}, which has one",
+                                n.label()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
 /// Why no session can come up with a neighbor at `addr`, if none can: a
 /// session is a TCP connection (RFC 4271 §8.2.1) to one host.
-fn neighbor_address_problem(addr: IpAddr) -> Option<&'static str> {
+pub(crate) fn neighbor_address_problem(addr: IpAddr) -> Option<&'static str> {
     match addr {
         _ if addr.is_unspecified() => Some("is the unspecified address, which is no host's"),
         _ if addr.is_multicast() => Some("is a multicast address; a session needs a unicast one"),

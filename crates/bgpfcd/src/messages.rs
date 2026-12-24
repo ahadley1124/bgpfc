@@ -139,6 +139,9 @@ pub(crate) struct PeerReport {
     pub(crate) addr: IpAddr,
     /// Configured remote AS.
     pub(crate) remote_as: bgpfc_wire::types::Asn,
+    /// The prefix of its `dynamic-neighbors`, if it comes from one: what the
+    /// peer table says, as a reload may move it.
+    pub(crate) range: Option<Prefix>,
     /// FSM state.
     pub(crate) state: bgpfc_fsm::State,
     /// How long the state has been held.

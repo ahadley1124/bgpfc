@@ -9,13 +9,14 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::net::{IpAddr, TcpStream};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use bgpfc_config::Config;
 use bgpfc_config::ast::{AoAlgorithm, Authentication};
 use bgpfc_sys::{AoKey, AoState, Secret, TcpAuth};
+use bgpfc_wire::prefix::Prefix;
 
 /// `<asm-generic/errno.h>`: `ENOPROTOOPT`, a socket option the kernel does
 /// not have.
@@ -30,8 +31,9 @@ pub(crate) struct PeerAuth {
     pub(crate) keys: TcpAuth,
 }
 
-/// The neighbors whose sessions are signed.
-pub(crate) type Auths = HashMap<IpAddr, PeerAuth>;
+/// How the sessions are signed that are, by the addresses each `neighbor`
+/// or `dynamic-neighbors` is for (`Neighbor::scope`).
+pub(crate) type Auths = HashMap<Prefix, PeerAuth>;
 
 /// What a reload has to do for a neighbor whose sessions were signed as one
 /// [`PeerAuth`] says and are to be as another.
@@ -53,7 +55,11 @@ pub(crate) enum Change {
 pub(crate) fn load(config: &Config) -> Result<Auths, String> {
     let mut read = Files::default();
     let mut out = Auths::new();
-    for n in &config.neighbors {
+    for n in config.neighbor_blocks() {
+        // Those of one range share its key.
+        if out.contains_key(&n.scope()) {
+            continue;
+        }
         let auth = match &n.authentication {
             None => continue,
             Some(Authentication::Md5 { file }) => PeerAuth {
@@ -86,22 +92,27 @@ pub(crate) fn load(config: &Config) -> Result<Auths, String> {
                 }
             }
         };
-        bgpfc_sys::check_auth(n.addr, &auth.keys).map_err(|e| refused(n.addr, &auth, &e))?;
-        out.insert(n.addr, auth);
+        bgpfc_sys::check_auth(n.addr, &auth.keys).map_err(|e| refused(n.scope(), &auth, &e))?;
+        out.insert(n.scope(), auth);
     }
     Ok(out)
 }
 
 /// Why the kernel did not take a neighbor's keys.
-fn refused(peer: IpAddr, auth: &PeerAuth, e: &std::io::Error) -> String {
+fn refused(peer: Prefix, auth: &PeerAuth, e: &std::io::Error) -> String {
+    let who = if peer == Prefix::host(peer.addr()) {
+        format!("neighbor {}", peer.addr())
+    } else {
+        format!("dynamic-neighbors {peer}")
+    };
     match (e.raw_os_error(), &auth.keys) {
-        (Some(ENOPROTOOPT), TcpAuth::Md5(_)) => format!(
-            "neighbor {peer}: `password-file` needs a kernel with TCP MD5 (CONFIG_TCP_MD5SIG)"
-        ),
-        (Some(ENOPROTOOPT), TcpAuth::Ao(_)) => {
-            format!("neighbor {peer}: `tcp-ao` needs Linux 6.7 or later with CONFIG_TCP_AO")
+        (Some(ENOPROTOOPT), TcpAuth::Md5(_)) => {
+            format!("{who}: `password-file` needs a kernel with TCP MD5 (CONFIG_TCP_MD5SIG)")
         }
-        _ => format!("neighbor {peer}: the kernel does not take its key: {e}"),
+        (Some(ENOPROTOOPT), TcpAuth::Ao(_)) => {
+            format!("{who}: `tcp-ao` needs Linux 6.7 or later with CONFIG_TCP_AO")
+        }
+        _ => format!("{who}: the kernel does not take its key: {e}"),
     }
 }
 
@@ -359,7 +370,7 @@ pub(crate) mod tests {
         let auths = load(&config(&file)).unwrap();
         assert_eq!(
             auths,
-            Auths::from([("192.0.2.2".parse().unwrap(), md5("s3cret"))])
+            Auths::from([("192.0.2.2/32".parse().unwrap(), md5("s3cret"))])
         );
         assert!(!format!("{auths:?}").contains("s3cret"));
         let missing = dir.join("none");
@@ -373,7 +384,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_kernel_without_the_option_is_named() {
-        let peer = "192.0.2.2".parse().unwrap();
+        let peer = "192.0.2.2/32".parse().unwrap();
         let none = std::io::Error::from_raw_os_error(ENOPROTOOPT);
         assert_eq!(
             refused(peer, &md5("x"), &none),
@@ -382,6 +393,10 @@ pub(crate) mod tests {
         assert_eq!(
             refused(peer, &ao("A", &[(1, 1, "x")]), &none),
             "neighbor 192.0.2.2: `tcp-ao` needs Linux 6.7 or later with CONFIG_TCP_AO"
+        );
+        assert!(
+            refused("10.0.0.0/8".parse().unwrap(), &md5("x"), &none)
+                .starts_with("dynamic-neighbors 10.0.0.0/8: `password-file`")
         );
     }
 }

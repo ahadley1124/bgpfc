@@ -187,6 +187,7 @@ Config {
                 col: 1,
             },
             addr: 198.51.100.1,
+            range: None,
             remote_as: Asn(
                 64511,
             ),
@@ -239,5 +240,6 @@ Config {
             client: No,
         },
     ],
+    dynamic: [],
     warnings: [],
 }

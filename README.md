@@ -151,7 +151,9 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
   another period, and the Adj-RIBs-In as a table every so often or at
   `bgpfcctl dump mrt FILE`. Tested with `bgpdump`.
 - `template` blocks for what neighbors have in common ([`docs/config.md`](docs/config.md),
-  "Templates").
+  "Templates"), and `dynamic-neighbors` for a range of addresses any of which
+  may connect ("Dynamic neighbors"), signed with one TCP MD5 key if so
+  configured. Tested with BIRD 2.14 and FRR 8.4.
 - BGP Monitoring Protocol (RFC 7854, RFC 8671, RFC 9069), off unless there
   is a `bmp-station` block ([`docs/config.md`](docs/config.md), "Monitoring
   stations"): sessions, the Adj-RIBs-In before and after import policy, what

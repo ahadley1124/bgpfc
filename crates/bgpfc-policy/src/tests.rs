@@ -528,6 +528,34 @@ fn peer_at(addr: &str) -> PeerInfo {
 }
 
 #[test]
+fn engine_finds_the_policies_of_dynamic_neighbors_by_range() {
+    let cfg = bgpfc_config::parse_str(
+        "t",
+        "router-id 192.0.2.1; local-as 65000;
+         policy NONE { term t { action reject; } }
+         policy ALL { term t { action accept; } }
+         dynamic-neighbors 10.0.0.0/8 { remote-as 65001; import NONE; export NONE; }
+         dynamic-neighbors 10.1.0.0/16 { remote-as 65001; import ALL; export NONE; }
+         neighbor 10.1.0.1 { remote-as 65001; import NONE; export NONE; }",
+    )
+    .unwrap();
+    let engine = Engine::new(&cfg).unwrap();
+    let a = attrs(&[65_001]);
+    let p: Prefix = "198.51.100.0/24".parse().unwrap();
+    for (from, verdict) in [
+        ("10.2.0.1", Verdict::Reject),
+        ("10.1.0.1", Verdict::Reject),
+        ("10.1.0.2", Verdict::Accept),
+        // Asked again after another, as the last one found is remembered.
+        ("10.1.0.1", Verdict::Reject),
+        ("192.0.2.9", Verdict::Reject),
+    ] {
+        let got = engine.import(&peer_at(from), V4, p, &a, RovState::Disabled);
+        assert_eq!(got, verdict.into(), "{from}");
+    }
+}
+
+#[test]
 fn engine_import_matches_the_looked_up_state_and_returns_the_set_one() {
     let cfg = bgpfc_config::parse_str(
         "t",

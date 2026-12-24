@@ -22,6 +22,7 @@ mod bmp;
 mod control;
 mod coordinator;
 mod drain;
+mod dynamic;
 mod fib;
 mod kernel;
 mod malformed;
@@ -47,9 +48,10 @@ use std::sync::mpsc::{RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use bgpfc_config::ast::GracefulShutdown;
+use bgpfc_config::ast::{GracefulShutdown, Neighbor};
 use bgpfc_config::diff::{ConfigDiff, GlobalChange};
 use bgpfc_wire::error::CeaseSubcode;
+use bgpfc_wire::prefix::Prefix;
 
 use crate::control::CoordMsg;
 use crate::coordinator::PeerTable;
@@ -61,6 +63,10 @@ use crate::restart::RestartState;
 #[cfg(feature = "profiling")]
 #[global_allocator]
 static ALLOCATOR: bgpfc_sys::alloc::Counting = bgpfc_sys::alloc::Counting::new();
+
+/// Messages waiting for the coordinator, connections from neighbors to be
+/// among them.
+const COORDINATOR_QUEUE: usize = 64;
 
 /// Updates the RIB thread may have queued before peers block.
 const RIB_QUEUE: usize = 1024;
@@ -250,21 +256,8 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
     // Before anything is opened, and while still privileged: a session that
     // should be signed never runs unsigned (docs/config.md, "Signed
     // sessions").
-    let auths = match auth::load(&config) {
-        Ok(a) => a,
-        Err(e) => {
-            bgpfc_log::error!("cannot start", error = e);
-            std::process::exit(1);
-        }
-    };
-
-    let watched = match bfd::load(&config) {
-        Ok(w) => w,
-        Err(e) => {
-            bgpfc_log::error!("cannot start", error = e);
-            std::process::exit(1);
-        }
-    };
+    let auths = or_exit(auth::load(&config));
+    let watched = or_exit(bfd::load(&config));
 
     // The netlink socket and the listeners are opened while still
     // privileged (README, "Option B"); the FIB thread flushes stale
@@ -276,11 +269,17 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
     let table: PeerTable = Arc::new(RwLock::new(HashMap::new()));
     let mut peers = Vec::new();
     for n in &config.neighbors {
-        let auth = auths.get(&n.addr);
+        let auth = auths.get(&n.scope());
         peers.push(prepare_peer(&config, n, auth, &rib_tx, &table, &restart));
     }
-    let listeners = open_listeners(&config, &table, &auths);
-    let (coord_tx, coord_rx) = sync_channel::<CoordMsg>(16);
+    let (coord_tx, coord_rx) = sync_channel::<CoordMsg>(COORDINATOR_QUEUE);
+    let door = coordinator::Door {
+        peers: Arc::clone(&table),
+        ranges: Arc::default(),
+        coord: coord_tx.clone(),
+    };
+    door.follow(&config);
+    let listeners = open_listeners(&config, &door, &auths);
     // Its files are opened once it is configured, after the privilege drop.
     let mrt = start_mrt(&config, &rib_tx);
     let bmp = bmp::Bmp::new(rib_tx.clone());
@@ -339,7 +338,7 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
     let rpki = start_rpki(&config, &rib_tx);
     // Its ports are above 1023: opened after the privilege drop, once a BGP
     // session needs them.
-    let bfd = match bfd::Bfd::start(watched, Arc::clone(&table)) {
+    let bfd = match bfd::Bfd::start(bfd::settings(&config, &watched), Arc::clone(&table)) {
         Ok(b) => b,
         Err(e) => {
             bgpfc_log::error!("cannot start bfd", error = e);
@@ -358,7 +357,10 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
         config,
         table,
         auths,
+        watched,
         bfd,
+        door,
+        full_said: None,
         mrt,
         bmp,
         listeners,
@@ -368,6 +370,14 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
         restart,
     };
     coord.run(&coord_rx);
+}
+
+/// What a file the configuration names was read for, or the end of bgpfcd.
+fn or_exit<T>(read: Result<T, String>) -> T {
+    read.unwrap_or_else(|e| {
+        bgpfc_log::error!("cannot start", error = e);
+        std::process::exit(1);
+    })
 }
 
 /// The threads that write MRT files. Exits if they cannot start.
@@ -537,6 +547,7 @@ fn prepare_peer(
         export = n.export
     );
     let (handle, peer) = peer::prepare(cfg, rib_tx.clone(), Arc::clone(restart));
+    let handle = handle.in_range(n.range);
     if let Ok(mut t) = table.write() {
         t.insert(handle.addr, handle);
     }
@@ -549,12 +560,12 @@ fn prepare_peer(
 /// Open a listener on each `listen` address, or end bgpfcd.
 fn open_listeners(
     config: &bgpfc_config::Config,
-    table: &PeerTable,
+    door: &coordinator::Door,
     auths: &auth::Auths,
 ) -> Vec<coordinator::Listener> {
     let mut listeners = Vec::new();
     for addr in &config.listen {
-        match coordinator::listen(*addr, Arc::clone(table), auths) {
+        match coordinator::listen(*addr, door.clone(), auths) {
             Ok(listener) => listeners.push(listener),
             Err(e) => {
                 bgpfc_log::error!("cannot listen", address = addr, error = e);
@@ -570,7 +581,7 @@ fn open_listeners(
 /// it. A reload that takes it from the last one leaves them prepared: a
 /// SYN-ACK with TTL 255 and a kept SYN harm no other neighbor.
 fn secure_listeners(config: &bgpfc_config::Config, listeners: &[coordinator::Listener]) {
-    if config.neighbors.iter().any(|n| n.ttl_security.is_some()) {
+    if config.neighbor_blocks().any(|n| n.ttl_security.is_some()) {
         for listener in listeners {
             listener.secure_ttl();
         }
@@ -611,8 +622,14 @@ struct Coordinator<'a> {
     drains: Drains,
     /// The keys the neighbors' sessions are signed with.
     auths: auth::Auths,
+    /// The settings of their BFD sessions.
+    watched: bfd::Loaded,
     /// The BFD thread.
     bfd: bfd::Bfd,
+    /// Who the listeners take connections from.
+    door: coordinator::Door,
+    /// When the log last said that a `dynamic-neighbors` is at its limit.
+    full_said: Option<Instant>,
     /// The `mrt` block at work.
     mrt: mrt::Mrt,
     bmp: bmp::Bmp,
@@ -632,6 +649,7 @@ impl Coordinator<'_> {
     fn run(&mut self, inbox: &std::sync::mpsc::Receiver<CoordMsg>) {
         loop {
             self.follow_drains(Instant::now());
+            self.retire(Instant::now());
             match inbox.recv_timeout(self.idle_for(Instant::now())) {
                 Ok(msg) => match msg {
                     CoordMsg::GracefulShutdown(order, reply) => {
@@ -652,6 +670,9 @@ impl Coordinator<'_> {
                         bgpfc_log::info!("shutting down", signal = format!("{sig:?}"));
                         self.shutdown();
                         return;
+                    }
+                    CoordMsg::Incoming(stream, from) => {
+                        self.welcome(stream, from, Instant::now());
                     }
                     CoordMsg::Rpki(reply) => {
                         let _ = reply.send(self.rpki_report());
@@ -677,16 +698,20 @@ impl Coordinator<'_> {
     }
 
     /// How long nothing is due: until a drained session is to close, or a
-    /// peer thread whose queue was full is tried again.
+    /// peer thread whose queue was full is tried again, or a dynamic neighbor
+    /// may have gone.
     fn idle_for(&self, now: Instant) -> Duration {
         if !self.drains.untold.is_empty() {
             return Duration::from_millis(200);
         }
+        let idle = if self.has_dynamic() {
+            dynamic::LOOK
+        } else {
+            Duration::from_secs(3600)
+        };
         self.drains
             .next_deadline()
-            .map_or(Duration::from_secs(3600), |at| {
-                at.saturating_duration_since(now)
-            })
+            .map_or(idle, |at| at.saturating_duration_since(now).min(idle))
     }
 
     /// Close the drained sessions whose time has come, and tell the peer
@@ -755,12 +780,13 @@ impl Coordinator<'_> {
     /// Re-read the configuration file and apply the difference
     /// (`docs/config.md`, "Reload"). On any error nothing changes.
     fn reload(&mut self) -> Result<String, String> {
-        let (new, engine) = load_checked(self.opts)?;
+        let (mut new, engine) = load_checked(self.opts)?;
+        new.adopt_dynamic(&self.config);
         log_warnings(&new);
         let auths = auth::load(&new)?;
         let watched = bfd::load(&new)?;
         let mut diff = ConfigDiff::between(&self.config, &new);
-        let rekeyed = self.compare_keys(&auths, &mut diff);
+        let rekeyed = self.compare_keys(&new, &auths, &mut diff);
         // What the `rpki` block runs now: `mode disabled` if an earlier
         // reload could not start it, so that this one starts it, from an
         // unchanged file too.
@@ -791,6 +817,8 @@ impl Coordinator<'_> {
                     notes.push(format!("rpki enforcement {}", new.rpki.enforcement));
                 }
                 GlobalChange::RpkiAspa => notes.push(format!("rpki aspa {}", new.rpki.aspa)),
+                // Those there are were compared like any other neighbor.
+                GlobalChange::Dynamic => notes.push("dynamic-neighbors changed".to_owned()),
                 GlobalChange::Multipath => notes.push(wiring::multipath_note(&new)),
                 // So is the startup setting in effect, whatever changed.
                 GlobalChange::RpkiStartup => notes.push(rpki::startup_note(&new.rpki)),
@@ -856,11 +884,14 @@ impl Coordinator<'_> {
             notes.push(format!("bfd changed for {}", diff.bfd_changed.len()));
         }
         // Always: a key file may have changed.
-        self.bfd.configure(watched);
+        self.bfd.configure(bfd::settings(&new, &watched));
+        self.watched = watched;
+        self.door.follow(&new);
+        self.follow_ranges(&new);
         let mut started = Vec::new();
         for addr in diff.added.iter().chain(&diff.reset) {
             if let Some(n) = new.neighbor(*addr) {
-                let auth = self.auths.get(addr);
+                let auth = self.auths.get(&n.scope());
                 let peer = prepare_peer(&new, n, auth, &self.rib_tx, &self.table, &self.restart);
                 let peer = peer.drained(self.drains.state(*addr));
                 started.push(peer.watched_by(&self.bfd).logged_to(self.mrt.log()));
@@ -873,18 +904,34 @@ impl Coordinator<'_> {
         Ok(summary(&diff, &notes))
     }
 
+    /// Which range each neighbor of `new` is in, for `show neighbor`: a
+    /// neighbor whose session goes on may have moved.
+    fn follow_ranges(&self, new: &bgpfc_config::Config) {
+        if let Ok(mut table) = self.table.write() {
+            for handle in table.values_mut() {
+                handle.range = new.neighbor(handle.addr).and_then(|n| n.range);
+            }
+        }
+    }
+
     /// The neighbors whose sessions go on with other keys (RFC 5925 §4), and
     /// those whose sessions cannot, put with the ones `diff` resets. What
     /// counts is the keys, whichever files hold them: a reload brings a
     /// file's new content too.
-    fn compare_keys(&self, new: &auth::Auths, diff: &mut ConfigDiff) -> Vec<IpAddr> {
+    fn compare_keys(
+        &self,
+        config: &bgpfc_config::Config,
+        new: &auth::Auths,
+        diff: &mut ConfigDiff,
+    ) -> Vec<IpAddr> {
         let mut rekeyed = Vec::new();
         for n in &self.config.neighbors {
             let addr = n.addr;
             if diff.removed.contains(&addr) || diff.reset.contains(&addr) {
                 continue;
             }
-            match auth::change(self.auths.get(&addr), new.get(&addr)) {
+            let becomes = config.neighbor(addr).map_or(n.scope(), Neighbor::scope);
+            match auth::change(self.auths.get(&n.scope()), new.get(&becomes)) {
                 auth::Change::None => {}
                 auth::Change::Keys => rekeyed.push(addr),
                 auth::Change::Reset => diff.reset_too(addr),
@@ -914,7 +961,9 @@ impl Coordinator<'_> {
             return;
         };
         for addr in rekeyed {
-            if let (Some(handle), Some(auth)) = (table.get_mut(addr), self.auths.get(addr)) {
+            // Never a dynamic one: a range has no TCP-AO.
+            let auth = self.auths.get(&Prefix::host(*addr));
+            if let (Some(handle), Some(auth)) = (table.get_mut(addr), auth) {
                 handle.rekey(auth.clone());
             }
         }
@@ -970,6 +1019,12 @@ impl Coordinator<'_> {
         let _ = self.rib_tx.send(RibMsg::SetStartup(rpki::startup(
             &self.rpki.in_effect(&new.rpki),
         )));
+        self.neighbor_settings(new);
+    }
+
+    /// Tell the RIB thread what `new` says of each neighbor, but for its
+    /// policies.
+    fn neighbor_settings(&self, new: &bgpfc_config::Config) {
         // RFC 4271 §9.2.1.1: the advertisement intervals follow the new
         // file without a reset. Sent before new peers start, so their
         // sessions come up with the new values.

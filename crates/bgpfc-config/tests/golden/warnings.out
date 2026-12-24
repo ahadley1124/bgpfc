@@ -105,6 +105,7 @@ Config {
                 col: 1,
             },
             addr: 192.0.2.1,
+            range: None,
             remote_as: Asn(
                 65001,
             ),
@@ -160,6 +161,7 @@ Config {
                 col: 1,
             },
             addr: 192.0.2.254,
+            range: None,
             remote_as: Asn(
                 4294967295,
             ),
@@ -215,6 +217,7 @@ Config {
                 col: 1,
             },
             addr: 198.51.100.1,
+            range: None,
             remote_as: Asn(
                 65002,
             ),
@@ -272,6 +275,7 @@ Config {
                 col: 1,
             },
             addr: 198.51.100.2,
+            range: None,
             remote_as: Asn(
                 65002,
             ),
@@ -322,6 +326,7 @@ Config {
             client: No,
         },
     ],
+    dynamic: [],
     warnings: [
         ConfigError {
             pos: Pos {
