@@ -135,6 +135,8 @@ pub(crate) struct PeerReport {
     pub(crate) local_addr: Option<IpAddr>,
     /// The TTL sent to the neighbor; `None` for the system's.
     pub(crate) ttl: Option<NonZeroU8>,
+    /// The lowest TTL taken from it (`ttl-security`, RFC 5082).
+    pub(crate) min_ttl: Option<NonZeroU8>,
     /// The last connection error and how long ago it was, until a session
     /// comes up: a failed connect, or a socket error a connection closed
     /// with before its session was up (`docs/config.md`, "Neighbors").

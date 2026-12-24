@@ -87,6 +87,9 @@ pub(crate) struct PeerConfig {
     /// The TTL every segment to the neighbor is sent with, on our
     /// connections and on accepted ones; `None` keeps the system's.
     pub(crate) ttl: Option<NonZeroU8>,
+    /// `ttl-security`: the lowest TTL a segment from the neighbor is taken
+    /// with (RFC 5082 §3); `None` takes any.
+    pub(crate) min_ttl: Option<NonZeroU8>,
     /// `local-address`: our connections are bound to it, and accepted
     /// ones to another local address refused.
     pub(crate) local: Option<IpAddr>,
@@ -112,6 +115,9 @@ pub(crate) struct PeerHandle {
     /// The TTL the listener sets on a connection from the neighbor
     /// ([`PeerConfig::ttl`]).
     pub(crate) ttl: Option<NonZeroU8>,
+    /// The lowest TTL the listener takes a connection from the neighbor
+    /// with ([`PeerConfig::min_ttl`]).
+    pub(crate) min_ttl: Option<NonZeroU8>,
     /// The only local address the listener takes a connection from the
     /// neighbor on ([`PeerConfig::local`]).
     pub(crate) local: Option<IpAddr>,
@@ -166,6 +172,7 @@ impl PeerHandle {
             addr,
             tx,
             ttl: None,
+            min_ttl: None,
             local: None,
             outbox: channel().0,
             state: Arc::default(),
@@ -299,6 +306,7 @@ pub(crate) fn prepare(
         addr: cfg.addr,
         tx: tx.clone(),
         ttl: cfg.ttl,
+        min_ttl: cfg.min_ttl,
         local: cfg.local,
         outbox: outbox_tx,
         state: Arc::clone(&state),
@@ -643,6 +651,7 @@ impl Peer {
                         .map(|a| crate::coordinator::canonical(a.ip()))
                         .or(self.cfg.local),
                     ttl: self.cfg.ttl,
+                    min_ttl: self.cfg.min_ttl,
                     last_error: self
                         .last_error
                         .as_ref()
@@ -893,6 +902,7 @@ impl Peer {
         let tx = self.tx.clone();
         let connect = bgpfc_sys::TcpConnect {
             ttl: self.cfg.ttl,
+            min_ttl: self.cfg.min_ttl,
             local: self.cfg.local,
         };
         let spawned = thread::Builder::new()
@@ -1769,6 +1779,7 @@ mod tests {
             allow_as_set: false,
             stale_time: None,
             ttl: None,
+            min_ttl: None,
             local: None,
             single_hop: false,
             refresh_stale_time: None,
@@ -1936,6 +1947,7 @@ mod tests {
             stale_time: None,
             refresh_stale_time: None,
             ttl: None,
+            min_ttl: None,
             local: None,
             single_hop: false,
         };

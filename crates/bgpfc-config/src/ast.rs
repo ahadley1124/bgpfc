@@ -950,9 +950,15 @@ pub struct Neighbor {
     /// sent to the neighbor, as written, 255 for the bare keyword. `None`
     /// sends an external neighbor TTL 1, so that it must be directly
     /// connected, and an internal one the system's TTL, as FRR and BIRD
-    /// do. Only what is sent: the TTL of what arrives is not checked
-    /// (that would be GTSM, RFC 5082).
+    /// do. Only what is sent: the TTL of what arrives is checked with
+    /// `ttl-security`, which excludes `multihop`.
     pub multihop: Option<NonZeroU8>,
+    /// `ttl-security [HOPS]`: the Generalized TTL Security Mechanism (RFC
+    /// 5082) for a neighbor at most this many hops away, 1 for the bare
+    /// keyword. Everything is sent with TTL 255 and only what arrives with
+    /// at least 256 less the hops is taken. `None`, the default as RFC 5082
+    /// §3 has it, checks nothing.
+    pub ttl_security: Option<NonZeroU8>,
     /// `local-address`: the address the session runs from. bgpfcd binds
     /// its own connections to it, and refuses one the neighbor opens to
     /// another of its addresses. `None` lets the kernel choose the source
@@ -998,9 +1004,9 @@ impl Neighbor {
     /// paces what the RIB sends, the limits bound what it keeps and the
     /// paths sent are what it sends, and all change without a reset. The
     /// families `add-path` is on for are: the capability says so in the
-    /// OPEN (RFC 7911 §4). So are `multihop` and `local-address`: the
-    /// local address of a connection cannot change, and one rule serves
-    /// both.
+    /// OPEN (RFC 7911 §4). So are `multihop`, `ttl-security` and
+    /// `local-address`: the local address of a connection cannot change,
+    /// and one rule serves them all.
     #[must_use]
     pub fn same_session(&self, other: &Neighbor) -> bool {
         self.addr == other.addr
@@ -1017,6 +1023,7 @@ impl Neighbor {
             && self.extended_next_hop == other.extended_next_hop
             && self.restart_limit == other.restart_limit
             && self.multihop == other.multihop
+            && self.ttl_security == other.ttl_security
             && self.local_address == other.local_address
             && self.add_path_receive == other.add_path_receive
             // RFC 4724 §3: the capability is in the OPEN with the Restart

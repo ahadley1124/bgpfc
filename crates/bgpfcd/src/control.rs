@@ -1368,6 +1368,7 @@ fn write_neighbor(
         .field_num("since_seconds", r.since.as_secs())
         .field_opt("local_address", r.local_addr)
         .field_opt_num("ttl", r.ttl.map(NonZeroU8::get))
+        .field_opt_num("min_ttl", r.min_ttl.map(NonZeroU8::get))
         .field_opt("last_error", r.last_error.as_ref().map(|(e, _)| e))
         .field_opt_num(
             "last_error_seconds_ago",
@@ -1755,6 +1756,16 @@ fn session_lines(
     ));
 }
 
+/// The TTL a neighbor is sent, and with `ttl-security` the lowest one
+/// taken from it (RFC 5082 §3).
+fn ttl_line(r: &PeerReport) -> String {
+    let sent = crate::peer::ttl_text(r.ttl);
+    match r.min_ttl {
+        Some(min) => format!("  ttl {sent}, ttl-security takes {min} or more"),
+        None => format!("  ttl {sent}"),
+    }
+}
+
 fn render_neighbor(
     r: &PeerReport,
     stats: &[(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)],
@@ -1770,7 +1781,7 @@ fn render_neighbor(
             r.local_addr
                 .map_or_else(|| "-".to_owned(), |a| a.to_string())
         ),
-        format!("  ttl {}", crate::peer::ttl_text(r.ttl)),
+        ttl_line(r),
     ];
     // docs/config.md, "Neighbors": why the session does not come up.
     if let Some((error, ago)) = &r.last_error {
@@ -2585,6 +2596,7 @@ mod tests {
             since: Duration::from_secs(5),
             local_addr: None,
             ttl: None,
+            min_ttl: None,
             last_error: None,
             session: Some(session.clone()),
             updates_in: 0,
@@ -2715,6 +2727,7 @@ mod tests {
             admin_down: false,
             restart_limit_reached: false,
             ttl: None,
+            min_ttl: None,
             local_addr: None,
             last_error: None,
             restart_time: None,
@@ -2819,6 +2832,7 @@ mod tests {
             since: Duration::from_secs(5),
             local_addr: None,
             ttl: None,
+            min_ttl: None,
             last_error: None,
             session: Some(bgpfc_fsm::Session {
                 peer_as: Asn(65_001),
@@ -2881,6 +2895,7 @@ mod tests {
             since: Duration::from_secs(5),
             local_addr: None,
             ttl: None,
+            min_ttl: None,
             last_error: None,
             session: None,
             updates_in: 0,
@@ -2908,7 +2923,7 @@ mod tests {
         );
         assert!(
             r.json.contains(
-                r#""local_address":null,"ttl":null,"last_error":null,"last_error_seconds_ago":null"#
+                r#""local_address":null,"ttl":null,"min_ttl":null,"last_error":null,"last_error_seconds_ago":null"#
             ),
             "{}",
             r.json
@@ -2932,7 +2947,7 @@ mod tests {
         );
         assert!(
             r.json.contains(
-                r#""local_address":"10.255.7.2","ttl":1,"last_error":"No route to host (os error 113)","last_error_seconds_ago":12"#
+                r#""local_address":"10.255.7.2","ttl":1,"min_ttl":null,"last_error":"No route to host (os error 113)","last_error_seconds_ago":12"#
             ),
             "{}",
             r.json
@@ -2955,6 +2970,7 @@ mod tests {
             since: Duration::from_secs(5),
             local_addr: None,
             ttl: None,
+            min_ttl: None,
             last_error: None,
             session: None,
             updates_in: 0,
@@ -2997,6 +3013,7 @@ mod tests {
             since: Duration::from_secs(5),
             local_addr: None,
             ttl: None,
+            min_ttl: None,
             last_error: None,
             session: None,
             updates_in: 0,
@@ -3375,6 +3392,7 @@ mod tests {
             restart_limit_reached: false,
             restart_time: None,
             ttl: None,
+            min_ttl: None,
             local_addr: None,
             last_error: None,
         }
@@ -3520,6 +3538,7 @@ mod tests {
             admin_down: false,
             restart_limit_reached: false,
             ttl: None,
+            min_ttl: None,
             local_addr: None,
             last_error: None,
             restart_time: None,
@@ -3612,6 +3631,7 @@ mod tests {
             restart_limit_reached: false,
             restart_time: Some(RestartTime::new(120).unwrap()),
             ttl: None,
+            min_ttl: None,
             local_addr: None,
             last_error: None,
         };
@@ -3674,6 +3694,7 @@ mod tests {
             restart_limit_reached: false,
             restart_time: Some(RestartTime::new(120).unwrap()),
             ttl: None,
+            min_ttl: None,
             local_addr: None,
             last_error: None,
         };
@@ -3978,6 +3999,7 @@ mod tests {
             since: Duration::from_secs(5),
             local_addr: None,
             ttl: None,
+            min_ttl: None,
             last_error: None,
             session: None,
             updates_in: 0,

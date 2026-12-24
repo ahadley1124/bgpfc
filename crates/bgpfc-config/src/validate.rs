@@ -211,6 +211,18 @@ fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
             ),
         );
     }
+    // RFC 5082 §3 has everything sent with TTL 255, and `ttl-security` says
+    // how far away the neighbor is, so `multihop` has nothing left to say.
+    if n.ttl_security.is_some() && n.multihop.is_some() {
+        err(
+            n.pos,
+            format!(
+                "neighbor {}: `ttl-security` and `multihop` exclude each other; for a neighbor N \
+                 hops away write `ttl-security N`",
+                n.addr
+            ),
+        );
+    }
     if let Some(local) = n.local_address
         && let Some(problem) = local_address_problem(n.addr, local)
     {

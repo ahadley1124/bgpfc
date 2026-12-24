@@ -168,7 +168,15 @@ impl Routed {
     /// change of `multihop` or `local-address` resets that neighbor alone
     /// (design.md 1.6).
     fn reload_c(&mut self, to_c: &str) {
-        self.opts.neighbors[1] = to_c_neighbor(self.lo, self.c_as, to_c);
+        self.reload_c_as(to_c, false);
+    }
+
+    /// [`Routed::reload_c`], with bgpfcd `passive` towards C or not.
+    fn reload_c_as(&mut self, to_c: &str, passive: bool) {
+        self.opts.neighbors[1] = NeighborOpts {
+            passive,
+            ..to_c_neighbor(self.lo, self.c_as, to_c)
+        };
         let _ = bgpfcd_config(&self.lab, &self.lab.b, &self.opts);
         let (out, ok) = self.ctl(&["reload"]);
         assert!(ok && out.contains("reset 1 "), "{out}");
@@ -638,4 +646,84 @@ fn ibgp_over_loopbacks_resolves_through_static_routes() {
     assert!(n.contains("  ttl system default\n"), "{n}");
     assert!(n.contains(&format!("  local address {}\n", s.lo.b)), "{n}");
     s.assert_in_use(&s.expect());
+}
+
+/// GTSM (RFC 5082 §3, `ttl-security` in `docs/config.md`) with BIRD's `ttl
+/// security`, over the router A: a session with C, two hops away, comes up
+/// with `ttl-security 2` on both sides, whichever opens it, and with
+/// `ttl-security`, which takes only a neighbor one hop away, not at all:
+/// the kernel drops C's SYN-ACK, and bgpfcd closes the connection C opens
+/// by the TTL of its SYN.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn ttl_security_takes_only_neighbors_near_enough() {
+    let near = |lo: Loopbacks| format!("ttl-security 2; local-address {};", lo.b);
+    let mut s = Routed::start(
+        "mg",
+        53,
+        &Setup {
+            c_as: BIRD_C_AS,
+            to_c: |lo| format!("ttl-security; local-address {};", lo.b),
+            install: false,
+        },
+    );
+    let lo = s.lo;
+    let ttl = |least: u8| format!("  ttl 255, ttl-security takes {least} or more\n");
+    // bgpfcd's SYN reaches C with 254, and C's SYN-ACK comes back with too
+    // little; BIRD, without `ttl security`, would take the session.
+    s.assert_no_session_with_c();
+    assert!(s.neighbor_c().contains(&ttl(255)), "{}", s.report());
+
+    // BIRD opens it: passive, bgpfcd has no attempt of its own.
+    let bird = |passive| BirdOpts {
+        local_as: BIRD_C_AS,
+        local: lo.c,
+        local_port: 179,
+        neighbor: lo.b,
+        neighbor_port: 179,
+        remote_as: BGPFC_AS,
+        hold_time: 30,
+        passive,
+        statics: vec![C_ROUTE.to_owned()],
+        channel: String::new(),
+        protocol: "multihop 2;\n    ttl security on;\n    connect delay time 1;\n    \
+                   connect retry time 2;\n    error wait time 1, 2;"
+            .to_owned(),
+        export: "all".to_owned(),
+    };
+    let ns_c = s.lab.c.clone().expect("C's namespace");
+    s.bird_c.daemon.kill();
+    s.reload_c_as(&format!("ttl-security; local-address {};", lo.b), true);
+    s.bird_c = Bird::start(&s.lab, &ns_c, &bird(false));
+    let refused = format!(
+        "msg=\"connection from further away than ttl-security allows, closing\" peer={} ttl=254 \
+         least=255",
+        lo.c
+    );
+    let ok = wait_for(Duration::from_secs(20), || {
+        s.bgpfcd.log_text().contains(&refused)
+    });
+    assert!(ok, "{refused}\n{}", s.report());
+    s.assert_no_session_with_c();
+    // Two hops: BIRD's connection is taken. BIRD, with `ttl security`,
+    // takes the SYN-ACK, which left with the listener's TTL, so that was
+    // 255.
+    s.reload_c_as(&near(lo), true);
+    assert!(s.wait_established(), "{}", s.report());
+    assert!(s.neighbor_c().contains(&ttl(254)), "{}", s.report());
+
+    // And bgpfcd's, to a passive BIRD.
+    s.bird_c.daemon.kill();
+    s.reload_c(&near(lo));
+    s.bird_c = Bird::start(&s.lab, &ns_c, &bird(true));
+    assert!(s.wait_established(), "{}", s.report());
+    // The neighbor without `ttl-security` was not disturbed.
+    let a = s.lab.a_addr.to_string();
+    let log = s.bgpfcd.log_text();
+    assert_eq!(
+        log.matches(&format!("msg=\"session established\" peer={a} "))
+            .count(),
+        1,
+        "{log}"
+    );
 }

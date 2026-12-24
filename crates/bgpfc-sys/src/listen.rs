@@ -1,0 +1,160 @@
+//! What std's [`TcpListener`] cannot say about the connections it takes: the
+//! TTL its SYN-ACKs leave with, and the TTL a connection's SYN came with.
+//!
+//! Both are for GTSM (RFC 5082 §3) on a listener that serves neighbors with
+//! and without it. A neighbor that takes only packets sent with TTL 255
+//! drops a SYN-ACK sent with less, and the SYN-ACK leaves with the
+//! *listener's* TTL, before the connection is accepted. And a lowest TTL set
+//! on the accepted connection ([`set_min_ttl`](crate::set_min_ttl)) comes too
+//! late for the SYN, which the kernel keeps for us instead (`TCP_SAVE_SYN`,
+//! `TCP_SAVED_SYN`; `tcp(7)`, Linux 4.2).
+
+use std::ffi::c_void;
+use std::io;
+use std::net::{TcpListener, TcpStream};
+use std::num::NonZeroU8;
+use std::os::fd::{AsFd, AsRawFd};
+
+use crate::ffi;
+use crate::tcp::set_int;
+
+/// Send the SYN-ACKs of `listener`, and what its connections send until
+/// they are given a TTL of their own, with `ttl`: `IP_TTL`, and on an IPv6
+/// listener `IPV6_UNICAST_HOPS` as well, since a dual-stack one answers IPv4
+/// neighbors with the IPv4 TTL.
+///
+/// # Errors
+/// The `getsockname(2)` or `setsockopt(2)` failure.
+pub fn set_listener_ttl(listener: &TcpListener, ttl: NonZeroU8) -> io::Result<()> {
+    let fd = listener.as_fd();
+    let value = i32::from(ttl.get());
+    if listener.local_addr()?.is_ipv6() {
+        set_int(fd, ffi::IPPROTO_IPV6, ffi::IPV6_UNICAST_HOPS, value)?;
+    }
+    set_int(fd, ffi::IPPROTO_IP, ffi::IP_TTL, value)
+}
+
+/// Keep the SYN of each connection `listener` takes from now on, for
+/// [`syn_ttl`] (`TCP_SAVE_SYN`).
+///
+/// # Errors
+/// The `setsockopt(2)` failure.
+pub fn save_syns(listener: &TcpListener) -> io::Result<()> {
+    set_int(listener.as_fd(), ffi::IPPROTO_TCP, ffi::TCP_SAVE_SYN, 1)
+}
+
+/// The TTL or hop limit the SYN of the accepted connection `stream` arrived
+/// with; `None` when the kernel kept none: its listener did not
+/// [`save_syns`] when the SYN came, or it has been read already, which
+/// frees it.
+///
+/// # Errors
+/// The `getsockopt(2)` failure.
+#[allow(unsafe_code, reason = "FFI call with a borrowed buffer")]
+pub fn syn_ttl(stream: &TcpStream) -> io::Result<Option<u8>> {
+    // The network and TCP headers: at most 60 + 60 octets for IPv4, and
+    // 40 + 60 for IPv6 without the extension headers a SYN may have.
+    let mut syn = [0u8; 512];
+    // invariant: 512 fits.
+    let mut len = ffi::socklen_t::try_from(syn.len()).unwrap_or(0);
+    // SAFETY: `stream` is borrowed for the whole call, so its descriptor
+    // stays open; `syn` and `len` live on this frame until the call returns,
+    // and `len` says how many bytes `syn` has room for, which bounds what
+    // the kernel writes there.
+    let rc = unsafe {
+        ffi::getsockopt(
+            stream.as_fd().as_raw_fd(),
+            ffi::IPPROTO_TCP,
+            ffi::TCP_SAVED_SYN,
+            syn.as_mut_ptr().cast::<c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let len = usize::try_from(len).unwrap_or(0);
+    Ok(syn.get(..len).and_then(ttl_of))
+}
+
+/// The TTL (RFC 791 §3.1, the ninth octet) or hop limit (RFC 8200 §3, the
+/// eighth) of the packet that begins with `header`.
+fn ttl_of(header: &[u8]) -> Option<u8> {
+    match header.first()? >> 4 {
+        4 => header.get(8).copied(),
+        6 => header.get(7).copied(),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ttl_is_where_each_version_of_ip_has_it() {
+        let mut v4 = [0u8; 20];
+        v4[0] = 0x45;
+        v4[8] = 254;
+        assert_eq!(ttl_of(&v4), Some(254));
+        let mut v6 = [0u8; 40];
+        v6[0] = 0x60;
+        v6[7] = 255;
+        assert_eq!(ttl_of(&v6), Some(255));
+        for bad in [&[][..], &[0x45; 8], &[0x60; 7], &[0x50; 40]] {
+            assert_eq!(ttl_of(bad), None, "{bad:?}");
+        }
+    }
+}
+
+/// Real sockets: none of this needs a privilege.
+#[cfg(all(test, not(miri)))]
+mod socket_tests {
+    use super::*;
+
+    use std::time::Duration;
+
+    use crate::{TcpConnect, ttl};
+
+    #[test]
+    fn an_accepted_connection_tells_the_ttl_of_its_syn() {
+        for host in ["127.0.0.1:0", "[::1]:0"] {
+            let Ok(listener) = TcpListener::bind(host) else {
+                // No IPv6 here.
+                continue;
+            };
+            let to = listener.local_addr().unwrap();
+            let connect = |ttl| {
+                let c = TcpConnect {
+                    ttl: NonZeroU8::new(ttl),
+                    min_ttl: None,
+                    local: None,
+                };
+                let near = c.connect(to, Duration::from_secs(5)).unwrap();
+                (near, listener.accept().unwrap().0)
+            };
+            let (_near, far) = connect(9);
+            assert_eq!(syn_ttl(&far).unwrap(), None, "{host}: none kept");
+            save_syns(&listener).unwrap();
+            for ttl in [1, 64, 255] {
+                let (_near, far) = connect(ttl);
+                assert_eq!(syn_ttl(&far).unwrap(), Some(ttl), "{host}");
+                assert_eq!(syn_ttl(&far).unwrap(), None, "{host}: read once");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dual_stack_listener_answers_both_families_with_its_ttl() {
+        for host in ["127.0.0.1:0", "[::]:0"] {
+            let Ok(listener) = TcpListener::bind(host) else {
+                continue;
+            };
+            set_listener_ttl(&listener, NonZeroU8::MAX).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let _near = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let (far, _) = listener.accept().unwrap();
+            assert_eq!(ttl(&far).unwrap(), 255, "{host}");
+        }
+    }
+}

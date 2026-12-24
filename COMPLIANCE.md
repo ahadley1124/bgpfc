@@ -432,6 +432,18 @@ initial update of a session is no route refresh and has no brackets.
 | 6286 §2.2 | An OPEN with our own identifier from an internal peer → Bad BGP Identifier | MUST | done | fsm/machine.rs `accept_open` | fsm tests `an_internal_peer_with_our_identifier_is_refused` |
 | 6286 §2.3 | Collision between equal identifiers: the connection the speaker with the larger AS number initiated is kept | MUST | done | bgpfcd/peer.rs `preserved_initiator`, `resolve_collision` | bgpfcd/peer.rs `both_sides_of_a_collision_keep_the_same_connection` |
 
+## RFC 5082 — The Generalized TTL Security Mechanism (GTSM)
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 2 | GTSM is optional and configured per peer | OPTIONAL | done (`ttl-security`) | config/lower.rs, bgpfcd/wiring.rs `ttls` | config golden `ttl-security`, bgpfcd/coordinator.rs `ttl_security_looks_at_the_syn_and_then_at_every_segment` |
+| 3 | Not enabled by default | SHOULD | done | config/lower.rs | config golden `full` |
+| 3 | Every packet of a protected session is sent with TTL 255 | MUST | partial (every segment of the connection, the SYN and the SYN-ACK included; what the kernel sends for itself, ICMP errors and resets for no connection, has the system's TTL, which the socket cannot set) | sys/connect.rs `TcpConnect`, sys/listen.rs `set_listener_ttl`, bgpfcd/coordinator.rs `secure_ttl` | sys/connect.rs `connects_with_the_ttl_given_and_reads_it_back`, sys/listen.rs `a_dual_stack_listener_answers_both_families_with_its_ttl`, interop multihop `ttl_security_takes_only_neighbors_near_enough` |
+| 3 | The TTL is not decremented on the way out of the sender | MUST NOT | n/a (the Linux kernel does not decrement what it originates) | | |
+| 3 | Dangerous packets do not compete with others for resources | SHOULD | done (the kernel drops them before the socket's queue; a SYN is judged by its TTL when the connection is accepted, before a peer thread sees it) | sys/connect.rs `set_min_ttl`, sys/listen.rs `syn_ttl`, bgpfcd/coordinator.rs | sys/connect.rs `segments_below_the_least_ttl_are_dropped`, sys/listen.rs `an_accepted_connection_tells_the_ttl_of_its_syn` |
+| 3 | Trusted and Unknown packets are not dropped | MUST NOT | partial (a connection whose SYN the kernel answered with a SYN cookie has no TTL on record, and is closed; the neighbor tries again) | bgpfcd/coordinator.rs | bgpfcd/coordinator.rs `ttl_security_looks_at_the_syn_and_then_at_every_segment` |
+| 3 | Dangerous packets may be dropped | MAY | done | sys/connect.rs `set_min_ttl` | interop multihop `ttl_security_takes_only_neighbors_near_enough` |
+
 ## RFC 7911 — Advertisement of Multiple Paths (ADD-PATH)
 
 In this section "rib add-path" is `crates/bgpfc-rib/src/tests/add_path.rs`,

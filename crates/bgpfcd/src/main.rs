@@ -251,12 +251,7 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
     for n in &config.neighbors {
         peers.push(prepare_peer(&config, n, &rib_tx, &table, &restart));
     }
-    for addr in &config.listen {
-        if let Err(e) = coordinator::listen(*addr, Arc::clone(&table)) {
-            bgpfc_log::error!("cannot listen", address = addr, error = e);
-            std::process::exit(1);
-        }
-    }
+    let listeners = open_listeners(&config, &table);
     let (coord_tx, coord_rx) = sync_channel::<CoordMsg>(16);
     start_control(
         &config,
@@ -316,6 +311,7 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
         joined: Joined(config.netns.clone()),
         config,
         table,
+        listeners,
         rib_tx,
         fib_tx,
         rpki,
@@ -510,6 +506,33 @@ fn prepare_peer(
     peer
 }
 
+/// Open a listener on each `listen` address, or end bgpfcd.
+fn open_listeners(config: &bgpfc_config::Config, table: &PeerTable) -> Vec<coordinator::Listener> {
+    let mut listeners = Vec::new();
+    for addr in &config.listen {
+        match coordinator::listen(*addr, Arc::clone(table)) {
+            Ok(listener) => listeners.push(listener),
+            Err(e) => {
+                bgpfc_log::error!("cannot listen", address = addr, error = e);
+                std::process::exit(1);
+            }
+        }
+    }
+    secure_listeners(config, &listeners);
+    listeners
+}
+
+/// Prepare the listeners for `ttl-security` (RFC 5082) once a neighbor has
+/// it. A reload that takes it from the last one leaves them prepared: a
+/// SYN-ACK with TTL 255 and a kept SYN harm no other neighbor.
+fn secure_listeners(config: &bgpfc_config::Config, listeners: &[coordinator::Listener]) {
+    if config.neighbors.iter().any(|n| n.ttl_security.is_some()) {
+        for listener in listeners {
+            listener.secure_ttl();
+        }
+    }
+}
+
 /// The main thread's state: the running configuration and what reload
 /// and shutdown need.
 struct Coordinator<'a> {
@@ -526,6 +549,8 @@ struct Coordinator<'a> {
     rpki: rpki::Rpki,
     /// What the OPENs of new sessions say of a restart.
     restart: Arc<RestartState>,
+    /// The BGP listeners, opened at startup and kept as they are.
+    listeners: Vec<coordinator::Listener>,
 }
 
 impl Coordinator<'_> {
@@ -632,6 +657,7 @@ impl Coordinator<'_> {
             self.stop_peer(*addr, CeaseSubcode::OtherConfigurationChange);
         }
         self.reload_rib(&new, engine, &diff);
+        secure_listeners(&new, &self.listeners);
         let mut started = Vec::new();
         for addr in diff.added.iter().chain(&diff.reset) {
             if let Some(n) = new.neighbor(*addr) {

@@ -296,6 +296,8 @@ mod tests {
         };
         for (from, to) in [
             ("", "multihop;"),
+            ("", "ttl-security;"),
+            ("ttl-security;", "ttl-security 2;"),
             ("multihop;", "multihop 2;"),
             ("multihop 2;", ""),
             ("", "local-address 192.0.2.1;"),

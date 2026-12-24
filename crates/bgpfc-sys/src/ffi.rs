@@ -61,12 +61,16 @@ pub(crate) const IPPROTO_IP: c_int = 0;
 pub(crate) const IPPROTO_TCP: c_int = 6;
 pub(crate) const IPPROTO_IPV6: c_int = 41;
 pub(crate) const IP_TTL: c_int = 2;
+pub(crate) const IP_MINTTL: c_int = 21;
 // <linux/in6.h>
 pub(crate) const IPV6_UNICAST_HOPS: c_int = 16;
+pub(crate) const IPV6_MINHOPCOUNT: c_int = 73;
 // <linux/tcp.h>
 pub(crate) const TCP_KEEPIDLE: c_int = 4;
 pub(crate) const TCP_KEEPINTVL: c_int = 5;
 pub(crate) const TCP_KEEPCNT: c_int = 6;
+pub(crate) const TCP_SAVE_SYN: c_int = 27;
+pub(crate) const TCP_SAVED_SYN: c_int = 28;
 // <asm-generic/signal.h>
 pub(crate) const SIGHUP: c_int = 1;
 pub(crate) const SIGINT: c_int = 2;
