@@ -825,6 +825,7 @@ fn drop_stale(
             let old = dest.best().cloned();
             // A peer sent with ADD-PATH has a stale route for each path.
             loop {
+                scratch.note_touched((id, dest.id(i)), (family, prefix), true);
                 let removed = dest.remove(i);
                 let key = removed.next_hop();
                 nexthops.unlink(key, prefix, !dest.has_next_hop(key, None));

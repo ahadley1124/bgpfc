@@ -132,6 +132,19 @@ pub fn announced(
     nlri.into_iter().chain(mp)
 }
 
+/// `m`, which announces routes and withdraws none, with the Path Identifiers
+/// of its prefixes (RFC 7911 §3).
+pub(crate) fn add_paths(mut m: UpdateMessage, ids: Vec<PathId>) -> UpdateMessage {
+    let mut path_ids = PathIds::default();
+    if m.mp_reach.is_some() {
+        path_ids.mp_reach = ids;
+    } else {
+        path_ids.nlri = ids;
+    }
+    m.path_ids = Some(Box::new(path_ids));
+    m
+}
+
 impl PathAttrs {
     /// The attributes an UPDATE gives the routes it announces with
     /// `next_hop`, which [`announced`] picks per part of the message.
@@ -228,8 +241,23 @@ impl PathAttrs {
     /// family goes in `MP_REACH_NLRI` (RFC 4760 §3).
     #[must_use]
     pub fn to_update(&self, family: AddressFamily, nlri: Vec<Prefix>) -> UpdateMessage {
+        self.update_with(self.to_attributes(), family, nlri)
+    }
+
+    /// As [`PathAttrs::to_update`], with the flags the attributes came with:
+    /// not to send the routes on, but to say what they are.
+    pub(crate) fn describe(&self, family: AddressFamily, nlri: Vec<Prefix>) -> UpdateMessage {
+        self.update_with(self.attributes(), family, nlri)
+    }
+
+    fn update_with(
+        &self,
+        attributes: Vec<PathAttribute>,
+        family: AddressFamily,
+        nlri: Vec<Prefix>,
+    ) -> UpdateMessage {
         let mut m = UpdateMessage {
-            attributes: self.to_attributes(),
+            attributes,
             ..UpdateMessage::default()
         };
         match (family, &self.next_hop) {
@@ -246,27 +274,6 @@ impl PathAttrs {
             }
         }
         m.attributes.sort_by_key(PathAttribute::code);
-        m
-    }
-
-    /// As [`PathAttrs::to_update`], for a family sent with Path Identifiers
-    /// (RFC 7911 §3): `ids[i]` goes with `nlri[i]`, in whichever field the
-    /// prefixes went.
-    #[must_use]
-    pub fn to_update_paths(
-        &self,
-        family: AddressFamily,
-        nlri: Vec<Prefix>,
-        ids: Vec<PathId>,
-    ) -> UpdateMessage {
-        let mut m = self.to_update(family, nlri);
-        let mut path_ids = PathIds::default();
-        if m.mp_reach.is_some() {
-            path_ids.mp_reach = ids;
-        } else {
-            path_ids.nlri = ids;
-        }
-        m.path_ids = Some(Box::new(path_ids));
         m
     }
 

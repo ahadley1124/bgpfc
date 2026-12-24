@@ -3280,6 +3280,7 @@ mod tests {
             received: vec![(v4, 2), (v6, 0)],
             held: Vec::new(),
             advertised: vec![(v4, 5), (v6, 3)],
+            input: bgpfc_rib::InputCounters::default(),
         };
         let r = render_neighbor(&report, &[(info, stats)], &RestartReport::default());
         assert!(
@@ -3346,6 +3347,7 @@ mod tests {
             received: vec![(v4, 12), (v6, 3)],
             held: vec![(v4, 2), (v6, 0)],
             advertised: vec![(v4, 4), (v6, 0)],
+            input: bgpfc_rib::InputCounters::default(),
         };
         let report = PeerReport {
             addr,
@@ -4927,6 +4929,7 @@ mod tests {
             received: vec![(v4, 7)],
             held: vec![(v4, 3)],
             advertised: vec![(v4, 1)],
+            input: bgpfc_rib::InputCounters::default(),
         };
         let report = PeerReport {
             addr,

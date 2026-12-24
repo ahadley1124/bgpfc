@@ -13,6 +13,7 @@
 use bgpfc_wire::types::{ClusterId, RouterId};
 use bgpfc_wire::update::PeerKind;
 
+use crate::Loop;
 use crate::attrs::PathAttrs;
 use crate::export::Source;
 use crate::peer::PeerInfo;
@@ -83,18 +84,23 @@ pub(crate) fn receive(from: &PeerInfo, attrs: &mut PathAttrs) {
     }
 }
 
-/// Whether a route received from `from` has been here before (RFC 4456 §8):
-/// its `ORIGINATOR_ID` is ours (`local_id`), so we brought it into the AS,
+/// What says that a route received from `from` has been here before, if it
+/// has (RFC 4456 §8): its `ORIGINATOR_ID` is ours (`local_id`), so we brought it into the AS,
 /// or its `CLUSTER_LIST` has our `CLUSTER_ID`. Both "SHOULD" be ignored,
 /// and are. Only a reflector has a `CLUSTER_ID`: a client may well have a
 /// router ID that an operator gave a cluster.
-pub(crate) fn looped(local_id: Option<RouterId>, from: &PeerInfo, attrs: &PathAttrs) -> bool {
-    attrs.reflection.as_ref().is_some_and(|r| {
-        (r.originator.is_some() && r.originator == local_id)
-            || from
-                .reflector
-                .is_some_and(|us| r.clusters.contains(&us.cluster_id))
-    })
+pub(crate) fn looped(
+    local_id: Option<RouterId>,
+    from: &PeerInfo,
+    attrs: &PathAttrs,
+) -> Option<Loop> {
+    let r = attrs.reflection.as_ref()?;
+    if r.originator.is_some() && r.originator == local_id {
+        return Some(Loop::Originator);
+    }
+    from.reflector
+        .is_some_and(|us| r.clusters.contains(&us.cluster_id))
+        .then_some(Loop::Cluster)
 }
 
 /// What `reflection` becomes on the way to `to`: "When an RR reflects a
