@@ -901,6 +901,13 @@ impl Fsm {
         if peer_as != self.config.remote_as {
             return Err(DecodeError::open(OpenSubcode::BadPeerAs, Vec::new()));
         }
+        // RFC 6286 §2.2: "if it is the same as the BGP Identifier of the
+        // local BGP speaker and the message is from an internal peer, then
+        // the Error Subcode is set to "Bad BGP Identifier"". Between ASes
+        // the identifiers may be equal (§2.1).
+        if peer_as == self.config.local_as && open.router_id == self.config.router_id {
+            return Err(DecodeError::open(OpenSubcode::BadBgpIdentifier, Vec::new()));
+        }
         // RFC 4271 §4.2: the Hold Timer is the smaller of the two.
         let secs = self.config.hold_time.secs().min(open.hold_time.secs());
         // invariant: the minimum of two valid Hold Times is valid.

@@ -429,6 +429,8 @@ initial update of a session is no route refresh and has no brackets.
 | 9072 §2 | Non-Ext OP Type 255 on send; 255 on receipt selects extended | MUST | done | wire/open.rs | open.rs `extended_parameters_are_chosen_when_needed_and_accepted_always` |
 | 9072 §3 | Type 255 elsewhere is an unrecognised parameter | MUST | done | wire/open.rs `decode_parameters` | open.rs `parameter_errors` |
 | 6286 §2.1 | BGP Identifier is any non-zero 4-octet value | MUST | done | wire/types.rs `RouterId::new` | types.rs `router_id_rejects_zero_only` |
+| 6286 §2.2 | An OPEN with our own identifier from an internal peer → Bad BGP Identifier | MUST | done | fsm/machine.rs `accept_open` | fsm tests `an_internal_peer_with_our_identifier_is_refused` |
+| 6286 §2.3 | Collision between equal identifiers: the connection the speaker with the larger AS number initiated is kept | MUST | done | bgpfcd/peer.rs `preserved_initiator`, `resolve_collision` | bgpfcd/peer.rs `both_sides_of_a_collision_keep_the_same_connection` |
 
 ## RFC 7911 — Advertisement of Multiple Paths (ADD-PATH)
 

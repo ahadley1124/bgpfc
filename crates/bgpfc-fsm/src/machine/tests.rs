@@ -943,6 +943,29 @@ fn bad_peer_as_and_unsupported_capability() {
     assert_eq!(n.data, vec![1, 4, 0, 2, 0, 1]);
 }
 
+/// RFC 6286 §2.2: our own BGP Identifier is refused from an internal peer,
+/// and is fine from an external one (§2.1: unique within an AS).
+#[test]
+fn an_internal_peer_with_our_identifier_is_refused() {
+    let open = |asn, id| {
+        let caps = vec![Capability::Multiprotocol(AddressFamily::IPV4_UNICAST)];
+        Event::BgpOpen(OpenMessage::new(asn, hold(90), rid(id), caps))
+    };
+    let ours = config().router_id.to_u32();
+    let mut internal = config();
+    internal.remote_as = internal.local_as;
+    let local_as = internal.local_as;
+    let (mut f, now) = fsm_at(State::OpenSent, internal.clone());
+    let a = f.handle(open(local_as, ours), now);
+    assert_eq!(tags(&a), ["notif 2/3", "drop"]);
+    let (mut f, now) = fsm_at(State::OpenSent, internal);
+    f.handle(open(local_as, ours + 1), now);
+    assert_eq!(f.state(), State::OpenConfirm);
+    let (mut f, now) = fsm_at(State::OpenSent, config());
+    f.handle(open(PEER_AS, ours), now);
+    assert_eq!(f.state(), State::OpenConfirm);
+}
+
 /// An OPEN from the peer with the given Role capabilities (RFC 9234 §4.1)
 /// next to its IPv4 unicast family.
 fn open_with_roles(values: &[u8]) -> OpenMessage {

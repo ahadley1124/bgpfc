@@ -42,7 +42,7 @@ use bgpfc_wire::keepalive::KEEPALIVE;
 use bgpfc_wire::notification::{NotificationMessage, max_data_len};
 use bgpfc_wire::open::OpenMessage;
 use bgpfc_wire::route_refresh::{RefreshSubtype, RouteRefreshMessage};
-use bgpfc_wire::types::AddressFamily;
+use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::{DecodeContext, PeerKind, UpdateMessage};
 
 use crate::malformed::Malformed;
@@ -1290,18 +1290,17 @@ impl Peer {
         }
     }
 
-    /// RFC 4271 §6.8: keep the connection initiated by the speaker with the
-    /// higher BGP Identifier; on a tie keep the existing one.
+    /// RFC 4271 §6.8: keep one of the two connections, as
+    /// [`preserved_initiator`] says.
     fn resolve_collision(&mut self, open: &OpenMessage, now: Instant) {
         let Some(pending) = self.pending.take() else {
             return;
         };
-        let local = self.fsm.config().router_id.to_u32();
-        let remote = open.router_id.to_u32();
-        let keep_pending = match pending.initiator {
-            Initiator::Local => local > remote,
-            Initiator::Remote => local < remote,
-        };
+        let config = self.fsm.config();
+        let keep_pending = preserved_initiator(
+            (config.router_id, config.local_as),
+            (open.router_id, open.asn()),
+        ) == Some(pending.initiator);
         bgpfc_log::info!(
             "connection collision",
             peer = self.cfg.addr,
@@ -1398,6 +1397,21 @@ fn suggested_hard_reset(cease: NotificationMessage, exchanged: bool) -> Notifica
         NotificationMessage::hard_reset(&cease)
     } else {
         cease
+    }
+}
+
+/// Whose connection of two colliding ones is kept, of the speakers `local`
+/// and `remote`: RFC 4271 §6.8, the one "initiated by the BGP speaker with
+/// the higher-valued BGP Identifier"; between equal identifiers, RFC 6286
+/// §2.3, the one "initiated by the BGP speaker with the larger AS number".
+/// Both speakers so keep the same connection. `None` when the AS numbers are
+/// equal too, which the FSM refuses in the OPEN (RFC 6286 §2.2).
+fn preserved_initiator(local: (RouterId, Asn), remote: (RouterId, Asn)) -> Option<Initiator> {
+    let value = |(id, asn): (RouterId, Asn)| (id.to_u32(), asn.0);
+    match value(local).cmp(&value(remote)) {
+        std::cmp::Ordering::Greater => Some(Initiator::Local),
+        std::cmp::Ordering::Less => Some(Initiator::Remote),
+        std::cmp::Ordering::Equal => None,
     }
 }
 
@@ -1542,6 +1556,25 @@ mod tests {
         m.withdrawn.clear();
         assert_eq!(unadvertised(&m, &[]), vec![v6]);
         assert_eq!(unadvertised(&UpdateMessage::default(), &[]), vec![]);
+    }
+
+    /// Two speakers keep the same connection, whichever opened it: the
+    /// larger BGP Identifier's (RFC 4271 §6.8), then the larger AS's (RFC
+    /// 6286 §2.3).
+    #[test]
+    fn both_sides_of_a_collision_keep_the_same_connection() {
+        let speaker = |id, asn| (RouterId::new(id).unwrap(), Asn(asn));
+        for (winner, loser) in [
+            (speaker(2, 65_001), speaker(1, 65_002)),
+            (speaker(0x8000_0000, 1), speaker(0x7fff_ffff, 2)),
+            (speaker(1, 65_002), speaker(1, 65_001)),
+            (speaker(1, 4_200_000_000), speaker(1, 65_001)),
+        ] {
+            assert_eq!(preserved_initiator(winner, loser), Some(Initiator::Local));
+            assert_eq!(preserved_initiator(loser, winner), Some(Initiator::Remote));
+        }
+        let one = speaker(1, 65_001);
+        assert_eq!(preserved_initiator(one, one), None);
     }
 
     #[test]
