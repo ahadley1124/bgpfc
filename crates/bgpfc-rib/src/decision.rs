@@ -103,6 +103,9 @@ pub struct Candidate<'a> {
     /// The validation state the route is used with: the one import
     /// policy set, else the one the lookup gave it (RFC 6811 §3).
     pub rov: RovState,
+    /// The Path Identifier the peer sent it with (RFC 7911 §3), zero if the
+    /// session has none. Only ever the last tie-break.
+    pub path_id: u32,
 }
 
 /// The `LOCAL_PREF` assumed for routes without one (external routes the
@@ -181,11 +184,18 @@ pub enum Step {
     RouterId,
     /// RFC 4271 §9.1.2.2 g): the lowest peer address.
     PeerAddress,
+    /// The lowest Path Identifier. RFC 4271 §9.1.2.2 ends at g), and RFC
+    /// 7911 adds no step: two paths of one peer are equal to every step
+    /// above, so without one more the choice between them would depend on
+    /// which arrived first. This local rule keeps the Loc-RIB independent
+    /// of arrival order. For a session without ADD-PATH the identifier is
+    /// zero.
+    PathId,
 }
 
 /// The steps of route selection, in the order they apply. RFC 4271
 /// §9.1.2.2: "The criteria MUST be applied in the order specified."
-pub const ORDER: [Step; 9] = [
+pub const ORDER: [Step; 10] = [
     Step::Validation,
     Step::DegreeOfPreference,
     Step::AsPathLength,
@@ -195,6 +205,7 @@ pub const ORDER: [Step; 9] = [
     Step::InteriorCost,
     Step::RouterId,
     Step::PeerAddress,
+    Step::PathId,
 ];
 
 impl Step {
@@ -242,6 +253,7 @@ impl Step {
             Step::External => with.key(|c| c.from.kind == PeerKind::External),
             Step::RouterId => with.key(|c| Reverse(c.from.router_id)),
             Step::PeerAddress => with.key(|c| Reverse(c.from.addr)),
+            Step::PathId => with.key(|c| Reverse(c.path_id)),
             Step::Med | Step::InteriorCost => return None,
         })
     }
@@ -291,10 +303,10 @@ fn med(c: &Candidate<'_>) -> u32 {
 /// that applies under `enforcement` ([`Step::applies`]) removes from
 /// consideration those it does not prefer, until one is
 /// left (RFC 4271 §9.1.2.2: "The algorithm terminates as soon as only
-/// one route remains in consideration"). After g) one is always left, as
-/// a destination holds at most one route per peer; should two share a
-/// peer, the first is chosen. The outcome does not depend on the order of
-/// the candidates.
+/// one route remains in consideration"). After g) more than one is left
+/// only of the several paths one peer may send with ADD-PATH (RFC 7911
+/// §3), which [`Step::PathId`] tells apart. The outcome does not depend on
+/// the order of the candidates.
 #[must_use]
 pub fn best<'a>(
     n: usize,

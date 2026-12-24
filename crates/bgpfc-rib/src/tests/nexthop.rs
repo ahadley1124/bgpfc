@@ -11,12 +11,13 @@ use std::sync::Mutex;
 use bgpfc_rpki::{AffectedPrefixes, Enforcement, ValidationChange, Vrp, VrpSet};
 use proptest::prelude::*;
 
+use super::add_path::{Wire, add_path_peer, announce_paths, path_sender, wire, withdraw_paths};
 use super::*;
 use crate::nexthop::{
     Hop, Kernel, KernelChange, KernelRoute, KernelUpdate, NextHopReport, NextHopsChanged,
     Resolution, Via,
 };
-use crate::{Held, Imported, Policies, Verdict};
+use crate::{Held, Imported, PathLimit, Policies, Verdict};
 
 fn connected(prefix: &str, oif: u32) -> KernelRoute {
     KernelRoute {
@@ -1384,4 +1385,97 @@ fn a_destination_another_program_leaves_is_offered_again() {
     );
     // A route that comes changes no place.
     assert_eq!(change(&mut rib, &[KernelChange::Route(igp)]), []);
+}
+
+/// One UPDATE that announces, or withdraws, path `id` of 192.0.2.0/24.
+fn send_path(rib: &mut Rib, from: &PeerInfo, id: u32, route: Option<(&[u32], &str)>) {
+    let path = [("192.0.2.0/24", id)];
+    let update = match route {
+        Some((as_path, next_hop)) => announce_paths(&path, &attrs(as_path, next_hop)),
+        None => withdraw_paths(&path),
+    };
+    outputs(|o| rib.update(from.addr, &update, now(), o));
+    rib.check_next_hops();
+}
+
+#[test]
+fn each_path_of_a_peer_is_held_for_its_own_next_hop() {
+    // RFC 7911 §3 and RFC 4271 §9.1.2: every path is a route of its own,
+    // so one whose next hop does not resolve is held, and the others of
+    // the same peer and prefix still compete. The next-hop index is
+    // checked against a scan after every step.
+    let mut rib = Rib::new(LOCAL_AS);
+    kernel(&mut rib, table(&[connected("10.0.0.0/24", 2)]));
+    let e1 = add_path_peer("10.0.0.1", 65_001, 1);
+    outputs(|o| rib.peer_up(e1.clone(), now(), o));
+    let ids = |rib: &Rib| -> Vec<(u32, Option<Held>)> {
+        rib.routes(V4, p("192.0.2.0/24"))
+            .iter()
+            .map(|r| (r.path_id.unwrap().0, r.held))
+            .collect()
+    };
+    // The shortest path goes through a next hop nothing resolves; two
+    // others share one that resolves.
+    send_path(&mut rib, &e1, 1, Some((&[65_001], "10.9.0.1")));
+    send_path(&mut rib, &e1, 2, Some((&[65_001, 5], "10.0.0.7")));
+    send_path(&mut rib, &e1, 3, Some((&[65_001, 5, 6], "10.0.0.7")));
+    assert_eq!(
+        ids(&rib),
+        vec![(2, None), (3, None), (1, Some(Held::NextHop))]
+    );
+    // Its next hop resolves: that path alone comes back, and wins.
+    change(
+        &mut rib,
+        &[KernelChange::Route(connected("10.9.0.0/24", 3))],
+    );
+    assert_eq!(ids(&rib)[0], (1, None));
+    assert_eq!(
+        rib.fib_routes().collect::<Vec<_>>(),
+        vec![(p("192.0.2.0/24"), hop("10.9.0.1", Some(3)))]
+    );
+    // Withdrawing one of the two that share a next hop leaves the index
+    // naming the destination for the other.
+    send_path(&mut rib, &e1, 2, None);
+    // A path moves to another next hop under the same identifier.
+    send_path(&mut rib, &e1, 3, Some((&[65_001, 5], "10.9.0.1")));
+    change(
+        &mut rib,
+        &[KernelChange::Gone {
+            prefix: p("10.9.0.0/24"),
+            metric: connected("10.9.0.0/24", 3).metric,
+        }],
+    );
+    assert!(ids(&rib).iter().all(|(_, h)| *h == Some(Held::NextHop)));
+    assert_eq!(rib.fib_routes().count(), 0);
+    // The session ends: every path goes, and the index with them.
+    outputs(|o| rib.peer_down(e1.addr, now(), o));
+    rib.check_next_hops();
+    assert_eq!(rib.attribute_sets(), 0);
+}
+
+#[test]
+fn a_peer_sent_several_paths_loses_one_whose_next_hop_goes() {
+    // RFC 4271 §9.1.2 and RFC 7911 §5: a path other than the best whose
+    // next hop stops resolving is withdrawn from a peer that was sent it,
+    // though the best path, and so the Loc-RIB, stays as it is.
+    let mut rib = Rib::new(LOCAL_AS);
+    let other = connected("10.9.0.0/24", 3);
+    kernel(&mut rib, table(&[connected("10.0.0.0/24", 2), other]));
+    let (e1, e2) = two_peers(&mut rib);
+    let to = path_sender("10.0.0.9", 65_009, 9, PathLimit::All);
+    outputs(|o| rib.peer_up(to.clone(), now(), o));
+    let dst = p("192.0.2.0/24");
+    let (short, long) = ([65_001], [65_002, 5]);
+    send(&mut rib, &e1, &["192.0.2.0/24"], &short, "10.0.0.1");
+    send(&mut rib, &e2, &["192.0.2.0/24"], &long, "10.9.0.2");
+    assert_eq!(rib.sent_paths(to.addr, V4).len(), 2);
+    let gone = KernelChange::Gone {
+        prefix: other.prefix,
+        metric: other.metric,
+    };
+    let out = change(&mut rib, &[gone]);
+    assert_eq!(report(&out).best_changed, 0);
+    assert_eq!(wire(&out, &to), vec![Wire::Withdraw(dst, 2)]);
+    let out = change(&mut rib, &[KernelChange::Route(other)]);
+    assert_eq!(wire(&out, &to), vec![Wire::Announce(dst, 2, long.to_vec())]);
 }

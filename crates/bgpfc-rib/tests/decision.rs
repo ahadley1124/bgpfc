@@ -128,6 +128,8 @@ fn chosen(routes: &[(Neighbor, PathAttrs, RovState)], enforcement: Enforcement) 
             from: routes[i].0,
             attrs: &routes[i].1,
             rov: routes[i].2,
+            // One route per peer: g) always decides.
+            path_id: 0,
         },
         enforcement,
     )
