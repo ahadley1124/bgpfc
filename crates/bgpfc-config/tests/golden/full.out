@@ -33,6 +33,7 @@ Config {
         mode: External,
         enforcement: PreferValid,
         startup: Hold,
+        aspa: Off,
         caches: [
             RpkiCache {
                 host: "127.0.0.1",

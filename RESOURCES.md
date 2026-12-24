@@ -47,6 +47,9 @@ wider list of BGP RFCs, with how far bgpfc implements each.
 - [RFC 6811 - BGP Prefix Origin Validation](https://datatracker.ietf.org/doc/html/rfc6811)
 - [RFC 8481 - Clarifications to BGP Origin Validation Based on RPKI](https://datatracker.ietf.org/doc/html/rfc8481)
 - [RFC 8893 - Resource Public Key Infrastructure (RPKI) Origin Validation for BGP Export](https://datatracker.ietf.org/doc/html/rfc8893)
+- [draft-ietf-sidrops-aspa-verification-29 - BGP AS_PATH Verification Based on ASPA Objects](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-aspa-verification-29)
+- [draft-ietf-sidrops-8210bis-32 - The RPKI to Router Protocol, Version 2](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-8210bis-32)
+- [draft-ietf-sidrops-aspa-profile-24 - A Profile for ASPA](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-aspa-profile-24)
 - [RFC 8210 - The Resource Public Key Infrastructure (RPKI) to Router Protocol, Version 1](https://datatracker.ietf.org/doc/html/rfc8210)
 
 ## Later: features

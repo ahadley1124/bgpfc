@@ -197,7 +197,7 @@ mod net {
 
     use super::*;
     use crate::error::ErrorCode;
-    use crate::pdu::{ErrorReport, Intervals};
+    use crate::pdu::{ErrorReport, Intervals, Timing};
 
     /// How long a test waits for the client before it fails.
     const WAIT: Duration = Duration::from_secs(5);
@@ -260,7 +260,7 @@ mod net {
         Pdu::EndOfData {
             session_id,
             serial,
-            intervals: Some(INTERVALS),
+            timing: Timing::V1(INTERVALS),
         }
     }
 
@@ -617,7 +617,7 @@ mod net {
             Pdu::EndOfData {
                 session_id: SID,
                 serial: 1,
-                intervals: None,
+                timing: Timing::V0,
             },
         ]);
         let change = next_change(&rx);
@@ -646,7 +646,7 @@ mod net {
             Pdu::EndOfData {
                 session_id: SID,
                 serial: 3,
-                intervals: None,
+                timing: Timing::V0,
             },
         ]);
         let change = next_change(&rx);
@@ -905,7 +905,7 @@ mod net {
         old.stop();
         assert!(old_rx.try_recv().is_err());
         let held = old.status().held().expect("the old client published");
-        assert_eq!(*held.vrps, set(&[a(), b()]));
+        assert_eq!(*held.data.vrps, set(&[a(), b()]));
         assert_eq!(held.source, Some(old_cache.entry(0)));
         assert_eq!(held.expires_at, old.status().expires_at);
         assert!(held.expires_at.is_some());
@@ -947,7 +947,10 @@ mod net {
         // The new cache takes the connection and never answers.
         let cache = TestCache::new();
         let held = Held {
-            vrps: Arc::new(set(&[a(), b()])),
+            data: ValidationData {
+                vrps: Arc::new(set(&[a(), b()])),
+                aspas: None,
+            },
             expires_at: Some(Instant::now() + 50 * MS),
             source: Some(Cache::new("192.0.2.9")),
         };
@@ -966,7 +969,7 @@ mod net {
         assert!(client.status().last_error.unwrap().contains("expired"));
         // What it holds now is nothing, for good, and from no cache.
         let held = client.status().held().unwrap();
-        assert!(held.vrps.is_empty() && held.expires_at.is_none());
+        assert!(held.data.vrps.is_empty() && held.expires_at.is_none());
         assert_eq!(held.source, None);
     }
 
@@ -977,7 +980,10 @@ mod net {
         // what is served, and for how long.
         let gone = TestCache::new().entry(0);
         let held = Held {
-            vrps: Arc::new(set(&[a(), b()])),
+            data: ValidationData {
+                vrps: Arc::new(set(&[a(), b()])),
+                aspas: None,
+            },
             expires_at: Some(Instant::now() + 3_600 * SEC),
             source: None,
         };

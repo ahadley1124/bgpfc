@@ -13,22 +13,24 @@
 //! 1. [`Step::Validation`], under `enforcement prefer-valid` only: the
 //!    validation state the route is used with, Valid over `NotFound` (and
 //!    `disabled`) over Invalid.
-//! 2. [`Step::DegreeOfPreference`]: the highest degree of preference
+//! 2. [`Step::PathVerification`], under `aspa deprefer-invalid` only: the
+//!    ASPA verdict, any other over Invalid.
+//! 3. [`Step::DegreeOfPreference`]: the highest degree of preference
 //!    (§9.1.1, §9.1.2), `LOCAL_PREF` or 100. Phase 2 breaks ties among
 //!    the routes that share it, so it comes first.
-//! 3. [`Step::AsPathLength`]: §9.1.2.2 a), the shortest `AS_PATH`.
-//! 4. [`Step::Origin`]: §9.1.2.2 b), the lowest ORIGIN.
-//! 5. [`Step::Med`]: §9.1.2.2 c), the lowest `MULTI_EXIT_DISC` of each
+//! 4. [`Step::AsPathLength`]: §9.1.2.2 a), the shortest `AS_PATH`.
+//! 5. [`Step::Origin`]: §9.1.2.2 b), the lowest ORIGIN.
+//! 6. [`Step::Med`]: §9.1.2.2 c), the lowest `MULTI_EXIT_DISC` of each
 //!    neighboring AS, among the routes still under consideration only: a
 //!    route an earlier step removed no longer counts, however low its MED.
-//! 6. [`Step::External`]: §9.1.2.2 d), routes received via EBGP over those
+//! 7. [`Step::External`]: §9.1.2.2 d), routes received via EBGP over those
 //!    received via IBGP.
-//! 7. [`Step::InteriorCost`]: §9.1.2.2 e), skipped: there is no IGP to give
+//! 8. [`Step::InteriorCost`]: §9.1.2.2 e), skipped: there is no IGP to give
 //!    a cost.
-//! 8. [`Step::RouterId`]: §9.1.2.2 f), the lowest BGP Identifier.
-//! 9. [`Step::PeerAddress`]: §9.1.2.2 g), the lowest peer address.
+//! 9. [`Step::RouterId`]: §9.1.2.2 f), the lowest BGP Identifier.
+//! 10. [`Step::PeerAddress`]: §9.1.2.2 g), the lowest peer address.
 //!
-//! Steps 2 to 9 are the RFC's own, in its order, applied as written, so
+//! Steps 3 to 10 are the RFC's own, in its order, applied as written, so
 //! that bgpfcd chooses as every BGP speaker of the AS that follows the
 //! RFC does (§9.1.2.2: "all the BGP speakers within an autonomous system
 //! ... follow the same route selection algorithm").
@@ -49,6 +51,15 @@
 //! or fold the state into `LOCAL_PREF` by policy instead (`match rpki`,
 //! `set local-pref`), which does travel.
 //!
+//! The ASPA verdict comes next, before the degree of preference, for the
+//! same reason: a leak heard from a customer or a peer has the higher
+//! `LOCAL_PREF`. It comes after the origin, as an Invalid origin is a
+//! statement of the prefix's holder by a published standard, and an Invalid
+//! path a finding by a draft. Only Invalid counts against a route: Valid
+//! and Unknown rank alike (draft-ietf-sidrops-aspa-verification-29 §5.7
+//! sets no preference between them), or the few ASes with a record would
+//! draw traffic to themselves by having one.
+//!
 //! §9.1.2 also excludes a route whose `NEXT_HOP` cannot be resolved. That
 //! is a filter before Phase 2, not a step of it: such a route is held
 //! ([`Held::NextHop`](crate::Held::NextHop), see [`crate::nexthop`]) and
@@ -58,7 +69,7 @@
 use std::cmp::{Ordering, Reverse};
 use std::net::IpAddr;
 
-use bgpfc_rpki::{Enforcement, RovState};
+use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RovState};
 use bgpfc_wire::types::Asn;
 use bgpfc_wire::update::PeerKind;
 
@@ -103,9 +114,31 @@ pub struct Candidate<'a> {
     /// The validation state the route is used with: the one import
     /// policy set, else the one the lookup gave it (RFC 6811 §3).
     pub rov: RovState,
+    /// Its ASPA verdict.
+    pub aspa: AspaState,
     /// The Path Identifier the peer sent it with (RFC 7911 §3), zero if the
     /// session has none. Only ever the last tie-break.
     pub path_id: u32,
+}
+
+/// What the operator has route selection weigh beside the steps of RFC
+/// 4271 §9.1.2.2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ranking {
+    /// The `enforcement`, which may rank routes by validation state.
+    pub enforcement: Enforcement,
+    /// The `aspa` mode, which may put routes with an Invalid path last.
+    pub aspa: AspaMode,
+}
+
+/// The `enforcement` alone, with ASPA off.
+impl From<Enforcement> for Ranking {
+    fn from(enforcement: Enforcement) -> Ranking {
+        Ranking {
+            enforcement,
+            aspa: AspaMode::Off,
+        }
+    }
 }
 
 /// The `LOCAL_PREF` assumed for routes without one (external routes the
@@ -156,6 +189,11 @@ pub enum Step {
     /// state"; the most significant part of the RFC 4271 §9.1.1 degree of
     /// preference (see the module docs).
     Validation,
+    /// With `aspa deprefer-invalid` only: the routes whose ASPA verdict is
+    /// not Invalid. The same adjustment of the degree of preference, for
+    /// the path instead of the origin (issue #79: "The default action on
+    /// Invalid should be de-preference, not drop").
+    PathVerification,
     /// RFC 4271 §9.1.1, §9.1.2: the highest degree of preference, which is
     /// `LOCAL_PREF`, or [`DEFAULT_LOCAL_PREF`] when unset. Phase 2 breaks
     /// ties among the routes that have it, so it comes first.
@@ -195,8 +233,9 @@ pub enum Step {
 
 /// The steps of route selection, in the order they apply. RFC 4271
 /// §9.1.2.2: "The criteria MUST be applied in the order specified."
-pub const ORDER: [Step; 10] = [
+pub const ORDER: [Step; 11] = [
     Step::Validation,
+    Step::PathVerification,
     Step::DegreeOfPreference,
     Step::AsPathLength,
     Step::Origin,
@@ -210,11 +249,17 @@ pub const ORDER: [Step; 10] = [
 
 impl Step {
     /// Whether this step takes part in route selection under
-    /// `enforcement`: every step does, but [`Step::Validation`] only under
-    /// [`Enforcement::PreferValid`] ([`Enforcement::ranks`]).
+    /// `ranking`: every step does, but [`Step::Validation`] only under
+    /// [`Enforcement::PreferValid`] ([`Enforcement::ranks`]) and
+    /// [`Step::PathVerification`] only under
+    /// [`AspaMode::DepreferInvalid`] ([`AspaMode::ranks`]).
     #[must_use]
-    pub const fn applies(self, enforcement: Enforcement) -> bool {
-        !matches!(self, Step::Validation) || enforcement.ranks()
+    pub const fn applies(self, ranking: Ranking) -> bool {
+        match self {
+            Step::Validation => ranking.enforcement.ranks(),
+            Step::PathVerification => ranking.aspa.ranks(),
+            _ => true,
+        }
     }
 
     /// How this step judges route `a` against route `b`: `Greater` when it
@@ -247,6 +292,7 @@ impl Step {
     fn by_key<'a, W: WithKey<'a>>(self, with: W) -> Option<W::Out> {
         Some(match self {
             Step::Validation => with.key(|c| Enforcement::rank(c.rov)),
+            Step::PathVerification => with.key(|c| c.aspa != AspaState::Invalid),
             Step::DegreeOfPreference => with.key(Candidate::degree_of_preference),
             Step::AsPathLength => with.key(|c| Reverse(path_length(c.attrs))),
             Step::Origin => with.key(|c| Reverse(c.attrs.origin)),
@@ -300,7 +346,7 @@ fn med(c: &Candidate<'_>) -> u32 {
 /// apart from the peers they name, so it assembles each on demand.
 ///
 /// Every candidate starts under consideration, and each step of [`ORDER`]
-/// that applies under `enforcement` ([`Step::applies`]) removes from
+/// that applies under `ranking` ([`Step::applies`]) removes from
 /// consideration those it does not prefer, until one is
 /// left (RFC 4271 §9.1.2.2: "The algorithm terminates as soon as only
 /// one route remains in consideration"). After g) more than one is left
@@ -311,7 +357,7 @@ fn med(c: &Candidate<'_>) -> u32 {
 pub fn best<'a>(
     n: usize,
     candidate: impl Fn(usize) -> Candidate<'a>,
-    enforcement: Enforcement,
+    ranking: Ranking,
 ) -> Option<usize> {
     #[cfg(feature = "profiling")]
     let _span = {
@@ -328,21 +374,17 @@ pub fn best<'a>(
             let (a, b) = (candidate(0), candidate(1));
             let decided = ORDER
                 .iter()
-                .filter(|s| s.applies(enforcement))
+                .filter(|s| s.applies(ranking))
                 .map(|s| s.compare(&b, &a))
                 .find(|o| o.is_ne());
             Some(usize::from(decided == Some(Ordering::Greater)))
         }
-        _ => Some(eliminate(n, &candidate, enforcement)),
+        _ => Some(eliminate(n, &candidate, ranking)),
     }
 }
 
 /// [`best`] of `n` candidates, more than one.
-fn eliminate<'a>(
-    n: usize,
-    candidate: &impl Fn(usize) -> Candidate<'a>,
-    enforcement: Enforcement,
-) -> usize {
+fn eliminate<'a>(n: usize, candidate: &impl Fn(usize) -> Candidate<'a>, ranking: Ranking) -> usize {
     // One bit per candidate: a word on the stack for up to 64, the usual
     // case by far (a route per peer), and the heap only beyond.
     let mut inline = [0u64; 1];
@@ -354,7 +396,7 @@ fn eliminate<'a>(
         &mut spilled
     };
     let mut considered = Considered::all(words, n);
-    for step in ORDER.into_iter().filter(|s| s.applies(enforcement)) {
+    for step in ORDER.into_iter().filter(|s| s.applies(ranking)) {
         if considered.one_left() {
             break;
         }

@@ -581,6 +581,7 @@ fn all(set: VrpSet) -> ValidationChange {
     ValidationChange {
         source: Arc::new(set),
         affected: AffectedPrefixes::All,
+        aspa: false,
     }
 }
 

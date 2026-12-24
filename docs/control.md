@@ -37,6 +37,7 @@ failure, 2 on a usage error.
 | `show rpki` | the `rpki` mode and enforcement, whether validation is off, waiting for its first data or active, Routinator's state with `mode sidecar`, the cache list with the cache in use, and where the RTR client stands with it (see [RPKI](#rpki)) |
 | `show rpki transitions` | the latest routes whose origin validation state changed, oldest first, each with its time (see [Changes of state](#changes-of-state)) |
 | `show rpki validate PREFIX ASN` | the origin validation state of a route to PREFIX originated by ASN (`64496` or `AS64496`) against the VRPs in use, with every VRP that covers it, marked `matches` where it matches (RFC 6811 §2) |
+| `show rpki aspa ASN` | the providers ASN attests in the ASPA records in use, or that it has no ASPA, or that no records are in use (see [Path verification](#path-verification)) |
 | `clear neighbor ADDR [soft\|hard-reset]` | without a keyword, a session reset: Cease / Administrative Reset (RFC 4486 §4), then reconnect; this is the manual start that brings back a neighbor the `restart-limit` left Idle. Where the neighbor and bgpfcd exchanged the Graceful Notification bit, it is a graceful reset: both keep the other's routes as stale ones (RFC 8538 §4). `soft`: ROUTE-REFRESH for every family (RFC 2918 §4) and a full resend of our Adj-RIB-Out, which with Enhanced Route Refresh negotiated is bracketed by a BoRR and an EoRR per family (RFC 7313 §4); refused if the peer did not advertise the capability. `hard-reset`: the Administrative Reset inside a Cease / Hard Reset (RFC 8538 §3, §5.2), so that both sides delete the other's routes at once; to a neighbor that did not send the Graceful Notification bit it is the plain reset, which ends the session the same way (RFC 8538 §4) |
 | `clear neighbor ADDR [hard-reset] MESSAGE` | a reset carrying a Shutdown Communication (RFC 9003; with `hard-reset`, inside the Hard Reset, RFC 8538 §5.2); at most 128 octets (RFC 9003 §3) |
 | `graceful-shutdown ADDR\|all [wait SECONDS] [message TEXT]` | mark the routes of an external neighbor, or of all of them, for others to move off, and close the session SECONDS later (300 by default), with TEXT as the Shutdown Communication (see [Graceful shutdown](#graceful-shutdown)) |
@@ -89,6 +90,7 @@ connections are served at once (`503`); reads and writes time out after
 | `GET /v1/rpki` | `show rpki` |
 | `GET /v1/rpki/transitions` | `show rpki transitions` |
 | `GET /v1/rpki/validate?prefix=P&origin=ASN` | `show rpki validate` (`400` without both) |
+| `GET /v1/rpki/aspa?asn=ASN` | `show rpki aspa` (`400` without `asn`) |
 | `POST /v1/reload` | `reload` |
 | `POST /v1/neighbors/{addr}/clear[?soft=1\|hard=1][&message=TEXT]` | `clear neighbor` (`400` for `soft` with `hard`, or with a message) |
 | `POST /v1/neighbors/{addr\|all}/graceful-shutdown[?wait=N][&message=TEXT]`, `POST /v1/neighbors/{addr\|all}/graceful-shutdown?cancel=1` | `graceful-shutdown` (`400` for `cancel` with `wait` or `message`) |
@@ -121,10 +123,10 @@ Example objects:
   "graceful_restart":null,"refreshing":[]}]
 
 [{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","local_pref":100,"med":null,
-  "otc":64511,"peer":"198.51.100.1","path_id":7,"best":true,"rov":"valid","rov_set":null,"held":null,
+  "otc":64511,"peer":"198.51.100.1","path_id":7,"best":true,"rov":"valid","rov_set":null,"aspa":"unknown","held":null,
   "stale":false,"as_path":[64511],"communities":[],"large_communities":[]},
  {"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","local_pref":null,"med":null,
-  "otc":null,"peer":"198.51.100.2","best":false,"rov":"invalid","rov_set":null,"held":"enforcement",
+  "otc":null,"peer":"198.51.100.2","best":false,"rov":"invalid","rov_set":null,"aspa":"disabled","held":"enforcement",
   "stale":false,"as_path":[64497],"communities":[],"large_communities":[]}]
 
 {"mode":"install","routes":[{"prefix":"192.0.2.0/24","gateway":"198.51.100.1","oif":3,"installed":true}]}
@@ -134,26 +136,28 @@ Example objects:
  {"next_hop":"198.51.100.9","resolved":false,"gateway":null,"oif":null,"interface":null,
  "through":null,"routes":3}]}
 
-{"mode":"external","enforcement":"drop-invalid","validation":"active","waiting_seconds":null,
+{"mode":"external","enforcement":"drop-invalid","startup":"accept","aspa":"off","validation":"active","waiting_seconds":null,
  "sidecar":null,"caches":[{"host":"127.0.0.1","port":3323,
  "preference":0,"in_use":true,"current":true}],"running":true,"state":"idle","connected":true,"version":1,"session_id":4242,
  "serial":17,"synced_seconds_ago":12,"expires_in_seconds":7188,
- "vrps":{"ipv4":512340,"ipv6":121877,"from":{"host":"127.0.0.1","port":3323}},
+ "vrps":{"ipv4":512340,"ipv6":121877,"from":{"host":"127.0.0.1","port":3323}},"aspas":null,
  "failures":0,"last_error":null,"last_error_seconds_ago":null}
 
-{"mode":"sidecar","enforcement":"drop-invalid","validation":"active","waiting_seconds":null,
+{"mode":"sidecar","enforcement":"drop-invalid","startup":"accept","aspa":"monitor","validation":"active","waiting_seconds":null,
  "sidecar":{"state":"failed","alarm":true,"pid":null,"running_seconds":null,"retry_in_seconds":280,
             "restarts":6,"consecutive_failures":7,"last_exit":"exited with status 1",
             "rtr":"127.0.0.1:41234","binary":"/usr/bin/routinator","version":"0.15.3"},
  "caches":[{"host":"127.0.0.1","port":41234,"preference":0,"in_use":true,"current":true}],
  "running":true,"state":"connecting","connected":false,"version":1,"session_id":4242,
  "serial":17,"synced_seconds_ago":1250,"expires_in_seconds":5950,
- "vrps":{"ipv4":512340,"ipv6":121877,"from":{"host":"127.0.0.1","port":41234}},
+ "vrps":{"ipv4":512340,"ipv6":121877,"from":{"host":"127.0.0.1","port":41234}},"aspas":1420,
  "failures":3,"last_error":"rtr cache connection failed cache=127.0.0.1:41234 error=\"Connection refused (os error 111)\" serving_vrps=634217 expires_in=5954s retry_in=19s",
  "last_error_seconds_ago":4}
 
 {"prefix":"192.0.2.0/24","origin":64496,"rov":"valid",
  "vrps":[{"prefix":"192.0.2.0/24","max_length":24,"asn":64496,"matches":true}]}
+
+{"customer":64496,"records":true,"providers":[64500,64511]}
 
 {"capacity":1024,"unrecorded":0,"transitions":[{"time":"2026-10-22T12:34:56.789Z",
  "seconds_ago":12,"family":"ipv4-unicast","prefix":"192.0.2.0/24","peer":"198.51.100.1",
@@ -435,8 +439,24 @@ prefix                                       next-hop                           
 `show rpki validate` answers the question for any route, held or not,
 from the same VRPs the RIB validates with.
 
-Routes also carry an ASPA verdict. Until ASPA verification exists, its
-only value is `disabled`, so it is not shown.
+### Path verification
+
+With `rpki { aspa ...; }` on, each route also has an ASPA verdict on its
+AS_PATH: `valid`, `invalid`, `unknown` or `disabled` (`docs/config.md`,
+"Path verification"). `show routes` prints it after the neighbor as `aspa
+VERDICT`, and leaves out `disabled`, which means that the path was not
+verified; the JSON always has it as `aspa`. A route that `aspa
+drop-invalid` holds ends in `held by aspa` (`"held":"aspa"`):
+
+```
+!192.0.2.0/24                                198.51.100.1                             igp          -       - valid     64511 64500 64496 via 198.51.100.1 aspa invalid held by aspa
+```
+
+`show rpki aspa ASN` shows the record behind a verdict. Its three answers
+are different things: `AS64496: providers AS64500 AS64511`; `AS64496: no
+ASPA`, which denies nothing (`"providers":null`); and `AS64496: no ASPA
+records in use` (`"records":false`), as with `aspa off` or a cache without
+RTR version 2.
 
 ### Changes of state
 
@@ -453,7 +473,9 @@ what it did:
 `routes` were validated again, `changed` of them changed state, as
 `changes` details per pair of states; `destinations` is the number of
 prefixes they are for, the first eight of which `prefixes` names, and
-`best_changed` those whose best route changed. `held` routes the change
+`best_changed` those whose best route changed. If ASPA verdicts changed,
+the line ends in `aspa=unknown->valid:2,unknown->invalid:1` or the like;
+they have no lines of their own. `held` routes the change
 took out of use, and `released` it put back into use. Of the routes it
 moved among `valid`, `invalid` and `not-found`, `logged` have a line of
 their own at info, which follows, and `unlogged` do not:
@@ -735,14 +757,16 @@ at preference 0.
 mode sidecar
 enforcement drop-invalid
 startup accept
+aspa monitor
 validation active
 sidecar running pid 4242 for 312s, routinator 0.15.3 (/usr/bin/routinator)
 sidecar rtr 127.0.0.1:41234, restarts 1, failures 0, last exit: killed by signal 9 (SIGKILL)
 cache 127.0.0.1:41234 (sidecar) preference 0, in use, current
-state idle, connected, version 1
+state idle, connected, version 2
 session-id 4242 serial 17
 last sync 12s ago
 vrps ipv4 512340 ipv6 121877 from 127.0.0.1:41234, expire in 7188s
+aspas 1420
 failures 0
 ```
 
@@ -751,6 +775,7 @@ failures 0
 | `mode` | `mode` | `disabled`, `external` or `sidecar` |
 | `enforcement` | `enforcement` | what acts on the validation state: `drop-invalid`, `prefer-valid` or `off` (see [Validation state](#validation-state)); written or the default, and shown in every mode |
 | `startup` | `startup` | what becomes of the routes while validation waits for the first full set: `accept` or `hold` (`docs/config.md`, "Startup window"); written or the default, and shown in every mode, although with `mode disabled` it holds nothing |
+| `aspa` | `aspa` | what is done with ASPA records: `off`, `monitor`, `deprefer-invalid` or `drop-invalid` (see [Path verification](#path-verification)) |
 | `validation` | `validation` | `off`: no RTR client runs, so every route is `disabled` and used, as with `mode disabled` or after a reload that could not start the client or Routinator; `waiting` (`waiting Ns for the first full set: ...`): the client has had no full set yet, so every route is `disabled`, and used as received (`every route is disabled and used unvalidated`) or, under `startup hold`, held (`every route is disabled and held (startup hold)`); `enforcement` acts once the set arrives (`docs/config.md`, "Startup window"); `active`: the RIB validates with a cache's VRPs, or with VRPs held from one until they expire |
 | `waiting_seconds` | `waiting Ns` | while `validation` is `waiting`, for how long; `null` otherwise |
 | `sidecar` | `sidecar` | Routinator, while bgpfcd runs it: see below. `null` without; with `mode sidecar` that means a reload could not start it, and the text says `sidecar not running` |
@@ -758,17 +783,18 @@ failures 0
 | `running` | `state stopped` | whether the client runs; it stops only when the RIB is gone |
 | `state` | `state` | the session with the current cache: `disconnected`, `connecting` (a connection attempt is under way), `querying` (a query is out), `receiving` (an answer is coming in) or `idle` (in sync, waiting to poll) |
 | `connected` | `connected` | whether a TCP connection to it is open |
-| `version` | `version` | the RTR protocol version spoken: 1 (RFC 8210), or 0 (RFC 6810) after a fallback (RFC 8210 §7) or with `version 0` |
+| `version` | `version` | the RTR protocol version spoken: 2 (draft-ietf-sidrops-8210bis-32) with `aspa` on, 1 (RFC 8210), or 0 (RFC 6810) after a fallback (RFC 8210 §7) or with `version 0` |
 | `session_id`, `serial` | `session-id`, `serial` | the cache's Session ID and the Serial Number of the data, while the client can ask for changes since then (RFC 8210 §5.1) |
 | `synced_seconds_ago` | `last sync` | since the cache's last End of Data |
 | `vrps` | `vrps` | the VRPs in use, per family, and `from` (`from`) the cache they came from, `host` and `port`: the one `in_use` marks, or after a reload maybe a cache the list no longer has; `null` once VRPs held from a cache bgpfcd moved away from expired. `vrps` is `null` (`none yet`) before any cache sent data, when every route is `disabled` |
+| `aspas` | `aspas` | how many ASPA records are in use, one an AS. `null` while there is no data, with `aspa off`, and when the cache speaks no RTR version that carries them; in the last case the text says `aspas none: ...` |
 | `expires_in_seconds` | `expire in` | until those VRPs expire unless a cache refreshes them (RFC 8210 §6); then every route becomes `not-found` |
 | `failures` | `failures` | failed attempts, connections lost before the cache was in sync, and No Data Available answers in a row; 0 again once a cache brings bgpfcd in sync |
 | `last_error`, `last_error_seconds_ago` | `last error` | the last warning or error the client logged, with its fields as the log line has them, and how long ago; the text line escapes any control character (`\n`, `\u{001b}`), so that what a cache wrote stays on its line |
 
 Without a client, in `mode disabled`, every member but `mode`,
-`enforcement`, `startup`, `validation` (`off`) and `caches` is `null`,
-`false` or 0, and the text lists only those five. The members are the same in every
+`enforcement`, `startup`, `aspa`, `validation` (`off`) and `caches` is `null`,
+`false` or 0, and the text lists only those six. The members are the same in every
 mode.
 
 The `sidecar` object and its two lines, `sidecar STATE, routinator VERSION
@@ -814,6 +840,7 @@ needs to poll; this is not a health check. These are the alarms:
 | `rpki-sidecar-failed` | `alarm rpki sidecar failed: N failures in a row` | Routinator has failed `failure-threshold` times in a row and waits for its next start: the `failed` state of `show rpki` (see [RPKI](#rpki)) |
 | `rpki-sidecar-not-running` | `alarm rpki sidecar not running: validation is off` | the `rpki` block has `mode sidecar`, but a reload could not start Routinator: `sidecar not running` in `show rpki`, and every route `disabled` while enforcement is expected (issue #71). The next reload starts it again, also from an unchanged file (`docs/config.md`, "Reload") |
 | `rpki-client-not-running` | `alarm rpki client not running: validation is off` | the same for an RTR client that a reload could not start, with `mode external` |
+| `rpki-aspa-no-records` | `alarm rpki aspa has no records: no path is verified` | `aspa` is on, but the cache in use speaks no RTR version that carries ASPA records (see [Path verification](#path-verification)) |
 
 Before the alarms, `show status` says `rpki MODE, validation STATE`, with
 the mode of the `rpki` block and `off`, `waiting` or `active` as `show
@@ -862,7 +889,9 @@ again, and restarts Routinator only when its `sidecar` block changes; a changed 
 every route again under the new mode at once (the summary says `rpki
 enforcement MODE`, the log `rib: rpki enforcement changed`), and so does a
 changed `startup`, which judges again the routes not validated yet (the
-summary says `rpki startup SETTING`, the log `rib: rpki startup changed`);
+summary says `rpki startup SETTING`, the log `rib: rpki startup changed`),
+and a changed `aspa`, which verifies every path again (`rpki aspa MODE`,
+`rib: rpki aspa changed`);
 a changed `tcp-keepalive` leaves the client alone too, and reaches the
 connection in use at once as well as every later one (the summary says
 `rpki tcp-keepalive idle N interval N count N`, the log `rpki: tcp

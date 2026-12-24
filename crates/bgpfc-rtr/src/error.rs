@@ -3,14 +3,19 @@
 //! Implements: RFC 8210 §12 (error codes 0–8, which are fatal), §5.11
 //! (no Error Report about an Error Report), §7 (unsupported and
 //! unexpected versions);
-//! RFC 6810 §10 (error codes 0–7).
+//! RFC 6810 §10 (error codes 0–7);
+//! draft-ietf-sidrops-8210bis-32 §13 (codes 9–13 of version 2, and which
+//! of all codes are fatal in it).
 
 use std::fmt;
+
+use bgpfc_rpki::AspaError;
+use bgpfc_wire::types::Asn;
 
 use crate::pdu::{PduType, Version};
 
 /// The Error Code of an Error Report PDU (RFC 8210 §12; RFC 6810 §10
-/// defines 0–7 and RFC 8210 adds 8).
+/// defines 0–7, RFC 8210 adds 8 and 8210bis-32 §13 adds 9–13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ErrorCode {
     /// 0: "The receiver believes the received PDU to be corrupt in a
@@ -19,7 +24,7 @@ pub enum ErrorCode {
     /// 1: "some kind of internal error unrelated to protocol operation".
     InternalError,
     /// 2: the cache "has no useful data available at this time". The only
-    /// code that is not fatal.
+    /// code that is not fatal before version 2.
     NoDataAvailable,
     /// 3: "The cache server believes the client's request to be invalid."
     InvalidRequest,
@@ -33,6 +38,20 @@ pub enum ErrorCode {
     DuplicateAnnouncementReceived,
     /// 8: a Protocol Version that differs from the negotiated one.
     UnexpectedProtocolVersion,
+    /// 9: "The received ASPA PDU has an incorrect list of Provider
+    /// Autonomous System Numbers."
+    AspaProviderList,
+    /// 10: "An error such as a stall ... or other transport layer failure
+    /// occurred."
+    TransportFailure,
+    /// 11: "The received PDU does not conform with the ordering defined in
+    /// Section 12.2." Checking the order is optional (§12.4), and this
+    /// router does not.
+    OrderingError,
+    /// 12: "The cache is restarting."
+    CacheRestart,
+    /// 13: "The cache has shut down deliberately."
+    CacheShutdown,
     /// A code not in the registry. Holds a value no other variant names.
     Unknown(u16),
 }
@@ -51,6 +70,11 @@ impl ErrorCode {
             6 => ErrorCode::WithdrawalOfUnknownRecord,
             7 => ErrorCode::DuplicateAnnouncementReceived,
             8 => ErrorCode::UnexpectedProtocolVersion,
+            9 => ErrorCode::AspaProviderList,
+            10 => ErrorCode::TransportFailure,
+            11 => ErrorCode::OrderingError,
+            12 => ErrorCode::CacheRestart,
+            13 => ErrorCode::CacheShutdown,
             other => ErrorCode::Unknown(other),
         }
     }
@@ -68,17 +92,33 @@ impl ErrorCode {
             ErrorCode::WithdrawalOfUnknownRecord => 6,
             ErrorCode::DuplicateAnnouncementReceived => 7,
             ErrorCode::UnexpectedProtocolVersion => 8,
+            ErrorCode::AspaProviderList => 9,
+            ErrorCode::TransportFailure => 10,
+            ErrorCode::OrderingError => 11,
+            ErrorCode::CacheRestart => 12,
+            ErrorCode::CacheShutdown => 13,
             ErrorCode::Unknown(v) => v,
         }
     }
 
-    /// Whether the error ends the session. RFC 8210 §12 marks every code
-    /// but No Data Available "(fatal)", and "Errors which are considered
-    /// fatal MUST cause the session to be dropped." A code outside the
-    /// registry counts as fatal: nothing says it is safe to carry on.
+    /// Whether the error is fatal in protocol `version`.
+    ///
+    /// RFC 8210 §12 marks every code but No Data Available "(fatal)", and
+    /// "Errors which are considered fatal MUST cause the session to be
+    /// dropped." In version 2 a fatal error also takes the data learned
+    /// from the cache with it, and three more codes are not fatal: they
+    /// end the session and leave the data (8210bis-32 §13). A code outside
+    /// the version's registry counts as fatal: §13 says so for version 2,
+    /// and in the others nothing says it is safe to carry on.
     #[must_use]
-    pub const fn is_fatal(self) -> bool {
-        !matches!(self, ErrorCode::NoDataAvailable)
+    pub const fn is_fatal(self, version: Version) -> bool {
+        match self {
+            ErrorCode::NoDataAvailable => false,
+            ErrorCode::UnsupportedProtocolVersion
+            | ErrorCode::TransportFailure
+            | ErrorCode::CacheRestart => !matches!(version, Version::V2),
+            _ => true,
+        }
     }
 
     /// The name RFC 8210 §12 gives the code.
@@ -94,6 +134,11 @@ impl ErrorCode {
             ErrorCode::WithdrawalOfUnknownRecord => "Withdrawal of Unknown Record",
             ErrorCode::DuplicateAnnouncementReceived => "Duplicate Announcement Received",
             ErrorCode::UnexpectedProtocolVersion => "Unexpected Protocol Version",
+            ErrorCode::AspaProviderList => "ASPA Provider List Error",
+            ErrorCode::TransportFailure => "Transport Failure",
+            ErrorCode::OrderingError => "Ordering Error",
+            ErrorCode::CacheRestart => "Cache Restart",
+            ErrorCode::CacheShutdown => "Cache Shutdown",
             ErrorCode::Unknown(_) => "Unknown",
         }
     }
@@ -113,7 +158,7 @@ impl fmt::Display for ErrorCode {
 /// at all. All of them are fatal (RFC 8210 §12): the session is dropped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RtrError {
-    /// The Protocol Version is neither 0 nor 1, and no version has been
+    /// The Protocol Version is none of 0 to 2, and no version has been
     /// negotiated yet (RFC 8210 §7; code 4).
     UnsupportedVersion {
         /// The Protocol Version field.
@@ -132,9 +177,9 @@ pub enum RtrError {
         /// The PDU Type field.
         pdu_type: u8,
     },
-    /// The PDU Type is not defined for the PDU's version: 5, 11–254 and
-    /// 255 never are, and 9 (Router Key) is reserved in version 0
-    /// (RFC 8210 §14; code 5).
+    /// The PDU Type is not defined for the PDU's version: 5 and 12–255
+    /// never are, 9 (Router Key) is reserved in version 0 and 11 (ASPA) in
+    /// versions 0 and 1 (RFC 8210 §14; code 5).
     UnsupportedPduType {
         /// The Protocol Version.
         version: Version,
@@ -152,7 +197,7 @@ pub enum RtrError {
         min: u32,
     },
     /// The Length field exceeds the length the PDU type allows, or
-    /// [`MAX_PDU_LEN`](crate::pdu::MAX_PDU_LEN) (RFC 8210 §5.1–§5.11;
+    /// [`Version::max_pdu_len`] (RFC 8210 §5.1–§5.11;
     /// code 0).
     TooLong {
         /// The PDU Type field.
@@ -212,6 +257,20 @@ pub enum RtrError {
     /// An Error Report whose text is not UTF-8 (RFC 8210 §5.11: "it MUST
     /// be a string in UTF-8 encoding"). Code 0.
     ErrorTextNotUtf8,
+    /// An ASPA PDU whose Length leaves a part of an AS number at the end
+    /// (8210bis-32 §5.12). Code 0.
+    ProviderListLength {
+        /// The Length field.
+        length: u32,
+    },
+    /// An announced ASPA whose list of providers breaks one of the rules
+    /// of 8210bis-32 §5.12. Code 9.
+    BadProviders {
+        /// The Customer AS Number.
+        customer: Asn,
+        /// The rule.
+        error: AspaError,
+    },
 }
 
 impl RtrError {
@@ -232,7 +291,9 @@ impl RtrError {
             | RtrError::BadPrefixLength { .. }
             | RtrError::EncapsulatedPduOverrun { .. }
             | RtrError::ErrorTextLength { .. }
-            | RtrError::ErrorTextNotUtf8 => ErrorCode::CorruptData,
+            | RtrError::ErrorTextNotUtf8
+            | RtrError::ProviderListLength { .. } => ErrorCode::CorruptData,
+            RtrError::BadProviders { .. } => ErrorCode::AspaProviderList,
         }
     }
 
@@ -251,6 +312,9 @@ impl RtrError {
             RtrError::EncapsulatedPduOverrun { .. }
             | RtrError::ErrorTextLength { .. }
             | RtrError::ErrorTextNotUtf8 => Some(PduType::ErrorReport.to_u8()),
+            RtrError::ProviderListLength { .. } | RtrError::BadProviders { .. } => {
+                Some(PduType::Aspa.to_u8())
+            }
         }
     }
 
@@ -270,8 +334,8 @@ struct TypeName(u8);
 
 impl fmt::Display for TypeName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Version 1 knows every type version 0 does, and Router Key too.
-        match PduType::from_u8(self.0, Version::V1) {
+        // Version 2 knows every type the versions before it do.
+        match PduType::from_u8(self.0, Version::V2) {
             Some(t) => write!(f, "{} PDU", t.name()),
             None => write!(f, "PDU type {}", self.0),
         }
@@ -365,6 +429,12 @@ impl fmt::Display for RtrError {
                 "Error Report PDU: error text length {length} does not match the {room} octets left"
             ),
             RtrError::ErrorTextNotUtf8 => f.write_str("Error Report PDU: error text is not UTF-8"),
+            RtrError::ProviderListLength { length } => {
+                write!(f, "ASPA PDU: length {length} cuts an AS number short")
+            }
+            RtrError::BadProviders { customer, error } => {
+                write!(f, "ASPA PDU: providers of {customer}: {error}")
+            }
         }
     }
 }
@@ -377,7 +447,7 @@ mod tests {
 
     #[test]
     fn codes_round_trip_and_name_the_registry() {
-        // RFC 8210 §12: codes 0–8.
+        // RFC 8210 §12: codes 0–8; 8210bis-32 §13: 9–13.
         let names = [
             "Corrupt Data",
             "Internal Error",
@@ -388,6 +458,11 @@ mod tests {
             "Withdrawal of Unknown Record",
             "Duplicate Announcement Received",
             "Unexpected Protocol Version",
+            "ASPA Provider List Error",
+            "Transport Failure",
+            "Ordering Error",
+            "Cache Restart",
+            "Cache Shutdown",
         ];
         for (v, name) in (0u16..).zip(names) {
             let code = ErrorCode::from_u16(v);
@@ -395,7 +470,7 @@ mod tests {
             assert_eq!(code.name(), name);
             assert!(!matches!(code, ErrorCode::Unknown(_)));
         }
-        for v in [9, 255, 256, u16::MAX] {
+        for v in [14, 255, 256, u16::MAX] {
             assert_eq!(ErrorCode::from_u16(v), ErrorCode::Unknown(v));
             assert_eq!(ErrorCode::from_u16(v).to_u16(), v);
         }
@@ -404,10 +479,15 @@ mod tests {
     }
 
     #[test]
-    fn only_no_data_available_is_not_fatal() {
-        // RFC 8210 §12: every code but 2 is marked "(fatal)".
+    fn fatal_codes_by_version() {
         for v in 0..=u16::from(u8::MAX) {
-            assert_eq!(ErrorCode::from_u16(v).is_fatal(), v != 2, "code {v}");
+            let code = ErrorCode::from_u16(v);
+            // RFC 8210 §12: every code but 2 is marked "(fatal)".
+            assert_eq!(code.is_fatal(Version::V0), v != 2, "code {v}");
+            assert_eq!(code.is_fatal(Version::V1), v != 2, "code {v}");
+            // 8210bis-32 §13: 2, 4, 10 and 12 are "(non-fatal)".
+            let fatal = !matches!(v, 2 | 4 | 10 | 12);
+            assert_eq!(code.is_fatal(Version::V2), fatal, "code {v}");
         }
     }
 

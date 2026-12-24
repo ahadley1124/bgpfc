@@ -70,6 +70,9 @@ pub struct SidecarConfig {
     /// [`config_file`](Self::config_file) or an extra TAL directory from
     /// adding the ARIN TAL.
     pub accept_arin_rpa: bool,
+    /// Whether Routinator validates ASPA objects and serves them over RTR
+    /// version 2 (`--enable-aspa`), which it does not by default.
+    pub aspa: bool,
     /// How long Routinator waits after a validation run before the next
     /// (`server --refresh`). Routinator also announces it to RTR clients
     /// as the Refresh Interval. A whole number of seconds from 1 to 7199:
@@ -158,6 +161,7 @@ impl SidecarConfig {
             repository_dir: repository_dir.into(),
             tals: TalConfig::default(),
             accept_arin_rpa: false,
+            aspa: false,
             refresh: Self::DEFAULT_REFRESH,
             config_file: None,
             extra_global_args: Vec::new(),

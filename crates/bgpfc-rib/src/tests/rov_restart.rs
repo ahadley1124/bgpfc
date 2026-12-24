@@ -66,7 +66,7 @@ fn a_route(l: &Lab) -> Vec<(RovState, bool, bool)> {
     routes(&l.rib, V4, p(PREFIX))
         .into_iter()
         .filter(|(addr, _)| *addr == l.a.addr)
-        .map(|(_, r)| (r.rov, r.held.is_some(), r.stale))
+        .map(|(_, r)| (r.verdicts.rov(), r.held.is_some(), r.stale))
         .collect()
 }
 

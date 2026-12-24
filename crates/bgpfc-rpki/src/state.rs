@@ -109,21 +109,43 @@ impl FromStr for RovState {
 
 /// The ASPA path verification verdict of a route.
 ///
-/// A placeholder until ASPA lands in v1.1.0: it exists so that a route can
-/// carry an ASPA verdict next to its [`RovState`] now, and the route type
-/// keeps its shape when the real verdicts arrive. The only verdict today
-/// is `Disabled`.
+/// The first three are the outcomes of draft-ietf-sidrops-aspa-verification-29
+/// §5.5 and §5.6. `Disabled` is not one of them: the path was not verified,
+/// because verification is off, the cache sends no ASPA records, the route
+/// came over an internal session (§6.2: "not applicable"), or no role says
+/// what the neighbor is to us.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AspaState {
-    /// ASPA verification is not being performed.
+    /// Every hop is attested, but for the one at the top.
+    Valid,
+    /// The path cannot have come about by routes passed on as the records
+    /// allow: a leak, or a malformed path.
+    Invalid,
+    /// Too few of the ASes in the path have a record to tell. The common
+    /// case, and not a failure: §5.7, such a route "SHOULD be treated at
+    /// the same preference level as a route evaluated as Valid".
+    Unknown,
+    /// The path was not verified.
     Disabled,
 }
 
 impl AspaState {
-    /// The name used in logs, configuration and control output.
+    /// Every state, in declaration order.
+    pub const ALL: [AspaState; 4] = [
+        AspaState::Valid,
+        AspaState::Invalid,
+        AspaState::Unknown,
+        AspaState::Disabled,
+    ];
+
+    /// The name used in logs, configuration and control output: `valid`,
+    /// `invalid`, `unknown` or `disabled`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            AspaState::Valid => "valid",
+            AspaState::Invalid => "invalid",
+            AspaState::Unknown => "unknown",
             AspaState::Disabled => "disabled",
         }
     }
@@ -140,10 +162,10 @@ impl FromStr for AspaState {
 
     /// Parse the name [`AspaState::as_str`] produces; nothing else.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "disabled" => Ok(AspaState::Disabled),
-            _ => Err(RpkiError::UnknownState(s.to_owned())),
-        }
+        AspaState::ALL
+            .into_iter()
+            .find(|state| state.as_str() == s)
+            .ok_or_else(|| RpkiError::UnknownState(s.to_owned()))
     }
 }
 
@@ -229,11 +251,14 @@ mod tests {
 
     #[test]
     fn aspa_state_names_round_trip() {
-        assert_eq!(AspaState::Disabled.to_string(), "disabled");
-        assert_eq!("disabled".parse::<AspaState>(), Ok(AspaState::Disabled));
+        let names = AspaState::ALL.map(AspaState::as_str);
+        assert_eq!(names, ["valid", "invalid", "unknown", "disabled"]);
+        for state in AspaState::ALL {
+            assert_eq!(state.to_string().parse::<AspaState>(), Ok(state));
+        }
         assert_eq!(
-            "valid".parse::<AspaState>(),
-            Err(RpkiError::UnknownState("valid".to_owned()))
+            "not-found".parse::<AspaState>(),
+            Err(RpkiError::UnknownState("not-found".to_owned()))
         );
     }
 }

@@ -22,6 +22,7 @@ Config {
         mode: Sidecar,
         enforcement: PreferValid,
         startup: Hold,
+        aspa: Off,
         caches: [],
         sidecar: RpkiSidecar {
             pos: Some(

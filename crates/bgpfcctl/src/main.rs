@@ -27,6 +27,7 @@ commands:
   show rpki
   show rpki transitions
   show rpki validate PREFIX ASN
+  show rpki aspa ASN
   clear neighbor ADDR [MESSAGE]
   clear neighbor ADDR soft
   clear neighbor ADDR hard-reset [MESSAGE]

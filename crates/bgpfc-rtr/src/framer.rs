@@ -174,7 +174,7 @@ impl Framer {
             };
             let length = usize::try_from(header.length).unwrap_or(usize::MAX);
             let skip = match header.check(self.version) {
-                // Header::check bounded the Length by MAX_PDU_LEN.
+                // Header::check bounded the Length by max_pdu_len.
                 Ok(_) => false,
                 // RFC 8210 §7: "The router MUST ignore any Serial Notify
                 // PDUs it might receive from the cache during this initial
@@ -249,7 +249,7 @@ mod tests {
 
     use super::*;
     use crate::error::ErrorCode;
-    use crate::pdu::{ErrorReport, Intervals, MAX_PDU_LEN, RouterKey};
+    use crate::pdu::{ErrorReport, Intervals, MAX_PDU_LEN, RouterKey, Timing};
 
     fn vrp(prefix: &str, max_len: u8, asn: u32) -> Vrp {
         Vrp::new(prefix.parse().unwrap(), max_len, Asn(asn)).unwrap()
@@ -273,11 +273,13 @@ mod tests {
                 announce: false,
                 vrp: vrp("2001:db8::/32", 48, 64_497),
             },
-            Pdu::RouterKey(RouterKey::new(true, [3; 20], Asn(64_496), vec![0x30; 91]).unwrap()),
+            Pdu::RouterKey(
+                RouterKey::new(Version::V1, true, [3; 20], Asn(64_496), vec![0x30; 91]).unwrap(),
+            ),
             Pdu::EndOfData {
                 session_id: 7,
                 serial: 1,
-                intervals: Some(Intervals::DEFAULT),
+                timing: Timing::V1(Intervals::DEFAULT),
             },
             Pdu::SerialNotify {
                 version: v,
@@ -567,10 +569,10 @@ mod tests {
         assert!(!f.next_pdu().unwrap_err().may_report());
     }
 
-    /// A Serial Notify of protocol version 2, which this code does not
+    /// A Serial Notify of protocol version 3, which this code does not
     /// speak, `length` octets long.
-    fn v2_notify(length: u8) -> Vec<u8> {
-        let mut b = vec![2, 0, 0, 7, 0, 0, 0, length];
+    fn v3_notify(length: u8) -> Vec<u8> {
+        let mut b = vec![3, 0, 0, 7, 0, 0, 0, length];
         b.resize(usize::from(length).max(8), 0xee);
         b
     }
@@ -582,8 +584,8 @@ mod tests {
             version: Version::V1,
             session_id: 9,
         };
-        let mut s = v2_notify(12);
-        s.extend(v2_notify(16));
+        let mut s = v3_notify(12);
+        s.extend(v3_notify(16));
         s.extend(response.encode());
         for chunk in [1, 5, s.len()] {
             let mut f = Framer::new();
@@ -593,26 +595,26 @@ mod tests {
         // Its Length must still be one a PDU can have.
         fails_at_header(
             Framer::new(),
-            [2, 0, 0, 7, 0, 0, 0, 4],
+            [3, 0, 0, 7, 0, 0, 0, 4],
             &RtrError::UnsupportedVersion {
-                version: 2,
+                version: 3,
                 pdu_type: 0,
             },
         );
         fails_at_header(
             Framer::new(),
-            [2, 0, 0, 7, 0, 1, 0, 1],
+            [3, 0, 0, 7, 0, 1, 0, 1],
             &RtrError::UnsupportedVersion {
-                version: 2,
+                version: 3,
                 pdu_type: 0,
             },
         );
         // Other types of an unknown version are refused.
         fails_at_header(
             Framer::new(),
-            [2, 3, 0, 7, 0, 0, 0, 8],
+            [3, 3, 0, 7, 0, 0, 0, 8],
             &RtrError::UnsupportedVersion {
-                version: 2,
+                version: 3,
                 pdu_type: 3,
             },
         );
@@ -621,10 +623,10 @@ mod tests {
         f.set_version(Version::V1);
         fails_at_header(
             f,
-            v2_notify(12)[..8].try_into().unwrap(),
+            v3_notify(12)[..8].try_into().unwrap(),
             &RtrError::UnexpectedVersion {
                 expected: Version::V1,
-                version: 2,
+                version: 3,
                 pdu_type: 0,
             },
         );

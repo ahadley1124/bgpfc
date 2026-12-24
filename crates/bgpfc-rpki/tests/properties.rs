@@ -10,8 +10,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use bgpfc_rpki::{
-    AffectedPrefixes, AspaState, NullSource, PrefixSet, RouteOrigin, RovState, RpkiError,
-    ValidationChange, ValidationSink, ValidationSource, Vrp, VrpSet,
+    AffectedPrefixes, AspaState, NullSource, PathDirection, PrefixSet, RouteOrigin, RovState,
+    RpkiError, ValidationChange, ValidationSink, ValidationSource, Vrp, VrpSet,
 };
 use bgpfc_wire::as_path::{AsPath, AsPathSegment, SegmentType};
 use bgpfc_wire::prefix::Prefix;
@@ -133,6 +133,7 @@ fn produce(steps: &[Step], sink: &mut dyn ValidationSink) -> Result<(), RpkiErro
                 sink.publish(ValidationChange {
                     source: Arc::new(working.clone()),
                     affected,
+                    aspa: false,
                 })?;
             }
         }
@@ -311,13 +312,13 @@ proptest! {
     ) {
         let null: Arc<dyn ValidationSource> = Arc::new(NullSource);
         prop_assert_eq!(null.rov(prefix, origin), RovState::Disabled);
-        prop_assert_eq!(null.aspa(&path), AspaState::Disabled);
+        prop_assert_eq!(null.aspa(&path, PathDirection::Upstream), AspaState::Disabled);
         let derived = RouteOrigin::from_as_path(&path, Asn(64_500));
         prop_assert_eq!(null.rov(prefix, derived), RovState::Disabled);
         // A VRP set never says Disabled for origins, and has no ASPA yet.
         let set: Arc<dyn ValidationSource> = Arc::new(vrps.into_iter().collect::<VrpSet>());
         prop_assert_ne!(set.rov(prefix, derived), RovState::Disabled);
-        prop_assert_eq!(set.aspa(&path), AspaState::Disabled);
+        prop_assert_eq!(set.aspa(&path, PathDirection::Upstream), AspaState::Disabled);
     }
 
     #[test]

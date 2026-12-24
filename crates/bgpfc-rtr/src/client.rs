@@ -121,7 +121,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bgpfc_log::{Field, Level};
-use bgpfc_rpki::{AffectedPrefixes, ValidationChange, ValidationSink, VrpSet};
+use bgpfc_rpki::{
+    AffectedPrefixes, AspaSet, ValidationChange, ValidationData, ValidationSink, VrpSet,
+};
 use bgpfc_wire::prefix::Prefix;
 
 use crate::framer::{Framer, Received};
@@ -373,6 +375,9 @@ pub struct Status {
     /// The published data: what the RIB validates with. `None` before the
     /// first change.
     pub vrps: Option<Arc<VrpSet>>,
+    /// The ASPA records published with [`Status::vrps`]. `None` if they
+    /// came in a session of a version without them.
+    pub aspas: Option<Arc<AspaSet>>,
     /// The cache [`Status::vrps`] came from: [`Status::cache`] once its
     /// session has published, and until then the cache the client moved
     /// away from, or the one an earlier client had the data from (RFC
@@ -412,7 +417,10 @@ impl Status {
     #[must_use]
     pub fn held(&self) -> Option<Held> {
         self.vrps.as_ref().map(|vrps| Held {
-            vrps: Arc::clone(vrps),
+            data: ValidationData {
+                vrps: Arc::clone(vrps),
+                aspas: self.aspas.clone(),
+            },
             expires_at: self.expires_at,
             source: self.source.clone(),
         })
@@ -430,7 +438,7 @@ impl Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held {
     /// The data, as the RIB has it.
-    pub vrps: Arc<VrpSet>,
+    pub data: ValidationData,
     /// When it expires. `None` for data that has nothing left to expire:
     /// the empty set a client publishes once its data expired.
     pub expires_at: Option<Instant>,
@@ -827,7 +835,7 @@ struct Worker<S> {
     /// whatever the RIB has, which may come from another cache.
     fresh_session: bool,
     /// The data the RIB validates with, as last published.
-    published: Option<Arc<VrpSet>>,
+    published: Option<ValidationData>,
     /// The cache `published` came from (see [`Status::source`]).
     source: Option<Cache>,
     /// VRPs in `published`: IPv4, IPv6.
@@ -876,6 +884,7 @@ impl<S: ValidationSink> Worker<S> {
             last_commit: None,
             expires_at: None,
             vrps: None,
+            aspas: None,
             source: None,
             vrps_ipv4: 0,
             vrps_ipv6: 0,
@@ -924,8 +933,8 @@ impl<S: ValidationSink> Worker<S> {
     /// the first commit replaces it with only the routes the two sets
     /// disagree on affected, and it expires at its time (§6).
     fn hold(&mut self, held: Held) {
-        self.counts = count(&held.vrps);
-        self.published = Some(held.vrps);
+        self.counts = count(&held.data.vrps);
+        self.published = Some(held.data);
         self.held_expires = held.expires_at;
         self.source = held.source;
         self.tell_held();
@@ -936,7 +945,7 @@ impl<S: ValidationSink> Worker<S> {
     /// with meanwhile, for its lines about stale data.
     fn tell_held(&mut self) {
         if self.fresh_session {
-            let vrps = self.published.as_ref().map_or(0, |v| v.len());
+            let vrps = self.published.as_ref().map_or(0, |data| data.vrps.len());
             self.session.set_held(vrps, self.held_expires);
         }
     }
@@ -1233,7 +1242,7 @@ impl<S: ValidationSink> Worker<S> {
             self.down_since = Some(now);
             let mut fields = vec![field(
                 "serving_vrps",
-                self.published.as_ref().map_or(0, |v| v.len()),
+                self.published.as_ref().map_or(0, |data| data.vrps.len()),
             )];
             if let Some(at) = self.expires_at() {
                 // Whole seconds, as the session's lines give it.
@@ -1446,18 +1455,18 @@ impl<S: ValidationSink> Worker<S> {
 
     /// Publish a commit of the session.
     fn publish(&mut self, commit: Commit, now: Instant) {
-        let Commit { vrps, affected } = commit;
-        let affected = match (&self.published, self.fresh_session) {
-            // The session's first set replaces data from another cache, or
-            // from an earlier session with this one (RFC 8210 §10): only
-            // the routes the two sets disagree on need validating again.
-            (Some(old), true) => AffectedPrefixes::between(old, &vrps),
-            _ => affected,
-        };
+        let mut change = commit;
+        // The session's first set replaces data from another cache, or from
+        // an earlier session with this one (RFC 8210 §10): only the routes
+        // the two sets disagree on need validating again.
+        if let (Some(old), true) = (&self.published, self.fresh_session) {
+            change.affected = AffectedPrefixes::between(&old.vrps, &change.data.vrps);
+            change.aspa = old.aspas != change.data.aspas;
+        }
         self.fresh_session = false;
         self.held_expires = None;
         self.source = Some(self.cache().clone());
-        self.send_change(vrps, affected, now);
+        self.send_change(change, now);
     }
 
     /// Drop data held over from another cache once it expires.
@@ -1471,30 +1480,33 @@ impl<S: ValidationSink> Worker<S> {
         };
         // RFC 8210 §6 Expire Interval: "The router MUST NOT retain the data
         // past the time indicated by this parameter."
-        let fields = vec![field("vrps", old.len())];
+        let fields = vec![field("vrps", old.vrps.len())];
         self.shell_log(
             Level::Error,
             "rtr data from the previous cache expired before another cache sent a full set; every route is now not-found",
             fields,
             now,
         );
-        let empty = Arc::new(VrpSet::new());
-        let affected = AffectedPrefixes::between(&old, &empty);
+        let data = ValidationData {
+            vrps: Arc::default(),
+            aspas: old.aspas.as_ref().map(|_| Arc::default()),
+        };
+        let change = Commit {
+            affected: AffectedPrefixes::between(&old.vrps, &data.vrps),
+            aspa: old.aspas != data.aspas,
+            data,
+        };
         // No cache's data is in use now.
         self.source = None;
-        self.send_change(empty, affected, now);
+        self.send_change(change, now);
         self.tell_held();
     }
 
-    fn send_change(&mut self, vrps: Arc<VrpSet>, affected: AffectedPrefixes, now: Instant) {
-        self.counts = count(&vrps);
-        self.published = Some(Arc::clone(&vrps));
+    fn send_change(&mut self, change: Commit, now: Instant) {
+        self.counts = count(&change.data.vrps);
+        self.published = Some(change.data.clone());
         self.last_commit = Some(now);
-        let change = ValidationChange {
-            source: vrps,
-            affected,
-        };
-        if let Err(e) = self.sink.publish(change) {
+        if let Err(e) = self.sink.publish(ValidationChange::from(change)) {
             let fields = vec![field("error", e)];
             self.shell_log(
                 Level::Error,
@@ -1558,7 +1570,8 @@ impl<S: ValidationSink> Worker<S> {
             synced_at: self.session.synced_at(),
             last_commit: self.last_commit,
             expires_at: self.expires_at(),
-            vrps: self.published.clone(),
+            vrps: self.published.as_ref().map(|data| Arc::clone(&data.vrps)),
+            aspas: self.published.as_ref().and_then(|data| data.aspas.clone()),
             source: self.source.clone(),
             vrps_ipv4: self.counts.0,
             vrps_ipv6: self.counts.1,

@@ -3,26 +3,32 @@
 //! outages and No Data periods, and however the transport drops and time
 //! jumps,
 //!
-//! - every commit is a whole VRP set the cache held at some serial, or
+//! - every commit is a whole data set the cache held at some serial, or
 //!   the empty set when the data expired; never part of a reply
 //!   (issue #58);
 //! - the routes a commit marks as affected include every prefix whose
 //!   VRPs changed (issue #59), and the first commit affects every route;
 //! - the client never sends an Error Report to a cache that keeps to the
-//!   protocol, never downgrades from version 1 and never panics;
+//!   protocol, but for that of a stall in version 2, never downgrades and never panics;
 //! - once the cache is reachable and has data, the client ends up in sync
 //!   with it.
+//!
+//! Once with a version 1 cache and VRPs, and once with a version 2 cache
+//! that has ASPA records too.
 //!
 //! Not run under Miri: proptest's case counts would take hours, and the
 //! unit tests cover the same code paths there.
 #![cfg(not(miri))]
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bgpfc_rpki::{AffectedPrefixes, Vrp, VrpSet};
+use bgpfc_rpki::{AffectedPrefixes, Aspa, AspaSet, ValidationData, Vrp};
 use bgpfc_rtr::session::{Action, Commit, Config, Event, State};
-use bgpfc_rtr::{ErrorCode, ErrorReport, Intervals, Pdu, Received, Session, Version};
+use bgpfc_rtr::{
+    AspaPdu, ErrorCode, ErrorReport, Intervals, Pdu, Received, Session, Timing, Version,
+};
 use bgpfc_wire::types::Asn;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -45,6 +51,23 @@ fn universe() -> Vec<Vrp> {
     .collect()
 }
 
+/// The ASPAs a version 2 cache picks from: two or three for each customer,
+/// so that one replaces another.
+fn aspas() -> Vec<Aspa> {
+    [
+        (64_496, &[64_497][..]),
+        (64_496, &[64_497, 64_498]),
+        (64_496, &[0]),
+        (64_497, &[64_499]),
+        (64_497, &[64_498, 64_500]),
+    ]
+    .iter()
+    .map(|&(customer, providers)| {
+        Aspa::new(Asn(customer), providers.iter().copied().map(Asn).collect()).unwrap()
+    })
+    .collect()
+}
+
 /// Short timers, so that a few jumps of time reach every one of them;
 /// still within RFC 8210 §6.
 const INTERVALS: Intervals = Intervals {
@@ -55,10 +78,12 @@ const INTERVALS: Intervals = Intervals {
 
 /// A cache that keeps to RFC 8210.
 struct Cache {
+    version: Version,
     universe: Vec<Vrp>,
+    aspas: Vec<Aspa>,
     session_id: u16,
     /// The set at each serial of each session, oldest first.
-    history: HashMap<u16, Vec<VrpSet>>,
+    history: HashMap<u16, Vec<ValidationData>>,
     /// Refusing connections.
     down: bool,
     /// Answering every query with No Data Available (§8.4).
@@ -66,17 +91,23 @@ struct Cache {
 }
 
 impl Cache {
-    fn new() -> Cache {
+    fn new(version: Version) -> Cache {
+        let empty = ValidationData {
+            vrps: Arc::default(),
+            aspas: (version == Version::V2).then(Arc::default),
+        };
         Cache {
+            version,
             universe: universe(),
+            aspas: aspas(),
             session_id: 100,
-            history: HashMap::from([(100, vec![VrpSet::new()])]),
+            history: HashMap::from([(100, vec![empty])]),
             down: false,
             no_data: false,
         }
     }
 
-    fn serials(&self) -> &Vec<VrpSet> {
+    fn serials(&self) -> &Vec<ValidationData> {
         &self.history[&self.session_id]
     }
 
@@ -84,28 +115,80 @@ impl Cache {
         u32::try_from(self.serials().len() - 1).unwrap()
     }
 
-    fn current(&self) -> &VrpSet {
+    fn current(&self) -> &ValidationData {
         self.serials().last().unwrap()
     }
 
-    fn set_at(&self, session_id: u16, serial: u32) -> &VrpSet {
+    fn set_at(&self, session_id: u16, serial: u32) -> &ValidationData {
         &self.history[&session_id][usize::try_from(serial).unwrap()]
     }
 
-    /// Toggle the VRPs at `picks`; a new serial if anything changed.
+    /// Toggle the VRPs at `picks`, and in version 2 the ASPAs, each in
+    /// place of its customer's other one; a new serial if anything changed.
     fn update(&mut self, picks: &[usize]) -> bool {
-        let mut set = self.current().clone();
+        let mut data = self.current().clone();
+        let vrps = Arc::make_mut(&mut data.vrps);
         for &i in picks {
-            let vrp = self.universe[i % self.universe.len()];
-            if !set.remove(vrp) {
-                set.insert(vrp);
+            let Some(&vrp) = self.universe.get(i) else {
+                continue;
+            };
+            if !vrps.remove(vrp) {
+                vrps.insert(vrp);
             }
         }
-        if set == *self.current() {
+        if let Some(set) = &mut data.aspas {
+            let set = Arc::make_mut(set);
+            for &i in picks {
+                let Some(aspa) = i
+                    .checked_sub(self.universe.len())
+                    .and_then(|i| self.aspas.get(i))
+                else {
+                    continue;
+                };
+                if !set.insert(aspa.clone()) {
+                    set.remove(aspa.customer());
+                }
+            }
+        }
+        if data == *self.current() {
             return false;
         }
-        self.history.get_mut(&self.session_id).unwrap().push(set);
+        self.history.get_mut(&self.session_id).unwrap().push(data);
         true
+    }
+
+    /// The announcement of a whole set, or the changes from `old` (RFC 8210
+    /// §5.3, 8210bis-32 §5.12).
+    fn payload(&self, old: Option<&ValidationData>) -> Vec<Pdu> {
+        let version = self.version;
+        let none = ValidationData::default();
+        let old = old.unwrap_or(&none);
+        let new = self.current();
+        let prefix = |announce| {
+            move |vrp| Pdu::Prefix {
+                version,
+                announce,
+                vrp,
+            }
+        };
+        let gone = old.vrps.iter().filter(|x| !new.vrps.contains(*x));
+        let come = new.vrps.iter().filter(|x| !old.vrps.contains(*x));
+        let mut out: Vec<Pdu> = gone.map(prefix(false)).collect();
+        out.extend(come.map(prefix(true)));
+        let empty = AspaSet::new();
+        let was = old.aspas.as_deref().unwrap_or(&empty);
+        let is = new.aspas.as_deref().unwrap_or(&empty);
+        for aspa in is.iter() {
+            if was.providers(aspa.customer()) != Some(aspa.providers()) {
+                out.push(Pdu::Aspa(AspaPdu::announce(aspa).unwrap()));
+            }
+        }
+        for aspa in was.iter() {
+            if is.providers(aspa.customer()).is_none() {
+                out.push(Pdu::Aspa(AspaPdu::withdraw(aspa.customer())));
+            }
+        }
+        out
     }
 
     /// A new cache instance: a new Session ID, serials from 0, the same
@@ -118,7 +201,7 @@ impl Cache {
 
     /// The reply to a query (RFC 8210 §8.1–§8.4).
     fn answer(&self, query: &Pdu) -> Vec<Pdu> {
-        let v = Version::V1;
+        let v = self.version;
         if self.no_data {
             return vec![Pdu::ErrorReport(ErrorReport::new(
                 v,
@@ -135,11 +218,7 @@ impl Cache {
         match *query {
             Pdu::ResetQuery { .. } => {
                 // §5.5: the whole set, all announcements.
-                out.extend(self.current().iter().map(|vrp| Pdu::Prefix {
-                    version: v,
-                    announce: true,
-                    vrp,
-                }));
+                out.extend(self.payload(None));
             }
             Pdu::SerialQuery {
                 session_id, serial, ..
@@ -150,33 +229,14 @@ impl Cache {
                     return vec![Pdu::CacheReset { version: v }];
                 }
                 // §5.3: the minimum set of changes.
-                let old = self.set_at(sid, serial);
-                let new = self.current();
-                out.extend(
-                    old.iter()
-                        .filter(|x| !new.contains(*x))
-                        .map(|vrp| Pdu::Prefix {
-                            version: v,
-                            announce: false,
-                            vrp,
-                        }),
-                );
-                out.extend(
-                    new.iter()
-                        .filter(|x| !old.contains(*x))
-                        .map(|vrp| Pdu::Prefix {
-                            version: v,
-                            announce: true,
-                            vrp,
-                        }),
-                );
+                out.extend(self.payload(Some(self.set_at(sid, serial))));
             }
             ref other => panic!("the router sent {other:?}"),
         }
         out.push(Pdu::EndOfData {
             session_id: sid,
             serial: self.serial(),
-            intervals: Some(INTERVALS),
+            timing: Timing::new(v, INTERVALS),
         });
         out
     }
@@ -202,7 +262,7 @@ struct Sim {
     /// PDUs the cache has written and the router not yet read.
     in_flight: VecDeque<Pdu>,
     connected: bool,
-    rib: Option<VrpSet>,
+    rib: Option<ValidationData>,
     commits: usize,
 }
 
@@ -226,7 +286,7 @@ enum Op {
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        3 => (vec(0usize..8, 1..4), any::<bool>()).prop_map(|(p, n)| Op::Update(p, n)),
+        3 => (vec(0usize..13, 1..4), any::<bool>()).prop_map(|(p, n)| Op::Update(p, n)),
         6 => (1usize..12).prop_map(Op::Deliver),
         3 => prop_oneof![0u64..20, 50u64..70, 590u64..700].prop_map(Op::Wait),
         1 => Just(Op::Drop),
@@ -237,12 +297,16 @@ fn op() -> impl Strategy<Value = Op> {
 }
 
 impl Sim {
-    fn new() -> Sim {
+    fn new(version: Version) -> Sim {
         let now = Instant::now();
+        let config = Config {
+            version,
+            ..Config::default()
+        };
         Sim {
-            session: Session::new(Config::default(), now),
+            session: Session::new(config, now),
             now,
-            cache: Cache::new(),
+            cache: Cache::new(version),
             in_flight: VecDeque::new(),
             connected: false,
             rib: None,
@@ -255,9 +319,13 @@ impl Sim {
         self.carry_out(actions, expect);
         // The session's own view matches what it committed.
         assert_eq!(
-            self.session.vrps().map(|v| (**v).clone()),
-            self.rib,
+            self.session.vrps(),
+            self.rib.as_ref().map(|data| &data.vrps),
             "session and RIB disagree"
+        );
+        assert_eq!(
+            self.session.aspas(),
+            self.rib.as_ref().and_then(|data| data.aspas.as_ref()),
         );
     }
 
@@ -275,6 +343,11 @@ impl Sim {
                     let more = self.session.step(event, self.now);
                     self.carry_out(more, Expect::Nothing);
                 }
+                // Time jumped while a reply was in flight, which is a
+                // stall (8210bis-32 §10); it ends in a close.
+                Action::Send(Pdu::ErrorReport(r)) if r.code() == ErrorCode::TransportFailure => {
+                    assert_eq!(r.version(), Version::V2);
+                }
                 Action::Send(Pdu::ErrorReport(r)) => {
                     panic!("error report to a correct cache: {r:?}")
                 }
@@ -288,8 +361,8 @@ impl Sim {
                     self.in_flight.clear();
                 }
                 Action::Commit(commit) => self.check_commit(&commit, expect),
-                Action::Negotiated(v) => assert_eq!(v, Version::V1),
-                Action::Downgrade(v) => panic!("downgrade to {v} from a version 1 cache"),
+                Action::Negotiated(v) => assert_eq!(v, self.cache.version),
+                Action::Downgrade(v) => panic!("downgrade to {v} from {}", self.cache.version),
                 // A single cache: the session goes on with it (RFC 8210
                 // §8.3, §8.4).
                 Action::Fallback(_) | Action::Log(_) => {}
@@ -298,17 +371,26 @@ impl Sim {
     }
 
     fn check_commit(&mut self, commit: &Commit, expect: Expect) {
-        let new = &*commit.vrps;
+        let new = &commit.data;
         match expect {
             Expect::Snapshot(sid, serial) => {
                 assert_eq!(new, self.cache.set_at(sid, serial), "not a whole snapshot");
             }
-            Expect::Expiry => assert!(new.is_empty(), "only an expiry commits on a tick"),
-            Expect::Nothing => panic!("unexpected commit of {} VRPs", new.len()),
+            Expect::Expiry => assert!(
+                new.vrps.is_empty() && new.aspas.as_ref().is_none_or(|set| set.is_empty()),
+                "only an expiry commits on a tick"
+            ),
+            Expect::Nothing => panic!("unexpected commit of {} VRPs", new.vrps.len()),
         }
         match &self.rib {
-            None => assert_eq!(commit.affected, AffectedPrefixes::All),
+            None => {
+                assert_eq!(commit.affected, AffectedPrefixes::All);
+                assert!(commit.aspa);
+            }
             Some(old) => {
+                assert_eq!(commit.aspa, old.aspas != new.aspas);
+                assert_ne!(old, new, "a commit that changes nothing");
+                let (old, new) = (&old.vrps, &new.vrps);
                 let changed = old
                     .iter()
                     .filter(|v| !new.contains(*v))
@@ -361,7 +443,7 @@ impl Sim {
                 if self.cache.update(picks) && *notify && self.connected {
                     // RFC 8210 §5.2, written after whatever is in flight.
                     self.in_flight.push_back(Pdu::SerialNotify {
-                        version: Version::V1,
+                        version: self.cache.version,
                         session_id: self.cache.session_id,
                         serial: self.cache.serial(),
                     });
@@ -410,8 +492,11 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
     #[test]
-    fn commits_are_whole_snapshots_and_the_client_converges(ops in vec(op(), 0..80)) {
-        let mut sim = Sim::new();
+    fn commits_are_whole_snapshots_and_the_client_converges(
+        ops in vec(op(), 0..80),
+        version in prop_oneof![Just(Version::V1), Just(Version::V2)],
+    ) {
+        let mut sim = Sim::new(version);
         sim.step(Event::Tick, Expect::Nothing);
         for op in &ops {
             sim.apply(op);
@@ -424,7 +509,7 @@ proptest! {
 
 #[test]
 fn a_quiet_run_syncs_once() {
-    let mut sim = Sim::new();
+    let mut sim = Sim::new(Version::V1);
     sim.apply(&Op::Update(vec![0, 5], false));
     sim.step(Event::Tick, Expect::Nothing);
     sim.settle();

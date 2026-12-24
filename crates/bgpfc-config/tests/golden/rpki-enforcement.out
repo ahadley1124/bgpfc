@@ -22,6 +22,7 @@ Config {
         mode: Disabled,
         enforcement: Off,
         startup: Hold,
+        aspa: Off,
         caches: [],
         sidecar: RpkiSidecar {
             pos: None,

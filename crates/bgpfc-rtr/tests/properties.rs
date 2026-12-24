@@ -1,7 +1,7 @@
 //! Property tests for the RTR codec and framer (AGENTS.md §5, as for
 //! every decoder of untrusted input):
 //!
-//! - `decode(encode(x)) == x` for every PDU of both versions;
+//! - `decode(encode(x)) == x` for every PDU of every version;
 //! - `encode(decode(b)) == b` for canonical input, i.e. octets the encoder
 //!   produced, and a stable re-encoding of the same length for anything
 //!   else that decodes;
@@ -15,9 +15,10 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use bgpfc_rpki::Vrp;
+use bgpfc_rpki::{Aspa, Vrp};
 use bgpfc_rtr::{
-    ErrorCode, ErrorReport, Framer, Intervals, MAX_PDU_LEN, Pdu, RouterKey, RtrError, Version,
+    AspaPdu, ErrorCode, ErrorReport, Framer, Intervals, MAX_PDU_LEN, Pdu, RouterKey, RtrError,
+    Timing, Version,
 };
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Asn;
@@ -27,7 +28,7 @@ use proptest::prelude::*;
 // ---------------------------------------------------------------- strategies
 
 fn version() -> impl Strategy<Value = Version> {
-    prop_oneof![Just(Version::V0), Just(Version::V1)]
+    prop_oneof![Just(Version::V0), Just(Version::V1), Just(Version::V2)]
 }
 
 /// Any VRP: any address and ASN, any Prefix Length, and a Max Length from
@@ -54,14 +55,34 @@ fn intervals() -> impl Strategy<Value = Intervals> {
     })
 }
 
-fn router_key() -> impl Strategy<Value = RouterKey> {
+fn router_key(version: Version) -> impl Strategy<Value = RouterKey> {
     (
         any::<bool>(),
         any::<[u8; 20]>(),
         any::<u32>(),
         vec(any::<u8>(), 0..200),
     )
-        .prop_map(|(announce, ski, asn, key)| RouterKey::new(announce, ski, Asn(asn), key).unwrap())
+        .prop_map(move |(announce, ski, asn, key)| {
+            RouterKey::new(version, announce, ski, Asn(asn), key).unwrap()
+        })
+}
+
+/// An announcement or withdrawal of an ASPA: any customer, and providers
+/// that keep to 8210bis-32 §5.12.
+fn aspa() -> impl Strategy<Value = AspaPdu> {
+    let providers = prop::collection::btree_set(1..=u32::MAX, 0..40);
+    (any::<u32>(), any::<bool>(), providers).prop_map(|(customer, announce, mut providers)| {
+        providers.remove(&customer);
+        if providers.is_empty() && customer != 0 {
+            providers.insert(0);
+        }
+        let providers: Vec<Asn> = providers.into_iter().map(Asn).collect();
+        if announce && !providers.is_empty() {
+            AspaPdu::announce(Aspa::new(Asn(customer), providers).unwrap()).unwrap()
+        } else {
+            AspaPdu::withdraw(Asn(customer))
+        }
+    })
 }
 
 /// An Error Report of `version` with any code, encapsulated octets and
@@ -72,8 +93,8 @@ fn error_report(version: Version) -> impl Strategy<Value = ErrorReport> {
     })
 }
 
-/// Any PDU of `version`. Router Keys exist in version 1 only, and End of
-/// Data carries intervals exactly in version 1.
+/// Any PDU of `version`. Router Keys and the intervals of End of Data
+/// exist from version 1 on, and ASPAs in version 2.
 fn pdu_of(version: Version) -> BoxedStrategy<Pdu> {
     let common = prop_oneof![
         1 => (any::<u16>(), any::<u32>()).prop_map(move |(session_id, serial)| {
@@ -109,20 +130,26 @@ fn pdu_of(version: Version) -> BoxedStrategy<Pdu> {
             1 => (any::<u16>(), any::<u32>()).prop_map(|(session_id, serial)| Pdu::EndOfData {
                 session_id,
                 serial,
-                intervals: None,
+                timing: Timing::V0,
             }),
         ]
         .boxed(),
-        Version::V1 => prop_oneof![
+        Version::V1 | Version::V2 => prop_oneof![
             6 => common,
             1 => (any::<u16>(), any::<u32>(), intervals()).prop_map(
-                |(session_id, serial, intervals)| Pdu::EndOfData {
+                move |(session_id, serial, intervals)| Pdu::EndOfData {
                     session_id,
                     serial,
-                    intervals: Some(intervals),
+                    timing: Timing::new(version, intervals),
                 }
             ),
-            1 => router_key().prop_map(Pdu::RouterKey),
+            1 => router_key(version).prop_map(Pdu::RouterKey),
+            // An ASPA where there are any, and another Router Key elsewhere.
+            2 => if version == Version::V2 {
+                aspa().prop_map(Pdu::Aspa).boxed()
+            } else {
+                router_key(version).prop_map(Pdu::RouterKey).boxed()
+            },
         ]
         .boxed(),
     }
@@ -132,8 +159,8 @@ fn pdu() -> impl Strategy<Value = Pdu> {
     version().prop_flat_map(pdu_of)
 }
 
-/// Octets that look like a PDU: mostly version 0 or 1, a type from 0 to
-/// 11, any header field, a body of any octets, often as long as some PDU
+/// Octets that look like a PDU: mostly version 0 to 2, a type from 0 to
+/// 12, any header field, a body of any octets, often as long as some PDU
 /// type's body, and a Length that is mostly right but sometimes random.
 fn pdu_like() -> impl Strategy<Value = Vec<u8>> {
     // The body lengths of the fixed-size PDUs: Serial Notify and Query,
@@ -148,8 +175,8 @@ fn pdu_like() -> impl Strategy<Value = Vec<u8>> {
         0usize..160
     ];
     (
-        prop_oneof![4 => 0u8..2, 1 => 2u8..=u8::MAX],
-        0u8..12,
+        prop_oneof![4 => 0u8..3, 1 => 3u8..=u8::MAX],
+        0u8..13,
         any::<u16>(),
         body_len.prop_flat_map(|n| vec(any::<u8>(), n)),
         prop::option::weighted(0.2, any::<u32>()),
@@ -250,11 +277,8 @@ proptest! {
     }
 
     #[test]
-    fn other_versions_are_unexpected(pdu in pdu()) {
-        let other = match pdu.version() {
-            Version::V0 => Version::V1,
-            Version::V1 => Version::V0,
-        };
+    fn other_versions_are_unexpected(pdu in pdu(), other in version()) {
+        prop_assume!(other != pdu.version());
         let e = Pdu::decode_negotiated(&pdu.encode(), other).unwrap_err();
         prop_assert_eq!(e.code(), ErrorCode::UnexpectedProtocolVersion);
     }
@@ -288,6 +312,7 @@ proptest! {
             Pdu::decode(&b),
             Pdu::decode_negotiated(&b, Version::V0),
             Pdu::decode_negotiated(&b, Version::V1),
+            Pdu::decode_negotiated(&b, Version::V2),
         ];
         for p in decoded.into_iter().flatten() {
             assert_stable(&p, &b);

@@ -184,171 +184,174 @@ value-errors.conf:57:5: cache rtr.example.net.:323 is listed twice
 value-errors.conf:59:5: cache [2001:0db8::1]:323 is listed twice
       cache 2001:0db8::1 preference 3;
       ^
-value-errors.conf:60:13: `2` is not an RTR protocol version (0 or 1)
-      version 2;
+value-errors.conf:60:13: `3` is not an RTR protocol version (0, 1 or 2)
+      version 3;
               ^
-value-errors.conf:61:21: connect-timeout must be at least 1 second
+value-errors.conf:61:10: `enforce` is not `off`, `monitor`, `deprefer-invalid` or `drop-invalid`
+      aspa enforce;
+           ^
+value-errors.conf:62:21: connect-timeout must be at least 1 second
       connect-timeout 0;
                       ^
-value-errors.conf:62:22: `soon` is not a number of seconds
+value-errors.conf:63:22: `soon` is not a number of seconds
       response-timeout soon;
                        ^
-value-errors.conf:63:16: max-expire must be between 600 and 172800 seconds (RFC 8210 §6)
+value-errors.conf:64:16: max-expire must be between 600 and 172800 seconds (RFC 8210 §6)
       max-expire 300;
                  ^
-value-errors.conf:64:5: `max-expire` is given more than once
+value-errors.conf:65:5: `max-expire` is given more than once
       max-expire 3600;
       ^
-value-errors.conf:65:14: max-vrps must be at least 1
+value-errors.conf:66:14: max-vrps must be at least 1
       max-vrps 0;
                ^
-value-errors.conf:66:5: backoff maximum 5s is below its minimum 10s
+value-errors.conf:67:5: backoff maximum 5s is below its minimum 10s
       backoff 10 5;
       ^
-value-errors.conf:67:5: `backoff` is given more than once
+value-errors.conf:68:5: `backoff` is given more than once
       backoff 0 7201;
       ^
-value-errors.conf:67:13: a backoff must be between 1 and 7200 seconds (RFC 8210 §6)
+value-errors.conf:68:13: a backoff must be between 1 and 7200 seconds (RFC 8210 §6)
       backoff 0 7201;
               ^
-value-errors.conf:67:15: a backoff must be between 1 and 7200 seconds (RFC 8210 §6)
+value-errors.conf:68:15: a backoff must be between 1 and 7200 seconds (RFC 8210 §6)
       backoff 0 7201;
                 ^
-value-errors.conf:68:5: `backoff` takes 2 arguments, found 1
+value-errors.conf:69:5: `backoff` takes 2 arguments, found 1
       backoff 1;
       ^
-value-errors.conf:68:5: `backoff` is given more than once
+value-errors.conf:69:5: `backoff` is given more than once
       backoff 1;
       ^
-value-errors.conf:69:5: `tcp-keepalive` needs at least one of `idle N`, `interval N` and `count N`
+value-errors.conf:70:5: `tcp-keepalive` needs at least one of `idle N`, `interval N` and `count N`
       tcp-keepalive;
       ^
-value-errors.conf:70:5: `tcp-keepalive` is given more than once
+value-errors.conf:71:5: `tcp-keepalive` is given more than once
       tcp-keepalive idle 0;
       ^
-value-errors.conf:70:24: tcp-keepalive idle must be between 1 and 32767 seconds (the kernel's MAX_TCP_KEEPIDLE)
+value-errors.conf:71:24: tcp-keepalive idle must be between 1 and 32767 seconds (the kernel's MAX_TCP_KEEPIDLE)
       tcp-keepalive idle 0;
                          ^
-value-errors.conf:71:5: `tcp-keepalive` is given more than once
+value-errors.conf:72:5: `tcp-keepalive` is given more than once
       tcp-keepalive interval 32768;
       ^
-value-errors.conf:71:28: tcp-keepalive interval must be between 1 and 32767 seconds (the kernel's MAX_TCP_KEEPINTVL)
+value-errors.conf:72:28: tcp-keepalive interval must be between 1 and 32767 seconds (the kernel's MAX_TCP_KEEPINTVL)
       tcp-keepalive interval 32768;
                              ^
-value-errors.conf:72:5: `tcp-keepalive` is given more than once
-      tcp-keepalive count 128;
-      ^
-value-errors.conf:72:25: tcp-keepalive count must be between 1 and 127 (the kernel's MAX_TCP_KEEPCNT)
-      tcp-keepalive count 128;
-                          ^
 value-errors.conf:73:5: `tcp-keepalive` is given more than once
-      tcp-keepalive count 0;
+      tcp-keepalive count 128;
       ^
 value-errors.conf:73:25: tcp-keepalive count must be between 1 and 127 (the kernel's MAX_TCP_KEEPCNT)
-      tcp-keepalive count 0;
+      tcp-keepalive count 128;
                           ^
 value-errors.conf:74:5: `tcp-keepalive` is given more than once
+      tcp-keepalive count 0;
+      ^
+value-errors.conf:74:25: tcp-keepalive count must be between 1 and 127 (the kernel's MAX_TCP_KEEPCNT)
+      tcp-keepalive count 0;
+                          ^
+value-errors.conf:75:5: `tcp-keepalive` is given more than once
       tcp-keepalive idle 60 idle 30;
       ^
-value-errors.conf:74:27: `idle` is given more than once
+value-errors.conf:75:27: `idle` is given more than once
       tcp-keepalive idle 60 idle 30;
                             ^
-value-errors.conf:75:5: `tcp-keepalive` is given more than once
-      tcp-keepalive idle;
-      ^
-value-errors.conf:75:19: `idle` needs a value
-      tcp-keepalive idle;
-                    ^
 value-errors.conf:76:5: `tcp-keepalive` is given more than once
-      tcp-keepalive probes 5;
+      tcp-keepalive idle;
       ^
-value-errors.conf:76:19: expected `idle`, `interval` or `count`, found `probes`
-      tcp-keepalive probes 5;
+value-errors.conf:76:19: `idle` needs a value
+      tcp-keepalive idle;
                     ^
 value-errors.conf:77:5: `tcp-keepalive` is given more than once
+      tcp-keepalive probes 5;
+      ^
+value-errors.conf:77:19: expected `idle`, `interval` or `count`, found `probes`
+      tcp-keepalive probes 5;
+                    ^
+value-errors.conf:78:5: `tcp-keepalive` is given more than once
       tcp-keepalive idle soon;
       ^
-value-errors.conf:77:24: `soon` is not a number of seconds
+value-errors.conf:78:24: `soon` is not a number of seconds
       tcp-keepalive idle soon;
                          ^
-value-errors.conf:78:5: unknown statement `frobnicate` in `rpki`
+value-errors.conf:79:5: unknown statement `frobnicate` in `rpki`
       frobnicate yes;
       ^
-value-errors.conf:80:1: `rpki` needs a `mode` (`disabled`, `external` or `sidecar`)
+value-errors.conf:81:1: `rpki` needs a `mode` (`disabled`, `external` or `sidecar`)
   rpki { cache 192.0.2.9; }
   ^
-value-errors.conf:80:1: `rpki` is given more than once
+value-errors.conf:81:1: `rpki` is given more than once
   rpki { cache 192.0.2.9; }
   ^
-value-errors.conf:81:7: `netns` takes a name in /run/netns or an absolute path, not the relative path `a/b`
+value-errors.conf:82:7: `netns` takes a name in /run/netns or an absolute path, not the relative path `a/b`
   netns a/b;
         ^
-value-errors.conf:82:1: `netns` is given more than once
-  netns ..;
-  ^
-value-errors.conf:82:7: `netns` takes a name in /run/netns or an absolute path, not `..`
-  netns ..;
-        ^
 value-errors.conf:83:1: `netns` is given more than once
+  netns ..;
+  ^
+value-errors.conf:83:7: `netns` takes a name in /run/netns or an absolute path, not `..`
+  netns ..;
+        ^
+value-errors.conf:84:1: `netns` is given more than once
   netns "";
   ^
-value-errors.conf:83:7: `netns` takes a name in /run/netns or an absolute path, not an empty string
+value-errors.conf:84:7: `netns` takes a name in /run/netns or an absolute path, not an empty string
   netns "";
         ^
-value-errors.conf:86:14: `multihop` takes 1-255, not `0`
+value-errors.conf:87:14: `multihop` takes 1-255, not `0`
       multihop 0;
                ^
-value-errors.conf:87:5: `multihop` is given more than once
+value-errors.conf:88:5: `multihop` is given more than once
       multihop 256;
       ^
-value-errors.conf:87:14: `multihop` takes 1-255, not `256`
+value-errors.conf:88:14: `multihop` takes 1-255, not `256`
       multihop 256;
                ^
-value-errors.conf:88:5: `multihop` takes no argument or one, found 2
+value-errors.conf:89:5: `multihop` takes no argument or one, found 2
       multihop 1 2;
       ^
-value-errors.conf:88:5: `multihop` is given more than once
+value-errors.conf:89:5: `multihop` is given more than once
       multihop 1 2;
       ^
-value-errors.conf:89:19: `nowhere` is not an IP address
+value-errors.conf:90:19: `nowhere` is not an IP address
       local-address nowhere;
                     ^
-value-errors.conf:90:5: `local-address` is given more than once
+value-errors.conf:91:5: `local-address` is given more than once
       local-address 192.0.2.1;
       ^
-value-errors.conf:92:65: `boss` is not a BGP role: expected provider, rs, rs-client, customer or peer
+value-errors.conf:93:65: `boss` is not a BGP role: expected provider, rs, rs-client, customer or peer
   neighbor 192.0.2.40 { remote-as 65040; import A; export A; role boss; }
                                                                   ^
-value-errors.conf:93:75: `role` is given more than once
+value-errors.conf:94:75: `role` is given more than once
   neighbor 192.0.2.41 { remote-as 65041; import A; export A; role provider; role peer; }
                                                                             ^
-value-errors.conf:94:72: `maybe` is not `yes` or `no`
+value-errors.conf:95:72: `maybe` is not `yes` or `no`
   neighbor 192.0.2.42 { remote-as 65042; import A; export A; role-strict maybe; role; }
                                                                          ^
-value-errors.conf:94:79: `role` takes one argument, found 0
+value-errors.conf:95:79: `role` takes one argument, found 0
   neighbor 192.0.2.42 { remote-as 65042; import A; export A; role-strict maybe; role; }
                                                                                 ^
-value-errors.conf:95:60: neighbor 192.0.2.43: `role-strict yes` needs a `role` (RFC 9234 §4.2)
+value-errors.conf:96:60: neighbor 192.0.2.43: `role-strict yes` needs a `role` (RFC 9234 §4.2)
   neighbor 192.0.2.43 { remote-as 65043; import A; export A; role-strict yes; }
                                                              ^
-value-errors.conf:97:77: `role-strict` is given more than once
+value-errors.conf:98:77: `role-strict` is given more than once
   neighbor 192.0.2.45 { remote-as 65045; import A; export A; role-strict yes; role-strict yes; role Customer; }
                                                                               ^
-value-errors.conf:97:99: `Customer` is not a BGP role: expected provider, rs, rs-client, customer or peer
+value-errors.conf:98:99: `Customer` is not a BGP role: expected provider, rs, rs-client, customer or peer
   neighbor 192.0.2.45 { remote-as 65045; import A; export A; role-strict yes; role-strict yes; role Customer; }
                                                                                                     ^
-value-errors.conf:98:33: AS 23456 is AS_TRANS, which no speaker has (RFC 6793 §9)
+value-errors.conf:99:33: AS 23456 is AS_TRANS, which no speaker has (RFC 6793 §9)
   neighbor 192.0.2.23 { remote-as 23456; import A; export A; }
                                   ^
-value-errors.conf:99:73: `ttl-security` takes 1-254, not `255`
+value-errors.conf:100:73: `ttl-security` takes 1-254, not `255`
   neighbor 192.0.2.24 { remote-as 65001; import A; export A; ttl-security 255; }
                                                                           ^
-value-errors.conf:100:73: `ttl-security` takes 1-254, not `0`
+value-errors.conf:101:73: `ttl-security` takes 1-254, not `0`
   neighbor 192.0.2.25 { remote-as 65001; import A; export A; ttl-security 0; ttl-security 1 2; }
                                                                           ^
-value-errors.conf:100:76: `ttl-security` takes no argument or one, found 2
+value-errors.conf:101:76: `ttl-security` takes no argument or one, found 2
   neighbor 192.0.2.25 { remote-as 65001; import A; export A; ttl-security 0; ttl-security 1 2; }
                                                                              ^
-value-errors.conf:100:76: `ttl-security` is given more than once
+value-errors.conf:101:76: `ttl-security` is given more than once
   neighbor 192.0.2.25 { remote-as 65001; import A; export A; ttl-security 0; ttl-security 1 2; }
                                                                              ^

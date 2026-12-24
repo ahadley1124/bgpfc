@@ -5,15 +5,20 @@
 
 use std::time::{Duration, Instant};
 
-use bgpfc_rpki::{AffectedPrefixes, RouteOrigin, RovState, ValidationChange, Vrp, VrpSet};
+use bgpfc_rpki::{
+    AffectedPrefixes, Aspa, AspaState, PathDirection, RouteOrigin, RovState, ValidationChange, Vrp,
+    VrpSet,
+};
+use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::types::Asn;
 
 use super::*;
 use crate::framer::Framer;
-use crate::pdu::RouterKey;
+use crate::pdu::{AspaPdu, RouterKey};
 
 const V0: Version = Version::V0;
 const V1: Version = Version::V1;
+const V2: Version = Version::V2;
 const SID: u16 = 7;
 
 fn vrp(prefix: &str, max_len: u8, asn: u32) -> Vrp {
@@ -78,7 +83,7 @@ fn eod_with(session_id: u16, serial: u32, intervals: Intervals) -> Pdu {
     Pdu::EndOfData {
         session_id,
         serial,
-        intervals: Some(intervals),
+        timing: Timing::V1(intervals),
     }
 }
 
@@ -87,7 +92,7 @@ fn eod0(session_id: u16, serial: u32) -> Pdu {
     Pdu::EndOfData {
         session_id,
         serial,
-        intervals: None,
+        timing: Timing::V0,
     }
 }
 
@@ -96,7 +101,7 @@ fn report(version: Version, code: ErrorCode) -> Pdu {
 }
 
 fn router_key() -> Pdu {
-    Pdu::RouterKey(RouterKey::new(true, [3; 20], Asn(64_496), vec![0x30; 91]).unwrap())
+    Pdu::RouterKey(RouterKey::new(Version::V1, true, [3; 20], Asn(64_496), vec![0x30; 91]).unwrap())
 }
 
 // ----------------------------------------------------------- harness
@@ -179,9 +184,9 @@ fn tags(actions: &[Action]) -> Vec<String> {
                 Action::Negotiated(v) => format!("negotiated v{v}"),
                 Action::Downgrade(v) => format!("downgrade v{v}"),
                 Action::Commit(c) => match &c.affected {
-                    AffectedPrefixes::All => format!("commit {} all", c.vrps.len()),
+                    AffectedPrefixes::All => format!("commit {} all", c.data.vrps.len()),
                     AffectedPrefixes::CoveredBy(p) => {
-                        format!("commit {} ~{}", c.vrps.len(), p.len())
+                        format!("commit {} ~{}", c.data.vrps.len(), p.len())
                     }
                 },
                 Action::Fallback(why) => format!("fallback {why}"),
@@ -677,7 +682,7 @@ fn cold_start_commits_only_at_end_of_data() {
     let actions = h.pdu(eod(SID, 5));
     let commit = commits(&actions);
     assert_eq!(commit.len(), 1);
-    assert_eq!(*commit[0].vrps, set(&[a(), b()]));
+    assert_eq!(*commit[0].data.vrps, set(&[a(), b()]));
     assert_eq!(commit[0].affected, AffectedPrefixes::All);
     assert_eq!(h.vrps(), set(&[a(), b()]));
     assert_eq!(h.s.session_id(), Some(SID));
@@ -724,7 +729,7 @@ fn incremental_update_commits_the_delta() {
     let actions = h.pdu(eod(SID, 6));
     assert_eq!(tags(&actions), ["commit 2 ~2"]);
     let commit = commits(&actions)[0];
-    assert_eq!(*commit.vrps, set(&[a(), c()]));
+    assert_eq!(*commit.data.vrps, set(&[a(), c()]));
     assert_eq!(commit.affected, AffectedPrefixes::from_vrps([b(), c()]));
     assert_eq!(h.s.serial(), Some(6));
     // The next poll asks from the new serial.
@@ -924,10 +929,11 @@ fn cache_response_with_another_session_id_flushes_the_data() {
         r.text()
     );
     let commit = commits(&actions)[0];
-    assert!(commit.vrps.is_empty());
+    assert!(commit.data.vrps.is_empty());
     assert_eq!(commit.affected, AffectedPrefixes::from_vrps([a(), b()]));
     assert_eq!(
         commit
+            .data
             .vrps
             .validate(a().prefix(), RouteOrigin::As(Asn(64_496))),
         RovState::NotFound
@@ -2077,4 +2083,211 @@ fn log_lines_and_states_print() {
             "idle"
         ]
     );
+}
+
+// --------------------------------------------------------- version 2
+
+/// The ASPA of AS1 with these providers.
+fn aspa(providers: &[u32]) -> Aspa {
+    Aspa::new(Asn(1), providers.iter().copied().map(Asn).collect()).unwrap()
+}
+
+fn aspa_pdu(providers: &[u32]) -> Pdu {
+    Pdu::Aspa(AspaPdu::announce(aspa(providers)).unwrap())
+}
+
+fn eod2(serial: u32) -> Pdu {
+    Pdu::EndOfData {
+        session_id: SID,
+        serial,
+        timing: Timing::V2(Intervals::DEFAULT),
+    }
+}
+
+/// Connected for the first time, for ASPA: a version 2 Reset Query is out.
+fn querying_v2() -> H {
+    let mut h = H::with(Config {
+        version: V2,
+        ..Config::default()
+    });
+    h.wait(0);
+    assert_eq!(tags(&h.step(Event::Connected)), ["reset-query v2"]);
+    h
+}
+
+/// In sync at serial 5 with {a} and AS1's providers {AS2}.
+fn idle_v2() -> H {
+    let mut h = querying_v2();
+    let actions = h.pdus(&[
+        response(V2, SID),
+        announce(V2, a()),
+        aspa_pdu(&[2]),
+        eod2(5),
+    ]);
+    assert_eq!(tags(&actions), ["negotiated v2", "commit 1 all"]);
+    assert_eq!(aspas(&h), Some(vec![aspa(&[2])]));
+    h
+}
+
+/// The committed ASPA records.
+fn aspas(h: &H) -> Option<Vec<Aspa>> {
+    h.s.aspas().map(|set| set.iter().collect())
+}
+
+#[test]
+fn a_version_2_reply_commits_vrps_and_aspas_together() {
+    let mut h = idle_v2();
+    // A change of the records alone affects no route's origin validation.
+    assert_eq!(tags(&h.wait(3_600)), ["serial-query v2 7/5"]);
+    let actions = h.pdus(&[response(V2, SID), aspa_pdu(&[2, 3]), eod2(6)]);
+    assert_eq!(tags(&actions), ["commit 1 ~0"]);
+    let commit = commits(&actions)[0];
+    assert!(commit.aspa && commit.affected.is_empty());
+    // The whole change reaches the RIB: AS1 may now go through AS3.
+    let change = commit.clone().into_change();
+    assert!(change.aspa);
+    let path = AsPath::sequence(&[Asn(3), Asn(1)]);
+    assert_eq!(
+        change.source.aspa(&path, PathDirection::Upstream),
+        AspaState::Valid
+    );
+    // One that changes neither commits nothing; one of the VRPs alone says
+    // so.
+    h.wait(3_600);
+    let actions = h.pdus(&[response(V2, SID), aspa_pdu(&[2, 3]), eod2(7)]);
+    assert_eq!(tags(&actions), NONE);
+    h.wait(3_600);
+    let actions = h.pdus(&[response(V2, SID), announce(V2, b()), eod2(8)]);
+    assert!(!commits(&actions)[0].aspa);
+    // A withdrawal, then a second one of the same record.
+    h.wait(3_600);
+    let gone = Pdu::Aspa(AspaPdu::withdraw(Asn(1)));
+    let actions = h.pdus(&[response(V2, SID), gone.clone(), eod2(9)]);
+    assert!(commits(&actions)[0].aspa);
+    assert_eq!(aspas(&h), Some(Vec::new()));
+    h.wait(3_600);
+    let actions = h.pdus(&[response(V2, SID), gone]);
+    assert_eq!(tags(&actions), ["report v2 code 6", "close", "commit 0 ~2"]);
+}
+
+#[test]
+fn a_cache_without_version_2_gives_no_aspas() {
+    // 8210bis-32 §7: a cache whose highest version is 1 refuses with a
+    // version 1 Error Report, and the router asks again in version 1.
+    let mut h = querying_v2();
+    let actions = h.pdu(report(V1, ErrorCode::UnsupportedProtocolVersion));
+    assert_eq!(tags(&actions), ["downgrade v1", "close", "connect"]);
+    assert_eq!(tags(&h.step(Event::Connected)), ["reset-query v1"]);
+    h.pdus(&[response(V1, SID), announce(V1, a()), eod(SID, 1)]);
+    assert_eq!(aspas(&h), None);
+    // One that refuses in the version offered: one step down at a time.
+    let mut h = querying_v2();
+    for version in [V2, V1] {
+        h.pdu(report(version, ErrorCode::UnsupportedProtocolVersion));
+        h.step(Event::Connected);
+    }
+    assert_eq!(h.s.version(), V0);
+    // A cache that is downgraded takes its records with it: from then on
+    // no path is verified, which is not the same as finding no record.
+    let mut h = idle_v2();
+    h.step(Event::Disconnected);
+    h.wait(600);
+    h.step(Event::Connected);
+    h.pdu(response(V1, SID));
+    h.step(Event::Connected);
+    let actions = h.pdus(&[response(V1, SID), announce(V1, a()), eod(SID, 1)]);
+    assert_eq!(tags(&actions), ["negotiated v1", "commit 1 ~0"]);
+    assert!(commits(&actions)[0].aspa);
+    assert_eq!(aspas(&h), None);
+}
+
+#[test]
+fn a_fatal_error_in_version_2_flushes_the_data() {
+    // 8210bis-32 §13: "Errors which are considered fatal MUST cause the
+    // session to be dropped, and the router MUST flush all data learned
+    // from that cache." §9.2 has the cache use code 13 for that.
+    for code in [
+        ErrorCode::CorruptData,
+        ErrorCode::InternalError,
+        ErrorCode::CacheShutdown,
+        ErrorCode::Unknown(99),
+    ] {
+        let mut h = idle_v2();
+        let actions = h.pdu(report(V2, code));
+        assert_eq!(tags(&actions), ["close", "commit 0 ~1"], "{code}");
+        assert_eq!(aspas(&h), Some(Vec::new()));
+        assert_eq!(tags(&h.wait(600)), ["connect"]);
+        assert_eq!(tags(&h.step(Event::Connected)), ["reset-query v2"]);
+    }
+    // One that the router finds.
+    let mut h = idle_v2();
+    let actions = h.pdu(announce(V2, b()));
+    assert_eq!(tags(&actions), ["report v2 code 0", "close", "commit 0 ~1"]);
+    let mut h = idle_v2();
+    let actions = h.step(Event::DecodeError {
+        error: RtrError::BadProviders {
+            customer: Asn(1),
+            error: bgpfc_rpki::AspaError::NotIncreasing,
+        },
+        erroneous_pdu: &[2, 11],
+    });
+    assert_eq!(tags(&actions), ["report v2 code 9", "close", "commit 0 ~1"]);
+}
+
+#[test]
+fn a_cache_that_restarts_leaves_the_data() {
+    // 8210bis-32 §9.1, §13: codes 12, 10 and 4 are not fatal. The router
+    // retries with the Retry Interval, from the serial it has.
+    for code in [
+        ErrorCode::CacheRestart,
+        ErrorCode::TransportFailure,
+        ErrorCode::UnsupportedProtocolVersion,
+    ] {
+        let mut h = idle_v2();
+        let actions = h.pdu(report(V2, code));
+        assert_eq!(tags(&actions), ["close"], "{code}");
+        assert!(logs(&actions).iter().all(|l| l.level == Level::Warn));
+        assert_eq!(h.vrps(), set(&[a()]));
+        assert_eq!(tags(&h.wait(599)), NONE);
+        assert_eq!(tags(&h.wait(1)), ["connect"]);
+        assert_eq!(tags(&h.step(Event::Connected)), ["serial-query v2 7/5"]);
+    }
+    // "within the Expire Interval provided by the cache".
+    let mut h = idle_v2();
+    h.pdu(report(V2, ErrorCode::CacheRestart));
+    assert!(tags(&h.wait(7_200)).contains(&"commit 0 ~1".to_owned()));
+}
+
+#[test]
+fn a_stall_in_version_2_is_a_transport_failure() {
+    // 8210bis-32 §10. Version 1 has no code for it.
+    let mut h = idle_v2();
+    h.wait(3_600);
+    assert_eq!(tags(&h.wait(60)), ["report v2 code 10", "close"]);
+    assert_eq!(h.vrps(), set(&[a()]));
+}
+
+#[test]
+fn a_version_2_expiry_must_exceed_the_other_intervals() {
+    // 8210bis-32 §6: "the router MUST send an Error Report PDU with Error
+    // Code 0". RFC 8210 §6 asks as much of the cache, and nothing of the
+    // router.
+    for (refresh, retry, ok) in [(3_600, 600, true), (7_200, 600, false), (60, 7_200, false)] {
+        let mut h = querying_v2();
+        h.pdu(response(V2, SID));
+        let actions = h.pdu(Pdu::EndOfData {
+            session_id: SID,
+            serial: 1,
+            timing: Timing::V2(Intervals {
+                refresh,
+                retry,
+                expire: 7_200,
+            }),
+        });
+        if ok {
+            assert_eq!(tags(&actions), ["commit 0 all"]);
+        } else {
+            assert_eq!(tags(&actions), ["report v2 code 0", "close"]);
+        }
+    }
 }

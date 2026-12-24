@@ -2,6 +2,10 @@
 //! cache hands to a router, and the validation state each route gets from
 //! them.
 //!
+//! An [`AspaSet`] judges a route's `AS_PATH` the same way, from the records
+//! that name each AS's providers, where the operator turns that on
+//! ([`AspaMode`]).
+//!
 //! The crate knows nothing about how VRPs arrive: the RTR client
 //! (RFC 8210) fills a [`VrpSet`] from a cache, and [`VrpSet::validate`]
 //! gives each route its [`RovState`]. When the VRPs change,
@@ -24,10 +28,13 @@
 //! §4 (an AS 0 ROA disavows origination); RFC 7607 §2 (AS 0 is never a
 //! valid origin); RFC 9319 §3 (a VRP authorises nothing longer than its
 //! maxLength); RFC 8210 §5.1, §5.6, §5.7 (bounds of Max Length; one VRP
-//! per {Prefix, Len, Max-Len, ASN}).
+//! per {Prefix, Len, Max-Len, ASN}); and the Internet-Draft
+//! draft-ietf-sidrops-aspa-verification-29 §5, §6.2, §6.3 (see [`aspa`]).
 #![forbid(unsafe_code)]
 
 pub mod affected;
+pub mod aspa;
+pub mod data;
 pub mod enforcement;
 mod index;
 pub mod origin;
@@ -42,7 +49,9 @@ use std::fmt;
 use bgpfc_wire::prefix::Prefix;
 
 pub use affected::{AffectedPrefixes, PrefixSet};
-pub use enforcement::Enforcement;
+pub use aspa::{Aspa, AspaError, AspaSet, Authorization, PathDirection};
+pub use data::ValidationData;
+pub use enforcement::{AspaMode, Enforcement};
 pub use origin::RouteOrigin;
 pub use set::VrpSet;
 pub use source::{NullSource, ValidationChange, ValidationSink, ValidationSource};

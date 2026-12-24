@@ -69,7 +69,9 @@ Of the 154 RFCs below, 25 are `done`, 7 `partial`,
 **Later** (needs the maintainer's go-ahead): 2385, 4364, 4456, 4659, 4684, 5065, 6514, 7432, 7705, 7947, 8097, 8893, 9494, 10005.
 
 Not in the list but used by bgpfc: RFC 8210 and RFC 6810 (RTR, which
-`bgpfc-rtr` speaks to fetch VRPs), RFC 6483 and RFC 9319 (tracked in
+`bgpfc-rtr` speaks to fetch VRPs), the Internet-Drafts
+draft-ietf-sidrops-8210bis-32 and draft-ietf-sidrops-aspa-verification-29
+(RTR version 2 and ASPA, tracked in COMPLIANCE.md), RFC 6483 and RFC 9319 (tracked in
 COMPLIANCE.md beside RFC 6811), RFC 6396 (MRT, read by `bgpfc-bench`),
 and for the control plane RFC 8259 (JSON), RFC 9112 (HTTP/1.1) and
 RFC 6750 (bearer tokens).
@@ -186,7 +188,7 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 | [5292](https://datatracker.ietf.org/doc/html/rfc5292) | Address-Prefix-Based Outbound Route Filter for BGP-4 | PS | `no` |  |
 | [7911](https://datatracker.ietf.org/doc/html/rfc7911) | Advertisement of Multiple Paths in BGP | PS | `done` | COMPLIANCE.md "RFC 7911". Path Identifiers need not be stable across a restart: stale paths are replaced by prefix and identifier and the rest go at the End-of-RIB (§5, with graceful restart). |
 | [5004](https://datatracker.ietf.org/doc/html/rfc5004) | Avoid BGP Best Path Transitions from One External to Another | PS | `no` | Would make the Loc-RIB depend on arrival order, against the RIB invariant in AGENTS.md §5. |
-| [7947](https://datatracker.ietf.org/doc/html/rfc7947) | Internet Exchange BGP Route Server | PS | `later` | RESOURCES.md, "Later: features". |
+| [7947](https://datatracker.ietf.org/doc/html/rfc7947) | Internet Exchange BGP Route Server | PS | `later` | RESOURCES.md, "Later: features". As the client of a route server, `role rs-client`, bgpfc takes paths without the server's AS (§2.2.2.1). |
 | [1863](https://datatracker.ietf.org/doc/html/rfc1863) | A BGP/IDRP Route Server alternative to a full mesh routing | Historic; obsoleted by 4223 | `n/a` |  |
 | [4223](https://datatracker.ietf.org/doc/html/rfc4223) | Reclassification of RFC 1863 to Historic | Informational | `n/a` |  |
 | [2439](https://datatracker.ietf.org/doc/html/rfc2439) | BGP Route Flap Damping | PS | `no` |  |

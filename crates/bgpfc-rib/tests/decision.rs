@@ -1,7 +1,7 @@
 //! Route selection against a model written from RFC 4271 §9.1.2 and
 //! §9.1.2.2 as literally as the text allows (AGENTS.md §5, `bgpfc-rib`
-//! row), with the validation step of `prefer-valid` before them (RFC 6811
-//! §5, issue #47), and its independence of the order of the candidates
+//! row), with the validation step of `prefer-valid` (RFC 6811 §5, issue
+//! #47) and that of `aspa deprefer-invalid` (issue #79) before them, and its independence of the order of the candidates
 //! (issue #47: "deterministic (property-tested over shuffled input
 //! orders)").
 //!
@@ -12,7 +12,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use bgpfc_rib::decision::{Candidate, Neighbor, best};
-use bgpfc_rib::{Enforcement, PathAttrs, RovState};
+use bgpfc_rib::{AspaMode, AspaState, Enforcement, PathAttrs, Ranking, RovState};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::mp::NextHop;
@@ -43,6 +43,8 @@ struct Drawn {
     /// The state the lookup gave it, and the one import policy set.
     rov: RovState,
     set: Option<RovState>,
+    /// Its ASPA verdict.
+    aspa: AspaState,
 }
 
 fn state() -> impl Strategy<Value = RovState> {
@@ -58,10 +60,18 @@ fn drawn() -> impl Strategy<Value = Drawn> {
             proptest::option::of(0u32..3),
         ),
         (0usize..2, any::<bool>(), 1u32..=3),
-        (state(), proptest::option::weighted(0.2, state())),
+        (
+            state(),
+            proptest::option::weighted(0.2, state()),
+            proptest::sample::select(AspaState::ALL.to_vec()),
+        ),
     )
         .prop_map(
-            |((local_pref, hops, origin, med), (neighbor, internal, router_id), (rov, set))| {
+            |(
+                (local_pref, hops, origin, med),
+                (neighbor, internal, router_id),
+                (rov, set, aspa),
+            )| {
                 Drawn {
                     local_pref,
                     hops,
@@ -72,23 +82,31 @@ fn drawn() -> impl Strategy<Value = Drawn> {
                     router_id,
                     rov,
                     set,
+                    aspa,
                 }
             },
         )
 }
 
-fn enforcement() -> impl Strategy<Value = Enforcement> {
-    proptest::sample::select(Enforcement::ALL.to_vec())
+fn ranking() -> impl Strategy<Value = Ranking> {
+    (
+        proptest::sample::select(Enforcement::ALL.to_vec()),
+        proptest::sample::select(AspaMode::ALL.to_vec()),
+    )
+        .prop_map(|(enforcement, aspa)| Ranking { enforcement, aspa })
 }
+
+/// A route as the decision process sees it: the neighbor, the attributes,
+/// the state it is used with and its ASPA verdict.
+type Built = (Neighbor, PathAttrs, RovState, AspaState);
 
 /// The address of the `i`th peer.
 fn addr(i: usize) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(10, 0, 0, u8::try_from(i + 1).unwrap()))
 }
 
-/// The neighbor, attributes and the state it is used with of route `d`
-/// from the `i`th peer.
-fn build(i: usize, d: &Drawn) -> (Neighbor, PathAttrs, RovState) {
+/// Route `d` from the `i`th peer.
+fn build(i: usize, d: &Drawn) -> Built {
     let neighbor = NEIGHBORS[d.neighbor];
     let from = Neighbor {
         addr: addr(i),
@@ -119,27 +137,28 @@ fn build(i: usize, d: &Drawn) -> (Neighbor, PathAttrs, RovState) {
         otc: None,
         unknown: Box::default(),
     };
-    (from, attrs, d.set.unwrap_or(d.rov))
+    (from, attrs, d.set.unwrap_or(d.rov), d.aspa)
 }
 
-/// What `best` chooses among `routes` under `enforcement`.
-fn chosen(routes: &[(Neighbor, PathAttrs, RovState)], enforcement: Enforcement) -> Option<usize> {
+/// What `best` chooses among `routes` under `ranking`.
+fn chosen(routes: &[Built], ranking: Ranking) -> Option<usize> {
     best(
         routes.len(),
         |i| Candidate {
             from: routes[i].0,
             attrs: &routes[i].1,
             rov: routes[i].2,
+            aspa: routes[i].3,
             // One route per peer: g) always decides.
             path_id: 0,
         },
-        enforcement,
+        ranking,
     )
 }
 
 /// The route RFC 4271 chooses among `routes`, the `i`th from the `i`th
-/// peer, under `enforcement`.
-fn model(routes: &[Drawn], enforcement: Enforcement) -> Option<usize> {
+/// peer, under `ranking`.
+fn model(routes: &[Drawn], ranking: Ranking) -> Option<usize> {
     let mut considered: Vec<usize> = (0..routes.len()).collect();
     let keep_min = |considered: &mut Vec<usize>, key: &dyn Fn(usize) -> u64| {
         if let Some(min) = considered.iter().map(|&i| key(i)).min() {
@@ -149,7 +168,7 @@ fn model(routes: &[Drawn], enforcement: Enforcement) -> Option<usize> {
     // prefer-valid: Valid, then NotFound or not validated (RFC 6811 §2),
     // then Invalid, by the state policy set if it set one (RFC 6811 §3),
     // before the degree of preference (issue #47).
-    if enforcement == Enforcement::PreferValid {
+    if ranking.enforcement == Enforcement::PreferValid {
         keep_min(
             &mut considered,
             &|i| match routes[i].set.unwrap_or(routes[i].rov) {
@@ -158,6 +177,13 @@ fn model(routes: &[Drawn], enforcement: Enforcement) -> Option<usize> {
                 RovState::Invalid => 2,
             },
         );
+    }
+    // aspa deprefer-invalid: a route with an Invalid path only where there
+    // is no other, Valid no better than Unknown (issue #79).
+    if ranking.aspa == AspaMode::DepreferInvalid {
+        keep_min(&mut considered, &|i| {
+            u64::from(routes[i].aspa == AspaState::Invalid)
+        });
     }
     // §9.1.2: "select the route that has the highest degree of
     // preference"; §9.1.1: LOCAL_PREF, which bgpfc takes as 100 where
@@ -219,7 +245,7 @@ proptest! {
     #[test]
     fn best_follows_the_rfc_elimination(
         routes in proptest::collection::vec(drawn(), 0..=6),
-        e in enforcement(),
+        e in ranking(),
     ) {
         let built: Vec<_> = routes.iter().enumerate().map(|(i, d)| build(i, d)).collect();
         prop_assert_eq!(chosen(&built, e), model(&routes, e));
@@ -228,7 +254,7 @@ proptest! {
     #[test]
     fn best_is_independent_of_candidate_order(
         routes in proptest::collection::vec(drawn(), 1..=6),
-        e in enforcement(),
+        e in ranking(),
         seed in any::<u64>(),
     ) {
         let mut built: Vec<_> = routes.iter().enumerate().map(|(i, d)| build(i, d)).collect();
@@ -253,19 +279,23 @@ fn many_candidates_are_chosen_from_like_a_few() {
             router_id: 1 + i % 4,
             rov: RovState::ALL[usize::try_from(i % 4).unwrap()],
             set: None,
+            aspa: AspaState::ALL[usize::try_from(i / 4 % 4).unwrap()],
         })
         .collect();
-    for e in Enforcement::ALL {
+    for e in Enforcement::ALL
+        .into_iter()
+        .flat_map(|enforcement| AspaMode::ALL.map(|aspa| Ranking { enforcement, aspa }))
+    {
         let mut built: Vec<_> = routes
             .iter()
             .enumerate()
             .map(|(i, d)| build(i, d))
             .collect();
         let expected = model(&routes, e).unwrap();
-        assert_eq!(chosen(&built, e), Some(expected), "{e}");
+        assert_eq!(chosen(&built, e), Some(expected), "{e:?}");
         // Reversed, the same route is chosen.
         built.reverse();
         let reversed = built.len() - 1 - expected;
-        assert_eq!(chosen(&built, e), Some(reversed), "{e}");
+        assert_eq!(chosen(&built, e), Some(reversed), "{e:?}");
     }
 }

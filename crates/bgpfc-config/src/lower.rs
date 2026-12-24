@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
-use bgpfc_rpki::{Enforcement, RovState, Startup};
+use bgpfc_rpki::{AspaMode, Enforcement, RovState, Startup};
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::role::{LocalRole, Role};
@@ -48,6 +48,7 @@ pub(crate) fn lower(statements: &[Statement]) -> Result<Config, Vec<ConfigError>
     let mut l = Lowerer {
         errors: Vec::new(),
         warnings: Vec::new(),
+        aspa_pos: None,
     };
     let cfg = l.file(statements);
     if l.errors.is_empty() {
@@ -61,6 +62,8 @@ pub(crate) fn lower(statements: &[Statement]) -> Result<Config, Vec<ConfigError>
 struct Lowerer {
     errors: Vec<ConfigError>,
     warnings: Vec<ConfigError>,
+    /// Where the first `aspa` statement is.
+    aspa_pos: Option<Pos>,
 }
 
 /// One optional statement that may appear at most once.
@@ -304,6 +307,9 @@ impl Lowerer {
         if listen.is_empty() {
             listen.push(SocketAddr::from(([0u16; 8], 179)));
         }
+        if let Some(rpki) = &rpki.value {
+            self.warn_aspa_without_roles(rpki, &neighbors);
+        }
         Some(Config {
             router_id: router_id.value?,
             local_as: local_as.value?,
@@ -485,6 +491,43 @@ impl Lowerer {
             writes: writes.value.unwrap_or(false),
             token_file: token_file.value,
         })
+    }
+
+    /// RFC 8210 §7: version 1, or version 0 (RFC 6810);
+    /// draft-ietf-sidrops-8210bis-32: version 2.
+    fn rtr_version(&mut self, t: &Statement) -> Option<u8> {
+        let a = self.arg(t)?;
+        match a.value.as_str() {
+            "0" => Some(0),
+            "1" => Some(1),
+            "2" => Some(2),
+            _ => {
+                self.err(
+                    a.pos,
+                    format!("`{}` is not an RTR protocol version (0, 1 or 2)", a.value),
+                );
+                None
+            }
+        }
+    }
+
+    /// Which way a path must run follows from what the neighbor is to us
+    /// (draft-ietf-sidrops-aspa-verification-29 §5.4), which only its
+    /// `role` says.
+    fn warn_aspa_without_roles(&mut self, rpki: &Rpki, neighbors: &[Neighbor]) {
+        if let Some(pos) = self.aspa_pos
+            && rpki.mode != RpkiMode::Disabled
+            && rpki.aspa.verifies()
+            && neighbors.iter().all(|n| n.role.is_none())
+        {
+            self.warnings.push(ConfigError::new(
+                pos,
+                format!(
+                    "`aspa {}` verifies the paths of neighbors with a `role`, and none has one",
+                    rpki.aspa
+                ),
+            ));
+        }
     }
 
     fn rpki(&mut self, s: &Statement) -> Option<Rpki> {
@@ -1357,6 +1400,7 @@ struct RpkiBuilder {
     mode_pos: Option<Pos>,
     enforcement: Once<Enforcement>,
     startup: Once<Startup>,
+    aspa: Once<AspaMode>,
     caches: Vec<RpkiCache>,
     /// Where every `cache` statement is, valid or not.
     cache_pos: Vec<Pos>,
@@ -1364,6 +1408,8 @@ struct RpkiBuilder {
     /// Where the first `sidecar` statement is, valid or not.
     sidecar_pos: Option<Pos>,
     version: Once<u8>,
+    /// Where the first `version` statement is.
+    version_pos: Option<Pos>,
     connect_timeout: Once<Duration>,
     response_timeout: Once<Duration>,
     reply_timeout: Once<Duration>,
@@ -1380,11 +1426,13 @@ impl RpkiBuilder {
             mode_pos: None,
             enforcement: Once::new("enforcement"),
             startup: Once::new("startup"),
+            aspa: Once::new("aspa"),
             caches: Vec::new(),
             cache_pos: Vec::new(),
             sidecar: Once::new("sidecar"),
             sidecar_pos: None,
             version: Once::new("version"),
+            version_pos: None,
             connect_timeout: Once::new("connect-timeout"),
             response_timeout: Once::new("response-timeout"),
             reply_timeout: Once::new("reply-timeout"),
@@ -1425,6 +1473,16 @@ impl RpkiBuilder {
                 let v = l.parse_arg::<Startup>(t, "`accept` or `hold`");
                 self.startup.set(l, t.pos, v);
             }
+            "aspa" => {
+                // draft-ietf-sidrops-aspa-verification-29 §5.7 leaves what
+                // an Invalid path does to the operator.
+                let v = l.parse_arg::<AspaMode>(
+                    t,
+                    "`off`, `monitor`, `deprefer-invalid` or `drop-invalid`",
+                );
+                l.aspa_pos.get_or_insert(t.pos);
+                self.aspa.set(l, t.pos, v);
+            }
             "cache" => {
                 self.cache_pos.push(t.pos);
                 let Some(cache) = l.rpki_cache(t) else {
@@ -1442,18 +1500,8 @@ impl RpkiBuilder {
                 self.sidecar.set(l, t.pos, v);
             }
             "version" => {
-                // RFC 8210 §7: version 1, or version 0 (RFC 6810).
-                let v = l.arg(t).and_then(|a| match a.value.as_str() {
-                    "0" => Some(0),
-                    "1" => Some(1),
-                    _ => {
-                        l.err(
-                            a.pos,
-                            format!("`{}` is not an RTR protocol version (0 or 1)", a.value),
-                        );
-                        None
-                    }
-                });
+                let v = l.rtr_version(t);
+                self.version_pos.get_or_insert(t.pos);
                 self.version.set(l, t.pos, v);
             }
             "connect-timeout" => {
@@ -1546,13 +1594,30 @@ impl RpkiBuilder {
             // the block may keep what the other modes use.
             RpkiMode::Disabled => {}
         }
+        let aspa = self.aspa.value.unwrap_or(d.aspa);
+        let version = self
+            .version
+            .value
+            .unwrap_or(if aspa.verifies() { 2 } else { d.version });
+        if let Some(at) = self.version_pos
+            && aspa.verifies()
+            && version < 2
+        {
+            l.err(
+                at,
+                format!(
+                    "`aspa {aspa}` needs `version 2`: RTR version {version} carries no ASPA records"
+                ),
+            );
+        }
         let rpki = Rpki {
             mode,
             enforcement: self.enforcement.value.unwrap_or(d.enforcement),
             startup: self.startup.value.unwrap_or(d.startup),
+            aspa,
             caches: self.caches,
             sidecar,
-            version: self.version.value.unwrap_or(d.version),
+            version,
             connect_timeout: self.connect_timeout.value.unwrap_or(d.connect_timeout),
             response_timeout: self.response_timeout.value.unwrap_or(d.response_timeout),
             reply_timeout: self.reply_timeout.value.unwrap_or(d.reply_timeout),

@@ -22,7 +22,8 @@ use bgpfc_rib::attrs::announced;
 use bgpfc_rib::decision::{Candidate, Neighbor, best};
 use bgpfc_rib::export::rewrite;
 use bgpfc_rib::{
-    Enforcement, Imported, Output, PathAttrs, PathLimit, PeerInfo, Policies, Rib, RovState, Verdict,
+    AspaState, Enforcement, Imported, Output, PathAttrs, PathLimit, PeerInfo, Policies, Rib,
+    RovState, Verdict,
 };
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
@@ -344,10 +345,11 @@ fn expected(
                         from: Neighbor::of(info),
                         attrs: c.attrs,
                         rov: c.effective_rov(),
+                        aspa: AspaState::Disabled,
                         path_id: c.path_id.map_or(0, |i| i.0),
                     }
                 },
-                Enforcement::Off,
+                Enforcement::Off.into(),
             )
             .unwrap();
             picked.push(open.swap_remove(at));

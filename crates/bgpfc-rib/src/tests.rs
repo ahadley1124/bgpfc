@@ -5,13 +5,15 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bgpfc_rpki::{AspaState, Enforcement, RovState};
+use crate::decision::Ranking;
+use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RovState};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
 use bgpfc_wire::community::Community;
 use bgpfc_wire::header::HEADER_LEN;
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::role::Role;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::{DecodeContext, DecodedUpdate, PeerKind, UpdateMessage};
 
@@ -148,9 +150,10 @@ fn best_of(routes: &[(&PeerInfo, PathAttrs)]) -> Option<usize> {
             from: Neighbor::of(routes[i].0),
             attrs: &routes[i].1,
             rov: RovState::Disabled,
+            aspa: AspaState::Disabled,
             path_id: 0,
         },
-        Enforcement::Off,
+        Enforcement::Off.into(),
     )
 }
 
@@ -166,9 +169,10 @@ fn best_under(
             from: Neighbor::of(routes[i].0),
             attrs: &routes[i].1,
             rov: routes[i].2,
+            aspa: AspaState::Disabled,
             path_id: 0,
         },
-        enforcement,
+        enforcement.into(),
     )
 }
 
@@ -456,7 +460,12 @@ fn med_is_compared_only_among_routes_still_under_consideration() {
 fn preferred_by(
     step: Step,
     preferred: bool,
-    (info, a, rov, path_id): (&mut PeerInfo, &mut PathAttrs, &mut RovState, &mut u32),
+    (info, a, (rov, aspa), path_id): (
+        &mut PeerInfo,
+        &mut PathAttrs,
+        &mut (RovState, AspaState),
+        &mut u32,
+    ),
 ) {
     match step {
         Step::Validation => {
@@ -464,6 +473,13 @@ fn preferred_by(
                 RovState::Valid
             } else {
                 RovState::Invalid
+            };
+        }
+        Step::PathVerification => {
+            *aspa = if preferred {
+                AspaState::Unknown
+            } else {
+                AspaState::Invalid
             };
         }
         Step::DegreeOfPreference => a.local_pref = Some(if preferred { 200 } else { 100 }),
@@ -505,8 +521,8 @@ fn each_step_decides_what_the_earlier_ones_leave_tied() {
     // Issue #47, RFC 4271 §9.1.2.2: "The criteria MUST be applied in the
     // order specified." For each step, two routes that every earlier step
     // finds equal: the one the step prefers wins, although every later
-    // step prefers the other. With prefer-valid, so that the validation
-    // step applies (RFC 6811 §5).
+    // step prefers the other. With prefer-valid and deprefer-invalid, so
+    // that the validation steps apply (RFC 6811 §5).
     for (k, &step) in ORDER.iter().enumerate() {
         if step == Step::InteriorCost {
             continue;
@@ -514,7 +530,7 @@ fn each_step_decides_what_the_earlier_ones_leave_tied() {
         let build = |wins: bool| {
             let mut info = peer("10.0.0.5", 65_001, 5);
             let mut a = attrs(&[65_001], "10.0.0.5");
-            let mut rov = RovState::NotFound;
+            let mut verdicts = (RovState::NotFound, AspaState::Unknown);
             let mut path_id = 5;
             for (j, &s) in ORDER.iter().enumerate() {
                 let preferred = match j.cmp(&k) {
@@ -522,24 +538,32 @@ fn each_step_decides_what_the_earlier_ones_leave_tied() {
                     std::cmp::Ordering::Equal => wins,
                     std::cmp::Ordering::Greater => !wins,
                 };
-                preferred_by(s, preferred, (&mut info, &mut a, &mut rov, &mut path_id));
+                preferred_by(
+                    s,
+                    preferred,
+                    (&mut info, &mut a, &mut verdicts, &mut path_id),
+                );
             }
-            (info, a, rov, path_id)
+            (info, a, verdicts, path_id)
         };
         let (winner, loser) = (build(true), build(false));
         // Only the paths of one peer get as far as the last step (RFC
         // 7911 §3); any other step prefers a route of another peer.
         assert_eq!(winner.0.addr == loser.0.addr, step == Step::PathId);
-        let first_of = |routes: [&(PeerInfo, PathAttrs, RovState, u32); 2]| {
+        let first_of = |routes: [&(PeerInfo, PathAttrs, (RovState, AspaState), u32); 2]| {
             best(
                 routes.len(),
                 |i| Candidate {
                     from: Neighbor::of(&routes[i].0),
                     attrs: &routes[i].1,
-                    rov: routes[i].2,
+                    rov: routes[i].2.0,
+                    aspa: routes[i].2.1,
                     path_id: routes[i].3,
                 },
-                Enforcement::PreferValid,
+                Ranking {
+                    enforcement: Enforcement::PreferValid,
+                    aspa: AspaMode::DepreferInvalid,
+                },
             )
         };
         assert_eq!(first_of([&winner, &loser]), Some(0), "{step:?}");
@@ -605,10 +629,15 @@ fn validation_state_is_ignored_unless_prefer_valid() {
         assert_eq!(best_under(&c, e), Some(0), "{e}");
     }
     assert_eq!(best_under(&c, Enforcement::PreferValid), Some(1));
-    assert!(!Step::Validation.applies(Enforcement::Off));
-    assert!(!Step::Validation.applies(Enforcement::DropInvalid));
-    assert!(Step::Validation.applies(Enforcement::PreferValid));
-    assert!(ORDER.iter().skip(1).all(|s| s.applies(Enforcement::Off)));
+    assert!(!Step::Validation.applies(Enforcement::Off.into()));
+    assert!(!Step::Validation.applies(Enforcement::DropInvalid.into()));
+    assert!(Step::Validation.applies(Enforcement::PreferValid.into()));
+    assert!(
+        ORDER
+            .iter()
+            .skip(2)
+            .all(|s| s.applies(Enforcement::Off.into()))
+    );
 }
 
 #[test]
@@ -1068,6 +1097,25 @@ fn announce_withdraw_and_fib_changes() {
     assert_eq!(rib.loc_rib(V4).count(), 0);
     assert_eq!(rib.adj_rib_out(e2.addr, V4).count(), 0);
     assert_eq!(rib.peers().count(), 1);
+}
+
+/// RFC 7947 §2.2.2.1: a route server leaves its AS out of the path, so its
+/// clients take the path as it is, unless it is empty or has their own AS.
+#[test]
+fn a_route_server_may_leave_its_as_out() {
+    let mut rib = Rib::new(LOCAL_AS);
+    let mut rs = peer("10.0.0.1", 65_001, 1);
+    rs.role = Some(Role::RouteServerClient);
+    outputs(|o| rib.peer_up(rs.clone(), now(), o));
+    let mut send = |path: &[u32]| {
+        let update = announce(&["192.0.2.0/24"], &attrs(path, "10.0.0.1"));
+        outputs(|o| rib.update(rs.addr, &update, now(), o));
+        rib.loc_rib(V4).count()
+    };
+    assert_eq!(send(&[65_009, 65_010]), 1);
+    assert_eq!(send(&[]), 0);
+    assert_eq!(send(&[65_001, 65_010]), 1);
+    assert_eq!(send(&[65_009, LOCAL_AS.0]), 0);
 }
 
 #[test]

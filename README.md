@@ -225,6 +225,15 @@ advertised routes with no UPDATE, paced like any other change; `show
 routes PREFIX` marks held routes, `show neighbor` counts them, and each
 change of state is logged and kept for `show rpki transitions`.
 
+With `aspa`, off by default, bgpfcd also verifies AS_PATHs against ASPA
+records to find route leaks (step 21), as
+draft-ietf-sidrops-aspa-verification-29 describes: `monitor` shows the
+verdict, `deprefer-invalid` uses a leaked route only where there is no
+other, and `drop-invalid` holds it. The records come over RTR version 2
+(draft-ietf-sidrops-8210bis-32), and only the paths of neighbors with a
+`role` are checked. Tested with leaks in a lab and with ASPA objects that
+the real Routinator validates.
+
 bgpfcd can also run the validator itself (step 14). The one line
 `rpki { mode sidecar; }` starts Routinator, NLnet Labs' RPKI relying-party
 software, as a child process, with its command line derived from the
@@ -284,7 +293,7 @@ operator's policy that keeps it from a provider (the `partial` row of
 
 ### Later
 
-ASPA (planned for v1.1.0), origin validation on export (RFC 8893),
+Origin validation on export (RFC 8893),
 route reflection (RFC 4456), multipath, and
 TCP-MD5/TCP-AO.
 
@@ -303,8 +312,8 @@ crates/
   bgpfc-sys      the ONLY crate with `unsafe`: hand-written extern "C" decls
   bgpfc-log      leveled stderr logger
   bgpfc-control  Unix-socket protocol, HTTP/1.1 server, JSON writer
-  bgpfc-rpki     VRP set, RFC 6811 origin validation, validation sources (no I/O)
-  bgpfc-rtr      RTR (RFC 8210/6810): PDU codec, session machine, client thread
+  bgpfc-rpki     VRP and ASPA sets, RFC 6811 origin validation, path verification (no I/O)
+  bgpfc-rtr      RTR (RFC 8210/6810, version 2): PDU codec, session machine, client thread
   bgpfc-sidecar  Routinator as a supervised child process (restart back-off, stop)
   bgpfc-prof     profiling counters and histograms (only with --features profiling)
   bgpfc-bench    load generator, benchmark harness, micro-benchmarks (dev tooling)

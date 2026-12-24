@@ -90,29 +90,33 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bgpfc_rpki::{NullSource, ValidationSource};
+use bgpfc_rpki::{NullSource, PathDirection, ValidationSource};
+use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
+use bgpfc_wire::role::Role;
 use bgpfc_wire::route_refresh::RouteRefreshMessage;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 
 pub use attrs::{Interner, PathAttrs};
-pub use bgpfc_rpki::{AspaState, Enforcement, RouteOrigin, RovState, Startup};
-pub use decision::{Candidate, Neighbor};
+pub use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RouteOrigin, RovState, Startup};
+pub use decision::{Candidate, Neighbor, Ranking};
 pub use export::{Batch, Source};
 pub use peer::{EnhancedRefresh, PathLimit, PeerInfo};
 pub use refresh::{RefreshIgnored, RefreshReport};
 pub use reimport::Reimport;
 pub use restart::{Deferral, PeerRestart, Restart, Retention, StaleEnd, StalePeer};
-pub use validation::{Rejudged, Revalidation, RouteStatus, StartupChange, Transition};
+pub use validation::{
+    AspaRejudged, Rejudged, Revalidation, RouteStatus, StartupChange, Transition,
+};
 
 use addpath::{Sent, Sync};
 use nexthop::{Hop, KernelChange, KernelUpdate, NextHopReport, NextHops, NextHopsChanged, Shift};
 use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
 
 use shutdown::Local;
-use store::{Destination, FamilyMap, Member, PeerId, Route, Table};
+use store::{Destination, FamilyMap, Member, PeerId, Route, Table, Verdicts};
 
 /// What a policy decided about a route.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +164,11 @@ pub enum Held {
     /// holds such routes until validation data judges them (RFC 6811 §2,
     /// "unless explicitly configured to do so").
     Startup,
+    /// Import policy accepted it, but its ASPA verdict is Invalid and the
+    /// operator's [`AspaMode::DropInvalid`] rules that out.
+    /// draft-ietf-sidrops-aspa-verification-29 §5.7: such a route "MUST be
+    /// kept in the Adj-RIB-In for potential future re-evaluation".
+    Aspa,
     /// Import policy and the validation rules admit it, but its next hop
     /// does not resolve in the kernel's routing table: RFC 4271 §9.1.2,
     /// "the BGP route MUST be excluded from the Phase 2 decision function"
@@ -171,13 +180,14 @@ pub enum Held {
 
 impl Held {
     /// The name used in logs and control output: `policy`,
-    /// `enforcement`, `startup` or `next-hop`.
+    /// `enforcement`, `startup`, `aspa` or `next-hop`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Held::Policy => "policy",
             Held::Enforcement => "enforcement",
             Held::Startup => "startup",
+            Held::Aspa => "aspa",
             Held::NextHop => "next-hop",
         }
     }
@@ -364,6 +374,11 @@ pub enum Output {
     /// it: one report, counted, followed by the FIB changes and UPDATEs
     /// that follow. The caller logs it.
     Startup(StartupChange),
+    /// The operator's ASPA mode changed (see [`Rib::set_aspa`]), and the
+    /// path of every route was verified again under it: one report,
+    /// counted, followed by the FIB changes and UPDATEs that follow. The
+    /// caller logs it.
+    Aspa(AspaRejudged),
     /// The routes of peers whose import policy changed were put through
     /// it again, from the Adj-RIBs-In (see [`Rib::reimport`]): one report,
     /// counted, followed by the FIB changes and UPDATEs that follow, then
@@ -448,7 +463,8 @@ pub struct RouteRef<'a> {
     /// The validation state import policy set, if it set one (RFC 6811
     /// §3), which the route is used with in place of `rov`.
     pub rov_set: Option<RovState>,
-    /// Its ASPA verdict (a placeholder until ASPA lands).
+    /// Its ASPA verdict; `disabled` where none was made: with ASPA off, or
+    /// from a peer the operator gave no BGP Role.
     pub aspa: AspaState,
     /// Why the Adj-RIB-In holds it while it is no candidate, if it is not
     /// one: for its validation state, or for its next hop.
@@ -622,12 +638,53 @@ struct Context {
     /// every route `Disabled`, until [`Rib::validation_changed`] says
     /// otherwise.
     validation: Arc<dyn ValidationSource>,
-    /// What the validation state does to a route's use beyond policy:
-    /// [`Enforcement::Off`] until [`Rib::set_enforcement`] says otherwise.
-    enforcement: Enforcement,
+    /// What acts on the verdicts.
+    acting: Acting,
+}
+
+/// What a route's validation verdicts do to its use beyond policy.
+#[derive(Clone, Copy)]
+struct Acting {
+    /// What the validation state and the ASPA verdict do:
+    /// [`Enforcement::Off`] and [`AspaMode::Off`] until
+    /// [`Rib::set_enforcement`] and [`Rib::set_aspa`] say otherwise.
+    ranking: Ranking,
     /// What a route not validated yet does: [`Startup::Accept`] until
     /// [`Rib::set_startup`] says otherwise.
     startup: Startup,
+}
+
+impl Acting {
+    /// Why a route used with validation state `rov` and the ASPA verdict
+    /// `aspa` is no candidate, if it is not.
+    fn holds(self, rov: RovState, aspa: AspaState) -> Option<Held> {
+        if !self.startup.admits(rov) {
+            Some(Held::Startup)
+        } else if !self.ranking.enforcement.admits(rov) {
+            Some(Held::Enforcement)
+        } else if !self.ranking.aspa.admits(aspa) {
+            Some(Held::Aspa)
+        } else {
+            None
+        }
+    }
+}
+
+/// The ASPA verdict of `source` for a route `from` sent with `path`, under
+/// `mode`: `disabled` with ASPA off, and where no BGP Role says which way
+/// the path must run (draft-ietf-sidrops-aspa-verification-29 §5.4: the
+/// procedures are chosen by "the relationship" with the neighbor), as from
+/// an internal peer.
+fn verdict_on_path(
+    source: &dyn ValidationSource,
+    mode: AspaMode,
+    from: &PeerInfo,
+    path: &AsPath,
+) -> AspaState {
+    match from.role.and_then(PathDirection::for_local_role) {
+        Some(direction) if mode.verifies() => source.aspa(path, direction),
+        _ => AspaState::Disabled,
+    }
 }
 
 /// UPDATEs being built during one input, per peer and family. A short
@@ -763,9 +820,9 @@ impl Rib {
     /// An empty RIB for a speaker in `local_as` with the given policies.
     /// Validation is off ([`NullSource`]: every route `Disabled`) until
     /// [`Rib::validation_changed`] gives it a source, and nothing acts on
-    /// the state beyond policy ([`Enforcement::Off`], [`Startup::Accept`])
-    /// until [`Rib::set_enforcement`] and [`Rib::set_startup`] say
-    /// otherwise. Every next hop resolves to itself until [`Rib::kernel`]
+    /// the state beyond policy ([`Enforcement::Off`], [`Startup::Accept`],
+    /// [`AspaMode::Off`]) until [`Rib::set_enforcement`],
+    /// [`Rib::set_startup`] and [`Rib::set_aspa`] say otherwise. Every next hop resolves to itself until [`Rib::kernel`]
     /// gives the kernel's routing table.
     #[must_use]
     pub fn with_policies(local_as: Asn, policies: Box<dyn Policies>) -> Rib {
@@ -780,11 +837,13 @@ impl Rib {
                     // RFC 8481 §5: "Absent specific operator
                     // configuration, policy MUST NOT be applied"; the
                     // daemon sets the configured mode.
-                    enforcement: Enforcement::Off,
-                    // RFC 6811 §2: no route leaves the decision process
-                    // for its state "unless explicitly configured to do
-                    // so"; the daemon sets the configured setting.
-                    startup: Startup::Accept,
+                    acting: Acting {
+                        ranking: Enforcement::Off.into(),
+                        // RFC 6811 §2: no route leaves the decision process
+                        // for its state "unless explicitly configured to do
+                        // so"; the daemon sets the configured setting.
+                        startup: Startup::Accept,
+                    },
                 },
                 peers: Vec::new(),
                 by_addr: HashMap::new(),
@@ -1395,7 +1454,7 @@ impl Rib {
         } = &mut self.s;
         let decide = Decide {
             peers,
-            enforcement: cx.enforcement,
+            ranking: cx.acting.ranking,
         };
         // invariant: ids are only handed out for occupied slots.
         let state = peers[id.index()].as_ref().unwrap();
@@ -1464,7 +1523,12 @@ impl Rib {
             let part = Part {
                 family,
                 peer: id,
-                aspa: cx.validation.aspa(&attrs.as_path),
+                aspa: verdict_on_path(
+                    &*cx.validation,
+                    cx.acting.ranking.aspa,
+                    info,
+                    &attrs.as_path,
+                ),
                 origin,
                 attrs: &attrs,
             };
@@ -1651,13 +1715,19 @@ impl Rib {
     /// What the validation state does to a route's use beyond policy.
     #[must_use]
     pub fn enforcement(&self) -> Enforcement {
-        self.s.cx.enforcement
+        self.s.cx.acting.ranking.enforcement
+    }
+
+    /// What the ASPA verdict does to a route's use.
+    #[must_use]
+    pub fn aspa(&self) -> AspaMode {
+        self.s.cx.acting.ranking.aspa
     }
 
     /// What a route not validated yet does: used, or held.
     #[must_use]
     pub fn startup(&self) -> Startup {
-        self.s.cx.startup
+        self.s.cx.acting.startup
     }
 
     /// Every destination's hop, as the FIB wants it: IPv4 unicast, then
@@ -2096,7 +2166,7 @@ impl Sessions {
     fn decide(&self) -> Decide<'_> {
         Decide {
             peers: &self.peers,
-            enforcement: self.cx.enforcement,
+            ranking: self.cx.acting.ranking,
         }
     }
 
@@ -2106,7 +2176,7 @@ impl Sessions {
         (
             Decide {
                 peers: &self.peers,
-                enforcement: self.cx.enforcement,
+                ranking: self.cx.acting.ranking,
             },
             &mut self.nexthops,
         )
@@ -2119,9 +2189,9 @@ impl Sessions {
         RouteRef {
             peer: peer.neighbor.addr,
             attrs: &r.attrs,
-            rov: r.rov,
+            rov: r.verdicts.rov(),
             rov_set: r.rov_set,
-            aspa: r.aspa,
+            aspa: r.verdicts.aspa(),
             held: r.held,
             path_id: peer.info.receives_paths(family).then_some(PathId(id)),
             stale: r.stale,
@@ -2624,11 +2694,11 @@ fn shrink_heap<T: Ord>(heap: &mut BinaryHeap<T>) {
 }
 
 /// What Phase 2 needs of the RIB: the peers the routes name, and the
-/// enforcement mode, which may rank the routes by validation state.
+/// modes that may rank the routes by their validation verdicts.
 #[derive(Clone, Copy)]
 struct Decide<'a> {
     peers: &'a [Option<PeerState>],
-    enforcement: Enforcement,
+    ranking: Ranking,
 }
 
 impl Decide<'_> {
@@ -2657,10 +2727,11 @@ impl Decide<'_> {
                     from: self.peers[route.peer.index()].as_ref().unwrap().neighbor,
                     attrs: &route.attrs,
                     rov: route.effective_rov(),
+                    aspa: route.verdicts.aspa(),
                     path_id: routes[i].id(),
                 }
             },
-            self.enforcement,
+            self.ranking,
         )
     }
 }
@@ -2741,14 +2812,14 @@ fn receive(
     let rov = cx.validation.rov(prefix, part.origin);
     let judged = judge(
         &*cx.policies,
-        (cx.enforcement, cx.startup),
+        cx.acting,
         (&mut cx.interner, &mut *nexthops),
         info,
         (family, prefix),
         part.attrs,
-        rov,
+        (rov, part.aspa),
     );
-    if let Some(route) = judged.into_route(part.attrs, part.peer, rov, part.aspa) {
+    if let Some(route) = judged.into_route(part.attrs, part.peer, Verdicts::new(rov, part.aspa)) {
         let table = tables.or_default(family);
         let route = (route, path);
         announce(decide, nexthops, table, family, prefix, route, scratch);
@@ -2832,11 +2903,17 @@ fn admit(
     // RFC 4271 §9.1.2: a route whose AS_PATH contains our AS is an AS loop
     // and is excluded from Phase 2. RFC 4271 §6.3 and RFC 7606 §7.2: on an
     // external session the leftmost AS must be the peer's, else the route
-    // is treated as withdrawn. Neither kind is kept in the Adj-RIB-In: no
+    // is treated as withdrawn. Not from a route server, which leaves its own
+    // AS out (RFC 7947 §2.2.2.1, §2.2.2.2); draft-ietf-sidrops-aspa-verification-29
+    // §5.1 calls that the "standard exception". The path must still name an
+    // AS (RFC 4271 §5.1.2). Neither kind is kept in the Adj-RIB-In: no
     // import policy can make it usable, and our AS is fixed for the life of
     // the RIB.
-    let leftmost_ok =
-        info.kind == PeerKind::Internal || attrs.as_path.first_asn() == Some(info.remote_as);
+    let leftmost_ok = info.kind == PeerKind::Internal
+        || attrs
+            .as_path
+            .first_asn()
+            .is_some_and(|asn| asn == info.remote_as || info.role == Some(Role::RouteServerClient));
     if attrs.as_path.contains(cx.local_as) || !leftmost_ok {
         return Err(Refused::AsPath(attrs));
     }
@@ -3083,14 +3160,13 @@ enum Judged {
 
 impl Judged {
     /// The route `peer` sent with `received`, as import policy judged it,
-    /// with validation verdicts `rov` and `aspa`; `None` when it is not
+    /// with `verdicts`; `None` when it is not
     /// kept.
     fn into_route(
         self,
         received: &Arc<PathAttrs>,
         peer: PeerId,
-        rov: RovState,
-        aspa: AspaState,
+        verdicts: Verdicts,
     ) -> Option<Route> {
         let (attrs, rov_set, held) = match self {
             Judged::Accepted { attrs, rov_set } => (attrs, rov_set, None),
@@ -3103,9 +3179,8 @@ impl Judged {
             attrs,
             received,
             peer,
-            rov,
+            verdicts,
             rov_set,
-            aspa,
             held,
             // The peer has just sent it: not a stale route (RFC 4724 §4.2).
             stale: false,
@@ -3152,6 +3227,10 @@ impl Judged {
 /// state, which stays [`Held::Policy`]. Its first lookup with data gives
 /// it a state, and judges it again (RFC 6811 §4).
 ///
+/// A route whose ASPA verdict `aspa` the ASPA mode rules out is held last
+/// of these ([`Held::Aspa`]). Policy does not see the verdict, so it says
+/// nothing of what is kept.
+///
 /// A route all of that admits is a candidate if its next hop, as import
 /// policy left it, resolves in the kernel's routing table, and is held
 /// ([`Held::NextHop`]) with the policy's attributes if it does not (RFC
@@ -3168,12 +3247,12 @@ impl Judged {
 /// ([`Rib::kernel`]).
 fn judge(
     policies: &dyn Policies,
-    (enforcement, startup): (Enforcement, Startup),
+    acting: Acting,
     (interner, nexthops): (&mut Interner, &mut NextHops),
     info: &PeerInfo,
     (family, prefix): (AddressFamily, Prefix),
     attrs: &Arc<PathAttrs>,
-    rov: RovState,
+    (rov, aspa): (RovState, AspaState),
 ) -> Judged {
     let Imported {
         verdict,
@@ -3208,14 +3287,12 @@ fn judge(
         }
     };
     let used = rov_set.unwrap_or(rov);
-    let by = if !startup.admits(used) {
-        Held::Startup
-    } else if !enforcement.admits(used) {
-        Held::Enforcement
-    } else if nexthops.resolved(attrs.next_hop_addr()) {
-        return Judged::Accepted { attrs, rov_set };
-    } else {
-        return Judged::Unresolved { attrs, rov_set };
+    let Some(by) = acting.holds(used, aspa) else {
+        return if nexthops.resolved(attrs.next_hop_addr()) {
+            Judged::Accepted { attrs, rov_set }
+        } else {
+            Judged::Unresolved { attrs, rov_set }
+        };
     };
     // Held as received, like any held route: the set policy made of it
     // goes back to the interner.

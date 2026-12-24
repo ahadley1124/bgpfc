@@ -185,6 +185,12 @@ pub fn routinator_args(config: &SidecarConfig, rtr: SocketAddr) -> Vec<OsString>
     if let Some(dir) = &config.tals.extra_dir {
         args.push(with_value("--extra-tals-dir=", dir.as_os_str()));
     }
+    // Off by default in Routinator 0.15 ("Include ASPA in the data set"):
+    // without it, an RTR session of version 2 carries no records, and
+    // nothing says so.
+    if config.aspa {
+        args.push("--enable-aspa".into());
+    }
     args.extend(config.extra_global_args.iter().cloned());
     args.push("server".into());
     args.push(format!("--rtr={}", SocketAddr::new(rtr.ip(), rtr.port())).into());
@@ -339,6 +345,19 @@ mod tests {
                 "--refresh=300",
             ],
         );
+    }
+
+    #[test]
+    fn aspa_is_a_global_option() {
+        let config = SidecarConfig {
+            aspa: true,
+            extra_global_args: vec!["--strict".into()],
+            ..SidecarConfig::new("/usr/bin/routinator", "/var/lib/bgpfc/rpki")
+        };
+        let args = routinator_args(&config, "127.0.0.1:3323".parse().unwrap());
+        let at = |arg: &str| args.iter().position(|a| a == arg);
+        assert!(at("--enable-aspa").is_some());
+        assert!(at("--enable-aspa") < at("--strict") && at("--strict") < at("server"));
     }
 
     #[test]

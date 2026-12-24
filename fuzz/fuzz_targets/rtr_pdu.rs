@@ -4,8 +4,8 @@
 //! the same error, however the stream is cut.
 //!
 //! The first octet steers the framer: its low six bits give the chunk
-//! size, its top two bits the negotiated version (none, 0 or 1). The rest
-//! is the stream. The whole input is also decoded as one PDU.
+//! size, its top two bits the negotiated version (none, 0, 1 or 2). The
+//! rest is the stream. The whole input is also decoded as one PDU.
 #![no_main]
 
 use bgpfc_rtr::{Framer, MAX_PDU_LEN, Pdu, RtrError, Version};
@@ -53,6 +53,7 @@ fuzz_target!(|data: &[u8]| {
         Pdu::decode(data),
         Pdu::decode_negotiated(data, Version::V0),
         Pdu::decode_negotiated(data, Version::V1),
+        Pdu::decode_negotiated(data, Version::V2),
     ] {
         if let Ok(pdu) = decoded {
             check(&pdu, data);
@@ -66,6 +67,7 @@ fuzz_target!(|data: &[u8]| {
     let version = match control >> 6 {
         1 => Some(Version::V0),
         2 => Some(Version::V1),
+        3 => Some(Version::V2),
         _ => None,
     };
     let whole = frame(stream, stream.len().max(1), version);

@@ -9,7 +9,7 @@ use std::num::NonZeroU8;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use bgpfc_rpki::{Enforcement, RovState, Startup};
+use bgpfc_rpki::{AspaMode, Enforcement, RovState, Startup};
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::prefix::Prefix;
@@ -154,6 +154,12 @@ pub struct Rpki {
     /// configured to do so": [`Startup::Hold`] is that configuration.
     /// With [`RpkiMode::Disabled`] no data comes, so it holds nothing.
     pub startup: Startup,
+    /// `aspa`: whether the `AS_PATH` of each route from a neighbor with a
+    /// `role` is verified against the ASPA records of the cache, and what
+    /// an Invalid one does to the route's use
+    /// (draft-ietf-sidrops-aspa-verification-29). [`AspaMode::Off`] unless
+    /// given: the drafts are not RFCs (issue #28).
+    pub aspa: AspaMode,
     /// `cache` statements in file order: the router's cache list
     /// (RFC 8210 §10). At least one in [`RpkiMode::External`], none in
     /// [`RpkiMode::Sidecar`].
@@ -162,9 +168,11 @@ pub struct Rpki {
     /// in [`RpkiMode::Sidecar`] only. Always present: the defaults where
     /// the block is not written.
     pub sidecar: RpkiSidecar,
-    /// `version`: the RTR protocol version offered first, 0 or 1
-    /// (RFC 8210 §7). Version 1 falls back to 0 for a cache that only
-    /// speaks 0; `version 0` is for a cache that mishandles version 1.
+    /// `version`: the RTR protocol version offered first, 0, 1 or 2
+    /// (RFC 8210 §7, draft-ietf-sidrops-8210bis-32 §7). It falls back to
+    /// the one below for a cache that does not speak it; `version 0` is for
+    /// a cache that mishandles version 1. Unless given, 1, or 2 where
+    /// `aspa` verifies paths: only version 2 carries ASPA records.
     pub version: u8,
     /// `connect-timeout`: the longest a connection attempt may take.
     pub connect_timeout: Duration,
@@ -264,6 +272,7 @@ impl Rpki {
             mode,
             enforcement: Rpki::DEFAULT_ENFORCEMENT,
             startup: Rpki::DEFAULT_STARTUP,
+            aspa: AspaMode::Off,
             caches: Vec::new(),
             sidecar: RpkiSidecar::default(),
             version: 1,
@@ -301,7 +310,9 @@ impl Rpki {
     /// is spelled (see [`RpkiCache::is_at`]), and the same sidecar
     /// settings (see [`RpkiSidecar::same_as`]). A reload leaves the RTR
     /// client and the sidecar alone unless this is false. Neither the
-    /// `enforcement`, the `startup` nor the `tcp-keepalive` is compared.
+    /// `enforcement`, the `startup`, the `aspa` nor the `tcp-keepalive` is
+    /// compared, but turning `aspa` on or off mostly changes the `version`,
+    /// which is.
     #[must_use]
     pub fn same_as(&self, other: &Rpki) -> bool {
         // Destructured, so that a new setting cannot be left out.
@@ -316,6 +327,9 @@ impl Rpki {
             // Nor is this: it acts on the routes while the client has no
             // data, which the client neither knows nor changes.
             startup: _,
+            // Nor this: the client asks for the records by `version`, and
+            // what they do to the routes is the RIB's business.
+            aspa: _,
             // Nor this: bgpfcd sets it on the client's connections, the
             // one in use included, without a new client, which would load
             // every VRP afresh for a socket option.
@@ -1091,6 +1105,7 @@ mod tests {
         let b = Rpki {
             enforcement: Enforcement::Off,
             startup: Startup::Hold,
+            aspa: AspaMode::Monitor,
             tcp_keepalive: RpkiKeepalive {
                 count: 3,
                 ..RpkiKeepalive::DEFAULT
