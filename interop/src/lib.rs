@@ -336,6 +336,30 @@ impl Lab {
         })
     }
 
+    /// Cut the path between A's address `a` and B's `b`, or mend it, with the link up at both
+    /// ends: each sends to a MAC address nobody has. As when a switch
+    /// between two routers fails.
+    ///
+    /// # Panics
+    /// If `ip` fails.
+    pub fn cut(&self, a: impl Into<IpAddr>, b: impl Into<IpAddr>, on: bool) {
+        for (ns, dev, to) in [
+            (&self.a, self.a_link(), b.into()),
+            (&self.b, self.b_link(), a.into()),
+        ] {
+            let to = to.to_string();
+            let mut args = vec!["-n", ns, "neigh"];
+            if on {
+                args.extend(["replace", &to, "lladdr", "02:00:00:00:00:99"]);
+                args.extend(["nud", "permanent"]);
+            } else {
+                args.extend(["del", &to]);
+            }
+            args.extend(["dev", &dev]);
+            sh("ip", &args);
+        }
+    }
+
     /// An address on the link between A and B where what A sends goes
     /// nowhere: A has a permanent neighbour entry for it with a MAC address
     /// nobody has, and B drops frames for that address. A connection to
@@ -1016,6 +1040,8 @@ pub struct OtherOpts {
 pub struct Frr {
     /// The process.
     pub daemon: Daemon,
+    /// `zebra` and `bfdd`, with [`Frr::start_with_bfd`].
+    _others: Vec<Daemon>,
     vty_dir: PathBuf,
     lab_ns: String,
 }
@@ -1104,8 +1130,52 @@ impl Frr {
         let daemon = Daemon::start(cmd, lab.dir.join(format!("frr-{ns}.log")));
         Frr {
             daemon,
+            _others: Vec::new(),
             vty_dir: dir,
             lab_ns: ns.to_owned(),
+        }
+    }
+
+    /// [`Frr::start_with`] with FRR's `bfdd`, and with the `zebra` they
+    /// talk through, which has the lab's zserv socket.
+    ///
+    /// # Panics
+    /// If a configuration cannot be written or a daemon cannot be spawned.
+    #[must_use]
+    pub fn start_with_bfd(lab: &Lab, ns: &str, opts: &OtherOpts, global: &str) -> Frr {
+        let dir = lab.dir.join(format!("frr-{ns}"));
+        fs::create_dir_all(&dir).expect("frr dir");
+        for name in ["zebra", "bfdd"] {
+            fs::write(dir.join(format!("{name}.conf")), "hostname frr\n").expect("frr config");
+        }
+        let _ = Command::new("chown")
+            .args(["-R", "frr:frr", dir.to_str().expect("path")])
+            .status();
+        let others = ["zebra", "bfdd"]
+            .map(|name| {
+                let path = |file: String| dir.join(file).to_str().expect("path").to_owned();
+                let mut cmd = lab.exec(ns, &format!("/usr/lib/frr/{name}"));
+                cmd.args(["-z", &path("zserv.api".to_owned())]);
+                cmd.args(["-f", &path(format!("{name}.conf"))]);
+                cmd.args(["-i", &path(format!("{name}.pid"))]);
+                cmd.args(["--vty_socket", dir.to_str().expect("path"), "-P", "0"]);
+                cmd.args(["--log", "stdout"]);
+                if name == "bfdd" {
+                    cmd.args(["--bfdctl", &path("bfdd.sock".to_owned())]);
+                }
+                let daemon = Daemon::start(cmd, lab.dir.join(format!("frr-{ns}-{name}.log")));
+                let vty = dir.join(format!("{name}.vty"));
+                assert!(
+                    wait_for(Duration::from_secs(10), || vty.exists()),
+                    "{name}: {}",
+                    daemon.log_text()
+                );
+                daemon
+            })
+            .into();
+        Frr {
+            _others: others,
+            ..Frr::start_with(lab, ns, opts, global, "")
         }
     }
 
