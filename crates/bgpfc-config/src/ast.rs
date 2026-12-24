@@ -16,7 +16,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::role::LocalRole;
 use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RestartTime, RouterId};
 
-use crate::error::Pos;
+use crate::error::{ConfigError, Pos};
 
 /// A whole configuration file, after validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +45,9 @@ pub struct Config {
     pub policies: Vec<Policy>,
     /// `neighbor ADDR { ... }` blocks, in file order.
     pub neighbors: Vec<Neighbor>,
+    /// What the file says that is allowed and probably not meant, in the
+    /// order of the file (`docs/config.md`, "Validation").
+    pub warnings: Vec<ConfigError>,
 }
 
 impl Config {

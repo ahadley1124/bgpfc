@@ -66,4 +66,5 @@ Config {
     prefix_lists: [],
     policies: [],
     neighbors: [],
+    warnings: [],
 }

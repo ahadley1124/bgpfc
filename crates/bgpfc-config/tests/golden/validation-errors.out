@@ -43,3 +43,24 @@ validation-errors.conf:27:1: neighbor 192.0.2.12: role peer needs an external se
 validation-errors.conf:28:1: neighbor 192.0.2.13: role customer needs an external session, but remote-as 65000 is our own AS (RFC 9234 §4)
   neighbor 192.0.2.13 { remote-as 65000; import A; export A; role customer; role-strict yes; }
   ^
+validation-errors.conf:30:1: neighbor 0.0.0.0 is the unspecified address, which is no host's
+  neighbor 0.0.0.0 { remote-as 65001; import A; export A; }
+  ^
+validation-errors.conf:31:1: neighbor 224.0.0.5 is a multicast address; a session needs a unicast one
+  neighbor 224.0.0.5 { remote-as 65001; import A; export A; }
+  ^
+validation-errors.conf:32:1: neighbor 255.255.255.255 is the broadcast address; a session needs a unicast one
+  neighbor 255.255.255.255 { remote-as 65001; import A; export A; }
+  ^
+validation-errors.conf:33:1: neighbor :: is the unspecified address, which is no host's
+  neighbor :: { remote-as 65001; import A; export A; }
+  ^
+validation-errors.conf:34:1: neighbor ff02::5 is a multicast address; a session needs a unicast one
+  neighbor ff02::5 { remote-as 65001; import A; export A; }
+  ^
+validation-errors.conf:35:1: neighbor fe80::1 is link-local, which needs an interface bgpfcd cannot be given
+  neighbor fe80::1 { remote-as 65001; import A; export A; }
+  ^
+validation-errors.conf:36:1: neighbor 127.0.0.9: local-address 192.0.2.1 is not a loopback address, and the neighbor's is
+  neighbor 127.0.0.9 { remote-as 65001; import A; export A; local-address 192.0.2.1; }
+  ^

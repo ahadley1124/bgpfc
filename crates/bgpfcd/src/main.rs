@@ -96,6 +96,10 @@ fn main() {
             config.neighbors.len(),
             config.policies.len()
         );
+        for w in &config.warnings {
+            let (file, at) = (opts.config.display(), w.pos);
+            eprintln!("{file}:{at} warning: {}", w.message);
+        }
         if let Some(warning) = weaker_owner_check(&opts, &config) {
             eprintln!("{warning}");
         }
@@ -127,6 +131,7 @@ fn main() {
         enforcement = config.rpki.enforcement,
         startup = config.rpki.startup
     );
+    log_warnings(&config);
     // Issue #60: a cache that cannot be found stops the start, before
     // anything is opened, rather than leaving every route unvalidated.
     if let Err(e) = rpki::resolve(&config.rpki) {
@@ -204,6 +209,14 @@ fn load(opts: &args::Args) -> (bgpfc_config::Config, bgpfc_policy::Engine) {
         config.netns = Some(path.clone());
     }
     (config, engine)
+}
+
+/// One line for each thing in the file that is allowed and probably not
+/// meant (`docs/config.md`, "Validation").
+fn log_warnings(config: &bgpfc_config::Config) {
+    for w in &config.warnings {
+        bgpfc_log::warn!("configuration", line = w.pos.line, warning = w.message);
+    }
 }
 
 /// Bring everything up in the order privileges require, then run the
@@ -540,6 +553,7 @@ impl Coordinator<'_> {
     /// (`docs/config.md`, "Reload"). On any error nothing changes.
     fn reload(&mut self) -> Result<String, String> {
         let (new, engine) = load_checked(self.opts)?;
+        log_warnings(&new);
         let diff = ConfigDiff::between(&self.config, &new);
         // What the `rpki` block runs now: `mode disabled` if an earlier
         // reload could not start it, so that this one starts it, from an

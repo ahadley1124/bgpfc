@@ -17,7 +17,8 @@
 //! `sidecar` block, Routinator's settings within the bounds of
 //! `bgpfc-sidecar`. The `netns` statement: the network namespace bgpfcd
 //! joins, named as iproute2 names them ([`netns_path`]). RFC 9234 §4, §4.2
-//! (`role`, `role-strict`).
+//! (`role`, `role-strict`). RFC 6793 §9 (`AS_TRANS` is no speaker's AS); RFC
+//! 7300 §5 (a warning for the last AS numbers).
 //!
 //! ```
 //! let text = "router-id 192.0.2.1; local-as 65000;
@@ -78,13 +79,15 @@ pub fn parse_str_with(
     if !errors.is_empty() {
         return Err(ConfigErrors::new(file, text, errors));
     }
-    let cfg = match lower::lower(&statements) {
+    let mut cfg = match lower::lower(&statements) {
         Ok(cfg) => cfg,
         Err(errors) => return Err(ConfigErrors::new(file, text, errors)),
     };
     let mut errors = validate::validate(&cfg);
     errors.extend(check(&cfg));
     if errors.is_empty() {
+        cfg.warnings.extend(validate::warnings(&cfg));
+        cfg.warnings.sort_by_key(|w| w.pos);
         Ok(cfg)
     } else {
         Err(ConfigErrors::new(file, text, errors))

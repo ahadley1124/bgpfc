@@ -1396,7 +1396,11 @@ caches by address, or use a resolver the namespace reaches.
 
 **Validation.** After parsing, these checks run and every failure is
 reported with the position of the item at fault: every `prefix-list` and
-`policy` reference resolves; no neighbor is defined twice; every neighbor
+`policy` reference resolves; no neighbor is defined twice; a neighbor's
+address is one a TCP session can go to, so not unspecified, multicast, the
+IPv4 broadcast address or IPv6 link-local (there is no way yet to name the
+interface it is on); `local-as` and `remote-as` are not 23456, `AS_TRANS`
+(RFC 6793 §9); every neighbor
 has `remote-as`, `import` and `export`; no neighbor's `export` policy has
 `set rpki`; the HTTP listen address is a loopback address; `netns` is a
 name or an absolute path (above); timer
@@ -1406,7 +1410,8 @@ constraints above; `extended-next-hop` only with `ipv4-unicast` in
 only with a `role`; `restart-time` and `stale-time` only with
 `graceful-restart yes`; `refresh-stale-time` not with
 `enhanced-refresh no`; `multihop` from 1 to 255; a `local-address` of the neighbor's family that is not
-unspecified, multicast, the neighbor's own address or IPv6 link-local; an `rpki`
+unspecified, multicast, the neighbor's own address or IPv6 link-local, and
+that is loopback if the neighbor's address is; an `rpki`
 block has a `mode`, at least one `cache` with `mode external`, no cache
 twice, `connect-timeout` ≤ `response-timeout` ≤ `reply-timeout`,
 `max-vrps` at least 1, a `backoff` MAX no lower than its MIN, no `cache`
@@ -1418,6 +1423,15 @@ CAP no lower than INITIAL, `stable-after` in 1–86400, `stop-timeout` in
 `global-args` and `server-args`. With `mode sidecar`, bgpfcd adds the
 checks of Routinator's settings described under **The Routinator
 sidecar**.
+
+Some things are allowed and probably not meant. Each gives a warning with
+its position and stops nothing: `bgpfcd --check` prints `FILE:LINE:COL
+warning: ...`, and bgpfcd logs `msg="configuration" line=... warning=...` at
+the start and at each reload. They are a neighbor whose address is our
+`router-id` or the `local-address` of a session, so probably this router
+itself, and a `local-as` or `remote-as` of 65535 or 4294967295, the last AS
+number of each range, which "MUST NOT be advertised to the global Internet"
+(RFC 7300 §4, §5).
 
 **Reload.** On `SIGHUP` or `bgpfcctl reload` the file is parsed again. If
 it fails, the running configuration stays and the errors are logged.

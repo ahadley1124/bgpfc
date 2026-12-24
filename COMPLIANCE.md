@@ -216,6 +216,7 @@ is `done`.
 | 6 | Malformed `AS4_PATH` / `AS4_AGGREGATOR` → attribute discard | MUST | done | wire/update.rs `decode_as4_path` | update.rs |
 | 6 | `AS4_*` between NEW speakers: discard and continue, log | MUST / SHOULD | done (reported as `FromNewSpeaker` for the log) | wire/update.rs `decode_one` | update.rs `as4_path_is_generated_for_old_peers_and_merged_on_receipt` |
 | 6 | Confederation segments in a received `AS4_PATH` are discarded | MUST | done | wire/update.rs `decode_as4_path` | as_path.rs `counting_and_predicates` |
+| 9 | AS 23456 is reserved as `AS_TRANS`, so it is no speaker's own | info | done (`local-as` and `remote-as` refuse it) | config/lower.rs `speaker_asn` | config golden `value-errors.conf` |
 
 ## RFC 5065 — Autonomous System Confederations (what a speaker outside one must do)
 
@@ -562,7 +563,6 @@ are marked NOTE(interop) in the rows of RFC 4724 §4, RFC 8538 §4 and RFC 8538
 | 8538 §6 | A Hard Reset reported to management MUST be reported as Cease and Hard Reset; the data SHOULD be reported | MUST | done (the log and `bgpfcctl` name it `Cease/Hard Reset` with the NOTIFICATION inside) | wire/notification.rs `Display` | notification.rs `hard_reset_encapsulates_another_notification` |
 | 8538 §9 | The stale timer is mandatory, against repeated resets | MUST | done | rib/restart.rs `resume_stale` | rib restart `repeated_resets_do_not_restart_the_stale_timer` |
 
-## RFC 6811 / 6483 / 9319 — BGP prefix origin validation
 ## RFC 6811 / 8481 / 6483 / 9319 — BGP prefix origin validation
 
 Every route the Adj-RIBs-In hold is validated on arrival and again when the
