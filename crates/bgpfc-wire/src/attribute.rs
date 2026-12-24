@@ -6,7 +6,8 @@
 //! AGGREGATOR), §5 (categories and flag rules); RFC 7606 §4 (attribute
 //! length errors); RFC 6793 §3 (four-octet AGGREGATOR); RFC 1997, RFC 4360,
 //! RFC 8092 (community attributes); RFC 4760 §3, §4 (`MP_REACH_NLRI`,
-//! `MP_UNREACH_NLRI`); RFC 9234 §5 (Only to Customer).
+//! `MP_UNREACH_NLRI`); RFC 4456 §8 (`ORIGINATOR_ID`, `CLUSTER_LIST`); RFC
+//! 9234 §5 (Only to Customer).
 //!
 //! Deciding what a malformed attribute means for the UPDATE as a whole
 //! (RFC 7606) is done in [`crate::update`]; this module only parses.
@@ -22,7 +23,7 @@ use crate::community::{
 use crate::error::EncodeError;
 use crate::mp::{MpReach, MpUnreach};
 use crate::reader::{Reader, WriteBytes as _};
-use crate::types::Asn;
+use crate::types::{Asn, ClusterId, RouterId};
 
 /// Attribute Flags bits (RFC 4271 §4.3).
 pub mod flags {
@@ -55,6 +56,10 @@ pub mod code {
     pub const AGGREGATOR: u8 = 7;
     /// COMMUNITIES (RFC 1997).
     pub const COMMUNITIES: u8 = 8;
+    /// `ORIGINATOR_ID` (RFC 4456 §8).
+    pub const ORIGINATOR_ID: u8 = 9;
+    /// `CLUSTER_LIST` (RFC 4456 §8).
+    pub const CLUSTER_LIST: u8 = 10;
     /// `MP_REACH_NLRI` (RFC 4760).
     pub const MP_REACH_NLRI: u8 = 14;
     /// `MP_UNREACH_NLRI` (RFC 4760).
@@ -139,6 +144,12 @@ pub enum PathAttribute {
     Aggregator(Aggregator),
     /// COMMUNITIES, optional transitive (RFC 1997).
     Communities(Vec<Community>),
+    /// `ORIGINATOR_ID`, optional non-transitive: the BGP Identifier of the
+    /// router that brought the route into the AS (RFC 4456 §8).
+    OriginatorId(RouterId),
+    /// `CLUSTER_LIST`, optional non-transitive: the clusters the route was
+    /// reflected through, the last one first (RFC 4456 §8).
+    ClusterList(Vec<ClusterId>),
     /// `MP_REACH_NLRI`, optional non-transitive (RFC 4760 §3).
     MpReach(MpReach),
     /// `MP_UNREACH_NLRI`, optional non-transitive (RFC 4760 §4).
@@ -176,6 +187,8 @@ impl PathAttribute {
             PathAttribute::AtomicAggregate => code::ATOMIC_AGGREGATE,
             PathAttribute::Aggregator(_) => code::AGGREGATOR,
             PathAttribute::Communities(_) => code::COMMUNITIES,
+            PathAttribute::OriginatorId(_) => code::ORIGINATOR_ID,
+            PathAttribute::ClusterList(_) => code::CLUSTER_LIST,
             PathAttribute::MpReach(_) => code::MP_REACH_NLRI,
             PathAttribute::MpUnreach(_) => code::MP_UNREACH_NLRI,
             PathAttribute::ExtendedCommunities(_) => code::EXTENDED_COMMUNITIES,
@@ -227,6 +240,12 @@ impl PathAttribute {
                 value.put_bytes(&a.address.octets());
             }
             PathAttribute::Communities(cs) => encode_communities(cs, &mut value),
+            PathAttribute::OriginatorId(id) => value.put_u32(id.to_u32()),
+            PathAttribute::ClusterList(list) => {
+                for id in list {
+                    value.put_u32(id.0);
+                }
+            }
             PathAttribute::MpReach(m) => m.encode(&mut value),
             PathAttribute::MpUnreach(m) => m.encode(&mut value),
             PathAttribute::ExtendedCommunities(cs) => encode_extended_communities(cs, &mut value),
@@ -240,7 +259,7 @@ impl PathAttribute {
 
 /// The Optional and Transitive bits a known attribute type must carry
 /// (RFC 4271 §4.3, §5; RFC 1997; RFC 4760 §3, §4; RFC 4360 §2; RFC 6793 §3;
-/// RFC 8092 §3; RFC 9234 §5). `None` for codes this implementation does not
+/// RFC 8092 §3; RFC 4456 §8; RFC 9234 §5). `None` for codes this implementation does not
 /// know.
 #[must_use]
 pub const fn expected_flags(code: u8) -> Option<u8> {
@@ -250,7 +269,11 @@ pub const fn expected_flags(code: u8) -> Option<u8> {
         | code::NEXT_HOP
         | code::LOCAL_PREF
         | code::ATOMIC_AGGREGATE => flags::TRANSITIVE,
-        code::MULTI_EXIT_DISC | code::MP_REACH_NLRI | code::MP_UNREACH_NLRI => flags::OPTIONAL,
+        code::MULTI_EXIT_DISC
+        | code::ORIGINATOR_ID
+        | code::CLUSTER_LIST
+        | code::MP_REACH_NLRI
+        | code::MP_UNREACH_NLRI => flags::OPTIONAL,
         code::AGGREGATOR
         | code::COMMUNITIES
         | code::EXTENDED_COMMUNITIES

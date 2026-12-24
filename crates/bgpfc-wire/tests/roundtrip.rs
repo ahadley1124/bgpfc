@@ -29,7 +29,9 @@ use bgpfc_wire::prefix::{
 use bgpfc_wire::reader::Reader;
 use bgpfc_wire::role::Role;
 use bgpfc_wire::route_refresh::{ROUTE_REFRESH_LEN, RefreshSubtype, RouteRefreshMessage};
-use bgpfc_wire::types::{AddressFamily, Afi, Asn, HoldTime, PathId, RestartTime, RouterId, Safi};
+use bgpfc_wire::types::{
+    AddressFamily, Afi, Asn, ClusterId, HoldTime, PathId, RestartTime, RouterId, Safi,
+};
 use bgpfc_wire::update::{
     AddPathFamilies, DecodeContext, EncodeContext, PathIds, PeerKind, UpdateMessage,
 };
@@ -280,7 +282,7 @@ fn mp_unreach() -> impl Strategy<Value = MpUnreach> {
 }
 
 fn unknown_code() -> impl Strategy<Value = u8> {
-    prop_oneof![9u8..=13, 19u8..=31, 33u8..=34, 36u8..=255]
+    prop_oneof![11u8..=13, 19u8..=31, 33u8..=34, 36u8..=255]
 }
 
 /// The optional attributes, each present or not.
@@ -297,6 +299,12 @@ fn optional_attributes() -> impl Strategy<Value = Vec<PathAttribute>> {
         })),
         proptest::option::of(
             vec(any::<u32>().prop_map(Community), 1..=6).prop_map(PathAttribute::Communities),
+        ),
+        proptest::option::of(
+            any::<u32>().prop_map(|id| PathAttribute::OriginatorId(Ipv4Addr::from(id).into())),
+        ),
+        proptest::option::of(
+            vec(any::<u32>().prop_map(ClusterId), 1..=6).prop_map(PathAttribute::ClusterList),
         ),
         proptest::option::of(
             vec(any::<[u8; 8]>().prop_map(ExtendedCommunity), 1..=6)
@@ -330,8 +338,8 @@ fn optional_attributes() -> impl Strategy<Value = Vec<PathAttribute>> {
             ),
         ),
     )
-        .prop_map(|(med, lp, aa, agg, cs, ecs, lcs, otc, unk)| {
-            [med, lp, aa, agg, cs, ecs, lcs, otc, unk]
+        .prop_map(|(med, lp, aa, agg, cs, org, cl, ecs, lcs, otc, unk)| {
+            [med, lp, aa, agg, cs, org, cl, ecs, lcs, otc, unk]
                 .into_iter()
                 .flatten()
                 .collect()

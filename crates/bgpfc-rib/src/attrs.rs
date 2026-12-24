@@ -166,9 +166,12 @@ impl PathAttrs {
                 // The caller chose the next hop for the part of the message
                 // the routes came in; the MP attributes are never in
                 // `attributes`, the decoder lifts them out.
+                // Nor are ORIGINATOR_ID and CLUSTER_LIST used yet.
                 PathAttribute::NextHop(_)
                 | PathAttribute::MpReach(_)
-                | PathAttribute::MpUnreach(_) => {}
+                | PathAttribute::MpUnreach(_)
+                | PathAttribute::OriginatorId(_)
+                | PathAttribute::ClusterList(_) => {}
             }
         }
         attrs.unknown = unknown.into_boxed_slice();

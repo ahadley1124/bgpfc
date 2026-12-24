@@ -98,6 +98,26 @@ impl fmt::Display for RouterId {
     }
 }
 
+/// The identifier of a route reflector's cluster (RFC 4456 §7): four octets,
+/// "a 4-octet value", by default the BGP Identifier of its one reflector and
+/// printed like one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClusterId(pub u32);
+
+impl From<RouterId> for ClusterId {
+    /// RFC 4456 §7: "a cluster that contains a single RR ... is identified
+    /// by the BGP Identifier of the RR".
+    fn from(id: RouterId) -> Self {
+        ClusterId(id.to_u32())
+    }
+}
+
+impl fmt::Display for ClusterId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Ipv4Addr::from(self.0).fmt(f)
+    }
+}
+
 /// Hold Time in seconds: zero, or at least three (RFC 4271 §4.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HoldTime(u16);
