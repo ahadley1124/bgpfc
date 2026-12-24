@@ -510,7 +510,7 @@ record of what they added; step 11 also did the part of step 13 that
 re-evaluates only the prefixes a VRP delta affects (RFC 6811 §4), and step
 12 the part that adds the `rpki` config, external caches or disabled. So
 are the post-14 follow-ups listed after step 14, which came before step 15.
-Steps 16 to 20 are complete. The maintainer put steps 16 to 25 in scope, to
+Steps 16 to 21 are complete. The maintainer put steps 16 to 25 in scope, to
 be built in that order, one PR each; v1.0.0 is released after step 20 and
 v1.1.0 after step 21. After the last one, ask the maintainer what comes
 next.
@@ -661,6 +661,11 @@ decisions after reviewing step 14, and the answers that followed.
       every route of a neighbor with a `role`, `show rpki aspa`. The code
       follows draft-ietf-sidrops-aspa-verification-29 and
       draft-ietf-sidrops-8210bis-32 and cites them with the revision.
+    - The sidecar's state comes from its log as well: the time of the last
+      validation, with an alarm when it stops validating, and alarms for
+      data that ages and expires.
+    - `fuzz/seeds/` holds the corpus and `fuzz/checks/` what each target
+      asserts; `cargo test` replays every seed.
 22. **Route reflection (RFC 4456) and multipath (ECMP).**
 23. **TCP-MD5 (RFC 2385) and TCP-AO (RFC 5925)**, through `bgpfc-sys`.
 24. **BFD (RFC 5880 to 5883)** for BGP neighbors.
