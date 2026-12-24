@@ -68,6 +68,7 @@ fn peers() -> Vec<PeerInfo> {
             route_refresh: true,
             add_path_receive: if i == 2 { Vec::new() } else { vec![V4] },
             add_path_send: Vec::new(),
+            role: None,
         })
         .collect()
 }

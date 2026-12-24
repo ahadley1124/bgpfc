@@ -41,7 +41,10 @@
 //! (a route whose next hop the kernel's routing table does not resolve is
 //! no candidate, and the FIB installs a route through the immediate hop of
 //! the kernel route that resolves its next hop, see [`nexthop`] and
-//! [`Rib::kernel`]).
+//! [`Rib::kernel`]); RFC 9234 §5 (the Only to Customer procedures of a
+//! session with a BGP Role: a route leak is not kept, see
+//! [`Output::RouteLeak`], and the attribute is added and checked on the way
+//! out, see [`otc`] and [`export`]).
 //!
 //! Time is injected: every call that can send takes `now`, and
 //! [`Rib::next_deadline`] and [`Rib::flush`] let the owner release held
@@ -57,6 +60,7 @@ pub mod attrs;
 pub mod decision;
 pub mod export;
 pub mod nexthop;
+pub mod otc;
 pub mod pacing;
 pub mod peer;
 #[cfg(feature = "profiling")]
@@ -78,7 +82,7 @@ use bgpfc_rpki::{NullSource, ValidationSource};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::types::{AddressFamily, Asn, PathId};
-use bgpfc_wire::update::{DecodedUpdate, PeerKind};
+use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 
 pub use attrs::{Interner, PathAttrs};
 pub use bgpfc_rpki::{AspaState, Enforcement, RouteOrigin, RovState, Startup};
@@ -309,6 +313,24 @@ pub enum Output {
         /// The routes.
         prefixes: Vec<Prefix>,
     },
+    /// Routes ignored because they are route leaks by RFC 9234 §5: they
+    /// came with the Only to Customer attribute from a customer or an
+    /// RS-Client, or from a peer with another AS in it. Such a route "MUST
+    /// be considered ineligible", so it is not kept and one the peer sent
+    /// before for the prefix is withdrawn. The caller logs it; no
+    /// NOTIFICATION is sent and the session stays up.
+    RouteLeak {
+        /// The peer that sent them.
+        peer: IpAddr,
+        /// Their family.
+        family: AddressFamily,
+        /// The AS in the attribute.
+        otc: Asn,
+        /// How many routes of the UPDATE were leaks.
+        routes: usize,
+        /// The first of them.
+        first: Prefix,
+    },
     /// Routes in the Adj-RIBs-In changed RFC 6811 validation state with
     /// the validation source (see [`Rib::validation_changed`]): one report
     /// per change of the source, counted, with the routes that moved among
@@ -439,6 +461,13 @@ impl PeerState {
     /// Routes of `family` in the Adj-RIB-In.
     fn received(&self, family: AddressFamily) -> usize {
         self.adj_in_count.get(family).copied().unwrap_or(0)
+    }
+
+    /// [`received`](Self::received) with the routes added minus those
+    /// removed by an UPDATE being applied, `delta`, not yet counted.
+    fn received_with(&self, family: AddressFamily, delta: &FamilyMap<isize>) -> usize {
+        self.received(family)
+            .saturating_add_signed(delta.get(family).copied().unwrap_or(0))
     }
 
     /// Routes of `family` held in the Adj-RIB-In and no candidates.
@@ -582,7 +611,8 @@ struct Scratch {
     /// for the peer's [`PeerState::filtered`].
     filtered: Vec<AddressFamily>,
     /// The parts of the UPDATE ignored for their next hop (RFC 4271
-    /// §6.3), reported before what the UPDATE changed.
+    /// §6.3) or as route leaks (RFC 9234 §5), reported before what the
+    /// UPDATE changed.
     ignored: Vec<Output>,
     batches: Batches,
 }
@@ -1236,43 +1266,19 @@ impl Rib {
                 continue;
             }
             let paths = (prefixes, path_ids);
-            // RFC 4271 §6.3 a): a next hop that is the receiving speaker's
-            // own address is semantically incorrect, and RFC 4760 §3 holds
-            // MP_REACH_NLRI next hops to the same rule. "The error SHOULD
-            // be logged, and the route SHOULD be ignored", with no
-            // NOTIFICATION: the caller logs the output. Ignored, so not
-            // kept in the Adj-RIB-In, and one the peer sent before for the
-            // prefix goes too; the new announcement replaced it, and
-            // keeping it would keep what the peer no longer advertises
-            // (RFC 7606 §6 on discarding UPDATEs).
-            if info.is_own_address(&next_hop) {
-                let table = self.tables.get_mut(family);
-                withdraw_each(decide, nexthops, table, family, paths, id, scratch);
-                scratch.ignored.push(Output::InvalidNextHop {
-                    peer: info.addr,
-                    family,
-                    next_hop,
-                    prefixes: prefixes.to_vec(),
-                });
-                continue;
-            }
-            let attrs = cx
-                .interner
-                .intern(PathAttrs::from_update(&update.message, next_hop));
-            // RFC 4271 §9.1.2: a route whose AS_PATH contains our AS is an
-            // AS loop and is excluded from Phase 2. RFC 4271 §6.3 and RFC
-            // 7606 §7.2: on an external session the leftmost AS must be the
-            // peer's, else the route is treated as withdrawn. Neither kind
-            // is kept in the Adj-RIB-In: no import policy can make it
-            // usable, and our AS is fixed for the life of the RIB.
-            let leftmost_ok = info.kind == PeerKind::Internal
-                || attrs.as_path.first_asn() == Some(info.remote_as);
-            if attrs.as_path.contains(cx.local_as) || !leftmost_ok {
-                let table = self.tables.get_mut(family);
-                withdraw_each(decide, nexthops, table, family, paths, id, scratch);
-                scratch.released.push(attrs);
-                continue;
-            }
+            let attrs = match admit(cx, info, &update.message, next_hop) {
+                Ok(attrs) => attrs,
+                // Not kept in the Adj-RIB-In, and what the peer sent before
+                // for the prefixes goes too: the new announcement replaced
+                // it, and keeping it would keep what the peer no longer
+                // advertises (RFC 7606 §6 on discarding UPDATEs).
+                Err(refused) => {
+                    let table = self.tables.get_mut(family);
+                    withdraw_each(decide, nexthops, table, family, paths, id, scratch);
+                    refused.note(info, family, prefixes, scratch);
+                    continue;
+                }
+            };
             // RFC 6811 §2: "When a BGP speaker receives an UPDATE from a
             // neighbor, it SHOULD perform a lookup as described above for
             // each of the Routes in the UPDATE message", and "The
@@ -1315,15 +1321,12 @@ impl Rib {
                 // count.
                 // NOTE(interop): FRR's `maximum-prefix` without `force`
                 // and BIRD's `import limit` count accepted routes too.
-                if let Some(limit) = limit {
-                    let n = state
-                        .received(family)
-                        .saturating_add_signed(scratch.delta.get(family).copied().unwrap_or(0));
-                    if n > limit as usize {
-                        exceeded = Some((family, limit));
-                        scratch.released.push(attrs);
-                        break 'parts;
-                    }
+                if let Some(limit) = limit
+                    && state.received_with(family, &scratch.delta) > limit as usize
+                {
+                    exceeded = Some((family, limit));
+                    scratch.released.push(attrs);
+                    break 'parts;
                 }
             }
             scratch.released.push(attrs);
@@ -2066,7 +2069,12 @@ impl Sessions {
             Verdict::Reject => None,
             Verdict::Accept => export::permitted(family, &best.attrs, to)
                 .then(|| Exported::Own(Arc::clone(&best.attrs))),
-            Verdict::Modified(a) => {
+            Verdict::Modified(mut a) => {
+                // RFC 9234 §5: "The operator MUST NOT have the ability to
+                // modify the procedures", and a set attribute "MUST be
+                // preserved unchanged": whatever a policy made of the
+                // route, the attribute is the route's own.
+                a.otc = best.attrs.otc;
                 export::permitted(family, &a, to).then_some(Exported::Changed(a))
             }
         }
@@ -2120,7 +2128,14 @@ impl Sessions {
                 state.pacing.or_default(family).withdrew(prefix, &pace);
             }
             (Some(b), Some(a))
-                if b.is(&a) || export::same_rewrite(family, b.attrs(), a.attrs(), &state.info) => {}
+                if b.is(&a)
+                    || export::same_rewrite(
+                        self.cx.local_as,
+                        family,
+                        b.attrs(),
+                        a.attrs(),
+                        &state.info,
+                    ) => {}
             (before, Some(a)) => {
                 let had = before.is_some();
                 let pacing = state.pacing.or_default(family);
@@ -2212,7 +2227,14 @@ impl Sessions {
                 state.pacing.or_default(family).withdrew(prefix, &pace);
             }
             (Some(b), Some(a))
-                if b.is(&a) || export::same_rewrite(family, b.attrs(), a.attrs(), &state.info) => {}
+                if b.is(&a)
+                    || export::same_rewrite(
+                        self.cx.local_as,
+                        family,
+                        b.attrs(),
+                        a.attrs(),
+                        &state.info,
+                    ) => {}
             (_, Some(a)) => {
                 state.pacing.or_default(family).advertised(prefix, &pace);
                 if !had {
@@ -2246,7 +2268,13 @@ impl Sessions {
             (Some(_), None) => batch.withdraw.push(prefix),
             (Some(b), Some(a))
                 if b.is(&a)
-                    || export::same_rewrite(family, b.attrs(), a.attrs(), &self.peer(id).info) => {}
+                    || export::same_rewrite(
+                        self.cx.local_as,
+                        family,
+                        b.attrs(),
+                        a.attrs(),
+                        &self.peer(id).info,
+                    ) => {}
             (_, Some(a)) => {
                 let a = a.intern(&mut self.cx.interner);
                 batch.announce(&a, prefix);
@@ -2494,6 +2522,84 @@ fn receive(
             withdraw(decide, nexthops, table, family, prefix, from, scratch);
         }
     }
+}
+
+/// Why the routes of one part of an UPDATE are not kept in the
+/// Adj-RIB-In, whatever import policy would make of them.
+enum Refused {
+    /// RFC 4271 §6.3 a): their next hop is our own address.
+    OwnNextHop(NextHop),
+    /// RFC 9234 §5: they are route leaks, with this AS in the Only to
+    /// Customer attribute.
+    Leak(Asn),
+    /// RFC 4271 §9.1.2, §6.3: an AS loop, or the wrong leftmost AS.
+    AsPath(Arc<PathAttrs>),
+}
+
+impl Refused {
+    /// Note what the caller is to report of the `prefixes` of `family` that
+    /// `from` sent.
+    fn note(
+        self,
+        from: &PeerInfo,
+        family: AddressFamily,
+        prefixes: &[Prefix],
+        scratch: &mut Scratch,
+    ) {
+        match (self, prefixes.first()) {
+            (Refused::OwnNextHop(next_hop), _) => scratch.ignored.push(Output::InvalidNextHop {
+                peer: from.addr,
+                family,
+                next_hop,
+                prefixes: prefixes.to_vec(),
+            }),
+            (Refused::Leak(otc), Some(&first)) => scratch.ignored.push(Output::RouteLeak {
+                peer: from.addr,
+                family,
+                otc,
+                routes: prefixes.len(),
+                first,
+            }),
+            (Refused::Leak(_), None) => {}
+            (Refused::AsPath(attrs), _) => scratch.released.push(attrs),
+        }
+    }
+}
+
+/// The attributes, as received, of the routes of one part of an UPDATE
+/// from the peer `info`, or why they are not kept.
+fn admit(
+    cx: &mut Context,
+    info: &PeerInfo,
+    message: &UpdateMessage,
+    next_hop: NextHop,
+) -> Result<Arc<PathAttrs>, Refused> {
+    // RFC 4271 §6.3 a): a next hop that is the receiving speaker's own
+    // address is semantically incorrect, and RFC 4760 §3 holds
+    // MP_REACH_NLRI next hops to the same rule. "The error SHOULD be
+    // logged, and the route SHOULD be ignored", with no NOTIFICATION: the
+    // caller logs the output.
+    if info.is_own_address(&next_hop) {
+        return Err(Refused::OwnNextHop(next_hop));
+    }
+    let mut built = PathAttrs::from_update(message, next_hop);
+    // RFC 9234 §5 ingress, once for this part of the UPDATE. A leak is not
+    // kept, as for the checks below: no import policy may make it eligible
+    // ("The operator MUST NOT have the ability to modify the procedures").
+    otc::receive(info, &mut built).map_err(Refused::Leak)?;
+    let attrs = cx.interner.intern(built);
+    // RFC 4271 §9.1.2: a route whose AS_PATH contains our AS is an AS loop
+    // and is excluded from Phase 2. RFC 4271 §6.3 and RFC 7606 §7.2: on an
+    // external session the leftmost AS must be the peer's, else the route
+    // is treated as withdrawn. Neither kind is kept in the Adj-RIB-In: no
+    // import policy can make it usable, and our AS is fixed for the life of
+    // the RIB.
+    let leftmost_ok =
+        info.kind == PeerKind::Internal || attrs.as_path.first_asn() == Some(info.remote_as);
+    if attrs.as_path.contains(cx.local_as) || !leftmost_ok {
+        return Err(Refused::AsPath(attrs));
+    }
+    Ok(attrs)
 }
 
 /// Remove the route peer `id` sent for `prefix` with Path Identifier
@@ -2829,7 +2935,12 @@ fn judge(
     } = policies.import(info, family, prefix, attrs, rov);
     let attrs = match verdict {
         Verdict::Accept => Arc::clone(attrs),
-        Verdict::Modified(a) => interner.intern(a),
+        Verdict::Modified(mut a) => {
+            // RFC 9234 §5: the ingress procedure has run, and no policy may
+            // undo it or change the attribute (see `exported`).
+            a.otc = attrs.otc;
+            interner.intern(a)
+        }
         Verdict::Reject => {
             let admitted = policies.import_reads_rov(info)
                 && RovState::ALL.into_iter().filter(|s| *s != rov).any(|s| {

@@ -498,8 +498,8 @@ record of what they added; step 11 also did the part of step 13 that
 re-evaluates only the prefixes a VRP delta affects (RFC 6811 §4), and step
 12 the part that adds the `rpki` config, external caches or disabled. So
 are the post-14 follow-ups listed after step 14, which came before step 15.
-Step 16 is complete. The maintainer then put steps 17 to 25 in scope, to be
-built in that order, one PR each; v1.0.0 is released after step 20 and
+Steps 16 and 17 are complete. The maintainer put steps 16 to 25 in scope, to
+be built in that order, one PR each; v1.0.0 is released after step 20 and
 v1.1.0 after step 21. After the last one, ask the maintainer what comes
 next.
 

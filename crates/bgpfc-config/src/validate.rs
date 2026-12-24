@@ -9,11 +9,14 @@
 //! (`maximum-prefix` bounds a configured family); RFC 6811 §3 (`set rpki`
 //! only where the state is used: import). A neighbor's `local-address`
 //! is an address of its family a session can run from. RFC 7911 §4
-//! (`add-path` qualifies a configured family).
+//! (`add-path` qualifies a configured family). RFC 9234 §4 (a BGP Role is
+//! for an external session).
 
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::time::Duration;
+
+use bgpfc_wire::types::Asn;
 
 use crate::ast::{Config, Match, Neighbor, SendHoldTime, SetAction};
 use crate::error::{ConfigError, Pos};
@@ -76,14 +79,14 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
                 );
             }
         }
-        neighbor(n, &mut err);
+        neighbor(n, cfg.local_as, &mut err);
     }
 
     errors
 }
 
 /// The checks of one neighbor's own statements against each other.
-fn neighbor(n: &Neighbor, err: &mut impl FnMut(Pos, String)) {
+fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
     let hold = Duration::from_secs(u64::from(n.hold_time.secs()));
     // RFC 4271 §10: a KeepaliveTime of at least the Hold Time would
     // let the peer's HoldTimer expire.
@@ -160,6 +163,21 @@ fn neighbor(n: &Neighbor, err: &mut impl FnMut(Pos, String)) {
                 ),
             );
         }
+    }
+    // RFC 9234 §4: "The BGP Role characterizes the relationship between the
+    // eBGP speakers forming a session"; §5 asks that the OTC procedures not
+    // be used inside an AS. A session to our own AS is internal, so a Role
+    // there is a mistake worth naming.
+    if let Some(local) = n.role
+        && n.remote_as == local_as
+    {
+        err(
+            n.pos,
+            format!(
+                "neighbor {}: role {} needs an external session, but remote-as {} is our own AS (RFC 9234 §4)",
+                n.addr, local.role, n.remote_as.0
+            ),
+        );
     }
     if let Some(local) = n.local_address
         && let Some(problem) = local_address_problem(n.addr, local)

@@ -269,6 +269,9 @@ fn session_up(
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(","),
+        role = session
+            .role
+            .map_or_else(|| "none".to_owned(), |r| r.to_string()),
         advertisement_interval = interval.as_secs()
     );
     let mut info = peer_info(peer, local_addr, session, interval);
@@ -569,6 +572,7 @@ fn peer_info(peer: IpAddr, local_addr: IpAddr, s: &Session, interval: Duration) 
         // we send it is configured (`add_path_send`).
         add_path_receive: s.add_path_receive.clone(),
         add_path_send: Vec::new(),
+        role: s.role,
     }
 }
 
@@ -625,21 +629,7 @@ impl Sink for Deliver<'_> {
                 }
             }
             Output::Send { peer, messages } => {
-                let Some(handle) = self.handle(peer) else {
-                    return;
-                };
-                bgpfc_log::debug!("rib: send", peer = peer, messages = messages.len());
-                match handle.send_updates(messages) {
-                    Ok(()) => {}
-                    Err(SendError::Overrun) => {
-                        // AGENTS.md §3: never drop updates silently; the
-                        // peer thread resets the session.
-                        bgpfc_log::warn!("rib: peer outbox full", peer = peer);
-                    }
-                    Err(SendError::Gone) => {
-                        bgpfc_log::warn!("rib: peer thread gone", peer = peer);
-                    }
-                }
+                self.send_updates(peer, messages);
             }
             Output::EncodeFailed { peer, error } => {
                 bgpfc_log::error!("rib: cannot encode update", peer = peer, error = error);
@@ -686,6 +676,25 @@ impl Sink for Deliver<'_> {
                     next_hop = next_hop,
                     routes = prefixes.len(),
                     prefixes = sample(&prefixes)
+                );
+            }
+            Output::RouteLeak {
+                peer,
+                family,
+                otc,
+                routes,
+                first,
+            } => {
+                // RFC 9234 §5: a route leak "MUST be considered
+                // ineligible"; nothing is sent to the peer, and the
+                // session stays up. One line per UPDATE part.
+                bgpfc_log::warn!(
+                    "rib: route leak, routes ignored",
+                    peer = peer,
+                    family = family,
+                    otc = otc.0,
+                    routes = routes,
+                    first = first
                 );
             }
             Output::Revalidated(r) => {
@@ -737,6 +746,25 @@ impl Sink for Deliver<'_> {
 }
 
 impl Deliver<'_> {
+    /// Queue `messages` for `peer`'s thread to send.
+    fn send_updates(&self, peer: IpAddr, messages: Vec<Vec<u8>>) {
+        let Some(handle) = self.handle(peer) else {
+            return;
+        };
+        bgpfc_log::debug!("rib: send", peer = peer, messages = messages.len());
+        match handle.send_updates(messages) {
+            Ok(()) => {}
+            Err(SendError::Overrun) => {
+                // AGENTS.md §3: never drop updates silently; the
+                // peer thread resets the session.
+                bgpfc_log::warn!("rib: peer outbox full", peer = peer);
+            }
+            Err(SendError::Gone) => {
+                bgpfc_log::warn!("rib: peer thread gone", peer = peer);
+            }
+        }
+    }
+
     /// RFC 4271 §3 (b), RFC 2918 §4: have `peer`'s thread send a
     /// ROUTE-REFRESH for each of `families`. A full queue means it is busy
     /// and reads the slot after its current input; the RIB never blocks on
@@ -1313,6 +1341,7 @@ mod tests {
             extended_next_hop_send: Vec::new(),
             add_path_receive: Vec::new(),
             add_path_send: Vec::new(),
+            role: None,
             peer_capabilities: Vec::new(),
         }
     }

@@ -115,6 +115,7 @@ fn build(i: usize, d: &Drawn) -> (Neighbor, PathAttrs, RovState) {
         communities: Box::default(),
         ext_communities: Box::default(),
         large_communities: Box::default(),
+        otc: None,
         unknown: Box::default(),
     };
     (from, attrs, d.set.unwrap_or(d.rov))

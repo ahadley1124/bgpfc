@@ -113,7 +113,7 @@ sections.
 | [BGP confederations](bgp-confederations/) | yes | yes | yes | out of scope | RFC 5065, 9774 |
 | [BGP route server](bgp-route-server/) | yes | partial | yes | todo | RFC 7947, 7948 |
 | [Local AS and AS_PATH overrides](bgp-local-as-and-as-path-overrides/) | partial | yes | partial | todo | RFC 7705, 6996, 7300 |
-| [BGP roles and Only-to-Customer (OTC)](bgp-roles-and-otc/) | yes | yes | no | out of scope | RFC 9234 |
+| [BGP roles and Only-to-Customer (OTC)](bgp-roles-and-otc/) | yes | yes | no | done | RFC 9234 |
 | [Default eBGP policy](bgp-default-ebgp-policy/) | yes | yes | no | done | RFC 8212 |
 | [Communities and well-known communities](bgp-communities/) | yes | yes | yes | done | RFC 1997, 1998, 3765, 8642 |
 | [Extended communities](bgp-extended-communities/) | partial | yes | yes | partial | RFC 4360, 5668, 5701, 7153 |
