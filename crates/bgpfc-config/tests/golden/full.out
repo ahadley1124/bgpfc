@@ -311,6 +311,7 @@ Config {
                     ),
                 ),
             ],
+            graceful_restart: None,
             role: Some(
                 LocalRole {
                     role: Customer,
@@ -395,6 +396,7 @@ Config {
                     All,
                 ),
             ],
+            graceful_restart: None,
             role: Some(
                 LocalRole {
                     role: RouteServerClient,
@@ -444,6 +446,7 @@ Config {
             local_address: None,
             add_path_receive: [],
             add_path_send: [],
+            graceful_restart: None,
             role: Some(
                 LocalRole {
                     role: Peer,

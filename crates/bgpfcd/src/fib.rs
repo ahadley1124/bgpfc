@@ -48,7 +48,14 @@
 //! bound is the one a table that loads from a peer meets, a change an
 //! UPDATE: with every route refused, its failures cost three lines a
 //! second at most, as its counts cost one.
+//!
+//! Implements: RFC 4724 §4.1 (a daemon that restarted with graceful
+//! restart on keeps the routes of its protocol number that are in the
+//! kernel, in the families it may learn again, until its RIB reconciles
+//! them; the thread also says which families have forwarding state, for
+//! the Forwarding State bit).
 
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,8 +63,10 @@ use std::time::{Duration, Instant};
 use bgpfc_fib::{Applied, Change, Fib, Hop, Merge, Mode, Op};
 use bgpfc_log::Level;
 use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::types::{AddressFamily, Afi};
 
 use crate::messages::{FibMsg, FibReport, PAGE};
+use crate::restart::RestartState;
 use crate::rib::{Line, listed, log_line};
 
 /// Batches of changes the RIB thread may queue before it blocks. A batch
@@ -96,13 +105,31 @@ pub(crate) const FOLD: Duration = Duration::from_secs(1);
 pub(crate) const FAILURES_LOGGED: usize = 3;
 
 /// Open the socket, flush stale routes (AGENTS.md §3: only those with
-/// our protocol number), and start the thread.
+/// our protocol number), and start the thread. The routes of the families
+/// in `keep` are left where they are, believed installed: the forwarding
+/// state a restart preserved, which RFC 4724 §4.1 has the daemon replace
+/// only once it has learned its routes again. The families among `keep`
+/// that have some are returned. `state` is told which families have
+/// forwarding state, now and as the routes change.
 ///
 /// # Errors
 /// If the socket cannot be opened or the startup dump fails.
-pub(crate) fn start(mut fib: Fib) -> Result<SyncSender<FibMsg>, bgpfc_fib::FibError> {
+pub(crate) fn start(
+    mut fib: Fib,
+    keep: &[Afi],
+    state: Arc<RestartState>,
+) -> Result<(SyncSender<FibMsg>, Vec<AddressFamily>), bgpfc_fib::FibError> {
     fib.open()?;
-    let flushed = fib.sync()?;
+    let flushed = fib.sync_keeping(keep)?;
+    let kept: Vec<AddressFamily> = keep
+        .iter()
+        .filter(|afi| fib.installed_count(**afi) > 0)
+        .map(|afi| AddressFamily {
+            afi: *afi,
+            safi: bgpfc_wire::types::Safi::Unicast,
+        })
+        .collect();
+    publish(&fib, &state);
     // The flush is a change of its own, written at once.
     let mut fold = Fold::default();
     let mut log = logger();
@@ -114,7 +141,7 @@ pub(crate) fn start(mut fib: Fib) -> Result<SyncSender<FibMsg>, bgpfc_fib::FibEr
         .name("fib".to_owned())
         .spawn(move || {
             serve(
-                fib,
+                (fib, &state),
                 fold,
                 &mut receiver(&rx),
                 &Instant::now,
@@ -123,7 +150,7 @@ pub(crate) fn start(mut fib: Fib) -> Result<SyncSender<FibMsg>, bgpfc_fib::FibEr
             );
         })
         .expect("spawning the fib thread");
-    Ok(tx)
+    Ok((tx, kept))
 }
 
 /// The RIB's hop of a route as the FIB takes it: the gateway, and the
@@ -163,11 +190,23 @@ fn receiver(
     }
 }
 
+/// Tell the peer threads which families have forwarding state: routes of
+/// ours installed in the kernel, which only install mode does (RFC 4724
+/// §4.1: the Forwarding State bit "can be set only if the forwarding state
+/// has indeed been preserved").
+fn publish(fib: &Fib, state: &RestartState) {
+    let install = fib.mode() == Mode::Install;
+    state.set_forwarding(
+        install && fib.installed_count(Afi::Ipv4) > 0,
+        install && fib.installed_count(Afi::Ipv6) > 0,
+    );
+}
+
 /// The thread's loop, until a shutdown or until every sender is gone:
 /// messages from `recv`, which waits no longer than the deadline it is
 /// given, the time from `now`, and the lines it logs going to `out`.
 fn serve(
-    mut fib: Fib,
+    (mut fib, state): (Fib, &RestartState),
     mut fold: Fold,
     recv: &mut impl FnMut(Option<Instant>) -> Result<FibMsg, RecvTimeoutError>,
     now: &impl Fn() -> Instant,
@@ -176,7 +215,8 @@ fn serve(
 ) {
     // Kept between batches, so that applying one allocates nothing.
     let mut applied = Vec::new();
-    // A switch to install in progress, and the operations it took.
+    // A reconcile in progress, and the operations taken since the mode
+    // was set.
     let mut merge: Option<Merge> = None;
     let mut ops = 0;
     loop {
@@ -215,8 +255,16 @@ fn serve(
                     fields: vec![("mode", mode.to_string())],
                 });
                 fib.set_mode(mode);
-                merge = (mode == Mode::Install).then(Merge::default);
+                merge = None;
                 ops = 0;
+            }
+            FibMsg::ReconcileFamily(family) => {
+                if let Some(m) = merge.take() {
+                    fib.reconcile_end(m, &mut applied);
+                }
+                ops += applied.len();
+                fold.add(&applied, debug(), now(), out);
+                merge = Some(family.map_or_else(Merge::default, Merge::of));
             }
             FibMsg::Reconcile(routes) => {
                 if let Some(m) = &mut merge {
@@ -229,7 +277,9 @@ fn serve(
                 if let Some(m) = merge.take() {
                     fib.reconcile_end(m, &mut applied);
                 }
-                let _ = reply.send(ops + applied.len());
+                ops += applied.len();
+                publish(&fib, state);
+                let _ = reply.send(ops);
                 ops = 0;
                 fold.add(&applied, debug(), now(), out);
                 fold.end_change();
@@ -270,6 +320,7 @@ fn serve(
                 return;
             }
         }
+        publish(&fib, state);
         fold.flush_due(now(), out);
     }
     fold.flush(now(), out);
@@ -912,7 +963,7 @@ mod tests {
         };
         let mut lines = Vec::new();
         serve(
-            Fib::new(mode, 254, 186),
+            (Fib::new(mode, 254, 186), &RestartState::default()),
             Fold::default(),
             &mut recv,
             &|| clock.get(),
@@ -1018,6 +1069,7 @@ mod tests {
                 // A switch to install at 2.3 s: with no socket, every
                 // operation of its reconcile fails.
                 Step::Msg(FibMsg::SetMode(Mode::Install)),
+                Step::Msg(FibMsg::ReconcileFamily(None)),
                 Step::Msg(FibMsg::Reconcile(vec![(
                     p("192.0.2.0/24"),
                     gw("192.0.2.1"),
