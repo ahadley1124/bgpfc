@@ -216,6 +216,17 @@ is `done`.
 | 6 | `AS4_*` between NEW speakers: discard and continue, log | MUST / SHOULD | done (reported as `FromNewSpeaker` for the log) | wire/update.rs `decode_one` | update.rs `as4_path_is_generated_for_old_peers_and_merged_on_receipt` |
 | 6 | Confederation segments in a received `AS4_PATH` are discarded | MUST | done | wire/update.rs `decode_as4_path` | as_path.rs `counting_and_predicates` |
 
+## RFC 5065 — Autonomous System Confederations (what a speaker outside one must do)
+
+bgpfc is in no confederation and has no configuration for one, so every
+neighbor is outside its own.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 5 | An `AS_PATH` with `AS_CONFED_SEQUENCE` or `AS_CONFED_SET` from a neighbor outside the confederation is malformed | SHALL | done (treat-as-withdraw, RFC 7606 §7.2) | wire/update.rs `decode_as_path` | update.rs `as_path_rules` |
+| 5 | Never send those segments to a neighbor outside the confederation | MUST | done (none is accepted, and none is made) | wire/update.rs `decode_as_path` | rib tests `a_path_with_confederation_segments_enters_no_table` |
+| 5.3 | Confederation segments do not count in the length of the path | MUST | done in the codec; no route with one is kept | wire/as_path.rs `path_length` | as_path.rs `counting_and_predicates` |
+
 ## RFC 4760 — Multiprotocol Extensions
 
 | RFC § | Requirement (short) | Level | Status | Code | Test |
