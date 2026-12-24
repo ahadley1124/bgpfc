@@ -389,15 +389,24 @@ mod tests {
     }
 
     #[test]
+    fn bfd_down_is_cease_10() {
+        // RFC 9384 §3.
+        let m = NotificationMessage::cease(CeaseSubcode::BfdDown);
+        round_trip(&m, &[6, 10]);
+        assert!(m.is_recognised());
+        assert_eq!(m.to_string(), "Cease/BFD Down");
+    }
+
+    #[test]
     fn unknown_codes_are_kept_and_flagged() {
         // RFC 4271 §6.4: never answered, only logged.
         let m = NotificationMessage::decode(&[9, 4, 1, 2, 3]).unwrap();
         assert_eq!(m.code, ErrorCode::Unknown(9));
         assert!(!m.is_recognised());
         assert_eq!(m.to_string(), "code 9/subcode 4");
-        let m = NotificationMessage::decode(&[6, 10]).unwrap();
+        let m = NotificationMessage::decode(&[6, 11]).unwrap();
         assert!(!m.is_recognised());
-        assert_eq!(m.to_string(), "Cease/subcode 10");
+        assert_eq!(m.to_string(), "Cease/subcode 11");
         assert!(NotificationMessage::cease(CeaseSubcode::AdministrativeReset).is_recognised());
         assert_eq!(NotificationMessage::decode(&[6]), Err(Truncated));
     }

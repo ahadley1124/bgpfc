@@ -22,6 +22,7 @@
 //! `role-strict`).
 
 mod auth;
+mod bfd;
 
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU8;
@@ -36,7 +37,7 @@ use bgpfc_wire::role::{LocalRole, Role};
 use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, RouterId};
 
 use crate::ast::{
-    Action, AddPathSend, Authentication, Client, CommunityOp, Config, Control,
+    Action, AddPathSend, Authentication, Bfd, Client, CommunityOp, Config, Control,
     DEFAULT_REFRESH_STALE_TIME, DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME,
     EnhancedRefresh, Fib, FibMode, GracefulRestart, GracefulShutdown, Http, Match, Multipath,
     Neighbor, Policy, PrefixEntry, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode,
@@ -1950,6 +1951,9 @@ struct NeighborBuilder {
     /// Where `refresh-stale-time` stands, for the error when Enhanced Route
     /// Refresh is off.
     refresh_options_at: Option<Pos>,
+    bfd: Option<Bfd>,
+    /// For the error of a second `bfd`.
+    bfd_on: Once<bool>,
     authentication: Option<Authentication>,
     password_at: Option<Pos>,
     tcp_ao_at: Option<Pos>,
@@ -1992,6 +1996,8 @@ impl NeighborBuilder {
             enhanced_refresh: Once::new("enhanced-refresh"),
             refresh_stale_time: Once::new("refresh-stale-time"),
             refresh_options_at: None,
+            bfd: None,
+            bfd_on: Once::new("bfd"),
             authentication: None,
             password_at: None,
             tcp_ao_at: None,
@@ -2092,6 +2098,7 @@ impl NeighborBuilder {
                 self.local_address.set(l, t.pos, v);
             }
             "password-file" | "tcp-ao" => self.authentication(l, t),
+            "bfd" => self.bfd(l, t),
             "add-path" => self.add_path(l, t),
             "graceful-restart" | "restart-time" | "stale-time" => self.graceful_restart(l, t),
             "enhanced-refresh" | "refresh-stale-time" => self.enhanced_refresh(l, t),
@@ -2415,6 +2422,7 @@ impl NeighborBuilder {
             multihop: self.multihop.value,
             ttl_security: self.ttl_security.value,
             local_address: self.local_address.value,
+            bfd: self.bfd,
             authentication: self.authentication,
             add_path_receive: self
                 .add_path_receive

@@ -161,6 +161,10 @@ What was found while testing against them, and what bgpfcd does:
   number of its neighbor's OPEN, and refuses one its configuration cannot
   name. RFC 6793 §4.1 has an OLD speaker see `AS_TRANS` there. Configure the
   neighbor as `external` instead.
+- FRR 8.4 takes a neighbor's BFD `AdminDown` for a failed path and ends the
+  BGP session, which RFC 5882 §4.2 says not to do, and itself says `Down`
+  when `no neighbor A bfd` is entered. BIRD says nothing when its BFD
+  protocol is disabled, which looks like a failed path too.
 - FRR may lose the last NOTIFICATION when the connection closes right behind
   it, so bgpfcd waits for a neighbor with graceful restart to close first
   (`Linger` in `crates/bgpfcd/src/peer.rs`).

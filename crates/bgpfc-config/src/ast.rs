@@ -5,7 +5,7 @@
 //! plain data so that reload diffing can compare values.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::num::NonZeroU8;
+use std::num::{NonZeroU8, NonZeroU32};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -119,6 +119,20 @@ impl Config {
             cluster_id: self.cluster_id.unwrap_or(self.router_id.into()),
             client: n.client == Client::Yes,
             client_to_client: self.client_to_client,
+        })
+    }
+
+    /// Whether the BFD session of `n` is a multihop one: as its `bfd` says,
+    /// or else for a neighbor that may be further away than one hop, an
+    /// internal one and one with `multihop` or a `ttl-security` above 1.
+    // NOTE(interop): FRR and BIRD choose the same way; both ends have to,
+    // as the two kinds have different ports (RFC 5883 §5).
+    #[must_use]
+    pub fn bfd_multihop(&self, n: &Neighbor) -> bool {
+        n.bfd.as_ref().and_then(|b| b.multihop).unwrap_or_else(|| {
+            n.remote_as == self.local_as
+                || n.multihop.is_some()
+                || n.ttl_security.is_some_and(|hops| hops.get() > 1)
         })
     }
 
@@ -1056,6 +1070,9 @@ pub struct Neighbor {
     /// `password-file` or `tcp-ao`: how the kernel signs the session's
     /// segments and checks the neighbor's. `None` signs nothing.
     pub authentication: Option<Authentication>,
+    /// `bfd`: watch the path to the neighbor with BFD, and end the session
+    /// when it fails (RFC 5882 §4.2). `None` does not.
+    pub bfd: Option<Bfd>,
     /// `add-path receive FAMILY yes`: the families to accept several paths
     /// per prefix for (RFC 7911 §4, §5), in file order. Empty by default.
     pub add_path_receive: Vec<AddressFamily>,
@@ -1111,6 +1128,49 @@ pub enum GracefulShutdown {
     /// The routes of the session, sent and received, are marked for others
     /// to move off (RFC 8326 §4.2).
     On,
+}
+
+/// `bfd yes;` or `bfd { ... }` (RFC 5880).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bfd {
+    /// `interval`, in milliseconds: how often packets are sent, and how
+    /// often they are taken, while the session is up.
+    pub interval: NonZeroU32,
+    /// `multiplier`: how many packets in a row may go missing before the
+    /// neighbor takes the path for down.
+    pub multiplier: NonZeroU8,
+    /// `multihop`: multihop BFD (RFC 5883) or single-hop (RFC 5881). `None`
+    /// goes by what the neighbor is: [`Config::bfd_multihop`].
+    pub multihop: Option<bool>,
+    /// `password-file`: how the packets are signed.
+    pub auth: Option<BfdAuth>,
+}
+
+/// The `interval` of a `bfd` that sets none, in milliseconds.
+pub const DEFAULT_BFD_INTERVAL: NonZeroU32 = NonZeroU32::new(300).unwrap();
+/// The `multiplier` of a `bfd` that sets none.
+pub const DEFAULT_BFD_MULTIPLIER: NonZeroU8 = NonZeroU8::new(3).unwrap();
+
+impl Default for Bfd {
+    fn default() -> Bfd {
+        Bfd {
+            interval: DEFAULT_BFD_INTERVAL,
+            multiplier: DEFAULT_BFD_MULTIPLIER,
+            multihop: None,
+            auth: None,
+        }
+    }
+}
+
+/// The SHA1 authentication of BFD packets (RFC 5880 §6.7.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BfdAuth {
+    /// `password-file`: the file that holds the key.
+    pub file: PathBuf,
+    /// `password-id`: the Auth Key ID; 1 by default.
+    pub key_id: u8,
+    /// `meticulous`: Meticulous Keyed SHA1, the default, or Keyed SHA1.
+    pub meticulous: bool,
 }
 
 /// How the segments of a neighbor's sessions are signed (RFC 4271,
@@ -1189,7 +1249,8 @@ impl Neighbor {
     /// `local-address`: the local address of a connection cannot change,
     /// and one rule serves them all. `authentication` is left out, since
     /// the secrets are in files this crate does not read: bgpfcd compares
-    /// what they hold. What route reflection makes of the
+    /// what they hold. `bfd` is left out too, as it runs beside the
+    /// session. What route reflection makes of the
     /// session is one too, but not the neighbor's alone:
     /// [`Config::reflector`] says it, and
     /// [`ConfigDiff`](crate::ConfigDiff) compares it.

@@ -131,6 +131,7 @@ Config {
             ttl_security: None,
             local_address: None,
             authentication: None,
+            bfd: None,
             add_path_receive: [],
             add_path_send: [],
             graceful_restart: None,

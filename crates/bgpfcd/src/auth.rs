@@ -115,45 +115,54 @@ impl Files {
         if let Some(s) = self.0.get(&(path.to_owned(), hex)) {
             return Ok(s.clone());
         }
-        let fail =
-            |e: &dyn std::fmt::Display| format!("cannot read the key in {}: {e}", path.display());
-        let octets = fs::read(path).map_err(|e| fail(&e))?;
-        let mode = fs::metadata(path)
-            .map_err(|e| fail(&e))?
-            .permissions()
-            .mode();
-        if mode & 0o007 != 0 {
-            bgpfc_log::warn!(
-                "every user of this host can reach a key file",
-                path = path.display(),
-                mode = format!("{:03o}", mode & 0o777)
-            );
-        }
-        let secret = secret_of(&octets, hex).map_err(|e| fail(&e))?;
+        let secret = read_key(path, hex).and_then(|key| {
+            Secret::new(key).ok_or_else(|| cannot_read(path, &"a key has at most 80 octets"))
+        })?;
         self.0.insert((path.to_owned(), hex), secret.clone());
         Ok(secret)
     }
 }
 
+fn cannot_read(path: &Path, why: &dyn std::fmt::Display) -> String {
+    format!("cannot read the key in {}: {why}", path.display())
+}
+
+/// The key in the file `path`, one octet long at least.
+///
+/// # Errors
+/// Why there is none, naming the file.
+pub(crate) fn read_key(path: &Path, hex: bool) -> Result<Vec<u8>, String> {
+    let octets = fs::read(path).map_err(|e| cannot_read(path, &e))?;
+    let mode = fs::metadata(path)
+        .map_err(|e| cannot_read(path, &e))?
+        .permissions()
+        .mode();
+    if mode & 0o007 != 0 {
+        bgpfc_log::warn!(
+            "every user of this host can reach a key file",
+            path = path.display(),
+            mode = format!("{:03o}", mode & 0o777)
+        );
+    }
+    key_of(&octets, hex).map_err(|e| cannot_read(path, &e))
+}
+
 /// The key in the file with the content `octets`: its one line, without the
 /// end of the line, which an editor adds and the operator does not mean.
-fn secret_of(octets: &[u8], hex: bool) -> Result<Secret, &'static str> {
+fn key_of(octets: &[u8], hex: bool) -> Result<Vec<u8>, &'static str> {
     let line = octets.strip_suffix(b"\n").unwrap_or(octets);
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     if line.contains(&b'\n') {
         return Err("it has more than one line");
     }
-    let key = if hex {
+    if line.is_empty() {
+        return Err("it is empty");
+    }
+    if hex {
         // RFC 5926 §3.1.1: "any arbitrary binary string in hexadecimal form".
-        from_hex(line).ok_or("it is not hexadecimal, two digits an octet")?
-    } else {
-        line.to_vec()
-    };
-    Secret::new(key).ok_or(if line.is_empty() {
-        "it is empty"
-    } else {
-        "a key has at most 80 octets"
-    })
+        return from_hex(line).ok_or("it is not hexadecimal, two digits an octet");
+    }
+    Ok(line.to_vec())
 }
 
 fn from_hex(digits: &[u8]) -> Option<Vec<u8>> {
@@ -259,39 +268,28 @@ pub(crate) mod tests {
 
     #[test]
     fn a_key_file_has_one_line() {
-        let key = |s: &str| Secret::new(s.as_bytes().to_vec()).unwrap();
+        let key = |s: &str| s.as_bytes().to_vec();
         for text in ["pass word", "pass word\n", "pass word\r\n"] {
             assert_eq!(
-                secret_of(text.as_bytes(), false),
+                key_of(text.as_bytes(), false),
                 Ok(key("pass word")),
                 "{text:?}"
             );
         }
         // Spaces may be part of a password.
-        assert_eq!(secret_of(b" x \n", false), Ok(key(" x ")));
-        assert_eq!(secret_of(b"", false), Err("it is empty"));
-        assert_eq!(secret_of(b"\n", false), Err("it is empty"));
-        assert_eq!(
-            secret_of(b"a\nb\n", false),
-            Err("it has more than one line")
-        );
-        assert_eq!(
-            secret_of(b"00fFa0\n", true),
-            Ok(Secret::new(vec![0, 0xff, 0xa0]).unwrap())
-        );
+        assert_eq!(key_of(b" x \n", false), Ok(key(" x ")));
+        assert_eq!(key_of(b"", false), Err("it is empty"));
+        assert_eq!(key_of(b"\n", false), Err("it is empty"));
+        assert_eq!(key_of(b"a\nb\n", false), Err("it has more than one line"));
+        assert_eq!(key_of(b"00fFa0\n", true), Ok(vec![0, 0xff, 0xa0]));
         for text in ["abc", "0g", "00 11", "+1"] {
             assert_eq!(
-                secret_of(text.as_bytes(), true),
+                key_of(text.as_bytes(), true),
                 Err("it is not hexadecimal, two digits an octet"),
                 "{text}"
             );
         }
-        assert_eq!(secret_of(b"", true), Err("it is empty"));
-        assert!(secret_of(&[b'a'; 80], false).is_ok());
-        assert_eq!(
-            secret_of(&[b'a'; 81], false),
-            Err("a key has at most 80 octets")
-        );
+        assert_eq!(key_of(b"", true), Err("it is empty"));
     }
 
     #[test]

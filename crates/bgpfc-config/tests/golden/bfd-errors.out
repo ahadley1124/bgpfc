@@ -1,0 +1,42 @@
+bfd-errors.conf:4:59: `bfd` takes one argument, found 0
+  neighbor 192.0.2.1 { remote-as 65001; import A; export A; bfd; }
+                                                            ^
+bfd-errors.conf:5:63: `maybe` is not `yes` or `no`
+  neighbor 192.0.2.2 { remote-as 65001; import A; export A; bfd maybe; }
+                                                                ^
+bfd-errors.conf:6:68: `bfd` is given more than once
+  neighbor 192.0.2.3 { remote-as 65001; import A; export A; bfd yes; bfd { } }
+                                                                     ^
+bfd-errors.conf:7:59: `bfd` takes 0 arguments before its block, found 1
+  neighbor 192.0.2.4 { remote-as 65001; import A; export A; bfd yes { } }
+                                                            ^
+bfd-errors.conf:10:14: `49` is not a number of milliseconds (50-60000)
+      interval 49; interval 60001;
+               ^
+bfd-errors.conf:10:18: `interval` is given more than once
+      interval 49; interval 60001;
+                   ^
+bfd-errors.conf:10:27: `60001` is not a number of milliseconds (50-60000)
+      interval 49; interval 60001;
+                            ^
+bfd-errors.conf:11:16: `0` is not a number of packets (1-255)
+      multiplier 0; multiplier 256;
+                 ^
+bfd-errors.conf:11:19: `multiplier` is given more than once
+      multiplier 0; multiplier 256;
+                    ^
+bfd-errors.conf:11:30: `256` is not a number of packets (1-255)
+      multiplier 0; multiplier 256;
+                               ^
+bfd-errors.conf:12:19: `password-file` needs the path of a file
+      password-file "";
+                    ^
+bfd-errors.conf:13:17: `256` is not a key ID (0-255)
+      password-id 256;
+                  ^
+bfd-errors.conf:14:5: unknown statement `echo` in `bfd`
+      echo yes;
+      ^
+bfd-errors.conf:17:59: `password-id` and `meticulous` need a `password-file`
+  neighbor 192.0.2.6 { remote-as 65001; import A; export A; bfd { meticulous no; } }
+                                                            ^

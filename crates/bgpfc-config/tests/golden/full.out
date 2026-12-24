@@ -313,6 +313,7 @@ Config {
                 192.0.2.1,
             ),
             authentication: None,
+            bfd: None,
             add_path_receive: [
                 AddressFamily {
                     afi: Ipv4,
@@ -409,6 +410,7 @@ Config {
             ttl_security: None,
             local_address: None,
             authentication: None,
+            bfd: None,
             add_path_receive: [
                 AddressFamily {
                     afi: Ipv6,
@@ -481,6 +483,7 @@ Config {
             ttl_security: None,
             local_address: None,
             authentication: None,
+            bfd: None,
             add_path_receive: [],
             add_path_send: [],
             graceful_restart: None,

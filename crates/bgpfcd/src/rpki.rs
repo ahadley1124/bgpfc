@@ -2295,6 +2295,7 @@ mod tests {
             config: cfg,
             table: crate::coordinator::PeerTable::default(),
             auths: crate::auth::Auths::new(),
+            bfd: crate::bfd::Bfd::start(crate::bfd::AllSettings::new(), Arc::default()).unwrap(),
             listeners: Vec::new(),
             drains: crate::drain::Drains::default(),
             rib_tx,

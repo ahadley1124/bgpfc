@@ -17,6 +17,7 @@
 
 mod args;
 mod auth;
+mod bfd;
 mod control;
 mod coordinator;
 mod drain;
@@ -255,6 +256,14 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
         }
     };
 
+    let watched = match bfd::load(&config) {
+        Ok(w) => w,
+        Err(e) => {
+            bgpfc_log::error!("cannot start", error = e);
+            std::process::exit(1);
+        }
+    };
+
     // The netlink socket and the listeners are opened while still
     // privileged (README, "Option B"); the FIB thread flushes stale
     // routes right away.
@@ -318,8 +327,17 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
     // often arrive before the routes and most routes are validated once,
     // on arrival.
     let rpki = start_rpki(&config, &rib_tx);
+    // Its ports are above 1023: opened after the privilege drop, once a BGP
+    // session needs them.
+    let bfd = match bfd::Bfd::start(watched, Arc::clone(&table)) {
+        Ok(b) => b,
+        Err(e) => {
+            bgpfc_log::error!("cannot start bfd", error = e);
+            std::process::exit(1);
+        }
+    };
     for peer in peers {
-        peer.start();
+        peer.watched_by(&bfd).start();
     }
     forward_signals(signals, coord_tx);
 
@@ -330,6 +348,7 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
         config,
         table,
         auths,
+        bfd,
         listeners,
         rib_tx,
         fib_tx,
@@ -569,6 +588,8 @@ struct Coordinator<'a> {
     drains: Drains,
     /// The keys the neighbors' sessions are signed with.
     auths: auth::Auths,
+    /// The BFD thread.
+    bfd: bfd::Bfd,
     /// The BGP listeners, opened at startup and kept as they are.
     listeners: Vec<coordinator::Listener>,
     rib_tx: SyncSender<RibMsg>,
@@ -698,6 +719,7 @@ impl Coordinator<'_> {
         let (new, engine) = load_checked(self.opts)?;
         log_warnings(&new);
         let auths = auth::load(&new)?;
+        let watched = bfd::load(&new)?;
         let mut diff = ConfigDiff::between(&self.config, &new);
         let rekeyed = self.compare_keys(&auths, &mut diff);
         // What the `rpki` block runs now: `mode disabled` if an earlier
@@ -790,12 +812,18 @@ impl Coordinator<'_> {
             notes.push(format!("tcp-ao keys changed for {}", rekeyed.len()));
         }
         self.change_keys(auths, &rekeyed);
+        if !diff.bfd_changed.is_empty() {
+            notes.push(format!("bfd changed for {}", diff.bfd_changed.len()));
+        }
+        // Always: a key file may have changed.
+        self.bfd.configure(watched);
         let mut started = Vec::new();
         for addr in diff.added.iter().chain(&diff.reset) {
             if let Some(n) = new.neighbor(*addr) {
                 let auth = self.auths.get(addr);
                 let peer = prepare_peer(&new, n, auth, &self.rib_tx, &self.table, &self.restart);
-                started.push(peer.drained(self.drains.state(*addr)));
+                let peer = peer.drained(self.drains.state(*addr));
+                started.push(peer.watched_by(&self.bfd));
             }
         }
         for p in started {
@@ -944,6 +972,9 @@ impl Coordinator<'_> {
         let rpki = self.rpki.begin_stop();
         // Give the peer threads a moment to write their NOTIFICATIONs.
         std::thread::sleep(std::time::Duration::from_millis(300));
+        // RFC 5880 §6.8.16, once the BGP sessions have ended for the reason
+        // they have: FRR takes the end of BFD for one of its own.
+        self.bfd.stop();
         let (done_tx, done_rx) = sync_channel(1);
         if self.fib_tx.send(FibMsg::Shutdown(done_tx)).is_ok() {
             let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));

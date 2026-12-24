@@ -46,6 +46,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 
 use crate::auth::AuthReport;
+use crate::bfd::BfdReport;
 use crate::coordinator::PeerTable;
 use crate::drain::{Action, Drain, Order};
 use crate::malformed::MalformedReport;
@@ -1659,6 +1660,66 @@ fn write_auth(j: &mut Json, auth: Option<&AuthReport>) {
         .end_object();
 }
 
+/// How a neighbor's BFD session does (RFC 5880); nothing without one.
+fn bfd_lines(bfd: Option<&BfdReport>) -> Vec<String> {
+    let Some(b) = bfd else { return Vec::new() };
+    let kind = format!(
+        "{}{}",
+        if b.multihop { "multihop" } else { "single-hop" },
+        if b.authenticated {
+            ", authenticated"
+        } else {
+            ""
+        }
+    );
+    let mut lines = match &b.session {
+        None => vec![format!("  bfd {kind}, starts with the first session")],
+        Some((s, held)) => {
+            let detection = s
+                .detection_time
+                .map_or_else(|| "-".to_owned(), |d| format!("{}ms", d.as_millis()));
+            vec![
+                format!("  bfd {} for {}s, {kind}", s.state, held.as_secs()),
+                format!(
+                    "    every {}ms, fails after {detection}, failed {} times",
+                    s.tx_interval.as_millis(),
+                    s.failures
+                ),
+                format!("    last change: {}", s.diag),
+                format!("    neighbor {}, last change: {}", s.remote, s.remote_diag),
+            ]
+        }
+    };
+    lines.extend(b.error.as_ref().map(|e| format!("    error {e}")));
+    lines
+}
+
+fn write_bfd(j: &mut Json, bfd: Option<&BfdReport>) {
+    j.key("bfd");
+    let Some(b) = bfd else {
+        j.null();
+        return;
+    };
+    let s = b.session.as_ref();
+    let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    j.begin_object()
+        .field_bool("multihop", b.multihop)
+        .field_bool("authenticated", b.authenticated)
+        .field_opt("state", s.map(|(s, _)| s.state))
+        .field_opt_num("since_seconds", s.map(|(_, held)| held.as_secs()))
+        .field_opt("diagnostic", s.map(|(s, _)| s.diag))
+        .field_opt("neighbor_state", s.map(|(s, _)| s.remote))
+        .field_opt("neighbor_diagnostic", s.map(|(s, _)| s.remote_diag))
+        .field_opt_num("interval_ms", s.map(|(s, _)| ms(s.tx_interval)))
+        .field_opt_num(
+            "detection_time_ms",
+            s.and_then(|(s, _)| s.detection_time).map(ms),
+        )
+        .field_opt_num("failures", s.map(|(s, _)| s.failures))
+        .field_opt("error", b.error.as_ref())
+        .end_object();
+}
+
 /// What a neighbor is to us as a route reflector (RFC 4456 §6).
 fn reflector_text(r: bgpfc_rib::Reflector) -> &'static str {
     if r.client { "client" } else { "non-client" }
@@ -1681,6 +1742,7 @@ fn write_neighbor(
         .field_opt_num("min_ttl", r.min_ttl.map(NonZeroU8::get))
         .field_opt("route_reflector", r.reflector.map(reflector_text));
     write_auth(j, r.auth.as_ref());
+    write_bfd(j, r.bfd.as_ref());
     write_drain(j, r.drain);
     j.field_opt("last_error", r.last_error.as_ref().map(|(e, _)| e))
         .field_opt_num(
@@ -2112,6 +2174,7 @@ fn render_neighbor(
             .map(|r| format!("  route-reflector {}", reflector_text(r))),
     );
     lines.extend(auth_line(r.auth.as_ref()));
+    lines.extend(bfd_lines(r.bfd.as_ref()));
     lines.extend(drain_line(r.drain, Instant::now()));
     // docs/config.md, "Neighbors": why the session does not come up.
     if let Some((error, ago)) = &r.last_error {
@@ -2992,6 +3055,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             auth: None,
+            bfd: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
             session: Some(session.clone()),
@@ -3202,6 +3266,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             auth: None,
+            bfd: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
             session: Some(bgpfc_fsm::Session {
@@ -3333,6 +3398,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn neighbor_detail_shows_the_bfd_session() {
+        use bgpfc_bfd::{Diag, Report, State};
+        let json = |bfd: Option<&BfdReport>| {
+            let mut j = Json::new();
+            j.begin_object();
+            write_bfd(&mut j, bfd);
+            j.end_object();
+            j.finish()
+        };
+        assert_eq!(bfd_lines(None), Vec::<String>::new());
+        assert_eq!(json(None), r#"{"bfd":null}"#);
+        let mut b = BfdReport {
+            multihop: true,
+            authenticated: true,
+            session: None,
+            error: None,
+        };
+        assert_eq!(
+            bfd_lines(Some(&b)),
+            ["  bfd multihop, authenticated, starts with the first session"]
+        );
+        assert_eq!(
+            json(Some(&b)),
+            r#"{"bfd":{"multihop":true,"authenticated":true,"state":null,"since_seconds":null,"diagnostic":null,"neighbor_state":null,"neighbor_diagnostic":null,"interval_ms":null,"detection_time_ms":null,"failures":null,"error":null}}"#
+        );
+        b.multihop = false;
+        b.authenticated = false;
+        b.error = Some("Address already in use".to_owned());
+        b.session = Some((
+            Report {
+                state: State::Down,
+                since: Instant::now(),
+                diag: Diag::DetectionTimeExpired,
+                remote: State::Up,
+                remote_diag: Diag::None,
+                tx_interval: Duration::from_secs(1),
+                detection_time: Some(Duration::from_millis(900)),
+                failures: 2,
+            },
+            Duration::from_secs(7),
+        ));
+        assert_eq!(
+            bfd_lines(Some(&b)),
+            [
+                "  bfd Down for 7s, single-hop",
+                "    every 1000ms, fails after 900ms, failed 2 times",
+                "    last change: control detection time expired",
+                "    neighbor Up, last change: none",
+                "    error Address already in use",
+            ]
+        );
+        assert_eq!(
+            json(Some(&b)),
+            r#"{"bfd":{"multihop":false,"authenticated":false,"state":"Down","since_seconds":7,"diagnostic":"control detection time expired","neighbor_state":"Up","neighbor_diagnostic":"none","interval_ms":1000,"detection_time_ms":900,"failures":2,"error":"Address already in use"}}"#
+        );
+    }
+
     /// docs/config.md, "Neighbors": the address the session runs from, its
     /// TTL, and why it does not come up.
     #[test]
@@ -3392,6 +3515,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             auth: None,
+            bfd: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
             session: None,
@@ -3421,7 +3545,7 @@ mod tests {
         );
         assert!(
             r.json.contains(
-                r#""local_address":null,"ttl":null,"min_ttl":null,"route_reflector":null,"authentication":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":null,"last_error_seconds_ago":null"#
+                r#""local_address":null,"ttl":null,"min_ttl":null,"route_reflector":null,"authentication":null,"bfd":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":null,"last_error_seconds_ago":null"#
             ),
             "{}",
             r.json
@@ -3445,7 +3569,7 @@ mod tests {
         );
         assert!(
             r.json.contains(
-                r#""local_address":"10.255.7.2","ttl":1,"min_ttl":null,"route_reflector":null,"authentication":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":"No route to host (os error 113)","last_error_seconds_ago":12"#
+                r#""local_address":"10.255.7.2","ttl":1,"min_ttl":null,"route_reflector":null,"authentication":null,"bfd":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":"No route to host (os error 113)","last_error_seconds_ago":12"#
             ),
             "{}",
             r.json
@@ -3470,6 +3594,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             auth: None,
+            bfd: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
             session: None,
@@ -3516,6 +3641,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             auth: None,
+            bfd: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
             session: None,
@@ -3963,6 +4089,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             auth: None,
+            bfd: None,
             drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
@@ -4111,6 +4238,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             auth: None,
+            bfd: None,
             drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
@@ -4208,6 +4336,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             auth: None,
+            bfd: None,
             drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
@@ -4274,6 +4403,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             auth: None,
+            bfd: None,
             drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
@@ -4623,6 +4753,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             auth: None,
+            bfd: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
             session: None,

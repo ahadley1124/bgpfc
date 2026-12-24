@@ -122,7 +122,7 @@ RFC 4271 is the current BGP-4 specification; a revision (rfc4271bis) is a workin
 | [4486](https://datatracker.ietf.org/doc/html/rfc4486) | Subcodes for BGP Cease Notification Message | PS; updated by 8203, 9003 | `done` |  |
 | [8203](https://datatracker.ietf.org/doc/html/rfc8203) | BGP Administrative Shutdown Communication | PS; obsoleted by 9003 | `n/a` |  |
 | [9003](https://datatracker.ietf.org/doc/html/rfc9003) | Extended BGP Administrative Shutdown Communication | PS | `done` |  |
-| [9384](https://datatracker.ietf.org/doc/html/rfc9384) | A BGP Cease NOTIFICATION Subcode for Bidirectional Forwarding Detection (BFD) | PS | `no` | No BFD. A received Cease subcode 10 is logged as unrecognised. |
+| [9384](https://datatracker.ietf.org/doc/html/rfc9384) | A BGP Cease NOTIFICATION Subcode for Bidirectional Forwarding Detection (BFD) | PS | `done` | AGENTS.md §9 step 24, with RFC 5880 to 5883. |
 | [6608](https://datatracker.ietf.org/doc/html/rfc6608) | Subcodes for BGP Finite State Machine Error | PS | `done` |  |
 | [9687](https://datatracker.ietf.org/doc/html/rfc9687) | Border Gateway Protocol 4 (BGP-4) Send Hold Timer | PS | `done` |  |
 | [9072](https://datatracker.ietf.org/doc/html/rfc9072) | Extended Optional Parameters Length for BGP OPEN Message | PS | `done` |  |

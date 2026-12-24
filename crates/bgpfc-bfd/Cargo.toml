@@ -1,0 +1,15 @@
+[package]
+name = "bgpfc-bfd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Bidirectional Forwarding Detection (RFC 5880): packets, authentication and sessions"
+
+# AGENTS.md §1.2: verification only; never a normal dependency.
+[dev-dependencies]
+proptest = "1.11"
+
+[lints]
+workspace = true

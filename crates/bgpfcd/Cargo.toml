@@ -9,6 +9,7 @@ description = "bgpfc BGP-4 routing daemon"
 
 [dependencies]
 bgpfc-prof = { workspace = true, optional = true }
+bgpfc-bfd.workspace = true
 bgpfc-config.workspace = true
 bgpfc-control.workspace = true
 bgpfc-fib.workspace = true

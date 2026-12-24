@@ -42,6 +42,7 @@ pub(crate) const AF_INET6: c_int = 10;
 pub(crate) const AF_NETLINK: c_int = 16;
 // <bits/socket_type.h>
 pub(crate) const SOCK_STREAM: c_int = 1;
+pub(crate) const SOCK_DGRAM: c_int = 2;
 pub(crate) const SOCK_RAW: c_int = 3;
 pub(crate) const SOCK_CLOEXEC: c_int = 0o2_000_000;
 pub(crate) const SOCK_NONBLOCK: c_int = 0o4_000;
@@ -60,10 +61,19 @@ pub(crate) const SO_RCVBUFFORCE: c_int = 33;
 pub(crate) const IPPROTO_IP: c_int = 0;
 pub(crate) const IPPROTO_TCP: c_int = 6;
 pub(crate) const IPPROTO_IPV6: c_int = 41;
+pub(crate) const IP_TOS: c_int = 1;
 pub(crate) const IP_TTL: c_int = 2;
+pub(crate) const IP_PKTINFO: c_int = 8;
+pub(crate) const IP_RECVTTL: c_int = 12;
 pub(crate) const IP_MINTTL: c_int = 21;
 // <linux/in6.h>
 pub(crate) const IPV6_UNICAST_HOPS: c_int = 16;
+pub(crate) const IPV6_V6ONLY: c_int = 26;
+pub(crate) const IPV6_RECVPKTINFO: c_int = 49;
+pub(crate) const IPV6_PKTINFO: c_int = 50;
+pub(crate) const IPV6_RECVHOPLIMIT: c_int = 51;
+pub(crate) const IPV6_HOPLIMIT: c_int = 52;
+pub(crate) const IPV6_TCLASS: c_int = 67;
 pub(crate) const IPV6_MINHOPCOUNT: c_int = 73;
 // <linux/tcp.h>
 pub(crate) const TCP_KEEPIDLE: c_int = 4;
@@ -191,6 +201,26 @@ pub(crate) struct sockaddr_storage {
     pub(crate) octets: [u8; 128],
 }
 
+/// `struct iovec`, `<linux/uio.h>`.
+#[repr(C)]
+pub(crate) struct iovec {
+    pub(crate) iov_base: *mut c_void,
+    pub(crate) iov_len: size_t,
+}
+
+/// `struct msghdr`, `<bits/socket.h>`, which is the kernel's
+/// `struct user_msghdr` (`include/linux/socket.h`).
+#[repr(C)]
+pub(crate) struct msghdr {
+    pub(crate) msg_name: *mut c_void,
+    pub(crate) msg_namelen: socklen_t,
+    pub(crate) msg_iov: *mut iovec,
+    pub(crate) msg_iovlen: size_t,
+    pub(crate) msg_control: *mut c_void,
+    pub(crate) msg_controllen: size_t,
+    pub(crate) msg_flags: c_int,
+}
+
 /// `struct tcp_md5sig`, `<linux/tcp.h>`.
 #[repr(C)]
 pub(crate) struct tcp_md5sig {
@@ -316,6 +346,7 @@ unsafe extern "C" {
         addrlen: socklen_t,
     ) -> ssize_t;
     pub(crate) fn recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t;
+    pub(crate) fn recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t; // recvmsg(2)
     pub(crate) fn setsockopt(
         fd: c_int,
         level: c_int,
@@ -440,6 +471,20 @@ mod tests {
         assert_eq!(offset_of!(pollfd, events), 4);
         assert_eq!(offset_of!(pollfd, revents), 6);
         assert_eq!(size_of::<nfds_t>(), size_of::<c_ulong>());
+    }
+
+    /// `recvmsg(2)`'s types, also under AGENTS.md §1.4.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn message_layouts_match_the_headers() {
+        use std::mem::offset_of;
+        assert_eq!((size_of::<iovec>(), align_of::<iovec>()), (16, 8));
+        assert_eq!((size_of::<msghdr>(), align_of::<msghdr>()), (56, 8));
+        assert_eq!(offset_of!(msghdr, msg_iov), 16);
+        assert_eq!(offset_of!(msghdr, msg_iovlen), 24);
+        assert_eq!(offset_of!(msghdr, msg_control), 32);
+        assert_eq!(offset_of!(msghdr, msg_controllen), 40);
+        assert_eq!(offset_of!(msghdr, msg_flags), 48);
     }
 
     /// `waitid(2)`'s types, also under AGENTS.md §1.4.
