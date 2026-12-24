@@ -352,7 +352,7 @@ pub(crate) fn open(protocol: u8) -> Result<(Tracker, KernelUpdate), FibError> {
 pub(crate) fn spawn(tracker: Tracker, rib: SyncSender<RibMsg>) {
     thread::Builder::new()
         .name("kernel".to_owned())
-        .spawn(move || run(tracker, &rib))
+        .spawn(move || crate::vital::run("kernel", || run(tracker, &rib)))
         .expect("spawning the kernel thread");
 }
 

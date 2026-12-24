@@ -85,7 +85,9 @@ pub(crate) fn spawn(
 ) {
     thread::Builder::new()
         .name("rib".to_owned())
-        .spawn(move || run(rib, settings, &rx, &peers, &fib, &restart))
+        .spawn(move || {
+            crate::vital::run("rib", || run(rib, settings, &rx, &peers, &fib, &restart));
+        })
         .expect("spawning the rib thread");
 }
 

@@ -15,10 +15,16 @@
 //! sudo -E "$(command -v cargo)" test -p interop -- --include-ignored
 //! ```
 //!
+//! With `BGPFC_CAPTURE` set to a directory, the traffic of every lab is
+//! written there, a file per lab (`tcpdump` has to be installed), to read
+//! a failure from the octets sent (`docs/lab.md`).
+//!
 //! Each scenario builds two namespaces joined by a veth pair, starts the
 //! daemons inside them, and polls their state until a condition holds or
 //! a deadline passes. Everything is torn down on drop, also on panic.
 #![forbid(unsafe_code)]
+
+pub mod bgp;
 
 use std::fs;
 use std::io::Read as _;
@@ -92,6 +98,8 @@ pub struct Lab {
     /// Address of side C.
     pub c_addr: Ipv4Addr,
     id: String,
+    /// `tcpdump` in A, which every session of the lab goes through.
+    capture: Option<Daemon>,
 }
 
 impl Lab {
@@ -131,6 +139,14 @@ impl Lab {
             sh("ip", &["-n", ns, "link", "set", dev, "up"]);
             sh("ip", &["-n", ns, "link", "set", "lo", "up"]);
         }
+        let capture = std::env::var_os("BGPFC_CAPTURE").map(|to| {
+            let file = Path::new(&to).join(format!("{id}.pcap"));
+            let mut cmd = Command::new("ip");
+            cmd.args(["netns", "exec", &a, "tcpdump", "-i", "any", "-U", "-w"])
+                .arg(file)
+                .arg("tcp");
+            Daemon::start(cmd, dir.join("tcpdump.log"))
+        });
         Lab {
             a,
             b,
@@ -141,6 +157,7 @@ impl Lab {
             a2_addr: Ipv4Addr::new(10, 98, subnet, 1),
             c_addr: Ipv4Addr::new(10, 98, subnet, 2),
             id,
+            capture,
         }
     }
 
@@ -356,19 +373,25 @@ impl Lab {
     /// If `ip` fails.
     #[must_use]
     pub fn add_a_addr(&self, host: u8) -> Ipv4Addr {
+        self.add_addr(&self.a, &self.a_link(), host)
+    }
+
+    /// Another address of B's on the link, `10.99.<subnet>.<host>`, for
+    /// more speakers in B than one.
+    ///
+    /// # Panics
+    /// If `ip` fails.
+    #[must_use]
+    pub fn add_b_addr(&self, host: u8) -> Ipv4Addr {
+        self.add_addr(&self.b, &self.b_link(), host)
+    }
+
+    fn add_addr(&self, ns: &str, link: &str, host: u8) -> Ipv4Addr {
         let [a, b, c, _] = self.a_addr.octets();
         let addr = Ipv4Addr::new(a, b, c, host);
         sh(
             "ip",
-            &[
-                "-n",
-                &self.a,
-                "addr",
-                "add",
-                &format!("{addr}/24"),
-                "dev",
-                &format!("v{}a", self.id),
-            ],
+            &["-n", ns, "addr", "add", &format!("{addr}/24"), "dev", link],
         );
         addr
     }
@@ -384,6 +407,9 @@ impl Lab {
 
 impl Drop for Lab {
     fn drop(&mut self) {
+        if let Some(tcpdump) = &mut self.capture {
+            tcpdump.terminate(Duration::from_secs(2));
+        }
         let _ = Command::new("ip").args(["netns", "del", &self.a]).status();
         let _ = Command::new("ip").args(["netns", "del", &self.b]).status();
         if let Some(c) = &self.c {
@@ -2141,16 +2167,22 @@ fn manifest_econtent(
     ])
 }
 
-/// Path to `rtr-stub`. Cargo builds a package's binaries for its
-/// integration tests and puts them in `target/<profile>/`, beside the
-/// `deps/` directory the test binary runs from.
+/// Path to `rtr-stub`.
 fn rtr_stub_path() -> PathBuf {
+    bin_path("rtr-stub")
+}
+
+/// Path to the binary `name` of this crate. Cargo builds a package's
+/// binaries for its integration tests and puts them in
+/// `target/<profile>/`, beside the `deps/` directory the test binary runs
+/// from.
+fn bin_path(name: &str) -> PathBuf {
     let exe = std::env::current_exe().expect("current exe");
     let path = exe
         .parent()
         .and_then(Path::parent)
         .expect("target profile dir")
-        .join("rtr-stub");
+        .join(name);
     assert!(
         path.exists(),
         "{} is missing; run the tests with `cargo test -p interop`",

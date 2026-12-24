@@ -6,10 +6,12 @@ license.workspace = true
 publish = false
 description = "Interoperability tests against BIRD, FRR, GoBGP and StayRTR (dev-only, needs root)"
 
-# The PDU codec of the RTR stub cache (src/bin/rtr-stub.rs).
+# The PDU codec of the RTR stub cache (src/bin/rtr-stub.rs), and the messages
+# and the connection of the BGP stub speaker (src/bin/bgp-stub.rs).
 [dependencies]
 bgpfc-rpki.workspace = true
 bgpfc-rtr.workspace = true
+bgpfc-sys.workspace = true
 bgpfc-wire.workspace = true
 
 [lints]

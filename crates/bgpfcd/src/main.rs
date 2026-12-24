@@ -33,6 +33,7 @@ mod reader;
 mod restart;
 mod rib;
 mod rpki;
+mod vital;
 mod wiring;
 
 use std::collections::HashMap;

@@ -28,6 +28,7 @@
 use std::io::{self, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
 use std::num::NonZeroU8;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -58,6 +59,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// A blocked write to a peer that stopped reading is reported as a TCP
 /// failure after this long (RFC 9687 motivates not waiting forever).
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a neighbor whose thread panicked stays without a session: a
+/// message that brought the panic about may well come again.
+const PANIC_PAUSE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 
 /// Inputs a peer thread will queue before its producers block.
 const INPUT_QUEUE: usize = 256;
@@ -278,6 +283,9 @@ pub(crate) struct Peer {
     restart: Arc<RestartState>,
     /// Where the neighbor's graceful shutdown stands (RFC 8326).
     drain: Drain,
+    /// When to feed the FSM the `ManualStart` it begins with: at once, or
+    /// after a panic once [`PANIC_PAUSE`] is over.
+    start_at: Option<Instant>,
     /// When the FSM last changed state.
     state_since: Instant,
     /// The last connection error, and when it happened: a failed
@@ -337,6 +345,7 @@ pub(crate) fn prepare(
         refresh,
         restart,
         drain: Drain::Off,
+        start_at: None,
         state_since: Instant::now(),
         last_error: None,
         updates_in: 0,
@@ -366,13 +375,59 @@ impl Peer {
             .expect("spawning a peer thread");
     }
 
+    /// Serve the neighbor until bgpfcd ends the thread. A panic, which only
+    /// a bug of ours can cause, costs this session and no other: the state
+    /// it may have left half changed is thrown away and the neighbor starts
+    /// again after [`PANIC_PAUSE`].
     fn run(mut self) {
-        if self.drain != Drain::Down {
-            self.event(Event::ManualStart, Instant::now());
+        self.start_at = Some(Instant::now());
+        while catch_unwind(AssertUnwindSafe(|| self.serve())).is_err() {
+            self.recover(Instant::now());
         }
+    }
+
+    /// Put the thread back to where it began, with no session, after a
+    /// panic.
+    fn recover(&mut self, now: Instant) {
+        bgpfc_log::error!(
+            "bug: the peer thread panicked; resetting the session",
+            peer = self.cfg.addr,
+            restart_in = PANIC_PAUSE.as_secs()
+        );
+        for conn in [self.conn.take(), self.pending.take()]
+            .into_iter()
+            .flatten()
+        {
+            // RFC 4486 §4: the session is reset for a reason of ours.
+            close_with_cease(conn, CeaseSubcode::AdministrativeReset);
+        }
+        if let Some(l) = self.lingering.take() {
+            let _ = l.stream.shutdown(Shutdown::Both);
+        }
+        self.connect_waits = false;
+        self.write_failed = false;
+        self.fsm = Fsm::new(self.cfg.fsm.clone());
+        self.state_since = now;
+        self.start_at = Some(now + PANIC_PAUSE);
+        if self.session.take().is_some() {
+            self.rib_send(RibMsg::PeerDown {
+                peer: self.cfg.addr,
+                retain: None,
+            });
+        }
+    }
+
+    fn serve(&mut self) {
         loop {
             let now = Instant::now();
+            if self.start_at.is_some_and(|at| at <= now) {
+                self.start_at = None;
+                if self.drain != Drain::Down {
+                    self.event(Event::ManualStart, now);
+                }
+            }
             let deadline = [
+                self.start_at,
                 self.fsm.next_deadline(),
                 self.lingering.as_ref().map(|l| l.until),
             ]
@@ -725,6 +780,8 @@ impl Peer {
                 });
             }
             PeerInput::PrefixLimit { family, limit } => self.prefix_limit(family, limit, now),
+            #[cfg(test)]
+            PeerInput::Panic => panic!("a test"),
         }
         self.flags(now);
         true
@@ -925,7 +982,15 @@ impl Peer {
             let name = format!("read-{}-{id}", self.cfg.addr);
             if thread::Builder::new()
                 .name(name)
-                .spawn(move || reader::run(reader, id, &extended, &tx))
+                .spawn(move || {
+                    // A reader that panics ends its connection, as one that
+                    // reads the end of it does.
+                    let read = || reader::run(reader, id, &extended, &tx);
+                    if catch_unwind(AssertUnwindSafe(read)).is_err() {
+                        bgpfc_log::error!("bug: a reader thread panicked", connection = id);
+                        let _ = tx.send(PeerInput::Closed { conn: id });
+                    }
+                })
                 .is_err()
             {
                 bgpfc_log::error!("cannot spawn reader thread", peer = self.cfg.addr);
@@ -2047,6 +2112,37 @@ mod tests {
                 return all;
             }
             all.push((header[18], body));
+        }
+    }
+
+    #[test]
+    fn a_panic_ends_the_session_and_the_thread_starts_it_again() {
+        let caps = refresh_caps(false);
+        let (peer, rib, mut theirs) = established(&caps, &caps);
+        let tx = peer.tx.clone();
+        thread::spawn(move || peer.run());
+        let state = || {
+            let (reply, report) = sync_channel(1);
+            tx.send(PeerInput::Report(reply)).unwrap();
+            report.recv_timeout(Duration::from_secs(5)).unwrap().state
+        };
+        assert_eq!(state(), State::Established);
+        tx.send(PeerInput::Panic).unwrap();
+        // RFC 4486 §4: Cease / Administrative Reset, then the end.
+        let cease = received(&mut theirs).pop().unwrap();
+        assert_eq!(cease, (3, vec![6, 4]));
+        assert!(closed_within(&mut theirs, Duration::from_secs(5)));
+        assert!(matches!(
+            rib.recv_timeout(Duration::from_secs(5)),
+            Ok(RibMsg::PeerDown { retain: None, .. })
+        ));
+        // It connects again after the pause.
+        let listener = std::net::TcpListener::bind(theirs.local_addr().unwrap()).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while listener.accept().is_err() {
+            assert!(Instant::now() < deadline, "the neighbor stays idle");
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
