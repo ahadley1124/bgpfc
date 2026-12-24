@@ -99,6 +99,7 @@ crates/
   bgpfc-bench/          dev tooling, never linked by the daemon: bgp_loadgen,
                         bgp_bench, the MRT reader, std-only micro-benchmarks.
 fuzz/                   cargo-fuzz crate, NOT a workspace member. Nightly allowed.
+                        seeds/ and checks/ are also replayed by `cargo test`.
 interop/                dev-only crate: drives BIRD / FRR / GoBGP in network
                         namespaces or containers, with RTR caches (StayRTR and
                         a stub of its own) and a fake Routinator. Not a
@@ -379,7 +380,7 @@ Ship `contrib/bgpfcd.service` with the ambient-capabilities setup.
 
 | Layer | Required |
 |---|---|
-| `bgpfc-wire` | Unit tests with byte vectors copied from the RFCs and from real captures. `proptest` round-trips (`decode(encode(x)) == x`, and `encode(decode(b)) == b` for canonical inputs). A fuzz target per top-level decoder. Miri. |
+| `bgpfc-wire` | Unit tests with byte vectors copied from the RFCs and from real captures. `proptest` round-trips (`decode(encode(x)) == x`, and `encode(decode(b)) == b` for canonical inputs). A fuzz target per top-level decoder. The seeds of `fuzz/seeds/update`, malformed UPDATEs and every input that once broke the decoder, replayed by `cargo test` with the reaction each must meet. Miri. |
 | `bgpfc-fsm` | Table-driven tests covering every (state, event) pair in RFC 4271 §8.2.2, with injected time. |
 | `bgpfc-rib` | ASPA: each mode on a leaked route, the direction by role, a change of the records or the mode. Decision-process tests per step of route selection, the validation step of `prefer-valid` included (§9.1.2.2), and a proptest of route selection against a model of §9.1.2.2's elimination. Tests that hold and release routes per `enforcement` mode and per state import policy sets. Proptest invariants: Loc-RIB is a function of the Adj-RIBs-In, policy and the `enforcement`, and is independent of arrival order; after a change of import policy applied from the Adj-RIBs-In, with the route refresh it asks for answered, it equals a RIB built under the new policy. Next-hop resolution against a kernel table: held and released routes, longest match and lowest metric, never through a default route or our own, the hop installed, the RPKI holds first; proptests that the lookup matches a linear scan, that the next-hop index is exactly the routes' next hops, and that the Loc-RIB is a function of the kernel table too. Graceful restart: stale routes kept, replaced and removed, deferred route selection, and a proptest that stale routes end as if deleted and learned again. |
 | `bgpfc-policy` | Regex engine tests, including pathological-pattern step-limit tests. A fuzz target. |

@@ -87,7 +87,10 @@ jobs:
       - run: cargo +nightly fuzz build --fuzz-dir fuzz
       - run: |
           for target in $(cargo +nightly fuzz list --fuzz-dir fuzz); do
-            cargo +nightly fuzz run --fuzz-dir fuzz "$target" -- -max_total_time=20
+            mkdir -p "fuzz/corpus/$target"
+            seeds=$(ls -d "fuzz/seeds/$target" 2>/dev/null || true)
+            cargo +nightly fuzz run --fuzz-dir fuzz "$target" "fuzz/corpus/$target" $seeds \
+              -- -max_total_time=20 -rss_limit_mb=512
           done
 
   interop:
