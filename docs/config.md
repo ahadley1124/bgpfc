@@ -170,7 +170,7 @@ Value syntax:
 | `ipv4`, `ip` | dotted quad; `ip` also accepts an IPv6 address |
 | `host` | an `ip` (IPv6 without brackets), or a host name: dot-separated labels of letters, digits and hyphens, none starting or ending with a hyphen, the last not all digits (RFC 1123 §2.1), optionally ending in `.` |
 | `prefix` | `address/length`; host bits are zeroed |
-| `community` | `asn:value` with 16-bit halves, or `no-export`, `no-advertise`, `no-export-subconfed` |
+| `community` | `asn:value` with 16-bit halves, or a well-known one by name: `no-export`, `no-advertise`, `no-export-subconfed` (RFC 1997), `no-peer` (RFC 3765), `accept-own` (RFC 7611), `blackhole` (RFC 7999), `graceful-shutdown` (RFC 8326), `llgr-stale`, `no-llgr` (RFC 9494). Output uses the names too; bgpfcd acts by itself on the first three only |
 | `ext-community` | `as2:SUB:ASN:LOCAL`, `as4:SUB:ASN:LOCAL`, `ipv4:SUB:ADDR:LOCAL` (prefix the kind with `nt-` for non-transitive), or `0x` and 16 hex digits |
 | `large-community` | `global:local1:local2`, each 32-bit |
 | `name` | any word |

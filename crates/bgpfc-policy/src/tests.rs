@@ -147,6 +147,33 @@ fn every_match_clause_kind() {
     );
 }
 
+/// RFC 8642 §6, and docs/config.md, "Policies": `replace` takes away every
+/// community, the well-known ones too, and leaves the other kinds alone.
+#[test]
+fn replacing_communities_spares_no_well_known_one() {
+    let s = set("policy P { term t { set community replace 65000:5; action accept; } }");
+    let mut a = attrs(&[65_001]);
+    a.communities = vec![
+        Community::new(65_001, 1),
+        Community::GRACEFUL_SHUTDOWN,
+        Community::NO_EXPORT,
+        Community::NO_ADVERTISE,
+        Community::NO_EXPORT_SUBCONFED,
+    ]
+    .into();
+    a.large_communities = vec![LargeCommunity {
+        global: 1,
+        local1: 2,
+        local2: 3,
+    }]
+    .into();
+    let Verdict::Modified(m) = s.evaluate("P", &route("203.0.113.0/24", &a)) else {
+        panic!("expected a modification");
+    };
+    assert_eq!(*m.communities, [Community::new(65_000, 5)]);
+    assert_eq!(m.large_communities, a.large_communities);
+}
+
 #[test]
 fn set_actions_modify_a_copy() {
     let s = set("policy P {

@@ -77,6 +77,7 @@ pub mod profiling;
 mod refresh;
 mod reimport;
 mod restart;
+mod shutdown;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -110,6 +111,7 @@ use addpath::{Sent, Sync};
 use nexthop::{Hop, KernelChange, KernelUpdate, NextHopReport, NextHops, NextHopsChanged, Shift};
 use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
 
+use shutdown::Local;
 use store::{Destination, FamilyMap, Member, PeerId, Route, Table};
 
 /// What a policy decided about a route.
@@ -199,7 +201,7 @@ impl From<Verdict> for Imported {
 /// on import and the peer it is going to on export. `rov` is the route's
 /// validation state, which policy must be able to match and set (RFC 6811
 /// §3).
-pub trait Policies: Send {
+pub trait Policies: Send + std::marker::Sync {
     /// Decide whether and how a route held in the Adj-RIB-In becomes a
     /// candidate for the decision process, and with which validation
     /// state it is used. `rov` is the state the lookup gave the route
@@ -614,7 +616,7 @@ struct Sessions {
 /// What import and export apply to a route.
 struct Context {
     local_as: Asn,
-    policies: Box<dyn Policies>,
+    policies: Arc<Local>,
     interner: Interner,
     /// Where validation states come from (issue #56): [`NullSource`],
     /// every route `Disabled`, until [`Rib::validation_changed`] says
@@ -772,7 +774,7 @@ impl Rib {
             s: Sessions {
                 cx: Context {
                     local_as,
-                    policies,
+                    policies: Arc::new(Local::new(policies)),
                     interner: Interner::default(),
                     validation: Arc::new(NullSource),
                     // RFC 8481 §5: "Absent specific operator
@@ -820,14 +822,26 @@ impl Rib {
         now: Instant,
         out: &mut impl Sink,
     ) {
-        let old = std::mem::replace(&mut self.s.cx.policies, policies);
-        for addr in reexport {
+        let new = Arc::new(self.s.cx.policies.with_policies(policies));
+        let old = std::mem::replace(&mut self.s.cx.policies, new);
+        self.reexport_all(&*old, reexport, now, out);
+    }
+
+    /// [`Rib::reexport`] to each of `peers` that is up, for every family.
+    fn reexport_all(
+        &mut self,
+        old: &dyn Policies,
+        peers: &[IpAddr],
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
+        for addr in peers {
             let Some(id) = self.s.up_id(*addr) else {
                 continue;
             };
             let families = self.s.peer(id).info.families.clone();
             for family in families {
-                self.reexport(&*old, id, family, now, out);
+                self.reexport(old, id, family, now, out);
             }
         }
     }

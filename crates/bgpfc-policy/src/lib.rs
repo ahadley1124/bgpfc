@@ -14,10 +14,11 @@
 pub mod prefix_list;
 pub mod regex;
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::Relaxed;
 
 use bgpfc_config::ast::{Action, CommunityOp, Config, Match, SetAction};
 use bgpfc_config::error::Pos;
@@ -372,16 +373,17 @@ fn edit<T: Copy + Ord>(set: &mut Box<[T]>, op: CommunityOp, vals: &[T]) {
 }
 
 /// The policies of a configuration, applied per neighbor.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Engine {
     set: PolicySet,
     /// Import and export policy per neighbor, as indices into the set
-    /// (`None`: no such policy, which rejects).
-    neighbors: HashMap<IpAddr, NeighborPolicies>,
-    /// The neighbor looked up last. The RIB asks about the routes of one
-    /// UPDATE, one peer, in a row; this spares hashing its address for
-    /// each.
-    last: Cell<Option<(IpAddr, NeighborPolicies)>>,
+    /// (`None`: no such policy, which rejects), in the order of the
+    /// addresses.
+    neighbors: Vec<(IpAddr, NeighborPolicies)>,
+    /// Where in `neighbors` the one looked up last is. The RIB asks about
+    /// the routes of one UPDATE, one peer, in a row; this spares searching
+    /// for its address for each. A wrong guess costs only the search.
+    last: AtomicUsize,
 }
 
 /// A neighbor's import and export policies, by index.
@@ -394,7 +396,7 @@ impl Engine {
     /// As [`PolicySet::compile`].
     pub fn new(cfg: &Config) -> Result<Engine, Vec<PolicyError>> {
         let set = PolicySet::compile(cfg)?;
-        let neighbors = cfg
+        let mut neighbors: Vec<_> = cfg
             .neighbors
             .iter()
             .map(|n| {
@@ -402,10 +404,11 @@ impl Engine {
                 (n.addr, (index(&n.import), index(&n.export)))
             })
             .collect();
+        neighbors.sort_unstable_by_key(|n| n.0);
         Ok(Engine {
             set,
             neighbors,
-            last: Cell::new(None),
+            last: AtomicUsize::new(0),
         })
     }
 
@@ -417,16 +420,17 @@ impl Engine {
 
     /// The policies of `peer`, `None` for a peer with none configured.
     fn policies_of(&self, peer: &PeerInfo) -> Option<NeighborPolicies> {
-        match self.last.get() {
-            Some((addr, p)) if addr == peer.addr => Some(p),
-            _ => {
-                let p = self.neighbors.get(&peer.addr).copied();
-                if let Some(p) = p {
-                    self.last.set(Some((peer.addr, p)));
-                }
-                p
-            }
+        if let Some((addr, p)) = self.neighbors.get(self.last.load(Relaxed))
+            && *addr == peer.addr
+        {
+            return Some(*p);
         }
+        let at = self
+            .neighbors
+            .binary_search_by_key(&peer.addr, |n| n.0)
+            .ok()?;
+        self.last.store(at, Relaxed);
+        self.neighbors.get(at).map(|n| n.1)
     }
 
     fn run(

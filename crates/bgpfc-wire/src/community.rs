@@ -1,6 +1,8 @@
 //! Community attributes: standard, extended and large.
 //!
-//! Implements: RFC 1997 (COMMUNITIES, type 8, well-known values);
+//! Implements: RFC 1997 (COMMUNITIES, type 8, well-known values); the
+//! values of RFC 3765 §2, RFC 7611 §2, RFC 7999 §5, RFC 8326 §5 and RFC
+//! 9494 §4, by name;
 //! RFC 4360 §2, §3 (Extended Communities, type 16); RFC 8092 §3, §5, §6
 //! (Large Communities, type 32); RFC 7606 §7.8, §7.14 (length rules).
 
@@ -21,6 +23,34 @@ impl Community {
     pub const NO_ADVERTISE: Community = Community(0xffff_ff02);
     /// `NO_EXPORT_SUBCONFED`: not advertised to external peers (RFC 1997).
     pub const NO_EXPORT_SUBCONFED: Community = Community(0xffff_ff03);
+
+    /// `GRACEFUL_SHUTDOWN`: the session the path came over is about to be
+    /// shut down (RFC 8326 §5).
+    pub const GRACEFUL_SHUTDOWN: Community = Community(0xffff_0000);
+    /// `ACCEPT_OWN` (RFC 7611 §2).
+    pub const ACCEPT_OWN: Community = Community(0xffff_0001);
+    /// `LLGR_STALE`: a long-lived stale path (RFC 9494 §4).
+    pub const LLGR_STALE: Community = Community(0xffff_0006);
+    /// `NO_LLGR`: not to be kept as a long-lived stale path (RFC 9494 §4).
+    pub const NO_LLGR: Community = Community(0xffff_0007);
+    /// `BLACKHOLE`: discard the traffic to the prefix (RFC 7999 §5).
+    pub const BLACKHOLE: Community = Community(0xffff_029a);
+    /// `NOPEER`: need not be advertised to bilateral peers (RFC 3765 §2).
+    pub const NO_PEER: Community = Community(0xffff_ff04);
+
+    /// The well-known communities that have a name here, and the name in
+    /// the configuration and in all output.
+    const NAMES: [(Community, &'static str); 9] = [
+        (Community::NO_EXPORT, "no-export"),
+        (Community::NO_ADVERTISE, "no-advertise"),
+        (Community::NO_EXPORT_SUBCONFED, "no-export-subconfed"),
+        (Community::GRACEFUL_SHUTDOWN, "graceful-shutdown"),
+        (Community::ACCEPT_OWN, "accept-own"),
+        (Community::LLGR_STALE, "llgr-stale"),
+        (Community::NO_LLGR, "no-llgr"),
+        (Community::BLACKHOLE, "blackhole"),
+        (Community::NO_PEER, "no-peer"),
+    ];
 
     /// Build from the conventional `asn:value` halves.
     #[must_use]
@@ -43,11 +73,9 @@ impl Community {
 
 impl fmt::Display for Community {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Community::NO_EXPORT => f.write_str("no-export"),
-            Community::NO_ADVERTISE => f.write_str("no-advertise"),
-            Community::NO_EXPORT_SUBCONFED => f.write_str("no-export-subconfed"),
-            c => write!(f, "{}:{}", c.asn(), c.value()),
+        match Community::NAMES.iter().find(|(c, _)| c == self) {
+            Some((_, name)) => f.write_str(name),
+            None => write!(f, "{}:{}", self.asn(), self.value()),
         }
     }
 }
@@ -63,11 +91,8 @@ impl FromStr for Community {
 
     /// Parse `asn:value` or one of the well-known names.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "no-export" => return Ok(Community::NO_EXPORT),
-            "no-advertise" => return Ok(Community::NO_ADVERTISE),
-            "no-export-subconfed" => return Ok(Community::NO_EXPORT_SUBCONFED),
-            _ => {}
+        if let Some((c, _)) = Community::NAMES.iter().find(|(_, name)| *name == s) {
+            return Ok(*c);
         }
         let (a, v) = s.split_once(':').ok_or(ParseCommunityError)?;
         let a: u16 = a.parse().map_err(|_| ParseCommunityError)?;
@@ -403,6 +428,19 @@ mod tests {
             Community::NO_ADVERTISE
         );
         assert_eq!(Community::NO_EXPORT_SUBCONFED.0, 0xffff_ff03);
+        // Each name reads back as the value it stands for.
+        for (named, value, name) in [
+            (Community::GRACEFUL_SHUTDOWN, "65535:0", "graceful-shutdown"),
+            (Community::ACCEPT_OWN, "65535:1", "accept-own"),
+            (Community::LLGR_STALE, "65535:6", "llgr-stale"),
+            (Community::NO_LLGR, "65535:7", "no-llgr"),
+            (Community::BLACKHOLE, "65535:666", "blackhole"),
+            (Community::NO_PEER, "65535:65284", "no-peer"),
+        ] {
+            assert_eq!(value.parse::<Community>().unwrap(), named);
+            assert_eq!(name.parse::<Community>().unwrap(), named);
+            assert_eq!(named.to_string(), name);
+        }
         assert!("65536:1".parse::<Community>().is_err());
         assert!("1".parse::<Community>().is_err());
         let wire = [0xfd, 0xe8, 0, 100, 0xff, 0xff, 0xff, 0x01];
