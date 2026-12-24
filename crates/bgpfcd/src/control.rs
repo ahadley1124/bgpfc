@@ -45,6 +45,7 @@ use bgpfc_sidecar::SidecarState;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 
+use crate::auth::AuthReport;
 use crate::coordinator::PeerTable;
 use crate::drain::{Action, Drain, Order};
 use crate::malformed::MalformedReport;
@@ -1618,6 +1619,46 @@ fn malformed_lines(m: &MalformedReport) -> Vec<String> {
     ]
 }
 
+/// How a neighbor's sessions are signed (RFC 2385, RFC 5925); nothing if
+/// they are not.
+fn auth_line(auth: Option<&AuthReport>) -> Option<String> {
+    let Some(chain) = &auth?.chain else {
+        return Some("  authentication tcp-md5".to_owned());
+    };
+    let id = |id: Option<u8>| id.map_or_else(|| "-".to_owned(), |n| n.to_string());
+    let state = auth?.state.map_or_else(String::new, |s| {
+        format!(
+            ", send-id {} in use, recv-id {} asked for, segments good {} bad {}",
+            id(s.current),
+            id(s.next),
+            s.good,
+            s.bad
+        )
+    });
+    Some(format!("  authentication tcp-ao {chain}{state}"))
+}
+
+fn write_auth(j: &mut Json, auth: Option<&AuthReport>) {
+    j.key("authentication");
+    let Some(auth) = auth else {
+        j.null();
+        return;
+    };
+    let Some(chain) = &auth.chain else {
+        j.begin_object().field_str("type", "tcp-md5").end_object();
+        return;
+    };
+    let state = auth.state;
+    j.begin_object()
+        .field_str("type", "tcp-ao")
+        .field_str("chain", chain)
+        .field_opt_num("send_id", state.and_then(|s| s.current))
+        .field_opt_num("asked_recv_id", state.and_then(|s| s.next))
+        .field_opt_num("segments_good", state.map(|s| s.good))
+        .field_opt_num("segments_bad", state.map(|s| s.bad))
+        .end_object();
+}
+
 /// What a neighbor is to us as a route reflector (RFC 4456 §6).
 fn reflector_text(r: bgpfc_rib::Reflector) -> &'static str {
     if r.client { "client" } else { "non-client" }
@@ -1639,6 +1680,7 @@ fn write_neighbor(
         .field_opt_num("ttl", r.ttl.map(NonZeroU8::get))
         .field_opt_num("min_ttl", r.min_ttl.map(NonZeroU8::get))
         .field_opt("route_reflector", r.reflector.map(reflector_text));
+    write_auth(j, r.auth.as_ref());
     write_drain(j, r.drain);
     j.field_opt("last_error", r.last_error.as_ref().map(|(e, _)| e))
         .field_opt_num(
@@ -2069,6 +2111,7 @@ fn render_neighbor(
         r.reflector
             .map(|r| format!("  route-reflector {}", reflector_text(r))),
     );
+    lines.extend(auth_line(r.auth.as_ref()));
     lines.extend(drain_line(r.drain, Instant::now()));
     // docs/config.md, "Neighbors": why the session does not come up.
     if let Some((error, ago)) = &r.last_error {
@@ -2948,6 +2991,7 @@ mod tests {
             local_addr: None,
             ttl: None,
             min_ttl: None,
+            auth: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
             session: Some(session.clone()),
@@ -3157,6 +3201,7 @@ mod tests {
             local_addr: None,
             ttl: None,
             min_ttl: None,
+            auth: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
             session: Some(bgpfc_fsm::Session {
@@ -3291,6 +3336,52 @@ mod tests {
     /// docs/config.md, "Neighbors": the address the session runs from, its
     /// TTL, and why it does not come up.
     #[test]
+    fn neighbor_detail_shows_how_the_session_is_signed() {
+        let json = |auth: Option<&AuthReport>| {
+            let mut j = Json::new();
+            j.begin_object();
+            write_auth(&mut j, auth);
+            j.end_object();
+            j.finish()
+        };
+        assert_eq!(auth_line(None), None);
+        assert_eq!(json(None), r#"{"authentication":null}"#);
+        let md5 = AuthReport {
+            chain: None,
+            state: None,
+        };
+        assert_eq!(auth_line(Some(&md5)).unwrap(), "  authentication tcp-md5");
+        assert_eq!(json(Some(&md5)), r#"{"authentication":{"type":"tcp-md5"}}"#);
+        let mut ao = AuthReport {
+            chain: Some("CORE".to_owned()),
+            state: None,
+        };
+        assert_eq!(
+            auth_line(Some(&ao)).unwrap(),
+            "  authentication tcp-ao CORE"
+        );
+        assert_eq!(
+            json(Some(&ao)),
+            r#"{"authentication":{"type":"tcp-ao","chain":"CORE","send_id":null,"asked_recv_id":null,"segments_good":null,"segments_bad":null}}"#
+        );
+        ao.state = Some(bgpfc_sys::AoState {
+            current: Some(1),
+            next: Some(2),
+            good: 30,
+            bad: 4,
+        });
+        assert_eq!(
+            auth_line(Some(&ao)).unwrap(),
+            "  authentication tcp-ao CORE, send-id 1 in use, recv-id 2 asked for, \
+             segments good 30 bad 4"
+        );
+        assert_eq!(
+            json(Some(&ao)),
+            r#"{"authentication":{"type":"tcp-ao","chain":"CORE","send_id":1,"asked_recv_id":2,"segments_good":30,"segments_bad":4}}"#
+        );
+    }
+
+    #[test]
     fn neighbor_detail_shows_the_local_address_ttl_and_last_error() {
         let mut report = PeerReport {
             addr: "10.255.7.3".parse().unwrap(),
@@ -3300,6 +3391,7 @@ mod tests {
             local_addr: None,
             ttl: None,
             min_ttl: None,
+            auth: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
             session: None,
@@ -3329,7 +3421,7 @@ mod tests {
         );
         assert!(
             r.json.contains(
-                r#""local_address":null,"ttl":null,"min_ttl":null,"route_reflector":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":null,"last_error_seconds_ago":null"#
+                r#""local_address":null,"ttl":null,"min_ttl":null,"route_reflector":null,"authentication":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":null,"last_error_seconds_ago":null"#
             ),
             "{}",
             r.json
@@ -3353,7 +3445,7 @@ mod tests {
         );
         assert!(
             r.json.contains(
-                r#""local_address":"10.255.7.2","ttl":1,"min_ttl":null,"route_reflector":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":"No route to host (os error 113)","last_error_seconds_ago":12"#
+                r#""local_address":"10.255.7.2","ttl":1,"min_ttl":null,"route_reflector":null,"authentication":null,"graceful_shutdown":null,"closes_in_seconds":null,"last_error":"No route to host (os error 113)","last_error_seconds_ago":12"#
             ),
             "{}",
             r.json
@@ -3377,6 +3469,7 @@ mod tests {
             local_addr: None,
             ttl: None,
             min_ttl: None,
+            auth: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
             session: None,
@@ -3422,6 +3515,7 @@ mod tests {
             local_addr: None,
             ttl: None,
             min_ttl: None,
+            auth: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
             session: None,
@@ -3868,6 +3962,7 @@ mod tests {
             reflector: None,
             ttl: None,
             min_ttl: None,
+            auth: None,
             drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
@@ -4015,6 +4110,7 @@ mod tests {
             restart_limit_reached: false,
             ttl: None,
             min_ttl: None,
+            auth: None,
             drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
@@ -4111,6 +4207,7 @@ mod tests {
             reflector: None,
             ttl: None,
             min_ttl: None,
+            auth: None,
             drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
@@ -4176,6 +4273,7 @@ mod tests {
             reflector: None,
             ttl: None,
             min_ttl: None,
+            auth: None,
             drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
@@ -4524,6 +4622,7 @@ mod tests {
             local_addr: None,
             ttl: None,
             min_ttl: None,
+            auth: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
             session: None,

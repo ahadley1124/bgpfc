@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 mod args;
+mod auth;
 mod control;
 mod coordinator;
 mod drain;
@@ -243,6 +244,17 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
     // Refuses `mode sidecar` as root without `--user` (m14 design §4.2).
     privileges::check(&config, opts.user.as_deref());
 
+    // Before anything is opened, and while still privileged: a session that
+    // should be signed never runs unsigned (docs/config.md, "Signed
+    // sessions").
+    let auths = match auth::load(&config) {
+        Ok(a) => a,
+        Err(e) => {
+            bgpfc_log::error!("cannot start", error = e);
+            std::process::exit(1);
+        }
+    };
+
     // The netlink socket and the listeners are opened while still
     // privileged (README, "Option B"); the FIB thread flushes stale
     // routes right away.
@@ -253,9 +265,10 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
     let table: PeerTable = Arc::new(RwLock::new(HashMap::new()));
     let mut peers = Vec::new();
     for n in &config.neighbors {
-        peers.push(prepare_peer(&config, n, &rib_tx, &table, &restart));
+        let auth = auths.get(&n.addr);
+        peers.push(prepare_peer(&config, n, auth, &rib_tx, &table, &restart));
     }
-    let listeners = open_listeners(&config, &table);
+    let listeners = open_listeners(&config, &table, &auths);
     let (coord_tx, coord_rx) = sync_channel::<CoordMsg>(16);
     start_control(
         &config,
@@ -316,6 +329,7 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
         drains: Drains::new(&config),
         config,
         table,
+        auths,
         listeners,
         rib_tx,
         fib_tx,
@@ -466,11 +480,12 @@ fn forward_signals(mut signals: bgpfc_sys::Signals, tx: SyncSender<CoordMsg>) {
 fn prepare_peer(
     config: &bgpfc_config::Config,
     n: &bgpfc_config::ast::Neighbor,
+    auth: Option<&auth::PeerAuth>,
     rib_tx: &SyncSender<RibMsg>,
     table: &PeerTable,
     restart: &Arc<RestartState>,
 ) -> peer::Peer {
-    let cfg = wiring::peer_config(config, n);
+    let cfg = wiring::peer_config(config, n, auth);
     bgpfc_log::info!(
         "neighbor configured",
         peer = cfg.addr,
@@ -490,10 +505,14 @@ fn prepare_peer(
 }
 
 /// Open a listener on each `listen` address, or end bgpfcd.
-fn open_listeners(config: &bgpfc_config::Config, table: &PeerTable) -> Vec<coordinator::Listener> {
+fn open_listeners(
+    config: &bgpfc_config::Config,
+    table: &PeerTable,
+    auths: &auth::Auths,
+) -> Vec<coordinator::Listener> {
     let mut listeners = Vec::new();
     for addr in &config.listen {
-        match coordinator::listen(*addr, Arc::clone(table)) {
+        match coordinator::listen(*addr, Arc::clone(table), auths) {
             Ok(listener) => listeners.push(listener),
             Err(e) => {
                 bgpfc_log::error!("cannot listen", address = addr, error = e);
@@ -516,6 +535,27 @@ fn secure_listeners(config: &bgpfc_config::Config, listeners: &[coordinator::Lis
     }
 }
 
+/// What a reload answers: how many neighbors each kind of change was for,
+/// and `notes`.
+fn summary(diff: &ConfigDiff, notes: &[String]) -> String {
+    format!(
+        "added {} removed {} reset {} policy {} interval {} limit {} paths {} unchanged {}{}",
+        diff.added.len(),
+        diff.removed.len(),
+        diff.reset.len(),
+        diff.policy_changed.len(),
+        diff.interval_changed.len(),
+        diff.prefix_limit_changed.len(),
+        diff.add_path_send_changed.len(),
+        diff.unchanged.len(),
+        if notes.is_empty() {
+            String::new()
+        } else {
+            format!("; {}", notes.join("; "))
+        }
+    )
+}
+
 /// The main thread's state: the running configuration and what reload
 /// and shutdown need.
 struct Coordinator<'a> {
@@ -527,6 +567,8 @@ struct Coordinator<'a> {
     table: PeerTable,
     /// The neighbors being drained or shut down.
     drains: Drains,
+    /// The keys the neighbors' sessions are signed with.
+    auths: auth::Auths,
     /// The BGP listeners, opened at startup and kept as they are.
     listeners: Vec<coordinator::Listener>,
     rib_tx: SyncSender<RibMsg>,
@@ -655,7 +697,9 @@ impl Coordinator<'_> {
     fn reload(&mut self) -> Result<String, String> {
         let (new, engine) = load_checked(self.opts)?;
         log_warnings(&new);
-        let diff = ConfigDiff::between(&self.config, &new);
+        let auths = auth::load(&new)?;
+        let mut diff = ConfigDiff::between(&self.config, &new);
+        let rekeyed = self.compare_keys(&auths, &mut diff);
         // What the `rpki` block runs now: `mode disabled` if an earlier
         // reload could not start it, so that this one starts it, from an
         // unchanged file too.
@@ -742,34 +786,70 @@ impl Coordinator<'_> {
         }
         self.reload_rib(&new, engine, &diff);
         secure_listeners(&new, &self.listeners);
+        if !rekeyed.is_empty() {
+            notes.push(format!("tcp-ao keys changed for {}", rekeyed.len()));
+        }
+        self.change_keys(auths, &rekeyed);
         let mut started = Vec::new();
         for addr in diff.added.iter().chain(&diff.reset) {
             if let Some(n) = new.neighbor(*addr) {
-                let peer = prepare_peer(&new, n, &self.rib_tx, &self.table, &self.restart);
+                let auth = self.auths.get(addr);
+                let peer = prepare_peer(&new, n, auth, &self.rib_tx, &self.table, &self.restart);
                 started.push(peer.drained(self.drains.state(*addr)));
             }
         }
         for p in started {
             p.start();
         }
-        let summary = format!(
-            "added {} removed {} reset {} policy {} interval {} limit {} paths {} unchanged {}{}",
-            diff.added.len(),
-            diff.removed.len(),
-            diff.reset.len(),
-            diff.policy_changed.len(),
-            diff.interval_changed.len(),
-            diff.prefix_limit_changed.len(),
-            diff.add_path_send_changed.len(),
-            diff.unchanged.len(),
-            if notes.is_empty() {
-                String::new()
-            } else {
-                format!("; {}", notes.join("; "))
-            }
-        );
         self.config = new;
-        Ok(summary)
+        Ok(summary(&diff, &notes))
+    }
+
+    /// The neighbors whose sessions go on with other keys (RFC 5925 §4), and
+    /// those whose sessions cannot, put with the ones `diff` resets. What
+    /// counts is the keys, whichever files hold them: a reload brings a
+    /// file's new content too.
+    fn compare_keys(&self, new: &auth::Auths, diff: &mut ConfigDiff) -> Vec<IpAddr> {
+        let mut rekeyed = Vec::new();
+        for n in &self.config.neighbors {
+            let addr = n.addr;
+            if diff.removed.contains(&addr) || diff.reset.contains(&addr) {
+                continue;
+            }
+            match auth::change(self.auths.get(&addr), new.get(&addr)) {
+                auth::Change::None => {}
+                auth::Change::Keys => rekeyed.push(addr),
+                auth::Change::Reset => diff.reset_too(addr),
+            }
+        }
+        rekeyed
+    }
+
+    /// Sign with the keys of `new` from now on: the listeners, before a new
+    /// session starts, and the running sessions of the neighbors in
+    /// `rekeyed`.
+    fn change_keys(&mut self, new: auth::Auths, rekeyed: &[IpAddr]) {
+        let old = std::mem::replace(&mut self.auths, new);
+        let gone = old.keys().filter(|a| !self.auths.contains_key(a));
+        for addr in gone.chain(self.auths.keys()) {
+            let (old, new) = (old.get(addr), self.auths.get(addr));
+            if old == new {
+                continue;
+            }
+            for listener in &self.listeners {
+                if let Err(e) = listener.authenticate(*addr, old, new) {
+                    bgpfc_log::error!("cannot change the listener's keys", peer = addr, error = e);
+                }
+            }
+        }
+        let Ok(mut table) = self.table.write() else {
+            return;
+        };
+        for addr in rekeyed {
+            if let (Some(handle), Some(auth)) = (table.get_mut(addr), self.auths.get(addr)) {
+                handle.rekey(auth.clone());
+            }
+        }
     }
 
     /// What a reload tells the RIB thread, in this order, after the `rpki`

@@ -8,7 +8,8 @@
 //! and refused when the neighbor has a `local-address` and the connection
 //! reached another of ours (`docs/config.md`, "Neighbors"). RFC 5082 §3: a
 //! connection from a neighbor with `ttl-security` is refused when its SYN
-//! came from too far away.
+//! came from too far away. RFC 2385 and RFC 5925: a neighbor's keys are on
+//! the listeners before its SYN arrives.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
@@ -17,6 +18,7 @@ use std::sync::Arc;
 use std::sync::mpsc::TrySendError;
 use std::thread;
 
+use crate::auth::{Auths, PeerAuth};
 use crate::messages::PeerInput;
 use crate::peer::PeerHandle;
 
@@ -43,15 +45,37 @@ impl Listener {
             bgpfc_log::error!("cannot prepare the listener for ttl-security", error = e);
         }
     }
+
+    /// Take connections from `peer` signed as `new` says from now on, or
+    /// unsigned for `None`; `old` is how it was until now.
+    ///
+    /// # Errors
+    /// The kernel's.
+    pub(crate) fn authenticate(
+        &self,
+        peer: IpAddr,
+        old: Option<&PeerAuth>,
+        new: Option<&PeerAuth>,
+    ) -> std::io::Result<()> {
+        bgpfc_sys::set_listener_auth(&self.0, peer, old.map(|a| &a.keys), new.map(|a| &a.keys))
+    }
 }
 
-/// Bind `addr` and serve it on a new thread.
+/// Bind `addr` and serve it on a new thread, with the keys of `auths`.
 ///
 /// # Errors
-/// The bind error, so the daemon can refuse to start.
-pub(crate) fn listen(addr: SocketAddr, peers: PeerTable) -> std::io::Result<Listener> {
+/// The error of binding or of setting a key, so the daemon can refuse to
+/// start.
+pub(crate) fn listen(
+    addr: SocketAddr,
+    peers: PeerTable,
+    auths: &Auths,
+) -> std::io::Result<Listener> {
     let listener = TcpListener::bind(addr)?;
     let handle = Listener(listener.try_clone()?);
+    for (peer, auth) in auths {
+        handle.authenticate(*peer, None, Some(auth))?;
+    }
     bgpfc_log::info!("listening", address = addr);
     thread::Builder::new()
         .name(format!("listen-{addr}"))
@@ -122,6 +146,18 @@ fn admit(stream: &TcpStream, peer: &PeerHandle) -> bool {
                 return false;
             }
         }
+    }
+    // Made in the moment before the listener had the neighbor's keys, or
+    // before a reload changed them, it would run without them.
+    if let Some(auth) = &peer.auth
+        && let Err(e) = bgpfc_sys::set_accepted_auth(stream, &auth.keys)
+    {
+        bgpfc_log::warn!(
+            "cannot sign the connection, closing",
+            peer = peer.addr,
+            error = e
+        );
+        return false;
     }
     if let Some(least) = peer.min_ttl
         && !secured(stream, peer.addr, least)
@@ -250,6 +286,25 @@ mod tests {
         let accepted = incoming(&rx);
         assert_eq!(bgpfc_sys::min_ttl(&accepted).unwrap(), 254);
         assert_eq!(bgpfc_sys::ttl(&accepted).unwrap(), 255);
+    }
+
+    /// A connection the listener took before it had the neighbor's key is
+    /// signed from there on, so an unsigned neighbor gets no further.
+    #[test]
+    fn a_connection_older_than_the_key_is_held_to_it() {
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let auth = crate::auth::tests::md5("k");
+        if bgpfc_sys::check_auth(peer, &auth.keys).is_err() {
+            eprintln!("skipped: this kernel has no TCP MD5");
+            return;
+        }
+        let (addr, rx) = serve("127.0.0.1:0", peer, |h| h.auth = Some(auth));
+        let mut near = TcpStream::connect(addr).unwrap();
+        let mut far = incoming(&rx);
+        std::io::Write::write_all(&mut near, b"x").unwrap();
+        far.set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        assert!(far.read(&mut [0; 1]).is_err(), "dropped");
     }
 
     /// docs/config.md, "Neighbors": with a `local-address`, a connection

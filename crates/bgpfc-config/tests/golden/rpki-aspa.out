@@ -93,6 +93,7 @@ Config {
             ],
         },
     ],
+    ao_chains: [],
     neighbors: [
         Neighbor {
             pos: Pos {
@@ -135,6 +136,7 @@ Config {
             multihop: None,
             ttl_security: None,
             local_address: None,
+            authentication: None,
             add_path_receive: [],
             add_path_send: [],
             graceful_restart: None,
@@ -193,6 +195,7 @@ Config {
             multihop: None,
             ttl_security: None,
             local_address: None,
+            authentication: None,
             add_path_receive: [],
             add_path_send: [],
             graceful_restart: None,

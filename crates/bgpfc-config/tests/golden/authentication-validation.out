@@ -1,0 +1,6 @@
+authentication-validation.conf:5:1: tcp-ao `A` is defined twice
+  tcp-ao A { key 1 { secret-file a; } }
+  ^
+authentication-validation.conf:6:1: neighbor 192.0.2.2 uses undefined tcp-ao `B`
+  neighbor 192.0.2.2 { remote-as 65001; import ANY; export ANY; tcp-ao B; }
+  ^

@@ -105,7 +105,8 @@ kernel's version, its settings, and a crash.
 ### One virtual machine over this host's files
 
 To run the interoperability tests under another kernel, for instance on a
-host without IPv6, `virtme-ng` boots an installed kernel over the host's own
+host without IPv6 or TCP-AO (a test that needs what the kernel lacks says
+"skipped"), `virtme-ng` boots an installed kernel over the host's own
 root file system. It works without hardware virtualization, more slowly:
 
 ```sh

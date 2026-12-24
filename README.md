@@ -84,6 +84,9 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
 - TTL security (GTSM, RFC 5082), per neighbor with `ttl-security`: packets
   from further away than the neighbor are dropped by the kernel. Works with
   FRR's `ttl-security hops` and BIRD's `ttl security`.
+- Signed sessions, per neighbor: TCP MD5 (RFC 2385) with `password-file`,
+  tested with BIRD and FRR, and TCP-AO (RFC 5925) with `tcp-ao`, whose keys
+  change with the session up; it needs Linux 6.7 with `CONFIG_TCP_AO`.
 - Graceful shutdown (RFC 8326): `bgpfcctl graceful-shutdown ADDR` marks the
   routes of a session, both ways, so that traffic moves to other paths while
   it still works, then closes it and keeps it down until told otherwise.

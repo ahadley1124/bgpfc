@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use bgpfc_wire::types::Asn;
 
-use crate::ast::{Config, Match, Neighbor, SendHoldTime, SetAction};
+use crate::ast::{Authentication, Config, Match, Neighbor, SendHoldTime, SetAction};
 use crate::error::{ConfigError, Pos};
 
 /// Every problem found, or nothing.
@@ -68,8 +68,26 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
         }
     }
 
+    let mut chains = HashSet::new();
+    for chain in &cfg.ao_chains {
+        if !chains.insert(&chain.name) {
+            err(
+                chain.pos,
+                format!("tcp-ao `{}` is defined twice", chain.name),
+            );
+        }
+    }
+
     let mut seen = HashSet::new();
     for n in &cfg.neighbors {
+        if let Some(Authentication::Ao { chain }) = &n.authentication
+            && !chains.contains(chain)
+        {
+            err(
+                n.pos,
+                format!("neighbor {} uses undefined tcp-ao `{chain}`", n.addr),
+            );
+        }
         if !seen.insert(n.addr) {
             err(n.pos, format!("neighbor {} is defined twice", n.addr));
         }

@@ -2294,6 +2294,7 @@ mod tests {
             joined: crate::Joined(None),
             config: cfg,
             table: crate::coordinator::PeerTable::default(),
+            auths: crate::auth::Auths::new(),
             listeners: Vec::new(),
             drains: crate::drain::Drains::default(),
             rib_tx,
