@@ -22,7 +22,7 @@ route-leak filters without per-neighbor community schemes.
 | BIRD 3.4 | yes | `local role`, `require roles`, channel `ignore otc`, filter attribute `bgp_otc` |
 | FRR 10.9-dev | yes | `bgpd`: `neighbor X local-role ROLE [strict-mode]` |
 | GoBGP 4.11 | no | no Role capability or OTC code in `pkg/packet/bgp` or `pkg/server`; OTC is passed on as an unknown transitive attribute |
-| bgpfc | out of scope | AGENTS.md §9 ("BGP roles (9234)"); README "Later" |
+| bgpfc | done | `role` and `role-strict` per neighbor (`docs/config.md`); a leaked route is dropped and logged |
 
 ## BIRD
 
@@ -78,10 +78,13 @@ communities and policy.
 
 ## bgpfc
 
-Out of scope: AGENTS.md §9 lists "BGP roles (9234)", README.md lists "BGP
-roles and OTC (RFC 9234)" under "Later", and docs/bgp-rfcs.md marks RFC 9234
-`later`. A received OTC is relayed as an unknown optional transitive
-attribute (`crates/bgpfc-wire/src/attribute.rs`, `PathAttribute::Unknown`).
+`role provider|rs|rs-client|customer|peer;` on an external neighbor sends the
+Role capability and turns on the Only to Customer procedures of RFC 9234 §5;
+`role-strict yes;` refuses a neighbor that sends no role. A route leak is
+neither kept nor advertised, whatever import policy says, and is logged once
+per UPDATE. `show neighbor` prints both roles, `show routes` the `otc` of a
+route. Without a `role`, a received OTC is relayed unchanged
+(`docs/control.md`, "Only to Customer"; `crates/bgpfc-rib/src/otc.rs`).
 
 ## Differences that matter
 
