@@ -22,6 +22,7 @@ use crate::nexthop::Hop;
 use crate::peer::PeerInfo;
 use crate::{FibChange, Output, Rib};
 
+mod add_path;
 mod adj_rib_in;
 mod nexthop;
 mod reimport;
@@ -34,9 +35,8 @@ fn routes(rib: &Rib, family: AddressFamily, prefix: Prefix) -> Vec<(IpAddr, crat
         .get(family)
         .and_then(|t| t.get(prefix))
         .map(|d| {
-            d.routes()
-                .iter()
-                .map(|r| (rib.s.peer(r.peer).info.addr, r.clone()))
+            d.iter()
+                .map(|(r, _)| (rib.s.peer(r.peer).info.addr, r.clone()))
                 .collect()
         })
         .unwrap_or_default()
@@ -120,6 +120,8 @@ fn peer(addr: &str, remote_as: u32, router_id: u32) -> PeerInfo {
         // §9.2.1.1 tests below are about when.
         advertisement_interval: Duration::ZERO,
         prefix_limits: Vec::new(),
+        add_path_receive: Vec::new(),
+        add_path_send: Vec::new(),
     }
 }
 
@@ -135,6 +137,7 @@ fn best_of(routes: &[(&PeerInfo, PathAttrs)]) -> Option<usize> {
             from: Neighbor::of(routes[i].0),
             attrs: &routes[i].1,
             rov: RovState::Disabled,
+            path_id: 0,
         },
         Enforcement::Off,
     )
@@ -152,6 +155,7 @@ fn best_under(
             from: Neighbor::of(routes[i].0),
             attrs: &routes[i].1,
             rov: routes[i].2,
+            path_id: 0,
         },
         enforcement,
     )
@@ -193,6 +197,7 @@ fn decode_sent(messages: &[Vec<u8>], to: &PeerInfo) -> Vec<UpdateMessage> {
         peer: to.kind,
         allow_as_set: false,
         extended_next_hop: to.extended_next_hop.contains(&V4),
+        add_path: bgpfc_wire::update::AddPathFamilies::NONE,
     };
     messages
         .iter()
@@ -440,7 +445,7 @@ fn med_is_compared_only_among_routes_still_under_consideration() {
 fn preferred_by(
     step: Step,
     preferred: bool,
-    (info, a, rov): (&mut PeerInfo, &mut PathAttrs, &mut RovState),
+    (info, a, rov, path_id): (&mut PeerInfo, &mut PathAttrs, &mut RovState, &mut u32),
 ) {
     match step {
         Step::Validation => {
@@ -480,6 +485,7 @@ fn preferred_by(
         Step::InteriorCost => {}
         Step::RouterId => info.router_id = RouterId::new(if preferred { 1 } else { 9 }).unwrap(),
         Step::PeerAddress => info.addr = ip(if preferred { "10.0.0.1" } else { "10.0.0.9" }),
+        Step::PathId => *path_id = if preferred { 1 } else { 9 },
     }
 }
 
@@ -498,23 +504,35 @@ fn each_step_decides_what_the_earlier_ones_leave_tied() {
             let mut info = peer("10.0.0.5", 65_001, 5);
             let mut a = attrs(&[65_001], "10.0.0.5");
             let mut rov = RovState::NotFound;
+            let mut path_id = 5;
             for (j, &s) in ORDER.iter().enumerate() {
                 let preferred = match j.cmp(&k) {
                     std::cmp::Ordering::Less => true,
                     std::cmp::Ordering::Equal => wins,
                     std::cmp::Ordering::Greater => !wins,
                 };
-                preferred_by(s, preferred, (&mut info, &mut a, &mut rov));
+                preferred_by(s, preferred, (&mut info, &mut a, &mut rov, &mut path_id));
             }
-            (info, a, rov)
+            (info, a, rov, path_id)
         };
         let (winner, loser) = (build(true), build(false));
-        assert_ne!(winner.0.addr, loser.0.addr);
-        let w = (&winner.0, winner.1.clone(), winner.2);
-        let l = (&loser.0, loser.1.clone(), loser.2);
-        let e = Enforcement::PreferValid;
-        assert_eq!(best_under(&[w.clone(), l.clone()], e), Some(0), "{step:?}");
-        assert_eq!(best_under(&[l, w], e), Some(1), "{step:?}");
+        // Only the paths of one peer get as far as the last step (RFC
+        // 7911 §3); any other step prefers a route of another peer.
+        assert_eq!(winner.0.addr == loser.0.addr, step == Step::PathId);
+        let first_of = |routes: [&(PeerInfo, PathAttrs, RovState, u32); 2]| {
+            best(
+                routes.len(),
+                |i| Candidate {
+                    from: Neighbor::of(&routes[i].0),
+                    attrs: &routes[i].1,
+                    rov: routes[i].2,
+                    path_id: routes[i].3,
+                },
+                Enforcement::PreferValid,
+            )
+        };
+        assert_eq!(first_of([&winner, &loser]), Some(0), "{step:?}");
+        assert_eq!(first_of([&loser, &winner]), Some(1), "{step:?}");
     }
 }
 
@@ -1627,7 +1645,7 @@ fn attributes_round_trip_through_an_update() {
     let d = announce(&["192.0.2.0/24"], &a);
     let parts: Vec<_> = announced(&d).collect();
     assert_eq!(parts.len(), 1);
-    let (family, next_hop, prefixes) = parts[0];
+    let (family, next_hop, prefixes, _) = parts[0];
     assert_eq!((family, prefixes), (V4, &[p("192.0.2.0/24")][..]));
     let back = PathAttrs::from_update(&d.message, next_hop);
     assert_eq!(

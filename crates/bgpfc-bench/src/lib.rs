@@ -7,6 +7,7 @@
 //! - [`pack`]: UPDATE packing to the negotiated message size, with the
 //!   daemon's own encoder.
 //! - [`scenario`]: the `load`, `churn`, `withdraw-all` and `flap` drivers.
+//! - [`next_hop`]: a next hop the daemon resolves on this host, for tests.
 //! - [`results`] and [`stats`]: what the benchmark harness records.
 //!
 //! Development tooling only; the daemon never links it.
@@ -19,6 +20,7 @@
 
 pub mod cli;
 pub mod mrt;
+pub mod next_hop;
 pub mod pack;
 pub mod results;
 pub mod rng;

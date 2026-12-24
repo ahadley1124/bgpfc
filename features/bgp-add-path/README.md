@@ -22,7 +22,7 @@ oscillation.
 | BIRD 3.4 | yes | channel `add paths rx|tx|on`; TX sends every path the export filter accepts |
 | FRR 10.9-dev | yes | `bgpd`: all paths, best per AS, best N (1-6), receive limit |
 | GoBGP 4.11 | yes | `send-max` N paths and `receive` per neighbor or per family |
-| bgpfc | out of scope | AGENTS.md §9 out-of-scope list ("ADD-PATH") |
+| bgpfc | done | `add-path receive` and `add-path send N` or `all`, per neighbor and family |
 
 ## BIRD
 
@@ -93,16 +93,30 @@ Sources: `gobgp docs/sources/add-paths.md`, `gobgp pkg/server/fsm.go`,
 
 ## bgpfc
 
-`out of scope`: ADD-PATH is on AGENTS.md §9's out-of-scope list and in
-README.md "Later". bgpfcd does not advertise capability 69, so peers never
-send path identifiers to it, and the RIB keeps one route per peer and
-destination.
+`done` (COMPLIANCE.md "RFC 7911"), per neighbor and family, off unless
+configured (docs/config.md, `add-path`). `receive` keeps every path the
+neighbor sends for a prefix, each a candidate of the decision process; the
+kernel gets the one best path. `send` offers the N best paths by the
+decision process, or every path export policy accepts, under identifiers of
+bgpfcd's own; a reload that changes N applies without a session reset.
+`bgpfcctl show routes PREFIX` shows the identifier each path came with.
+Sources: `crates/bgpfc-wire/src/prefix.rs`, `crates/bgpfc-rib/src/addpath.rs`.
+
+```
+neighbor 192.0.2.21 {
+    remote-as 65001;
+    import all;
+    export all;
+    add-path receive ipv4-unicast yes;
+    add-path send ipv4-unicast 4;
+}
+```
 
 ## Differences that matter
 
 - Selection modes: BIRD sends every exported path; FRR offers all, best
   per neighbor AS, or best N up to 6; GoBGP best N with no fixed upper
-  bound in the docs.
+  bound in the docs; bgpfc best N or all.
 - FRR accepts additional paths by default (`disable-addpath-rx` to stop);
-  BIRD and GoBGP need RX configured.
+  BIRD, GoBGP and bgpfc need RX configured.
 - FRR alone implements the Paths-Limit capability.

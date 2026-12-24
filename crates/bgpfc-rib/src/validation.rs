@@ -411,6 +411,7 @@ impl Rib {
                 moves: &mut moves,
                 keys: &mut keys,
                 relinked: false,
+                paths: self.s.path_senders > 0,
             };
             match ranges {
                 None => {
@@ -488,6 +489,7 @@ impl Rib {
                 moves: &mut moves,
                 keys: &mut keys,
                 relinked: false,
+                paths: self.s.path_senders > 0,
             };
             let size = table.v4.len() + table.v6.len();
             let dense = (v4.len() + v6.len()).saturating_mul(DENSE) >= size;
@@ -570,6 +572,9 @@ struct Pass<'a> {
     keys: &'a mut Vec<IpAddr>,
     /// Whether a route of the destination changed next hop, or went.
     relinked: bool,
+    /// Whether some peer is sent several paths of a prefix (RFC 7911 §5):
+    /// a change of any candidate, not only of the best, is news to it.
+    paths: bool,
 }
 
 /// A route whose state moved among valid, invalid and not-found, until
@@ -577,6 +582,8 @@ struct Pass<'a> {
 /// became of it.
 struct Move {
     peer: PeerId,
+    /// The Path Identifier it came with (RFC 7911 §3), zero for none.
+    path: u32,
     addr: IpAddr,
     origin: RouteOrigin,
     from: RovState,
@@ -591,8 +598,21 @@ struct Redone {
     /// It is a candidate with a new state or new attributes, or one that
     /// came or went: the decision process must run.
     changed: bool,
-    /// It moved between the candidates and the held routes.
-    moved: bool,
+    /// How it came out.
+    outcome: Outcome,
+}
+
+/// How a route judged again came out; the order is by how much that is to
+/// its destination, whose outcome is the greatest of its routes'.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Outcome {
+    /// As it was.
+    #[default]
+    Same,
+    /// Different, by its state or its attributes.
+    Altered,
+    /// Different, and moved between the candidates and the held routes.
+    Moved,
 }
 
 impl Pass<'_> {
@@ -604,23 +624,24 @@ impl Pass<'_> {
     fn destination(&mut self, prefix: Prefix, dest: &mut Destination) {
         let old = dest.best().cloned();
         self.keys.clear();
-        self.keys.extend(dest.routes().iter().map(Route::next_hop));
+        self.keys.extend(dest.iter().map(|(r, _)| r.next_hop()));
         self.relinked = false;
         let mut done = Redone::default();
         // The routes no state admits any more.
-        let mut dropped: Vec<PeerId> = Vec::new();
-        for route in dest.routes_mut() {
-            let r = self.route(prefix, route, &mut dropped);
+        let mut dropped: Vec<(PeerId, u32)> = Vec::new();
+        for i in 0..dest.len() {
+            let id = dest.id(i);
+            let r = self.route(prefix, dest.route_mut(i), id, &mut dropped);
             done.restated |= r.restated;
             done.changed |= r.changed;
-            done.moved |= r.moved;
+            done.outcome = done.outcome.max(r.outcome);
         }
-        if done.moved {
+        if done.outcome == Outcome::Moved {
             // Candidates first; a stable sort keeps their order.
-            dest.routes_mut().sort_by_key(|r| r.held.is_some());
+            dest.sort_candidates_first();
         }
-        for peer in dropped {
-            if let Some(i) = dest.position(peer) {
+        for (peer, id) in dropped {
+            if let Some(i) = dest.position(peer, id) {
                 let r = dest.remove(i);
                 self.scratch.released.push(r.attrs);
                 self.scratch.released.extend(r.received);
@@ -650,7 +671,9 @@ impl Pass<'_> {
         // they were: only a destination whose best route is another, or
         // is used otherwise, or goes through a next hop that moved, is
         // noted, so that a pass over a full table does not note every
-        // destination.
+        // destination. Where a peer is sent several paths (RFC 7911 §5),
+        // one that any route came out different of is noted too: that peer
+        // may have been sent the route without its being the best.
         let same = match (&old, new) {
             (None, None) => true,
             (Some(a), Some(b)) => a.same(b) && a.same_state(b),
@@ -662,7 +685,10 @@ impl Pass<'_> {
             }
             _ => false,
         };
-        if (done.changed && (self.rejudge == Rejudge::Restated || !same)) || moved {
+        let noted = self.rejudge == Rejudge::Restated
+            || !same
+            || (self.paths && done.outcome != Outcome::Same);
+        if (done.changed && noted) || moved {
             self.scratch.dirty.push(Dirty {
                 family: self.family,
                 prefix,
@@ -684,11 +710,11 @@ impl Pass<'_> {
     fn list(&mut self, prefix: Prefix, dest: &Destination) {
         for m in self.moves.drain(..) {
             // Not found: no state admits it any more, and it is gone.
-            let Some(i) = dest.position(m.peer) else {
+            let Some(i) = dest.position(m.peer, m.path) else {
                 self.tally.unlisted += 1;
                 continue;
             };
-            let route = match dest.routes()[i].held {
+            let route = match dest.route(i).held {
                 Some(by) => RouteStatus::Held(by),
                 // The candidates come first, the best first of all.
                 None if i == 0 => RouteStatus::Best,
@@ -712,8 +738,15 @@ impl Pass<'_> {
 
     /// Validate `route` to `prefix` again and, if its state changed or
     /// the pass judges it again whatever its state, judge it again;
-    /// `dropped` gets its peer if no state admits it any more.
-    fn route(&mut self, prefix: Prefix, route: &mut Route, dropped: &mut Vec<PeerId>) -> Redone {
+    /// `dropped` gets its peer and its Path Identifier `path` if no state
+    /// admits it any more.
+    fn route(
+        &mut self,
+        prefix: Prefix,
+        route: &mut Route,
+        path: u32,
+        dropped: &mut Vec<(PeerId, u32)>,
+    ) -> Redone {
         if let Rejudge::NextHop(shifts) = self.rejudge {
             return self.follow(route, shifts);
         }
@@ -768,6 +801,7 @@ impl Pass<'_> {
         {
             self.moves.push(Move {
                 peer: route.peer,
+                path,
                 addr: peer.info.addr,
                 origin,
                 from,
@@ -799,25 +833,19 @@ impl Pass<'_> {
             Judged::Dropped => {
                 forget(peer, self.family, was_held);
                 self.tally.dropped += 1;
-                dropped.push(route.peer);
+                dropped.push((route.peer, path));
                 (Arc::clone(&received), None, Some(Held::Policy), true)
             }
         };
         let is_held = held.is_some();
         if !gone && was_held != is_held {
-            let n = peer.adj_in_held.or_default(self.family);
-            if is_held {
-                *n += 1;
-                self.tally.held += 1;
-            } else {
-                *n = n.saturating_sub(1);
-                self.tally.released += 1;
-            }
+            recount_held(peer, self.family, is_held, self.tally);
         }
         let replaced = std::mem::replace(&mut route.attrs, attrs);
         let unchanged = Arc::ptr_eq(&replaced, &route.attrs);
         self.relink(replaced.next_hop_addr(), route.next_hop(), gone);
-        if gone || !unchanged || was != (rov_set, held) {
+        let altered = gone || !unchanged || was != (rov_set, held);
+        if altered {
             self.tally.changed += 1;
         }
         self.scratch.released.push(replaced);
@@ -827,7 +855,13 @@ impl Pass<'_> {
         Redone {
             restated,
             changed: !(was_held && is_held && unchanged),
-            moved: was_held != is_held,
+            outcome: if was_held != is_held {
+                Outcome::Moved
+            } else if altered || restated {
+                Outcome::Altered
+            } else {
+                Outcome::Same
+            },
         }
     }
 }
@@ -863,24 +897,13 @@ impl Pass<'_> {
         // Always found: the Adj-RIBs-In hold routes only of peers that
         // are up.
         if let Some(peer) = self.peers[route.peer.index()].as_mut() {
-            let n = peer.adj_in_held.or_default(self.family);
-            if now_held {
-                *n += 1;
-            } else {
-                *n = n.saturating_sub(1);
-            }
+            recount_held(peer, self.family, now_held, self.tally);
         }
-        if now_held {
-            self.tally.held += 1;
-            route.held = Some(Held::NextHop);
-        } else {
-            self.tally.released += 1;
-            route.held = None;
-        }
+        route.held = now_held.then_some(Held::NextHop);
         Redone {
             restated: false,
             changed: true,
-            moved: true,
+            outcome: Outcome::Moved,
         }
     }
 }
@@ -891,6 +914,18 @@ fn shift(shifts: &[(IpAddr, Shift)], next_hop: IpAddr) -> Option<Shift> {
         .binary_search_by_key(&next_hop, |(a, _)| *a)
         .ok()
         .map(|i| shifts[i].1)
+}
+
+/// Count a route of `peer`'s in `family` that moved: held now, or released.
+fn recount_held(peer: &mut PeerState, family: AddressFamily, held: bool, tally: &mut Tally) {
+    let n = peer.adj_in_held.or_default(family);
+    if held {
+        *n += 1;
+        tally.held += 1;
+    } else {
+        *n = n.saturating_sub(1);
+        tally.released += 1;
+    }
 }
 
 /// A route of `peer`'s in `family`, `held` or not, that import policy

@@ -30,8 +30,8 @@ failure, 2 on a usage error.
 |---|---|
 | `show status` | version, local AS, router ID, neighbor counts, FIB mode, the `rpki` mode with whether validation is off, waiting or active, and the alarms (see [Alarms](#alarms)) |
 | `show neighbors` | one line per configured neighbor: AS, FSM state, time in state, routes received and advertised |
-| `show neighbor ADDR` | the same in detail: the session's `local address` (the connection's, else the configured `local-address`, else `-`), the `ttl` bgpfcd sends the neighbor with (`1` for an external neighbor without `multihop`, the `multihop` value, or `system default`), and until a session comes up the `last error` of a connection, with how long ago it was (a failed connect, or a socket error a connection closed with, such as the `No route to host` of a neighbor TTL 1 does not reach: `docs/config.md`, "Neighbors"); routes received, held and advertised per family next to the family's `maximum-prefix` (received is what the RFC 4271 §6.7 limit counts; held is how many of those are held for their validation state or an unresolvable next hop, see [Validation state](#validation-state) and [Next hops](#next-hops)), the negotiated session (router ID, timers, capabilities, families, and the families whose routes may carry an IPv6 next hop under RFC 8950, from the neighbor and to it), and whether the `restart-limit` left the neighbor Idle (RFC 4486 §4) |
-| `show routes [ipv4\|ipv6] [PREFIX] [held]` | the Loc-RIB of a family; with a prefix, every route the Adj-RIBs-In hold for it: the candidates, the chosen one marked `*`, then the held routes, marked `!`: those held for their validation state followed by `held by enforcement`, `held by startup` or `held by policy`, and those whose next hop does not resolve by `next hop unresolvable` (see [Next hops](#next-hops)); with `held`, only the held routes, of the family or of the prefix. Each route has its origin validation state (`rov`), and after `>` the state import policy set (see [Validation state](#validation-state)) |
+| `show neighbor ADDR` | the same in detail: the session's `local address` (the connection's, else the configured `local-address`, else `-`), the `ttl` bgpfcd sends the neighbor with (`1` for an external neighbor without `multihop`, the `multihop` value, or `system default`), and until a session comes up the `last error` of a connection, with how long ago it was (a failed connect, or a socket error a connection closed with, such as the `No route to host` of a neighbor TTL 1 does not reach: `docs/config.md`, "Neighbors"); routes received, held and advertised per family next to the family's `maximum-prefix` (received is what the RFC 4271 §6.7 limit counts; held is how many of those are held for their validation state or an unresolvable next hop, see [Validation state](#validation-state) and [Next hops](#next-hops)), the negotiated session (router ID, timers, capabilities, families, and the families whose routes may carry an IPv6 next hop under RFC 8950, from the neighbor and to it, and the ADD-PATH families of RFC 7911 negotiated: those the neighbor sends several paths for, and those we send it several for, with how many paths of a prefix each gets), and whether the `restart-limit` left the neighbor Idle (RFC 4486 §4) |
+| `show routes [ipv4\|ipv6] [PREFIX] [held]` | the Loc-RIB of a family; with a prefix, every route the Adj-RIBs-In hold for it: the candidates, the chosen one marked `*`, then the held routes, marked `!`: those held for their validation state followed by `held by enforcement`, `held by startup` or `held by policy`, and those whose next hop does not resolve by `next hop unresolvable` (see [Next hops](#next-hops)); with `held`, only the held routes, of the family or of the prefix. Each route has its origin validation state (`rov`), and after `>` the state import policy set (see [Validation state](#validation-state)). `id N` after the neighbor is the Path Identifier it sent the route under (RFC 7911 §3), which tells apart the several paths one neighbor has to a prefix |
 | `show fib` | FIB mode and every desired route, with its gateway (followed by `onlink` for a gateway on the interface's link that no route covers) and the index of its interface (`oif`, `-` when unknown), `installed` when the FIB has it through that gateway and interface or `pending`, and every installed route not desired as `stale`, in prefix order |
 | `show nexthops` | every next hop the routes use, whether it resolves in the kernel's routing table, the gateway and interface the routes through it are installed with, the kernel route it resolves through, and how many routes use it; then how many routes the copy of the kernel's table holds (see [Next hops](#next-hops)) |
 | `show rpki` | the `rpki` mode and enforcement, whether validation is off, waiting for its first data or active, Routinator's state with `mode sidecar`, the cache list with the cache in use, and where the RTR client stands with it (see [RPKI](#rpki)) |
@@ -106,10 +106,12 @@ Example objects:
   "session":{"router_id":"198.51.100.1","hold_time":90,"keepalive_time":30,
              "four_octet_as":true,"extended_messages":false,"route_refresh":true,
              "families":["ipv4-unicast","ipv6-unicast"],
-             "extended_next_hop":{"receive":["ipv4-unicast"],"send":[]}}}]
+             "extended_next_hop":{"receive":["ipv4-unicast"],"send":[]},
+             "add_path":{"receive":["ipv4-unicast"],
+                         "send":[{"family":"ipv4-unicast","paths":"all"}]}}}]
 
 [{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","local_pref":100,"med":null,
-  "peer":"198.51.100.1","best":true,"rov":"valid","rov_set":null,"held":null,"as_path":[64511],
+  "peer":"198.51.100.1","path_id":7,"best":true,"rov":"valid","rov_set":null,"held":null,"as_path":[64511],
   "communities":[],"large_communities":[]},
  {"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","local_pref":null,"med":null,
   "peer":"198.51.100.2","best":false,"rov":"invalid","rov_set":null,"held":"enforcement",
@@ -147,6 +149,29 @@ Example objects:
  "seconds_ago":12,"family":"ipv4-unicast","prefix":"192.0.2.0/24","peer":"198.51.100.1",
  "origin":65001,"from":"valid","to":"invalid","route":"held","held_by":"enforcement"}]}
 ```
+
+## Path identifiers
+
+With ADD-PATH (RFC 7911, `add-path` in `docs/config.md`) a neighbor can
+have several routes to one prefix. Each route that came with a Path
+Identifier shows it: `show routes PREFIX` ends the line in `id N`, and
+`GET /v1/routes` has a `path_id` member, a number that is absent for a
+route from a neighbor, or of a family, without ADD-PATH. Zero is an
+identifier like any other (RFC 7911 §3), so `"path_id":0` and `id 0`
+name a path. The identifier is the neighbor's own: it is what the
+neighbor numbered its path with, and means nothing to another neighbor.
+The routes bgpfcd sends are numbered by bgpfcd (RFC 7911 §5); they are
+not listed here, which shows the Loc-RIB and its candidates. Without a
+prefix, `show routes` lists the best route of each prefix, with the
+identifier of that path.
+
+`show neighbor` and `GET /v1/neighbors/{addr}` have the ADD-PATH families
+the session negotiated. In the text, `add-path receive FAMILIES send
+FAMILY=PATHS ...` where `PATHS` is `all` or a number; in JSON,
+`add_path.receive`, a list of families, and `add_path.send`, a list of
+`{"family": ..., "paths": "all" | N}`. A session without ADD-PATH has no
+such line, and empty lists. The `advertised` counts of a neighbor that is
+sent several paths count paths, not prefixes.
 
 ## Validation state
 

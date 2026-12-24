@@ -694,10 +694,9 @@ impl NextHops {
     /// had, one per route, and `dest` has the routes now. A destination is
     /// a next hop's while one of its routes has it.
     pub(crate) fn remark(&mut self, prefix: Prefix, before: &[IpAddr], dest: &Destination) {
-        let routes = dest.routes();
-        for (i, r) in routes.iter().enumerate() {
+        for (i, (r, _)) in dest.iter().enumerate() {
             let k = r.next_hop();
-            if !routes[..i].iter().any(|o| o.next_hop() == k) && !before.contains(&k) {
+            if !dest.iter().take(i).any(|(o, _)| o.next_hop() == k) && !before.contains(&k) {
                 self.mark(k, prefix, true);
             }
         }

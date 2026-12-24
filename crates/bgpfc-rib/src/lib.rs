@@ -21,6 +21,10 @@
 //! only for those they did not, see [`Rib::reimport`]); RFC 8950 §3–§5 (IPv4 routes with an IPv6
 //! next hop, see [`export`]); RFC 4271 §6.7 (a per-family prefix limit
 //! that ends the session, see [`Output::PrefixLimitExceeded`]);
+//! RFC 7911 §2, §3, §5 (the Adj-RIB-In keeps each path a peer sends under
+//! its Path Identifier and every one takes part in the decision process;
+//! a peer that takes several paths is sent the `n` best or all of them,
+//! each with an identifier of ours, see the private `addpath` module);
 //! RFC 6811 §2 (every route received gets its validation state from a
 //! lookup, kept as a property of the route; the state never keeps a
 //! route out of the Adj-RIB-In: one import policy rejects for its state
@@ -48,6 +52,7 @@
 //! size and how much its attributes repeat (`docs/PROFILING.md`).
 #![forbid(unsafe_code)]
 
+mod addpath;
 pub mod attrs;
 pub mod decision;
 pub mod export;
@@ -72,20 +77,22 @@ use std::time::{Duration, Instant};
 use bgpfc_rpki::{NullSource, ValidationSource};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
-use bgpfc_wire::types::{AddressFamily, Asn};
+use bgpfc_wire::types::{AddressFamily, Asn, PathId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind};
 
 pub use attrs::{Interner, PathAttrs};
 pub use bgpfc_rpki::{AspaState, Enforcement, RouteOrigin, RovState, Startup};
 pub use decision::{Candidate, Neighbor};
 pub use export::{Batch, Source};
-pub use peer::PeerInfo;
+pub use peer::{PathLimit, PeerInfo};
 pub use reimport::Reimport;
 pub use validation::{Rejudged, Revalidation, RouteStatus, StartupChange, Transition};
 
+use addpath::{Sent, Sync};
 use nexthop::{Hop, KernelChange, KernelUpdate, NextHopReport, NextHops, NextHopsChanged, Shift};
 use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
-use store::{Destination, FamilyMap, PeerId, Route, Table};
+
+use store::{Destination, FamilyMap, Member, PeerId, Route, Table};
 
 /// What a policy decided about a route.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -376,6 +383,9 @@ pub struct RouteRef<'a> {
     /// Why the Adj-RIB-In holds it while it is no candidate, if it is not
     /// one: for its validation state, or for its next hop.
     pub held: Option<Held>,
+    /// The Path Identifier its peer sent it with (RFC 7911 §3): `Some` for
+    /// a route of a family the peer sends with them, zero included.
+    pub path_id: Option<PathId>,
 }
 
 impl RouteRef<'_> {
@@ -417,6 +427,9 @@ struct PeerState {
     /// again (RFC 2918). [`Rib::reimport`] asks for a family and forgets
     /// it; a route the policy then drops again notes it again.
     filtered: Vec<AddressFamily>,
+    /// What the peer has been sent of each prefix, for the families it is
+    /// sent several paths of (RFC 7911 §5); empty for any other.
+    sent: FamilyMap<Sent>,
     /// The session is going down: its routes are being removed, and it is
     /// sent nothing more.
     leaving: bool,
@@ -477,6 +490,10 @@ struct Sessions {
     peers: Vec<Option<PeerState>>,
     /// The slot of each peer that is up.
     by_addr: HashMap<IpAddr, PeerId>,
+    /// How many peers that are up are sent several paths of some family
+    /// (RFC 7911 §5), so that a change to a destination looks for them
+    /// only if there are any.
+    path_senders: usize,
     /// Pending wake-ups, earliest first. Each `Pacing` knows the one live
     /// entry per destination; an entry an earlier one replaced stays
     /// until due and is then ignored, and those of a peer that went down
@@ -670,6 +687,7 @@ impl Rib {
                 },
                 peers: Vec::new(),
                 by_addr: HashMap::new(),
+                path_senders: 0,
                 deadlines: BinaryHeap::new(),
                 sweeps: BinaryHeap::new(),
                 clock: None,
@@ -734,6 +752,7 @@ impl Rib {
             adj_in_held: FamilyMap::default(),
             pacing: FamilyMap::default(),
             filtered: Vec::new(),
+            sent: FamilyMap::default(),
             leaving: false,
         });
         for family in families {
@@ -855,6 +874,25 @@ impl Rib {
         }
         let now = self.s.tick(now);
         let mut batch = Batch::default();
+        if self.s.peer(id).info.path_limit(family).is_some() {
+            // RFC 7911 §5 with RFC 2918 §4: every path again, under the
+            // identifiers it has, and those it should not have withdrawn.
+            let held = self
+                .s
+                .peer_mut(id)
+                .pacing
+                .or_default(family)
+                .readvertise(now);
+            debug_assert!(held.iter().all(|(_, h)| h.has.is_none()));
+            if let Some(table) = self.tables.get(family) {
+                for (prefix, dest) in table.iter() {
+                    self.s
+                        .sync_paths(id, family, prefix, Some(dest), Sync::Full, &mut batch);
+                }
+            }
+            self.s.send(id, family, batch, out);
+            return;
+        }
         let held = self
             .s
             .peer_mut(id)
@@ -905,6 +943,12 @@ impl Rib {
         }
         self.s.tick(now);
         let mut batch = Batch::default();
+        if self.s.peer(id).info.path_limit(family).is_some() {
+            // What the peer has been sent is kept, so the new policies are
+            // compared with that, not with the old policies.
+            self.resync_paths(id, family, out);
+            return;
+        }
         if let Some(table) = self.tables.get(family) {
             for (prefix, dest) in table.iter() {
                 let before = self.s.exported(Some(old), family, prefix, dest.best(), id);
@@ -913,6 +957,50 @@ impl Rib {
             }
         }
         self.s.send(id, family, batch, out);
+    }
+
+    /// Bring the paths peer `id` has of `family` up to date with the
+    /// Loc-RIB, every destination, paced like any other change (RFC 7911
+    /// §5, RFC 4271 §9.2.1.1).
+    fn resync_paths(&mut self, id: PeerId, family: AddressFamily, out: &mut impl Sink) {
+        let mut batch = Batch::default();
+        if let Some(table) = self.tables.get(family) {
+            for (prefix, dest) in table.iter() {
+                self.s
+                    .sync_paths(id, family, prefix, Some(dest), Sync::Change, &mut batch);
+            }
+        }
+        self.s.send(id, family, batch, out);
+    }
+
+    /// Change how many paths of a prefix peer `addr` is sent, per family
+    /// (RFC 7911 §5), as a reload does: what the change adds is announced
+    /// and what it takes away withdrawn. Only the number can change on a
+    /// running session; the families were negotiated in the OPEN, so a
+    /// family not sent paths of already is left alone.
+    pub fn set_add_path_limits(
+        &mut self,
+        addr: IpAddr,
+        limits: &[(AddressFamily, PathLimit)],
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
+        let Some(id) = self.s.id(addr) else {
+            return;
+        };
+        let mut changed = Vec::new();
+        for (family, current) in &mut self.s.peer_mut(id).info.add_path_send {
+            if let Some((_, new)) = limits.iter().find(|(f, _)| f == family)
+                && new != current
+            {
+                *current = *new;
+                changed.push(*family);
+            }
+        }
+        self.s.tick(now);
+        for family in changed {
+            self.resync_paths(id, family, out);
+        }
     }
 
     /// Change the `MinRouteAdvertisementIntervalTimer` of peer `addr`
@@ -1010,10 +1098,18 @@ impl Rib {
                 continue;
             }
             let mut batch = Batch::default();
+            let paths = self.s.peer(id).info.path_limit(family).is_some();
             for d in group {
                 let Some(held) = self.s.wake(id, family, d.prefix, d.at) else {
                     continue;
                 };
+                if paths {
+                    // RFC 7911 §5: the paths the destination has now.
+                    let dest = self.tables.get(family).and_then(|t| t.get(d.prefix));
+                    self.s
+                        .sync_paths(id, family, d.prefix, dest, Sync::Release, &mut batch);
+                    continue;
+                }
                 let best = self
                     .tables
                     .get(family)
@@ -1060,7 +1156,13 @@ impl Rib {
             for o in scratch.ignored.drain(..) {
                 out.put(o);
             }
-            merge_repeats(&mut scratch.dirty, scratch.withdrawn, &mut scratch.order);
+            if update.message.path_ids.is_some() {
+                // RFC 7911 §3: several paths of one prefix may be in one
+                // UPDATE, and so a destination may change more than twice.
+                merge_all(&mut scratch.dirty, &mut scratch.order);
+            } else {
+                merge_repeats(&mut scratch.dirty, scratch.withdrawn, &mut scratch.order);
+            }
             self.finish(&mut scratch, now, out);
         }
         self.scratch = scratch;
@@ -1104,22 +1206,36 @@ impl Rib {
         // by RFC 4760 §7.
         let unused =
             |family: AddressFamily| state.disabled.contains(&family) || !info.receives(family);
-        for (family, prefix) in update.withdrawals() {
+        // RFC 7911 §5: a withdrawal names a path by its prefix and
+        // identifier (zero where the family has none); "If a BGP speaker
+        // receives a message to withdraw a prefix with a Path Identifier
+        // not seen before, it SHOULD silently ignore it", which finding no
+        // such route does.
+        for (family, prefix, path) in update.withdrawn_paths() {
             #[cfg(feature = "profiling")]
             let _span = bgpfc_prof::Timer::start(&bgpfc_prof::metrics::RIB_REMOVE);
             if unused(family) {
                 continue;
             }
             if let Some(table) = self.tables.get_mut(family) {
-                withdraw(decide, nexthops, table, family, prefix, id, scratch);
+                withdraw(
+                    decide,
+                    nexthops,
+                    table,
+                    family,
+                    prefix,
+                    (id, path.0),
+                    scratch,
+                );
             }
         }
         scratch.withdrawn = scratch.dirty.len();
         let mut exceeded = None;
-        'parts: for (family, next_hop, prefixes) in attrs::announced(update) {
+        'parts: for (family, next_hop, prefixes, path_ids) in attrs::announced(update) {
             if unused(family) {
                 continue;
             }
+            let paths = (prefixes, path_ids);
             // RFC 4271 §6.3 a): a next hop that is the receiving speaker's
             // own address is semantically incorrect, and RFC 4760 §3 holds
             // MP_REACH_NLRI next hops to the same rule. "The error SHOULD
@@ -1131,7 +1247,7 @@ impl Rib {
             // (RFC 7606 §6 on discarding UPDATEs).
             if info.is_own_address(&next_hop) {
                 let table = self.tables.get_mut(family);
-                withdraw_each(decide, nexthops, table, family, prefixes, id, scratch);
+                withdraw_each(decide, nexthops, table, family, paths, id, scratch);
                 scratch.ignored.push(Output::InvalidNextHop {
                     peer: info.addr,
                     family,
@@ -1153,7 +1269,7 @@ impl Rib {
                 || attrs.as_path.first_asn() == Some(info.remote_as);
             if attrs.as_path.contains(cx.local_as) || !leftmost_ok {
                 let table = self.tables.get_mut(family);
-                withdraw_each(decide, nexthops, table, family, prefixes, id, scratch);
+                withdraw_each(decide, nexthops, table, family, paths, id, scratch);
                 scratch.released.push(attrs);
                 continue;
             }
@@ -1167,34 +1283,24 @@ impl Rib {
             // seem to come from AS_TRANS. Every route of this part of the
             // UPDATE has the same path, and so the same origin.
             let origin = RouteOrigin::from_as_path(&attrs.as_path, cx.local_as);
-            let aspa = cx.validation.aspa(&attrs.as_path);
+            let part = Part {
+                family,
+                peer: id,
+                aspa: cx.validation.aspa(&attrs.as_path),
+                origin,
+                attrs: &attrs,
+            };
             let limit = info.prefix_limit(family);
-            for &prefix in prefixes {
-                #[cfg(feature = "profiling")]
-                let _span = bgpfc_prof::Timer::start(&bgpfc_prof::metrics::RIB_INSERT);
-                let rov = cx.validation.rov(prefix, origin);
-                let judged = judge(
-                    &*cx.policies,
-                    (cx.enforcement, cx.startup),
-                    (&mut cx.interner, &mut *nexthops),
+            for (k, &prefix) in prefixes.iter().enumerate() {
+                receive(
+                    cx,
+                    (decide, &mut *nexthops),
+                    &mut self.tables,
                     info,
-                    (family, prefix),
-                    &attrs,
-                    rov,
+                    &part,
+                    (prefix, path_at(path_ids, k)),
+                    scratch,
                 );
-                if let Some(route) = judged.into_route(&attrs, id, rov, aspa) {
-                    let table = self.tables.or_default(family);
-                    announce(decide, nexthops, table, family, prefix, route, scratch);
-                } else {
-                    // Not kept, and one the peer sent before for the prefix
-                    // goes too: the new announcement replaced it. Noted, so
-                    // that a later import policy that may take it asks the
-                    // peer for it (RFC 2918, `Rib::reimport`).
-                    scratch.note_filtered(family);
-                    if let Some(table) = self.tables.get_mut(family) {
-                        withdraw(decide, nexthops, table, family, prefix, id, scratch);
-                    }
-                }
                 // RFC 4271 §6.7: "the number of address prefixes received
                 // from the neighbor exceeds the locally-configured, upper
                 // bound". Counted are the routes the Adj-RIB-In holds after
@@ -1255,11 +1361,18 @@ impl Rib {
         self.s.tick(now);
         for d in &scratch.dirty {
             if !d.merged {
+                // The destination as it is now, for the peers sent several
+                // paths of it; nothing to look up if there are none.
+                let dest = if self.s.path_senders > 0 {
+                    self.tables.get(d.family).and_then(|t| t.get(d.prefix))
+                } else {
+                    None
+                };
                 self.s.changed(
                     d.family,
                     d.prefix,
-                    d.old.as_ref(),
-                    d.new.as_ref(),
+                    (d.old.as_ref(), d.new.as_ref()),
+                    dest,
                     &mut scratch.batches,
                     out,
                 );
@@ -1290,7 +1403,7 @@ impl Rib {
             .get(family)
             .into_iter()
             .flat_map(move |t| t.after(from))
-            .filter_map(|(p, d)| d.best().map(|r| (p, self.s.route_ref(r))))
+            .filter_map(move |(p, d)| d.best().map(|r| (p, self.s.route_ref(family, r, d.id(0)))))
     }
 
     /// The candidate routes to `prefix`, the best first: those import
@@ -1299,12 +1412,12 @@ impl Rib {
     /// ([`Held`]) are not among them.
     #[must_use]
     pub fn candidates(&self, family: AddressFamily, prefix: Prefix) -> Vec<RouteRef<'_>> {
-        self.tables
-            .get(family)
-            .and_then(|t| t.get(prefix))
-            .map_or(&[][..], |d| &d.routes()[..d.candidates()])
-            .iter()
-            .map(|r| self.s.route_ref(r))
+        let Some(dest) = self.tables.get(family).and_then(|t| t.get(prefix)) else {
+            return Vec::new();
+        };
+        dest.iter()
+            .take(dest.candidates())
+            .map(|(r, id)| self.s.route_ref(family, r, id))
             .collect()
     }
 
@@ -1316,9 +1429,9 @@ impl Rib {
         self.tables
             .get(family)
             .and_then(|t| t.get(prefix))
-            .map_or(&[][..], Destination::routes)
-            .iter()
-            .map(|r| self.s.route_ref(r))
+            .into_iter()
+            .flat_map(Destination::iter)
+            .map(|(r, id)| self.s.route_ref(family, r, id))
             .collect()
     }
 
@@ -1340,9 +1453,9 @@ impl Rib {
             .into_iter()
             .flat_map(move |t| t.after(from))
             .flat_map(move |(p, d)| {
-                d.routes()[d.candidates()..]
-                    .iter()
-                    .map(move |r| (p, self.s.route_ref(r)))
+                d.iter()
+                    .skip(d.candidates())
+                    .map(move |(r, id)| (p, self.s.route_ref(family, r, id)))
             })
     }
 
@@ -1504,7 +1617,7 @@ impl Rib {
         let mut want: HashMap<IpAddr, nexthop::Uses> = HashMap::new();
         for (_, table) in self.tables.iter() {
             for (prefix, dest) in table.iter() {
-                for r in dest.routes() {
+                for (r, _) in dest.iter() {
                     let key = r.next_hop();
                     let uses = want.entry(key).or_default();
                     uses.0 += 1;
@@ -1538,6 +1651,16 @@ impl Rib {
         let Some(id) = self.s.id(addr) else {
             return Vec::new().into_iter();
         };
+        if self.s.peer(id).info.path_limit(family).is_some() {
+            // RFC 7911 §5: every path it has been sent, a prefix more than
+            // once if it has several.
+            let paths = self.sent_paths(addr, family);
+            return paths
+                .into_iter()
+                .map(|(prefix, _, attrs)| (prefix, attrs))
+                .collect::<Vec<_>>()
+                .into_iter();
+        }
         let pacing = self.s.peer(id).pacing.get(family);
         let mut out = Vec::new();
         if let Some(table) = self.tables.get(family) {
@@ -1561,6 +1684,35 @@ impl Rib {
             out.sort_by_key(|(p, _)| *p);
         }
         out.into_iter()
+    }
+
+    /// The paths peer `addr` has been sent of `family`, in prefix order,
+    /// each with the Path Identifier it was sent with (RFC 7911 §5) and
+    /// the attributes as the export policy left them, before the session
+    /// rewrite (RFC 4271 §5.1). Empty unless the peer is sent several
+    /// paths of the family: what any other peer has is [`Rib::adj_rib_out`].
+    #[must_use]
+    pub fn sent_paths(
+        &self,
+        addr: IpAddr,
+        family: AddressFamily,
+    ) -> Vec<(Prefix, PathId, Arc<PathAttrs>)> {
+        let Some(id) = self.s.id(addr) else {
+            return Vec::new();
+        };
+        let Some(sent) = self.s.peer(id).sent.get(family) else {
+            return Vec::new();
+        };
+        let mut out: Vec<_> = sent
+            .iter()
+            .flat_map(|(prefix, paths)| {
+                paths
+                    .iter()
+                    .map(move |p| (prefix, PathId(p.tx), Arc::clone(&p.attrs)))
+            })
+            .collect();
+        out.sort_by_key(|(prefix, id, _)| (*prefix, *id));
+        out
     }
 
     /// Route counts for `addr`.
@@ -1640,6 +1792,7 @@ impl Sessions {
             self.by_addr.insert(state.info.addr, id);
             id
         };
+        self.path_senders += usize::from(!state.info.add_path_send.is_empty());
         self.peers[id.index()] = Some(state);
     }
 
@@ -1650,6 +1803,15 @@ impl Sessions {
             return;
         };
         if let Some(state) = self.peers[id.index()].take() {
+            self.path_senders -= usize::from(!state.info.add_path_send.is_empty());
+            // The attribute sets of the paths it was sent.
+            for sent in state.sent.into_values() {
+                for (_, paths) in sent.into_entries() {
+                    for p in paths.into_vec() {
+                        self.cx.interner.release(p.attrs);
+                    }
+                }
+            }
             for pacing in state.pacing.into_values() {
                 for h in pacing.into_held() {
                     if let Some(has) = h.has {
@@ -1714,19 +1876,24 @@ impl Sessions {
         )
     }
 
-    fn route_ref<'a>(&self, r: &'a Route) -> RouteRef<'a> {
+    /// A route of `family` as the control plane sees it, which has the Path
+    /// Identifier `id` it came with if its peer sends them (RFC 7911 §3).
+    fn route_ref<'a>(&self, family: AddressFamily, r: &'a Route, id: u32) -> RouteRef<'a> {
+        let peer = self.peer(r.peer);
         RouteRef {
-            peer: self.peer(r.peer).neighbor.addr,
+            peer: peer.neighbor.addr,
             attrs: &r.attrs,
             rov: r.rov,
             rov_set: r.rov_set,
             aspa: r.aspa,
             held: r.held,
+            path_id: peer.info.receives_paths(family).then_some(PathId(id)),
         }
     }
 
-    /// Remove `id`'s route from `dest`, if it has one, and settle the
-    /// destination. Whether it still has routes.
+    /// Remove `id`'s routes from `dest`, if it has any, and settle the
+    /// destination. Whether it still has routes. A peer sent with ADD-PATH
+    /// has a route for each path (RFC 7911 §5).
     fn remove_route(
         &mut self,
         family: AddressFamily,
@@ -1736,19 +1903,43 @@ impl Sessions {
         batches: &mut Batches,
         out: &mut impl Sink,
     ) -> bool {
-        let Some(i) = dest.position(id) else {
+        let Some(i) = dest.position_of_peer(id) else {
             return true;
         };
         let old = dest.best().cloned();
         let removed = dest.remove(i);
+        self.unlink(prefix, dest, &removed);
+        // More only for a peer sent with ADD-PATH, so nothing is allocated
+        // for any other.
+        let mut more: Vec<Route> = Vec::new();
+        while let Some(next) = dest.position_of_peer(id) {
+            let r = dest.remove(next);
+            self.unlink(prefix, dest, &r);
+            more.push(r);
+        }
+        self.decide().run(dest);
+        self.changed(
+            family,
+            prefix,
+            (old.as_ref(), dest.best()),
+            Some(dest),
+            batches,
+            out,
+        );
+        drop(old);
+        self.release_route(removed);
+        for r in more {
+            self.release_route(r);
+        }
+        !dest.is_empty()
+    }
+
+    /// Note in the next-hop index that `removed` left `dest`, the
+    /// destination of `prefix`.
+    fn unlink(&mut self, prefix: Prefix, dest: &Destination, removed: &Route) {
         let key = removed.next_hop();
         self.nexthops
             .unlink(key, prefix, !dest.has_next_hop(key, None));
-        self.decide().run(dest);
-        self.changed(family, prefix, old.as_ref(), dest.best(), batches, out);
-        drop(old);
-        self.release_route(removed);
-        !dest.is_empty()
     }
 
     /// Give the attribute sets of a route no longer held back to the
@@ -1770,8 +1961,8 @@ impl Sessions {
         &mut self,
         family: AddressFamily,
         prefix: Prefix,
-        old: Option<&Route>,
-        new: Option<&Route>,
+        (old, new): (Option<&Route>, Option<&Route>),
+        dest: Option<&Destination>,
         batches: &mut Batches,
         out: &mut impl Sink,
     ) {
@@ -1799,6 +1990,11 @@ impl Sessions {
         if route_changed || state_changed {
             self.disseminate(family, prefix, old, new, batches);
         }
+        // RFC 7911 §5: a peer sent several paths hears of a change to any
+        // of them, not only to the best.
+        if self.path_senders > 0 {
+            self.sync_senders(family, prefix, dest, batches);
+        }
     }
 
     /// Phase 3: every peer is told about the best route going from `old`
@@ -1817,7 +2013,9 @@ impl Sessions {
             let Some(to) = &self.peers[i] else {
                 continue;
             };
-            if to.leaving || !to.info.speaks(family) {
+            // A peer sent several paths is brought up to date with the
+            // destination as a whole (`sync_senders`).
+            if to.leaving || !to.info.speaks(family) || to.info.path_limit(family).is_some() {
                 continue;
             }
             // invariant: fewer than 2^32 peers.
@@ -2167,24 +2365,34 @@ struct Decide<'a> {
 impl Decide<'_> {
     /// Phase 2: put the best of `dest`'s candidates first.
     fn run(self, dest: &mut Destination) {
-        let routes = dest.routes();
-        let best = decision::best(
-            dest.candidates(),
-            |i| Candidate {
-                // invariant: a route's peer slot is occupied
-                // (Sessions::peer).
-                from: self.peers[routes[i].peer.index()]
-                    .as_ref()
-                    .unwrap()
-                    .neighbor,
-                attrs: &routes[i].attrs,
-                rov: routes[i].effective_rov(),
-            },
-            self.enforcement,
-        );
+        let n = dest.candidates();
+        let best = match &*dest {
+            Destination::One(r) => self.pick(std::slice::from_ref(r), n),
+            Destination::Many(v) => self.pick(v, n),
+            Destination::Paths(v) => self.pick(v, n),
+        };
         if let Some(i) = best {
             dest.promote(i);
         }
+    }
+
+    /// The best of the first `n` of `routes`.
+    fn pick<T: Member>(self, routes: &[T], n: usize) -> Option<usize> {
+        decision::best(
+            n,
+            |i| {
+                let route = routes[i].route();
+                Candidate {
+                    // invariant: a route's peer slot is occupied
+                    // (Sessions::peer).
+                    from: self.peers[route.peer.index()].as_ref().unwrap().neighbor,
+                    attrs: &route.attrs,
+                    rov: route.effective_rov(),
+                    path_id: routes[i].id(),
+                }
+            },
+            self.enforcement,
+        )
     }
 }
 
@@ -2199,14 +2407,21 @@ fn drop_routes(
     scratch: &mut Scratch,
 ) {
     table.retain(|prefix, dest| {
-        if let Some(i) = dest.position(id) {
+        if let Some(mut i) = dest.position_of_peer(id) {
             let old = dest.best().cloned();
-            let removed = dest.remove(i);
-            let key = removed.next_hop();
-            nexthops.unlink(key, prefix, !dest.has_next_hop(key, None));
-            scratch.note_removed(family, &removed);
-            scratch.released.push(removed.attrs);
-            scratch.released.extend(removed.received);
+            // A peer sent with ADD-PATH has a route for each path.
+            loop {
+                let removed = dest.remove(i);
+                let key = removed.next_hop();
+                nexthops.unlink(key, prefix, !dest.has_next_hop(key, None));
+                scratch.note_removed(family, &removed);
+                scratch.released.push(removed.attrs);
+                scratch.released.extend(removed.received);
+                match dest.position_of_peer(id) {
+                    Some(next) => i = next,
+                    None => break,
+                }
+            }
             decide.run(dest);
             scratch.dirty.push(Dirty {
                 family,
@@ -2220,7 +2435,69 @@ fn drop_routes(
     });
 }
 
-/// Remove peer `id`'s route to `prefix`, if there is one, and note the
+/// The Path Identifier of the `k`th prefix of a part of an UPDATE, whose
+/// `ids` are as many as its prefixes or none (RFC 7911 §3).
+fn path_at(ids: &[PathId], k: usize) -> u32 {
+    ids.get(k).map_or(0, |i| i.0)
+}
+
+/// What the announcements of one part of an UPDATE have in common.
+struct Part<'a> {
+    family: AddressFamily,
+    /// The peer that sent them.
+    peer: PeerId,
+    /// The attributes as received.
+    attrs: &'a Arc<PathAttrs>,
+    /// The Route Origin ASN of their `AS_PATH` (RFC 6811 §2).
+    origin: RouteOrigin,
+    aspa: AspaState,
+}
+
+/// Put the route to `prefix` with Path Identifier `path` (zero where the
+/// peer `info` sends none) in the Adj-RIB-In, as import policy and
+/// enforcement make of it. RFC 7911 §5: the route is the prefix with its
+/// Path Identifier; a newer one for both replaces the older.
+fn receive(
+    cx: &mut Context,
+    (decide, nexthops): (Decide<'_>, &mut NextHops),
+    tables: &mut FamilyMap<Table>,
+    info: &PeerInfo,
+    part: &Part<'_>,
+    (prefix, path): (Prefix, u32),
+    scratch: &mut Scratch,
+) {
+    #[cfg(feature = "profiling")]
+    let _span = bgpfc_prof::Timer::start(&bgpfc_prof::metrics::RIB_INSERT);
+    let family = part.family;
+    let rov = cx.validation.rov(prefix, part.origin);
+    let judged = judge(
+        &*cx.policies,
+        (cx.enforcement, cx.startup),
+        (&mut cx.interner, &mut *nexthops),
+        info,
+        (family, prefix),
+        part.attrs,
+        rov,
+    );
+    if let Some(route) = judged.into_route(part.attrs, part.peer, rov, part.aspa) {
+        let table = tables.or_default(family);
+        let route = (route, path);
+        announce(decide, nexthops, table, family, prefix, route, scratch);
+    } else {
+        // Not kept, and one the peer sent before for the prefix goes too:
+        // the new announcement replaced it. Noted, so that a later import
+        // policy that may take it asks the peer for it (RFC 2918,
+        // `Rib::reimport`).
+        scratch.note_filtered(family);
+        if let Some(table) = tables.get_mut(family) {
+            let from = (part.peer, path);
+            withdraw(decide, nexthops, table, family, prefix, from, scratch);
+        }
+    }
+}
+
+/// Remove the route peer `id` sent for `prefix` with Path Identifier
+/// `path` (zero where it sends none), if there is one, and note the
 /// destination's best route before and after.
 fn withdraw(
     decide: Decide<'_>,
@@ -2228,29 +2505,31 @@ fn withdraw(
     table: &mut Table,
     family: AddressFamily,
     prefix: Prefix,
-    id: PeerId,
+    from: (PeerId, u32),
     scratch: &mut Scratch,
 ) {
-    let at = (family, prefix, id);
+    let at = (family, prefix, from);
     match Ipv4Key::new(prefix) {
         Some(k) => withdraw_in(decide, nexthops, &mut table.v4, k, at, scratch),
         None => withdraw_in(decide, nexthops, &mut table.v6, prefix, at, scratch),
     }
 }
 
-/// [`withdraw`] for each of `prefixes`, if there is a table.
+/// [`withdraw`] for each of the `prefixes` of one part of an UPDATE, with
+/// the Path Identifiers `ids` that go with them, if there is a table.
 fn withdraw_each(
     decide: Decide<'_>,
     nexthops: &mut NextHops,
     table: Option<&mut Table>,
     family: AddressFamily,
-    prefixes: &[Prefix],
+    (prefixes, ids): (&[Prefix], &[PathId]),
     id: PeerId,
     scratch: &mut Scratch,
 ) {
     if let Some(table) = table {
-        for &prefix in prefixes {
-            withdraw(decide, nexthops, table, family, prefix, id, scratch);
+        for (k, &prefix) in prefixes.iter().enumerate() {
+            let from = (id, path_at(ids, k));
+            withdraw(decide, nexthops, table, family, prefix, from, scratch);
         }
     }
 }
@@ -2260,14 +2539,14 @@ fn withdraw_in<K: Ord>(
     nexthops: &mut NextHops,
     map: &mut BTreeMap<K, Destination>,
     key: K,
-    (family, prefix, id): (AddressFamily, Prefix, PeerId),
+    (family, prefix, (id, path)): (AddressFamily, Prefix, (PeerId, u32)),
     scratch: &mut Scratch,
 ) {
     let Slot::Occupied(mut slot) = map.entry(key) else {
         return;
     };
     let dest = slot.get_mut();
-    let Some(i) = dest.position(id) else {
+    let Some(i) = dest.position(id, path) else {
         return;
     };
     let old = dest.best().cloned();
@@ -2291,15 +2570,16 @@ fn withdraw_in<K: Ord>(
     });
 }
 
-/// Add or replace `route`'s peer's route to `prefix` and note the
-/// destination's best route before and after.
+/// Add or replace the route `route`'s peer sent for `prefix` with Path
+/// Identifier `path` (zero where it sends none), and note the destination's
+/// best route before and after.
 fn announce(
     decide: Decide<'_>,
     nexthops: &mut NextHops,
     table: &mut Table,
     family: AddressFamily,
     prefix: Prefix,
-    route: Route,
+    route: (Route, u32),
     scratch: &mut Scratch,
 ) {
     let at = (family, prefix);
@@ -2315,7 +2595,7 @@ fn announce_in<K: Ord>(
     map: &mut BTreeMap<K, Destination>,
     key: K,
     (family, prefix): (AddressFamily, Prefix),
-    route: Route,
+    (route, path): (Route, u32),
     scratch: &mut Scratch,
 ) {
     let (old, new) = match map.entry(key) {
@@ -2325,14 +2605,14 @@ fn announce_in<K: Ord>(
             let new = route.held.is_none().then(|| route.clone());
             nexthops.link(route.next_hop(), prefix, true);
             scratch.note_added(family, &route);
-            slot.insert(Destination::One(route));
+            slot.insert(Destination::single(route, path));
             (None, new)
         }
         Slot::Occupied(mut slot) => {
             let dest = slot.get_mut();
             let old = dest.best().cloned();
-            if let Some(i) = dest.position(route.peer) {
-                let r = &dest.routes()[i];
+            if let Some(i) = dest.position(route.peer, path) {
+                let r = dest.route(i);
                 if Arc::ptr_eq(&r.attrs, &route.attrs)
                     && r.received.as_ref().map(Arc::as_ptr)
                         == route.received.as_ref().map(Arc::as_ptr)
@@ -2358,7 +2638,7 @@ fn announce_in<K: Ord>(
                 let key = route.next_hop();
                 nexthops.link(key, prefix, !dest.has_next_hop(key, None));
                 scratch.note_added(family, &route);
-                dest.push(route);
+                dest.push(route, path);
             }
             decide.run(dest);
             (old, dest.best().cloned())

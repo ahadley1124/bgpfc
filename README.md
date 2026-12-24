@@ -11,7 +11,7 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
 > CI, but young: it has not run in production anywhere.
 > [`COMPLIANCE.md`](COMPLIANCE.md) tracks every MUST, SHOULD and MAY. Every MUST
 > row is `done` for RFC 4760, 8950, 5492, 6793, 2918, 7606, 8654, 1997, 4360,
-> 8092, 4486, 6608, 9003, 7607, 9072, 9687, 9774 and 6811. RFC 4271 has five
+> 8092, 4486, 6608, 9003, 7607, 9072, 9687, 9774, 6811 and 7911. RFC 4271 has five
 > rows open. Next hops resolve in the kernel's routing table (§9.1.2), but
 > one check is not made yet: that a one-hop EBGP neighbor's next hop is on a
 > subnet shared with us (§6.3 b). One is partial: a received next hop is
@@ -63,6 +63,15 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
   import policy rejected are not kept, so when it has rejected any route of
   a family, the neighbor is also asked to send that whole family again with
   a route refresh.
+- ADD-PATH (RFC 7911), per neighbor and family, off unless configured:
+  `add-path receive FAMILY yes` keeps every path a neighbor sends for a prefix
+  under its Path Identifier and runs the decision process over all of them,
+  and `add-path send FAMILY N` or `all` sends a neighbor the N best paths of
+  each prefix, or every path export policy accepts, each under an identifier
+  of bgpfcd's own that stays with it while it is sent. The kernel still gets
+  the one best path. `bgpfcctl show routes PREFIX` and the HTTP API show the
+  identifier a path came with. Sessions that do not use it pay nothing for it.
+  Interop tests run it in both directions against BIRD and FRR.
 - RPKI route origin validation (RFC 6811): a validation state on every
   route, from VRPs fetched over RTR (RFC 8210, falling back to RFC 6810) from
   the caches of an `rpki` block, with failover in order of preference, or
@@ -116,7 +125,8 @@ against.
 | Kernel FIB | rtnetlink, a dedicated route protocol number, main table, dry-run toggle |
 | Control | `bgpfcctl` over a Unix socket, plus a read-only-by-default HTTP/JSON API on localhost |
 
-Only single best path, with no ECMP. Linux only.
+Only a single best path goes to the kernel, with no ECMP, also on sessions
+that exchange several paths (ADD-PATH, RFC 7911, added after v1). Linux only.
 
 ### RPKI route origin validation
 
@@ -193,8 +203,7 @@ later.
 
 ASPA (planned for v1.1.0), origin validation on export (RFC 8893), BGP roles
 and OTC (RFC 9234), RFC 8212 default policy, graceful restart (RFC 4724),
-ADD-PATH (RFC 7911), route reflection (RFC 4456), multipath, and
-TCP-MD5/TCP-AO.
+route reflection (RFC 4456), multipath, and TCP-MD5/TCP-AO.
 
 The full reference list is in [`RESOURCES.md`](RESOURCES.md).
 

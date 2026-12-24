@@ -221,7 +221,8 @@ tests can drive time deterministically.
   flag, and can be toggled at runtime through the control channel. **The
   default is dry-run.** Switching from dry-run to install performs a full
   reconcile.
-- Single best path only. Do not use nexthop groups.
+- Single best path only, also of a prefix with several paths of one neighbor
+  (ADD-PATH, step 16). Do not use nexthop groups.
 - A route goes in through the hop its next hop resolves to: the gateway and
   interface (`oif`) of the kernel route that resolves it, or the next hop
   itself on a connected network, with its interface. A delete the kernel
@@ -497,7 +498,10 @@ record of what they added; step 11 also did the part of step 13 that
 re-evaluates only the prefixes a VRP delta affects (RFC 6811 §4), and step
 12 the part that adds the `rpki` config, external caches or disabled. So
 are the post-14 follow-ups listed after step 14, which came before step 15.
-There is no step after 15: ask the maintainer what comes next.
+Step 16 is complete. The maintainer then put steps 17 to 25 in scope, to be
+built in that order, one PR each; v1.0.0 is released after step 20 and
+v1.1.0 after step 21. After the last one, ask the maintainer what comes
+next.
 
 0. **Skeleton.**
    - Workspace, toolchain pin, lints, and the scripts in `scripts/`.
@@ -608,12 +612,43 @@ decisions after reviewing step 14, and the answers that followed.
     - Later, as the owner decided: GTSM (RFC 5082), the RFC 4271 §6.3 b
       subnet check, an interior cost from the kernel's metrics, and an FRR
       best-path corpus.
+16. **ADD-PATH (RFC 7911).**
+    - Capability 69, a Send/Receive value per `<AFI, SAFI>`, negotiated per
+      family and direction (§4, §5).
+    - The Path Identifier in NLRI, in the UPDATE's own fields and the MP
+      attributes, only where negotiated (§3). The Adj-RIB-In keys routes by
+      peer, prefix and identifier.
+    - `add-path receive FAMILY yes`: every path takes part in the decision
+      process; the FIB still gets the one best path.
+    - `add-path send FAMILY N | all`: the N best paths, or every path export
+      policy accepts, each under an identifier of ours that stays with it
+      while it is sent.
+    - A path whose next hop goes, or that import policy or validation
+      judges anew, is withdrawn from or sent to the peers that take several
+      paths also when it is not the best.
+17. **BGP roles and OTC (RFC 9234).** Capability 9, the role check at OPEN
+    with a strict mode, and the Only to Customer attribute.
+18. **Graceful restart (RFC 4724, RFC 8538)**, as receiving and restarting
+    speaker: capability 64, End-of-RIB, stale routes and their timer, the
+    N bit and Hard Reset, and a startup FIB flush that waits.
+19. **Enhanced route refresh (RFC 7313).** Capability 70, BoRR and EoRR,
+    and the purge of routes not refreshed.
+20. **Open RFC items (`docs/bgp-rfcs.md`).** RFC 6286 §2.2 and §2.3, the
+    RFC 8212 rows, GRACEFUL_SHUTDOWN (RFC 8326), GTSM (RFC 5082), RFC 8642
+    §6, and the RFC 5396 citation.
+21. **V1.1.0**: ASPA (issues #28, #78 to #81), off by default; fuller
+    sidecar supervision (#73); the malformed-UPDATE fuzz harness and corpus
+    (#77).
+22. **Route reflection (RFC 4456) and multipath (ECMP).**
+23. **TCP-MD5 (RFC 2385) and TCP-AO (RFC 5925)**, through `bgpfc-sys`.
+24. **BFD (RFC 5880 to 5883)** for BGP neighbors.
+25. **BMP (RFC 7854), MRT dumps (RFC 6396), neighbor templates and dynamic
+    neighbors.**
 
-**Out of scope until the maintainer says otherwise:** ASPA (planned for
-v1.1.0), BGPsec (RFC 8205), the protected RTR transports (RFC 8210 §9; see
-§4), BGP roles (9234), RFC 8212, graceful restart, ADD-PATH, route
-reflection, confederations, ECMP, VPN families, TCP-MD5/AO, and non-Linux
-platforms. Do not add hooks or abstractions "for later"; the `AspaState`
+**Out of scope until the maintainer says otherwise:** BGPsec (RFC 8205), the
+protected RTR transports (RFC 8210 §9; see §4), confederations, VPN
+families, and non-Linux platforms. A step of the roadmap that is not built
+yet is out of scope for the PRs before it. Do not add hooks or abstractions "for later"; the `AspaState`
 placeholder in step 11 is the one exception the maintainer asked for. Build
 cleanly, and refactor when a feature actually lands.
 
