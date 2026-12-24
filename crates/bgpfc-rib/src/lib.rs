@@ -93,6 +93,7 @@ use std::time::{Duration, Instant};
 use bgpfc_rpki::{NullSource, ValidationSource};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
+use bgpfc_wire::role::Role;
 use bgpfc_wire::route_refresh::RouteRefreshMessage;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
@@ -2832,11 +2833,17 @@ fn admit(
     // RFC 4271 §9.1.2: a route whose AS_PATH contains our AS is an AS loop
     // and is excluded from Phase 2. RFC 4271 §6.3 and RFC 7606 §7.2: on an
     // external session the leftmost AS must be the peer's, else the route
-    // is treated as withdrawn. Neither kind is kept in the Adj-RIB-In: no
+    // is treated as withdrawn. Not from a route server, which leaves its own
+    // AS out (RFC 7947 §2.2.2.1, §2.2.2.2); draft-ietf-sidrops-aspa-verification-29
+    // §5.1 calls that the "standard exception". The path must still name an
+    // AS (RFC 4271 §5.1.2). Neither kind is kept in the Adj-RIB-In: no
     // import policy can make it usable, and our AS is fixed for the life of
     // the RIB.
-    let leftmost_ok =
-        info.kind == PeerKind::Internal || attrs.as_path.first_asn() == Some(info.remote_as);
+    let leftmost_ok = info.kind == PeerKind::Internal
+        || attrs
+            .as_path
+            .first_asn()
+            .is_some_and(|asn| asn == info.remote_as || info.role == Some(Role::RouteServerClient));
     if attrs.as_path.contains(cx.local_as) || !leftmost_ok {
         return Err(Refused::AsPath(attrs));
     }

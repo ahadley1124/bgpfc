@@ -671,7 +671,9 @@ Customer: the neighbor is our transit provider (RFC 9234 §4). The names
 are those of RFC 9234 §4.1, and the Role is ours, the one the OPEN
 carries in the BGP Role capability, not the neighbor's. `provider` makes
 the neighbor our customer, `rs` and `rs-client` a route server and its
-client, `peer` a lateral peer. The neighbor must state the matching Role
+client, `peer` a lateral peer. From a route server (`role rs-client;`) a
+route is taken although its AS_PATH does not start with the neighbor's AS,
+which the server leaves out (RFC 7947 §2.2.2.1). The neighbor must state the matching Role
 (Provider with Customer, RS with RS-Client, Peer with Peer, RFC 9234
 §4.2, Table 2); if it states another, or several that differ, the
 session is refused with OPEN Message Error / Role Mismatch (subcode 11).

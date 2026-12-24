@@ -12,6 +12,7 @@ use bgpfc_wire::community::Community;
 use bgpfc_wire::header::HEADER_LEN;
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::role::Role;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::{DecodeContext, DecodedUpdate, PeerKind, UpdateMessage};
 
@@ -1068,6 +1069,25 @@ fn announce_withdraw_and_fib_changes() {
     assert_eq!(rib.loc_rib(V4).count(), 0);
     assert_eq!(rib.adj_rib_out(e2.addr, V4).count(), 0);
     assert_eq!(rib.peers().count(), 1);
+}
+
+/// RFC 7947 §2.2.2.1: a route server leaves its AS out of the path, so its
+/// clients take the path as it is, unless it is empty or has their own AS.
+#[test]
+fn a_route_server_may_leave_its_as_out() {
+    let mut rib = Rib::new(LOCAL_AS);
+    let mut rs = peer("10.0.0.1", 65_001, 1);
+    rs.role = Some(Role::RouteServerClient);
+    outputs(|o| rib.peer_up(rs.clone(), now(), o));
+    let mut send = |path: &[u32]| {
+        let update = announce(&["192.0.2.0/24"], &attrs(path, "10.0.0.1"));
+        outputs(|o| rib.update(rs.addr, &update, now(), o));
+        rib.loc_rib(V4).count()
+    };
+    assert_eq!(send(&[65_009, 65_010]), 1);
+    assert_eq!(send(&[]), 0);
+    assert_eq!(send(&[65_001, 65_010]), 1);
+    assert_eq!(send(&[65_009, LOCAL_AS.0]), 0);
 }
 
 #[test]
