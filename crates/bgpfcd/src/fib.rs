@@ -140,14 +140,16 @@ pub(crate) fn start(
     thread::Builder::new()
         .name("fib".to_owned())
         .spawn(move || {
-            serve(
-                (fib, &state),
-                fold,
-                &mut receiver(&rx),
-                &Instant::now,
-                &debug,
-                &mut logger(),
-            );
+            crate::vital::run("fib", || {
+                serve(
+                    (fib, &state),
+                    fold,
+                    &mut receiver(&rx),
+                    &Instant::now,
+                    &debug,
+                    &mut logger(),
+                );
+            });
         })
         .expect("spawning the fib thread");
     Ok((tx, kept))

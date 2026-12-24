@@ -126,6 +126,9 @@ pub(crate) enum PeerInput {
         /// The limit.
         limit: u32,
     },
+    /// Panic, to test what becomes of the session.
+    #[cfg(test)]
+    Panic,
 }
 
 /// What a peer thread reports about itself.

@@ -148,6 +148,13 @@ runtime and no hand-rolled epoll.
     are executed (send, close, connect, notify the RIB).
   - It sends `RibMsg::{PeerUp, Update, PeerDown, RouteRefresh}` to the RIB
     thread and receives `PeerCmd::{Send(Vec<u8>), Stop, Clear}`.
+  - A panic in it is contained: the session ends with a Cease (RFC 4486 §4,
+    Administrative Reset) and a `PeerDown`, and the thread starts again as new
+    after a minute (`peer.rs`, `recover`). §1.6 stands all the same: input
+    must not cause one.
+- **Panics elsewhere**: bgpfcd cannot go on without the RIB, FIB and kernel
+  threads, so a panic in one ends it (`vital.rs`), for the service manager
+  to restart.
 - **Connection collision (§6.8)**: resolved by the coordinator, which owns the
   peer table and can see both connections.
 - **RIB thread**: the only owner of all RIB state. It runs import policy, the
