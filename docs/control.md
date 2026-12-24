@@ -97,7 +97,7 @@ connections are served at once (`503`); reads and writes time out after
 Example objects:
 
 ```json
-{"version":"0.1.0","local_as":65000,"router_id":"192.0.2.1","neighbors":2,"established":2,"fib_mode":"dry-run",
+{"version":"1.0.0","local_as":65000,"router_id":"192.0.2.1","neighbors":2,"established":2,"fib_mode":"dry-run",
  "graceful_restart":{"deferred":[]},
  "rpki":{"mode":"sidecar","validation":"active"},"alarms":["rpki-sidecar-failed"]}
 
@@ -829,7 +829,7 @@ so that polling through a long reload neither hangs nor holds the HTTP
 API's connections.
 
 ```
-bgpfcd 0.1.0
+bgpfcd 1.0.0
 local-as AS65000 router-id 192.0.2.1
 neighbors 2 established 2
 fib mode dry-run
