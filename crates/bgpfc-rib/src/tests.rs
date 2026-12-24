@@ -23,10 +23,11 @@ use crate::export::{Source, export};
 use crate::nexthop::Hop;
 use crate::peer::PeerInfo;
 use crate::reflection::{Reflection, Reflector};
-use crate::{FibChange, Output, Rib};
+use crate::{FibChange, Hops, Output, Rib};
 
 mod add_path;
 mod adj_rib_in;
+mod multipath;
 mod nexthop;
 mod reflection;
 mod refresh;
@@ -73,12 +74,13 @@ fn p(s: &str) -> Prefix {
 
 /// The hop of a route through `gateway` in a RIB with no kernel table:
 /// the next hop itself, no interface.
-fn gw(gateway: &str) -> Hop {
+fn gw(gateway: &str) -> Hops {
     Hop {
         gateway: ip(gateway),
         oif: None,
         onlink: false,
     }
+    .into()
 }
 
 pub(crate) fn attrs(path: &[u32], next_hop: &str) -> PathAttrs {

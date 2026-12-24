@@ -18,6 +18,34 @@ use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, Ro
 
 use crate::error::{ConfigError, Pos};
 
+/// `maximum-paths` and `multipath-relax`: how many routes to a destination,
+/// level with the best through RFC 4271 §9.1.2.2 e), the FIB gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Multipath {
+    /// `external N`: routes from external neighbors, 1 by default.
+    pub external: u8,
+    /// `internal N`: routes from internal neighbors, 1 by default.
+    pub internal: u8,
+    /// `multipath-relax`: whether routes from different neighboring ASes
+    /// may be used together.
+    pub relax: bool,
+}
+
+impl Multipath {
+    /// The most `maximum-paths` takes.
+    pub const MAX: u8 = 64;
+}
+
+impl Default for Multipath {
+    fn default() -> Self {
+        Multipath {
+            external: 1,
+            internal: 1,
+            relax: false,
+        }
+    }
+}
+
 /// A whole configuration file, after validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -33,6 +61,8 @@ pub struct Config {
     /// client go to the others (RFC 4456 §6). On by default; off where the
     /// clients are fully meshed.
     pub client_to_client: bool,
+    /// `maximum-paths` and `multipath-relax`.
+    pub multipath: Multipath,
     /// `log { level ...; }`.
     pub log_level: bgpfc_log::Level,
     /// `listen { ... }` blocks; `[::]:179` when none is given.

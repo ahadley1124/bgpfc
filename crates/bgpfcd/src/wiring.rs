@@ -206,6 +206,31 @@ pub(crate) fn rib_settings(config: &bgpfc_config::Config) -> RibSettings {
     }
 }
 
+/// What a reload that changed `maximum-paths` or `multipath-relax` answers.
+pub(crate) fn multipath_note(config: &bgpfc_config::Config) -> String {
+    let m = config.multipath;
+    format!(
+        "maximum-paths external {} internal {}{}",
+        m.external,
+        m.internal,
+        if m.relax { ", multipath-relax" } else { "" }
+    )
+}
+
+/// `maximum-paths` and `multipath-relax` as the RIB takes them.
+pub(crate) fn multipath(config: &bgpfc_config::Config) -> bgpfc_rib::Multipath {
+    let bgpfc_config::Multipath {
+        external,
+        internal,
+        relax,
+    } = config.multipath;
+    bgpfc_rib::Multipath {
+        external,
+        internal,
+        relax,
+    }
+}
+
 /// The RIB the RIB thread starts with: `policies`, a jitter seed for the
 /// advertisement intervals (RFC 4271 §10: they are jittered too), and the
 /// `rpki` block's `enforcement`, `aspa` and `startup`. RFC 6811 §2: a route leaves
@@ -225,6 +250,7 @@ pub(crate) fn rib(config: &bgpfc_config::Config, policies: Box<dyn Policies>) ->
     // With no route held, nothing is judged again: the report that says
     // so is dropped, as the start line already names the mode.
     let mut report = Vec::new();
+    rib.set_multipath(multipath(config), &mut report);
     rib.set_enforcement(config.rpki.enforcement, Instant::now(), &mut report);
     rib.set_aspa(config.rpki.aspa, Instant::now(), &mut report);
     rib.set_startup(rpki::startup(&config.rpki), Instant::now(), &mut report);

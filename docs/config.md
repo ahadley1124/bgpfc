@@ -42,6 +42,10 @@ global       = "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
              | "local-as" asn ";"                (* required; never 0 *)
              | "cluster-id" ipv4 ";"             (* default the router-id; not 0.0.0.0 *)
              | "client-to-client-reflection" yes-no ";"   (* default yes *)
+             | "maximum-paths" [ "external" paths ] [ "internal" paths ] ";"
+                                                 (* at least one of them, in
+                                                    either order; each 1 by default *)
+             | "multipath-relax" yes-no ";"      (* default no *)
              | "log" "{" [ "level" level ";" ] "}"
              | "listen" "{" "address" ip ";" [ "port" u16 ";" ] "}"   (* repeatable *)
              | "fib" "{" { fib-item } "}"
@@ -49,6 +53,8 @@ global       = "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
              | "rpki" "{" { rpki-item } "}"      (* none: validation disabled *)
              | "netns" netns ";" ;               (* once; default: the namespace
                                                     bgpfcd is started in *)
+
+paths        = u8 ;                              (* 1 to 64 *)
 
 level        = "error" | "warn" | "info" | "debug" | "trace" ;    (* default info *)
 
@@ -469,7 +475,8 @@ With `add-path receive`, each path the neighbor sends for a prefix is
 kept under the Path Identifier it came with, and every one of them takes
 part in the decision process (RFC 4271 §9.1) next to the paths of other
 neighbors; import policy runs on each, and `maximum-prefix` counts each.
-The kernel still gets the one best path per prefix. A withdrawal names a
+The kernel still gets the one best path per prefix, or several of them
+with `maximum-paths` (see **Multipath**). A withdrawal names a
 path, and one for a Path Identifier bgpfcd does not hold is ignored
 (RFC 7911 §5). Several paths from one neighbor to one prefix tie-break
 like paths from different neighbors, and then on the lowest Path
@@ -1458,6 +1465,56 @@ The other common behaviours are policies:
   Such routes are held for their state too (see **RPKI** above), so they
   are used again once they are no longer Invalid.
 
+**Multipath.** Route selection ends in one best route, and one alone is
+advertised; `maximum-paths` lets the kernel share the traffic among it and
+others as good (equal-cost multipath). `external N` is how many routes to
+a destination are used when the best is from an external neighbor,
+`internal N` when it is from an internal one; both are 1 by default, the
+best alone. As good is a route level with the best through step e) of
+RFC 4271 §9.1.2.2, beaten by nothing but a tie-break: the same validation
+states where they rank, preference, AS path length, origin, MED, and
+external or internal like the best. Of more than N, those the tie-breaks
+prefer are used. The set does not depend on the order the routes came in.
+
+The routes must also come from the same neighboring AS as the best, unless
+`multipath-relax yes;`. With it, traffic also takes ways whose AS path is
+not the one bgpfcd advertises, which only shows the best's. Path length
+and MED are compared as ever: relaxing changes which routes share, not
+which are level.
+
+Two routes with the same next hop are one way there and count once.
+Routes with different next hops that resolve through one gateway count
+each, and the gateway gets the share of both (see **Next hops**). The
+paths one neighbor sends with ADD-PATH may share like those of different
+neighbors.
+
+*Internal routes need care.* bgpfcd knows no interior cost (step e)), so it
+takes border routers at different distances for level. Where the others in
+the AS choose by distance, two routers can then send the same traffic to
+each other. Use `internal` above 1 only where the paths are as far, as in a
+leaf and spine network, or where the traffic is tunnelled to the next hop.
+
+Each way gets the same share, unless every route in use says how much
+bandwidth it has in a Link Bandwidth extended community (RFC 10005): the
+shares then follow the bandwidths, as weights from 1 to 256. A route
+without one, or with zero, makes all shares equal. Of several, the lowest
+counts, whichever its type; a negative one is ignored. The bandwidth never
+decides which routes are used. Import policy can give a route one, and
+export policy can send or remove one, as any extended community:
+`as2:4:ASN:VALUE`, or `nt-as2:4:ASN:VALUE` for one that stays in the AS.
+VALUE is the bytes a second as an IEEE 754 single, read as a decimal
+number: 1290693416 for 1 Gbit/s, 1318388473 for 10, 1329218487 for 25,
+1335165689 for 40 and 1345995703 for 100. Unless policy says otherwise a
+received one is passed on unchanged, also where bgpfcd sets the next hop
+to itself, but for the non-transitive ones towards external neighbors.
+
+The kernel gets such a route as one multipath route. How it spreads flows
+over the ways is the kernel's setting (`net.ipv4.fib_multipath_hash_policy`
+and its IPv6 counterpart): by addresses unless told otherwise, so that one
+flow keeps to one way. A route that leaves the set is out of the kernel's
+at once; when a link goes down, the routes whose next hops resolve through
+it do. A reload applies both statements without a session reset.
+
 **Next hops.** RFC 4271 §9.1.2 takes out of route selection a route
 whose NEXT_HOP cannot be resolved ("the BGP route MUST be excluded from
 the Phase 2 decision function"), and issue #47 makes routes with an
@@ -1680,7 +1737,8 @@ had just exceeded it, and a raised limit does not start a neighbor the old
 one stopped (`bgpfcctl clear neighbor` does). A changed `router-id` or
 `local-as` resets every session, and a changed `cluster-id` or
 `client-to-client-reflection`, or the first client, those of the internal
-neighbors (see **Route reflection**).
+neighbors (see **Route reflection**). A changed `maximum-paths` or
+`multipath-relax` resets none: the kernel gets the routes it changes.
 
 A changed `netns`, added or removed, takes effect at the next restart,
 as a changed `listen` or `control` block, `fib { table }` or `fib {

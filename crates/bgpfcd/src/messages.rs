@@ -204,7 +204,7 @@ pub(crate) enum FibMsg {
     ReconcileFamily(Option<bgpfc_wire::types::Afi>),
     /// The RIB's routes, continuing in prefix order those sent since
     /// `ReconcileFamily`.
-    Reconcile(Vec<(Prefix, bgpfc_fib::Hop)>),
+    Reconcile(Vec<(Prefix, bgpfc_fib::Hops)>),
     /// The end of a reconcile; the reply says how many operations it and
     /// the ones before it since `SetMode` took.
     ReconcileEnd(SyncSender<usize>),
@@ -237,7 +237,7 @@ pub(crate) struct FibReport {
     /// The mode.
     pub(crate) mode: bgpfc_fib::Mode,
     /// Routes believed installed, each with its hop: a page.
-    pub(crate) installed: Vec<(Prefix, bgpfc_fib::Hop)>,
+    pub(crate) installed: Vec<(Prefix, bgpfc_fib::Hops)>,
 }
 
 /// A question for the RIB thread.
@@ -293,6 +293,9 @@ pub(crate) struct RouteReport {
     pub(crate) path_id: Option<bgpfc_wire::types::PathId>,
     /// Whether it is the chosen route.
     pub(crate) best: bool,
+    /// Whether traffic is shared between it and others of its destination
+    /// (`maximum-paths`); told only for one destination.
+    pub(crate) multipath: bool,
     /// Its peer's session ended and the route is kept until the peer
     /// sends it again (RFC 4724 §4.2).
     pub(crate) stale: bool,
@@ -317,7 +320,7 @@ pub(crate) enum RibReply {
     /// Answer to [`RibQuery::Routes`].
     Routes(Vec<RouteReport>),
     /// Answer to [`RibQuery::FibRoutes`].
-    FibRoutes(Vec<(Prefix, bgpfc_fib::Hop)>),
+    FibRoutes(Vec<(Prefix, bgpfc_fib::Hops)>),
     /// Answer to [`RibQuery::Transitions`].
     Transitions(TransitionsReport),
     /// Answer to [`RibQuery::NextHops`].
@@ -589,6 +592,10 @@ pub(crate) enum RibMsg {
     /// leave the decision process for their state), with no UPDATE and no
     /// ROUTE-REFRESH. The same setting again changes nothing.
     SetStartup(bgpfc_rpki::Startup),
+    /// `maximum-paths` and `multipath-relax` after a reload changed them:
+    /// the FIB gets each destination whose routes in use change, and no
+    /// peer hears of it.
+    SetMultipath(bgpfc_rib::Multipath),
     /// Switch the FIB between dry-run and install: the RIB thread passes
     /// it on, with its routes for the reconcile going to install. The
     /// FIB replies with the number of operations it took.

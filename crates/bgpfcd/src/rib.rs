@@ -269,6 +269,7 @@ fn handle(
             bgpfc_log::debug!("rib: rpki startup", startup = startup);
             rib.set_startup(startup, now, out);
         }
+        RibMsg::SetMultipath(multipath) => set_multipath(rib, multipath, out),
         // The changes of earlier messages went to the FIB first: the loop
         // hands them on after each.
         RibMsg::FibMode(mode, reply) => fib_mode(rib, fib, mode, reply),
@@ -276,6 +277,18 @@ fn handle(
         // After the changes of the table it follows, which went first.
         RibMsg::VerifyFib => verify_fib(fib),
     }
+}
+
+/// Use as many routes to a destination as a reload says.
+fn set_multipath(rib: &mut Rib, multipath: bgpfc_rib::Multipath, out: &mut impl Sink) {
+    let changed = rib.set_multipath(multipath, out);
+    bgpfc_log::info!(
+        "rib: multipath",
+        external = multipath.external,
+        internal = multipath.internal,
+        relax = multipath.relax,
+        destinations = changed
+    );
 }
 
 /// Send `peer` every family of its session again (a soft reset).
@@ -508,12 +521,12 @@ fn fib_mode(rib: &Rib, fib: &SyncSender<FibMsg>, mode: bgpfc_fib::Mode, reply: S
 /// `routes` to the FIB thread, in batches.
 fn send_routes(
     fib: &SyncSender<FibMsg>,
-    routes: impl Iterator<Item = (Prefix, bgpfc_rib::nexthop::Hop)>,
+    routes: impl Iterator<Item = (Prefix, bgpfc_rib::Hops)>,
 ) -> bool {
     let mut ok = true;
     let mut batch = Vec::with_capacity(RECONCILE_BATCH);
-    for (prefix, hop) in routes {
-        batch.push((prefix, crate::fib::fib_hop(hop)));
+    for (prefix, hops) in routes {
+        batch.push((prefix, crate::fib::fib_hops(&hops)));
         if batch.len() == RECONCILE_BATCH {
             ok &= fib
                 .send(FibMsg::Reconcile(std::mem::take(&mut batch)))
@@ -1446,6 +1459,7 @@ fn route_report(prefix: Prefix, r: &bgpfc_rib::RouteRef<'_>, best: bool) -> Rout
         attrs: std::sync::Arc::clone(r.attrs),
         path_id: r.path_id,
         best,
+        multipath: r.shared,
         rov: r.rov,
         rov_set: r.rov_set,
         aspa: r.aspa,
@@ -1513,7 +1527,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
         RibQuery::FibRoutes { after } => RibReply::FibRoutes(
             rib.fib_routes_after(*after)
                 .take(PAGE)
-                .map(|(prefix, hop)| (prefix, crate::fib::fib_hop(hop)))
+                .map(|(prefix, hops)| (prefix, crate::fib::fib_hops(&hops)))
                 .collect(),
         ),
         RibQuery::Restart => RibReply::Restart(restart_report(rib, Instant::now())),
@@ -3333,10 +3347,10 @@ mod tests {
             routes("192.0.2.1", 65_001, &["198.51.100.0/24"]),
             now,
         );
-        let hop = connected_hop("192.0.2.1");
+        let hop = bgpfc_rib::Hops::One(connected_hop("192.0.2.1"));
         assert!(
             out.iter()
-                .any(|o| matches!(o, Output::Fib(c) if c.next_hop == Some(hop))),
+                .any(|o| matches!(o, Output::Fib(c) if c.next_hop.as_ref() == Some(&hop))),
             "{out:?}"
         );
         let gone = KernelUpdate::Changes(vec![KernelChange::Gone {
@@ -3360,7 +3374,7 @@ mod tests {
         assert!(
             out.iter().any(|o| matches!(
                 o,
-                Output::Fib(c) if c.next_hop.is_none() && c.previous == Some(hop)
+                Output::Fib(c) if c.next_hop.is_none() && c.previous.as_ref() == Some(&hop)
             )),
             "{out:?}"
         );
@@ -3374,7 +3388,7 @@ mod tests {
         assert!(
             out.iter().any(|o| matches!(
                 o,
-                Output::Fib(c) if c.next_hop == Some(hop) && c.previous.is_none()
+                Output::Fib(c) if c.next_hop.as_ref() == Some(&hop) && c.previous.is_none()
             )),
             "{out:?}"
         );
@@ -3390,7 +3404,7 @@ mod tests {
             [bgpfc_rib::nexthop::NextHopReport {
                 addr: ip("192.0.2.1"),
                 resolution: Resolution::Resolved {
-                    hop,
+                    hop: connected_hop("192.0.2.1"),
                     through: Some(connected.prefix),
                 },
                 interface: Some("eth0".to_owned()),
@@ -3435,11 +3449,11 @@ mod tests {
         );
         let want = vec![(
             "198.51.100.0/24".parse().unwrap(),
-            bgpfc_fib::Hop {
+            bgpfc_fib::Hops::One(bgpfc_fib::Hop {
                 gateway: ip("192.0.2.1"),
                 oif: Some(7),
                 onlink: false,
-            },
+            }),
         )];
         let (fib, fib_rx) = sync_channel(8);
         let (reply, _) = sync_channel(1);
@@ -3475,11 +3489,11 @@ mod tests {
             Output::Fib(FibChange {
                 family: V4,
                 prefix: format!("10.{}.{}.0/24", i / 256, i % 256).parse().unwrap(),
-                next_hop: Some(bgpfc_rib::nexthop::Hop {
+                next_hop: Some(bgpfc_rib::Hops::One(bgpfc_rib::nexthop::Hop {
                     gateway: ip("192.0.2.1"),
                     oif: None,
                     onlink: false,
-                }),
+                })),
                 previous: None,
             })
         };

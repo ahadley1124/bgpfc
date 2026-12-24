@@ -177,7 +177,7 @@ is `done`.
 | 9.1.2.2 b | Lowest ORIGIN | MUST | done | rib/decision.rs `Step::Origin`, `Step::compare` | rib tests `lower_origin_wins`, `each_step_decides_what_the_earlier_ones_leave_tied`, interop matrix `the_best_routes_are_those_of_frr_and_bird` |
 | 9.1.2.2 c | Lowest MED, compared only between routes from the same neighboring AS; a missing MED is the lowest value | MUST | done (a route is removed when a route of the same neighboring AS still under consideration has a lower MED, so a route an earlier step removed no longer counts, however low its MED; fixed in m13: the per-AS minimum used to be taken over every candidate, so a route that lost on degree of preference, `AS_PATH` length or ORIGIN but had the lowest MED of its AS could remove the others of that AS, and best-path results change where that happened. The outcome does not depend on the order of the candidates) | rib/decision.rs `Step::Med`, `Step::compare`, `best` | rib tests `med_compares_within_the_neighboring_as_only`, `med_uses_the_leftmost_as_for_internal_routes`, `med_is_compared_only_among_routes_still_under_consideration`, `med_outcome_does_not_depend_on_candidate_order`, rib decision.rs `best_follows_the_rfc_elimination`, `best_is_independent_of_candidate_order`, interop matrix `the_best_routes_are_those_of_frr_and_bird` |
 | 9.1.2.2 d | External over internal | MUST | done | rib/decision.rs `Step::External` | rib tests `external_beats_internal` |
-| 9.1.2.2 e | Lowest interior cost to the `NEXT_HOP` | MUST | n/a (no IGP; the metric of the kernel route a next hop resolves through is not used as an interior cost, so every cost is equal) | rib/decision.rs `Step::InteriorCost` | |
+| 9.1.2.2 e | Lowest interior cost to the `NEXT_HOP` | MUST | n/a (no IGP; the metric of the kernel route a next hop resolves through is not used as an interior cost, so every cost is equal, also for `maximum-paths internal`) | rib/decision.rs `Step::InteriorCost` | |
 | 9.1.2.2 f | Lowest BGP Identifier | MUST | done | rib/decision.rs `Step::RouterId` | rib tests `lower_router_id_then_lower_peer_address`, interop matrix `the_best_routes_are_those_of_frr_and_bird` |
 | 9.1.2.2 g | Lowest peer address | MUST | done | rib/decision.rs `Step::PeerAddress` | rib tests `lower_router_id_then_lower_peer_address` |
 | 9.1.2.2 after g | Paths of one peer that no step finds different (several paths of a prefix with ADD-PATH, RFC 7911) | info | done (the lowest Path Identifier decides, a local rule that keeps the Loc-RIB independent of arrival order; zero on both sides without ADD-PATH) | rib/decision.rs `Step::PathId` | rib add-path `the_lowest_path_identifier_breaks_the_last_tie_whatever_the_arrival_order` |
@@ -493,6 +493,32 @@ its deployment. "rib reflection tests" are
 | 9 | Between f) and g), the shorter `CLUSTER_LIST`, zero without one | SHOULD | done | rib/decision.rs `Step::ClusterList` | rib tests `each_step_decides_what_the_earlier_ones_leave_tied`, interop reflector `two_clusters_prefer_the_route_reflected_less` |
 | 10 | Configuration cannot change the two attributes | should (lower case) | done (policy has no action for them, and what a policy returns has the route's put back) | rib/lib.rs `judge`, `exported` | rib reflection tests `export_policy_cannot_change_what_a_reflector_must_leave_alone` |
 | 10 | Do not modify `NEXT_HOP`, `AS_PATH`, `LOCAL_PREF` and MED of a reflected route | SHOULD NOT | done (an export policy's changes to them are undone; `set next-hop self all` is the operator's exception for the next hop, as in FRR's `next-hop-self force`) | rib/reflection.rs `keep` | rib reflection tests `export_policy_cannot_change_what_a_reflector_must_leave_alone` |
+
+## RFC 10005 — BGP Link Bandwidth Extended Community
+
+With `maximum-paths` the bandwidths weigh the routes in use
+(`docs/config.md`, "Multipath"). Policy sets, sends and removes the
+community in the typed form of any extended community. "rib multipath
+tests" are `crates/bgpfc-rib/src/tests/multipath.rs`, "interop multipath"
+`interop/tests/multipath.rs`.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 2 | Type 0x00 or 0x40, sub-type 0x04 | MUST | done | rib/multipath.rs `link_bandwidth` | rib multipath tests `the_bandwidth_of_a_route_is_the_lowest_valid_one` |
+| 3.1 | Able to advertise a transitive or a non-transitive one, with the type, Global Administrator and bandwidth configurable | SHOULD | done (`add ext-community as2:4:ASN:VALUE` or `nt-as2:4:ASN:VALUE`; VALUE is the single's bits as a number. None is attached by default) | config lower.rs, policy | interop multipath `bandwidths_weigh_the_ways` |
+| 3.1 | Send non-transitive ones to external neighbors, by configuration | MAY | n/a (no such option; RFC 4360 §6 has them stay in the AS) | rib/export.rs `export` | rib tests `non_transitive_extended_communities_stay_in_the_as` |
+| 3.2 | Process both types | MUST | done | rib/multipath.rs `link_bandwidth` | rib multipath tests `the_bandwidth_of_a_route_is_the_lowest_valid_one` |
+| 3.2 | Not flap or treat a route as malformed for the transitivity or the session type | MUST NOT | done (the type is not looked at on receipt; a non-transitive one from an external neighbor is used) | rib/multipath.rs `link_bandwidth` | rib multipath tests `weights_follow_the_bandwidths_if_every_route_has_one` |
+| 3.2 | All values non-zero: weights in their ratio | info | done (1 to 256, the nearest to the ratio) | rib/multipath.rs `share` | rib multipath tests `weights_follow_the_bandwidths_if_every_route_has_one`, interop multipath `bandwidths_weigh_the_ways` |
+| 3.2 | Some or all values zero: local policy | info | done (equal shares) | rib/multipath.rs `share` | rib multipath tests `weights_follow_the_bandwidths_if_every_route_has_one` |
+| 3.2 | The bandwidth is no input to best path selection | SHOULD NOT | done | rib/decision.rs `ORDER` | rib multipath tests `weights_follow_the_bandwidths_if_every_route_has_one` |
+| 3.3.1 | With a changed next hop: remove, keep or regenerate, configurable per session | SHOULD | done (kept by default; an export policy removes or replaces it) | rib/export.rs `export`, policy | |
+| 3.3.2 | With an unchanged next hop: do not change it | SHOULD NOT | done | rib/export.rs `export` | rib tests `export_to_internal_peer_keeps_attributes_and_sets_local_pref` |
+| 4 | Of several, use the lowest, zero included, whichever the type | SHOULD | done | rib/multipath.rs `link_bandwidth` | rib multipath tests `the_bandwidth_of_a_route_is_the_lowest_valid_one` |
+| 4 | Attach no negative value | SHOULD NOT | partial (none is unless policy is written to: VALUE is taken as it is) | | |
+| 4 | Ignore a negative value | SHALL | done (and one that is no finite number) | rib/multipath.rs `link_bandwidth` | rib multipath tests `the_bandwidth_of_a_route_is_the_lowest_valid_one` |
+| 4 | A zero value is not malformed | MUST NOT | done | rib/multipath.rs `link_bandwidth` | rib multipath tests `the_bandwidth_of_a_route_is_the_lowest_valid_one` |
+| 4 | A path without a valid one: equal shares | SHOULD | done | rib/multipath.rs `share` | rib multipath tests `weights_follow_the_bandwidths_if_every_route_has_one` |
 
 ## RFC 7911 — Advertisement of Multiple Paths (ADD-PATH)
 

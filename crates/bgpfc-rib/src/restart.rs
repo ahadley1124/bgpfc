@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use bgpfc_wire::types::AddressFamily;
 
+use crate::multipath::Discard;
 use crate::nexthop::NextHops;
 use crate::store::{PeerId, Table};
 use crate::{
@@ -675,6 +676,11 @@ impl Rib {
     fn end_deferral(&mut self, family: AddressFamily, now: Instant, out: &mut impl Sink) {
         self.s.deferral.remove(family);
         self.s.cancel_timers(|w| w == What::Deferral(family));
+        if self.s.multipath.enabled() {
+            // The caller asks for the hops ([`Rib::fib_routes_of`]): only
+            // note them.
+            self.share_again(family, &mut Discard);
+        }
         out.put(Output::SelectionDone { family });
         let up: Vec<IpAddr> = self
             .s

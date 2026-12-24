@@ -498,11 +498,7 @@ fn held_routes_follow_the_candidates() {
             family: V4,
             prefix,
             next_hop: None,
-            previous: Some(Hop {
-                gateway: e[1].addr,
-                oif: None,
-                onlink: false,
-            }),
+            previous: Some(gw(&e[1].addr.to_string())),
         }]
     );
     assert!(order(&rib).iter().all(|r| r.1 == policy));

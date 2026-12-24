@@ -36,8 +36,9 @@ use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, Ro
 use crate::ast::{
     Action, AddPathSend, Client, CommunityOp, Config, Control, DEFAULT_REFRESH_STALE_TIME,
     DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME, EnhancedRefresh, Fib, FibMode,
-    GracefulRestart, GracefulShutdown, Http, Match, Neighbor, Policy, PrefixEntry, PrefixList,
-    Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar, SendHoldTime, SetAction, Term,
+    GracefulRestart, GracefulShutdown, Http, Match, Multipath, Neighbor, Policy, PrefixEntry,
+    PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar, SendHoldTime, SetAction,
+    Term,
 };
 use crate::error::{ConfigError, Pos};
 use crate::parser::{Arg, Statement};
@@ -223,11 +224,32 @@ impl Lowerer {
         );
     }
 
+    /// A `prefix-list` or `policy` block, added to those of its kind. It is
+    /// an error for it to have the name of an earlier one.
+    fn named(&mut self, s: &Statement, lists: &mut Vec<PrefixList>, policies: &mut Vec<Policy>) {
+        let (name, twice) = if s.keyword == "policy" {
+            let Some(p) = self.policy(s) else { return };
+            let twice = policies.iter().any(|q| q.name == p.name);
+            policies.push(p.clone());
+            (p.name, twice)
+        } else {
+            let Some(p) = self.prefix_list(s) else { return };
+            let twice = lists.iter().any(|q| q.name == p.name);
+            lists.push(p.clone());
+            (p.name, twice)
+        };
+        if twice {
+            self.err(s.pos, format!("{} `{name}` is defined twice", s.keyword));
+        }
+    }
+
     fn file(&mut self, statements: &[Statement]) -> Option<Config> {
         let mut router_id = Once::new("router-id");
         let mut local_as = Once::new("local-as");
         let mut cluster_id = Once::new("cluster-id");
         let mut client_to_client = Once::new("client-to-client-reflection");
+        let mut maximum_paths = Once::new("maximum-paths");
+        let mut multipath_relax = Once::new("multipath-relax");
         let mut log_level = Once::new("log");
         let mut fib = Once::new("fib");
         let mut control = Once::new("control");
@@ -255,6 +277,14 @@ impl Lowerer {
                     let v = self.yes_no(s);
                     client_to_client.set(self, s.pos, v);
                 }
+                "maximum-paths" => {
+                    let v = self.maximum_paths(s);
+                    maximum_paths.set(self, s.pos, v);
+                }
+                "multipath-relax" => {
+                    let v = self.yes_no(s);
+                    multipath_relax.set(self, s.pos, v);
+                }
                 "log" => {
                     let v = self.log(s);
                     log_level.set(self, s.pos, v);
@@ -276,31 +306,15 @@ impl Lowerer {
                     let v = self.netns(s);
                     netns.set(self, s.pos, v);
                 }
-                "prefix-list" => {
-                    if let Some(p) = self.prefix_list(s) {
-                        if prefix_lists.iter().any(|q| q.name == p.name) {
-                            self.err(s.pos, format!("prefix-list `{}` is defined twice", p.name));
-                        }
-                        prefix_lists.push(p);
-                    }
-                }
-                "policy" => {
-                    if let Some(p) = self.policy(s) {
-                        if policies.iter().any(|q| q.name == p.name) {
-                            self.err(s.pos, format!("policy `{}` is defined twice", p.name));
-                        }
-                        policies.push(p);
-                    }
-                }
+                "prefix-list" | "policy" => self.named(s, &mut prefix_lists, &mut policies),
                 "neighbor" => neighbors.extend(self.neighbor(s)),
                 _ => self.unknown(s, "the file"),
             }
         }
-        if !router_id.seen {
-            self.err(FILE_START, "`router-id` is required");
-        }
-        if !local_as.seen {
-            self.err(FILE_START, "`local-as` is required");
+        for (seen, name) in [(router_id.seen, "router-id"), (local_as.seen, "local-as")] {
+            if !seen {
+                self.err(FILE_START, format!("`{name}` is required"));
+            }
         }
         if listen.is_empty() {
             listen.push(SocketAddr::from(([0u16; 8], 179)));
@@ -308,11 +322,14 @@ impl Lowerer {
         if let Some(rpki) = &rpki.value {
             self.warn_aspa_without_roles(rpki, &neighbors);
         }
+        let mut multipath = maximum_paths.value.unwrap_or_default();
+        multipath.relax = multipath_relax.value.unwrap_or(false);
         Some(Config {
             router_id: router_id.value?,
             local_as: local_as.value?,
             cluster_id: cluster_id.value,
             client_to_client: client_to_client.value.unwrap_or(true),
+            multipath,
             log_level: log_level.value.unwrap_or(bgpfc_log::Level::Info),
             listen,
             fib: fib.value.unwrap_or_default(),
@@ -323,6 +340,55 @@ impl Lowerer {
             policies,
             neighbors,
             warnings: std::mem::take(&mut self.warnings),
+        })
+    }
+
+    /// `maximum-paths [external N] [internal N]`, at least one of them.
+    fn maximum_paths(&mut self, s: &Statement) -> Option<Multipath> {
+        if s.block.is_some() {
+            self.err(s.pos, "`maximum-paths` does not take a block");
+            return None;
+        }
+        if s.args.is_empty() {
+            self.err(
+                s.pos,
+                "`maximum-paths` needs at least one of `external N` and `internal N`",
+            );
+            return None;
+        }
+        let (mut external, mut internal) = (None, None);
+        let mut rest = s.args.iter();
+        while let Some(kw) = rest.next() {
+            let limit = match kw.value.as_str() {
+                "external" => &mut external,
+                "internal" => &mut internal,
+                other => {
+                    let text = format!("expected `external` or `internal`, found `{other}`");
+                    self.err(kw.pos, text);
+                    return None;
+                }
+            };
+            let Some(value) = rest.next() else {
+                self.err(kw.pos, format!("`{}` needs a number of paths", kw.value));
+                return None;
+            };
+            if limit.is_some() {
+                self.err(kw.pos, format!("`{}` is given more than once", kw.value));
+                return None;
+            }
+            let n: u8 = self.parse(value, "a number of paths")?;
+            if !(1..=Multipath::MAX).contains(&n) {
+                let text = format!("the number of paths must be from 1 to {}", Multipath::MAX);
+                self.err(value.pos, text);
+                return None;
+            }
+            *limit = Some(n);
+        }
+        let d = Multipath::default();
+        Some(Multipath {
+            external: external.unwrap_or(d.external),
+            internal: internal.unwrap_or(d.internal),
+            ..d
         })
     }
 

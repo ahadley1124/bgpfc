@@ -518,7 +518,7 @@ impl Rib {
                 keys: &mut keys,
                 verdicts: &mut verdicts,
                 relinked: false,
-                paths: self.s.path_senders > 0,
+                paths: self.s.path_senders > 0 || self.s.multipath.enabled(),
             };
             match ranges {
                 None => {
@@ -598,7 +598,7 @@ impl Rib {
                 keys: &mut keys,
                 verdicts: &mut verdicts,
                 relinked: false,
-                paths: self.s.path_senders > 0,
+                paths: self.s.path_senders > 0 || self.s.multipath.enabled(),
             };
             let size = table.v4.len() + table.v6.len();
             let dense = (v4.len() + v6.len()).saturating_mul(DENSE) >= size;
@@ -807,6 +807,12 @@ impl Pass<'_> {
         let moved = match self.rejudge {
             Rejudge::NextHop(shifts) => {
                 new.is_some_and(|r| shift(shifts, r.next_hop()) == Some(Shift::Moved))
+                    // One of several in use may be another candidate.
+                    || self.paths
+                        && dest
+                            .iter()
+                            .take(dest.candidates())
+                            .any(|(r, _)| shift(shifts, r.next_hop()) == Some(Shift::Moved))
             }
             _ => false,
         };

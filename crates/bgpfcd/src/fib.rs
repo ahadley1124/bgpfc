@@ -60,7 +60,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bgpfc_fib::{Applied, Change, Fib, Hop, Merge, Mode, Op};
+use bgpfc_fib::{Applied, Change, Fib, Hop, Hops, Merge, Mode, Op, Weighted};
 use bgpfc_log::Level;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Afi};
@@ -160,11 +160,26 @@ pub(crate) fn start(
 /// `onlink`; none while the RIB has no kernel table, and the kernel
 /// chooses (the two crates are siblings, AGENTS.md §2, so their types
 /// meet here).
-pub(crate) fn fib_hop(hop: bgpfc_rib::nexthop::Hop) -> Hop {
+fn fib_hop(hop: bgpfc_rib::nexthop::Hop) -> Hop {
     Hop {
         gateway: hop.gateway,
         oif: hop.oif,
         onlink: hop.onlink,
+    }
+}
+
+/// What the RIB sends a route through as the FIB takes it ([`fib_hop`]).
+pub(crate) fn fib_hops(hops: &bgpfc_rib::Hops) -> Hops {
+    match hops {
+        bgpfc_rib::Hops::One(hop) => Hops::One(fib_hop(*hop)),
+        bgpfc_rib::Hops::Several(hops) => {
+            let hops = hops.iter().map(|w| Weighted {
+                hop: fib_hop(w.hop),
+                weight: w.weight,
+            });
+            // invariant: the RIB's several are two at least.
+            Hops::new(hops.collect()).unwrap()
+        }
     }
 }
 
@@ -236,8 +251,8 @@ fn serve(
             FibMsg::Changes { changes, more } => {
                 let changes = changes.iter().map(|c| Change {
                     prefix: c.prefix,
-                    hop: c.next_hop.map(fib_hop),
-                    previous: c.previous.map(fib_hop),
+                    hop: c.next_hop.as_ref().map(fib_hops),
+                    previous: c.previous.as_ref().map(fib_hops),
                 });
                 fib.set_all(changes, &mut applied);
                 fold.add(&applied, debug(), now(), out);
@@ -457,22 +472,25 @@ fn lost_line(found: &bgpfc_fib::Found) -> Line {
 /// The line of one operation: its kind, prefix, gateway and, when known,
 /// the index of the interface the gateway is reached on (`oif`, the
 /// kernel's `RTA_OIF`), `onlink=yes` for a gateway on that interface's
-/// link that no route covers, and the kernel's error if it failed.
+/// link that no route covers, and the kernel's error if it failed. Of a route
+/// with several hops, one field with all of them and their weights.
 fn op_line(a: &Applied, level: Level, msg: &'static str) -> Line {
     let (op, prefix, hop) = match &a.op {
         Op::Set { prefix, hop } => ("install", prefix, hop),
         Op::Delete { prefix, hop } => ("delete", prefix, hop),
     };
-    let mut fields = vec![
-        ("op", op.to_owned()),
-        ("prefix", prefix.to_string()),
-        ("gateway", hop.gateway.to_string()),
-    ];
-    if let Some(oif) = hop.oif {
-        fields.push(("oif", oif.to_string()));
-    }
-    if hop.onlink {
-        fields.push(("onlink", "yes".to_owned()));
+    let mut fields = vec![("op", op.to_owned()), ("prefix", prefix.to_string())];
+    match hop {
+        Hops::One(hop) => {
+            fields.push(("gateway", hop.gateway.to_string()));
+            if let Some(oif) = hop.oif {
+                fields.push(("oif", oif.to_string()));
+            }
+            if hop.onlink {
+                fields.push(("onlink", "yes".to_owned()));
+            }
+        }
+        several @ Hops::Several(_) => fields.push(("hops", several.to_string())),
     }
     if let Err(e) = &a.result {
         fields.push(("error", e.to_string()));
@@ -588,21 +606,24 @@ mod tests {
     }
 
     /// A hop through `gateway`, with no interface.
-    fn gw(gateway: &str) -> Hop {
-        Hop {
+    fn gw(gateway: &str) -> Hops {
+        let hop = Hop {
             gateway: ip(gateway),
             oif: None,
             onlink: false,
-        }
+        };
+        hop.into()
     }
 
     /// The hop of [`set`] and [`delete`]: through 192.0.2.1 on interface
     /// 2.
-    fn hop() -> Hop {
-        Hop {
+    fn hop() -> Hops {
+        let hop = Hop {
+            gateway: ip("192.0.2.1"),
             oif: Some(2),
-            ..gw("192.0.2.1")
-        }
+            onlink: false,
+        };
+        hop.into()
     }
 
     fn set(prefix: &str, dry_run: bool) -> Applied {
@@ -980,14 +1001,50 @@ mod tests {
             .map(|i| FibChange {
                 family: AddressFamily::IPV4_UNICAST,
                 prefix: p(&nth(i)),
-                next_hop: Some(bgpfc_rib::nexthop::Hop {
-                    gateway: ip("192.0.2.1"),
-                    oif: None,
-                    onlink: false,
-                }),
+                next_hop: Some(
+                    bgpfc_rib::nexthop::Hop {
+                        gateway: ip("192.0.2.1"),
+                        oif: None,
+                        onlink: false,
+                    }
+                    .into(),
+                ),
                 previous: None,
             })
             .collect()
+    }
+
+    /// Several hops reach the FIB with their weights, and the line of the
+    /// operation has them in one field.
+    #[test]
+    fn a_multipath_route_reaches_the_fib_with_its_weights() {
+        let weighted = |last: u8, weight| bgpfc_rib::multipath::Weighted {
+            hop: bgpfc_rib::nexthop::Hop {
+                gateway: std::net::IpAddr::from([10, 0, 0, last]),
+                oif: Some(3),
+                onlink: false,
+            },
+            weight,
+        };
+        let rib = bgpfc_rib::Hops::Several([weighted(1, 1), weighted(2, 4)].into());
+        let applied = Applied {
+            op: Op::Set {
+                prefix: p("203.0.113.0/24"),
+                hop: fib_hops(&rib),
+            },
+            result: Ok(()),
+            dry_run: false,
+            already_gone: false,
+        };
+        let hops = "10.0.0.1 dev 3 weight 1, 10.0.0.2 dev 3 weight 4";
+        assert_eq!(
+            op_line(&applied, Level::Debug, "fib: applied").fields,
+            [
+                ("op", "install".to_owned()),
+                ("prefix", "203.0.113.0/24".to_owned()),
+                ("hops", hops.to_owned()),
+            ]
+        );
     }
 
     /// The RIB's hop reaches the FIB as it is: gateway, interface and
@@ -1002,22 +1059,22 @@ mod tests {
                 onlink,
             };
             assert_eq!(
-                fib_hop(rib),
-                Hop {
+                fib_hops(&rib.into()),
+                Hops::One(Hop {
                     gateway: ip("fe80::1"),
                     oif,
                     onlink,
-                }
+                })
             );
         }
         let applied = Applied {
             op: Op::Set {
                 prefix: "203.0.113.0/24".parse().unwrap(),
-                hop: Hop {
+                hop: Hops::One(Hop {
                     gateway: ip("192.168.77.1"),
                     oif: Some(3),
                     onlink: true,
-                },
+                }),
             },
             result: Ok(()),
             dry_run: false,
@@ -1232,15 +1289,11 @@ mod tests {
     /// names the first prefixes.
     #[test]
     fn the_line_of_a_check_counts_what_differs() {
-        let hop = Hop {
-            gateway: ip("192.0.2.1"),
-            oif: None,
-            onlink: false,
-        };
+        let hop = || gw("192.0.2.1");
         let found = bgpfc_fib::Found {
-            missing: vec![(p("203.0.113.0/24"), hop), (p("198.51.100.0/24"), hop)],
+            missing: vec![(p("203.0.113.0/24"), hop()), (p("198.51.100.0/24"), hop())],
             wrong: vec![],
-            unknown: vec![(p("192.0.2.128/25"), hop)],
+            unknown: vec![(p("192.0.2.128/25"), hop())],
         };
         let line = lost_line(&found);
         assert_eq!(line.level, Level::Info);

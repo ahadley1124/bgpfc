@@ -152,7 +152,7 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 | [7153](https://datatracker.ietf.org/doc/html/rfc7153) | IANA Registries for BGP Extended Communities | PS; updated by 9184 | `n/a` | Registries. Policy has typed forms for the two-octet AS, IPv4 and four-octet AS types; any other value is written in hex. |
 | [9184](https://datatracker.ietf.org/doc/html/rfc9184) | BGP Extended Community Registries Update | PS | `n/a` |  |
 | [8092](https://datatracker.ietf.org/doc/html/rfc8092) | BGP Large Communities Attribute | PS | `done` |  |
-| [10005](https://datatracker.ietf.org/doc/html/rfc10005) | BGP Link Bandwidth Extended Community | PS | `later` | Only useful with multipath, which AGENTS.md §9 rules out for v1. |
+| [10005](https://datatracker.ietf.org/doc/html/rfc10005) | BGP Link Bandwidth Extended Community | PS | `done` | Weights for `maximum-paths`; set by policy as any extended community. |
 | [7311](https://datatracker.ietf.org/doc/html/rfc7311) | The Accumulated IGP Metric Attribute for BGP | PS | `no` |  |
 | [1930](https://datatracker.ietf.org/doc/html/rfc1930) | Guidelines for creation, selection, and registration of an Autonomous System (AS) | BCP 6; updated by 6996, 7300 | `n/a` |  |
 | [6996](https://datatracker.ietf.org/doc/html/rfc6996) | Autonomous System (AS) Reservation for Private Use | BCP 6 | `n/a` |  |

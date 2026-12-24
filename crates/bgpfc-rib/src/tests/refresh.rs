@@ -249,7 +249,7 @@ fn a_route_that_changed_is_replaced_and_announced_as_any_update() {
     });
     let changes = fib(&out);
     assert_eq!(changes.len(), 1);
-    assert_eq!(changes[0].next_hop.map(|h| h.gateway), Some(ip("10.0.0.9")));
+    assert_eq!(changes[0].next_hop, Some(gw("10.0.0.9")));
     assert_eq!(stale_flags(&l.rib, V4, "192.0.2.0/24"), [(l.a.addr, false)]);
     let out = outputs(|o| l.rib.refresh_end(l.a.addr, V4, l.t0, o));
     assert!(fib(&out).is_empty(), "{out:?}");

@@ -1,0 +1,42 @@
+multipath-errors.conf:3:1: `maximum-paths` needs at least one of `external N` and `internal N`
+  maximum-paths;
+  ^
+multipath-errors.conf:4:1: `maximum-paths` is given more than once
+  maximum-paths 4;
+  ^
+multipath-errors.conf:4:15: expected `external` or `internal`, found `4`
+  maximum-paths 4;
+                ^
+multipath-errors.conf:5:1: `maximum-paths` is given more than once
+  maximum-paths external;
+  ^
+multipath-errors.conf:5:15: `external` needs a number of paths
+  maximum-paths external;
+                ^
+multipath-errors.conf:6:1: `maximum-paths` is given more than once
+  maximum-paths external 0;
+  ^
+multipath-errors.conf:6:24: the number of paths must be from 1 to 64
+  maximum-paths external 0;
+                         ^
+multipath-errors.conf:7:1: `maximum-paths` is given more than once
+  maximum-paths internal 65;
+  ^
+multipath-errors.conf:7:24: the number of paths must be from 1 to 64
+  maximum-paths internal 65;
+                         ^
+multipath-errors.conf:8:1: `maximum-paths` is given more than once
+  maximum-paths external 2 external 3;
+  ^
+multipath-errors.conf:8:26: `external` is given more than once
+  maximum-paths external 2 external 3;
+                           ^
+multipath-errors.conf:9:1: `maximum-paths` is given more than once
+  maximum-paths external many;
+  ^
+multipath-errors.conf:9:24: `many` is not a number of paths
+  maximum-paths external many;
+                         ^
+multipath-errors.conf:10:17: `maybe` is not `yes` or `no`
+  multipath-relax maybe;
+                  ^

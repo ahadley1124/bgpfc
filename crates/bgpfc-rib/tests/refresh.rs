@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
+use bgpfc_rib::multipath::Hops;
 use bgpfc_rib::{EnhancedRefresh, Output, PathAttrs, PeerInfo, Rib, Sink};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::Origin;
@@ -120,6 +121,14 @@ fn withdraw(prefix_i: u8, path: u8, paths: bool) -> DecodedUpdate {
     }
 }
 
+/// The gateway of a route through one hop, the RIB's choice here.
+fn gateway(hops: &Hops) -> IpAddr {
+    match hops {
+        Hops::One(hop) => hop.gateway,
+        Hops::Several(_) => panic!("several hops: {hops:?}"),
+    }
+}
+
 /// The FIB as the outputs leave it.
 #[derive(Default)]
 struct Watch {
@@ -130,7 +139,7 @@ impl Sink for Watch {
     fn put(&mut self, output: Output) {
         if let Output::Fib(c) = output {
             match c.next_hop {
-                Some(nh) => self.fib.insert(c.prefix, nh.gateway),
+                Some(nh) => self.fib.insert(c.prefix, gateway(&nh)),
                 None => self.fib.remove(&c.prefix),
             };
         }

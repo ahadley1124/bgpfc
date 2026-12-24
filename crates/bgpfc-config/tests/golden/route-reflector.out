@@ -11,6 +11,11 @@ Config {
         ),
     ),
     client_to_client: false,
+    multipath: Multipath {
+        external: 1,
+        internal: 1,
+        relax: false,
+    },
     log_level: Info,
     listen: [
         [::]:179,

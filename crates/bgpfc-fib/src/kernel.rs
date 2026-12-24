@@ -23,8 +23,9 @@ use bgpfc_wire::types::Afi;
 
 use crate::netlink::{self, Attr, Message, NetlinkError};
 use crate::route::{
-    self, AF_INET, AF_INET6, RT_TABLE_MAIN, RTA_DST, RTA_GATEWAY, RTA_OIF, RTA_PRIORITY, RTA_TABLE,
-    RTA_VIA, RTM_DELROUTE, RTM_F_CLONED, RTM_NEWROUTE, RTMSG_LEN, RTN_UNICAST, RTNH_F_ONLINK,
+    self, AF_INET, AF_INET6, RT_TABLE_MAIN, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF,
+    RTA_PRIORITY, RTA_TABLE, RTA_VIA, RTM_DELROUTE, RTM_F_CLONED, RTM_NEWROUTE, RTMSG_LEN,
+    RTN_UNICAST, RTNH_F_ONLINK,
 };
 
 /// `RTM_NEWLINK`: an interface appeared or changed.
@@ -66,11 +67,6 @@ const RTN_UNREACHABLE: u8 = 7;
 const RTN_PROHIBIT: u8 = 8;
 const RTN_THROW: u8 = 9;
 
-/// `RTA_MULTIPATH`: a run of `struct rtnexthop`.
-const RTA_MULTIPATH: u16 = 9;
-/// `sizeof(struct rtnexthop)`: `rtnh_len` u16, `rtnh_flags` u8,
-/// `rtnh_hops` u8, `rtnh_ifindex` int; its attributes follow.
-const RTNEXTHOP_LEN: usize = 8;
 /// `RTNH_F_DEAD`: the next hop cannot be used. The kernel also sets it in
 /// `rtm_flags` for a route with one next hop.
 const RTNH_F_DEAD: u8 = 1;
@@ -94,7 +90,7 @@ pub enum Via {
     /// Forwarded: through `gateway`, or straight to the destination on
     /// the link for a connected or device route (no gateway), out of the
     /// interface `oif`. For a route with several next hops, the first the
-    /// kernel can use: bgpfc installs a single best path (AGENTS.md §3).
+    /// kernel can use: a next hop of BGP resolves to one hop.
     Unicast {
         /// The gateway, of either family (`RTA_VIA` holds one of the
         /// other family).
@@ -391,41 +387,20 @@ pub fn via_of(kind: u8, next_hops: &[NextHop]) -> Via {
         })
 }
 
-/// Every next hop of an `RTA_MULTIPATH` value, a run of `struct
-/// rtnexthop` each followed by its attributes, in order; one with an
+/// Every next hop of an `RTA_MULTIPATH` value, in order; one with an
 /// interface index that is no interface's is passed over.
-fn multipath_hops(afi: Afi, mut nexthops: &[u8]) -> Result<Vec<NextHop>, NetlinkError> {
-    let mut hops = Vec::new();
-    let mut at = 0;
-    while !nexthops.is_empty() {
-        let Some((head, _)) = nexthops.split_first_chunk::<RTNEXTHOP_LEN>() else {
-            return Err(NetlinkError::BadAttribute { at });
-        };
-        let [l0, l1, flags, _hops, i0, i1, i2, i3] = *head;
-        let len = usize::from(u16::from_ne_bytes([l0, l1]));
-        let Some(attrs) = nexthops.get(RTNEXTHOP_LEN..len) else {
-            return Err(NetlinkError::BadAttribute { at });
-        };
-        if let Ok(oif) = u32::try_from(i32::from_ne_bytes([i0, i1, i2, i3])) {
-            let mut gateway = None;
-            for Attr { ty, value } in netlink::parse_attrs(attrs)? {
-                match ty {
-                    RTA_GATEWAY => gateway = route::parse_addr(afi, value),
-                    RTA_VIA => gateway = route::decode_via(value),
-                    _ => {}
-                }
-            }
-            hops.push(NextHop {
-                gateway,
-                oif,
-                flags,
-            });
-        }
-        let next = netlink::align(len);
-        nexthops = nexthops.get(next..).unwrap_or_default();
-        at += next;
-    }
-    Ok(hops)
+fn multipath_hops(afi: Afi, nexthops: &[u8]) -> Result<Vec<NextHop>, NetlinkError> {
+    let hops = route::parse_multipath(afi, nexthops)?;
+    Ok(hops
+        .into_iter()
+        .filter_map(|h| {
+            Some(NextHop {
+                gateway: h.gateway,
+                oif: h.oif?,
+                flags: h.flags,
+            })
+        })
+        .collect())
 }
 
 /// Decode the payload of an `RTM_NEWLINK` or `RTM_DELLINK`. `None` for an
@@ -838,10 +813,7 @@ mod tests {
         for (ty, value) in attrs {
             netlink::push_attr(&mut a, *ty, value);
         }
-        let mut nh = u16::try_from(RTNEXTHOP_LEN + a.len())
-            .unwrap()
-            .to_ne_bytes()
-            .to_vec();
+        let mut nh = u16::try_from(8 + a.len()).unwrap().to_ne_bytes().to_vec();
         nh.extend_from_slice(&[flags, 0]);
         nh.extend_from_slice(&ifindex.to_ne_bytes());
         nh.extend_from_slice(&a);

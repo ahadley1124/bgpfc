@@ -64,6 +64,10 @@ pub enum GlobalChange {
     Listen,
     /// The `fib` block.
     Fib,
+    /// `maximum-paths` or `multipath-relax`, an absent statement counting
+    /// as its default: the FIB gets the destinations whose routes in use
+    /// change, and no session notices.
+    Multipath,
     /// The `log` block.
     Log,
     /// The `control` block.
@@ -119,6 +123,7 @@ impl ConfigDiff {
             (identity_changed, GlobalChange::Identity),
             (old.listen != new.listen, GlobalChange::Listen),
             (old.fib != new.fib, GlobalChange::Fib),
+            (old.multipath != new.multipath, GlobalChange::Multipath),
             (old.log_level != new.log_level, GlobalChange::Log),
             (old.control != new.control, GlobalChange::Control),
             (old.netns != new.netns, GlobalChange::Netns),
@@ -309,6 +314,26 @@ mod tests {
     /// one rule serves both.
     /// RFC 8326 §4.2 is for a running session, so the statement is no session
     /// parameter; a change of it is a change all the same.
+    #[test]
+    fn multipath_changes_without_a_reset() {
+        for (statement, changes) in [
+            ("maximum-paths external 4;", true),
+            ("maximum-paths internal 2;", true),
+            ("multipath-relax yes;", true),
+            ("maximum-paths external 1 internal 1;", false),
+            ("multipath-relax no;", false),
+        ] {
+            let d = ConfigDiff::between(&cfg(BASE), &cfg(&format!("{BASE}{statement}")));
+            assert!(d.reset.is_empty(), "{statement}");
+            let global: &[_] = if changes {
+                &[GlobalChange::Multipath]
+            } else {
+                &[]
+            };
+            assert_eq!(d.global, global, "{statement}");
+        }
+    }
+
     #[test]
     fn graceful_shutdown_changes_without_a_reset() {
         let with = |statement: &str| {

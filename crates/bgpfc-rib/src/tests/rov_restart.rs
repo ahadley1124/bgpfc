@@ -79,11 +79,8 @@ fn held(rib: &Rib, prefix: Prefix) -> Vec<RouteRef<'_>> {
 }
 
 /// The next hops the FIB is given.
-fn next_hops(out: &[Output]) -> Vec<Option<IpAddr>> {
-    fib(out)
-        .iter()
-        .map(|c| c.next_hop.map(|h| h.gateway))
-        .collect()
+fn next_hops(out: &[Output]) -> Vec<Option<Hops>> {
+    fib(out).into_iter().map(|c| c.next_hop).collect()
 }
 
 /// What `to` was sent, as (withdrawn, announced) prefixes per UPDATE.
@@ -118,7 +115,7 @@ fn a_stale_route_is_judged_again_when_the_vrps_change_and_stays_stale() {
     // The ROA for its origin is back: a candidate again with no UPDATE from
     // A, whose session is still down, and still stale.
     let out = outputs(|o| l.rib.validation_changed(origin(65_001), l.t0, o));
-    assert_eq!(next_hops(&out), vec![Some(ip("10.0.0.1"))]);
+    assert_eq!(next_hops(&out), vec![Some(gw("10.0.0.1"))]);
     assert_eq!(sent(&out, &l.b), vec![(vec![], vec![p(PREFIX)])]);
     assert_eq!(a_route(&l), vec![(Valid, false, true)]);
     assert_eq!(l.rib.loc_rib(V4).count(), 1);
@@ -198,7 +195,7 @@ fn a_stale_route_sent_again_as_invalid_is_held_and_no_longer_stale() {
     assert_eq!(a_route(&l), vec![(Invalid, true, false)]);
     // And a ROA for the new origin takes it, with no UPDATE.
     let out = outputs(|o| l.rib.validation_changed(origin(64_496), t1, o));
-    assert_eq!(next_hops(&out), vec![Some(ip("10.0.0.1"))]);
+    assert_eq!(next_hops(&out), vec![Some(gw("10.0.0.1"))]);
     assert_eq!(a_route(&l), vec![(Valid, false, false)]);
 }
 
@@ -222,7 +219,7 @@ fn a_new_action_reaches_the_stale_routes_of_a_peer_that_is_down() {
     let out = outputs(|o| {
         l.rib.set_enforcement(Enforcement::PreferValid, l.t0, o);
     });
-    assert_eq!(next_hops(&out), vec![Some(ip("10.0.0.1"))]);
+    assert_eq!(next_hops(&out), vec![Some(gw("10.0.0.1"))]);
     assert_eq!(a_route(&l), vec![(Invalid, false, true)]);
     // And A's End-of-RIB still ends it, as it ends any stale route.
     let t1 = l.t0 + secs(10);
@@ -302,7 +299,12 @@ fn a_stale_route_is_held_while_its_next_hop_does_not_resolve() {
     let out = outputs(|o| {
         l.rib.kernel(table(&[connected("10.0.0.0/24", 2)]), l.t0, o);
     });
-    assert_eq!(next_hops(&out), vec![Some(ip("10.0.0.1"))]);
+    let through = crate::nexthop::Hop {
+        gateway: ip("10.0.0.1"),
+        oif: Some(2),
+        onlink: false,
+    };
+    assert_eq!(next_hops(&out), vec![Some(through.into())]);
     assert_eq!(a_route(&l), vec![(Valid, false, true)]);
     // RFC 4724 §4.2: the Restart Time ends it held or not, and the RIB
     // forgets its next hop.

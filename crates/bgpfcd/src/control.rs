@@ -37,7 +37,7 @@ use bgpfc_config::ast::{RpkiCache, RpkiMode};
 use bgpfc_control::http;
 use bgpfc_control::json::Json;
 use bgpfc_control::proto;
-use bgpfc_fib::{Hop, Mode};
+use bgpfc_fib::{Hops, Mode};
 use bgpfc_rib::nexthop::Resolution;
 use bgpfc_rib::{AspaState, Held, RouteStatus};
 use bgpfc_rpki::{RouteOrigin, RovState, Startup, Vrp, VrpSet};
@@ -2226,7 +2226,7 @@ fn route_line(r: &RouteReport) -> String {
     // `Prefix` and `Origin` write themselves without the padding a width
     // asks for, so they are padded as strings.
     format!(
-        "{}{:<43} {:<40} {:<8} {:>5} {:>7} {:<9} {} via {}{}{}{}{}{}{}",
+        "{}{:<43} {:<40} {:<8} {:>5} {:>7} {:<9} {} via {}{}{}{}{}{}{}{}",
         match (r.best, r.held) {
             (true, _) => "*",
             (false, Some(_)) => "!",
@@ -2261,7 +2261,8 @@ fn route_line(r: &RouteReport) -> String {
         },
         // RFC 4724 §4.2: its peer's session ended, and the route is kept
         // until the peer sends it again.
-        if r.stale { " stale" } else { "" }
+        if r.stale { " stale" } else { "" },
+        if r.multipath { " multipath" } else { "" }
     )
 }
 
@@ -2277,6 +2278,15 @@ fn reflection_text(r: &bgpfc_rib::Reflection) -> String {
         text.push_str(&clusters.join(","));
     }
     text
+}
+
+/// The `gateway`, `oif` and, if set, `onlink` fields of a hop.
+fn hop_json(j: &mut Json, hop: &bgpfc_fib::Hop) {
+    j.field_display("gateway", hop.gateway)
+        .field_opt_num("oif", hop.oif);
+    if hop.onlink {
+        j.field_bool("onlink", true);
+    }
 }
 
 fn route_json(j: &mut Json, r: &RouteReport) {
@@ -2295,6 +2305,7 @@ fn route_json(j: &mut Json, r: &RouteReport) {
         j.field_num("path_id", id.0);
     }
     j.field_bool("best", r.best)
+        .field_bool("multipath", r.multipath)
         .field_str("rov", r.rov.as_str())
         .field_opt("rov_set", r.rov_set.map(RovState::as_str))
         .field_str("aspa", r.aspa.as_str())
@@ -2371,7 +2382,7 @@ fn rib_next_hops(ctx: &Ctx) -> Result<NextHopsReport, String> {
 }
 
 /// A page of the routes the RIB wants in the FIB.
-fn rib_fib_routes(ctx: &Ctx, after: Option<Prefix>) -> Result<Vec<(Prefix, Hop)>, String> {
+fn rib_fib_routes(ctx: &Ctx, after: Option<Prefix>) -> Result<Vec<(Prefix, Hops)>, String> {
     let (tx, rx) = sync_channel(1);
     ctx.rib
         .send(RibMsg::Query(RibQuery::FibRoutes { after }, tx))
@@ -2465,15 +2476,15 @@ pub(crate) enum Listing<'a> {
     /// pending, and an installed route not wanted is stale.
     Fib {
         mode: Mode,
-        desired: Pages<'a, (Prefix, Hop)>,
-        installed: Pages<'a, (Prefix, Hop)>,
+        desired: Pages<'a, (Prefix, Hops)>,
+        installed: Pages<'a, (Prefix, Hops)>,
     },
 }
 
 /// One `show fib` row.
 struct FibRow {
     prefix: Prefix,
-    hop: Hop,
+    hop: Hops,
     installed: bool,
     stale: bool,
 }
@@ -2494,7 +2505,7 @@ impl<'a> Listing<'a> {
         let installed = Pages::starting(
             first.installed,
             move |after| fib_report(ctx, after).map(|r| r.installed),
-            |r: &(Prefix, Hop)| r.0,
+            |r: &(Prefix, Hops)| r.0,
         );
         let desired = Pages::open(move |after| rib_fib_routes(ctx, after), |r| r.0)?;
         Ok(Listing::Fib {
@@ -2506,12 +2517,12 @@ impl<'a> Listing<'a> {
 
     /// The next `show fib` row.
     fn next_fib_row(
-        desired: &mut Pages<'_, (Prefix, Hop)>,
-        installed: &mut Pages<'_, (Prefix, Hop)>,
+        desired: &mut Pages<'_, (Prefix, Hops)>,
+        installed: &mut Pages<'_, (Prefix, Hops)>,
     ) -> Result<Option<FibRow>, String> {
-        let d = desired.peek()?.copied();
-        let i = installed.peek()?.copied();
-        let wanted = |(prefix, hop): (Prefix, Hop), installed| FibRow {
+        let d = desired.peek()?.cloned();
+        let i = installed.peek()?.cloned();
+        let wanted = |(prefix, hop): (Prefix, Hops), installed| FibRow {
             prefix,
             hop,
             installed,
@@ -2519,14 +2530,15 @@ impl<'a> Listing<'a> {
         };
         Ok(match (d, i) {
             (None, None) => None,
-            (Some(d), i) if i.is_none_or(|i| d.0 < i.0) => {
+            (Some(d), i) if i.as_ref().is_none_or(|i| d.0 < i.0) => {
                 desired.take()?;
                 Some(wanted(d, false))
             }
             (Some(d), Some(i)) if d.0 == i.0 => {
                 desired.take()?;
                 installed.take()?;
-                Some(wanted(d, d.1 == i.1))
+                let same = d.1 == i.1;
+                Some(wanted(d, same))
             }
             (_, Some(i)) => {
                 installed.take()?;
@@ -2568,12 +2580,21 @@ impl<'a> Listing<'a> {
                     // `Prefix` writes itself without the padding a width
                     // asks for.
                     let prefix = r.prefix.to_string();
-                    let oif = r.hop.oif.map_or("-".to_owned(), |i| i.to_string());
-                    out.line(&format!(
-                        "{prefix:<44} via {:<40} oif {oif:<10} {state}",
-                        gateway_text(r.hop.gateway, r.hop.onlink)
-                    ))
-                    .map_err(io)?;
+                    // A line per hop, with its weight if there are several.
+                    let several = r.hop.several();
+                    for w in r.hop.iter() {
+                        let oif = w.hop.oif.map_or("-".to_owned(), |i| i.to_string());
+                        let weight = if several {
+                            format!(" weight {}", w.weight)
+                        } else {
+                            String::new()
+                        };
+                        out.line(&format!(
+                            "{prefix:<44} via {:<40} oif {oif:<10} {state}{weight}",
+                            gateway_text(w.hop.gateway, w.hop.onlink)
+                        ))
+                        .map_err(io)?;
+                    }
                 }
             }
         }
@@ -2612,14 +2633,20 @@ impl<'a> Listing<'a> {
                 out.write_all(b"[").map_err(io)?;
                 while let Some(r) = Listing::next_fib_row(&mut desired, &mut installed)? {
                     let mut j = Json::new();
-                    j.begin_object()
-                        .field_display("prefix", r.prefix)
-                        .field_display("gateway", r.hop.gateway)
-                        .field_opt_num("oif", r.hop.oif)
-                        .field_bool("installed", r.installed);
-                    if r.hop.onlink {
-                        j.field_bool("onlink", true);
+                    j.begin_object().field_display("prefix", r.prefix);
+                    match &r.hop {
+                        Hops::One(hop) => hop_json(&mut j, hop),
+                        Hops::Several(hops) => {
+                            j.key("hops").begin_array();
+                            for w in hops.iter() {
+                                j.begin_object();
+                                hop_json(&mut j, &w.hop);
+                                j.field_num("weight", w.weight).end_object();
+                            }
+                            j.end_array();
+                        }
                     }
+                    j.field_bool("installed", r.installed);
                     if r.stale {
                         j.field_bool("stale", true);
                     }
@@ -2796,6 +2823,7 @@ fn http_respond<'a>(ctx: &'a Ctx, req: &http::Request) -> HttpAnswer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bgpfc_fib::Hop;
     use bgpfc_rib::RovState;
 
     fn words(s: &str) -> Vec<String> {
@@ -2803,18 +2831,18 @@ mod tests {
     }
 
     /// A route to `prefix` through `gateway`, on no interface known.
-    fn fib_route(prefix: &str, gateway: &str) -> (Prefix, Hop) {
+    fn fib_route(prefix: &str, gateway: &str) -> (Prefix, Hops) {
         fib_route_on(prefix, gateway, None)
     }
 
     /// A route to `prefix` through `gateway` on interface `oif`.
-    fn fib_route_on(prefix: &str, gateway: &str, oif: Option<u32>) -> (Prefix, Hop) {
+    fn fib_route_on(prefix: &str, gateway: &str, oif: Option<u32>) -> (Prefix, Hops) {
         let hop = Hop {
             gateway: gateway.parse().unwrap(),
             oif,
             onlink: false,
         };
-        (prefix.parse().unwrap(), hop)
+        (prefix.parse().unwrap(), hop.into())
     }
 
     /// A wanted route is installed when the FIB has it through the hop
@@ -3465,14 +3493,12 @@ mod tests {
     fn fib_rows_show_the_interface() {
         let none = |_| Ok(Vec::new());
         let onlink = || {
-            let (prefix, hop) = fib_route_on("198.51.100.0/24", "192.168.77.1", Some(3));
-            (
-                prefix,
-                Hop {
-                    onlink: true,
-                    ..hop
-                },
-            )
+            let hop = Hop {
+                gateway: "192.168.77.1".parse().unwrap(),
+                oif: Some(3),
+                onlink: true,
+            };
+            ("198.51.100.0/24".parse().unwrap(), Hops::One(hop))
         };
         let listing = || Listing::Fib {
             mode: Mode::Install,
@@ -3521,11 +3547,73 @@ mod tests {
                 r#"{"mode":"install","routes":["#,
                 r#"{"prefix":"192.0.2.0/24","gateway":"10.99.7.1","oif":4,"installed":true},"#,
                 r#"{"prefix":"198.51.100.0/24","gateway":"192.168.77.1","oif":3,"#,
-                r#""installed":true,"onlink":true},"#,
+                r#""onlink":true,"installed":true},"#,
                 r#"{"prefix":"203.0.113.0/24","gateway":"10.99.7.1","oif":null,"#,
                 r#""installed":true,"stale":true}]}"#
             )
         );
+    }
+
+    /// `show fib` of a route shared among several gateways: a line for
+    /// each with its weight, and one JSON object with all of them. It is
+    /// installed when all are.
+    #[test]
+    fn fib_rows_show_every_hop_of_a_multipath_route() {
+        let weighted = |last: u8, weight| bgpfc_fib::Weighted {
+            hop: Hop {
+                gateway: IpAddr::from([10, 0, 0, last]),
+                oif: Some(2),
+                onlink: last == 9,
+            },
+            weight,
+        };
+        let through = |hops| {
+            let prefix: Prefix = "192.0.2.0/24".parse().unwrap();
+            vec![(prefix, Hops::new(hops).unwrap())]
+        };
+        let listing = |installed| Listing::Fib {
+            mode: Mode::Install,
+            desired: Pages::starting(
+                through(vec![weighted(9, 3), weighted(1, 1)]),
+                |_| Ok(Vec::new()),
+                |r| r.0,
+            ),
+            installed: Pages::starting(through(installed), |_| Ok(Vec::new()), |r| r.0),
+        };
+        for (installed, state) in [
+            (vec![weighted(1, 1), weighted(9, 3)], "installed"),
+            (vec![weighted(1, 1), weighted(9, 1)], "pending"),
+            (vec![weighted(1, 1)], "pending"),
+        ] {
+            let mut text = Vec::new();
+            let mut lines = proto::Lines::begin(&mut text).unwrap();
+            listing(installed.clone()).write_lines(&mut lines).unwrap();
+            let text = String::from_utf8(text).unwrap();
+            let line = |gateway: &str, weight| {
+                format!(
+                    "{:<44} via {gateway:<40} oif {:<10} {state} weight {weight}",
+                    "192.0.2.0/24", "2"
+                )
+            };
+            assert_eq!(
+                text.lines().skip(2).take(2).collect::<Vec<_>>(),
+                [line("10.0.0.1", 1), line("10.0.0.9 onlink", 3)]
+            );
+            let mut json = Vec::new();
+            listing(installed).write_json(&mut json).unwrap();
+            assert_eq!(
+                String::from_utf8(json).unwrap(),
+                format!(
+                    concat!(
+                        r#"{{"mode":"install","routes":[{{"prefix":"192.0.2.0/24","hops":["#,
+                        r#"{{"gateway":"10.0.0.1","oif":2,"weight":1}},"#,
+                        r#"{{"gateway":"10.0.0.9","oif":2,"onlink":true,"weight":3}}],"#,
+                        r#""installed":{}}}]}}"#
+                    ),
+                    state == "installed"
+                )
+            );
+        }
     }
 
     /// `show nexthops`: each next hop in use, resolved through a gateway
@@ -3734,6 +3822,7 @@ mod tests {
             }),
             path_id: None,
             best: false,
+            multipath: false,
             stale: false,
             rov: RovState::Disabled,
             rov_set: None,
@@ -4283,11 +4372,11 @@ mod tests {
             r.json,
             concat!(
                 r#"[{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","#,
-                r#""local_pref":100,"med":null,"otc":null,"peer":"198.51.100.1","best":true,"#,
+                r#""local_pref":100,"med":null,"otc":null,"peer":"198.51.100.1","best":true,"multipath":false,"#,
                 r#""rov":"valid","rov_set":null,"aspa":"disabled","held":null,"stale":false,"as_path":[64511,64496],"#,
                 r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","#,
-                r#""local_pref":null,"med":50,"otc":null,"peer":"198.51.100.2","best":false,"#,
+                r#""local_pref":null,"med":50,"otc":null,"peer":"198.51.100.2","best":false,"multipath":false,"#,
                 r#""rov":"invalid","rov_set":null,"aspa":"disabled","held":null,"stale":true,"as_path":[64497],"#,
                 r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]}]"#
             )
@@ -4349,15 +4438,15 @@ mod tests {
             r.json,
             concat!(
                 r#"[{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","#,
-                r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.1","best":true,"#,
+                r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.1","best":true,"multipath":false,"#,
                 r#""rov":"invalid","rov_set":"valid","aspa":"disabled","held":null,"stale":false,"as_path":[64496],"#,
                 r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","#,
-                r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.2","best":false,"#,
+                r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.2","best":false,"multipath":false,"#,
                 r#""rov":"invalid","rov_set":null,"aspa":"disabled","held":"enforcement","stale":false,"as_path":[64497],"#,
                 r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.3","origin":"igp","#,
-                r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.3","best":false,"#,
+                r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.3","best":false,"multipath":false,"#,
                 r#""rov":"not-found","rov_set":null,"aspa":"disabled","held":"policy","stale":false,"as_path":[64498],"#,
                 r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]}]"#
             )

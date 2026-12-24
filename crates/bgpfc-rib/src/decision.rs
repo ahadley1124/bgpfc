@@ -280,6 +280,10 @@ pub const ORDER: [Step; 12] = [
     Step::PathId,
 ];
 
+/// How many of [`ORDER`] are preferences, through the interior cost; the
+/// others break ties.
+const PREFERENCES: usize = 8;
+
 impl Step {
     /// Whether this step takes part in route selection under
     /// `ranking`: every step does, but [`Step::Validation`] only under
@@ -430,7 +434,46 @@ fn eliminate<'a>(n: usize, candidate: &impl Fn(usize) -> Candidate<'a>, ranking:
         &mut spilled
     };
     let mut considered = Considered::all(words, n);
-    for step in ORDER.into_iter().filter(|s| s.applies(ranking)) {
+    consider(&mut considered, candidate, ranking, &ORDER);
+    // invariant: a step never removes every route: what beats a route
+    // stays.
+    considered.iter().next().unwrap()
+}
+
+/// The candidates level with the best through [`Step::InteriorCost`], that
+/// is, those only the tie-breaks of RFC 4271 §9.1.2.2 f) and g) and the
+/// ones added to them told from it, in the order of these: the best first.
+/// They are of one kind, external or internal, and with MED compared only
+/// among the routes of one neighboring AS (c) may be of several.
+#[must_use]
+pub fn level<'a>(
+    n: usize,
+    candidate: impl Fn(usize) -> Candidate<'a>,
+    ranking: Ranking,
+) -> Vec<usize> {
+    let mut words = vec![0; n.div_ceil(64)];
+    let mut considered = Considered::all(&mut words, n);
+    let (preferences, ties) = ORDER.split_at(PREFERENCES);
+    consider(&mut considered, &candidate, ranking, preferences);
+    let mut level: Vec<usize> = considered.iter().collect();
+    level.sort_by(|&a, &b| {
+        let (a, b) = (candidate(a), candidate(b));
+        ties.iter()
+            .map(|s| s.compare(&b, &a))
+            .find(|o| o.is_ne())
+            .unwrap_or(Ordering::Equal)
+    });
+    level
+}
+
+/// Run `steps` over the routes under consideration, until one is left.
+fn consider<'a>(
+    considered: &mut Considered<'_>,
+    candidate: &impl Fn(usize) -> Candidate<'a>,
+    ranking: Ranking,
+    steps: &[Step],
+) {
+    for step in steps.iter().filter(|s| s.applies(ranking)) {
         if considered.one_left() {
             break;
         }
@@ -452,13 +495,10 @@ fn eliminate<'a>(n: usize, candidate: &impl Fn(usize) -> Candidate<'a>, ranking:
                 })
             }),
             _ => {
-                step.by_key(KeepMax(&mut considered, candidate));
+                step.by_key(KeepMax(considered, candidate));
             }
         }
     }
-    // invariant: a step never removes every route: what beats a route
-    // stays.
-    considered.iter().next().unwrap()
 }
 
 /// The candidates still under consideration, one bit each.
