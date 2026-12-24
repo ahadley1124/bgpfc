@@ -154,9 +154,16 @@ fn md5_signs_the_sessions_of_bird_and_frr_both_ways() {
         bird.daemon.log_text()
     );
     assert!(up_for(&socket, lab.c_addr) >= frr_since, "FRR was reset");
-    let route = |p: &str| bgpfcctl(&socket, &["show", "route", p]).0;
+    let routes = || bgpfcctl(&socket, &["show", "routes", "ipv4"]);
     for p in ["198.51.100.0/24", "203.0.113.0/24"] {
-        assert!(wait_for(ESTABLISH, || route(p).contains(p)), "{}", route(p));
+        assert!(
+            wait_for(
+                ESTABLISH,
+                || matches!(routes(), (text, true) if text.contains(p))
+            ),
+            "{p}: {}",
+            routes().0
+        );
     }
 
     // No key at all is no reload.
