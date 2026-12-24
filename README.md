@@ -53,7 +53,14 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
   extended messages, send hold timer, collision detection, RFC 8950 IPv6 next
   hops for IPv4 routes (per neighbor, `extended-next-hop yes`) and RFC 7606
   error handling, with the RFC 4271 §6.3 next-hop checks; interop tests against
-  BIRD 2, FRR 8 and GoBGP 3 run on every push.
+  BIRD 2, FRR 8 and GoBGP 3, with malformed UPDATEs, neighbors without 4-octet
+  AS numbers, and a comparison of the best routes each chooses
+  (`interop/tests/matrix.rs`). [`docs/lab.md`](docs/lab.md) sets up a lab with
+  FRR, BIRD and an RPKI cache on one host.
+- A bug that one neighbor's traffic brings out ends that neighbor's session,
+  not bgpfcd: the session closes with a Cease, its routes are withdrawn, and
+  it starts again after a minute. A bug in the RIB, FIB or kernel thread, which
+  every route depends on, ends bgpfcd for the service manager to restart.
 - Per-neighbor, per-family prefix limits (`maximum-prefix`, RFC 4271 §6.7) that
   end the session with the RFC 4486 Cease, and damped automatic restarts with
   an upper bound (`restart-limit`, RFC 4486 §4) after which a failing neighbor
