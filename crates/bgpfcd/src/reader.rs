@@ -65,7 +65,7 @@ pub(crate) fn run(
 /// context their errors depend on (RFC 7606, RFC 7313 §5).
 fn decode(kind: MessageType, body: &[u8]) -> Result<Inbound, DecodeError> {
     Ok(match kind {
-        MessageType::Open => Inbound::Open(OpenMessage::decode(body)?),
+        MessageType::Open => Inbound::Open(OpenMessage::decode(body)?, body.to_vec()),
         MessageType::Update => Inbound::Update(body.to_vec()),
         MessageType::Notification => {
             // The header's 21-octet minimum guarantees two octets.

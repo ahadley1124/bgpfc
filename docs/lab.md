@@ -43,7 +43,7 @@ of them have, 192.0.2.0/24, so that there is a best route to choose. bgpfcd
 installs its routes in the lab's kernel table.
 
 ```sh
-sudo apt-get install bird2 frr stayrtr iproute2 tcpdump
+sudo apt-get install bird2 frr stayrtr iproute2 tcpdump bgpdump
 cargo build
 sudo scripts/lab.sh up
 sudo scripts/lab.sh status

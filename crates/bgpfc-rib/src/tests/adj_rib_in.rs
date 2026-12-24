@@ -505,3 +505,54 @@ fn held_routes_follow_the_candidates() {
     assert!(rib.candidates(V4, prefix).is_empty());
     assert_eq!(rib.peer_stats(e[1].addr).unwrap().received[0], (V4, 1));
 }
+
+/// What an MRT dump is made of (RFC 6396 §4.3): every route kept, as its
+/// peer sent it, a part of the destinations at a time, those of a peer
+/// that restarts included.
+#[test]
+fn the_adj_ribs_in_are_listed_as_received() {
+    let mut rib = Rib::with_policies(LOCAL_AS, Box::new(RejectOneRaiseRest(p("192.0.2.0/24"))));
+    let a = super::restart::gr_peer("10.0.0.1", 65_001, 1);
+    let b = peer("10.0.0.2", 65_002, 2);
+    let (t0, mut out) = (now(), Vec::new());
+    for info in [&a, &b] {
+        rib.peer_up(info.clone(), t0, &mut out);
+    }
+    let from = |i: &PeerInfo| attrs(&[i.remote_as.0], &i.addr.to_string());
+    let two = ["10.1.0.0/16", "192.0.2.0/24"];
+    rib.update(a.addr, &announce(&two, &from(&a)), t0, &mut out);
+    let two = ["10.1.0.0/16", "10.2.0.0/16"];
+    rib.update(b.addr, &announce(&two, &from(&b)), t0, &mut out);
+    let _ = rib.peer_retain(a.addr, &super::restart::retention(false), t0, &mut out);
+    let from_as = |peer: IpAddr| {
+        let sender = if peer == a.addr { &a } else { &b };
+        AsPath::sequence(&[sender.remote_as])
+    };
+    let list = |after: Option<Prefix>| -> Vec<(Prefix, Vec<IpAddr>)> {
+        rib.adj_ribs_in_after(V4, after)
+            .map(|(prefix, routes)| {
+                let mut peers: Vec<IpAddr> = routes
+                    .map(|r| {
+                        assert_eq!(r.attrs.local_pref, Some(200));
+                        assert_eq!(r.received.local_pref, None);
+                        assert_eq!(r.received.as_path, from_as(r.peer));
+                        r.peer
+                    })
+                    .collect();
+                peers.sort_unstable();
+                (prefix, peers)
+            })
+            .collect()
+    };
+    let second = (p("10.2.0.0/16"), vec![b.addr]);
+    assert_eq!(
+        list(None),
+        [(p("10.1.0.0/16"), vec![a.addr, b.addr]), second.clone()]
+    );
+    assert_eq!(list(Some(p("10.1.0.0/16"))), [second]);
+    let mut sources: Vec<IpAddr> = rib.sources().map(|i| i.addr).collect();
+    sources.sort_unstable();
+    assert_eq!(sources, [a.addr, b.addr]);
+    rib.peer_down(a.addr, t0, &mut out);
+    assert_eq!(rib.sources().count(), 1);
+}

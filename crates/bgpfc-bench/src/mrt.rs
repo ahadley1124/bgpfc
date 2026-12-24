@@ -1,262 +1,27 @@
 //! MRT `TABLE_DUMP_V2` routing table dumps (RFC 6396 §4.3), as `RouteViews`
-//! and RIPE RIS publish them, read for replay.
+//! and RIPE RIS publish them and bgpfcd writes them, read for replay.
 //!
 //! Only uncompressed files: std has no bzip2 or gzip, so a dump is
 //! decompressed first (`bunzip2 rib.20261001.0000.bz2`, `gunzip
-//! bview.20261001.0000.gz`). Records other than `PEER_INDEX_TABLE`,
-//! `RIB_IPV4_UNICAST` and `RIB_IPV6_UNICAST` are skipped.
-//!
-//! Implements: RFC 6396 §2 (common header), §4.3.1 (`PEER_INDEX_TABLE`),
-//! §4.3.2 (AFI/SAFI-specific RIB subtypes), §4.3.4 (RIB entries: four-octet
-//! `AS_PATH`, `MP_REACH_NLRI` reduced to its next hop).
+//! bview.20261001.0000.gz`). Records other than `PEER_INDEX_TABLE` and the
+//! RIB records of IPv4 and IPv6 unicast are skipped. The format is
+//! `bgpfc-mrt`'s business.
 
 use std::collections::HashMap;
-use std::fmt;
 use std::fs::File;
-use std::io::{self, BufReader, Read};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::io::{BufReader, Read};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
+pub use bgpfc_mrt::{MrtError, Peer, PeerIndex, Record, Records, next_hop_of, parse_record};
 use bgpfc_wire::attribute::{PathAttribute, code, parse_raw};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::reader::Reader;
-use bgpfc_wire::types::{AddressFamily, Afi, Asn};
+use bgpfc_wire::types::{AddressFamily, Asn};
 use bgpfc_wire::update::{DecodeContext, PeerKind, UpdateMessage};
 
 use crate::table::{AttrSet, Route, Table, family_of};
-
-/// MRT type `TABLE_DUMP_V2` (RFC 6396 §4.3).
-pub const TABLE_DUMP_V2: u16 = 13;
-/// Subtype `PEER_INDEX_TABLE`.
-pub const PEER_INDEX_TABLE: u16 = 1;
-/// Subtype `RIB_IPV4_UNICAST`.
-pub const RIB_IPV4_UNICAST: u16 = 2;
-/// Subtype `RIB_IPV6_UNICAST`.
-pub const RIB_IPV6_UNICAST: u16 = 4;
-
-/// Length of the MRT common header (RFC 6396 §2).
-const HEADER_LEN: usize = 12;
-/// Records larger than this are refused rather than allocated.
-const MAX_RECORD: usize = 64 * 1024 * 1024;
-
-/// A malformed or unusable dump.
-#[derive(Debug)]
-pub enum MrtError {
-    /// Reading the file failed.
-    Io(io::Error),
-    /// A record is shorter than its fields say.
-    Truncated(&'static str),
-    /// A field has a value the RFC does not allow.
-    Invalid(String),
-    /// A RIB record came before the `PEER_INDEX_TABLE`.
-    NoPeerIndex,
-    /// The chosen peer index is not in the table.
-    NoSuchPeer(u16),
-}
-
-impl fmt::Display for MrtError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MrtError::Io(e) => write!(f, "{e}"),
-            MrtError::Truncated(what) => write!(f, "truncated {what}"),
-            MrtError::Invalid(m) => f.write_str(m),
-            MrtError::NoPeerIndex => f.write_str("RIB record before the PEER_INDEX_TABLE"),
-            MrtError::NoSuchPeer(i) => write!(f, "no peer with index {i}"),
-        }
-    }
-}
-
-impl std::error::Error for MrtError {}
-
-impl From<io::Error> for MrtError {
-    fn from(e: io::Error) -> Self {
-        MrtError::Io(e)
-    }
-}
-
-/// One entry of the `PEER_INDEX_TABLE`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Peer {
-    /// The peer's BGP Identifier.
-    pub bgp_id: Ipv4Addr,
-    /// The peer's address.
-    pub addr: IpAddr,
-    /// The peer's AS.
-    pub asn: Asn,
-}
-
-/// The `PEER_INDEX_TABLE` (RFC 6396 §4.3.1).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PeerIndex {
-    /// The collector's BGP Identifier.
-    pub collector: Ipv4Addr,
-    /// The view name, often empty.
-    pub view: String,
-    /// The peers, by index.
-    pub peers: Vec<Peer>,
-}
-
-/// One route of a RIB record (RFC 6396 §4.3.4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RibEntry<'a> {
-    /// Index into the `PEER_INDEX_TABLE`.
-    pub peer: u16,
-    /// When the route was learned, Unix seconds.
-    pub originated: u32,
-    /// The path attributes as dumped.
-    pub attributes: &'a [u8],
-}
-
-/// A RIB record: one prefix and every peer's route to it (RFC 6396
-/// §4.3.2).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Rib<'a> {
-    /// Sequence number.
-    pub sequence: u32,
-    /// The prefix.
-    pub prefix: Prefix,
-    /// The routes.
-    pub entries: Vec<RibEntry<'a>>,
-}
-
-/// One parsed record.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Record<'a> {
-    /// `PEER_INDEX_TABLE`.
-    PeerIndex(PeerIndex),
-    /// `RIB_IPV4_UNICAST` or `RIB_IPV6_UNICAST`.
-    Rib(Rib<'a>),
-    /// Anything else, skipped.
-    Other {
-        /// MRT type.
-        kind: u16,
-        /// MRT subtype.
-        subtype: u16,
-    },
-}
-
-/// Parse the message of a record of `kind` and `subtype`.
-///
-/// # Errors
-/// [`MrtError`] for a malformed message.
-pub fn parse_record(kind: u16, subtype: u16, body: &[u8]) -> Result<Record<'_>, MrtError> {
-    match (kind, subtype) {
-        (TABLE_DUMP_V2, PEER_INDEX_TABLE) => parse_peer_index(body).map(Record::PeerIndex),
-        (TABLE_DUMP_V2, RIB_IPV4_UNICAST) => parse_rib(body, Afi::Ipv4).map(Record::Rib),
-        (TABLE_DUMP_V2, RIB_IPV6_UNICAST) => parse_rib(body, Afi::Ipv6).map(Record::Rib),
-        _ => Ok(Record::Other { kind, subtype }),
-    }
-}
-
-fn parse_peer_index(body: &[u8]) -> Result<PeerIndex, MrtError> {
-    let t = |_| MrtError::Truncated("PEER_INDEX_TABLE");
-    let mut r = Reader::new(body);
-    let collector = Ipv4Addr::from(r.array::<4>().map_err(t)?);
-    let view_len = usize::from(r.u16().map_err(t)?);
-    let view = String::from_utf8_lossy(r.take(view_len).map_err(t)?).into_owned();
-    let count = r.u16().map_err(t)?;
-    let mut peers = Vec::with_capacity(usize::from(count));
-    for _ in 0..count {
-        // Bit 0: IPv6 address; bit 1: four-octet AS.
-        let peer_type = r.u8().map_err(t)?;
-        let bgp_id = Ipv4Addr::from(r.array::<4>().map_err(t)?);
-        let addr = if peer_type & 0x01 == 0 {
-            IpAddr::V4(Ipv4Addr::from(r.array::<4>().map_err(t)?))
-        } else {
-            IpAddr::V6(Ipv6Addr::from(r.array::<16>().map_err(t)?))
-        };
-        let asn = if peer_type & 0x02 == 0 {
-            Asn::from(r.u16().map_err(t)?)
-        } else {
-            Asn(r.u32().map_err(t)?)
-        };
-        peers.push(Peer { bgp_id, addr, asn });
-    }
-    Ok(PeerIndex {
-        collector,
-        view,
-        peers,
-    })
-}
-
-fn parse_rib(body: &[u8], afi: Afi) -> Result<Rib<'_>, MrtError> {
-    let t = |_| MrtError::Truncated("RIB record");
-    let mut r = Reader::new(body);
-    let sequence = r.u32().map_err(t)?;
-    // The same <length, prefix> encoding as NLRI (RFC 6396 §4.3.2).
-    let prefix = Prefix::decode(&mut r, afi)
-        .map_err(|e| MrtError::Invalid(format!("RIB record prefix: {e}")))?;
-    let count = r.u16().map_err(t)?;
-    let mut entries = Vec::with_capacity(usize::from(count));
-    for _ in 0..count {
-        let peer = r.u16().map_err(t)?;
-        let originated = r.u32().map_err(t)?;
-        let len = usize::from(r.u16().map_err(t)?);
-        let attributes = r.take(len).map_err(t)?;
-        entries.push(RibEntry {
-            peer,
-            originated,
-            attributes,
-        });
-    }
-    Ok(Rib {
-        sequence,
-        prefix,
-        entries,
-    })
-}
-
-/// A record's type, subtype and message.
-pub type RawRecord<'a> = (u16, u16, &'a [u8]);
-
-/// Reads records one at a time from a stream.
-#[derive(Debug)]
-pub struct Records<R> {
-    inner: R,
-    body: Vec<u8>,
-}
-
-impl<R: Read> Records<R> {
-    /// Records from `inner`.
-    pub fn new(inner: R) -> Records<R> {
-        Records {
-            inner,
-            body: Vec::new(),
-        }
-    }
-
-    /// Read the next record's header and message; its type, subtype and
-    /// message, or `None` at a clean end of file.
-    ///
-    /// # Errors
-    /// I/O errors, a record cut short, or one over 64 MiB.
-    pub fn next_record(&mut self) -> Result<Option<RawRecord<'_>>, MrtError> {
-        let mut header = [0u8; HEADER_LEN];
-        let mut got = 0;
-        while got < HEADER_LEN {
-            match self.inner.read(&mut header[got..])? {
-                0 if got == 0 => return Ok(None),
-                0 => return Err(MrtError::Truncated("record header")),
-                n => got += n,
-            }
-        }
-        let mut r = Reader::new(&header);
-        // invariant: the header buffer is exactly HEADER_LEN octets.
-        let _timestamp = r.u32().unwrap_or(0);
-        let kind = r.u16().unwrap_or(0);
-        let subtype = r.u16().unwrap_or(0);
-        let len = r.u32().unwrap_or(0) as usize;
-        if len > MAX_RECORD {
-            return Err(MrtError::Invalid(format!("record of {len} octets")));
-        }
-        self.body.resize(len, 0);
-        self.inner
-            .read_exact(&mut self.body)
-            .map_err(|_| MrtError::Truncated("record"))?;
-        Ok(Some((kind, subtype, &self.body)))
-    }
-}
 
 /// One peer's routes, with attribute sets shared between the routes that
 /// carry the same attributes.
@@ -378,33 +143,6 @@ fn attr_set(raw: &[u8], prefix: &Prefix) -> Option<AttrSet> {
     })
 }
 
-/// The next hop of a dumped `MP_REACH_NLRI`: the RFC 6396 §4.3.4 form
-/// (length, address), or the full RFC 4760 form some dumpers write.
-fn next_hop_of(v: &[u8]) -> Option<NextHop> {
-    let (len, rest) = v.split_first()?;
-    let addr = if usize::from(*len) + 1 == v.len() {
-        rest
-    } else {
-        // AFI (2), SAFI (1), length (1), address.
-        let len = usize::from(*v.get(3)?);
-        v.get(4..4 + len)?
-    };
-    match addr.len() {
-        4 => Some(NextHop::Ipv4(Ipv4Addr::from(
-            <[u8; 4]>::try_from(addr).ok()?,
-        ))),
-        16 | 32 => {
-            let global = Ipv6Addr::from(<[u8; 16]>::try_from(&addr[..16]).ok()?);
-            let link_local = addr
-                .get(16..32)
-                .and_then(|l| <[u8; 16]>::try_from(l).ok())
-                .map(Ipv6Addr::from);
-            Some(NextHop::Ipv6 { global, link_local })
-        }
-        _ => None,
-    }
-}
-
 /// Read every route of peer `peer` from a dump. Attribute sets are shared
 /// between routes with equal attributes, as a real speaker groups them.
 ///
@@ -454,7 +192,7 @@ pub fn load(r: impl Read, peer: u16) -> Result<PeerRoutes, MrtError> {
                     });
                 }
             }
-            Record::Other { .. } => {}
+            _ => {}
         }
     }
     if index.is_none() {
@@ -484,7 +222,7 @@ pub fn peer_counts(r: impl Read) -> Result<(PeerIndex, Vec<usize>), MrtError> {
                     }
                 }
             }
-            Record::Other { .. } => {}
+            _ => {}
         }
     }
     Ok((index.ok_or(MrtError::NoPeerIndex)?, counts))
@@ -512,6 +250,11 @@ pub fn load_file(path: &Path, peer: Option<u16>) -> Result<PeerRoutes, MrtError>
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv6Addr;
+
+    use bgpfc_mrt::kind::TABLE_DUMP_V2;
+    use bgpfc_mrt::table::{PEER_INDEX_TABLE, RIB_IPV4_UNICAST, RIB_IPV6_UNICAST};
+
     use super::*;
 
     fn record(kind: u16, subtype: u16, body: &[u8]) -> Vec<u8> {
@@ -589,8 +332,8 @@ mod tests {
         set.extend_from_slice(&[0x40, code::NEXT_HOP, 4, 192, 0, 2, 1]);
 
         let mut out = peer_index();
-        // Something else first: BGP4MP, skipped.
-        out.extend(record(16, 4, &[1, 2, 3]));
+        // Something else first, skipped: OSPFv2.
+        out.extend(record(11, 0, &[1, 2, 3]));
         out.extend(rib(
             RIB_IPV4_UNICAST,
             0,
@@ -626,8 +369,8 @@ mod tests {
         assert_eq!(
             parse_record(kind, subtype, body).unwrap(),
             Record::Other {
-                kind: 16,
-                subtype: 4
+                kind: 11,
+                subtype: 0
             }
         );
         let (kind, subtype, body) = records.next_record().unwrap().unwrap();

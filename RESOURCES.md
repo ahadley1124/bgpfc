@@ -83,6 +83,11 @@ wider list of BGP RFCs, with how far bgpfc implements each.
 - [RFC 9286 - Manifests for the Resource Public Key Infrastructure (RPKI)](https://datatracker.ietf.org/doc/html/rfc9286)
 - [RFC 9582 - A Profile for Route Origin Authorizations (ROAs)](https://datatracker.ietf.org/doc/html/rfc9582)
 
+## Monitoring
+
+- [RFC 6396 - Multi-Threaded Routing Toolkit (MRT) Routing Information Export Format](https://datatracker.ietf.org/doc/html/rfc6396)
+- [RFC 8050 - Multi-Threaded Routing Toolkit (MRT) Routing Information Export Format with BGP Additional Path Extensions](https://datatracker.ietf.org/doc/html/rfc8050)
+
 ## Linux kernel interfaces (for `bgpfc-sys` / `bgpfc-fib`)
 
 - [netlink(7)](https://man7.org/linux/man-pages/man7/netlink.7.html), [rtnetlink(7)](https://man7.org/linux/man-pages/man7/rtnetlink.7.html)

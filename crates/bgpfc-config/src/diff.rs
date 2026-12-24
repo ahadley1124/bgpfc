@@ -76,6 +76,8 @@ pub enum GlobalChange {
     Log,
     /// The `control` block.
     Control,
+    /// The `mrt` block: the files are changed at once.
+    Mrt,
     /// The `netns` statement: the network namespace bgpfcd joined at
     /// startup, whose sockets it holds, so the change waits for the next
     /// restart.
@@ -130,6 +132,7 @@ impl ConfigDiff {
             (old.multipath != new.multipath, GlobalChange::Multipath),
             (old.log_level != new.log_level, GlobalChange::Log),
             (old.control != new.control, GlobalChange::Control),
+            (old.mrt != new.mrt, GlobalChange::Mrt),
             (old.netns != new.netns, GlobalChange::Netns),
             (!old.rpki.same_as(&new.rpki), GlobalChange::Rpki),
             (
@@ -375,6 +378,17 @@ mod tests {
     /// one rule serves both.
     /// RFC 8326 §4.2 is for a running session, so the statement is no session
     /// parameter; a change of it is a change all the same.
+    #[test]
+    fn mrt_changes_without_a_reset() {
+        let a = cfg(BASE);
+        let with = |b: &str| cfg(&format!("{BASE} mrt {{ {b} }}"));
+        let d = ConfigDiff::between(&a, &with("updates /x;"));
+        assert_eq!(d.global, vec![GlobalChange::Mrt]);
+        assert_eq!(d.reset, Vec::<IpAddr>::new());
+        let d = ConfigDiff::between(&with("updates /x;"), &with("updates /x rotate 900;"));
+        assert_eq!(d.global, vec![]);
+    }
+
     #[test]
     fn multipath_changes_without_a_reset() {
         for (statement, changes) in [

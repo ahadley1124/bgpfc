@@ -91,6 +91,10 @@ Config {
             count: 4,
         },
     },
+    mrt: Mrt {
+        table: None,
+        updates: None,
+    },
     netns: Some(
         "/run/netns/blue",
     ),

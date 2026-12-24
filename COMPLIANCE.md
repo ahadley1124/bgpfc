@@ -537,6 +537,32 @@ is `interop/tests/bfd.rs` (FRR 8.4 and BIRD 2.14).
 | 9384 §4 | The reason is part of the operational state | SHOULD | done (`last error` in `show neighbor`, the `bfd` lines and the log) | bgpfcd/peer.rs `check_path` | interop bfd `a_cut_path_ends_the_session_and_a_disabled_bfd_does_not` |
 | 9384 §4 | Where RFC 8538 asks for a Hard Reset, BFD Down goes inside it | SHOULD | done | bgpfcd/peer.rs `suggested_hard_reset` | bgpfcd/peer.rs `hard_resets_are_suggested_for_the_reasons_rfc_8538_gives` |
 
+## RFC 6396 / 8050 — MRT files
+
+Written by the `mrt` block and `bgpfcctl dump mrt`; read by the load
+generator (`docs/PROFILING.md`). "mrt" below is `bgpfc-mrt`; its `write.rs`
+tests are in `tests.rs`, and "interop mrt" is `interop/tests/mrt.rs`, where
+`bgpdump` reads the files.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 6396 2 | Every record has the common header: time in seconds, type, subtype, length without the header | info | done | mrt/write.rs, mrt/read.rs `Records` | mrt tests `a_peer_index_is_laid_out_as_in_the_figures` |
+| 6396 3 | Extended timestamp: microseconds after the header, counted in the length | info | done (`BGP4MP_ET` only) | mrt/write.rs | mrt tests `messages_and_state_changes_are_laid_out_as_in_the_figures` |
+| 6396 4.2 | `TABLE_DUMP` with wrapped sequence numbers, status 1 and 2-byte AS numbers; `TABLE_DUMP_V2` where those do not do | SHOULD / MUST | n/a (only `TABLE_DUMP_V2` is written) | | |
+| 6396 4.2 | A decoder may support `TABLE_DUMP` | MAY | n/a (not read) | | |
+| 6396 4.3.1 | The RIB records follow the `PEER_INDEX_TABLE` immediately | MUST | done | bgpfcd/mrt.rs `Dumper::records` | bgpfcd mrt tests `a_table_has_every_route_of_every_page`, interop mrt `bgpdump_reads_what_was_received` |
+| 6396 4.3.1 | View Name optional, its length 0 if absent, in UTF-8 | OPTIONAL / MUST | done (none is written) | mrt/write.rs `peer_index` | mrt tests `a_peer_index_is_laid_out_as_in_the_figures` |
+| 6396 4.3.3 | Of a generic RIB record with an unknown AFI or SAFI, discard the rest | SHOULD | done (generic records are not written, and skipped whole when read) | mrt/read.rs `parse_record` | bench/mrt.rs `parses_records` |
+| 6396 4.3.4 | Originated time: when the prefix was heard | info | partial (when a route came is not kept, so that routes stay small: the time of the dump) | bgpfcd/mrt.rs `TableWriter::page` | |
+| 6396 4.3.4 | `AS_PATH` with 4-byte AS numbers | MUST | done | mrt/write.rs `attributes` | interop mrt `bgpdump_reads_what_was_received` |
+| 6396 4.3.4 | `MP_REACH_NLRI` with only the next hop and its length | info | done (also for IPv4 routes with an IPv6 next hop, RFC 8950; the reader takes the whole attribute too, which other programs write) | mrt/write.rs `attributes`, mrt/read.rs `next_hop_of` | mrt tests `the_next_hop_stands_where_its_attribute_would` |
+| 6396 4.4.1 | State changes with the old and new state, 1 to 6; Peer AS may be 0 if unknown | MAY | done (the configured AS) | bgpfcd/peer.rs `log_state`, mrt/write.rs `state_change` | mrt tests `messages_and_state_changes_are_laid_out_as_in_the_figures`, interop mrt `bgpdump_reads_what_was_received` |
+| 6396 4.4.1, 4.4.2 | Interface Index | OPTIONAL | done (0, unknown) | mrt/write.rs | mrt tests `messages_and_state_changes_are_laid_out_as_in_the_figures` |
+| 6396 4.4.2, 4.4.3 | `BGP4MP_MESSAGE` has only 2-byte AS numbers in `AS_PATH`, `BGP4MP_MESSAGE_AS4` only 4-byte ones | MUST | done (by what the session negotiated, RFC 6793) | bgpfcd/peer.rs `log_message`, mrt/write.rs `message` | mrt tests `messages_and_state_changes_are_laid_out_as_in_the_figures` |
+| 6396 4.4.2 | The whole message, marker and header included | info | done (as received, malformed ones too, but for those whose header or length is wrong, which are no message) | bgpfcd/peer.rs `log_message` | interop mrt `bgpdump_reads_what_was_received` |
+| 8050 3 | Messages with Path Identifiers have subtypes of their own | info | done (an UPDATE with NLRI of a family that has them) | mrt/write.rs `message` | mrt tests `the_subtype_says_whether_there_are_path_identifiers`, interop mrt `bgpdump_reads_what_was_received` |
+| 8050 4.1 | RIB entries with the Path Identifier after the Originated Time | info | done (a destination with routes of both kinds has a record of each) | mrt/write.rs `ribs` | mrt tests `routes_with_and_without_path_identifiers_have_records_of_their_own`, interop mrt `bgpdump_reads_what_was_received` |
+
 ## RFC 8212 — Default External BGP route propagation without policies
 
 | RFC § | Requirement (short) | Level | Status | Code | Test |

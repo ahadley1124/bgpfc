@@ -2289,6 +2289,7 @@ mod tests {
             done.send(()).unwrap();
         });
         let opts = crate::args::parse(&["-c".to_owned(), "unused.conf".to_owned()]).unwrap();
+        let cfg_id = cfg.router_id;
         let mut coordinator = crate::Coordinator {
             opts: &opts,
             joined: crate::Joined(None),
@@ -2298,6 +2299,7 @@ mod tests {
             bfd: crate::bfd::Bfd::start(crate::bfd::AllSettings::new(), Arc::default()).unwrap(),
             listeners: Vec::new(),
             drains: crate::drain::Drains::default(),
+            mrt: crate::mrt::Mrt::start(cfg_id, rib_tx.clone()).unwrap(),
             rib_tx,
             fib_tx,
             rpki,

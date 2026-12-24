@@ -34,6 +34,7 @@ name = "bgpfc-bench"
 version = "1.1.0"
 dependencies = [
  "bgpfc-log",
+ "bgpfc-mrt",
  "bgpfc-prof",
  "bgpfc-rib",
  "bgpfc-wire",
@@ -78,6 +79,14 @@ dependencies = [
 [[package]]
 name = "bgpfc-log"
 version = "1.1.0"
+
+[[package]]
+name = "bgpfc-mrt"
+version = "1.1.0"
+dependencies = [
+ "bgpfc-wire",
+ "proptest",
+]
 
 [[package]]
 name = "bgpfc-policy"
@@ -162,6 +171,7 @@ dependencies = [
  "bgpfc-fib",
  "bgpfc-fsm",
  "bgpfc-log",
+ "bgpfc-mrt",
  "bgpfc-policy",
  "bgpfc-prof",
  "bgpfc-rib",

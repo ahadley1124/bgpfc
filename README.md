@@ -145,6 +145,11 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
   the kept routes are for. Tested against BIRD 2.14 and FRR 8.4 in both
   directions; the IPv6 variant that installs routes runs where the kernel has
   IPv6.
+- MRT files (RFC 6396, RFC 8050), off unless there is an `mrt` block
+  ([`docs/config.md`](docs/config.md), "MRT files"): every message received
+  and every change of a session's state, in a file per quarter of an hour or
+  another period, and the Adj-RIBs-In as a table every so often or at
+  `bgpfcctl dump mrt FILE`. Tested with `bgpdump`.
 - RPKI route origin validation (RFC 6811): a validation state on every
   route, from VRPs fetched over RTR (RFC 8210, falling back to RFC 6810) from
   the caches of an `rpki` block, with failover in order of preference, or
@@ -336,6 +341,7 @@ crates/
   bgpfc-config   config DSL lexer, parser, validation
   bgpfc-fib      rtnetlink message encoding + FIB sync logic
   bgpfc-bfd      BFD (RFC 5880): packets, authentication, sessions (no I/O, time injected)
+  bgpfc-mrt      MRT (RFC 6396, RFC 8050): writer and reader of the records (no I/O)
   bgpfc-sys      the ONLY crate with `unsafe`: hand-written extern "C" decls
   bgpfc-log      leveled stderr logger
   bgpfc-control  Unix-socket protocol, HTTP/1.1 server, JSON writer

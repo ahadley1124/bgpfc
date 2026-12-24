@@ -270,8 +270,24 @@ impl PathAttrs {
         m
     }
 
-    /// The attributes other than the next hop, in type order.
+    /// The attributes other than the next hop, in type order, as the route
+    /// is sent on.
     fn to_attributes(&self) -> Vec<PathAttribute> {
+        let mut out = self.attributes();
+        for a in &mut out {
+            if let PathAttribute::Unknown { flags, .. } = a {
+                // RFC 4271 §5: an unrecognised optional transitive
+                // attribute is passed on with the Partial bit set.
+                *flags |= flags::PARTIAL;
+            }
+        }
+        out
+    }
+
+    /// The attributes other than the next hop, in type order, with the
+    /// flags they came with.
+    #[must_use]
+    pub fn attributes(&self) -> Vec<PathAttribute> {
         let mut out = vec![
             PathAttribute::Origin(self.origin),
             PathAttribute::AsPath(self.as_path.clone()),
@@ -312,9 +328,7 @@ impl PathAttrs {
         }
         for u in &self.unknown {
             out.push(PathAttribute::Unknown {
-                // RFC 4271 §5: an unrecognised optional transitive
-                // attribute is passed on with the Partial bit set.
-                flags: u.flags | flags::PARTIAL,
+                flags: u.flags,
                 code: u.code,
                 value: u.value.clone(),
             });

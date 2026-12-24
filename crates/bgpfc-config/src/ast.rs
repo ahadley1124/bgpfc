@@ -73,6 +73,8 @@ pub struct Config {
     pub control: Control,
     /// `rpki { ... }`; [`Rpki::implicit`] when there is none.
     pub rpki: Rpki,
+    /// `mrt { ... }`; nothing is written without one.
+    pub mrt: Mrt,
     /// `netns`: the file of the network namespace bgpfcd joins at startup,
     /// as [`netns_path`](crate::netns_path) resolves it; `None` runs it in
     /// the namespace it is started in.
@@ -172,6 +174,30 @@ impl std::fmt::Display for FibMode {
         })
     }
 }
+
+/// The `mrt` block: files in the format of RFC 6396.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mrt {
+    /// `table`: the Adj-RIBs-In, whole, every so often.
+    pub table: Option<MrtFile>,
+    /// `updates`: the messages received and the changes of state, as they
+    /// come.
+    pub updates: Option<MrtFile>,
+}
+
+/// A file of the `mrt` block, one for each period of time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MrtFile {
+    /// Its name, with the conversions of `strftime(3)` that
+    /// `docs/config.md` lists.
+    pub name: String,
+    /// `interval` or `rotate`: how many seconds each file is for, counted
+    /// from midnight, UTC.
+    pub period: u32,
+}
+
+/// The `rotate` of an `updates` that has none, in seconds.
+pub const DEFAULT_MRT_ROTATE: u32 = 900;
 
 /// The `fib` block.
 #[derive(Clone, Debug, PartialEq, Eq)]

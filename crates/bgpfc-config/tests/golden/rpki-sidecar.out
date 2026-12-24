@@ -82,6 +82,10 @@ Config {
             count: 3,
         },
     },
+    mrt: Mrt {
+        table: None,
+        updates: None,
+    },
     netns: None,
     prefix_lists: [],
     policies: [],

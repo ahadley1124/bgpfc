@@ -463,6 +463,9 @@ pub struct RouteRef<'a> {
     pub peer: IpAddr,
     /// Its attributes.
     pub attrs: &'a Arc<PathAttrs>,
+    /// Its attributes as its peer sent them; `attrs` where import policy
+    /// changed none.
+    pub received: &'a Arc<PathAttrs>,
     /// Its RFC 6811 §2 validation state: what the lookup gave it.
     pub rov: RovState,
     /// The validation state import policy set, if it set one (RFC 6811
@@ -1720,6 +1723,24 @@ impl Rib {
             .collect()
     }
 
+    /// The Adj-RIBs-In of `family` after `from`, in prefix order: the
+    /// destinations a part at a time, each with every route [`Rib::routes`]
+    /// has for it. The routes import policy rejected are not kept.
+    pub fn adj_ribs_in_after(
+        &self,
+        family: AddressFamily,
+        from: Option<Prefix>,
+    ) -> impl Iterator<Item = (Prefix, impl Iterator<Item = RouteRef<'_>>)> {
+        self.tables
+            .get(family)
+            .into_iter()
+            .flat_map(move |t| t.after(from))
+            .map(move |(p, d)| {
+                let routes = d.iter().map(move |(r, id)| self.s.route_ref(family, r, id));
+                (p, routes)
+            })
+    }
+
     /// Every route of `family` the Adj-RIBs-In hold for its validation
     /// state or its next hop and that is no candidate, in prefix order.
     pub fn held(&self, family: AddressFamily) -> impl Iterator<Item = (Prefix, RouteRef<'_>)> {
@@ -2081,6 +2102,17 @@ impl Rib {
             .map(|p| &p.info)
     }
 
+    /// The peers with routes in the Adj-RIBs-In: those up, and those whose
+    /// routes are kept as stale (RFC 4724 §4.2).
+    pub fn sources(&self) -> impl Iterator<Item = &PeerInfo> {
+        self.s
+            .peers
+            .iter()
+            .flatten()
+            .filter(|p| !p.leaving || p.stale.is_some())
+            .map(|p| &p.info)
+    }
+
     /// Distinct attribute sets held.
     #[must_use]
     pub fn attribute_sets(&self) -> usize {
@@ -2236,6 +2268,7 @@ impl Sessions {
         RouteRef {
             peer: peer.neighbor.addr,
             attrs: &r.attrs,
+            received: r.received.as_ref().unwrap_or(&r.attrs),
             rov: r.verdicts.rov(),
             rov_set: r.rov_set,
             aspa: r.verdicts.aspa(),

@@ -15,16 +15,17 @@ rust-version = "1.99"
 # Workspace crates are added here as they gain their first dependant, so
 # cargo can warn about unused entries.
 [workspace.dependencies]
+bgpfc-bfd = { path = "crates/bgpfc-bfd" }
 bgpfc-bench = { path = "crates/bgpfc-bench" }
 bgpfc-config = { path = "crates/bgpfc-config" }
 bgpfc-control = { path = "crates/bgpfc-control" }
 bgpfc-fib = { path = "crates/bgpfc-fib" }
 bgpfc-fsm = { path = "crates/bgpfc-fsm" }
 bgpfc-log = { path = "crates/bgpfc-log" }
+bgpfc-mrt = { path = "crates/bgpfc-mrt" }
 bgpfc-policy = { path = "crates/bgpfc-policy" }
 bgpfc-prof = { path = "crates/bgpfc-prof" }
 bgpfc-rib = { path = "crates/bgpfc-rib" }
-bgpfc-bfd = { path = "crates/bgpfc-bfd" }
 bgpfc-rpki = { path = "crates/bgpfc-rpki" }
 bgpfc-rtr = { path = "crates/bgpfc-rtr" }
 bgpfc-sidecar = { path = "crates/bgpfc-sidecar" }

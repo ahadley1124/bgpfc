@@ -40,8 +40,8 @@ pub(crate) enum Initiator {
 /// A message read and decoded from a connection by its reader thread.
 #[derive(Debug)]
 pub(crate) enum Inbound {
-    /// A syntactically valid OPEN.
-    Open(OpenMessage),
+    /// A syntactically valid OPEN, with its body as it came.
+    Open(OpenMessage, Vec<u8>),
     /// The body of an UPDATE; decoded by the peer thread, which knows the
     /// session parameters RFC 7606 handling depends on.
     Update(Vec<u8>),
@@ -265,6 +265,15 @@ pub(crate) enum RibQuery {
         /// between two destinations.
         held: bool,
     },
+    /// The peers with routes in the Adj-RIBs-In.
+    Sources,
+    /// The Adj-RIBs-In of a family, the destinations after `after`: a page.
+    AdjRibsIn {
+        /// The family.
+        family: AddressFamily,
+        /// The last destination of the page before, if any.
+        after: Option<Prefix>,
+    },
     /// The hop of the destinations after `after`, gateway and interface,
     /// as the FIB is to install them: a page.
     FibRoutes {
@@ -316,6 +325,20 @@ pub(crate) struct RouteReport {
     pub(crate) held: Option<bgpfc_rib::Held>,
 }
 
+/// A destination and every route the Adj-RIBs-In hold for it.
+pub(crate) type AdjRibsInRow = (Prefix, Vec<AdjRibsInRoute>);
+
+/// A route in the Adj-RIBs-In.
+#[derive(Clone, Debug)]
+pub(crate) struct AdjRibsInRoute {
+    /// The peer it came from.
+    pub(crate) peer: IpAddr,
+    /// The Path Identifier it came with (RFC 7911 §3).
+    pub(crate) path_id: Option<bgpfc_wire::types::PathId>,
+    /// Its attributes as the peer sent them.
+    pub(crate) received: std::sync::Arc<bgpfc_rib::PathAttrs>,
+}
+
 /// The RIB's answer.
 #[derive(Clone, Debug)]
 pub(crate) enum RibReply {
@@ -323,6 +346,10 @@ pub(crate) enum RibReply {
     Peers(Vec<(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)>),
     /// Answer to [`RibQuery::Routes`].
     Routes(Vec<RouteReport>),
+    /// Answer to [`RibQuery::Sources`].
+    Sources(Vec<bgpfc_rib::PeerInfo>),
+    /// Answer to [`RibQuery::AdjRibsIn`].
+    AdjRibsIn(Vec<AdjRibsInRow>),
     /// Answer to [`RibQuery::FibRoutes`].
     FibRoutes(Vec<(Prefix, bgpfc_fib::Hops)>),
     /// Answer to [`RibQuery::Transitions`].

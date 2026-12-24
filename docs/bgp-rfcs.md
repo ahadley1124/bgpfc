@@ -71,7 +71,7 @@ Not in the list but used by bgpfc: RFC 8210 and RFC 6810 (RTR, which
 `bgpfc-rtr` speaks to fetch VRPs), the Internet-Drafts
 draft-ietf-sidrops-8210bis-32 and draft-ietf-sidrops-aspa-verification-29
 (RTR version 2 and ASPA, tracked in COMPLIANCE.md), RFC 6483 and RFC 9319 (tracked in
-COMPLIANCE.md beside RFC 6811), RFC 6396 (MRT, read by `bgpfc-bench`),
+COMPLIANCE.md beside RFC 6811), RFC 6396 and RFC 8050 (MRT files, tracked in COMPLIANCE.md),
 and for the control plane RFC 8259 (JSON), RFC 9112 (HTTP/1.1) and
 RFC 6750 (bearer tokens).
 
