@@ -93,7 +93,7 @@ sections.
 | [Outbound Route Filtering (ORF)](bgp-outbound-route-filtering/) | no | yes | no | not planned | RFC 5291, RFC 5292 |
 | [BGP graceful restart](bgp-graceful-restart/) | yes | yes | yes | out of scope | RFC 4724, RFC 8538 |
 | [Long-lived graceful restart (LLGR)](bgp-long-lived-graceful-restart/) | yes | yes | yes | not planned | RFC 9494 |
-| [ADD-PATH](bgp-add-path/) | yes | yes | yes | out of scope | RFC 7911 |
+| [ADD-PATH](bgp-add-path/) | yes | yes | yes | done | RFC 7911 |
 | [BGP best path selection](bgp-best-path-selection/) | yes | yes | partial | partial | RFC 4271 §9.1, RFC 5004, RFC 4456 §9 |
 | [BGP multipath (ECMP / weighted ECMP)](bgp-multipath-ecmp/) | yes | yes | partial | out of scope | RFC 4271 §9.1.2.2, draft-ietf-idr-link-bandwidth |
 | [BGP route aggregation](bgp-aggregation/) | partial | yes | no | not planned | RFC 4271 §9.2.2.2, RFC 9774, RFC 6472 |
