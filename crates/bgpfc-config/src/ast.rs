@@ -990,6 +990,21 @@ pub struct Neighbor {
     /// Role is advertised and the Only to Customer procedures (§5) do not
     /// apply. Validation allows it only on an external session.
     pub role: Option<LocalRole>,
+    /// `graceful-shutdown yes`: the session is being drained (RFC 8326
+    /// §4.2) until the file says otherwise. Validation allows it only on an
+    /// external session. [`GracefulShutdown::Off`] by default.
+    pub graceful_shutdown: GracefulShutdown,
+}
+
+/// `graceful-shutdown yes-no` of a neighbor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GracefulShutdown {
+    /// The session carries traffic as usual.
+    #[default]
+    Off,
+    /// The routes of the session, sent and received, are marked for others
+    /// to move off (RFC 8326 §4.2).
+    On,
 }
 
 /// The `restart-limit` of a neighbor that sets none: the same figure as
@@ -1000,7 +1015,8 @@ impl Neighbor {
     /// Whether the session parameters, the ones a change to which needs
     /// the session reset, are the same. Description, policies, the
     /// advertisement interval, the prefix limits and how many paths
-    /// `add-path send` sends are not session parameters: the interval
+    /// `add-path send` sends are not session parameters, nor is
+    /// `graceful-shutdown`, which is there to be changed on a running session: the interval
     /// paces what the RIB sends, the limits bound what it keeps and the
     /// paths sent are what it sends, and all change without a reset. The
     /// families `add-path` is on for are: the capability says so in the

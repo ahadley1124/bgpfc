@@ -64,3 +64,9 @@ validation-errors.conf:35:1: neighbor fe80::1 is link-local, which needs an inte
 validation-errors.conf:36:1: neighbor 127.0.0.9: local-address 192.0.2.1 is not a loopback address, and the neighbor's is
   neighbor 127.0.0.9 { remote-as 65001; import A; export A; local-address 192.0.2.1; }
   ^
+validation-errors.conf:38:1: neighbor 192.0.2.24: `ttl-security` and `multihop` exclude each other; for a neighbor N hops away write `ttl-security N`
+  neighbor 192.0.2.24 { remote-as 65001; import A; export A; ttl-security 2; multihop 2; }
+  ^
+validation-errors.conf:39:1: neighbor 192.0.2.25: `graceful-shutdown yes` needs an external session, but remote-as 65000 is our own AS (RFC 8326 §4)
+  neighbor 192.0.2.25 { remote-as 65000; import A; export A; graceful-shutdown yes; }
+  ^

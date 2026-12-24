@@ -132,6 +132,7 @@ Config {
                 },
             ),
             role: None,
+            graceful_shutdown: Off,
         },
         Neighbor {
             pos: Pos {
@@ -185,6 +186,59 @@ Config {
                 },
             ),
             role: None,
+            graceful_shutdown: Off,
+        },
+        Neighbor {
+            pos: Pos {
+                line: 6,
+                col: 1,
+            },
+            addr: 192.0.2.3,
+            remote_as: Asn(
+                65001,
+            ),
+            description: None,
+            port: 179,
+            hold_time: HoldTime(
+                90,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Default,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "A",
+            export: "A",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: None,
+            extended_next_hop: [],
+            restart_limit: Some(
+                10,
+            ),
+            maximum_prefix: [],
+            multihop: None,
+            ttl_security: None,
+            local_address: None,
+            add_path_receive: [],
+            add_path_send: [],
+            graceful_restart: None,
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: On,
         },
     ],
     warnings: [],

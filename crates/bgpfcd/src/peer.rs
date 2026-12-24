@@ -45,6 +45,7 @@ use bgpfc_wire::route_refresh::{RefreshSubtype, RouteRefreshMessage};
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::{DecodeContext, PeerKind, UpdateMessage};
 
+use crate::drain::Drain;
 use crate::malformed::Malformed;
 use crate::messages::{ConnId, Inbound, Initiator, PeerInput, PeerReport, RibMsg};
 use crate::reader;
@@ -275,6 +276,8 @@ pub(crate) struct Peer {
     /// What the next OPEN says of a restart, kept by the FIB and RIB
     /// threads (RFC 4724 §3).
     restart: Arc<RestartState>,
+    /// Where the neighbor's graceful shutdown stands (RFC 8326).
+    drain: Drain,
     /// When the FSM last changed state.
     state_since: Instant,
     /// The last connection error, and when it happened: a failed
@@ -333,6 +336,7 @@ pub(crate) fn prepare(
         prefix_limit,
         refresh,
         restart,
+        drain: Drain::Off,
         state_since: Instant::now(),
         last_error: None,
         updates_in: 0,
@@ -345,7 +349,15 @@ pub(crate) fn prepare(
 }
 
 impl Peer {
-    /// Start the peer thread; it begins with a `ManualStart`.
+    /// The peer with its graceful shutdown at `state` before it starts: one
+    /// that is down stays down.
+    pub(crate) fn drained(mut self, state: Drain) -> Peer {
+        self.drain = state;
+        self
+    }
+
+    /// Start the peer thread; it begins with a `ManualStart`, unless the
+    /// neighbor is shut down.
     pub(crate) fn start(self) {
         let name = format!("peer-{}", self.cfg.addr);
         thread::Builder::new()
@@ -355,7 +367,9 @@ impl Peer {
     }
 
     fn run(mut self) {
-        self.event(Event::ManualStart, Instant::now());
+        if self.drain != Drain::Down {
+            self.event(Event::ManualStart, Instant::now());
+        }
         loop {
             let now = Instant::now();
             let deadline = [
@@ -529,6 +543,41 @@ impl Peer {
         }
     }
 
+    /// The neighbor's graceful shutdown is now at `state`. RFC 8326 §4.2:
+    /// once drained, the operator "shuts down the EBGP session, optionally
+    /// using RFC 8203 to communicate the reason", now RFC 9003.
+    fn set_drain(&mut self, state: Drain, message: Option<&str>, now: Instant) {
+        let was = std::mem::replace(&mut self.drain, state);
+        match (was, state) {
+            (Drain::Down, Drain::Down) | (Drain::Off, Drain::Off) => {}
+            (_, Drain::Down) => {
+                bgpfc_log::info!("graceful shutdown: closing", peer = self.cfg.addr);
+                let plain = NotificationMessage::cease(CeaseSubcode::AdministrativeShutdown);
+                let cease = message
+                    .and_then(|m| {
+                        NotificationMessage::shutdown(CeaseSubcode::AdministrativeShutdown, m).ok()
+                    })
+                    .unwrap_or(plain);
+                let cease = self.hard_if_suggested(cease);
+                self.event(Event::ManualStop(cease), now);
+                self.connect_waits = false;
+                if let Some(c) = self.pending.take() {
+                    let _ = c.stream.shutdown(Shutdown::Both);
+                }
+            }
+            (Drain::Down, _) => {
+                bgpfc_log::info!("graceful shutdown: cancelled", peer = self.cfg.addr);
+                self.event(Event::ManualStart, now);
+            }
+            (_, Drain::Draining(_)) => {
+                bgpfc_log::info!("graceful shutdown: draining", peer = self.cfg.addr);
+            }
+            (Drain::Draining(_), Drain::Off) => {
+                bgpfc_log::info!("graceful shutdown: cancelled", peer = self.cfg.addr);
+            }
+        }
+    }
+
     /// Write a NOTIFICATION on the FSM's connection. Whether it was framed
     /// and written.
     fn send_notification(&mut self, n: &NotificationMessage) -> bool {
@@ -551,6 +600,35 @@ impl Peer {
                 );
                 false
             }
+        }
+    }
+
+    /// Reset the session as the operator asked, by a Hard Reset if `hard`.
+    /// Not one that is shut down, which the reset would start again.
+    fn reset(&mut self, message: Option<&str>, hard: bool, now: Instant) {
+        if self.drain == Drain::Down {
+            bgpfc_log::warn!("shut down, not reset", peer = self.cfg.addr);
+            return;
+        }
+        // RFC 8538 §4: a Hard Reset goes only to a peer that sent
+        // the Graceful Notification bit ("SHOULD NOT" otherwise);
+        // any other NOTIFICATION ends the session the old way for
+        // a peer that did not, which is what a Hard Reset is for.
+        let hard_reset = hard && self.graceful_notification();
+        bgpfc_log::info!(
+            "session reset by operator",
+            peer = self.cfg.addr,
+            hard_reset = hard_reset
+        );
+        if hard && !hard_reset {
+            bgpfc_log::info!(
+                "the neighbor did not exchange the graceful notification bit, so the \
+                 reset is the usual one",
+                peer = self.cfg.addr
+            );
+        }
+        for event in reset_events(message, hard_reset) {
+            self.event(event, now);
         }
     }
 
@@ -606,28 +684,8 @@ impl Peer {
                 self.finish_linger();
                 return false;
             }
-            PeerInput::Reset { message, hard } => {
-                // RFC 8538 §4: a Hard Reset goes only to a peer that sent
-                // the Graceful Notification bit ("SHOULD NOT" otherwise);
-                // any other NOTIFICATION ends the session the old way for
-                // a peer that did not, which is what a Hard Reset is for.
-                let hard_reset = hard && self.graceful_notification();
-                bgpfc_log::info!(
-                    "session reset by operator",
-                    peer = self.cfg.addr,
-                    hard_reset = hard_reset
-                );
-                if hard && !hard_reset {
-                    bgpfc_log::info!(
-                        "the neighbor did not exchange the graceful notification bit, so the \
-                         reset is the usual one",
-                        peer = self.cfg.addr
-                    );
-                }
-                for event in reset_events(message.as_deref(), hard_reset) {
-                    self.event(event, now);
-                }
-            }
+            PeerInput::Drain { state, message } => self.set_drain(state, message.as_deref(), now),
+            PeerInput::Reset { message, hard } => self.reset(message.as_deref(), hard, now),
             PeerInput::SoftReset => {
                 if self.request_routes(None, now) {
                     self.rib_send(RibMsg::Resend {
@@ -652,6 +710,7 @@ impl Peer {
                         .or(self.cfg.local),
                     ttl: self.cfg.ttl,
                     min_ttl: self.cfg.min_ttl,
+                    drain: self.drain,
                     last_error: self
                         .last_error
                         .as_ref()

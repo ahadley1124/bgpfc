@@ -154,6 +154,7 @@ neighbor-item
              | "stale-time" u16 ";"                  (* 1-65535; default 360; needs graceful-restart yes *)
              | "enhanced-refresh" yes-no ";"         (* default yes *)
              | "refresh-stale-time" u16 ";"          (* 1-65535; default 360; not with enhanced-refresh no *)
+             | "graceful-shutdown" yes-no ";"        (* default no; external sessions only *)
              | "role" role ";"                       (* default none; external sessions only *)
              | "role-strict" yes-no ";"              (* default no; needs a role *)
              | "passive" yes-no ";"                  (* default no *)
@@ -513,6 +514,39 @@ bound. Nor do the operator's own stops and resets, or a connection that
 loses a collision (RFC 4271 §6.8), after which the session goes on with the
 other one; neither counts toward the limit or ends a run. `0` never
 restarts after a damped failure; `off` always does.
+
+**Graceful shutdown.** Before a session is taken down, its routes can be
+marked so that both sides move their traffic to other paths while the
+old one still works (RFC 8326). `bgpfcctl graceful-shutdown ADDR` does
+that and then closes the session ([`control.md`](control.md), "Graceful
+shutdown"). `graceful-shutdown yes;` on a neighbor does the first half and
+leaves the session up for as long as it is in the file, over restarts too:
+
+- every route sent to the neighbor, after `export` policy, has the
+  `graceful-shutdown` community (65535:0) added;
+- every route the neighbor sent, after `import` policy, has the community
+  added and `LOCAL_PREF` set to 0, so that any other path is preferred.
+
+It applies to a running session at a reload, without a reset, and undoes
+itself the same way. It is for external neighbors only (RFC 8326 §4).
+
+The other half is what the neighbors do with the community, and what
+bgpfcd does with a neighbor's. bgpfcd does nothing with it unless policy
+says so: RFC 8326 §4.1 wants a term like this first in the `import` policy
+of every external neighbor,
+
+```
+term graceful-shutdown {
+    match community graceful-shutdown;
+    set local-pref 0;
+    action accept;
+}
+```
+
+after those that reject routes, since it accepts what it matches (with
+`action next` later terms go on, and may set `local-pref` again). A
+neighbor can use it to steer traffic away from a link at will (RFC 8326
+§6).
 
 **Graceful Restart.** `graceful-restart yes;` makes the neighbor take part
 in Graceful Restart (RFC 4724) with the Graceful Notification of RFC 8538:
@@ -1449,7 +1483,8 @@ constraints above; `extended-next-hop` only with `ipv4-unicast` in
 only with a `role`; `restart-time` and `stale-time` only with
 `graceful-restart yes`; `refresh-stale-time` not with
 `enhanced-refresh no`; `multihop` from 1 to 255; `ttl-security` from 1 to
-254 and not with `multihop`; a `local-address` of the neighbor's family that is not
+254 and not with `multihop`; `graceful-shutdown yes` only on an external
+session; a `local-address` of the neighbor's family that is not
 unspecified, multicast, the neighbor's own address or IPv6 link-local, and
 that is loopback if the neighbor's address is; an `rpki`
 block has a `mode`, at least one `cache` with `mode external`, no cache
@@ -1478,7 +1513,7 @@ it fails, the running configuration stays and the errors are logged.
 Otherwise the daemon applies the difference: new neighbors start, removed
 ones stop with Cease / Peer De-configured, neighbors whose session
 parameters changed (anything but `description`, `import`, `export`,
-`advertisement-interval` and `maximum-prefix`, and
+`advertisement-interval`, `maximum-prefix` and `graceful-shutdown`, and
 the number of paths `add-path send` sends; `restart-limit`, `multihop`,
 `ttl-security`, `local-address`,
 `role`, `role-strict`, `graceful-restart`, `restart-time`, `stale-time`,
@@ -1501,7 +1536,8 @@ capability they come back when the neighbor sends them again, or after
 `bgpfcctl clear neighbor`. A changed `export` policy sends each neighbor
 the difference, with no route refresh. A changed
 `advertisement-interval` applies to the running session at once, also
-without a reset. So does a changed `maximum-prefix`:
+without a reset. So does a changed `graceful-shutdown` (see **Graceful
+shutdown**), and a changed `maximum-prefix`:
 a session that already holds more routes than its new limit ends as if it
 had just exceeded it, and a raised limit does not start a neighbor the old
 one stopped (`bgpfcctl clear neighbor` does). A changed `router-id` or

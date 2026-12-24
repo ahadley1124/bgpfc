@@ -219,6 +219,7 @@ Config {
                 },
             ),
             role: None,
+            graceful_shutdown: Off,
         },
     ],
     warnings: [],

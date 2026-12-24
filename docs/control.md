@@ -30,7 +30,7 @@ failure, 2 on a usage error.
 |---|---|
 | `show status` | version, local AS, router ID, neighbor counts, FIB mode, the families whose route selection waits for End-of-RIB markers after a restart (see [Graceful Restart](#graceful-restart)), the `rpki` mode with whether validation is off, waiting or active, and the alarms (see [Alarms](#alarms)) |
 | `show neighbors` | one line per configured neighbor: AS, FSM state, time in state, routes received and advertised |
-| `show neighbor ADDR` | the same in detail: the session's `local address` (the connection's, else the configured `local-address`, else `-`), the `ttl` bgpfcd sends the neighbor with (`1` for an external neighbor without `multihop`, the `multihop` value, `255` with `ttl-security`, and then the least TTL taken from it, or `system default`), and until a session comes up the `last error` of a connection, with how long ago it was (a failed connect, or a socket error a connection closed with, such as the `No route to host` of a neighbor TTL 1 does not reach: `docs/config.md`, "Neighbors"); routes received, held and advertised per family next to the family's `maximum-prefix` (received is what the RFC 4271 §6.7 limit counts; held is how many of those are held for their validation state or an unresolvable next hop, see [Validation state](#validation-state) and [Next hops](#next-hops)), the negotiated session (router ID, timers, capabilities (Route Refresh, and Enhanced Route Refresh where both sides advertised it, RFC 7313), families, our BGP Role and the one the neighbor sent (RFC 9234), and the families whose routes may carry an IPv6 next hop under RFC 8950, from the neighbor and to it, and the ADD-PATH families of RFC 7911 negotiated: those the neighbor sends several paths for, and those we send it several for, with how many paths of a prefix each gets), and whether the `restart-limit` left the neighbor Idle (RFC 4486 §4), and, for a neighbor with `graceful-restart yes`, what it advertised and the stale routes kept from it (see [Graceful Restart](#graceful-restart)), and the route refresh the neighbor has begun and not ended (see [Enhanced Route Refresh](#enhanced-route-refresh)) |
+| `show neighbor ADDR` | the same in detail: the session's `local address` (the connection's, else the configured `local-address`, else `-`), the `ttl` bgpfcd sends the neighbor with (`1` for an external neighbor without `multihop`, the `multihop` value, `255` with `ttl-security`, and then the least TTL taken from it, or `system default`), where its [graceful shutdown](#graceful-shutdown) stands, and until a session comes up the `last error` of a connection, with how long ago it was (a failed connect, or a socket error a connection closed with, such as the `No route to host` of a neighbor TTL 1 does not reach: `docs/config.md`, "Neighbors"); routes received, held and advertised per family next to the family's `maximum-prefix` (received is what the RFC 4271 §6.7 limit counts; held is how many of those are held for their validation state or an unresolvable next hop, see [Validation state](#validation-state) and [Next hops](#next-hops)), the negotiated session (router ID, timers, capabilities (Route Refresh, and Enhanced Route Refresh where both sides advertised it, RFC 7313), families, our BGP Role and the one the neighbor sent (RFC 9234), and the families whose routes may carry an IPv6 next hop under RFC 8950, from the neighbor and to it, and the ADD-PATH families of RFC 7911 negotiated: those the neighbor sends several paths for, and those we send it several for, with how many paths of a prefix each gets), and whether the `restart-limit` left the neighbor Idle (RFC 4486 §4), and, for a neighbor with `graceful-restart yes`, what it advertised and the stale routes kept from it (see [Graceful Restart](#graceful-restart)), and the route refresh the neighbor has begun and not ended (see [Enhanced Route Refresh](#enhanced-route-refresh)) |
 | `show routes [ipv4\|ipv6] [PREFIX] [held]` | the Loc-RIB of a family; with a prefix, every route the Adj-RIBs-In hold for it: the candidates, the chosen one marked `*`, then the held routes, marked `!`: those held for their validation state followed by `held by enforcement`, `held by startup` or `held by policy`, and those whose next hop does not resolve by `next hop unresolvable` (see [Next hops](#next-hops)); with `held`, only the held routes, of the family or of the prefix. Each route has its origin validation state (`rov`), and after `>` the state import policy set (see [Validation state](#validation-state)). `id N` after the neighbor is the Path Identifier it sent the route under (RFC 7911 §3), which tells apart the several paths one neighbor has to a prefix, and `otc ASN` the AS in its Only to Customer attribute (see [Only to Customer](#only-to-customer)); a route kept from a session that ended, or one a route refresh of the neighbor has not sent again yet, ends in `stale` (see [Graceful Restart](#graceful-restart), [Enhanced Route Refresh](#enhanced-route-refresh)) |
 | `show fib` | FIB mode and every desired route, with its gateway (followed by `onlink` for a gateway on the interface's link that no route covers) and the index of its interface (`oif`, `-` when unknown), `installed` when the FIB has it through that gateway and interface or `pending`, and every installed route not desired as `stale`, in prefix order |
 | `show nexthops` | every next hop the routes use, whether it resolves in the kernel's routing table, the gateway and interface the routes through it are installed with, the kernel route it resolves through, and how many routes use it; then how many routes the copy of the kernel's table holds (see [Next hops](#next-hops)) |
@@ -39,6 +39,8 @@ failure, 2 on a usage error.
 | `show rpki validate PREFIX ASN` | the origin validation state of a route to PREFIX originated by ASN (`64496` or `AS64496`) against the VRPs in use, with every VRP that covers it, marked `matches` where it matches (RFC 6811 §2) |
 | `clear neighbor ADDR [soft\|hard-reset]` | without a keyword, a session reset: Cease / Administrative Reset (RFC 4486 §4), then reconnect; this is the manual start that brings back a neighbor the `restart-limit` left Idle. Where the neighbor and bgpfcd exchanged the Graceful Notification bit, it is a graceful reset: both keep the other's routes as stale ones (RFC 8538 §4). `soft`: ROUTE-REFRESH for every family (RFC 2918 §4) and a full resend of our Adj-RIB-Out, which with Enhanced Route Refresh negotiated is bracketed by a BoRR and an EoRR per family (RFC 7313 §4); refused if the peer did not advertise the capability. `hard-reset`: the Administrative Reset inside a Cease / Hard Reset (RFC 8538 §3, §5.2), so that both sides delete the other's routes at once; to a neighbor that did not send the Graceful Notification bit it is the plain reset, which ends the session the same way (RFC 8538 §4) |
 | `clear neighbor ADDR [hard-reset] MESSAGE` | a reset carrying a Shutdown Communication (RFC 9003; with `hard-reset`, inside the Hard Reset, RFC 8538 §5.2); at most 128 octets (RFC 9003 §3) |
+| `graceful-shutdown ADDR\|all [wait SECONDS] [message TEXT]` | mark the routes of an external neighbor, or of all of them, for others to move off, and close the session SECONDS later (300 by default), with TEXT as the Shutdown Communication (see [Graceful shutdown](#graceful-shutdown)) |
+| `graceful-shutdown ADDR\|all cancel` | take that back: stop marking, or bring the closed session up again |
 | `reload` | re-read the configuration file and apply the difference (`docs/config.md`, "Reload") |
 | `fib mode dry-run\|install` | switch the FIB mode at runtime; switching to install performs a full reconcile |
 | `stats` | profiling builds only (`docs/PROFILING.md`): the report line of counters, histograms and memory. Not served over HTTP. |
@@ -89,6 +91,7 @@ connections are served at once (`503`); reads and writes time out after
 | `GET /v1/rpki/validate?prefix=P&origin=ASN` | `show rpki validate` (`400` without both) |
 | `POST /v1/reload` | `reload` |
 | `POST /v1/neighbors/{addr}/clear[?soft=1\|hard=1][&message=TEXT]` | `clear neighbor` (`400` for `soft` with `hard`, or with a message) |
+| `POST /v1/neighbors/{addr\|all}/graceful-shutdown[?wait=N][&message=TEXT]`, `POST /v1/neighbors/{addr\|all}/graceful-shutdown?cancel=1` | `graceful-shutdown` (`400` for `cancel` with `wait` or `message`) |
 | `POST /v1/fib/mode/install`, `POST /v1/fib/mode/dry-run` | `fib mode` |
 
 Example objects:
@@ -100,6 +103,7 @@ Example objects:
 
 [{"address":"198.51.100.1","remote_as":64511,"state":"Established","since_seconds":120,
   "local_address":"198.51.100.2","ttl":1,"min_ttl":null,
+  "graceful_shutdown":null,"closes_in_seconds":null,
   "last_error":null,"last_error_seconds_ago":null,
   "admin_down":false,"restart_limit_reached":false,"updates_in":4,"updates_out":2,
   "malformed":{"count":0,"last":null},
@@ -179,6 +183,41 @@ FAMILY=PATHS ...` where `PATHS` is `all` or a number; in JSON,
 `{"family": ..., "paths": "all" | N}`. A session without ADD-PATH has no
 such line, and empty lists. The `advertised` counts of a neighbor that is
 sent several paths count paths, not prefixes.
+
+## Graceful shutdown
+
+`bgpfcctl graceful-shutdown ADDR` takes a session with an external neighbor
+down without the loss of traffic that a plain reset causes (RFC 8326 §4.2):
+
+1. At once, every route sent to the neighbor is sent again with the
+   `graceful-shutdown` community (65535:0), and every route it sent is used
+   with the community and `LOCAL_PREF` 0. Nothing is withdrawn, so traffic
+   keeps flowing both ways while bgpfcd, the neighbor if its policy honors
+   the community, and everyone behind them choose other paths where there
+   are any. `show neighbor` says `graceful shutdown: draining, closing in
+   Ns`.
+2. After the `wait`, 300 seconds unless given, the session closes with
+   Cease / Administrative Shutdown, carrying the `message` if there is one
+   (RFC 9003; at most 128 octets), and as a Hard Reset where both sides
+   exchanged the Graceful Notification bit, since the routes are not to be
+   kept (RFC 8538 §4). `wait 0` skips step 1.
+3. The neighbor stays down, its connections refused, until `bgpfcctl
+   graceful-shutdown ADDR cancel`. `clear neighbor` answers an error
+   meanwhile. `cancel` before the session closed removes the marks and
+   leaves it up.
+
+`all` is every external neighbor; an internal one is an error, as RFC 8326
+§4 is about external sessions. Giving the command again for a neighbor that
+is still draining starts its wait anew, with the new message.
+
+An order outlives a reload, for as long as the neighbor is configured, and
+ends when bgpfcd does: after a restart the neighbor comes up as usual. To
+drain a neighbor for longer, or over a restart, write `graceful-shutdown
+yes;` in its block (`docs/config.md`, "Graceful shutdown"); that marks the
+routes and never closes the session, and `cancel` does not undo it.
+
+`GET /v1/neighbors` has `graceful_shutdown`, `"draining"`, `"down"` or
+`null`, and `closes_in_seconds`, a number only while a session is to close.
 
 ## Graceful Restart
 
@@ -811,7 +850,9 @@ changed have the routes they sent imported again under it at once, from
 the routes bgpfcd kept, with no ROUTE-REFRESH (the log says `rib:
 re-import`, below), and those whose export policy changed are sent the
 difference (`rib: re-export`), with no ROUTE-REFRESH either; a changed
-`advertisement-interval` applies to the running session without a reset, and so does a changed `maximum-prefix` (a session
+`advertisement-interval` applies to the running session without a reset, a
+changed `graceful-shutdown` marks or unmarks its routes (the summary says
+`graceful-shutdown changed for N`), and so does a changed `maximum-prefix` (a session
 already over its new limit ends with Cease / Maximum Number of Prefixes
 Reached); a changed `fib { mode }` is applied; a changed
 `log { level }` takes effect at once; a changed `rpki` block restarts the

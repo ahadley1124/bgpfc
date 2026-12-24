@@ -330,6 +330,7 @@ Config {
                     strict: true,
                 },
             ),
+            graceful_shutdown: Off,
         },
         Neighbor {
             pos: Pos {
@@ -421,6 +422,7 @@ Config {
                     strict: false,
                 },
             ),
+            graceful_shutdown: Off,
         },
         Neighbor {
             pos: Pos {
@@ -477,6 +479,7 @@ Config {
                     strict: false,
                 },
             ),
+            graceful_shutdown: Off,
         },
     ],
     warnings: [],

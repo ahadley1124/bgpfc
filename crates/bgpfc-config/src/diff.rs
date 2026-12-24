@@ -46,6 +46,9 @@ pub struct ConfigDiff {
     /// to the running session and sends what the change adds or takes
     /// away. A neighbor may be in the lists above too.
     pub add_path_send_changed: Vec<IpAddr>,
+    /// Neighbors whose `graceful-shutdown` changed: they are drained, or no
+    /// longer, without a reset (RFC 8326 §4.2).
+    pub graceful_shutdown_changed: Vec<IpAddr>,
     /// Neighbors in both with only a description change, or none.
     pub unchanged: Vec<IpAddr>,
     /// Which global settings changed.
@@ -156,6 +159,10 @@ impl ConfigDiff {
             if paths {
                 d.add_path_send_changed.push(n.addr);
             }
+            let shutdown = o.graceful_shutdown != n.graceful_shutdown;
+            if shutdown {
+                d.graceful_shutdown_changed.push(n.addr);
+            }
             if policy {
                 d.policy_changed.push(n.addr);
             }
@@ -171,7 +178,7 @@ impl ConfigDiff {
             if limit {
                 d.prefix_limit_changed.push(n.addr);
             }
-            if !policy && !interval && !limit && !paths {
+            if !policy && !interval && !limit && !paths && !shutdown {
                 d.unchanged.push(n.addr);
             }
         }
@@ -188,6 +195,7 @@ impl ConfigDiff {
             && self.interval_changed.is_empty()
             && self.prefix_limit_changed.is_empty()
             && self.add_path_send_changed.is_empty()
+            && self.graceful_shutdown_changed.is_empty()
             && self.global.is_empty()
     }
 }
@@ -287,6 +295,27 @@ mod tests {
     /// The TTL and the local address a session runs from are session
     /// parameters: a live connection cannot change its local address, and
     /// one rule serves both.
+    /// RFC 8326 §4.2 is for a running session, so the statement is no session
+    /// parameter; a change of it is a change all the same.
+    #[test]
+    fn graceful_shutdown_changes_without_a_reset() {
+        let with = |statement: &str| {
+            crate::parse_str(
+                "t",
+                &format!(
+                    "router-id 192.0.2.254; local-as 65000;
+                     policy A {{ term t {{ action accept; }} }}
+                     neighbor 192.0.2.1 {{ remote-as 65001; import A; export A; {statement} }}"
+                ),
+            )
+            .unwrap()
+        };
+        let d = ConfigDiff::between(&with(""), &with("graceful-shutdown yes;"));
+        assert_eq!(d.graceful_shutdown_changed.len(), 1);
+        assert!(d.reset.is_empty() && d.unchanged.is_empty() && !d.is_empty());
+        assert!(ConfigDiff::between(&with(""), &with("graceful-shutdown no;")).is_empty());
+    }
+
     #[test]
     fn multihop_and_local_address_reset_the_session() {
         let a = cfg(BASE);

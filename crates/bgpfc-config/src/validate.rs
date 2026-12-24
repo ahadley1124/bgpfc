@@ -114,6 +114,36 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<ConfigError> {
     warnings
 }
 
+/// The statements that only make sense on a session with another AS.
+fn external_only(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
+    // RFC 9234 §4: "The BGP Role characterizes the relationship between the
+    // eBGP speakers forming a session"; §5 asks that the OTC procedures not
+    // be used inside an AS. A session to our own AS is internal, so a Role
+    // there is a mistake worth naming.
+    if let Some(local) = n.role
+        && n.remote_as == local_as
+    {
+        err(
+            n.pos,
+            format!(
+                "neighbor {}: role {} needs an external session, but remote-as {} is our own AS (RFC 9234 §4)",
+                n.addr, local.role, n.remote_as.0
+            ),
+        );
+    }
+    // RFC 8326 §4 is a "Procedure for EBGP Graceful Shutdown".
+    if n.graceful_shutdown == crate::ast::GracefulShutdown::On && n.remote_as == local_as {
+        err(
+            n.pos,
+            format!(
+                "neighbor {}: `graceful-shutdown yes` needs an external session, but remote-as {} \
+                 is our own AS (RFC 8326 §4)",
+                n.addr, n.remote_as.0
+            ),
+        );
+    }
+}
+
 /// The checks of one neighbor's own statements against each other.
 fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
     if let Some(problem) = neighbor_address_problem(n.addr) {
@@ -196,21 +226,7 @@ fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
             );
         }
     }
-    // RFC 9234 §4: "The BGP Role characterizes the relationship between the
-    // eBGP speakers forming a session"; §5 asks that the OTC procedures not
-    // be used inside an AS. A session to our own AS is internal, so a Role
-    // there is a mistake worth naming.
-    if let Some(local) = n.role
-        && n.remote_as == local_as
-    {
-        err(
-            n.pos,
-            format!(
-                "neighbor {}: role {} needs an external session, but remote-as {} is our own AS (RFC 9234 §4)",
-                n.addr, local.role, n.remote_as.0
-            ),
-        );
-    }
+    external_only(n, local_as, err);
     // RFC 5082 §3 has everything sent with TTL 255, and `ttl-security` says
     // how far away the neighbor is, so `multihop` has nothing left to say.
     if n.ttl_security.is_some() && n.multihop.is_some() {

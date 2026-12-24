@@ -217,6 +217,11 @@ pub(crate) fn rib(config: &bgpfc_config::Config, policies: Box<dyn Policies>) ->
     let mut report = Vec::new();
     rib.set_enforcement(config.rpki.enforcement, Instant::now(), &mut report);
     rib.set_startup(rpki::startup(&config.rpki), Instant::now(), &mut report);
+    rib.set_draining(
+        crate::drain::configured(config),
+        Instant::now(),
+        &mut report,
+    );
     debug_assert!(
         report.iter().all(|o| match o {
             Output::Enforcement(r) => r.routes == 0,

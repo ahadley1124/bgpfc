@@ -130,6 +130,7 @@ Config {
                 },
             ),
             role: None,
+            graceful_shutdown: Off,
         },
         Neighbor {
             pos: Pos {
@@ -188,6 +189,7 @@ Config {
                 },
             ),
             role: None,
+            graceful_shutdown: Off,
         },
         Neighbor {
             pos: Pos {
@@ -246,6 +248,7 @@ Config {
                 },
             ),
             role: None,
+            graceful_shutdown: Off,
         },
         Neighbor {
             pos: Pos {
@@ -297,6 +300,7 @@ Config {
                 },
             ),
             role: None,
+            graceful_shutdown: Off,
         },
         Neighbor {
             pos: Pos {
@@ -355,6 +359,7 @@ Config {
                 },
             ),
             role: None,
+            graceful_shutdown: Off,
         },
     ],
     warnings: [],

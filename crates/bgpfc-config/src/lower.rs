@@ -36,8 +36,8 @@ use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RestartTime, RouterId};
 use crate::ast::{
     Action, AddPathSend, CommunityOp, Config, Control, DEFAULT_REFRESH_STALE_TIME,
     DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME, EnhancedRefresh, Fib, FibMode,
-    GracefulRestart, Http, Match, Neighbor, Policy, PrefixEntry, PrefixList, Rpki, RpkiCache,
-    RpkiKeepalive, RpkiMode, RpkiSidecar, SendHoldTime, SetAction, Term,
+    GracefulRestart, GracefulShutdown, Http, Match, Neighbor, Policy, PrefixEntry, PrefixList,
+    Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar, SendHoldTime, SetAction, Term,
 };
 use crate::error::{ConfigError, Pos};
 use crate::parser::{Arg, Statement};
@@ -1760,6 +1760,7 @@ struct NeighborBuilder {
     maximum_prefix: Vec<(AddressFamily, u32)>,
     multihop: Once<NonZeroU8>,
     ttl_security: Once<NonZeroU8>,
+    graceful_shutdown: Once<bool>,
     local_address: Once<IpAddr>,
     /// `add-path receive FAMILY yes|no`, each family once, whichever way.
     add_path_receive: Vec<(AddressFamily, bool)>,
@@ -1805,6 +1806,7 @@ impl NeighborBuilder {
             maximum_prefix: Vec::new(),
             multihop: Once::new("multihop"),
             ttl_security: Once::new("ttl-security"),
+            graceful_shutdown: Once::new("graceful-shutdown"),
             local_address: Once::new("local-address"),
             add_path_receive: Vec::new(),
             add_path_send: Vec::new(),
@@ -1895,6 +1897,10 @@ impl NeighborBuilder {
                 // leave the host.
                 let v = hops(l, t, NonZeroU8::MAX, NonZeroU8::MAX);
                 self.multihop.set(l, t.pos, v);
+            }
+            "graceful-shutdown" => {
+                let v = l.yes_no(t);
+                self.graceful_shutdown.set(l, t.pos, v);
             }
             "ttl-security" => {
                 // RFC 5082 §3: directly connected unless said otherwise.
@@ -2259,6 +2265,11 @@ impl NeighborBuilder {
                 role,
                 strict: self.role_strict.value.unwrap_or(false),
             }),
+            graceful_shutdown: if self.graceful_shutdown.value.unwrap_or(false) {
+                GracefulShutdown::On
+            } else {
+                GracefulShutdown::Off
+            },
         })
     }
 }
