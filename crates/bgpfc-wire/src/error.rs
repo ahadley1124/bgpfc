@@ -174,6 +174,8 @@ pub enum CeaseSubcode {
     /// Graceful Restart procedures applying; the Data field encapsulates
     /// the NOTIFICATION that says why (RFC 8538 §3, §3.1).
     HardReset = 9,
+    /// BFD Down: the BFD session with the peer went down (RFC 9384 §3).
+    BfdDown = 10,
 }
 
 /// Human-readable name of a `(code, subcode)` pair for logs, from the
@@ -218,6 +220,7 @@ pub fn subcode_name(code: ErrorCode, subcode: u8) -> Option<&'static str> {
         (ErrorCode::Cease, 7) => "Connection Collision Resolution",
         (ErrorCode::Cease, 8) => "Out of Resources",
         (ErrorCode::Cease, 9) => "Hard Reset",
+        (ErrorCode::Cease, 10) => "BFD Down",
         (ErrorCode::RouteRefresh, 1) => "Invalid Message Length",
         _ => return None,
     })
