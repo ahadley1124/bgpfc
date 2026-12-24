@@ -28,6 +28,7 @@ use crate::child::{ChildProc, Threads, command, output_pair, spawn_thread, stdio
 use crate::config::SidecarConfig;
 use crate::error::SidecarError;
 use crate::output::{MAX_LINE, read_bounded, read_lines};
+use crate::report::{ValidationRuns, severity};
 use crate::status::{ExitReason, SidecarState, SidecarStatus};
 use crate::supervisor::{Action, Event, LogField, Supervisor};
 use crate::version::{Version, check_version_output, excerpt};
@@ -113,8 +114,9 @@ impl Options {
 ///   arrives or the supervisor's next deadline.
 /// - **Two reader threads per child** log what it prints, line by line,
 ///   through bgpfc-log, with the fields `sidecar=routinator`, `pid` and
-///   `stream`: stdout at info, stderr at warn, where Routinator writes
-///   its warnings and errors. Lines are cut at 4096 bytes, with a
+///   `stream`, at the level Routinator gave them: its `[ERROR]` at error,
+///   `[WARN]` at warn, `[INFO]` at debug. A line without one is logged at
+///   info from stdout and at warn from stderr. Lines are cut at 4096 bytes, with a
 ///   `truncated` field counting what was dropped, so a chatty child
 ///   cannot make bgpfcd buffer without bound.
 ///
@@ -170,6 +172,7 @@ pub struct Sidecar {
     /// a replaced binary.
     version: Arc<Mutex<Version>>,
     status: Arc<Mutex<SidecarStatus>>,
+    validation: Arc<Mutex<ValidationRuns>>,
     control: Mutex<Option<Control>>,
     threads: Threads,
     log: Log,
@@ -301,6 +304,7 @@ impl Sidecar {
         let supervisor = Supervisor::new(&config, rtr, options.seed);
         let status = Arc::new(Mutex::new(supervisor.status()));
         let version = Arc::new(Mutex::new(version));
+        let validation = Arc::new(Mutex::new(ValidationRuns::default()));
         let (tx, rx) = mpsc::channel();
         let log = Arc::clone(&options.log);
         let shell = Shell {
@@ -314,6 +318,7 @@ impl Sidecar {
             rx,
             tx: tx.clone(),
             status: Arc::clone(&status),
+            validation: Arc::clone(&validation),
             options,
             threads: Arc::clone(&threads),
         };
@@ -323,6 +328,7 @@ impl Sidecar {
             rtr,
             version,
             status,
+            validation,
             control: Mutex::new(Some(Control { tx, thread })),
             threads,
             log,
@@ -348,7 +354,10 @@ impl Sidecar {
     /// The supervisor's current status.
     #[must_use]
     pub fn status(&self) -> SidecarStatus {
-        lock(&self.status).clone()
+        SidecarStatus {
+            validation: *lock(&self.validation),
+            ..lock(&self.status).clone()
+        }
     }
 
     /// Stop Routinator and return once it is gone: `SIGTERM`, then
@@ -434,6 +443,8 @@ struct Shell {
     /// receiving cannot fail.
     tx: Sender<Msg>,
     status: Arc<Mutex<SidecarStatus>>,
+    /// What the readers learn from the child's log.
+    validation: Arc<Mutex<ValidationRuns>>,
     options: Options,
     threads: Threads,
 }
@@ -501,6 +512,8 @@ impl Shell {
             );
             unknown_status()
         });
+        // Its readers are joined, so this comes after its last line.
+        lock(&self.validation).process_ended();
         // Reaped: tell the supervisor before anything else can happen.
         self.step(Event::Exited(status));
     }
@@ -628,8 +641,9 @@ impl Shell {
             let log = Arc::clone(&self.options.log);
             let limit = self.options.line_limit;
             // On an error `child` is dropped, which kills and reaps it.
+            let validation = Arc::clone(&self.validation);
             child.add_reader(thread, &self.threads, stream, move |stream| {
-                log_output(&stream, limit, &log, level, pid, name);
+                log_output(&stream, limit, &log, level, pid, name, &validation);
             })?;
         }
         Ok(child)
@@ -649,7 +663,8 @@ impl Shell {
 }
 
 /// Log every line read from `stream`, one of the child's output streams
-/// called `name`, at `level`.
+/// called `name`, at the level it names, or else at `level`; and note the
+/// validation runs it reports.
 fn log_output(
     stream: &UnixStream,
     limit: usize,
@@ -657,6 +672,7 @@ fn log_output(
     level: Level,
     pid: u32,
     name: &'static str,
+    validation: &Mutex<ValidationRuns>,
 ) {
     let result = read_lines(stream, limit, |line| {
         let text = String::from_utf8_lossy(line.text);
@@ -667,7 +683,9 @@ fn log_output(
             ("truncated", &line.dropped),
         ];
         let used = if line.dropped == 0 { 3 } else { 4 };
-        log(level, &text, fields.get(..used).unwrap_or(&fields));
+        let (level, message) = severity(&text, level);
+        lock(validation).note(message, Instant::now());
+        log(level, message, fields.get(..used).unwrap_or(&fields));
     });
     if let Err(error) = result {
         log(
@@ -1054,6 +1072,9 @@ mod tests {
         let binary = dir.stub(
             "echo 'hello from stdout'\n\
              echo 'trouble on stderr' >&2\n\
+             echo '[ERROR] an error' >&2\n\
+             echo '[INFO] Starting a validation run.' >&2\n\
+             echo '[INFO] Validation completed in 1 seconds.' >&2\n\
              printf '%0250d\\n' 0\n\
              exec sleep 30",
         );
@@ -1070,6 +1091,9 @@ mod tests {
         let lines = [
             ("hello from stdout", Level::Info, "stdout"),
             ("trouble on stderr", Level::Warn, "stderr"),
+            ("an error", Level::Error, "stderr"),
+            ("Starting a validation run.", Level::Debug, "stderr"),
+            ("Validation completed in 1 seconds.", Level::Debug, "stderr"),
         ];
         for (msg, level, stream) in lines {
             let line = capture.wait_for(msg);
@@ -1085,6 +1109,8 @@ mod tests {
         let long = capture.wait_for(&"0".repeat(100));
         assert_eq!(long.field("truncated"), Some("150"));
         let status = sidecar.status();
+        assert!(status.validation.completed.is_some());
+        assert_eq!(status.validation.started, None);
         assert_eq!(status.pid, Some(pid));
         assert_eq!(status.rtr, rtr);
         assert_eq!(status.restarts, 0);

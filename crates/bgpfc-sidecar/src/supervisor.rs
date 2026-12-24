@@ -17,6 +17,8 @@ use bgpfc_sys::ChildSignal;
 
 use crate::backoff::Backoff;
 use crate::config::SidecarConfig;
+use crate::error::SidecarError;
+use crate::report::ValidationRuns;
 use crate::status::{ExitReason, SidecarState, SidecarStatus};
 
 /// Something that happened, fed to [`Supervisor::step`].
@@ -162,6 +164,8 @@ pub struct Supervisor {
     stop_timeout: Duration,
     threshold: u32,
     failures: u32,
+    /// Whether the last failure is one another attempt cannot mend.
+    hopeless: bool,
     restarts: u64,
     last_exit: Option<ExitReason>,
     rtr: SocketAddr,
@@ -182,6 +186,7 @@ impl Supervisor {
             stop_timeout: config.stop_timeout,
             threshold: config.failure_threshold,
             failures: 0,
+            hopeless: false,
             restarts: 0,
             last_exit: None,
             rtr,
@@ -222,6 +227,8 @@ impl Supervisor {
             consecutive_failures: self.failures,
             last_exit: self.last_exit.clone(),
             rtr: self.rtr,
+            // The shell reads the child's log.
+            validation: ValidationRuns::default(),
         }
     }
 
@@ -295,10 +302,12 @@ impl Supervisor {
                 log(out, Level::Info, "RPKI sidecar started", fields);
             }
             (Phase::Starting, Event::SpawnFailed(error)) => {
+                self.hopeless = cannot_run(&error);
                 self.failed(ExitReason::SpawnFailed(error.to_string()), None, now, out);
             }
             (Phase::Running { pid, since }, Event::Exited(status)) => {
                 let uptime = now.saturating_duration_since(since);
+                self.hopeless = status.code() == Some(USAGE_ERROR);
                 self.failed(ExitReason::from(status), Some((pid, uptime)), now, out);
             }
             (Phase::Stopping { pid: None, .. }, Event::Spawned(pid)) => {
@@ -338,6 +347,7 @@ impl Supervisor {
         match self.phase {
             Phase::Running { pid, since } if self.failures > 0 && now >= self.stable_at(since) => {
                 self.failures = 0;
+                self.hopeless = false;
                 self.backoff.reset();
                 let fields = vec![
                     ("pid", pid.to_string()),
@@ -408,7 +418,14 @@ impl Supervisor {
         }
         fields.push(("failures", self.failures.to_string()));
         fields.push(("retry_in", seconds(delay)));
-        if self.failing() {
+        if self.hopeless {
+            log(
+                out,
+                Level::Error,
+                "RPKI sidecar cannot run as it is installed or configured; retrying at the backoff cap",
+                fields,
+            );
+        } else if self.failing() {
             log(
                 out,
                 Level::Error,
@@ -450,6 +467,7 @@ impl Supervisor {
     fn stopped(&mut self, exit: Option<ExitReason>, out: &mut Vec<Action>) {
         self.phase = Phase::Stopped;
         self.failures = 0;
+        self.hopeless = false;
         self.backoff.reset();
         let mut fields = Vec::new();
         if let Some(reason) = exit {
@@ -478,13 +496,42 @@ impl Supervisor {
         );
     }
 
-    /// Whether the failure count has reached the alarm threshold.
+    /// Whether to raise the alarm: the failure count has reached the
+    /// threshold, or the last failure will repeat until an operator mends
+    /// its cause (issue #73: "should fail fast and loudly"). It is tried
+    /// again all the same, at the backoff cap, so that a package upgrade
+    /// that puts the binary back is all it takes.
     const fn failing(&self) -> bool {
-        self.failures >= self.threshold
+        self.hopeless || self.failures >= self.threshold
     }
 
     fn stable_at(&self, since: Instant) -> Instant {
         later(since, self.backoff.config().stable)
+    }
+}
+
+/// The exit status of a command line Routinator refuses (clap's
+/// `USAGE_CODE`; `server` uses it for nothing else): the same arguments
+/// fail every time.
+const USAGE_ERROR: i32 = 2;
+
+/// Whether `error`, from starting the child, says that there is nothing to
+/// run: no binary, one that may not be executed, or one of a release bgpfcd
+/// does not drive. A lack of processes or memory passes, and so may a
+/// version check that timed out.
+fn cannot_run(error: &io::Error) -> bool {
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => true,
+        _ => error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<SidecarError>())
+            .is_some_and(|e| {
+                matches!(
+                    e,
+                    SidecarError::IncompatibleVersion { .. }
+                        | SidecarError::UnrecognizedVersion { .. }
+                )
+            }),
     }
 }
 
@@ -572,7 +619,7 @@ mod tests {
             match self {
                 Ev::Start => Event::StartRequested,
                 Ev::Spawned(pid) => Event::Spawned(pid),
-                Ev::SpawnFailed => Event::SpawnFailed(io::ErrorKind::NotFound.into()),
+                Ev::SpawnFailed => Event::SpawnFailed(io::ErrorKind::WouldBlock.into()),
                 Ev::Exit(code) => Event::Exited(ExitStatus::from_raw(code << 8)),
                 Ev::Killed(signal) => Event::Exited(ExitStatus::from_raw(signal)),
                 Ev::Stop => Event::StopRequested,
@@ -737,6 +784,53 @@ mod tests {
         r
     }
 
+    /// Issue #73: a failure no retry mends raises the alarm at once and
+    /// waits the longest backoff; the next failure of another kind counts
+    /// as usual again, and so does a child that stays up.
+    #[test]
+    fn a_failure_no_retry_mends_is_an_alarm_at_once() {
+        let mut r = running();
+        r.expect(
+            100,
+            Ev::Exit(2),
+            &["error", "status"],
+            "failed 1 until 60100",
+        );
+        r.expect(60_100, Ev::Tick, &["info", "spawn", "status"], "starting");
+        let gone = Event::SpawnFailed(io::ErrorKind::NotFound.into());
+        let actions = r.sup.step(gone, r.at(60_100));
+        assert_eq!(
+            actions.iter().map(short).collect::<Vec<_>>(),
+            ["error", "status"]
+        );
+        assert_eq!(r.state(), "failed 2 until 120100");
+        r.step(120_100, Ev::Tick);
+        r.step(120_100, Ev::Spawned(8));
+        r.step(120_200, Ev::Exit(1));
+        assert!(r.state().starts_with("backing-off 3 "), "{}", r.state());
+    }
+
+    #[test]
+    fn what_cannot_run_is_told_from_what_may_pass() {
+        let version = |error: SidecarError| io::Error::other(error);
+        for error in [
+            io::ErrorKind::NotFound.into(),
+            io::ErrorKind::PermissionDenied.into(),
+            version(SidecarError::UnrecognizedVersion {
+                output: "x".to_owned(),
+            }),
+        ] {
+            assert!(cannot_run(&error), "{error}");
+        }
+        for error in [
+            io::ErrorKind::OutOfMemory.into(),
+            io::ErrorKind::WouldBlock.into(),
+            io::Error::other("x"),
+        ] {
+            assert!(!cannot_run(&error), "{error}");
+        }
+    }
+
     #[test]
     fn starts_runs_and_stops() {
         let mut r = Run::new(5);
@@ -776,6 +870,7 @@ mod tests {
                     core_dumped: false,
                 }),
                 rtr: rtr(),
+                validation: ValidationRuns::default(),
             }
         );
         // A later start begins afresh.
@@ -821,7 +916,7 @@ mod tests {
             let mut sup = Supervisor::new(&c, rtr(), seed);
             let t0 = Instant::now();
             let _ = sup.step(Event::StartRequested, t0);
-            let _ = sup.step(Event::SpawnFailed(io::ErrorKind::NotFound.into()), t0);
+            let _ = sup.step(Event::SpawnFailed(io::ErrorKind::WouldBlock.into()), t0);
             let Some(until) = sup.next_deadline() else {
                 panic!("no restart scheduled");
             };
@@ -1232,7 +1327,7 @@ mod tests {
         );
 
         let mut r = starting();
-        let error = io::Error::from_raw_os_error(13);
+        let error = io::Error::from_raw_os_error(11);
         let actions = r.sup.step(Event::SpawnFailed(error), r.at(0));
         assert_eq!(
             actions[0],
@@ -1241,7 +1336,7 @@ mod tests {
                 &[
                     (
                         "exit",
-                        "could not be started: Permission denied (os error 13)"
+                        "could not be started: Resource temporarily unavailable (os error 11)"
                     ),
                     ("failures", "1"),
                     ("retry_in", "1s"),
@@ -1294,6 +1389,7 @@ mod tests {
                 consecutive_failures: 1,
                 last_exit: Some(ExitReason::Code(1)),
                 rtr: rtr(),
+                validation: ValidationRuns::default(),
             }
         );
         let r = shutting_down();

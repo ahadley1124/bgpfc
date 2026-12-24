@@ -367,6 +367,8 @@ impl Run {
             format!("sidecar running pid {pid} for "),
             format!(", routinator {version} ({ROUTINATOR})\n"),
             format!("sidecar rtr {rtr}, restarts 0, failures 0\n"),
+            // Read from Routinator's own log (issue #73).
+            "sidecar last validation ".to_owned(),
             format!("cache {rtr} (sidecar) preference 0, in use, current\n"),
         ] {
             assert!(out.contains(&line), "no {line:?} in:\n{out}");
@@ -393,6 +395,7 @@ impl Run {
         expected.extend(BUNDLED_TALS.iter().map(|t| format!("--tal={t}")));
         expected.extend([
             format!("--extra-tals-dir={}", self.rpki.tals.display()),
+            "--verbose".to_owned(),
             "--strict".to_owned(),
             "server".to_owned(),
             format!("--rtr={}", s.rtr),

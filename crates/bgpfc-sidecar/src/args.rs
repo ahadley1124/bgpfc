@@ -107,6 +107,7 @@ const SHORT_WITH_VALUE: &[u8] = b"x";
 /// ```text
 /// [--config=FILE] --repository-dir=DIR
 /// --no-rir-tals --tal=NAME... [--extra-tals-dir=DIR]
+/// [--enable-aspa] [--verbose]
 /// EXTRA-GLOBAL-ARGS...
 /// server --rtr=ADDR:PORT --refresh=SECONDS
 /// EXTRA-SERVER-ARGS...
@@ -123,6 +124,9 @@ const SHORT_WITH_VALUE: &[u8] = b"x";
 /// - No `--detach`: Routinator stays in the foreground and logs to stderr
 ///   (manual page, config file option `log`), and its exit is what the
 ///   supervisor watches.
+/// - `--verbose` unless the extra arguments set the log level, so that
+///   Routinator says when it validated (issue #73). bgpfcd logs those lines
+///   at debug.
 /// - The escape hatch (issue #72): the extra global arguments come just
 ///   before `server` and the extra server arguments last, both verbatim
 ///   and after bgpfcd's own. [`SidecarConfig::validate`] refuses the ones
@@ -134,7 +138,8 @@ const SHORT_WITH_VALUE: &[u8] = b"x";
 /// and is trusted operator input: bgpfcd does not read it. Routinator
 /// 0.15 lets a command-line option replace a config file setting only
 /// when the option is given (`src/config.rs`), so the command line above
-/// replaces the file's `repository-dir`, `rtr-listen` and `refresh`, its
+/// replaces the file's `repository-dir`, `rtr-listen`, `refresh` and
+/// `log-level`, its
 /// `tals` only when at least one `--tal` is passed, and its
 /// `extra-tals-dir` only when [`extra_dir`](crate::TalConfig::extra_dir)
 /// is set. Everything else the file sets applies, so it must not set:
@@ -191,12 +196,36 @@ pub fn routinator_args(config: &SidecarConfig, rtr: SocketAddr) -> Vec<OsString>
     if config.aspa {
         args.push("--enable-aspa".into());
     }
+    // Routinator says when it validated only at its "info" level
+    // (`ValidationRuns`). Its command line refuses `--quiet` beside it.
+    if !config
+        .extra_global_args
+        .iter()
+        .any(|arg| sets_log_level(arg))
+    {
+        args.push("--verbose".into());
+    }
     args.extend(config.extra_global_args.iter().cloned());
     args.push("server".into());
     args.push(format!("--rtr={}", SocketAddr::new(rtr.ip(), rtr.port())).into());
     args.push(format!("--refresh={}", config.refresh.as_secs()).into());
     args.extend(config.extra_server_args.iter().cloned());
     args
+}
+
+/// Whether `arg` is `--verbose` or `--quiet`, in its long form or in a
+/// cluster of short options.
+fn sets_log_level(arg: &OsStr) -> bool {
+    let arg = arg.as_encoded_bytes();
+    if arg.starts_with(b"--") {
+        return arg == b"--verbose" || arg == b"--quiet";
+    }
+    arg.strip_prefix(b"-").is_some_and(|letters| {
+        letters
+            .iter()
+            .take_while(|l| !SHORT_WITH_VALUE.contains(l))
+            .any(|l| b"vq".contains(l))
+    })
 }
 
 /// The bundled TALs in use: the RIR TALs (ARIN's only when its agreement
@@ -320,7 +349,12 @@ mod tests {
 
     #[test]
     fn golden_defaults() {
-        let tail = ["server", "--rtr=127.0.0.1:3323", "--refresh=600"];
+        let tail = [
+            "--verbose",
+            "server",
+            "--rtr=127.0.0.1:3323",
+            "--refresh=600",
+        ];
         golden(|_| {}, RTR, &[&DEFAULT_GLOBAL[..], &tail[..]].concat());
     }
 
@@ -340,6 +374,7 @@ mod tests {
                 "--tal=arin",
                 "--tal=lacnic",
                 "--tal=ripe",
+                "--verbose",
                 "server",
                 "--rtr=[::1]:3323",
                 "--refresh=300",
@@ -380,6 +415,7 @@ mod tests {
                 "--tal=ripe-pilot",
                 "--tal=arin-ote",
                 "--extra-tals-dir=/etc/bgpfc/tals",
+                "--verbose",
                 "server",
                 "--rtr=127.0.0.1:3323",
                 "--refresh=600",
@@ -403,6 +439,7 @@ mod tests {
                 "--no-rir-tals",
                 "--tal=ripe",
                 "--tal=apnic",
+                "--verbose",
                 "server",
                 "--rtr=127.0.0.1:3323",
                 "--refresh=600",
@@ -422,6 +459,7 @@ mod tests {
                 "--repository-dir=/var/lib/bgpfc/rpki",
                 "--no-rir-tals",
                 "--extra-tals-dir=/etc/bgpfc/tals",
+                "--verbose",
                 "server",
                 "--rtr=127.0.0.1:40000",
                 "--refresh=600",
@@ -431,6 +469,21 @@ mod tests {
 
     /// Issue #72: extra global arguments just before `server`, extra
     /// server arguments last, both verbatim.
+    #[test]
+    fn the_log_level_is_the_operators_if_they_set_one() {
+        for (arg, sets) in [
+            ("--quiet", true),
+            ("--verbose", true),
+            ("-q", true),
+            ("-vv", true),
+            ("-xq", false),
+            ("--strict", false),
+            ("verbose", false),
+        ] {
+            assert_eq!(sets_log_level(OsStr::new(arg)), sets, "{arg}");
+        }
+    }
+
     #[test]
     fn golden_escape_hatch() {
         let tail = [

@@ -1105,9 +1105,11 @@ address this host cannot bind, such as `::1` without IPv6, or a
 repository directory that cannot be created), bgpfcd logs `cannot start
 rpki` with the reason and exits with status 1 (issue #60: fail loudly and
 early).
-Routinator's standard output is logged at info and its standard error,
-where it writes its warnings, at warn, each line with
-`sidecar=routinator`. When bgpfcd stops, right after the Ceases, it
+Each line Routinator writes is logged with `sidecar=routinator`, at the
+level it names: its errors at error, its warnings at warn, and what it
+tells for information, which says when it validates, at debug; a line that
+names none, at info from standard output and at warn from standard error.
+When bgpfcd stops, right after the Ceases, it
 stops its RTR client, then Routinator: `SIGTERM`, and `SIGKILL` after
 `stop-timeout`, while it removes its routes from the kernel. From then on
 it starts no Routinator again, even one that exits meanwhile (issue #70).
@@ -1294,7 +1296,9 @@ The `sidecar` block takes these statements, each at most once:
   `--no-rir-tals`, `--tal`, `--extra-tals-dir`, `--rtr`, `--rtr-tls`,
   `--systemd-listen`, `--refresh`, `--detach`, `--user`, `--group`,
   `--help` and `--version`, and the short forms `-c`, `-r`, `-d`, `-h` and
-  `-V`.
+  `-V`. bgpfcd passes `--verbose` unless `global-args` has it or `--quiet`:
+  only then does Routinator say when it validated, which the alarm
+  `rpki-sidecar-not-validating` goes by (`docs/control.md`, "Alarms").
 - `restart-backoff INITIAL CAP`: after Routinator fails, bgpfcd waits
   INITIAL seconds before starting it again, doubling with each failure in
   a row up to CAP, and shortened by up to half by a jitter. Each lies in
@@ -1307,7 +1311,10 @@ The `sidecar` block takes these statements, each at most once:
   reported as failed, an alarm (`sidecar FAILED` in `show rpki`, `alarm
   rpki sidecar failed` in `show status`; `docs/control.md`, "Alarms"),
   while bgpfcd keeps trying at the back-off's cap (issue #70); at least
-  1, 5 unless given.
+  1, 5 unless given. A failure that another start cannot mend counts as
+  that many at once (issue #73): a binary that is gone, may not be
+  executed or is another release, or a command line Routinator refuses
+  (exit status 2).
 
 With `mode sidecar`, bgpfcd also checks the block as Routinator would take
 it, and reports a problem at the block's position like any other error:
@@ -1318,7 +1325,8 @@ With `mode disabled` the block is only read.
 
 A Routinator config file (`config-file`) is trusted operator input:
 bgpfcd passes it on and does not read it. The command line bgpfcd builds
-overrides the file's `repository-dir`, `rtr-listen` and `refresh`, its
+overrides the file's `repository-dir`, `rtr-listen`, `refresh` and, with
+`--verbose` or `--quiet`, `log-level`, its
 `tals` only when the block selects at least one bundled TAL (`rir-tals
 yes`, the default, or a `tals` statement), and its `extra-tals-dir` only
 when the block sets `extra-tals-dir`; whatever else the file sets applies.
