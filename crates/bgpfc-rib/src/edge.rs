@@ -426,7 +426,7 @@ impl Vrf {
                 unknown.push(UnknownAttribute {
                     flags: flags::OPTIONAL | flags::TRANSITIVE,
                     code: PREFIX_SID,
-                    value: srv6::attribute(sid),
+                    value: srv6::attribute(srv6::Behavior::EndDt46, sid),
                 });
                 unknown.sort_by_key(|u| u.code);
                 attrs.unknown = unknown.into();

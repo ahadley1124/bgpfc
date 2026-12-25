@@ -91,7 +91,7 @@ fn decoded(message: UpdateMessage) -> DecodedUpdate {
 }
 
 /// What `out` has the FIB do: `PREFIX via GATEWAY label 17/100`, or `PREFIX -`.
-fn installed(out: &[Output]) -> Vec<String> {
+pub(super) fn installed(out: &[Output]) -> Vec<String> {
     let one = |c: &FibChange| match &c.next_hop {
         Some(Hops::One(h)) => format!(
             "{} via {} {}{}",

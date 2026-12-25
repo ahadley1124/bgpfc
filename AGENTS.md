@@ -874,8 +874,9 @@ decisions after reviewing step 14, and the answers that followed.
     `policy`.
     - Complete as far as a router needs: flow specifications with the kernel's
       filter to enforce them; BGP-LS; labels of our own and Prefix-SIDs
-      (RFC 8669); a VRF, and VPNs over MPLS and SRv6 for it. EVPN and SR
-      Policy are passed on as a route reflector does, with no use of their own.
+      (RFC 8669); a VRF, and VPNs over MPLS and SRv6 for it; routes over SRv6
+      without one. EVPN and SR Policy are passed on as a route reflector does,
+      with no use of their own.
 30. **A native IGP**, as a daemon of its own in this workspace, so that it can
     fail without taking BGP down: OSPFv2 (#163), OSPFv3 (#164) and IS-IS
     (#165). §2 gets its crates with the first PR. A route takes 24 octets in

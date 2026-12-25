@@ -129,7 +129,7 @@ client, a small localhost HTTP/JSON API for inspecting the running daemon, and
   nftables.
 - VRFs (`vrf`), one bgpfcd for each, and VPNs between those of several routers (RFC
   4364, RFC 4659), over MPLS or SRv6 (RFC 9252), with the kernel forwarding; tested
-  with FRR as the other router.
+  with FRR as the other router. Routes outside of VPNs may go over SRv6 too (`srv6`).
 - Labeled unicast and 6PE (RFC 8277, RFC 4798), with labels of its own from
   `mpls { labels ...; }` that the kernel swaps; tested with FRR.
 - For a route reflector the same, MPLS VPNs (RFC 4364, RFC 4659),

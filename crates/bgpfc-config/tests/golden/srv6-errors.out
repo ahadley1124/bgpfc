@@ -1,0 +1,15 @@
+srv6-errors.conf:3:12: `ff02::1` cannot be a SID
+  srv6 { sid ff02::1 interface lo; }
+             ^
+srv6-errors.conf:3:30: the kernel has no SID on `lo`: name another interface that is always up
+  srv6 { sid ff02::1 interface lo; }
+                               ^
+srv6-errors.conf:4:1: `srv6` is given more than once
+  srv6 { sid 2001:db8::1 on dum0; locator 2001:db8::/48; }
+  ^
+srv6-errors.conf:4:24: expected `interface` and the name of one
+  srv6 { sid 2001:db8::1 on dum0; locator 2001:db8::/48; }
+                         ^
+srv6-errors.conf:4:33: unknown statement `locator` in `srv6`
+  srv6 { sid 2001:db8::1 on dum0; locator 2001:db8::/48; }
+                                  ^

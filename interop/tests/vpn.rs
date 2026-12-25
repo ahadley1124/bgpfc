@@ -372,6 +372,84 @@ fn a_vpn_over_srv6_with_frr() {
     p.works(&pe, &frr, "encap seg6 mode encap segs 1 [ 2001:db8:2:2");
 }
 
+/// RFC 9252 §5.4: IPv6 in the default VRF, between two bgpfcd, each with a SID that goes with
+/// its routes and that the other sends the packets for them to: from a host behind one to one behind the other.
+#[test]
+#[ignore = "needs root, network namespaces and a kernel with SRv6"]
+fn ipv6_over_srv6() {
+    let lab = Lab::new("s6", 61);
+    if !lab.add_ipv6() {
+        println!("skipped: this kernel has no IPv6");
+        return;
+    }
+    for (ns, link, n, peer) in [(&lab.a, lab.a_link(), 1, 2), (&lab.b, lab.b_link(), 2, 1)] {
+        // From outside, where the namespaces are.
+        let behind = format!(
+            "ip netns add {ns}-host && ip -n {ns} link add host type veth peer name eth \
+             netns {ns}-host && ip -n {ns} addr add 2001:db8:a{n}::1/64 dev host nodad && \
+             ip -n {ns} link set host up && ip -n {ns}-host link set lo up && \
+             ip -n {ns}-host addr add 2001:db8:a{n}::2/64 dev eth nodad && \
+             ip -n {ns}-host link set eth up && \
+             ip -n {ns}-host -6 route add default via 2001:db8:a{n}::1"
+        );
+        let done = Command::new("sh").args(["-c", &behind]).status();
+        assert!(done.is_ok_and(|s| s.success()), "{behind}");
+        for command in [
+            format!("ip addr add 2001:db8:fe::{n}/64 dev {link} nodad"),
+            format!("ip addr add 2001:db8:{n}::1/128 dev lo nodad"),
+            format!("ip -6 route add 2001:db8:{peer}::/48 via 2001:db8:fe::{peer}"),
+            "ip link add dum0 type dummy; ip link set dum0 up".to_owned(),
+            format!(
+                "sysctl -qw net.ipv6.conf.all.forwarding=1 net.ipv6.conf.all.seg6_enabled=1 \
+                 net.ipv6.conf.{link}.seg6_enabled=1"
+            ),
+        ] {
+            assert_eq!(sh(&lab, ns, &command), "", "{command}");
+        }
+    }
+    let start = |ns: &str, n: u8, peer: u8| {
+        let config = format!(
+            "router-id 10.9.0.{n}; local-as 65000; fib {{ mode install; }}
+             srv6 {{ sid 2001:db8:{n}:200:: interface dum0; }}
+             originate {{ 2001:db8:a{n}::/48; }}
+             neighbor 2001:db8:{peer}::1 {{ remote-as 65000; local-address 2001:db8:{n}::1;
+                 families ipv6-unicast; import ANY; export ANY; }}"
+        );
+        Bgpfcd::start_in(&lab, ns, &format!("r{n}"), &config)
+    };
+    let (a, b) = (start(&lab.a, 1, 2), start(&lab.b, 2, 1));
+    let state = || {
+        let mut all = vec![
+            a.daemon.log_text(),
+            b.daemon.log_text(),
+            a.show("show routes"),
+        ];
+        all.extend([&lab.a, &lab.b].map(|ns| sh(&lab, ns, "ip -6 route")));
+        all.join("\n")
+    };
+    let to_b = || kernel_route(&lab, &lab.a, "2001:db8:a2::/48");
+    let there = || to_b().contains("encap seg6 mode encap segs 1 [ 2001:db8:2:200:: ]");
+    assert!(wait_for(WAIT, there), "{}", state());
+    let own = sh(&lab, &lab.b, "ip -6 route show 2001:db8:2:200::");
+    assert!(own.contains("action End.DT6"), "{own}");
+    let host = |ns: &str| format!("{ns}-host");
+    let reached = || reaches(&lab, &host(&lab.a), "2001:db8:a2::2", "2001:db8:a1::2");
+    assert!(wait_for(WAIT, reached), "{}", state());
+    // The way to the SID goes: the route waits.
+    let _ = sh(&lab, &lab.a, "ip -6 route del 2001:db8:2::/48");
+    assert!(wait_for(WAIT, || to_b().is_empty()), "{}", state());
+    // B stops, and its SID leads nowhere.
+    let mut b = b;
+    assert!(b.daemon.terminate(WAIT));
+    let left = sh(&lab, &lab.b, "ip -6 route show 2001:db8:2:200::");
+    assert_eq!(left, "");
+    for ns in [&lab.a, &lab.b] {
+        let _ = Command::new("ip")
+            .args(["netns", "del", &host(ns)])
+            .status();
+    }
+}
+
 /// A lab with a fourth namespace, D, behind B, which has 203.0.113.1, as C has 198.51.100.1;
 /// `None` if the kernel has no MPLS.
 fn line(tag: &str, subnet: u8) -> Option<(Lab, String, String)> {

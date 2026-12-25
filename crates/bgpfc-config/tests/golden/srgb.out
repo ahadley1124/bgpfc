@@ -33,6 +33,7 @@ Config {
             ),
         },
     ),
+    srv6: None,
     signing_key: None,
     igp_cost: Off,
     originate: Some(

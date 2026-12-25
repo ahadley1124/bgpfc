@@ -24,6 +24,7 @@ Config {
             srgb: None,
         },
     ),
+    srv6: None,
     signing_key: None,
     igp_cost: Off,
     originate: None,

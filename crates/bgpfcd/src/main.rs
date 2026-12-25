@@ -280,7 +280,7 @@ fn run(
     let restart = Arc::new(RestartState::default());
     let (fib_tx, kept) = start_fib(&config, &restart);
     place.open_to_vpn(&fib_tx);
-    prepare_labels(&config, &fib_tx);
+    prepare_arrivals(&config, &fib_tx);
     let kernel = open_kernel(&config);
     let (rib_tx, rib_rx) = sync_channel(RIB_QUEUE);
     let table: PeerTable = Arc::new(RwLock::new(HashMap::new()));
@@ -462,8 +462,16 @@ fn start_flows(config: &bgpfc_config::Config, rib: &SyncSender<RibMsg>) -> flows
     }))
 }
 
-/// Have the labels of the `mpls` block to ourselves, and say what the kernel lacks for them.
-fn prepare_labels(config: &bgpfc_config::Config, fib: &SyncSender<FibMsg>) {
+/// Have the labels of the `mpls` block to ourselves, and say what the kernel lacks for them; and
+/// have what comes to the SID of the `srv6` block looked up. Exits without its interface.
+fn prepare_arrivals(config: &bgpfc_config::Config, fib: &SyncSender<FibMsg>) {
+    if let Some((sid, name)) = config.srv6.as_ref().and_then(|s| s.sid.as_ref()) {
+        let oif = bgpfc_sys::interface_index(name);
+        let oif = or_exit(oif.map_err(|e| format!("srv6: no interface {name}: {e}")));
+        let table = config.fib.table;
+        let lead = ArrivalMsg::Lead(Arrival::Sid(*sid), Some(Way::Table { oif, table }));
+        let _ = fib.send(FibMsg::Arrival(lead));
+    }
     let Some(mpls) = config.mpls else {
         return;
     };
@@ -1032,7 +1040,10 @@ impl Coordinator<'_> {
                 GlobalChange::Identity => {
                     return Err("router-id or local-as changed: restart the daemon".to_owned());
                 }
-                GlobalChange::Listen | GlobalChange::Control | GlobalChange::Mpls => {
+                GlobalChange::Listen
+                | GlobalChange::Control
+                | GlobalChange::Mpls
+                | GlobalChange::Srv6 => {
                     notes.push(format!("{g:?} changed: takes effect at the next restart"));
                 }
                 // Applied below: the block from the one in effect, then the

@@ -14,6 +14,7 @@ Config {
         relax: false,
     },
     mpls: None,
+    srv6: None,
     signing_key: Some(
         "/etc/bgpfc/router.pem",
     ),

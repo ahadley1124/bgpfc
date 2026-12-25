@@ -93,6 +93,7 @@ mod refresh;
 mod reimport;
 mod restart;
 mod route_server;
+pub mod services;
 mod shutdown;
 mod sids;
 mod store;
@@ -940,6 +941,8 @@ struct Sessions {
     /// destinations of each (RFC 4271 §9.1.2).
     nexthops: NextHops,
     sids: sids::Sids,
+    /// Whether routes to IP prefixes go over `SRv6`.
+    services: Option<services::Services>,
     /// The destinations another route was chosen for, while someone wants
     /// to know ([`Rib::watch`]).
     chosen: Option<Vec<(AddressFamily, Prefix)>>,
@@ -1246,6 +1249,7 @@ impl Rib {
                 jitter: Jitter::new(0),
                 nexthops: NextHops::default(),
                 sids: sids::Sids::default(),
+                services: None,
                 chosen: None,
                 room: Vec::new(),
                 summaries: Arc::default(),
@@ -1816,6 +1820,12 @@ impl Rib {
         let Some(id) = self.s.up_id(addr) else {
             return;
         };
+        if self.s.services.is_some()
+            && let Some(imported) = services::Services::take(&self.s.peer(id).info, update)
+        {
+            self.take_all(id, imported, now, out);
+            return;
+        }
         if self.s.peer(id).info.options.edge == Edge::None {
             let numbered = self.numbered(update);
             self.take(id, numbered.as_ref().unwrap_or(update), now, out);
@@ -1828,6 +1838,18 @@ impl Rib {
             return;
         }
         let imported = self.s.cx.names.import(update);
+        self.take_all(id, imported, now, out);
+    }
+
+    /// The UPDATEs `imported` that one of the peer `id` has become.
+    fn take_all(
+        &mut self,
+        id: PeerId,
+        imported: edge::Imported,
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
+        let addr = self.s.peer(id).info.addr;
         if let Some((family, routes)) = imported.unusable {
             out.put(Output::BadTunnels {
                 peer: addr,
@@ -3345,7 +3367,8 @@ impl Sessions {
             Verdict::Reject => None,
             Verdict::Accept
                 if best.attrs.aigp().is_some() && to.options.aigp
-                    || to.options.edge.labels(family) =>
+                    || to.options.edge.labels(family)
+                    || (self.services).is_some_and(|s| s.concern(family, &best.attrs, to)) =>
             {
                 let mut a = best.attrs.unpack();
                 if a.aigp.is_some() && to.options.aigp {
@@ -3396,6 +3419,9 @@ impl Sessions {
         to: &PeerInfo,
     ) -> Option<()> {
         if !to.options.edge.labels(family) {
+            if let Some(services) = self.services {
+                services.offer(family, attrs, to);
+            }
             return Some(());
         }
         let ours = attrs.next_hop_addr().to_canonical() == to.local_addr.to_canonical();

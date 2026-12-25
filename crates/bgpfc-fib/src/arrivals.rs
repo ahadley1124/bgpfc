@@ -3,7 +3,7 @@
 //! `seg6local` (`<linux/seg6_local.h>`).
 //!
 //! Implements, by the kernel: RFC 3031 §3.10 (the Incoming Label Map), RFC 4364 §5 (a label
-//! that names a VRF), RFC 8986 §4.8 (End.DT46).
+//! that names a VRF), RFC 8986 §4.6 and §4.8 (End.DT6, End.DT46).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -32,7 +32,10 @@ const LABEL_BITS: u8 = 20;
 
 // <linux/seg6_local.h>
 const SEG6_LOCAL_ACTION: u16 = 1;
+const SEG6_LOCAL_TABLE: u16 = 3;
 const SEG6_LOCAL_VRFTABLE: u16 = 9;
+/// Take the outer header off, and look IPv6 packets up in the table.
+const SEG6_LOCAL_ACTION_END_DT6: u32 = 7;
 /// Take the outer header off, and look IPv4 and IPv6 packets up in the VRF's table.
 const SEG6_LOCAL_ACTION_END_DT46: u32 = 16;
 
@@ -71,12 +74,21 @@ pub enum Way {
     Hop(Hop),
     /// Without it, to where the main table's routes lead. Only for a label.
     Here,
+    /// Without the header to a SID, to where the routes of a table lead: IPv6 packets alone, as
+    /// the kernel looks IPv4 ones up in none but a VRF's.
+    Table {
+        /// The interface that the kernel has the route for the SID on: any that is up, but not
+        /// `lo`, on which there is none but to refuse packets.
+        oif: u32,
+        /// Its number.
+        table: u32,
+    },
 }
 
 impl fmt::Display for Way {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Way::Vrf { table, .. } => write!(f, "table {table}"),
+            Way::Vrf { table, .. } | Way::Table { table, .. } => write!(f, "table {table}"),
             Way::Hop(hop) => hop.fmt(f),
             Way::Here => f.write_str("here"),
         }
@@ -104,7 +116,7 @@ fn encode(
             let dst = Stack::new(&[label]).unwrap_or_default();
             netlink::push_attr(&mut p, RTA_DST, &dst.octets());
             match way {
-                Some(Way::Vrf { oif, .. }) => Some(oif),
+                Some(Way::Vrf { oif, .. } | Way::Table { oif, .. }) => Some(oif),
                 Some(Way::Here) => Some(LOOPBACK),
                 Some(Way::Hop(hop)) => {
                     if let Encap::Mpls(stack) = hop.encap
@@ -121,19 +133,28 @@ fn encode(
         Arrival::Sid(sid) => {
             (p[0], p[1]) = (AF_INET6, 128);
             netlink::push_attr(&mut p, RTA_DST, &sid.octets());
-            if let Some(Way::Vrf { table, .. }) = way {
+            let (oif, action, (of, table)) = match way {
+                Some(Way::Vrf { oif, table }) => (
+                    Some(oif),
+                    SEG6_LOCAL_ACTION_END_DT46,
+                    (SEG6_LOCAL_VRFTABLE, table),
+                ),
+                Some(Way::Table { oif, table }) => (
+                    Some(oif),
+                    SEG6_LOCAL_ACTION_END_DT6,
+                    (SEG6_LOCAL_TABLE, table),
+                ),
+                _ => (None, 0, (0, 0)),
+            };
+            if oif.is_some() {
                 let mut within = Vec::new();
-                let action = SEG6_LOCAL_ACTION_END_DT46.to_ne_bytes();
-                netlink::push_attr(&mut within, SEG6_LOCAL_ACTION, &action);
-                netlink::push_attr(&mut within, SEG6_LOCAL_VRFTABLE, &table.to_ne_bytes());
+                netlink::push_attr(&mut within, SEG6_LOCAL_ACTION, &action.to_ne_bytes());
+                netlink::push_attr(&mut within, of, &table.to_ne_bytes());
                 let kind = LWTUNNEL_ENCAP_SEG6_LOCAL.to_ne_bytes();
                 netlink::push_attr(&mut p, RTA_ENCAP_TYPE, &kind);
                 netlink::push_attr(&mut p, RTA_ENCAP, &within);
             }
-            match way {
-                Some(Way::Vrf { oif, .. }) => Some(oif),
-                _ => None,
-            }
+            oif
         }
     };
     if let Some(oif) = oif {
@@ -357,6 +378,20 @@ mod tests {
         assert_eq!(label_of(&here[16..], 188).unwrap(), None);
         let gone = delete(1, 186, label(100));
         assert_eq!(attributes(&gone), hex("0800 0100 00064100"));
+    }
+
+    #[test]
+    fn a_sid_leads_to_a_table() {
+        let sid = Arrival::Sid("2001:db8::1".parse().unwrap());
+        let m = add(1, 186, sid, Way::Table { oif: 7, table: 254 });
+        assert_eq!(m[16..28], hex("0a 80 00 00 fe ba 00 01 00000000"));
+        assert_eq!(
+            attributes(&m),
+            hex(
+                "1400 0100 20010db8000000000000000000000001 0600 1500 0700 0000
+                 1400 1600 0800 0100 07000000 0800 0300 fe000000 0800 0400 07000000"
+            )
+        );
     }
 
     #[test]

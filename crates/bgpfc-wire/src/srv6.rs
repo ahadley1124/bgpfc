@@ -15,9 +15,24 @@ const L3_SERVICE: u8 = 5;
 const SID_INFORMATION: u8 = 1;
 const SID_STRUCTURE: u8 = 1;
 
-/// End.DT46, "Endpoint with decapsulation and specific IP table lookup" (RFC 8986 §4.8), of
-/// "`SRv6` Endpoint Behaviors" at IANA.
-const END_DT46: u16 = 20;
+/// What a router does with the packets that come to a SID of its, of "`SRv6` Endpoint Behaviors"
+/// at IANA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Behavior {
+    /// "Endpoint with decapsulation and specific IPv6 table lookup" (RFC 8986 §4.6).
+    EndDt6,
+    /// "Endpoint with decapsulation and specific IP table lookup" (§4.8).
+    EndDt46,
+}
+
+impl Behavior {
+    fn code(self) -> u16 {
+        match self {
+            Behavior::EndDt6 => 18,
+            Behavior::EndDt46 => 20,
+        }
+    }
+}
 
 /// What an `SRv6` L3 Service TLV says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,12 +152,12 @@ impl Service {
     }
 }
 
-/// The value of a BGP Prefix-SID attribute that offers `sid`, in one piece, for the prefixes of
-/// both families (End.DT46). "The use of the Transposition Scheme is RECOMMENDED" where there is
+/// The value of a BGP Prefix-SID attribute that offers `sid`, in one piece, with that
+/// `behavior`. "The use of the Transposition Scheme is RECOMMENDED" where there is
 /// a SID a prefix; ours is one for all.
 #[must_use]
-pub fn attribute(sid: Ipv6Addr) -> Vec<u8> {
-    let [high, low] = END_DT46.to_be_bytes();
+pub fn attribute(behavior: Behavior, sid: Ipv6Addr) -> Vec<u8> {
+    let [high, low] = behavior.code().to_be_bytes();
     let mut out = vec![L3_SERVICE, 0, 25, 0, SID_INFORMATION, 0, 21, 0];
     out.extend(sid.octets());
     out.extend([0, high, low, 0]);
@@ -171,7 +186,7 @@ mod tests {
 
     #[test]
     fn a_sid_is_in_one_piece_or_partly_in_the_label() {
-        let whole = attribute("2001:db8:0:1::100".parse().unwrap());
+        let whole = attribute(Behavior::EndDt46, "2001:db8:0:1::100".parse().unwrap());
         let read = service(&whole).unwrap().unwrap();
         assert_eq!(read.sid(None).unwrap().to_string(), "2001:db8:0:1::100");
         // RFC 9252 §3.2.1: 16 bits after 64, and the lower 20 of 24.
