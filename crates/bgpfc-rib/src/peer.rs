@@ -10,7 +10,7 @@
 //! (Enhanced Route Refresh on the session); RFC 4456 §6 (whether the peer is
 //! a client of ours as a route reflector).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
 use bgpfc_wire::mp::NextHop;
@@ -124,6 +124,9 @@ pub struct SessionOptions {
     /// The first AS of the neighbor's paths need not be its own: it is a
     /// route server (RFC 7947 §2.2.2.2).
     pub any_first_as: bool,
+    /// Our link-local address on the network we share with the neighbor,
+    /// where we do. The RIB fills it in ([`crate::Rib::peer_up`]).
+    pub link_local: Option<Ipv6Addr>,
 }
 
 /// The AS an external neighbor still knows us by while we move from one AS

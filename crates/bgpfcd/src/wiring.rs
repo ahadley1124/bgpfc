@@ -115,6 +115,8 @@ pub(crate) fn peer_config(
                 // One IP hop away, whether TTL 1 or `ttl-security 1` holds it
                 // to that.
                 any_first_as: n.first_as == ast::FirstAs::Any,
+                // The RIB finds it out.
+                link_local: None,
                 on_link_next_hops: n.next_hop_check == ast::NextHopCheck::On
                     && external
                     && (ttls.single_hop || n.ttl_security == Some(NonZeroU8::MIN)),

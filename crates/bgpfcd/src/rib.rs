@@ -3523,6 +3523,7 @@ mod tests {
         let mut settings = RibSettings::default();
         let connected = connected_on_eth0();
         let table = KernelUpdate::Table {
+            link_locals: Vec::new(),
             addresses: Vec::new(),
             routes: vec![connected],
             links: vec![(2, "eth0".to_owned())],
@@ -3622,6 +3623,7 @@ mod tests {
         let mut rib = Rib::new(Asn(65_000));
         let mut settings = RibSettings::default();
         let table = KernelUpdate::Table {
+            link_locals: Vec::new(),
             addresses: Vec::new(),
             routes: vec![KernelRoute {
                 protocol: 4,

@@ -26,14 +26,14 @@ DS is Draft Standard. `scripts/new-rfcs.sh` looks for newer ones.
 
 ## Where bgpfc stands
 
-Of the 177 BGP RFCs below, 42 are `done`, 7 `partial`,
+Of the 177 BGP RFCs below, 43 are `done`, 6 `partial`,
 25 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
 protocols near the end is not counted.
 
-**Done:** 1997, 2385, 2918, 4360, 4456, 4486, 4760, 5396, 5492, 5668, 6286,
-6608, 6793, 6811, 6996, 7300, 7606, 7607, 7705, 7854, 7911, 7999, 8092, 8212,
-8326, 8538, 8642, 8654, 8671, 8893, 8950, 9003, 9069, 9072, 9319, 9324, 9384,
-9687, 9736, 9774, 10005, 10093.
+**Done:** 1997, 2385, 2545, 2918, 4360, 4456, 4486, 4760, 5396, 5492, 5668,
+6286, 6608, 6793, 6811, 6996, 7300, 7606, 7607, 7705, 7854, 7911, 7999, 8092,
+8212, 8326, 8538, 8642, 8654, 8671, 8893, 8950, 9003, 9069, 9072, 9319, 9324,
+9384, 9687, 9736, 9774, 10005, 10093.
 
 **Partial, with what is left:**
 
@@ -41,8 +41,6 @@ protocols near the end is not counted.
   `NEXT_HOP` is compared with our address on the session only, as bgpfc
   does not know the host's other addresses. Four rows deviate (§4.5, §6.3 b,
   §8.2.2, §9.2.1.1); its row below says how.
-- RFC 2545: bgpfc never sends a link-local next hop (§3, MUST), as it
-  cannot tell when it shares a subnet with the next hop and the peer.
 - RFC 4724: Graceful Restart, as a Receiving Speaker and as a Restarting
   Speaker with forwarding state kept in the kernel (AGENTS.md §9 step 18).
   The one MUST row not `done` is §4.1's Restart State bit: it is set after
@@ -183,7 +181,7 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 | [2283](https://datatracker.ietf.org/doc/html/rfc2283) | Multiprotocol Extensions for BGP-4 | PS; obsoleted by 2858 | `n/a` |  |
 | [2858](https://datatracker.ietf.org/doc/html/rfc2858) | Multiprotocol Extensions for BGP-4 | PS; obsoleted by 4760 | `n/a` |  |
 | [4760](https://datatracker.ietf.org/doc/html/rfc4760) | Multiprotocol Extensions for BGP-4 | DS; updated by 7606 | `done` |  |
-| [2545](https://datatracker.ietf.org/doc/html/rfc2545) | Use of BGP-4 Multiprotocol Extensions for IPv6 Inter-Domain Routing | PS | `partial` | bgpfc tracks no interfaces, so it never sends a link-local next hop where it shares a subnet with the next hop and the peer (§3, MUST, partial). |
+| [2545](https://datatracker.ietf.org/doc/html/rfc2545) | Use of BGP-4 Multiprotocol Extensions for IPv6 Inter-Domain Routing | PS | `done` | Our link-local address goes with our own next hop to a peer on the same network (§3). A received one is not used: the global address resolves. |
 | [4798](https://datatracker.ietf.org/doc/html/rfc4798) | Connecting IPv6 Islands over IPv4 MPLS Using IPv6 Provider Edge Routers (6PE) | PS | `later` | AGENTS.md §9 step 29. |
 | [9012](https://datatracker.ietf.org/doc/html/rfc9012) | The BGP Tunnel Encapsulation Attribute | PS; updated by 9830 | `later` | AGENTS.md §9 step 29. Until then `set attribute remove 23` keeps it from external neighbors (§11). |
 
