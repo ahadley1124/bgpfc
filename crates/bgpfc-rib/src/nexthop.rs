@@ -166,6 +166,8 @@ impl Hop {
     };
 
     /// Whether it is [`Hop::DISCARD`].
+    ///
+    /// Time: O(1).
     #[must_use]
     pub fn is_discard(&self) -> bool {
         *self == Hop::DISCARD
@@ -199,6 +201,8 @@ pub enum Resolution {
 
 impl Resolution {
     /// The hop, if resolved.
+    ///
+    /// Time: O(1).
     #[must_use]
     pub const fn hop(&self) -> Option<Hop> {
         match self {
@@ -208,6 +212,8 @@ impl Resolution {
     }
 
     /// The interior cost, 0 if it does not resolve.
+    ///
+    /// Time: O(1).
     #[must_use]
     pub const fn cost(&self) -> u32 {
         match self {
@@ -217,6 +223,8 @@ impl Resolution {
     }
 
     /// Whether the next hop resolves.
+    ///
+    /// Time: O(1).
     #[must_use]
     pub const fn is_resolved(&self) -> bool {
         matches!(self, Resolution::Resolved { .. })
@@ -404,6 +412,8 @@ impl Kernel {
     /// default route is never kept: nothing resolves through one (FRR's
     /// default, without `resolve-via-default`), whatever the caller's
     /// filter let through.
+    ///
+    /// Time: O(log n).
     pub(crate) fn insert(&mut self, route: KernelRoute) {
         if route.prefix.prefix_len() > 0 {
             self.family(route.prefix).insert(route);
@@ -411,6 +421,8 @@ impl Kernel {
     }
 
     /// Remove the route with `prefix` and `metric`, if there is one.
+    ///
+    /// Time: O(log n).
     pub(crate) fn remove(&mut self, prefix: Prefix, metric: u32) {
         self.family(prefix).remove(prefix, metric);
     }
@@ -418,6 +430,8 @@ impl Kernel {
     /// The route `addr` matches: the longest prefix that covers it (RFC
     /// 4271 §9.1.2.1 1)), and of that prefix's routes the lowest metric,
     /// as the kernel chooses.
+    ///
+    /// Time: O(w log n), w the prefix lengths in use: at most 33 or 129.
     pub(crate) fn lookup(&self, addr: IpAddr) -> Option<(Prefix, u32, Via)> {
         match addr {
             IpAddr::V4(_) => self.v4.lookup(addr),
@@ -435,6 +449,8 @@ impl Kernel {
     /// usable; a gateway the route has `onlink` goes on with it, which the
     /// kernel needs of a gateway no route covers. The next hop itself, on
     /// a connected or device route, is covered by that route.
+    ///
+    /// Time: O(w log n), as [`Kernel::lookup`].
     pub(crate) fn resolve(&self, addr: IpAddr) -> Resolution {
         if self.ours.contains(&addr.to_canonical()) {
             return Resolution::Ours;
@@ -466,6 +482,8 @@ impl Kernel {
 
     /// Our link-local address on the network that `ours` and `peer` share, if
     /// they share one.
+    ///
+    /// Time: O(l), l the link-local addresses.
     pub(crate) fn link_local(&self, ours: IpAddr, peer: IpAddr) -> Option<Ipv6Addr> {
         match self.lookup(peer)? {
             (
@@ -480,6 +498,8 @@ impl Kernel {
     }
 
     /// Routes held.
+    ///
+    /// Time: O(n), n the kernel's routes.
     pub(crate) fn len(&self) -> usize {
         self.v4.len() + self.v6.len()
     }
@@ -600,6 +620,11 @@ pub(crate) type Uses = (
 struct Tracked {
     addr: IpAddr,
     resolution: Resolution,
+    /// The resolution that the input being handled replaced, for
+    /// [`NextHops::hop_before`].
+    before: Option<Resolution>,
+    /// Whether it is in [`NextHops::changed`].
+    changed: bool,
     /// Routes in the Adj-RIBs-In with it, held ones included.
     routes: u32,
     /// The IPv4 destinations with such a route.
@@ -655,9 +680,9 @@ pub(crate) struct NextHops {
     /// replaces every route of a next hop does not drop and resolve it
     /// again per route.
     zeroed: Vec<u32>,
-    /// The resolutions the input being handled replaced, for
-    /// [`NextHops::hop_before`].
-    before: Vec<(IpAddr, Resolution)>,
+    /// Slots whose destinations or resolution the input changed, each once
+    /// ([`Tracked::changed`]).
+    changed: Vec<u32>,
 }
 
 /// `addr` as the prefixes that cover it alone, as it is and as the
@@ -757,6 +782,8 @@ impl NextHops {
             let tracked = Tracked {
                 addr,
                 resolution: self.resolve(addr),
+                before: None,
+                changed: false,
                 routes: 0,
                 v4: Members::default(),
                 v6: Members::default(),
@@ -787,12 +814,15 @@ impl NextHops {
 
     /// A route with next hop `addr` came to `prefix`, `first` there with
     /// it: then the destination becomes one of the next hop's.
+    ///
+    /// Time: O(1) amortized.
     pub(crate) fn link(&mut self, addr: IpAddr, prefix: Prefix, first: bool) {
         let s = self.slot(addr);
         let t = self.get_mut(s);
         t.routes += 1;
         if first {
             t.join(prefix);
+            self.changed(s);
         }
     }
 
@@ -800,6 +830,8 @@ impl NextHops {
     /// it: then the destination stops being one of the next hop's. While
     /// another route there has it, as when two peers pass on one next hop,
     /// it stays.
+    ///
+    /// Time: O(1) amortized.
     pub(crate) fn unlink(&mut self, addr: IpAddr, prefix: Prefix, last: bool) {
         let Some(s) = self.find(addr) else {
             return;
@@ -807,10 +839,12 @@ impl NextHops {
         self.recent[recent_at(addr)] = s;
         let t = self.get_mut(s);
         t.routes = t.routes.saturating_sub(1);
+        let unused = t.routes == 0;
         if last {
             t.leave(prefix);
+            self.changed(s);
         }
-        if t.routes == 0 {
+        if unused {
             self.zeroed.push(s);
         }
     }
@@ -828,6 +862,8 @@ impl NextHops {
     ///
     /// NOTE(interop): any subnet of ours will do, as in the text and in
     /// BIRD, not only the one the session is on.
+    ///
+    /// Time: O(1), and as [`Kernel::lookup`] the first time.
     pub(crate) fn holds(&mut self, addr: IpAddr, info: &PeerInfo) -> Option<Held> {
         let s = self.slot(addr);
         let resolution = self.get_mut(s).resolution;
@@ -842,6 +878,8 @@ impl NextHops {
     }
 
     /// One route more, or fewer, with next hop `addr`.
+    ///
+    /// Time: O(1).
     pub(crate) fn count(&mut self, addr: IpAddr, more: bool) {
         let s = if more {
             self.slot(addr)
@@ -880,12 +918,33 @@ impl NextHops {
         } else {
             t.leave(prefix);
         }
+        self.changed(s);
+    }
+
+    /// The input changed the next hop at `slot`.
+    fn changed(&mut self, slot: u32) {
+        let t = self.get_mut(slot);
+        if !std::mem::replace(&mut t.changed, true) {
+            self.changed.push(slot);
+        }
+    }
+
+    /// The resolution `addr` had before the input, if that changed it.
+    fn before(&self, addr: IpAddr) -> Option<Resolution> {
+        // Most inputs change none.
+        if self.changed.is_empty() {
+            return None;
+        }
+        self.tracked(addr)?.before
     }
 
     /// The routes of `prefix` were judged again, and some changed next hop
     /// (counted with [`NextHops::count`]): `before` are the next hops they
     /// had, one per route, and `dest` has the routes now. A destination is
     /// a next hop's while one of its routes has it.
+    ///
+    /// Time: O(k²), k the routes to the destination, for a change of policy
+    /// or validation.
     pub(crate) fn remark(&mut self, prefix: Prefix, before: &[IpAddr], dest: &Destination) {
         for (i, (r, _)) in dest.iter().enumerate() {
             let k = r.next_hop();
@@ -901,6 +960,8 @@ impl NextHops {
     }
 
     /// The hop of `addr` now, if it resolves.
+    ///
+    /// Time: O(1).
     pub(crate) fn current_hop(&self, addr: IpAddr) -> Option<Hop> {
         match self.tracked(addr) {
             Some(t) => t.resolution.hop(),
@@ -911,6 +972,8 @@ impl NextHops {
     /// [`NextHops::current_hop`], remembering the next hop as the one
     /// used last: the FIB changes of an input come a destination after
     /// another, most of them through one next hop.
+    ///
+    /// Time: O(1).
     pub(crate) fn hop(&mut self, addr: IpAddr) -> Option<Hop> {
         match self.find(addr) {
             Some(s) => {
@@ -924,26 +987,36 @@ impl NextHops {
     /// The hop of `addr` before the input being handled changed its
     /// resolution, else now: what the FIB was last given for a route with
     /// it, which a change must name as the one it replaces.
+    ///
+    /// Time: O(1).
     pub(crate) fn hop_before(&mut self, addr: IpAddr) -> Option<Hop> {
-        match self.before.iter().find(|(a, _)| *a == addr) {
-            Some((_, r)) => r.hop(),
+        match self.before(addr) {
+            Some(r) => r.hop(),
             None => self.hop(addr),
         }
     }
 
     /// [`NextHops::cost`] as it was before the input being handled.
+    ///
+    /// Time: O(1).
     pub(crate) fn cost_before(&self, addr: IpAddr) -> u32 {
-        match self.before.iter().find(|(a, _)| *a == addr) {
-            Some((_, r)) => r.cost(),
+        match self.before(addr) {
+            Some(r) => r.cost(),
             None => self.cost(addr),
         }
     }
 
     /// The end of an input: forget the resolutions it replaced, and the
     /// next hops no route uses any more.
+    ///
+    /// Time: O(1) amortized for each destination that came or went.
     pub(crate) fn settle(&mut self) {
-        self.before.clear();
-        for t in self.slots.iter_mut().flatten() {
+        for s in self.changed.drain(..) {
+            let Some(t) = &mut self.slots[at(s)] else {
+                continue;
+            };
+            t.changed = false;
+            t.before = None;
             if t.v4.untidy() {
                 t.v4.compact();
             }
@@ -970,6 +1043,9 @@ impl NextHops {
     /// [`NextHops::settle`]. A change of the kernel route that resolves a
     /// next hop alone, through the same hop, is kept and reported nowhere
     /// but in [`NextHops::reports`].
+    ///
+    /// Time: O(h), h the next hops in use, for each kernel route that
+    /// changed.
     pub(crate) fn update(&mut self, update: KernelUpdate) -> Vec<(IpAddr, Shift)> {
         // The first table, whole or as changes to an empty one, ends the
         // default of every next hop resolving to itself: all of them are
@@ -1050,12 +1126,16 @@ impl NextHops {
     }
 
     /// [`Kernel::link_local`]; none without a kernel table.
+    ///
+    /// Time: O(l), l the link-local addresses.
     pub(crate) fn link_local(&self, ours: IpAddr, peer: IpAddr) -> Option<Ipv6Addr> {
         self.kernel.as_ref()?.link_local(ours, peer)
     }
 
     /// Take the costs from `source` from now on: the next hops whose cost
     /// that changes, as [`NextHops::update`] gives them.
+    ///
+    /// Time: O(h w log n), h the next hops in use.
     pub(crate) fn set_igp_cost(&mut self, source: IgpCost) -> Vec<(IpAddr, Shift)> {
         self.igp_cost = source;
         match &mut self.kernel {
@@ -1066,11 +1146,15 @@ impl NextHops {
     }
 
     /// Whether next hops have costs.
+    ///
+    /// Time: O(1).
     pub(crate) fn has_costs(&self) -> bool {
         self.igp_cost != IgpCost::Off
     }
 
     /// The interior cost to `addr`.
+    ///
+    /// Time: O(1).
     pub(crate) fn cost(&self, addr: IpAddr) -> u32 {
         if self.igp_cost == IgpCost::Off {
             return 0;
@@ -1112,7 +1196,9 @@ impl NextHops {
                 (Some(_), Some(_)) if old.cost() != new.cost() => Shift::Recosted,
                 _ => continue,
             };
-            self.before.push((addr, old));
+            t.before = Some(old);
+            // invariant: fewer than 2^32 next hops.
+            self.changed(u32::try_from(s).unwrap());
             shifts.push((addr, shift));
         }
         shifts.sort_unstable_by_key(|(a, _)| *a);
@@ -1121,6 +1207,9 @@ impl NextHops {
 
     /// The destinations with a route through any of `shifts`' next hops,
     /// in prefix order, each once.
+    ///
+    /// Time: O(m), m the destinations through these next hops, and O(m log
+    /// m) for several of them.
     pub(crate) fn destinations(
         &mut self,
         shifts: &[(IpAddr, Shift)],
@@ -1147,6 +1236,8 @@ impl NextHops {
     }
 
     /// The report of next hop `addr`.
+    ///
+    /// Time: O(1).
     pub(crate) fn report(&self, addr: IpAddr) -> NextHopReport {
         let (resolution, routes) = match self.tracked(addr) {
             Some(t) => (
@@ -1168,6 +1259,8 @@ impl NextHops {
     }
 
     /// Every next hop in use, in address order.
+    ///
+    /// Time: O(h log h), h the next hops in use.
     pub(crate) fn reports(&self) -> Vec<NextHopReport> {
         let mut addrs: Vec<IpAddr> = self.index.keys().copied().collect();
         addrs.retain(|a| *a != KERNELS);
@@ -1176,12 +1269,16 @@ impl NextHops {
     }
 
     /// Every prefix the kernel has a route to.
+    ///
+    /// Time: O(1), and each prefix O(1).
     pub(crate) fn kernel_prefixes(&self) -> impl Iterator<Item = Prefix> {
         (self.kernel.iter()).flat_map(|k| k.v4.routes.keys().chain(k.v6.routes.keys()).copied())
     }
 
     /// The metric of the route the kernel uses to `prefix` itself, and who
     /// installed it.
+    ///
+    /// Time: O(log n).
     pub(crate) fn kernel_route(&self, prefix: Prefix) -> Option<(u32, u8)> {
         let kernel = self.kernel.as_ref()?;
         let family = match prefix {
@@ -1194,6 +1291,8 @@ impl NextHops {
 
     /// Whether the kernel has a route to `prefix` or to a prefix that covers
     /// it. (Not a default route: the copy has none.)
+    ///
+    /// Time: O(w log n), as [`Kernel::lookup`].
     pub(crate) fn kernel_covers(&self, prefix: Prefix) -> bool {
         (0..=prefix.prefix_len()).any(|len| {
             let covering = Prefix::new(prefix.addr(), len);
@@ -1202,6 +1301,8 @@ impl NextHops {
     }
 
     /// Routes in the copy of the kernel's table; `None` without one.
+    ///
+    /// Time: O(n), n the kernel's routes.
     pub(crate) fn kernel_routes(&self) -> Option<usize> {
         self.kernel.as_ref().map(Kernel::len)
     }
@@ -1209,10 +1310,12 @@ impl NextHops {
     /// The next hops tracked, with their route counts and destinations,
     /// for `Rib::check_next_hops`; and that each resolution is what the
     /// copy gives now, and nothing is left of an input.
+    ///
+    /// Time: O(n), for tests.
     #[cfg(test)]
     pub(crate) fn check(&self, want: &HashMap<IpAddr, Uses>) {
         use std::collections::BTreeSet;
-        assert!(self.before.is_empty(), "before: {:?}", self.before);
+        assert!(self.changed.is_empty(), "changed: {:?}", self.changed);
         assert!(self.zeroed.is_empty(), "zeroed: {:?}", self.zeroed);
         let mut have = HashMap::new();
         for t in self.slots.iter().flatten() {
@@ -1232,6 +1335,8 @@ impl NextHops {
     }
 
     /// What `addr` resolves to, for the tests' checks.
+    ///
+    /// Time: O(1), or as [`Kernel::lookup`] for a next hop not in use.
     #[cfg(test)]
     pub(crate) fn resolution(&self, addr: IpAddr) -> Resolution {
         self.tracked(addr)

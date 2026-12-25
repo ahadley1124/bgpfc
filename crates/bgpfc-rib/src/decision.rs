@@ -109,6 +109,8 @@ pub struct Neighbor {
 
 impl Neighbor {
     /// The decision-process view of a session.
+    ///
+    /// Time: O(1).
     #[must_use]
     pub fn of(info: &PeerInfo) -> Neighbor {
         Neighbor {
@@ -177,6 +179,8 @@ pub const DEFAULT_LOCAL_PREF: u32 = 100;
 impl Candidate<'_> {
     /// Phase 1 degree of preference (RFC 4271 §9.1.1): `LOCAL_PREF` from
     /// internal peers, the policy-set or default value otherwise.
+    ///
+    /// Time: O(1).
     #[must_use]
     pub fn degree_of_preference(&self) -> u32 {
         self.attrs.local_pref().unwrap_or(DEFAULT_LOCAL_PREF)
@@ -184,6 +188,8 @@ impl Candidate<'_> {
 
     /// The BGP Identifier of the speaker the route came from: the peer, or
     /// the `ORIGINATOR_ID` the route carries (RFC 4456 §9).
+    ///
+    /// Time: O(1).
     #[must_use]
     pub fn originator(&self) -> u32 {
         self.attrs
@@ -193,6 +199,8 @@ impl Candidate<'_> {
     }
 
     /// How many clusters reflected the route (RFC 4456 §9).
+    ///
+    /// Time: O(1).
     #[must_use]
     pub fn cluster_list_length(&self) -> usize {
         self.attrs.reflection().map_or(0, |r| r.clusters.len())
@@ -202,6 +210,9 @@ impl Candidate<'_> {
     /// (RFC 4271 §9.1.2.2 c): the leftmost AS in `AS_PATH`, else the
     /// peer's own AS (a route the peer originated). An AS of ours that
     /// import put there is none (RFC 7705 §3.3).
+    ///
+    /// Time: O(1), or O(p), p the ASes of the path, for a neighbor whose AS
+    /// import put in front.
     #[must_use]
     pub fn neighbor_as(&self) -> Asn {
         let own = || match self.from.kind {
@@ -220,6 +231,8 @@ impl Candidate<'_> {
 /// `AS_PATH` length as RFC 4271 §9.1.2.2 a) counts it: each AS in a
 /// sequence is one, a whole `AS_SET` is one, confederation segments
 /// are zero.
+///
+/// Time: O(1).
 #[must_use]
 pub fn path_length(attrs: &AttrSet) -> usize {
     usize::from(attrs.hop_count())
@@ -338,6 +351,8 @@ impl Step {
     /// [`Enforcement::PreferValid`] ([`Enforcement::ranks`]) and
     /// [`Step::PathVerification`] only under
     /// [`AspaMode::DepreferInvalid`] ([`AspaMode::ranks`]).
+    ///
+    /// Time: O(1).
     #[must_use]
     pub const fn applies(self, ranking: Ranking) -> bool {
         match self {
@@ -356,6 +371,8 @@ impl Step {
     /// routes of two different ones `Equal`, which is not transitive, so
     /// [`best`] applies it as RFC 4271 §9.1.2.2 c) words it: a route goes
     /// when a route still under consideration beats it.
+    ///
+    /// Time: O(1).
     #[must_use]
     pub fn compare(self, a: &Candidate<'_>, b: &Candidate<'_>) -> Ordering {
         match self {
@@ -449,6 +466,9 @@ fn med(c: &Candidate<'_>) -> u32 {
 /// only of the several paths one peer may send with ADD-PATH (RFC 7911
 /// §3), which [`Step::PathId`] tells apart. The outcome does not depend on
 /// the order of the candidates.
+///
+/// Time: O(k), k the routes to the destination, and O(k²) at worst, with a
+/// MED on each.
 #[must_use]
 pub fn best<'a>(
     n: usize,
@@ -478,6 +498,8 @@ pub fn best<'a>(
 }
 
 /// Whether the first step that prefers one of the two prefers `a`.
+///
+/// Time: O(1).
 pub(crate) fn beats(a: &Candidate<'_>, b: &Candidate<'_>, ranking: Ranking) -> bool {
     let decided = (ORDER.iter().filter(|s| s.applies(ranking)))
         .map(|s| s.compare(a, b))
@@ -516,6 +538,8 @@ fn one_pass<'a>(
 /// Every step but MED keeps the routes with the greatest key, which the best
 /// one has: a route less changes nothing there. MED alone has a route remove
 /// others that would have beaten the best at a later step.
+///
+/// Time: O(k), k the routes to the destination.
 pub(crate) fn held_others_back<'a>(
     gone: &Candidate<'_>,
     mut left: impl Iterator<Item = Candidate<'a>>,
@@ -548,6 +572,8 @@ fn eliminate<'a>(n: usize, candidate: &impl Fn(usize) -> Candidate<'a>, ranking:
 /// ones added to them told from it, in the order of these: the best first.
 /// They are of one kind, external or internal, and with MED compared only
 /// among the routes of one neighboring AS (c) may be of several.
+///
+/// Time: O(k), k the routes to the destination.
 #[must_use]
 pub fn level<'a>(
     n: usize,
