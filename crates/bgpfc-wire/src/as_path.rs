@@ -400,6 +400,36 @@ impl AsPath {
         b.build()
     }
 
+    /// The path without the private and the reserved ASNs
+    /// ([`Asn::is_private`], [`Asn::is_reserved`]), as it may be sent to the
+    /// Internet (RFC 6996 §4, RFC 7300 §4). With `leading_only`, only those
+    /// before the first public one. With `replace`, that ASN stands in for
+    /// each one taken out, so that the path stays as long. `keep` stays
+    /// where it is: the neighbor the path is for finds its loops by it.
+    #[must_use]
+    pub fn without_private(&self, leading_only: bool, replace: Option<Asn>, keep: Asn) -> AsPath {
+        let mut b = Builder::with_capacity(self.words.len());
+        let mut public_seen = false;
+        for seg in self.segments() {
+            let mut asns = Vec::with_capacity(seg.len());
+            for asn in seg.asns() {
+                let private = asn.is_private() || asn.is_reserved();
+                public_seen |= !private;
+                if !private || asn == keep || (leading_only && public_seen) {
+                    asns.push(asn.0);
+                } else {
+                    asns.extend(replace.map(|a| a.0));
+                }
+            }
+            // RFC 7606 §7.2: a segment of no AS would be malformed.
+            if !asns.is_empty() {
+                b.header(seg.kind, asns.len());
+                b.0.append(&mut asns);
+            }
+        }
+        b.build()
+    }
+
     /// Reconstruct the full path from a two-octet `AS_PATH` and the
     /// `AS4_PATH` that travelled with it (RFC 6793 §4.2.3).
     ///
@@ -698,6 +728,71 @@ mod tests {
         // Sized exactly: exported sets are kept as long as their routes.
         assert_eq!(p2.heap_size(), 3 * 4);
         assert_eq!(p3.heap_size(), (2 + 256) * 4);
+    }
+
+    /// RFC 6996 §4 and RFC 7300 §4, with the neighbor's own AS 64600.
+    #[test]
+    fn private_asns_are_taken_out() {
+        let path =
+            |asns: &[u32]| AsPath::sequence(&asns.iter().map(|a| Asn(*a)).collect::<Vec<_>>());
+        let us = Asn(3_000);
+        let keep = Asn(64_600);
+        // Each: the path, without the leading ones, without any, and with ours in
+        // place of any.
+        let cases: [[&[u32]; 4]; 7] = [
+            [&[1, 2], &[1, 2], &[1, 2], &[1, 2]],
+            [&[], &[], &[], &[]],
+            [&[64_512, 65_534], &[], &[], &[3_000, 3_000]],
+            [
+                &[64_512, 4_200_000_000, 7, 64_513, 8],
+                &[7, 64_513, 8],
+                &[7, 8],
+                &[3_000, 3_000, 7, 3_000, 8],
+            ],
+            // The last ASNs go too; those for documentation do not.
+            [
+                &[65_535, 4_294_967_295, 64_511, 65_536],
+                &[64_511, 65_536],
+                &[64_511, 65_536],
+                &[3_000, 3_000, 64_511, 65_536],
+            ],
+            // The neighbor's own stays, for it to see its loops, and does not
+            // end the leading ones.
+            [
+                &[64_600, 64_512, 5, 64_600],
+                &[64_600, 5, 64_600],
+                &[64_600, 5, 64_600],
+                &[64_600, 3_000, 5, 64_600],
+            ],
+            [&[5, 64_512], &[5, 64_512], &[5], &[5, 3_000]],
+        ];
+        for [from, leading, all, replaced] in cases {
+            let p = path(from);
+            assert_eq!(
+                p.without_private(true, None, keep),
+                path(leading),
+                "{from:?}"
+            );
+            assert_eq!(p.without_private(false, None, keep), path(all), "{from:?}");
+            let r = p.without_private(false, Some(us), keep);
+            assert_eq!(r, path(replaced), "{from:?}");
+        }
+        // Segments keep their type, and none is left empty.
+        let segments = AsPath::from_segments(&[
+            AsPathSegment {
+                kind: SegmentType::Sequence,
+                asns: vec![Asn(64_512)],
+            },
+            AsPathSegment {
+                kind: SegmentType::Set,
+                asns: vec![Asn(64_513), Asn(9)],
+            },
+        ]);
+        let left = AsPath::from_segments(&[AsPathSegment {
+            kind: SegmentType::Set,
+            asns: vec![Asn(9)],
+        }]);
+        assert_eq!(segments.without_private(false, None, keep), left);
     }
 
     #[test]

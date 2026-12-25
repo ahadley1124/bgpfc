@@ -259,6 +259,38 @@ impl Lowerer {
         }
     }
 
+    /// `set as-path prepend ASN...` or `set as-path remove-private
+    /// leading|all [replace]`.
+    fn set_as_path(&mut self, kind: &Arg, rest: &[Arg]) -> Option<SetAction> {
+        let words: Vec<_> = rest.iter().map(|a| a.value.as_str()).collect();
+        match words[..] {
+            ["prepend"] => {
+                self.err(kind.pos, "`set as-path prepend` needs at least one AS");
+                None
+            }
+            ["prepend", ..] => (rest[1..].iter())
+                .map(|a| self.asn(a))
+                .collect::<Option<Vec<_>>>()
+                .map(SetAction::AsPathPrepend),
+            ["remove-private", scope @ ("leading" | "all"), ref more @ ..]
+                if matches!(more, [] | ["replace"]) =>
+            {
+                Some(SetAction::RemovePrivate {
+                    leading_only: scope == "leading",
+                    replace: !more.is_empty(),
+                })
+            }
+            _ => {
+                self.err(
+                    kind.pos,
+                    "expected `set as-path prepend ASN...` or `set as-path remove-private \
+                     leading|all [replace]`",
+                );
+                None
+            }
+        }
+    }
+
     /// The type code of a path attribute bgpfcd passes on without using it.
     /// Policy that removed one it does use would break the route, or has a
     /// statement of its own for it.
@@ -372,21 +404,7 @@ impl Lowerer {
                     .collect::<Option<Vec<_>>>()
                     .map(SetAction::RemoveAttributes)
             }
-            "as-path" => {
-                if rest.first().map(|a| a.value.as_str()) != Some("prepend") {
-                    self.err(kind.pos, "expected `set as-path prepend ASN...`");
-                    return None;
-                }
-                let vals = &rest[1..];
-                if vals.is_empty() {
-                    self.err(kind.pos, "`set as-path prepend` needs at least one AS");
-                    return None;
-                }
-                vals.iter()
-                    .map(|a| self.asn(a))
-                    .collect::<Option<Vec<_>>>()
-                    .map(SetAction::AsPathPrepend)
-            }
+            "as-path" => self.set_as_path(kind, rest),
             "next-hop" => self.next_hop(kind, rest),
             "rpki" => {
                 // RFC 6811 §3: policy sets the validation state. `disabled`

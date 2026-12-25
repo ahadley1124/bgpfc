@@ -56,6 +56,8 @@ fn bench(c: &mut Criterion) {
         family: AddressFamily::IPV4_UNICAST,
         attrs: &a,
         neighbor: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        remote_as: Asn(65_001),
+        local_as: Asn(65_000),
         local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 254)),
         extended_next_hop: false,
         rov: RovState::NotFound,

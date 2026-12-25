@@ -1013,6 +1013,14 @@ pub enum SetAction {
     RemoveAttributes(Vec<u8>),
     /// `set as-path prepend ASN...`.
     AsPathPrepend(Vec<Asn>),
+    /// `set as-path remove-private leading|all [replace]`: only in export
+    /// policies.
+    RemovePrivate {
+        /// Only the ASNs before the first public one.
+        leading_only: bool,
+        /// Our own AS in place of each.
+        replace: bool,
+    },
     /// `set next-hop self [all]`.
     NextHopSelf {
         /// With `all`, on the routes a route reflector reflects too, whose

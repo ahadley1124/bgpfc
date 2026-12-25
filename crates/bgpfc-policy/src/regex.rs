@@ -8,7 +8,8 @@
 //! alt      = seq { "|" seq } ;
 //! seq      = { repeat } ;
 //! repeat   = atom [ "*" | "+" | "?" ] ;
-//! atom     = ASN | "." | "^" | "$" | "[" ["^"] { ASN | ASN "-" ASN } "]" | "(" alt ")" ;
+//! atom     = ASN | "." | "^" | "$" | "[" ["^"] { ASN | ASN "-" ASN } "]" | "(" alt ")"
+//!          | "<private>" | "<reserved>" ;
 //! ```
 //!
 //! Tokens may be separated by whitespace or `_`, which carry no meaning
@@ -84,6 +85,29 @@ pub struct AsPathRegex {
     anchored_start: bool,
     source: String,
 }
+
+/// A class with a name of its own: what it stands for.
+type Named = (&'static str, &'static [(u32, u32)]);
+
+/// The ASNs for private use (RFC 6996 §5).
+const PRIVATE: Named = (
+    "<private>",
+    &[(64_512, 65_534), (4_200_000_000, 4_294_967_294)],
+);
+
+/// The other ASNs that belong in no path on the Internet: 0 (RFC 7607),
+/// `AS_TRANS` (RFC 6793 §9), the ones for documentation (RFC 5398), the
+/// last ones (RFC 7300) and what else IANA reserves up to 131071.
+const RESERVED: Named = (
+    "<reserved>",
+    &[
+        (0, 0),
+        (23_456, 23_456),
+        (64_496, 64_511),
+        (65_535, 131_071),
+        (4_294_967_295, 4_294_967_295),
+    ],
+);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Token {
@@ -173,6 +197,23 @@ fn tokenize(src: &str) -> Result<Vec<(usize, Token)>, RegexError> {
                     return Err(err(start, "empty `[]`"));
                 }
                 out.push((start, Token::Class { negated, ranges }));
+                continue;
+            }
+            b'<' => {
+                let class = [PRIVATE, RESERVED]
+                    .into_iter()
+                    .find(|(name, _)| src[i..].starts_with(name));
+                let Some((name, ranges)) = class else {
+                    return Err(err(start, "expected `<private>` or `<reserved>`"));
+                };
+                i += name.len();
+                out.push((
+                    start,
+                    Token::Class {
+                        negated: false,
+                        ranges: ranges.to_vec(),
+                    },
+                ));
                 continue;
             }
             _ => {

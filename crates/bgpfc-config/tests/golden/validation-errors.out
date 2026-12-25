@@ -73,3 +73,12 @@ validation-errors.conf:39:1: neighbor 192.0.2.25: `graceful-shutdown yes` needs 
 validation-errors.conf:40:1: neighbor 192.0.2.26: `route-reflector-client yes` needs an internal session, but remote-as 65001 is not our own AS (RFC 4456 §6)
   neighbor 192.0.2.26 { remote-as 65001; import A; export A; route-reflector-client yes; }
   ^
+validation-errors.conf:42:5: term `out` of policy `X` removes private AS numbers, which only an export policy can do; `X` is the import policy of neighbor 192.0.2.40
+      term out { set as-path remove-private leading; action accept; }
+      ^
+validation-errors.conf:43:5: term `both` of policy `X` sets the validation state, which only an import policy can do; `X` is the export policy of neighbor 192.0.2.40
+      term both { set as-path remove-private all replace; set rpki valid; action accept; }
+      ^
+validation-errors.conf:43:5: term `both` of policy `X` removes private AS numbers, which only an export policy can do; `X` is the import policy of neighbor 192.0.2.40
+      term both { set as-path remove-private all replace; set rpki valid; action accept; }
+      ^

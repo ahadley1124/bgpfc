@@ -11,7 +11,7 @@ use bgpfc_wire::community::{Community, LargeCommunity};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
-use bgpfc_wire::update::PeerKind;
+use bgpfc_wire::update::{AddPathFamilies, EncodeContext, PeerKind};
 
 use crate::{Engine, PolicySet, Route};
 
@@ -60,6 +60,8 @@ fn route<'a>(prefix: &str, a: &'a PathAttrs) -> Route<'a> {
         family: V4,
         attrs: a,
         neighbor: ip("10.0.0.1"),
+        remote_as: Asn(65_001),
+        local_as: Asn(65_000),
         local_addr: ip("10.0.0.254"),
         extended_next_hop: false,
         rov: RovState::Disabled,
@@ -209,6 +211,52 @@ fn attributes_that_are_only_passed_on_can_be_matched_and_removed() {
     assert_eq!(run(&[23, 39, 40, 99]), (vec![39, 99], Some(1)));
     assert_eq!(run(&[23, 40]), (vec![], None));
     assert_eq!(run(&[39]), (vec![39], None));
+}
+
+#[test]
+fn private_asns_are_removed_before_a_prepend_of_the_same_term() {
+    let s = set("policy P {
+        term a { match prefix 203.0.113.0/24; set as-path remove-private all; set as-path prepend 64512; action accept; }
+        term b { match prefix 198.51.100.0/24; set as-path remove-private leading replace; action accept; }
+        term c { match as-path \"<private>\"; set as-path remove-private leading; action accept; }
+        term d { match as-path \"^<reserved>+$\"; action reject; }
+        term e { action accept; }
+    }");
+    let run = |prefix, path: &[u32]| match s.evaluate("P", &route(prefix, &attrs(path))) {
+        Verdict::Modified(a) => a.as_path.asns().map(|a| a.0).collect(),
+        Verdict::Accept => path.to_vec(),
+        Verdict::Reject => vec![],
+    };
+    let path = [64_700, 8, 4_200_000_001];
+    assert_eq!(run("203.0.113.0/24", &path), [64_512, 8]);
+    assert_eq!(run("198.51.100.0/24", &path), [65_000, 8, 4_200_000_001]);
+    assert_eq!(run("192.0.2.0/24", &path), [8, 4_200_000_001]);
+    assert_eq!(run("192.0.2.0/24", &[8, 23_456]), [8, 23_456]);
+    assert_eq!(run("192.0.2.0/24", &[0, 64_511, 65_551]), []);
+}
+
+/// RFC 6996 §4 names `AS4_PATH`, which a neighbor with two-octet AS numbers
+/// gets: it is made from the path that policy leaves.
+#[test]
+fn a_path_cleaned_by_policy_leaves_no_private_as_in_as4_path() {
+    let s = set("policy P { term a { set as-path remove-private all; action accept; } }");
+    let has_as4_path = |a: &PathAttrs| {
+        let update = a.to_update(V4, vec!["203.0.113.0/24".parse().unwrap()]);
+        let ctx = EncodeContext {
+            four_octet_as: false,
+            extended_next_hop: false,
+            add_path: AddPathFamilies::NONE,
+        };
+        let sent = update.encode(&ctx).unwrap();
+        let as4_path = [0xc0, 17];
+        sent.windows(2).any(|w| w == as4_path)
+    };
+    let a = attrs(&[4_200_000_001, 7]);
+    assert!(has_as4_path(&a));
+    let Verdict::Modified(clean) = s.evaluate("P", &route("203.0.113.0/24", &a)) else {
+        panic!("the policy changes the path");
+    };
+    assert!(!has_as4_path(&clean));
 }
 
 #[test]

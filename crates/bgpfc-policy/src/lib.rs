@@ -27,7 +27,7 @@ use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
-use bgpfc_wire::types::AddressFamily;
+use bgpfc_wire::types::{AddressFamily, Asn};
 
 pub use prefix_list::{PrefixList, PrefixRule};
 pub use regex::{AsPathRegex, RegexError};
@@ -104,6 +104,10 @@ pub struct Route<'a> {
     /// The peer the route came from (import) or goes to (export); what
     /// `match neighbor` compares.
     pub neighbor: IpAddr,
+    /// That peer's AS.
+    pub remote_as: Asn,
+    /// Our AS; what `set as-path remove-private ... replace` puts in.
+    pub local_as: Asn,
     /// Our address on that peer's session; what `set next-hop self` uses.
     pub local_addr: IpAddr,
     /// Routes of the route's family may go to the peer with an IPv6 next
@@ -339,6 +343,15 @@ fn apply(set: &SetAction, a: &mut PathAttrs, route: &Route<'_>) {
                 a.unknown = kept.into_boxed_slice();
             }
         }
+        SetAction::RemovePrivate {
+            leading_only,
+            replace,
+        } => {
+            // Our own AS is prepended after policy, and only for an external
+            // neighbor (`docs/config.md`).
+            let ours = replace.then_some(route.local_as);
+            a.as_path = (a.as_path).without_private(*leading_only, ours, route.remote_as);
+        }
         SetAction::AsPathPrepend(asns) => {
             // `prepend 1 2` yields `1 2 <path>`: prepend from the right.
             for asn in asns.iter().rev() {
@@ -386,9 +399,11 @@ fn edit<T: Copy + Ord>(set: &mut Box<[T]>, op: CommunityOp, vals: &[T]) {
 }
 
 /// The policies of a configuration, applied per neighbor.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Engine {
     set: PolicySet,
+    /// Our AS.
+    local_as: Asn,
     /// Import and export policy per neighbor, as indices into the set
     /// (`None`: no such policy, which rejects), in the order of the
     /// addresses.
@@ -424,6 +439,7 @@ impl Engine {
         dynamic.sort_unstable_by_key(|d| std::cmp::Reverse(d.0.prefix_len()));
         Ok(Engine {
             set,
+            local_as: cfg.local_as,
             neighbors,
             dynamic,
             last: AtomicUsize::new(0),
@@ -488,6 +504,8 @@ impl Policies for Engine {
             family,
             attrs,
             neighbor: peer.addr,
+            remote_as: peer.remote_as,
+            local_as: self.local_as,
             local_addr: peer.local_addr,
             extended_next_hop: peer.extended_next_hop.contains(&family),
             rov,
@@ -508,6 +526,8 @@ impl Policies for Engine {
             family,
             attrs,
             neighbor: peer.addr,
+            remote_as: peer.remote_as,
+            local_as: self.local_as,
             local_addr: peer.local_addr,
             extended_next_hop: peer.extended_next_hop.contains(&family),
             rov,

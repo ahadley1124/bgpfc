@@ -150,6 +150,7 @@ set          = "local-pref" u32
              | "large-community" op large-community { large-community }
              | "attribute" "remove" u8 { u8 }
              | "as-path" "prepend" asn { asn }
+             | "as-path" "remove-private" ( "leading" | "all" ) [ "replace" ]   (* export policies only *)
              | "next-hop" "self" [ "all" ]                  (* all: also on reflected routes *)
              | "rpki" ( "valid" | "invalid" | "not-found" ) ;   (* import policies only *)
 op           = "add" | "remove" | "replace" ;
@@ -338,6 +339,27 @@ peer leaves that peer to compare the route as one with MED 0 (§9.1.2.2 c).
 A policy cannot advertise a route to the
 peer it came from, nor an internal route to another internal peer.
 
+`set as-path remove-private` takes the AS numbers for private use off the
+path, as RFC 6996 §4 requires before a route goes to the Internet, and with
+them 0, 65535 and 4294967295, which are no network's (RFC 7300 §4). `all`
+takes off every one; `leading` only those before the first public one, the
+ones a customer's private AS leaves there. With `replace`, our own AS takes
+the place of each, so that the path looks no shorter than it is. It runs
+before our AS is prepended for an external neighbor. The neighbor's own AS
+stays if it is a private one, since the neighbor finds a loop by it (as with
+FRR). It is an error in an import policy: a path without them would no
+longer show a loop. The AS numbers for documentation are left alone: a
+route with one is better rejected, with `match as-path "<reserved>"`. For
+neighbors on the Internet:
+
+```
+term leaks { match as-path "<reserved>"; action reject; }
+term own { match community 65000:1; set as-path remove-private all; action accept; }
+```
+
+Removing an AS from the end of the path changes the origin that the
+receiver validates against the RPKI.
+
 **AS-path regular expressions.** The pattern is matched against the
 route's `AS_PATH` as a sequence of AS numbers; every operator acts on
 whole AS numbers, never on digits:
@@ -347,6 +369,8 @@ whole AS numbers, never on digits:
 | `65001` | that AS |
 | `.` | any one AS |
 | `[64512-65534 1 2]` | any AS in the set; `[^...]` any AS not in it |
+| `<private>` | any AS for private use: 64512–65534 and 4200000000–4294967294 (RFC 6996) |
+| `<reserved>` | any other AS that belongs in no path on the Internet: 0, 23456 (`AS_TRANS`), 64496–64511 (documentation, RFC 5398), 65535–131071, and 4294967295 (RFC 7300) |
 | `^`, `$` | the start and the end of the path |
 | `X*`, `X+`, `X?` | zero or more, one or more, zero or one `X` |
 | `(X Y)`, `X\|Y` | grouping and alternation |
