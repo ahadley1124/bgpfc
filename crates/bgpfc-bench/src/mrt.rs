@@ -110,6 +110,7 @@ fn attr_set(raw: &[u8], prefix: &Prefix) -> Option<AttrSet> {
     body.extend_from_slice(&rest);
     // External, four-octet, AS_SET refused: the daemon's defaults.
     let ctx = DecodeContext {
+        next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
         peer: PeerKind::External,
         allow_as_set: false,

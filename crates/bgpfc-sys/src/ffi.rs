@@ -14,6 +14,9 @@
 use std::ffi::c_long;
 use std::ffi::{c_char, c_int, c_short, c_uint, c_ulong, c_ushort, c_void};
 
+/// `IFNAMSIZ`, <linux/if.h>: the longest interface name with its zero.
+pub(crate) const IFNAMSIZ: usize = 16;
+
 /// `uid_t` / `gid_t`: `__kernel_uid32_t`, `<asm-generic/posix_types.h>`.
 pub(crate) type uid_t = c_uint;
 /// See [`uid_t`].
@@ -383,6 +386,9 @@ unsafe extern "C" {
     // <sys/prctl.h>, prctl(2): variadic there, so variadic here; callers
     // pass all four `unsigned long` arguments the C wrapper reads.
     pub(crate) fn prctl(option: c_int, ...) -> c_int;
+    // <net/if.h>, if_nametoindex(3)
+    pub(crate) fn if_nametoindex(name: *const c_char) -> c_uint;
+    pub(crate) fn if_indextoname(index: c_uint, name: *mut c_char) -> *mut c_char;
     // <malloc.h>, malloc_trim(3): glibc only.
     #[cfg(target_env = "gnu")]
     pub(crate) fn malloc_trim(pad: usize) -> c_int;

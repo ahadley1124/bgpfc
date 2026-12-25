@@ -35,6 +35,8 @@
 //! And it tells the TTL and the destination of the UDP datagrams it
 //! receives, and sends some with a TTL and a DS field, for BFD (RFC 5881).
 //!
+//! And it turns interface names into indexes and back.
+//!
 //! And it has the C library return freed memory to the system
 //! (`malloc_trim(3)`).
 #![cfg(target_os = "linux")]
@@ -46,6 +48,7 @@ mod caps;
 mod connect;
 mod ffi;
 mod inherit;
+mod interface;
 mod listen;
 mod memory;
 mod netlink;
@@ -64,6 +67,7 @@ pub use caps::{Capability, Effective, drop_capability, keep_capabilities, keep_o
 pub use connect::{TcpConnect, mark_routing_traffic, min_ttl, set_min_ttl, set_ttl, ttl};
 pub use inherit::clear_ambient_capabilities;
 pub use inherit::inherit_only_standard_streams;
+pub use interface::{interface_index, interface_name};
 pub use listen::{mark_listener, save_syns, set_listener_ttl, syn_ttl};
 pub use memory::give_back_free_memory;
 pub use netlink::NetlinkSocket;

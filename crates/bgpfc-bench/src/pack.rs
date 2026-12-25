@@ -283,6 +283,7 @@ mod tests {
     use crate::synth::{SynthOpts, generate};
 
     const CTX: DecodeContext = DecodeContext {
+        next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
         peer: PeerKind::External,
         allow_as_set: false,

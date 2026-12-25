@@ -1,0 +1,21 @@
+link-local-errors.conf:4:1: neighbor fe80::1 is link-local, which needs its interface: such as `neighbor fe80::1%eth0`
+  neighbor fe80::1 { remote-as 65001; import ANY; export ANY; }
+  ^
+link-local-errors.conf:5:1: neighbor fe80::1%eth0: `multihop`: a link-local neighbor is on the link
+  neighbor fe80::1%eth0 { remote-as 65001; import ANY; export ANY; multihop; bfd yes; local-address fe80::2; }
+  ^
+link-local-errors.conf:5:1: neighbor fe80::1%eth0: `local-address`: a link-local neighbor is reached from our own address on the link
+  neighbor fe80::1%eth0 { remote-as 65001; import ANY; export ANY; multihop; bfd yes; local-address fe80::2; }
+  ^
+link-local-errors.conf:5:1: neighbor fe80::1%eth0: `bfd`: a link-local neighbor cannot have a BFD session yet
+  neighbor fe80::1%eth0 { remote-as 65001; import ANY; export ANY; multihop; bfd yes; local-address fe80::2; }
+  ^
+link-local-errors.conf:5:1: neighbor fe80::1%eth0: local-address fe80::2 is link-local, which needs an interface bgpfcd cannot be given
+  neighbor fe80::1%eth0 { remote-as 65001; import ANY; export ANY; multihop; bfd yes; local-address fe80::2; }
+  ^
+link-local-errors.conf:6:1: neighbor fe80::1%eth0 is defined twice
+  neighbor fe80::1%eth0 { remote-as 65001; import ANY; export ANY; }
+  ^
+link-local-errors.conf:8:1: neighbor fe80::9%eth0: a signed session needs an address of its own, and neighbor fe80::9%eth1 is one on another link
+  neighbor fe80::9%eth0 { remote-as 65001; import ANY; export ANY; password-file /x; }
+  ^

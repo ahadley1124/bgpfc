@@ -416,6 +416,7 @@ fn a_batch_is_described_as_it_is() {
     };
     let over_v6 = Arc::new(attrs);
     let ctx = |add_path| DecodeContext {
+        next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
         peer: PeerKind::Internal,
         allow_as_set: false,

@@ -17,6 +17,7 @@ use crate::prefix::{
     encode_prefixes_with_ids,
 };
 use crate::reader::{Reader, WriteBytes as _};
+use crate::scope;
 use crate::types::{AddressFamily, Afi, PathId, Safi};
 use crate::update::AddPathFamilies;
 
@@ -65,12 +66,25 @@ impl NextHop {
         }
     }
 
+    /// The link-local address, where the next hop has one in either place:
+    /// what is of use on a session between link-local addresses. RFC 2545 §3
+    /// has a global address first, which a router on a link without one does
+    /// not have. NOTE(interop): FRR then puts the link-local address in both
+    /// places, and others leave the first one unspecified or send 16 octets.
+    #[must_use]
+    pub fn link_local(&self) -> Option<Ipv6Addr> {
+        let NextHop::Ipv6 { global, link_local } = *self else {
+            return None;
+        };
+        (link_local.into_iter().chain([global])).find(|a| scope::is_link_local(*a))
+    }
+
     /// Append the address or addresses, [`NextHop::wire_len`] octets.
     pub fn encode(&self, out: &mut Vec<u8>) {
         match self {
             NextHop::Ipv4(a) => out.put_bytes(&a.octets()),
             NextHop::Ipv6 { global, link_local } => {
-                out.put_bytes(&global.octets());
+                out.put_bytes(&scope::raw_v6(*global).octets());
                 if let Some(ll) = link_local {
                     out.put_bytes(&ll.octets());
                 }

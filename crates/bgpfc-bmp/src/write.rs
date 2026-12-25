@@ -33,7 +33,7 @@ fn message(out: &mut Vec<u8>, kind: u8, body: impl FnOnce(&mut Vec<u8>)) {
 /// RFC 7854 §4.2: an IPv4 address is in the last four octets, "with the 12
 /// most significant bytes zero-filled".
 fn address(out: &mut Vec<u8>, addr: IpAddr) {
-    match addr {
+    match bgpfc_wire::scope::raw(addr) {
         IpAddr::V4(a) => {
             out.extend([0; 12]);
             out.extend(a.octets());

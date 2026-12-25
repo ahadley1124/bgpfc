@@ -1868,3 +1868,101 @@ fn our_link_local_address_goes_to_peers_on_the_link() {
     let out = change(&mut rib, &[KernelChange::LinkLocal(2, None)]);
     assert_eq!(next_hops(&out, &near), sent(None));
 }
+
+/// Sessions between link-local addresses: the same neighbor address on two
+/// links is two neighbors, each with next hops on its own link, which go
+/// there and nowhere else, and come and go with the interface.
+#[test]
+fn link_local_neighbors_are_told_apart_by_their_link() {
+    let on = |a: &str, i: &str| bgpfc_wire::scope::parse(&format!("{a}%{i}")).unwrap();
+    let peer = |i: &str, asn: u32| PeerInfo {
+        advertisement_interval: Duration::ZERO,
+        addr: on("fe80::2", i),
+        local_addr: on("fe80::1", i),
+        extended_next_hop: vec![V4],
+        ..peer("2001:db8::9", asn, asn)
+    };
+    let (east, west) = (peer("eth0", 65_001), peer("eth1", 65_002));
+    let inside = super::peer("10.0.0.9", LOCAL_AS.0, 9);
+    let mut rib = Rib::new(LOCAL_AS);
+    kernel(&mut rib, table(&[]));
+    for p in [&east, &west, &inside] {
+        outputs(|o| rib.peer_up(p.clone(), now(), o));
+    }
+    // What FRR sends, what BIRD does, and a global address beside it that is
+    // on no network of ours.
+    let bare: Ipv6Addr = "fe80::2".parse().unwrap();
+    let forms = [
+        ("fe80::2", true),
+        ("::", true),
+        ("fe80::2", false),
+        ("2001:db8:77::2", true),
+    ];
+    for (global, both) in forms {
+        let mut a = attrs(&[65_001], "10.0.0.1");
+        a.next_hop = NextHop::Ipv6 {
+            global: global.parse().unwrap(),
+            link_local: both.then_some(bare),
+        };
+        let mut out = Vec::new();
+        for prefix in ["2001:db8:1::/48", "203.0.113.0/24"] {
+            out.extend(outputs(|o| {
+                rib.update(east.addr, &announce(&[prefix], &a), now(), o);
+            }));
+        }
+        let installed: Vec<_> = fib(&out).into_iter().map(|f| f.next_hop).collect();
+        assert_eq!(
+            installed,
+            vec![Some(hops("fe80::2", Some(2))); 2],
+            "{global}"
+        );
+        // Our own link-local address on the other link, in both places.
+        let sent = decode_link_local(&out, &west);
+        let ours: Ipv6Addr = "fe80::1".parse().unwrap();
+        let next_hop = NextHop::Ipv6 {
+            global: ours,
+            link_local: Some(ours),
+        };
+        assert_eq!(sent, vec![next_hop; sent.len()]);
+        assert!(!sent.is_empty(), "{global}");
+        // An internal peer elsewhere could do nothing with it.
+        assert_eq!(sends(&out, inside.addr), Vec::<&Vec<Vec<u8>>>::new());
+        outputs(|o| {
+            for prefix in ["2001:db8:1::/48", "203.0.113.0/24"] {
+                rib.update(east.addr, &withdraw(&[prefix]), now(), o);
+            }
+        });
+    }
+    // The interface goes, and is back under another index.
+    let mut a = attrs(&[65_001], "10.0.0.1");
+    a.next_hop = NextHop::Ipv6 {
+        global: bare,
+        link_local: None,
+    };
+    outputs(|o| rib.update(east.addr, &announce(&["2001:db8:1::/48"], &a), now(), o));
+    let out = change(&mut rib, &[KernelChange::LinkGone(2)]);
+    assert_eq!(fib(&out)[0].next_hop, None);
+    let name = "eth0".to_owned();
+    let out = change(&mut rib, &[KernelChange::Link { index: 7, name }]);
+    assert_eq!(fib(&out)[0].next_hop, Some(hops("fe80::2", Some(7))));
+}
+
+/// The next hops that `out` sends `to`, on a session between link-local
+/// addresses.
+fn decode_link_local(out: &[Output], to: &PeerInfo) -> Vec<NextHop> {
+    let ctx = DecodeContext {
+        next_hops: bgpfc_wire::update::NextHops::LinkLocal,
+        four_octet_as: true,
+        peer: to.kind,
+        allow_as_set: false,
+        extended_next_hop: true,
+        add_path: bgpfc_wire::update::AddPathFamilies::NONE,
+    };
+    let messages = sends(out, to.addr).into_iter().flatten();
+    let decoded = messages.map(|m| UpdateMessage::decode(&m[HEADER_LEN..], &ctx).unwrap());
+    (decoded.filter_map(|d| {
+        assert_eq!(d.treated_as_withdraw, None);
+        d.message.mp_reach.map(|r| r.next_hop)
+    }))
+    .collect()
+}

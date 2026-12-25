@@ -104,6 +104,17 @@ impl AddPathFamilies {
     }
 }
 
+/// The IPv6 next hops that a session takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NextHops {
+    /// One needs a global address (RFC 2545 §3).
+    #[default]
+    Global,
+    /// The session is between link-local addresses, and a link-local address
+    /// alone does ([`NextHop::link_local`](crate::mp::NextHop::link_local)).
+    LinkLocal,
+}
+
 /// What the decoder needs to know about the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeContext {
@@ -123,6 +134,8 @@ pub struct DecodeContext {
     /// Without it four octets are the only length expected, and any other
     /// makes the attribute malformed (RFC 7606 §7.11).
     pub extended_next_hop: bool,
+    /// Which IPv6 next hops are of use.
+    pub next_hops: NextHops,
     /// The families the peer sends us routes of with Path Identifiers: we
     /// advertised the ADD-PATH capability to receive them and the peer to
     /// send them (RFC 7911 §5). Their Withdrawn Routes, NLRI and
@@ -433,7 +446,10 @@ impl UpdateMessage {
         let (withdrawn, withdrawn_ids) =
             decode_field(withdrawn_bytes, with_ids).map_err(invalid)?;
         let (nlri, nlri_ids) = decode_field(nlri_bytes, with_ids).map_err(invalid)?;
-        let mut st = State::default();
+        let mut st = State {
+            next_hops: ctx.next_hops,
+            ..State::default()
+        };
         decode_attributes(attr_bytes, *ctx, !nlri.is_empty(), &mut st)?;
         apply_as4(&mut st, *ctx);
         // RFC 4271 §5: any order is accepted; ascending type order is the
@@ -589,6 +605,8 @@ struct State {
     /// Something other than `MP_UNREACH_NLRI` was in the attribute field
     /// (RFC 7606 §5.2), unparseable octets included.
     other_attributes: bool,
+    /// [`DecodeContext::next_hops`].
+    next_hops: NextHops,
 }
 
 impl State {
@@ -608,7 +626,7 @@ impl State {
     /// Keep a decoded attribute: the MP ones apart, with their Path
     /// Identifiers `ids`.
     fn keep(&mut self, a: PathAttribute, ids: Vec<PathId>, raw: &RawAttribute<'_>, nlri: bool) {
-        if let Some(e) = invalid_next_hop(&a, raw, nlri) {
+        if let Some(e) = invalid_next_hop(&a, raw, nlri, self.next_hops) {
             self.withdraw(e);
         }
         match a {
@@ -958,10 +976,15 @@ fn invalid_next_hop(
     a: &PathAttribute,
     raw: &RawAttribute<'_>,
     nlri_field: bool,
+    next_hops: NextHops,
 ) -> Option<DecodeError> {
     let valid = match a {
         PathAttribute::NextHop(n) => !nlri_field || is_host_ipv4(*n),
-        PathAttribute::MpReach(m) => m.nlri.is_empty() || m.next_hop.is_valid(),
+        PathAttribute::MpReach(m) => {
+            m.nlri.is_empty()
+                || m.next_hop.is_valid()
+                || (next_hops == NextHops::LinkLocal && m.next_hop.link_local().is_some())
+        }
         _ => true,
     };
     (!valid).then(|| DecodeError::update(UpdateSubcode::InvalidNextHop, raw.raw.to_vec()))
@@ -1231,6 +1254,7 @@ mod tests {
     }
 
     const EBGP2: DecodeContext = DecodeContext {
+        next_hops: crate::update::NextHops::Global,
         four_octet_as: false,
         peer: PeerKind::External,
         allow_as_set: false,

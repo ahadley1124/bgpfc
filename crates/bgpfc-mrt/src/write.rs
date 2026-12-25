@@ -57,7 +57,7 @@ fn record(
 }
 
 fn address(out: &mut Vec<u8>, a: IpAddr) {
-    match a {
+    match bgpfc_wire::scope::raw(a) {
         IpAddr::V4(a) => out.extend(a.octets()),
         IpAddr::V6(a) => out.extend(a.octets()),
     }

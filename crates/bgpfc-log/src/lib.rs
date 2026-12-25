@@ -26,8 +26,10 @@
 //! Implements: no RFC; infrastructure only.
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io::Write as _;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -91,6 +93,18 @@ impl fmt::Display for Level {
     }
 }
 
+/// What is made of a line before it is written.
+type Rewrite = fn(&str) -> Cow<'_, str>;
+
+static REWRITE: OnceLock<Rewrite> = OnceLock::new();
+
+/// Have every line go through `rewrite`, which is to write something as
+/// people do that the program has in a form of its own. The first call
+/// counts.
+pub fn rewrite_lines(rewrite: Rewrite) {
+    let _ = REWRITE.set(rewrite);
+}
+
 /// `0` means "nothing is logged" and is the state before [`init`] runs, so
 /// that a library used from tests stays quiet unless the test opts in.
 static MAX_LEVEL: AtomicU8 = AtomicU8::new(0);
@@ -131,6 +145,7 @@ pub fn log(level: Level, msg: &str, fields: &[Field<'_>]) {
         return;
     }
     let line = format_line(SystemTime::now(), level, msg, fields);
+    let line = REWRITE.get().map_or(Cow::Borrowed(&line[..]), |f| f(&line));
     // A failed write to stderr (closed pipe, full disk) has nowhere to be
     // reported, and must never take the daemon down.
     let stderr = std::io::stderr();

@@ -327,6 +327,7 @@ impl Stub {
         done: impl Fn(&Read) -> bool,
     ) -> Result<Read, Option<NotificationMessage>> {
         let ctx = DecodeContext {
+            next_hops: bgpfc_wire::update::NextHops::Global,
             four_octet_as: true,
             peer: PeerKind::External,
             allow_as_set: false,

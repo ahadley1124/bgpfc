@@ -203,6 +203,7 @@ fn deliver(out: Vec<Output>, infos: &[PeerInfo], views: &mut [BTreeMap<Prefix, P
         };
         let i = infos.iter().position(|p| p.addr == peer).unwrap();
         let ctx = DecodeContext {
+            next_hops: bgpfc_wire::update::NextHops::Global,
             four_octet_as: true,
             peer: infos[i].kind,
             allow_as_set: false,

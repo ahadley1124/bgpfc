@@ -345,6 +345,7 @@ fn states_are_set_on_arrival_from_the_source() {
         })
         .unwrap();
     let ctx = DecodeContext {
+        next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: false,
         peer: PeerKind::External,
         allow_as_set: false,
