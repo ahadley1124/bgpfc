@@ -328,6 +328,8 @@ pub enum NlriError {
     },
     /// The last tuple runs past the end of the field.
     Truncated,
+    /// A destination that is not encoded as its family has it.
+    Malformed,
     /// NLRI of this family cannot be parsed by this implementation.
     UnsupportedAfi(Afi),
 }
@@ -339,6 +341,7 @@ impl fmt::Display for NlriError {
                 write!(f, "prefix length {len} exceeds {max}")
             }
             NlriError::Truncated => f.write_str("NLRI truncated"),
+            NlriError::Malformed => f.write_str("NLRI malformed"),
             NlriError::UnsupportedAfi(afi) => write!(f, "unsupported AFI {}", afi.to_u16()),
         }
     }

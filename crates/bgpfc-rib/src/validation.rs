@@ -38,15 +38,16 @@ use bgpfc_rpki::{
     RovState, Startup, ValidationChange, ValidationSource,
 };
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
-use bgpfc_wire::types::{AddressFamily, Afi, Asn};
+use bgpfc_wire::types::{AddressFamily, Asn};
 
 use crate::attr_set::AttrSet;
 use crate::export::Batch;
+use crate::flows::Flows;
 use crate::nexthop::{NextHops, Shift};
 use crate::store::{Destination, Hint, PeerId, Route, Table, Verdicts};
 use crate::{
     Acting, Decide, Dirty, Held, Interner, Judged, Output, PeerInfo, PeerState, Policies, Rib,
-    Scratch, Sink, judge, verdict_on_path,
+    Scratch, Sink, judge, unused, verdict_on_path,
 };
 
 /// A table walks its affected destinations in one pass, rather than one
@@ -603,6 +604,7 @@ impl Rib {
                 acting: cx.acting,
                 rejudge,
                 interner: &mut cx.interner,
+                flows: &cx.flows,
                 nexthops: &mut self.s.nexthops,
                 tally: &mut tally,
                 scratch: &mut *scratch,
@@ -623,7 +625,7 @@ impl Rib {
                     }
                 }
                 Some(ranges) => {
-                    let ranges = of_family(ranges, family.afi);
+                    let ranges = of_family(ranges, family);
                     let dense =
                         ranges.len().saturating_mul(DENSE) >= table.v4.len() + table.v6.len();
                     let v4: Vec<RangeInclusive<Ipv4Key>> = ranges
@@ -683,6 +685,7 @@ impl Rib {
                 acting: cx.acting,
                 rejudge: Rejudge::NextHop(shifts),
                 interner: &mut cx.interner,
+                flows: &cx.flows,
                 nexthops: &mut self.s.nexthops,
                 tally: &mut tally,
                 scratch: &mut *scratch,
@@ -739,6 +742,9 @@ pub(crate) enum Rejudge<'a> {
     /// Every route of the peers whose slot is `true` here, with the state
     /// it has: their import policy changed.
     Import(&'a [bool]),
+    /// Every route, with the state it has: the unicast routes that flow
+    /// specifications are checked against changed.
+    Flows,
     /// No route is judged again: the routes whose next hop these say now
     /// resolves, or no longer does, move between the candidates and the
     /// routes held for their next hop, and a destination whose best route
@@ -762,6 +768,8 @@ struct Pass<'a> {
     /// of some peers.
     rejudge: Rejudge<'a>,
     interner: &'a mut Interner,
+    /// The flow specifications, for whether they are to be used.
+    flows: &'a Flows,
     /// The next-hop index, kept up to date as routes change next hop.
     nexthops: &'a mut NextHops,
     tally: &'a mut Tally,
@@ -1044,14 +1052,15 @@ impl Pass<'_> {
         let was = (set, route.held);
         let damped =
             (peer.damper.as_ref()).is_some_and(|d| d.suppresses(self.family, prefix, path));
+        let unused = unused(self.flows, prefix, &peer.info, &received, damped);
         let judged = judge(
             self.policies,
             self.acting,
             (&mut *self.interner, &mut *self.nexthops),
             &peer.info,
-            (self.family, prefix),
+            (self.family, self.flows.subject(prefix)),
             &received,
-            (rov, aspa, damped),
+            (rov, aspa, unused),
         );
         let (attrs, rov_set, held, gone) = match judged {
             Judged::Accepted { attrs, rov_set } => (attrs, rov_set, None, false),
@@ -1286,7 +1295,7 @@ fn covered_ranges(changed: &PrefixSet) -> Vec<RangeInclusive<Prefix>> {
 /// Nothing else lies between: a prefix at an address inside the block
 /// and shorter than `p` would have to be `p`'s own address with a shorter
 /// length, which sorts before `p`.
-fn covered(p: Prefix) -> RangeInclusive<Prefix> {
+pub(crate) fn covered(p: Prefix) -> RangeInclusive<Prefix> {
     let last = match p {
         Prefix::V4 { addr, len } => Prefix::V4 {
             // A shift by the whole width leaves no host bits (length 32).
@@ -1306,14 +1315,21 @@ fn covered(p: Prefix) -> RangeInclusive<Prefix> {
     p..=last
 }
 
-/// The ranges, from [`covered_ranges`], of prefixes of `afi`. IPv4
-/// prefixes sort before IPv6 ones.
-fn of_family(ranges: &[RangeInclusive<Prefix>], afi: Afi) -> &[RangeInclusive<Prefix>] {
-    let split = ranges.partition_point(|r| matches!(r.start(), Prefix::V4 { .. }));
-    match afi {
-        Afi::Ipv4 => &ranges[..split],
-        Afi::Ipv6 => &ranges[split..],
-        Afi::Unknown(_) => &[],
+/// The ranges, from [`covered_ranges`], of destinations that `family` may have.
+/// IPv4 prefixes sort before IPv6 ones, and both before what is no prefix.
+fn of_family(
+    ranges: &[RangeInclusive<Prefix>],
+    family: AddressFamily,
+) -> &[RangeInclusive<Prefix>] {
+    let (prefixes, objects) = ranges.split_at(ranges.partition_point(|r| !r.start().is_object()));
+    if !family.is_unicast() {
+        return objects;
+    }
+    let split = prefixes.partition_point(|r| matches!(r.start(), Prefix::V4 { .. }));
+    if family == AddressFamily::IPV4_UNICAST {
+        &prefixes[..split]
+    } else {
+        &prefixes[split..]
     }
 }
 
@@ -1461,9 +1477,15 @@ mod tests {
                 covered(p("2001:db8::/32")),
             ]
         );
-        assert_eq!(of_family(&ranges, Afi::Ipv4), &ranges[..2]);
-        assert_eq!(of_family(&ranges, Afi::Ipv6), &ranges[2..]);
-        assert_eq!(of_family(&ranges, Afi::Unknown(3)).len(), 0);
+        assert_eq!(
+            of_family(&ranges, AddressFamily::IPV4_UNICAST),
+            &ranges[..2]
+        );
+        assert_eq!(
+            of_family(&ranges, AddressFamily::IPV6_UNICAST),
+            &ranges[2..]
+        );
+        assert_eq!(of_family(&ranges, AddressFamily::LINK_STATE).len(), 0);
         assert_eq!(covered_ranges(&PrefixSet::new()), vec![]);
     }
 
@@ -1495,8 +1517,8 @@ mod tests {
             let ranges = covered_ranges(&changed);
             for alongside in [false, true] {
                 let mut seen = Vec::new();
-                for afi in [Afi::Ipv4, Afi::Ipv6] {
-                    let ranges = of_family(&ranges, afi);
+                for family in [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST] {
+                    let ranges = of_family(&ranges, family);
                     let visit = |p: &Prefix, _: &mut u8| seen.push(*p);
                     if alongside {
                         walk_alongside(&mut table, ranges, visit);

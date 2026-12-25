@@ -31,7 +31,7 @@ use bgpfc_wire::error::EncodeError;
 use bgpfc_wire::header::{HEADER_LEN, MessageType, frame};
 use bgpfc_wire::link_state;
 use bgpfc_wire::mp::{MpUnreach, NextHop};
-use bgpfc_wire::nlri::Objects;
+use bgpfc_wire::nlri::{Codec, Objects};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId};
@@ -227,6 +227,11 @@ fn own_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextHop> {
         global,
         link_local: None,
     };
+    // RFC 8955 §4: "the Length of the Next-Hop Network Address MUST be set to
+    // 0".
+    if let Some(Codec::Flow { .. }) = Codec::of(family) {
+        return Some(NextHop::None);
+    }
     match (family, to.local_addr) {
         // Of whichever kind the session is (RFC 9552 §5.5 and others).
         (f, IpAddr::V4(a)) if !f.is_unicast() => Some(NextHop::Ipv4(a)),

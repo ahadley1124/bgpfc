@@ -882,6 +882,10 @@ impl Bird {
             use std::fmt::Write as _;
             let _ = writeln!(statics, "    route {p} blackhole;");
         }
+        // BIRD has to know a table before a protocol names it.
+        let (tables, extra): (Vec<&str>, Vec<&str>) =
+            (extra.lines()).partition(|l| l.split_whitespace().nth(1) == Some("table"));
+        let (tables, extra) = (tables.join("\n"), extra.join("\n"));
         let passive = if opts.passive {
             "    passive on;\n"
         } else {
@@ -892,6 +896,7 @@ impl Bird {
             format!(
                 "log stderr all;\n\
                  router id {local};\n\
+                 {tables}\n\
                  protocol device {{ }}\n\
                  protocol static {{\n    ipv4;\n{statics}}}\n\
                  protocol bgp peer {{\n\

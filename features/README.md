@@ -79,7 +79,7 @@ sections.
 | [BGP/MPLS IP VPNs (L3VPN, 6VPE, 6PE)](bgp-l3vpn/) | yes | yes | partial | out of scope | RFC 4364, 4659, 4798, 4360, 8277, 6368, 4684 |
 | [VRF-lite and route leaking between VRFs](bgp-vrf-route-leaking/) | yes | yes | partial | not planned | RFC 4364 §4.3, 4360 |
 | [EVPN (Ethernet VPN)](bgp-evpn/) | partial | yes | partial | out of scope | RFC 7432, 8365, 9135, 9136, 8584, 9572 |
-| [BGP Flow Specification](bgp-flowspec/) | partial | partial | partial | not planned | RFC 8955, 8956, 9117 |
+| [BGP Flow Specification](bgp-flowspec/) | partial | partial | partial | partial | RFC 8955, 8956, 9117 |
 | [BGP Link-State (BGP-LS)](bgp-link-state/) | no | yes | partial | partial | RFC 9552, 9085, 9086, 9514 |
 | [BGP services over SRv6 (and SRv6 MUP SAFI)](bgp-srv6/) | no | yes | partial | not planned | RFC 9252, 8669, 8986; draft-ietf-bess-mup-safi |
 | [SR Policy SAFI](bgp-sr-policy/) | no | no | partial | not planned | RFC 9830, 9256, 9012 |

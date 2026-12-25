@@ -26,15 +26,15 @@ DS is Draft Standard. `scripts/new-rfcs.sh` looks for newer ones.
 
 ## Where bgpfc stands
 
-Of the 177 BGP RFCs below, 52 are `done`, 6 `partial`,
-16 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
+Of the 177 BGP RFCs below, 53 are `done`, 9 `partial`,
+12 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
 protocols near the end is not counted.
 
 **Done:** 1997, 2385, 2439, 2545, 2918, 4360, 4456, 4486, 4760, 5065, 5291,
 5292, 5396, 5492, 5668, 6286, 6608, 6793, 6811, 6996, 7196, 7300, 7311, 7606,
 7607, 7705, 7854, 7911, 7947, 7999, 8092, 8212, 8326, 8538, 8642, 8654, 8671,
-8893, 8950, 9003, 9069, 9072, 9319, 9324, 9384, 9494, 9552, 9687, 9736, 9774,
-10005, 10093.
+8893, 8950, 9003, 9069, 9072, 9117, 9319, 9324, 9384, 9494, 9552, 9687, 9736,
+9774, 10005, 10093.
 
 **Partial, with what is left:**
 
@@ -69,12 +69,15 @@ protocols near the end is not counted.
   that through the attribute, so a route learned over a session with no
   Role is the operator's policy to keep from a provider.
 
+- RFC 8955, RFC 8956, RFC 10085: rules are taken, validated, handed on and
+  shown. The route target of an IPv6 address (RFC 8956 §6.1) and redirection to
+  an IPv6 address are not known, nor are rules for VPNs.
 - RFC 7454: operator practice. [`hardening.md`](hardening.md) goes through it;
   what it asks of a tool other than the router, as generating prefix lists from
   a registry, bgpfc has none of.
 
 **Later** (AGENTS.md §9 steps 26 to 31): 4364, 4659, 4684, 4798, 7432, 8205,
-8208, 8277, 8669, 8955, 8956, 9012, 9117, 9252, 9830, 10085.
+8208, 8277, 8669, 9012, 9252, 9830.
 
 Also used by bgpfc: the Internet-Drafts draft-ietf-sidrops-8210bis-32 and
 draft-ietf-sidrops-aspa-verification-29 (RTR version 2 and ASPA, tracked in
@@ -220,10 +223,10 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 |---|---|---|---|---|
 | [5575](https://datatracker.ietf.org/doc/html/rfc5575) | Dissemination of Flow Specification Rules | PS; obsoleted by 8955; updated by 7674 | `n/a` |  |
 | [7674](https://datatracker.ietf.org/doc/html/rfc7674) | Clarification of the Flowspec Redirect Extended Community | PS; obsoleted by 8955 | `n/a` |  |
-| [8955](https://datatracker.ietf.org/doc/html/rfc8955) | Dissemination of Flow Specification Rules | PS; updated by 8956, 9117, 9184 | `later` | AGENTS.md §9 step 29. |
-| [8956](https://datatracker.ietf.org/doc/html/rfc8956) | Dissemination of Flow Specification Rules for IPv6 | PS | `later` | AGENTS.md §9 step 29. |
-| [9117](https://datatracker.ietf.org/doc/html/rfc9117) | Revised Validation Procedure for BGP Flow Specifications | PS | `later` | AGENTS.md §9 step 29. |
-| [10085](https://datatracker.ietf.org/doc/html/rfc10085) | BGP Flow Specification Redirect-to-IP Action | PS | `later` | AGENTS.md §9 step 29. |
+| [8955](https://datatracker.ietf.org/doc/html/rfc8955) | Dissemination of Flow Specification Rules | PS; updated by 8956, 9117, 9184 | `partial` | `families ipv4-flowspec`; AGENTS.md §9 step 29. |
+| [8956](https://datatracker.ietf.org/doc/html/rfc8956) | Dissemination of Flow Specification Rules for IPv6 | PS | `partial` | `families ipv6-flowspec`; AGENTS.md §9 step 29. |
+| [9117](https://datatracker.ietf.org/doc/html/rfc9117) | Revised Validation Procedure for BGP Flow Specifications | PS | `done` | `flowspec-validation`; AGENTS.md §9 step 29. |
+| [10085](https://datatracker.ietf.org/doc/html/rfc10085) | BGP Flow Specification Redirect-to-IP Action | PS | `partial` | AGENTS.md §9 step 29. |
 
 ## BGP-LS
 

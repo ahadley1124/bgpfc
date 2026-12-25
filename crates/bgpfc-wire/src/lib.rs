@@ -30,6 +30,7 @@ pub mod attribute;
 pub mod capability;
 pub mod community;
 pub mod error;
+pub mod flow;
 pub mod header;
 pub mod keepalive;
 pub mod link_state;

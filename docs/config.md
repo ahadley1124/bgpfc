@@ -229,6 +229,7 @@ neighbor-item
                                                         default the global one; see "Local AS" *)
              | "aigp" yes-no ";"                     (* default yes for internal neighbors, no for external ones *)
              | "enforce-first-as" yes-no ";"         (* default yes; external neighbors only *)
+             | "flowspec-validation" yes-no ";"      (* default yes; see "Flow specifications" *)
              | "route-server-client" yes-no ";"      (* default no; external neighbors only; see "Route server" *)
              | "next-hop-check" yes-no ";"           (* default yes; external neighbors a hop away *)
              | "maximum-prefix" family u32 { limit-option } ";"
@@ -281,7 +282,8 @@ protocol     = "connected" | "static" | "boot" | "dhcp" | "ra" | "ospf" | "isis"
 limit-option = "warn" ( u8 | "off" )                 (* percent, 1-100; default 80 *)
              | "action" ( "shutdown" | "restart" u32 | "discard" | "log" ) ;
                                                      (* default shutdown; restart: 1-86400 seconds *)
-family       = "ipv4-unicast" | "ipv6-unicast" | "link-state" ;
+family       = "ipv4-unicast" | "ipv6-unicast" | "link-state"
+             | "ipv4-flowspec" | "ipv6-flowspec" ;
 role         = "provider" | "rs" | "rs-client" | "customer" | "peer" ;
 ```
 
@@ -912,7 +914,8 @@ follows is about those that have no routes to forward packets by.
   that is set for a neighbor holds for them as well: its policies, limits per
   family, graceful restart, `add-path`, route reflection. What is about IP
   prefixes does not: origin validation, ASPA, `role`, `match prefix` and
-  `match prefix-list`, which none of their routes matches.
+  `match prefix-list`, which none of their routes matches but flow
+  specifications.
 - `match family NAME` tells them apart in a policy.
 - Nothing of them goes to the kernel, and their next hop need not resolve.
 
@@ -932,6 +935,42 @@ neighbor 192.0.2.10 {                 # a router that exports its IGP
 neighbor 192.0.2.20 {                 # the controller
     remote-as 65000; families link-state;
     route-reflector-client yes; import NONE; export TOPOLOGY;
+}
+```
+
+**Flow specifications.** `ipv4-flowspec` and `ipv6-flowspec` (RFC 8955, RFC 8956)
+are rules for traffic: which packets, by addresses, protocol, ports and more,
+and what to do with them, such as `discard` or no more than a rate. Neighbors
+send them to have an attack stopped before it reaches them. `show routes
+ipv4-flowspec` lists them.
+
+A rule can do harm, so one is used, and handed on, only if the traffic is its
+sender's (RFC 8955 §6, RFC 9117 §4):
+
+- it has a destination prefix,
+- the best route to that prefix is from the same neighbor (or, from a route
+  reflector, the same originator), and
+- no other AS has a route to a part of it.
+
+A rule from within our own AS, whose `AS_PATH` is empty, needs the first of
+these alone, so that a controller can have anything filtered. Rules are looked
+at again whenever the unicast routes change. One that does not pass is kept,
+as `held` and `not the neighbor's traffic`, and so is one that no packet can
+match. `flowspec-validation no;` takes a neighbor's rules as they come: for a
+controller in another AS of yours, not for anyone else.
+
+In a policy, `match prefix` and `match prefix-list` are about the destination
+prefix of a rule; a rule without one matches neither. Limit how many rules a
+neighbor may have in force with `maximum-prefix`:
+
+```
+policy MITIGATE {
+    term own { match family ipv4-flowspec; match prefix-list CUSTOMER; action accept; }
+}
+neighbor 198.51.100.7 {
+    remote-as 65010; families ipv4-unicast ipv4-flowspec;
+    maximum-prefix ipv4-flowspec 50;
+    import CUSTOMER-IN; export DEFAULT;
 }
 ```
 

@@ -8,6 +8,7 @@
 //! `fuzz/seeds` (AGENTS.md §5).
 
 use bgpfc_wire::attribute::PathAttribute;
+use bgpfc_wire::flow;
 use bgpfc_wire::link_state;
 use bgpfc_wire::nlri::Codec;
 use bgpfc_wire::types::AddressFamily;
@@ -93,7 +94,30 @@ pub(crate) fn check(data: &[u8]) {
                 assert_ne!(codec.show(&nlri.key).to_string(), "");
             }
         }
+        // RFC 8955 §5.1: the order of the rules is one, and tells every two
+        // apart.
+        let rules = message
+            .mp_reach
+            .iter()
+            .filter(|r| r.family.safi.to_u8() == flow::SAFI);
+        for r in rules {
+            let v6 = r.family.afi.to_u16() == 2;
+            let mut keys: Vec<&[u8]> = r.objects.all.iter().map(|n| &*n.key).collect();
+            keys.sort_by(|a, b| flow::precedence(a, b, v6));
+            for pair in keys.windows(2) {
+                assert_eq!(
+                    flow::precedence(pair[0], pair[1], v6).is_eq(),
+                    pair[0] == pair[1]
+                );
+                assert!(flow::precedence(pair[1], pair[0], v6).is_ge());
+            }
+        }
         for a in &message.attributes {
+            if let PathAttribute::ExtendedCommunities(all) = a {
+                for c in all {
+                    let _ = flow::Action::of(*c).map(|a| a.to_string());
+                }
+            }
             if let PathAttribute::Unknown { value, .. } = a {
                 let _ = link_state::attribute(value);
             }

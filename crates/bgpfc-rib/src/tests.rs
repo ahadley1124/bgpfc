@@ -34,6 +34,7 @@ mod aigp;
 mod confederation;
 mod damping;
 mod egress;
+mod flows;
 mod limits;
 mod local;
 mod local_as;
