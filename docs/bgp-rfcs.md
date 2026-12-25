@@ -335,7 +335,7 @@ What BGP works with, listed so that what is not planned is written down too.
 | [5709](https://datatracker.ietf.org/doc/html/rfc5709) | OSPFv2 HMAC-SHA Cryptographic Authentication | PS; updated by 7474 | `later` | AGENTS.md §9 step 30. |
 | [7474](https://datatracker.ietf.org/doc/html/rfc7474) | Security Extension for OSPFv2 When Using Manual Key Management | PS | `later` | AGENTS.md §9 step 30. |
 | [3623](https://datatracker.ietf.org/doc/html/rfc3623) | Graceful OSPF Restart | PS | `later` | AGENTS.md §9 step 30. |
-| [6987](https://datatracker.ietf.org/doc/html/rfc6987) | OSPF Stub Router Advertisement | Informational; updated by 8770, 10041 | `later` | AGENTS.md §9 step 27. |
+| [6987](https://datatracker.ietf.org/doc/html/rfc6987) | OSPF Stub Router Advertisement | Informational; updated by 8770, 10041 | `later` | The word that BGP has converged, for the OSPF daemon beside it, is there (`convergence`); the native one is AGENTS.md §9 step 30. |
 | [5340](https://datatracker.ietf.org/doc/html/rfc5340) | OSPF for IPv6 | PS; updated by 6845, 6860, 7503, 8362, 9454 | `later` | AGENTS.md §9 step 30. |
 | [5838](https://datatracker.ietf.org/doc/html/rfc5838) | Support of Address Families in OSPFv3 | PS; updated by 6969, 7949, 8362, 9454 | `later` | AGENTS.md §9 step 30. |
 | [7166](https://datatracker.ietf.org/doc/html/rfc7166) | Supporting Authentication Trailer for OSPFv3 | PS | `later` | AGENTS.md §9 step 30. |
@@ -347,7 +347,7 @@ What BGP works with, listed so that what is not planned is written down too.
 | [5310](https://datatracker.ietf.org/doc/html/rfc5310) | IS-IS Generic Cryptographic Authentication | PS; updated by 6232, 6233 | `later` | AGENTS.md §9 step 30. |
 | [5301](https://datatracker.ietf.org/doc/html/rfc5301) | Dynamic Hostname Exchange Mechanism for IS-IS | PS; updated by 6232 | `later` | AGENTS.md §9 step 30. |
 | [5120](https://datatracker.ietf.org/doc/html/rfc5120) | M-ISIS: Multi Topology (MT) Routing in Intermediate System to Intermediate Systems (IS-ISs) | PS | `no` | One topology for IPv4 and IPv6. |
-| [3277](https://datatracker.ietf.org/doc/html/rfc3277) | Intermediate System to Intermediate System (IS-IS) Transient Blackhole Avoidance | Informational | `later` | AGENTS.md §9 step 27. |
+| [3277](https://datatracker.ietf.org/doc/html/rfc3277) | Intermediate System to Intermediate System (IS-IS) Transient Blackhole Avoidance | Informational | `later` | As RFC 6987. |
 | [2827](https://datatracker.ietf.org/doc/html/rfc2827) | Network Ingress Filtering: Defeating Denial of Service Attacks which employ IP Source Address Spoofing | BCP; updated by 3704 | `n/a` | Source address validation is the packet filter's. |
 | [3704](https://datatracker.ietf.org/doc/html/rfc3704) | Ingress Filtering for Multihomed Networks | BCP; updated by 8704 | `n/a` |  |
 | [8704](https://datatracker.ietf.org/doc/html/rfc8704) | Enhanced Feasible-Path Unicast Reverse Path Forwarding | BCP | `n/a` |  |

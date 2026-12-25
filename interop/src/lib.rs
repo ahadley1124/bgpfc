@@ -1003,6 +1003,12 @@ impl Bird {
         s
     }
 
+    /// The control socket, for a `birdc` of others.
+    #[must_use]
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
     /// `show protocols all peer`.
     #[must_use]
     pub fn peer_status(&self, lab: &Lab) -> String {

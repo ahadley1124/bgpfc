@@ -56,6 +56,7 @@ global       = "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
              | "fib" "{" { fib-item } "}"
              | "control" "{" { control-item } "}"
              | "rpki" "{" { rpki-item } "}"      (* none: validation disabled *)
+             | "convergence" "{" { convergence-item } "}"   (* once; see "Convergence" *)
              | "mrt" "{" { mrt-item } "}"        (* once; none: nothing is written *)
              | "bmp-station" name "{" { bmp-item } "}"   (* repeatable; each name once *)
              | "netns" netns ";" ;               (* once; default: the namespace
@@ -63,6 +64,13 @@ global       = "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
 
 paths        = u8 ;                              (* 1 to 64 *)
 
+convergence-item = "startup-wait" seconds ";"           (* 0 to 3600; default 180 *)
+             | "on-converged" argument ";"           (* a program: an absolute path *)
+             | "ready" ( "started" | "converged" ) ";"   (* default started *)
+             | "on-stopping" argument ";"            (* a program: an absolute path *)
+             | "stop-wait" seconds ";"               (* 0 to 3600; default 10; needs on-stopping *)
+             | "drain" seconds ";" ;                 (* 0 to 3600; default 0 *)
+seconds      = u32 ;
 mrt-item     = "updates" mrt-file [ "rotate" mrt-period ] ";"     (* once; default 900 *)
              | "table" mrt-file "interval" mrt-period ";" ;       (* once *)
 mrt-file     = argument ;                        (* an absolute path; `%Y`, `%m`, `%d`,
@@ -2295,6 +2303,61 @@ hundredth of a second of the first of a batch reach the RIB together, by
 their net effect: a route deleted and added again at once, as
 `ip route del` and `ip route add` in one `ip -batch`, or BIRD replacing an
 IPv6 route, changes nothing.
+
+**Convergence.** After a restart an IGP converges in seconds, and the other
+routers send this one traffic that it has no BGP routes for yet. At a stop it
+is the other way round. RFC 3277 and RFC 6987 have the IGP keep transit
+traffic away meanwhile, and bgpfcd says when:
+
+```
+convergence {
+    on-converged /etc/bgpfc/converged;
+    on-stopping  /etc/bgpfc/stopping;
+}
+```
+
+- **Converged** means that each neighbor we connect to has sent its routes,
+  that no route selection is deferred (RFC 4724 §4.1), that there is
+  validation data where `startup hold` waits for it, and that the kernel has
+  the routes. A neighbor has sent its routes once its End-of-RIB is in for
+  every family, or, if it did not advertise Graceful Restart and so promised
+  none, once it has sent nothing for 10 seconds. One that is `passive`, or in a
+  `dynamic-neighbors` range, is not waited for, and none for longer than
+  `startup-wait`. It happens once a start; `bgpfcctl show convergence` and the
+  log line `bgp converged` say how long it took and who was waited for in vain.
+- **`on-converged`** is run then. **`on-stopping`** is run at `SIGTERM`, before
+  anything is taken down; `stop-wait` after it has ended the sessions close
+  and the routes go. OSPF may take 5 seconds to tell of a change after the
+  one before (RFC 2328, `MinLSInterval`), so do not go far below the
+  default. `drain` then marks the routes of the external sessions for a
+  graceful shutdown (RFC 8326) for so long before the end. A second `SIGTERM`
+  ends bgpfcd at once.
+- A program gets no arguments; `BGPFC_EVENT` is `converged` or `stopping`,
+  and `BGPFC_SECONDS` how long convergence took. It has no capability, an
+  otherwise empty environment, and 30 seconds before it is killed; its
+  standard error goes where the log does. It runs as the user bgpfcd runs as,
+  so bgpfcd refuses to start with one as root without `--user`. That user has
+  to be allowed to talk to the IGP daemon: in group `frrvty` for FRR, or
+  `bird` for BIRD.
+- **systemd** is told that bgpfcd is ready when it runs, or with `ready
+  converged` once it has converged, for units ordered after it
+  (`Type=notify`, `contrib/bgpfcd.service`).
+- A reload changes all of it, but `startup-wait`, which counts at a start.
+
+For FRR, `/etc/bgpfc/converged` and `/etc/bgpfc/stopping` are
+
+```sh
+#!/bin/sh
+exec vtysh -c 'configure terminal' -c 'router ospf' \
+    -c 'no max-metric router-lsa administrative'      # stopping: without `no`
+```
+
+and with IS-IS `-c 'router isis NAME' -c 'no set-overload-bit'`. FRR keeps the
+setting while bgpfcd is away, so that a machine that boots needs it in
+`frr.conf` too (or `max-metric router-lsa on-startup 300`, if bgpfcd may fail
+to come up). For BIRD, keep a second file that differs in `stub router yes;` in
+the `ospf` protocol, and have the programs run `birdc configure
+'"/etc/bird/bird.conf"'` and `birdc configure '"/etc/bird/stopping.conf"'`.
 
 **MRT files.** The `mrt` block has bgpfcd write what it receives to files
 in the format of RFC 6396 (and RFC 8050, for routes with Path

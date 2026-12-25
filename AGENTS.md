@@ -231,11 +231,18 @@ runtime and no hand-rolled epoll.
   station takes them, the changes at once. A queue is bounded by octets and
   the RIB thread never waits for one: a full queue ends the station's
   session, never a BGP session, and the next one tells everything anew.
+- **Convergence** (`convergence.rs`, `lifecycle.rs`): the RIB thread follows
+  when the neighbors have sent their routes and the FIB thread has installed
+  them, and tells the coordinator once a start, which tells systemd and runs
+  the operator's programs, each on a thread of its own that waits for it. A
+  stop with such a program or a drain goes through stages in the
+  coordinator's loop, which goes on serving meanwhile.
 - **Signals**: std has no signal API, so `bgpfc-sys` installs a minimal
   `SIGTERM`/`SIGHUP`/`SIGINT` handler that only writes to a self-pipe or sets
   an `AtomicBool`. Everything else happens on normal threads. The self-pipe
   is created close-on-exec (`pipe2(O_CLOEXEC)`), so no child inherits it.
-  Only the sidecar reaps its own child: nothing else in bgpfcd may ignore
+  The sidecar and the hooks each wait for their own child: nothing in
+  bgpfcd may ignore
   `SIGCHLD`, call `waitpid(-1)` or run a reaper thread, or the sidecar loses
   its child (`bgpfc-sidecar`, `Sidecar`, "Threads").
 - **Backpressure**: use bounded `mpsc::sync_channel` between peer threads and

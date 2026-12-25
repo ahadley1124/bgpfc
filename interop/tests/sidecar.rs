@@ -1316,9 +1316,8 @@ fn a_sidecar_a_reload_could_not_start_raises_an_alarm_until_one_does() {
     );
     let status = s.ctl(&["show", "status"]).0;
     assert!(
-        status.contains(
-            "rpki sidecar, validation off\nalarm rpki sidecar not running: validation is off\n"
-        ),
+        status.contains("rpki sidecar, validation off\n")
+            && status.contains("\nalarm rpki sidecar not running: validation is off\n"),
         "{status}"
     );
     let body = s.http("/v1/status");

@@ -38,7 +38,7 @@ fn ospf(costs: &[(&str, u32)], install: bool) -> String {
         ""
     };
     format!(
-        "protocol ospf v2 {{ ipv4 {{ import all; export where source = RTS_STATIC; }};
+        "protocol ospf v2 {{ ipv4 {{ import all; export where source = RTS_STATIC && net != {DST}; }};
             area 0 {{ {interfaces} interface \"lo\" {{ stub; }}; }}; }}
          {kernel}"
     )
@@ -70,7 +70,7 @@ fn exit(lab: &Lab, ns: &str, local: Ipv4Addr, neighbor: Ipv4Addr, next_hop: &str
         protocol: "direct;".to_owned(),
         export,
     };
-    Bird::start_with(lab, ns, &opts, &ospf(&[("v*", 10)], false))
+    Bird::start_with(lab, ns, &opts, &ospf(&[("v*", 10), ("w*", 100)], false))
 }
 
 /// The IGP daemon beside bgpfcd in A: no BGP but the session, with nobody,
@@ -249,4 +249,185 @@ fn igp_routes_and_a_network_of_our_own_are_announced() {
     fs::write(&conf, text.replace(route, "")).unwrap();
     let _ = b.birdc(&lab, &["configure"]);
     settled(&["10.80.2.0/24", "192.0.2.0/24"]);
+}
+
+/// RFC 6987 and RFC 3277: B reaches C through A, which is nearer than the
+/// link between them. While bgpfcd in A is stopped and started, A knows no
+/// way to [`DST`]. With the hooks of `convergence` OSPF keeps the traffic
+/// off A for as long, and nothing is lost; without them it is.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn a_restart_loses_nothing_with_the_hooks() {
+    let lost = [false, true].map(restart_under_traffic);
+    assert!(lost[0] > 0, "the lab shows nothing: {lost:?}");
+    assert_eq!(lost[1], 0, "{lost:?}");
+}
+
+/// A link between B and C beside those to A, in `w` interfaces; and
+/// [`DST`] in C.
+fn detour(lab: &Lab, ns_c: &str) {
+    let ip = |ns: &str, args: &[&str]| {
+        assert!(
+            lab.exec(ns, "ip")
+                .args(args)
+                .status()
+                .expect("ip")
+                .success()
+        );
+    };
+    let ran = |ns: &str, args: &[&str]| lab.exec(ns, "sysctl").args(args).status().expect("sysctl");
+    assert!(ran(&lab.a, &["-qw", "net.ipv4.ip_forward=1"]).success());
+    // The long way round.
+    let (vb, vc) = (
+        format!("w{}", &lab.b_link()[1..]),
+        format!("w{}", &lab.a2_link()[1..]),
+    );
+    ip(
+        &lab.b,
+        &[
+            "link", "add", &vb, "type", "veth", "peer", "name", &vc, "netns", ns_c,
+        ],
+    );
+    for (ns, dev, addr) in [
+        (&lab.b[..], &vb, "10.97.0.2/24"),
+        (ns_c, &vc, "10.97.0.3/24"),
+    ] {
+        ip(ns, &["addr", "add", addr, "dev", dev]);
+        ip(ns, &["link", "set", dev, "up"]);
+    }
+    // C answers for it with no address that OSPF would tell of.
+    ip(ns_c, &["route", "add", "local", DST, "dev", "lo"]);
+    // Answers take the link that stays.
+    let to_b = format!("{}/32", lab.b_addr);
+    ip(ns_c, &["route", "add", &to_b, "via", "10.97.0.2"]);
+}
+
+/// B, which sends to [`DST`], has the route from elsewhere, with C's
+/// loopback as its next hop.
+fn feeder(lab: &Lab) -> Bird {
+    let nobody = |local: Ipv4Addr| BirdOpts {
+        local_as: 64_999,
+        local,
+        local_port: 1790,
+        neighbor: Ipv4Addr::from(u32::from(local) + 200),
+        neighbor_port: 1790,
+        remote_as: 64_998,
+        hold_time: 30,
+        passive: true,
+        statics: Vec::new(),
+        channel: String::new(),
+        protocol: String::new(),
+        export: String::new(),
+    };
+    let extra = ospf(&[("v*", 10), ("w*", 100)], true)
+        .replace("RTS_OSPF_EXT2]", "RTS_OSPF_EXT2, RTS_STATIC]")
+        .replace("krt_metric = ospf_metric1;", "krt_metric = 32;");
+    let extra = format!(
+        "{extra} protocol static {{ ipv4 {{ import all; }};
+            route {DST} recursive {}; }}",
+        EXITS[1]
+    );
+    Bird::start_with(lab, &lab.b, &nobody(lab.b_addr), &extra)
+}
+
+/// The programs that move the traffic, for a bgpfcd that is `nobody`, and
+/// the block that names them.
+fn programs(lab: &Lab, igp: &Bird) -> String {
+    let conf = lab.dir.join(format!("bird-{}.conf", lab.a));
+    let text = fs::read_to_string(&conf).unwrap();
+    let away = lab.dir.join("away.conf");
+    fs::write(
+        &away,
+        text.replace("protocol ospf v2 {", "protocol ospf v2 { stub router yes;"),
+    )
+    .unwrap();
+    let ctl = igp.socket().to_path_buf();
+    assert!(wait_for(WAIT, || ctl.exists()), "no socket");
+    for (event, file) in [("converged", &conf), ("stopping", &away)] {
+        let script = lab.dir.join(event);
+        let body = format!(
+            "#!/bin/sh\n[ \"$BGPFC_EVENT\" = {event} ] || exit 1\n\
+                 exec birdc -s {} configure '\"{}\"'\n",
+            ctl.display(),
+            file.display()
+        );
+        fs::write(&script, body).unwrap();
+        for path in [&script, &ctl, file] {
+            let all = std::os::unix::fs::PermissionsExt::from_mode(0o777);
+            fs::set_permissions(path, all).unwrap();
+        }
+    }
+    format!(
+        "convergence {{ on-converged {0}/converged; on-stopping {0}/stopping; }}",
+        lab.dir.display()
+    )
+}
+
+/// Restart bgpfcd in A while B sends to [`DST`]; how many attempts failed.
+fn restart_under_traffic(hooks: bool) -> usize {
+    let mut lab = Lab::new(if hooks { "ch" } else { "cn" }, 23 + u8::from(hooks));
+    let ns_c = lab.add_c();
+    detour(&lab, &ns_c);
+    let _c = exit(&lab, &ns_c, lab.c_addr, lab.a2_addr, EXITS[1]);
+    let b = feeder(&lab);
+    let igp = igp_daemon(&lab, &[(&lab.a_link(), 10), (&lab.a2_link(), 10)]);
+
+    let block = if hooks {
+        programs(&lab, &igp)
+    } else {
+        String::new()
+    };
+    let opts = BgpfcdOpts {
+        local_as: AS,
+        router_id: lab.a_addr,
+        listen: vec![lab.a2_addr.into()],
+        neighbors: vec![NeighborOpts::new(lab.c_addr, AS)],
+        extra: format!("fib {{ mode install; }} {block}\n"),
+        args: ["--user", "nobody"].map(str::to_owned).to_vec(),
+        from_host: false,
+    };
+    let mut bgpfcd = start_bgpfcd(&lab, &lab.a.clone(), &opts);
+    let route = |ns: &str| {
+        let out = lab
+            .exec(ns, "ip")
+            .args(["route", "get", "203.0.113.1"])
+            .output();
+        String::from_utf8_lossy(&out.expect("ip").stdout).into_owned()
+    };
+    let through_a = || route(&lab.b).contains(&lab.a_addr.to_string());
+    let ready = || route(&lab.a).contains(&lab.c_addr.to_string()) && through_a();
+    assert!(
+        wait_for(WAIT, ready),
+        "{}\n{}\n{}",
+        route(&lab.a),
+        b.birdc(&lab, &["show", "route"]),
+        bgpfcd.log_text()
+    );
+    // A refused connection has been there and back.
+    let count = lab.dir.join("lost");
+    let probe = format!(
+        "while :; do if timeout 0.5 bash -c 'exec 3<>/dev/tcp/203.0.113.1/9' 2>&1 \
+         | grep -q refused; then echo ok; else echo lost; fi; sleep 0.02; done >{}",
+        count.display()
+    );
+    let mut traffic = lab
+        .exec(&lab.b, "bash")
+        .args(["-c", &probe])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(bgpfcd.terminate(WAIT), "{}", bgpfcd.log_text());
+    std::thread::sleep(Duration::from_secs(2));
+    let away = !through_a();
+    let again = start_bgpfcd(&lab, &lab.a.clone(), &opts);
+    let converged = || again.log_text().contains("msg=\"bgp converged\"");
+    let back = wait_for(WAIT, || converged() && ready());
+    std::thread::sleep(Duration::from_secs(2));
+    let _ = traffic.kill();
+    let _ = traffic.wait();
+    assert_eq!(away, hooks, "{}", igp.birdc(&lab, &["show", "ospf"]));
+    assert!(back, "{}", again.log_text());
+    let said = fs::read_to_string(&count).unwrap();
+    assert!(said.matches("ok").count() > 20, "{said}");
+    said.matches("lost").count()
 }

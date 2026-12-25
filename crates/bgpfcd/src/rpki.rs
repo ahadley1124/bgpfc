@@ -2313,6 +2313,9 @@ mod tests {
             fib_tx,
             rpki,
             restart: Arc::default(),
+            systemd: crate::lifecycle::Systemd::default(),
+            inbox: sync_channel(1).0,
+            stopping: None,
         };
         coordinator.shutdown();
         fib.join().unwrap();

@@ -68,6 +68,7 @@ use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::PeerKind;
 
 use crate::bmp::Feed;
+use crate::convergence::Tracker;
 use crate::coordinator::PeerTable;
 use crate::messages::{
     AdjRibsInRoute, FibMsg, Intervals, NeighborSettings, NextHopsReport, PAGE, PeerInput, Recorded,
@@ -116,15 +117,18 @@ fn run(
         selected: Vec::new(),
     };
     let mut transitions = Transitions::default();
+    let mut start: Option<Box<Tracker>> = None;
     #[cfg(feature = "profiling")]
     let mut loads = crate::profiling::Loads::from_env();
     loop {
+        let due = (start.as_ref()).and_then(|s| s.next_deadline(Instant::now()));
+        let due = rib.next_deadline().into_iter().chain(due).min();
         #[cfg(not(feature = "profiling"))]
-        let Ok(msg) = next(rx, rib.next_deadline()) else {
+        let Ok(msg) = next(rx, due) else {
             return;
         };
         #[cfg(feature = "profiling")]
-        let Ok(msg) = loads.recv(rx, &rib, rib.next_deadline()) else {
+        let Ok(msg) = loads.recv(rx, &rib, due) else {
             return;
         };
         let now = Instant::now();
@@ -132,10 +136,17 @@ fn run(
         let seen = msg.as_ref().map(|m| loads.before(m));
         if let Some(msg) = msg {
             feed.before(&rib, &msg);
-            if let RibMsg::Bmp(request) = msg {
-                feed.request(&mut rib, request);
-            } else {
-                handle(
+            if let Some(start) = &mut start {
+                start.before(&msg, now);
+            }
+            match msg {
+                RibMsg::Bmp(request) => feed.request(&mut rib, request),
+                RibMsg::Converge(tracker) => start = Some(tracker),
+                RibMsg::Query(RibQuery::Convergence, reply) => {
+                    let report = start.as_ref().map(|s| s.report(now));
+                    let _ = reply.send(RibReply::Convergence(report));
+                }
+                msg => handle(
                     &mut rib,
                     &mut settings,
                     &mut transitions,
@@ -143,7 +154,7 @@ fn run(
                     now,
                     fib,
                     &mut feed.tee(&mut out),
-                );
+                ),
             }
         }
         // RFC 4271 §9.2.1.1: release what is due. After a message too, so
@@ -152,6 +163,9 @@ fn run(
         out.flush();
         feed.after(&mut rib);
         selection_done(&rib, &mut out, restart);
+        if let Some(start) = &mut start {
+            start.after(&rib, fib, now);
+        }
         #[cfg(feature = "profiling")]
         if let Some(seen) = seen {
             loads.after(seen, &rib);
@@ -238,7 +252,7 @@ fn handle(
             peer_down(rib, peer, retain.as_ref(), now, out);
         }
         // `run` hands these to the feed.
-        RibMsg::Bmp(_) => {}
+        RibMsg::Bmp(_) | RibMsg::Converge(_) | RibMsg::SetAwaited(_) => {}
         RibMsg::Query(q, reply) => {
             let _ = reply.send(answer(rib, transitions, &q));
         }
@@ -1577,6 +1591,8 @@ fn route_report(prefix: Prefix, r: &bgpfc_rib::RouteRef<'_>, best: bool) -> Rout
 
 fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
     match q {
+        // The loop answers it.
+        RibQuery::Convergence => RibReply::Convergence(None),
         RibQuery::Transitions => RibReply::Transitions(transitions.report()),
         RibQuery::NextHops => RibReply::NextHops(NextHopsReport {
             next_hops: rib.next_hops(),

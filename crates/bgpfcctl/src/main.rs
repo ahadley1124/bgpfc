@@ -25,6 +25,7 @@ commands:
   show fib
   show nexthops
   show status
+  show convergence
   show rpki
   show rpki transitions
   show rpki validate PREFIX ASN

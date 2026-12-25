@@ -24,6 +24,7 @@
 mod auth;
 mod bfd;
 mod bmp;
+mod convergence;
 mod dynamic;
 mod limits;
 mod local;
@@ -371,6 +372,7 @@ impl Lowerer {
         let mut fib = Once::new("fib");
         let mut control = Once::new("control");
         let mut rpki = Once::new("rpki");
+        let mut convergence = Once::new("convergence");
         let mut mrt = Once::new("mrt");
         let mut bmp_stations = Vec::new();
         let mut netns = Once::new("netns");
@@ -400,6 +402,7 @@ impl Lowerer {
                 "fib" => fib.read(self, s, Self::fib),
                 "control" => control.read(self, s, Self::control),
                 "rpki" => rpki.read(self, s, Self::rpki),
+                "convergence" => convergence.read(self, s, Self::convergence),
                 "mrt" => mrt.read(self, s, Self::mrt),
                 "bmp-station" => self.bmp_station(s, &mut bmp_stations),
                 "netns" => netns.read(self, s, Self::netns),
@@ -446,6 +449,7 @@ impl Lowerer {
             fib: fib.value.unwrap_or_default(),
             control: control.value.unwrap_or_default(),
             rpki: rpki.value.unwrap_or_else(Rpki::implicit),
+            convergence: convergence.value.unwrap_or_default(),
             mrt: mrt.value.unwrap_or_default(),
             bmp_stations,
             netns: netns.value,

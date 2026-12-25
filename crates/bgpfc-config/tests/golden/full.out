@@ -95,6 +95,14 @@ Config {
             count: 4,
         },
     },
+    convergence: Convergence {
+        startup_wait: 180,
+        on_converged: None,
+        ready_when_converged: false,
+        on_stopping: None,
+        stop_wait: 10,
+        drain: 0,
+    },
     mrt: Mrt {
         table: None,
         updates: None,

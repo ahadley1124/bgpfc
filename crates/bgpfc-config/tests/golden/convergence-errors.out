@@ -1,0 +1,18 @@
+convergence-errors.conf:3:1: `stop-wait` needs an `on-stopping`
+  convergence {
+  ^
+convergence-errors.conf:4:18: `3601` is not a number of seconds (0-3600)
+      startup-wait 3601;
+                   ^
+convergence-errors.conf:5:18: `on-converged` needs an absolute path
+      on-converged converged;
+                   ^
+convergence-errors.conf:6:11: `yes` is not `started` or `converged`
+      ready yes;
+            ^
+convergence-errors.conf:8:5: `drain` takes one argument, found 0
+      drain;
+      ^
+convergence-errors.conf:9:5: unknown statement `hook` in `convergence`
+      hook /x;
+      ^

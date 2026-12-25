@@ -13,7 +13,9 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+# bgpfcd says when it runs, or, with `convergence { ready converged; }`, when
+# BGP has converged; and how much time either end needs beyond the limits here.
+Type=notify
 User=bgpfc
 Group=bgpfc
 ExecStartPre=/usr/local/bin/bgpfcd -c /etc/bgpfc/bgpfc.conf --check
