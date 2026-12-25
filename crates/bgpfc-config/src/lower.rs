@@ -1170,19 +1170,24 @@ impl Lowerer {
         Some(d)
     }
 
-    fn neighbor(&mut self, s: &Statement, templates: &[Template<'_>]) -> Option<Neighbor> {
-        let block = self.block(s, 1)?;
-        let word = &s.args[0];
-        let Some(addr) = scope::parse(&word.value) else {
-            let hint = if word.value.contains('%') {
+    /// The address of a neighbor, a link-local one with its interface.
+    fn address(&mut self, a: &Arg) -> Option<IpAddr> {
+        let addr = scope::parse(&a.value);
+        if addr.is_none() {
+            let hint = if a.value.contains('%') {
                 " with an interface, such as `fe80::1%eth0`"
             } else {
                 ""
             };
-            let text = format!("`{}` is not an IP address{hint}", word.value);
-            self.err(word.pos, text);
-            return None;
-        };
+            let text = format!("`{}` is not an IP address{hint}", a.value);
+            self.err(a.pos, text);
+        }
+        addr
+    }
+
+    fn neighbor(&mut self, s: &Statement, templates: &[Template<'_>]) -> Option<Neighbor> {
+        let block = self.block(s, 1)?;
+        let addr = self.address(&s.args[0])?;
         self.neighbor_block(s.pos, block, templates, "`neighbor`", (addr, None))
     }
 

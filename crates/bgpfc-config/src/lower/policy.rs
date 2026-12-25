@@ -274,7 +274,7 @@ impl Lowerer {
             }
             "neighbor" => {
                 let a = one(self)?;
-                self.parse(a, "an IP address").map(Match::Neighbor)
+                self.address(a).map(Match::Neighbor)
             }
             "attribute" => {
                 let a = one(self)?;

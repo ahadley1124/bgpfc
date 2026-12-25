@@ -39,7 +39,8 @@ arguments is an error.
 config       = { global | prefix-list | policy | tcp-ao | template | neighbor
                  | dynamic-neighbors } ;
 
-global       = "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
+global       = "include" argument ";"            (* repeatable; see "Files" *)
+             | "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
              | "local-as" asn ";"                (* required; never 0 *)
              | "cluster-id" ipv4 ";"             (* default the router-id; not 0.0.0.0 *)
              | "client-to-client-reflection" yes-no ";"   (* default yes *)
@@ -2557,6 +2558,13 @@ looked up from inside the namespace with the host's `/etc/resolv.conf`
 and `/etc/hosts`, and a resolver on the host's loopback, such as
 systemd-resolved's `127.0.0.53`, cannot be reached from there. Give the
 caches by address, or use a resolver the namespace reaches.
+
+**Files.** `include FILE;`, outside every block, stands for the statements of
+another file. A relative name starts at the directory of the file that has the
+statement. A file may include others, eight deep, but not itself. An error in an
+included file names it, and a warning says where it is in it after the line of
+the `include`. A reload reads all of them again, as the user that bgpfcd runs as
+then.
 
 **Validation.** After parsing, these checks run and every failure is
 reported with the position of the item at fault: every `prefix-list` and
