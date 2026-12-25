@@ -171,7 +171,9 @@ impl Mirror {
                 flags,
                 gone,
             } => self.own((*dst, *metric), *flags, *gone),
-            Event::Link(_) | Event::LinkGone(_) | Event::AddressGone(_) => Ok(None),
+            Event::Link(_) | Event::LinkGone(_) | Event::Address(_) | Event::AddressGone(_) => {
+                Ok(None)
+            }
         }
     }
 

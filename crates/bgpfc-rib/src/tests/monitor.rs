@@ -343,6 +343,7 @@ fn act(rib: &mut Rib, op: &Op, peers: &[PeerInfo], t: Instant, mirror: &mut Mirr
                 },
             };
             let table = KernelUpdate::Table {
+                addresses: Vec::new(),
                 routes: Vec::from_iter(there.then_some(connected)),
                 links: Vec::new(),
             };

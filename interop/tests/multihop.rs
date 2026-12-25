@@ -727,3 +727,107 @@ fn ttl_security_takes_only_neighbors_near_enough() {
         "{log}"
     );
 }
+
+/// RFC 4271 §6.3, `NEXT_HOP`: of the routes BIRD in B sends bgpfcd in A, a
+/// hop away, the ones whose next hop is another address of A (a) or is
+/// behind a router (b) wait, and are used once the address is gone and once
+/// the network is one of A's. `next-hop-check no` lets go of b) alone.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn next_hops_a_hop_away() {
+    let lab = Lab::new("nh", 17);
+    let ip = |args: &str| {
+        let args: Vec<&str> = args.split_whitespace().collect();
+        let out = lab.exec(&lab.a, "ip").args(&args).output().expect("ip");
+        assert!(out.status.success(), "ip {args:?}: {out:?}");
+    };
+    let ours = lab.add_a_addr(77);
+    ip(&format!("route add 192.0.2.0/24 via {}", lab.b_addr));
+    // Its own, a third party's on the link, one behind B, and A's own.
+    let third = std::net::Ipv4Addr::from(u32::from(lab.b_addr) + 40);
+    let export = format!(
+        "filter {{ \
+         if net = 10.70.1.0/24 then bgp_next_hop = {}; \
+         if net = 10.70.2.0/24 then bgp_next_hop = {third}; \
+         if net = 10.70.3.0/24 then bgp_next_hop = 192.0.2.1; \
+         if net = 10.70.4.0/24 then bgp_next_hop = {ours}; \
+         accept; }}",
+        lab.b_addr
+    );
+    let bird = Bird::start(
+        &lab,
+        &lab.b.clone(),
+        &BirdOpts {
+            local_as: BIRD_A_AS,
+            local: lab.b_addr,
+            local_port: 179,
+            neighbor: lab.a_addr,
+            neighbor_port: 179,
+            remote_as: BGPFC_AS,
+            hold_time: 30,
+            passive: true,
+            statics: (1..=4).map(|n| format!("10.70.{n}.0/24")).collect(),
+            channel: String::new(),
+            // Soon ready again after the reset of the reload.
+            protocol: "error wait time 1, 2;".to_owned(),
+            export,
+        },
+    );
+    let socket = lab.dir.join("ctl.sock");
+    let opts = |extra: &str| {
+        let mut to_b = NeighborOpts::new(lab.b_addr, BIRD_A_AS);
+        to_b.extra = format!("connect-retry-time 5; {extra}");
+        let mut opts = BgpfcdOpts::single(BGPFC_AS, lab.a_addr, to_b);
+        opts.extra = format!("control {{ socket {}; }}\n", socket.display());
+        opts
+    };
+    let bgpfcd = start_bgpfcd(&lab, &lab.a.clone(), &opts(""));
+    // Which routes are in use, and what is said of the others.
+    let used = || -> Vec<u32> {
+        let (routes, _) = interop::bgpfcctl(&socket, &["show", "routes", "ipv4"]);
+        (1..=4)
+            .filter(|n| routes.contains(&format!("10.70.{n}.0/24")))
+            .collect()
+    };
+    let settled = |want: &[u32]| {
+        let ok = wait_for(ESTABLISH, || used() == want);
+        assert!(
+            ok,
+            "{:?}, not {want:?}\n{}\n{}",
+            used(),
+            bird.birdc(&lab, &["show", "route", "all"]),
+            bgpfcd.log_text()
+        );
+    };
+    settled(&[1, 2]);
+    let of = |net: &str| interop::bgpfcctl(&socket, &["show", "routes", net]).0;
+    let behind = of("10.70.3.0/24");
+    assert!(
+        behind.contains("next hop not on a shared network"),
+        "{behind}"
+    );
+    let own = of("10.70.4.0/24");
+    assert!(own.contains("next hop unresolvable"), "{own}");
+    let (hops, _) = interop::bgpfcctl(&socket, &["show", "nexthops"]);
+    let state = |addr: String| {
+        (hops.lines().find(|l| l.starts_with(&format!("{addr} "))))
+            .and_then(|l| l.split_whitespace().nth(1))
+    };
+    assert_eq!(state(ours.to_string()), Some("ours"), "{hops}");
+    assert_eq!(state("192.0.2.1".to_owned()), Some("resolved"), "{hops}");
+    let line = "rib: route held, its next hop is not on a network of ours";
+    assert_eq!(bgpfcd.log_text().matches(line).count(), 1);
+    // The address goes, and 192.0.2.0/25 is on the link.
+    ip(&format!("addr del {ours}/24 dev {}", lab.a_link()));
+    settled(&[1, 2, 4]);
+    ip(&format!("route add 192.0.2.0/25 dev {}", lab.a_link()));
+    settled(&[1, 2, 3, 4]);
+    ip("route del 192.0.2.0/25");
+    settled(&[1, 2, 4]);
+    // The address back, and the check off.
+    let _ = lab.add_a_addr(77);
+    settled(&[1, 2]);
+    let _ = bgpfcd_config(&lab, &lab.a, &opts("next-hop-check no;"));
+    bgpfcd.reload();
+    settled(&[1, 2, 3]);
+}

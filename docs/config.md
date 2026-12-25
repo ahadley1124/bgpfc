@@ -203,6 +203,7 @@ neighbor-item
              | "local-as" asn [ "no-prepend" ] [ "replace-as" ] ";"
                                                      (* another AS of ours that the neighbor knows;
                                                         default the global one; see "Local AS" *)
+             | "next-hop-check" yes-no ";"           (* default yes; external neighbors a hop away *)
              | "maximum-prefix" family u32 { limit-option } ";"
                                                      (* once per family, options once each; default none;
                                                         see "Prefix limits" *)
@@ -1989,6 +1990,23 @@ the kernel's notifications (`docs/control.md`, "Next hops"):
 - Only the main table counts, whatever `fib { table }` says: policy
   routing rules and VRFs are not looked at. A route of another program
   with bgpfcd's protocol number is taken for bgpfcd's own.
+
+Two more next hops are not used (RFC 4271 §6.3), whatever they resolve to:
+
+- An address of this host, on any interface: `show nexthops` has `ours` for
+  it. `set next-hop self` in an import policy makes one, so it belongs in
+  export policies. A route whose next hop is our address on its own session
+  is not even kept, and logged.
+- From an external neighbor a hop away, without `multihop` and with no
+  `ttl-security` above 1, one that is neither the neighbor's address nor on
+  a network of ours, so that it resolves only through a gateway. A third
+  party's address on the shared network of an exchange is fine. `show
+  routes` says `next hop not on a shared network`, and the first such route
+  of a session is logged. `next-hop-check no;` turns this off for a neighbor
+  that sends such next hops on purpose; a change of it resets the session.
+
+They are held like one that does not resolve, below, and come back when the
+address or the network does.
 
 A route whose next hop does not resolve stays in the Adj-RIB-In, counted
 as received and held, but is no candidate, so it is neither installed nor

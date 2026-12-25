@@ -185,11 +185,16 @@ pub enum Held {
     /// and is a candidate again, with no UPDATE, once the next hop
     /// resolves.
     NextHop,
+    /// As `NextHop`, but the next hop does resolve, through a gateway: the
+    /// peer is an external one a hop away, and its routes may have no next
+    /// hop but itself and what is on a network of ours (RFC 4271 §6.3 b),
+    /// [`SessionOptions::on_link_next_hops`]).
+    OffLink,
 }
 
 impl Held {
     /// The name used in logs and control output: `policy`,
-    /// `enforcement`, `startup`, `aspa` or `next-hop`.
+    /// `enforcement`, `startup`, `aspa`, `next-hop` or `off-link`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -198,6 +203,7 @@ impl Held {
             Held::Startup => "startup",
             Held::Aspa => "aspa",
             Held::NextHop => "next-hop",
+            Held::OffLink => "off-link",
         }
     }
 }
@@ -353,6 +359,20 @@ pub enum Output {
         next_hop: NextHop,
         /// The routes.
         prefixes: Vec<Prefix>,
+    },
+    /// The first route of a session that is held because its next hop is
+    /// neither the neighbor nor on a network of ours ([`Held::OffLink`]):
+    /// "the error SHOULD be logged" (RFC 4271 §6.3), which the caller does.
+    /// The others are counted ([`InputCounters::off_link`]).
+    OffLinkNextHop {
+        /// The neighbor.
+        peer: IpAddr,
+        /// The family of the route.
+        family: AddressFamily,
+        /// The route.
+        prefix: Prefix,
+        /// Its next hop.
+        next_hop: IpAddr,
     },
     /// Routes ignored because they are route leaks by RFC 9234 §5: they
     /// came with the Only to Customer attribute from a customer or an
@@ -638,6 +658,9 @@ pub struct InputCounters {
     /// Sets of routes with our BGP Identifier as `ORIGINATOR_ID` (RFC 4456
     /// §8).
     pub originator_loops: u64,
+    /// Announcements of a route with a next hop that is not on a network of
+    /// ours, from a neighbor that is ([`Held::OffLink`]).
+    pub off_link: u64,
 }
 
 impl InputCounters {
@@ -648,6 +671,7 @@ impl InputCounters {
         self.cluster_loops += more.cluster_loops;
         self.as_loops += more.as_loops;
         self.originator_loops += more.originator_loops;
+        self.off_link += more.off_link;
     }
 }
 
@@ -844,6 +868,8 @@ struct Scratch {
     touched: Option<Vec<monitor::Touched>>,
     /// What becomes of the UPDATE.
     input: InputCounters,
+    /// The first route of the input held as [`Held::OffLink`].
+    off_link: Option<(AddressFamily, Prefix, IpAddr)>,
 }
 
 impl Scratch {
@@ -897,6 +923,10 @@ impl Scratch {
             let n = state.adj_in_held.or_default(family);
             *n = n.saturating_add_signed(*d);
             *d = 0;
+        }
+        if state.input.off_link > 0 {
+            // Reported before.
+            self.off_link = None;
         }
         state.input.add(&std::mem::take(&mut self.input));
     }
@@ -1545,6 +1575,14 @@ impl Rib {
             for o in scratch.ignored.drain(..) {
                 out.put(o);
             }
+            if let Some((family, prefix, next_hop)) = scratch.off_link.take() {
+                out.put(Output::OffLinkNextHop {
+                    peer: addr,
+                    family,
+                    prefix,
+                    next_hop,
+                });
+            }
             if update.message.path_ids.is_some() || !scratch.discarded.is_empty() {
                 // RFC 7911 §3: several paths of one prefix may be in one
                 // UPDATE, and so a destination may change more than twice; as
@@ -2122,9 +2160,19 @@ impl Rib {
                         Some(k) => uses.1.insert(k),
                         None => uses.2.insert(prefix),
                     };
-                    let resolved = self.s.nexthops.resolution(key).is_resolved();
+                    let info = &self.s.peer(r.peer).info;
+                    let hop = self.s.nexthops.resolution(key).hop();
+                    let resolved = hop.is_some();
+                    let on_link = !info.options.on_link_next_hops
+                        || hop.is_some_and(|h| h.gateway == key)
+                        || key == info.addr;
                     match r.held {
-                        None => assert!(resolved, "{prefix}: candidate through {key}"),
+                        None => {
+                            assert!(resolved && on_link, "{prefix}: candidate through {key}");
+                        }
+                        Some(Held::OffLink) => {
+                            assert!(resolved && !on_link, "{prefix}: held for {key}");
+                        }
                         Some(Held::NextHop) => assert!(!resolved, "{prefix}: held for {key}"),
                         Some(_) => {}
                     }
@@ -3104,6 +3152,12 @@ fn receive(
         (rov, part.aspa),
     );
     if let Some(route) = judged.into_route(part.attrs, part.peer, Verdicts::new(rov, part.aspa)) {
+        if route.held == Some(Held::OffLink) {
+            scratch.input.off_link += 1;
+            scratch
+                .off_link
+                .get_or_insert((family, prefix, route.next_hop()));
+        }
         let table = tables.or_default(family);
         let route = (route, path);
         announce(decide, nexthops, table, family, prefix, route, scratch);
@@ -3473,10 +3527,11 @@ enum Judged {
     /// Held in the Adj-RIB-In, and no candidate, for why `by` says;
     /// used with the validation state policy set, if it set one.
     Held { by: Held, rov_set: Option<RovState> },
-    /// Admitted as for `Accepted`, but held for its next hop, which does
-    /// not resolve ([`Held::NextHop`]): it keeps these attributes, so that
-    /// it is a candidate as it is once the next hop resolves.
+    /// Admitted as for `Accepted`, but held for its next hop, `by`
+    /// [`Held::NextHop`] or [`Held::OffLink`]: it keeps these attributes, so
+    /// that it is a candidate as it is once the next hop will do.
     Unresolved {
+        by: Held,
         attrs: Arc<PathAttrs>,
         rov_set: Option<RovState>,
     },
@@ -3497,7 +3552,7 @@ impl Judged {
         let (attrs, rov_set, held) = match self {
             Judged::Accepted { attrs, rov_set } => (attrs, rov_set, None),
             Judged::Held { by, rov_set } => (Arc::clone(received), rov_set, Some(by)),
-            Judged::Unresolved { attrs, rov_set } => (attrs, rov_set, Some(Held::NextHop)),
+            Judged::Unresolved { attrs, rov_set, by } => (attrs, rov_set, Some(by)),
             Judged::Dropped => return None,
         };
         let received = (!Arc::ptr_eq(&attrs, received)).then(|| Arc::clone(received));
@@ -3629,10 +3684,9 @@ fn judge(
     };
     let used = rov_set.unwrap_or(rov);
     let Some(by) = acting.holds(used, aspa) else {
-        return if nexthops.resolved(attrs.next_hop_addr()) {
-            Judged::Accepted { attrs, rov_set }
-        } else {
-            Judged::Unresolved { attrs, rov_set }
+        return match nexthops.holds(attrs.next_hop_addr(), info) {
+            None => Judged::Accepted { attrs, rov_set },
+            Some(by) => Judged::Unresolved { by, attrs, rov_set },
         };
     };
     // Held as received, like any held route: the set policy made of it

@@ -1398,6 +1398,10 @@ pub struct Neighbor {
     /// `local-as`: another AS of ours that the neighbor knows (RFC 7705).
     /// `None` by default: it knows the global one.
     pub local_as: Option<LocalAs>,
+    /// `next-hop-check yes`, the default: an external neighbor a hop away
+    /// sends no next hop but itself and what is on a network of ours (RFC
+    /// 4271 §6.3 b)).
+    pub next_hop_check: NextHopCheck,
 }
 
 /// `local-as ASN [no-prepend] [replace-as]` of a neighbor (RFC 7705).
@@ -1413,6 +1417,26 @@ pub struct LocalAs {
     pub replace: bool,
 }
 
+/// `next-hop-check yes-no` of a neighbor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NextHopCheck {
+    /// Any next hop that resolves.
+    Off,
+    /// RFC 4271 §6.3 b) holds, where it applies.
+    #[default]
+    On,
+}
+
+impl From<bool> for NextHopCheck {
+    fn from(on: bool) -> NextHopCheck {
+        if on {
+            NextHopCheck::On
+        } else {
+            NextHopCheck::Off
+        }
+    }
+}
+
 /// `route-reflector-client yes-no` of a neighbor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Client {
@@ -1421,6 +1445,12 @@ pub enum Client {
     No,
     /// A route reflector client of ours (RFC 4456 §6).
     Yes,
+}
+
+impl From<bool> for Client {
+    fn from(on: bool) -> Client {
+        if on { Client::Yes } else { Client::No }
+    }
 }
 
 /// `graceful-shutdown yes-no` of a neighbor.
@@ -1432,6 +1462,16 @@ pub enum GracefulShutdown {
     /// The routes of the session, sent and received, are marked for others
     /// to move off (RFC 8326 §4.2).
     On,
+}
+
+impl From<bool> for GracefulShutdown {
+    fn from(on: bool) -> GracefulShutdown {
+        if on {
+            GracefulShutdown::On
+        } else {
+            GracefulShutdown::Off
+        }
+    }
 }
 
 /// `bfd yes;` or `bfd { ... }` (RFC 5880).

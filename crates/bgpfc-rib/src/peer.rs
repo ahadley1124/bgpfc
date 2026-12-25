@@ -118,6 +118,9 @@ pub struct SessionOptions {
     /// An AS of our own other than the one we are in, which the external
     /// neighbor knows us by (RFC 7705 §3).
     pub local_as: Option<LocalAs>,
+    /// The neighbor is one IP hop away, and the next hops of its routes are
+    /// held to that (RFC 4271 §6.3 b)).
+    pub on_link_next_hops: bool,
 }
 
 /// The AS an external neighbor still knows us by while we move from one AS

@@ -155,6 +155,7 @@ Config {
             graceful_shutdown: Off,
             client: No,
             local_as: None,
+            next_hop_check: On,
         },
     ],
     dynamic: [
@@ -219,6 +220,7 @@ Config {
                 graceful_shutdown: Off,
                 client: No,
                 local_as: None,
+                next_hop_check: On,
             },
         },
         DynamicNeighbors {
@@ -284,6 +286,7 @@ Config {
                 graceful_shutdown: Off,
                 client: No,
                 local_as: None,
+                next_hop_check: On,
             },
         },
         DynamicNeighbors {
@@ -351,6 +354,7 @@ Config {
                 graceful_shutdown: Off,
                 client: Yes,
                 local_as: None,
+                next_hop_check: On,
             },
         },
         DynamicNeighbors {
@@ -416,6 +420,7 @@ Config {
                 graceful_shutdown: Off,
                 client: No,
                 local_as: None,
+                next_hop_check: On,
             },
         },
         DynamicNeighbors {
@@ -479,6 +484,7 @@ Config {
                 graceful_shutdown: Off,
                 client: No,
                 local_as: None,
+                next_hop_check: On,
             },
         },
     ],

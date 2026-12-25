@@ -65,13 +65,13 @@
 //! have a line at warn of their own, the first at once and then at most
 //! one a minute, which counts those since the line before.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use bgpfc_fib::FibError;
-use bgpfc_fib::kernel::{self, Event};
+use bgpfc_fib::kernel::{self, Address, Event};
 use bgpfc_fib::mirror::{Key, Mirror};
 use bgpfc_fib::monitor::{ENOBUFS, Monitor, Snapshot};
 use bgpfc_log::Level;
@@ -185,6 +185,8 @@ pub(crate) struct Tracker {
     /// The protocol number of bgpfcd's own routes, which are never kept.
     protocol: u8,
     links: Links,
+    /// Its addresses.
+    addresses: BTreeSet<Address>,
     /// The routes, as the kernel holds them.
     mirror: Mirror,
     /// The next read of the whole table.
@@ -339,6 +341,7 @@ pub(crate) fn open(protocol: u8) -> Result<(Tracker, KernelUpdate), FibError> {
         monitor: Monitor::open(protocol)?,
         protocol,
         links: Links::new(),
+        addresses: BTreeSet::new(),
         mirror: Mirror::new(protocol),
         due: Due::default(),
         verify_now: false,
@@ -376,7 +379,8 @@ fn run(mut t: Tracker, rib: &SyncSender<RibMsg>) {
                         }
                         t.due.ask(Reason::LostEvents, Instant::now());
                     }
-                    let (changes, reason) = classify(batch.events, &mut t.links, &mut t.mirror);
+                    let (changes, reason) =
+                        classify(batch.events, &mut t.links, &mut t.addresses, &mut t.mirror);
                     if let Some(reason) = reason {
                         t.due.ask(reason, Instant::now());
                     }
@@ -413,6 +417,7 @@ impl Tracker {
     fn read(&mut self, reason: Reason) -> Result<KernelUpdate, FibError> {
         let snapshot = self.monitor.snapshot()?;
         let complete = snapshot.complete;
+        self.addresses.clone_from(&snapshot.addresses);
         let (update, links, mirror) = table(snapshot);
         self.links = links;
         self.mirror = mirror;
@@ -465,6 +470,7 @@ fn table(snapshot: Snapshot) -> (KernelUpdate, Links, Mirror) {
             .into_iter()
             .map(|l| (l.index, l.name))
             .collect(),
+        addresses: snapshot.addresses.iter().map(|a| a.addr).collect(),
     };
     (update, links, snapshot.mirror)
 }
@@ -508,6 +514,7 @@ pub(crate) fn kernel_route(prefix: Prefix, metric: u32, via: kernel::Via) -> Ker
 pub(crate) fn classify(
     events: Vec<Event>,
     links: &mut Links,
+    addresses: &mut BTreeSet<Address>,
     mirror: &mut Mirror,
 ) -> (Vec<KernelChange>, Option<Reason>) {
     let mut changes = Vec::new();
@@ -547,8 +554,20 @@ pub(crate) fn classify(
                 changes.push(KernelChange::LinkGone(*index));
                 reason.get_or_insert(Reason::LinkGone);
             }
-            Event::AddressGone(_) => {
-                reason.get_or_insert(Reason::AddressRemoved);
+            Event::Address(a) => {
+                if addresses.insert(*a) {
+                    changes.push(KernelChange::Address(a.addr));
+                }
+            }
+            Event::AddressGone(a) => {
+                addresses.remove(a);
+                if !addresses.iter().any(|other| other.addr == a.addr) {
+                    changes.push(KernelChange::AddressGone(a.addr));
+                }
+                // IPv6 notifies the routes it removes.
+                if a.addr.is_ipv4() {
+                    reason.get_or_insert(Reason::AddressRemoved);
+                }
             }
         }
     }
@@ -566,7 +585,7 @@ pub(crate) fn classify(
 /// startup and after a new socket, at debug otherwise.
 fn table_line(update: &KernelUpdate, reason: Reason, complete: bool) -> Line {
     let (routes, links) = match update {
-        KernelUpdate::Table { routes, links } => (routes.len(), links.len()),
+        KernelUpdate::Table { routes, links, .. } => (routes.len(), links.len()),
         KernelUpdate::Changes(_) => (0, 0),
     };
     Line {
@@ -630,6 +649,46 @@ mod tests {
 
     /// `ip route add`: no route had the destination and metric.
     const ADD: u16 = NLM_F_CREATE | NLM_F_EXCL;
+
+    /// [`super::classify`] for the tests that are not about addresses.
+    fn classify(
+        events: Vec<Event>,
+        links: &mut Links,
+        mirror: &mut Mirror,
+    ) -> (Vec<KernelChange>, Option<Reason>) {
+        super::classify(events, links, &mut BTreeSet::new(), mirror)
+    }
+
+    fn address(index: u32, addr: &str) -> Address {
+        Address {
+            index,
+            addr: ip(addr),
+        }
+    }
+
+    /// An address may be on two interfaces, and is this host's until it is
+    /// on none.
+    #[test]
+    fn addresses_come_and_go_with_the_last_interface() {
+        let (mut links, mut mirror) = (Links::new(), Mirror::new(186));
+        let mut addresses = BTreeSet::new();
+        let mut step = |e: Event| super::classify(vec![e], &mut links, &mut addresses, &mut mirror);
+        let (one, two) = (address(2, "10.1.0.1"), address(3, "10.1.0.1"));
+        let come = vec![KernelChange::Address(one.addr)];
+        assert_eq!(step(Event::Address(one)), (come.clone(), None));
+        // Again, as the kernel says when a lifetime changes.
+        assert_eq!(step(Event::Address(one)), (vec![], None));
+        assert_eq!(step(Event::Address(two)), (come, None));
+        let removed = Some(Reason::AddressRemoved);
+        assert_eq!(step(Event::AddressGone(one)), (vec![], removed));
+        let gone = vec![KernelChange::AddressGone(two.addr)];
+        assert_eq!(step(Event::AddressGone(two)), (gone, removed));
+        // IPv6 notifies the routes that go with an address: no read.
+        let v6 = address(2, "2001:db8::1");
+        step(Event::Address(v6));
+        let gone = vec![KernelChange::AddressGone(v6.addr)];
+        assert_eq!(step(Event::AddressGone(v6)), (gone, None));
+    }
 
     fn p(s: &str) -> Prefix {
         s.parse().unwrap()
@@ -723,6 +782,7 @@ mod tests {
         mirror.listed(&route("192.0.2.0/24", 20, Some("10.1.0.2")));
         mirror.listed(&route("192.0.2.0/24", 20, Some("10.1.0.3")));
         let snapshot = Snapshot {
+            addresses: [address(2, "10.1.0.1")].into(),
             mirror,
             links: vec![
                 Link {
@@ -742,6 +802,7 @@ mod tests {
         assert_eq!(
             update,
             KernelUpdate::Table {
+                addresses: vec![ip("10.1.0.1")],
                 routes: vec![
                     rib_route("10.1.0.0/24", 0, None),
                     rib_route("192.0.2.0/24", 20, Some("10.1.0.2")),
@@ -841,7 +902,11 @@ mod tests {
             ]
         );
         // An address removed, an interface gone.
-        let (_, reason) = classify(vec![Event::AddressGone(2)], &mut links, &mut mirror);
+        let (_, reason) = classify(
+            vec![Event::AddressGone(address(2, "10.1.0.1"))],
+            &mut links,
+            &mut mirror,
+        );
         assert_eq!(reason, Some(Reason::AddressRemoved));
         let (changes, reason) = classify(vec![Event::LinkGone(4)], &mut links, &mut mirror);
         assert_eq!(reason, Some(Reason::LinkGone));
@@ -849,7 +914,10 @@ mod tests {
         assert!(!links.contains_key(&4));
         // The first reason of a datagram is the one given.
         let (_, reason) = classify(
-            vec![Event::AddressGone(2), Event::LinkGone(3)],
+            vec![
+                Event::AddressGone(address(2, "10.1.0.1")),
+                Event::LinkGone(3),
+            ],
             &mut links,
             &mut mirror,
         );
@@ -914,6 +982,7 @@ mod tests {
     #[test]
     fn table_reads_are_logged_with_their_reason() {
         let update = KernelUpdate::Table {
+            addresses: Vec::new(),
             routes: vec![KernelRoute {
                 prefix: p("10.1.0.0/24"),
                 metric: 0,

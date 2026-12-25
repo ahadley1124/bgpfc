@@ -955,7 +955,7 @@ impl Pass<'_> {
         let (attrs, rov_set, held, gone) = match judged {
             Judged::Accepted { attrs, rov_set } => (attrs, rov_set, None, false),
             Judged::Held { by, rov_set } => (Arc::clone(&received), rov_set, Some(by), false),
-            Judged::Unresolved { attrs, rov_set } => (attrs, rov_set, Some(Held::NextHop), false),
+            Judged::Unresolved { attrs, rov_set, by } => (attrs, rov_set, Some(by), false),
             // Policy accepted the route with some state when it was last
             // judged, so only a change of policy since can leave none: the
             // route is dropped, as one policy rejects on arrival is (see
@@ -1077,25 +1077,30 @@ impl Pass<'_> {
         }
     }
 
-    /// A change of the kernel's table moved `route`'s next hop as `shifts`
-    /// say, or did not: a candidate whose next hop no longer resolves is
-    /// held for it, a route held for its next hop that resolves again is a
+    /// A change of the kernel's table moved `route`'s next hop, if it is one
+    /// of `shifts`: a candidate whose next hop will not do any more is held
+    /// for it, a route held for its next hop that will do again is a
     /// candidate, and nothing else changes. Neither policy nor the
     /// validation rules run: they admitted the route before its next hop
     /// was looked at (`judge`), and their own changes judge it again.
     fn follow(&mut self, route: &mut Route, shifts: &[(IpAddr, Shift)]) -> Redone {
-        let now_held = match (shift(shifts, route.next_hop()), route.held) {
-            (Some(Shift::Unresolved), None) => true,
-            (Some(Shift::Resolved), Some(Held::NextHop)) => false,
-            _ => return Redone::default(),
-        };
-        self.tally.routes += 1;
+        let next_hop = route.next_hop();
+        let for_its_next_hop = matches!(route.held, None | Some(Held::NextHop | Held::OffLink));
+        if !for_its_next_hop || shift(shifts, next_hop).is_none() {
+            return Redone::default();
+        }
         // Always found: the Adj-RIBs-In hold routes only of peers that
         // are up.
-        if let Some(peer) = self.peers[route.peer.index()].as_mut() {
-            recount_held(peer, self.family, now_held, self.tally);
+        let Some(peer) = self.peers[route.peer.index()].as_mut() else {
+            return Redone::default();
+        };
+        let held = self.nexthops.holds(next_hop, &peer.info);
+        let was = std::mem::replace(&mut route.held, held);
+        if was.is_some() == held.is_some() {
+            return Redone::default();
         }
-        route.held = now_held.then_some(Held::NextHop);
+        self.tally.routes += 1;
+        recount_held(peer, self.family, held.is_some(), self.tally);
         Redone {
             restated: false,
             changed: true,

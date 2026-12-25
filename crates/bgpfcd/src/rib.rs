@@ -62,6 +62,7 @@ use bgpfc_rib::{
 use bgpfc_rib::{Counted, LimitReport, Over, PrefixLimit};
 use bgpfc_rpki::AffectedPrefixes;
 use bgpfc_wire::capability::Capability;
+use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::PeerKind;
@@ -440,7 +441,7 @@ const KERNEL_UPDATE: &str = "rib: kernel routes";
 /// interfaces named and gone.
 fn kernel_update(update: &KernelUpdate) -> Vec<(&'static str, String)> {
     match update {
-        KernelUpdate::Table { routes, links } => vec![
+        KernelUpdate::Table { routes, links, .. } => vec![
             ("table", routes.len().to_string()),
             ("links", links.len().to_string()),
         ],
@@ -892,6 +893,30 @@ impl Deliver<'_> {
     }
 }
 
+/// RFC 4271 §6.3: a semantically incorrect next hop "SHOULD be logged"; no
+/// NOTIFICATION, and the session stays up. For a), our own address.
+fn log_own_next_hop(peer: IpAddr, family: AddressFamily, next_hop: &NextHop, prefixes: &[Prefix]) {
+    bgpfc_log::warn!(
+        "rib: routes ignored, their next hop is our own address",
+        peer = peer,
+        family = family,
+        next_hop = next_hop,
+        routes = prefixes.len(),
+        prefixes = sample(prefixes)
+    );
+}
+
+/// The same for b), once for a session.
+fn log_off_link(peer: IpAddr, family: AddressFamily, prefix: Prefix, next_hop: IpAddr) {
+    bgpfc_log::warn!(
+        "rib: route held, its next hop is not on a network of ours",
+        peer = peer,
+        family = family,
+        next_hop = next_hop,
+        prefix = prefix
+    );
+}
+
 impl Sink for Deliver<'_> {
     fn put(&mut self, output: Output) {
         match output {
@@ -914,23 +939,18 @@ impl Sink for Deliver<'_> {
                 restart,
             } => self.prefix_limit_exceeded(peer, (family, limit, restart)),
             Output::PrefixLimit(report) => log_limit(&report),
+            Output::OffLinkNextHop {
+                peer,
+                family,
+                prefix,
+                next_hop,
+            } => log_off_link(peer, family, prefix, next_hop),
             Output::InvalidNextHop {
                 peer,
                 family,
                 next_hop,
                 prefixes,
-            } => {
-                // RFC 4271 §6.3: a semantically incorrect next hop "SHOULD
-                // be logged"; no NOTIFICATION, and the session stays up.
-                bgpfc_log::warn!(
-                    "rib: routes ignored, their next hop is our own address",
-                    peer = peer,
-                    family = family,
-                    next_hop = next_hop,
-                    routes = prefixes.len(),
-                    prefixes = sample(&prefixes)
-                );
-            }
+            } => log_own_next_hop(peer, family, &next_hop, &prefixes),
             Output::RouteLeak {
                 peer,
                 family,
@@ -1204,6 +1224,7 @@ fn next_hop_lines(r: &NextHopsChanged, debug: bool) -> Vec<Line> {
     for n in &r.next_hops {
         let mut fields = vec![("next_hop", n.addr.to_string())];
         match n.resolution {
+            Resolution::Ours => fields.push(("state", "ours".to_owned())),
             Resolution::Unresolved => fields.push(("state", "unresolved".to_owned())),
             Resolution::Resolved { hop, through } => {
                 fields.push(("state", "resolved".to_owned()));
@@ -3427,6 +3448,7 @@ mod tests {
         let mut settings = RibSettings::default();
         let connected = connected_on_eth0();
         let table = KernelUpdate::Table {
+            addresses: Vec::new(),
             routes: vec![connected],
             links: vec![(2, "eth0".to_owned())],
         };
@@ -3524,6 +3546,7 @@ mod tests {
         let mut rib = Rib::new(Asn(65_000));
         let mut settings = RibSettings::default();
         let table = KernelUpdate::Table {
+            addresses: Vec::new(),
             routes: vec![KernelRoute {
                 prefix: "192.0.2.0/24".parse().unwrap(),
                 metric: 0,

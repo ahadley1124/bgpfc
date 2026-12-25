@@ -34,8 +34,12 @@ pub const RTM_NEWLINK: u16 = 16;
 pub const RTM_DELLINK: u16 = 17;
 /// `RTM_GETLINK`: list the interfaces.
 pub const RTM_GETLINK: u16 = 18;
+/// `RTM_NEWADDR`: an address was given to an interface, or changed.
+pub const RTM_NEWADDR: u16 = 20;
 /// `RTM_DELADDR`: an address was removed from an interface.
 pub const RTM_DELADDR: u16 = 21;
+/// `RTM_GETADDR`: list the addresses.
+pub const RTM_GETADDR: u16 = 22;
 
 /// `RTNLGRP_LINK` (`enum rtnetlink_groups`, `<linux/rtnetlink.h>`).
 pub const RTNLGRP_LINK: u32 = 1;
@@ -43,19 +47,23 @@ pub const RTNLGRP_LINK: u32 = 1;
 pub const RTNLGRP_IPV4_IFADDR: u32 = 5;
 /// `RTNLGRP_IPV4_ROUTE`.
 pub const RTNLGRP_IPV4_ROUTE: u32 = 7;
+/// `RTNLGRP_IPV6_IFADDR`.
+pub const RTNLGRP_IPV6_IFADDR: u32 = 9;
 /// `RTNLGRP_IPV6_ROUTE`.
 pub const RTNLGRP_IPV6_ROUTE: u32 = 11;
 
 /// The groups a reader of the kernel's routes joins: the routes of both
-/// families, and the interface and IPv4 address changes that remove IPv4
-/// routes without a notification of their own (an interface going down,
-/// its last address going). IPv6 notifies each route it removes when an
-/// address goes (`fib6_del`), so its address group is not joined.
-/// Joining the IPv6 route group works with IPv6 disabled.
-pub const GROUPS: [u32; 4] = [
+/// families, the interfaces, and the addresses of both families, which no
+/// route received may have as its next hop (RFC 4271 §6.3 a)). Interface
+/// and IPv4 address changes also remove IPv4 routes without a notification
+/// of their own (an interface going down, its last address going); IPv6
+/// notifies each route it removes when an address goes (`fib6_del`).
+/// Joining the IPv6 groups works with IPv6 disabled.
+pub const GROUPS: [u32; 5] = [
     RTNLGRP_LINK,
     RTNLGRP_IPV4_IFADDR,
     RTNLGRP_IPV4_ROUTE,
+    RTNLGRP_IPV6_IFADDR,
     RTNLGRP_IPV6_ROUTE,
 ];
 
@@ -83,6 +91,9 @@ const IFF_UP: u32 = 0x1;
 /// `ifa_flags`, `ifa_scope` (u8 each), `ifa_index` u32
 /// (`<linux/if_addr.h>`).
 const IFADDRMSG_LEN: usize = 8;
+/// `IFA_ADDRESS` and `IFA_LOCAL`, `<linux/if_addr.h>`.
+const IFA_ADDRESS: u16 = 1;
+const IFA_LOCAL: u16 = 2;
 
 /// Where a kernel route sends what it matches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,10 +207,21 @@ pub enum Event {
     /// An interface went away; IPv4 removes the routes through it without
     /// a notification of their own.
     LinkGone(u32),
-    /// An IPv4 address was removed from the interface with this index;
-    /// with its last one, routes through a gateway on it go without a
-    /// notification of their own.
-    AddressGone(u32),
+    /// An interface has this address, new or not.
+    Address(Address),
+    /// An address was removed. With the last IPv4 one of an interface,
+    /// routes through a gateway on it go without a notification of their
+    /// own.
+    AddressGone(Address),
+}
+
+/// An address of an interface of this host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Address {
+    /// `ifa_index`.
+    pub index: u32,
+    /// The address itself, not that of the other end of the link.
+    pub addr: IpAddr,
 }
 
 impl fmt::Display for Via {
@@ -229,7 +251,7 @@ impl Event {
         match self {
             Event::Route { route, .. } | Event::RouteGone(route) => Some((route.dst, route.metric)),
             Event::Own { dst, metric, .. } => Some((*dst, *metric)),
-            Event::Link(_) | Event::LinkGone(_) | Event::AddressGone(_) => None,
+            Event::Link(_) | Event::LinkGone(_) | Event::Address(_) | Event::AddressGone(_) => None,
         }
     }
 }
@@ -432,17 +454,42 @@ pub fn decode_link(payload: &[u8]) -> Result<Option<Link>, NetlinkError> {
         }))
 }
 
-/// The family and interface index of an `RTM_NEWADDR` or `RTM_DELADDR`
-/// payload.
+/// The interface and address of an `RTM_NEWADDR` or `RTM_DELADDR` payload.
+/// `None` for one of another family, or that names no address.
 ///
 /// # Errors
-/// [`NetlinkError::ShortAddress`] if shorter than `struct ifaddrmsg`.
-pub fn decode_address(payload: &[u8]) -> Result<(u8, u32), NetlinkError> {
-    match payload.first_chunk::<IFADDRMSG_LEN>() {
-        Some(&[family, _, _, _, i0, i1, i2, i3]) => {
-            Ok((family, u32::from_ne_bytes([i0, i1, i2, i3])))
+/// [`NetlinkError`] on malformed bytes.
+pub fn decode_address(payload: &[u8]) -> Result<Option<Address>, NetlinkError> {
+    let Some((&[family, _, _, _, i0, i1, i2, i3], rest)) =
+        payload.split_first_chunk::<IFADDRMSG_LEN>()
+    else {
+        return Err(NetlinkError::ShortAddress);
+    };
+    let (mut address, mut local) = (None, None);
+    for Attr { ty, value } in netlink::parse_attrs(rest)? {
+        match ty {
+            IFA_ADDRESS => address = ip(family, value),
+            IFA_LOCAL => local = ip(family, value),
+            _ => {}
         }
-        None => Err(NetlinkError::ShortAddress),
+    }
+    // <linux/if_addr.h>: "IFA_ADDRESS is prefix address, rather than local
+    // interface address. It makes no difference for normally configured
+    // broadcast interfaces, but for point-to-point IFA_ADDRESS is DESTINATION
+    // address, local address is supplied in IFA_LOCAL attribute." IPv6 has
+    // IFA_LOCAL only on such an interface.
+    Ok(local.or(address).map(|addr| Address {
+        index: u32::from_ne_bytes([i0, i1, i2, i3]),
+        addr,
+    }))
+}
+
+/// The address in an attribute's `value`, of a message of `family`.
+fn ip(family: u8, value: &[u8]) -> Option<IpAddr> {
+    match family {
+        AF_INET => <[u8; 4]>::try_from(value).ok().map(IpAddr::from),
+        AF_INET6 => <[u8; 16]>::try_from(value).ok().map(IpAddr::from),
+        _ => None,
     }
 }
 
@@ -450,7 +497,7 @@ pub fn decode_address(payload: &[u8]) -> Result<(u8, u32), NetlinkError> {
 /// may resolve through needs: routes [`relevant`] keeps for `protocol`,
 /// with the notification's flags; bgpfcd's own routes that compete with
 /// them ([`candidate`]), by destination and metric; interfaces; and
-/// removed addresses. `None` for anything else.
+/// addresses. `None` for anything else.
 ///
 /// # Errors
 /// [`NetlinkError`] on a malformed message.
@@ -476,12 +523,8 @@ pub fn event(message: &Message<'_>, protocol: u8) -> Result<Option<Event>, Netli
         RTM_DELROUTE => route(true)?,
         RTM_NEWLINK => decode_link(message.payload)?.map(Event::Link),
         RTM_DELLINK => decode_link(message.payload)?.map(|l| Event::LinkGone(l.index)),
-        // Only IPv4 removes routes through an address without a
-        // notification each.
-        RTM_DELADDR => match decode_address(message.payload)? {
-            (AF_INET, index) => Some(Event::AddressGone(index)),
-            _ => None,
-        },
+        RTM_NEWADDR => decode_address(message.payload)?.map(Event::Address),
+        RTM_DELADDR => decode_address(message.payload)?.map(Event::AddressGone),
         _ => None,
     })
 }
@@ -495,6 +538,18 @@ pub fn encode_link_dump(seq: u32) -> Vec<u8> {
         netlink::NLM_F_REQUEST | netlink::NLM_F_DUMP,
         seq,
         &[0; IFINFOMSG_LEN],
+    )
+}
+
+/// `RTM_GETADDR` with `NLM_F_DUMP` and a zeroed `struct ifaddrmsg`: list
+/// every address of both families.
+#[must_use]
+pub fn encode_address_dump(seq: u32) -> Vec<u8> {
+    netlink::encode(
+        RTM_GETADDR,
+        netlink::NLM_F_REQUEST | netlink::NLM_F_DUMP,
+        seq,
+        &[0; IFADDRMSG_LEN],
     )
 }
 
@@ -770,16 +825,48 @@ mod tests {
             event(&message(&gone), 186).unwrap(),
             Some(Event::LinkGone(2))
         );
-        assert_eq!(event_of(DELADDR), Some(Event::AddressGone(2)));
-        // An IPv6 address gone: IPv6 notifies the routes it removes.
-        let mut v6 = hex(DELADDR);
-        v6[netlink::HEADER_LEN] = AF_INET6;
-        assert_eq!(event(&message(&v6), 186).unwrap(), None);
-        // An RTM_NEWADDR says nothing a reader needs: the routes it adds
-        // have notifications of their own.
+        let v4 = Address {
+            index: 2,
+            addr: "10.1.0.1".parse().unwrap(),
+        };
+        assert_eq!(event_of(DELADDR), Some(Event::AddressGone(v4)));
         let mut new = hex(DELADDR);
-        new[4..6].copy_from_slice(&20u16.to_ne_bytes());
-        assert_eq!(event(&message(&new), 186).unwrap(), None);
+        new[4..6].copy_from_slice(&RTM_NEWADDR.to_ne_bytes());
+        assert_eq!(
+            event(&message(&new), 186).unwrap(),
+            Some(Event::Address(v4))
+        );
+    }
+
+    /// `<linux/if_addr.h>`: which of the two attributes is the interface's
+    /// own address, on a point-to-point link and with IPv6.
+    #[test]
+    fn the_local_address_of_an_interface() {
+        let message = |family: u8, attrs: &[(u16, &str)]| {
+            let mut payload = vec![family, 32, 0, 0, 7, 0, 0, 0];
+            for (ty, addr) in attrs {
+                let value = match addr.parse().unwrap() {
+                    IpAddr::V4(a) => a.octets().to_vec(),
+                    IpAddr::V6(a) => a.octets().to_vec(),
+                };
+                netlink::push_attr(&mut payload, *ty, &value);
+            }
+            decode_address(&payload).unwrap()
+        };
+        let on_7 = |addr: &str| {
+            Some(Address {
+                index: 7,
+                addr: addr.parse().unwrap(),
+            })
+        };
+        let ptp = [(IFA_ADDRESS, "10.0.0.2"), (IFA_LOCAL, "10.0.0.1")];
+        assert_eq!(message(AF_INET, &ptp), on_7("10.0.0.1"));
+        let v6 = [(IFA_ADDRESS, "2001:db8::1")];
+        assert_eq!(message(AF_INET6, &v6), on_7("2001:db8::1"));
+        assert_eq!(message(AF_INET, &[]), None);
+        // An address of the wrong length, and a family bgpfc does not know.
+        assert_eq!(message(AF_INET, &v6), None);
+        assert_eq!(message(7, &ptp), None);
     }
 
     /// A route message built field by field, as the kernel lays it out:
@@ -1116,7 +1203,7 @@ mod tests {
         );
         assert_eq!(msg.header.seq, 9);
         assert_eq!(msg.payload, &[0; IFINFOMSG_LEN]);
-        assert_eq!(GROUPS, [1, 5, 7, 11]);
+        assert_eq!(GROUPS, [1, 5, 7, 9, 11]);
     }
 
     /// Every vector above, cut at every length: the message is an error,

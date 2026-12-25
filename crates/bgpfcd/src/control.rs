@@ -2450,7 +2450,7 @@ fn render_next_hops(r: &NextHopsReport) -> Reply {
         let hop = n.resolution.hop();
         let through = match n.resolution {
             Resolution::Resolved { through, .. } => through,
-            Resolution::Unresolved => None,
+            Resolution::Unresolved | Resolution::Ours => None,
         };
         // The interface's name, else its index, as the kernel numbers it.
         let interface = n
@@ -2462,10 +2462,10 @@ fn render_next_hops(r: &NextHopsReport) -> Reply {
         lines.push(format!(
             "{:<39} {:<10} {:<39} {:<15} {:<43} {:>8}",
             n.addr.to_string(),
-            if hop.is_some() {
-                "resolved"
-            } else {
-                "unresolved"
+            match n.resolution {
+                Resolution::Resolved { .. } => "resolved",
+                Resolution::Unresolved => "unresolved",
+                Resolution::Ours => "ours",
             },
             dash(hop.map(|h| gateway_text(h.gateway, h.onlink))),
             dash(interface),
@@ -2480,6 +2480,9 @@ fn render_next_hops(r: &NextHopsReport) -> Reply {
             .field_opt("interface", n.interface.as_deref())
             .field_opt("through", through)
             .field_num("routes", num(n.routes));
+        if n.resolution == Resolution::Ours {
+            j.field_bool("ours", true);
+        }
         // Only where the gateway is on the interface's link though no
         // route covers it, as `stale` in `show fib`.
         if onlink {
@@ -2567,6 +2570,7 @@ fn route_line(r: &RouteReport) -> String {
         match r.held {
             None => String::new(),
             Some(Held::NextHop) => " next hop unresolvable".to_owned(),
+            Some(Held::OffLink) => " next hop not on a shared network".to_owned(),
             Some(by) => format!(" held by {by}"),
         },
         // RFC 4724 §4.2: its peer's session ended, and the route is kept
@@ -4362,6 +4366,25 @@ mod tests {
                 r#""interface":"v12b","through":"10.255.0.30/32","routes":4,"onlink":true}]}"#
             )
         );
+    }
+
+    /// RFC 4271 §6.3 a): a next hop that is this host's own.
+    #[test]
+    fn an_address_of_ours_says_so() {
+        use bgpfc_rib::nexthop::NextHopReport;
+        let r = render_next_hops(&NextHopsReport {
+            next_hops: vec![NextHopReport {
+                addr: "10.0.7.7".parse().unwrap(),
+                resolution: Resolution::Ours,
+                interface: None,
+                routes: 2,
+            }],
+            kernel_routes: Some(1),
+        });
+        let columns: Vec<&str> = r.lines[1].split_whitespace().collect();
+        assert_eq!(columns, ["10.0.7.7", "ours", "-", "-", "-", "2"]);
+        let json = r#""resolved":false,"gateway":null,"oif":null,"interface":null,"through":null,"routes":2,"ours":true}"#;
+        assert!(r.json.contains(json), "{}", r.json);
     }
 
     /// RFC 4271 §9.1.2: a route whose next hop does not resolve is listed

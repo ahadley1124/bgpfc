@@ -787,6 +787,7 @@ fn nexthops(c: &mut Criterion, routes: u32) {
     outputs(|o| {
         rib.kernel(
             KernelUpdate::Table {
+                addresses: Vec::new(),
                 routes: vec![connected(lan, 2), connected(other, 3)],
                 links: Vec::new(),
             },
