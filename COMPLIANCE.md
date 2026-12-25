@@ -17,7 +17,8 @@ One row per MUST / SHOULD / MAY in each in-scope RFC (AGENTS.md §6).
   "rib nexthop tests" `crates/bgpfc-rib/src/tests/nexthop.rs`,
   and "rib decision.rs" and "rib order.rs" the property tests in
   `crates/bgpfc-rib/tests/`),
-  `policy/` is `crates/bgpfc-policy/src/` ("policy tests" are
+  `ospf/` is `crates/bgpfc-ospf/src/` (`routes.rs`, `areas.rs`, `refused.rs` and
+  `packets.rs` are its tests), `policy/` is `crates/bgpfc-policy/src/` ("policy tests" are
   `crates/bgpfc-policy/src/tests.rs`), `fib/` is `crates/bgpfc-fib/src/`,
   `sys/` is `crates/bgpfc-sys/src/`, `rpki/` is `crates/bgpfc-rpki/src/`
   ("rpki properties" are `crates/bgpfc-rpki/tests/properties.rs`), `rtr/`
@@ -1286,6 +1287,88 @@ builds no tunnel and originates none of them; what the RFCs ask of who does is
 | 8669 §5 | The Prefix-SID attribute stays in the domain, and in the AS by default | SHOULD | done | the same | the same |
 | 8669 §5 | Passed on unmodified, unknown TLVs too | SHOULD / MUST | done | | |
 | 8669 §6 | A malformed one is ignored and not passed on | MUST | done | rib/attrs.rs `check_tunnels` | tunnel.rs `a_prefix_sid_is_a_list_of_tlvs` |
+
+## RFC 2328 — OSPF Version 2
+
+The native IGP daemon, `bgpfc-igpd`; the protocol is in `bgpfc-ospf`, and shared
+by both versions. The RFC is older than the use of capitals: "MUST" stands for
+its "must". `sim` stands for the simulated networks of `ospf/tests/`.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 8.1, 8.2 | What packets say and how they are checked when they come | MUST | done | ospf/engine.rs `send`, `take` | refused.rs `what_is_not_for_us_is_dropped` |
+| 9.1 to 9.3 | The states of an interface: point-to-point, broadcast, loopback | MUST | done | ospf/interface.rs | sim |
+| 9 | NBMA and Point-to-MultiPoint networks | | todo | | |
+| 9.4 | The election of the Designated Router and the Backup | MUST | done | ospf/interface.rs `elect` | routes.rs `a_network_of_several_has_a_designated_router` |
+| 9.5, 10.5 | Hellos, and what of them has to agree | MUST | done | ospf/engine.rs `hello` | refused.rs |
+| 10.1 to 10.4 | The states of a neighbor, and with whom to be adjacent | MUST | done | ospf/engine.rs, ospf/exchange.rs | sim |
+| 10.6 to 10.9 | Database Description and Link State Request packets | MUST | done | ospf/exchange.rs | sim, with one packet in 8 to 30 lost |
+| 12.1.6 | Sequence numbers, and what follows the last | MUST | done | ospf/origin.rs `say` | seed `v2-our-own-lsa-from-before` |
+| 12.1.7 | The checksum | MUST | done | ospf/lsa.rs `checksum` | packets.rs `the_checksum_is_that_of_iso_8473` |
+| 12.4 | Which LSAs to originate and when; not within `MinLSInterval`; anew every half an hour | MUST | done | ospf/origin.rs | routes.rs, areas.rs |
+| 12.4.3 | Summary-LSAs, address ranges | MUST | done | ospf/spf.rs `summaries` | areas.rs `a_range_goes_out_as_one` |
+| 13, 13.1 to 13.7 | Flooding: what is newer, to whom, acknowledged and sent again | MUST | done | ospf/flood.rs | sim |
+| 13.4 | Self-originated LSAs that come back | MUST | done | ospf/origin.rs `answer_own` | routes.rs `a_router_that_starts_again_catches_up` |
+| 14, 14.1 | Aging, and flushing | MUST | done | ospf/flood.rs `sweep`, `expire`, `let_go` | routes.rs `an_lsa_is_told_anew_and_an_old_one_goes` |
+| 15 | Virtual links | | todo | | |
+| 16.1, 16.1.1 | The shortest path tree and the next hops | MUST | done | ospf/spf.rs `tree`, `hops` | routes.rs `routes_are_the_shortest_ways` |
+| 16.2 | Inter-area routes | MUST | done (a border router is one attached to the backbone, RFC 3509 §2.2) | ospf/spf.rs `inter_area` | areas.rs |
+| 16.3 | Transit areas | | n/a (without virtual links) | | |
+| 16.4, 16.4.1 | AS external routes, as with RFC1583Compatibility "disabled" | MUST | done (the parameter cannot be changed) | ospf/spf.rs `externals` | areas.rs `what_is_outside_is_known_everywhere` |
+| 16.8 | Equal-cost multipath | | done | ospf/table.rs `offer` | routes.rs |
+| C.1 to C.3 | The parameters | | done | config/igp.rs | |
+| D.1 to D.4 | Null, simple and cryptographic authentication | MUST | done | ospf/auth.rs | routes.rs `keys_keep_others_out` |
+| E | Link State IDs of prefixes with one address | | done | ospf/origin.rs `id_v2` | areas.rs `prefixes_with_one_address_have_numbers_of_their_own` |
+
+## RFC 5340 / 5838 — OSPF for IPv6, and address families
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 5340 §2.5, §4.4.3.4 | Link-local addresses in no LSA but link-LSAs | MUST NOT | done | ospf/origin.rs | |
+| 5340 §2.8, §4.8.1 | The router-LSAs of one router are one, whatever their number | MUST | done | ospf/spf.rs `Graph::read` | |
+| 5340 §2.11, §C.1 | Router ID 0.0.0.0 is not used | SHOULD NOT | done | config/igp.rs | |
+| 5340 §4.2.1 | The Interface ID in Hellos; the options | MUST | done | ospf/engine.rs `say_hello` | packets.rs `a_hello_is_laid_out_as_in_the_figures` |
+| 5340 §4.2.2 | What of a packet has to be right | MUST / SHOULD | done | ospf/engine.rs `take`, sys/raw.rs | |
+| 5340 §4.4.3.8, §4.4.3.9 | Link-LSAs and intra-area-prefix-LSAs, NU and LA prefixes not copied | SHOULD (NOT) | done | ospf/origin.rs | sim |
+| 5340 §4.5 | Unknown LSAs are flooded as their U-bit and scope say | MUST | done | ospf/engine.rs `place` | seed `v3-unknown-types` |
+| 5340 §4.7 | Virtual links | | todo | | |
+| 5340 §4.8.1 | Routers without the R-bit or V6-bit are not gone through; NU prefixes ignored | MUST / SHOULD NOT | done | ospf/spf.rs | |
+| 5340 §4.9 | Several interfaces to one link | | todo (each is an interface by itself) | | |
+| 5340 §A.1 | Protocol 89, DSCP CS6 | SHOULD | done | sys/raw.rs | |
+| 5340 §A.4.7, §A.4.8 | A forwarding address that others can reach | MUST | done | ospf/origin.rs | areas.rs `a_not_so_stubby_area_has_an_outside_of_its_own` |
+| 5340 §C.3 | An interface cost above 0 | MUST | done | config/igp.rs | |
+| 5838 §2.1 | Instance IDs by family | | done | config/igp.rs | |
+| 5838 §2.4 | The AF-bit, and Hellos without it discarded, but for IPv6 unicast | MUST | done | ospf/engine.rs `hello` | sim (IPv4 in version 3) |
+| 5838 §2.5, §2.6 | IPv4 addresses in link-LSAs and as forwarding addresses | MUST | done | ospf/body.rs `address` | sim |
+| 5838 §2.7 | MTUs that differ by family, the M6-bit | MUST | todo (Linux has one MTU for a link) | | |
+
+## RFC 3101 — The OSPF Not-So-Stubby Area Option
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 2.1 | The N-bit has to agree | MUST | done | ospf/engine.rs `hello` | refused.rs |
+| 2.2, 3.2 | Address ranges for translated LSAs | | todo (each prefix goes by itself) | | |
+| 2.3, 2.4 | NSSA-LSAs, their P-bit and forwarding address; the default route of border routers | MUST | done | ospf/origin.rs | areas.rs `a_not_so_stubby_area_has_an_outside_of_its_own` |
+| 2.4 | Of two equal NSSA-LSAs the lesser is flushed | SHOULD | todo (both stay, and lead to the same) | | |
+| 2.5 | Routes from NSSA-LSAs | MUST | done | ospf/spf.rs `nssa_externals` | the same |
+| 2.7 | Import of summaries optional; the kind of default route | MUST | done (`no-summary`) | ospf/origin.rs `draft_summaries` | the same |
+| 3.1 | The election of the translator | MUST | done (as Candidate; no stability interval) | ospf/spf.rs | the same |
+
+## RFC 5709 / 7166 / 5250 / 6987 / 8405 — OSPF, further
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 5709 §3 | HMAC-SHA-256, and SHA-1, SHA-384, SHA-512 and MD5 | MUST / SHOULD | done | ospf/auth.rs | routes.rs `keys_keep_others_out` |
+| 5709 §3.2, 7166 §3 | Lifetimes of keys | SHOULD | deviates: a reload changes keys, the first signs and all are taken | config/igp.rs | the same |
+| 7166 §2.1 | The AT-bit in Hellos and Database Descriptions | MUST | done | ospf/auth.rs `options` | |
+| 7166 §4.1 | A number that grows with every packet, over restarts too | MUST | done (from the clock) | ospf/engine.rs `send` | |
+| 7166 §4.1, §4.6 | Received numbers grow, by kind of packet | MUST | done | ospf/engine.rs `take` | |
+| 7166 §4.2 | No checksum | MUST | done | sys/raw.rs | |
+| 7166 §4.6 | The L-bit is looked at; what does not match is dropped and logged | MUST / SHOULD | done | ospf/packet.rs `with_signalling` | |
+| 5250 §3.1 | Opaque LSAs are flooded by their scope, to neighbors with the O-bit alone | MUST | done | ospf/exchange.rs `takes_opaque` | seed `v2-opaque` |
+| 6987 §2 | A router that others go around | | done (`stub-router`) | ospf/origin.rs `links` | routes.rs `a_stub_router_is_gone_around` |
+| 8405 §5, §6 | The states of the back-off, and the defaults | SHOULD | done | ospf/schedule.rs | |
+| 8405 §6 | The parameters configurable | MUST | todo (always the defaults) | | |
 
 ## RFC 9552 — BGP Link-State
 

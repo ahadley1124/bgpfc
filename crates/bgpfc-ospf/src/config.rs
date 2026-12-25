@@ -1,0 +1,179 @@
+//! What the operator says, as the engine takes it.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
+
+use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::types::Afi;
+
+use crate::Version;
+use crate::auth::Auth;
+
+/// The backbone.
+pub const BACKBONE: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
+
+/// One OSPF process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// The version: 2 for IPv4, or 3.
+    pub version: Version,
+    /// Whose routes these are; in version 3 either (RFC 5838).
+    pub afi: Afi,
+    /// Our Router ID.
+    pub router: Ipv4Addr,
+    /// The Instance ID of version 3.
+    pub instance: u8,
+    /// The areas that we are in.
+    pub areas: BTreeMap<Ipv4Addr, AreaConfig>,
+    /// How many paths of one cost a route may have.
+    pub max_paths: usize,
+    /// Whether others are to route around us (RFC 6987).
+    pub stub_router: bool,
+}
+
+/// An area.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AreaConfig {
+    /// What comes into it from outside.
+    pub kind: AreaKind,
+    /// Ranges of its prefixes that other areas see as one (§C.2).
+    pub ranges: Vec<Range>,
+}
+
+/// What an area takes from outside the AS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AreaKind {
+    /// Everything.
+    #[default]
+    Normal,
+    /// Nothing but a default route (§3.6).
+    Stub(Stub),
+    /// The same, and it has AS boundary routers of its own (RFC 3101).
+    Nssa(Stub),
+}
+
+/// How an area without external routes gets out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stub {
+    /// Whether it gets the prefixes of other areas.
+    pub summaries: bool,
+    /// The cost of the default route that a border router puts in.
+    pub default_cost: u32,
+}
+
+/// Prefixes of an area that go out as one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Range {
+    /// All of these.
+    pub prefix: Prefix,
+    /// Whether they go out at all.
+    pub advertise: bool,
+}
+
+impl AreaKind {
+    /// Whether AS-external-LSAs are flooded in it.
+    #[must_use]
+    pub const fn takes_externals(self) -> bool {
+        matches!(self, AreaKind::Normal)
+    }
+
+    pub(crate) const fn stub(self) -> Option<Stub> {
+        match self {
+            AreaKind::Normal => None,
+            AreaKind::Stub(s) | AreaKind::Nssa(s) => Some(s),
+        }
+    }
+
+    pub(crate) const fn is_nssa(self) -> bool {
+        matches!(self, AreaKind::Nssa(_))
+    }
+}
+
+/// What kind of link an interface is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// One with several routers, who choose a Designated Router.
+    Broadcast,
+    /// One with two.
+    PointToPoint,
+    /// One without routers, whose prefixes are told all the same.
+    Passive,
+    /// None: the addresses are the router's own.
+    Loopback,
+}
+
+/// An interface that is up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InterfaceConfig {
+    /// The kernel's number for it, which is our Interface ID (RFC 5340 §3.1.2).
+    pub index: u32,
+    /// Its name.
+    pub name: String,
+    /// The area that it is in.
+    pub area: Ipv4Addr,
+    /// What it is on.
+    pub kind: Kind,
+    /// What it costs to send by it.
+    pub cost: u16,
+    /// Seconds between Hellos.
+    pub hello: u16,
+    /// Seconds without one after which a neighbor is gone.
+    pub dead: u32,
+    /// Seconds after which what was not acknowledged is sent again.
+    pub retransmit: u16,
+    /// Seconds that a packet takes to get across.
+    pub delay: u16,
+    /// Whether we would be Designated Router; 0 for never.
+    pub priority: u8,
+    /// How packets are authenticated.
+    pub auth: Auth,
+    /// The largest packet.
+    pub mtu: u16,
+    /// Whether a neighbor may have another one.
+    pub ignore_mtu: bool,
+    /// Where our packets come from: the address in version 2, the link-local one
+    /// in version 3.
+    pub source: IpAddr,
+    /// Our addresses of the family routed for, but link-local ones, with their
+    /// prefix lengths. In version 2 the first is the source.
+    pub addresses: Vec<(IpAddr, u8)>,
+}
+
+impl InterfaceConfig {
+    /// The network that version 2 speaks on.
+    pub(crate) fn network(&self) -> Option<Prefix> {
+        let (addr, len) = self.addresses.first()?;
+        Prefix::new(*addr, *len)
+    }
+
+    /// Whether packets are sent and taken on it.
+    #[must_use]
+    pub const fn speaks(&self) -> bool {
+        matches!(self.kind, Kind::Broadcast | Kind::PointToPoint)
+    }
+
+    /// Whether sessions on it can go on when it becomes `new`.
+    pub(crate) fn same_session(&self, new: &InterfaceConfig) -> bool {
+        let same = InterfaceConfig {
+            cost: new.cost,
+            retransmit: new.retransmit,
+            delay: new.delay,
+            auth: new.auth.clone(),
+            name: new.name.clone(),
+            addresses: new.addresses.clone(),
+            ..self.clone()
+        };
+        same == *new && (self.addresses.first() == new.addresses.first() || self.source.is_ipv6())
+    }
+}
+
+/// A route from outside that we tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct External {
+    /// Whether the metric is of type 2.
+    pub type_2: bool,
+    /// The metric.
+    pub metric: u32,
+    /// The tag.
+    pub tag: u32,
+}

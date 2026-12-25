@@ -16,6 +16,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
 bgpfc-bfd = { path = "../crates/bgpfc-bfd" }
+bgpfc-ospf = { path = "../crates/bgpfc-ospf" }
 bgpfc-config = { path = "../crates/bgpfc-config" }
 bgpfc-policy = { path = "../crates/bgpfc-policy" }
 bgpfc-rpki = { path = "../crates/bgpfc-rpki" }
@@ -101,6 +102,13 @@ bench = false
 [[bin]]
 name = "bfd"
 path = "fuzz_targets/bfd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ospf"
+path = "fuzz_targets/ospf.rs"
 test = false
 doc = false
 bench = false

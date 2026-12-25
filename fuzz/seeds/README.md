@@ -1,9 +1,9 @@
 # Seeds
 
-Inputs for the `update`, `rtr_pdu`, `rtr_session` and `bfd` fuzz targets
+Inputs for the `update`, `rtr_pdu`, `rtr_session`, `bfd` and `ospf` fuzz targets
 (issue #77), kept in the repository, unlike the corpus fuzzing grows from them.
 `cargo test` replays them too (`tests/seeds.rs` in `bgpfc-wire`,
-`bgpfc-rtr` and `bgpfc-bfd`), so each is a regression test.
+`bgpfc-rtr`, `bgpfc-bfd` and `bgpfc-ospf`), so each is a regression test.
 
 Three kinds:
 
@@ -22,7 +22,7 @@ discard), `skip` (NLRI discard), `withdraw` (treat-as-withdraw), `disable` (AFI/
 `reset` (session reset). With `add-path` in the name, ADD-PATH is on for
 IPv4 and IPv6 unicast.
 
-**`rtr_pdu/`**, **`rtr_session/`** and **`bfd/`** hold a control octet or a
+**`rtr_pdu/`**, **`rtr_session/`**, **`bfd/`** and **`ospf/`** hold a control octet or a
 script, laid out as the file of that name in `../checks/` says.
 
 To add a crash: minimize it with `cargo +nightly fuzz tmin`, copy it here
