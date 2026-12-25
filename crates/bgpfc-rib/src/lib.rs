@@ -719,9 +719,8 @@ pub struct RouteRef<'a> {
     pub peer: IpAddr,
     /// Its attributes.
     pub attrs: &'a Arc<AttrSet>,
-    /// Its attributes as its peer sent them; `attrs` where import policy
-    /// changed none.
-    pub received: &'a Arc<AttrSet>,
+    /// Its attributes as its peer sent them ([`Received::get`]).
+    pub received: Received<'a>,
     /// Its RFC 6811 §2 validation state: what the lookup gave it.
     pub rov: RovState,
     /// The validation state import policy set, if it set one (RFC 6811
@@ -742,6 +741,39 @@ pub struct RouteRef<'a> {
     /// It shares the traffic with the best route, or is the best and
     /// shares it with others ([`multipath`]).
     pub shared: bool,
+}
+
+/// The attributes of a route as its peer sent them.
+#[derive(Clone, Copy)]
+pub struct Received<'a>(&'a AttrPool, &'a Packed);
+
+impl Received<'_> {
+    /// They themselves, made anew where import policy changed some.
+    #[must_use]
+    pub fn get(&self) -> Arc<AttrSet> {
+        self.0.received(self.1)
+    }
+}
+
+/// The attributes that several routes came with, each once for those that are packed
+/// alike.
+#[derive(Default)]
+pub struct ReceivedSets(HashMap<usize, Arc<AttrSet>>);
+
+impl ReceivedSets {
+    /// [`Received::get`], the same for a route like one before.
+    ///
+    /// Time: O(1), and for the first O(a), a the size of the attributes.
+    pub fn get(&mut self, received: Received<'_>) -> Arc<AttrSet> {
+        let set = self.0.entry(received.1.at());
+        Arc::clone(set.or_insert_with(|| received.get()))
+    }
+}
+
+impl std::fmt::Debug for Received<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
 }
 
 impl RouteRef<'_> {
@@ -3180,13 +3212,13 @@ impl Sessions {
 
     /// A route of `family` as the control plane sees it, which has the Path
     /// Identifier `id` it came with if its peer sends them (RFC 7911 §3).
-    fn route_ref(&self, family: AddressFamily, r: &Packed, id: u32) -> RouteRef<'_> {
+    fn route_ref<'a>(&'a self, family: AddressFamily, r: &'a Packed, id: u32) -> RouteRef<'a> {
         let peer = self.peer(r.peer());
         let verdicts = r.verdicts();
         RouteRef {
             peer: peer.neighbor.addr,
             attrs: self.pool().attrs(r),
-            received: self.pool().received(r),
+            received: Received(self.pool(), r),
             rov: verdicts.rov(),
             rov_set: verdicts.rov_set(),
             aspa: verdicts.aspa(),
@@ -4615,7 +4647,7 @@ fn announce_in<K: Key>(
                     return;
                 }
                 scratch.note_added(family, &route);
-                if scratch.damps && !Arc::ptr_eq(nexthops.pool.received(r), route.received()) {
+                if scratch.damps && !nexthops.pool.came_with(r, route.received()) {
                     let key = (family, prefix, path);
                     scratch.flaps.push((key, damping::Event::Changed));
                 }

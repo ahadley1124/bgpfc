@@ -75,7 +75,7 @@ impl Rib {
                     d.routes += 1;
                     let attrs = self.s.pool().attrs(c);
                     let received = self.s.pool().received(c);
-                    d.pre_policy += usize::from(!Arc::ptr_eq(attrs, received));
+                    d.pre_policy += usize::from(!Arc::ptr_eq(attrs, &received));
                     if by_ptr.insert(Arc::as_ptr(attrs).addr()) {
                         let alike = by_value.entry(hasher.hash_one(&**attrs)).or_default();
                         if !alike.contains(&&**attrs) {

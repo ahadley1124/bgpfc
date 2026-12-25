@@ -59,6 +59,7 @@ mod route_server;
 mod rov_restart;
 mod services;
 mod shutdown;
+mod undo;
 mod validation;
 
 /// The routes the Adj-RIB-In holds for `prefix`, candidates first, each
