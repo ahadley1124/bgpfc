@@ -154,7 +154,7 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 |---|---|---|---|---|
 | [1997](https://datatracker.ietf.org/doc/html/rfc1997) | BGP Communities Attribute | PS; updated by 7606, 8642 | `done` | `set community replace` also drops well-known communities, which [`docs/config.md`](config.md) documents as RFC 8642 §6 asks. |
 | [8642](https://datatracker.ietf.org/doc/html/rfc8642) | Policy Behavior for Well-Known BGP Communities | PS | `done` | `replace` removes every community, the well-known ones too, which [`docs/config.md`](config.md) documents (§6). |
-| [3765](https://datatracker.ietf.org/doc/html/rfc3765) | NOPEER Community for Border Gateway Protocol (BGP) Route Scope Control | Informational | `n/a` | `65535:65284` can be matched and set in policy. |
+| [3765](https://datatracker.ietf.org/doc/html/rfc3765) | NOPEER Community for Border Gateway Protocol (BGP) Route Scope Control | Informational | `n/a` | Policy's to act on: `match community no-peer` ([`docs/config.md`](config.md), "Community sets"). |
 | [1998](https://datatracker.ietf.org/doc/html/rfc1998) | An Application of the BGP Community Attribute in Multi-home Routing | Informational | `n/a` | Expressible as import policy (`match community`, `set local-pref`). |
 | [4360](https://datatracker.ietf.org/doc/html/rfc4360) | BGP Extended Communities Attribute | PS; updated by 7153, 7606 | `done` |  |
 | [7153](https://datatracker.ietf.org/doc/html/rfc7153) | IANA Registries for BGP Extended Communities | PS; updated by 9184 | `n/a` | Registries. Policy has typed forms for the two-octet AS, IPv4 and four-octet AS types; any other value is written in hex. |

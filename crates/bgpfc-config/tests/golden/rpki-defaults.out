@@ -77,6 +77,7 @@ Config {
     bmp_stations: [],
     netns: None,
     prefix_lists: [],
+    community_sets: [],
     policies: [],
     ao_chains: [],
     neighbors: [],

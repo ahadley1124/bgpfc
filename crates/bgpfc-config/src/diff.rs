@@ -281,7 +281,7 @@ fn policy_differs(old: &Config, o: &str, new: &Config, n: &str) -> bool {
     policy_fingerprint(old, o) != policy_fingerprint(new, n)
 }
 
-/// The policy's terms and every prefix list they reference, with
+/// The policy's terms and every prefix list and community set they reference, with
 /// positions stripped so that moving text around is not a change.
 fn policy_fingerprint(cfg: &Config, name: &str) -> String {
     use std::fmt::Write as _;
@@ -291,6 +291,10 @@ fn policy_fingerprint(cfg: &Config, name: &str) -> String {
     let mut s = String::new();
     for t in &p.terms {
         let _ = write!(s, "{}|{:?}|{:?}|{:?};", t.name, t.matches, t.sets, t.action);
+        for (kind, name) in t.community_sets() {
+            let entries = cfg.community_set(kind, name).map(|c| &c.entries);
+            let _ = write!(s, "{kind} {name}={entries:?};");
+        }
         for m in &t.matches {
             if let crate::ast::Match::PrefixList(l) = m {
                 let entries = cfg.prefix_list(l).map(|p| &p.entries);
@@ -321,6 +325,28 @@ mod tests {
 
     fn addr(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_changed_community_set_changes_the_policies_that_name_it() {
+        let with = |entries: &str, policy: &str| {
+            let named = format!("community-set C {{ {entries} }} policy IN {{");
+            let out = format!("policy OUT {{ {policy}");
+            cfg(&BASE
+                .replace("policy IN {", &named)
+                .replace("policy OUT {", &out))
+        };
+        let term = "term c { set community remove set C; action next; }";
+        let changed = |term| {
+            let diff = ConfigDiff::between(&with("1:1;", term), &with("1:*;", term));
+            diff.export_changed.len()
+        };
+        assert_eq!(changed(term), 2);
+        assert_eq!(
+            changed("term c { match community-set C; action reject; }"),
+            2
+        );
+        assert_eq!(changed(""), 0);
     }
 
     #[test]

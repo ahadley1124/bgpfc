@@ -62,6 +62,18 @@ fn bench(c: &mut Criterion) {
         extended_next_hop: false,
         rov: RovState::NotFound,
     };
+    // A set of a hundred communities, none of them the route's.
+    let entries: Vec<String> = (1..=100).map(|n| format!("{}:*;", 100 * n)).collect();
+    let entries = entries.join(" ");
+    let text = format!(
+        "router-id 192.0.2.1; local-as 65000; community-set C {{ {entries} }}
+         policy SET {{ term a {{ match community-set C; action reject; }}
+                       term b {{ action accept; }} }}"
+    );
+    let sets = PolicySet::compile(&bgpfc_config::parse_str("bench", &text).unwrap()).unwrap();
+    c.bench_function("policy_community_set_of_100", |b| {
+        b.iter(|| sets.evaluate("SET", black_box(&route)));
+    });
     c.bench_function("policy_evaluate_six_terms", |b| {
         b.iter(|| set.evaluate("IN", black_box(&route)));
     });

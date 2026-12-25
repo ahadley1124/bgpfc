@@ -11,6 +11,8 @@
 //! function"); `docs/config.md`, "Policies".
 #![forbid(unsafe_code)]
 
+pub mod community_set;
+mod compile;
 pub mod prefix_list;
 pub mod regex;
 
@@ -20,7 +22,8 @@ use std::net::IpAddr;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 
-use bgpfc_config::ast::{Action, CommunityOp, Config, Match, Neighbor, SetAction};
+use bgpfc_config::ast::{Action, CommunityOp, Config, Neighbor, SetAction};
+use bgpfc_config::community::CommunityKind;
 use bgpfc_config::error::Pos;
 use bgpfc_rib::{Imported, PathAttrs, PeerInfo, Policies, RovState, Verdict};
 use bgpfc_wire::attribute::Origin;
@@ -29,6 +32,7 @@ use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn};
 
+pub use community_set::CommunitySet;
 pub use prefix_list::{PrefixList, PrefixRule};
 pub use regex::{AsPathRegex, RegexError};
 
@@ -58,17 +62,30 @@ enum Clause {
     Community(Community),
     ExtCommunity(ExtendedCommunity),
     LargeCommunity(LargeCommunity),
+    CommunitySet(CommunityKind, usize),
     Origin(Origin),
     Neighbor(IpAddr),
     Attribute(u8),
     Rpki(RovState),
 }
 
+/// A `set` action on the attributes, with any set it names looked up.
+#[derive(Clone, Debug)]
+enum Set {
+    Action(SetAction),
+    /// `remove set NAME`, or `keep set NAME`.
+    Filter {
+        kind: CommunityKind,
+        keep: bool,
+        set: usize,
+    },
+}
+
 #[derive(Clone, Debug)]
 struct Term {
     clauses: Vec<Clause>,
     /// The `set` actions on the attributes, in order.
-    sets: Vec<SetAction>,
+    sets: Vec<Set>,
     /// The state the term's last `set rpki` sets, which needs no copy of
     /// the attributes.
     rov: Option<RovState>,
@@ -87,6 +104,7 @@ struct Policy {
 #[derive(Clone, Debug, Default)]
 pub struct PolicySet {
     prefix_lists: Vec<PrefixList>,
+    community_sets: Vec<CommunitySet>,
     policies: Vec<Policy>,
     /// Each policy's index in `policies`.
     names: HashMap<String, usize>,
@@ -123,102 +141,6 @@ pub struct Route<'a> {
 }
 
 impl PolicySet {
-    /// Compile every policy in `cfg`. The configuration has already been
-    /// validated, so references resolve; only AS-path regexes can fail.
-    ///
-    /// # Errors
-    /// One [`PolicyError`] per term whose regex does not compile.
-    pub fn compile(cfg: &Config) -> Result<PolicySet, Vec<PolicyError>> {
-        let mut errors = Vec::new();
-        let list_index: HashMap<&str, usize> = cfg
-            .prefix_lists
-            .iter()
-            .enumerate()
-            .map(|(i, l)| (l.name.as_str(), i))
-            .collect();
-        let prefix_lists = cfg
-            .prefix_lists
-            .iter()
-            .map(|l| PrefixList::new(&l.entries))
-            .collect();
-        let mut policies = Vec::new();
-        let mut names = HashMap::new();
-        for p in &cfg.policies {
-            let mut terms = Vec::new();
-            for t in &p.terms {
-                let mut clauses = Vec::new();
-                for m in &t.matches {
-                    let clause = match m {
-                        Match::Prefix(e) => Clause::Prefix(PrefixRule::new(e)),
-                        Match::PrefixList(name) => {
-                            let Some(i) = list_index.get(name.as_str()) else {
-                                errors.push(PolicyError {
-                                    pos: t.pos,
-                                    message: format!("undefined prefix-list `{name}`"),
-                                });
-                                continue;
-                            };
-                            Clause::PrefixList(*i)
-                        }
-                        Match::AsPath(pattern) => match AsPathRegex::new(pattern) {
-                            Ok(re) => Clause::AsPath(re),
-                            Err(e) => {
-                                errors.push(PolicyError {
-                                    pos: t.pos,
-                                    message: format!(
-                                        "term `{}`: as-path regex \"{pattern}\" {e}",
-                                        t.name
-                                    ),
-                                });
-                                continue;
-                            }
-                        },
-                        Match::Community(c) => Clause::Community(*c),
-                        Match::ExtCommunity(c) => Clause::ExtCommunity(*c),
-                        Match::LargeCommunity(c) => Clause::LargeCommunity(*c),
-                        Match::Origin(o) => Clause::Origin(*o),
-                        Match::Neighbor(a) => Clause::Neighbor(*a),
-                        Match::Attribute(code) => Clause::Attribute(*code),
-                        Match::Rpki(state) => Clause::Rpki(*state),
-                    };
-                    clauses.push(clause);
-                }
-                // The term's clauses are tested before any of its actions,
-                // so where `set rpki` stands among them does not matter, and
-                // a later one replaces an earlier one.
-                let rov = t.sets.iter().rev().find_map(|s| match s {
-                    SetAction::Rpki(state) => Some(*state),
-                    _ => None,
-                });
-                terms.push(Term {
-                    clauses,
-                    sets: t
-                        .sets
-                        .iter()
-                        .filter(|s| !matches!(s, SetAction::Rpki(_)))
-                        .cloned()
-                        .collect(),
-                    rov,
-                    action: t.action,
-                });
-            }
-            let reads_rov = terms
-                .iter()
-                .any(|t| t.clauses.iter().any(|c| matches!(c, Clause::Rpki(_))));
-            names.insert(p.name.clone(), policies.len());
-            policies.push(Policy { terms, reads_rov });
-        }
-        if errors.is_empty() {
-            Ok(PolicySet {
-                prefix_lists,
-                policies,
-                names,
-            })
-        } else {
-            Err(errors)
-        }
-    }
-
     /// Whether a policy called `name` exists.
     #[must_use]
     pub fn has(&self, name: &str) -> bool {
@@ -279,7 +201,12 @@ impl PolicySet {
             if !term.sets.is_empty() {
                 let mut a = modified.take().unwrap_or_else(|| route.attrs.clone());
                 for s in &term.sets {
-                    apply(s, &mut a, route);
+                    match s {
+                        Set::Action(action) => apply(action, &mut a, route),
+                        Set::Filter { kind, keep, set } => {
+                            self.community_sets[*set].filter(*kind, *keep, &mut a);
+                        }
+                    }
                 }
                 a.normalise();
                 modified = Some(a);
@@ -310,6 +237,7 @@ impl PolicySet {
             Clause::Community(c) => attrs.has_community(*c),
             Clause::ExtCommunity(c) => attrs.ext_communities.binary_search(c).is_ok(),
             Clause::LargeCommunity(c) => attrs.large_communities.binary_search(c).is_ok(),
+            Clause::CommunitySet(kind, i) => self.community_sets[*i].any_of(*kind, attrs),
             Clause::Origin(o) => attrs.origin == *o,
             Clause::Neighbor(a) => route.neighbor == *a,
             Clause::Attribute(code) => attrs.unknown.iter().any(|u| u.code == *code),
@@ -322,9 +250,9 @@ impl PolicySet {
 
 fn apply(set: &SetAction, a: &mut PathAttrs, route: &Route<'_>) {
     match set {
-        // invariant: `PolicySet::compile` keeps it out of a term's `sets`
-        // and in its `rov`: it sets no attribute.
-        SetAction::Rpki(_) => {}
+        // invariant: `PolicySet::compile` keeps the state in a term's `rov`,
+        // as it sets no attribute, and makes a `Set::Filter` of the other.
+        SetAction::Rpki(_) | SetAction::FilterCommunities { .. } => {}
         SetAction::LocalPref(v) => a.local_pref = Some(*v),
         SetAction::Med(v) => {
             a.med = *v;

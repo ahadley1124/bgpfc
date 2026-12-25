@@ -365,7 +365,7 @@ initial update of a session is no route refresh and has no brackets.
 | 5 | NOTIFICATION to a non-extended peer at most 4096 octets | MUST | done | wire/notification.rs `encode` | notification.rs `notification_size_limit_depends_on_extended_messages` |
 | 4 | Shrink or withhold an over-size UPDATE for a non-extended neighbour | SHOULD | done (prefixes are split across UPDATEs; an attribute set that fits in no message is reported, not sent) | rib/export.rs `Batch::encode`, `chunks` | rib tests `large_batches_are_packed_within_the_message_limit` |
 
-## RFC 1997 / 4360 / 8092 / 8642 — Communities
+## RFC 1997 / 4360 / 7454 / 8092 / 8642 — Communities
 
 | RFC § | Requirement (short) | Level | Status | Code | Test |
 |---|---|---|---|---|---|
@@ -374,6 +374,7 @@ initial update of a session is no route refresh and has no brackets.
 | 8642 §6 | It does not change for a community that becomes well-known | MUST | done (`replace` treats none specially) | policy/lib.rs | policy tests `replacing_communities_spares_no_well_known_one` |
 | 1997 | `NO_EXPORT`, `NO_ADVERTISE`, `NO_EXPORT_SUBCONFED` recognised | MUST | done (values; export rules are the RIB's) | wire/community.rs `Community` consts | community.rs `standard_communities` |
 | 1997 | Routes with the well-known communities are not advertised as each specifies | MUST | done | rib/export.rs `export` | rib tests `well_known_communities_limit_export` |
+| 7454 §11 | Take communities with our own number in the high-order bits off what comes in, and leave those of others | SHOULD | done (the operator's policy: `set community remove set`) | policy/community_set.rs | policy tests `community_sets_match_remove_and_keep` |
 | 4360 §2 | Extended Communities type 16, optional transitive, eight-octet values; equal only when all octets equal | MUST | done | wire/community.rs `ExtendedCommunity` | community.rs `extended_communities` |
 | 4360 §2 | Transitive bit (T) of the type high octet | MUST | done | wire/community.rs `is_transitive` | community.rs `extended_communities` |
 | 4360 §3.1–3.3 | Two-octet AS, IPv4 address and opaque templates | MUST | done (constructors and display) | wire/community.rs | community.rs `extended_communities` |

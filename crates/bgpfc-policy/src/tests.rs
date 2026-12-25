@@ -260,6 +260,57 @@ fn a_path_cleaned_by_policy_leaves_no_private_as_in_as4_path() {
 }
 
 #[test]
+fn community_sets_match_remove_and_keep() {
+    let s = set("community-set OWN { 65000:*; 65010:100-199; no-peer; }
+        large-community-set OWN { 65000:1:*; }
+        ext-community-set RT { as2:2:65000:*; }
+        policy P {
+            term big { match large-community-set OWN; set large-community keep set OWN; action accept; }
+            term rt { match ext-community-set RT; set ext-community remove set RT; action accept; }
+            term scrub { match community-set OWN; set community remove set OWN; set community add 65000:7; action accept; }
+            term keep { match community 1:1; set community keep set OWN; action accept; }
+            term rest { action reject; }
+        }");
+    let run = |a: &PathAttrs| match s.evaluate("P", &route("203.0.113.0/24", a)) {
+        Verdict::Modified(a) => Some(a),
+        Verdict::Accept => panic!("each term changes the route"),
+        Verdict::Reject => None,
+    };
+    let standard = |list: &[&str]| PathAttrs {
+        communities: list.iter().map(|c| c.parse().unwrap()).collect(),
+        ..attrs(&[65_001])
+    };
+    // An edge takes its own communities off what comes in, then adds one.
+    let out = run(&standard(&["65000:1", "65010:99", "65010:150", "no-peer"]));
+    assert_eq!(
+        *out.unwrap().communities,
+        ["65000:7", "65010:99"].map(|c| c.parse().unwrap())
+    );
+    assert_eq!(*run(&standard(&["1:1", "2:2"])).unwrap().communities, []);
+    assert!(run(&standard(&["65010:200", "no-export"])).is_none());
+    let mut a = standard(&["65000:1"]);
+    a.large_communities = ["65000:1:9", "65000:2:9"]
+        .map(|c| c.parse().unwrap())
+        .into();
+    let out = run(&a).unwrap();
+    assert_eq!(
+        *out.large_communities,
+        ["65000:1:9"].map(|c| c.parse().unwrap())
+    );
+    // Each kind is a list of its own.
+    assert_eq!(out.communities, a.communities);
+    let mut a = attrs(&[65_001]);
+    a.ext_communities = ["as2:2:65000:1", "as2:3:65000:1"]
+        .map(|c| c.parse().unwrap())
+        .into();
+    let out = run(&a).unwrap();
+    assert_eq!(
+        *out.ext_communities,
+        ["as2:3:65000:1"].map(|c| c.parse().unwrap())
+    );
+}
+
+#[test]
 fn set_actions_modify_a_copy() {
     let s = set("policy P {
         term t {

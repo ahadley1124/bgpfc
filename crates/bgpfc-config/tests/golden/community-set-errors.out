@@ -1,0 +1,48 @@
+community-set-errors.conf:3:19: expected one entry of the kind of `65000:100`, with `*` or `A-B` for any of its numbers
+  community-set A { 65000; 65536:1; 1:9-2; 1:1 2:2; 1:1:1; 1:1 { } }
+                    ^
+community-set-errors.conf:3:26: expected one entry of the kind of `65000:100`, with `*` or `A-B` for any of its numbers
+  community-set A { 65000; 65536:1; 1:9-2; 1:1 2:2; 1:1:1; 1:1 { } }
+                           ^
+community-set-errors.conf:3:35: expected one entry of the kind of `65000:100`, with `*` or `A-B` for any of its numbers
+  community-set A { 65000; 65536:1; 1:9-2; 1:1 2:2; 1:1:1; 1:1 { } }
+                                    ^
+community-set-errors.conf:3:42: expected one entry of the kind of `65000:100`, with `*` or `A-B` for any of its numbers
+  community-set A { 65000; 65536:1; 1:9-2; 1:1 2:2; 1:1:1; 1:1 { } }
+                                           ^
+community-set-errors.conf:3:51: expected one entry of the kind of `65000:100`, with `*` or `A-B` for any of its numbers
+  community-set A { 65000; 65536:1; 1:9-2; 1:1 2:2; 1:1:1; 1:1 { } }
+                                                    ^
+community-set-errors.conf:3:58: expected one entry of the kind of `65000:100`, with `*` or `A-B` for any of its numbers
+  community-set A { 65000; 65536:1; 1:9-2; 1:1 2:2; 1:1:1; 1:1 { } }
+                                                           ^
+community-set-errors.conf:4:25: expected one entry of the kind of `65000:1:2`, with `*` or `A-B` for any of its numbers
+  large-community-set A { 1:1; }
+                          ^
+community-set-errors.conf:5:23: expected one entry of the kind of `as2:2:65000:100`, with `*` or `A-B` for any of its numbers
+  ext-community-set A { rt:1:1; as2:2:65536:1; }
+                        ^
+community-set-errors.conf:5:31: expected one entry of the kind of `as2:2:65000:100`, with `*` or `A-B` for any of its numbers
+  ext-community-set A { rt:1:1; as2:2:65536:1; }
+                                ^
+community-set-errors.conf:7:1: community-set `B` is defined twice
+  community-set B { 1:2; }
+  ^
+community-set-errors.conf:9:18: expected `set community remove set NAME` or `keep set NAME`
+      term a { set community add set A; set community keep A; set community remove set; action accept; }
+                   ^
+community-set-errors.conf:9:43: expected `set community remove set NAME` or `keep set NAME`
+      term a { set community add set A; set community keep A; set community remove set; action accept; }
+                                            ^
+community-set-errors.conf:9:65: expected `set community remove set NAME` or `keep set NAME`
+      term a { set community add set A; set community keep A; set community remove set; action accept; }
+                                                                  ^
+community-set-errors.conf:10:18: expected `set community remove set NAME` or `keep set NAME`
+      term b { set community replace set A; set community toggle 1:1; match community-set A B; action accept; }
+                   ^
+community-set-errors.conf:10:57: `toggle` is not `add`, `remove`, `replace` or `keep`
+      term b { set community replace set A; set community toggle 1:1; match community-set A B; action accept; }
+                                                          ^
+community-set-errors.conf:10:75: `match community-set` takes one value, found 2
+      term b { set community replace set A; set community toggle 1:1; match community-set A B; action accept; }
+                                                                            ^

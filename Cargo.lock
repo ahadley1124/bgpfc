@@ -104,6 +104,7 @@ dependencies = [
  "bgpfc-rib",
  "bgpfc-wire",
  "criterion",
+ "proptest",
 ]
 
 [[package]]
