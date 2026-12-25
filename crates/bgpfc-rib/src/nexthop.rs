@@ -646,9 +646,10 @@ pub(crate) struct NextHops {
     slots: Vec<Option<Tracked>>,
     index: HashMap<IpAddr, u32>,
     free: Vec<u32>,
-    /// The slot used last: the routes of one UPDATE share their next hop,
-    /// so most lookups end here without hashing.
-    last: Option<u32>,
+    /// The slots used last, by [`recent_at`] of their address: the routes of
+    /// one UPDATE share their next hop, and those of a table come from a few
+    /// peers, so most lookups end here without hashing.
+    recent: [u32; RECENT],
     /// Slots whose route count fell to zero during the input, removed at
     /// its end ([`NextHops::settle`]) if still unused: an UPDATE that
     /// replaces every route of a next hop does not drop and resolve it
@@ -668,6 +669,18 @@ fn hosts(addr: IpAddr) -> impl Iterator<Item = Prefix> {
     };
     let own = Prefix::new(addr, if addr.is_ipv4() { 32 } else { 128 });
     own.into_iter().chain(mapped)
+}
+
+/// How many next hops [`NextHops::recent`] remembers.
+const RECENT: usize = 32;
+
+/// Where it remembers `addr`.
+fn recent_at(addr: IpAddr) -> usize {
+    let last = match addr {
+        IpAddr::V4(a) => a.octets()[3],
+        IpAddr::V6(a) => a.octets()[15],
+    };
+    usize::from(last) % RECENT
 }
 
 fn at(slot: u32) -> usize {
@@ -724,8 +737,10 @@ impl NextHops {
     /// routes of an UPDATE and the FIB changes they make share, without
     /// hashing.
     fn find(&self, addr: IpAddr) -> Option<u32> {
-        match self.last {
-            Some(s) if self.slots[at(s)].as_ref().is_some_and(|t| t.addr == addr) => Some(s),
+        // A slot may be another address's by now.
+        let s = self.recent[recent_at(addr)];
+        match self.slots.get(at(s)) {
+            Some(Some(t)) if t.addr == addr => Some(s),
             _ => self.index.get(&addr).copied(),
         }
     }
@@ -760,7 +775,7 @@ impl NextHops {
             self.zeroed.push(s);
             s
         };
-        self.last = Some(s);
+        self.recent[recent_at(addr)] = s;
         s
     }
 
@@ -789,7 +804,7 @@ impl NextHops {
         let Some(s) = self.find(addr) else {
             return;
         };
-        self.last = Some(s);
+        self.recent[recent_at(addr)] = s;
         let t = self.get_mut(s);
         t.routes = t.routes.saturating_sub(1);
         if last {
@@ -834,7 +849,7 @@ impl NextHops {
             let Some(s) = self.find(addr) else {
                 return;
             };
-            self.last = Some(s);
+            self.recent[recent_at(addr)] = s;
             s
         };
         let t = self.get_mut(s);
@@ -899,7 +914,7 @@ impl NextHops {
     pub(crate) fn hop(&mut self, addr: IpAddr) -> Option<Hop> {
         match self.find(addr) {
             Some(s) => {
-                self.last = Some(s);
+                self.recent[recent_at(addr)] = s;
                 self.slots[at(s)].as_ref().and_then(|t| t.resolution.hop())
             }
             None => self.resolve(addr).hop(),
@@ -944,9 +959,6 @@ impl NextHops {
                 self.index.remove(&t.addr);
                 self.slots[at(s)] = None;
                 self.free.push(s);
-                if self.last == Some(s) {
-                    self.last = None;
-                }
             }
         }
     }

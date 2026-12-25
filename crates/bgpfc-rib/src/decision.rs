@@ -461,15 +461,60 @@ pub fn best<'a>(
         // them or neither, so the first step that prefers one chooses it.
         2 => {
             let (a, b) = (candidate(0), candidate(1));
-            let decided = ORDER
-                .iter()
-                .filter(|s| s.applies(ranking))
-                .map(|s| s.compare(&b, &a))
-                .find(|o| o.is_ne());
-            Some(usize::from(decided == Some(Ordering::Greater)))
+            Some(usize::from(beats(&b, &a, ranking)))
         }
-        _ => Some(eliminate(n, &candidate, ranking)),
+        _ => Some(one_pass(n, &candidate, ranking).unwrap_or_else(|| {
+            // Two of them have different MEDs.
+            eliminate(n, &candidate, ranking)
+        })),
     }
+}
+
+/// Whether the first step that prefers one of the two prefers `a`.
+pub(crate) fn beats(a: &Candidate<'_>, b: &Candidate<'_>, ranking: Ranking) -> bool {
+    let decided = (ORDER.iter().filter(|s| s.applies(ranking)))
+        .map(|s| s.compare(a, b))
+        .find(|o| o.is_ne());
+    decided == Some(Ordering::Greater)
+}
+
+/// [`best`] of `n` candidates that all have the same MED, in one pass, or
+/// `None` if they have not. O(`n`), where [`eliminate`] looks at each once a
+/// step.
+///
+/// Without [`Step::Med`] every step orders all the routes, so that the steps
+/// together do, and the one that beats each before it beats them all.
+fn one_pass<'a>(
+    n: usize,
+    candidate: &impl Fn(usize) -> Candidate<'a>,
+    ranking: Ranking,
+) -> Option<usize> {
+    let mut best = (0, candidate(0));
+    let common = med(&best.1);
+    for i in 1..n {
+        let c = candidate(i);
+        if med(&c) != common {
+            return None;
+        }
+        if beats(&c, &best.1, ranking) {
+            best = (i, c);
+        }
+    }
+    Some(best.0)
+}
+
+/// Whether the best of some routes may be another without `gone`, which was
+/// one of them and not the best, though it stays among `left`.
+///
+/// Every step but MED keeps the routes with the greatest key, which the best
+/// one has: a route less changes nothing there. MED alone has a route remove
+/// others that would have beaten the best at a later step.
+pub(crate) fn held_others_back<'a>(
+    gone: &Candidate<'_>,
+    mut left: impl Iterator<Item = Candidate<'a>>,
+) -> bool {
+    let (lowest, asn) = (med(gone), gone.neighbor_as());
+    left.any(|c| med(&c) > lowest && c.neighbor_as() == asn)
 }
 
 /// [`best`] of `n` candidates, more than one.

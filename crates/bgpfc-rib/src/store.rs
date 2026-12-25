@@ -30,9 +30,11 @@ impl PeerId {
 }
 
 /// What validation says of a route as received: its RFC 6811 §2 state, and
-/// its ASPA verdict, `disabled` where none was made. Two bits each in one
-/// octet: a full table holds one of these per route, and a field each would
-/// make every [`Route`] eight octets larger.
+/// its ASPA verdict, `disabled` where none was made; and the state import
+/// policy set, if it set one (RFC 6811 §3), the one the route is used with in
+/// place of the one looked up. All in one octet: a full table holds one of
+/// these per route, and a field each would make every [`Route`] eight octets
+/// larger.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Verdicts(u8);
 
@@ -42,12 +44,66 @@ impl Verdicts {
         Verdicts(rov as u8 | (aspa as u8) << 2)
     }
 
+    /// The same with `set` as the state import policy set.
+    pub(crate) const fn with_set(self, set: Option<RovState>) -> Verdicts {
+        let set = match set {
+            None => 0,
+            Some(rov) => rov as u8 + 1,
+        };
+        Verdicts(self.0 & 0xf | set << 4)
+    }
+
+    /// The state import policy set.
+    pub(crate) fn rov_set(self) -> Option<RovState> {
+        RovState::ALL
+            .get(usize::from(self.0 >> 4).checked_sub(1)?)
+            .copied()
+    }
+
     pub(crate) fn rov(self) -> RovState {
         RovState::ALL[usize::from(self.0 & 3)]
     }
 
     pub(crate) fn aspa(self) -> AspaState {
         AspaState::ALL[usize::from(self.0 >> 2 & 3)]
+    }
+}
+
+/// A glimpse of a route's attributes, which are somewhere else in memory: most
+/// questions about the routes of a destination end here. In a full table each
+/// look at the attributes themselves is a wait for main memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Hint(u8);
+
+impl Hint {
+    /// The route has a `MULTI_EXIT_DISC` other than 0.
+    const MED: u8 = 0x80;
+
+    pub(crate) fn of(attrs: &PathAttrs) -> Hint {
+        let med = attrs.med.is_some_and(|m| m > 0);
+        Hint(Hint::tag(attrs.next_hop_addr()) | if med { Hint::MED } else { 0 })
+    }
+
+    /// Seven bits of a next hop.
+    fn tag(addr: IpAddr) -> u8 {
+        let octets = match addr {
+            IpAddr::V4(a) => a.octets(),
+            IpAddr::V6(a) => {
+                let o = a.octets();
+                [o[7], o[13], o[14], o[15]]
+            }
+        };
+        octets.iter().fold(0, |t: u8, o| t.rotate_left(3) ^ o) & !Hint::MED
+    }
+
+    /// Whether the route has a MED that another route's can be lower than.
+    pub(crate) fn has_med(self) -> bool {
+        self.0 & Hint::MED != 0
+    }
+
+    /// Whether the route's next hop may be the one of `tag`.
+    fn may_use(self, tag: u8) -> bool {
+        self.0 & !Hint::MED == tag
     }
 }
 
@@ -69,9 +125,8 @@ pub(crate) struct Route {
     pub(crate) peer: PeerId,
     /// Its validation verdicts, on the route as received.
     pub(crate) verdicts: Verdicts,
-    /// The validation state import policy set, if it set one (RFC 6811
-    /// §3): the one the route is used with, in place of the one looked up.
-    pub(crate) rov_set: Option<RovState>,
+    /// What `attrs` hold, as far as it saves a look at them.
+    pub(crate) hint: Hint,
     /// Why the Adj-RIB-In holds the route but it is no candidate (RFC
     /// 6811 §2, RFC 4271 §9.1.2), if it is not one: import policy rejected
     /// it for its validation state alone, enforcement rules out the state
@@ -94,13 +149,13 @@ impl Route {
     /// Whether `other` has the same validation verdicts, and is used with
     /// the same state, which export policy may look at.
     pub(crate) fn same_state(&self, other: &Route) -> bool {
-        self.verdicts == other.verdicts && self.rov_set == other.rov_set
+        self.verdicts == other.verdicts
     }
 
     /// The validation state the route is used with: the one import policy
     /// set, else the one the lookup gave it.
     pub(crate) fn effective_rov(&self) -> RovState {
-        self.rov_set.unwrap_or(self.verdicts.rov())
+        self.verdicts.rov_set().unwrap_or(self.verdicts.rov())
     }
 
     /// The attributes as the peer sent them.
@@ -300,10 +355,14 @@ impl Destination {
 
     /// Whether a route here, but the one at `except`, has next hop `addr`.
     pub(crate) fn has_next_hop(&self, addr: IpAddr, except: Option<usize>) -> bool {
+        let tag = Hint::tag(addr);
         slots!(self, s => s
-            .iter()
-            .enumerate()
-            .any(|(i, r)| Some(i) != except && r.route().next_hop() == addr))
+        .iter()
+        .enumerate()
+        .any(|(i, r)| {
+            let r = r.route();
+            Some(i) != except && r.hint.may_use(tag) && r.next_hop() == addr
+        }))
     }
 
     /// The index of the route `peer` sent with Path Identifier `id` (zero
@@ -675,7 +734,7 @@ mod tests {
             received: None,
             peer: PeerId(peer),
             verdicts: Verdicts::new(RovState::Disabled, AspaState::Disabled),
-            rov_set: None,
+            hint: Hint(0),
             held: None,
             stale: false,
         }
@@ -701,7 +760,11 @@ mod tests {
         for rov in RovState::ALL {
             for aspa in AspaState::ALL {
                 let v = Verdicts::new(rov, aspa);
-                assert_eq!((v.rov(), v.aspa()), (rov, aspa));
+                assert_eq!((v.rov(), v.aspa(), v.rov_set()), (rov, aspa, None));
+                for set in RovState::ALL.into_iter().map(Some).chain([None]) {
+                    let v = v.with_set(set);
+                    assert_eq!((v.rov(), v.aspa(), v.rov_set()), (rov, aspa, set));
+                }
             }
         }
     }
@@ -764,7 +827,7 @@ mod tests {
         assert!(a.same(&valid) && !a.same_state(&valid));
         // So is one policy set another state for.
         let set = Route {
-            rov_set: Some(RovState::Valid),
+            verdicts: a.verdicts.with_set(Some(RovState::Valid)),
             ..a.clone()
         };
         assert!(a.same(&set) && !a.same_state(&set));

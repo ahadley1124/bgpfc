@@ -25,5 +25,9 @@ criterion = "0.5"
 name = "rib"
 harness = false
 
+[[bench]]
+name = "convergence"
+harness = false
+
 [lints]
 workspace = true

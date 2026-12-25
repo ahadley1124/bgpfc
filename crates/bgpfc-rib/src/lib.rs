@@ -134,7 +134,7 @@ use nexthop::{Hop, KernelChange, KernelUpdate, NextHopReport, NextHops, NextHops
 use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
 
 use shutdown::Local;
-use store::{Destination, FamilyMap, Member, PeerId, PrefixMap, Route, Table, Verdicts};
+use store::{Destination, FamilyMap, Hint, Member, PeerId, PrefixMap, Route, Table, Verdicts};
 
 /// What a policy decided about a route.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2702,7 +2702,7 @@ impl Sessions {
             attrs: &r.attrs,
             received: r.received.as_ref().unwrap_or(&r.attrs),
             rov: r.verdicts.rov(),
-            rov_set: r.rov_set,
+            rov_set: r.verdicts.rov_set(),
             aspa: r.verdicts.aspa(),
             held: r.held,
             path_id: peer.info.receives_paths(family).then_some(PathId(id)),
@@ -2726,6 +2726,18 @@ impl Sessions {
         let Some(i) = dest.position_of_peer(id) else {
             return true;
         };
+        // A route that was not the best goes, and the best stays: nothing for
+        // the FIB or for the peers, but those that are sent several.
+        if i > 0
+            && self.path_senders == 0
+            && !self.multipath.enabled()
+            && !self.decide().depends_on(&self.nexthops, dest, i)
+        {
+            let gone = dest.remove(i);
+            self.unlink(prefix, dest, &gone);
+            self.release_route(gone);
+            return true;
+        }
         let old = dest.best().cloned();
         let removed = dest.remove(i);
         self.unlink(prefix, dest, &removed);
@@ -3392,6 +3404,41 @@ impl Decide<'_> {
         )
     }
 
+    /// As [`run`](Self::run), where the first route was the best and the one
+    /// at `i`, which was not, is new or another. O(1) where no route has a
+    /// MED: then the steps order all routes, and it is this one or the best.
+    fn run_for(self, hops: &NextHops, dest: &mut Destination, i: usize) {
+        let meds =
+            (dest.iter().take_while(|(r, _)| r.held.is_none())).any(|(r, _)| r.hint.has_med());
+        if meds {
+            return self.run(hops, dest);
+        }
+        let candidate = |i| (dest.candidate(i)).map(|(r, id)| self.candidate(hops, r, id));
+        if dest.route(i).held.is_none()
+            && let (Some(new), Some(best)) = (candidate(i), candidate(0))
+            && decision::beats(&new, &best, self.ranking)
+        {
+            dest.promote(i);
+        }
+    }
+
+    /// Whether the best of `dest` may be another without the route at `i`,
+    /// which is not it, or whether its peer has more routes here. O(1): a
+    /// destination has at most a few routes from each peer.
+    fn depends_on(self, hops: &NextHops, dest: &Destination, i: usize) -> bool {
+        let gone = dest.route(i);
+        let mut rest = dest.iter().enumerate().filter(|(j, _)| *j != i);
+        if dest.id(i) != 0 || rest.any(|(_, (r, _))| r.peer == gone.peer) {
+            return true;
+        }
+        // Without a MED it has the lowest there is, and nothing to lose to.
+        let candidates = (dest.iter().enumerate())
+            .filter(|(j, (r, _))| *j != i && r.held.is_none() && r.hint.has_med())
+            .map(|(_, (r, id))| self.candidate(hops, r, id));
+        gone.held.is_none()
+            && decision::held_others_back(&self.candidate(hops, gone, 0), candidates)
+    }
+
     /// `route`, sent with Path Identifier `path_id`, as Phase 2 sees it.
     fn candidate<'r>(self, hops: &NextHops, route: &'r Route, path_id: u32) -> Candidate<'r> {
         Candidate {
@@ -3783,6 +3830,9 @@ fn announce_in<K: Ord>(
         Slot::Occupied(mut slot) => {
             let dest = slot.get_mut();
             let old = dest.best().cloned();
+            let from = (route.peer, path);
+            // Whether the best is still the first.
+            let mut best_stays = old.is_some();
             if let Some(i) = dest.position(route.peer, path) {
                 let r = dest.route(i);
                 if Arc::ptr_eq(&r.attrs, &route.attrs)
@@ -3806,7 +3856,7 @@ fn announce_in<K: Ord>(
                     nexthops.link(key, prefix, !dest.has_next_hop(key, Some(i)));
                     nexthops.unlink(was, prefix, !dest.has_next_hop(was, Some(i)));
                 }
-                let from = (route.peer, path);
+                best_stays &= i > 0;
                 scratch.touch(from, (family, prefix), Some(dest.route(i)), Some(&route));
                 let replaced = dest.replace(i, route);
                 scratch.note_removed(family, &replaced);
@@ -3819,7 +3869,10 @@ fn announce_in<K: Ord>(
                 scratch.touch((route.peer, path), (family, prefix), None, Some(&route));
                 dest.push(route, path);
             }
-            decide.run(nexthops, dest);
+            match dest.position(from.0, from.1) {
+                Some(i) if best_stays => decide.run_for(nexthops, dest, i),
+                _ => decide.run(nexthops, dest),
+            }
             (old, dest.best().cloned())
         }
     };
@@ -3929,11 +3982,11 @@ impl Judged {
         };
         let received = (!Arc::ptr_eq(&attrs, received)).then(|| Arc::clone(received));
         Some(Route {
+            hint: Hint::of(&attrs),
             attrs,
             received,
             peer,
-            verdicts,
-            rov_set,
+            verdicts: verdicts.with_set(rov_set),
             held,
             // The peer has just sent it: not a stale route (RFC 4724 §4.2).
             stale: false,
