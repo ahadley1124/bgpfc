@@ -108,6 +108,8 @@ pub enum GlobalChange {
     SigningKey,
     /// The `mpls` block, likewise: neighbors have labels of the range.
     Mpls,
+    /// The `srv6` block, likewise.
+    Srv6,
     /// The `rpki` block's mode, or the RTR client's or the sidecar's
     /// settings, an absent block counting as
     /// [`Rpki::implicit`](crate::ast::Rpki::implicit): the RTR client
@@ -296,6 +298,7 @@ fn global_changes(old: &Config, new: &Config) -> Vec<GlobalChange> {
         (old.netns != new.netns, GlobalChange::Netns),
         (old.vrf != new.vrf, GlobalChange::Vrf),
         (old.mpls != new.mpls, GlobalChange::Mpls),
+        (old.srv6 != new.srv6, GlobalChange::Srv6),
         (old.signing_key != new.signing_key, GlobalChange::SigningKey),
         (!old.rpki.same_as(&new.rpki), GlobalChange::Rpki),
         (

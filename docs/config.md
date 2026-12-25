@@ -67,6 +67,7 @@ global       = "include" argument ";"            (* repeatable; see "Files" *)
              | "bmp-station" name "{" { bmp-item } "}"   (* repeatable; each name once *)
              | "mpls" "{" "labels" u20 u20 ";" [ "srgb" u20 u20 ";" ] "}"
                                                  (* once; see "Labels" and "Prefix-SIDs" *)
+             | "srv6" "{" [ "sid" ipv6 "interface" name ";" ] "}"   (* once; see "SRv6" *)
              | "bgpsec" "{" "key-file" path ";" "}"         (* once; see "Signed paths" *)
              | "netns" netns ";"                 (* once; default: the namespace
                                                     bgpfcd is started in *)
@@ -1046,6 +1047,35 @@ neighbor 198.51.100.1 { remote-as 65001; families ipv4-labeled; segment-routing 
   prefix left. The attribute goes on all the same.
 - The attribute is taken from neighbors with `segment-routing`, and sent to them, where
   the routes have labels.
+
+**SRv6.** Over a network of IPv6, a router can say with a route which address packets for
+it are to be sent to, inside another IPv6 header (RFC 9252 §5.3, §5.4). The routers in
+between then need no route of BGP's:
+
+```
+srv6 { sid 2001:db8:1:200:: interface dum0; }
+neighbor 2001:db8:2::1 { remote-as 65000; local-address 2001:db8:1::1;
+    families ipv4-unicast ipv6-unicast; extended-next-hop yes; import ANY; export ANY; }
+```
+
+- With the block, a route that comes with an SRv6 L3 service from a neighbor in our
+  segment routing domain (`segment-routing`, below) is installed with an IPv6 header to
+  its SID around the packets. The kernel must have a route to the SID, and the route
+  waits while it has none. One whose service cannot be used is withdrawn, and the log
+  says so. Without the block bgpfcd passes the attribute on and forwards as if it were
+  not there.
+- `sid` is our own (End.DT6): it goes with every `ipv6-unicast` route that has us as the
+  next hop, to neighbors in the domain, and the kernel takes the header off what comes
+  to it and looks the packet up in the table of `fib`, in `install` mode: for hosts
+  behind this router, and not for its own addresses, which are in another table. A
+  route that goes on with the next hop it had keeps the SID it had. The other routers need a route
+  to the SID, and the interfaces that such packets come in on
+  `net.ipv6.conf.IF.seg6_enabled=1`.
+- The kernel ties the SID to `interface`, which may be any that is always up but `lo`,
+  such as one of type `dummy`. bgpfcd does not start without it.
+- There is no SID for IPv4 routes: the kernel looks IPv4 packets up in no table but a
+  VRF's. Those of other routers are used. For IPv4 both ways there is `vrf` with a `sid`.
+- Not with `vrf` or `mpls`. A changed block takes effect at the next restart.
 
 **Segment routing.** `ipv4-sr-policy` and `ipv6-sr-policy` carry SR Policies
 (RFC 9830) from a controller to the routers that they are for. bgpfcd checks
@@ -3187,7 +3217,7 @@ neighbors (see **Route reflection**). A changed `maximum-paths` or
 `multipath-relax` resets none: the kernel gets the routes it changes.
 
 A changed `netns`, added or removed, takes effect at the next restart,
-as a changed `listen`, `control` or `mpls` block, `fib { table }` or `fib {
+as a changed `listen`, `control`, `mpls` or `srv6` block, `fib { table }` or `fib {
 protocol }` does: the reload applies everything else and its summary
 says `netns changed: takes effect at the next restart; bgpfcd stays in
 PATH`, PATH being the namespace bgpfcd joined at startup, or `the

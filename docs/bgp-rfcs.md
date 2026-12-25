@@ -317,7 +317,7 @@ These come from GROW, SIDR/SIDROPS, L3VPN/BESS, IDR-adjacent work and BCPs. This
 | [10090](https://datatracker.ietf.org/doc/html/rfc10090) | BGP Usage for Software-Defined WAN (SD-WAN) Overlay Networks | Informational | `n/a` |  |
 | [5549](https://datatracker.ietf.org/doc/html/rfc5549) | Advertising IPv4 Network Layer Reachability Information with an IPv6 Next Hop | PS; obsoleted by 8950 | `n/a` |  |
 | [8950](https://datatracker.ietf.org/doc/html/rfc8950) | Advertising IPv4 Network Layer Reachability Information (NLRI) with an IPv6 Next Hop | PS | `done` | `extended-next-hop yes` advertises the capability for IPv4 unicast (§4). VPN-IPv4 with a VPN-IPv6 next hop (§3) is n/a: VPN families are out of scope. |
-| [9252](https://datatracker.ietf.org/doc/html/rfc9252) | BGP Overlay Services Based on Segment Routing over IPv6 (SRv6) | PS; updated by 9819 | `partial` | L3 services of VRFs (`vrf { sid }`); no L2 services, none for the default VRF. |
+| [9252](https://datatracker.ietf.org/doc/html/rfc9252) | BGP Overlay Services Based on Segment Routing over IPv6 (SRv6) | PS; updated by 9819 | `partial` | L3 services of VRFs (`vrf { sid }`) and of the default VRF (`srv6`); no L2 services, and no SID of ours for IPv4 in the default VRF, which the kernel has no behavior for. |
 
 ## Neighbouring protocols
 

@@ -413,7 +413,9 @@ fn not_led(arrival: Arrival, error: &bgpfc_fib::FibError) -> Line {
         Arrival::Label(_) => {
             "labels need the module mpls_router, and net.mpls.platform_labels above the label"
         }
-        Arrival::Sid(_) => "an SRv6 SID for a VRF needs net.vrf.strict_mode set to 1",
+        Arrival::Sid(_) => {
+            "an SRv6 SID needs a kernel with seg6local, and one for a VRF net.vrf.strict_mode set to 1"
+        }
     };
     Line {
         level: Level::Error,

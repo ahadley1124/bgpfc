@@ -1,13 +1,15 @@
-//! The `mpls` block (`docs/config.md`, "Labels"), and what it asks of neighbors.
+//! The `mpls` block (`docs/config.md`, "Labels"), and what it asks of neighbors, and the
+//! `srv6` block ("`SRv6`").
 
 use std::collections::HashMap;
+use std::net::Ipv6Addr;
 
 use bgpfc_wire::nlri::Codec;
 use bgpfc_wire::types::{AddressFamily, Safi};
 use bgpfc_wire::vpn::Label;
 
 use super::{Lowerer, Once};
-use crate::ast::{Config, Mpls, Neighbor};
+use crate::ast::{Config, Mpls, Neighbor, Srv6};
 use crate::parser::Statement;
 
 /// Whether the routes of `family` have a label each, and are of no VPN.
@@ -38,6 +40,37 @@ impl Lowerer {
             last,
             srgb: srgb.value,
         })
+    }
+
+    pub(super) fn srv6(&mut self, s: &Statement) -> Option<Srv6> {
+        let mut sid = Once::new("sid");
+        for t in self.block(s, 0)? {
+            match t.keyword.as_str() {
+                "sid" => sid.read(self, t, Self::own_sid),
+                _ => self.unknown(t, "`srv6`"),
+            }
+        }
+        Some(Srv6 { sid: sid.value })
+    }
+
+    /// `sid ADDRESS interface NAME;`.
+    fn own_sid(&mut self, t: &Statement) -> Option<(Ipv6Addr, String)> {
+        let [sid, word, name] = self.args(t, 3)? else {
+            return None;
+        };
+        let at: Ipv6Addr = self.parse(sid, "an IPv6 address")?;
+        if at.is_unspecified() || at.is_loopback() || at.is_multicast() {
+            self.err(sid.pos, format!("`{at}` cannot be a SID"));
+        }
+        if word.value != "interface" {
+            self.err(word.pos, "expected `interface` and the name of one");
+            return None;
+        }
+        if name.value == "lo" {
+            let why = "the kernel has no SID on `lo`: name another interface that is always up";
+            self.err(name.pos, why);
+        }
+        Some((at, name.value.clone()))
     }
 
     /// The first and the last label.
@@ -89,6 +122,11 @@ impl Lowerer {
     /// What cannot be where the routes with labels are routes like others.
     pub(super) fn with_labels(&mut self, config: &Config) {
         self.label_indices(config);
+        if config.srv6.is_some() && (config.vrf.is_some() || config.mpls.is_some()) {
+            let why = "`srv6` is for the default VRF without labels: not with a `vrf`, which has a \
+                       `sid` of its own, nor with `mpls`";
+            self.err(super::FILE_START, why);
+        }
         if config.mpls.is_none() {
             return;
         }

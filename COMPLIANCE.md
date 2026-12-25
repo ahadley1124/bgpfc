@@ -1299,8 +1299,8 @@ that they came with, as a route reflector. With one it is a PE, for one VRF.
 
 ## RFC 9252 — VPNs over SRv6
 
-For the routes of a `vrf` with a `sid`. L2 services, and services for the routes
-of the default VRF, are not done.
+For the routes of a `vrf` with a `sid`, and for those of the default VRF with an
+`srv6` block. L2 services are not done.
 
 | RFC § | Requirement (short) | Level | Status | Code | Test |
 |---|---|---|---|---|---|
@@ -1316,6 +1316,9 @@ of the default VRF, are not done.
 | 5 | The SID is resolvable, or the route takes no part in the selection | MUST | done (in the main table) | rib/nexthop.rs `Target::reached_at` | rib tests `over_srv6_the_sid_is_what_has_to_be_reached` |
 | 5.1, 5.2 | The label is implicit null where the SID is in one piece; a transposition no longer than 20 bits and than the function | MUST | done | rib/edge.rs, wire/srv6.rs | the same |
 | 5.1, 5.2 | End.DT46, End.DT4 or End.DT6 | SHOULD | done (End.DT46, `seg6local`) | fib/arrivals.rs | arrivals.rs `a_sid_leads_to_a_vrf` |
+| 5.3 | IPv4 routes of the default VRF: those that come with a service go to its SID | | done (`srv6`) | rib/services.rs `with_sids` | rib tests `a_route_with_a_service_goes_to_its_sid` |
+| 5.3 | Ours with a SID | | n/a (the kernel has no behavior that looks IPv4 packets up in the main table) | | |
+| 5.4 | IPv6 routes of the default VRF, both ways: End.DT6 | | done (`srv6`) | rib/services.rs, fib/arrivals.rs | rib tests `our_sid_goes_with_the_routes_that_go_through_us`; interop `ipv6_over_srv6` |
 | 7 | Of several L3 Service TLVs the first; a malformed one: treat-as-withdraw; no valid SID: ineligible | MUST | done (either way the route is not in the VRF) | wire/srv6.rs, rib/edge.rs `Vrf::import` | srv6.rs `what_is_wrong_withdraws_or_makes_ineligible` |
 | 7 | Errors are logged | SHOULD | done (how many routes of which family; not what is wrong with the attribute) | rib/edge.rs `Imported`, bgpfcd/rib.rs `bad_tunnels` | rib tests `a_sid_that_is_none_is_told_of` |
 

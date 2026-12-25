@@ -156,6 +156,8 @@ pub struct Config {
     pub multipath: Multipath,
     /// `mpls { ... }`: the labels that we give.
     pub mpls: Option<Mpls>,
+    /// `srv6 { ... }`: routes to IP prefixes go over `SRv6` where they say so.
+    pub srv6: Option<Srv6>,
     /// `bgpsec { key-file PATH; }`: the key that we sign paths with (RFC 8205).
     pub signing_key: Option<PathBuf>,
     /// `igp-cost`: where the interior cost to a next hop comes from.
@@ -522,6 +524,13 @@ pub struct Mpls {
     pub last: Label,
     /// `srgb FIRST LAST`: the labels for prefixes that bring an index (RFC 8669 §4.1).
     pub srgb: Option<(Label, Label)>,
+}
+
+/// `srv6 { ... }`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Srv6 {
+    /// `sid ADDRESS interface NAME`: our SID, and the interface its route is on.
+    pub sid: Option<(Ipv6Addr, String)>,
 }
 
 /// `vrf NAME`: the VRF that bgpfcd is of.

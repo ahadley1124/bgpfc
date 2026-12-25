@@ -59,7 +59,7 @@ use crate::ast::{
     Neighbor, OrfPrefix, Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar,
     SendHoldTime, label,
 };
-use crate::ast::{IgpCost, LimitOn, LocalAs, MaximumPrefix, Mpls};
+use crate::ast::{IgpCost, LimitOn, LocalAs, MaximumPrefix, Mpls, Srv6};
 use crate::community::CommunityKind;
 use crate::error::{ConfigError, Pos};
 use crate::parser::{Arg, Statement};
@@ -164,12 +164,13 @@ struct RoutingBuilder {
     igp_cost: Once<IgpCost>,
     confederation: Once<Confederation>,
     mpls: Once<Mpls>,
+    srv6: Once<Srv6>,
     bgpsec: Once<PathBuf>,
 }
 
 impl RoutingBuilder {
     /// The statements that are its.
-    const HAS: [&str; 8] = [
+    const HAS: [&str; 9] = [
         "bgpsec",
         "cluster-id",
         "client-to-client-reflection",
@@ -178,6 +179,7 @@ impl RoutingBuilder {
         "confederation",
         "mpls",
         "multipath-relax",
+        "srv6",
     ];
 
     fn new() -> RoutingBuilder {
@@ -189,6 +191,7 @@ impl RoutingBuilder {
             igp_cost: Once::new("igp-cost"),
             confederation: Once::new("confederation"),
             mpls: Once::new("mpls"),
+            srv6: Once::new("srv6"),
             bgpsec: Once::new("bgpsec"),
         }
     }
@@ -210,6 +213,7 @@ impl RoutingBuilder {
             "igp-cost" => self.igp_cost.read(l, s, Lowerer::igp_cost),
             "confederation" => self.confederation.read(l, s, Lowerer::confederation),
             "mpls" => self.mpls.read(l, s, Lowerer::mpls),
+            "srv6" => self.srv6.read(l, s, Lowerer::srv6),
             "bgpsec" => self.bgpsec.read(l, s, Lowerer::bgpsec),
             _ => {
                 let v = l.yes_no(s);
@@ -535,6 +539,7 @@ impl Lowerer {
             client_to_client: routing.client_to_client.value.unwrap_or(true),
             multipath: routing.multipath(),
             mpls: routing.mpls.value,
+            srv6: routing.srv6.value.take(),
             signing_key: routing.bgpsec.value.take(),
             igp_cost: routing.igp_cost.value.unwrap_or_default(),
             originate: originate.value,

@@ -8,6 +8,7 @@ use bgpfc_fsm::SignedPaths;
 use bgpfc_fsm::{Config, Damping, SendHoldTime};
 use bgpfc_rib::edge::{Edge, Service, Vrf};
 use bgpfc_rib::nexthop::IgpCost;
+use bgpfc_rib::services::Services;
 use bgpfc_rib::{Aggregation, Ases, LocalAs, LongLived, Network, Origination, SessionOptions};
 use bgpfc_rib::{
     Counted, Output, Over, PathLimit, Policies, PrefixLimit, Reflector, Rib, RouteServer,
@@ -510,6 +511,11 @@ pub(crate) fn rib(config: &bgpfc_config::Config, policies: Box<dyn Policies>) ->
         if let Some((first, last)) = mpls.srgb {
             rib.set_label_block(&(first..=last));
         }
+    }
+    if let Some(srv6) = &config.srv6 {
+        rib.set_services(Services {
+            sid: srv6.sid.as_ref().map(|(sid, _)| *sid),
+        });
     }
     if let Some(vpn) = config.vrf.as_ref().and_then(|v| v.vpn.as_ref()) {
         rib.set_vrf(Vrf {
