@@ -68,7 +68,7 @@ fn routes(rib: &Rib, family: AddressFamily, prefix: Prefix) -> Vec<(IpAddr, crat
         .and_then(|t| t.get(prefix))
         .map(|d| {
             d.iter()
-                .map(|(r, _)| (rib.s.peer(r.peer).info.addr, r.clone()))
+                .map(|(r, _)| (rib.s.peer(r.peer()).info.addr, rib.s.pool().open(r)))
                 .collect()
         })
         .unwrap_or_default()

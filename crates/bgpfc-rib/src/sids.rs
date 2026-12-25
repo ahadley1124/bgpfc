@@ -157,7 +157,7 @@ impl Rib {
             (sids.before.values().filter_map(|l| Some(((*l)?, None)))).collect();
         for prefix in moved {
             let dest = self.tables.get(family(prefix)).and_then(|t| t.get(prefix));
-            let best = dest.and_then(|d| d.best());
+            let best = dest.and_then(|d| self.s.best(d));
             let through = best.filter(|r| r.attrs.marks().forward == Forward::NextHop);
             if let Some(label) = self.s.sids.label(prefix, false) {
                 let hop = through.and_then(|r| self.s.nexthops.hop(r.next_hop()));
@@ -180,7 +180,7 @@ impl Rib {
                 continue;
             }
             let dest = self.tables.get(family(prefix)).and_then(|t| t.get(prefix));
-            let best = dest.and_then(|d| d.best()).cloned();
+            let best = dest.and_then(|d| self.s.best(d));
             self.s
                 .relabeled(family(prefix), prefix, best.as_ref(), &mut batches);
         }

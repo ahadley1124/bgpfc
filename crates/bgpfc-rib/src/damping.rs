@@ -332,8 +332,7 @@ impl Rib {
                 continue;
             }
             let free = damper.release(at);
-            // invariant: fewer than 2^32 peers.
-            let id = PeerId(u32::try_from(i).unwrap());
+            let id = PeerId::at(i);
             self.rejudge_damped(id, free, now, out);
         }
     }

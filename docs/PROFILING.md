@@ -314,11 +314,12 @@ of microseconds.
 | `attr_sets` | distinct attribute sets the routes use, by allocation |
 | `attr_values` | distinct attribute sets by value; equal to `attr_sets` while interning works |
 | `interned` | sets the interner holds. A set goes with its last route; one still held elsewhere at that moment (a control-plane reply, say) goes at the next sweep |
+| `pool_bytes` | heap octets of the table that gives the attributes of the routes their numbers |
 | `as_paths` | distinct `AS_PATH`s among the sets |
 | `as_path_bytes`, `as_path_bytes_if_interned` | `AS_PATH` heap octets as stored (one copy per set) and if each distinct path were stored once: their difference is what interning paths separately would save |
 | `candidate_bytes` | heap octets of the per-destination route vectors: only destinations with routes from two or more peers have one (a single route is held inline) |
 | `adj_rib_out` | Adj-RIB-Out entries, all peers. They are counted, not stored: what a peer was told follows from the Loc-RIB and export |
-| `pre_policy` | routes that keep the attributes they were received with besides those import policy made of them (policy changed or rejected them); each holds a second attribute set |
+| `pre_policy` | routes that keep the attributes they were received with besides those import policy made of them (policy changed or rejected them); that costs a set for each set received, and nothing for each route |
 | `pacing_bytes` | heap octets the RFC 4271 §9.2.1.1 pacing of all peers has room for: destinations held back, their wake-ups, and the advertisements and withdrawals of the last interval (about five octets an IPv4 destination advertised one at a time, kept for an interval) |
 | `walk_ms` | how long the walk took (the RIB thread is busy meanwhile) |
 

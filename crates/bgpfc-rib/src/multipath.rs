@@ -32,6 +32,7 @@ use bgpfc_wire::update::PeerKind;
 use crate::attr_set::AttrSet;
 use crate::attrs::Forward;
 use crate::nexthop::Hop;
+use crate::pool::Packed;
 use crate::store::{Destination, Route};
 use crate::{FibChange, Output, Rib, Sink};
 
@@ -179,13 +180,17 @@ impl crate::Sessions {
     /// The routes of `dest` in use, the best first: with it those level
     /// with it, as many as [`Multipath`] allows with different next hops,
     /// in the order of the tie-breaks.
-    pub(crate) fn in_use<'a>(&self, dest: &'a Destination) -> Vec<(&'a Route, u32)> {
+    pub(crate) fn in_use<'a>(&self, dest: &'a Destination) -> Vec<(&'a Packed, u32)> {
         let Some(best) = dest.best() else {
             return Vec::new();
         };
-        let limit = self.multipath.limit(self.peer(best.peer).neighbor.kind);
+        let limit = self.multipath.limit(self.peer(best.peer()).neighbor.kind);
         // One that drops its traffic shares it with none.
-        if limit < 2 || dest.candidates() < 2 || best.attrs.marks().forward != Forward::NextHop {
+        let pool = self.pool();
+        if limit < 2
+            || dest.candidates() < 2
+            || pool.attrs(best).marks().forward != Forward::NextHop
+        {
             return dest.iter().take(1).collect();
         }
         let mut next_hops = HashSet::new();
@@ -193,7 +198,8 @@ impl crate::Sessions {
             .level(&self.nexthops, dest, self.multipath.relax)
             .into_iter()
             .filter(|(r, _)| {
-                r.attrs.marks().forward == Forward::NextHop && next_hops.insert(r.next_hop())
+                pool.attrs(r).marks().forward == Forward::NextHop
+                    && next_hops.insert(pool.next_hop(r))
             })
             .take(limit)
             .collect()
@@ -207,8 +213,9 @@ impl crate::Sessions {
             .into_iter()
             // A candidate's next hop resolves (`judge`).
             .filter_map(|(r, _)| {
-                let hop = self.nexthops.current_hop(r.next_hop())?;
-                Some((hop, link_bandwidth(&r.attrs)))
+                let attrs = self.pool().attrs(r);
+                let hop = self.nexthops.current_hop(attrs.target())?;
+                Some((hop, link_bandwidth(attrs)))
             })
             .collect();
         share(&ways)
@@ -273,10 +280,11 @@ impl Rib {
         let mut changed = 0;
         for (prefix, dest) in table.after(None) {
             // One route has one hop, before and after.
-            let Some(best) = dest.best().filter(|_| dest.candidates() > 1) else {
+            if dest.candidates() < 2 {
                 continue;
-            };
-            let previous = self.s.given(prefix, best);
+            }
+            let best = self.s.best(dest);
+            let previous = best.and_then(|b| self.s.given(prefix, &b));
             let (_, next_hop) = self.s.note_hops(prefix, Some(dest));
             if next_hop != previous {
                 changed += 1;

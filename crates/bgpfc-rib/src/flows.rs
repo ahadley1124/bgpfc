@@ -27,7 +27,8 @@ use bgpfc_wire::update::PeerKind;
 use crate::attr_set::AttrSet;
 use crate::names::Names;
 use crate::peer::PeerInfo;
-use crate::store::{FamilyMap, Route, Table};
+use crate::pool::{AttrPool, Packed};
+use crate::store::{FamilyMap, Table};
 use crate::validation::Rejudge;
 use crate::{PeerState, Rib, Sink};
 
@@ -91,12 +92,13 @@ pub(crate) struct Flows {
 pub(crate) struct Unicast<'a> {
     pub(crate) tables: &'a FamilyMap<Table>,
     pub(crate) peers: &'a [Option<PeerState>],
+    pub(crate) pool: &'a AttrPool,
 }
 
 impl Unicast<'_> {
-    fn owner(self, r: &Route) -> Option<Owner> {
-        let peer = self.peers.get(r.peer.index())?.as_ref()?;
-        Some(owner(&r.attrs, &peer.info))
+    fn owner(self, r: &Packed) -> Option<Owner> {
+        let peer = self.peers.get(r.peer().index())?.as_ref()?;
+        Some(owner(self.pool.attrs(r), &peer.info))
     }
 
     fn best(self, prefix: Prefix) -> Option<Owner> {
@@ -284,6 +286,7 @@ impl Rib {
         let unicast = Unicast {
             tables: &self.tables,
             peers: &self.s.peers,
+            pool: &self.s.nexthops.pool,
         };
         let affected: Vec<_> = (self.s.cx.flows.settle(unicast).into_iter())
             .map(|object| object..=object)

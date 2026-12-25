@@ -409,7 +409,7 @@ impl Rib {
         let id = self.s.id(source.addr())?;
         let dest = self.tables.get(prefix.family())?.get(prefix)?;
         let i = dest.position(id, 0)?;
-        Some(dest.route(i).received())
+        Some(self.s.pool().received(dest.route(i)))
     }
 
     /// Put our routes in the Adj-RIBs-In, or take them out, and tell
