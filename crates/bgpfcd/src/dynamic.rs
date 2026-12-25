@@ -23,6 +23,50 @@ pub(crate) const LOOK: Duration = Duration::from_secs(5);
 /// How often the log says that a range has no place left.
 const SAY_FULL: Duration = Duration::from_secs(60);
 
+/// What the coordinator remembers of dynamic neighbors.
+#[derive(Debug, Default)]
+pub(crate) struct Past {
+    /// When the log last said that a range is at its limit.
+    full_said: Option<Instant>,
+    let_go: LetGo,
+}
+
+/// The neighbors that were let go since their memory was returned to the
+/// system. The C library keeps it, spread over the threads that had it, so
+/// that thousands that come and go would leave bgpfcd at many times what it
+/// uses.
+#[derive(Debug, Default)]
+struct LetGo {
+    count: usize,
+    last: Option<Instant>,
+}
+
+impl LetGo {
+    /// Fewer than this are not worth it.
+    const WORTH: usize = 100;
+
+    /// `count` went at `now`.
+    fn add(&mut self, count: usize, now: Instant) {
+        self.count += count;
+        self.last = Some(now);
+    }
+
+    /// Whether memory will have to be returned.
+    fn is_waiting(&self) -> bool {
+        self.count >= LetGo::WORTH
+    }
+
+    /// Whether to return it now: once the threads of the last to go had the
+    /// time to end.
+    fn check(&mut self, now: Instant) -> bool {
+        let due = self.is_waiting() && self.last.is_some_and(|at| now >= at + LOOK);
+        if due {
+            *self = LetGo::default();
+        }
+        due
+    }
+}
+
 impl Coordinator<'_> {
     /// Take a connection from `from`, which had no peer thread when the
     /// listener looked.
@@ -40,8 +84,8 @@ impl Coordinator<'_> {
         let there = self.config.neighbors.iter();
         let there = there.filter(|n| n.range == Some(range.prefix)).count();
         if there >= usize::try_from(range.limit).unwrap_or(usize::MAX) {
-            if self.full_said.is_none_or(|at| now >= at + SAY_FULL) {
-                self.full_said = Some(now);
+            if self.dynamic.full_said.is_none_or(|at| now >= at + SAY_FULL) {
+                self.dynamic.full_said = Some(now);
                 bgpfc_log::warn!(
                     "dynamic-neighbors at its limit, closing",
                     from = from,
@@ -80,6 +124,9 @@ impl Coordinator<'_> {
     /// while. One that is shut down by order stays, so that it does not
     /// come back as if it were not.
     pub(crate) fn retire(&mut self, now: Instant) {
+        if self.dynamic.let_go.check(now) {
+            bgpfc_sys::give_back_free_memory();
+        }
         let gone: Vec<IpAddr> = {
             let Ok(table) = self.table.read() else {
                 return;
@@ -100,13 +147,14 @@ impl Coordinator<'_> {
             bgpfc_log::info!("dynamic neighbor gone", peer = addr);
             self.remove_peer(*addr);
         }
+        self.dynamic.let_go.add(gone.len(), now);
         self.config.neighbors.retain(|n| !gone.contains(&n.addr));
         self.neighbors_changed();
     }
 
-    /// Whether there are neighbors that may go.
+    /// Whether there are neighbors that may go, or that left memory behind.
     pub(crate) fn has_dynamic(&self) -> bool {
-        self.config.neighbors.iter().any(|n| n.range.is_some())
+        self.dynamic.let_go.is_waiting() || self.config.neighbors.iter().any(|n| n.range.is_some())
     }
 
     /// Tell who keeps something for each neighbor which there are now.
