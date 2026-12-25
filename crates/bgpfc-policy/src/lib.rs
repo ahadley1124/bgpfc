@@ -25,7 +25,9 @@ use std::sync::atomic::Ordering::Relaxed;
 use bgpfc_config::ast::{Action, CommunityOp, Config, Neighbor, SetAction};
 use bgpfc_config::community::CommunityKind;
 use bgpfc_config::error::Pos;
-use bgpfc_rib::{Forward, Imported, LocalSource, PathAttrs, PeerInfo, Policies, RovState, Verdict};
+use bgpfc_rib::{
+    Egress, Forward, Imported, LocalSource, PathAttrs, PeerInfo, Policies, RovState, Verdict,
+};
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::mp::NextHop;
@@ -138,6 +140,8 @@ pub struct Route<'a> {
     /// on export the one it is used with. A `set rpki` replaces it for
     /// the terms after it.
     pub rov: RovState,
+    /// On export, what says its state as it leaves (RFC 8893 §3).
+    pub egress: Option<&'a Egress<'a>>,
 }
 
 impl PolicySet {
@@ -243,7 +247,11 @@ impl PolicySet {
             Clause::Attribute(code) => attrs.unknown.iter().any(|u| u.code == *code),
             // RFC 6811 §3; `not-found` holds for `disabled` too (RFC 6811
             // §2: a route not validated SHOULD read as NotFound).
-            Clause::Rpki(wanted) => rov.satisfies(*wanted),
+            // RFC 8893 §3: on export, of the route as the terms before have
+            // made it.
+            Clause::Rpki(wanted) => (route.egress)
+                .map_or(rov, |e| e.state(&attrs.as_path))
+                .satisfies(*wanted),
         }
     }
 }
@@ -422,6 +430,30 @@ impl Engine {
             .map(|(_, i)| *i)
     }
 
+    /// What the export policy of `peer` makes of a route.
+    fn exported(
+        &self,
+        peer: &PeerInfo,
+        family: AddressFamily,
+        prefix: Prefix,
+        attrs: &PathAttrs,
+        (rov, egress): (RovState, Option<&Egress<'_>>),
+    ) -> Verdict {
+        let route = Route {
+            prefix,
+            family,
+            attrs,
+            neighbor: peer.addr,
+            remote_as: peer.remote_as,
+            local_as: self.local_as,
+            local_addr: peer.local_addr,
+            extended_next_hop: peer.extended_next_hop.contains(&family),
+            rov,
+            egress,
+        };
+        self.run(|n| n.1, peer, &route).verdict
+    }
+
     fn run(
         &self,
         which: fn(NeighborPolicies) -> Option<usize>,
@@ -464,6 +496,7 @@ impl Policies for Engine {
             local_addr: peer.local_addr,
             extended_next_hop: peer.extended_next_hop.contains(&family),
             rov,
+            egress: None,
         };
         if let Some(source) = LocalSource::of(peer.addr) {
             return match self.own(source) {
@@ -482,18 +515,23 @@ impl Policies for Engine {
         attrs: &PathAttrs,
         rov: RovState,
     ) -> Verdict {
-        let route = Route {
-            prefix,
-            family,
-            attrs,
-            neighbor: peer.addr,
-            remote_as: peer.remote_as,
-            local_as: self.local_as,
-            local_addr: peer.local_addr,
-            extended_next_hop: peer.extended_next_hop.contains(&family),
-            rov,
-        };
-        self.run(|n| n.1, peer, &route).verdict
+        self.exported(peer, family, prefix, attrs, (rov, None))
+    }
+
+    fn export_validated(
+        &self,
+        peer: &PeerInfo,
+        family: AddressFamily,
+        prefix: Prefix,
+        attrs: &PathAttrs,
+        egress: &Egress<'_>,
+    ) -> Verdict {
+        self.exported(peer, family, prefix, attrs, (egress.used, Some(egress)))
+    }
+
+    fn export_reads_rov(&self, peer: &PeerInfo) -> bool {
+        self.policies_of(peer)
+            .is_some_and(|p| self.set.reads_rov_at(p.1))
     }
 
     /// Whether the neighbor's import policy has a `match rpki` clause. A

@@ -69,12 +69,12 @@ use bgpfc_wire::update::PeerKind;
 
 use crate::bmp::Feed;
 use crate::coordinator::PeerTable;
-use crate::messages::PrefixLimitHit;
 use crate::messages::{
     AdjRibsInRoute, FibMsg, Intervals, NeighborSettings, NextHopsReport, PAGE, PeerInput, Recorded,
     RefreshingReport, RestartReport, RibMsg, RibQuery, RibReply, RibSettings, RouteReport,
     StaleReport, TransitionsReport,
 };
+use crate::messages::{PrefixLimitHit, Which};
 use crate::peer::SendError;
 use crate::restart::{self, RestartState};
 
@@ -1590,7 +1590,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
         RibQuery::Routes {
             family,
             prefix: Some(prefix),
-            held,
+            which,
             ..
         } => RibReply::Routes(
             // RFC 6811 §2: the Adj-RIBs-In keep a route held for its
@@ -1599,7 +1599,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
             rib.routes(*family, *prefix)
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| !held || r.held.is_some())
+                .filter(|(_, r)| *which != Which::Held || r.held.is_some())
                 .map(|(i, r)| route_report(*prefix, r, i == 0 && r.held.is_none()))
                 .collect(),
         ),
@@ -1607,7 +1607,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
             family,
             prefix: None,
             after,
-            held: false,
+            which: Which::Used,
         } => RibReply::Routes(
             rib.loc_rib_after(*family, *after)
                 .take(PAGE)
@@ -1618,7 +1618,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
             family,
             prefix: None,
             after,
-            held: true,
+            which: Which::Held,
         } => {
             let mut page: Vec<RouteReport> = Vec::new();
             for (prefix, r) in rib.held_after(*family, *after) {
@@ -1631,6 +1631,21 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
             }
             RibReply::Routes(page)
         }
+        RibQuery::Routes {
+            family,
+            prefix: None,
+            after,
+            which: Which::Refused(addr),
+        } => RibReply::Routes(
+            rib.refused_after(*addr, *family, *after)
+                .take(PAGE)
+                .map(|(prefix, r, leaves)| {
+                    let mut report = route_report(prefix, &r, true);
+                    report.rov_set = Some(leaves).filter(|s| *s != report.rov);
+                    report
+                })
+                .collect(),
+        ),
         RibQuery::Sources => RibReply::Sources(rib.sources().cloned().collect()),
         RibQuery::AdjRibsIn { family, after } => RibReply::AdjRibsIn(
             rib.adj_ribs_in_after(*family, *after)
@@ -2075,7 +2090,7 @@ mod tests {
                 family: V4,
                 prefix: Some(prefix),
                 after: None,
-                held: false,
+                which: Which::Used,
             },
         ) else {
             panic!("routes expected");
@@ -2694,7 +2709,7 @@ mod tests {
             family: V4,
             prefix: None,
             after: None,
-            held: false,
+            which: Which::Used,
         };
         match answer(rib, &Transitions::default(), &q) {
             RibReply::Routes(routes) => routes
@@ -2805,7 +2820,7 @@ mod tests {
             family: V4,
             prefix: None,
             after: None,
-            held: false,
+            which: Which::Used,
         };
         match answer(&rib, &Transitions::default(), &q) {
             RibReply::Routes(r) => assert!(r.iter().all(|r| r.stale) && r.len() == 2),
@@ -2996,7 +3011,7 @@ mod tests {
             family: V4,
             prefix: None,
             after: None,
-            held: false,
+            which: Which::Used,
         };
         match answer(&rib, &Transitions::default(), &q) {
             RibReply::Routes(r) => assert!(r.iter().all(|r| r.stale) && r.len() == 2),
@@ -3280,7 +3295,7 @@ mod tests {
                 family: V4,
                 prefix: None,
                 after: None,
-                held: false,
+                which: Which::Used,
             };
             tx.send(RibMsg::Query(q, reply)).unwrap();
             match answer.recv_timeout(Duration::from_secs(10)) {
@@ -4267,6 +4282,53 @@ mod tests {
         rib
     }
 
+    /// RFC 8893 §3: `match rpki` in an export policy is about the route as
+    /// the terms before it have made it.
+    #[test]
+    fn export_policy_validates_what_leaves() {
+        use bgpfc_rpki::{AffectedPrefixes, ValidationChange, Vrp, VrpSet};
+        const CHECK: &str = "term check { match rpki invalid; action reject; }";
+        const STRIP: &str = "term strip { set as-path remove-private all; action next; }";
+        let net = "192.0.2.0/24".parse().unwrap();
+        for (terms, sent) in [([CHECK, STRIP], true), ([STRIP, CHECK], false)] {
+            let cfg = bgpfc_config::parse_str(
+                "t",
+                &format!(
+                    "router-id 192.0.2.1; local-as 65000;
+                     policy OWN {{ term a {{ set as-path prepend 64512; action accept; }} }}
+                     policy OUT {{ {} {} term all {{ action accept; }} }}
+                     originate {{ policy OWN; 192.0.2.0/24; }}
+                     neighbor 10.0.0.2 {{ remote-as 1001; import OWN; export OUT; }}",
+                    terms[0], terms[1]
+                ),
+            )
+            .unwrap();
+            let engine = bgpfc_policy::Engine::new(&cfg).unwrap();
+            let mut rib = crate::wiring::rib(&cfg, Box::new(engine));
+            let none = &mut Vec::new();
+            let mut set = VrpSet::new();
+            set.insert(Vrp::new(net, 24, Asn(64_512)).unwrap());
+            let change = ValidationChange {
+                source: std::sync::Arc::new(set),
+                affected: AffectedPrefixes::All,
+                aspa: false,
+            };
+            rib.validation_changed(change, Instant::now(), none);
+            rib.set_origination(crate::wiring::origination(&cfg), Instant::now(), none);
+            // Judged as it came, before policy put 64512 in its path.
+            assert_eq!(rib.routes(V4, net)[0].rov, RovState::Invalid);
+            let to = ip("10.0.0.2");
+            let session = session(1001, PeerKind::External);
+            let info = peer_info(to, ip("10.0.0.254"), &session, Duration::ZERO);
+            rib.peer_up(info, Instant::now(), none);
+            assert_eq!(
+                rib.refused_after(to, V4, None).count() == 0,
+                sent,
+                "{terms:?}"
+            );
+        }
+    }
+
     #[test]
     fn routes_query_lists_held_routes() {
         // RFC 6811 §2: under drop-invalid the Adj-RIB-In keeps the Invalid
@@ -4275,11 +4337,11 @@ mod tests {
         // (RFC 6811 §3) shows it beside the one looked up.
         use RovState::{Invalid, Valid};
         let rib = held_routes();
-        let query = |prefix: Option<&str>, held| RibQuery::Routes {
+        let query = |prefix: Option<&str>, held: bool| RibQuery::Routes {
             family: V4,
             prefix: prefix.map(|p| p.parse().unwrap()),
             after: None,
-            held,
+            which: if held { Which::Held } else { Which::Used },
         };
         let r = |p: &str, peer: &str, best, rov, set, held| {
             (p.to_owned(), peer.to_owned(), best, rov, set, held)
@@ -4324,7 +4386,7 @@ mod tests {
             family: V4,
             prefix: None,
             after: Some("198.51.100.0/24".parse().unwrap()),
-            held: true,
+            which: Which::Held,
         };
         assert_eq!(listed_routes(&rib, &after), held[1..]);
         // The Loc-RIB has the best routes only.
@@ -4383,7 +4445,7 @@ mod tests {
                 family: V4,
                 prefix: None,
                 after: after.map(|p| p.parse().unwrap()),
-                held: true,
+                which: Which::Held,
             };
             listed_routes(&rib, &q)
         };

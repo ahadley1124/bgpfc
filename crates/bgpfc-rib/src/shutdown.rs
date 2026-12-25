@@ -22,7 +22,7 @@ use bgpfc_wire::community::Community;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 
-use crate::{Imported, PathAttrs, PeerInfo, PeerKind, Policies, Rib, Sink, Verdict};
+use crate::{Egress, Imported, PathAttrs, PeerInfo, PeerKind, Policies, Rib, Sink, Verdict};
 
 /// The operator's policies, and the peers being drained on top of them.
 pub(crate) struct Local {
@@ -106,6 +106,26 @@ impl Policies for Local {
         } else {
             verdict
         }
+    }
+
+    fn export_validated(
+        &self,
+        peer: &PeerInfo,
+        family: AddressFamily,
+        prefix: Prefix,
+        attrs: &PathAttrs,
+        egress: &Egress<'_>,
+    ) -> Verdict {
+        let verdict = (self.policies).export_validated(peer, family, prefix, attrs, egress);
+        if self.drains(peer) {
+            marked(verdict, attrs, |_| {})
+        } else {
+            verdict
+        }
+    }
+
+    fn export_reads_rov(&self, peer: &PeerInfo) -> bool {
+        self.policies.export_reads_rov(peer)
     }
 
     fn import_reads_rov(&self, peer: &PeerInfo) -> bool {

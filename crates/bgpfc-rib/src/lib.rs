@@ -260,6 +260,28 @@ pub trait Policies: Send + std::marker::Sync {
         rov: RovState,
     ) -> Verdict;
 
+    /// [`Policies::export`] for policy that asks `egress` for the state of
+    /// the route as it leaves (RFC 8893 §3); one that does not is given the
+    /// state the route is used with.
+    fn export_validated(
+        &self,
+        peer: &PeerInfo,
+        family: AddressFamily,
+        prefix: Prefix,
+        attrs: &PathAttrs,
+        egress: &Egress<'_>,
+    ) -> Verdict {
+        self.export(peer, family, prefix, attrs, egress.used)
+    }
+
+    /// Whether what export policy makes of a route to `peer` can depend on
+    /// validation data: if so, new data has the routes it may concern asked
+    /// about again. `false`, the default, is right for policy that does not
+    /// implement [`Policies::export_validated`].
+    fn export_reads_rov(&self, _peer: &PeerInfo) -> bool {
+        false
+    }
+
     /// Whether what [`Policies::import`] makes of a route from `peer` can
     /// depend on its `rov` argument. When it cannot, policy gives the same
     /// verdict and sets the same state whatever the route's state, so a
@@ -268,6 +290,52 @@ pub trait Policies: Send + std::marker::Sync {
     /// correct; `false` only saves those questions.
     fn import_reads_rov(&self, _peer: &PeerInfo) -> bool {
         true
+    }
+}
+
+/// The validation state of a route as it leaves. RFC 8893 §3: "When applied
+/// to egress policy, validation state MUST be determined using the effective
+/// origin AS of the route as it will (or would) be announced to the peer.
+/// The effective origin AS may differ from that of the route in the RIB due
+/// to commonly available knobs, such as removal of private ASes,
+/// confederation handling, and other modifications of the origin AS."
+#[derive(Clone, Copy)]
+pub struct Egress<'a> {
+    /// The state the route is used with: the one import policy set, else the
+    /// one the lookup gave it.
+    pub used: RovState,
+    /// The destination.
+    prefix: Prefix,
+    /// The path the route was received with.
+    received: &'a AsPath,
+    /// Our AS, and the one that ends the path of a route of our own on this
+    /// session (RFC 7705 §3.3).
+    us: (Asn, Asn),
+    source: &'a dyn ValidationSource,
+}
+
+impl std::fmt::Debug for Egress<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Egress")
+            .field("used", &self.used)
+            .field("prefix", &self.prefix)
+            .field("received", &self.received)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Egress<'_> {
+    /// The state of the route if it leaves with `path`, before our own AS is
+    /// put in front: the state it is used with, unless its origin is another
+    /// than that it came with.
+    #[must_use]
+    pub fn state(&self, path: &AsPath) -> RovState {
+        let origin = RouteOrigin::from_as_path(path, self.us.1);
+        if origin == RouteOrigin::from_as_path(self.received, self.us.0) {
+            self.used
+        } else {
+            self.source.rov(self.prefix, origin)
+        }
     }
 }
 
@@ -766,6 +834,9 @@ struct Sessions {
     /// The best routes that changed within aggregates since
     /// [`Rib::aggregate`] last looked.
     moved: Vec<Moved>,
+    /// The validation source before the change being applied: what the peers
+    /// have was exported by it.
+    validated_by: Option<Arc<dyn ValidationSource>>,
 }
 
 /// What import and export apply to a route.
@@ -1030,6 +1101,7 @@ impl Rib {
                 room: Vec::new(),
                 summaries: Arc::default(),
                 moved: Vec::new(),
+                validated_by: None,
             },
             scratch: Scratch::default(),
         }
@@ -2332,6 +2404,39 @@ impl Rib {
         out
     }
 
+    /// The best routes of `family` after `from` that export policy keeps
+    /// from `addr`, each with its state as it would leave. RFC 8893 §4: "An
+    /// implementation SHOULD be able to list announcements that were not sent
+    /// to a peer, e.g., because they were marked Invalid".
+    pub fn refused_after(
+        &self,
+        addr: IpAddr,
+        family: AddressFamily,
+        from: Option<Prefix>,
+    ) -> impl Iterator<Item = (Prefix, RouteRef<'_>, RovState)> {
+        let to = (self.s.up_id(addr)).map(|id| &self.s.peer(id).info);
+        let table = to.and_then(|to| Some((to, self.tables.get(family)?)));
+        table.into_iter().flat_map(move |(to, table)| {
+            table.after(from).filter_map(move |(prefix, dest)| {
+                let best = dest.best()?;
+                let source = Source::of(&self.s.peer(best.peer).info);
+                if !export::eligible(family, source, to) {
+                    return None;
+                }
+                let by = self.s.exporting();
+                let egress = self.s.egress(by, prefix, best, to);
+                let attrs = &best.attrs;
+                match (by.policies).export_validated(to, family, prefix, attrs, &egress) {
+                    Verdict::Reject => {
+                        let route = self.s.route_ref(family, best, dest.id(0));
+                        Some((prefix, route, egress.state(&attrs.as_path)))
+                    }
+                    Verdict::Accept | Verdict::Modified(_) => None,
+                }
+            })
+        })
+    }
+
     /// Whether an incorrect multiprotocol attribute disabled `family` for
     /// the session of `addr` (RFC 4760 §7): what it sends of it is ignored.
     #[must_use]
@@ -2719,10 +2824,40 @@ impl Sessions {
             if old.is_none_or(|r| r.peer == id) && new.is_none_or(|r| r.peer == id) {
                 continue;
             }
-            let before = self.exported(self.exporting(), family, prefix, old, id);
+            let before = Exporting {
+                validation: (self.validated_by.as_deref()).unwrap_or(&*self.cx.validation),
+                ..self.exporting()
+            };
+            let before = self.exported(before, family, prefix, old, id);
             let after = self.exported(self.exporting(), family, prefix, new, id);
             let batch = batches.get(id, family);
             self.offer(id, family, prefix, before, after, batch);
+        }
+    }
+
+    /// How the route `best` to `prefix` is validated on its way to `to`.
+    fn egress<'a>(
+        &self,
+        by: Exporting<'a>,
+        prefix: Prefix,
+        best: &'a Route,
+        to: &PeerInfo,
+    ) -> Egress<'a> {
+        let ours = self.cx.local_as;
+        Egress {
+            // RFC 6811 §3: the state policy set is the one the route is used
+            // with, here too.
+            used: best.effective_rov(),
+            prefix,
+            received: &best.received().as_path,
+            // With both ASes in front, ours is the one behind.
+            us: (
+                ours,
+                (to.options.local_as)
+                    .filter(|l| l.replace)
+                    .map_or(ours, |l| l.asn),
+            ),
+            source: by.validation,
         }
     }
 
@@ -2730,6 +2865,7 @@ impl Sessions {
     fn exporting(&self) -> Exporting<'_> {
         Exporting {
             policies: &*self.cx.policies,
+            validation: &*self.cx.validation,
             summaries: &self.summaries,
         }
     }
@@ -2767,9 +2903,8 @@ impl Sessions {
         if reflected && best.attrs.reflection.is_none() {
             return None;
         }
-        // RFC 6811 §3: the state policy set is the one the route is used
-        // with, here too.
-        match (by.policies).export(to, family, prefix, &best.attrs, best.effective_rov()) {
+        let egress = self.egress(by, prefix, best, to);
+        match (by.policies).export_validated(to, family, prefix, &best.attrs, &egress) {
             Verdict::Reject => None,
             Verdict::Accept => export::permitted(family, &best.attrs, to)
                 .then(|| Exported::Own(Arc::clone(&best.attrs))),
@@ -3098,6 +3233,7 @@ fn shrink_heap<T: Ord>(heap: &mut BinaryHeap<T>) {
 #[derive(Clone, Copy)]
 struct Exporting<'a> {
     policies: &'a dyn Policies,
+    validation: &'a dyn ValidationSource,
     summaries: &'a Summaries,
 }
 

@@ -51,6 +51,7 @@ fn bench(c: &mut Criterion) {
     let set = PolicySet::compile(&cfg).unwrap();
     let a = attrs();
     let route = Route {
+        egress: None,
         prefix: Prefix::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 0)), 24).unwrap(),
         family: AddressFamily::IPV4_UNICAST,
         attrs: &a,
