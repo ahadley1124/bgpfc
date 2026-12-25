@@ -187,7 +187,7 @@ impl crate::Sessions {
         }
         let mut next_hops = HashSet::new();
         self.decide()
-            .level(dest, self.multipath.relax)
+            .level(&self.nexthops, dest, self.multipath.relax)
             .into_iter()
             .filter(|(r, _)| next_hops.insert(r.next_hop()))
             .take(limit)

@@ -1,0 +1,9 @@
+igp-cost-error.conf:3:10: `ospf` is not `kernel-metric` or `off`
+  igp-cost ospf;
+           ^
+igp-cost-error.conf:4:1: `igp-cost` is given more than once
+  igp-cost off;
+  ^
+igp-cost-error.conf:5:1: `igp-cost` is given more than once
+  igp-cost off;
+  ^

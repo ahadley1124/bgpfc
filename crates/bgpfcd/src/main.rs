@@ -777,6 +777,21 @@ impl Coordinator<'_> {
         }
     }
 
+    /// Apply a changed `fib` block: the mode at once, and what to say of the
+    /// rest.
+    fn fib_changed(&self, new: &bgpfc_config::Config) -> Option<String> {
+        if new.fib.mode != self.config.fib.mode {
+            let (tx, rx) = sync_channel(1);
+            let mode = RibMsg::FibMode(fib::mode_of(new.fib.mode), tx);
+            if self.rib_tx.send(mode).is_ok() {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(30));
+            }
+        }
+        let place = |c: &bgpfc_config::Config| (c.fib.table, c.fib.protocol);
+        (place(new) != place(&self.config))
+            .then(|| "fib table or protocol changed: takes effect at the next restart".to_owned())
+    }
+
     /// Re-read the configuration file and apply the difference
     /// (`docs/config.md`, "Reload"). On any error nothing changes.
     fn reload(&mut self) -> Result<String, String> {
@@ -820,29 +835,11 @@ impl Coordinator<'_> {
                 // Those there are were compared like any other neighbor.
                 GlobalChange::Dynamic => notes.push("dynamic-neighbors changed".to_owned()),
                 GlobalChange::Multipath => notes.push(wiring::multipath_note(&new)),
+                GlobalChange::IgpCost => notes.push("igp-cost changed".to_owned()),
                 // So is the startup setting in effect, whatever changed.
                 GlobalChange::RpkiStartup => notes.push(rpki::startup_note(&new.rpki)),
                 GlobalChange::Log => bgpfc_log::init(new.log_level),
-                GlobalChange::Fib => {
-                    if new.fib.table != self.config.fib.table
-                        || new.fib.protocol != self.config.fib.protocol
-                    {
-                        notes.push(
-                            "fib table or protocol changed: takes effect at the next restart"
-                                .to_owned(),
-                        );
-                    }
-                    if new.fib.mode != self.config.fib.mode {
-                        let (tx, rx) = sync_channel(1);
-                        if self
-                            .rib_tx
-                            .send(RibMsg::FibMode(fib::mode_of(new.fib.mode), tx))
-                            .is_ok()
-                        {
-                            let _ = rx.recv_timeout(std::time::Duration::from_secs(30));
-                        }
-                    }
-                }
+                GlobalChange::Fib => notes.extend(self.fib_changed(&new)),
             }
         }
         if let Some(note) = self.joined.note(&new) {
@@ -1008,6 +1005,9 @@ impl Coordinator<'_> {
             let _ = self
                 .rib_tx
                 .send(RibMsg::SetMultipath(wiring::multipath(new)));
+        }
+        if diff.global.contains(&GlobalChange::IgpCost) {
+            let _ = self.rib_tx.send(RibMsg::SetIgpCost(wiring::igp_cost(new)));
         }
         // RFC 6811 §2: the startup setting of the block now in effect, so
         // that the routes not validated yet are held or used as it says:

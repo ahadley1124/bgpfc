@@ -2479,6 +2479,7 @@ fn render_next_hops(r: &NextHopsReport) -> Reply {
             .field_opt_num("oif", hop.and_then(|h| h.oif))
             .field_opt("interface", n.interface.as_deref())
             .field_opt("through", through)
+            .field_num("cost", u64::from(n.resolution.cost()))
             .field_num("routes", num(n.routes));
         if n.resolution == Resolution::Ours {
             j.field_bool("ours", true);
@@ -4248,6 +4249,7 @@ mod tests {
                 NextHopReport {
                     addr: "10.255.7.30".parse().unwrap(),
                     resolution: Resolution::Resolved {
+                        cost: 0,
                         hop: Hop {
                             gateway: "10.99.7.1".parse().unwrap(),
                             oif: Some(3),
@@ -4261,6 +4263,7 @@ mod tests {
                 NextHopReport {
                     addr: "10.99.7.1".parse().unwrap(),
                     resolution: Resolution::Resolved {
+                        cost: 0,
                         hop: Hop {
                             gateway: "10.99.7.1".parse().unwrap(),
                             oif: Some(5),
@@ -4309,11 +4312,11 @@ mod tests {
             concat!(
                 r#"{"kernel_routes":12,"next_hops":["#,
                 r#"{"next_hop":"10.255.7.30","resolved":true,"gateway":"10.99.7.1","oif":3,"#,
-                r#""interface":"v12b","through":"10.255.7.30/32","routes":1},"#,
+                r#""interface":"v12b","through":"10.255.7.30/32","cost":0,"routes":1},"#,
                 r#"{"next_hop":"10.99.7.1","resolved":true,"gateway":"10.99.7.1","oif":5,"#,
-                r#""interface":null,"through":"10.99.7.0/24","routes":2},"#,
+                r#""interface":null,"through":"10.99.7.0/24","cost":0,"routes":2},"#,
                 r#"{"next_hop":"198.51.100.9","resolved":false,"gateway":null,"oif":null,"#,
-                r#""interface":null,"through":null,"routes":3}]}"#
+                r#""interface":null,"through":null,"cost":0,"routes":3}]}"#
             )
         );
         // Without a kernel table, which bgpfcd always has, nothing to list
@@ -4338,6 +4341,7 @@ mod tests {
             next_hops: vec![NextHopReport {
                 addr: "10.255.0.30".parse().unwrap(),
                 resolution: Resolution::Resolved {
+                    cost: 0,
                     hop: Hop {
                         gateway: "192.168.77.1".parse().unwrap(),
                         oif: Some(3),
@@ -4363,7 +4367,7 @@ mod tests {
             concat!(
                 r#"{"kernel_routes":1,"next_hops":["#,
                 r#"{"next_hop":"10.255.0.30","resolved":true,"gateway":"192.168.77.1","oif":3,"#,
-                r#""interface":"v12b","through":"10.255.0.30/32","routes":4,"onlink":true}]}"#
+                r#""interface":"v12b","through":"10.255.0.30/32","cost":0,"routes":4,"onlink":true}]}"#
             )
         );
     }
@@ -4383,7 +4387,7 @@ mod tests {
         });
         let columns: Vec<&str> = r.lines[1].split_whitespace().collect();
         assert_eq!(columns, ["10.0.7.7", "ours", "-", "-", "-", "2"]);
-        let json = r#""resolved":false,"gateway":null,"oif":null,"interface":null,"through":null,"routes":2,"ours":true}"#;
+        let json = r#""resolved":false,"gateway":null,"oif":null,"interface":null,"through":null,"cost":0,"routes":2,"ours":true}"#;
         assert!(r.json.contains(json), "{}", r.json);
     }
 

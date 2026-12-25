@@ -15,6 +15,7 @@ use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime};
 
 use bgpfc_fsm::Session;
+use bgpfc_rib::nexthop::IgpCost;
 use bgpfc_rib::{PrefixLimit, Reflector, SessionOptions};
 use bgpfc_wire::error::{CeaseSubcode, DecodeError};
 use bgpfc_wire::notification::NotificationMessage;
@@ -640,6 +641,8 @@ pub(crate) enum RibMsg {
     /// the FIB gets each destination whose routes in use change, and no
     /// peer hears of it.
     SetMultipath(bgpfc_rib::Multipath),
+    /// Where the interior cost to a next hop comes from from now on.
+    SetIgpCost(IgpCost),
     /// Switch the FIB between dry-run and install: the RIB thread passes
     /// it on, with its routes for the reconcile going to install. The
     /// FIB replies with the number of operations it took.

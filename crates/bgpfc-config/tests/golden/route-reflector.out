@@ -16,6 +16,7 @@ Config {
         internal: 1,
         relax: false,
     },
+    igp_cost: Off,
     log_level: Info,
     listen: [
         [::]:179,

@@ -303,6 +303,7 @@ fn decision(filter: Option<&str>, update: &DecodedUpdate) {
                     black_box(best(
                         neighbors.len(),
                         |i| Candidate {
+                            cost: 0,
                             from: neighbors[i],
                             attrs: &attrs,
                             rov: RovState::Disabled,

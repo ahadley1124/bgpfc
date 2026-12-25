@@ -73,6 +73,8 @@ pub enum GlobalChange {
     /// as its default: the FIB gets the destinations whose routes in use
     /// change, and no session notices.
     Multipath,
+    /// `igp-cost`: route selection runs again, and no session notices.
+    IgpCost,
     /// The `log` block.
     Log,
     /// The `control` block.
@@ -138,6 +140,7 @@ impl ConfigDiff {
             (old.listen != new.listen, GlobalChange::Listen),
             (old.fib != new.fib, GlobalChange::Fib),
             (old.multipath != new.multipath, GlobalChange::Multipath),
+            (old.igp_cost != new.igp_cost, GlobalChange::IgpCost),
             (old.log_level != new.log_level, GlobalChange::Log),
             (old.control != new.control, GlobalChange::Control),
             (old.mrt != new.mrt, GlobalChange::Mrt),
@@ -452,6 +455,17 @@ mod tests {
         assert_eq!(d.reset, Vec::<IpAddr>::new());
         let d = ConfigDiff::between(&with("updates /x;"), &with("updates /x rotate 900;"));
         assert_eq!(d.global, vec![]);
+    }
+
+    #[test]
+    fn igp_cost_changes_without_a_reset() {
+        let old = cfg(BASE);
+        let on = cfg(&format!("igp-cost kernel-metric; {BASE}"));
+        let diff = ConfigDiff::between(&old, &on);
+        assert_eq!(diff.global, [GlobalChange::IgpCost]);
+        assert_eq!(diff.reset, Vec::<IpAddr>::new());
+        let off = cfg(&format!("igp-cost off; {BASE}"));
+        assert!(ConfigDiff::between(&old, &off).is_empty());
     }
 
     #[test]

@@ -209,6 +209,7 @@ fn run(steps: &[Step]) -> Vec<Prefixes> {
                     let c = &candidates[k];
                     let info = infos.iter().find(|p| p.addr == c.peer).unwrap();
                     Candidate {
+                        cost: 0,
                         from: Neighbor::of(info),
                         attrs: c.attrs,
                         rov: c.effective_rov(),

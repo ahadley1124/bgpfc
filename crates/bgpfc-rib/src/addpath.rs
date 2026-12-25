@@ -194,6 +194,7 @@ impl Sessions {
             rov: route.effective_rov(),
             aspa: route.verdicts.aspa(),
             path_id: dest.id(i),
+            cost: self.nexthops.cost(route.next_hop()),
         }
     }
 

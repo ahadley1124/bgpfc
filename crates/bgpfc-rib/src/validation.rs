@@ -796,7 +796,7 @@ impl Pass<'_> {
                 peers: self.peers,
                 ranking: self.acting.ranking,
             }
-            .run(dest);
+            .run(self.nexthops, dest);
         }
         let new = dest.best();
         // A pass that is not a change of the validation source judges
@@ -1086,9 +1086,9 @@ impl Pass<'_> {
     fn follow(&mut self, route: &mut Route, shifts: &[(IpAddr, Shift)]) -> Redone {
         let next_hop = route.next_hop();
         let for_its_next_hop = matches!(route.held, None | Some(Held::NextHop | Held::OffLink));
-        if !for_its_next_hop || shift(shifts, next_hop).is_none() {
+        let Some(how) = shift(shifts, next_hop).filter(|_| for_its_next_hop) else {
             return Redone::default();
-        }
+        };
         // Always found: the Adj-RIBs-In hold routes only of peers that
         // are up.
         let Some(peer) = self.peers[route.peer.index()].as_mut() else {
@@ -1097,7 +1097,23 @@ impl Pass<'_> {
         let held = self.nexthops.holds(next_hop, &peer.info);
         let was = std::mem::replace(&mut route.held, held);
         if was.is_some() == held.is_some() {
-            return Redone::default();
+            // Its cost may be another (RFC 4271 §9.1.2.2 e)), which is only
+            // of interest in a candidate.
+            let recosted = held.is_none()
+                && match how {
+                    Shift::Recosted => true,
+                    Shift::Moved => self.nexthops.has_costs(),
+                    Shift::Resolved | Shift::Unresolved => false,
+                };
+            return Redone {
+                restated: false,
+                changed: recosted,
+                outcome: if recosted {
+                    Outcome::Altered
+                } else {
+                    Outcome::Same
+                },
+            };
         }
         self.tally.routes += 1;
         recount_held(peer, self.family, held.is_some(), self.tally);

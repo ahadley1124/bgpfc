@@ -44,6 +44,8 @@ struct Drawn {
     /// `ORIGINATOR_ID`, and how long its `CLUSTER_LIST` is.
     originator: Option<u32>,
     clusters: usize,
+    /// The interior cost to the next hop.
+    cost: u32,
     /// The state the lookup gave it, and the one import policy set.
     rov: RovState,
     set: Option<RovState>,
@@ -64,7 +66,7 @@ fn drawn() -> impl Strategy<Value = Drawn> {
             proptest::option::of(0u32..3),
         ),
         (0usize..2, any::<bool>(), 1u32..=3),
-        (proptest::option::of(1u32..=3), 0usize..3),
+        (proptest::option::of(1u32..=3), 0usize..3, 0u32..3),
         (
             state(),
             proptest::option::weighted(0.2, state()),
@@ -75,7 +77,7 @@ fn drawn() -> impl Strategy<Value = Drawn> {
             |(
                 (local_pref, hops, origin, med),
                 (neighbor, internal, router_id),
-                (originator, clusters),
+                (originator, clusters, cost),
                 (rov, set, aspa),
             )| {
                 Drawn {
@@ -88,6 +90,7 @@ fn drawn() -> impl Strategy<Value = Drawn> {
                     router_id,
                     originator,
                     clusters,
+                    cost,
                     rov,
                     set,
                     aspa,
@@ -105,8 +108,8 @@ fn ranking() -> impl Strategy<Value = Ranking> {
 }
 
 /// A route as the decision process sees it: the neighbor, the attributes,
-/// the state it is used with and its ASPA verdict.
-type Built = (Neighbor, PathAttrs, RovState, AspaState);
+/// the state it is used with, its ASPA verdict and the cost of its next hop.
+type Built = (Neighbor, PathAttrs, RovState, AspaState, u32);
 
 /// The address of the `i`th peer.
 fn addr(i: usize) -> IpAddr {
@@ -151,7 +154,7 @@ fn build(i: usize, d: &Drawn) -> Built {
         })),
         unknown: Box::default(),
     };
-    (from, attrs, d.set.unwrap_or(d.rov), d.aspa)
+    (from, attrs, d.set.unwrap_or(d.rov), d.aspa, d.cost)
 }
 
 /// What `best` chooses among `routes` under `ranking`.
@@ -159,6 +162,7 @@ fn chosen(routes: &[Built], ranking: Ranking) -> Option<usize> {
     best(
         routes.len(),
         |i| Candidate {
+            cost: routes[i].4,
             from: routes[i].0,
             attrs: &routes[i].1,
             rov: routes[i].2,
@@ -232,7 +236,9 @@ fn model(routes: &[Drawn], ranking: Ranking) -> Option<usize> {
     if considered.iter().any(|&i| !routes[i].internal) {
         considered.retain(|&i| !routes[i].internal);
     }
-    // e) No IGP: "consider all routes to have equal costs".
+    // e) "Remove from consideration any routes with less-preferred interior
+    // cost."
+    keep_min(&mut considered, &|i| u64::from(routes[i].cost));
     // f) "Remove from consideration all routes other than the route that
     // was advertised by the BGP speaker with the lowest BGP Identifier
     // value."
@@ -291,6 +297,7 @@ fn many_candidates_are_chosen_from_like_a_few() {
     // word; the outcome is the model's all the same.
     let routes: Vec<Drawn> = (0..150u32)
         .map(|i| Drawn {
+            cost: 0,
             local_pref: Some(100 + i % 3),
             hops: 1 + usize::try_from(i % 2).unwrap(),
             origin: Origin::Igp,
