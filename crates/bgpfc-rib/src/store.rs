@@ -462,6 +462,21 @@ impl Destination {
         .any(|(i, r)| Some(i) != except && pool.uses(r.route(), to, hint)))
     }
 
+    /// Whether a route here has the next hop of `other`.
+    ///
+    /// Time: O(k), k the routes to the destination.
+    pub(crate) fn shares_next_hop(&self, pool: &AttrPool, other: &Packed) -> bool {
+        slots!(self, s => s.iter().any(|r| pool.same_hop(r.route(), other)))
+    }
+
+    /// Something of its routes, to have them at hand
+    /// ([`PrefixMap::retain_with`]).
+    ///
+    /// Time: O(1).
+    pub(crate) fn glance(&self) -> u32 {
+        slots!(self, s => s.first().map_or(0, |r| r.id() + u32::from(r.route().has_med())))
+    }
+
     /// The index of the route `peer` sent with Path Identifier `id` (zero
     /// for a peer that sends none).
     ///
@@ -842,14 +857,17 @@ mod tests {
 
     /// The route of `peer`, as tables hold it.
     fn kept(peer: u16) -> Packed {
-        AttrPool::default().pack(&route(peer))
+        AttrPool::default().pack(&route(peer), None)
     }
 
     fn held(peer: u16) -> Packed {
-        AttrPool::default().pack(&Route {
-            held: Some(Held::Policy),
-            ..route(peer)
-        })
+        AttrPool::default().pack(
+            &Route {
+                held: Some(Held::Policy),
+                ..route(peer)
+            },
+            None,
+        )
     }
 
     fn peers(d: &Destination) -> Vec<u16> {

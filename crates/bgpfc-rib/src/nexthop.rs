@@ -41,7 +41,7 @@ use bgpfc_wire::vpn::Label;
 use crate::Held;
 use crate::labels::Labels;
 use crate::peer::PeerInfo;
-use crate::pool::AttrPool;
+use crate::pool::{AttrPool, Packed};
 use crate::store::{Destination, Route};
 
 /// A route of the kernel's main table a next hop may resolve through.
@@ -988,6 +988,11 @@ impl NextHops {
             return;
         };
         self.recent[recent_at(to.addr)] = s;
+        self.unlink_at(s, prefix, last);
+    }
+
+    /// [`NextHops::unlink`] for the next hop at slot `s`.
+    fn unlink_at(&mut self, s: u32, prefix: Prefix, last: bool) {
         let t = self.get_mut(s);
         t.routes = t.routes.saturating_sub(1);
         let unused = t.routes == 0;
@@ -998,6 +1003,47 @@ impl NextHops {
         if unused {
             self.zeroed.push(s);
         }
+    }
+
+    /// `route` as the tables hold it.
+    ///
+    /// Time: O(1).
+    pub(crate) fn pack(&mut self, route: &Route) -> Packed {
+        let hop = self.find(route.next_hop());
+        self.pool.pack(route, hop)
+    }
+
+    /// Take the route at `i` out of `dest`, the destination of `prefix`, and note
+    /// it here.
+    ///
+    /// Time: O(k), k the routes to the destination.
+    pub(crate) fn take(&mut self, prefix: Prefix, dest: &mut Destination, i: usize) -> Route {
+        let removed = self.pool.unpack(dest.remove(i));
+        let key = removed.next_hop();
+        let last = !dest.has_next_hop(&self.pool, key, None);
+        self.unlink(key, prefix, last);
+        removed
+    }
+
+    /// [`NextHops::take`] for a route that nobody asks about any more: it is given
+    /// back only where it was the last with its attributes, which the caller is to
+    /// release. The attributes of the others are not looked at.
+    ///
+    /// Time: O(k), k the routes to the destination.
+    pub(crate) fn forget(
+        &mut self,
+        prefix: Prefix,
+        dest: &mut Destination,
+        i: usize,
+    ) -> Option<Route> {
+        let (Some(hop), true) = self.pool.hop(dest.route(i)) else {
+            return Some(self.take(prefix, dest, i));
+        };
+        let gone = dest.remove(i);
+        let last = !dest.shares_next_hop(&self.pool, &gone);
+        self.pool.drop_one(gone);
+        self.unlink_at(hop, prefix, last);
+        None
     }
 
     /// Why a route from the peer `info` with next hop `addr` is held, if it
@@ -1498,6 +1544,16 @@ impl NextHops {
     /// Time: O(n), n the kernel's routes.
     pub(crate) fn kernel_routes(&self) -> Option<usize> {
         self.kernel.as_ref().map(Kernel::len)
+    }
+
+    /// Check that what `packed` says of its next hop is so.
+    ///
+    /// Time: O(1).
+    #[cfg(test)]
+    pub(crate) fn check_hop(&self, packed: &Packed) {
+        if let (Some(hop), _) = self.pool.hop(packed) {
+            assert_eq!(self.find(self.pool.next_hop(packed)), Some(hop));
+        }
     }
 
     /// The next hops tracked, with their route counts and destinations,

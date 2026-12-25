@@ -1013,9 +1013,8 @@ impl Pass<'_> {
         }
         let mut route = self.nexthops.pool.open(packed);
         let done = self.route(prefix, &mut route, path, dropped);
-        let pool = &mut self.nexthops.pool;
-        let now = pool.pack(&route);
-        let was = pool.unpack(std::mem::replace(packed, now));
+        let now = self.nexthops.pack(&route);
+        let was = (self.nexthops.pool).unpack(std::mem::replace(packed, now));
         self.scratch.released.push(was.attrs);
         self.scratch.released.extend(was.received);
         done
