@@ -33,9 +33,10 @@ struct Scenario {
 }
 
 impl Scenario {
-    /// bgpfcd in A between BIRD in B and FRR in C, both sessions up.
-    fn start() -> Scenario {
-        let mut lab = Lab::new("gs", 54);
+    /// bgpfcd in A between BIRD in B and FRR in C, both sessions up, in a
+    /// lab named by `tag`.
+    fn start(tag: &str) -> Scenario {
+        let mut lab = Lab::new(tag, 54);
         let ns_c = lab.add_c();
         let bird = Bird::start(
             &lab,
@@ -159,7 +160,7 @@ impl Scenario {
 #[test]
 #[ignore = "needs root, bird, frr and iproute2"]
 fn a_session_is_drained_closed_and_brought_back() {
-    let s = Scenario::start();
+    let s = Scenario::start("gs");
     let bird = s.lab.b_addr.to_string();
     let n = s.bird_neighbor();
     assert!(
@@ -229,7 +230,7 @@ fn a_session_is_drained_closed_and_brought_back() {
 #[test]
 #[ignore = "needs root, bird, frr and iproute2"]
 fn the_file_drains_a_session_without_closing_it() {
-    let mut s = Scenario::start();
+    let mut s = Scenario::start("gt");
     s.configure_frr("graceful-shutdown yes;");
     let marked = wait_for(SOON, || {
         s.frr_has(FROM_BIRD, "graceful-shutdown") && s.bird_has(FROM_FRR, "(65535,0)")
