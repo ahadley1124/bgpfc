@@ -30,6 +30,7 @@ Config {
                     prefix: 192.0.2.0/24,
                     if_route: true,
                     discard: false,
+                    label_index: None,
                     communities: [
                         65000:1,
                         no-peer,
@@ -42,6 +43,7 @@ Config {
                     prefix: 198.51.100.0/24,
                     if_route: false,
                     discard: false,
+                    label_index: None,
                     communities: [],
                     large_communities: [],
                 },
@@ -49,6 +51,7 @@ Config {
                     prefix: 2001:db8::/32,
                     if_route: false,
                     discard: true,
+                    label_index: None,
                     communities: [],
                     large_communities: [],
                 },

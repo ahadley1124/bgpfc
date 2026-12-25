@@ -258,7 +258,7 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 
 | RFC | Title | IETF status | bgpfc | Notes |
 |---|---|---|---|---|
-| [8669](https://datatracker.ietf.org/doc/html/rfc8669) | Segment Routing Prefix Segment Identifier Extensions for BGP | PS | `done` | Checked and passed on within the domain (`segment-routing`); none originated. |
+| [8669](https://datatracker.ietf.org/doc/html/rfc8669) | Segment Routing Prefix Segment Identifier Extensions for BGP | PS | `done` | The label of an index in our block; passed on within the domain (`segment-routing`); none originated. |
 | [9830](https://datatracker.ietf.org/doc/html/rfc9830) | Advertising Segment Routing Policies in BGP | PS | `done` | Checked and passed on, not installed. `families ipv4-sr-policy`, `ipv6-sr-policy`. |
 | [9831](https://datatracker.ietf.org/doc/html/rfc9831) | Segment Type Extensions for BGP Segment Routing (SR) Policy | Experimental | `no` |  |
 | [9723](https://datatracker.ietf.org/doc/html/rfc9723) | BGP Colored Prefix Routing (CPR) for Services Based on Segment Routing over IPv6 (SRv6) | Informational | `no` |  |

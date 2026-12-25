@@ -25,16 +25,17 @@ use std::time::{Duration, Instant};
 
 use bgpfc_rpki::{AspaState, RouteOrigin, RovState};
 use bgpfc_wire::as_path::AsPath;
-use bgpfc_wire::attribute::Origin;
+use bgpfc_wire::attribute::{Origin, flags};
 use bgpfc_wire::community::{Community, LargeCommunity};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::tunnel;
 use bgpfc_wire::types::RouterId;
 use bgpfc_wire::update::PeerKind;
 
 use crate::aggregate::Aggregation;
 use crate::attr_set::AttrSet;
-use crate::attrs::{Forward, Marks, PathAttrs};
+use crate::attrs::{Forward, Marks, PathAttrs, UnknownAttribute};
 use crate::nexthop::{KernelChange, KernelUpdate};
 use crate::pacing::Jitter;
 use crate::peer::{PeerInfo, SessionOptions};
@@ -103,6 +104,8 @@ pub struct Network {
     pub communities: Vec<Community>,
     /// Its `LARGE_COMMUNITY`.
     pub large_communities: Vec<LargeCommunity>,
+    /// Its BGP Prefix-SID attribute (RFC 8669 §5.1).
+    pub prefix_sid: Option<Vec<u8>>,
 }
 
 /// What we announce of our own.
@@ -320,6 +323,12 @@ impl Rib {
                 let mut attrs = attributes(prefix, Origin::Igp, forward);
                 attrs.communities = n.communities.clone().into();
                 attrs.large_communities = n.large_communities.clone().into();
+                let sid = n.prefix_sid.clone().map(|value| UnknownAttribute {
+                    flags: flags::OPTIONAL | flags::TRANSITIVE,
+                    code: tunnel::PREFIX_SID,
+                    value,
+                });
+                attrs.unknown = sid.into_iter().collect();
                 attrs.normalise();
                 Some(attrs)
             }

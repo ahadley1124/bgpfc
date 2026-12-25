@@ -1,0 +1,9 @@
+srgb-errors.conf:1:1: `label-index 1` of 192.0.2.2/32 is that of 192.0.2.1/32 already
+  router-id 192.0.2.1;
+  ^
+srgb-errors.conf:1:1: `label-index 10` of 192.0.2.3/32 is not in the `srgb`, which ends at 9
+  router-id 192.0.2.1;
+  ^
+srgb-errors.conf:3:1: `labels` and `srgb` have labels in common
+  mpls { labels 16000 23999; srgb 20000 20009; }
+  ^

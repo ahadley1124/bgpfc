@@ -94,6 +94,7 @@ mod reimport;
 mod restart;
 mod route_server;
 mod shutdown;
+mod sids;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -114,6 +115,7 @@ use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::role::Role;
 use bgpfc_wire::scope;
+use bgpfc_wire::tunnel;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 
@@ -937,6 +939,7 @@ struct Sessions {
     /// The next hops the routes use, what they resolve to, and the
     /// destinations of each (RFC 4271 §9.1.2).
     nexthops: NextHops,
+    sids: sids::Sids,
     /// The destinations another route was chosen for, while someone wants
     /// to know ([`Rib::watch`]).
     chosen: Option<Vec<(AddressFamily, Prefix)>>,
@@ -1242,6 +1245,7 @@ impl Rib {
                 at: Now::default(),
                 jitter: Jitter::new(0),
                 nexthops: NextHops::default(),
+                sids: sids::Sids::default(),
                 chosen: None,
                 room: Vec::new(),
                 summaries: Arc::default(),
@@ -2342,6 +2346,7 @@ impl Rib {
 
     /// The end of an input: [`NextHops::settle`], and what changed of our labels.
     fn settle_next_hops(&mut self, now: Instant, out: &mut impl Sink) {
+        self.follow_sids(out);
         self.s.nexthops.settle(now);
         let (changes, wanting) = self.s.nexthops.label_changes();
         for (label, hop) in changes {
@@ -3111,6 +3116,9 @@ impl Sessions {
         out: &mut impl Sink,
     ) {
         let route_changed = another(old, new);
+        if family.is_unicast() {
+            self.sids.chosen(prefix, new);
+        }
         // RFC 4271 §9.3: the FIB follows the chosen route and the hop its
         // next hop resolves through; its validation state alone changes
         // nothing there. A best route's next hop resolves (`judge`), so
@@ -3343,7 +3351,7 @@ impl Sessions {
                 if a.aigp.is_some() && to.options.aigp {
                     self.accumulate(by, family, best, &mut a, to);
                 }
-                self.label(family, best, &mut a, to)?;
+                self.label(by, (family, prefix), best, &mut a, to)?;
                 let a = AttrSet::from(a);
                 export::permitted(family, &a, to).then_some(Exported::Changed(a))
             }
@@ -3365,7 +3373,7 @@ impl Sessions {
                 if a.aigp.is_some() && to.options.aigp {
                     self.accumulate(by, family, best, &mut a, to);
                 }
-                self.label(family, best, &mut a, to)?;
+                self.label(by, (family, prefix), best, &mut a, to)?;
                 let a = AttrSet::from(a);
                 export::permitted(family, &a, to).then_some(Exported::Changed(a))
             }
@@ -3381,7 +3389,8 @@ impl Sessions {
     /// hop.
     fn label(
         &self,
-        family: AddressFamily,
+        by: Exporting<'_>,
+        (family, prefix): (AddressFamily, Prefix),
         best: &Route,
         attrs: &mut PathAttrs,
         to: &PeerInfo,
@@ -3399,7 +3408,9 @@ impl Sessions {
         let next_hop = edge::labeled_next_hop(family, to)?;
         let label = match best.received().marks().forward {
             Forward::NextHop if attrs.marks.forward == Forward::NextHop => {
-                self.nexthops.label(best.next_hop())?
+                // RFC 8669 §4.1: the one that the index of the prefix stands for goes first.
+                let own = self.sids.label(prefix, by.past);
+                own.or_else(|| self.nexthops.label(best.next_hop()))?
             }
             _ => edge::null_label(&next_hop),
         };
@@ -3762,6 +3773,13 @@ impl Exported {
             Exported::Own(a) => a,
             Exported::Changed(a) => a,
         }
+    }
+
+    /// The same without a label.
+    fn without_label(&self) -> Exported {
+        let mut a = self.attrs().unpack();
+        a.nlri_rest = Box::default();
+        Exported::Changed(a.into())
     }
 
     /// Whether both are the same route's own set.
@@ -4152,6 +4170,14 @@ fn admit(
     }
     if !built.check_tunnels(family) {
         return Err(Refused::Tunnels);
+    }
+    // RFC 8669 §4.1, §6: without a Label-Index TLV it "MUST be considered to be "invalid"",
+    // and ignored, where there is a label.
+    if info.options.edge.labels(family)
+        && !built.nlri_rest.is_empty()
+        && !(built.unknown_value(tunnel::PREFIX_SID)).is_some_and(tunnel::has_label_index)
+    {
+        built.remove_unknown(tunnel::PREFIX_SID);
     }
     let attrs = cx.interner.intern(built);
     // RFC 4271 §9.1.2: a route whose AS_PATH contains our AS is an AS loop

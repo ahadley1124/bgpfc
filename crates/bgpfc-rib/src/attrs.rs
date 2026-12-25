@@ -495,7 +495,12 @@ impl PathAttrs {
         let mut out = self.attributes();
         for a in &mut out {
             if let PathAttribute::Unknown { flags, code, .. } = a
-                && *code != code::NEXT_HOP_CHARACTERISTICS
+                && !matches!(
+                    *code,
+                    code::NEXT_HOP_CHARACTERISTICS
+                        | tunnel::PREFIX_SID
+                        | tunnel::TUNNEL_ENCAPSULATION
+                )
                 && *flags & flags::TRANSITIVE != 0
             {
                 // RFC 4271 §5: an unrecognised optional transitive

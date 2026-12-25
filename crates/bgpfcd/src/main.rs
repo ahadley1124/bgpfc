@@ -467,17 +467,23 @@ fn prepare_labels(config: &bgpfc_config::Config, fib: &SyncSender<FibMsg>) {
     let Some(mpls) = config.mpls else {
         return;
     };
-    let _ = fib.send(FibMsg::Arrival(ArrivalMsg::Forget(mpls.first..=mpls.last)));
+    let last = mpls.srgb.map_or(mpls.last, |b| b.1.max(mpls.last));
+    for (first, last) in [Some((mpls.first, mpls.last)), mpls.srgb]
+        .into_iter()
+        .flatten()
+    {
+        let _ = fib.send(FibMsg::Arrival(ArrivalMsg::Forget(first..=last)));
+    }
     // `Documentation/networking/mpls-sysctl.rst`: "Number of entries in the platform label
     // table".
     let entries = std::fs::read_to_string("/proc/sys/net/mpls/platform_labels");
     let entries: u32 = (entries.ok()).map_or(0, |n| n.trim().parse().unwrap_or(0));
-    if entries <= mpls.last.to_u32() {
+    if entries <= last.to_u32() {
         bgpfc_log::warn!(
             "the kernel does not take all of our labels: it needs the module mpls_router, and \
              net.mpls.platform_labels above the last one",
             platform_labels = entries,
-            last = mpls.last
+            last = last
         );
     }
 }

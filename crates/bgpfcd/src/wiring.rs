@@ -15,6 +15,7 @@ use bgpfc_rib::{
 use bgpfc_wire::bgpsec::Support;
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, FilterTuple, NextHopEncoding};
 use bgpfc_wire::orf::ADDRESS_PREFIX;
+use bgpfc_wire::tunnel;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::{Confederation, PeerKind};
 
@@ -442,7 +443,10 @@ fn aggregation(config: &bgpfc_config::Config, a: &ast::Aggregate) -> Aggregation
 
 /// `originate`, `redistribute` and `aggregate` as the RIB takes them.
 pub(crate) fn origination(config: &bgpfc_config::Config) -> Origination {
+    let block = config.mpls.and_then(|m| m.srgb);
+    let block = block.map(|(a, b)| (a.to_u32(), b.to_u32() - a.to_u32() + 1));
     let network = |n: &ast::Network| Network {
+        prefix_sid: (n.label_index.zip(block)).map(|(i, b)| tunnel::prefix_sid(i, b)),
         if_route: n.if_route,
         discard: n.discard,
         communities: n.communities.clone(),
@@ -503,6 +507,9 @@ pub(crate) fn rib(config: &bgpfc_config::Config, policies: Box<dyn Policies>) ->
     rib.set_router_id(config.router_id);
     if let Some(mpls) = config.mpls {
         rib.set_labels(mpls.first..=mpls.last);
+        if let Some((first, last)) = mpls.srgb {
+            rib.set_label_block(&(first..=last));
+        }
     }
     if let Some(vpn) = config.vrf.as_ref().and_then(|v| v.vpn.as_ref()) {
         rib.set_vrf(Vrf {

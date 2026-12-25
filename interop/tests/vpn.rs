@@ -295,11 +295,11 @@ fn a_vpn_over_mpls_with_frr() {
         (&lab.b, lab.b_link(), 16, "", lab.a_addr),
     ] {
         let on = format!(
-            "sysctl -w net.mpls.platform_labels=5000 net.mpls.conf.{link}.input=1 \
+            "sysctl -w net.mpls.platform_labels=50000 net.mpls.conf.{link}.input=1 \
              net.mpls.conf.lo.input=1"
         );
         let done = sh(lab, ns, &on);
-        if !done.contains("5000") {
+        if !done.contains("50000") {
             println!("skipped: this kernel has no MPLS: {done}");
             return;
         }
@@ -385,13 +385,13 @@ fn line(tag: &str, subnet: u8) -> Option<(Lab, String, String)> {
         (&c, vec![link_c]),
     ] {
         let mut on = "sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 \
-                      net.mpls.platform_labels=5000"
+                      net.mpls.platform_labels=50000"
             .to_owned();
         for link in links {
             on = format!("{on} net.mpls.conf.{link}.input=1");
         }
         let done = sh(&lab, ns, &on);
-        if !done.contains("5000") {
+        if !done.contains("50000") {
             println!("skipped: this kernel has no MPLS: {done}");
             return None;
         }
@@ -499,6 +499,79 @@ fn labels_of_our_own_with_frr() {
     let six = || kernel_route(&lab, &lab.a, "2001:db8:b::/48").contains("encap mpls  2 ");
     assert!(wait_for(WAIT, six), "{}", state());
     let reached = || reaches(&lab, &lab.a, "2001:db8:b::1", "2001:db8:a::1");
+    assert!(wait_for(WAIT, reached), "{}", state());
+    let _ = Command::new("ip").args(["netns", "del", &d]).status();
+}
+
+/// RFC 8669: a prefix has the label of its index in each router's own block, whoever gave it the
+/// index: FRR, and bgpfcd.
+#[test]
+#[ignore = "needs root, FRR and MPLS in the kernel"]
+fn prefix_sids_with_frr() {
+    let Some((lab, c, d)) = line("ps", 60) else {
+        return;
+    };
+    let (a_addr, b_addr, a2, c_addr) = (lab.a_addr, lab.b_addr, lab.a2_addr, lab.c_addr);
+    let _ = sh(&lab, &lab.b, "ip addr add 203.0.113.1/32 dev lo");
+    let b = Bgpfcd::start_in(
+        &lab,
+        &lab.b,
+        "b",
+        &format!(
+            "router-id 10.0.0.2; local-as 65001; fib {{ mode install; }}
+             mpls {{ labels 2000 2099; srgb 20000 20099; }}
+             originate {{ 203.0.113.1/32 {{ label-index 7; }} }}
+             neighbor {a_addr} {{ remote-as 65000; families ipv4-labeled; segment-routing yes;
+                 import ANY; export ANY; }}"
+        ),
+    );
+    let a = Bgpfcd::start(
+        &lab,
+        "a",
+        &format!(
+            "router-id 10.0.0.1; local-as 65000; fib {{ mode install; }}
+             mpls {{ labels 1000 1099; srgb 30000 30099; }}
+             neighbor {b_addr} {{ remote-as 65001; families ipv4-labeled; segment-routing yes;
+                 import ANY; export ANY; }}
+             neighbor {c_addr} {{ remote-as 65002; families ipv4-labeled; segment-routing yes;
+                 import ANY; export ANY; }}"
+        ),
+    );
+    let source = "mpls label global-block 16000 23999\n\
+                  route-map SOURCE permit 10\n set src 198.51.100.1\nexit\n\
+                  ip protocol bgp route-map SOURCE\n";
+    let bgpd = format!(
+        "router bgp 65002\n no bgp ebgp-requires-policy\n no bgp default ipv4-unicast\n \
+         neighbor {a2} remote-as 65000\n neighbor {a2} timers connect 2\n \
+         address-family ipv4 unicast\n  network 198.51.100.1/32 label-index 11\n \
+         exit-address-family\n address-family ipv4 labeled-unicast\n  \
+         neighbor {a2} activate\n exit-address-family\n"
+    );
+    let frr = Frr::start(&lab, &c, &[("zebra", source), ("bgpd", &bgpd)]);
+    let vtysh = |what: &str| frr.vtysh(&lab, "bgpd", what);
+    let state = || {
+        let mut all = vec![a.daemon.log_text(), b.daemon.log_text()];
+        all.push(vtysh("show bgp ipv4 labeled-unicast 203.0.113.1/32"));
+        all.push(vtysh("show bgp ipv4 labeled-unicast 198.51.100.1/32"));
+        for ns in [&lab.a, &lab.b, &c] {
+            all.push(sh(&lab, ns, "ip route; ip -M route"));
+        }
+        all.join("\n")
+    };
+    // FRR has the index of bgpfcd's prefix, and a label of its own block for it.
+    let seen = || {
+        let said = vtysh("show bgp ipv4 labeled-unicast 203.0.113.1/32");
+        said.contains("Label Index: 7") && said.contains("30007")
+    };
+    assert!(wait_for(WAIT, seen), "{}", state());
+    // B sends to FRR's prefix with A's label for index 11, which A takes off.
+    let to_frr = || kernel_route(&lab, &lab.b, "198.51.100.1").contains("encap mpls  30011");
+    assert!(wait_for(WAIT, to_frr), "{}", state());
+    let labels = sh(&lab, &lab.a, "ip -M route");
+    for label in ["30007 via inet", "30011 via inet"] {
+        assert!(labels.contains(label), "{label}: {}", state());
+    }
+    let reached = || reaches(&lab, &c, "203.0.113.1", "198.51.100.1");
     assert!(wait_for(WAIT, reached), "{}", state());
     let _ = Command::new("ip").args(["netns", "del", &d]).status();
 }

@@ -1,5 +1,7 @@
 //! The `mpls` block (`docs/config.md`, "Labels"), and what it asks of neighbors.
 
+use std::collections::HashMap;
+
 use bgpfc_wire::nlri::Codec;
 use bgpfc_wire::types::{AddressFamily, Safi};
 use bgpfc_wire::vpn::Label;
@@ -16,40 +18,77 @@ fn is_labeled(family: AddressFamily) -> bool {
 impl Lowerer {
     pub(super) fn mpls(&mut self, s: &Statement) -> Option<Mpls> {
         let mut labels = Once::new("labels");
+        let mut srgb = Once::new("srgb");
         for t in self.block(s, 0)? {
             match t.keyword.as_str() {
-                "labels" => labels.read(self, t, |l, t| {
-                    let [first, last] = l.args(t, 2)? else {
-                        return None;
-                    };
-                    let mut label = |a| {
-                        let n = l.parse::<u32>(a, "a label (16 to 1048575)")?;
-                        let label = Label::new(n).filter(|l| *l >= Label::FIRST);
-                        if label.is_none() {
-                            l.err(a.pos, format!("`{n}` is not a label from 16 to 1048575"));
-                        }
-                        label
-                    };
-                    let range = Mpls {
-                        first: label(first)?,
-                        last: label(last)?,
-                    };
-                    if range.last < range.first {
-                        l.err(last.pos, "the last label is before the first");
-                    }
-                    Some(range)
-                }),
+                "labels" => labels.read(self, t, Self::label_range),
+                "srgb" => srgb.read(self, t, Self::label_range),
                 _ => self.unknown(t, "`mpls`"),
             }
         }
         if !labels.seen {
             self.err(s.pos, "`mpls` needs `labels`");
         }
-        labels.value
+        let (first, last) = labels.value?;
+        if srgb.value.is_some_and(|b| b.0 <= last && first <= b.1) {
+            self.err(s.pos, "`labels` and `srgb` have labels in common");
+        }
+        Some(Mpls {
+            first,
+            last,
+            srgb: srgb.value,
+        })
+    }
+
+    /// The first and the last label.
+    fn label_range(&mut self, t: &Statement) -> Option<(Label, Label)> {
+        let [first, last] = self.args(t, 2)? else {
+            return None;
+        };
+        let mut label = |a| {
+            let n = self.parse::<u32>(a, "a label (16 to 1048575)")?;
+            let label = Label::new(n).filter(|l| *l >= Label::FIRST);
+            if label.is_none() {
+                self.err(a.pos, format!("`{n}` is not a label from 16 to 1048575"));
+            }
+            label
+        };
+        let range = (label(first)?, label(last)?);
+        if range.1 < range.0 {
+            self.err(last.pos, "the last label is before the first");
+        }
+        Some(range)
+    }
+
+    /// The indices of our own prefixes (RFC 8669 §2: "a globally unique label index").
+    fn label_indices(&mut self, config: &Config) {
+        let block = config.mpls.and_then(|m| m.srgb);
+        let mut seen = HashMap::new();
+        for n in config.originate.iter().flat_map(|o| &o.networks) {
+            let Some(index) = n.label_index else {
+                continue;
+            };
+            let why = match block {
+                None => Some("needs an `srgb` in the `mpls` block".to_owned()),
+                Some((a, b)) if index > b.to_u32() - a.to_u32() => Some(format!(
+                    "is not in the `srgb`, which ends at {}",
+                    b.to_u32() - a.to_u32()
+                )),
+                _ => (seen.insert(index, n.prefix)).map(|p| format!("is that of {p} already")),
+            };
+            if let Some(why) = why {
+                let prefix = n.prefix;
+                self.err(
+                    super::FILE_START,
+                    format!("`label-index {index}` of {prefix} {why}"),
+                );
+            }
+        }
     }
 
     /// What cannot be where the routes with labels are routes like others.
     pub(super) fn with_labels(&mut self, config: &Config) {
+        self.label_indices(config);
         if config.mpls.is_none() {
             return;
         }

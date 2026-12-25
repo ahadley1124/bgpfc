@@ -103,6 +103,10 @@ pub fn is_sr_policy(
     for_someone && policy.is_some_and(|all| all.iter().any(|(kind, ..)| *kind == SR_POLICY))
 }
 
+/// The types of its TLVs that say something here (RFC 8669 §3).
+const LABEL_INDEX: u8 = 1;
+const ORIGINATOR_SRGB: u8 = 3;
+
 /// Whether a BGP Prefix-SID attribute can be read (RFC 8669 §6): TLVs of a type
 /// in one octet and a length in two that fill it, and the Label-Index TLV (§3.1)
 /// as long as it has to be.
@@ -113,11 +117,45 @@ pub fn is_prefix_sid(value: &[u8]) -> bool {
         let (Ok(kind), Ok(len)) = (r.u8(), r.u16()) else {
             return false;
         };
-        if r.take(len.into()).is_err() || kind == 1 && len != 7 {
+        if r.take(len.into()).is_err() || kind == LABEL_INDEX && len != 7 {
             return false;
         }
     }
     !value.is_empty()
+}
+
+/// The index in its Label-Index TLV (RFC 8669 §3.1), the first if there are several (§6).
+#[must_use]
+pub fn label_index(value: &[u8]) -> Option<u32> {
+    let mut r = Reader::new(value);
+    while !r.is_empty() {
+        let (kind, len) = (r.u8().ok()?, r.u16().ok()?);
+        let tlv = r.take(len.into()).ok()?;
+        if kind == LABEL_INDEX {
+            // One octet and two that say nothing yet.
+            return Some(u32::from_be_bytes(tlv.get(3..7)?.try_into().ok()?));
+        }
+    }
+    None
+}
+
+/// Whether it has one.
+#[must_use]
+pub fn has_label_index(value: &[u8]) -> bool {
+    label_index(value).is_some()
+}
+
+/// A BGP Prefix-SID attribute with `index` and the block that it is in here, its first label and
+/// how many there are (RFC 8669 §3.1, §3.2).
+#[must_use]
+pub fn prefix_sid(index: u32, (first, labels): (u32, u32)) -> Vec<u8> {
+    let mut out = vec![LABEL_INDEX, 0, 7, 0, 0, 0];
+    out.extend(index.to_be_bytes());
+    out.extend([ORIGINATOR_SRGB, 0, 8, 0, 0]);
+    // invariant: labels, of 20 bits.
+    out.extend(&first.to_be_bytes()[1..]);
+    out.extend(&labels.to_be_bytes()[1..]);
+    out
 }
 
 #[cfg(test)]
@@ -171,6 +209,23 @@ mod tests {
         assert!(!is_sr_policy(Some(&policy), &[], &[by_as]));
         assert!(!is_sr_policy(None, &[], &[to]));
         assert!(!is_sr_policy(Some(&tunnel(8, &[NEXT_HOP])), &[], &[to]));
+    }
+
+    #[test]
+    fn a_label_index_is_read_as_written() {
+        // RFC 8669 §3.1, §3.2.
+        let made = prefix_sid(0x0102_0304, (16_000, 8_000));
+        let want = [
+            1, 0, 7, 0, 0, 0, 1, 2, 3, 4, 3, 0, 8, 0, 0, 0, 62, 128, 0, 31, 64,
+        ];
+        assert_eq!(made, want);
+        assert!(is_prefix_sid(&made));
+        assert_eq!(label_index(&made), Some(0x0102_0304));
+        // After one that nobody knows, and the first of two.
+        let several = [&[9, 0, 1, 0][..], &made, &prefix_sid(5, (0, 0))].concat();
+        assert_eq!(label_index(&several), Some(0x0102_0304));
+        assert_eq!(label_index(&[5, 0, 1, 0]), None);
+        assert_eq!(label_index(&made[..8]), None);
     }
 
     #[test]

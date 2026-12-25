@@ -21,6 +21,7 @@ Config {
             last: Label(
                 23999,
             ),
+            srgb: None,
         },
     ),
     signing_key: None,
