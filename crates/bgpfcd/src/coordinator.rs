@@ -15,7 +15,7 @@
 //! the listeners before its SYN arrives.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr, SocketAddrV6, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream};
 use std::num::NonZeroU8;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -99,6 +99,16 @@ impl Listener {
     }
 }
 
+/// `<asm-generic/errno.h>`: a kernel without the address family.
+const EAFNOSUPPORT: i32 = 97;
+
+/// What takes the place of `addr` where there is no IPv6: every address of the host, the
+/// default, is every IPv4 address then.
+fn instead(addr: SocketAddr) -> Option<SocketAddr> {
+    let every = SocketAddr::from((Ipv4Addr::UNSPECIFIED, addr.port()));
+    (addr.ip() == Ipv6Addr::UNSPECIFIED).then_some(every)
+}
+
 /// Bind `addr` and serve it on a new thread, with the keys of `auths`.
 ///
 /// # Errors
@@ -110,9 +120,13 @@ pub(crate) fn listen(
     door: Door,
     auths: &Auths,
 ) -> std::io::Result<Listener> {
-    let listener = match device {
-        Some(device) => bgpfc_sys::listen_in(addr, device)?,
-        None => TcpListener::bind(addr)?,
+    let bind = |addr| match device {
+        Some(device) => bgpfc_sys::listen_in(addr, device),
+        None => TcpListener::bind(addr),
+    };
+    let (listener, addr) = match (bind(addr), instead(addr)) {
+        (Err(e), Some(other)) if e.raw_os_error() == Some(EAFNOSUPPORT) => (bind(other)?, other),
+        (listener, _) => (listener?, addr),
     };
     // RFC 4271 Appendix E: BGP goes out as routing traffic, the SYN-ACKs
     // included. A SHOULD: no reason to refuse to start.
@@ -429,6 +443,14 @@ mod tests {
         let accepted = incoming(&rx);
         assert_eq!(accepted.local_addr().unwrap().ip(), peer);
         assert_eq!(bgpfc_sys::ttl(&accepted).unwrap(), 1);
+    }
+
+    #[test]
+    fn every_address_is_every_ipv4_address_without_ipv6() {
+        let of = |a: &str| instead(a.parse().unwrap()).map(|a| a.to_string());
+        assert_eq!(of("[::]:179").as_deref(), Some("0.0.0.0:179"));
+        assert_eq!(of("[2001:db8::1]:179"), None);
+        assert_eq!(of("192.0.2.1:179"), None);
     }
 
     #[test]

@@ -884,7 +884,7 @@ accepted on an interface address would end with that interface, and
 advertise that address as its next hop, with nothing to tell the
 operator why. The neighbor must then reach the address, through a route
 to it, and bgpfcd must listen on it (`listen`), or on the wildcard
-address, its default, to accept the neighbor's connections. Its family
+address, its default (`::`, or `0.0.0.0` where the kernel has no IPv6), to accept the neighbor's connections. Its family
 is the neighbor's, and it is not unspecified (`0.0.0.0`, `::`),
 multicast, the neighbor's own address or an IPv6 link-local address,
 which a socket can only be bound to with an interface that bgpfcd has
