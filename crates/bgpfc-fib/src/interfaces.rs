@@ -107,21 +107,22 @@ fn address(payload: &[u8]) -> Result<Option<(u32, IpAddr, u8)>, NetlinkError> {
     Ok((flags & NOT_USABLE == 0).then_some((known.index, known.addr, head[1])))
 }
 
-/// Take one message of a dump, or one that came in between; whether it ended the dump
-/// `seq`.
-fn take(m: &Message<'_>, seq: u32, found: &mut Interfaces) -> Result<bool, FibError> {
+/// Take one message of the dump `seq`, if there is one, or a notification, whose number is
+/// 0; whether it ended the dump.
+fn take(m: &Message<'_>, seq: Option<u32>, found: &mut Interfaces) -> Result<bool, FibError> {
     let lost = &mut found.lost;
+    let ours = Some(m.header.seq) == seq;
     match m.header.ty {
-        netlink::NLMSG_DONE if m.header.seq == seq => return Ok(true),
-        netlink::NLMSG_ERROR if m.header.seq == seq => {
+        netlink::NLMSG_DONE if ours => return Ok(true),
+        netlink::NLMSG_ERROR if ours => {
             return Err(FibError::Kernel(-netlink::parse_error(m.payload)?));
         }
-        RTM_NEWLINK if m.header.seq == seq => {
+        RTM_NEWLINK if ours => {
             if let Some(i) = link(m.payload)? {
                 found.all.insert(i.index, i);
             }
         }
-        RTM_NEWADDR if m.header.seq == seq => {
+        RTM_NEWADDR if ours => {
             if let Some((index, addr, len)) = address(m.payload)?
                 && let Some(i) = found.all.get_mut(&index)
             {
@@ -174,13 +175,13 @@ impl Watch {
             return Ok(None);
         }
         while self.socket.wait(Some(GATHER))? {
-            self.receive(0, &mut Interfaces::default())?;
+            self.receive(None, &mut Interfaces::default())?;
         }
         let mut found = Interfaces::default();
         for request in [kernel::encode_link_dump, kernel::encode_address_dump] {
             self.seq = self.seq.wrapping_add(1).max(1);
             self.socket.send(&request(self.seq))?;
-            while !self.receive(self.seq, &mut found)? {}
+            while !self.receive(Some(self.seq), &mut found)? {}
         }
         self.dirty = false;
         found.lost = std::mem::take(&mut self.lost);
@@ -190,7 +191,7 @@ impl Watch {
     }
 
     /// Take the next datagram; whether it ended the dump `seq`.
-    fn receive(&mut self, seq: u32, found: &mut Interfaces) -> Result<bool, FibError> {
+    fn receive(&mut self, seq: Option<u32>, found: &mut Interfaces) -> Result<bool, FibError> {
         let n = match self.socket.recv(&mut self.buf) {
             Ok(n) => n,
             // Something was missed, which the read that follows makes good.
@@ -201,7 +202,7 @@ impl Watch {
         for m in netlink::parse(&self.buf[..n])? {
             done |= take(&m, seq, found)?;
             // Something changed while it was read: it is read again.
-            self.dirty |= seq != 0 && m.header.seq != seq;
+            self.dirty |= seq.is_some_and(|seq| m.header.seq != seq);
         }
         self.lost.append(&mut found.lost);
         Ok(done)
@@ -222,12 +223,17 @@ mod tests {
         netlink::encode(ty, 0, seq, &parts.concat())
     }
 
-    fn feed(messages: &[Vec<u8>], found: &mut Interfaces) -> bool {
+    /// Take `messages` while the dump `seq` is read.
+    fn feed_in(seq: Option<u32>, messages: &[Vec<u8>], found: &mut Interfaces) -> bool {
         let octets = messages.concat();
         let all = netlink::parse(&octets).unwrap();
         all.iter()
-            .map(|m| take(m, 1, found).unwrap())
+            .map(|m| take(m, seq, found).unwrap())
             .fold(false, |a, b| a | b)
+    }
+
+    fn feed(messages: &[Vec<u8>], found: &mut Interfaces) -> bool {
+        feed_in(Some(1), messages, found)
     }
 
     /// `struct ifinfomsg` of interface 2 with `flags`, and its name and MTU.
@@ -286,6 +292,14 @@ mod tests {
         feed(&[message(RTM_DELLINK, 0, &[&eth0(0)])], &mut found);
         assert_eq!(found.lost, [2, 2]);
         assert!(found.all.is_empty(), "read by dumps alone");
+        // The same between two dumps.
+        found.lost.clear();
+        feed_in(
+            None,
+            &[message(RTM_NEWLINK, 0, &[&eth0(0x1003)])],
+            &mut found,
+        );
+        assert_eq!((found.lost, found.all.len()), (vec![2], 0));
     }
 
     #[test]
