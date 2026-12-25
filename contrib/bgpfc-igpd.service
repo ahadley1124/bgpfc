@@ -20,7 +20,7 @@ TimeoutStopSec=20
 Restart=on-failure
 RestartSec=2
 
-# CAP_NET_RAW for its sockets, CAP_NET_ADMIN for install mode.
+# CAP_NET_RAW for its sockets, AF_PACKET below for those of IS-IS, CAP_NET_ADMIN for install mode.
 AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
 NoNewPrivileges=yes
@@ -33,7 +33,7 @@ PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX AF_PACKET
 RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes

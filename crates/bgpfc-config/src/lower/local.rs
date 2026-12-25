@@ -32,6 +32,8 @@ const PROTOCOLS: [(&str, &[u8]); 12] = [
 const RTPROT_BGP: u8 = 186;
 /// `RTPROT_OSPF`.
 const RTPROT_OSPF: u8 = 188;
+/// `RTPROT_ISIS`.
+const RTPROT_ISIS: u8 = 187;
 
 impl Lowerer {
     /// `originate { [policy NAME;] PREFIX [{ ... }] ... }`.
@@ -210,8 +212,13 @@ impl Lowerer {
     }
 
     /// The protocols that an IGP can take routes of: all but its own.
-    pub(super) fn igp_protocols(&mut self, t: &Statement) -> Option<Vec<u8>> {
-        self.protocols_but(t, RTPROT_OSPF, "OSPF")
+    pub(super) fn igp_protocols(&mut self, t: &Statement, ospf: bool) -> Option<Vec<u8>> {
+        let (own, whose) = if ospf {
+            (RTPROT_OSPF, "OSPF")
+        } else {
+            (RTPROT_ISIS, "IS-IS")
+        };
+        self.protocols_but(t, own, whose)
     }
 
     fn protocols_but(&mut self, t: &Statement, own: u8, whose: &str) -> Option<Vec<u8>> {

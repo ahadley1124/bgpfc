@@ -7,7 +7,7 @@
 use std::ffi::{c_int, c_void};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
 use crate::connect::{CS6_OCTET, RawAddr, poll_millis};
@@ -61,7 +61,7 @@ impl RawSocket {
     pub fn open(o: &RawOptions<'_>) -> io::Result<RawSocket> {
         let (name, index) = o.interface;
         let family = if o.v6 { ffi::AF_INET6 } else { ffi::AF_INET };
-        let fd = socket(family, c_int::from(o.protocol))?;
+        let fd = socket(family, ffi::SOCK_RAW, c_int::from(o.protocol))?;
         let b = fd.as_fd();
         set_octets(b, ffi::SOL_SOCKET, ffi::SO_BINDTODEVICE, name.as_bytes())?;
         // Without CAP_NET_ADMIN no more than the system allows everybody.
@@ -159,25 +159,8 @@ impl RawSocket {
     ///
     /// # Errors
     /// The `poll(2)` failure.
-    #[allow(unsafe_code, reason = "FFI call with a borrowed pollfd")]
     pub fn wait(&self, timeout: Duration) -> io::Result<bool> {
-        let mut pfd = ffi::pollfd {
-            fd: self.fd.as_raw_fd(),
-            events: ffi::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` lives on this frame for the call and is the one entry the
-        // count says; the descriptor belongs to `self`, which outlives the call.
-        let rc = unsafe { ffi::poll(&raw mut pfd, 1, poll_millis(timeout)) };
-        if rc < 0 {
-            let e = io::Error::last_os_error();
-            return if e.kind() == io::ErrorKind::Interrupted {
-                Ok(false)
-            } else {
-                Err(e)
-            };
-        }
-        Ok(rc > 0)
+        wait(&self.fd, timeout)
     }
 
     /// The next packet, read into `buf`; `None` for one that is no use, such as one
@@ -277,11 +260,33 @@ fn source_message(source: IpAddr, interface: u32) -> Vec<usize> {
     words.iter().map(|w| usize::from_ne_bytes(*w)).collect()
 }
 
-/// `socket(family, SOCK_RAW | SOCK_CLOEXEC, protocol)`.
+/// Wait until `fd` has something to read, or until `timeout` passes: whether it has.
+#[allow(unsafe_code, reason = "FFI call with a borrowed pollfd")]
+pub(crate) fn wait(fd: &OwnedFd, timeout: Duration) -> io::Result<bool> {
+    let mut pfd = ffi::pollfd {
+        fd: fd.as_raw_fd(),
+        events: ffi::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` lives on this frame for the call and is the one entry the
+    // count says; the descriptor is borrowed for the call, so it stays open.
+    let rc = unsafe { ffi::poll(&raw mut pfd, 1, poll_millis(timeout)) };
+    if rc < 0 {
+        let e = io::Error::last_os_error();
+        return if e.kind() == io::ErrorKind::Interrupted {
+            Ok(false)
+        } else {
+            Err(e)
+        };
+    }
+    Ok(rc > 0)
+}
+
+/// `socket(family, kind | SOCK_CLOEXEC, protocol)`.
 #[allow(unsafe_code, reason = "FFI call with integer arguments")]
-fn socket(family: c_int, protocol: c_int) -> io::Result<OwnedFd> {
+pub(crate) fn socket(family: c_int, kind: c_int, protocol: c_int) -> io::Result<OwnedFd> {
     // SAFETY: plain integer arguments; the result is checked before use.
-    let raw = unsafe { ffi::socket(family, ffi::SOCK_RAW | ffi::SOCK_CLOEXEC, protocol) };
+    let raw = unsafe { ffi::socket(family, kind | ffi::SOCK_CLOEXEC, protocol) };
     if raw < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -292,7 +297,8 @@ fn socket(family: c_int, protocol: c_int) -> io::Result<OwnedFd> {
 
 /// `setsockopt(fd, level, name, value, sizeof(value))`.
 #[allow(unsafe_code, reason = "FFI call with a borrowed buffer")]
-fn set_octets(fd: BorrowedFd<'_>, level: c_int, name: c_int, value: &[u8]) -> io::Result<()> {
+pub(crate) fn set_octets(fd: impl AsFd, level: c_int, name: c_int, value: &[u8]) -> io::Result<()> {
+    let fd = fd.as_fd();
     let len = ffi::socklen_t::try_from(value.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
     // SAFETY: `fd` is borrowed for the whole call, so it stays open; `value` is a
     // live slice of the length given, which the kernel only reads.

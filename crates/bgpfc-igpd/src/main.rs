@@ -1,10 +1,10 @@
-//! `bgpfc-igpd`: the interior routing daemon (`docs/igp.md`). It speaks OSPF on the
-//! interfaces of this host, and puts the routes that follow into the kernel, where
+//! `bgpfc-igpd`: the interior routing daemon (`docs/igp.md`). It speaks OSPF and IS-IS on
+//! the interfaces of this host, and puts the routes that follow into the kernel, where
 //! bgpfcd and everybody else finds them. It is a process of its own, so that nothing
 //! that happens in it can take BGP down.
 //!
 //! Threads: the main one runs the protocols, whose engines have no sockets and no
-//! clock ([`daemon`]). One reads the packets of each interface ([`process`]), one
+//! clock ([`daemon`]). One reads the packets of each interface ([`speaker`]), one
 //! follows the kernel's interfaces and one its routes ([`kernel`]), one changes routes
 //! ([`fib`]), and one takes commands ([`control`]). They all send to the first and
 //! share nothing.
@@ -14,10 +14,13 @@ mod args;
 mod control;
 mod daemon;
 mod fib;
+mod isis;
 mod kernel;
-mod process;
+mod ospf;
 mod secrets;
 mod show;
+mod show_isis;
+mod speaker;
 
 use std::process::ExitCode;
 

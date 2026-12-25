@@ -60,6 +60,7 @@ dependencies = [
 name = "bgpfc-config"
 version = "1.1.0"
 dependencies = [
+ "bgpfc-isis",
  "bgpfc-log",
  "bgpfc-rpki",
  "bgpfc-wire",
@@ -104,6 +105,7 @@ dependencies = [
  "bgpfc-control",
  "bgpfc-crypto",
  "bgpfc-fib",
+ "bgpfc-isis",
  "bgpfc-log",
  "bgpfc-ospf",
  "bgpfc-policy",

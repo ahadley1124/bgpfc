@@ -11,6 +11,7 @@
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
+use bgpfc_isis as isis;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Afi;
 
@@ -36,6 +37,8 @@ pub struct Config {
     pub prefix_lists: Vec<PrefixList>,
     /// `ospf [v2|v3] { ... }`.
     pub ospf: Vec<Ospf>,
+    /// `isis { ... }`.
+    pub isis: Option<Isis>,
 }
 
 /// What becomes of the routes.
@@ -90,12 +93,71 @@ pub struct Ospf {
     pub areas: Vec<Area>,
 }
 
+/// `isis`: the IS-IS process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Isis {
+    /// Where it is.
+    pub pos: Pos,
+    /// `area`: one to three names of the area.
+    pub areas: Vec<isis::Area>,
+    /// `system-id`; of the router ID by default.
+    pub system: Option<isis::SystemId>,
+    /// `level 1|2|1-2`.
+    pub levels: isis::Levels,
+    /// `family`: whether IPv4 and IPv6 are routed.
+    pub families: isis::Families,
+    /// `multi-topology`: whether IPv6 has its own (RFC 5120).
+    pub multi_topology: bool,
+    /// `hostname`; that of the host by default.
+    pub hostname: Option<String>,
+    /// `reference-bandwidth`, as of [`Ospf`].
+    pub reference_bandwidth: u32,
+    /// `maximum-paths`.
+    pub max_paths: u8,
+    /// `stub-router`: have others go around us (RFC 3787 §4).
+    pub stub_router: bool,
+    /// `leak`: tell level 1 of what level 2 has (RFC 5302), or of that part of it that
+    /// is in a prefix list.
+    pub leak: Option<Option<String>>,
+    /// `redistribute { ... }`, in order.
+    pub redistribute: Vec<Redistribute>,
+    /// `default-route`.
+    pub default_route: Option<Metric>,
+    /// `password-file` or `key`: of LSPs and the lists of them.
+    pub auth: Auth,
+    /// `interface NAME { ... }`.
+    pub interfaces: Vec<IsisInterface>,
+}
+
+/// `interface NAME { ... }` of `isis`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IsisInterface {
+    /// Where it is.
+    pub pos: Pos,
+    /// Its name, as that of an [`OspfInterface`].
+    pub name: String,
+    /// `cost`.
+    pub cost: Option<u32>,
+    /// `type`.
+    pub kind: Option<LinkKind>,
+    /// `level`: of those of the process.
+    pub levels: isis::Levels,
+    /// `hello-interval`.
+    pub hello: u16,
+    /// `hold-multiplier`.
+    pub multiplier: u16,
+    /// `priority`.
+    pub priority: u8,
+    /// `password-file` or `key`: of hellos.
+    pub auth: Auth,
+}
+
 /// The metric of a route from outside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Metric {
     /// `metric`.
     pub metric: u32,
-    /// `type 1|2`.
+    /// `type 1|2`, of OSPF.
     pub type_2: bool,
     /// `tag`.
     pub tag: u32,
@@ -195,7 +257,7 @@ pub enum LinkKind {
 pub enum Auth {
     /// Not at all.
     None,
-    /// `password-file`: eight octets, for all to read (RFC 2328 §D.2).
+    /// `password-file`: for all to read (RFC 2328 §D.2, RFC 1142 §9.5).
     Password(PathBuf),
     /// `key ID { ... }`: digests; the first signs.
     Keys(Vec<Key>),

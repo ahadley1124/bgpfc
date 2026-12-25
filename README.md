@@ -6,7 +6,7 @@ bgpfc speaks BGP to its neighbors, runs the RFC 4271 decision process, applies
 per-neighbor import/export policy, and installs best paths into the Linux kernel
 routing table over rtnetlink. It also ships with `bgpfcctl`, a command-line
 client, a small localhost HTTP/JSON API for inspecting the running daemon, and
-`bgpfc-igpd`, a daemon for OSPF ([`docs/igp.md`](docs/igp.md)).
+`bgpfc-igpd`, a daemon for OSPF and IS-IS ([`docs/igp.md`](docs/igp.md)).
 
 > **Status:** 1.1.0. Tested against BIRD, FRR and GoBGP, but young: it has not
 > run in production anywhere.
@@ -118,9 +118,9 @@ client, a small localhost HTTP/JSON API for inspecting the running daemon, and
   tests against BIRD 2.14.
 - An IGP of its own, in a daemon of its own (`bgpfc-igpd`, [`docs/igp.md`](docs/igp.md)):
   OSPF for IPv4 and IPv6 (RFC 2328, RFC 5340), with areas, stub and not-so-stubby areas,
-  equal-cost paths, HMAC-SHA authentication, and costs by the speed of a link. Its routes
-  go into the kernel, where bgpfcd resolves next hops and has the cost of each from.
-  Tested with BIRD and FRR.
+  equal-cost paths, HMAC-SHA authentication, and costs by the speed of a link; and IS-IS
+  for both (RFC 1195, RFC 5305, RFC 5308), of both levels. Its routes go into the kernel,
+  where bgpfcd resolves next hops and has the cost of each from. Tested with BIRD and FRR.
 - Flow specifications (RFC 8955, RFC 8956), with `families ipv4-flowspec` or
   `ipv6-flowspec`: rules that say which traffic to filter, used and handed on
   only if the traffic is their sender's (RFC 9117); tested with GoBGP, BIRD and
@@ -365,9 +365,8 @@ advertised as ever. Tested against BIRD and FRR
 
 ### Later
 
-[`AGENTS.md`](AGENTS.md) §9 steps 28 to 31, with an issue for each part: a
-route server, Flowspec, VPN and other address families, an OSPF and IS-IS
-daemon, and BGPsec. [`docs/bgp-rfcs.md`](docs/bgp-rfcs.md) lists every BGP RFC
+[`AGENTS.md`](AGENTS.md) §9 steps 29 and 31, with an issue for each part: VPNs
+and labels in the kernel, and BGPsec. [`docs/bgp-rfcs.md`](docs/bgp-rfcs.md) lists every BGP RFC
 and where bgpfc stands with it.
 
 The full reference list is in [`RESOURCES.md`](RESOURCES.md).
@@ -393,7 +392,12 @@ crates/
   bgpfc-sidecar  Routinator as a supervised child process (restart back-off, stop)
   bgpfc-prof     profiling counters and histograms (only with --features profiling)
   bgpfc-bench    load generator, benchmark harness, micro-benchmarks (dev tooling)
+  bgpfc-crypto   MD5, SHA-1 and SHA-2, and HMAC with them
+  bgpfc-igp      what OSPF and IS-IS share: checksum, back-off, next hops
+  bgpfc-ospf     OSPF versions 2 and 3: packets, database, routes (no I/O, time injected)
+  bgpfc-isis     IS-IS: PDUs, database, routes (no I/O, time injected)
   bgpfcd         daemon binary
+  bgpfc-igpd     the IGP daemon (docs/igp.md)
   bgpfcctl       CLI binary
 fuzz/            cargo-fuzz targets (excluded from the workspace)
 interop/         tests against BIRD / FRR / GoBGP, StayRTR, a fake and the real Routinator (dev-only)

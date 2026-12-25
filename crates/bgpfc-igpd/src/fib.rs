@@ -10,7 +10,7 @@ use bgpfc_config::igp;
 use bgpfc_fib::{Applied, Change, Fib, Hops, Merge, Mode, Op};
 use bgpfc_wire::prefix::Prefix;
 
-use crate::kernel::{RTPROT_OSPF, spawn};
+use crate::kernel::{RTPROT_ISIS, RTPROT_OSPF, spawn};
 
 /// Failures that are logged by themselves, of those that come together.
 const SHOWN: usize = 3;
@@ -18,8 +18,8 @@ const SHOWN: usize = 3;
 /// What the thread is told.
 #[derive(Debug)]
 pub(crate) enum FibMsg {
-    /// The routes to these are now these, with their metrics.
-    Set(Vec<(Prefix, Option<(Hops, u32)>)>),
+    /// The routes to these are now these.
+    Set(Vec<(Prefix, Option<Wanted>)>),
     /// The kernel may have removed some by itself.
     Verify,
     /// Install, or only say what would be done.
@@ -28,6 +28,15 @@ pub(crate) enum FibMsg {
     Report(Sender<FibReport>),
     /// Remove all, and say when that is done.
     Clear(Sender<()>),
+}
+
+/// A route that is to be there.
+#[derive(Clone, Debug)]
+pub(crate) struct Wanted {
+    pub(crate) hops: Hops,
+    pub(crate) metric: u32,
+    /// Its `rtm_protocol`.
+    pub(crate) protocol: u8,
 }
 
 /// How the thread stands.
@@ -41,8 +50,10 @@ pub(crate) struct FibReport {
 }
 
 struct Writer {
-    fib: Fib,
-    wanted: BTreeMap<Prefix, (Hops, u32)>,
+    /// One for each protocol that routes are installed under.
+    fibs: [(u8, Fib); 2],
+    mode: FibMode,
+    wanted: BTreeMap<Prefix, Wanted>,
     failed: u64,
 }
 
@@ -58,12 +69,18 @@ fn mode(m: FibMode) -> Mode {
 /// # Errors
 /// The netlink socket's.
 pub(crate) fn start(config: igp::Fib) -> Result<Sender<FibMsg>, String> {
-    let mut fib = Fib::new(mode(config.mode), config.table, RTPROT_OSPF).with_metric(config.metric);
-    fib.open()
-        .map_err(|e| format!("cannot open a netlink socket: {e}"))?;
+    let mut fibs = [RTPROT_OSPF, RTPROT_ISIS].map(|protocol| {
+        let fib = Fib::new(mode(config.mode), config.table, protocol);
+        (protocol, fib.with_metric(config.metric))
+    });
+    for (_, fib) in &mut fibs {
+        fib.open()
+            .map_err(|e| format!("cannot open a netlink socket: {e}"))?;
+    }
     let (tx, rx) = channel();
     let mut writer = Writer {
-        fib,
+        fibs,
+        mode: config.mode,
         wanted: BTreeMap::new(),
         failed: 0,
     };
@@ -73,11 +90,11 @@ pub(crate) fn start(config: igp::Fib) -> Result<Sender<FibMsg>, String> {
 }
 
 impl Writer {
-    /// Learn what is installed under our number and remove it: twice, as a prefix may
+    /// Learn what is installed under our numbers and remove it: twice, as a prefix may
     /// have one route for each metric.
     fn sync(&mut self) {
-        for _ in 0..2 {
-            match self.fib.sync() {
+        for n in [0, 0, 1, 1] {
+            match self.fibs[n].1.sync() {
                 Ok(done) => self.report(&done, "stale routes"),
                 Err(e) => bgpfc_log::error!("cannot read the routes of the kernel", error = e),
             }
@@ -90,24 +107,25 @@ impl Writer {
                 FibMsg::Set(changes) => self.set(changes),
                 FibMsg::Verify => {
                     let mut done = Vec::new();
-                    if let Err(e) = self.fib.verify(&mut done) {
-                        bgpfc_log::error!("cannot read the routes of the kernel", error = e);
+                    for (_, fib) in &mut self.fibs {
+                        if let Err(e) = fib.verify(&mut done) {
+                            bgpfc_log::error!("cannot read the routes of the kernel", error = e);
+                        }
                     }
                     self.report(&done, "routes put back");
                 }
                 FibMsg::Mode(new) => self.set_mode(new),
                 FibMsg::Report(to) => {
                     let _ = to.send(FibReport {
-                        mode: match self.fib.mode() {
-                            Mode::DryRun => FibMode::DryRun,
-                            Mode::Install => FibMode::Install,
-                        },
+                        mode: self.mode,
                         wanted: self.wanted.len(),
                         failed: self.failed,
                     });
                 }
                 FibMsg::Clear(to) => {
-                    let done = self.fib.clear();
+                    let done: Vec<_> = (self.fibs.iter_mut())
+                        .flat_map(|(_, fib)| fib.clear())
+                        .collect();
                     self.report(&done, "routes removed");
                     let _ = to.send(());
                 }
@@ -115,39 +133,62 @@ impl Writer {
         }
     }
 
-    fn set(&mut self, changes: Vec<(Prefix, Option<(Hops, u32)>)>) {
+    fn set(&mut self, changes: Vec<(Prefix, Option<Wanted>)>) {
         let mut done = Vec::new();
         for (prefix, new) in changes {
-            let previous = self.wanted.get(&prefix).map(|(hops, _)| hops.clone());
-            let metric = new
-                .as_ref()
-                .or(self.wanted.get(&prefix))
-                .map_or(0, |(_, m)| *m);
-            let hop = new.as_ref().map(|(hops, _)| hops.clone());
-            match new {
-                Some(new) => drop(self.wanted.insert(prefix, new)),
-                None => drop(self.wanted.remove(&prefix)),
-            }
-            let change = Change {
-                prefix,
-                hop,
-                previous,
+            let old = match &new {
+                Some(new) => self.wanted.insert(prefix, new.clone()),
+                None => self.wanted.remove(&prefix),
             };
-            self.fib.set_with_metric(change, metric, &mut done);
+            // A route that another protocol has now goes first: the kernel has one of each
+            // metric.
+            let moved = |old: &&Wanted| new.as_ref().is_none_or(|n| n.protocol != old.protocol);
+            if let Some(old) = old.as_ref().filter(moved) {
+                self.change(prefix, None, Some(old), &mut done);
+            }
+            if let Some(new) = &new {
+                let same = old.as_ref().filter(|old| old.protocol == new.protocol);
+                self.change(prefix, Some(new), same, &mut done);
+            }
         }
         self.report(&done, "routes changed");
     }
 
+    /// Have `new` in place of `old`, of one protocol.
+    fn change(
+        &mut self,
+        prefix: Prefix,
+        new: Option<&Wanted>,
+        old: Option<&Wanted>,
+        done: &mut Vec<Applied>,
+    ) {
+        let Some(either) = new.or(old) else { return };
+        let fib = self.fibs.iter_mut().find(|(p, _)| *p == either.protocol);
+        let change = Change {
+            prefix,
+            hop: new.map(|w| w.hops.clone()),
+            previous: old.map(|w| w.hops.clone()),
+        };
+        if let Some((_, fib)) = fib {
+            fib.set_with_metric(change, either.metric, done);
+        }
+    }
+
     /// Change the mode; what is to be installed goes in at once.
     fn set_mode(&mut self, new: FibMode) {
-        if self.fib.mode() == mode(new) {
+        if self.mode == new {
             return;
         }
-        self.fib.set_mode(mode(new));
+        self.mode = new;
+        for (_, fib) in &mut self.fibs {
+            fib.set_mode(mode(new));
+        }
         bgpfc_log::info!("fib: mode changed", mode = name(new));
         if new == FibMode::Install {
             let mut done = Vec::new();
-            self.fib.reconcile_end(Merge::default(), &mut done);
+            for (_, fib) in &mut self.fibs {
+                fib.reconcile_end(Merge::default(), &mut done);
+            }
             self.report(&done, "stale routes");
             let wanted = std::mem::take(&mut self.wanted);
             self.set(wanted.into_iter().map(|(p, r)| (p, Some(r))).collect());

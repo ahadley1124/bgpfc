@@ -80,6 +80,12 @@ impl PrefixList {
         self.rules.iter().any(|r| r.matches(p))
     }
 
+    /// Every entry: a prefix, and how many bits of prefixes within it are matched, at
+    /// least and at most.
+    pub fn ranges(&self) -> impl Iterator<Item = (Prefix, u8, u8)> {
+        self.rules.iter().map(|r| (r.prefix, r.min_len, r.max_len))
+    }
+
     /// Number of entries.
     #[must_use]
     pub fn len(&self) -> usize {

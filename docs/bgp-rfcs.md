@@ -78,7 +78,8 @@ protocols near the end is not counted.
   of special-purpose addresses (§3.1).
 - RFC 2328, RFC 5340: virtual links, and networks on which not everybody hears
   everybody, are not there. RFC 3101: each route of a not-so-stubby area is
-  translated by itself. RFC 5838: an IPv4 MTU that is not IPv6's is not told of.
+  translated by itself. RFC 1195: IP alone, with the metrics of RFC 5305. RFC 5120:
+  topologies 0 and 2. RFC 5838: an IPv4 MTU that is not IPv6's is not told of.
 - RFC 7454: operator practice. [`hardening.md`](hardening.md) goes through it;
   what it asks of a tool other than the router, as generating prefix lists from
   a registry, bgpfc has none of.
@@ -347,15 +348,15 @@ What BGP works with, listed so that what is not planned is written down too.
 | [5340](https://datatracker.ietf.org/doc/html/rfc5340) | OSPF for IPv6 | PS; updated by 6845, 6860, 7503, 8362, 9454 | `partial` | `ospf v3`; no virtual links, one interface to a link. |
 | [5838](https://datatracker.ietf.org/doc/html/rfc5838) | Support of Address Families in OSPFv3 | PS; updated by 6969, 7949, 8362, 9454 | `partial` | `family ipv4`; one MTU for both families. |
 | [7166](https://datatracker.ietf.org/doc/html/rfc7166) | Supporting Authentication Trailer for OSPFv3 | PS | `done` | `key`. |
-| [1195](https://datatracker.ietf.org/doc/html/rfc1195) | Use of OSI IS-IS for routing in TCP/IP and dual environments | PS; updated by 1349, 5302, 5304 | `later` | AGENTS.md §9 step 30. |
-| [5305](https://datatracker.ietf.org/doc/html/rfc5305) | IS-IS Extensions for Traffic Engineering | PS; updated by 5307, 8918 | `later` | AGENTS.md §9 step 30. |
-| [5308](https://datatracker.ietf.org/doc/html/rfc5308) | Routing IPv6 with IS-IS | PS; updated by 7775 | `later` | AGENTS.md §9 step 30. |
-| [5303](https://datatracker.ietf.org/doc/html/rfc5303) | Three-Way Handshake for IS-IS Point-to-Point Adjacencies | PS | `later` | AGENTS.md §9 step 30. |
-| [5302](https://datatracker.ietf.org/doc/html/rfc5302) | Domain-Wide Prefix Distribution with Two-Level IS-IS | PS | `later` | AGENTS.md §9 step 30. |
-| [5310](https://datatracker.ietf.org/doc/html/rfc5310) | IS-IS Generic Cryptographic Authentication | PS; updated by 6232, 6233 | `later` | AGENTS.md §9 step 30. |
-| [5301](https://datatracker.ietf.org/doc/html/rfc5301) | Dynamic Hostname Exchange Mechanism for IS-IS | PS; updated by 6232 | `later` | AGENTS.md §9 step 30. |
-| [5120](https://datatracker.ietf.org/doc/html/rfc5120) | M-ISIS: Multi Topology (MT) Routing in Intermediate System to Intermediate Systems (IS-ISs) | PS | `no` | One topology for IPv4 and IPv6. |
-| [3277](https://datatracker.ietf.org/doc/html/rfc3277) | Intermediate System to Intermediate System (IS-IS) Transient Blackhole Avoidance | Informational | `later` | As RFC 6987. |
+| [1195](https://datatracker.ietf.org/doc/html/rfc1195) | Use of OSI IS-IS for routing in TCP/IP and dual environments | PS; updated by 1349, 5302, 5304 | `partial` | The IGP daemon, [`igp.md`](igp.md): no OSI routing, no narrow metrics. |
+| [5305](https://datatracker.ietf.org/doc/html/rfc5305) | IS-IS Extensions for Traffic Engineering | PS; updated by 5307, 8918 | `done` | Wide metrics; what else is said of links is kept and passed on. |
+| [5308](https://datatracker.ietf.org/doc/html/rfc5308) | Routing IPv6 with IS-IS | PS; updated by 7775 | `done` | `family`. |
+| [5303](https://datatracker.ietf.org/doc/html/rfc5303) | Three-Way Handshake for IS-IS Point-to-Point Adjacencies | PS | `done` | `type point-to-point`. |
+| [5302](https://datatracker.ietf.org/doc/html/rfc5302) | Domain-Wide Prefix Distribution with Two-Level IS-IS | PS | `done` | `leak`; with wide metrics. |
+| [5310](https://datatracker.ietf.org/doc/html/rfc5310) | IS-IS Generic Cryptographic Authentication | PS; updated by 6232, 6233 | `done` | `key`. |
+| [5301](https://datatracker.ietf.org/doc/html/rfc5301) | Dynamic Hostname Exchange Mechanism for IS-IS | PS; updated by 6232 | `done` | `hostname`. |
+| [5120](https://datatracker.ietf.org/doc/html/rfc5120) | M-ISIS: Multi Topology (MT) Routing in Intermediate System to Intermediate Systems (IS-ISs) | PS | `partial` | `multi-topology yes;`: the standard topology and that of IPv6. |
+| [3277](https://datatracker.ietf.org/doc/html/rfc3277) | Intermediate System to Intermediate System (IS-IS) Transient Blackhole Avoidance | Informational | `done` | `stub-router`, as RFC 6987. |
 | [2827](https://datatracker.ietf.org/doc/html/rfc2827) | Network Ingress Filtering: Defeating Denial of Service Attacks which employ IP Source Address Spoofing | BCP; updated by 3704 | `n/a` | Source address validation is the packet filter's. |
 | [3704](https://datatracker.ietf.org/doc/html/rfc3704) | Ingress Filtering for Multihomed Networks | BCP; updated by 8704 | `n/a` |  |
 | [8704](https://datatracker.ietf.org/doc/html/rfc8704) | Enhanced Feasible-Path Unicast Reverse Path Forwarding | BCP | `n/a` |  |

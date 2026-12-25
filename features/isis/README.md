@@ -34,7 +34,7 @@ Routing, SRv6, Flex-Algo).
 | BIRD 3.4 | no | no IS-IS protocol in docs or source |
 | FRR 10.9-dev | yes | `isisd` |
 | GoBGP 4.11 | no | BGP only; can take IS-IS routes from FRR's zebra |
-| bgpfc | not planned | BGP-only daemon (AGENTS.md §1) |
+| bgpfc | partial | `bgpfc-igpd`: both levels, wide metrics, two topologies, HMAC-SHA; no graceful restart, segment routing or traffic engineering |
 
 ## BIRD
 
@@ -104,8 +104,12 @@ but GoBGP does not run the IGP. Sources: `gobgp docs/sources/zebra.md`,
 
 ## bgpfc
 
-Not planned. bgpfc runs no IGP (AGENTS.md §1; COMPLIANCE.md 9.1.2,
-9.1.2.2 e).
+Partial. `isis { ... }` in `bgpfc-igpd` ([`docs/igp.md`](../../docs/igp.md)), a daemon
+beside bgpfcd; the protocol is in `crates/bgpfc-isis`. IPv4 and IPv6 in one topology or two,
+levels 1 and 2 with leaking, LANs and links of two with the three-way handshake, wide
+metrics, host names, HMAC-SHA and HMAC-MD5, purges that say who made them, equal-cost paths,
+routes from the kernel, and costs by the speed of a link. What it does not know of an LSP,
+such as segment routing, is passed on.
 
 ## Differences that matter
 

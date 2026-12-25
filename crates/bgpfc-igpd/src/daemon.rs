@@ -1,7 +1,6 @@
 //! The main thread: it gives the engines what comes in and does what they ask.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
@@ -10,17 +9,14 @@ use bgpfc_config::ast::FibMode;
 use bgpfc_config::igp::{self, Config};
 use bgpfc_control::proto::Response;
 use bgpfc_fib::interfaces::Interfaces;
-use bgpfc_fib::{Hop, Hops, Weighted};
-use bgpfc_ospf::neighbor::State;
-use bgpfc_ospf::{Drop, Event, Output, Path};
 use bgpfc_policy::PrefixList;
 use bgpfc_sys::{Signal, Signals};
 use bgpfc_wire::prefix::Prefix;
 
-use crate::fib::{self, FibMsg};
+use crate::fib::{self, FibMsg, Wanted};
 use crate::kernel::{self, KernelRoute, spawn};
-use crate::process::{self, Process};
-use crate::{control, show};
+use crate::speaker::{Between, Changed, Found, Speaker};
+use crate::{control, isis, ospf, show, show_isis};
 
 /// Messages that wait at most: a reader of packets waits then, and the kernel's queues
 /// fill.
@@ -41,8 +37,8 @@ pub(crate) enum Msg {
         process: usize,
         /// On this interface.
         interface: u32,
-        /// From and to.
-        between: (IpAddr, IpAddr),
+        /// From whom, and for whom.
+        between: Between,
         payload: Vec<u8>,
     },
     /// The interfaces are now these.
@@ -59,8 +55,10 @@ pub(crate) enum Msg {
 pub(crate) struct Daemon {
     path: PathBuf,
     pub(crate) config: Config,
-    /// The first that has a route to a prefix has its way.
-    pub(crate) processes: Vec<Process>,
+    /// Of those of OSPF, in the order of the file, and that of IS-IS after them, the first
+    /// that has a route to a prefix has its way.
+    pub(crate) ospf: Vec<ospf::Process>,
+    pub(crate) isis: Option<isis::Process>,
     next_id: usize,
     interfaces: Interfaces,
     /// The kernel's routes, if anything is to be redistributed.
@@ -68,10 +66,9 @@ pub(crate) struct Daemon {
     tx: SyncSender<Msg>,
     pub(crate) fib: Sender<FibMsg>,
     /// Prefixes whose routes changed since the thread that installs them was told.
-    changed: BTreeSet<Prefix>,
+    changed: Changed,
     speeds_at: Instant,
     verify_at: Option<Instant>,
-    drops: Drops,
 }
 
 /// See whether `config` can be used: whether the secrets can be read.
@@ -79,10 +76,8 @@ pub(crate) struct Daemon {
 /// # Errors
 /// Why not.
 pub(crate) fn check(config: &Config) -> Result<(), String> {
-    config
-        .ospf
-        .iter()
-        .try_for_each(|o| process::auths(o).map(drop))
+    (config.ospf.iter()).try_for_each(|o| ospf::auths(o).map(drop))?;
+    (config.isis.iter()).try_for_each(|i| isis::auths(i).map(drop))
 }
 
 /// Run until told to stop.
@@ -108,18 +103,19 @@ pub(crate) fn run(config: Config, path: PathBuf) -> Result<(), String> {
     let now = Instant::now();
     let mut daemon = Daemon {
         path,
-        processes: Vec::new(),
+        ospf: Vec::new(),
+        isis: None,
         next_id: 0,
         interfaces,
         kernel: None,
         tx,
         fib,
-        changed: BTreeSet::new(),
+        changed: Changed::new(),
         speeds_at: now + SPEEDS,
         verify_at: None,
-        drops: Drops::default(),
         config: Config {
             ospf: Vec::new(),
+            isis: None,
             ..config.clone()
         },
     };
@@ -141,9 +137,9 @@ fn lists(config: &Config) -> Vec<(String, PrefixList)> {
 impl Daemon {
     fn run(&mut self, rx: &Receiver<Msg>) {
         loop {
-            let deadlines = self.processes.iter().filter_map(|p| p.engine.deadline());
+            let deadlines = self.speakers().filter_map(Speaker::deadline);
             let next = deadlines
-                .chain(self.verify_at)
+                .chain(self.verify_at.as_ref().copied())
                 .fold(self.speeds_at, Instant::min);
             let first = match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 Ok(msg) => Some(msg),
@@ -164,7 +160,6 @@ impl Daemon {
     /// Deal with what came in; whether to go on.
     fn take(&mut self, msg: Msg) -> bool {
         let now = Instant::now();
-        let mut out = Vec::new();
         match msg {
             Msg::Packet {
                 process,
@@ -172,11 +167,11 @@ impl Daemon {
                 between,
                 payload,
             } => {
-                if let Some(n) = self.processes.iter().position(|p| p.id == process) {
-                    let engine = &mut self.processes[n].engine;
-                    engine.receive(interface, between, &payload, now, &mut out);
-                    self.carry_out(n, out);
-                }
+                self.each(|p, changed| {
+                    if p.id() == process {
+                        p.receive(interface, between, &payload, now, changed);
+                    }
+                });
             }
             Msg::Interfaces(all) => {
                 if !all.lost.is_empty() {
@@ -225,17 +220,11 @@ impl Daemon {
 
     fn tick(&mut self) {
         let now = Instant::now();
-        for n in 0..self.processes.len() {
-            if self.processes[n]
-                .engine
-                .deadline()
-                .is_some_and(|at| at <= now)
-            {
-                let mut out = Vec::new();
-                self.processes[n].engine.tick(now, &mut out);
-                self.carry_out(n, out);
+        self.each(|p, changed| {
+            if p.deadline().is_some_and(|at| at <= now) {
+                p.tick(now, changed);
             }
-        }
+        });
         if self.speeds_at <= now {
             self.speeds_at = now + SPEEDS;
             self.apply_interfaces(now);
@@ -246,41 +235,29 @@ impl Daemon {
         }
     }
 
-    fn apply_interfaces(&mut self, now: Instant) {
-        for n in 0..self.processes.len() {
-            let mut out = Vec::new();
-            self.processes[n].apply(&self.interfaces, now, &mut out);
-            self.carry_out(n, out);
+    fn speakers(&self) -> impl Iterator<Item = &dyn Speaker> {
+        let ospf = self.ospf.iter().map(|p| p as &dyn Speaker);
+        ospf.chain(self.isis.iter().map(|p| p as &dyn Speaker))
+    }
+
+    /// Have every process do something, and note which routes changed.
+    fn each(&mut self, what: impl Fn(&mut dyn Speaker, &mut Changed)) {
+        for p in &mut self.ospf {
+            what(p, &mut self.changed);
         }
+        if let Some(p) = &mut self.isis {
+            what(p, &mut self.changed);
+        }
+    }
+
+    fn apply_interfaces(&mut self, now: Instant) {
+        let interfaces = std::mem::take(&mut self.interfaces);
+        self.each(|p, changed| p.apply(&interfaces, now, changed));
+        self.interfaces = interfaces;
     }
 
     fn offer(&mut self, routes: &[KernelRoute], now: Instant) {
-        for n in 0..self.processes.len() {
-            let mut out = Vec::new();
-            self.processes[n].offer(routes, now, &mut out);
-            self.carry_out(n, out);
-        }
-    }
-
-    /// Do what the engine of process `n` asks.
-    fn carry_out(&mut self, n: usize, out: Vec<Output>) {
-        let process = &self.processes[n];
-        for o in out {
-            match o {
-                Output::Send {
-                    interface,
-                    to,
-                    packet,
-                } => process.send(interface, to, &packet),
-                Output::Route(prefix, _) => drop(self.changed.insert(prefix)),
-                Output::Event(Event::Dropped {
-                    interface,
-                    from,
-                    why,
-                }) => self.drops.note(process, (interface, from, why)),
-                Output::Event(e) => log(process, &e),
-            }
-        }
+        self.each(|p, changed| p.offer(routes, now, changed));
     }
 
     /// Tell the thread that installs routes what changed.
@@ -295,19 +272,22 @@ impl Daemon {
         }
     }
 
-    /// The route to install for `prefix`, and its metric: that of the first process that
-    /// has one, unless the kernel has it by itself.
-    fn route(&self, prefix: Prefix) -> Option<(Hops, u32)> {
-        let mut found = self.processes.iter();
-        let found = found.find_map(|p| Some((p, p.engine.table().get(&prefix)?)));
-        let (process, path) = found?;
-        let hops = hops(process, &path)?;
+    /// The route to install for `prefix`: that of the first process that has one, unless the
+    /// kernel has it by itself.
+    fn route(&self, prefix: Prefix) -> Option<Wanted> {
+        let Found::Install(found) = self.speakers().find_map(|p| p.route(&prefix))? else {
+            return None;
+        };
         let cost = if self.config.fib.plus_cost {
-            path.cost.saturating_add(path.external)
+            found.cost
         } else {
             0
         };
-        Some((hops, self.config.fib.metric.saturating_add(cost)))
+        Some(Wanted {
+            hops: found.hops,
+            metric: self.config.fib.metric.saturating_add(cost),
+            protocol: found.protocol,
+        })
     }
 
     /// Read the configuration again and take what changed.
@@ -338,46 +318,43 @@ impl Daemon {
     /// Bring the processes in line with `config`.
     fn configure(&mut self, config: Config, now: Instant) -> Result<(), String> {
         // Before anything changes, as they may fail.
-        let auths = (config.ospf.iter().map(process::auths)).collect::<Result<Vec<_>, _>>()?;
+        let auths = (config.ospf.iter().map(ospf::auths)).collect::<Result<Vec<_>, _>>()?;
+        let isis = config.isis.as_ref().map(isis::auths).transpose()?;
         bgpfc_log::init(config.log_level);
         let _ = self.fib.send(FibMsg::Mode(config.fib.mode));
         let key = |o: &igp::Ospf| (o.version, o.instance);
-        let gone = |p: &Process| config.ospf.iter().all(|o| key(o) != key(&p.config));
-        while let Some(n) = self.processes.iter().position(gone) {
-            let mut out = Vec::new();
-            self.processes[n].engine.stop(now, &mut out);
-            self.carry_out(n, out);
-            let process = self.processes.remove(n);
-            let table = process.engine.table();
-            self.changed.extend(table.iter().map(|(p, _)| p));
+        let gone = |p: &ospf::Process| config.ospf.iter().all(|o| key(o) != key(&p.config));
+        while let Some(n) = self.ospf.iter().position(gone) {
+            let mut process = self.ospf.remove(n);
+            process.stop(now, &mut self.changed);
+            self.changed.extend(process.prefixes());
         }
         let changed = config.router_id != self.config.router_id
             || config.prefix_lists != self.config.prefix_lists;
         for (o, auths) in config.ospf.iter().zip(auths) {
             let shared = (config.router_id, lists(&config));
-            let known = self.processes.iter().position(|p| key(&p.config) == key(o));
-            if let Some(n) = known {
+            let known = self.ospf.iter_mut().find(|p| key(&p.config) == key(o));
+            if let Some(process) = known {
                 // Secrets are in files of their own, which may have changed alone.
-                let mut out = Vec::new();
-                let process = &mut self.processes[n];
                 if changed || process.config != *o || process.auths != auths {
-                    process.reconfigure(o.clone(), shared, auths, now, &mut out);
-                    self.carry_out(n, out);
+                    process.reconfigure(o.clone(), shared, auths, now, &mut self.changed);
                 }
             } else {
                 let tx = self.tx.clone();
-                let new = Process::new(o.clone(), shared, self.next_id, tx, now)?;
+                let new = ospf::Process::new(o.clone(), shared, self.next_id, tx, now)?;
                 self.next_id += 1;
-                self.processes.push(new);
+                self.ospf.push(new);
             }
         }
         // As the file has them.
-        let order = |p: &Process| config.ospf.iter().position(|o| key(o) == key(&p.config));
-        self.processes.sort_by_key(order);
+        let order = |p: &ospf::Process| config.ospf.iter().position(|o| key(o) == key(&p.config));
+        self.ospf.sort_by_key(order);
+        self.configure_isis(&config, isis, changed, now);
         self.config = config;
         self.apply_interfaces(now);
-        let any = self.config.ospf.iter().any(|o| !o.redistribute.is_empty());
-        if any && self.kernel.is_none() {
+        let ospf = self.config.ospf.iter().map(|o| &o.redistribute);
+        let mut all = ospf.chain(self.config.isis.iter().map(|i| &i.redistribute));
+        if all.any(|r| !r.is_empty()) && self.kernel.is_none() {
             self.kernel = Some(BTreeMap::new());
             kernel::watch_routes(self.tx.clone())?;
         }
@@ -388,15 +365,37 @@ impl Daemon {
         Ok(())
     }
 
+    fn configure_isis(
+        &mut self,
+        config: &Config,
+        auths: Option<isis::Auths>,
+        changed: bool,
+        now: Instant,
+    ) {
+        let Some((i, auths)) = config.isis.as_ref().zip(auths) else {
+            if let Some(mut process) = self.isis.take() {
+                process.stop(now, &mut self.changed);
+                self.changed.extend(process.prefixes());
+            }
+            return;
+        };
+        let shared = (config.router_id, lists(config));
+        if let Some(process) = &mut self.isis {
+            if changed || process.config != *i || process.auths != auths {
+                process.reconfigure(i.clone(), shared, auths, now, &mut self.changed);
+            }
+        } else {
+            let to = (self.next_id, self.tx.clone());
+            self.isis = Some(isis::Process::new(i.clone(), shared, auths, to, now));
+            self.next_id += 1;
+        }
+    }
+
     /// Tell the neighbors that we go, and remove our routes.
     fn stop(&mut self) {
         bgpfc_log::info!("stopping");
         let now = Instant::now();
-        for n in 0..self.processes.len() {
-            let mut out = Vec::new();
-            self.processes[n].engine.stop(now, &mut out);
-            self.carry_out(n, out);
-        }
+        self.each(|p, changed| p.stop(now, changed));
         fib::clear(&self.fib);
         if let Some(socket) = &self.config.socket {
             let _ = std::fs::remove_file(socket);
@@ -419,6 +418,15 @@ impl Daemon {
                 Ok(prefix) => Response::ok(show::routes(self, Some(prefix))),
                 Err(_) => Response::error(format!("`{prefix}` is not a prefix")),
             },
+            ["show", "isis"] => Response::ok(show_isis::summary(self)),
+            ["show", "isis", "interfaces"] => Response::ok(show_isis::interfaces(self)),
+            ["show", "isis", "neighbors"] => Response::ok(show_isis::neighbors(self)),
+            ["show", "isis", "database"] => Response::ok(show_isis::database(self)),
+            ["show", "isis", "routes"] => Response::ok(show_isis::routes(self, None)),
+            ["show", "isis", "routes", prefix] => match prefix.parse() {
+                Ok(prefix) => Response::ok(show_isis::routes(self, Some(prefix))),
+                Err(_) => Response::error(format!("`{prefix}` is not a prefix")),
+            },
             ["show", "fib"] => match show::fib(&self.fib) {
                 Some(lines) => Response::ok(lines),
                 None => Response::error("the thread that installs routes is gone"),
@@ -439,169 +447,17 @@ impl Daemon {
                 done(Ok(()))
             }
             _ => Response::error(
-                "commands: show ospf [interfaces|neighbors|database|routes [PREFIX]], show fib, \
-                 reload, fib mode dry-run|install, stub-router yes|no",
+                "commands: show ospf|isis [interfaces|neighbors|database|routes [PREFIX]], \
+                 show fib, reload, fib mode dry-run|install, stub-router yes|no",
             ),
         }
     }
 
-    /// Have others go around us, or no longer (RFC 6987): while BGP has not converged, for
+    /// Have others go around us, or no longer (RFC 6987, RFC 3787 §4): while BGP has not converged, for
     /// one.
     fn stub_router(&mut self, yes: bool) {
         let now = Instant::now();
-        for n in 0..self.processes.len() {
-            let mut config = self.processes[n].engine.config().clone();
-            config.stub_router = yes;
-            let mut out = Vec::new();
-            self.processes[n].engine.reconfigure(config, now, &mut out);
-            self.carry_out(n, out);
-        }
+        self.each(|p, changed| p.stub_router(yes, now, changed));
         bgpfc_log::info!("stub router", on = yes);
-    }
-}
-
-/// Packets that were dropped, by process, interface, sender and reason: when that was
-/// logged last, and how many came since. A neighbor with a wrong key sends one every few
-/// seconds.
-#[derive(Debug, Default)]
-struct Drops(BTreeMap<(usize, u32, IpAddr, Drop), (Instant, u32)>);
-
-/// How often one kind of dropped packet is logged.
-const QUIET: Duration = Duration::from_secs(60);
-/// Kinds that are told apart. A sender can make up addresses.
-const KINDS: usize = 256;
-
-impl Drops {
-    fn note(&mut self, process: &Process, (interface, from, why): (u32, IpAddr, Drop)) {
-        let now = Instant::now();
-        let key = (process.id, interface, from, why);
-        if self.0.len() >= KINDS && !self.0.contains_key(&key) {
-            self.0.retain(|_, (at, _)| *at + QUIET > now);
-            if self.0.len() >= KINDS {
-                return;
-            }
-        }
-        let known = self.0.get_mut(&key);
-        let again = match known {
-            Some((at, count)) if *at + QUIET > now => {
-                *count += 1;
-                return;
-            }
-            Some((_, count)) => *count,
-            None => 0,
-        };
-        self.0.insert(key, (now, 0));
-        bgpfc_log::warn!(
-            "ospf: packet dropped",
-            ospf = process.name,
-            interface = interface_name(process, interface),
-            from = from,
-            why = why,
-            and_before = again
-        );
-    }
-}
-
-fn interface_name(process: &Process, index: u32) -> String {
-    let mut all = process.engine.interfaces();
-    let found = all.find(|i| i.config.index == index);
-    found.map_or_else(|| index.to_string(), |i| i.config.name.clone())
-}
-
-/// The hops of `path` as the kernel takes them; `None` if it has the route by itself, as
-/// one to a network that it is on.
-fn hops(process: &Process, path: &Path) -> Option<Hops> {
-    let on_link = |interface: u32, gateway: IpAddr| {
-        let mut all = process.engine.interfaces();
-        let i = all.find(|i| i.config.index == interface);
-        let mut nets = i.into_iter().flat_map(|i| &i.config.addresses);
-        gateway.is_ipv6()
-            || nets.any(|(a, len)| {
-                Prefix::new(*a, *len).is_some_and(|p| p.contains(&Prefix::host(gateway)))
-            })
-    };
-    let one = |h: &bgpfc_ospf::Hop| {
-        let gateway = h.gateway?;
-        Some(Weighted {
-            hop: Hop {
-                gateway,
-                oif: Some(h.interface),
-                // An unnumbered link, whose other end no route leads to.
-                onlink: !on_link(h.interface, gateway),
-            },
-            weight: 1,
-        })
-    };
-    Hops::new(path.hops.iter().map(one).collect::<Option<Vec<_>>>()?)
-}
-
-fn log(process: &Process, event: &Event) {
-    let name = |index: u32| interface_name(process, index);
-    let ospf = &process.name;
-    match event {
-        Event::Neighbor {
-            interface,
-            router,
-            from,
-            to,
-            why,
-        } => {
-            let interface = name(*interface);
-            let (is_up, was_up) = (*to == State::Full, *from == State::Full);
-            if is_up {
-                bgpfc_log::info!(
-                    "ospf: adjacent",
-                    ospf = ospf,
-                    neighbor = router,
-                    interface = interface
-                );
-            } else if was_up {
-                let state = to;
-                bgpfc_log::warn!(
-                    "ospf: adjacency lost",
-                    ospf = ospf,
-                    neighbor = router,
-                    interface = interface,
-                    state = state,
-                    why = why
-                );
-            } else {
-                bgpfc_log::debug!(
-                    "ospf: neighbor",
-                    ospf = ospf,
-                    neighbor = router,
-                    interface = interface,
-                    from = from,
-                    to = to,
-                    why = why
-                );
-            }
-        }
-        Event::Interface {
-            interface,
-            state,
-            designated,
-            backup,
-        } => bgpfc_log::info!(
-            "ospf: interface",
-            ospf = ospf,
-            interface = name(*interface),
-            state = state,
-            designated = designated,
-            backup = backup
-        ),
-        // `Drops` has them.
-        Event::Dropped { .. } => {}
-        Event::Computed {
-            routers,
-            routes,
-            changed,
-        } => bgpfc_log::debug!(
-            "ospf: routes computed",
-            ospf = ospf,
-            routers = routers,
-            routes = routes,
-            changed = changed
-        ),
     }
 }

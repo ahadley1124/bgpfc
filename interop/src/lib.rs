@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bgp;
+pub mod igp;
 
 use std::fs;
 use std::io::Read as _;

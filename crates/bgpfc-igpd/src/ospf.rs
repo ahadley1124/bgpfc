@@ -1,0 +1,513 @@
+//! An OSPF process: its engine, the sockets of its interfaces, and what of the
+//! configuration and of the kernel it is made from.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv6Addr};
+use std::sync::mpsc::SyncSender;
+use std::time::{Duration, Instant, SystemTime};
+
+use bgpfc_config::igp::{self, LinkKind};
+use bgpfc_fib::interfaces::{Interface, Interfaces};
+use bgpfc_ospf::engine::{ALL_DESIGNATED_V4, ALL_DESIGNATED_V6, ALL_ROUTERS_V4, ALL_ROUTERS_V6};
+use bgpfc_ospf::neighbor::State;
+use bgpfc_ospf::{
+    AreaConfig, AreaKind, Event, External, InterfaceConfig, Kind, Ospf, Output, Range, Stub,
+    Version,
+};
+use bgpfc_policy::PrefixList;
+use bgpfc_sys::{RawOptions, RawSocket};
+use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::types::Afi;
+
+use crate::daemon::Msg;
+use crate::kernel::{KernelRoute, RTPROT_OSPF};
+use crate::secrets;
+use crate::speaker::{
+    self, Between, Changed, Drops, Found, Installed, Port, Socket, Speaker, Taken,
+};
+
+/// OSPF's number among the IP protocols (RFC 2328 §A.1).
+const PROTOCOL: u8 = 89;
+/// Where the checksum is in a packet of version 3 (RFC 5340 §A.3.1).
+const CHECKSUM_AT: u8 = 12;
+impl Socket for RawSocket {
+    fn wait(&self, timeout: Duration) -> std::io::Result<bool> {
+        RawSocket::wait(self, timeout)
+    }
+
+    fn receive(&self, buf: &mut [u8]) -> std::io::Result<Option<(Between, Vec<u8>)>> {
+        let packet = RawSocket::receive(self, buf)?;
+        Ok(packet.map(|p| (Between::Ip(p.from, p.to), p.payload.to_vec())))
+    }
+}
+
+/// A process.
+pub(crate) struct Process {
+    /// How it is called in what is shown and logged.
+    pub(crate) name: String,
+    id: usize,
+    pub(crate) config: igp::Ospf,
+    pub(crate) engine: Ospf,
+    pub(crate) auths: BTreeMap<String, bgpfc_ospf::auth::Auth>,
+    /// Each with the name of the interface that it is for, and whether the kernel sees to
+    /// the checksum.
+    ports: BTreeMap<u32, (Port<RawSocket>, (String, bool))>,
+    tx: SyncSender<Msg>,
+    taken: Taken,
+    drops: Drops,
+}
+
+/// How a process is called: `v2`, `v3`, or `v3-ipv4`, with its instance if that is not
+/// the first of its family.
+fn name(o: &igp::Ospf) -> String {
+    let (name, first) = match (o.version, o.afi) {
+        (2, _) => ("v2", 0),
+        (_, Afi::Ipv4) => ("v3-ipv4", 64),
+        _ => ("v3", 0),
+    };
+    if o.instance == first {
+        name.to_owned()
+    } else {
+        format!("{name}-{}", o.instance)
+    }
+}
+
+/// The engine's configuration of `o`, on a router called `router`.
+fn engine_config(o: &igp::Ospf, router: std::net::Ipv4Addr) -> bgpfc_ospf::Config {
+    let stub = |s: igp::Stub| Stub {
+        summaries: s.summaries,
+        default_cost: s.default_cost,
+    };
+    let area = |a: &igp::Area| {
+        let config = AreaConfig {
+            kind: match a.kind {
+                igp::AreaKind::Normal => AreaKind::Normal,
+                igp::AreaKind::Stub(s) => AreaKind::Stub(stub(s)),
+                igp::AreaKind::Nssa(s) => AreaKind::Nssa(stub(s)),
+            },
+            ranges: (a.ranges.iter())
+                .map(|(prefix, advertise)| Range {
+                    prefix: *prefix,
+                    advertise: *advertise,
+                })
+                .collect(),
+        };
+        (a.id, config)
+    };
+    bgpfc_ospf::Config {
+        version: if o.version == 2 {
+            Version::V2
+        } else {
+            Version::V3
+        },
+        afi: o.afi,
+        router,
+        instance: o.instance,
+        areas: o.areas.iter().map(area).collect(),
+        max_paths: o.max_paths.into(),
+        stub_router: o.stub_router,
+    }
+}
+
+/// The secrets of every interface of `o`, by its name there.
+///
+/// # Errors
+/// Why one cannot be read.
+pub(crate) fn auths(o: &igp::Ospf) -> Result<BTreeMap<String, bgpfc_ospf::auth::Auth>, String> {
+    (o.areas.iter().flat_map(|a| &a.interfaces))
+        .map(|i| Ok((i.name.clone(), secrets::load(&i.auth)?)))
+        .collect()
+}
+
+impl Process {
+    pub(crate) fn new(
+        config: igp::Ospf,
+        (router, lists): (std::net::Ipv4Addr, Vec<(String, PrefixList)>),
+        id: usize,
+        tx: SyncSender<Msg>,
+        now: Instant,
+    ) -> Result<Process, String> {
+        let since_1970 = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let wall = since_1970.map_or(0, |d| d.as_secs());
+        Ok(Process {
+            name: name(&config),
+            id,
+            auths: auths(&config)?,
+            engine: Ospf::new(engine_config(&config, router), now, wall),
+            taken: Taken::new(&config.redistribute, lists),
+            config,
+            ports: BTreeMap::new(),
+            tx,
+            drops: Drops::default(),
+        })
+    }
+
+    /// Take a changed configuration. The routes that are told of have to be offered
+    /// again, with [`Speaker::offer`].
+    pub(crate) fn reconfigure(
+        &mut self,
+        config: igp::Ospf,
+        (router, lists): (std::net::Ipv4Addr, Vec<(String, PrefixList)>),
+        auths: BTreeMap<String, bgpfc_ospf::auth::Auth>,
+        now: Instant,
+        changed: &mut Changed,
+    ) {
+        for prefix in std::mem::take(&mut self.taken).prefixes() {
+            self.engine.set_external(prefix, None, now);
+        }
+        if self.config.default_route.is_some() {
+            self.engine.set_external(everything(config.afi), None, now);
+        }
+        self.taken = Taken::new(&config.redistribute, lists);
+        let mut out = Vec::new();
+        (self.engine).reconfigure(engine_config(&config, router), now, &mut out);
+        (self.auths, self.config) = (auths, config);
+        self.carry_out(out, changed);
+    }
+
+    /// The interface of the configuration for the one called `name`: the one with its
+    /// name, or that with the longest beginning of it.
+    fn interface_for(&self, name: &str) -> Option<(&igp::Area, &igp::OspfInterface)> {
+        let all = self.config.areas.iter();
+        let all = all.flat_map(|a| a.interfaces.iter().map(move |i| (a, i)));
+        speaker::matching(all, |(_, i)| &i.name, name)
+    }
+
+    /// What the engine is told of the kernel's interface `i`, if it is one of ours and
+    /// can be used.
+    fn interface_config(&self, i: &Interface) -> Option<InterfaceConfig> {
+        let (area, c) = self.interface_for(&i.name)?;
+        let link_local = |a: &IpAddr| matches!(a, IpAddr::V6(a) if a.is_unicast_link_local());
+        let ours = |a: &IpAddr| match self.config.afi {
+            Afi::Ipv4 => a.is_ipv4(),
+            _ => a.is_ipv6() && !link_local(a) && !a.is_loopback(),
+        };
+        let addresses: Vec<(IpAddr, u8)> = (i.addresses.iter())
+            .filter(|(a, _)| ours(a) && !a.is_loopback())
+            .copied()
+            .collect();
+        let kind = match c.kind {
+            _ if i.loopback => Kind::Loopback,
+            Some(LinkKind::Passive) => Kind::Passive,
+            Some(LinkKind::PointToPoint) => Kind::PointToPoint,
+            None if i.point_to_point => Kind::PointToPoint,
+            None | Some(LinkKind::Broadcast) => Kind::Broadcast,
+        };
+        let speaks = matches!(kind, Kind::Broadcast | Kind::PointToPoint);
+        let source = match self.config.version {
+            2 => addresses.first().map(|(a, _)| *a),
+            _ => i.addresses.iter().map(|(a, _)| *a).find(link_local),
+        };
+        // Without an address to send from there is nothing to say either.
+        let source = source.or((!speaks).then_some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)))?;
+        Some(InterfaceConfig {
+            index: i.index,
+            name: i.name.clone(),
+            area: area.id,
+            kind,
+            cost: c.cost.unwrap_or_else(|| {
+                let cost = speaker::cost(&i.name, self.config.reference_bandwidth);
+                u16::try_from(cost).unwrap_or(u16::MAX).min(u16::MAX - 1)
+            }),
+            hello: c.hello,
+            dead: c.dead,
+            retransmit: c.retransmit,
+            delay: c.delay,
+            priority: c.priority,
+            auth: self.auths.get(&c.name).cloned().unwrap_or_default(),
+            mtu: u16::try_from(i.mtu).unwrap_or(u16::MAX),
+            ignore_mtu: c.ignore_mtu,
+            source,
+            addresses,
+        })
+    }
+
+    /// Open the socket of an interface, unless there is one; whether there is now.
+    fn open(&mut self, c: &InterfaceConfig) -> bool {
+        // RFC 7166 §4.2: with a trailer there is no checksum.
+        let made_for = (c.name.clone(), c.auth.is_empty());
+        if (self.ports.get(&c.index)).is_some_and(|(_, m)| *m == made_for) {
+            return true;
+        }
+        self.ports.remove(&c.index);
+        let v6 = self.config.version == 3;
+        let groups: [IpAddr; 2] = if v6 {
+            [ALL_ROUTERS_V6.into(), ALL_DESIGNATED_V6.into()]
+        } else {
+            [ALL_ROUTERS_V4.into(), ALL_DESIGNATED_V4.into()]
+        };
+        let options = RawOptions {
+            protocol: PROTOCOL,
+            v6,
+            interface: (&c.name, c.index),
+            groups: &groups,
+            checksum_at: made_for.1.then_some(CHECKSUM_AT),
+        };
+        let started = RawSocket::open(&options).map_err(|e| e.to_string());
+        let to = (self.id, c.index);
+        let started = started.and_then(|s| Port::start(s, &c.name, to, self.tx.clone()));
+        match started {
+            Ok(port) => drop(self.ports.insert(c.index, (port, made_for))),
+            Err(e) => {
+                bgpfc_log::error!("cannot speak on an interface", name = c.name, error = e);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Send a packet of the engine.
+    fn send(&self, interface: u32, to: IpAddr, packet: &[u8]) {
+        let up = self
+            .engine
+            .interfaces()
+            .find(|i| i.config.index == interface);
+        let (Some((port, _)), Some(i)) = (self.ports.get(&interface), up) else {
+            return;
+        };
+        if let Err(e) = port.socket.send(i.config.source, to, packet) {
+            // An interface that just went; the engine is told of it, and sends again
+            // what was not acknowledged.
+            bgpfc_log::debug!("cannot send", interface = i.config.name, to = to, error = e);
+        }
+    }
+
+    /// Do what the engine asks.
+    fn carry_out(&mut self, out: Vec<Output>, changed: &mut Changed) {
+        for o in out {
+            match o {
+                Output::Send {
+                    interface,
+                    to,
+                    packet,
+                } => self.send(interface, to, &packet),
+                Output::Route(prefix, _) => drop(changed.insert(prefix)),
+                Output::Event(Event::Dropped {
+                    interface,
+                    from,
+                    why,
+                }) => {
+                    if let Some(before) = self.drops.note(interface, &from, &why) {
+                        bgpfc_log::warn!(
+                            "ospf: packet dropped",
+                            ospf = self.name,
+                            interface = self.interface_name(interface),
+                            from = from,
+                            why = why,
+                            and_before = before
+                        );
+                    }
+                }
+                Output::Event(e) => self.log(&e),
+            }
+        }
+    }
+
+    pub(crate) fn interface_name(&self, index: u32) -> String {
+        let found = self.engine.interfaces().find(|i| i.config.index == index);
+        found.map_or_else(|| index.to_string(), |i| i.config.name.clone())
+    }
+
+    fn log(&self, event: &Event) {
+        let name = |index: u32| self.interface_name(index);
+        let ospf = &self.name;
+        match event {
+            Event::Neighbor {
+                interface,
+                router,
+                from,
+                to,
+                why,
+            } => {
+                let interface = name(*interface);
+                let (is_up, was_up) = (*to == State::Full, *from == State::Full);
+                if is_up {
+                    bgpfc_log::info!(
+                        "ospf: adjacent",
+                        ospf = ospf,
+                        neighbor = router,
+                        interface = interface
+                    );
+                } else if was_up {
+                    let state = to;
+                    bgpfc_log::warn!(
+                        "ospf: adjacency lost",
+                        ospf = ospf,
+                        neighbor = router,
+                        interface = interface,
+                        state = state,
+                        why = why
+                    );
+                } else {
+                    bgpfc_log::debug!(
+                        "ospf: neighbor",
+                        ospf = ospf,
+                        neighbor = router,
+                        interface = interface,
+                        from = from,
+                        to = to,
+                        why = why
+                    );
+                }
+            }
+            Event::Interface {
+                interface,
+                state,
+                designated,
+                backup,
+            } => bgpfc_log::info!(
+                "ospf: interface",
+                ospf = ospf,
+                interface = name(*interface),
+                state = state,
+                designated = designated,
+                backup = backup
+            ),
+            // `Drops` has them.
+            Event::Dropped { .. } => {}
+            Event::Computed {
+                routers,
+                routes,
+                changed,
+            } => bgpfc_log::debug!(
+                "ospf: routes computed",
+                ospf = ospf,
+                routers = routers,
+                routes = routes,
+                changed = changed
+            ),
+        }
+    }
+}
+
+impl Speaker for Process {
+    fn id(&self) -> usize {
+        self.id
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.engine.deadline()
+    }
+
+    fn tick(&mut self, now: Instant, changed: &mut Changed) {
+        let mut out = Vec::new();
+        self.engine.tick(now, &mut out);
+        self.carry_out(out, changed);
+    }
+
+    fn receive(
+        &mut self,
+        interface: u32,
+        between: Between,
+        payload: &[u8],
+        now: Instant,
+        changed: &mut Changed,
+    ) {
+        let Between::Ip(from, to) = between else {
+            return;
+        };
+        let mut out = Vec::new();
+        (self.engine).receive(interface, (from, to), payload, now, &mut out);
+        self.carry_out(out, changed);
+    }
+
+    fn apply(&mut self, all: &Interfaces, now: Instant, changed: &mut Changed) {
+        let mut out = Vec::new();
+        let wanted: BTreeMap<u32, InterfaceConfig> = (all.all.values())
+            .filter(|i| i.up)
+            .filter_map(|i| Some((i.index, self.interface_config(i)?)))
+            .collect();
+        let up: Vec<u32> = self.engine.interfaces().map(|i| i.config.index).collect();
+        for index in up {
+            if !wanted.contains_key(&index) || all.lost.contains(&index) {
+                self.engine.interface_down(index, now, &mut out);
+            }
+        }
+        self.ports.retain(|index, _| wanted.contains_key(index));
+        for (index, config) in wanted {
+            if config.speaks() && !self.open(&config) {
+                self.engine.interface_down(index, now, &mut out);
+                continue;
+            }
+            self.engine.interface_up(config, now, &mut out);
+        }
+        self.carry_out(out, changed);
+    }
+
+    fn offer(&mut self, routes: &[KernelRoute], now: Instant, changed: &mut Changed) {
+        let mine: Vec<Prefix> = (self.engine.interfaces())
+            .flat_map(|i| &i.config.addresses)
+            .filter_map(|(a, len)| Prefix::new(*a, *len))
+            .collect();
+        // The networks of our own interfaces are told of already, and better.
+        let wanted = |p: &Prefix| p.afi() == self.config.afi && !mine.contains(p);
+        let rules = &self.config.redistribute;
+        let mut news = self.taken.offer(&self.name, rules, routes, wanted);
+        let default = everything(self.config.afi);
+        news.extend(self.config.default_route.map(|_| default));
+        for prefix in news {
+            let rule = self.taken.best(prefix).map(|n| rules[n].metric);
+            let own = self.config.default_route.filter(|_| prefix == default);
+            let external = rule.or(own).map(external);
+            self.engine.set_external(prefix, external, now);
+        }
+        let mut out = Vec::new();
+        self.engine.settle(now, &mut out);
+        self.carry_out(out, changed);
+    }
+
+    fn stub_router(&mut self, yes: bool, now: Instant, changed: &mut Changed) {
+        let mut config = self.engine.config().clone();
+        config.stub_router = yes;
+        let mut out = Vec::new();
+        self.engine.reconfigure(config, now, &mut out);
+        self.carry_out(out, changed);
+    }
+
+    fn stop(&mut self, now: Instant, changed: &mut Changed) {
+        let mut out = Vec::new();
+        self.engine.stop(now, &mut out);
+        self.carry_out(out, changed);
+    }
+
+    fn route(&self, prefix: &Prefix) -> Option<Found> {
+        let path = self.engine.table().get(prefix)?;
+        let networks = |interface: u32| {
+            let i = self
+                .engine
+                .interfaces()
+                .find(|i| i.config.index == interface);
+            i.into_iter()
+                .flat_map(|i| i.config.addresses.iter().copied())
+        };
+        let Some(hops) = speaker::hops(&path.hops, networks) else {
+            return Some(Found::Ours);
+        };
+        Some(Found::Install(Installed {
+            hops,
+            cost: path.cost.saturating_add(path.external),
+            protocol: RTPROT_OSPF,
+        }))
+    }
+
+    fn prefixes(&self) -> Vec<Prefix> {
+        self.engine.table().iter().map(|(p, _)| p).collect()
+    }
+}
+
+fn external(m: igp::Metric) -> External {
+    External {
+        type_2: m.type_2,
+        metric: m.metric,
+        tag: m.tag,
+    }
+}
+
+fn everything(afi: Afi) -> Prefix {
+    let addr: IpAddr = match afi {
+        Afi::Ipv4 => std::net::Ipv4Addr::UNSPECIFIED.into(),
+        _ => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    // invariant: any address has a prefix of length 0.
+    Prefix::new(addr, 0).unwrap()
+}
