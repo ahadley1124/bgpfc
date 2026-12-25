@@ -43,6 +43,7 @@ use crate::decision::Neighbor;
 use crate::labels::Labels;
 use crate::peer::PeerInfo;
 use crate::pool::{AttrPool, Packed};
+use crate::sorted::{Listed, Sorted};
 use crate::store::{Destination, Route};
 
 /// A route of the kernel's main table a next hop may resolve through.
@@ -611,7 +612,7 @@ impl Kernel {
 #[derive(Clone, Debug)]
 struct Members<K> {
     /// The members when the logs were last folded in, sorted, each once.
-    base: Vec<K>,
+    base: Sorted<K>,
     /// Added since, in order.
     added: Vec<K>,
     /// Removed since, in order.
@@ -621,14 +622,14 @@ struct Members<K> {
 impl<K> Default for Members<K> {
     fn default() -> Self {
         Members {
-            base: Vec::new(),
+            base: Sorted::default(),
             added: Vec::new(),
             removed: Vec::new(),
         }
     }
 }
 
-impl<K: Ord + Copy> Members<K> {
+impl<K: Listed> Members<K> {
     fn insert(&mut self, k: K) {
         self.added.push(k);
     }
@@ -643,58 +644,31 @@ impl<K: Ord + Copy> Members<K> {
         self.added.len() + self.removed.len() > self.base.len() / 4 + 64
     }
 
-    /// Fold the logs into the base: the members and those added since,
-    /// merged in place from the back, less one of each pair a removal
-    /// cancels. The base grows by exactly what was added and nothing else
-    /// is allocated: a sort's scratch space for a table's members would be
-    /// the largest allocation the index makes.
+    /// Fold the logs into the base: the members and those added since, less one of each
+    /// pair a removal cancels.
     fn compact(&mut self) {
         if self.added.is_empty() && self.removed.is_empty() {
             return;
         }
         self.added.sort_unstable();
-        let (mut i, mut j) = (self.base.len(), self.added.len());
-        self.base.reserve_exact(j);
-        // Room at the end, overwritten by the merge.
-        self.base.extend_from_slice(&self.added);
-        while j > 0 {
-            let k = i + j - 1;
-            if i > 0 && self.base[i - 1] > self.added[j - 1] {
-                self.base[k] = self.base[i - 1];
-                i -= 1;
-            } else {
-                self.base[k] = self.added[j - 1];
-                j -= 1;
-            }
-        }
-        if !self.removed.is_empty() {
-            self.removed.sort_unstable();
-            let mut removed = self.removed.iter().peekable();
-            self.base.retain(|k| removed.next_if_eq(&k).is_none());
-        }
-        // The callers' discipline: a member is added only when it is not
-        // one, and removed only when it is.
-        debug_assert!(self.base.windows(2).all(|w| w[0] < w[1]), "a member twice");
-        if self.base.capacity() > 2 * self.base.len() {
-            self.base.shrink_to_fit();
-        }
+        self.removed.sort_unstable();
+        self.base = self.base.merged(&self.added, &self.removed);
         // Their room goes too: a table's load would otherwise keep it.
         self.added = Vec::new();
         self.removed = Vec::new();
     }
 
     /// The members, in order, each once.
-    fn members(&mut self) -> &[K] {
+    fn members(&mut self) -> impl Iterator<Item = K> + '_ {
         self.compact();
-        &self.base
+        self.base.iter()
     }
 
     /// The members, in order, without folding the logs in.
     #[cfg(test)]
     fn snapshot(&self) -> Vec<K> {
         let mut copy = self.clone();
-        copy.compact();
-        copy.base
+        copy.members().collect()
     }
 }
 
@@ -1464,8 +1438,8 @@ impl NextHops {
                 continue;
             };
             let t = self.get_mut(s);
-            v4.extend_from_slice(t.v4.members());
-            v6.extend_from_slice(t.v6.members());
+            v4.extend(t.v4.members());
+            v6.extend(t.v6.members());
             sets += 1;
         }
         // One next hop's set is in order already; several are merged.
@@ -1612,16 +1586,16 @@ mod tests {
         /// in, the set is the one a B-tree set would hold.
         #[test]
         fn members_are_the_set_a_btree_holds(
-            ops in proptest::collection::vec((0u8..24, 0u8..8), 0..300),
+            ops in proptest::collection::vec((0u32..24, 0u8..8), 0..300),
         ) {
-            let mut m: Members<u8> = Members::default();
+            let mut m: Members<u32> = Members::default();
             let mut model = BTreeSet::new();
             for (k, op) in ops {
                 match op {
                     // Folded in now and then, as an input ends or a next
                     // hop's resolution changes.
                     0 => {
-                        prop_assert_eq!(m.members(), &model.iter().copied().collect::<Vec<_>>()[..]);
+                        prop_assert!(m.members().eq(model.iter().copied()));
                     }
                     1 if m.untidy() => m.compact(),
                     // Added when not a member, removed when one: what the
@@ -1658,6 +1632,6 @@ mod tests {
             m.insert(k);
         }
         assert!(m.untidy());
-        assert_eq!(m.members(), (100..116).collect::<Vec<_>>());
+        assert!(m.members().eq(100..116));
     }
 }

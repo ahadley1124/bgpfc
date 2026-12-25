@@ -99,6 +99,7 @@ mod route_server;
 pub mod services;
 mod shutdown;
 mod sids;
+mod sorted;
 mod store;
 #[cfg(test)]
 mod tests;
