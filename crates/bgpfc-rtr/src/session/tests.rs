@@ -1003,6 +1003,52 @@ fn a_new_session_id_on_reconnect_flushes_the_data() {
     );
 }
 
+#[test]
+fn a_mismatch_the_cache_reports_flushes_the_data() {
+    // RFC 8210 §5.1: "the party which detects the mismatch MUST ...
+    // terminate the session with an Error Report PDU with code 0 ...  and
+    // the router MUST flush all data learned from that cache."
+    let about = |version, pdu: &[u8]| {
+        Pdu::ErrorReport(ErrorReport::new(version, ErrorCode::CorruptData, pdu, ""))
+    };
+    let query = |session_id, serial| {
+        let version = V1;
+        let query = Pdu::SerialQuery {
+            version,
+            session_id,
+            serial,
+        };
+        query.encode()
+    };
+    let reconnected = || {
+        let mut h = disconnected();
+        h.wait(600);
+        assert_eq!(tags(&h.step(Event::Connected)), ["serial-query v1 7/5"]);
+        h
+    };
+    // On a session under way, and in reply to the query that opens one.
+    for mut h in [querying_serial(), reconnected()] {
+        let actions = h.pdu(about(V1, &query(SID, 5)));
+        assert_eq!(tags(&actions), ["close", "commit 0 ~2"]);
+        assert_eq!(tags(&h.wait(600)), ["connect"]);
+        assert_eq!(tags(&h.step(Event::Connected)), ["reset-query v1"]);
+    }
+    // Corruption of anything else says nothing about the Session ID, and
+    // the data stays until a new load replaces it.
+    let reset = Pdu::ResetQuery { version: V1 }.encode();
+    let other = [&[][..], &query(SID, 4), &query(8, 5), &reset, &[1, 1]];
+    for pdu in other {
+        let mut h = querying_serial();
+        assert_eq!(tags(&h.pdu(about(V1, pdu))), ["close"], "{pdu:?}");
+        assert_eq!(tags(&h.wait(600)), ["connect"]);
+        assert_eq!(tags(&h.step(Event::Connected)), ["reset-query v1"]);
+    }
+    // Nor does another code.
+    let mut h = querying_serial();
+    let internal = ErrorReport::new(V1, ErrorCode::InternalError, &query(SID, 5), "");
+    assert_eq!(tags(&h.pdu(Pdu::ErrorReport(internal))), ["close"]);
+}
+
 // ----------------------------------------------- RFC 8210 §7 negotiation
 
 #[test]

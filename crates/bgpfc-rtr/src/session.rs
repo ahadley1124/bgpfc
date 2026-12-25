@@ -1086,8 +1086,12 @@ impl Session {
         if report.code().is_fatal(report.version()) {
             // RFC 8210 §12: "Errors which are considered fatal MUST cause
             // the session to be dropped."
+            let mismatch = self.reports_mismatch(report);
             Self::log_report(report, out);
             self.drop_session(now, out);
+            if mismatch {
+                self.flush(out);
+            }
             return;
         }
         // 8210bis-32 §13: a transport failure or a cache that restarts
@@ -1106,6 +1110,24 @@ impl Session {
         );
         out.push(Action::Close);
         self.disconnect(now, false);
+    }
+
+    /// Whether `report` is the cache's way of saying that our Session ID is
+    /// not its own. RFC 8210 §5.1 has the router flush the cache's data for
+    /// that, whichever side finds it, and gives it no code of its own but
+    /// Corrupt Data. What the report is about (§5.11) tells it from other
+    /// corruption: the Serial Query we sent, as we sent it, has nothing to
+    /// be wrong but its Session ID.
+    fn reports_mismatch(&self, report: &ErrorReport) -> bool {
+        report.code() == ErrorCode::CorruptData
+            && self.position.is_some_and(|position| {
+                let query = Pdu::SerialQuery {
+                    version: self.version,
+                    session_id: position.session_id,
+                    serial: position.serial,
+                };
+                report.erroneous_pdu() == query.encode()
+            })
     }
 
     /// Drop the session over a fatal error: close the connection, start the

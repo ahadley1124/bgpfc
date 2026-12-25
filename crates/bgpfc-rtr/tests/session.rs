@@ -88,6 +88,9 @@ struct Cache {
     down: bool,
     /// Answering every query with No Data Available (§8.4).
     no_data: bool,
+    /// Answering a query with another Session ID with an Error Report of
+    /// code 0 (§5.1) rather than a Cache Reset (§5.9).
+    strict: bool,
 }
 
 impl Cache {
@@ -104,6 +107,7 @@ impl Cache {
             history: HashMap::from([(100, vec![empty])]),
             down: false,
             no_data: false,
+            strict: false,
         }
     }
 
@@ -224,6 +228,14 @@ impl Cache {
                 session_id, serial, ..
             } => {
                 let known = session_id == sid && serial <= self.serial();
+                if self.strict && session_id != sid {
+                    return vec![Pdu::ErrorReport(ErrorReport::new(
+                        v,
+                        ErrorCode::CorruptData,
+                        &query.encode(),
+                        "",
+                    ))];
+                }
                 if !known {
                     // §5.9: no incremental update from that serial.
                     return vec![Pdu::CacheReset { version: v }];
@@ -249,7 +261,8 @@ enum Expect {
     Nothing,
     /// An End of Data: the cache's set at that serial.
     Snapshot(u16, u32),
-    /// Time passed: only the empty set, when the data expires.
+    /// Time passed, or the cache reported a mismatch of the Session ID:
+    /// only the empty set, when the data expires or is flushed.
     Expiry,
 }
 
@@ -282,6 +295,8 @@ enum Op {
     Down(bool),
     /// The cache loses or regains its data.
     NoData(bool),
+    /// How the cache answers another session's query.
+    Strict(bool),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -293,6 +308,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Restart),
         1 => any::<bool>().prop_map(Op::Down),
         1 => any::<bool>().prop_map(Op::NoData),
+        1 => any::<bool>().prop_map(Op::Strict),
     ]
 }
 
@@ -416,6 +432,7 @@ impl Sim {
                 Pdu::EndOfData {
                     session_id, serial, ..
                 } => Expect::Snapshot(session_id, serial),
+                Pdu::ErrorReport(ref r) if r.code() == ErrorCode::CorruptData => Expect::Expiry,
                 _ => Expect::Nothing,
             };
             let octets = pdu.encode();
@@ -461,6 +478,7 @@ impl Sim {
             }
             Op::Down(down) => self.cache.down = *down,
             Op::NoData(no_data) => self.cache.no_data = *no_data,
+            Op::Strict(strict) => self.cache.strict = *strict,
         }
     }
 
