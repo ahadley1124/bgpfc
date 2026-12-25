@@ -121,6 +121,7 @@ fn run(
     let mut transitions = Transitions::default();
     let mut start: Option<Box<Tracker>> = None;
     let mut shrink = Shrink::default();
+    let mut bell: Option<crate::flowspec::Bell> = None;
     #[cfg(feature = "profiling")]
     let mut loads = crate::profiling::Loads::from_env();
     loop {
@@ -153,6 +154,7 @@ fn run(
             match msg {
                 RibMsg::Bmp(request) => feed.request(&mut rib, request),
                 RibMsg::Converge(tracker) => start = Some(tracker),
+                RibMsg::TellFlows(b) => bell = Some(b),
                 RibMsg::Query(RibQuery::Convergence, reply) => {
                     let report = start.as_ref().map(|s| s.report(now));
                     let _ = reply.send(RibReply::Convergence(report));
@@ -176,6 +178,11 @@ fn run(
         }
         out.flush();
         feed.after(&mut rib);
+        if rib.flows_changed()
+            && let Some(bell) = &bell
+        {
+            bell.ring();
+        }
         selection_done(&rib, &mut out, restart);
         if let Some(start) = &mut start {
             start.after(&rib, fib, now);
@@ -264,7 +271,11 @@ fn handle(
             peer_down(rib, peer, retain.as_ref(), now, out);
         }
         // `run` hands these to the feed.
-        RibMsg::Bmp(_) | RibMsg::Converge(_) | RibMsg::SetAwaited(_) | RibMsg::Room => {}
+        RibMsg::Bmp(_)
+        | RibMsg::Converge(_)
+        | RibMsg::TellFlows(_)
+        | RibMsg::SetAwaited(_)
+        | RibMsg::Room => {}
         RibMsg::Query(q, reply) => {
             let _ = reply.send(answer(rib, transitions, &q));
         }
@@ -1710,6 +1721,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
             let all = rib.damped(*peer, Instant::now()).into_iter();
             RibReply::Damped(all.map(|d| (rib.names().show(d.prefix), d)).collect())
         }
+        RibQuery::FlowRules => RibReply::FlowRules(crate::flowspec::rules(rib)),
         RibQuery::Transitions => RibReply::Transitions(transitions.report()),
         RibQuery::NextHops => RibReply::NextHops(NextHopsReport {
             next_hops: rib.next_hops(),

@@ -118,7 +118,8 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
 - Flow specifications (RFC 8955, RFC 8956), with `families ipv4-flowspec` or
   `ipv6-flowspec`: rules that say which traffic to filter, used and handed on
   only if the traffic is their sender's (RFC 9117); tested with GoBGP, BIRD and
-  FRR.
+  FRR. With `flowspec { install yes; }` the kernel enforces them, through
+  nftables.
 - BGP Link-State (RFC 9552), with `families link-state`: the topology of an IGP
   passed on as it came, reflected, sent to monitoring stations, and shown in
   full over HTTP; tested with GoBGP.
@@ -613,9 +614,10 @@ As root, bgpfcd binds port 179 and opens its rtnetlink socket. It then calls
 that it cannot regain root.
 
 The thread that installs routes keeps `CAP_NET_ADMIN`, since Linux asks it of
-whoever sends such a request; every other thread, and Routinator, is left with
+whoever sends such a request, and with `flowspec { install yes; }` so does the one
+that has the kernel enforce rules; every other thread, and Routinator, is left with
 no capability at all. The other sockets keep working as they are open. The trade-off is that a
-reload cannot open new listen sockets or a new netlink socket. Changes like that
+reload cannot open new listen sockets or a new netlink socket, nor begin to enforce rules. Changes like that
 need a restart.
 
 ### Network namespace

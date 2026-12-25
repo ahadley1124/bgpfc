@@ -28,7 +28,7 @@ const RCVBUF: c_int = 4 << 20;
 /// generous; an overflow costs the reader a fresh dump.
 const SUBSCRIBED_RCVBUF: c_int = 8 << 20;
 
-/// A bound `NETLINK_ROUTE` socket.
+/// A bound netlink socket: of `NETLINK_ROUTE`, or of `NETLINK_NETFILTER`.
 #[derive(Debug)]
 pub struct NetlinkSocket {
     fd: OwnedFd,
@@ -41,7 +41,7 @@ impl NetlinkSocket {
     /// # Errors
     /// The `socket` or `bind` failure.
     pub fn open() -> io::Result<NetlinkSocket> {
-        let socket = NetlinkSocket::socket()?;
+        let socket = NetlinkSocket::socket(ffi::NETLINK_ROUTE)?;
         // A failure here is not fatal: the default buffer still works for
         // small tables.
         let _ = set_int(socket.fd.as_fd(), ffi::SOL_SOCKET, ffi::SO_RCVBUF, RCVBUF);
@@ -66,7 +66,7 @@ impl NetlinkSocket {
     /// The `socket` or `bind` failure, or a group the kernel refuses
     /// (`EINVAL` for 0 or one it does not have).
     pub fn open_subscribed(groups: &[u32]) -> io::Result<NetlinkSocket> {
-        let socket = NetlinkSocket::socket()?;
+        let socket = NetlinkSocket::socket(ffi::NETLINK_ROUTE)?;
         let fd = socket.fd.as_fd();
         if set_int(fd, ffi::SOL_SOCKET, ffi::SO_RCVBUFFORCE, SUBSCRIBED_RCVBUF).is_err() {
             // EPERM without CAP_NET_ADMIN: as much as the limit allows.
@@ -97,17 +97,35 @@ impl NetlinkSocket {
         set_int(self.fd.as_fd(), ffi::SOL_SOCKET, ffi::SO_RCVBUF, bytes)
     }
 
-    /// `socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE)`.
+    /// Open and bind a `NETLINK_NETFILTER` socket, for nftables. Everything
+    /// through it needs `CAP_NET_ADMIN`.
+    ///
+    /// # Errors
+    /// The `socket` or `bind` failure.
+    pub fn open_netfilter() -> io::Result<NetlinkSocket> {
+        let socket = NetlinkSocket::socket(ffi::NETLINK_NETFILTER)?;
+        socket.bind()?;
+        Ok(socket)
+    }
+
+    /// Have room to send `bytes` at once (`SO_SNDBUFFORCE`, `socket(7)`), past
+    /// `net.core.wmem_max`, which takes `CAP_NET_ADMIN`; the kernel takes a
+    /// transaction in one piece or not at all.
+    ///
+    /// # Errors
+    /// The `setsockopt` failure.
+    pub fn set_send_buffer(&self, bytes: usize) -> io::Result<()> {
+        // The kernel wants some more than the message for itself.
+        let bytes = c_int::try_from(bytes.saturating_add(4096)).unwrap_or(c_int::MAX / 2);
+        set_int(self.fd.as_fd(), ffi::SOL_SOCKET, ffi::SO_SNDBUFFORCE, bytes)
+    }
+
+    /// `socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, PROTOCOL)`.
     #[allow(unsafe_code, reason = "FFI call with integer arguments")]
-    fn socket() -> io::Result<NetlinkSocket> {
+    fn socket(protocol: c_int) -> io::Result<NetlinkSocket> {
         // SAFETY: plain integer arguments; the result is checked before use.
-        let raw = unsafe {
-            ffi::socket(
-                ffi::AF_NETLINK,
-                ffi::SOCK_RAW | ffi::SOCK_CLOEXEC,
-                ffi::NETLINK_ROUTE,
-            )
-        };
+        let raw =
+            unsafe { ffi::socket(ffi::AF_NETLINK, ffi::SOCK_RAW | ffi::SOCK_CLOEXEC, protocol) };
         if raw < 0 {
             return Err(io::Error::last_os_error());
         }

@@ -2980,6 +2980,8 @@ impl Sessions {
         }
         if route_changed && family.is_unicast() {
             self.cx.flows.note(prefix);
+        } else if route_changed && self.cx.flows.knows(prefix) {
+            self.cx.flows.chosen = true;
         }
         if route_changed && family.is_unicast() && self.summaries.cover(prefix) {
             let own = self.id(LocalSource::Aggregated.addr());

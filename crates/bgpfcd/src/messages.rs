@@ -293,6 +293,8 @@ pub(crate) enum RibQuery {
     Convergence,
     /// The routes that flapped lately, of a neighbor or of all.
     Damped(Option<IpAddr>),
+    /// Every flow specification chosen.
+    FlowRules,
     /// The peers with routes in the Adj-RIBs-In.
     Sources,
     /// The Adj-RIBs-In of a family, the destinations after `after`: a page.
@@ -393,6 +395,8 @@ pub(crate) enum RibReply {
     Restart(RestartReport),
     /// Answer to [`RibQuery::Damped`].
     Damped(Vec<(String, bgpfc_rib::Damped)>),
+    /// Answer to [`RibQuery::FlowRules`].
+    FlowRules(Vec<bgpfc_fib::filter::Rule>),
     /// Answer to [`RibQuery::Convergence`]; `None` before bgpfcd follows it.
     Convergence(Option<crate::convergence::Report>),
 }
@@ -620,6 +624,8 @@ pub(crate) enum RibMsg {
     },
     /// Follow the start until BGP has converged.
     Converge(Box<crate::convergence::Tracker>),
+    /// Whom to tell when a flow specification came, went or changed.
+    TellFlows(crate::flowspec::Bell),
     /// The neighbors there are to wait for, after a reload.
     SetAwaited(Vec<IpAddr>),
     /// What a monitoring station asks for.

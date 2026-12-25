@@ -112,6 +112,10 @@ Config {
         stop_wait: 10,
         drain: 0,
     },
+    flowspec: Flowspec {
+        install: false,
+        maximum_rules: 1000,
+    },
     mrt: Mrt {
         table: None,
         updates: None,

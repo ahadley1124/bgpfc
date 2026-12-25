@@ -61,6 +61,7 @@ global       = "include" argument ";"            (* repeatable; see "Files" *)
              | "fib" "{" { fib-item } "}"
              | "control" "{" { control-item } "}"
              | "rpki" "{" { rpki-item } "}"      (* none: validation disabled *)
+             | "flowspec" "{" { flowspec-item } "}"         (* once; see "Flow specifications" *)
              | "convergence" "{" { convergence-item } "}"   (* once; see "Convergence" *)
              | "mrt" "{" { mrt-item } "}"        (* once; none: nothing is written *)
              | "bmp-station" name "{" { bmp-item } "}"   (* repeatable; each name once *)
@@ -69,6 +70,8 @@ global       = "include" argument ";"            (* repeatable; see "Files" *)
 
 paths        = u8 ;                              (* 1 to 64 *)
 
+flowspec-item = "install" yes-no ";"                  (* default no *)
+             | "maximum-rules" u32 ";" ;             (* 1 to 10000; default 1000 *)
 convergence-item = "startup-wait" seconds ";"           (* 0 to 3600; default 180 *)
              | "on-converged" argument ";"           (* a program: an absolute path *)
              | "ready" ( "started" | "converged" ) ";"   (* default started *)
@@ -973,6 +976,28 @@ neighbor 198.51.100.7 {
     import CUSTOMER-IN; export DEFAULT;
 }
 ```
+
+With `flowspec { install yes; }` the kernel does what the rules say, to packets
+that come in on any interface. Without it bgpfcd logs what it would do, and
+rules are chosen and handed on all the same.
+
+- They are nftables rules in a table of our own for IPv4 and one for IPv6,
+  `bgpfc_flowspec`, before those of any other (priority -450). `nft list table ip
+  bgpfc_flowspec` shows them. Nothing else is touched, and both go when bgpfcd
+  stops, or starts again after a crash. It needs `CAP_NET_ADMIN`, as routes do; with
+  `--user`, turning it on takes a restart.
+- Packets meet the rules in the order of RFC 8955 §5.1, and the first that
+  matches ends it, unless it says `continue`. `bgpfcctl show flowspec` counts
+  what matched each.
+- BGP and BFD of our neighbors are let through whatever the rules say, so that no
+  rule cuts off the session that could take it back, and so is what this host
+  sends to itself.
+- `discard`, `rate`, `rate-packets` and `mark` are done. Of several rates the
+  lowest holds. A `sample` is not taken. A rule that redirects or copies is not
+  enforced at all, and the log says so.
+- `maximum-rules` is how many there are in the kernel at most: the first in
+  order. Every packet is compared with them one after the other, so a thousand
+  cost some of the throughput of a busy router.
 
 `extended-next-hop yes` advertises the Extended Next Hop Encoding
 capability of RFC 8950 for IPv4 unicast, which must then be in `families`.

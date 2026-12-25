@@ -41,6 +41,7 @@ failure, 2 on a usage error.
 | `show rpki validate PREFIX ASN` | the origin validation state of a route to PREFIX originated by ASN (`64496` or `AS64496`) against the VRPs in use, with every VRP that covers it, marked `matches` where it matches (RFC 6811 §2) |
 | `show rpki aspa ASN` | the providers ASN attests in the ASPA records in use, or that it has no ASPA, or that no records are in use (see [Path verification](#path-verification)) |
 | `show mrt` | the files of the `mrt` block (`docs/config.md`, "MRT files"): the file updates go to, how many records were written to it and its forerunners and how many were lost, what keeps them from being written if something does, and what became of the last table |
+| `show flowspec` | the flow specifications the kernel enforces, in their order, with the packets and octets that matched, and those that are not enforced and why (`flowspec { install yes; }`) |
 | `show bmp` | each `bmp-station` (`docs/config.md`, "Monitoring stations"): whether it is connected and since when, what it monitors, the messages and octets it was sent since bgpfcd started or its block changed, the octets that wait for it, how many sessions it lost for being too slow, and why it is not connected or why the last session ended |
 | `dump mrt FILE` | write the Adj-RIBs-In to FILE, an absolute path, in the format of RFC 6396, as the user bgpfcd runs as; a file that is there is replaced once the new one is whole. The answer comes when it is written; after 25 seconds it says that the writing goes on. Not served over HTTP |
 | `show damping [ADDR]` | the routes that flapped lately (`docs/config.md`, "Route flap damping"), of one neighbor or of all: the penalty of each now, and for a held one the time until it is used again if it stays at rest, else `in use` |
@@ -96,6 +97,7 @@ connections are served at once (`503`); reads and writes time out after
 | `GET /v1/nexthops` | `show nexthops` |
 | `GET /v1/mrt` | `show mrt` |
 | `GET /v1/bmp` | `show bmp` |
+| `GET /v1/flowspec` | `show flowspec`: `mode`, `error` and `rules`, each with `family`, `rule`, `actions`, `installed`, `packets`, `octets` and `refused` |
 | `GET /v1/convergence` | `show convergence`: `stage` is `learning`, `installing` or `converged` |
 | `GET /v1/rpki` | `show rpki` |
 | `GET /v1/rpki/transitions` | `show rpki transitions` |
@@ -833,6 +835,15 @@ The actions are `discard`, `rate N` (octets a second), `rate-packets N`, `mark
 DSCP`, `redirect ADDRESS`, `copy ADDRESS`, `redirect TARGET` (to the VRF of a
 route target), `sample`, `continue` (later rules are asked as well) and `stop`
 (they are not, as without either). JSON has them in `actions`.
+
+`show flowspec` is about the kernel: `mode install` or `mode dry-run`, then the
+rules as packets meet them.
+
+```
+mode install
+dst 192.0.2.0/24 proto 17 dport 53 discard; 8120 packets, 9744000 octets
+dst 192.0.2.7/32 redirect 198.51.100.1; not enforced: no way to redirect 198.51.100.1
+```
 
 ## Link-state
 

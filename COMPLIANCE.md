@@ -1182,8 +1182,9 @@ records does not apply.
 
 ## RFC 8955 / 8956 / 9117 / 10085 — Flow specifications
 
-SAFI 133 for IPv4 and IPv6: taken, validated, handed on and shown. Rules for
-VPNs (SAFI 134) are not taken.
+SAFI 133 for IPv4 and IPv6: taken, validated, handed on, shown, and enforced
+through nftables with `flowspec { install yes; }`. Rules for VPNs (SAFI 134) are
+not taken.
 
 | RFC § | Requirement (short) | Level | Status | Code | Test |
 |---|---|---|---|---|---|
@@ -1203,10 +1204,16 @@ VPNs (SAFI 134) are not taken.
 | 9117 §4.1 | b.2 disabled, or other paths permitted, by configuration | MAY | not done | | |
 | 9117 §4.2 | The leftmost AS of a rule from an external neighbor is that of the best-match route | MUST | done | rib/flows.rs `Flows::admits` | rib tests `rules_are_judged_as_the_unicast_routes_are_now` |
 | 8955 §7 | The actions, and negative rates treated as zero | MUST | done (read and shown; RFC 8956 §6.1, an IPv6 route target, is not known) | wire/flow.rs `Action::of` | flow/tests.rs `actions_are_read_from_communities` |
+| 8955 §4.2 | A packet matches when it matches all components | info | done | fib/filter.rs `conditions` | fib/filter/tests.rs `packets_meet_the_rules_that_match_them`; interop `the_kernel_filters_what_the_rules_say` |
+| 8955 §7 | Several actions are all applied; which of those that contradict each other are is documented | SHOULD | done (the lowest rate, the last mark; a rule that redirects is not enforced; docs/config.md) | fib/filter.rs `actions` | fib/filter/tests.rs `what_cannot_be_done_is_refused` |
+| 8955 §7.1, §7.2 | A rate of 0 discards | info | done | fib/filter.rs `actions` | interop `the_kernel_filters_what_the_rules_say` |
+| 8955 §7.3 | Later rules only with the T bit; samples with the S bit | info | partial (no samples) | fib/filter.rs `actions` | fib/filter/tests.rs `packets_meet_the_rules_that_match_them` |
+| 8955 §9 | The headers of filtered packets logged; matches counted | SHOULD | partial (counted) | fib/filter.rs `Filter::counters`, `show flowspec` | interop `the_kernel_filters_what_the_rules_say` |
 | 8955 §10 | Errors as in RFC 7606 and RFC 4760 | info | done | wire/update.rs `mp_failure` | seeds `disable-flow-*` |
 | 8956 §3.1 | Offset below length below 129, or both 0; padding 0 when sent and ignored when read | MUST | done | wire/flow.rs `pattern`, `canonical` | flow/tests.rs `the_examples_of_rfc_8956`, `malformed_rules` |
 | 10085 §2 | Redirection to an IPv4 address, or a copy, by the C bit | info | done (read and shown; to an IPv6 address not) | wire/flow.rs `Action::ToAddress` | flow/tests.rs `actions_are_read_from_communities` |
 | 10085 §2.1 | The validation of RFC 8955 for these rules too | MUST | done | rib/flows.rs | |
+| 10085 §2.1.1, §2.2 | The target validated, and packets redirected or copied | MUST / info | n/a (nothing is redirected: such a rule is not enforced) | fib/filter.rs `actions` | fib/filter/tests.rs `what_cannot_be_done_is_refused` |
 
 ## RFC 9552 — BGP Link-State
 

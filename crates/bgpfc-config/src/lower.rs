@@ -26,6 +26,7 @@ mod bfd;
 mod bmp;
 mod convergence;
 mod dynamic;
+mod flowspec;
 mod limits;
 mod local;
 mod mrt;
@@ -398,6 +399,13 @@ impl Lowerer {
         }
     }
 
+    /// Statements that no file can be without, and whether each was there.
+    fn required(&mut self, statements: [(bool, &str); 2]) {
+        for (_, name) in statements.iter().filter(|(seen, _)| !seen) {
+            self.err(FILE_START, format!("`{name}` is required"));
+        }
+    }
+
     fn file(&mut self, statements: &[Statement]) -> Option<Config> {
         let mut router_id = Once::new("router-id");
         let mut local_as = Once::new("local-as");
@@ -407,6 +415,7 @@ impl Lowerer {
         let mut control = Once::new("control");
         let mut rpki = Once::new("rpki");
         let mut convergence = Once::new("convergence");
+        let mut flowspec = Once::new("flowspec");
         let mut mrt = Once::new("mrt");
         let mut bmp_stations = Vec::new();
         let mut netns = Once::new("netns");
@@ -438,6 +447,7 @@ impl Lowerer {
                 "control" => control.read(self, s, Self::control),
                 "rpki" => rpki.read(self, s, Self::rpki),
                 "convergence" => convergence.read(self, s, Self::convergence),
+                "flowspec" => flowspec.read(self, s, Self::flowspec),
                 "mrt" => mrt.read(self, s, Self::mrt),
                 "bmp-station" => self.bmp_station(s, &mut bmp_stations),
                 "netns" => netns.read(self, s, Self::netns),
@@ -456,11 +466,7 @@ impl Lowerer {
                 _ => self.unknown(s, "the file"),
             }
         }
-        for (seen, name) in [(router_id.seen, "router-id"), (local_as.seen, "local-as")] {
-            if !seen {
-                self.err(FILE_START, format!("`{name}` is required"));
-            }
-        }
+        self.required([(router_id.seen, "router-id"), (local_as.seen, "local-as")]);
         if listen.is_empty() {
             listen.push(SocketAddr::from(([0u16; 8], 179)));
         }
@@ -486,6 +492,7 @@ impl Lowerer {
             control: control.value.unwrap_or_default(),
             rpki: rpki.value.unwrap_or_else(Rpki::implicit),
             convergence: convergence.value.unwrap_or_default(),
+            flowspec: flowspec.value.unwrap_or_default(),
             mrt: mrt.value.unwrap_or_default(),
             bmp_stations,
             netns: netns.value,

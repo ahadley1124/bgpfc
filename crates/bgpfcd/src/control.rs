@@ -104,6 +104,7 @@ pub(crate) struct Ctx {
     pub(crate) coord: SyncSender<CoordMsg>,
     pub(crate) mrt: Mrt,
     pub(crate) bmp: Bmp,
+    pub(crate) flows: crate::flowspec::Flows,
     pub(crate) local_as: Asn,
     pub(crate) router_id: RouterId,
     /// `writes yes;` for the HTTP API.
@@ -160,6 +161,8 @@ pub(crate) enum Command {
     ShowMrt,
     /// The monitoring stations.
     ShowBmp,
+    /// The flow specifications in force, and what matched them.
+    ShowFlowspec,
     /// Write the Adj-RIBs-In to a file (RFC 6396 §4.3); only over the Unix
     /// socket.
     DumpMrt(PathBuf),
@@ -252,6 +255,7 @@ impl Command {
             ["show", "rpki", "aspa", a] => Ok(Command::ShowAspa(parse_asn(a)?)),
             ["show", "mrt"] => Ok(Command::ShowMrt),
             ["show", "bmp"] => Ok(Command::ShowBmp),
+            ["show", "flowspec"] => Ok(Command::ShowFlowspec),
             ["dump", "mrt", path] if path.starts_with('/') => {
                 Ok(Command::DumpMrt(PathBuf::from(path)))
             }
@@ -342,6 +346,7 @@ impl Command {
             ("GET", ["v1", "nexthops"]) => Ok(Command::ShowNextHops),
             ("GET", ["v1", "mrt"]) => Ok(Command::ShowMrt),
             ("GET", ["v1", "bmp"]) => Ok(Command::ShowBmp),
+            ("GET", ["v1", "flowspec"]) => Ok(Command::ShowFlowspec),
             ("GET", ["v1", "rpki"]) => Ok(Command::ShowRpki),
             ("GET", ["v1", "rpki", "transitions"]) => Ok(Command::ShowRpkiTransitions),
             ("GET", ["v1", "rpki", "validate"]) => {
@@ -556,6 +561,7 @@ fn reply(ctx: &Ctx, cmd: &Command) -> Result<Reply, String> {
         } => clear_neighbor(ctx, *addr, *clear, message.as_deref()),
         Command::ShowMrt => Ok(render_mrt(&ctx.mrt.report())),
         Command::ShowBmp => Ok(render_bmp(&ctx.bmp.report())),
+        Command::ShowFlowspec => ctx.flows.report().map(|r| render_flowspec(&r)),
         Command::DumpMrt(path) => {
             let written = ctx.mrt.dump(path)?;
             Ok(ok_reply(&format!("wrote {written}")))
@@ -2646,6 +2652,56 @@ fn render_mrt(r: &crate::mrt::Report) -> Reply {
     }
 }
 
+/// `show flowspec`: the rules in the order in which packets are matched with
+/// them, with what matched, or why one is not in force.
+fn render_flowspec(r: &crate::flowspec::Report) -> Reply {
+    let mode = if r.install { "install" } else { "dry-run" };
+    let mut lines = vec![format!("mode {mode}")];
+    if let Some(e) = &r.error {
+        lines.push(format!("error {e}"));
+    }
+    let mut j = Json::new();
+    j.begin_object()
+        .field_str("mode", mode)
+        .field_opt("error", r.error.as_deref())
+        .key("rules")
+        .begin_array();
+    for e in &r.entries {
+        let rule = Codec::Flow { v6: e.rule.v6 };
+        let rule = rule.show(&e.rule.octets).to_string();
+        let actions: Vec<String> = e.rule.actions.iter().map(ToString::to_string).collect();
+        let state = match (&e.count, &e.refused) {
+            (_, Some(why)) => format!("not enforced: {why}"),
+            (Some(c), _) => format!("{} packets, {} octets", c.packets, c.octets),
+            (None, None) => "not installed".to_owned(),
+        };
+        let actions_text = match &actions[..] {
+            [] => "accept".to_owned(),
+            all => all.join(" "),
+        };
+        lines.push(format!("{rule} {actions_text}; {state}"));
+        j.begin_object()
+            .field_str("family", if e.rule.v6 { "ipv6" } else { "ipv4" })
+            .field_str("rule", &rule)
+            .key("actions")
+            .begin_array();
+        for a in &actions {
+            j.string(a);
+        }
+        j.end_array()
+            .field_bool("installed", e.count.is_some())
+            .field_opt_num("packets", e.count.map(|c| c.packets))
+            .field_opt_num("octets", e.count.map(|c| c.octets))
+            .field_opt("refused", e.refused.as_deref())
+            .end_object();
+    }
+    j.end_array().end_object();
+    Reply {
+        lines,
+        json: j.finish(),
+    }
+}
+
 /// `show bmp`: each station, whether it is connected, what it was sent and
 /// what keeps it from being sent more.
 fn render_bmp(stations: &[crate::bmp::Report]) -> Reply {
@@ -4521,6 +4577,61 @@ mod tests {
         );
         // Files are written only at the word of who has the socket.
         assert!(Command::from_http(&request("POST /v1/mrt/dump?file=/tmp/rib")).is_err());
+    }
+
+    #[test]
+    fn flowspec_shows_what_is_enforced_and_what_is_not() {
+        use crate::flowspec::{Entry, Report};
+        use bgpfc_fib::{filter::Rule, nft::Count};
+        use bgpfc_wire::flow::Action;
+        let request = |line: &str| {
+            http::Request::read_from(&mut format!("{line} HTTP/1.1\r\n\r\n").as_bytes()).unwrap()
+        };
+        for command in [
+            Command::parse(&words("show flowspec")).unwrap(),
+            Command::from_http(&request("GET /v1/flowspec")).unwrap(),
+        ] {
+            assert_eq!(command, Command::ShowFlowspec);
+        }
+        let none = render_flowspec(&Report::default());
+        assert_eq!(none.lines, ["mode dry-run"]);
+        assert_eq!(none.json, r#"{"mode":"dry-run","error":null,"rules":[]}"#);
+        let entry = |port, actions: &[Action], count, refused: Option<&str>| Entry {
+            rule: Rule {
+                v6: false,
+                octets: std::sync::Arc::new([5, 0x81, port]),
+                actions: actions.to_vec(),
+            },
+            count,
+            refused: refused.map(ToOwned::to_owned),
+        };
+        let count = Count {
+            packets: 3,
+            octets: 300,
+        };
+        let r = render_flowspec(&Report {
+            install: true,
+            entries: vec![
+                entry(80, &[Action::RateBytes(0)], Some(count), None),
+                entry(81, &[], None, None),
+                entry(82, &[Action::Mark(8)], None, Some("over maximum-rules 2")),
+            ],
+            error: Some("no room".to_owned()),
+        });
+        assert_eq!(
+            r.lines,
+            [
+                "mode install",
+                "error no room",
+                "dport 80 discard; 3 packets, 300 octets",
+                "dport 81 accept; not installed",
+                "dport 82 mark 8; not enforced: over maximum-rules 2",
+            ]
+        );
+        assert!(r.json.contains(
+            r#"{"family":"ipv4","rule":"dport 80","actions":["discard"],"installed":true,"packets":3,"octets":300,"refused":null}"#
+        ));
+        assert!(r.json.contains(r#""refused":"over maximum-rules 2""#));
     }
 
     #[test]
@@ -7040,7 +7151,8 @@ mod tests {
             fib,
             coord,
             mrt,
-            bmp: Bmp::new(rib2),
+            bmp: Bmp::new(rib2.clone()),
+            flows: crate::flowspec::Flows::start(rib2).unwrap(),
             local_as: Asn(65_000),
             router_id: RouterId::new(0xC000_0201).unwrap(),
             writes: false,

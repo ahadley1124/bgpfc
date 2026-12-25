@@ -27,7 +27,7 @@ inject filters for it.
 | BIRD 3.4 | partial | `flow4`/`flow6` channels and static rules; RFC 8955 §6 + RFC 9117 validation; carries only, no installation |
 | FRR 10.9-dev | partial | `bgpd` receive side only; installs into Linux via zebra (ipset/iptables/ip rule); no validation; no VPN flowspec |
 | GoBGP 4.11 | partial | IPv4/IPv6, VPN and L2VPN flowspec; originate from CLI/gRPC; carries only, no validation found |
-| bgpfc | partial | IPv4 and IPv6; RFC 8955 §6 + RFC 9117 validation, on by default; carries only; no VPN flowspec |
+| bgpfc | partial | IPv4 and IPv6; RFC 8955 §6 + RFC 9117 validation, on by default; enforced through nftables (discard, rates, marking; no redirection); no VPN flowspec |
 
 ## BIRD
 
@@ -132,7 +132,8 @@ against the unicast routes, again whenever those change, unless
 `flowspec-validation no` is set; `match prefix` in a policy is about their
 destination prefix, and `maximum-prefix` limits their number. They are handed
 on, reflected, sent to monitoring stations and shown (`show routes
-ipv4-flowspec`).
+ipv4-flowspec`). `flowspec { install yes; }` has the kernel enforce them, as
+nftables rules in a table of their own, with counters (`show flowspec`).
 
 ## Differences that matter
 
