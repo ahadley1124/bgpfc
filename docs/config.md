@@ -241,6 +241,8 @@ neighbor-item
              | "graceful-restart" yes-no ";"         (* default no *)
              | "restart-time" u16 ";"                (* 0-4095; default 120; needs graceful-restart yes *)
              | "stale-time" u16 ";"                  (* 1-65535; default 360; needs graceful-restart yes *)
+             | "long-lived-graceful-restart" family u32 ";"   (* once per family; 0-16777215 seconds;
+                                                        needs graceful-restart yes *)
              | "enhanced-refresh" yes-no ";"         (* default yes *)
              | "refresh-stale-time" u16 ";"          (* 1-65535; default 360; not with enhanced-refresh no *)
              | "graceful-shutdown" yes-no ";"        (* default no; external sessions only *)
@@ -1196,6 +1198,46 @@ suggests a Hard Reset for those reasons. Other Ceases, such as the Other
 Configuration Change of a reload that resets a session, and a plain `clear
 neighbor`, are graceful ones: both sides keep the other's routes as stale
 ones.
+
+**Long-Lived Graceful Restart.** The routes of a neighbor that has been away
+for longer than its Restart Time may still be better than none (RFC 9494):
+
+```
+neighbor 192.0.2.2 {
+    remote-as 65000; import IN; export OUT;
+    graceful-restart yes;
+    long-lived-graceful-restart ipv4-unicast 86400;     # a day
+}
+```
+
+The statement names a family, and has bgpfcd advertise the capability with
+this Long-Lived Stale Time, in seconds. It is also the most that the
+neighbor's routes are kept for: the lower of the two times counts (§4.2).
+Once the neighbor's Restart Time is over, or at once if that is 0:
+
+- its routes get the community `llgr-stale` (65535:6), and any other route to
+  the same destination is preferred, whatever its attributes and its
+  validation state;
+- they are withdrawn from every neighbor that did not advertise the capability
+  (§4.3). One that is to take them without keeping any itself says so with a
+  time of 0;
+- those with the community `no-llgr` (65535:7), from the neighbor or from
+  `import` policy, are deleted instead;
+- the rest go when the time is over, whether the neighbor is back by then or
+  not, or before that as other stale routes do: at its End-of-RIB, or when it
+  comes back without the capability or without the F bit in it.
+
+A route that comes from such a neighbor with `llgr-stale` is stale elsewhere
+and is treated the same. Policy sees the community and cannot take it off. From
+a neighbor without the statement it is a community like any other.
+
+It is off by default, and for routes that packets follow hop by hop think twice:
+RFC 9494 §5 warns that "the use of a long-lived stale route could result in a
+loss of connectivity for the covered prefix", since it goes on attracting the
+traffic of a destination even where a less specific route would work, and §5.2
+that routers of one AS that do not agree on which routes are stale can forward
+in a loop. The deployment with neighbors that do not know the capability (§4.6)
+is not built.
 
 **Enhanced Route Refresh.** `enhanced-refresh yes;`, the default, has bgpfcd
 advertise the Enhanced Route Refresh capability (RFC 7313 §3.1, code 70),

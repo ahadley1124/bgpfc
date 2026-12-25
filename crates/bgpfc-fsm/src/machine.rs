@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use bgpfc_wire::capability::{
     Capability, GracefulRestart as GracefulRestartCapability, GracefulRestartFamily,
-    NextHopEncoding, add_path_abilities, graceful_restart, next_hop_encodings, roles,
+    LongLivedFamily, NextHopEncoding, add_path_abilities, graceful_restart, long_lived,
+    next_hop_encodings, roles,
 };
 use bgpfc_wire::error::{CeaseSubcode, DecodeError, ErrorCode, FsmSubcode, OpenSubcode};
 use bgpfc_wire::header::MessageType;
@@ -845,6 +846,19 @@ impl Fsm {
                     .collect(),
             }));
         }
+        // RFC 9494 §4: with the same bit for each family, as §5 has the F bit
+        // set only where the one of Graceful Restart is.
+        if self.config.graceful_restart.is_some() && !self.config.long_lived.is_empty() {
+            let families = self.config.long_lived.iter().map(|&(family, stale_time)| {
+                let forwarding = self.restart_advert.forwarding.contains(&family);
+                LongLivedFamily {
+                    family,
+                    forwarding,
+                    stale_time,
+                }
+            });
+            capabilities.push(Capability::LongLived(families.collect()));
+        }
         // RFC 9234 §4.1: "If the BGP Role is locally configured, the eBGP
         // speaker MUST advertise the BGP Role Capability" and "MUST NOT
         // advertise multiple versions of" it.
@@ -1078,6 +1092,7 @@ impl Fsm {
         receive_families: &[AddressFamily],
     ) -> Option<Box<Restart>> {
         self.config.graceful_restart?;
+        let listed = long_lived(theirs);
         // RFC 4724 §3: only the last instance counts.
         let peer = graceful_restart(theirs).map(|theirs| PeerRestart {
             restart_time: theirs.restart_time,
@@ -1092,6 +1107,12 @@ impl Fsm {
                 .filter(|f| receive_families.contains(&f.family))
                 .map(|f| (f.family, f.forwarding))
                 .collect(),
+            takes_long_lived: listed.is_some(),
+            long_lived: long_lived_families(
+                &self.config.long_lived,
+                listed.unwrap_or_default(),
+                receive_families,
+            ),
         });
         Some(Box::new(Restart { peer }))
     }
@@ -1226,7 +1247,7 @@ impl Fsm {
     /// §5), and the end to be one they cover.
     fn retain(&self, end: End) -> Option<Retain> {
         let restart = self.session.as_ref()?.peer_restart()?;
-        if restart.families.is_empty() {
+        if restart.families.is_empty() && restart.long_lived.is_empty() {
             return None;
         }
         let graceful = match end {
@@ -1256,6 +1277,7 @@ impl Fsm {
         graceful.then(|| Retain {
             families: restart.families.iter().map(|(f, _)| *f).collect(),
             restart_time: restart.restart_time,
+            long_lived: restart.long_lived.iter().map(|l| (l.0, l.2)).collect(),
             notification: restart.notification,
         })
     }
@@ -1276,7 +1298,7 @@ impl Fsm {
         self.session
             .as_ref()
             .and_then(Session::peer_restart)
-            .is_some_and(|r| !r.families.is_empty())
+            .is_some_and(|r| !r.families.is_empty() || !r.long_lived.is_empty())
     }
 
     /// A session that stayed Established for `forget_after` ends the run
@@ -1455,6 +1477,24 @@ fn negotiate_add_path(
         }
     }
     (receive, send)
+}
+
+/// The families of `ours` that `theirs` lists with a time and we take routes
+/// of, each with the peer's F bit and the lower of the two times (RFC 9494
+/// §4.2).
+fn long_lived_families(
+    ours: &[(AddressFamily, u32)],
+    theirs: &[LongLivedFamily],
+    receive: &[AddressFamily],
+) -> Vec<(AddressFamily, bool, u32)> {
+    ours.iter()
+        .filter(|(family, _)| receive.contains(family))
+        .filter_map(|&(family, most)| {
+            let t = theirs.iter().find(|t| t.family == family)?;
+            let time = t.stale_time.min(most);
+            (time > 0).then_some((family, t.forwarding, time))
+        })
+        .collect()
 }
 
 #[cfg(test)]

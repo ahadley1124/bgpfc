@@ -18,6 +18,7 @@ pub(super) fn secs(n: u64) -> Duration {
 fn gr(mut info: PeerInfo, families: &[(AddressFamily, bool)]) -> PeerInfo {
     info.restart = Some(Restart {
         peer: Some(PeerRestart {
+            long_lived: Vec::new(),
             restarting: false,
             families: families.to_vec(),
         }),
@@ -34,6 +35,7 @@ pub(super) fn gr_peer(addr: &str, remote_as: u32, router_id: u32) -> PeerInfo {
 
 pub(super) fn retention(notification: bool) -> Retention {
     Retention {
+        long_lived: Vec::new(),
         families: vec![V4, V6],
         restart_time: RESTART,
         notification,

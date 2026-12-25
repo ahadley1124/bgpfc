@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use bgpfc_config::ast::{self, LimitAction, LimitOn, MaximumPrefix, Neighbor};
 use bgpfc_fsm::{Config, Damping, SendHoldTime};
 use bgpfc_rib::nexthop::IgpCost;
-use bgpfc_rib::{Aggregation, LocalAs, Network, Origination, SessionOptions};
+use bgpfc_rib::{Aggregation, LocalAs, LongLived, Network, Origination, SessionOptions};
 use bgpfc_rib::{Counted, Output, Over, PathLimit, Policies, PrefixLimit, Reflector, Rib};
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, NextHopEncoding};
 use bgpfc_wire::types::{Afi, Asn};
@@ -90,6 +90,8 @@ pub(crate) fn peer_config(
     fsm.graceful_restart = n.graceful_restart.map(|gr| bgpfc_fsm::GracefulRestart {
         restart_time: gr.restart_time,
     });
+    // RFC 9494 §3.1.
+    fsm.long_lived.clone_from(&n.long_lived);
     // RFC 4271 §10: jitter from something that differs per process.
     fsm.jitter_seed = jitter_seed(&n.addr);
     let ttls = ttls(local_as, n);
@@ -116,6 +118,11 @@ pub(crate) fn peer_config(
                 // to that.
                 any_first_as: n.first_as == ast::FirstAs::Any,
                 aigp: n.aigp.unwrap_or(!external),
+                long_lived: LongLived {
+                    ours: !n.long_lived.is_empty(),
+                    // The session tells.
+                    theirs: false,
+                },
                 // The RIB finds it out.
                 link_local: None,
                 on_link_next_hops: n.next_hop_check == ast::NextHopCheck::On

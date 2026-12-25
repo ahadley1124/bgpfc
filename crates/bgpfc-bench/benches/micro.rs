@@ -288,6 +288,7 @@ fn decision(filter: Option<&str>, update: &DecodedUpdate) {
     for n in [1u8, 2, 4, 8, 16] {
         let neighbors: Vec<Neighbor> = (1..=n)
             .map(|i| Neighbor {
+                long_lived: bgpfc_rib::LongLived::default(),
                 prepended: None,
                 addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)),
                 kind: PeerKind::External,

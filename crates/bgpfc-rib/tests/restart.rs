@@ -27,6 +27,7 @@ const LOCAL_AS: Asn = Asn(65_000);
 const V4: AddressFamily = AddressFamily::IPV4_UNICAST;
 const RESTART: Duration = Duration::from_secs(120);
 const STALE: Duration = Duration::from_secs(360);
+const LONG: Duration = Duration::from_mins(150);
 
 fn addr(last: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(10, 0, 0, last))
@@ -62,18 +63,23 @@ fn info(last: u8, restart: Option<Restart>) -> PeerInfo {
 }
 
 /// Graceful Restart on, against a peer that lists IPv4 unicast with the
-/// Forwarding State bit `forwarding`.
-fn gr(last: u8, forwarding: bool) -> PeerInfo {
-    info(
+/// Forwarding State bit `forwarding`, and, `long`, both have Long-Lived
+/// Graceful Restart (RFC 9494).
+fn gr(last: u8, forwarding: bool, long: bool) -> PeerInfo {
+    let mut info = info(
         last,
         Some(Restart {
             peer: Some(PeerRestart {
+                long_lived: long.then_some((V4, forwarding)).into_iter().collect(),
                 restarting: false,
                 families: vec![(V4, forwarding)],
             }),
             stale_time: STALE,
         }),
-    )
+    );
+    info.options.long_lived.ours = long;
+    info.options.long_lived.theirs = long;
+    info
 }
 
 /// An UPDATE from peer `last` announcing `prefixes`, each of its own AS path
@@ -205,6 +211,14 @@ enum Ending {
     StaleTimer,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Away {
+    /// Less than the Restart Time.
+    Briefly,
+    /// More, and its routes are long-lived ones by then (RFC 9494 §4.2).
+    Long,
+}
+
 #[derive(Clone, Debug)]
 struct Scenario {
     /// A's routes before: prefix → extra AS path hops.
@@ -223,6 +237,8 @@ struct Scenario {
     ending: Ending,
     /// A's session ended twice before it came back for good.
     flapped: bool,
+    /// How long it was away.
+    away: Away,
 }
 
 fn routes() -> impl Strategy<Value = BTreeMap<u8, u8>> {
@@ -238,7 +254,10 @@ fn scenario() -> impl Strategy<Value = Scenario> {
         any::<bool>(),
         any::<bool>(),
         prop_oneof![Just(Ending::EndOfRib), Just(Ending::StaleTimer)],
-        any::<bool>(),
+        (
+            any::<bool>(),
+            prop_oneof![Just(Away::Briefly), Just(Away::Long)],
+        ),
     )
         .prop_map(
             |(
@@ -249,7 +268,7 @@ fn scenario() -> impl Strategy<Value = Scenario> {
                 notification,
                 forwarding,
                 ending,
-                flapped,
+                (flapped, away),
             )| Scenario {
                 before,
                 other,
@@ -259,6 +278,7 @@ fn scenario() -> impl Strategy<Value = Scenario> {
                 forwarding,
                 ending,
                 flapped,
+                away,
             },
         )
 }
@@ -270,13 +290,14 @@ fn run(
     s: &Scenario,
     graceful: bool,
 ) -> (Table, BTreeMap<Prefix, IpAddr>, BTreeMap<Prefix, Vec<u32>>) {
+    let long = s.away == Away::Long;
     let t0 = Instant::now();
     let mut rib = Rib::new(LOCAL_AS);
     let mut watch = Watch::default();
     // B observes; C competes.
     rib.peer_up(info(2, None), t0, &mut watch);
     rib.peer_up(info(3, None), t0, &mut watch);
-    rib.peer_up(gr(1, true), t0, &mut watch);
+    rib.peer_up(gr(1, true, long), t0, &mut watch);
     for u in announce(3, &s.other) {
         rib.update(addr(3), &u, t0, &mut watch);
     }
@@ -284,8 +305,13 @@ fn run(
         rib.update(addr(1), &u, t0, &mut watch);
     }
     let retention = Retention {
+        long_lived: long.then_some((V4, LONG)).into_iter().collect(),
         families: vec![V4],
-        restart_time: RESTART,
+        restart_time: if long {
+            Duration::from_secs(1)
+        } else {
+            RESTART
+        },
         notification: s.notification,
     };
     let down = |rib: &mut Rib, watch: &mut Watch, at: Instant| {
@@ -298,18 +324,18 @@ fn run(
     down(&mut rib, &mut watch, t0);
     if s.flapped {
         // It comes back and goes again before it sends anything.
-        rib.peer_up(gr(1, true), t0 + Duration::from_secs(5), &mut watch);
+        rib.peer_up(gr(1, true, long), t0 + Duration::from_secs(5), &mut watch);
         down(&mut rib, &mut watch, t0 + Duration::from_secs(6));
     }
     let t1 = t0 + Duration::from_secs(10);
     rib.update(addr(3), &withdraw(&s.withdrawn_while_down), t1, &mut watch);
-    rib.peer_up(gr(1, s.forwarding), t1, &mut watch);
+    rib.peer_up(gr(1, s.forwarding, long), t1, &mut watch);
     for u in announce(1, &s.after) {
         rib.update(addr(1), &u, t1, &mut watch);
     }
     match s.ending {
         Ending::EndOfRib => rib.end_of_rib(addr(1), V4, t1, &mut watch),
-        Ending::StaleTimer => rib.flush(t1 + STALE, &mut watch),
+        Ending::StaleTimer => rib.flush(t1 + if long { LONG } else { STALE }, &mut watch),
     }
     // Whatever ended them, nothing is stale any more and no timer is left.
     assert_eq!(rib.stale_peers(t1 + STALE).len(), 0);
@@ -346,7 +372,7 @@ proptest! {
             rib.update(addr(3), &u, t0, &mut Watch::default());
         }
         let mut watch = Watch::default();
-        rib.peer_up(gr(1, true), t0, &mut watch);
+        rib.peer_up(gr(1, true, false), t0, &mut watch);
         prop_assert_eq!(watch.markers, 1);
         let mut watch = Watch::default();
         rib.peer_up(info(2, None), t0, &mut watch);

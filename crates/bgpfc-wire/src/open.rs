@@ -379,10 +379,7 @@ mod tests {
         assert_eq!(m.asn(), Asn(65_001));
         assert!(m.has(&Capability::Role(Role::Provider)));
         assert!(m.has(&Capability::EnhancedRouteRefresh));
-        assert!(m.has(&Capability::Unknown {
-            code: 71,
-            value: vec![]
-        }));
+        assert!(m.has(&Capability::LongLived(Vec::new())));
         assert_eq!(m.capabilities.len(), 7);
         assert_eq!(m.encode().unwrap(), wire);
     }

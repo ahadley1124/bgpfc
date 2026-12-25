@@ -32,6 +32,8 @@ pub enum Capability {
     /// `<AFI, SAFI>`, whether its forwarding state was preserved (RFC 4724
     /// §3), with the Graceful Notification bit (RFC 8538 §2).
     GracefulRestart(GracefulRestart),
+    /// Long-Lived Graceful Restart (RFC 9494 §3.1).
+    LongLived(Vec<LongLivedFamily>),
     /// Four-octet AS number support, carrying the speaker's ASN (RFC 6793 §3).
     FourOctetAs(Asn),
     /// ADD-PATH: per `<AFI, SAFI>`, whether the speaker can receive and/or
@@ -63,6 +65,7 @@ impl Capability {
             Capability::ExtendedMessage => 6,
             Capability::Role(_) => 9,
             Capability::GracefulRestart(_) => 64,
+            Capability::LongLived(_) => 71,
             Capability::FourOctetAs(_) => 65,
             Capability::AddPath(_) => 69,
             Capability::EnhancedRouteRefresh => 70,
@@ -113,6 +116,7 @@ impl Capability {
                 out.put_u8(role.to_u8());
             }
             Capability::GracefulRestart(gr) => gr.encode(out)?,
+            Capability::LongLived(families) => LongLivedFamily::encode(families, out)?,
             Capability::FourOctetAs(asn) => {
                 out.put_u8(4);
                 out.put_u32(asn.0);
@@ -193,6 +197,10 @@ impl Capability {
             // 4: "0 to 63" of them).
             64 if GracefulRestart::is_whole(usize::from(len)) => {
                 Capability::GracefulRestart(GracefulRestart::decode(&mut v)?)
+            }
+            // RFC 9494 §3.1: "zero or more tuples" of seven octets.
+            71 if usize::from(len).is_multiple_of(LongLivedFamily::WIRE_LEN) => {
+                Capability::LongLived(LongLivedFamily::decode(&mut v)?)
             }
             // RFC 6793 §3: length 4, the speaker's ASN.
             65 if len == 4 => Capability::FourOctetAs(Asn(v.u32().map_err(|_| malformed())?)),
@@ -482,6 +490,79 @@ impl GracefulRestart {
     }
 }
 
+/// One `<AFI, SAFI, Flags, LLST>` tuple of the Long-Lived Graceful Restart
+/// capability (RFC 9494 §3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LongLivedFamily {
+    /// The `<AFI, SAFI>` the tuple is about.
+    pub family: AddressFamily,
+    /// The F bit: the state of the family's routes has been preserved.
+    pub forwarding: bool,
+    /// The Long-Lived Stale Time, in seconds: how long the routes may be kept
+    /// after the Restart Time. 24 bits.
+    pub stale_time: u32,
+}
+
+impl LongLivedFamily {
+    /// Octets per tuple on the wire.
+    const WIRE_LEN: usize = 7;
+    /// The highest Long-Lived Stale Time there is.
+    pub const MAX_STALE_TIME: u32 = 0x00ff_ffff;
+    const FORWARDING: u8 = 0x80;
+
+    /// Append the length and the tuples.
+    fn encode(families: &[LongLivedFamily], out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let len = families.len() * LongLivedFamily::WIRE_LEN;
+        out.put_u8(u8::try_from(len).map_err(|_| EncodeError::TooLong {
+            what: "long-lived graceful restart capability",
+            len,
+            max: usize::from(u8::MAX),
+        })?);
+        for t in families {
+            out.put_u16(t.family.afi.to_u16());
+            out.put_u8(t.family.safi.to_u8());
+            let flags = if t.forwarding {
+                LongLivedFamily::FORWARDING
+            } else {
+                0
+            };
+            let time = t.stale_time.min(LongLivedFamily::MAX_STALE_TIME);
+            // The flags octet, then 24 bits.
+            out.put_u32(u32::from(flags) << 24 | time);
+        }
+        Ok(())
+    }
+
+    /// The tuples of a value of whole ones. The reserved bits are "ignored by
+    /// the receiver".
+    fn decode(v: &mut Reader<'_>) -> Result<Vec<LongLivedFamily>, DecodeError> {
+        let mut families = Vec::with_capacity(v.remaining() / LongLivedFamily::WIRE_LEN);
+        while !v.is_empty() {
+            let afi = Afi::from_u16(v.u16().map_err(|_| malformed())?);
+            let safi = Safi::from_u8(v.u8().map_err(|_| malformed())?);
+            let rest = v.u32().map_err(|_| malformed())?;
+            families.push(LongLivedFamily {
+                family: AddressFamily { afi, safi },
+                forwarding: rest >> 24 & u32::from(LongLivedFamily::FORWARDING) != 0,
+                stale_time: rest & LongLivedFamily::MAX_STALE_TIME,
+            });
+        }
+        Ok(families)
+    }
+}
+
+/// The Long-Lived Graceful Restart capability `caps` carry. RFC 9494 §4.5:
+/// without a Graceful Restart capability beside it "the LLGR Capability MUST be
+/// ignored". The last instance counts, as for that one.
+#[must_use]
+pub fn long_lived(caps: &[Capability]) -> Option<&[LongLivedFamily]> {
+    graceful_restart(caps)?;
+    caps.iter().rev().find_map(|c| match c {
+        Capability::LongLived(families) => Some(&families[..]),
+        _ => None,
+    })
+}
+
 /// The Graceful Restart capability `caps` carry: "If more than one
 /// instance of the Graceful Restart Capability is carried in the
 /// capability advertisement, the receiver of the advertisement MUST ignore
@@ -544,6 +625,47 @@ fn malformed() -> DecodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn one(bytes: &[u8]) -> Vec<Capability> {
+        vec![Capability::decode(&mut Reader::new(bytes)).unwrap()]
+    }
+
+    /// RFC 9494 §3.1: a day for IPv4 unicast with the F bit, 24 bits of ones
+    /// for IPv6 without; and ignored where it stands alone (§4.5).
+    #[test]
+    fn long_lived_graceful_restart() {
+        let bytes = [
+            71, 14, 0, 1, 1, 0x80, 0x01, 0x51, 0x80, 0, 2, 1, 0, 0xff, 0xff, 0xff,
+        ];
+        let families = vec![
+            LongLivedFamily {
+                family: AddressFamily::IPV4_UNICAST,
+                forwarding: true,
+                stale_time: 86_400,
+            },
+            LongLivedFamily {
+                family: AddressFamily::IPV6_UNICAST,
+                forwarding: false,
+                stale_time: LongLivedFamily::MAX_STALE_TIME,
+            },
+        ];
+        let caps = one(&bytes);
+        assert_eq!(caps, [Capability::LongLived(families.clone())]);
+        let mut out = Vec::new();
+        caps[0].encode(&mut out).unwrap();
+        assert_eq!(out, bytes);
+        assert_eq!(long_lived(&caps), None);
+        let graceful = one(&[64, 2, 0, 0]);
+        assert_eq!(
+            long_lived(&[&caps[..], &graceful].concat()),
+            Some(&families[..])
+        );
+        // None at all is allowed; half a tuple is no capability we know.
+        let empty = one(&[71, 0]);
+        assert_eq!(empty, [Capability::LongLived(Vec::new())]);
+        let odd = one(&[71, 3, 0, 1, 1]);
+        assert!(!matches!(odd[0], Capability::LongLived(_)));
+    }
 
     fn round_trip(cap: &Capability, wire: &[u8]) {
         let mut out = Vec::new();

@@ -154,6 +154,7 @@ Config {
             add_path_receive: [],
             add_path_send: [],
             graceful_restart: None,
+            long_lived: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -221,6 +222,7 @@ Config {
                     stale_time: 360s,
                 },
             ),
+            long_lived: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -288,6 +290,7 @@ Config {
                     stale_time: 65535s,
                 },
             ),
+            long_lived: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -348,6 +351,7 @@ Config {
             add_path_receive: [],
             add_path_send: [],
             graceful_restart: None,
+            long_lived: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -415,6 +419,234 @@ Config {
                     stale_time: 1s,
                 },
             ),
+            long_lived: [],
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+            local_as: None,
+            next_hop_check: On,
+            first_as: Enforced,
+            aigp: None,
+        },
+        Neighbor {
+            pos: Pos {
+                line: 25,
+                col: 1,
+            },
+            addr: 192.0.2.7,
+            range: None,
+            remote_as: Asn(
+                65001,
+            ),
+            description: None,
+            port: 179,
+            hold_time: HoldTime(
+                90,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Default,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "A",
+            export: "A",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: None,
+            extended_next_hop: [],
+            restart_limit: Some(
+                10,
+            ),
+            maximum_prefix: [],
+            multihop: None,
+            ttl_security: None,
+            local_address: None,
+            authentication: None,
+            bfd: None,
+            add_path_receive: [],
+            add_path_send: [],
+            graceful_restart: Some(
+                GracefulRestart {
+                    restart_time: RestartTime(
+                        120,
+                    ),
+                    stale_time: 360s,
+                },
+            ),
+            long_lived: [
+                (
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    86400,
+                ),
+                (
+                    AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                    60,
+                ),
+            ],
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+            local_as: None,
+            next_hop_check: On,
+            first_as: Enforced,
+            aigp: None,
+        },
+        Neighbor {
+            pos: Pos {
+                line: 26,
+                col: 1,
+            },
+            addr: 192.0.2.8,
+            range: None,
+            remote_as: Asn(
+                65001,
+            ),
+            description: None,
+            port: 179,
+            hold_time: HoldTime(
+                90,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Default,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "A",
+            export: "A",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: None,
+            extended_next_hop: [],
+            restart_limit: Some(
+                10,
+            ),
+            maximum_prefix: [],
+            multihop: None,
+            ttl_security: None,
+            local_address: None,
+            authentication: None,
+            bfd: None,
+            add_path_receive: [],
+            add_path_send: [],
+            graceful_restart: Some(
+                GracefulRestart {
+                    restart_time: RestartTime(
+                        120,
+                    ),
+                    stale_time: 360s,
+                },
+            ),
+            long_lived: [
+                (
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    0,
+                ),
+                (
+                    AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                    60,
+                ),
+            ],
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+            local_as: None,
+            next_hop_check: On,
+            first_as: Enforced,
+            aigp: None,
+        },
+        Neighbor {
+            pos: Pos {
+                line: 30,
+                col: 1,
+            },
+            addr: 192.0.2.9,
+            range: None,
+            remote_as: Asn(
+                65001,
+            ),
+            description: None,
+            port: 179,
+            hold_time: HoldTime(
+                90,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Default,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "A",
+            export: "A",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: None,
+            extended_next_hop: [],
+            restart_limit: Some(
+                10,
+            ),
+            maximum_prefix: [],
+            multihop: None,
+            ttl_security: None,
+            local_address: None,
+            authentication: None,
+            bfd: None,
+            add_path_receive: [],
+            add_path_send: [],
+            graceful_restart: None,
+            long_lived: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -500,6 +732,48 @@ Config {
                 col: 1,
             },
             message: "neighbor 192.0.2.6: export policy `A` announces every route there is (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 25,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.7: import policy `A` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 25,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.7: export policy `A` announces every route there is (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 26,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.8: import policy `A` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 26,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.8: export policy `A` announces every route there is (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 30,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.9: import policy `A` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 30,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.9: export policy `A` announces every route there is (docs/hardening.md)",
         },
     ],
 }

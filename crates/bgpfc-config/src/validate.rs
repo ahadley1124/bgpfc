@@ -376,6 +376,35 @@ fn local_as(n: &Neighbor, global: Asn, err: &mut impl FnMut(Pos, String)) {
     }
 }
 
+/// Statements about a family that the neighbor does not have.
+fn family_statements(n: &Neighbor, err: &mut impl FnMut(Pos, String)) {
+    for (family, _) in &n.long_lived {
+        if !n.families.contains(family) {
+            err(
+                n.pos,
+                format!(
+                    "{}: long-lived-graceful-restart for {family}, which is not in its families",
+                    n.label()
+                ),
+            );
+        }
+    }
+    // RFC 4760 §8: a family not configured is never negotiated, so a
+    // limit on it could never apply; say so rather than ignore it.
+    for MaximumPrefix { on, family, .. } in &n.maximum_prefix {
+        if !n.families.contains(family) {
+            err(
+                n.pos,
+                format!(
+                    "{}: {} for {family}, which is not in its families",
+                    n.label(),
+                    on.keyword()
+                ),
+            );
+        }
+    }
+}
+
 /// The checks of one neighbor's own statements against each other.
 fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
     if n.range.is_none()
@@ -450,20 +479,7 @@ fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
             );
         }
     }
-    // RFC 4760 §8: a family not configured is never negotiated, so a
-    // limit on it could never apply; say so rather than ignore it.
-    for MaximumPrefix { on, family, .. } in &n.maximum_prefix {
-        if !n.families.contains(family) {
-            err(
-                n.pos,
-                format!(
-                    "{}: {} for {family}, which is not in its families",
-                    n.label(),
-                    on.keyword()
-                ),
-            );
-        }
-    }
+    family_statements(n, err);
     external_only(n, local_as, err);
     internal_only(n, local_as, err);
     self::local_as(n, local_as, err);

@@ -11,33 +11,35 @@
 //! specified." Each step keeps, of the routes still under consideration,
 //! those it prefers:
 //!
-//! 1. [`Step::Originated`]: a route of our own over any learned one.
-//! 2. [`Step::Validation`], under `enforcement prefer-valid` only: the
+//! 1. [`Step::LongLivedStale`]: RFC 9494 §4.4, any other route over one that
+//!    is kept, by us or by the neighbor, long after its session ended.
+//! 2. [`Step::Originated`]: a route of our own over any learned one.
+//! 3. [`Step::Validation`], under `enforcement prefer-valid` only: the
 //!    validation state the route is used with, Valid over `NotFound` (and
 //!    `disabled`) over Invalid.
-//! 3. [`Step::PathVerification`], under `aspa deprefer-invalid` only: the
+//! 4. [`Step::PathVerification`], under `aspa deprefer-invalid` only: the
 //!    ASPA verdict, any other over Invalid.
-//! 4. [`Step::DegreeOfPreference`]: the highest degree of preference
+//! 5. [`Step::DegreeOfPreference`]: the highest degree of preference
 //!    (§9.1.1, §9.1.2), `LOCAL_PREF` or 100. Phase 2 breaks ties among
 //!    the routes that share it, so it comes first.
-//! 5. [`Step::AccumulatedMetric`]: RFC 7311 §4.1, the routes with an
+//! 6. [`Step::AccumulatedMetric`]: RFC 7311 §4.1, the routes with an
 //!    accumulated IGP metric, and the lowest of it with the cost to the next
 //!    hop added.
-//! 6. [`Step::AsPathLength`]: §9.1.2.2 a), the shortest `AS_PATH`.
-//! 7. [`Step::Origin`]: §9.1.2.2 b), the lowest ORIGIN.
-//! 8. [`Step::Med`]: §9.1.2.2 c), the lowest `MULTI_EXIT_DISC` of each
+//! 7. [`Step::AsPathLength`]: §9.1.2.2 a), the shortest `AS_PATH`.
+//! 8. [`Step::Origin`]: §9.1.2.2 b), the lowest ORIGIN.
+//! 9. [`Step::Med`]: §9.1.2.2 c), the lowest `MULTI_EXIT_DISC` of each
 //!    neighboring AS, among the routes still under consideration only: a
 //!    route an earlier step removed no longer counts, however low its MED.
-//! 9. [`Step::External`]: §9.1.2.2 d), routes received via EBGP over those
-//!    received via IBGP.
-//! 10. [`Step::InteriorCost`]: §9.1.2.2 e), the lowest interior cost to
+//! 10. [`Step::External`]: §9.1.2.2 d), routes received via EBGP over those
+//!     received via IBGP.
+//! 11. [`Step::InteriorCost`]: §9.1.2.2 e), the lowest interior cost to
 //!     `NEXT_HOP`, where the operator says what that is
 //!     ([`IgpCost`](crate::nexthop::IgpCost)); else every cost is 0.
-//! 11. [`Step::RouterId`]: §9.1.2.2 f), the lowest BGP Identifier, that of
+//! 12. [`Step::RouterId`]: §9.1.2.2 f), the lowest BGP Identifier, that of
 //!     the route's originator where a route reflector says who that is (RFC
 //!     4456 §9).
-//! 12. [`Step::ClusterList`]: RFC 4456 §9, the shortest `CLUSTER_LIST`.
-//! 13. [`Step::PeerAddress`]: §9.1.2.2 g), the lowest peer address.
+//! 13. [`Step::ClusterList`]: RFC 4456 §9, the shortest `CLUSTER_LIST`.
+//! 14. [`Step::PeerAddress`]: §9.1.2.2 g), the lowest peer address.
 //!
 //! Steps 4 to 12 are the RFCs' own, in their order, applied as written, so
 //! that bgpfcd chooses as every BGP speaker of the AS that follows the
@@ -84,7 +86,7 @@ use bgpfc_wire::update::PeerKind;
 
 use crate::attrs::PathAttrs;
 use crate::local::LocalSource;
-use crate::peer::PeerInfo;
+use crate::peer::{LongLived, PeerInfo};
 
 /// What Phase 2 compares about the peer a route was learned from. It is
 /// fixed for the life of a session, so the RIB keeps one per peer rather
@@ -101,6 +103,8 @@ pub struct Neighbor {
     pub remote_as: Asn,
     /// Our own AS that import puts in front of its paths (RFC 7705 §3.3).
     pub prepended: Option<Asn>,
+    /// Who takes long-lived stale routes on the session.
+    pub long_lived: LongLived,
 }
 
 impl Neighbor {
@@ -113,6 +117,7 @@ impl Neighbor {
             router_id: info.router_id.to_u32(),
             remote_as: info.remote_as,
             prepended: info.prepended_inbound(),
+            long_lived: info.options.long_lived,
         }
     }
 }
@@ -219,6 +224,10 @@ pub fn path_length(attrs: &PathAttrs) -> usize {
 /// §9.1.2.2: "selects routes to be removed from consideration").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
+    /// RFC 9494 §4.4: a route with the `LLGR_STALE` community, over a session
+    /// for which we advertised the capability, "MUST be treated as less
+    /// preferred than any other route that is not also least preferred".
+    LongLivedStale,
     /// The routes of our own ([`crate::local`]) over any learned one. RFC
     /// 4271 §9.4: "A BGP speaker that originates BGP routes assigns the
     /// degree of preference (e.g., according to local configuration) to these
@@ -294,7 +303,8 @@ pub enum Step {
 /// The steps of route selection, in the order they apply. RFC 4271
 /// §9.1.2.2: "The criteria MUST be applied in the order specified."
 /// RFC 4456 §9 puts [`Step::ClusterList`] between two of them.
-pub const ORDER: [Step; 14] = [
+pub const ORDER: [Step; 15] = [
+    Step::LongLivedStale,
     Step::Originated,
     Step::Validation,
     Step::PathVerification,
@@ -313,7 +323,7 @@ pub const ORDER: [Step; 14] = [
 
 /// How many of [`ORDER`] are preferences, through the interior cost; the
 /// others break ties.
-const PREFERENCES: usize = 10;
+const PREFERENCES: usize = 11;
 
 impl Step {
     /// Whether this step takes part in route selection under
@@ -358,6 +368,7 @@ impl Step {
     /// MED, which does not order routes of different neighboring ASes.
     fn by_key<'a, W: WithKey<'a>>(self, with: W) -> Option<W::Out> {
         Some(match self {
+            Step::LongLivedStale => with.key(|c| !c.from.long_lived.stale(c.attrs)),
             Step::Originated => with.key(|c| LocalSource::of(c.from.addr).is_some()),
             Step::Validation => with.key(|c| Enforcement::rank(c.rov)),
             Step::PathVerification => with.key(|c| c.aspa != AspaState::Invalid),

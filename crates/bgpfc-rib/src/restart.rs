@@ -14,7 +14,9 @@
 //! family, and at the peer's End-of-RIB, and bounds the wait for it with a
 //! timer); RFC 8538 §4.1 (routes still stale from an earlier session are
 //! deleted only when the Graceful Notification bit was not exchanged, and
-//! the stale timer is mandatory).
+//! the stale timer is mandatory); RFC 9494 §4.2 (routes that outlive the
+//! Restart Time as long-lived ones, with the `LLGR_STALE` community, for the
+//! Long-Lived Stale Time of their family).
 //!
 //! A stale route is an ordinary route with a flag: the decision process,
 //! the FIB and the other peers treat it like any other, as RFC 4724 §4.2
@@ -23,14 +25,18 @@
 //! routes keep a valid owner, while its session is down.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bgpfc_wire::community::Community;
 use bgpfc_wire::types::AddressFamily;
 
+use crate::attrs::PathAttrs;
 use crate::multipath::Discard;
 use crate::nexthop::NextHops;
-use crate::store::{PeerId, Table};
+use crate::store::{PeerId, Route, Table};
 use crate::{
     Decide, Destination, Output, PeerState, Rib, Scratch, Sink, drop_routes, merge_all, shrink_heap,
 };
@@ -45,6 +51,9 @@ pub struct Retention {
     /// The Restart Time the peer advertised: the time its session has to
     /// come back in, else the stale routes are deleted.
     pub restart_time: Duration,
+    /// The families whose routes may be kept beyond it, and for how long
+    /// (RFC 9494 §4.2).
+    pub long_lived: Vec<(AddressFamily, Duration)>,
     /// The Graceful Notification bit was exchanged: routes still stale from
     /// an earlier session stay so (RFC 8538 §4.1); otherwise they are
     /// deleted, "to deal with possible consecutive restarts" (RFC 4724
@@ -73,6 +82,9 @@ pub struct PeerRestart {
     pub restarting: bool,
     /// The families it lists, each with its Forwarding State bit.
     pub families: Vec<(AddressFamily, bool)>,
+    /// The families of its Long-Lived Graceful Restart capability that ours
+    /// has too, each with its F bit (RFC 9494 §3.1).
+    pub long_lived: Vec<(AddressFamily, bool)>,
 }
 
 impl PeerRestart {
@@ -104,6 +116,11 @@ pub enum StaleEnd {
     /// The peer ended a route refresh with its `EoRR`: the routes it did not
     /// send again in it go (RFC 7313 §4).
     EndOfRefresh,
+    /// A family's Long-Lived Stale Time ran out (RFC 9494 §4.2).
+    LongLivedTimer,
+    /// The route has the `NO_LLGR` community, and the Restart Time ran out
+    /// (RFC 9494 §4.2).
+    NotLongLived,
     /// The time allowed for the `EoRR` of a route refresh ran out (RFC 7313
     /// §4: "MAY remove any routes from the peer that are still marked as
     /// stale for that `<AFI, SAFI>` without waiting for an `EoRR` message").
@@ -118,6 +135,8 @@ impl std::fmt::Display for StaleEnd {
             StaleEnd::StaleTimer => "stale timer",
             StaleEnd::NoForwardingState => "no forwarding state",
             StaleEnd::Superseded => "session ended again",
+            StaleEnd::LongLivedTimer => "long-lived stale timer",
+            StaleEnd::NotLongLived => "no-llgr community",
             StaleEnd::EndOfRefresh => "end-of-refresh",
             StaleEnd::RefreshTimer => "refresh timer",
         })
@@ -148,6 +167,9 @@ pub struct StalePeer {
     pub restart_in: Option<Duration>,
     /// Time left before the stale routes go (RFC 8538 §4.1).
     pub stale_in: Option<Duration>,
+    /// The families whose routes are long-lived stale ones, with the time left
+    /// before they go (RFC 9494 §4.2).
+    pub long_lived: Vec<(AddressFamily, Duration)>,
 }
 
 /// A peer's stale routes and what ends them (kept in its `PeerState`).
@@ -161,9 +183,27 @@ pub(crate) struct Stale {
     /// ends and comes back does not start it again (RFC 8538 §9: repeated
     /// resets must not keep stale routes for ever).
     expires: Option<Instant>,
+    /// The families whose routes may be kept beyond `back_by`.
+    long: Vec<Long>,
+}
+
+/// How a family's routes outlive the Restart Time (RFC 9494 §4.2).
+#[derive(Clone, Copy, Debug)]
+struct Long {
+    family: AddressFamily,
+    /// The Long-Lived Stale Time.
+    time: Duration,
+    /// When it is over, once it has begun: neither stopped nor changed until
+    /// the End-of-RIB of the family.
+    until: Option<Instant>,
 }
 
 impl Stale {
+    /// When the long-lived routes of `family` go, if it has begun to have any.
+    fn long_until(&self, family: AddressFamily) -> Option<Instant> {
+        self.long.iter().find(|l| l.family == family)?.until
+    }
+
     /// Whether the End-of-RIB of `family` is still awaited for its stale
     /// routes.
     pub(crate) fn awaits(&self, family: AddressFamily) -> bool {
@@ -191,6 +231,8 @@ enum What {
     Restart(PeerId),
     /// The stale routes of the peer go.
     Stale(PeerId),
+    /// The long-lived stale routes of the peer's family go.
+    LongLived(PeerId, AddressFamily),
     /// Route selection for the family stops being deferred.
     Deferral(AddressFamily),
     /// The stale routes a peer's route refresh of the family left go
@@ -207,6 +249,15 @@ impl crate::peer::PeerInfo {
             .as_ref()
             .and_then(|r| r.peer.as_ref())
             .is_some_and(|p| p.forwarding(family))
+            && self.receives(family)
+    }
+
+    /// As [`keeps_stale`](Self::keeps_stale) for the routes of a family that
+    /// are long-lived ones by now: the F bit of that capability counts (RFC
+    /// 9494 §4.2).
+    fn keeps_long_lived(&self, family: AddressFamily) -> bool {
+        (self.restart.as_ref().and_then(|r| r.peer.as_ref()))
+            .is_some_and(|p| p.long_lived.contains(&(family, true)))
             && self.receives(family)
     }
 }
@@ -237,7 +288,7 @@ impl crate::Sessions {
     /// Drop every wake-up for peer `id`, whose slot is free.
     pub(crate) fn cancel_peer_timers(&mut self, id: PeerId) {
         self.cancel_timers(
-            |w| matches!(w, What::Restart(i) | What::Stale(i) | What::Refresh(i, _) if i == id),
+            |w| matches!(w, What::Restart(i) | What::Stale(i) | What::LongLived(i, _) | What::Refresh(i, _) if i == id),
         );
     }
 
@@ -317,14 +368,30 @@ impl Rib {
             // exchanged, RFC 8538 §4.1 keeps them: the marking below
             // leaves them stale.
             for family in stale.pending.clone() {
+                // RFC 9494 §4.2: "in the case of consecutive restarts, the
+                // previously marked stale routes MUST NOT be deleted before
+                // the timer for the Long-Lived Stale Time expires."
+                if stale.long_until(family).is_some() {
+                    continue;
+                }
                 self.drop_stale_family(id, family, StaleEnd::Superseded, now, out);
             }
         }
         let mut scratch = std::mem::take(&mut self.scratch);
         let mut kept = 0;
         let mut pending = Vec::new();
+        let long: Vec<Long> = (retention.long_lived.iter())
+            .map(|&(family, time)| Long {
+                family,
+                time,
+                until: earlier.as_ref().and_then(|s| s.long_until(family)),
+            })
+            .chain((earlier.iter().flat_map(|s| &s.long)).copied().filter(|l| {
+                l.until.is_some() && !retention.long_lived.iter().any(|(f, _)| *f == l.family)
+            }))
+            .collect();
         for (family, table) in self.tables.iter_mut() {
-            if retention.families.contains(&family) {
+            if retention.families.contains(&family) || long.iter().any(|l| l.family == family) {
                 let mut routes = 0;
                 table.for_each_mut(|dest| routes += dest.set_stale(id, true));
                 if routes > 0 {
@@ -359,13 +426,136 @@ impl Rib {
             pending,
             back_by: Some(back_by),
             expires: earlier.and_then(|s| s.expires),
+            long,
         });
         self.s.peers[id.index()] = Some(state);
         self.s.restart_timers.push(Reverse(Timer {
             at: back_by,
             what: What::Restart(id),
         }));
+        // RFC 9494 §4.2: "the GR Restart Time shall be deemed zero for those
+        // AFIs/SAFIs that are not listed".
+        self.outlive(
+            id,
+            |f| retention.restart_time.is_zero() || !retention.families.contains(&f),
+            now,
+            out,
+        );
         kept
+    }
+
+    /// The Restart Time of the families of `id`, which is down, that `over`
+    /// names has ended: their stale routes become long-lived ones, where they
+    /// may (RFC 9494 §4.2).
+    fn outlive(
+        &mut self,
+        id: PeerId,
+        over: impl Fn(AddressFamily) -> bool,
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
+        let Some(stale) = &self.s.peer(id).stale else {
+            return;
+        };
+        let begins: Vec<Long> = (stale.long.iter().copied())
+            .filter(|l| stale.pending.contains(&l.family) && over(l.family))
+            .collect();
+        for l in begins {
+            self.begin_long_lived(id, l, now, out);
+        }
+    }
+
+    /// RFC 9494 §4.2, once the period begins: the routes with the `NO_LLGR`
+    /// community go, the others get `LLGR_STALE`, which makes them the least
+    /// preferred, and the timer runs, unless it does already.
+    fn begin_long_lived(&mut self, id: PeerId, l: Long, now: Instant, out: &mut impl Sink) {
+        let family = l.family;
+        self.drop_stale_where(id, family, StaleEnd::NotLongLived, unwilling, now, out);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let routes = self.mark_long_lived(id, family, &mut scratch);
+        merge_all(&mut scratch.dirty, &mut scratch.order);
+        out.put(Output::LongLived {
+            peer: self.s.peer(id).info.addr,
+            family,
+            routes,
+            time: l
+                .until
+                .map_or(l.time, |at| at.saturating_duration_since(now)),
+        });
+        self.finish(&mut scratch, now, out);
+        self.scratch = scratch;
+        if l.until.is_none() {
+            let until = now + l.time;
+            if let Some(stale) = &mut self.s.peer_mut(id).stale {
+                for known in stale.long.iter_mut().filter(|k| k.family == family) {
+                    known.until = Some(until);
+                }
+            }
+            self.s.restart_timers.push(Reverse(Timer {
+                at: until,
+                what: What::LongLived(id, family),
+            }));
+        }
+    }
+
+    /// Give the stale routes of `id` in `family` the `LLGR_STALE` community,
+    /// as they came and as they are used, and run route selection for their
+    /// destinations. How many there are.
+    fn mark_long_lived(
+        &mut self,
+        id: PeerId,
+        family: AddressFamily,
+        scratch: &mut Scratch,
+    ) -> usize {
+        let Some(table) = self.tables.get_mut(family) else {
+            return 0;
+        };
+        // Each set of attributes once, however many routes have it.
+        let mut marked: HashMap<*const PathAttrs, Arc<PathAttrs>> = HashMap::new();
+        for (_, dest) in table.after(None) {
+            for (r, _) in dest.iter().filter(|(r, _)| r.stale && r.peer == id) {
+                for a in std::iter::once(&r.attrs).chain(&r.received) {
+                    if !a.has_community(Community::LLGR_STALE) {
+                        marked.entry(Arc::as_ptr(a)).or_insert_with(|| {
+                            let mut a = (**a).clone();
+                            a.add_community(Community::LLGR_STALE);
+                            self.s.cx.interner.intern(a)
+                        });
+                    }
+                }
+            }
+        }
+        let (decide, nexthops) = self.s.split();
+        let mut routes = 0;
+        table.retain(|prefix, dest| {
+            if dest.position_stale(id).is_none() {
+                return true;
+            }
+            let old = dest.best().cloned();
+            for i in 0..dest.len() {
+                let r = dest.route_mut(i);
+                if !r.stale || r.peer != id {
+                    continue;
+                }
+                routes += 1;
+                for a in std::iter::once(&mut r.attrs).chain(&mut r.received) {
+                    if let Some(new) = marked.get(&Arc::as_ptr(a)) {
+                        scratch.released.push(std::mem::replace(a, Arc::clone(new)));
+                    }
+                }
+            }
+            decide.run(nexthops, dest);
+            scratch.dirty.push(crate::Dirty {
+                family,
+                prefix,
+                old,
+                new: dest.best().cloned(),
+                merged: false,
+            });
+            true
+        });
+        scratch.released.extend(marked.into_values());
+        routes
     }
 
     /// The peer sent its End-of-RIB marker for `family` (RFC 4724 §2): the
@@ -389,12 +579,14 @@ impl Rib {
         let pending = self.s.peer_mut(id).stale.as_mut().is_some_and(|stale| {
             let before = stale.pending.len();
             stale.pending.retain(|f| *f != family);
+            stale.long.retain(|l| l.family != family);
             stale.pending.len() != before
         });
         if pending {
             // RFC 4724 §4.2: "MUST immediately remove any routes from the
             // peer that are still marked as stale for that address family."
             self.drop_stale_family(id, family, StaleEnd::EndOfRib, now, out);
+            self.s.cancel_timers(|w| w == What::LongLived(id, family));
             let state = self.s.peer_mut(id);
             if state.stale.as_ref().is_some_and(|s| s.pending.is_empty()) {
                 // Nothing stale is left to wait for or to time out.
@@ -482,6 +674,10 @@ impl Rib {
                     pending,
                     restart_in: left(s.back_by),
                     stale_in: left(s.expires),
+                    long_lived: (s.long.iter())
+                        .filter(|l| s.pending.contains(&l.family))
+                        .filter_map(|l| Some((l.family, left(l.until)?)))
+                        .collect(),
                 })
             })
             .collect()
@@ -525,11 +721,15 @@ impl Rib {
         self.s.cancel_restart_timer(id);
         let info = &self.s.peer(id).info;
         let stale_time = info.restart.as_ref().map(|r| r.stale_time);
-        let (keep, gone): (Vec<_>, Vec<_>) = stale
-            .pending
-            .iter()
-            .copied()
-            .partition(|f| info.keeps_stale(*f));
+        let (keep, gone): (Vec<_>, Vec<_>) =
+            stale
+                .pending
+                .iter()
+                .copied()
+                .partition(|f| match stale.long_until(*f) {
+                    None => info.keeps_stale(*f),
+                    Some(_) => info.keeps_long_lived(*f),
+                });
         for family in gone {
             // RFC 4724 §4.2: "if the "Forwarding State" bit for a specific
             // address family is not set in the newly received Graceful
@@ -540,11 +740,27 @@ impl Rib {
             // MUST immediately remove all the stale routes from the peer
             // that it is retaining for that address family."
             self.drop_stale_family(id, family, StaleEnd::NoForwardingState, now, out);
+            self.s.cancel_timers(|w| w == What::LongLived(id, family));
         }
         let Some(stale_time) = stale_time.filter(|_| !keep.is_empty()) else {
             self.s.cancel_stale_timer(id);
             return;
         };
+        // The timers of the long-lived ones go on; those that were not may be
+        // so after the new session, with what that one says.
+        let long: Vec<Long> = (stale.long.iter().copied())
+            .filter(|l| l.until.is_some() && keep.contains(&l.family))
+            .collect();
+        if long.len() == keep.len() {
+            self.s.cancel_stale_timer(id);
+            self.s.peer_mut(id).stale = Some(Stale {
+                pending: keep,
+                back_by: None,
+                expires: None,
+                long,
+            });
+            return;
+        }
         // RFC 8538 §4.1: a timer bounds the wait for the End-of-RIB. Set
         // once for as long as routes stay stale (RFC 8538 §9).
         let started = stale.expires.is_none();
@@ -553,6 +769,7 @@ impl Rib {
             pending: keep,
             back_by: None,
             expires: Some(expires),
+            long,
         });
         if started {
             self.s.restart_timers.push(Reverse(Timer {
@@ -712,6 +929,9 @@ impl Rib {
                     self.restart_expired(id, timer.at, StaleEnd::RestartTimer, now, out);
                 }
                 What::Stale(id) => self.stale_expired(id, timer.at, now, out),
+                What::LongLived(id, family) => {
+                    self.long_lived_expired(id, family, timer.at, now, out);
+                }
                 What::Refresh(id, family) => self.refresh_expired(id, family, timer.at, now, out),
                 What::Deferral(family) => {
                     if self
@@ -739,19 +959,38 @@ impl Rib {
         now: Instant,
         out: &mut impl Sink,
     ) {
-        let Some(Some(state)) = self.s.peers.get(id.index()) else {
+        let Some(Some(peer)) = self.s.peers.get(id.index()) else {
             return;
         };
-        let due = state.leaving
-            && state
+        let due = peer.leaving
+            && peer
                 .stale
                 .as_ref()
                 .is_some_and(|s| s.back_by == Some(at) || s.expires == Some(at));
         if !due {
             return;
         }
-        let addr = state.info.addr;
-        let routes = state.adj_in_count.values().sum();
+        let addr = peer.info.addr;
+        // invariant: `due` found it.
+        let stale = peer.stale.as_ref().unwrap();
+        if !stale.long.is_empty() {
+            let pending = stale.pending.clone();
+            let ends: Vec<AddressFamily> = (pending.into_iter())
+                .filter(|f| !stale.long.iter().any(|l| l.family == *f))
+                .collect();
+            if let Some(stale) = &mut self.s.peer_mut(id).stale {
+                stale.back_by = None;
+                stale.expires = None;
+                stale.pending.retain(|f| !ends.contains(f));
+            }
+            for family in ends {
+                self.drop_stale_family(id, family, why, now, out);
+            }
+            self.outlive(id, |_| true, now, out);
+            self.gone_if_empty(id, now, out);
+            return;
+        }
+        let routes = peer.adj_in_count.values().sum();
         self.peer_down(addr, now, out);
         out.put(Output::StaleRemoved {
             peer: addr,
@@ -763,22 +1002,66 @@ impl Rib {
 
     /// The stale timer of a peer ran out (RFC 8538 §4.1).
     fn stale_expired(&mut self, id: PeerId, at: Instant, now: Instant, out: &mut impl Sink) {
-        let Some(Some(state)) = self.s.peers.get(id.index()) else {
+        let Some(Some(peer)) = self.s.peers.get(id.index()) else {
             return;
         };
-        let Some(kept) = state.stale.as_ref().filter(|s| s.expires == Some(at)) else {
+        let Some(kept) = peer.stale.as_ref().filter(|s| s.expires == Some(at)) else {
             return;
         };
-        if state.leaving {
+        if peer.leaving {
             // The session went down again with the timer running: the
             // peer's routes go with the rest.
             self.restart_expired(id, at, StaleEnd::StaleTimer, now, out);
             return;
         }
-        let pending = kept.pending.clone();
-        self.s.peer_mut(id).stale = None;
+        let (stay, pending): (Vec<_>, Vec<_>) =
+            (kept.pending.iter().copied()).partition(|f| kept.long_until(*f).is_some());
+        // invariant: `kept` is that of this peer.
+        let stale = self.s.peer_mut(id).stale.as_mut().unwrap();
+        stale.expires = None;
+        stale.pending.clone_from(&stay);
+        if stay.is_empty() {
+            self.s.peer_mut(id).stale = None;
+        }
         for family in pending {
             self.drop_stale_family(id, family, StaleEnd::StaleTimer, now, out);
+        }
+    }
+
+    /// The Long-Lived Stale Time of `id`'s routes of `family` is over (RFC
+    /// 9494 §4.2): those still stale go, whether or not the session is back.
+    fn long_lived_expired(
+        &mut self,
+        id: PeerId,
+        family: AddressFamily,
+        at: Instant,
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
+        let Some(Some(peer)) = self.s.peers.get_mut(id.index()) else {
+            return;
+        };
+        let Some(stale) = (peer.stale.as_mut()).filter(|s| s.long_until(family) == Some(at)) else {
+            return;
+        };
+        stale.long.retain(|l| l.family != family);
+        stale.pending.retain(|f| *f != family);
+        self.drop_stale_family(id, family, StaleEnd::LongLivedTimer, now, out);
+        self.gone_if_empty(id, now, out);
+    }
+
+    /// Forget what was kept of `id` once no stale route is left: the peer
+    /// itself, if its session is down.
+    fn gone_if_empty(&mut self, id: PeerId, now: Instant, out: &mut impl Sink) {
+        let state = self.s.peer(id);
+        if state.leaving {
+            if state.adj_in_count.values().all(|n| *n == 0) {
+                let addr = state.info.addr;
+                self.peer_down(addr, now, out);
+            }
+        } else if state.stale.as_ref().is_some_and(|s| s.pending.is_empty()) {
+            self.s.peer_mut(id).stale = None;
+            self.s.cancel_stale_timer(id);
         }
     }
 
@@ -792,21 +1075,36 @@ impl Rib {
         now: Instant,
         out: &mut impl Sink,
     ) -> usize {
+        self.drop_stale_where(id, family, why, |_| true, now, out)
+    }
+
+    /// Those of them that `which` holds for.
+    fn drop_stale_where(
+        &mut self,
+        id: PeerId,
+        family: AddressFamily,
+        why: StaleEnd,
+        which: fn(&Route) -> bool,
+        now: Instant,
+        out: &mut impl Sink,
+    ) -> usize {
         let mut scratch = std::mem::take(&mut self.scratch);
         if let Some(table) = self.tables.get_mut(family) {
             let (decide, nexthops) = self.s.split();
-            drop_stale(decide, nexthops, table, family, id, &mut scratch);
+            drop_stale(decide, nexthops, table, family, (id, which), &mut scratch);
         }
         let routes = scratch.delta.get(family).map_or(0, |d| d.unsigned_abs());
         scratch.count_into(self.s.peer_mut(id));
         merge_all(&mut scratch.dirty, &mut scratch.order);
         let peer = self.s.peer(id).info.addr;
-        out.put(Output::StaleRemoved {
-            peer,
-            family: Some(family),
-            routes,
-            why,
-        });
+        if routes > 0 || why != StaleEnd::NotLongLived {
+            out.put(Output::StaleRemoved {
+                peer,
+                family: Some(family),
+                routes,
+                why,
+            });
+        }
         self.finish(&mut scratch, now, out);
         self.scratch = scratch;
         routes
@@ -820,11 +1118,17 @@ fn drop_stale(
     nexthops: &mut NextHops,
     table: &mut Table,
     family: AddressFamily,
-    id: PeerId,
+    (id, which): (PeerId, fn(&Route) -> bool),
     scratch: &mut Scratch,
 ) {
+    let find = |dest: &Destination| {
+        (0..dest.len()).find(|i| {
+            let r = dest.route(*i);
+            r.stale && r.peer == id && which(r)
+        })
+    };
     table.retain(|prefix, dest: &mut Destination| {
-        if let Some(mut i) = dest.position_stale(id) {
+        if let Some(mut i) = find(dest) {
             let old = dest.best().cloned();
             // A peer sent with ADD-PATH has a stale route for each path.
             loop {
@@ -838,7 +1142,7 @@ fn drop_stale(
                 if dest.is_empty() {
                     break;
                 }
-                match dest.position_stale(id) {
+                match find(dest) {
                     Some(next) => i = next,
                     None => break,
                 }
@@ -854,4 +1158,10 @@ fn drop_stale(
         }
         !dest.is_empty()
     });
+}
+
+/// Whether a route is not to be kept as a long-lived one, by the word of its
+/// peer or of policy (RFC 9494 §4.2).
+fn unwilling(r: &Route) -> bool {
+    r.attrs.has_community(Community::NO_LLGR) || r.received().has_community(Community::NO_LLGR)
 }

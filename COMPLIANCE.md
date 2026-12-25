@@ -924,6 +924,35 @@ are marked NOTE(interop) in the rows of RFC 4724 §4, RFC 8538 §4 and RFC 8538
 | 8538 §6 | A Hard Reset reported to management MUST be reported as Cease and Hard Reset; the data SHOULD be reported | MUST | done (the log and `bgpfcctl` name it `Cease/Hard Reset` with the NOTIFICATION inside) | wire/notification.rs `Display` | notification.rs `hard_reset_encapsulates_another_notification` |
 | 8538 §9 | The stale timer is mandatory, against repeated resets | MUST | done | rib/restart.rs `resume_stale` | rib restart `repeated_resets_do_not_restart_the_stale_timer` |
 
+## RFC 9494 — Long-Lived Graceful Restart
+
+With `long-lived-graceful-restart` (`docs/config.md`); off by default.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 3.1 | The capability, code 71: tuples of AFI, SAFI, flags with the F bit, and 24 bits of Long-Lived Stale Time | MUST | done | wire/capability.rs `LongLivedFamily`, fsm/machine.rs `build_open` | wire capability tests `long_lived_graceful_restart`, wire roundtrip, fsm tests `long_lived_times_are_the_lower_of_both` |
+| 3.1 | The reserved flags are zero when sent and ignored when received | MUST | done | wire/capability.rs `LongLivedFamily::encode`, `decode` | the same |
+| 3.1, 4.1 | Advertised only with the Graceful Restart capability | MUST | done (else a configuration error) | config/lower.rs `check_options` | config golden `graceful-restart-errors.conf` |
+| 3.2, 3.3 | Policy may match and set `LLGR_STALE` and `NO_LLGR` | MAY | done (`llgr-stale`, `no-llgr`) | wire/community.rs | community.rs tests |
+| 4.1, 4.5 | Received without the Graceful Restart capability: ignored | MUST | done | wire/capability.rs `long_lived` | fsm tests `long_lived_times_are_the_lower_of_both` |
+| 4.2 | A family not listed in a capability has a time of zero in it | MUST | done | fsm/machine.rs `long_lived_families`, rib/restart.rs `peer_retain` | rib long_lived tests `without_a_restart_time_the_long_lived_period_begins_at_once` |
+| 4.2 | Stale routes are kept for the Restart Time and then the Long-Lived Stale Time | MUST | done | rib/restart.rs `restart_expired`, `outlive` | rib long_lived tests `a_route_kept_beyond_the_restart_time_is_the_last_resort`, interop long_lived `routes_outlive_the_restart_time_of_a_bird` |
+| 4.2 | The time received can be bounded by local configuration | SHOULD | done (from above, by our own time) | fsm/machine.rs `long_lived_families` | fsm tests `long_lived_times_are_the_lower_of_both` |
+| 4.2 | A timer for each family, whose end deletes the stale routes | MUST | done | rib/restart.rs `begin_long_lived`, `long_lived_expired` | rib long_lived tests, rib/tests/restart.rs proptest |
+| 4.2 | `LLGR_STALE` is attached to the routes, which are advertised again with it | MUST | done | rib/restart.rs `mark_long_lived` | rib long_lived tests, interop long_lived |
+| 4.2 | Routes with `NO_LLGR`, from the peer or from policy, are not kept | MUST NOT | done | rib/restart.rs `unwilling` | rib long_lived tests, interop long_lived |
+| 4.2 | Consecutive restarts do not delete the marked routes before the timer ends | MUST NOT | done | rib/restart.rs `peer_retain` | rib long_lived tests `the_timer_goes_on_over_new_sessions_until_the_end_of_rib` |
+| 4.2 | The new session has no F bit for the family, no such family or no such capability: the routes go at once | MUST | done | rib/restart.rs `resume_stale`, `keeps_long_lived` | the same |
+| 4.2 | The timer is not changed until the End-of-RIB, and its end during synchronization removes what was not refreshed | MUST NOT | done | rib/restart.rs `Long::until`, `end_of_rib`, `long_lived_expired` | the same |
+| 4.2 | The timer is stopped by the Selection_Deferral_Timer too | MUST NOT | n/a (a speaker that restarted has no stale routes) | | |
+| 4.3, 4.4 | A route with `LLGR_STALE`, received from a neighbor we advertised the capability to or marked by us, is the least preferred | MUST | done | rib/decision.rs `Step::LongLivedStale`, rib/peer.rs `LongLived::stale` | rib tests `each_step_decides_what_the_earlier_ones_leave_tied`, long_lived tests `a_route_that_is_stale_elsewhere_is_stale_here` |
+| 4.3 | Such a route goes only to neighbors that sent the capability | SHOULD NOT | done | rib/lib.rs `exported` | rib long_lived tests, interop long_lived |
+| 4.3 | The community is not removed when the route is advertised | MUST NOT | done (whatever policy says) | rib/lib.rs `exported`, `judge` | rib long_lived tests `a_route_that_is_stale_elsewhere_is_stale_here` |
+| 4.6 | Stale routes to internal neighbors without the capability, with NO_EXPORT and LOCAL_PREF 0 | MAY | todo | | |
+| 4.7 | The VPN procedures | MAY / MUST | n/a (no VPN families) | | |
+| 5 | Off by default, configured per family | MUST NOT / MUST | done | config/lower.rs `NeighborBuilder::long_lived` | config golden `graceful-restart.conf` |
+| 5 | The Graceful Restart F bit is set where the long-lived one is | SHOULD | done (they are the same) | fsm/machine.rs `build_open` | fsm tests `long_lived_times_are_the_lower_of_both` |
+
 ## RFC 6811 / 8481 / 8893 / 6483 / 9319 / 9324 — BGP prefix origin validation
 
 Every route the Adj-RIBs-In hold is validated on arrival and again when the

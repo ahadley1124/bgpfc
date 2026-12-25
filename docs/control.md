@@ -270,7 +270,10 @@ whose End-of-RIB marker is still awaited, and the timers. `session due
 back in` runs while the session is down: when it ends the routes go (the
 Restart Time the neighbor advertised, RFC 4724 §4.2). `stale timer` runs
 from the first session that is back until all End-of-RIB markers are in
-(`stale-time`, RFC 8538 §4.1). In JSON:
+(`stale-time`, RFC 8538 §4.1). Where the neighbor has Long-Lived Graceful
+Restart (RFC 9494), a line `graceful-restart long-lived ipv4-unicast 86400s`
+has the time each family's routes may be kept after the Restart Time, and
+`ipv4-unicast long-lived for 86390s` what is left of it. In JSON:
 
 ```json
 "graceful_restart":{"restart_time":120,
@@ -278,10 +281,13 @@ from the first session that is back until all End-of-RIB markers are in
               "families":[{"family":"ipv4-unicast","forwarding":true},
                           {"family":"ipv6-unicast","forwarding":false}]},
   "stale":{"session_down":false,"restart_timer_seconds":null,"stale_timer_seconds":340,
+           "long_lived":[],
            "awaiting_end_of_rib":["ipv4-unicast"],
            "routes":[{"family":"ipv4-unicast","routes":1200}]}}
 ```
 
+`long_lived` lists the families whose routes have outlived the Restart Time,
+as `{"family":"ipv4-unicast","seconds":86390}`.
 `neighbor` is `null` while the session is down or the neighbor sent no
 capability, and `stale` is `null` when no route of the neighbor is stale.
 
