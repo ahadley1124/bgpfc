@@ -18,6 +18,7 @@ use bgpfc_wire::role::Role;
 use bgpfc_wire::types::{AddressFamily, Afi, Asn, RouterId};
 use bgpfc_wire::update::PeerKind;
 
+use crate::limits::{Counted, PrefixLimit};
 use crate::reflection::Reflector;
 use crate::restart::Restart;
 
@@ -77,7 +78,7 @@ pub struct PeerInfo {
     /// have in the Adj-RIB-In (RFC 4271 §6.7); exceeding it ends the
     /// session (see [`Output::PrefixLimitExceeded`](crate::Output)).
     /// Families not listed have none.
-    pub prefix_limits: Vec<(AddressFamily, u32)>,
+    pub prefix_limits: Vec<PrefixLimit>,
     /// The families the peer sends us routes of with a Path Identifier
     /// before each prefix, several paths for one (RFC 7911 §5). Within
     /// `receive_families`.
@@ -166,10 +167,16 @@ impl PeerInfo {
     /// The prefix limit for `family`, if there is one (RFC 4271 §6.7).
     #[must_use]
     pub fn prefix_limit(&self, family: AddressFamily) -> Option<u32> {
-        self.prefix_limits
-            .iter()
-            .find(|(f, _)| *f == family)
-            .map(|(_, l)| *l)
+        self.limit(Counted::Accepted, family).map(|l| l.max)
+    }
+
+    /// The limit on the routes of `family` that `counted` counts, if there is
+    /// one.
+    #[must_use]
+    pub fn limit(&self, counted: Counted, family: AddressFamily) -> Option<PrefixLimit> {
+        (self.prefix_limits.iter())
+            .find(|l| l.counted == counted && l.family == family)
+            .copied()
     }
 
     /// Whether `next_hop` is our own address on this session, which RFC

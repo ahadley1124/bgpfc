@@ -183,6 +183,16 @@ impl Fsm {
         TimerKind::SendHold,
     ];
 
+    /// Restart `after` this time instead of the one the failure just handled
+    /// left the peer in Idle for (RFC 4271 §8.1.1, `IdleHoldTime`): what
+    /// ended the session is configured to keep it down that long. Nothing
+    /// changes for a peer that does not restart by itself.
+    pub fn restart_after(&mut self, after: Duration, now: Instant) {
+        if self.state == State::Idle && self.idle_hold.is_running() {
+            self.idle_hold.start(now, after);
+        }
+    }
+
     /// The earliest running deadline: how long the caller may block.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Instant> {

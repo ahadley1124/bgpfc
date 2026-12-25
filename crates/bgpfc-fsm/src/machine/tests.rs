@@ -1587,6 +1587,36 @@ fn event_numbers_and_timer_events() {
 }
 
 #[test]
+fn a_configured_pause_replaces_the_idle_hold_of_one_failure() {
+    let mut f = Fsm::new(config());
+    let mut now = t0();
+    let hour = Duration::from_secs(3_600);
+    // Nothing to replace before the first failure.
+    f.restart_after(hour, now);
+    assert_eq!(f.timer(TimerKind::IdleHold).deadline(), None);
+    let fail = |f: &mut Fsm, now| {
+        f.handle(Event::IdleHoldTimerExpires, now);
+        f.handle(Event::TcpCrAcked, now);
+        f.handle(Event::HoldTimerExpires, now);
+        assert_eq!(f.state(), State::Idle);
+    };
+    fail(&mut f, now);
+    f.restart_after(hour, now);
+    assert_eq!(f.timer(TimerKind::IdleHold).deadline(), Some(now + hour));
+    // The next one waits as long as a second failure does, and both count.
+    now += hour;
+    fail(&mut f, now);
+    let second = now + Duration::from_secs(20);
+    assert_eq!(f.timer(TimerKind::IdleHold).deadline(), Some(second));
+    assert_eq!(f.damped_failures(), 2);
+    // Where the restart limit has stopped it, it stays stopped.
+    let mut f = Fsm::new(limited(Some(0)));
+    fail(&mut f, now);
+    f.restart_after(hour, now);
+    assert_eq!(f.timer(TimerKind::IdleHold).deadline(), None);
+}
+
+#[test]
 fn damping_default_values() {
     assert_eq!(Damping::default().initial, Duration::from_secs(10));
     assert_eq!(Damping::default().max, Duration::from_secs(120));

@@ -200,7 +200,11 @@ neighbor-item
              | "families" family { family } ";"      (* default both *)
              | "extended-next-hop" yes-no ";"        (* default no *)
              | "restart-limit" ( u32 | "off" ) ";"  (* default 10 *)
-             | "maximum-prefix" family u32 ";"     (* once per family; default none *)
+             | "maximum-prefix" family u32 { limit-option } ";"
+                                                     (* once per family, options once each; default none;
+                                                        see "Prefix limits" *)
+             | "maximum-prefix-received" family u32 ";"     (* the same *)
+             | "maximum-prefix-out" family u32 ";"   (* the same *)
              | "multihop" [ u8 ] ";"                 (* 1-255, bare 255; default 1 external, the system's internal *)
              | "ttl-security" [ u8 ] ";"             (* hops to the neighbor, 1-254, bare 1; default off; not with multihop *)
              | "local-address" ip ";"                (* the neighbor's family; default the kernel's choice *)
@@ -222,6 +226,9 @@ neighbor-item
              | "passive" yes-no ";"                  (* default no *)
              | "allow-as-set" yes-no ";"             (* default no *)
              | "collision-detect-established" yes-no ";" ;   (* default no *)
+limit-option = "warn" ( u8 | "off" )                 (* percent, 1-100; default 80 *)
+             | "action" ( "shutdown" | "restart" u32 | "discard" | "log" ) ;
+                                                     (* default shutdown; restart: 1-86400 seconds *)
 family       = "ipv4-unicast" | "ipv6-unicast" ;
 role         = "provider" | "rs" | "rs-client" | "customer" | "peer" ;
 ```
@@ -796,21 +803,52 @@ IPv6 next hop is malformed, and IPv4 unicast is disabled for the session
 they were received with. In the FIB, an IPv4 route via an IPv6 next hop is
 installed with `RTA_VIA`.
 
-`maximum-prefix ipv4-unicast 1000;` ends the session once the neighbor has
-more than 1000 IPv4 unicast routes in the RIB (RFC 4271 §6.7): bgpfcd
-sends Cease / Maximum Number of Prefixes Reached with the family and the
-limit in its data (RFC 4486 §4), drops every route the neighbor sent
-(none of the UPDATE that crossed the limit is passed on), and logs an
-error. Counted are the routes the RIB keeps: those that passed the AS loop
-check and the import policy, which is what `show neighbor` reports as
-received, and the routes it holds for their validation state (see
+**Prefix limits.** `maximum-prefix ipv4-unicast 1000;` ends the session once
+the neighbor has more than 1000 IPv4 unicast routes in the RIB (RFC 4271
+§6.7): bgpfcd sends Cease / Maximum Number of Prefixes Reached with the
+family and the limit in its data (RFC 4486 §4), drops every route the
+neighbor sent (none of the UPDATE that crossed the limit is passed on), and
+logs an error. Counted are the routes the RIB keeps: those that passed the
+AS loop check and the import policy, which is what `show neighbor` reports
+as received, and the routes it holds for their validation state (see
 **RPKI** below), so that a change of state never moves the count. Routes
 the import policy rejects whatever their state are not kept and not
 counted, as with FRR's `maximum-prefix` and BIRD's `import limit`. The
 limit must be at least 1 and its family one of the neighbor's `families`.
-The neighbor then restarts like after any other damped failure, so a peer
-that keeps sending too many routes is retried `restart-limit` times and
-then left Idle; `restart-limit 0` leaves it Idle at once.
+
+`warn` sets the share of the limit, 80 percent unless it says otherwise, at
+which bgpfcd logs a warning: the time to raise the limit, or to ask the
+neighbor (RFC 7454 §8). `action` says what happens past the limit:
+
+| Action | |
+|---|---|
+| `shutdown` | the default, as above. The neighbor restarts as after any other damped failure, so one that keeps sending too many routes is retried `restart-limit` times and then left Idle; `restart-limit 0` leaves it Idle at once |
+| `restart SECONDS` | the same, but the next try comes after that time. `restart-limit` counts it all the same |
+| `discard` | the session goes on, and new routes past the limit are not kept (RFC 4271 §6.7 (a)); those already there are still replaced and withdrawn. Which routes are kept is then an accident of the order they came in, so this bounds memory and is no filter. Once the count has fallen by a tenth, or a reload raised the limit, bgpfcd asks the neighbor for the family again with a route refresh |
+| `log` | nothing but the line in the log |
+
+FRR 8.4 answers no route refresh on a session with Enhanced Route Refresh
+until it has sent an End-of-RIB marker, which it does only with graceful
+restart configured; `enhanced-refresh no;` on the neighbor lets it answer.
+
+Each limit is logged once when it is reached, and again only after the count
+had fallen by a tenth.
+
+`maximum-prefix-received ipv4-unicast 1000000;` counts the routes import
+policy rejects as well, and ends the session as `shutdown` does: a bound on
+a neighbor that sends far more than it should, whatever the policy makes of
+it. Routes refused for an AS loop are not counted, and neither are routes
+that a changed import policy drops at a reload, until the neighbor sends
+them again.
+
+`maximum-prefix-out ipv4-unicast 100;` is the limit on what the neighbor is
+sent, so that a mistake in an export policy does not reach its
+`maximum-prefix` and take the session down. New routes past it are not
+sent, and an error is logged; routes it has are still replaced and
+withdrawn. `show neighbor` says `more not sent`. When a tenth of the limit is
+free again, or a reload changes it, the family is sent once more, which
+fills it up. It is no part of any RFC. The count is of the routes that the
+neighbor really has.
 
 `add-path receive FAMILY yes` and `add-path send FAMILY N` or `all`
 advertise the ADD-PATH capability of RFC 7911 for the family and use it

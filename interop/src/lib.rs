@@ -498,6 +498,13 @@ impl Daemon {
         let _ = self.child.wait();
     }
 
+    /// Send `SIGHUP`, at which bgpfcd reads its configuration file again.
+    pub fn reload(&self) {
+        let _ = Command::new("kill")
+            .args(["-HUP", &self.child.id().to_string()])
+            .status();
+    }
+
     /// Send `SIGTERM` and wait up to `timeout` for the process to exit;
     /// whether it did.
     pub fn terminate(&mut self, timeout: Duration) -> bool {

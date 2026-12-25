@@ -59,6 +59,7 @@ use bgpfc_rib::{
     AspaRejudged, EnhancedRefresh, FibChange, Output, PathLimit, PeerInfo, RefreshIgnored,
     Reimport, Rejudged, Revalidation, Rib, RouteStatus, Sink, StartupChange, Transition,
 };
+use bgpfc_rib::{Counted, LimitReport, Over, PrefixLimit};
 use bgpfc_rpki::AffectedPrefixes;
 use bgpfc_wire::capability::Capability;
 use bgpfc_wire::prefix::Prefix;
@@ -67,6 +68,7 @@ use bgpfc_wire::update::PeerKind;
 
 use crate::bmp::Feed;
 use crate::coordinator::PeerTable;
+use crate::messages::PrefixLimitHit;
 use crate::messages::{
     AdjRibsInRoute, FibMsg, Intervals, NeighborSettings, NextHopsReport, PAGE, PeerInput, Recorded,
     RefreshingReport, RestartReport, RibMsg, RibQuery, RibReply, RibSettings, RouteReport,
@@ -723,7 +725,7 @@ fn describe_path_limits(limits: &[(AddressFamily, PathLimit)]) -> String {
 }
 
 /// The `maximum-prefix` limits configured for `peer` (RFC 4271 §6.7).
-fn prefix_limits(settings: &RibSettings, peer: IpAddr) -> Vec<(AddressFamily, u32)> {
+fn prefix_limits(settings: &RibSettings, peer: IpAddr) -> Vec<PrefixLimit> {
     settings
         .prefix_limits
         .get(&peer)
@@ -731,16 +733,49 @@ fn prefix_limits(settings: &RibSettings, peer: IpAddr) -> Vec<(AddressFamily, u3
         .unwrap_or_default()
 }
 
-/// `ipv4-unicast=1000,ipv6-unicast=200` for a log line; `none` if empty.
-fn describe_limits(limits: &[(AddressFamily, u32)]) -> String {
+/// `ipv4-unicast=1000,received ipv6-unicast=200` for a log line; `none` if
+/// empty.
+fn describe_limits(limits: &[PrefixLimit]) -> String {
     if limits.is_empty() {
         return "none".to_owned();
     }
-    limits
-        .iter()
-        .map(|(f, l)| format!("{f}={l}"))
-        .collect::<Vec<_>>()
-        .join(",")
+    let describe = |l: &PrefixLimit| {
+        let counted = match l.counted {
+            Counted::Accepted => "",
+            Counted::Received => "received ",
+            Counted::Sent => "sent ",
+        };
+        format!("{counted}{}={}", l.family, l.max)
+    };
+    limits.iter().map(describe).collect::<Vec<_>>().join(",")
+}
+
+/// Log that a session reached a prefix limit, or its warning level, that does
+/// not end it (RFC 7454 §8).
+fn log_limit(r: &LimitReport) {
+    let (family, max) = (r.limit.family, r.limit.max);
+    if !r.over {
+        bgpfc_log::warn!(
+            "rib: close to the prefix limit",
+            peer = r.peer,
+            family = family,
+            routes = r.count,
+            limit = max
+        );
+        return;
+    }
+    let message = match (r.limit.counted, r.limit.over) {
+        (Counted::Sent, _) => "rib: limit on routes sent reached, sending no more",
+        (_, Over::Discard) => "rib: prefix limit reached, discarding further routes",
+        _ => "rib: prefix limit exceeded",
+    };
+    bgpfc_log::error!(
+        message,
+        peer = r.peer,
+        family = family,
+        routes = r.count,
+        limit = max
+    );
 }
 
 /// The `advertisement-interval` configured for `peer`, if any.
@@ -830,7 +865,7 @@ impl Deliver<'_> {
 
     /// A peer is over its prefix limit (RFC 4271 §6.7): log it and tell the
     /// peer thread to end the session.
-    fn prefix_limit_exceeded(&self, peer: IpAddr, family: AddressFamily, limit: u32) {
+    fn prefix_limit_exceeded(&self, peer: IpAddr, (family, limit, restart): PrefixLimitHit) {
         bgpfc_log::error!(
             "rib: prefix limit exceeded, routes dropped",
             peer = peer,
@@ -843,11 +878,12 @@ impl Deliver<'_> {
         // RFC 4271 §6.7: the session must end. A full queue means the peer
         // thread is busy and checks the slot after its current input; the
         // RIB never blocks on a peer (AGENTS.md §3).
-        match handle.tx.try_send(PeerInput::PrefixLimit { family, limit }) {
+        let hit = (family, limit, restart);
+        match handle.tx.try_send(PeerInput::PrefixLimit(hit)) {
             Ok(()) | Err(TrySendError::Disconnected(_)) => {}
             Err(TrySendError::Full(_)) => {
                 if let Ok(mut slot) = handle.prefix_limit.lock() {
-                    *slot = Some((family, limit));
+                    *slot = Some(hit);
                 }
             }
         }
@@ -873,7 +909,9 @@ impl Sink for Deliver<'_> {
                 peer,
                 family,
                 limit,
-            } => self.prefix_limit_exceeded(peer, family, limit),
+                restart,
+            } => self.prefix_limit_exceeded(peer, (family, limit, restart)),
+            Output::PrefixLimit(report) => log_limit(&report),
             Output::InvalidNextHop {
                 peer,
                 family,
@@ -1810,6 +1848,16 @@ mod tests {
         assert!(sample(&prefixes).ends_with(",10.7.0.0/16,..."));
     }
 
+    fn ends_at(family: AddressFamily, max: u32) -> PrefixLimit {
+        PrefixLimit {
+            family,
+            counted: Counted::Accepted,
+            max,
+            warn_at: None,
+            over: Over::End { restart: None },
+        }
+    }
+
     fn limit_hits(out: &[Output]) -> Vec<(IpAddr, AddressFamily, u32)> {
         out.iter()
             .filter_map(|o| match o {
@@ -1817,6 +1865,7 @@ mod tests {
                     peer,
                     family,
                     limit,
+                    ..
                 } => Some((*peer, *family, *limit)),
                 _ => None,
             })
@@ -1830,7 +1879,7 @@ mod tests {
         let mut settings = RibSettings::default();
         settings
             .prefix_limits
-            .insert(ip("192.0.2.1"), vec![(V4, 1)]);
+            .insert(ip("192.0.2.1"), vec![ends_at(V4, 1)]);
         for (peer, peer_as) in [("192.0.2.1", 65_001), ("192.0.2.2", 65_002)] {
             handle(
                 &mut rib,
@@ -1854,7 +1903,7 @@ mod tests {
             vec![]
         );
         let mut new = settings.prefix_limits.clone();
-        new.insert(ip("192.0.2.2"), vec![(V4, 5)]);
+        new.insert(ip("192.0.2.2"), vec![ends_at(V4, 5)]);
         let out = handle(
             &mut rib,
             &mut settings,
@@ -1863,12 +1912,12 @@ mod tests {
         );
         assert_eq!(out, vec![]);
         assert_eq!(rib.peer(ip("192.0.2.2")).unwrap().prefix_limit(V4), Some(5));
-        new.insert(ip("192.0.2.2"), vec![(V4, 1)]);
+        new.insert(ip("192.0.2.2"), vec![ends_at(V4, 1)]);
         let out = handle(&mut rib, &mut settings, RibMsg::SetPrefixLimits(new), now);
         assert_eq!(limit_hits(&out), vec![(ip("192.0.2.2"), V4, 1)]);
         assert_eq!(rib.peers().count(), 0);
         assert_eq!(
-            describe_limits(&[(V4, 1), (AddressFamily::IPV6_UNICAST, 2)]),
+            describe_limits(&[ends_at(V4, 1), ends_at(AddressFamily::IPV6_UNICAST, 2)]),
             "ipv4-unicast=1,ipv6-unicast=2"
         );
         assert_eq!(describe_limits(&[]), "none");
@@ -2071,20 +2120,18 @@ mod tests {
                 peer: addr,
                 family: V4,
                 limit: 7,
+                restart: None,
             }]
         };
         deliver(hit(), &table, &fib_tx);
         assert!(matches!(
             rx.try_recv(),
-            Ok(PeerInput::PrefixLimit {
-                family: V4,
-                limit: 7
-            })
+            Ok(PeerInput::PrefixLimit((V4, 7, None)))
         ));
         // The queue full: the slot the peer thread checks after each input.
         h.tx.try_send(PeerInput::SoftReset).unwrap();
         deliver(hit(), &table, &fib_tx);
-        assert_eq!(*h.prefix_limit.lock().unwrap(), Some((V4, 7)));
+        assert_eq!(*h.prefix_limit.lock().unwrap(), Some((V4, 7, None)));
         assert!(matches!(rx.try_recv(), Ok(PeerInput::SoftReset)));
         assert!(rx.try_recv().is_err());
         // An unknown peer: nothing to tell.
@@ -2092,6 +2139,7 @@ mod tests {
             peer: ip("192.0.2.9"),
             family: V4,
             limit: 7,
+            restart: None,
         }];
         deliver(other, &table, &fib_tx);
     }
@@ -2192,6 +2240,7 @@ mod tests {
             peer: addr,
             family: V4,
             limit: 1000,
+            restart: None,
         }];
         deliver(hit, &table, &fib_tx);
         assert_eq!(notification(&mut conn), expected);
@@ -2208,7 +2257,7 @@ mod tests {
         })
         .unwrap();
         let mut conn = establish(&listener, &rib_rx);
-        *h.prefix_limit.lock().unwrap() = Some((V4, 1000));
+        *h.prefix_limit.lock().unwrap() = Some((V4, 1000, None));
         let (report, _) = sync_channel(1);
         h.tx.send(PeerInput::Report(report)).unwrap();
         assert_eq!(notification(&mut conn), expected);
@@ -2217,11 +2266,7 @@ mod tests {
             Ok(RibMsg::PeerDown { .. })
         ));
         // Out of Established a stale request is ignored.
-        h.tx.send(PeerInput::PrefixLimit {
-            family: V4,
-            limit: 1000,
-        })
-        .unwrap();
+        h.tx.send(PeerInput::PrefixLimit((V4, 1000, None))).unwrap();
         h.tx.send(PeerInput::Stop(
             bgpfc_wire::error::CeaseSubcode::AdministrativeShutdown,
         ))

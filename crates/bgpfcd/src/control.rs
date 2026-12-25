@@ -22,6 +22,7 @@
 //! families whose route selection is deferred).
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, BufWriter, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU8;
@@ -39,7 +40,7 @@ use bgpfc_control::json::Json;
 use bgpfc_control::proto;
 use bgpfc_fib::{Hops, Mode};
 use bgpfc_rib::nexthop::Resolution;
-use bgpfc_rib::{AspaState, Held, RouteStatus};
+use bgpfc_rib::{AspaState, Counted, Held, RouteStatus};
 use bgpfc_rpki::{RouteOrigin, RovState, Startup, Vrp, VrpSet};
 use bgpfc_sidecar::SidecarState;
 use bgpfc_wire::prefix::Prefix;
@@ -1539,11 +1540,44 @@ fn counts(stats: &[(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)], addr: IpAddr) -
         })
 }
 
-/// Per family of an Established neighbor: its routes, and the limit.
+/// The limits on the routes of one family of a neighbor.
+struct FamilyLimits {
+    /// On those accepted, received and sent, in this order.
+    max: [Option<u32>; 3],
+    /// Which of them are reached.
+    over: Vec<Counted>,
+}
+
+impl FamilyLimits {
+    /// The limits, by the statements that set them, and what becomes of the
+    /// routes past those reached.
+    fn describe(&self) -> String {
+        let names = [
+            "maximum-prefix",
+            "maximum-prefix-received",
+            "maximum-prefix-out",
+        ];
+        let mut out = String::new();
+        for (name, max) in names.iter().zip(self.max) {
+            if let Some(max) = max {
+                let _ = write!(out, " {name} {max}");
+            }
+        }
+        if self.over.contains(&Counted::Accepted) {
+            out.push_str(" (over)");
+        }
+        if self.over.contains(&Counted::Sent) {
+            out.push_str(" (more not sent)");
+        }
+        out
+    }
+}
+
+/// Per family of an Established neighbor: its routes, and the limits.
 fn per_family(
     stats: &[(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)],
     addr: IpAddr,
-) -> Vec<(AddressFamily, Counts, Option<u32>)> {
+) -> Vec<(AddressFamily, Counts, FamilyLimits)> {
     let Some((info, s)) = stats.iter().find(|(i, _)| i.addr == addr) else {
         return Vec::new();
     };
@@ -1558,7 +1592,15 @@ fn per_family(
                 held: of(&s.held, family),
                 advertised: of(&s.advertised, family),
             };
-            (family, counts, info.prefix_limit(family))
+            let max = [Counted::Accepted, Counted::Received, Counted::Sent];
+            let limits = FamilyLimits {
+                max: max.map(|c| info.limit(c, family).map(|l| l.max)),
+                over: (s.over.iter())
+                    .filter(|(f, _)| *f == family)
+                    .map(|(_, counted)| *counted)
+                    .collect(),
+            };
+            (family, counts, limits)
         })
         .collect()
 }
@@ -1790,13 +1832,18 @@ fn write_neighbor(
         .field_num("held", num(all.held))
         .field_num("advertised", num(all.advertised));
     j.key("prefixes").begin_array();
-    for (family, c, limit) in per_family(stats, r.addr) {
+    for (family, c, limits) in per_family(stats, r.addr) {
+        let [accepted, received, sent] = limits.max;
         j.begin_object()
             .field_display("family", family)
             .field_num("received", num(c.received))
             .field_num("held", num(c.held))
             .field_num("advertised", num(c.advertised))
-            .field_opt_num("limit", limit)
+            .field_opt_num("limit", accepted)
+            .field_opt_num("limit_received", received)
+            .field_opt_num("limit_out", sent)
+            .field_bool("over_limit", limits.over.contains(&Counted::Accepted))
+            .field_bool("over_limit_out", limits.over.contains(&Counted::Sent))
             .end_object();
     }
     j.end_array();
@@ -2220,13 +2267,13 @@ fn render_neighbor(
             all.received, all.held, all.advertised
         ),
     ]);
-    for (family, c, limit) in per_family(stats, r.addr) {
+    for (family, c, limits) in per_family(stats, r.addr) {
         lines.push(format!(
             "    {family} received {} held {} advertised {}{}",
             c.received,
             c.held,
             c.advertised,
-            limit.map_or(String::new(), |l| format!(" maximum-prefix {l}"))
+            limits.describe()
         ));
     }
     lines.extend(malformed_lines(&r.malformed));
@@ -3348,6 +3395,7 @@ mod tests {
             held: Vec::new(),
             advertised: vec![(v4, 5), (v6, 3)],
             input: bgpfc_rib::InputCounters::default(),
+            over: Vec::new(),
         };
         let r = render_neighbor(&report, &[(info, stats)], &RestartReport::default());
         assert!(
@@ -3383,6 +3431,20 @@ mod tests {
         );
     }
 
+    fn prefix_limit(
+        family: AddressFamily,
+        counted: bgpfc_rib::Counted,
+        max: u32,
+    ) -> bgpfc_rib::PrefixLimit {
+        bgpfc_rib::PrefixLimit {
+            family,
+            counted,
+            max,
+            warn_at: None,
+            over: bgpfc_rib::Over::Discard,
+        }
+    }
+
     #[test]
     fn neighbor_detail_counts_routes_per_family_against_the_limit() {
         use bgpfc_wire::types::HoldTime;
@@ -3402,7 +3464,10 @@ mod tests {
             route_refresh: true,
             extended_next_hop: Vec::new(),
             advertisement_interval: Duration::ZERO,
-            prefix_limits: vec![(v4, 1000)],
+            prefix_limits: vec![
+                prefix_limit(v4, bgpfc_rib::Counted::Accepted, 1000),
+                prefix_limit(v4, bgpfc_rib::Counted::Sent, 4),
+            ],
             add_path_receive: Vec::new(),
             add_path_send: Vec::new(),
             role: None,
@@ -3415,6 +3480,7 @@ mod tests {
             held: vec![(v4, 2), (v6, 0)],
             advertised: vec![(v4, 4), (v6, 0)],
             input: bgpfc_rib::InputCounters::default(),
+            over: vec![(v4, bgpfc_rib::Counted::Sent)],
         };
         let report = PeerReport {
             addr,
@@ -3461,7 +3527,8 @@ mod tests {
         // the routes held for their validation state among them.
         for line in [
             "  routes received 15 held 2 advertised 4",
-            "    ipv4-unicast received 12 held 2 advertised 4 maximum-prefix 1000",
+            "    ipv4-unicast received 12 held 2 advertised 4 maximum-prefix 1000 \
+             maximum-prefix-out 4 (more not sent)",
             "    ipv6-unicast received 3 held 0 advertised 0",
         ] {
             assert!(r.lines.contains(&line.to_owned()), "{line}: {:?}", r.lines);
@@ -3469,8 +3536,10 @@ mod tests {
         assert!(
             r.json.contains(concat!(
                 r#""received":15,"held":2,"advertised":4,"prefixes":["#,
-                r#"{"family":"ipv4-unicast","received":12,"held":2,"advertised":4,"limit":1000},"#,
-                r#"{"family":"ipv6-unicast","received":3,"held":0,"advertised":0,"limit":null}]"#
+                r#"{"family":"ipv4-unicast","received":12,"held":2,"advertised":4,"limit":1000,"#,
+                r#""limit_received":null,"limit_out":4,"over_limit":false,"over_limit_out":true},"#,
+                r#"{"family":"ipv6-unicast","received":3,"held":0,"advertised":0,"limit":null,"#,
+                r#""limit_received":null,"limit_out":null,"over_limit":false,"over_limit_out":false}]"#
             )),
             "{}",
             r.json
@@ -5068,6 +5137,7 @@ mod tests {
             held: vec![(v4, 3)],
             advertised: vec![(v4, 1)],
             input: bgpfc_rib::InputCounters::default(),
+            over: Vec::new(),
         };
         let report = PeerReport {
             addr,
@@ -5107,7 +5177,8 @@ mod tests {
         assert!(
             r.json.contains(concat!(
                 r#""received":7,"held":3,"advertised":1,"prefixes":["#,
-                r#"{"family":"ipv4-unicast","received":7,"held":3,"advertised":1,"limit":null}]"#
+                r#"{"family":"ipv4-unicast","received":7,"held":3,"advertised":1,"limit":null,"#,
+                r#""limit_received":null,"limit_out":null,"over_limit":false,"over_limit_out":false}]"#
             )),
             "{}",
             r.json

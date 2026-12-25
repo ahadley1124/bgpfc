@@ -62,7 +62,9 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
   it starts again after a minute. A bug in the RIB, FIB or kernel thread, which
   every route depends on, ends bgpfcd for the service manager to restart.
 - Per-neighbor, per-family prefix limits (`maximum-prefix`, RFC 4271 §6.7) that
-  end the session with the RFC 4486 Cease, and damped automatic restarts with
+  end the session with the RFC 4486 Cease, or discard what is too much or only
+  log it, with a warning before; a limit on what a neighbor is sent as well
+  (`maximum-prefix-out`); and damped automatic restarts with
   an upper bound (`restart-limit`, RFC 4486 §4) after which a failing neighbor
   waits for `bgpfcctl clear neighbor`.
 - The RFC 4271 decision process over interned attribute sets, per-neighbor

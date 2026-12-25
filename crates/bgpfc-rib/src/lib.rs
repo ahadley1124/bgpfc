@@ -68,6 +68,7 @@ mod addpath;
 pub mod attrs;
 pub mod decision;
 pub mod export;
+pub mod limits;
 pub mod monitor;
 pub mod multipath;
 pub mod nexthop;
@@ -88,7 +89,7 @@ mod validation;
 
 use std::cmp::Reverse;
 use std::collections::btree_map::Entry as Slot;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -106,6 +107,7 @@ pub use attrs::{Interner, PathAttrs};
 pub use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RouteOrigin, RovState, Startup};
 pub use decision::{Candidate, Neighbor, Ranking};
 pub use export::{Batch, Source};
+pub use limits::{Counted, LimitReport, Over, PrefixLimit};
 pub use monitor::{Change, Watch};
 pub use multipath::{Hops, Multipath};
 pub use peer::{EnhancedRefresh, PathLimit, PeerInfo};
@@ -118,6 +120,7 @@ pub use validation::{
 };
 
 use addpath::{Sent, Sync};
+use limits::{Limits, Past};
 use nexthop::{Hop, KernelChange, KernelUpdate, NextHopReport, NextHops, NextHopsChanged, Shift};
 use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
 
@@ -332,7 +335,12 @@ pub enum Output {
         family: AddressFamily,
         /// The limit.
         limit: u32,
+        /// How long the session is to stay down, if that is configured.
+        restart: Option<Duration>,
     },
+    /// The routes of a session reached one of its prefix limits, or the
+    /// warning level of one, and the session goes on. The caller logs it.
+    PrefixLimit(LimitReport),
     /// Routes ignored because their next hop is semantically incorrect
     /// (RFC 4271 §6.3): our own address on the session. The caller logs
     /// them; no NOTIFICATION is sent and the session stays up.
@@ -549,6 +557,8 @@ struct PeerState {
     awaiting_end_of_rib: Vec<AddressFamily>,
     /// What became of the session's UPDATEs.
     input: InputCounters,
+    /// How the session stands with its prefix limits.
+    limits: Limits,
 }
 
 impl PeerState {
@@ -562,6 +572,30 @@ impl PeerState {
     fn received_with(&self, family: AddressFamily, delta: &FamilyMap<isize>) -> usize {
         self.received(family)
             .saturating_add_signed(delta.get(family).copied().unwrap_or(0))
+    }
+
+    /// Whether routes of `family` from the peer are ignored.
+    ///
+    /// RFC 4760 §8 needs both sides to advertise a family only for a
+    /// bi-directional exchange: our capability is what lets the peer
+    /// send routes of one (RFC 5492 §3), so those of every family we
+    /// advertised are taken, negotiated or not. Routes of a family we
+    /// did not advertise are ignored, as are those of a family disabled
+    /// by RFC 4760 §7.
+    fn ignores(&self, family: AddressFamily) -> bool {
+        self.disabled.contains(&family) || !self.info.receives(family)
+    }
+
+    /// How many routes `limit` counts now.
+    fn counted(&self, limit: &PrefixLimit) -> usize {
+        match limit.counted {
+            Counted::Accepted => self.received(limit.family),
+            Counted::Received => {
+                let rejected = self.limits.rejected.get(limit.family);
+                self.received(limit.family) + rejected.map_or(0, HashSet::len)
+            }
+            Counted::Sent => self.limits.sent(&self.info, limit.family).unwrap_or(0),
+        }
     }
 
     /// Routes of `family` held in the Adj-RIB-In and no candidates.
@@ -585,6 +619,8 @@ pub struct PeerStats {
     pub advertised: Vec<(AddressFamily, usize)>,
     /// What became of its UPDATEs.
     pub input: InputCounters,
+    /// The prefix limits the session is over, or was until lately.
+    pub over: Vec<(AddressFamily, Counted)>,
 }
 
 /// What became of the UPDATEs of one session, as RFC 7854 §4.8 counts it.
@@ -679,6 +715,9 @@ struct Sessions {
     /// The destinations another route was chosen for, while someone wants
     /// to know ([`Rib::watch`]).
     chosen: Option<Vec<(AddressFamily, Prefix)>>,
+    /// Peers and families that have room again under the limit on what the
+    /// peer is sent, to be sent whole ([`Rib::send_held_back`]).
+    room: Vec<(PeerId, AddressFamily)>,
 }
 
 /// What import and export apply to a route.
@@ -793,6 +832,8 @@ struct Scratch {
     /// Families in which import policy dropped a route of the UPDATE,
     /// for the peer's [`PeerState::filtered`].
     filtered: Vec<AddressFamily>,
+    /// Families of which a route was past the limit and not kept.
+    discarded: Vec<AddressFamily>,
     /// The parts of the UPDATE ignored for their next hop (RFC 4271
     /// §6.3) or as route leaks (RFC 9234 §5), reported before what the
     /// UPDATE changed.
@@ -819,6 +860,15 @@ impl Scratch {
         *self.delta.or_default(family) -= 1;
         if route.held.is_some() {
             *self.held_delta.or_default(family) -= 1;
+        }
+    }
+
+    /// Note that a route of `family` was past the limit and not kept: like
+    /// one import policy dropped, the peer has to send it again.
+    fn note_discarded(&mut self, family: AddressFamily) {
+        self.note_filtered(family);
+        if !self.discarded.contains(&family) {
+            self.discarded.push(family);
         }
     }
 
@@ -921,6 +971,7 @@ impl Rib {
                 jitter: Jitter::new(0),
                 nexthops: NextHops::default(),
                 chosen: None,
+                room: Vec::new(),
             },
             scratch: Scratch::default(),
         }
@@ -1021,6 +1072,7 @@ impl Rib {
             refreshing: Vec::new(),
             awaiting_end_of_rib,
             input: InputCounters::default(),
+            limits: Limits::default(),
         };
         // The routes the peer sent before stay in the tables under its
         // slot, which the new session takes over with their count.
@@ -1077,7 +1129,7 @@ impl Rib {
     pub fn set_prefix_limits(
         &mut self,
         addr: IpAddr,
-        limits: Vec<(AddressFamily, u32)>,
+        limits: Vec<PrefixLimit>,
         now: Instant,
         out: &mut impl Sink,
     ) {
@@ -1085,18 +1137,18 @@ impl Rib {
             return;
         };
         let state = self.s.peer_mut(id);
-        state.info.prefix_limits = limits;
-        let over = state
-            .info
-            .prefix_limits
-            .iter()
-            .copied()
-            .find(|(f, l)| state.received(*f) > *l as usize);
-        if let Some((family, limit)) = over {
+        let old = std::mem::replace(&mut state.info.prefix_limits, limits);
+        let ends = |l: &&PrefixLimit| {
+            matches!(l.over, Over::End { .. }) && state.counted(l) > l.max as usize
+        };
+        if let Some(limit) = state.info.prefix_limits.iter().find(ends).copied() {
             let mut scratch = std::mem::take(&mut self.scratch);
-            self.prefix_limit_exceeded(id, family, limit, &mut scratch, now, out);
+            self.prefix_limit_exceeded(id, limit, &mut scratch, now, out);
             self.scratch = scratch;
+            return;
         }
+        self.s.renew_limits(id, &old, out);
+        self.send_held_back(now, out);
     }
 
     /// RFC 4271 §6.7 (b): the speaker "terminates the BGP connection with
@@ -1106,8 +1158,7 @@ impl Rib {
     fn prefix_limit_exceeded(
         &mut self,
         id: PeerId,
-        family: AddressFamily,
-        limit: u32,
+        limit: PrefixLimit,
         scratch: &mut Scratch,
         now: Instant,
         out: &mut impl Sink,
@@ -1129,8 +1180,12 @@ impl Rib {
         }
         out.put(Output::PrefixLimitExceeded {
             peer: addr,
-            family,
-            limit,
+            family: limit.family,
+            limit: limit.max,
+            restart: match limit.over {
+                Over::End { restart } => restart,
+                Over::Discard | Over::Keep => None,
+            },
         });
         merge_all(&mut scratch.dirty, &mut scratch.order);
         self.finish(scratch, now, out);
@@ -1484,41 +1539,52 @@ impl Rib {
             return;
         };
         let mut scratch = std::mem::take(&mut self.scratch);
-        if let Some((family, limit)) = self.apply(id, update, &mut scratch) {
-            self.prefix_limit_exceeded(id, family, limit, &mut scratch, now, out);
+        if let Some(limit) = self.apply(id, update, &mut scratch) {
+            self.prefix_limit_exceeded(id, limit, &mut scratch, now, out);
         } else {
             for o in scratch.ignored.drain(..) {
                 out.put(o);
             }
-            if update.message.path_ids.is_some() {
+            if update.message.path_ids.is_some() || !scratch.discarded.is_empty() {
                 // RFC 7911 §3: several paths of one prefix may be in one
-                // UPDATE, and so a destination may change more than twice.
+                // UPDATE, and so a destination may change more than twice; as
+                // it may when a route past a limit goes as it has come.
                 merge_all(&mut scratch.dirty, &mut scratch.order);
             } else {
                 merge_repeats(&mut scratch.dirty, scratch.withdrawn, &mut scratch.order);
             }
             self.finish(&mut scratch, now, out);
+            self.s.check_limits(id, &scratch.discarded, out);
+            scratch.discarded.clear();
         }
         self.scratch = scratch;
     }
 
     /// Apply an UPDATE's family disables, withdrawals, then
     /// announcements, to the Adj-RIB-In, and run Phase 2 for each
-    /// destination as it changes. The family and limit of an RFC 4271
-    /// §6.7 prefix limit the UPDATE took the peer past, if it did: the rest
-    /// of it is not applied.
+    /// destination as it changes. The RFC 4271 §6.7 prefix limit that ends
+    /// the session, if the UPDATE took the peer past one: the rest of it is
+    /// not applied.
     fn apply(
         &mut self,
         id: PeerId,
         update: &DecodedUpdate,
         scratch: &mut Scratch,
-    ) -> Option<(AddressFamily, u32)> {
+    ) -> Option<PrefixLimit> {
         // RFC 4760 §7, before anything else in the UPDATE, so that none of
         // the disabled family's routes in it counts either (RFC 7606 §3 h:
         // the strongest approach wins).
         for d in &update.disabled {
             self.disable_family(id, d.family, scratch);
         }
+        self.apply_withdrawals(id, update, scratch);
+        self.apply_announcements(id, update, scratch)
+    }
+
+    /// The withdrawals of an UPDATE.
+    fn apply_withdrawals(&mut self, id: PeerId, update: &DecodedUpdate, scratch: &mut Scratch) {
+        // Kept apart while the peer is only looked at.
+        let mut rejected = std::mem::take(&mut self.s.peer_mut(id).limits.rejected);
         let Sessions {
             cx,
             peers,
@@ -1531,15 +1597,7 @@ impl Rib {
         };
         // invariant: ids are only handed out for occupied slots.
         let state = peers[id.index()].as_ref().unwrap();
-        let info = &state.info;
-        // RFC 4760 §8 needs both sides to advertise a family only for a
-        // bi-directional exchange: our capability is what lets the peer
-        // send routes of one (RFC 5492 §3), so those of every family we
-        // advertised are taken, negotiated or not. Routes of a family we
-        // did not advertise are ignored, as are those of a family disabled
-        // by RFC 4760 §7.
-        let unused =
-            |family: AddressFamily| state.disabled.contains(&family) || !info.receives(family);
+        let unused = |family| state.ignores(family);
         // RFC 7911 §5: a withdrawal names a path by its prefix and
         // identifier (zero where the family has none); "If a BGP speaker
         // receives a message to withdraw a prefix with a Path Identifier
@@ -1550,6 +1608,9 @@ impl Rib {
             let _span = bgpfc_prof::Timer::start(&bgpfc_prof::metrics::RIB_REMOVE);
             if unused(family) {
                 continue;
+            }
+            if let Some(rejected) = rejected.get_mut(family) {
+                rejected.remove(&(prefix, path.0));
             }
             if let Some(table) = self.tables.get_mut(family) {
                 withdraw(
@@ -1564,6 +1625,33 @@ impl Rib {
             }
         }
         scratch.withdrawn = scratch.dirty.len();
+        self.s.peer_mut(id).limits.rejected = rejected;
+    }
+
+    /// The announcements of an UPDATE, up to the prefix limit that ends the
+    /// session.
+    fn apply_announcements(
+        &mut self,
+        id: PeerId,
+        update: &DecodedUpdate,
+        scratch: &mut Scratch,
+    ) -> Option<PrefixLimit> {
+        // Kept apart while the peer is only looked at.
+        let mut rejected = std::mem::take(&mut self.s.peer_mut(id).limits.rejected);
+        let Sessions {
+            cx,
+            peers,
+            nexthops,
+            ..
+        } = &mut self.s;
+        let decide = Decide {
+            peers,
+            ranking: cx.acting.ranking,
+        };
+        // invariant: ids are only handed out for occupied slots.
+        let state = peers[id.index()].as_ref().unwrap();
+        let info = &state.info;
+        let unused = |family| state.ignores(family);
         let mut exceeded = None;
         'parts: for (family, next_hop, prefixes, path_ids) in attrs::announced(update) {
             if unused(family) {
@@ -1605,42 +1693,53 @@ impl Rib {
                 origin,
                 attrs: &attrs,
             };
-            let limit = info.prefix_limit(family);
+            let limit = info.limit(Counted::Accepted, family);
+            let all = info.limit(Counted::Received, family);
             for (k, &prefix) in prefixes.iter().enumerate() {
-                receive(
+                let path = path_at(path_ids, k);
+                let kept = receive(
                     cx,
                     (decide, &mut *nexthops),
                     &mut self.tables,
                     info,
                     &part,
-                    (prefix, path_at(path_ids, k)),
+                    (prefix, path),
                     scratch,
                 );
-                // RFC 4271 §6.7: "the number of address prefixes received
-                // from the neighbor exceeds the locally-configured, upper
-                // bound". Counted are the routes the Adj-RIB-In holds after
-                // the loop checks and import policy, the ones "the speaker
-                // is willing to accept" (§6.7): a route import policy
-                // rejects is not kept, so counting it would take the
-                // memory the limit is there to bound. One held for its
-                // validation state, by policy or by enforcement, is kept
-                // (RFC 6811 §2, see `judge`) and counted; whether a route
-                // is kept does not depend on its state or on the
-                // enforcement mode, so a change of either never moves the
-                // count.
-                // NOTE(interop): FRR's `maximum-prefix` without `force`
-                // and BIRD's `import limit` count accepted routes too.
-                if let Some(limit) = limit
-                    && state.received_with(family, &scratch.delta) > limit as usize
-                {
-                    exceeded = Some((family, limit));
+                let mut count = state.received_with(family, &scratch.delta);
+                match limits::past(limit, count) {
+                    Past::Nothing => {}
+                    Past::End(limit) => exceeded = Some(limit),
+                    Past::Discard => {
+                        if let Some(table) = self.tables.get_mut(family) {
+                            let from = (id, path);
+                            withdraw(decide, nexthops, table, family, prefix, from, scratch);
+                        }
+                        scratch.note_discarded(family);
+                        count -= 1;
+                    }
+                }
+                if let Some(all) = all {
+                    let rejected = rejected.or_default(family);
+                    if kept {
+                        rejected.remove(&(prefix, path));
+                    } else {
+                        rejected.insert((prefix, path));
+                    }
+                    if count + rejected.len() > all.max as usize {
+                        exceeded = Some(all);
+                    }
+                }
+                if exceeded.is_some() {
                     scratch.released.push(attrs);
                     break 'parts;
                 }
             }
             scratch.released.push(attrs);
         }
-        scratch.count_into(self.s.peer_mut(id));
+        let state = self.s.peer_mut(id);
+        state.limits.rejected = rejected;
+        scratch.count_into(state);
         exceeded
     }
 
@@ -1658,6 +1757,7 @@ impl Rib {
         state.disabled.push(family);
         state.adj_in_count.insert(family, 0);
         state.adj_in_held.insert(family, 0);
+        state.limits.rejected.remove(family);
         if let Some(table) = self.tables.get_mut(family) {
             let (decide, nexthops) = self.s.split();
             drop_routes(decide, nexthops, table, family, id, scratch);
@@ -1712,6 +1812,7 @@ impl Rib {
         }
         scratch.trim();
         self.s.nexthops.settle();
+        self.send_held_back(now, out);
     }
 
     /// The Loc-RIB of `family`, best routes in prefix order.
@@ -2139,11 +2240,12 @@ impl Rib {
             stats.held.push((family, p.held(family)));
         }
         for family in &p.info.families {
-            stats
-                .advertised
-                .push((*family, p.advertised.get(*family).copied().unwrap_or(0)));
+            let offered = p.advertised.get(*family).copied().unwrap_or(0);
+            let n = p.limits.sent(&p.info, *family).unwrap_or(offered);
+            stats.advertised.push((*family, n));
         }
         stats.input = p.input;
+        stats.over = p.limits.over();
         Some(stats)
     }
 
@@ -2751,6 +2853,7 @@ impl Sessions {
 
     /// Encode and hand over one peer's batch for `family`.
     fn send(&mut self, id: PeerId, family: AddressFamily, mut batch: Batch, out: &mut impl Sink) {
+        self.hold_to_limit(id, family, &mut batch, out);
         if !batch.is_empty() {
             self.queue_sweep(id, family);
         }
@@ -2767,6 +2870,7 @@ impl Sessions {
             .0
             .sort_by_key(|(id, family, _)| (self.peer(*id).info.addr, *family));
         for (id, family, batch) in &mut batches.0 {
+            self.hold_to_limit(*id, *family, batch, out);
             if !batch.is_empty() {
                 self.queue_sweep(*id, *family);
             }
@@ -2790,6 +2894,8 @@ impl Sessions {
             return;
         }
         out.put(match batch.encode(local_as, family, to) {
+            // Every route was past the limit.
+            Ok(messages) if messages.is_empty() => return,
             Ok(messages) => Output::Send {
                 peer: to.addr,
                 messages,
@@ -2973,7 +3079,8 @@ struct Part<'a> {
 /// Put the route to `prefix` with Path Identifier `path` (zero where the
 /// peer `info` sends none) in the Adj-RIB-In, as import policy and
 /// enforcement make of it. RFC 7911 §5: the route is the prefix with its
-/// Path Identifier; a newer one for both replaces the older.
+/// Path Identifier; a newer one for both replaces the older. Whether it is
+/// kept.
 fn receive(
     cx: &mut Context,
     (decide, nexthops): (Decide<'_>, &mut NextHops),
@@ -2982,7 +3089,7 @@ fn receive(
     part: &Part<'_>,
     (prefix, path): (Prefix, u32),
     scratch: &mut Scratch,
-) {
+) -> bool {
     #[cfg(feature = "profiling")]
     let _span = bgpfc_prof::Timer::start(&bgpfc_prof::metrics::RIB_INSERT);
     let family = part.family;
@@ -3000,6 +3107,7 @@ fn receive(
         let table = tables.or_default(family);
         let route = (route, path);
         announce(decide, nexthops, table, family, prefix, route, scratch);
+        true
     } else {
         // Not kept, and one the peer sent before for the prefix goes too:
         // the new announcement replaced it. Noted, so that a later import
@@ -3011,6 +3119,7 @@ fn receive(
             let from = (part.peer, path);
             withdraw(decide, nexthops, table, family, prefix, from, scratch);
         }
+        false
     }
 }
 

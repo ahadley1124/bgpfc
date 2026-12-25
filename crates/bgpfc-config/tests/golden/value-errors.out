@@ -136,10 +136,10 @@ value-errors.conf:35:19: `never` is not a number of restarts or `off`
 value-errors.conf:36:5: `restart-limit` is given more than once
       restart-limit 5;
       ^
-value-errors.conf:37:5: maximum-prefix must be at least 1; an import policy rejects routes
+value-errors.conf:37:5: maximum-prefix must be at least 1; a policy rejects routes
       maximum-prefix ipv4-unicast 0;
       ^
-value-errors.conf:38:5: `maximum-prefix` takes 2 arguments, found 1
+value-errors.conf:38:5: `maximum-prefix` takes a family and a number of prefixes
       maximum-prefix ipv4-unicast;
       ^
 value-errors.conf:39:20: `ipv4` is not `ipv4-unicast` or `ipv6-unicast`

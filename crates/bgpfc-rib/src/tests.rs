@@ -23,10 +23,11 @@ use crate::export::{Source, export};
 use crate::nexthop::Hop;
 use crate::peer::PeerInfo;
 use crate::reflection::{Reflection, Reflector};
-use crate::{FibChange, Hops, Output, Rib};
+use crate::{Counted, FibChange, Hops, Output, Over, PrefixLimit, Rib};
 
 mod add_path;
 mod adj_rib_in;
+mod limits;
 mod monitor;
 mod multipath;
 mod nexthop;
@@ -1345,7 +1346,7 @@ fn routes_of_a_family_only_we_advertised_are_taken_and_go_with_the_session() {
     let mut e1 = peer("10.0.0.1", 65_001, 1);
     e1.families = vec![V4];
     e1.receive_families = vec![V4, V6];
-    e1.prefix_limits = vec![(V6, 2)];
+    e1.prefix_limits = vec![ends_at(V6, 2)];
     let e2 = peer("10.0.0.2", 65_002, 2);
     outputs(|o| rib.peer_up(e1.clone(), now(), o));
     outputs(|o| rib.peer_up(e2.clone(), now(), o));
@@ -1371,7 +1372,8 @@ fn routes_of_a_family_only_we_advertised_are_taken_and_go_with_the_session() {
     assert!(out.contains(&Output::PrefixLimitExceeded {
         peer: e1.addr,
         family: V6,
-        limit: 2
+        limit: 2,
+        restart: None,
     }));
     assert!(rib.candidates(V6, p("2001:db8:1::/48")).is_empty());
     // Withdrawn with the session, like any other: none outlives it.
@@ -2071,8 +2073,19 @@ fn a_path_with_confederation_segments_enters_no_table() {
 
 // --- RFC 4271 §6.7 prefix limit -------------------------------------------
 
+/// A limit on the routes accepted that ends the session.
+fn ends_at(family: AddressFamily, max: u32) -> PrefixLimit {
+    PrefixLimit {
+        family,
+        counted: Counted::Accepted,
+        max,
+        warn_at: None,
+        over: Over::End { restart: None },
+    }
+}
+
 fn limited(mut info: PeerInfo, family: AddressFamily, limit: u32) -> PeerInfo {
-    info.prefix_limits.push((family, limit));
+    info.prefix_limits.push(ends_at(family, limit));
     info
 }
 
@@ -2083,6 +2096,7 @@ fn limit_hits(out: &[Output]) -> Vec<(IpAddr, AddressFamily, u32)> {
                 peer,
                 family,
                 limit,
+                ..
             } => Some((*peer, *family, *limit)),
             _ => None,
         })
@@ -2251,7 +2265,8 @@ fn prefix_limit_crossed_inside_one_update_passes_nothing_on() {
         vec![Output::PrefixLimitExceeded {
             peer: e1.addr,
             family: V4,
-            limit: 2
+            limit: 2,
+            restart: None,
         }]
     );
     let loc: Vec<_> = rib.loc_rib(V4).map(|(p, b)| (p, b.peer)).collect();
@@ -2290,7 +2305,9 @@ fn prefix_limits_follow_a_reload() {
         );
     });
     // At or above the count: nothing happens, and the limit is kept.
-    let out = outputs(|o| rib.set_prefix_limits(e1.addr, vec![(V4, 2), (V6, 10)], now(), o));
+    let out = outputs(|o| {
+        rib.set_prefix_limits(e1.addr, vec![ends_at(V4, 2), ends_at(V6, 10)], now(), o);
+    });
     assert_eq!(out, vec![]);
     assert_eq!(rib.peer(e1.addr).unwrap().prefix_limit(V4), Some(2));
     let out = outputs(|o| {
@@ -2315,7 +2332,8 @@ fn prefix_limits_follow_a_reload() {
             o,
         );
     });
-    let out = outputs(|o| rib.set_prefix_limits(e1.addr, vec![(V4, 2), (V6, 2)], now(), o));
+    let out =
+        outputs(|o| rib.set_prefix_limits(e1.addr, vec![ends_at(V4, 2), ends_at(V6, 2)], now(), o));
     assert_eq!(limit_hits(&out), vec![(e1.addr, V6, 2)]);
     assert_eq!(fib(&out).len(), 3);
     assert!(rib.peer(e1.addr).is_none());

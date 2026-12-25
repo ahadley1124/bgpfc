@@ -1,0 +1,42 @@
+prefix-limit-errors.conf:6:5: `maximum-prefix` takes a family and a number of prefixes
+      maximum-prefix ipv4-unicast;
+      ^
+prefix-limit-errors.conf:7:5: maximum-prefix must be at least 1; a policy rejects routes
+      maximum-prefix ipv4-unicast 0;
+      ^
+prefix-limit-errors.conf:8:40: warn takes 1 to 100 percent, or `off`
+      maximum-prefix ipv4-unicast 9 warn 0;
+                                         ^
+prefix-limit-errors.conf:9:40: warn takes 1 to 100 percent, or `off`
+      maximum-prefix ipv4-unicast 9 warn 101;
+                                         ^
+prefix-limit-errors.conf:10:35: `warn` is not `warn PERCENT` or `action ACTION`
+      maximum-prefix ipv4-unicast 9 warn;
+                                    ^
+prefix-limit-errors.conf:11:42: `warn` is given more than once
+      maximum-prefix ipv4-unicast 9 warn 5 warn 6;
+                                           ^
+prefix-limit-errors.conf:12:42: `stop` is not `shutdown`, `restart SECONDS`, `discard` or `log`
+      maximum-prefix ipv4-unicast 9 action stop;
+                                           ^
+prefix-limit-errors.conf:13:42: `action restart` needs a number of seconds
+      maximum-prefix ipv4-unicast 9 action restart;
+                                           ^
+prefix-limit-errors.conf:14:50: `action restart` takes 1 to 86400 seconds
+      maximum-prefix ipv4-unicast 9 action restart 0;
+                                                   ^
+prefix-limit-errors.conf:15:50: `action restart` takes 1 to 86400 seconds
+      maximum-prefix ipv4-unicast 9 action restart 86401;
+                                                   ^
+prefix-limit-errors.conf:16:35: expected `warn` or `action`, found `after`
+      maximum-prefix ipv4-unicast 9 after 5;
+                                    ^
+prefix-limit-errors.conf:17:39: `maximum-prefix-out` takes only a family and a number
+      maximum-prefix-out ipv4-unicast 9 action log;
+                                        ^
+prefix-limit-errors.conf:18:44: `maximum-prefix-received` takes only a family and a number
+      maximum-prefix-received ipv4-unicast 9 warn 50;
+                                             ^
+prefix-limit-errors.conf:20:5: `maximum-prefix-out` is given more than once for ipv4-unicast
+      maximum-prefix-out ipv4-unicast 10;
+      ^

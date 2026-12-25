@@ -1,0 +1,344 @@
+//! Prefix limits: how many routes a neighbor may send and how many it is
+//! sent, and what happens past that.
+//!
+//! Implements: RFC 4271 §6.7 (an upper bound on the prefixes accepted from
+//! a neighbor; past it the speaker "(a) discards new address prefixes from
+//! the neighbor (while maintaining the BGP connection with the neighbor),
+//! or (b) terminates the BGP connection with the neighbor"); RFC 7454 §8 (a
+//! lower threshold that "will only trigger a log"). The limit on what a
+//! neighbor is sent is ours alone: it keeps a mistake in an export policy
+//! from reaching the neighbor's own limit.
+
+use std::collections::HashSet;
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::types::AddressFamily;
+
+use crate::export::Batch;
+use crate::peer::PeerInfo;
+use crate::store::{FamilyMap, PeerId};
+use crate::{Output, Rib, Sessions, Sink};
+
+/// Which routes a limit counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Counted {
+    /// Those the Adj-RIB-In keeps, after import policy: the ones "the
+    /// speaker is willing to accept" (RFC 4271 §6.7).
+    Accepted,
+    /// Those and the ones import policy rejected.
+    Received,
+    /// Those the neighbor is sent.
+    Sent,
+}
+
+/// What happens to the route that goes past a limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Over {
+    /// The session ends (RFC 4271 §6.7 (b)), to start again after
+    /// `restart`, or as after any other failure.
+    End {
+        /// How long the session stays down.
+        restart: Option<Duration>,
+    },
+    /// It is not kept, or not sent; the session goes on (RFC 4271 §6.7 (a)).
+    Discard,
+    /// Nothing but a report.
+    Keep,
+}
+
+/// A limit on the routes of one family, to or from one neighbor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixLimit {
+    /// The family.
+    pub family: AddressFamily,
+    /// Which routes count.
+    pub counted: Counted,
+    /// How many there may be.
+    pub max: u32,
+    /// How many there are when a first report is due.
+    pub warn_at: Option<u32>,
+    /// What happens past `max`.
+    pub over: Over,
+}
+
+impl PrefixLimit {
+    /// How far `level` has to be left behind before reaching it again is
+    /// news: a tenth of it, so that a count that wavers around it is
+    /// reported once, and a neighbor is not asked for its routes over and
+    /// over.
+    fn left_behind(count: usize, level: u32) -> bool {
+        count <= (level - level.div_ceil(10)) as usize
+    }
+}
+
+/// What the limit on the routes accepted makes of the one just taken.
+pub(crate) enum Past {
+    /// Nothing.
+    Nothing,
+    /// It goes again. The count went up, so it is a new one: "discards new
+    /// address prefixes from the neighbor" (RFC 4271 §6.7 (a)).
+    Discard,
+    /// The session ends.
+    End(PrefixLimit),
+}
+
+/// See [`Past`]: there are now `count` routes.
+///
+/// RFC 4271 §6.7: "the number of address prefixes received from the neighbor
+/// exceeds the locally-configured, upper bound". Counted are the routes the
+/// Adj-RIB-In holds after the loop checks and import policy, the ones "the
+/// speaker is willing to accept" (§6.7): a route import policy rejects is not
+/// kept, so it takes none of the memory the limit is there to bound. One held
+/// for its validation state, by policy or by enforcement, is kept (RFC 6811
+/// §2, see `judge`) and counted; whether a route is kept does not depend on
+/// its state or on the enforcement mode, so a change of either never moves
+/// the count. [`Counted::Received`] is for what a neighbor sends whatever
+/// policy makes of it.
+///
+/// NOTE(interop): FRR's `maximum-prefix` without `force` and BIRD's `import
+/// limit` count accepted routes too, and BIRD's `receive limit` those
+/// received.
+pub(crate) fn past(limit: Option<PrefixLimit>, count: usize) -> Past {
+    match limit {
+        Some(limit) if count > limit.max as usize => match limit.over {
+            Over::End { .. } => Past::End(limit),
+            Over::Discard => Past::Discard,
+            Over::Keep => Past::Nothing,
+        },
+        _ => Past::Nothing,
+    }
+}
+
+/// A limit was reached, or its warning level: for the caller to log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitReport {
+    /// The neighbor.
+    pub peer: IpAddr,
+    /// The limit.
+    pub limit: PrefixLimit,
+    /// How many routes there are.
+    pub count: usize,
+    /// Whether the limit itself is reached and not only the warning level.
+    pub over: bool,
+}
+
+/// What has been reported of one limit.
+#[derive(Clone, Copy, Debug, Default)]
+struct Mark {
+    warned: bool,
+    over: bool,
+}
+
+/// The state of the limits of one session.
+#[derive(Debug, Default)]
+pub(crate) struct Limits {
+    marks: Vec<((Counted, AddressFamily), Mark)>,
+    /// The routes import policy rejected, by prefix and Path Identifier,
+    /// only for a family with a limit on those received. The limit bounds it.
+    pub(crate) rejected: FamilyMap<HashSet<(Prefix, u32)>>,
+    /// The routes the neighbor has been sent, only for a family with a limit
+    /// on them, which bounds it.
+    sent: FamilyMap<HashSet<(Prefix, u32)>>,
+    /// Families whose limit is new, so that the neighbor may have more than
+    /// it allows: what is sent next is everything, and the rest withdrawn.
+    renewed: Vec<AddressFamily>,
+}
+
+impl Limits {
+    fn mark(&mut self, limit: &PrefixLimit) -> &mut Mark {
+        let key = (limit.counted, limit.family);
+        let known = self.marks.iter().position(|(k, _)| *k == key);
+        let at = known.unwrap_or_else(|| {
+            self.marks.push((key, Mark::default()));
+            self.marks.len() - 1
+        });
+        &mut self.marks[at].1
+    }
+
+    /// The limits that are reached.
+    pub(crate) fn over(&self) -> Vec<(AddressFamily, Counted)> {
+        (self.marks.iter())
+            .filter(|(_, mark)| mark.over)
+            .map(|((counted, family), _)| (*family, *counted))
+            .collect()
+    }
+
+    /// How many routes of `family` the neighbor has been sent, if that is
+    /// known here.
+    pub(crate) fn sent(&self, info: &PeerInfo, family: AddressFamily) -> Option<usize> {
+        info.limit(Counted::Sent, family)?;
+        Some(self.sent.get(family).map_or(0, HashSet::len))
+    }
+}
+
+impl Sessions {
+    /// See to the limits on the routes accepted from `id` once an input is
+    /// applied: report those reached, and ask for the routes of a family
+    /// again that has room for the ones discarded before.
+    /// `discarded` are the families a route of was just discarded.
+    pub(crate) fn check_limits(
+        &mut self,
+        id: PeerId,
+        discarded: &[AddressFamily],
+        out: &mut impl Sink,
+    ) {
+        if self.peer(id).info.prefix_limits.is_empty() {
+            return;
+        }
+        let limits = self.peer(id).info.prefix_limits.clone();
+        let mut room = Vec::new();
+        for limit in limits.iter().filter(|l| l.counted == Counted::Accepted) {
+            let count = self.peer(id).received(limit.family);
+            let over = match limit.over {
+                Over::Discard => discarded.contains(&limit.family),
+                Over::End { .. } | Over::Keep => count > limit.max as usize,
+            };
+            if self.report(id, limit, count, over, out) && limit.over == Over::Discard {
+                room.push(limit.family);
+            }
+        }
+        self.ask_again(id, &room, out);
+    }
+
+    /// Report that `limit` or its warning level is reached, unless that has
+    /// been said. Whether there is room again after the limit was reached.
+    fn report(
+        &mut self,
+        id: PeerId,
+        limit: &PrefixLimit,
+        count: usize,
+        over: bool,
+        out: &mut impl Sink,
+    ) -> bool {
+        let state = self.peer_mut(id);
+        let peer = state.info.addr;
+        let mark = state.limits.mark(limit);
+        let mut say = |over| {
+            out.put(Output::PrefixLimit(LimitReport {
+                peer,
+                limit: *limit,
+                count,
+                over,
+            }));
+        };
+        if over && !mark.over {
+            // The warning is of no use any more.
+            *mark = Mark {
+                warned: true,
+                over: true,
+            };
+            say(true);
+            return false;
+        }
+        let room = mark.over && !over && PrefixLimit::left_behind(count, limit.max);
+        mark.over &= !room;
+        if let Some(level) = limit.warn_at {
+            if count >= level as usize && !mark.warned {
+                mark.warned = true;
+                say(false);
+            } else if mark.warned && !mark.over && PrefixLimit::left_behind(count, level) {
+                mark.warned = false;
+            }
+        }
+        room
+    }
+
+    /// Ask for the routes of `families` again, of which some were not kept.
+    fn ask_again(&mut self, id: PeerId, families: &[AddressFamily], out: &mut impl Sink) {
+        let state = self.peer_mut(id);
+        let families: Vec<_> = (families.iter().copied())
+            .filter(|f| state.info.route_refresh && state.info.speaks(*f))
+            .collect();
+        if !families.is_empty() {
+            state.filtered.retain(|f| !families.contains(f));
+            out.put(Output::RequestRoutes {
+                peer: state.info.addr,
+                families,
+            });
+        }
+    }
+
+    /// The limits of `id` are others than `old`: see to those that differ.
+    pub(crate) fn renew_limits(&mut self, id: PeerId, old: &[PrefixLimit], out: &mut impl Sink) {
+        let state = self.peer_mut(id);
+        let new = state.info.prefix_limits.clone();
+        let changed = |of: &[PrefixLimit], than: &[PrefixLimit]| -> Vec<PrefixLimit> {
+            of.iter().filter(|l| !than.contains(l)).copied().collect()
+        };
+        let mut ask = Vec::new();
+        let mut resend = Vec::new();
+        for gone in changed(old, &new) {
+            // Said again under the new limit, if it is over that too.
+            let was = std::mem::take(state.limits.mark(&gone));
+            let family = gone.family;
+            match gone.counted {
+                Counted::Accepted if was.over && gone.over == Over::Discard => ask.push(family),
+                Counted::Accepted => {}
+                Counted::Received => {
+                    if state.info.limit(Counted::Received, family).is_none() {
+                        state.limits.rejected.remove(family);
+                    }
+                }
+                Counted::Sent => {
+                    if state.info.limit(Counted::Sent, family).is_none() {
+                        state.limits.sent.remove(family);
+                        if was.over {
+                            resend.push(family);
+                        }
+                    }
+                }
+            }
+        }
+        // What the neighbor has may be more than a new limit allows, and
+        // without one before it is not known here.
+        for limit in changed(&new, old) {
+            if limit.counted == Counted::Sent && state.info.speaks(limit.family) {
+                state.limits.renewed.push(limit.family);
+                state.limits.sent.or_default(limit.family).clear();
+                resend.push(limit.family);
+            }
+        }
+        self.room.extend(resend.into_iter().map(|f| (id, f)));
+        self.ask_again(id, &ask, out);
+        self.check_limits(id, &[], out);
+    }
+
+    /// Take out of `batch`, which is about to be sent to `id`, what is past
+    /// the limit on the routes it is sent. A route it has is always replaced
+    /// and withdrawn.
+    pub(crate) fn hold_to_limit(
+        &mut self,
+        id: PeerId,
+        family: AddressFamily,
+        batch: &mut Batch,
+        out: &mut impl Sink,
+    ) {
+        let state = self.peer_mut(id);
+        let Some(limit) = state.info.limit(Counted::Sent, family) else {
+            return;
+        };
+        let renewed = state.limits.renewed.contains(&family);
+        state.limits.renewed.retain(|f| *f != family);
+        let sent = state.limits.sent.or_default(family);
+        let held_back = batch.hold_to(sent, limit.max as usize, renewed);
+        let count = sent.len();
+        if self.report(id, &limit, count, held_back, out) {
+            self.room.push((id, family));
+        }
+    }
+}
+
+impl Rib {
+    /// Send the families that have room again for routes held back by the
+    /// limit on what a neighbor is sent.
+    pub(crate) fn send_held_back(&mut self, now: Instant, out: &mut impl Sink) {
+        for (id, family) in std::mem::take(&mut self.s.room) {
+            let up = self.s.peers.get(id.index()).and_then(Option::as_ref);
+            if up.is_some_and(|p| !p.leaving) && !self.s.deferred(family) {
+                self.advertise(id, family, now, out);
+            }
+        }
+    }
+}

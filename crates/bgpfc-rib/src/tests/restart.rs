@@ -497,7 +497,7 @@ fn peer_down_deletes_a_retained_peers_routes_at_once() {
 fn the_prefix_limit_counts_stale_routes_as_held_and_replaced_ones_once() {
     let mut l = lab(&[]);
     let mut limited = l.a.clone();
-    limited.prefix_limits = vec![(V4, 3)];
+    limited.prefix_limits = vec![ends_at(V4, 3)];
     let mut all = Vec::new();
     l.rib.peer_down(l.a.addr, l.t0, &mut all);
     l.rib.peer_up(limited.clone(), l.t0, &mut all);

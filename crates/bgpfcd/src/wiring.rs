@@ -3,9 +3,9 @@
 use std::num::NonZeroU8;
 use std::time::{Duration, Instant};
 
-use bgpfc_config::ast::{self, Neighbor};
+use bgpfc_config::ast::{self, LimitAction, LimitOn, MaximumPrefix, Neighbor};
 use bgpfc_fsm::{Config, Damping, SendHoldTime};
-use bgpfc_rib::{Output, PathLimit, Policies, Reflector, Rib};
+use bgpfc_rib::{Counted, Output, Over, PathLimit, Policies, PrefixLimit, Reflector, Rib};
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, NextHopEncoding};
 use bgpfc_wire::types::{Afi, Asn};
 
@@ -199,8 +199,35 @@ pub(crate) fn prefix_limits(config: &bgpfc_config::Config) -> PrefixLimits {
     config
         .neighbors
         .iter()
-        .map(|n| (n.addr, n.maximum_prefix.clone()))
+        .map(|n| (n.addr, n.maximum_prefix.iter().map(prefix_limit).collect()))
         .collect()
+}
+
+/// A `maximum-prefix` as the RIB takes it.
+fn prefix_limit(m: &MaximumPrefix) -> PrefixLimit {
+    PrefixLimit {
+        family: m.family,
+        counted: match m.on {
+            LimitOn::Accepted => Counted::Accepted,
+            LimitOn::Received => Counted::Received,
+            LimitOn::Sent => Counted::Sent,
+        },
+        max: m.max,
+        // The number of routes that is that share or more.
+        warn_at: m.warn.map(|percent| {
+            let at = (u64::from(m.max) * u64::from(percent)).div_ceil(100);
+            // invariant: at most `max`.
+            u32::try_from(at).unwrap_or(m.max)
+        }),
+        over: match m.action {
+            LimitAction::Shutdown => Over::End { restart: None },
+            LimitAction::Restart(after) => Over::End {
+                restart: Some(after),
+            },
+            LimitAction::Discard => Over::Discard,
+            LimitAction::Log => Over::Keep,
+        },
+    }
 }
 
 /// What the RIB thread needs to know about every neighbor.
@@ -743,18 +770,31 @@ mod tests {
              policy A { term t { action accept; } }
              neighbor 192.0.2.2 {
                  remote-as 65001; import A; export A;
-                 maximum-prefix ipv6-unicast 20; maximum-prefix ipv4-unicast 10;
+                 maximum-prefix-out ipv4-unicast 40; maximum-prefix-received ipv6-unicast 30;
+                 maximum-prefix ipv6-unicast 20 action log warn off;
+                 maximum-prefix ipv4-unicast 9 action restart 600;
              }
              neighbor 192.0.2.3 { remote-as 65000; import A; export A; }",
         )
         .unwrap();
         let s = rib_settings(&cfg);
         assert_eq!(s.intervals.len(), 2);
+        let limit = |counted, family, max, warn_at, over| PrefixLimit {
+            family,
+            counted,
+            max,
+            warn_at,
+            over,
+        };
+        let restart = Some(Duration::from_secs(600));
+        let (v4, v6) = (AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST);
         assert_eq!(
             s.prefix_limits.get(&"192.0.2.2".parse::<IpAddr>().unwrap()),
             Some(&vec![
-                (AddressFamily::IPV4_UNICAST, 10),
-                (AddressFamily::IPV6_UNICAST, 20)
+                limit(Counted::Accepted, v4, 9, Some(8), Over::End { restart }),
+                limit(Counted::Accepted, v6, 20, None, Over::Keep),
+                limit(Counted::Received, v6, 30, None, Over::End { restart: None }),
+                limit(Counted::Sent, v4, 40, None, Over::Discard),
             ])
         );
         assert_eq!(

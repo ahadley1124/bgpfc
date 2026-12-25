@@ -313,13 +313,18 @@ Config {
                 3,
             ),
             maximum_prefix: [
-                (
-                    AddressFamily {
+                MaximumPrefix {
+                    on: Accepted,
+                    family: AddressFamily {
                         afi: Ipv4,
                         safi: Unicast,
                     },
-                    1000,
-                ),
+                    max: 1000,
+                    warn: Some(
+                        80,
+                    ),
+                    action: Shutdown,
+                },
             ],
             multihop: Some(
                 2,
@@ -406,20 +411,30 @@ Config {
             ],
             restart_limit: None,
             maximum_prefix: [
-                (
-                    AddressFamily {
+                MaximumPrefix {
+                    on: Accepted,
+                    family: AddressFamily {
                         afi: Ipv4,
                         safi: Unicast,
                     },
-                    1200000,
-                ),
-                (
-                    AddressFamily {
+                    max: 1200000,
+                    warn: Some(
+                        80,
+                    ),
+                    action: Shutdown,
+                },
+                MaximumPrefix {
+                    on: Accepted,
+                    family: AddressFamily {
                         afi: Ipv6,
                         safi: Unicast,
                     },
-                    250000,
-                ),
+                    max: 250000,
+                    warn: Some(
+                        80,
+                    ),
+                    action: Shutdown,
+                },
             ],
             multihop: Some(
                 255,

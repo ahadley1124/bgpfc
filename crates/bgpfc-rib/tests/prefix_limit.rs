@@ -11,7 +11,10 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
-use bgpfc_rib::{Imported, Output, PathAttrs, PeerInfo, Policies, Rib, RovState, Verdict};
+use bgpfc_rib::{
+    Counted, Imported, Output, Over, PathAttrs, PeerInfo, Policies, PrefixLimit, Rib, RovState,
+    Verdict,
+};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
 use bgpfc_wire::prefix::Prefix;
@@ -53,7 +56,13 @@ fn info(limit: u32) -> PeerInfo {
         route_refresh: true,
         extended_next_hop: Vec::new(),
         advertisement_interval: Duration::ZERO,
-        prefix_limits: vec![(V4, limit)],
+        prefix_limits: vec![PrefixLimit {
+            family: V4,
+            counted: Counted::Accepted,
+            max: limit,
+            warn_at: None,
+            over: Over::End { restart: None },
+        }],
         add_path_receive: Vec::new(),
         add_path_send: Vec::new(),
         role: None,
@@ -196,7 +205,7 @@ proptest! {
             if over {
                 prop_assert_eq!(
                     out.first(),
-                    Some(&Output::PrefixLimitExceeded { peer: peer.addr, family: V4, limit })
+                    Some(&Output::PrefixLimitExceeded { peer: peer.addr, family: V4, limit, restart: None })
                 );
                 prop_assert_eq!(hits, 1);
                 prop_assert!(rib.peer(peer.addr).is_none());
@@ -293,7 +302,8 @@ fn the_prefix_limit_counts_held_routes_and_never_moves_with_enforcement() {
         Some(&Output::PrefixLimitExceeded {
             peer: peer.addr,
             family: V4,
-            limit: 3
+            limit: 3,
+            restart: None,
         })
     );
 }

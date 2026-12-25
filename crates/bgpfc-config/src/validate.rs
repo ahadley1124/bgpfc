@@ -21,7 +21,7 @@ use std::time::Duration;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Asn;
 
-use crate::ast::{Authentication, Config, Match, Neighbor, SendHoldTime, SetAction};
+use crate::ast::{Authentication, Config, Match, MaximumPrefix, Neighbor, SendHoldTime, SetAction};
 use crate::error::{ConfigError, Pos};
 
 /// `set` actions in a policy of the direction they do nothing for.
@@ -295,13 +295,14 @@ fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
     }
     // RFC 4760 §8: a family not configured is never negotiated, so a
     // limit on it could never apply; say so rather than ignore it.
-    for (family, _) in &n.maximum_prefix {
+    for MaximumPrefix { on, family, .. } in &n.maximum_prefix {
         if !n.families.contains(family) {
             err(
                 n.pos,
                 format!(
-                    "{}: maximum-prefix for {family}, which is not in its families",
-                    n.label()
+                    "{}: {} for {family}, which is not in its families",
+                    n.label(),
+                    on.keyword()
                 ),
             );
         }
