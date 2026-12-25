@@ -55,7 +55,7 @@ value-errors.conf:18:5: term `u` has no `action`
 value-errors.conf:18:28: an as-path regex must be a quoted string
       term u { match as-path ^65000$; }
                              ^
-value-errors.conf:19:18: expected `set as-path prepend ASN...`
+value-errors.conf:19:18: expected `set as-path prepend ASN...` or `set as-path remove-private leading|all [replace]`
       term v { set as-path 65000; set next-hop peer; set local-pref x; set med nothing; action accept; }
                    ^
 value-errors.conf:19:46: only `set next-hop self [all]` is supported
@@ -370,3 +370,18 @@ value-errors.conf:102:76: `ttl-security` takes no argument or one, found 2
 value-errors.conf:102:76: `ttl-security` is given more than once
   neighbor 192.0.2.25 { remote-as 65001; import A; export A; ttl-security 0; ttl-security 1 2; }
                                                                              ^
+value-errors.conf:104:18: `set as-path prepend` needs at least one AS
+      term a { set as-path prepend; set as-path remove-private; set as-path remove-private some; action accept; }
+                   ^
+value-errors.conf:104:39: expected `set as-path prepend ASN...` or `set as-path remove-private leading|all [replace]`
+      term a { set as-path prepend; set as-path remove-private; set as-path remove-private some; action accept; }
+                                        ^
+value-errors.conf:104:67: expected `set as-path prepend ASN...` or `set as-path remove-private leading|all [replace]`
+      term a { set as-path prepend; set as-path remove-private; set as-path remove-private some; action accept; }
+                                                                    ^
+value-errors.conf:105:18: expected `set as-path prepend ASN...` or `set as-path remove-private leading|all [replace]`
+      term b { set as-path remove-private all keep; set as-path remove-private all replace 1; action accept; }
+                   ^
+value-errors.conf:105:55: expected `set as-path prepend ASN...` or `set as-path remove-private leading|all [replace]`
+      term b { set as-path remove-private all keep; set as-path remove-private all replace 1; action accept; }
+                                                        ^

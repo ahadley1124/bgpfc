@@ -346,7 +346,11 @@ fn export_policy_filters_and_sets() {
     let bird_b = Bird::start(
         &lab,
         &lab.b.clone(),
-        &bird_opts(&lab, true, &["192.0.2.0/24", "198.51.100.0/24"]),
+        &bird_opts(
+            &lab,
+            true,
+            &["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"],
+        ),
     );
     let bird2 = Bird::start(
         &lab,
@@ -384,6 +388,7 @@ fn export_policy_filters_and_sets() {
                         term rest { match as-path \"^65001$\"; set local-pref 150; action accept; }
                     }
                     policy OUT {
+                        term clean { match prefix 203.0.113.0/24; set as-path remove-private all; action accept; }
                         term tag { set med 7; set community add 65000:42; set as-path prepend 65000; action accept; }
                     }"
             .to_owned(),
@@ -405,6 +410,9 @@ fn export_policy_filters_and_sets() {
         bird2
             .birdc(&lab, &["show", "route", "all"])
             .contains("192.0.2.0/24")
+            && bird2
+                .birdc(&lab, &["show", "route", "all"])
+                .contains("203.0.113.0/24")
     });
     let routes = bird2.birdc(&lab, &["show", "route", "all"]);
     assert!(ok, "route not relayed:\n{routes}\n{}", bgpfcd.log_text());
@@ -423,6 +431,9 @@ fn export_policy_filters_and_sets() {
         "{routes}"
     );
     assert!(routes.contains("(65000,42)"), "{routes}");
+    // RFC 6996 §4: BIRD's private AS is gone from the path of the other
+    // route, and ours, put on after policy, is not.
+    assert!(routes.contains("BGP.as_path: 65000\n"), "{routes}");
     // RFC 4271 §5.1.4: a MED of our own policy reaches another AS.
     assert!(routes.contains("BGP.med: 7"), "{routes}");
 }

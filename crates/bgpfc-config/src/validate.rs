@@ -24,6 +24,44 @@ use bgpfc_wire::types::Asn;
 use crate::ast::{Authentication, Config, Match, Neighbor, SendHoldTime, SetAction};
 use crate::error::{ConfigError, Pos};
 
+/// `set` actions in a policy of the direction they do nothing for.
+///
+/// The state a route is used with is set on import (RFC 6811 §3) and
+/// travels no further: without RFC 8097, which is not implemented, no
+/// attribute carries it to the neighbor. And private ASNs are taken off
+/// what is sent (RFC 6996 §4): off a route received, they would no longer
+/// show a loop, nor to whom the route may go.
+fn misplaced_actions(cfg: &Config, err: &mut impl FnMut(Pos, String)) {
+    for policy in &cfg.policies {
+        let used = |name: fn(&Neighbor) -> &String| {
+            cfg.neighbor_blocks().find(|n| *name(n) == policy.name)
+        };
+        let (import, export) = (used(|n| &n.import), used(|n| &n.export));
+        for term in &policy.terms {
+            let sets = |wanted: fn(&SetAction) -> bool| term.sets.iter().any(wanted);
+            let state = export.filter(|_| sets(|s| matches!(s, SetAction::Rpki(_))));
+            let private = import.filter(|_| sets(|s| matches!(s, SetAction::RemovePrivate { .. })));
+            for (n, does, only, is) in [
+                (state, "sets the validation state", "import", "export"),
+                (private, "removes private AS numbers", "export", "import"),
+            ] {
+                let Some(n) = n else { continue };
+                err(
+                    term.pos,
+                    format!(
+                        "term `{}` of policy `{}` {does}, which only an {only} policy can do; \
+                         `{}` is the {is} policy of {}",
+                        term.name,
+                        policy.name,
+                        policy.name,
+                        n.label()
+                    ),
+                );
+            }
+        }
+    }
+}
+
 /// Every problem found, or nothing.
 pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
     let mut errors = Vec::new();
@@ -47,30 +85,7 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
         }
     }
 
-    // The state a route is used with is set on import (RFC 6811 §3) and
-    // travels no further: without RFC 8097, which is not implemented, no
-    // attribute carries it to the neighbor. In an export policy `set rpki`
-    // would do nothing, so say so rather than let it mislead.
-    for policy in &cfg.policies {
-        let Some(n) = cfg.neighbor_blocks().find(|n| n.export == policy.name) else {
-            continue;
-        };
-        for term in &policy.terms {
-            if term.sets.iter().any(|s| matches!(s, SetAction::Rpki(_))) {
-                err(
-                    term.pos,
-                    format!(
-                        "term `{}` of policy `{}` sets the validation state, which only an \
-                         import policy can do; `{}` is the export policy of {}",
-                        term.name,
-                        policy.name,
-                        policy.name,
-                        n.label()
-                    ),
-                );
-            }
-        }
-    }
+    misplaced_actions(cfg, &mut err);
 
     let mut chains = HashSet::new();
     for chain in &cfg.ao_chains {

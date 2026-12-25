@@ -22,6 +22,21 @@ impl Asn {
     /// `AS_TRANS` as it appears in a two-octet field.
     pub const TRANS_TWO_OCTET: u16 = 23_456;
 
+    /// Whether this ASN is for private use: 64512 to 65534 or 4200000000 to
+    /// 4294967294 (RFC 6996 §5).
+    #[must_use]
+    pub const fn is_private(self) -> bool {
+        matches!(self.0, 64_512..=65_534 | 4_200_000_000..=4_294_967_294)
+    }
+
+    /// Whether this is no AS's number and "MUST NOT be advertised to the
+    /// global Internet": the last of the two-octet and of the four-octet
+    /// ones (RFC 7300 §4), and 0 (RFC 7607 §2).
+    #[must_use]
+    pub const fn is_reserved(self) -> bool {
+        matches!(self.0, 0 | 65_535 | 4_294_967_295)
+    }
+
     /// Whether this ASN fits in two octets (RFC 6793 §3, "mappable").
     #[must_use]
     pub const fn is_mappable(self) -> bool {

@@ -709,6 +709,17 @@ attribute with the routes it passes on.
 | 3.3 | With a link-local next hop alone, the BGPID must be the sender's | MUST NOT | done | wire/nhc.rs `describes` | nhc.rs `a_link_local_next_hop_needs_the_identifier_of_the_sender` |
 | 3.4 | A malformed BGPID, and any after the first, is disregarded and not propagated | MUST / MUST NOT | done | wire/nhc.rs `received` | nhc.rs `what_is_taken_from_a_neighbor` |
 
+## RFC 6996 / 7300 — Private and last AS numbers
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 6996 §4 | Private ASNs are removed from the path attributes, `AS4_PATH` included, before a route goes to the Internet | MUST | done (the operator's policy: `set as-path remove-private`; `AS4_PATH` is made from the path that is left) | wire/as_path.rs `without_private`, policy/lib.rs | as_path.rs `private_asns_are_taken_out`, policy tests `private_asns_are_removed_before_a_prepend_of_the_same_term`, policy tests `a_path_cleaned_by_policy_leaves_no_private_as_in_as4_path` |
+| 6996 §4 | Both ranges are recognised, and paths that mix private and public ASNs handled | SHOULD | done | wire/types.rs `Asn::is_private` | as_path.rs `private_asns_are_taken_out` |
+| 7300 §4 | Last ASNs are not advertised to the Internet, and are filtered | MUST NOT / SHOULD | done (likewise, or rejected with `match as-path "<reserved>"`) | wire/types.rs `Asn::is_reserved`, policy/regex.rs `RESERVED` | the same |
+| 7300 §5 | The use of a last ASN is no protocol error | SHOULD NOT | done | wire/update.rs `decode_as_path` | |
+| 7300 §5 | A warning for one configured as the local AS | MAY | done | config/lower.rs `speaker_asn` | config golden `warnings` |
+| 7300 §5 | Tools that filter private ASNs include the last ones | MAY | done | wire/as_path.rs `without_private` | as_path.rs `private_asns_are_taken_out` |
+
 ## RFC 7911 — Advertisement of Multiple Paths (ADD-PATH)
 
 In this section "rib add-path" is `crates/bgpfc-rib/src/tests/add_path.rs`,
