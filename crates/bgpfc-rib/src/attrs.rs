@@ -444,124 +444,73 @@ impl PathAttrs {
     /// signed path (RFC 8205 §4.1).
     #[must_use]
     pub fn to_update(&self, family: AddressFamily, nlri: Vec<Prefix>) -> UpdateMessage {
-        let mut attributes = self.to_attributes();
-        attributes.extend(
-            self.signed
-                .iter()
-                .map(|s| PathAttribute::BgpsecPath((**s).clone())),
-        );
-        self.update_with(attributes, self.signed.is_some(), family, nlri)
+        self.clone().into_update(family, nlri)
     }
 
-    /// As [`PathAttrs::to_update`], with the flags the attributes came with:
+    /// [`PathAttrs::to_update`] without a copy of the attributes.
+    #[must_use]
+    pub fn into_update(mut self, family: AddressFamily, nlri: Vec<Prefix>) -> UpdateMessage {
+        let (next_hop, signed) = (self.next_hop, self.signed.take());
+        let mut attributes = self.into_attributes();
+        pass_on(&mut attributes);
+        let is_signed = signed.is_some();
+        attributes.extend(signed.map(|s| PathAttribute::BgpsecPath(*s)));
+        update_with(attributes, next_hop, is_signed, family, nlri)
+    }
+
+    /// As [`PathAttrs::into_update`], with the flags the attributes came with:
     /// not to send the routes on, but to say what they are, with an `AS_PATH`.
-    pub(crate) fn describe(&self, family: AddressFamily, nlri: Vec<Prefix>) -> UpdateMessage {
-        self.update_with(self.attributes(), false, family, nlri)
-    }
-
-    fn update_with(
-        &self,
-        attributes: Vec<PathAttribute>,
-        signed: bool,
+    pub(crate) fn into_description(
+        self,
         family: AddressFamily,
         nlri: Vec<Prefix>,
     ) -> UpdateMessage {
-        let mut m = UpdateMessage {
-            attributes,
-            ..UpdateMessage::default()
-        };
-        match (family, &self.next_hop) {
-            (AddressFamily::IPV4_UNICAST, NextHop::Ipv4(n)) if !signed => {
-                m.attributes.push(PathAttribute::NextHop(*n));
-                m.nlri = nlri;
-            }
-            _ => {
-                m.mp_reach = Some(MpReach {
-                    family,
-                    next_hop: self.next_hop,
-                    nlri,
-                    objects: Objects::default(),
-                });
-            }
-        }
-        m.attributes.sort_by_key(PathAttribute::code);
-        m
-    }
-
-    /// The attributes other than the next hop, in type order, as the route
-    /// is sent on.
-    fn to_attributes(&self) -> Vec<PathAttribute> {
-        let mut out = self.attributes();
-        for a in &mut out {
-            if let PathAttribute::Unknown { flags, code, .. } = a
-                && !matches!(
-                    *code,
-                    code::NEXT_HOP_CHARACTERISTICS
-                        | tunnel::PREFIX_SID
-                        | tunnel::TUNNEL_ENCAPSULATION
-                )
-                && *flags & flags::TRANSITIVE != 0
-            {
-                // RFC 4271 §5: an unrecognised optional transitive
-                // attribute is passed on with the Partial bit set.
-                *flags |= flags::PARTIAL;
-            }
-        }
-        out
+        let next_hop = self.next_hop;
+        update_with(self.into_attributes(), next_hop, false, family, nlri)
     }
 
     /// The attributes other than the next hop, in type order, with the
     /// flags they came with.
     #[must_use]
     pub fn attributes(&self) -> Vec<PathAttribute> {
-        let mut out = vec![
-            PathAttribute::Origin(self.origin),
-            PathAttribute::AsPath(self.as_path.clone()),
-        ];
-        if let Some(m) = self.med {
-            out.push(PathAttribute::MultiExitDisc(m));
-        }
-        if let Some(l) = self.local_pref {
-            out.push(PathAttribute::LocalPref(l));
-        }
+        self.clone().into_attributes()
+    }
+
+    /// [`PathAttrs::attributes`] without a copy of them.
+    fn into_attributes(self) -> Vec<PathAttribute> {
+        let mut out = Vec::with_capacity(8);
+        out.push(PathAttribute::Origin(self.origin));
+        out.push(PathAttribute::AsPath(self.as_path));
+        out.extend(self.med.map(PathAttribute::MultiExitDisc));
+        out.extend(self.local_pref.map(PathAttribute::LocalPref));
         if self.atomic_aggregate {
             out.push(PathAttribute::AtomicAggregate);
         }
-        if let Some(a) = self.aggregator {
-            out.push(PathAttribute::Aggregator(a));
-        }
+        out.extend(self.aggregator.map(PathAttribute::Aggregator));
         if !self.communities.is_empty() {
-            out.push(PathAttribute::Communities(self.communities.to_vec()));
+            out.push(PathAttribute::Communities(self.communities.into_vec()));
         }
-        if let Some(r) = &self.reflection {
+        if let Some(r) = self.reflection {
             out.extend(r.originator.map(PathAttribute::OriginatorId));
             if !r.clusters.is_empty() {
-                out.push(PathAttribute::ClusterList(r.clusters.to_vec()));
+                out.push(PathAttribute::ClusterList(r.clusters.into_vec()));
             }
         }
         if !self.ext_communities.is_empty() {
-            out.push(PathAttribute::ExtendedCommunities(
-                self.ext_communities.to_vec(),
-            ));
+            let list = self.ext_communities.into_vec();
+            out.push(PathAttribute::ExtendedCommunities(list));
         }
-        if let Some(a) = &self.aigp {
-            out.push(PathAttribute::Aigp((**a).clone()));
-        }
+        out.extend(self.aigp.map(|a| PathAttribute::Aigp(*a)));
         if !self.large_communities.is_empty() {
-            out.push(PathAttribute::LargeCommunities(
-                self.large_communities.to_vec(),
-            ));
+            let list = self.large_communities.into_vec();
+            out.push(PathAttribute::LargeCommunities(list));
         }
-        if let Some(a) = self.otc {
-            out.push(PathAttribute::OnlyToCustomer(a));
-        }
-        for u in &self.unknown {
-            out.push(PathAttribute::Unknown {
-                flags: u.flags,
-                code: u.code,
-                value: u.value.clone(),
-            });
-        }
+        out.extend(self.otc.map(PathAttribute::OnlyToCustomer));
+        out.extend(self.unknown.into_iter().map(|u| PathAttribute::Unknown {
+            flags: u.flags,
+            code: u.code,
+            value: u.value,
+        }));
         out
     }
 
@@ -575,6 +524,54 @@ impl PathAttrs {
             NextHop::None => Afi::Unknown(0),
         }
     }
+}
+
+/// Give `attributes` the flags they have when a route is sent on.
+fn pass_on(attributes: &mut [PathAttribute]) {
+    for a in attributes {
+        if let PathAttribute::Unknown { flags, code, .. } = a
+            && !matches!(
+                *code,
+                code::NEXT_HOP_CHARACTERISTICS | tunnel::PREFIX_SID | tunnel::TUNNEL_ENCAPSULATION
+            )
+            && *flags & flags::TRANSITIVE != 0
+        {
+            // RFC 4271 §5: an unrecognised optional transitive
+            // attribute is passed on with the Partial bit set.
+            *flags |= flags::PARTIAL;
+        }
+    }
+}
+
+/// The UPDATE that announces `nlri` of `family` through `next_hop` with
+/// `attributes`, `signed` ones or not.
+fn update_with(
+    attributes: Vec<PathAttribute>,
+    next_hop: NextHop,
+    signed: bool,
+    family: AddressFamily,
+    nlri: Vec<Prefix>,
+) -> UpdateMessage {
+    let mut m = UpdateMessage {
+        attributes,
+        ..UpdateMessage::default()
+    };
+    match (family, next_hop) {
+        (AddressFamily::IPV4_UNICAST, NextHop::Ipv4(n)) if !signed => {
+            m.attributes.push(PathAttribute::NextHop(n));
+            m.nlri = nlri;
+        }
+        _ => {
+            m.mp_reach = Some(MpReach {
+                family,
+                next_hop,
+                nlri,
+                objects: Objects::default(),
+            });
+        }
+    }
+    m.attributes.sort_by_key(PathAttribute::code);
+    m
 }
 
 /// Octets on their way to a hasher, passed on in long runs.
