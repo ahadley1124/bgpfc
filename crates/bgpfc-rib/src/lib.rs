@@ -1926,24 +1926,31 @@ impl Rib {
     /// then the UPDATEs that follow; release what the input let go of.
     fn finish(&mut self, scratch: &mut Scratch, now: Instant, out: &mut impl Sink) {
         self.s.tick(now);
-        for d in &scratch.dirty {
-            if !d.merged {
-                // The destination as it is now, for the peers sent several
-                // paths of it and the FIB, if it gets several; nothing to
-                // look up if neither does.
-                let dest = if self.s.path_senders > 0 || self.s.multipath.enabled() {
-                    self.tables.get(d.family).and_then(|t| t.get(d.prefix))
-                } else {
-                    None
-                };
-                self.s.changed(
-                    d.family,
-                    d.prefix,
-                    (d.old.as_ref(), d.new.as_ref()),
-                    dest,
-                    &mut scratch.batches,
-                    out,
-                );
+        // The destination as it is now, for the peers sent several paths of
+        // it and the FIB, if it gets several; nothing to look up if neither
+        // does.
+        let look = self.s.path_senders > 0 || self.s.multipath.enabled();
+        let tables = &self.tables;
+        let dest = |d: &Dirty| {
+            let table = look.then(|| tables.get(d.family)).flatten();
+            table.and_then(|t| t.get(d.prefix))
+        };
+        // Traffic first: what the peers are told, each of them, takes many
+        // times as long.
+        for d in scratch.dirty.iter().filter(|d| !d.merged) {
+            // RFC 4724 §4.1: while route selection is deferred, the speaker
+            // "has no routes to advertise to its peers and no routes to
+            // update the forwarding state"; the end of the deferral brings
+            // both up to date from the tables as they are then.
+            if !self.s.deferred(d.family) {
+                let change = (d.old.as_ref(), d.new.as_ref());
+                self.s.forward(d.family, d.prefix, change, dest(d), out);
+            }
+        }
+        for d in scratch.dirty.iter().filter(|d| !d.merged) {
+            if !self.s.deferred(d.family) {
+                let change = (d.old.as_ref(), d.new.as_ref());
+                (self.s).tell(d.family, d.prefix, change, dest(d), &mut scratch.batches);
             }
         }
         self.s.emit(&mut scratch.batches, out);
