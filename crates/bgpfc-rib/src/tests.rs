@@ -28,6 +28,7 @@ use crate::{Counted, FibChange, Hops, Output, Over, PrefixLimit, Rib};
 mod add_path;
 mod adj_rib_in;
 mod aggregate;
+mod egress;
 mod limits;
 mod local;
 mod local_as;

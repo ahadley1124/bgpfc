@@ -26,14 +26,14 @@ DS is Draft Standard. `scripts/new-rfcs.sh` looks for newer ones.
 
 ## Where bgpfc stands
 
-Of the 177 BGP RFCs below, 36 are `done`, 7 `partial`,
-31 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
+Of the 177 BGP RFCs below, 42 are `done`, 7 `partial`,
+25 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
 protocols near the end is not counted.
 
 **Done:** 1997, 2385, 2918, 4360, 4456, 4486, 4760, 5396, 5492, 5668, 6286,
-6608, 6793, 6811, 7606, 7607, 7854, 7911, 8092, 8212, 8326, 8538, 8642,
-8654, 8671, 8950, 9003, 9069, 9072, 9319, 9324, 9384, 9687, 9736, 9774,
-10005.
+6608, 6793, 6811, 6996, 7300, 7606, 7607, 7705, 7854, 7911, 7999, 8092, 8212,
+8326, 8538, 8642, 8654, 8671, 8893, 8950, 9003, 9069, 9072, 9319, 9324, 9384,
+9687, 9736, 9774, 10005, 10093.
 
 **Partial, with what is left:**
 
@@ -70,10 +70,12 @@ protocols near the end is not counted.
   that through the attribute, so a route learned over a session with no
   Role is the operator's policy to keep from a provider.
 
+- RFC 7454: operator practice, which `docs/config.md` covers for the features
+  bgpfc has; there is no guide that goes through all of it yet (step 27).
+
 **Later** (AGENTS.md §9 steps 26 to 31): 2439, 4364, 4659, 4684, 4798, 5065,
-5291, 5292, 6996, 7196, 7300, 7311, 7432, 7947, 8205, 8208,
-8277, 8669, 8893, 8955, 8956, 9012, 9117, 9252, 9494, 9552, 9830, 10085,
-10093.
+5291, 5292, 7196, 7311, 7432, 7947, 8205, 8208, 8277, 8669, 8955, 8956, 9012,
+9117, 9252, 9494, 9552, 9830, 10085.
 
 Also used by bgpfc: the Internet-Drafts draft-ietf-sidrops-8210bis-32 and
 draft-ietf-sidrops-aspa-verification-29 (RTR version 2 and ASPA, tracked in
@@ -272,8 +274,8 @@ These come from GROW, SIDR/SIDROPS, L3VPN/BESS, IDR-adjacent work and BCPs. This
 | [6811](https://datatracker.ietf.org/doc/html/rfc6811) | BGP Prefix Origin Validation | PS; updated by 8481, 8893 | `done` | Every route is validated on arrival and again when the VRPs change (§2, §4), against VRPs fetched over RTR (RFC 8210); policy matches and sets the state (§3); `enforcement drop-invalid` (the default), `prefer-valid` or `off` acts on it, and `startup hold` holds every route until the first full set, only where configured (§2). A route not validated reads `disabled` rather than NotFound (§2 SHOULD, deviates, issue #52). |
 | [8097](https://datatracker.ietf.org/doc/html/rfc8097) | BGP Prefix Origin Validation State Extended Community | PS | `no` | RFC 10102 §6 forbids signalling the state over EBGP between networks; within one AS it can be matched and set as a hex extended community. |
 | [8481](https://datatracker.ietf.org/doc/html/rfc8481) | Clarifications to BGP Origin Validation Based on Resource Public Key Infrastructure (RPKI) | PS; updated by 9324 | `partial` | Every route is validated whatever its source (§4). §5 (MUST) deviates: `mode external` drops Invalid routes unless `enforcement` says otherwise (issue #61). |
-| [8893](https://datatracker.ietf.org/doc/html/rfc8893) | Resource Public Key Infrastructure (RPKI) Origin Validation for BGP Export | PS | `later` | AGENTS.md §9 step 27. |
-| [10102](https://datatracker.ietf.org/doc/html/rfc10102) | Guidance to Avoid Carrying Resource Public Key Infrastructure (RPKI) Validation States in BGP Path Attributes | BCP | `n/a` | Operator practice: no validation state in communities over EBGP (§6). bgpfc adds none by itself. |
+| [8893](https://datatracker.ietf.org/doc/html/rfc8893) | Resource Public Key Infrastructure (RPKI) Origin Validation for BGP Export | PS | `done` | `match rpki` in an export policy looks up the origin the route leaves with (§3); `show routes refused-to` lists what was not sent (§4). |
+| [10102](https://datatracker.ietf.org/doc/html/rfc10102) | Guidance to Avoid Carrying Resource Public Key Infrastructure (RPKI) Validation States in BGP Path Attributes | BCP | `n/a` | Operator practice: no validation state in communities over EBGP (§6). bgpfc adds none by itself, and `docs/config.md` warns against it. |
 | [7115](https://datatracker.ietf.org/doc/html/rfc7115) | Origin Validation Operation Based on the Resource Public Key Infrastructure (RPKI) | BCP 185 | `n/a` | Operator practice. |
 | [9319](https://datatracker.ietf.org/doc/html/rfc9319) | The Use of maxLength in the Resource Public Key Infrastructure (RPKI) | BCP 185 | `done` | A route longer than a maxLength is Invalid (§3). |
 | [9324](https://datatracker.ietf.org/doc/html/rfc9324) | Policy Based on the Resource Public Key Infrastructure (RPKI) without Route Refresh | PS | `done` | Routes held for their validation state stay in the Adj-RIB-In and are judged again without a route refresh (§4). |

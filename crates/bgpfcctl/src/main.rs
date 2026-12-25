@@ -21,6 +21,7 @@ commands:
   show neighbors
   show neighbor ADDR
   show routes [ipv4|ipv6] [PREFIX] [held]
+  show routes [ipv4|ipv6] refused-to NEIGHBOR
   show fib
   show nexthops
   show status

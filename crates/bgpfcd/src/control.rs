@@ -54,7 +54,7 @@ use crate::drain::{Action, Drain, Order};
 use crate::malformed::MalformedReport;
 use crate::messages::{
     FibMsg, FibReport, NextHopsReport, PAGE, PeerInput, PeerReport, RestartReport, RibMsg,
-    RibQuery, RibReply, RouteReport, RpkiReport, SidecarReport, TransitionsReport,
+    RibQuery, RibReply, RouteReport, RpkiReport, SidecarReport, TransitionsReport, Which,
 };
 use crate::mrt::Mrt;
 
@@ -126,9 +126,8 @@ pub(crate) enum Command {
     ShowRoutes {
         family: AddressFamily,
         prefix: Option<Prefix>,
-        /// Only the held routes: for their validation state, or for an
-        /// unresolvable next hop.
-        held: bool,
+        /// Which of them.
+        which: Which,
     },
     ShowFib,
     /// Every next hop the routes use and what it resolves to in the
@@ -189,15 +188,20 @@ impl Command {
             ["show", "routes", rest @ ..] => {
                 let mut family = AddressFamily::IPV4_UNICAST;
                 let mut prefix = None;
-                let mut held = false;
-                for r in rest {
+                let mut which = Which::Used;
+                let mut words = rest.iter();
+                while let Some(r) = words.next() {
                     match *r {
                         "ipv4" => family = AddressFamily::IPV4_UNICAST,
                         "ipv6" => family = AddressFamily::IPV6_UNICAST,
-                        "held" => held = true,
+                        "held" => which = Which::Held,
+                        "refused-to" => {
+                            let addr = words.next().ok_or("`refused-to` needs a neighbor")?;
+                            which = Which::Refused(parse_addr(addr)?);
+                        }
                         p => {
                             let parsed: Prefix = p.parse().map_err(|_| {
-                                format!("`{p}` is not ipv4, ipv6, held or a prefix")
+                                format!("`{p}` is not ipv4, ipv6, held, refused-to or a prefix")
                             })?;
                             family = if matches!(parsed, Prefix::V6 { .. }) {
                                 AddressFamily::IPV6_UNICAST
@@ -208,10 +212,13 @@ impl Command {
                         }
                     }
                 }
+                if prefix.is_some() && matches!(which, Which::Refused(_)) {
+                    return Err("`refused-to` lists a family, not one prefix".to_owned());
+                }
                 Ok(Command::ShowRoutes {
                     family,
                     prefix,
-                    held,
+                    which,
                 })
             }
             ["show", "fib"] => Ok(Command::ShowFib),
@@ -292,11 +299,21 @@ impl Command {
                             .map_err(|_| (400, format!("bad prefix {p}")))
                     })
                     .transpose()?;
-                let held = matches!(r.param("held"), Some("1" | "true" | "yes"));
+                let which = if let Some(addr) = r.param("refused_to") {
+                    if prefix.is_some() {
+                        let error = "refused_to lists a family, not one prefix";
+                        return Err((400, error.to_owned()));
+                    }
+                    Which::Refused(parse_addr(addr).map_err(|e| (400, e))?)
+                } else if matches!(r.param("held"), Some("1" | "true" | "yes")) {
+                    Which::Held
+                } else {
+                    Which::Used
+                };
                 Ok(Command::ShowRoutes {
                     family,
                     prefix,
-                    held,
+                    which,
                 })
             }
             ("GET", ["v1", "fib"]) => Ok(Command::ShowFib),
@@ -462,8 +479,8 @@ pub(crate) fn execute<'a>(ctx: &'a Ctx, cmd: &Command) -> Result<Answer<'a>, Str
         Command::ShowRoutes {
             family,
             prefix: None,
-            held,
-        } => Listing::routes(ctx, *family, *held).map(Answer::Listing),
+            which,
+        } => Listing::routes(ctx, *family, *which).map(Answer::Listing),
         Command::ShowFib => Listing::fib(ctx).map(Answer::Listing),
         _ => reply(ctx, cmd).map(Answer::Reply),
     }
@@ -491,9 +508,9 @@ fn reply(ctx: &Ctx, cmd: &Command) -> Result<Reply, String> {
         Command::ShowRoutes {
             family,
             prefix,
-            held,
+            which,
         } => Ok(render_routes(&rib_routes(
-            ctx, *family, *prefix, None, *held,
+            ctx, *family, *prefix, None, *which,
         )?)),
         // invariant: execute answers it with a listing.
         Command::ShowFib => unreachable!("show fib is a listing"),
@@ -2674,7 +2691,7 @@ fn rib_routes(
     family: AddressFamily,
     prefix: Option<Prefix>,
     after: Option<Prefix>,
-    held: bool,
+    which: Which,
 ) -> Result<Vec<RouteReport>, String> {
     let (tx, rx) = sync_channel(1);
     ctx.rib
@@ -2683,7 +2700,7 @@ fn rib_routes(
                 family,
                 prefix,
                 after,
-                held,
+                which,
             },
             tx,
         ))
@@ -2817,9 +2834,9 @@ struct FibRow {
 }
 
 impl<'a> Listing<'a> {
-    fn routes(ctx: &'a Ctx, family: AddressFamily, held: bool) -> Result<Listing<'a>, String> {
+    fn routes(ctx: &'a Ctx, family: AddressFamily, which: Which) -> Result<Listing<'a>, String> {
         let pages = Pages::open(
-            move |after| rib_routes(ctx, family, None, after, held),
+            move |after| rib_routes(ctx, family, None, after, which),
             |r: &RouteReport| r.prefix,
         )?;
         Ok(Listing::Routes(pages))
@@ -5260,31 +5277,45 @@ mod tests {
     #[test]
     fn parses_held_and_transitions_commands() {
         let p = |s: &str| -> Prefix { s.parse().unwrap() };
-        let routes = |family, prefix: Option<&str>, held| Command::ShowRoutes {
+        let routes = |family, prefix: Option<&str>, which| Command::ShowRoutes {
             family,
             prefix: prefix.map(p),
-            held,
+            which,
         };
         let v4 = AddressFamily::IPV4_UNICAST;
         let v6 = AddressFamily::IPV6_UNICAST;
         for (text, expected) in [
-            ("show routes held", routes(v4, None, true)),
-            ("show routes ipv6 held", routes(v6, None, true)),
-            ("show routes held ipv6", routes(v6, None, true)),
+            ("show routes held", routes(v4, None, Which::Held)),
+            ("show routes ipv6 held", routes(v6, None, Which::Held)),
+            ("show routes held ipv6", routes(v6, None, Which::Held)),
             (
                 "show routes 192.0.2.0/24 held",
-                routes(v4, Some("192.0.2.0/24"), true),
+                routes(v4, Some("192.0.2.0/24"), Which::Held),
             ),
             (
                 "show routes 2001:db8::/32",
-                routes(v6, Some("2001:db8::/32"), false),
+                routes(v6, Some("2001:db8::/32"), Which::Used),
+            ),
+            (
+                "show routes ipv6 refused-to 192.0.2.7",
+                routes(v6, None, Which::Refused("192.0.2.7".parse().unwrap())),
             ),
         ] {
             assert_eq!(Command::parse(&words(text)), Ok(expected), "{text}");
         }
         let err = Command::parse(&words("show routes hold")).unwrap_err();
-        assert!(err.contains("ipv4, ipv6, held or a prefix"), "{err}");
-        assert!(!routes(v4, None, true).is_write());
+        assert!(
+            err.contains("ipv4, ipv6, held, refused-to or a prefix"),
+            "{err}"
+        );
+        for bad in [
+            "refused-to",
+            "refused-to 192.0.2.0/24 x",
+            "refused-to 192.0.2.7 10.0.0.0/8",
+        ] {
+            assert!(Command::parse(&words(&format!("show routes {bad}"))).is_err());
+        }
+        assert!(!routes(v4, None, Which::Held).is_write());
         let get = |path: &str| {
             http::Request::read_from(&mut format!("GET {path} HTTP/1.1\r\n\r\n").as_bytes())
                 .unwrap()
@@ -5299,12 +5330,22 @@ mod tests {
         assert!(!Command::ShowRpkiTransitions.is_write());
         for (path, expected) in [
             ("/v1/rpki/transitions", Command::ShowRpkiTransitions),
-            ("/v1/routes?held=1", routes(v4, None, true)),
-            ("/v1/routes?family=ipv6&held=yes", routes(v6, None, true)),
-            ("/v1/routes?family=ipv4&held=0", routes(v4, None, false)),
+            ("/v1/routes?held=1", routes(v4, None, Which::Held)),
+            (
+                "/v1/routes?refused_to=2001:db8::7",
+                routes(v4, None, Which::Refused("2001:db8::7".parse().unwrap())),
+            ),
+            (
+                "/v1/routes?family=ipv6&held=yes",
+                routes(v6, None, Which::Held),
+            ),
+            (
+                "/v1/routes?family=ipv4&held=0",
+                routes(v4, None, Which::Used),
+            ),
             (
                 "/v1/routes?prefix=192.0.2.0/24&held=true",
-                routes(v4, Some("192.0.2.0/24"), true),
+                routes(v4, Some("192.0.2.0/24"), Which::Held),
             ),
         ] {
             assert_eq!(Command::from_http(&get(path)), Ok(expected), "{path}");
@@ -5326,7 +5367,7 @@ mod tests {
             Ok(Command::ShowRoutes {
                 family: AddressFamily::IPV6_UNICAST,
                 prefix: None,
-                held: false
+                which: Which::Used,
             })
         );
         assert_eq!(
@@ -5334,7 +5375,7 @@ mod tests {
             Ok(Command::ShowRoutes {
                 family: AddressFamily::IPV6_UNICAST,
                 prefix: Some("2001:db8::/32".parse().unwrap()),
-                held: false
+                which: Which::Used,
             })
         );
         assert_eq!(
@@ -5442,7 +5483,7 @@ mod tests {
             Ok(Command::ShowRoutes {
                 family: AddressFamily::IPV6_UNICAST,
                 prefix: Some("2001:db8::/32".parse().unwrap()),
-                held: false
+                which: Which::Used,
             })
         );
         assert_eq!(

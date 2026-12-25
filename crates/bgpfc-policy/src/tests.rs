@@ -55,6 +55,7 @@ fn set(text: &str) -> PolicySet {
 
 fn route<'a>(prefix: &str, a: &'a PathAttrs) -> Route<'a> {
     Route {
+        egress: None,
         prefix: prefix.parse().unwrap(),
         family: V4,
         attrs: a,

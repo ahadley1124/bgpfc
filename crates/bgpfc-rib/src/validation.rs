@@ -27,7 +27,7 @@
 //! path an ASPA record made Invalid is evaluated again when the records
 //! change).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -40,6 +40,7 @@ use bgpfc_rpki::{
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::types::{AddressFamily, Afi, Asn};
 
+use crate::export::Batch;
 use crate::nexthop::{NextHops, Shift};
 use crate::store::{Destination, PeerId, Route, Table, Verdicts};
 use crate::{
@@ -362,7 +363,7 @@ impl Rib {
             affected,
             aspa,
         } = change;
-        self.s.cx.validation = source;
+        self.s.validated_by = Some(std::mem::replace(&mut self.s.cx.validation, source));
         let aspa = aspa && self.aspa().verifies();
         let rejudge = Rejudge::Restated {
             rov: !affected.is_empty(),
@@ -378,8 +379,93 @@ impl Rib {
         if let Some(report) = tally.finish(best_changed(&scratch.dirty)) {
             out.put(Output::Revalidated(report));
         }
+        // Those the walk found another best route or state for are exported
+        // again as they are.
+        let done: HashSet<Prefix> = (scratch.dirty.iter())
+            .filter(|_| self.reads_egress_rov())
+            .filter(|d| match (&d.old, &d.new) {
+                (Some(a), Some(b)) => !a.same(b) || !a.same_state(b),
+                _ => true,
+            })
+            .map(|d| d.prefix)
+            .collect();
         self.finish(&mut scratch, now, out);
         self.scratch = scratch;
+        self.reexport_validated(ranges.as_deref(), &done, now, out);
+        self.s.validated_by = None;
+    }
+
+    /// Whether export policy to some peer reads the validation state.
+    fn reads_egress_rov(&self) -> bool {
+        self.peers().any(|p| self.s.cx.policies.export_reads_rov(p))
+    }
+
+    /// Export the routes in `ranges`, or all, again, but for `done`, to the peers
+    /// whose export policy reads the state: that of a route as it leaves may
+    /// have changed though that of the route as it came has not (RFC 8893
+    /// §3).
+    fn reexport_validated(
+        &mut self,
+        ranges: Option<&[RangeInclusive<Prefix>]>,
+        done: &HashSet<Prefix>,
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
+        let peers: Vec<IpAddr> = (self.peers())
+            .filter(|p| self.s.cx.policies.export_reads_rov(p))
+            .map(|p| p.addr)
+            .collect();
+        if peers.is_empty() {
+            return;
+        }
+        self.s.tick(now);
+        for addr in peers {
+            let Some(id) = self.s.up_id(addr) else {
+                continue;
+            };
+            for family in self.s.peer(id).info.families.clone() {
+                if self.s.deferred(family) {
+                    continue;
+                }
+                let Some(table) = self.tables.get(family) else {
+                    continue;
+                };
+                let paths = self.s.peer(id).info.path_limit(family).is_some();
+                let mut batch = Batch::default();
+                let mut again = |prefix: Prefix, dest: &Destination| {
+                    if paths {
+                        let sync = crate::addpath::Sync::Change;
+                        (self.s).sync_paths(id, family, prefix, Some(dest), sync, &mut batch);
+                        return;
+                    }
+                    if done.contains(&prefix) {
+                        return;
+                    }
+                    let now = self.s.exporting();
+                    let before = crate::Exporting {
+                        validation: (self.s.validated_by.as_deref()).unwrap_or(now.validation),
+                        ..now
+                    };
+                    let before = self.s.exported(before, family, prefix, dest.best(), id);
+                    let after = (self.s).exported(now, family, prefix, dest.best(), id);
+                    self.s.offer(id, family, prefix, before, after, &mut batch);
+                };
+                match ranges {
+                    None => table.iter().for_each(|(p, d)| again(p, d)),
+                    Some(ranges) => {
+                        for range in ranges {
+                            let first = *range.start();
+                            let own = table.get(first).map(|d| (first, d));
+                            let rest = table.after(Some(first));
+                            own.into_iter()
+                                .chain(rest.take_while(|(p, _)| range.contains(p)))
+                                .for_each(|(p, d)| again(p, d));
+                        }
+                    }
+                }
+                self.s.send(id, family, batch, out);
+            }
+        }
     }
 
     /// Use `enforcement` from now on (RFC 6811 §5: "rejecting all

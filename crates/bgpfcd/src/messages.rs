@@ -245,6 +245,21 @@ pub(crate) struct FibReport {
     pub(crate) installed: Vec<(Prefix, bgpfc_fib::Hops)>,
 }
 
+/// Which routes [`RibQuery::Routes`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Which {
+    /// Those in use, or of one destination all of them.
+    Used,
+    /// Only the routes held, for their validation state (RFC 6811 §2) or an
+    /// unresolvable next hop (RFC 4271 §9.1.2), which are no candidates: of
+    /// the destination, or without `prefix`, a page of the family's after
+    /// `after`, which ends between two destinations.
+    Held,
+    /// The routes in use that export policy keeps from this neighbor, with
+    /// the state they would leave with (RFC 8893 §4). Only without `prefix`.
+    Refused(IpAddr),
+}
+
 /// A question for the RIB thread.
 #[derive(Clone, Debug)]
 pub(crate) enum RibQuery {
@@ -259,12 +274,8 @@ pub(crate) enum RibQuery {
         prefix: Option<Prefix>,
         /// Without `prefix`: the last route of the page before, if any.
         after: Option<Prefix>,
-        /// Only the routes held, for their validation state (RFC 6811 §2)
-        /// or an unresolvable next hop (RFC 4271 §9.1.2), which are no
-        /// candidates: of the destination, or without
-        /// `prefix`, a page of the family's after `after`, which ends
-        /// between two destinations.
-        held: bool,
+        /// Which of them.
+        which: Which,
     },
     /// The peers with routes in the Adj-RIBs-In.
     Sources,

@@ -386,6 +386,34 @@ is the receiving side of RFC 6811 §5, a state that an internal neighbor
 which validates puts in a community: `match community 65000:666; set rpki
 invalid;`.
 
+In an export policy, `match rpki` is about the route as it leaves: where the
+terms before, or the neighbor's `local-as`, gave it another origin AS than it
+came with, that origin is looked up (RFC 8893 §3: "validation state MUST be
+determined using the effective origin AS of the route as it will (or would)
+be announced to the peer"). So put the check after the terms that change the
+path:
+
+```
+policy TO-PEERS {
+    term no-private { set as-path remove-private all; action next; }
+    term no-invalid { match rpki invalid; action reject; }
+    term rest { action accept; }
+}
+```
+
+A changed VRP withdraws or announces again what such a policy says about the
+routes it concerns, neighbor by neighbor. `bgpfcctl show routes refused-to
+NEIGHBOR` lists what export policy keeps from a neighbor, with the state it
+would have left with.
+
+> **Do not tell other networks the state.** RFC 10102 §6: "Operators MUST NOT
+> signal RPKI-derived validation states using BGP Path Attributes carried over
+> EBGP sessions across administrative boundaries." A term such as `match rpki
+> valid; set community add 65000:1;` on import does that, unless every export
+> policy to an external neighbor has a term that takes the community off again:
+> `set community remove 65000:1; action next;`. Better not to use one at all:
+> every router that validates has the state itself.
+
 Set actions change the route's attributes before the decision process
 (import) or before sending (export). On export they run before the
 session rewriting of RFC 4271 §5.1 (our AS is prepended after a policy's
