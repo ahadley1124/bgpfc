@@ -16,6 +16,10 @@ use crate::messages::{AddPathLimits, Intervals, NeighborSettings, PrefixLimits, 
 use crate::peer::PeerConfig;
 use crate::rpki;
 
+/// How many destinations a neighbor is sent at once when it is sent a table:
+/// some milliseconds of the RIB thread's time.
+const TABLE_PAGE: usize = 8192;
+
 /// The per-peer configuration for `n`.
 pub(crate) fn peer_config(
     config: &bgpfc_config::Config,
@@ -361,6 +365,7 @@ pub(crate) fn multipath(config: &bgpfc_config::Config) -> bgpfc_rib::Multipath {
 /// on nothing until told.
 pub(crate) fn rib(config: &bgpfc_config::Config, policies: Box<dyn Policies>) -> Rib {
     let mut rib = Rib::with_policies(config.local_as, policies);
+    rib.set_page(TABLE_PAGE);
     rib.set_jitter_seed(jitter_seed(&"rib"));
     // RFC 4456 §8: the ORIGINATOR_ID our own routes come back with.
     rib.set_router_id(config.router_id);

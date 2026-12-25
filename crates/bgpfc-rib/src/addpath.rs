@@ -305,6 +305,9 @@ impl Sessions {
         let Some(limit) = self.peer(id).info.path_limit(family) else {
             return;
         };
+        if !self.reached(id, family, prefix) {
+            return;
+        }
         let open = self.choose_paths(id, family, prefix, dest, limit);
         let old: &[SentPath] = self
             .peer(id)

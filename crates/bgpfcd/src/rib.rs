@@ -124,7 +124,11 @@ fn run(
     let mut loads = crate::profiling::Loads::from_env();
     loop {
         let due = (start.as_ref()).and_then(|s| s.next_deadline(Instant::now()));
+        // A page of a table for each peer that has room for one goes out
+        // between the messages, and without waiting for one.
+        let page = out.next_page(&rib).then(Instant::now);
         let due = (rib.next_deadline().into_iter())
+            .chain(page)
             .chain(due)
             .chain(shrink.next_deadline())
             .min();
@@ -166,6 +170,9 @@ fn run(
         // RFC 4271 §9.2.1.1: release what is due. After a message too, so
         // that a busy channel cannot starve the deadlines.
         rib.flush(now, &mut feed.tee(&mut out));
+        for peer in out.with_room(&rib) {
+            rib.more(peer, now, &mut feed.tee(&mut out));
+        }
         out.flush();
         feed.after(&mut rib);
         selection_done(&rib, &mut out, restart);
@@ -266,7 +273,7 @@ fn handle(
             peer_down(rib, peer, retain.as_ref(), now, out);
         }
         // `run` hands these to the feed.
-        RibMsg::Bmp(_) | RibMsg::Converge(_) | RibMsg::SetAwaited(_) => {}
+        RibMsg::Bmp(_) | RibMsg::Converge(_) | RibMsg::SetAwaited(_) | RibMsg::Room => {}
         RibMsg::Query(q, reply) => {
             let _ = reply.send(answer(rib, transitions, &q));
         }
@@ -1106,6 +1113,17 @@ impl Sink for Deliver<'_> {
 }
 
 impl Deliver<'_> {
+    /// The peers that are being sent a table and have room for more of it.
+    fn with_room(&self, rib: &Rib) -> Vec<IpAddr> {
+        let room = |peer: &IpAddr| self.handle(*peer).is_some_and(|h| h.has_room());
+        rib.unfinished().filter(room).collect()
+    }
+
+    /// Whether there is one.
+    fn next_page(&self, rib: &Rib) -> bool {
+        (rib.unfinished()).any(|p| self.handle(p).is_some_and(|h| h.has_room()))
+    }
+
     /// Queue `messages` for `peer`'s thread to send.
     fn send_updates(&self, peer: IpAddr, messages: Vec<Vec<u8>>) {
         let Some(handle) = self.handle(peer) else {

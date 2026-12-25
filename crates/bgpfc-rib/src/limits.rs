@@ -19,6 +19,7 @@ use bgpfc_wire::types::AddressFamily;
 use crate::export::Batch;
 use crate::peer::PeerInfo;
 use crate::store::{FamilyMap, PeerId};
+use crate::walk::Walk;
 use crate::{Output, Rib, Sessions, Sink};
 
 /// Which routes a limit counts.
@@ -337,7 +338,7 @@ impl Rib {
         for (id, family) in std::mem::take(&mut self.s.room) {
             let up = self.s.peers.get(id.index()).and_then(Option::as_ref);
             if up.is_some_and(|p| !p.leaving) && !self.s.deferred(family) {
-                self.advertise(id, family, now, out);
+                self.send_table(id, Walk::again(family, false), now, out);
             }
         }
     }

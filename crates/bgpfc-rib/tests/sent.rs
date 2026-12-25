@@ -149,6 +149,14 @@ enum Step {
         peer: u8,
     },
     Policy(bool),
+    /// A ROUTE-REFRESH from the peer (RFC 2918 §4).
+    Refresh {
+        peer: u8,
+    },
+    /// The peer has room for another page of the table it is sent.
+    More {
+        peer: u8,
+    },
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -158,6 +166,8 @@ fn step() -> impl Strategy<Value = Step> {
         3 => (0u8..4, 0u8..4).prop_map(|(peer, prefix)| Step::Withdraw { peer, prefix }),
         1 => (0u8..4).prop_map(|peer| Step::Reset { peer }),
         1 => any::<bool>().prop_map(Step::Policy),
+        1 => (0u8..4).prop_map(|peer| Step::Refresh { peer }),
+        4 => (0u8..4).prop_map(|peer| Step::More { peer }),
     ]
 }
 
@@ -224,16 +234,25 @@ fn deliver(out: Vec<Output>, infos: &[PeerInfo], views: &mut [BTreeMap<Prefix, P
     }
 }
 
+/// What the RIB says that `info`'s peer has been sent.
+fn has(rib: &Rib, info: &PeerInfo) -> BTreeMap<Prefix, PathAttrs> {
+    rib.adj_rib_out(info.addr, V4)
+        .map(|(p, a)| (p, rewrite(LOCAL_AS, V4, &a, info)))
+        .collect()
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
     #[test]
     fn what_peers_were_sent_is_what_the_rib_says_they_have(
-        steps in proptest::collection::vec(step(), 0..24),
+        steps in proptest::collection::vec(step(), 0..32),
+        page in prop_oneof![1usize..4, Just(usize::MAX)],
     ) {
         let infos = peers();
         let now = Instant::now();
         let mut rib = Rib::with_policies(LOCAL_AS, Box::new(Picky(false)));
+        rib.set_page(page);
         let mut views = vec![BTreeMap::new(); infos.len()];
         for (i, info) in infos.iter().enumerate() {
             let mut out = Vec::new();
@@ -277,6 +296,12 @@ proptest! {
                     views[i].clear();
                     rib.peer_up(infos[i].clone(), now, &mut out);
                 }
+                Step::Refresh { peer } => {
+                    rib.refresh(infos[usize::from(*peer)].addr, V4, now, &mut out);
+                }
+                Step::More { peer } => {
+                    rib.more(infos[usize::from(*peer)].addr, now, &mut out);
+                }
                 Step::Policy(which) => {
                     // A reload: export again, then import again, and the
                     // peers asked send what they announced again.
@@ -299,12 +324,27 @@ proptest! {
                 }
             }
             deliver(out, &infos, &mut views);
+            // Of a table on its way too: what of it the peer has so far.
+            for (i, info) in infos.iter().enumerate() {
+                prop_assert_eq!(&views[i], &has(&rib, info), "peer {} after {:?}", info.addr, s);
+            }
+        }
+        loop {
+            let next = rib.unfinished().next();
+            let Some(addr) = next else { break };
+            let mut out = Vec::new();
+            rib.more(addr, now, &mut out);
+            deliver(out, &infos, &mut views);
         }
         for (i, info) in infos.iter().enumerate() {
-            let expected: BTreeMap<Prefix, PathAttrs> = rib
-                .adj_rib_out(info.addr, V4)
-                .map(|(p, a)| (p, rewrite(LOCAL_AS, V4, &a, info)))
-                .collect();
+            let expected = has(&rib, info);
+            // And that is all there is, as a new session is told it at once.
+            let mut fresh = Vec::new();
+            rib.set_page(usize::MAX);
+            rib.refresh(info.addr, V4, now, &mut fresh);
+            let mut again = vec![BTreeMap::new(); infos.len()];
+            deliver(fresh, &infos, &mut again);
+            prop_assert_eq!(&again[i], &expected);
             prop_assert_eq!(&views[i], &expected, "peer {}", info.addr);
             let advertised = rib.peer_stats(info.addr).unwrap().advertised;
             prop_assert_eq!(advertised, vec![(V4, expected.len())]);

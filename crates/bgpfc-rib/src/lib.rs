@@ -89,6 +89,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 mod validation;
+mod walk;
 
 use std::cmp::Reverse;
 use std::collections::btree_map::Entry as Slot;
@@ -103,7 +104,6 @@ use bgpfc_wire::community::Community;
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::role::Role;
-use bgpfc_wire::route_refresh::RouteRefreshMessage;
 use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
@@ -137,6 +137,7 @@ use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
 
 use shutdown::Local;
 use store::{Destination, FamilyMap, Hint, PeerId, PrefixMap, Route, Table, Verdicts};
+use walk::Walk;
 
 /// What a policy decided about a route.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -629,6 +630,8 @@ impl RouteRef<'_> {
 
 struct PeerState {
     info: PeerInfo,
+    /// The tables it is being sent, one after the other.
+    walks: Vec<Walk>,
     /// What Phase 2 compares about the peer, for every route it sent.
     neighbor: Neighbor,
     /// Families disabled after an incorrect multiprotocol attribute
@@ -811,6 +814,8 @@ struct Sessions {
     /// (RFC 7911 §5), so that a change to a destination looks for them
     /// only if there are any.
     path_senders: usize,
+    /// How many destinations a peer is sent at once ([`Rib::set_page`]).
+    page: usize,
     /// How many routes to a destination the FIB gets.
     multipath: Multipath,
     /// The hops of each destination the FIB was given several for.
@@ -1119,6 +1124,7 @@ impl Rib {
                 peers: Vec::new(),
                 by_addr: HashMap::new(),
                 path_senders: 0,
+                page: usize::MAX,
                 multipath: Multipath::default(),
                 several: PrefixMap::default(),
                 deadlines: BinaryHeap::new(),
@@ -1234,6 +1240,7 @@ impl Rib {
             leaving: false,
             stale: None,
             refreshing: Vec::new(),
+            walks: Vec::new(),
             awaiting_end_of_rib,
             input: InputCounters::default(),
             limits: Limits::default(),
@@ -1410,14 +1417,8 @@ impl Rib {
         // refresh request" from the peer, the speaker MUST send a BoRR
         // message. After the speaker completes the re-advertisement of the
         // entire Adj-RIB-Out to the peer, it MUST send an EoRR message."
-        let enhanced = self.s.peer(id).info.enhanced_refresh.is_some();
-        if enhanced {
-            refresh::mark(addr, RouteRefreshMessage::begin(family), out);
-        }
-        self.advertise(id, family, now, out);
-        if enhanced {
-            refresh::mark(addr, RouteRefreshMessage::end(family), out);
-        }
+        let marked = self.s.peer(id).info.enhanced_refresh.is_some();
+        self.send_table(id, Walk::again(family, marked), now, out);
     }
 
     /// Whether routes of `family` may be advertised to `id` now: it was
@@ -1425,78 +1426,6 @@ impl Rib {
     /// it; the end of the deferral sends it all.
     fn can_advertise(&self, id: PeerId, family: AddressFamily) -> bool {
         self.s.peer(id).info.speaks(family) && !self.s.deferred(family)
-    }
-
-    /// Send peer `id` the Adj-RIB-Out of `family` in full, held
-    /// destinations as they are now: the initial update (RFC 4271 §9.2) or
-    /// a route refresh (RFC 2918 §4). Every destination's interval
-    /// restarts.
-    pub(crate) fn advertise(
-        &mut self,
-        id: PeerId,
-        family: AddressFamily,
-        now: Instant,
-        out: &mut impl Sink,
-    ) {
-        let now = self.s.tick(now);
-        let mut batch = Batch::default();
-        if self.s.peer(id).info.path_limit(family).is_some() {
-            // RFC 7911 §5 with RFC 2918 §4: every path again, under the
-            // identifiers it has, and those it should not have withdrawn.
-            let held = self
-                .s
-                .peer_mut(id)
-                .pacing
-                .or_default(family)
-                .readvertise(now);
-            debug_assert!(held.iter().all(|(_, h)| h.has.is_none()));
-            if let Some(table) = self.tables.get(family) {
-                for (prefix, dest) in table.iter() {
-                    self.s
-                        .sync_paths(id, family, prefix, Some(dest), Sync::Full, &mut batch);
-                }
-            }
-            self.s.send(id, family, batch, out);
-            return;
-        }
-        let held = self
-            .s
-            .peer_mut(id)
-            .pacing
-            .or_default(family)
-            .readvertise(now);
-        let table = self.tables.get(family);
-        // What the peer has of a destination held back and no longer
-        // exported goes: the refresh carries the routes there are now.
-        for (prefix, h) in held {
-            if let Some(has) = h.has {
-                let best = table
-                    .and_then(|t| t.get(prefix))
-                    .and_then(Destination::best);
-                if self
-                    .s
-                    .exported(self.s.exporting(), family, prefix, best, id)
-                    .is_none()
-                {
-                    batch.withdraw.push(prefix);
-                }
-                self.s.cx.interner.release(has);
-            }
-        }
-        let mut n = 0;
-        if let Some(table) = table {
-            for (prefix, dest) in table.iter() {
-                let a = self
-                    .s
-                    .exported(self.s.exporting(), family, prefix, dest.best(), id);
-                n += usize::from(a.is_some());
-                self.s.compare(id, family, prefix, None, a, &mut batch);
-            }
-        }
-        let state = self.s.peer_mut(id);
-        state.advertised.insert(family, n);
-        state.pacing.or_default(family).note_routes(n);
-        self.s.send(id, family, batch, out);
     }
 
     /// After a change of export policy from `old`: what differs for `id`
@@ -3061,6 +2990,9 @@ impl Sessions {
         to: PeerId,
     ) -> Option<Exported> {
         let best = best?;
+        if !self.reached(to, family, prefix) {
+            return None;
+        }
         let source = Source::of(&self.peer(best.peer).info);
         let to = &self.peer(to).info;
         // The route is not offered to the policy at all when §9.2 rules
