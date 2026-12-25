@@ -3,121 +3,12 @@
 //! root, `iproute2`, BIRD and FRR, and those of version 3 a kernel with IPv6.
 
 use std::fs;
-use std::path::PathBuf;
-use std::process::Command;
 use std::time::Duration;
 
+use interop::igp::{Bird, Frr, kernel_route, middle, reaches, sh};
 use interop::{Daemon, Igpd, Lab, bgpfcctl, wait_for};
 
 const WAIT: Duration = Duration::from_secs(60);
-
-/// Run a shell command in namespace `ns`; what it says.
-fn sh(lab: &Lab, ns: &str, command: &str) -> String {
-    let out = lab
-        .exec(ns, "sh")
-        .args(["-c", command])
-        .output()
-        .expect("sh");
-    let said = [out.stdout, out.stderr].concat();
-    String::from_utf8_lossy(&said).into_owned()
-}
-
-/// BIRD with nothing but `config`.
-struct Bird {
-    _daemon: Daemon,
-    socket: PathBuf,
-}
-
-impl Bird {
-    fn start(lab: &Lab, ns: &str, config: &str) -> Bird {
-        let path = |end: &str| lab.dir.join(format!("bird-{ns}.{end}"));
-        fs::write(path("conf"), config).expect("bird config");
-        let mut cmd = lab.exec(ns, "bird");
-        cmd.args(["-f", "-c", path("conf").to_str().expect("path")]);
-        cmd.args(["-s", path("ctl").to_str().expect("path")]);
-        cmd.args(["-P", path("pid").to_str().expect("path")]);
-        Bird {
-            _daemon: Daemon::start(cmd, path("log")),
-            socket: path("ctl"),
-        }
-    }
-
-    fn show(&self, words: &str) -> String {
-        let mut cmd = Command::new("birdc");
-        cmd.arg("-s").arg(&self.socket).arg("show");
-        let out = cmd.args(words.split_whitespace()).output().expect("birdc");
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    }
-}
-
-/// `zebra` and FRR's `ospfd` or `ospf6d`, each with its lines of `config`.
-struct Frr {
-    _daemons: Vec<Daemon>,
-    dir: PathBuf,
-    ns: String,
-}
-
-impl Frr {
-    fn start(lab: &Lab, ns: &str, config: &[(&str, &str)]) -> Frr {
-        let dir = lab.dir.join(format!("frr-{ns}"));
-        fs::create_dir_all(&dir).expect("frr dir");
-        for (name, lines) in config {
-            let text = format!("hostname frr\nlog stdout\n{lines}\n");
-            fs::write(dir.join(format!("{name}.conf")), text).expect("frr config");
-        }
-        let _ = Command::new("chown")
-            .args(["-R", "frr:frr", dir.to_str().expect("path")])
-            .status();
-        let daemons = config.iter().map(|(name, _)| {
-            let path = |file: String| dir.join(file).to_str().expect("path").to_owned();
-            let mut cmd = lab.exec(ns, &format!("/usr/lib/frr/{name}"));
-            cmd.args(["-z", &path("zserv.api".to_owned())]);
-            cmd.args(["-f", &path(format!("{name}.conf"))]);
-            cmd.args(["-i", &path(format!("{name}.pid"))]);
-            cmd.args(["--vty_socket", dir.to_str().expect("path"), "-P", "0"]);
-            let log = lab.dir.join(format!("frr-{ns}-{name}.log"));
-            let daemon = Daemon::start(cmd, log);
-            let vty = dir.join(format!("{name}.vty"));
-            let up = wait_for(Duration::from_secs(10), || vty.exists());
-            assert!(up, "{name}: {}", daemon.log_text());
-            daemon
-        });
-        let daemons = daemons.collect();
-        // A daemon that reads what is said of an interface before zebra has told it of
-        // that one forgets some of it, so it is told again.
-        std::thread::sleep(Duration::from_secs(1));
-        for (name, _) in config {
-            let at = dir.to_str().expect("path");
-            let again = format!("vtysh --vty_socket {at} -d {name} -f {at}/{name}.conf");
-            let _ = sh(lab, ns, &again);
-        }
-        Frr {
-            _daemons: daemons,
-            dir: dir.clone(),
-            ns: ns.to_owned(),
-        }
-    }
-
-    fn vtysh(&self, lab: &Lab, daemon: &str, command: &str) -> String {
-        let dir = self.dir.to_str().expect("path");
-        let words = format!("vtysh --vty_socket {dir} -d {daemon} -c '{command}'");
-        sh(lab, &self.ns, &words)
-    }
-}
-
-/// A route of the kernel in `ns`, without what it says of the interface.
-fn kernel_route(lab: &Lab, ns: &str, prefix: &str) -> String {
-    let family = if prefix.contains(':') { "-6" } else { "-4" };
-    sh(lab, ns, &format!("ip {family} route show {prefix}"))
-}
-
-/// Whether a TCP connection from `ns` to `addr` reaches a host: it is refused, as nobody
-/// listens, and not lost.
-fn reaches(lab: &Lab, ns: &str, addr: &str, from: &str) -> bool {
-    let words =
-        format!("ip route get {addr} from {from} && timeout 3 bash -c '</dev/tcp/{addr}/9'");
-    sh(lab, ns, &words).contains("refused")
-}
 
 /// A lab with bgpfc-igpd in A, BIRD in B and FRR in C.
 struct Net {
@@ -171,18 +62,6 @@ impl Net {
     }
 }
 
-/// A lab with A in the middle, which forwards, and loopback addresses 192.0.2.1 to .3.
-fn lab(tag: &str, subnet: u8) -> (Lab, String) {
-    let mut lab = Lab::new(tag, subnet);
-    let c = lab.add_c();
-    for (n, ns) in [(1, &lab.a), (2, &lab.b), (3, &c)] {
-        let done = sh(&lab, ns, &format!("ip addr add 192.0.2.{n}/32 dev lo"));
-        assert_eq!(done, "");
-    }
-    let _ = sh(&lab, &lab.a, "echo 1 > /proc/sys/net/ipv4/ip_forward");
-    (lab, c)
-}
-
 /// The configuration of bgpfc-igpd in `ospfv2_with_bird_and_frr`.
 fn config_v2(lab: &Lab, cost: u16) -> String {
     let (to_b, to_c) = (lab.a_link(), lab.a2_link());
@@ -226,7 +105,7 @@ fn start_v2((lab, c): (Lab, String), config: &str, bird: &str, frr: &str) -> Net
 #[test]
 #[ignore = "needs root, bird, frr and iproute2"]
 fn ospfv2_with_bird_and_frr() {
-    let (lab, c) = lab("ov", 46);
+    let (lab, c) = middle("ov", 46);
     fs::write(lab.dir.join("key"), "a-secret\n").expect("key");
     let (to_b, to_c) = (lab.a_link(), lab.a2_link());
     let bird = format!(
@@ -342,7 +221,7 @@ fn start_v3((lab, c): (Lab, String)) -> Net {
 #[test]
 #[ignore = "needs root, bird, frr, iproute2 and a kernel with IPv6"]
 fn ospfv3_with_bird_and_frr() {
-    let (lab, c) = lab("oz", 47);
+    let (lab, c) = middle("oz", 47);
     if !lab.add_ipv6() {
         println!("skipped: this kernel has no IPv6");
         return;
@@ -378,7 +257,7 @@ fn ospfv3_with_bird_and_frr() {
 #[test]
 #[ignore = "needs root, bird, frr and iproute2"]
 fn areas_and_routes_from_outside() {
-    let (lab, c) = lab("oa", 48);
+    let (lab, c) = middle("oa", 48);
     let (to_b, to_c) = (lab.a_link(), lab.a2_link());
     let _ = sh(
         &lab,
@@ -465,7 +344,7 @@ fcntl.ioctl(socket.socket(socket.AF_INET, socket.SOCK_DGRAM), 0x8946, r)"
 #[test]
 #[ignore = "needs root, iproute2 and python3"]
 fn the_cost_follows_the_speed_of_the_link() {
-    let (lab, _) = lab("os", 49);
+    let (lab, _) = middle("os", 49);
     // Open, as only then a tap device has a carrier.
     let mut held = Vec::new();
     for (n, speed) in [(1, 10), (2, 1000), (3, 100_000)] {
@@ -528,7 +407,7 @@ fn the_cost_follows_the_speed_of_the_link() {
 fn bgp_takes_the_exit_that_ospf_has_nearer() {
     use interop::{BgpfcdOpts, NeighborOpts, start_bgpfcd};
     const EXIT: &str = "203.0.113.0/24";
-    let (lab, c) = lab("ob", 50);
+    let (lab, c) = middle("ob", 50);
     let config = |n: u32, interfaces: &str| {
         format!(
             "router-id 192.0.2.{n}; fib {{ mode install; metric 110 plus-cost; }}

@@ -6,6 +6,7 @@ use std::path::Path;
 
 use bgpfc_config::igp::{self, Algorithm};
 use bgpfc_crypto::Hash;
+use bgpfc_isis::auth as isis;
 use bgpfc_ospf::auth::{Auth, Key};
 
 /// The secret in the file `path`, without the newline that an editor puts after it.
@@ -72,19 +73,41 @@ pub(crate) fn load(auth: &igp::Auth) -> Result<Auth, String> {
                 .copy_from_slice(&secret);
             Ok(Auth::Password(password))
         }
-        igp::Auth::Keys(keys) => {
-            let one = |k: &igp::Key| {
-                Ok(Key {
-                    id: k.id,
-                    hash: hash(k.algorithm),
-                    secret: read(&k.secret_file, k.hex)?,
-                })
-            };
-            Ok(Auth::Keys(
-                keys.iter().map(one).collect::<Result<_, String>>()?,
-            ))
-        }
+        igp::Auth::Keys(all) => keys(all).map(Auth::Keys),
     }
+}
+
+/// The same for IS-IS.
+///
+/// # Errors
+/// As [`load`].
+pub(crate) fn load_isis(auth: &igp::Auth) -> Result<isis::Auth, String> {
+    match auth {
+        igp::Auth::None => Ok(isis::Auth::None),
+        igp::Auth::Password(path) => {
+            let secret = read(path, false)?;
+            // The type of authentication and it are the value of a TLV.
+            if secret.len() > 254 {
+                return Err(format!(
+                    "the password in {} has over 254 octets",
+                    path.display()
+                ));
+            }
+            Ok(isis::Auth::Password(secret))
+        }
+        igp::Auth::Keys(all) => keys(all).map(isis::Auth::Keys),
+    }
+}
+
+fn keys(all: &[igp::Key]) -> Result<Vec<Key>, String> {
+    let one = |k: &igp::Key| {
+        Ok(Key {
+            id: k.id,
+            hash: hash(k.algorithm),
+            secret: read(&k.secret_file, k.hex)?,
+        })
+    };
+    all.iter().map(one).collect()
 }
 
 #[cfg(test)]
@@ -104,6 +127,10 @@ mod tests {
         assert_eq!(load(&password), Ok(Auth::Password(*b"four\0\0\0\0")));
         let long = igp::Auth::Password(file("b", "nine octets"));
         assert!(load(&long).unwrap_err().contains("over 8 octets"));
+        let nine = isis::Auth::Password(b"nine octets".to_vec());
+        assert_eq!(load_isis(&long), Ok(nine));
+        let long = igp::Auth::Password(file("g", &"x".repeat(255)));
+        assert!(load_isis(&long).unwrap_err().contains("over 254 octets"));
         let key = |path, hex| {
             igp::Auth::Keys(vec![igp::Key {
                 id: 7,

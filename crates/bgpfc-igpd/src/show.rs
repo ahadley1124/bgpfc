@@ -12,7 +12,7 @@ use bgpfc_wire::prefix::Prefix;
 
 use crate::daemon::Daemon;
 use crate::fib::{self, FibMsg};
-use crate::process::Process;
+use crate::ospf::Process;
 
 /// `none` for nobody.
 fn router(a: Ipv4Addr) -> String {
@@ -47,7 +47,7 @@ pub(crate) fn summary(d: &Daemon) -> Vec<String> {
         }
         line
     };
-    d.processes.iter().map(one).collect()
+    d.ospf.iter().map(one).collect()
 }
 
 /// `show ospf interfaces`.
@@ -81,14 +81,14 @@ pub(crate) fn interfaces(d: &Daemon) -> Vec<String> {
             })
             .collect()
     };
-    d.processes.iter().flat_map(of).collect()
+    d.ospf.iter().flat_map(of).collect()
 }
 
 /// `show ospf neighbors`.
 pub(crate) fn neighbors(d: &Daemon) -> Vec<String> {
     let now = Instant::now();
     let mut out = Vec::new();
-    for p in &d.processes {
+    for p in &d.ospf {
         for i in p.engine.interfaces() {
             for n in i.neighbors.values() {
                 let (unacknowledged, wanted) = n.backlog();
@@ -114,7 +114,7 @@ pub(crate) fn neighbors(d: &Daemon) -> Vec<String> {
 pub(crate) fn database(d: &Daemon) -> Vec<String> {
     let now = Instant::now();
     let mut out = Vec::new();
-    for p in &d.processes {
+    for p in &d.ospf {
         let name = |index: u32| {
             let mut all = p.engine.interfaces();
             all.find(|i| i.config.index == index)
@@ -143,7 +143,7 @@ pub(crate) fn database(d: &Daemon) -> Vec<String> {
 /// `show ospf routes [PREFIX]`.
 pub(crate) fn routes(d: &Daemon, only: Option<Prefix>) -> Vec<String> {
     let mut out = Vec::new();
-    for p in &d.processes {
+    for p in &d.ospf {
         let table = p.engine.table();
         match only {
             Some(prefix) => out.extend(table.get(&prefix).map(|r| route(p, prefix, &r))),

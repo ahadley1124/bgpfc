@@ -55,7 +55,7 @@ errors.conf:13:9: `dead-interval` has to be longer than `hello-interval`
 errors.conf:13:9: interface `eth0` is in two places
           interface eth0 { hello-interval 10; dead-interval 10; }
           ^
-errors.conf:14:45: an interface has one `password-file`, or keys
+errors.conf:14:45: there is one `password-file`, or keys
           interface eth1 { password-file "a"; key 1 { secret-file "b"; } }
                                               ^
 errors.conf:15:26: `key` needs a `secret-file`
@@ -94,7 +94,7 @@ errors.conf:22:24: instances of this family are 64 to 95, not 3 (RFC 5838 §2.1)
 errors.conf:22:59: `password-file` is of version 2 alone; use a `key`
   ospf v3 { family ipv4; instance 3; area 0 { interface e { password-file "a"; key 1 { algorithm md5; secret-file "b"; } } } }
                                                             ^
-errors.conf:22:78: an interface has one `password-file`, or keys
+errors.conf:22:78: there is one `password-file`, or keys
   ospf v3 { family ipv4; instance 3; area 0 { interface e { password-file "a"; key 1 { algorithm md5; secret-file "b"; } } } }
                                                                                ^
 errors.conf:22:96: `md5` is not `hmac-sha-256` or `hmac-sha-1` or `hmac-sha-384` or `hmac-sha-512`
@@ -102,4 +102,58 @@ errors.conf:22:96: `md5` is not `hmac-sha-256` or `hmac-sha-1` or `hmac-sha-384`
                                                                                                  ^
 errors.conf:23:1: `ospf` takes `v2` or `v3`, and a block
   ospf v4 { }
+  ^
+errors.conf:24:1: a router has three areas at most (RFC 3719 §3.2)
+  isis {
+  ^
+errors.conf:24:1: `leak` is for a router of both levels
+  isis {
+  ^
+errors.conf:24:1: prefix-list `MISSING` is not defined
+  isis {
+  ^
+errors.conf:25:10: `4` is not an area, such as 49.0001
+      area 4 49.0001 49.0002 49.0003 49.0004;
+           ^
+errors.conf:26:15: `192.0.2.1` is not a system ID, such as 1920.0000.2001
+      system-id 192.0.2.1;
+                ^
+errors.conf:27:11: `3` is not `1` or `2` or `1-2`
+      level 3;
+            ^
+errors.conf:28:12: `ipx` is not `ipv4` or `ipv6`
+      family ipx;
+             ^
+errors.conf:30:27: unknown statement `type` in `redistribute`
+      redistribute static { type 1; }
+                            ^
+errors.conf:31:14: a host name has 1 to 255 ASCII characters
+      hostname "";
+               ^
+errors.conf:32:27: `16777215` is not a number from 1 to 16777214
+      interface eth0 { cost 16777215; priority 128; hello-interval 0; hold-multiplier 1; dead-interval 9; }
+                            ^
+errors.conf:32:46: `128` is not a number from 0 to 127
+      interface eth0 { cost 16777215; priority 128; hello-interval 0; hold-multiplier 1; dead-interval 9; }
+                                               ^
+errors.conf:32:66: `0` is not a number from 1 to 600
+      interface eth0 { cost 16777215; priority 128; hello-interval 0; hold-multiplier 1; dead-interval 9; }
+                                                                   ^
+errors.conf:32:85: `1` is not a number from 2 to 100
+      interface eth0 { cost 16777215; priority 128; hello-interval 0; hold-multiplier 1; dead-interval 9; }
+                                                                                      ^
+errors.conf:32:88: unknown statement `dead-interval` in an `interface`
+      interface eth0 { cost 16777215; priority 128; hello-interval 0; hold-multiplier 1; dead-interval 9; }
+                                                                                         ^
+errors.conf:33:5: interface `eth0` is in two places
+      interface eth0;
+      ^
+errors.conf:34:5: `interface` takes one name
+      interface;
+      ^
+errors.conf:36:1: `isis` needs an `area`, such as `area 49.0001;`
+  isis { }
+  ^
+errors.conf:36:1: `isis` is given more than once
+  isis { }
   ^

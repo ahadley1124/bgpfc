@@ -43,6 +43,7 @@ pub(crate) type nfds_t = c_ulong;
 pub(crate) const AF_INET: c_int = 2;
 pub(crate) const AF_INET6: c_int = 10;
 pub(crate) const AF_NETLINK: c_int = 16;
+pub(crate) const AF_PACKET: c_int = 17;
 // <bits/socket_type.h>
 pub(crate) const SOCK_STREAM: c_int = 1;
 pub(crate) const SOCK_DGRAM: c_int = 2;
@@ -56,6 +57,14 @@ pub(crate) const NETLINK_ADD_MEMBERSHIP: c_int = 1;
 // <linux/socket.h>
 pub(crate) const SOL_NETLINK: c_int = 270;
 // <asm-generic/socket.h>
+pub(crate) const SOL_PACKET: c_int = 263;
+// <linux/if_packet.h>
+pub(crate) const PACKET_ADD_MEMBERSHIP: c_int = 1;
+pub(crate) const PACKET_MR_MULTICAST: u16 = 0;
+pub(crate) const PACKET_OUTGOING: u8 = 4;
+// <linux/if_ether.h>
+pub(crate) const ETH_P_802_2: u16 = 0x0004;
+
 pub(crate) const SOL_SOCKET: c_int = 1;
 pub(crate) const SO_ERROR: c_int = 4;
 pub(crate) const SO_KEEPALIVE: c_int = 9;
@@ -165,6 +174,20 @@ pub(crate) const SI_MAX_SIZE: usize = 128;
 #[repr(C)]
 pub(crate) struct siginfo_t {
     pub(crate) opaque: [c_ulong; SI_MAX_SIZE / size_of::<c_ulong>()],
+}
+
+/// `struct sockaddr_ll`, `<linux/if_packet.h>`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct sockaddr_ll {
+    pub(crate) sll_family: u16,
+    /// In network order.
+    pub(crate) sll_protocol: u16,
+    pub(crate) sll_ifindex: c_int,
+    pub(crate) sll_hatype: u16,
+    pub(crate) sll_pkttype: u8,
+    pub(crate) sll_halen: u8,
+    pub(crate) sll_addr: [u8; 8],
 }
 
 /// `struct sockaddr_nl`, `<linux/netlink.h>`.
@@ -459,6 +482,8 @@ mod tests {
     #[test]
     fn layouts_match_the_headers() {
         // sizeof(struct sockaddr_nl) == 12 on every Linux target.
+        assert_eq!(size_of::<sockaddr_ll>(), 20);
+        assert_eq!(align_of::<sockaddr_ll>(), 4);
         assert_eq!(size_of::<sockaddr_nl>(), 12);
         assert_eq!(align_of::<sockaddr_nl>(), 4);
         assert_eq!(size_of::<sa_family_t>(), 2);

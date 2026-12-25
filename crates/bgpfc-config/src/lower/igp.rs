@@ -20,7 +20,7 @@ use crate::parser::{Arg, Statement};
 /// The largest metric there is (RFC 2328 §B, `LSInfinity`, less one).
 const MAX_METRIC: u32 = 0xff_fffe;
 /// Mbit/s: a link of 100 Gbit/s costs 1.
-const REFERENCE_BANDWIDTH: u32 = 100_000;
+pub(super) const REFERENCE_BANDWIDTH: u32 = 100_000;
 /// Routes that a `redistribute` takes unless it says otherwise.
 const MAXIMUM: u32 = 10_000;
 
@@ -32,6 +32,7 @@ impl Lowerer {
         let mut socket = Once::new("control");
         let mut fib = Once::new("fib");
         let mut named = Named::default();
+        let mut isis = Once::new("isis");
         let mut ospf: Vec<Ospf> = Vec::new();
         for s in statements {
             match s.keyword.as_str() {
@@ -49,17 +50,24 @@ impl Lowerer {
                     }
                     ospf.push(new);
                 }
+                "isis" => isis.read(self, s, Lowerer::isis),
                 _ => self.unknown(s, "the configuration"),
             }
         }
         if !router_id.seen {
             self.err(FILE_START, "`router-id` is required");
         }
-        let lists = &named.prefix_lists;
-        for r in ospf.iter().flat_map(|o| &o.redistribute) {
-            let wanted = r.prefix_list.as_ref();
-            if let Some(name) = wanted.filter(|n| lists.iter().all(|l| l.name != **n)) {
-                self.err(r.pos, format!("prefix-list `{name}` is not defined"));
+        let isis = isis.value;
+        let all = ospf.iter().flat_map(|o| &o.redistribute);
+        let all = all.chain(isis.iter().flat_map(|i| &i.redistribute));
+        let wanted = all.map(|r| (r.pos, r.prefix_list.as_ref()));
+        let leaked = isis
+            .iter()
+            .map(|i| (i.pos, i.leak.as_ref().and_then(Option::as_ref)));
+        for (pos, name) in wanted.chain(leaked) {
+            let known = |n: &&String| named.prefix_lists.iter().any(|l| l.name == **n);
+            if let Some(name) = name.filter(|n| !known(n)) {
+                self.err(pos, format!("prefix-list `{name}` is not defined"));
             }
         }
         Some(Config {
@@ -70,6 +78,7 @@ impl Lowerer {
             fib: fib.value.unwrap_or_default(),
             prefix_lists: named.prefix_lists,
             ospf,
+            isis,
         })
     }
 
@@ -113,7 +122,7 @@ impl Lowerer {
     }
 
     /// A number within `range`.
-    fn number<T>(&mut self, a: &Arg, range: std::ops::RangeInclusive<T>) -> Option<T>
+    pub(super) fn number<T>(&mut self, a: &Arg, range: std::ops::RangeInclusive<T>) -> Option<T>
     where
         T: FromStr + PartialOrd + std::fmt::Display,
     {
@@ -125,7 +134,11 @@ impl Lowerer {
         found
     }
 
-    fn number_of<T>(&mut self, t: &Statement, range: std::ops::RangeInclusive<T>) -> Option<T>
+    pub(super) fn number_of<T>(
+        &mut self,
+        t: &Statement,
+        range: std::ops::RangeInclusive<T>,
+    ) -> Option<T>
     where
         T: FromStr + PartialOrd + std::fmt::Display,
     {
@@ -134,7 +147,7 @@ impl Lowerer {
     }
 
     /// The one of `known` that the statement names.
-    fn one_of<T: Copy>(&mut self, t: &Statement, known: &[(&str, T)]) -> Option<T> {
+    pub(super) fn one_of<T: Copy>(&mut self, t: &Statement, known: &[(&str, T)]) -> Option<T> {
         let a = self.arg(t)?.clone();
         let found = known.iter().find(|(name, _)| *name == a.value);
         if found.is_none() {
@@ -204,9 +217,9 @@ impl Lowerer {
                     out.max_paths = self.number_of(t, 1..=64).unwrap_or(out.max_paths);
                 }
                 "stub-router" => out.stub_router = self.yes_no(t).unwrap_or_default(),
-                "redistribute" => out.redistribute.extend(self.igp_redistribute(t)),
+                "redistribute" => out.redistribute.extend(self.igp_redistribute(t, true)),
                 "default-route" => {
-                    let default = self.external_metric(t, "`default-route`", |_, _| false);
+                    let default = self.external_metric(t, "`default-route`", true, |_, _| false);
                     out.default_route = Some(default);
                 }
                 "area" => {
@@ -263,15 +276,15 @@ impl Lowerer {
     }
 
     /// `PROTOCOL... { ... }`.
-    fn igp_redistribute(&mut self, s: &Statement) -> Option<Redistribute> {
+    pub(super) fn igp_redistribute(&mut self, s: &Statement, ospf: bool) -> Option<Redistribute> {
         let names = Statement {
             block: None,
             ..s.clone()
         };
-        let protocols = self.igp_protocols(&names);
+        let protocols = self.igp_protocols(&names, ospf);
         let mut prefix_list = Once::new("prefix-list");
         let mut maximum = Once::new("maximum");
-        let metric = self.external_metric(s, "`redistribute`", |l, t| {
+        let metric = self.external_metric(s, "`redistribute`", ospf, |l, t| {
             match t.keyword.as_str() {
                 "prefix-list" => {
                     prefix_list.read(l, t, |l, t| l.arg(t).map(|a| a.value.clone()));
@@ -290,12 +303,13 @@ impl Lowerer {
         })
     }
 
-    /// `metric`, `type` and `tag`, in a block or not at all; `other` takes what else
-    /// may be there.
-    fn external_metric(
+    /// `metric`, `tag` and, of OSPF, `type`, in a block or not at all; `other` takes what
+    /// else may be there.
+    pub(super) fn external_metric(
         &mut self,
         s: &Statement,
         context: &str,
+        ospf: bool,
         mut other: impl FnMut(&mut Lowerer, &Statement) -> bool,
     ) -> Metric {
         let mut out = Metric {
@@ -306,7 +320,7 @@ impl Lowerer {
         for t in s.block.iter().flatten() {
             match t.keyword.as_str() {
                 "metric" => out.metric = self.number_of(t, 0..=MAX_METRIC).unwrap_or(out.metric),
-                "type" => {
+                "type" if ospf => {
                     let known = [("1", false), ("2", true)];
                     out.type_2 = self.one_of(t, &known).unwrap_or(out.type_2);
                 }
@@ -420,7 +434,7 @@ impl Lowerer {
                 "transmit-delay" => out.delay = self.number_of(t, 1..=3600).unwrap_or(out.delay),
                 "priority" => out.priority = self.number_of(t, 0..=255).unwrap_or(out.priority),
                 "ignore-mtu" => out.ignore_mtu = self.yes_no(t).unwrap_or_default(),
-                "password-file" | "key" => self.ospf_auth(t, version, &mut out.auth),
+                "password-file" | "key" => self.igp_auth(t, Some(version), &mut out.auth),
                 _ => self.unknown(t, "an `interface`"),
             }
         }
@@ -435,13 +449,13 @@ impl Lowerer {
         Some(out)
     }
 
-    /// `password-file` or one `key`, added to `auth`.
-    fn ospf_auth(&mut self, t: &Statement, version: u8, auth: &mut Auth) {
+    /// `password-file` or one `key`, added to `auth`, of an OSPF of `version` or of IS-IS.
+    pub(super) fn igp_auth(&mut self, t: &Statement, version: Option<u8>, auth: &mut Auth) {
         let both = |l: &mut Lowerer| {
-            l.err(t.pos, "an interface has one `password-file`, or keys");
+            l.err(t.pos, "there is one `password-file`, or keys");
         };
         if t.keyword == "password-file" {
-            if version == 3 {
+            if version == Some(3) {
                 self.err(t.pos, "`password-file` is of version 2 alone; use a `key`");
             }
             match (&auth, self.path(t)) {
@@ -465,10 +479,10 @@ impl Lowerer {
     }
 
     /// `key ID { ... }`.
-    fn igp_key(&mut self, s: &Statement, version: u8) -> Option<Key> {
+    fn igp_key(&mut self, s: &Statement, version: Option<u8>) -> Option<Key> {
         let block = self.block(s, 1)?;
-        // RFC 2328 §D.3 has eight bits for it, and RFC 7166 §4.1 sixteen.
-        let last = if version == 2 { 255 } else { 65_535 };
+        // RFC 2328 §D.3 has eight bits for it, RFC 7166 §4.1 and RFC 5310 §3.1 sixteen.
+        let last = if version == Some(2) { 255 } else { 65_535 };
         let id = self.number(&s.args[0].clone(), 0..=last);
         let mut algorithm = Once::new("algorithm");
         let mut secret_file = Once::new("secret-file");
@@ -484,7 +498,7 @@ impl Lowerer {
                         ("md5", Algorithm::Md5),
                     ];
                     // RFC 7166 §4.3 has no MD5.
-                    let known = &known[..if version == 2 { 5 } else { 4 }];
+                    let known = &known[..if version == Some(3) { 4 } else { 5 }];
                     algorithm.read(self, t, |l, t| l.one_of(t, known));
                 }
                 "secret-file" => secret_file.read(self, t, Lowerer::path),

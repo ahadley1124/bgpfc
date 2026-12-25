@@ -15,8 +15,11 @@ use crate::kernel::{
 };
 use crate::netlink::{self, Attr, Message, NetlinkError};
 
-/// `IFLA_MTU`, `<linux/if_link.h>`.
+/// `IFLA_ADDRESS` and `IFLA_MTU`, `<linux/if_link.h>`.
+const IFLA_ADDRESS: u16 = 1;
 const IFLA_MTU: u16 = 4;
+/// `ARPHRD_ETHER`, `<linux/if_arp.h>`.
+const ARPHRD_ETHER: u16 = 1;
 /// `IFF_UP`, `IFF_LOOPBACK`, `IFF_POINTOPOINT` and `IFF_RUNNING`, `<linux/if.h>`.
 const IFF_UP: u32 = 0x1;
 const IFF_LOOPBACK: u32 = 0x8;
@@ -47,6 +50,8 @@ pub struct Interface {
     pub point_to_point: bool,
     /// Its MTU.
     pub mtu: u32,
+    /// Its address, if its link is an Ethernet.
+    pub mac: Option<[u8; 6]>,
     /// Its addresses, with the lengths of their prefixes, in the order that the kernel
     /// has them: the first of IPv4 is the primary one.
     pub addresses: Vec<(IpAddr, u8)>,
@@ -67,13 +72,17 @@ fn link(payload: &[u8]) -> Result<Option<Interface>, NetlinkError> {
     let Some(known) = kernel::decode_link(payload)? else {
         return Ok(None);
     };
-    // invariant: decode_link found a whole `struct ifinfomsg`, whose flags are at 8.
+    // invariant: decode_link found a whole `struct ifinfomsg`, whose type is at 2
+    // and whose flags are at 8.
     let (head, rest) = payload.split_at(kernel::IFINFOMSG_LEN);
     let flags = u32::from_ne_bytes([head[8], head[9], head[10], head[11]]);
-    let mut mtu = 0;
+    let ethernet = u16::from_ne_bytes([head[2], head[3]]) == ARPHRD_ETHER;
+    let (mut mtu, mut mac) = (0, None);
     for Attr { ty, value } in netlink::parse_attrs(rest)? {
-        if ty == IFLA_MTU {
-            mtu = value.first_chunk().map_or(0, |v| u32::from_ne_bytes(*v));
+        match ty {
+            IFLA_MTU => mtu = value.first_chunk().map_or(0, |v| u32::from_ne_bytes(*v)),
+            IFLA_ADDRESS if ethernet => mac = value.try_into().ok(),
+            _ => {}
         }
     }
     Ok(Some(Interface {
@@ -83,6 +92,7 @@ fn link(payload: &[u8]) -> Result<Option<Interface>, NetlinkError> {
         loopback: flags & IFF_LOOPBACK != 0,
         point_to_point: flags & IFF_POINTOPOINT != 0,
         mtu,
+        mac,
         addresses: Vec::new(),
     }))
 }
@@ -240,8 +250,16 @@ mod tests {
     fn eth0(flags: u32) -> Vec<u8> {
         let mut head = vec![0; 16];
         head[4..8].copy_from_slice(&2u32.to_ne_bytes());
+        head[2..4].copy_from_slice(&1u16.to_ne_bytes());
         head[8..12].copy_from_slice(&flags.to_ne_bytes());
-        [head, attr(3, b"eth0\0"), attr(4, &9000u32.to_ne_bytes())].concat()
+        let mac = attr(1, &[2, 0, 0, 0, 0, 7]);
+        [
+            head,
+            mac,
+            attr(3, b"eth0\0"),
+            attr(4, &9000u32.to_ne_bytes()),
+        ]
+        .concat()
     }
 
     fn addr(family: u8, len: u8, flags: u32, address: &[u8]) -> Vec<u8> {
@@ -273,6 +291,7 @@ mod tests {
             loopback: false,
             point_to_point: false,
             mtu: 9000,
+            mac: Some([2, 0, 0, 0, 0, 7]),
             addresses: vec![([192, 0, 2, 1].into(), 24), (link_local.into(), 64)],
         };
         assert_eq!(found.all.into_values().collect::<Vec<_>>(), [expected]);

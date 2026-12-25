@@ -344,4 +344,164 @@ Config {
             ],
         },
     ],
+    isis: Some(
+        Isis {
+            pos: Pos {
+                line: 33,
+                col: 1,
+            },
+            areas: [
+                Area(
+                    [
+                        73,
+                        0,
+                        1,
+                    ],
+                ),
+                Area(
+                    [
+                        73,
+                        0,
+                        2,
+                        0,
+                        3,
+                    ],
+                ),
+            ],
+            system: Some(
+                SystemId(
+                    [
+                        25,
+                        32,
+                        0,
+                        0,
+                        32,
+                        1,
+                    ],
+                ),
+            ),
+            levels: Levels(
+                3,
+            ),
+            families: Families {
+                v4: true,
+                v6: true,
+            },
+            multi_topology: true,
+            hostname: Some(
+                "core-1",
+            ),
+            reference_bandwidth: 400000,
+            max_paths: 8,
+            stub_router: true,
+            leak: Some(
+                Some(
+                    "LAN",
+                ),
+            ),
+            redistribute: [
+                Redistribute {
+                    pos: Pos {
+                        line: 44,
+                        col: 5,
+                    },
+                    protocols: [
+                        4,
+                        196,
+                    ],
+                    prefix_list: Some(
+                        "LAN",
+                    ),
+                    maximum: 100,
+                    metric: Metric {
+                        metric: 5,
+                        type_2: true,
+                        tag: 7,
+                    },
+                },
+            ],
+            default_route: Some(
+                Metric {
+                    metric: 1,
+                    type_2: true,
+                    tag: 0,
+                },
+            ),
+            auth: Keys(
+                [
+                    Key {
+                        id: 5,
+                        algorithm: HmacSha512,
+                        secret_file: "lsp.key",
+                        hex: false,
+                    },
+                ],
+            ),
+            interfaces: [
+                IsisInterface {
+                    pos: Pos {
+                        line: 47,
+                        col: 5,
+                    },
+                    name: "lo",
+                    cost: None,
+                    kind: None,
+                    levels: Levels(
+                        3,
+                    ),
+                    hello: 3,
+                    multiplier: 10,
+                    priority: 64,
+                    auth: None,
+                },
+                IsisInterface {
+                    pos: Pos {
+                        line: 48,
+                        col: 5,
+                    },
+                    name: "eth0",
+                    cost: Some(
+                        16777214,
+                    ),
+                    kind: Some(
+                        PointToPoint,
+                    ),
+                    levels: Levels(
+                        2,
+                    ),
+                    hello: 10,
+                    multiplier: 3,
+                    priority: 64,
+                    auth: Keys(
+                        [
+                            Key {
+                                id: 1,
+                                algorithm: Md5,
+                                secret_file: "hello.key",
+                                hex: false,
+                            },
+                        ],
+                    ),
+                },
+                IsisInterface {
+                    pos: Pos {
+                        line: 50,
+                        col: 5,
+                    },
+                    name: "eth*",
+                    cost: None,
+                    kind: None,
+                    levels: Levels(
+                        3,
+                    ),
+                    hello: 3,
+                    multiplier: 10,
+                    priority: 127,
+                    auth: Password(
+                        "word",
+                    ),
+                },
+            ],
+        },
+    ),
 }

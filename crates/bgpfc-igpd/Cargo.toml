@@ -12,6 +12,7 @@ bgpfc-config.workspace = true
 bgpfc-control.workspace = true
 bgpfc-crypto.workspace = true
 bgpfc-fib.workspace = true
+bgpfc-isis.workspace = true
 bgpfc-log.workspace = true
 bgpfc-ospf.workspace = true
 bgpfc-policy.workspace = true

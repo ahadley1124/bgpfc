@@ -12,8 +12,9 @@ use bgpfc_wire::prefix::Prefix;
 
 use crate::daemon::Msg;
 
-/// `RTPROT_OSPF`, `<linux/rtnetlink.h>`: the routes that are ours.
+/// `RTPROT_OSPF` and `RTPROT_ISIS`, `<linux/rtnetlink.h>`: the routes that are ours.
 pub(crate) const RTPROT_OSPF: u8 = 188;
+pub(crate) const RTPROT_ISIS: u8 = 187;
 
 /// How long to wait before the table is read again after something went wrong.
 const PAUSE: Duration = Duration::from_secs(1);
@@ -55,8 +56,9 @@ pub(crate) fn watch_interfaces(tx: SyncSender<Msg>) -> Result<Interfaces, String
 /// # Errors
 /// The socket's.
 pub(crate) fn watch_routes(tx: SyncSender<Msg>) -> Result<(), String> {
-    let mut monitor =
-        Monitor::open(RTPROT_OSPF).map_err(|e| format!("cannot follow the routes: {e}"))?;
+    // Ours too, as one protocol may tell of what the other has; no route is of
+    // `RTPROT_UNSPEC`.
+    let mut monitor = Monitor::open(0).map_err(|e| format!("cannot follow the routes: {e}"))?;
     let follow = move || {
         while let Err(e) = follow_routes(&mut monitor, &tx) {
             bgpfc_log::warn!("reading the kernel's routes again", why = e);

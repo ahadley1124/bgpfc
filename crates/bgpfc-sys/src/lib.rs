@@ -38,7 +38,7 @@
 //! And it turns interface names into indexes and back, and says how fast a link is.
 //!
 //! And it opens raw sockets on one interface, for the OSPF of `bgpfc-igpd` (RFC
-//! 2328 §A.1, RFC 5340 §A.1).
+//! 2328 §A.1, RFC 5340 §A.1), and sockets for the frames that IS-IS goes in.
 //!
 //! And it has the C library return freed memory to the system
 //! (`malloc_trim(3)`).
@@ -52,6 +52,7 @@ mod connect;
 mod ffi;
 mod inherit;
 mod interface;
+mod link;
 mod listen;
 mod memory;
 mod netlink;
@@ -72,6 +73,7 @@ pub use connect::{TcpConnect, mark_routing_traffic, min_ttl, set_min_ttl, set_tt
 pub use inherit::clear_ambient_capabilities;
 pub use inherit::inherit_only_standard_streams;
 pub use interface::{interface_index, interface_name, link_speed};
+pub use link::LinkSocket;
 pub use listen::{mark_listener, save_syns, set_listener_ttl, syn_ttl};
 pub use memory::give_back_free_memory;
 pub use netlink::NetlinkSocket;
