@@ -1,0 +1,9 @@
+vrf-errors.conf:3:5: `a-name-that-is-too-long` is not the name of an interface
+  vrf a-name-that-is-too-long;
+      ^
+vrf-errors.conf:4:1: `vrf` is given more than once
+  vrf red/blue;
+  ^
+vrf-errors.conf:4:5: `red/blue` is not the name of an interface
+  vrf red/blue;
+      ^

@@ -84,7 +84,8 @@ client, a small localhost HTTP/JSON API for inspecting the running daemon, and
 - Neighbors more than one hop away, such as over loopback addresses: external
   sessions are sent with TTL 1 unless `multihop` says otherwise, as with BIRD
   and FRR, and `local-address` runs a session from an address of the host.
-  bgpfcd also joins a network namespace by itself (`netns`, `--netns`).
+  bgpfcd also joins a network namespace by itself (`netns`, `--netns`), and
+  works within a VRF of the kernel's (`vrf`).
 - TTL security (GTSM, RFC 5082), per neighbor with `ttl-security`: packets
   from further away than the neighbor are dropped by the kernel. Works with
   FRR's `ttl-security hops` and BIRD's `ttl security`.

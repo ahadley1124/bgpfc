@@ -122,6 +122,7 @@ Config {
     },
     bmp_stations: [],
     netns: None,
+    vrf: None,
     prefix_lists: [
         PrefixList {
             pos: Pos {

@@ -37,6 +37,7 @@ fn service(neighbor: &str) -> (Service, PeerHandle) {
         settings: settings(neighbor),
         locals: HashMap::new(),
         table: Table::default(),
+        device: None,
         senders: HashMap::new(),
         receivers: HashMap::new(),
         retry_at: None,
@@ -203,8 +204,8 @@ fn a_reload_starts_changes_and_ends_the_session() {
 
 #[test]
 fn a_session_sends_from_a_port_of_its_own_in_the_range_of_rfc_5881() {
-    let one = open_sender(ip(OURS)).unwrap();
-    let other = open_sender(ip(OURS)).unwrap();
+    let one = open_sender(ip(OURS), None).unwrap();
+    let other = open_sender(ip(OURS), None).unwrap();
     let port = |s: &UdpSocket| s.local_addr().unwrap().port();
     assert!(SOURCE_PORTS.contains(&port(&one)) && SOURCE_PORTS.contains(&port(&other)));
     assert_ne!(port(&one), port(&other));

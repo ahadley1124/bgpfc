@@ -23,7 +23,7 @@ policy.
 | BIRD 3.4 | yes | multiple tables + `pipe` (filtered copy), or `l3vpn` (RT-based); protocols bound with `vrf "NAME"` |
 | FRR 10.9-dev | yes | `bgpd` `router bgp ASN vrf NAME`; `import vrf NAME`, or `rt vpn`/`import vpn`/`export vpn` with route-maps |
 | GoBGP 4.11 | partial | `[[vrfs]]` with RD and import/export RT lists; leaking only by RT overlap between VRFs, nothing to/from the global table |
-| bgpfc | not planned | single table; AGENTS.md §9 rules out VPN families; no VRF in `docs/config.md` |
+| bgpfc | partial | VRF-lite: one bgpfcd per VRF (`vrf NAME;`, `docs/config.md`); no leaking between them |
 
 ## BIRD
 

@@ -74,7 +74,7 @@ pub use inherit::clear_ambient_capabilities;
 pub use inherit::inherit_only_standard_streams;
 pub use interface::{interface_index, interface_name, link_speed};
 pub use link::LinkSocket;
-pub use listen::{mark_listener, save_syns, set_listener_ttl, syn_ttl};
+pub use listen::{listen_in, mark_listener, save_syns, set_listener_ttl, syn_ttl};
 pub use memory::give_back_free_memory;
 pub use netlink::NetlinkSocket;
 pub use netns::{NetNs, NetNsError, NsId, threads};

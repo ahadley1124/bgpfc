@@ -77,7 +77,7 @@ sections.
 | [Next hop handling](bgp-next-hop-handling/) | yes | yes | partial | partial | RFC 4271 §5.1.3, §6.3, §9.1.2; RFC 4760 §3; RFC 7947 |
 | [BGP labeled unicast (BGP-LU)](bgp-labeled-unicast/) | yes | yes | partial | partial | RFC 8277 (obsoletes 3107), 4798 |
 | [BGP/MPLS IP VPNs (L3VPN, 6VPE, 6PE)](bgp-l3vpn/) | yes | yes | partial | partial | RFC 4364, 4659, 4798, 4360, 8277, 6368, 4684 |
-| [VRF-lite and route leaking between VRFs](bgp-vrf-route-leaking/) | yes | yes | partial | not planned | RFC 4364 §4.3, 4360 |
+| [VRF-lite and route leaking between VRFs](bgp-vrf-route-leaking/) | yes | yes | partial | partial | RFC 4364 §4.3, 4360 |
 | [EVPN (Ethernet VPN)](bgp-evpn/) | partial | yes | partial | partial | RFC 7432, 8365, 9135, 9136, 8584, 9572 |
 | [BGP Flow Specification](bgp-flowspec/) | partial | partial | partial | partial | RFC 8955, 8956, 9117 |
 | [BGP Link-State (BGP-LS)](bgp-link-state/) | no | yes | partial | partial | RFC 9552, 9085, 9086, 9514 |
@@ -152,7 +152,7 @@ sections.
 | [Static routes](static-routes/) | yes | yes | partial | not planned | no RFC; RFC 5880/5881 for BFD |
 | [Connected and interface routes](connected-and-interface-routes/) | yes | yes | partial | not planned | implementation feature |
 | [Routing tables and redistribution](routing-tables-and-redistribution/) | yes | yes | partial | not planned | RFC 4271 §3.2, §9.4 |
-| [VRF](vrf/) | yes | yes | partial | not planned | RFC 4364, 4659 |
+| [VRF](vrf/) | yes | yes | partial | yes | RFC 4364, 4659 |
 | [MPLS forwarding and label management](mpls-forwarding/) | yes (experimental) | yes | partial | not planned | RFC 3031, 3032, 8277 |
 | [LDP and pseudowires](ldp-and-pseudowires/) | no | yes | no | not planned | RFC 5036, 5561, 7552, 4447/8077, 4762 |
 | [Segment routing and traffic engineering](segment-routing-and-te/) | no | yes | partial | not planned | RFC 8402, 8660, 8986, 9256, 5440, 8231, 8281 |

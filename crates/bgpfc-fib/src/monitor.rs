@@ -32,7 +32,7 @@ use bgpfc_sys::NetlinkSocket;
 use bgpfc_wire::types::Afi;
 
 use crate::FibError;
-use crate::kernel::{self, Address, Event, Link};
+use crate::kernel::{self, Address, Event, Link, Of};
 use crate::mirror::{Mirror, Unclear};
 use crate::netlink;
 use crate::route::{RTM_NEWROUTE, RouteMsg};
@@ -52,7 +52,7 @@ const TRIES: usize = 3;
 
 /// The kernel's routes that [`kernel::relevant`] keeps, and its
 /// interfaces.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     /// The routes, as the kernel holds them.
     pub mirror: Mirror,
@@ -71,14 +71,13 @@ pub struct Snapshot {
 #[derive(Debug)]
 pub struct Monitor {
     socket: NetlinkSocket,
-    /// The protocol number bgpfcd's own routes carry: never kept.
-    protocol: u8,
+    /// The table that it follows, and whose routes there are never kept.
+    of: Of,
     seq: u32,
     buf: Vec<u8>,
 }
 
 /// What one dump of a snapshot collects.
-#[derive(Default)]
 struct Dumps {
     /// The family of the routes the dump under way asks for: a kernel
     /// without IPv6 (`ipv6.disable=1`) answers a dump of IPv6 routes with
@@ -104,10 +103,10 @@ impl Monitor {
     ///
     /// # Errors
     /// The socket's.
-    pub fn open(protocol: u8) -> Result<Monitor, FibError> {
+    pub fn open(of: Of) -> Result<Monitor, FibError> {
         Ok(Monitor {
             socket: NetlinkSocket::open_subscribed(&kernel::GROUPS)?,
-            protocol,
+            of,
             seq: 0,
             buf: vec![0; BUF],
         })
@@ -128,10 +127,7 @@ impl Monitor {
         let mut tries = 0;
         loop {
             tries += 1;
-            let mut d = Dumps {
-                mirror: Mirror::new(self.protocol),
-                ..Dumps::default()
-            };
+            let mut d = Dumps::new(self.of);
             let links = self.next_seq();
             self.dump(&kernel::encode_link_dump(links), links, &mut d)?;
             let addresses = self.next_seq();
@@ -184,7 +180,7 @@ impl Monitor {
             if is_reply(&m) {
                 continue;
             }
-            if let Some(e) = kernel::event(&m, self.protocol)? {
+            if let Some(e) = kernel::event(&m, self.of)? {
                 events.push(e);
             }
         }
@@ -211,7 +207,7 @@ impl Monitor {
                 Err(e) => return Err(e.into()),
             };
             for m in netlink::parse(&self.buf[..n])? {
-                if d.take(&m, seq, self.protocol)? {
+                if d.take(&m, seq, self.of)? {
                     return Ok(());
                 }
             }
@@ -226,6 +222,18 @@ impl Monitor {
 }
 
 impl Dumps {
+    fn new(of: Of) -> Dumps {
+        Dumps {
+            afi: None,
+            mirror: Mirror::new(of),
+            links: BTreeMap::new(),
+            addresses: BTreeSet::new(),
+            events: Vec::new(),
+            started: false,
+            lost: false,
+        }
+    }
+
     /// Take one message read while the dump `seq` runs: a part of it, its
     /// end (`true`), or a notification, kept once the dump has begun.
     ///
@@ -233,7 +241,7 @@ impl Dumps {
     /// A dump the kernel refuses, or ends with an error
     /// ([`netlink::parse_done`]): what came of it is not the whole table.
     /// A malformed message.
-    fn take(&mut self, m: &netlink::Message<'_>, seq: u32, protocol: u8) -> Result<bool, FibError> {
+    fn take(&mut self, m: &netlink::Message<'_>, seq: u32, of: Of) -> Result<bool, FibError> {
         if m.header.seq == seq && m.header.ty == netlink::NLMSG_ERROR {
             match netlink::parse_error(m.payload)? {
                 // The receive buffer was full when the dump was asked for:
@@ -271,7 +279,7 @@ impl Dumps {
             }
         } else if self.started
             && !is_reply(m)
-            && let Some(e) = kernel::event(m, protocol)?
+            && let Some(e) = kernel::event(m, of)?
         {
             self.events.push(e);
         }
@@ -342,7 +350,7 @@ mod tests {
     /// keeps, none of them ours.
     #[test]
     fn snapshot_reads_the_real_table() {
-        let mut m = Monitor::open(RTPROT_BGP).expect("subscribed socket");
+        let mut m = Monitor::open(Of::main(RTPROT_BGP)).expect("subscribed socket");
         let s = m.snapshot().expect("snapshot");
         assert!(s.links.iter().any(|l| l.name == "lo"), "{:?}", s.links);
         assert!(s.links.is_sorted_by_key(|l| l.index));
@@ -389,12 +397,18 @@ mod tests {
         let part = netlink::parse(&part).unwrap();
         let mut d = Dumps {
             afi: Some(Afi::Ipv4),
-            mirror: Mirror::new(RTPROT_BGP),
-            ..Dumps::default()
+            mirror: Mirror::new(Of::main(RTPROT_BGP)),
+            ..Dumps::new(Of::main(RTPROT_BGP))
         };
-        assert!(matches!(d.take(&part[0], 3, RTPROT_BGP), Ok(false)));
+        assert!(matches!(
+            d.take(&part[0], 3, Of::main(RTPROT_BGP)),
+            Ok(false)
+        ));
         d.afi = Some(Afi::Ipv6);
-        assert!(matches!(d.take(&part[0], 3, RTPROT_BGP), Ok(false)));
+        assert!(matches!(
+            d.take(&part[0], 3, Of::main(RTPROT_BGP)),
+            Ok(false)
+        ));
         assert_eq!(d.mirror.len(), 1);
     }
 
@@ -412,27 +426,33 @@ mod tests {
                 &code.to_ne_bytes(),
             )
         };
-        let mut d = Dumps::default();
+        let mut d = Dumps::new(Of::main(RTPROT_BGP));
         let ok = done(0);
         let ok = netlink::parse(&ok).unwrap();
-        assert!(matches!(d.take(&ok[0], 3, RTPROT_BGP), Ok(true)));
+        assert!(matches!(d.take(&ok[0], 3, Of::main(RTPROT_BGP)), Ok(true)));
         assert!(d.started);
         let failed = done(-12);
         let failed = netlink::parse(&failed).unwrap();
         assert!(matches!(
-            d.take(&failed[0], 3, RTPROT_BGP),
+            d.take(&failed[0], 3, Of::main(RTPROT_BGP)),
             Err(FibError::Kernel(12))
         ));
         // Another dump's end is not this one's.
         let other = done(0);
         let other = netlink::parse(&other).unwrap();
-        assert!(matches!(d.take(&other[0], 4, RTPROT_BGP), Ok(false)));
+        assert!(matches!(
+            d.take(&other[0], 4, Of::main(RTPROT_BGP)),
+            Ok(false)
+        ));
         // ENOBUFS before the dump: notifications lost, the dump goes on.
         let mut nobufs = (-ENOBUFS).to_ne_bytes().to_vec();
         nobufs.extend_from_slice(&[0; 16]);
         let nobufs = netlink::encode(netlink::NLMSG_ERROR, 0, 3, &nobufs);
         let nobufs = netlink::parse(&nobufs).unwrap();
-        assert!(matches!(d.take(&nobufs[0], 3, RTPROT_BGP), Ok(false)));
+        assert!(matches!(
+            d.take(&nobufs[0], 3, Of::main(RTPROT_BGP)),
+            Ok(false)
+        ));
         assert!(d.lost);
     }
 
@@ -473,8 +493,8 @@ mod tests {
     #[test]
     fn notifications_apply_over_the_dumps_in_order() {
         let mut d = Dumps {
-            mirror: Mirror::new(RTPROT_BGP),
-            ..Dumps::default()
+            mirror: Mirror::new(Of::main(RTPROT_BGP)),
+            ..Dumps::new(Of::main(RTPROT_BGP))
         };
         d.mirror.listed(&route("192.0.2.0/24", 5));
         d.links.insert(2, link(2, true));
@@ -637,7 +657,7 @@ mod root_tests {
     /// The index of interface `name`, from a snapshot: `/sys` shows the
     /// namespace that mounted it, not the thread's.
     fn index_of(name: &str) -> u32 {
-        let mut m = Monitor::open(RTPROT_BGP).unwrap();
+        let mut m = Monitor::open(Of::main(RTPROT_BGP)).unwrap();
         let links = m.snapshot().unwrap().links;
         links.into_iter().find(|l| l.name == name).unwrap().index
     }
@@ -649,7 +669,7 @@ mod root_tests {
     fn netns_events_follow_route_changes() {
         in_namespace(|| {
             no_ipv6();
-            let mut monitor = Monitor::open(RTPROT_BGP).unwrap();
+            let mut monitor = Monitor::open(Of::main(RTPROT_BGP)).unwrap();
             let first = monitor.snapshot().unwrap();
             assert!(first.mirror.is_empty(), "a new namespace has no route");
             assert!(first.links.iter().any(|l| l.name == "lo"));
@@ -730,7 +750,7 @@ mod root_tests {
             ip("addr add 192.0.2.10/24 dev lo");
             // A route of someone else's, which the snapshots keep.
             ip("route add 198.51.100.0/24 via 192.0.2.1");
-            let mut monitor = Monitor::open(RTPROT_BGP).unwrap();
+            let mut monitor = Monitor::open(Of::main(RTPROT_BGP)).unwrap();
             monitor.socket().set_receive_buffer(4096).unwrap();
             let before = monitor.snapshot().unwrap();
             let mut fib = Fib::new(Mode::Install, RT_TABLE_MAIN, RTPROT_BGP);
@@ -791,7 +811,7 @@ mod root_tests {
         in_namespace(|| {
             ip("link set lo up");
             ip("addr add 192.0.2.10/24 dev lo");
-            let mut monitor = Monitor::open(RTPROT_BGP).unwrap();
+            let mut monitor = Monitor::open(Of::main(RTPROT_BGP)).unwrap();
             monitor.socket().set_receive_buffer(4096).unwrap();
             assert!(monitor.snapshot().unwrap().complete);
             let go = Arc::new(AtomicBool::new(true));
@@ -905,7 +925,7 @@ mod root_tests {
             ip("addr add 10.1.0.1/24 dev sh0");
             ip("link set sh0 up");
             ip("link set sh1 up");
-            let mut monitor = Monitor::open(RTPROT_BGP).unwrap();
+            let mut monitor = Monitor::open(Of::main(RTPROT_BGP)).unwrap();
             let mut copy = monitor.snapshot().unwrap().mirror;
             let key = ("10.255.0.30/32".parse::<Prefix>().unwrap(), 20);
             let at = |gateway: u8| {

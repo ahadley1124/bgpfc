@@ -2294,6 +2294,7 @@ mod tests {
         let mut coordinator = crate::Coordinator {
             opts: &opts,
             joined: crate::Joined(None),
+            place: crate::Place(None),
             config: cfg,
             table: crate::coordinator::PeerTable::default(),
             auths: crate::auth::Auths::new(),
@@ -2304,7 +2305,8 @@ mod tests {
                 coord: sync_channel(1).0,
             },
             full_said: None,
-            bfd: crate::bfd::Bfd::start(crate::bfd::AllSettings::new(), Arc::default()).unwrap(),
+            bfd: crate::bfd::Bfd::start(crate::bfd::AllSettings::new(), None, Arc::default())
+                .unwrap(),
             listeners: Vec::new(),
             drains: crate::drain::Drains::default(),
             mrt: crate::mrt::Mrt::start(cfg_id, rib_tx.clone()).unwrap(),

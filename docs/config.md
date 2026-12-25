@@ -65,8 +65,9 @@ global       = "include" argument ";"            (* repeatable; see "Files" *)
              | "convergence" "{" { convergence-item } "}"   (* once; see "Convergence" *)
              | "mrt" "{" { mrt-item } "}"        (* once; none: nothing is written *)
              | "bmp-station" name "{" { bmp-item } "}"   (* repeatable; each name once *)
-             | "netns" netns ";" ;               (* once; default: the namespace
+             | "netns" netns ";"                 (* once; default: the namespace
                                                     bgpfcd is started in *)
+             | "vrf" name ";" ;                  (* once; default: the default VRF *)
 
 paths        = u8 ;                              (* 1 to 64 *)
 
@@ -2447,7 +2448,7 @@ the kernel's notifications (`docs/control.md`, "Next hops"):
   blackhole, unreachable, prohibit or throw route resolves
   nothing, and hides a less specific route as in the kernel.
 - Only the main table counts, whatever `fib { table }` says: policy
-  routing rules and VRFs are not looked at. A route of another program
+  routing rules are not looked at, nor VRFs but that of a `vrf` statement. A route of another program
   with bgpfcd's protocol number is taken for bgpfcd's own.
 
 Two more next hops are not used (RFC 4271 §6.3), whatever they resolve to:
@@ -2886,6 +2887,21 @@ and `/etc/hosts`, and a resolver on the host's loopback, such as
 systemd-resolved's `127.0.0.53`, cannot be reached from there. Give the
 caches by address, or use a resolver the namespace reaches.
 
+**VRF.** `vrf NAME;` makes bgpfcd that of one VRF of the kernel's, by the name
+of its interface (`ip link add NAME type vrf table N`): the neighbors are those
+that its interfaces lead to, the routes are written to its table, and next hops
+are looked up there. The listeners, the sessions and the BFD packets are bound to
+its interface (`SO_BINDTODEVICE`), so that several bgpfcd, one for each VRF and
+one for the default one, each with a file and a control socket of its own, can
+have neighbors with the same addresses and listen on one port. RTR caches, BMP
+stations and the HTTP API stay in the default VRF.
+
+bgpfcd neither makes the VRF nor puts interfaces into it: without it, the start
+stops with `there is no VRF called NAME`. Its table is read at the start, so `fib
+{ table }` cannot be given too; nor can `flowspec { install yes; }`, as the
+kernel's rules are for the traffic of every VRF. With `netns`, it is a VRF of that
+namespace. Binding to an interface takes no capability.
+
 **Files.** `include FILE;`, outside every block, stands for the statements of
 another file. A relative name starts at the directory of the file that has the
 statement. A file may include others, eight deep, but not itself. An error in an
@@ -2999,7 +3015,8 @@ so a change of it is none. The running
 daemon stays in the namespace it joined, where its sockets are: moving
 would need every one of them opened again, and the `CAP_SYS_ADMIN` it
 gave up. Refusing the whole reload, as for `router-id`, would hold back
-the other changes for no gain.
+the other changes for no gain. A changed `vrf` waits for the next restart
+in the same way.
 
 A changed `rpki` block restarts the RTR client with the new settings. The
 VRPs the old client had stay in use until a cache of the new list has sent

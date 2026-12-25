@@ -23,7 +23,7 @@ table fed by route targets, which may or may not map to a kernel VRF.
 | BIRD 3.4 | yes | per-protocol `vrf "name"` option; tables mapped by hand; `protocol l3vpn` for RFC 4364 |
 | FRR 10.9-dev | yes | Linux VRF (default) or netns backend (`-w`); `vrf NAME`, `router bgp ASN vrf NAME`, VPN and VRF route leaking |
 | GoBGP 4.11 | partial | BGP VPN VRFs (`[[vrfs]]` with RD/RT) inside GoBGP; Linux VRF only through socket binding and zebra VRF ids |
-| bgpfc | not planned | no VRF awareness; VPN families are out of scope (AGENTS.md §9) |
+| bgpfc | yes | one bgpfcd per Linux VRF: `vrf NAME;` binds its sockets to the VRF's device and uses its table (`docs/config.md`, "VRF") |
 
 ## BIRD
 

@@ -53,7 +53,7 @@ use crate::ast::{
     DEFAULT_REFRESH_STALE_TIME, DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME,
     Damping, DynamicNeighbors, EnhancedRefresh, Fib, FibMode, GracefulRestart, Http, Multipath,
     Neighbor, OrfPrefix, Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar,
-    SendHoldTime, label,
+    SendHoldTime, Vrf, label,
 };
 use crate::ast::{IgpCost, LimitOn, LocalAs, MaximumPrefix};
 use crate::community::CommunityKind;
@@ -67,6 +67,9 @@ use template::Template;
 pub(crate) fn lower(statements: &[Statement]) -> Result<Config, Vec<ConfigError>> {
     let mut l = Lowerer::new();
     let cfg = l.file(statements);
+    if let Some(cfg) = &cfg {
+        l.within_vrf(statements, cfg);
+    }
     if l.errors.is_empty() {
         // invariant: `file` only returns `None` after pushing an error.
         cfg.ok_or_else(Vec::new)
@@ -426,6 +429,7 @@ impl Lowerer {
         let mut mrt = Once::new("mrt");
         let mut bmp_stations = Vec::new();
         let mut netns = Once::new("netns");
+        let mut vrf = Once::new("vrf");
         let mut originate = Once::new("originate");
         let mut redistribute = Once::new("redistribute");
         let mut aggregates = Vec::new();
@@ -458,6 +462,7 @@ impl Lowerer {
                 "mrt" => mrt.read(self, s, Self::mrt),
                 "bmp-station" => self.bmp_station(s, &mut bmp_stations),
                 "netns" => netns.read(self, s, Self::netns),
+                "vrf" => vrf.read(self, s, Self::vrf),
                 "originate" => originate.read(self, s, Self::originate),
                 "redistribute" => redistribute.read(self, s, Self::redistribute),
                 "aggregate" => self.aggregate(s, &mut aggregates),
@@ -503,6 +508,7 @@ impl Lowerer {
             mrt: mrt.value.unwrap_or_default(),
             bmp_stations,
             netns: netns.value,
+            vrf: vrf.value,
             prefix_lists: named.prefix_lists,
             community_sets: named.community_sets,
             policies: named.policies,
@@ -580,6 +586,39 @@ impl Lowerer {
         crate::netns_path(&a.value)
             .map_err(|e| self.err(a.pos, format!("`netns` {e}")))
             .ok()
+    }
+
+    /// `vrf NAME`. A name of an interface has 15 octets at most, and neither `/` nor white
+    /// space (`dev_valid_name()`, `net/core/dev.c`).
+    fn vrf(&mut self, s: &Statement) -> Option<Vrf> {
+        let a = self.arg(s)?.clone();
+        let strange = |c: char| c == '/' || c == ':' || c.is_whitespace() || c.is_control();
+        if a.value.is_empty() || a.value.len() > 15 || a.value.contains(strange) {
+            self.err(
+                a.pos,
+                format!("`{}` is not the name of an interface", a.value),
+            );
+            return None;
+        }
+        Some(Vrf { name: a.value })
+    }
+
+    /// What a bgpfcd with a `vrf` cannot have: another table than the VRF's, and nftables
+    /// rules, which are for the traffic of every VRF.
+    fn within_vrf(&mut self, all: &[Statement], config: &Config) {
+        if config.vrf.is_none() {
+            return;
+        }
+        let at = |keyword| all.iter().find(|s| s.keyword == keyword).map(|s| s.pos);
+        if config.fib.table != Fib::default().table {
+            let why = "`table` in `fib` cannot be with a `vrf`, whose table is used";
+            self.err(at("fib").unwrap_or(FILE_START), why.to_owned());
+        }
+        if config.flowspec.install {
+            let why = "`flowspec` with `install yes` cannot be with a `vrf`: the kernel's \
+                       rules are for the traffic of all of them";
+            self.err(at("flowspec").unwrap_or(FILE_START), why.to_owned());
+        }
     }
 
     /// `router-id` and `cluster-id`: four octets written as an IPv4

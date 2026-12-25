@@ -187,7 +187,7 @@ pub enum Event {
     },
     /// Such a route was removed: the route, with the next hops removed.
     RouteGone(Route),
-    /// One of bgpfcd's own routes in the main table (those with its
+    /// One of bgpfcd's own routes in the table (those with its
     /// protocol number) was added, put in place of the first route with
     /// its destination and metric (`flags`, as for `Route`), or removed
     /// (`gone`). Nothing resolves through it, but it may have replaced, or
@@ -256,13 +256,33 @@ impl Event {
     }
 }
 
+/// Which of the kernel's tables a copy is of, and whose routes in it are bgpfcd's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Of {
+    /// The table.
+    pub table: u32,
+    /// The protocol number of bgpfcd's routes.
+    pub protocol: u8,
+}
+
+impl Of {
+    /// The main table.
+    #[must_use]
+    pub const fn main(protocol: u8) -> Of {
+        Of {
+            table: RT_TABLE_MAIN,
+            protocol,
+        }
+    }
+}
+
 /// Whether a next hop may resolve through `route`, the filter of the
 /// kernel's table bgpfc keeps a copy of, for routes installed by someone
-/// else than the bgpfcd whose routes carry `protocol`:
+/// else than the bgpfcd that `of` says:
 ///
-/// - in the main table (`RT_TABLE_MAIN`): policy routing and VRFs are
-///   not looked at;
-/// - not ours (`rtm_protocol` other than `protocol`): never through a
+/// - in its table, the main one (`RT_TABLE_MAIN`) or that of its VRF: policy
+///   routing is not looked at;
+/// - not ours (`rtm_protocol` other than that of `of`): never through a
 ///   route bgpfcd installed, so never recursively through a BGP route
 ///   (FRR's default), which also makes a route that would become
 ///   unresolvable once installed impossible (RFC 4271 §9.1.2.1);
@@ -274,22 +294,21 @@ impl Event {
 ///   does in the kernel; local, broadcast, multicast and the other types
 ///   are not.
 #[must_use]
-pub fn relevant(route: &Route, protocol: u8) -> bool {
+pub fn relevant(route: &Route, of: Of) -> bool {
     // NOTE(interop): RFC 4271 §9.1.2.1 1) lets a next hop resolve through
     // any route of the Routing Table that does not itself resolve through
     // the BGP route. As FRR does by default (no `resolve-via-default`),
     // bgpfc resolves neither through a BGP route, its own, nor through a
     // default route, through which every next hop would resolve.
-    route.protocol != protocol && candidate(route)
+    route.protocol != of.protocol && candidate(route, of.table)
 }
 
-/// [`relevant`] but for who installed the route: a route of the main
-/// table, not a default route, `rtm_tos` 0, not cloned, unicast or one
+/// [`relevant`] but for who installed the route: a route of `table`, not a default route, `rtm_tos` 0, not cloned, unicast or one
 /// that drops. Of bgpfcd's own routes, these are the ones that compete
 /// with the routes next hops resolve through for a destination and metric.
 #[must_use]
-pub fn candidate(route: &Route) -> bool {
-    route.table == RT_TABLE_MAIN
+pub fn candidate(route: &Route, table: u32) -> bool {
+    route.table == table
         && route.dst.prefix_len() > 0
         && route.tos == 0
         && route.flags & RTM_F_CLONED == 0
@@ -454,6 +473,40 @@ pub fn decode_link(payload: &[u8]) -> Result<Option<Link>, NetlinkError> {
         }))
 }
 
+/// `IFLA_LINKINFO`, and in it `IFLA_INFO_KIND` and `IFLA_INFO_DATA`; in that of a VRF
+/// `IFLA_VRF_TABLE` (`<linux/if_link.h>`).
+const IFLA_LINKINFO: u16 = 18;
+const IFLA_INFO_KIND: u16 = 1;
+const IFLA_INFO_DATA: u16 = 2;
+const IFLA_VRF_TABLE: u16 = 1;
+
+/// The table of the VRF that the interface of an `RTM_NEWLINK` payload stands for;
+/// `None` if it stands for none.
+///
+/// # Errors
+/// [`NetlinkError`] on malformed bytes.
+pub fn decode_vrf_table(payload: &[u8]) -> Result<Option<u32>, NetlinkError> {
+    let rest = payload
+        .get(IFINFOMSG_LEN..)
+        .ok_or(NetlinkError::ShortLink)?;
+    let find = |octets: &[u8], wanted: u16| -> Result<Option<Vec<u8>>, NetlinkError> {
+        let all = netlink::parse_attrs(octets)?;
+        // `NLA_F_NESTED` may be set.
+        let found = all.iter().find(|a| a.ty & 0x3fff == wanted);
+        Ok(found.map(|a| a.value.to_vec()))
+    };
+    let Some(info) = find(rest, IFLA_LINKINFO)? else {
+        return Ok(None);
+    };
+    if find(&info, IFLA_INFO_KIND)?.is_none_or(|k| k.strip_suffix(&[0]).unwrap_or(&k) != b"vrf") {
+        return Ok(None);
+    }
+    let Some(data) = find(&info, IFLA_INFO_DATA)? else {
+        return Ok(None);
+    };
+    Ok(find(&data, IFLA_VRF_TABLE)?.and_then(|v| route::parse_u32(&v)))
+}
+
 /// The interface and address of an `RTM_NEWADDR` or `RTM_DELADDR` payload.
 /// `None` for one of another family, or that names no address.
 ///
@@ -494,20 +547,20 @@ fn ip(family: u8, value: &[u8]) -> Option<IpAddr> {
 }
 
 /// What a notification says, if anything a reader of the routes bgpfcd
-/// may resolve through needs: routes [`relevant`] keeps for `protocol`,
+/// may resolve through needs: routes [`relevant`] keeps for `of`,
 /// with the notification's flags; bgpfcd's own routes that compete with
 /// them ([`candidate`]), by destination and metric; interfaces; and
 /// addresses. `None` for anything else.
 ///
 /// # Errors
 /// [`NetlinkError`] on a malformed message.
-pub fn event(message: &Message<'_>, protocol: u8) -> Result<Option<Event>, NetlinkError> {
+pub fn event(message: &Message<'_>, of: Of) -> Result<Option<Event>, NetlinkError> {
     let route = |gone: bool| -> Result<Option<Event>, NetlinkError> {
-        let Some(r) = decode_route(message.payload)?.filter(candidate) else {
+        let Some(r) = decode_route(message.payload)?.filter(|r| candidate(r, of.table)) else {
             return Ok(None);
         };
         let flags = message.header.flags;
-        Ok(Some(match (r.protocol == protocol, gone) {
+        Ok(Some(match (r.protocol == of.protocol, gone) {
             (true, gone) => Event::Own {
                 dst: r.dst,
                 metric: r.metric,
@@ -585,7 +638,7 @@ mod tests {
 
     /// The event of a captured message, for bgpfcd with protocol 186.
     fn event_of(s: &str) -> Option<Event> {
-        event(&message(&hex(s)), route::RTPROT_BGP).unwrap()
+        event(&message(&hex(s)), Of::main(route::RTPROT_BGP)).unwrap()
     }
 
     // Captured with `capture.py` (rtnetlink notifications in a network
@@ -757,7 +810,7 @@ mod tests {
         );
         // Under another protocol number, the same route counts.
         let m = hex(OURS);
-        let Some(Event::Route { route: r, .. }) = event(&message(&m), 4).unwrap() else {
+        let Some(Event::Route { route: r, .. }) = event(&message(&m), Of::main(4)).unwrap() else {
             panic!("another daemon's route");
         };
         assert_eq!(r.protocol, 186);
@@ -786,7 +839,7 @@ mod tests {
         let mut ours = hex(OURS);
         ours[4..6].copy_from_slice(&RTM_DELROUTE.to_ne_bytes());
         assert_eq!(
-            event(&message(&ours), 186).unwrap(),
+            event(&message(&ours), Of::main(186)).unwrap(),
             Some(Event::Own {
                 dst: p("198.51.100.0/24"),
                 metric: 20,
@@ -797,7 +850,7 @@ mod tests {
         // Of another table, nothing.
         let mut local = hex(LOCAL_BROADCAST);
         local[4..6].copy_from_slice(&RTM_DELROUTE.to_ne_bytes());
-        assert_eq!(event(&message(&local), 186).unwrap(), None);
+        assert_eq!(event(&message(&local), Of::main(186)).unwrap(), None);
     }
 
     #[test]
@@ -812,17 +865,17 @@ mod tests {
             up,
         };
         assert_eq!(
-            event(&message(&down), 186).unwrap(),
+            event(&message(&down), Of::main(186)).unwrap(),
             Some(Event::Link(link(false)))
         );
         assert_eq!(
-            event(&message(&up_bytes), 186).unwrap(),
+            event(&message(&up_bytes), Of::main(186)).unwrap(),
             Some(Event::Link(link(true)))
         );
         let mut gone = down.clone();
         gone[4..6].copy_from_slice(&RTM_DELLINK.to_ne_bytes());
         assert_eq!(
-            event(&message(&gone), 186).unwrap(),
+            event(&message(&gone), Of::main(186)).unwrap(),
             Some(Event::LinkGone(2))
         );
         let v4 = Address {
@@ -833,7 +886,7 @@ mod tests {
         let mut new = hex(DELADDR);
         new[4..6].copy_from_slice(&RTM_NEWADDR.to_ne_bytes());
         assert_eq!(
-            event(&message(&new), 186).unwrap(),
+            event(&message(&new), Of::main(186)).unwrap(),
             Some(Event::Address(v4))
         );
     }
@@ -940,7 +993,7 @@ mod tests {
                 onlink: false,
             }
         );
-        assert!(relevant(&r, 186));
+        assert!(relevant(&r, Of::main(186)));
         // An IPv4 route through an IPv6 gateway (RFC 8950 §3): RTA_VIA.
         let mut via = u16::from(AF_INET6).to_ne_bytes().to_vec();
         via.extend_from_slice(&ll6.octets());
@@ -1138,7 +1191,7 @@ mod tests {
         );
         let r = decode_route(&m[netlink::HEADER_LEN..]).unwrap().unwrap();
         assert_eq!(r.dst, p("0.0.0.0/0"));
-        assert!(!relevant(&r, 186));
+        assert!(!relevant(&r, Of::main(186)));
         // A missing RTA_DST with a length is no prefix.
         let m = rtmsg(AF_INET, 8, 0, RTN_UNICAST, 0, &[(RTA_OIF, &oif)]);
         assert_eq!(decode_route(&m[netlink::HEADER_LEN..]).unwrap(), None);
@@ -1153,7 +1206,7 @@ mod tests {
         );
         let r = decode_route(&m[netlink::HEADER_LEN..]).unwrap().unwrap();
         assert_eq!(r.tos, 0x10);
-        assert!(!relevant(&r, 186));
+        assert!(!relevant(&r, Of::main(186)));
         let m = rtmsg(
             AF_INET,
             8,
@@ -1164,7 +1217,7 @@ mod tests {
         );
         assert!(!relevant(
             &decode_route(&m[netlink::HEADER_LEN..]).unwrap().unwrap(),
-            186
+            Of::main(186)
         ));
         let m = rtmsg(
             AF_INET,
@@ -1176,7 +1229,7 @@ mod tests {
         );
         assert!(relevant(
             &decode_route(&m[netlink::HEADER_LEN..]).unwrap().unwrap(),
-            186
+            Of::main(186)
         ));
         // Another family: not a route of ours to read.
         let m = rtmsg(7, 8, 0, RTN_UNICAST, 0, &[]);
@@ -1187,7 +1240,7 @@ mod tests {
             let m = rtmsg(AF_INET, 8, 0, kind, 0, &[(RTA_DST, &dst)]);
             let r = decode_route(&m[netlink::HEADER_LEN..]).unwrap().unwrap();
             assert_eq!(r.via, Via::Unreachable);
-            assert_eq!(relevant(&r, 186), kept, "type {kind}");
+            assert_eq!(relevant(&r, Of::main(186)), kept, "type {kind}");
         }
     }
 
@@ -1242,7 +1295,7 @@ mod tests {
                 m[..4].copy_from_slice(&n.to_ne_bytes());
                 if let Ok(messages) = netlink::parse(&m) {
                     for msg in messages {
-                        let _ = event(&msg, 186);
+                        let _ = event(&msg, Of::main(186));
                     }
                 }
             }

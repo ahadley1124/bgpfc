@@ -27,10 +27,12 @@ fn with_coordinator(
     let mut c = Coordinator {
         opts: &opts,
         joined: crate::Joined(None),
+        place: crate::Place(None),
         drains: crate::drain::Drains::new(&config),
         auths: crate::auth::Auths::new(),
         watched: crate::bfd::load(&config).unwrap(),
-        bfd: crate::bfd::Bfd::start(crate::bfd::AllSettings::new(), Arc::clone(&table)).unwrap(),
+        bfd: crate::bfd::Bfd::start(crate::bfd::AllSettings::new(), None, Arc::clone(&table))
+            .unwrap(),
         door: coordinator::Door {
             peers: Arc::clone(&table),
             ranges: Arc::default(),

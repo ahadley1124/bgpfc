@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Afi;
 
-use crate::kernel::{self, Event, NextHop, Route, Via};
+use crate::kernel::{self, Event, NextHop, Of, Route, Via};
 use crate::netlink::{NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
 use crate::route::RTN_UNICAST;
 
@@ -102,10 +102,10 @@ struct Slot {
 /// The kernel's routes, of its main table, that a next hop may resolve
 /// through ([`kernel::relevant`]), at each destination and metric as the
 /// kernel holds them.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mirror {
-    /// The protocol number of bgpfcd's own routes.
-    protocol: u8,
+    /// Which table it is of, and which routes there are bgpfcd's own.
+    of: Of,
     keys: BTreeMap<Key, Slot>,
     /// The key of the route of bgpfcd's that the dump being read listed
     /// last: the routes at a key come together in a dump.
@@ -113,25 +113,26 @@ pub struct Mirror {
 }
 
 impl Mirror {
-    /// An empty copy, for the bgpfcd whose routes carry `protocol`.
+    /// An empty copy.
     #[must_use]
-    pub fn new(protocol: u8) -> Mirror {
+    pub fn new(of: Of) -> Mirror {
         Mirror {
-            protocol,
-            ..Mirror::default()
+            of,
+            keys: BTreeMap::new(),
+            own_listed: None,
         }
     }
 
     /// A route a dump lists, in the dump's order, which is the kernel's:
     /// those of others that [`kernel::relevant`] keeps are kept; bgpfcd's
-    /// own in the main table mark their key as one where a change cannot
+    /// own mark their key as one where a change cannot
     /// be placed for sure; the rest are passed over.
     pub fn listed(&mut self, route: &Route) {
-        if !kernel::candidate(route) {
+        if !kernel::candidate(route, self.of.table) {
             return;
         }
         let key = (route.dst, route.metric);
-        if route.protocol == self.protocol {
+        if route.protocol == self.of.protocol {
             if let Some(slot) = self.keys.get_mut(&key) {
                 slot.shared = true;
             }
@@ -414,7 +415,7 @@ mod tests {
     /// is the one the kernel uses.
     #[test]
     fn deleting_one_of_two_routes_keeps_the_other() {
-        let mut copy = Mirror::new(RTPROT_BGP);
+        let mut copy = Mirror::new(Of::main(RTPROT_BGP));
         let first = route(STATIC, "10.255.0.30/32", 0, vec![hop("10.9.0.2", 3)]);
         let second = route(STATIC, "10.255.0.30/32", 0, vec![hop("10.9.0.3", 3)]);
         let at = key("10.255.0.30/32", 0);
@@ -446,7 +447,7 @@ mod tests {
     /// and announces the removal of each alone: the others stay.
     #[test]
     fn an_ipv6_next_hop_goes_alone() {
-        let mut copy = Mirror::new(RTPROT_BGP);
+        let mut copy = Mirror::new(Of::main(RTPROT_BGP));
         let both = route(
             STATIC,
             "2001:db8:5::/48",
@@ -476,7 +477,7 @@ mod tests {
     /// the other is gone from the copy, and nothing of bgpfcd's is in it.
     #[test]
     fn our_route_in_place_of_anothers_takes_it_out() {
-        let mut copy = Mirror::new(RTPROT_BGP);
+        let mut copy = Mirror::new(Of::main(RTPROT_BGP));
         let at = key("192.0.2.40/30", 20);
         let igp = route(STATIC, "192.0.2.40/30", 20, vec![hop("10.1.0.2", 2)]);
         copy.apply(&added(&igp, ADD)).unwrap();
@@ -533,7 +534,7 @@ mod tests {
         let igp = route(STATIC, "192.0.2.40/30", 20, vec![hop("10.1.0.2", 2)]);
         let ours = route(RTPROT_BGP, "192.0.2.40/30", 20, vec![hop("10.1.0.3", 2)]);
         for order in [[&igp, &ours], [&ours, &igp]] {
-            let mut copy = Mirror::new(RTPROT_BGP);
+            let mut copy = Mirror::new(Of::main(RTPROT_BGP));
             for r in order {
                 copy.listed(r);
             }
@@ -545,7 +546,7 @@ mod tests {
             assert!(copy.apply(&added(&igp, NLM_F_REPLACE)).is_err());
         }
         // Ours alone, and the routes of another table, are not kept.
-        let mut copy = Mirror::new(RTPROT_BGP);
+        let mut copy = Mirror::new(Of::main(RTPROT_BGP));
         copy.listed(&ours);
         let mut local = igp.clone();
         local.table = 255;
@@ -558,7 +559,7 @@ mod tests {
     /// over, and a key with only such routes forwards nothing.
     #[test]
     fn the_first_route_that_decides_is_used() {
-        let mut copy = Mirror::new(RTPROT_BGP);
+        let mut copy = Mirror::new(Of::main(RTPROT_BGP));
         let at = key("198.18.0.0/24", 0);
         let mut dead = route(STATIC, "198.18.0.0/24", 0, vec![hop("10.1.0.2", 2)]);
         dead.next_hops[0].flags = 1; // RTNH_F_DEAD
