@@ -49,6 +49,7 @@ use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use crate::auth::AuthReport;
 use crate::bfd::BfdReport;
 use crate::bmp::Bmp;
+use crate::convergence::{Awaited, Report as Convergence, Stage};
 use crate::coordinator::PeerTable;
 use crate::drain::{Action, Drain, Order};
 use crate::malformed::MalformedReport;
@@ -82,6 +83,10 @@ pub(crate) enum CoordMsg {
     /// A connection from an address no peer thread is for, in the range of
     /// a `dynamic-neighbors`.
     Incoming(TcpStream, IpAddr),
+    /// BGP has converged since the start.
+    Converged(crate::convergence::Report),
+    /// The program run before a stop has ended.
+    HookEnded,
     /// Report the `rpki` block and its RTR client.
     Rpki(SyncSender<RpkiReport>),
 }
@@ -134,6 +139,8 @@ pub(crate) enum Command {
     /// kernel's routing table (RFC 4271 §9.1.2).
     ShowNextHops,
     ShowStatus,
+    /// Whether BGP has converged since the start.
+    ShowConvergence,
     ShowRpki,
     /// The latest routes whose RFC 6811 state changed (issue #59).
     ShowRpkiTransitions,
@@ -224,6 +231,7 @@ impl Command {
             ["show", "fib"] => Ok(Command::ShowFib),
             ["show", "nexthops"] => Ok(Command::ShowNextHops),
             ["show", "status"] => Ok(Command::ShowStatus),
+            ["show", "convergence"] => Ok(Command::ShowConvergence),
             ["show", "rpki"] => Ok(Command::ShowRpki),
             ["show", "rpki", "transitions"] => Ok(Command::ShowRpkiTransitions),
             ["show", "rpki", "validate", p, a] => Ok(Command::ValidateRpki {
@@ -282,6 +290,7 @@ impl Command {
         let not_found = || (404, format!("no such resource {}", r.path));
         match (method, segments.as_slice()) {
             ("GET", ["v1", "status"]) => Ok(Command::ShowStatus),
+            ("GET", ["v1", "convergence"]) => Ok(Command::ShowConvergence),
             ("GET", ["v1", "neighbors"]) => Ok(Command::ShowNeighbors),
             ("GET", ["v1", "neighbors", a]) => parse_addr(a)
                 .map(Command::ShowNeighbor)
@@ -516,6 +525,7 @@ fn reply(ctx: &Ctx, cmd: &Command) -> Result<Reply, String> {
         Command::ShowFib => unreachable!("show fib is a listing"),
         Command::ShowNextHops => Ok(render_next_hops(&rib_next_hops(ctx)?)),
         Command::ShowStatus => status(ctx),
+        Command::ShowConvergence => rib_convergence(ctx).map(|r| render_convergence(&r)),
         Command::ShowRpki => Ok(render_rpki(&rpki_report(ctx)?, Instant::now())),
         Command::ShowRpkiTransitions => {
             Ok(render_transitions(&rib_transitions(ctx)?, Instant::now()))
@@ -585,6 +595,8 @@ struct StatusReport {
     fib_mode: Option<Mode>,
     /// `None` if the RIB thread did not answer in time.
     restart: Option<RestartReport>,
+    /// So here.
+    convergence: Option<Convergence>,
     /// `None` if the coordinator did not answer in time, as while it
     /// applies a reload that stops a slow Routinator.
     rpki: Option<RpkiReport>,
@@ -610,6 +622,7 @@ fn status(ctx: &Ctx) -> Result<Reply, String> {
             established,
             fib_mode,
             restart: rib_restart(ctx).ok(),
+            convergence: rib_convergence(ctx).ok(),
             // Over CoordMsg::Rpki, as `show rpki` asks: the control threads
             // read no shared state (AGENTS.md §3).
             rpki: rpki_report(ctx).ok(),
@@ -764,6 +777,12 @@ fn render_status(s: &StatusReport, now: Instant) -> Reply {
         .field_num("established", num(s.established))
         .field_opt("fib_mode", s.fib_mode);
     write_deferred(&mut j, s.restart.as_ref());
+    j.key("convergence");
+    if let Some(c) = &s.convergence {
+        write_convergence(&mut j, c);
+    } else {
+        j.null();
+    }
     j.key("rpki");
     if let Some(r) = &s.rpki {
         j.begin_object()
@@ -804,6 +823,7 @@ fn render_status(s: &StatusReport, now: Instant) -> Reply {
         ),
     ];
     lines.extend(deferred_lines(s.restart.as_ref()));
+    lines.extend(s.convergence.as_ref().map(convergence_line));
     lines.extend(
         alarms
             .into_iter()
@@ -1533,6 +1553,77 @@ fn num(n: usize) -> u64 {
 
 /// Graceful Restart as the RIB has it: the deferred families and the
 /// peers with stale routes.
+fn rib_convergence(ctx: &Ctx) -> Result<Convergence, String> {
+    let (tx, rx) = sync_channel(1);
+    ctx.rib
+        .send(RibMsg::Query(RibQuery::Convergence, tx))
+        .map_err(|_| "rib thread gone".to_owned())?;
+    match rx.recv_timeout(QUERY_TIMEOUT) {
+        Ok(RibReply::Convergence(Some(r))) => Ok(r),
+        Ok(_) => Err("bgpfcd is starting".to_owned()),
+        Err(_) => Err("rib did not answer".to_owned()),
+    }
+}
+
+/// The first line of `show convergence`, and the one of `show status`.
+fn convergence_line(c: &Convergence) -> String {
+    match c.stage {
+        Stage::Learning => format!(
+            "converging for {}s, for {}s more at the most",
+            c.running.as_secs(),
+            c.left.as_secs()
+        ),
+        Stage::Installing => format!("installing routes after {}s", c.running.as_secs()),
+        Stage::Converged(took) => format!("converged after {}s", took.as_secs()),
+    }
+}
+
+fn render_convergence(c: &Convergence) -> Reply {
+    let late = match c.stage {
+        Stage::Learning => "",
+        Stage::Installing | Stage::Converged(_) => " in vain",
+    };
+    let mut lines = vec![convergence_line(c)];
+    lines.extend(c.waiting.iter().map(|(addr, what)| {
+        let what = match what {
+            Awaited::Session => "its session",
+            Awaited::Routes => "the rest of its routes",
+        };
+        format!("  waited{late} for {what}: {addr}")
+    }));
+    let mut j = Json::new();
+    write_convergence(&mut j, c);
+    Reply {
+        lines,
+        json: j.finish(),
+    }
+}
+
+fn write_convergence(j: &mut Json, c: &Convergence) {
+    let (stage, took) = match c.stage {
+        Stage::Learning => ("learning", None),
+        Stage::Installing => ("installing", None),
+        Stage::Converged(took) => ("converged", Some(took.as_secs())),
+    };
+    j.begin_object()
+        .field_str("stage", stage)
+        .field_opt_num("after_seconds", took)
+        .field_num("running_seconds", c.running.as_secs())
+        .key("waiting_for")
+        .begin_array();
+    for (addr, what) in &c.waiting {
+        let what = match what {
+            Awaited::Session => "session",
+            Awaited::Routes => "routes",
+        };
+        j.begin_object()
+            .field_display("neighbor", addr)
+            .field_str("what", what)
+            .end_object();
+    }
+    j.end_array().end_object();
+}
+
 fn rib_restart(ctx: &Ctx) -> Result<RestartReport, String> {
     let (tx, rx) = sync_channel(1);
     ctx.rib
@@ -5491,6 +5582,14 @@ mod tests {
             Ok(Command::ShowStatus)
         );
         assert_eq!(
+            Command::from_http(&get("/v1/convergence")),
+            Ok(Command::ShowConvergence)
+        );
+        assert_eq!(
+            Command::parse(&words("show convergence")),
+            Ok(Command::ShowConvergence)
+        );
+        assert_eq!(
             Command::from_http(&post("/v1/fib/mode/dry-run")),
             Ok(Command::FibMode(Mode::DryRun))
         );
@@ -6409,8 +6508,53 @@ mod tests {
             established: 1,
             fib_mode: Some(Mode::DryRun),
             restart: Some(RestartReport::default()),
+            convergence: None,
             rpki,
         }
+    }
+
+    #[test]
+    fn convergence_is_shown() {
+        let at = Duration::from_secs;
+        let mut c = Convergence {
+            stage: Stage::Learning,
+            running: at(20),
+            left: at(160),
+            waiting: vec![
+                ("192.0.2.1".parse().unwrap(), Awaited::Session),
+                ("192.0.2.2".parse().unwrap(), Awaited::Routes),
+            ],
+        };
+        assert_eq!(
+            render_convergence(&c).lines,
+            [
+                "converging for 20s, for 160s more at the most",
+                "  waited for its session: 192.0.2.1",
+                "  waited for the rest of its routes: 192.0.2.2",
+            ]
+        );
+        c.stage = Stage::Converged(at(180));
+        c.waiting.pop();
+        let r = render_convergence(&c);
+        assert_eq!(
+            r.lines,
+            [
+                "converged after 180s",
+                "  waited in vain for its session: 192.0.2.1",
+            ]
+        );
+        assert_eq!(
+            r.json,
+            concat!(
+                r#"{"stage":"converged","after_seconds":180,"running_seconds":20,"#,
+                r#""waiting_for":[{"neighbor":"192.0.2.1","what":"session"}]}"#
+            )
+        );
+        let mut s = status_report(None);
+        s.convergence = Some(c);
+        let r = render_status(&s, Instant::now());
+        assert!(r.lines.contains(&"converged after 180s".to_owned()));
+        assert!(r.json.contains(r#""convergence":{"stage":"converged""#));
     }
 
     /// Issue #73: data that is not refreshed is an alarm from half way
@@ -6510,7 +6654,7 @@ mod tests {
                 concat!(
                     r#""local_as":65000,"router_id":"192.0.2.1","neighbors":2,"#,
                     r#""established":1,"fib_mode":"dry-run","#,
-                    r#""graceful_restart":{"deferred":[]},"#,
+                    r#""graceful_restart":{"deferred":[]},"convergence":null,"#,
                     r#""rpki":{"mode":"sidecar","validation":"active"},"#,
                     r#""alarms":["rpki-sidecar-failed"]}"#
                 )
@@ -6710,7 +6854,7 @@ mod tests {
         );
         assert!(
             r.json
-                .ends_with(r#""fib_mode":null,"graceful_restart":null,"rpki":null,"alarms":null}"#),
+                .ends_with(r#""fib_mode":null,"graceful_restart":null,"convergence":null,"rpki":null,"alarms":null}"#),
             "{}",
             r.json
         );

@@ -5,7 +5,7 @@
 //! runs as, with no capabilities (issue #70; m14 design §4.2).
 
 use bgpfc_config::Config;
-use bgpfc_config::ast::{FibMode, RpkiMode};
+use bgpfc_config::ast::{Convergence, FibMode, RpkiMode};
 use bgpfc_sys::{Capability, Effective, Identity};
 
 /// What to do instead of running Routinator as root.
@@ -30,6 +30,15 @@ pub(crate) fn sidecar_as_root(
         .then_some("mode sidecar would run Routinator as root")
 }
 
+/// Why the programs of the `convergence` block must not run as `root`
+/// without `user`, or `None` if they may: they are run with no more rights
+/// than bgpfcd itself keeps, and it is to keep none that they could do harm
+/// with.
+fn hook_as_root(root: bool, user: Option<&str>, c: &Convergence) -> Option<&'static str> {
+    let hooks = c.on_converged.is_some() || c.on_stopping.is_some();
+    (root && user.is_none() && hooks).then_some("the convergence block would run programs as root")
+}
+
 /// Verify the process can do what `config` asks, or exit with a message
 /// naming what is missing. Root needs nothing, but must drop to `user` to
 /// run the Routinator sidecar ([`sidecar_as_root`]); a user needs
@@ -37,7 +46,9 @@ pub(crate) fn sidecar_as_root(
 /// install mode.
 pub(crate) fn check(config: &Config, user: Option<&str>) {
     if bgpfc_sys::is_root() {
-        if let Some(refused) = sidecar_as_root(true, user, config.rpki.mode) {
+        if let Some(refused) = sidecar_as_root(true, user, config.rpki.mode)
+            .or_else(|| hook_as_root(true, user, &config.convergence))
+        {
             bgpfc_log::error!(refused, hint = SIDECAR_AS_ROOT_HINT);
             std::process::exit(1);
         }
@@ -108,6 +119,22 @@ pub(crate) fn drop(user: &str, group: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_hook_runs_as_root() {
+        let with = Convergence {
+            on_stopping: Some("/x".into()),
+            ..Convergence::default()
+        };
+        assert!(hook_as_root(true, None, &with).is_some());
+        for (root, user, c) in [
+            (true, Some("bgpfc"), &with),
+            (false, None, &with),
+            (true, None, &Convergence::default()),
+        ] {
+            assert_eq!(hook_as_root(root, user, c), None);
+        }
+    }
 
     /// m14 design §4.2: Routinator runs as root only if bgpfcd is root
     /// and nothing drops that first; that, and only that, is refused.

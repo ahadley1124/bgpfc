@@ -154,6 +154,8 @@ pub struct Config {
     pub control: Control,
     /// `rpki { ... }`; [`Rpki::implicit`] when there is none.
     pub rpki: Rpki,
+    /// `convergence { ... }`: what is done around the start and the stop.
+    pub convergence: Convergence,
     /// `mrt { ... }`; nothing is written without one.
     pub mrt: Mrt,
     /// `bmp-station NAME { ... }` blocks, in file order.
@@ -314,6 +316,38 @@ impl std::fmt::Display for FibMode {
             FibMode::DryRun => "dry-run",
             FibMode::Install => "install",
         })
+    }
+}
+
+/// The `convergence` block: when a start is over, and what is done then and
+/// before a stop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Convergence {
+    /// `startup-wait`: how long neighbors are waited for, in seconds.
+    pub startup_wait: u32,
+    /// `on-converged`: a program to run once BGP has converged.
+    pub on_converged: Option<PathBuf>,
+    /// `ready converged`: systemd is told that bgpfcd is ready only then.
+    pub ready_when_converged: bool,
+    /// `on-stopping`: a program to run before anything is taken down.
+    pub on_stopping: Option<PathBuf>,
+    /// `stop-wait`: how long the IGP is given after it, in seconds.
+    pub stop_wait: u32,
+    /// `drain`: how long the external sessions are drained before they close
+    /// (RFC 8326), in seconds.
+    pub drain: u32,
+}
+
+impl Default for Convergence {
+    fn default() -> Convergence {
+        Convergence {
+            startup_wait: 180,
+            on_converged: None,
+            ready_when_converged: false,
+            on_stopping: None,
+            stop_wait: 10,
+            drain: 0,
+        }
     }
 }
 

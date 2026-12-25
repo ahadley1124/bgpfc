@@ -606,7 +606,7 @@ fn control_plane_commands() {
     assert!(ok && out.starts_with("mode dry-run"), "{out}");
     let (out, ok) = ctl(&["show", "status"]);
     assert!(
-        ok && out.contains("established 1") && out.ends_with("\nrpki disabled, validation off\n"),
+        ok && out.contains("established 1") && out.contains("\nrpki disabled, validation off\n"),
         "{out}"
     );
     let (out, ok) = ctl(&["bogus"]);

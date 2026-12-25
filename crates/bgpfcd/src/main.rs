@@ -20,11 +20,13 @@ mod auth;
 mod bfd;
 mod bmp;
 mod control;
+mod convergence;
 mod coordinator;
 mod drain;
 mod dynamic;
 mod fib;
 mod kernel;
+mod lifecycle;
 mod malformed;
 mod messages;
 mod mrt;
@@ -56,6 +58,7 @@ use bgpfc_wire::prefix::Prefix;
 use crate::control::CoordMsg;
 use crate::coordinator::PeerTable;
 use crate::drain::{Drain, Drains};
+use crate::lifecycle::{Stage, Stopping, Systemd};
 use crate::messages::{FibMsg, PeerInput, RibMsg};
 use crate::restart::RestartState;
 
@@ -126,6 +129,8 @@ fn main() {
     // stay outside the namespace (docs/config.md, "Network namespace"):
     // the profiling reporter, the name lookups of the `rpki` caches, and
     // everything `run` does.
+    // The one socket that belongs outside: systemd is there.
+    let systemd = Systemd::from_env();
     if let Some(path) = &config.netns {
         netns::join(path);
     }
@@ -153,7 +158,7 @@ fn main() {
         bgpfc_log::error!("cannot start", error = e);
         std::process::exit(1);
     }
-    run(&opts, config, engine);
+    run(&opts, config, engine, systemd);
 }
 
 /// What `--check` warns of with `mode sidecar` when the owner check of
@@ -236,9 +241,14 @@ fn log_warnings(config: &bgpfc_config::Config) {
 
 /// Bring everything up in the order privileges require, then run the
 /// coordinator loop.
-fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::Engine) {
+fn run(
+    opts: &args::Args,
+    config: bgpfc_config::Config,
+    engine: bgpfc_policy::Engine,
+    systemd: Systemd,
+) {
     // Signals first, so every thread inherits the handlers (AGENTS.md §3).
-    // Only the sidecar reaps its own child; nothing else in bgpfcd may reap
+    // The sidecar and the hooks reap their own children; nothing else may reap
     // or ignore SIGCHLD, or the sidecar loses its child (bgpfc-sidecar,
     // `Sidecar`, "Threads"): no `waitpid(-1)`, no reaper thread, no
     // `SIG_IGN` for SIGCHLD (m14 design §4.4). The self-pipe is
@@ -325,11 +335,7 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
         Arc::clone(&restart),
         bmp::Feed::new(config.local_as, config.router_id),
     );
-    // Before any peer: what each is sent first has them already.
-    let own = wiring::origination(&config);
-    if own != bgpfc_rib::Origination::default() {
-        let _ = rib_tx.send(RibMsg::SetOrigination(own));
-    }
+    before_peers(&config, &rib_tx, &coord_tx);
     bmp.configure(&config.bmp_stations);
     kernel::spawn(kernel, rib_tx.clone());
     // After the privilege drop, so that Routinator, with `mode sidecar`,
@@ -351,7 +357,8 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
     for peer in peers {
         peer.watched_by(&bfd).logged_to(mrt.log()).start();
     }
-    forward_signals(signals, coord_tx);
+    forward_signals(signals, coord_tx.clone());
+    systemd.started(&config.convergence);
 
     let mut coord = Coordinator {
         opts,
@@ -371,6 +378,9 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
         fib_tx,
         rpki,
         restart,
+        systemd,
+        inbox: coord_tx,
+        stopping: None,
     };
     coord.run(&coord_rx);
 }
@@ -380,6 +390,27 @@ fn drop_root(opts: &args::Args, fib: &SyncSender<FibMsg>) {
     if let Some(user) = &opts.user {
         fib::keep_net_admin_over(fib, || privileges::drop(user, opts.group.as_deref()));
     }
+}
+
+/// What the RIB thread is told before any peer starts: our own routes, so
+/// that what each is sent first has them, and to say when the neighbors
+/// there are now have sent theirs.
+fn before_peers(
+    config: &bgpfc_config::Config,
+    rib: &SyncSender<RibMsg>,
+    coordinator: &SyncSender<CoordMsg>,
+) {
+    let own = wiring::origination(config);
+    if own != bgpfc_rib::Origination::default() {
+        let _ = rib.send(RibMsg::SetOrigination(own));
+    }
+    let state = convergence::Convergence::new(
+        convergence::awaited(config),
+        Duration::from_secs(u64::from(config.convergence.startup_wait)),
+        Instant::now(),
+    );
+    let tracker = convergence::Tracker::new(state, coordinator.clone());
+    let _ = rib.send(RibMsg::Converge(Box::new(tracker)));
 }
 
 /// What a file the configuration names was read for, or the end of bgpfcd.
@@ -652,6 +683,12 @@ struct Coordinator<'a> {
     rpki: rpki::Rpki,
     /// What the OPENs of new sessions say of a restart.
     restart: Arc<RestartState>,
+    /// The service manager, if it wants to know.
+    systemd: Systemd,
+    /// Where a hook says that it has ended.
+    inbox: SyncSender<CoordMsg>,
+    /// The stop that is on its way.
+    stopping: Option<Stopping>,
 }
 
 impl Coordinator<'_> {
@@ -660,6 +697,9 @@ impl Coordinator<'_> {
         loop {
             self.follow_drains(Instant::now());
             self.retire(Instant::now());
+            if self.follow_stop(false, Instant::now()) {
+                return;
+            }
             match inbox.recv_timeout(self.idle_for(Instant::now())) {
                 Ok(msg) => match msg {
                     CoordMsg::GracefulShutdown(order, reply) => {
@@ -678,8 +718,15 @@ impl Coordinator<'_> {
                     },
                     CoordMsg::Signal(sig) => {
                         bgpfc_log::info!("shutting down", signal = format!("{sig:?}"));
-                        self.shutdown();
-                        return;
+                        if self.stop(Instant::now()) {
+                            return;
+                        }
+                    }
+                    CoordMsg::Converged(report) => self.converged(&report),
+                    CoordMsg::HookEnded => {
+                        if self.follow_stop(true, Instant::now()) {
+                            return;
+                        }
                     }
                     CoordMsg::Incoming(stream, from) => {
                         self.welcome(stream, from, Instant::now());
@@ -719,9 +766,95 @@ impl Coordinator<'_> {
         } else {
             Duration::from_secs(3600)
         };
-        self.drains
-            .next_deadline()
+        (self.drains.next_deadline().into_iter())
+            .chain(self.stopping.map(|s| s.until()))
+            .min()
             .map_or(idle, |at| at.saturating_duration_since(now).min(idle))
+    }
+
+    /// BGP has converged: tell systemd and the IGP.
+    fn converged(&self, report: &convergence::Report) {
+        let convergence::Stage::Converged(took) = report.stage else {
+            return;
+        };
+        let late: Vec<String> = report.waiting.iter().map(|w| w.0.to_string()).collect();
+        bgpfc_log::info!(
+            "bgp converged",
+            seconds = took.as_secs(),
+            waited_in_vain_for = if late.is_empty() {
+                "-".to_owned()
+            } else {
+                late.join(",")
+            }
+        );
+        if self.stopping.is_some() {
+            return;
+        }
+        self.systemd.notify(&format!(
+            "READY=1\nSTATUS=BGP converged in {}s",
+            took.as_secs()
+        ));
+        if let Some(program) = &self.config.convergence.on_converged {
+            lifecycle::run_hook(program, "converged", took.as_secs(), None);
+        }
+    }
+
+    /// Told to stop: begin with what `convergence` has done first, or, told
+    /// again, with the end. Whether that was the end.
+    fn stop(&mut self, now: Instant) -> bool {
+        let c = &self.config.convergence;
+        let stopping = Stopping::begin(c, now);
+        if self.stopping.is_some() || stopping.stage() == Stage::End {
+            self.systemd.notify("STOPPING=1\nSTATUS=Stopping");
+            self.shutdown();
+            return true;
+        }
+        stopping.announce(&self.systemd);
+        if let (Stage::Hook, Some(program)) = (stopping.stage(), &c.on_stopping) {
+            lifecycle::run_hook(program, "stopping", 0, Some(self.inbox.clone()));
+        }
+        self.stopping = Some(stopping);
+        if stopping.stage() == Stage::Drain {
+            self.drain_all(now);
+        }
+        false
+    }
+
+    /// Go on with a stop, `ended` saying that its program has. Whether it is
+    /// over.
+    fn follow_stop(&mut self, ended: bool, now: Instant) -> bool {
+        let Some(stopping) = &mut self.stopping else {
+            return false;
+        };
+        match stopping.follow(ended, now) {
+            (Stage::Drain, true) => self.drain_all(now),
+            (Stage::End, _) => {
+                self.shutdown();
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// RFC 8326 §4.2, for every external session. They close when bgpfcd
+    /// ends, not before.
+    fn drain_all(&mut self, now: Instant) {
+        let order = drain::Order {
+            neighbor: None,
+            action: drain::Action::Begin {
+                wait: Duration::from_secs(u64::from(self.config.convergence.drain) + 60),
+                message: None,
+            },
+        };
+        match self.drains.order(&order, &self.config, now) {
+            Ok(done) => {
+                bgpfc_log::info!("draining", summary = done);
+                let _ = self.rib_tx.send(RibMsg::SetDraining(self.drains.peers()));
+                self.follow_drains(now);
+            }
+            Err(e) => bgpfc_log::info!("nothing to drain", reason = e),
+        }
     }
 
     /// Close the drained sessions whose time has come, and tell the peer
@@ -836,6 +969,7 @@ impl Coordinator<'_> {
                 // in rather than the file's last value, which no reload
                 // applied.
                 GlobalChange::Rpki | GlobalChange::RpkiKeepalive | GlobalChange::Netns => {}
+                GlobalChange::Convergence => notes.push("convergence changed".to_owned()),
                 GlobalChange::Mrt | GlobalChange::Bmp => notes.push(self.observers(*g, &new)),
                 // Sent to the RIB thread below, after the policies.
                 GlobalChange::RpkiEnforcement => {
@@ -908,6 +1042,8 @@ impl Coordinator<'_> {
         for p in started {
             p.start();
         }
+        let awaited = convergence::awaited(&new);
+        let _ = self.rib_tx.send(RibMsg::SetAwaited(awaited));
         self.config = new;
         Ok(summary(&diff, &notes))
     }

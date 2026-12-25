@@ -289,6 +289,8 @@ pub(crate) enum RibQuery {
         /// Which of them.
         which: Which,
     },
+    /// Whether BGP has converged since the start.
+    Convergence,
     /// The peers with routes in the Adj-RIBs-In.
     Sources,
     /// The Adj-RIBs-In of a family, the destinations after `after`: a page.
@@ -382,6 +384,8 @@ pub(crate) enum RibReply {
     NextHops(NextHopsReport),
     /// Answer to [`RibQuery::Restart`].
     Restart(RestartReport),
+    /// Answer to [`RibQuery::Convergence`]; `None` before bgpfcd follows it.
+    Convergence(Option<crate::convergence::Report>),
 }
 
 /// The next hops the RIB's routes use, and the size of its copy of the
@@ -601,6 +605,10 @@ pub(crate) enum RibMsg {
         /// Why, for the monitoring stations (RFC 7854 §4.9).
         why: bgpfc_bmp::Down,
     },
+    /// Follow the start until BGP has converged.
+    Converge(Box<crate::convergence::Tracker>),
+    /// The neighbors there are to wait for, after a reload.
+    SetAwaited(Vec<IpAddr>),
     /// What a monitoring station asks for.
     Bmp(crate::bmp::Request),
     /// A control-plane question.

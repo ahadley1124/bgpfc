@@ -35,6 +35,7 @@ failure, 2 on a usage error.
 | `show routes [ipv4\|ipv6] refused-to NEIGHBOR` | the best routes that export policy keeps from the neighbor, whose session is up, with the validation state each would leave with (RFC 8893 §4) after the one it has here |
 | `show fib` | FIB mode and every desired route, with its gateway (followed by `onlink` for a gateway on the interface's link that no route covers) and the index of its interface (`oif`, `-` when unknown), `installed` when the FIB has it through that gateway and interface or `pending`, and every installed route not desired as `stale`, in prefix order. A route shared among several gateways (`maximum-paths`) has a line for each, which ends in `weight N`, its share relative to the others'; it is `installed` when all are. In JSON it has `hops`, a list of `gateway`, `oif`, `onlink` and `weight`, in place of its own `gateway` and `oif` |
 | `show nexthops` | every next hop the routes use, whether it resolves in the kernel's routing table, the gateway and interface the routes through it are installed with, the kernel route it resolves through, and how many routes use it; then how many routes the copy of the kernel's table holds (see [Next hops](#next-hops)) |
+| `show convergence` | whether BGP has converged since the start, how long it took, and the neighbors waited for (`docs/config.md`, "Convergence") |
 | `show rpki` | the `rpki` mode and enforcement, whether validation is off, waiting for its first data or active, Routinator's state with `mode sidecar`, the cache list with the cache in use, and where the RTR client stands with it (see [RPKI](#rpki)) |
 | `show rpki transitions` | the latest routes whose origin validation state changed, oldest first, each with its time (see [Changes of state](#changes-of-state)) |
 | `show rpki validate PREFIX ASN` | the origin validation state of a route to PREFIX originated by ASN (`64496` or `AS64496`) against the VRPs in use, with every VRP that covers it, marked `matches` where it matches (RFC 6811 §2) |
@@ -93,6 +94,7 @@ connections are served at once (`503`); reads and writes time out after
 | `GET /v1/nexthops` | `show nexthops` |
 | `GET /v1/mrt` | `show mrt` |
 | `GET /v1/bmp` | `show bmp` |
+| `GET /v1/convergence` | `show convergence`: `stage` is `learning`, `installing` or `converged` |
 | `GET /v1/rpki` | `show rpki` |
 | `GET /v1/rpki/transitions` | `show rpki transitions` |
 | `GET /v1/rpki/validate?prefix=P&origin=ASN` | `show rpki validate` (`400` without both) |

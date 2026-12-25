@@ -84,6 +84,8 @@ pub enum GlobalChange {
     Control,
     /// The `mrt` block: the files are changed at once.
     Mrt,
+    /// The `convergence` block; its `startup-wait` counts at a start only.
+    Convergence,
     /// A `bmp-station`: the BMP sessions of those that changed start over,
     /// and no BGP session notices.
     Bmp,
@@ -147,6 +149,10 @@ impl ConfigDiff {
             (own_differs(old, new), GlobalChange::Own),
             (old.log_level != new.log_level, GlobalChange::Log),
             (old.control != new.control, GlobalChange::Control),
+            (
+                old.convergence != new.convergence,
+                GlobalChange::Convergence,
+            ),
             (old.mrt != new.mrt, GlobalChange::Mrt),
             (old.bmp_stations != new.bmp_stations, GlobalChange::Bmp),
             (dynamic_differs(old, new), GlobalChange::Dynamic),
@@ -491,6 +497,16 @@ mod tests {
         assert_eq!(d.reset, Vec::<IpAddr>::new());
         let d = ConfigDiff::between(&with("updates /x;"), &with("updates /x rotate 900;"));
         assert_eq!(d.global, vec![]);
+    }
+
+    #[test]
+    fn the_hooks_change_without_a_reset() {
+        let with = |b: &str| cfg(&format!("{BASE} convergence {{ {b} }}"));
+        let d = ConfigDiff::between(&cfg(BASE), &with("on-stopping /x;"));
+        assert_eq!(d.global, vec![GlobalChange::Convergence]);
+        assert_eq!(d.reset, Vec::<IpAddr>::new());
+        let same = with("startup-wait 180; drain 0; ready started;");
+        assert_eq!(ConfigDiff::between(&cfg(BASE), &same).global, vec![]);
     }
 
     #[test]

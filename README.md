@@ -150,6 +150,9 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
   the kept routes are for. Tested against BIRD 2.14 and FRR 8.4 in both
   directions; the IPv6 variant that installs routes runs where the kernel has
   IPv6.
+- Restarts without loss beside an IGP (RFC 3277, RFC 6987): the `convergence`
+  block tells a program of yours, and systemd, when BGP has converged, and
+  before bgpfcd stops ([`docs/config.md`](docs/config.md), "Convergence")
 - MRT files (RFC 6396, RFC 8050), off unless there is an `mrt` block
   ([`docs/config.md`](docs/config.md), "MRT files"): every message received
   and every change of a session's state, in a file per quarter of an hour or
@@ -712,6 +715,7 @@ bgpfcctl show neighbors
 bgpfcctl show neighbor 198.51.100.1
 bgpfcctl show routes [ipv4|ipv6] [prefix] [held]
 bgpfcctl show routes [ipv4|ipv6] refused-to NEIGHBOR
+bgpfcctl show convergence
 bgpfcctl show fib
 bgpfcctl show nexthops
 bgpfcctl show rpki
