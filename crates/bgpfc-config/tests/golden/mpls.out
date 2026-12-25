@@ -1,0 +1,222 @@
+Config {
+    router_id: RouterId(
+        3221225985,
+    ),
+    local_as: Asn(
+        65000,
+    ),
+    confederation: None,
+    cluster_id: None,
+    client_to_client: true,
+    multipath: Multipath {
+        external: 1,
+        internal: 1,
+        relax: false,
+    },
+    mpls: Some(
+        Mpls {
+            first: Label(
+                16000,
+            ),
+            last: Label(
+                23999,
+            ),
+        },
+    ),
+    igp_cost: Off,
+    originate: None,
+    redistribute: None,
+    aggregates: [],
+    log_level: Info,
+    listen: [
+        [::]:179,
+    ],
+    fib: Fib {
+        mode: DryRun,
+        table: 254,
+        protocol: 186,
+    },
+    control: Control {
+        socket: None,
+        http: None,
+    },
+    rpki: Rpki {
+        mode: Disabled,
+        enforcement: DropInvalid,
+        startup: Accept,
+        aspa: Off,
+        caches: [],
+        sidecar: RpkiSidecar {
+            pos: None,
+            binary: "/usr/bin/routinator",
+            repository_dir: "/var/lib/bgpfc/rpki",
+            rtr_listen: 127.0.0.1:0,
+            rir_tals: true,
+            tals: [],
+            extra_tals_dir: None,
+            accept_arin_rpa: false,
+            refresh: 600s,
+            config_file: None,
+            global_args: [],
+            server_args: [],
+            restart_initial: 1s,
+            restart_cap: 300s,
+            stable_after: 300s,
+            stop_timeout: 10s,
+            failure_threshold: 5,
+        },
+        version: 1,
+        connect_timeout: 10s,
+        response_timeout: 60s,
+        reply_timeout: 1800s,
+        max_expire: 172800s,
+        max_vrps: 4000000,
+        backoff_min: 1s,
+        backoff_max: 600s,
+        tcp_keepalive: RpkiKeepalive {
+            idle: 60s,
+            interval: 10s,
+            count: 6,
+        },
+    },
+    convergence: Convergence {
+        startup_wait: 180,
+        on_converged: None,
+        ready_when_converged: false,
+        on_stopping: None,
+        stop_wait: 10,
+        drain: 0,
+    },
+    flowspec: Flowspec {
+        install: false,
+        maximum_rules: 1000,
+    },
+    mrt: Mrt {
+        table: None,
+        updates: None,
+    },
+    bmp_stations: [],
+    netns: None,
+    vrf: None,
+    prefix_lists: [],
+    community_sets: [],
+    policies: [
+        Policy {
+            pos: Pos {
+                line: 4,
+                col: 1,
+            },
+            name: "ALL",
+            terms: [
+                Term {
+                    pos: Pos {
+                        line: 4,
+                        col: 14,
+                    },
+                    name: "t",
+                    matches: [],
+                    sets: [],
+                    action: Accept,
+                },
+            ],
+        },
+    ],
+    ao_chains: [],
+    neighbors: [
+        Neighbor {
+            pos: Pos {
+                line: 5,
+                col: 1,
+            },
+            addr: 192.0.2.2,
+            range: None,
+            remote_as: Asn(
+                65001,
+            ),
+            description: None,
+            port: 179,
+            hold_time: HoldTime(
+                90,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Default,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unknown(
+                        4,
+                    ),
+                },
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "ALL",
+            export: "ALL",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: None,
+            extended_next_hop: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unknown(
+                        4,
+                    ),
+                },
+            ],
+            restart_limit: Some(
+                10,
+            ),
+            maximum_prefix: [],
+            multihop: None,
+            ttl_security: None,
+            local_address: None,
+            authentication: None,
+            bfd: None,
+            add_path_receive: [],
+            add_path_send: [],
+            graceful_restart: None,
+            long_lived: [],
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+            local_as: None,
+            next_hop_check: On,
+            first_as: Enforced,
+            flow_validation: On,
+            segment_routing: None,
+            route_server_client: No,
+            damping: None,
+            orf_prefix: OrfPrefix {
+                send: None,
+                receive: None,
+            },
+            aigp: None,
+        },
+    ],
+    dynamic: [],
+    warnings: [
+        ConfigError {
+            pos: Pos {
+                line: 5,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.2: import policy `ALL` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 5,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.2: export policy `ALL` announces every route there is (docs/hardening.md)",
+        },
+    ],
+}

@@ -40,7 +40,7 @@ use bgpfc_wire::update::{AddPathFamilies, EncodeContext, PathIds, PeerKind, Upda
 use crate::attr_set::AttrSet;
 use crate::attrs::{Forward, Marks, PathAttrs, add_paths};
 use crate::decision::DEFAULT_LOCAL_PREF;
-use crate::edge::{Edge, is_imported};
+use crate::edge::{Edge, is_imported, labeled_next_hop};
 use crate::names::Names;
 use crate::peer::{Ases, PeerInfo, SrDomain};
 use crate::reflection;
@@ -246,6 +246,9 @@ fn own_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextHop> {
     if to.options.edge == Edge::Vpn {
         return Some(NextHop::Ipv4(Ipv4Addr::UNSPECIFIED));
     }
+    if to.options.edge.labels(family) {
+        return labeled_next_hop(family, to);
+    }
     // RFC 8955 §4: "the Length of the Next-Hop Network Address MUST be set to
     // 0".
     if let Some(Codec::Flow { .. }) = Codec::of(family) {
@@ -445,7 +448,8 @@ pub fn same_rewrite(
         && a.communities().eq(b.communities())
         && a.large_communities().eq(b.large_communities())
         && a.unknown() == b.unknown()
-        && (family.is_unicast() || a.nlri_rest() == b.nlri_rest())
+        && (family.is_unicast() && !to.options.edge.labels(family)
+            || a.nlri_rest() == b.nlri_rest())
         && (!to.options.aigp || a.aigp() == b.aigp())
         && only_to_customer(us, a, to) == only_to_customer(us, b, to)
         && sent_next_hop(family, a, to) == sent_next_hop(family, b, to);

@@ -150,6 +150,8 @@ pub struct Config {
     pub client_to_client: bool,
     /// `maximum-paths` and `multipath-relax`.
     pub multipath: Multipath,
+    /// `mpls { ... }`: the labels that we give.
+    pub mpls: Option<Mpls>,
     /// `igp-cost`: where the interior cost to a next hop comes from.
     pub igp_cost: IgpCost,
     /// `originate`: the networks we announce of our own.
@@ -503,6 +505,15 @@ impl std::fmt::Display for BmpView {
             BmpView::LocRib => "loc-rib",
         })
     }
+}
+
+/// `mpls { labels FIRST LAST; }`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mpls {
+    /// The first label.
+    pub first: Label,
+    /// The last one.
+    pub last: Label,
 }
 
 /// `vrf NAME`: the VRF that bgpfcd is of.

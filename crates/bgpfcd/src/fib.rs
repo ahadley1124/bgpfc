@@ -66,7 +66,7 @@ use bgpfc_log::Level;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Afi};
 
-use crate::messages::{FibMsg, FibReport, PAGE, RootEnds};
+use crate::messages::{ArrivalMsg, FibMsg, FibReport, PAGE, RootEnds};
 use crate::restart::RestartState;
 use crate::rib::{Line, listed, log_line};
 
@@ -196,7 +196,7 @@ pub(crate) fn root_ends(step: RootEnds, reply: &SyncSender<()>) {
 /// `onlink`; none while the RIB has no kernel table, and the kernel
 /// chooses (the two crates are siblings, AGENTS.md §2, so their types
 /// meet here).
-fn fib_hop(hop: bgpfc_rib::nexthop::Hop) -> Hop {
+pub(crate) fn fib_hop(hop: bgpfc_rib::nexthop::Hop) -> Hop {
     Hop {
         gateway: hop.gateway,
         oif: hop.oif,
@@ -357,10 +357,7 @@ fn serve(
                     installed: fib.installed_after(after, PAGE),
                 });
             }
-            FibMsg::Arrival(arrival, way) => {
-                let done = fib.set_arrival(arrival, way);
-                done.unwrap_or_else(|error| out(not_led(arrival, &error)));
-            }
+            FibMsg::Arrival(m) => arrive(&mut fib, m, out),
             FibMsg::Shutdown(done) => {
                 lead(&mut fib, false, out);
                 // What was counted, of a change the RIB may not have
@@ -390,6 +387,15 @@ fn switch(fib: &mut Fib, mode: Mode, out: &mut impl FnMut(Line)) {
     });
     fib.set_mode(mode);
     lead(fib, true, out);
+}
+
+/// Do what `message` says of packets that come with labels and to SIDs of ours.
+fn arrive(fib: &mut Fib, message: ArrivalMsg, out: &mut impl FnMut(Line)) {
+    let (arrival, done) = match message {
+        ArrivalMsg::Lead(arrival, way) => (arrival, fib.set_arrival(arrival, way)),
+        ArrivalMsg::Forget(range) => (Arrival::Label(*range.end()), fib.forget_labels(&range)),
+    };
+    done.unwrap_or_else(|error| out(not_led(arrival, &error)));
 }
 
 /// Tell the kernel where packets go that come with labels and to SIDs of ours, or that they go

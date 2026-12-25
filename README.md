@@ -130,9 +130,11 @@ client, a small localhost HTTP/JSON API for inspecting the running daemon, and
 - VRFs (`vrf`), one bgpfcd for each, and VPNs between those of several routers (RFC
   4364, RFC 4659), over MPLS or SRv6 (RFC 9252), with the kernel forwarding; tested
   with FRR as the other router.
-- Labeled unicast and 6PE (RFC 8277, RFC 4798), MPLS VPNs (RFC 4364, RFC 4659),
-  EVPN types 1 to 5 (RFC 7432, RFC 9136) and SR Policy (RFC 9830), for a route
-  reflector: passed on with next hop and label as they came. With Route Target
+- Labeled unicast and 6PE (RFC 8277, RFC 4798), with labels of its own from
+  `mpls { labels ...; }` that the kernel swaps; tested with FRR.
+- For a route reflector the same, MPLS VPNs (RFC 4364, RFC 4659),
+  EVPN types 1 to 5 (RFC 7432, RFC 9136) and SR Policy (RFC 9830):
+  passed on with next hop and label as they came. With Route Target
   constraints (RFC 4684) a neighbor gets the routes of its own VPNs only. Tunnel
   Encapsulation and Prefix-SID attributes stay inside the network unless
   `segment-routing yes` is set for a neighbor. Tested with GoBGP.

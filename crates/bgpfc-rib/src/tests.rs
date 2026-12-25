@@ -36,6 +36,7 @@ mod damping;
 mod edge;
 mod egress;
 mod flows;
+mod labels;
 mod limits;
 mod local;
 mod local_as;

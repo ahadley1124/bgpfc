@@ -190,6 +190,19 @@ pub(crate) enum RootEnds {
     Now,
 }
 
+/// What the FIB thread is told of packets that come with labels and to SIDs of ours.
+#[derive(Debug)]
+pub(crate) enum ArrivalMsg {
+    /// Remove what an earlier run left in the kernel for the labels of this range, which are
+    /// ours.
+    Forget(std::ops::RangeInclusive<bgpfc_wire::vpn::Label>),
+    /// Have those that come with this go this way from now on, or nowhere.
+    Lead(
+        bgpfc_fib::arrivals::Arrival,
+        Option<bgpfc_fib::arrivals::Way>,
+    ),
+}
+
 /// What the RIB thread tells the FIB thread, and what the control plane
 /// asks it.
 #[derive(Debug)]
@@ -232,12 +245,8 @@ pub(crate) enum FibMsg {
         /// Where the report goes.
         reply: SyncSender<FibReport>,
     },
-    /// Have packets that come with a label or to a SID of ours go this way from now on, or
-    /// nowhere.
-    Arrival(
-        bgpfc_fib::arrivals::Arrival,
-        Option<bgpfc_fib::arrivals::Way>,
-    ),
+    /// What is done with packets that come with a label or to a SID of ours.
+    Arrival(ArrivalMsg),
     /// bgpfcd stops being root: keep what installing routes takes
     /// (`crate::fib::keep_net_admin_over`), and answer.
     RootEnds(RootEnds, SyncSender<()>),

@@ -141,6 +141,7 @@ impl Names {
     pub(crate) fn more_octets(&self, family: AddressFamily) -> usize {
         match Codec::of(family) {
             Some(Codec::Labeled { vpn: true, .. }) if self.vrf.is_some() => 11,
+            Some(Codec::Labeled { vpn: false, .. }) => 3,
             _ => 0,
         }
     }

@@ -31,6 +31,7 @@ mod igp;
 mod isis;
 mod limits;
 mod local;
+mod mpls;
 mod mrt;
 mod policy;
 mod template;
@@ -57,7 +58,7 @@ use crate::ast::{
     Neighbor, OrfPrefix, Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar,
     SendHoldTime, label,
 };
-use crate::ast::{IgpCost, LimitOn, LocalAs, MaximumPrefix};
+use crate::ast::{IgpCost, LimitOn, LocalAs, MaximumPrefix, Mpls};
 use crate::community::CommunityKind;
 use crate::error::{ConfigError, Pos};
 use crate::parser::{Arg, Statement};
@@ -71,6 +72,7 @@ pub(crate) fn lower(statements: &[Statement]) -> Result<Config, Vec<ConfigError>
     let mut cfg = l.file(statements);
     if let Some(cfg) = &mut cfg {
         l.within_vrf(statements, cfg);
+        l.with_labels(cfg);
     }
     if l.errors.is_empty() {
         // invariant: `file` only returns `None` after pushing an error.
@@ -159,9 +161,21 @@ struct RoutingBuilder {
     multipath_relax: Once<bool>,
     igp_cost: Once<IgpCost>,
     confederation: Once<Confederation>,
+    mpls: Once<Mpls>,
 }
 
 impl RoutingBuilder {
+    /// The statements that are its.
+    const HAS: [&str; 7] = [
+        "cluster-id",
+        "client-to-client-reflection",
+        "maximum-paths",
+        "igp-cost",
+        "confederation",
+        "mpls",
+        "multipath-relax",
+    ];
+
     fn new() -> RoutingBuilder {
         RoutingBuilder {
             cluster_id: Once::new("cluster-id"),
@@ -170,6 +184,7 @@ impl RoutingBuilder {
             multipath_relax: Once::new("multipath-relax"),
             igp_cost: Once::new("igp-cost"),
             confederation: Once::new("confederation"),
+            mpls: Once::new("mpls"),
         }
     }
 
@@ -189,6 +204,7 @@ impl RoutingBuilder {
             }
             "igp-cost" => self.igp_cost.read(l, s, Lowerer::igp_cost),
             "confederation" => self.confederation.read(l, s, Lowerer::confederation),
+            "mpls" => self.mpls.read(l, s, Lowerer::mpls),
             _ => {
                 let v = l.yes_no(s);
                 self.multipath_relax.set(l, s.pos, v);
@@ -469,12 +485,7 @@ impl Lowerer {
                     let v = self.arg(s).and_then(|a| self.speaker_asn(a));
                     local_as.set(self, s.pos, v);
                 }
-                "cluster-id"
-                | "client-to-client-reflection"
-                | "maximum-paths"
-                | "igp-cost"
-                | "confederation"
-                | "multipath-relax" => routing.statement(self, s),
+                k if RoutingBuilder::HAS.contains(&k) => routing.statement(self, s),
                 "log" => log_level.read(self, s, Self::log),
                 "listen" => listen.extend(self.listen(s)),
                 "fib" => fib.read(self, s, Self::fib),
@@ -517,6 +528,7 @@ impl Lowerer {
             cluster_id: routing.cluster_id.value,
             client_to_client: routing.client_to_client.value.unwrap_or(true),
             multipath: routing.multipath(),
+            mpls: routing.mpls.value,
             igp_cost: routing.igp_cost.value.unwrap_or_default(),
             originate: originate.value,
             redistribute: redistribute.value,

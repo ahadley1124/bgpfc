@@ -30,12 +30,16 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::RangeInclusive;
+use std::time::Instant;
 
 use bgpfc_wire::encap::{Encap, Stack};
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::scope;
+use bgpfc_wire::vpn::Label;
 
 use crate::Held;
+use crate::labels::Labels;
 use crate::peer::PeerInfo;
 use crate::store::Destination;
 
@@ -305,6 +309,8 @@ pub struct NextHopReport {
     pub interface: Option<String>,
     /// Routes in the Adj-RIBs-In with it, held ones included.
     pub routes: usize,
+    /// Our label for what is sent there, if we give any.
+    pub label: Option<Label>,
 }
 
 impl fmt::Display for NextHopReport {
@@ -539,7 +545,9 @@ impl Kernel {
                 hop: Hop {
                     gateway: gateway.unwrap_or(addr),
                     oif: Some(oif),
-                    onlink: onlink && gateway.is_some(),
+                    // An IPv4 neighbor of an IPv6 route: the kernel looks for a way there
+                    // among IPv6 routes, unless it is told that there is one.
+                    onlink: onlink && gateway.is_some() || to.addr.is_ipv6() && addr.is_ipv4(),
                     encap: match to.encap {
                         // The kernel finds the way to the SID by itself.
                         sid @ Encap::Srv6(_) => sid,
@@ -701,6 +709,8 @@ pub(crate) type Uses = (
 #[derive(Debug)]
 struct Tracked {
     to: Target,
+    /// Our label for what is sent there.
+    label: Option<Label>,
     resolution: Resolution,
     /// The resolution that the input being handled replaced, for
     /// [`NextHops::hop_before`].
@@ -755,6 +765,10 @@ pub(crate) struct NextHops {
     slots: Vec<Option<Tracked>>,
     index: HashMap<Target, u32>,
     free: Vec<u32>,
+    /// The labels to give; none unless the RIB has some of its own.
+    labels: Labels,
+    /// The time of the input before, for them.
+    at: Option<Instant>,
     /// The slots used last, by [`recent_at`] of their address: the routes of
     /// one UPDATE share their next hop, and those of a table come from a few
     /// peers, so most lookups end here without hashing.
@@ -876,9 +890,12 @@ impl NextHops {
         let s = if let Some(s) = self.find(to) {
             s
         } else {
+            let resolution = self.resolve(to);
+            let label = self.label_for(to, &resolution);
             let tracked = Tracked {
                 to,
-                resolution: self.resolve(to),
+                label,
+                resolution,
                 before: None,
                 changed: false,
                 routes: 0,
@@ -901,6 +918,39 @@ impl NextHops {
         };
         self.recent[recent_at(to.addr)] = s;
         s
+    }
+
+    /// A label for the next hop `to`, if we give any, which leads to where it resolves.
+    fn label_for(&mut self, to: Target, resolution: &Resolution) -> Option<Label> {
+        if to.addr == KERNELS || to.addr == Hop::DISCARD.gateway {
+            return None;
+        }
+        let label = self.labels.take(self.at)?;
+        self.labels.changes.push((label, resolution.hop()));
+        Some(label)
+    }
+
+    /// Give labels of `range` to the next hops, from the first route on.
+    ///
+    /// Time: O(1).
+    pub(crate) fn set_labels(&mut self, range: RangeInclusive<Label>) {
+        self.labels = Labels::new(range);
+    }
+
+    /// Our label for what is sent to `to`.
+    ///
+    /// Time: O(1).
+    pub(crate) fn label(&self, to: Target) -> Option<Label> {
+        self.tracked(to)?.label
+    }
+
+    /// Which labels lead elsewhere than before, or nowhere, and whether there were too few of
+    /// them, since this was last asked.
+    ///
+    /// Time: O(1).
+    pub(crate) fn label_changes(&mut self) -> (Vec<(Label, Option<Hop>)>, bool) {
+        let wanting = std::mem::take(&mut self.labels.wanting);
+        (std::mem::take(&mut self.labels.changes), wanting)
     }
 
     fn get_mut(&mut self, slot: u32) -> &mut Tracked {
@@ -1108,7 +1158,8 @@ impl NextHops {
     /// next hops no route uses any more.
     ///
     /// Time: O(1) amortized for each destination that came or went.
-    pub(crate) fn settle(&mut self) {
+    pub(crate) fn settle(&mut self, now: Instant) {
+        self.at = Some(now);
         for s in self.changed.drain(..) {
             let Some(t) = &mut self.slots[at(s)] else {
                 continue;
@@ -1128,6 +1179,9 @@ impl NextHops {
             };
             if t.routes == 0 {
                 self.index.remove(&t.to);
+                if let Some(label) = t.label {
+                    self.labels.give_back(label, now);
+                }
                 self.slots[at(s)] = None;
                 self.free.push(s);
             }
@@ -1318,6 +1372,9 @@ impl NextHops {
                 (Some(_), Some(_)) if old.cost() != new.cost() => Shift::Recosted,
                 _ => continue,
             };
+            if let Some(label) = t.label {
+                self.labels.changes.push((label, new.hop()));
+            }
             t.before = Some(old);
             // invariant: fewer than 2^32 next hops.
             self.changed(u32::try_from(s).unwrap());
@@ -1377,6 +1434,7 @@ impl NextHops {
             resolution,
             interface,
             routes,
+            label: self.label(to),
         }
     }
 

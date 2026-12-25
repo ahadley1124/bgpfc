@@ -73,6 +73,7 @@ pub mod decision;
 pub mod edge;
 pub mod export;
 mod flows;
+mod labels;
 pub mod limits;
 pub mod local;
 mod members;
@@ -436,6 +437,17 @@ pub enum Output {
         /// Framed messages.
         messages: Vec<Vec<u8>>,
     },
+    /// What comes to us with `label` goes to `hop` from now on, with its labels in place of
+    /// this one, or nowhere.
+    Label {
+        /// The label, one of ours ([`Rib::set_labels`]).
+        label: bgpfc_wire::vpn::Label,
+        /// Where to.
+        hop: Option<Hop>,
+    },
+    /// There is no label left to give: routes with next hops that have none do not go to
+    /// neighbors that have routes with labels. The caller logs it.
+    OutOfLabels,
     /// Something could not be encoded for a peer; the caller logs it.
     EncodeFailed {
         /// The peer.
@@ -1418,7 +1430,7 @@ impl Rib {
         self.s.tell_all(&mut leaving);
         self.s.emit(&mut leaving.batches, out);
         self.s.remove(addr);
-        self.s.nexthops.settle();
+        self.settle_next_hops(now, out);
         self.aggregate(now, out);
         self.follow_unicast(now, out);
         self.forget_waiting(addr, now, out);
@@ -1800,6 +1812,12 @@ impl Rib {
             self.take(id, numbered.as_ref().unwrap_or(update), now, out);
             return;
         }
+        let edge = self.s.peer(id).info.options.edge;
+        if let Edge::Labeled { .. } = edge {
+            let unlabeled = edge.unlabeled(update);
+            self.take(id, unlabeled.as_ref().unwrap_or(update), now, out);
+            return;
+        }
         let imported = self.s.cx.names.import(update);
         if let Some((family, routes)) = imported.unusable {
             out.put(Output::BadTunnels {
@@ -2133,7 +2151,7 @@ impl Rib {
             self.s.cx.interner.release(a);
         }
         scratch.trim();
-        self.s.nexthops.settle();
+        self.settle_next_hops(now, out);
         self.send_held_back(now, out);
         self.aggregate(now, out);
         self.follow_unicast(now, out);
@@ -2309,6 +2327,26 @@ impl Rib {
         })
     }
 
+    /// Give labels of `range` to where routes lead, for neighbors that have them with labels
+    /// ([`Edge::Labeled`]). Before any neighbor comes.
+    ///
+    /// Time: O(1).
+    pub fn set_labels(&mut self, range: std::ops::RangeInclusive<bgpfc_wire::vpn::Label>) {
+        self.s.nexthops.set_labels(range);
+    }
+
+    /// The end of an input: [`NextHops::settle`], and what changed of our labels.
+    fn settle_next_hops(&mut self, now: Instant, out: &mut impl Sink) {
+        self.s.nexthops.settle(now);
+        let (changes, wanting) = self.s.nexthops.label_changes();
+        for (label, hop) in changes {
+            out.put(Output::Label { label, hop });
+        }
+        if wanting {
+            out.put(Output::OutOfLabels);
+        }
+    }
+
     /// The RIB is that of `vrf`, of a VPN. Before any neighbor comes.
     ///
     /// Time: O(1).
@@ -2426,7 +2464,7 @@ impl Rib {
     /// changes, Phase 2 Route Selection MUST be performed again."
     fn next_hops_moved(&mut self, shifts: &[(Target, Shift)], now: Instant, out: &mut impl Sink) {
         if shifts.is_empty() {
-            self.s.nexthops.settle();
+            self.settle_next_hops(now, out);
             return;
         }
         let (v4, v6) = self.s.nexthops.destinations(shifts);
@@ -3292,9 +3330,15 @@ impl Sessions {
             &egress,
         ) {
             Verdict::Reject => None,
-            Verdict::Accept if best.attrs.aigp().is_some() && to.options.aigp => {
+            Verdict::Accept
+                if best.attrs.aigp().is_some() && to.options.aigp
+                    || to.options.edge.labels(family) =>
+            {
                 let mut a = best.attrs.unpack();
-                self.accumulate(by, family, best, &mut a, to);
+                if a.aigp.is_some() && to.options.aigp {
+                    self.accumulate(by, family, best, &mut a, to);
+                }
+                self.label(family, best, &mut a, to)?;
                 let a = AttrSet::from(a);
                 export::permitted(family, &a, to).then_some(Exported::Changed(a))
             }
@@ -3316,10 +3360,47 @@ impl Sessions {
                 if a.aigp.is_some() && to.options.aigp {
                     self.accumulate(by, family, best, &mut a, to);
                 }
+                self.label(family, best, &mut a, to)?;
                 let a = AttrSet::from(a);
                 export::permitted(family, &a, to).then_some(Exported::Changed(a))
             }
         }
+    }
+
+    /// Give `attrs`, made of the route `best` for `to`, the label that goes with its next hop, if
+    /// `to` has routes with labels; `None` if there is none to give.
+    ///
+    /// RFC 8277 §3.2.1: where the next hop is left alone, the label "MUST also be left
+    /// unchanged". §3.2.2: with another, "it MUST include a label or labels" of who is that. A
+    /// route that came without a label is known by none to its next hop, so we are the next
+    /// hop.
+    fn label(
+        &self,
+        family: AddressFamily,
+        best: &Route,
+        attrs: &mut PathAttrs,
+        to: &PeerInfo,
+    ) -> Option<()> {
+        if !to.options.edge.labels(family) {
+            return Some(());
+        }
+        let ours = attrs.next_hop_addr().to_canonical() == to.local_addr.to_canonical();
+        if export::keeps_next_hop(family, attrs.marks.forward, to)
+            && !ours
+            && !attrs.nlri_rest.is_empty()
+        {
+            return Some(());
+        }
+        let next_hop = edge::labeled_next_hop(family, to)?;
+        let label = match best.received().marks().forward {
+            Forward::NextHop if attrs.marks.forward == Forward::NextHop => {
+                self.nexthops.label(best.next_hop())?
+            }
+            _ => edge::null_label(&next_hop),
+        };
+        attrs.next_hop = next_hop;
+        attrs.nlri_rest = label.octets().into();
+        Some(())
     }
 
     /// Bring the accumulated IGP metric of `attrs`, made of the route `best`

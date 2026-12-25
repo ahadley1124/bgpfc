@@ -104,6 +104,8 @@ pub enum GlobalChange {
     Netns,
     /// The `vrf` statement, likewise.
     Vrf,
+    /// The `mpls` block, likewise: neighbors have labels of the range.
+    Mpls,
     /// The `rpki` block's mode, or the RTR client's or the sidecar's
     /// settings, an absent block counting as
     /// [`Rpki::implicit`](crate::ast::Rpki::implicit): the RTR client
@@ -288,6 +290,7 @@ fn global_changes(old: &Config, new: &Config) -> Vec<GlobalChange> {
         (dynamic_differs(old, new), GlobalChange::Dynamic),
         (old.netns != new.netns, GlobalChange::Netns),
         (old.vrf != new.vrf, GlobalChange::Vrf),
+        (old.mpls != new.mpls, GlobalChange::Mpls),
         (!old.rpki.same_as(&new.rpki), GlobalChange::Rpki),
         (
             old.rpki.enforcement != new.rpki.enforcement,

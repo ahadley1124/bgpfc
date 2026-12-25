@@ -37,6 +37,14 @@ pub enum Edge {
     None,
     /// As those of the VPN that the VRF is part of ([`Vrf`]).
     Vpn,
+    /// With labels (RFC 8277), those of the families that say so. They are routes like any
+    /// other to the RIB, which chooses among those with and without a label by the same rules.
+    Labeled {
+        /// IPv4's.
+        v4: bool,
+        /// IPv6's.
+        v6: bool,
+    },
 }
 
 /// What packets from the network find the VRF by.
@@ -80,10 +88,12 @@ impl PeerInfo {
                 *family = edge.inner(*family);
             }
         }
-        // Who wants which routes is for route reflectors to know.
-        self.families.retain(|f| *f != AddressFamily::ROUTE_TARGET);
-        self.receive_families
-            .retain(|f| *f != AddressFamily::ROUTE_TARGET);
+        if edge == Edge::Vpn {
+            // Who wants which routes is for route reflectors to know.
+            self.families.retain(|f| *f != AddressFamily::ROUTE_TARGET);
+            self.receive_families
+                .retain(|f| *f != AddressFamily::ROUTE_TARGET);
+        }
     }
 }
 
@@ -92,7 +102,8 @@ impl Edge {
     #[must_use]
     pub fn inner(self, family: AddressFamily) -> AddressFamily {
         match (self, Codec::of(family)) {
-            (Edge::Vpn, Some(Codec::Labeled { vpn: true, .. })) => AddressFamily {
+            (Edge::Vpn, Some(Codec::Labeled { vpn: true, .. }))
+            | (Edge::Labeled { .. }, Some(Codec::Labeled { vpn: false, .. })) => AddressFamily {
                 safi: Safi::Unicast,
                 ..family
             },
@@ -108,8 +119,66 @@ impl Edge {
                 safi: Safi::Unknown(vpn::VPN),
                 ..family
             },
+            _ if self.labels(family) => AddressFamily {
+                safi: Safi::Unknown(vpn::LABELED),
+                ..family
+            },
             _ => family,
         }
+    }
+
+    /// Whether the neighbor has the routes of the RIB's `family` with labels.
+    #[must_use]
+    pub fn labels(self, family: AddressFamily) -> bool {
+        match self {
+            Edge::Labeled { v4, v6 } => {
+                v4 && family == AddressFamily::IPV4_UNICAST
+                    || v6 && family == AddressFamily::IPV6_UNICAST
+            }
+            Edge::None | Edge::Vpn => false,
+        }
+    }
+
+    /// `update` of a neighbor that has labels, with the routes that have some as those of the
+    /// RIB's family, and the labels beside them; `None` if there are none.
+    pub(crate) fn unlabeled(self, update: &DecodedUpdate) -> Option<DecodedUpdate> {
+        let m = &update.message;
+        let labeled = |family| self.inner(family) != family;
+        let any = m.mp_reach.as_ref().is_some_and(|r| labeled(r.family))
+            || m.mp_unreach.as_ref().is_some_and(|u| labeled(u.family))
+            || update.disabled.iter().any(|d| labeled(d.family));
+        if !any {
+            return None;
+        }
+        let mut update = update.clone();
+        for d in &mut update.disabled {
+            d.family = self.inner(d.family);
+        }
+        let split = |afi, objects: &mut Objects| -> Vec<Prefix> {
+            let prefix = |n: &Nlri| vpn::labeled_parts(&n.key, afi, false).map(|(_, p)| p);
+            objects.all.retain(|n| prefix(n).is_some());
+            objects.all.iter().filter_map(prefix).collect()
+        };
+        if let Some(r) = update
+            .message
+            .mp_reach
+            .as_mut()
+            .filter(|r| labeled(r.family))
+        {
+            r.nlri = split(r.family.afi, &mut r.objects);
+            r.family = self.inner(r.family);
+        }
+        if let Some(u) = update
+            .message
+            .mp_unreach
+            .as_mut()
+            .filter(|u| labeled(u.family))
+        {
+            u.withdrawn = split(u.family.afi, &mut u.objects);
+            u.objects = Objects::default();
+            u.family = self.inner(u.family);
+        }
+        Some(update)
     }
 }
 
@@ -365,6 +434,31 @@ impl Vrf {
                 Label::IMPLICIT_NULL.octets().into()
             }
         };
+    }
+}
+
+/// Our address on the session with `to` as the next hop of a route of `family` that goes there
+/// with a label of ours, if it can be one: of an IPv6 route also an IPv4 one (RFC 4798 §2).
+pub(crate) fn labeled_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextHop> {
+    let over_v6 = (to.extended_next_hop).contains(&to.options.edge.outer(family));
+    match (family.afi, to.local_addr) {
+        (Afi::Ipv4, IpAddr::V4(a)) => Some(NextHop::Ipv4(a)),
+        (Afi::Ipv4, IpAddr::V6(a)) if over_v6 => Some(v6(a)),
+        (Afi::Ipv6, IpAddr::V4(a)) => Some(v6(a.to_ipv6_mapped())),
+        (Afi::Ipv6, IpAddr::V6(a)) => Some(v6(a)),
+        _ => None,
+    }
+}
+
+/// The label for what is to come to us without one: none at all, which is implicit null, but
+/// for IPv6 packets on a path of IPv4's explicit null of IPv6: the router before us may know
+/// nothing of IPv6 (RFC 4798 §3).
+pub(crate) fn null_label(next_hop: &NextHop) -> Label {
+    match next_hop {
+        NextHop::Ipv6 { global, .. } if global.to_ipv4_mapped().is_some() => {
+            Label::IPV6_EXPLICIT_NULL
+        }
+        _ => Label::IMPLICIT_NULL,
     }
 }
 

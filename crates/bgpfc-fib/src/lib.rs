@@ -458,6 +458,21 @@ impl Fib {
         self.arrivals.set(how, arrival, way)
     }
 
+    /// Remove the routes with our protocol number for labels of `range`, in install mode.
+    ///
+    /// # Errors
+    /// The kernel's, which it is without MPLS, and the socket's.
+    #[cfg(not(miri))]
+    pub fn forget_labels(
+        &mut self,
+        range: &std::ops::RangeInclusive<bgpfc_wire::vpn::Label>,
+    ) -> Result<(), FibError> {
+        match self.mode {
+            Mode::DryRun => Ok(()),
+            Mode::Install => self.arrivals.forget(self.protocol, range),
+        }
+    }
+
     /// Tell the kernel of all that [`Fib::set_arrival`] was told, in install mode, or that
     /// they are no more: what went wrong.
     #[cfg(not(miri))]

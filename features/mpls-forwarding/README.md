@@ -24,7 +24,7 @@ routing distribute them inside a network.
 | BIRD 3.4 | yes (experimental) | MPLS domains, label ranges, MPLS tables and channels; label policies; Kernel protocol exports MPLS routes |
 | FRR 10.9-dev | yes | `zebra` LSP table, static `mpls lsp`, label manager with chunks, labeled unicast, L3VPN, LDP, SR |
 | GoBGP 4.11 | partial | carries labeled unicast and VPN NLRI; requests a label chunk from zebra for VRF labels; programs no LSPs itself |
-| bgpfc | not planned | IPv4/IPv6 unicast only (AGENTS.md §4); VPN families out of scope (§9) |
+| bgpfc | partial | the kernel's `AF_MPLS` routes for its own labels, of BGP routes and VRFs, and labels on routes; no LDP, no static labels |
 
 ## BIRD
 

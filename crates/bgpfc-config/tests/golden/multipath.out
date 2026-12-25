@@ -13,6 +13,7 @@ Config {
         internal: 1,
         relax: true,
     },
+    mpls: None,
     igp_cost: Off,
     originate: None,
     redistribute: None,
