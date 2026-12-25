@@ -207,6 +207,23 @@ proptest! {
         }
     }
 
+    /// What a lookup for each length finds is what a look at every VRP does.
+    #[test]
+    fn covering_is_every_vrp_that_covers(
+        vrps in prop::collection::vec(vrp(), 0..48),
+        routes in prop::collection::vec(route(), 1..48),
+    ) {
+        let set: VrpSet = vrps.iter().copied().collect();
+        for (prefix, _) in routes.into_iter().chain(edge_routes(&vrps)) {
+            let mut want: Vec<Vrp> = set.iter().filter(|v| covers(v.prefix(), prefix)).collect();
+            let mut have = set.covering(prefix);
+            prop_assert!(have.is_sorted_by_key(|v| v.prefix().prefix_len()));
+            want.sort_unstable();
+            have.sort_unstable();
+            prop_assert_eq!(have, want);
+        }
+    }
+
     #[test]
     fn insert_and_remove_track_a_model(
         pool in prop::collection::vec(vrp(), 1..16),
