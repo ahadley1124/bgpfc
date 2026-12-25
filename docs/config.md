@@ -2612,7 +2612,8 @@ aggregate 192.0.2.0/23 {
   get all of it, for theirs to do likewise.
 - An aggregate does not contribute to a larger one.
 
-**Working with an IGP.** An OSPF or IS-IS daemon beside bgpfcd puts its
+**Working with an IGP.** An OSPF or IS-IS daemon beside bgpfcd, bgpfc's own
+`bgpfc-igpd` ([`igp.md`](igp.md)) or another, puts its
 routes in the kernel's main table, and that is all bgpfcd needs of it: next
 hops resolve through them. For hot-potato routing, where each router sends
 traffic out of the AS by the exit nearest to it, it also has to know how far
@@ -2627,6 +2628,7 @@ It is off by default because a kernel metric is a preference between routes
 to one prefix, and most daemons write a constant there, which makes all
 exits as far:
 
+- `bgpfc-igpd` adds the cost to its metric with `metric 110 plus-cost;`.
 - BIRD writes its kernel protocol's `metric`, 32 by default. With 0 it
   writes the attribute `krt_metric`, which a filter can set to the cost:
 

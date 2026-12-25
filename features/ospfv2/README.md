@@ -34,7 +34,7 @@ resolve next hops.
 | BIRD 3.4 | yes | `protocol ospf v2`; no TE or SR |
 | FRR 10.9-dev | yes | `ospfd`; TE, SR, TI-LFA, LDP sync |
 | GoBGP 4.11 | no | BGP only; can take OSPF routes from FRR's zebra |
-| bgpfc | not planned | BGP-only daemon (AGENTS.md §1); COMPLIANCE.md 9.1.2 "no IGP" |
+| bgpfc | partial | `bgpfc-igpd`, a daemon of its own: areas, stub and NSSA, HMAC-SHA, ECMP, costs by link speed; no virtual links, NBMA or graceful restart |
 
 ## BIRD
 
@@ -155,10 +155,12 @@ Sources: `gobgp docs/sources/zebra.md`, `gobgp pkg/zebra/zapi.go`
 
 ## bgpfc
 
-Not planned. bgpfc is a BGP-4 daemon (AGENTS.md §1), runs no IGP and reads no
-routes from the kernel. COMPLIANCE.md rows 9.1.2 and 9.1.2.2 e record the
-consequence: every next hop counts as resolvable and every interior cost is
-equal. No redistribution from another daemon exists either.
+Partial. `bgpfc-igpd` ([`docs/igp.md`](../../docs/igp.md)) runs OSPF beside bgpfcd; the protocol
+is in `crates/bgpfc-ospf`. Broadcast and point-to-point links, areas with ranges, stub
+and not-so-stubby areas, routes from the kernel and a default route, HMAC-SHA and MD5
+authentication, equal-cost paths, and being gone around (RFC 6987). Without `cost` an
+interface has one by the speed of its link. Opaque LSAs are passed on. There are no
+virtual links, NBMA networks, graceful restart or BFD.
 
 ## Differences that matter
 

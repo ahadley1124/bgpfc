@@ -1,0 +1,257 @@
+//! The configuration of the IGP daemon, `bgpfc-igpd`: a file of its own in the same
+//! language (`docs/igp.md`).
+//!
+//! ```
+//! let text = "router-id 192.0.2.1;
+//!     ospf { area 0 { interface eth0 { cost 10; } interface lo; } }";
+//! let config = bgpfc_config::igp::parse_str("igpd.conf", text).unwrap();
+//! assert_eq!(config.ospf[0].areas[0].interfaces[0].cost, Some(10));
+//! ```
+
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+
+use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::types::Afi;
+
+use crate::ast::{FibMode, PrefixList};
+use crate::error::Pos;
+use crate::files::Files;
+use crate::{ConfigErrors, LoadError, lower};
+
+/// The whole file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// `router-id`.
+    pub router_id: Ipv4Addr,
+    /// `log { level ...; }`.
+    pub log_level: bgpfc_log::Level,
+    /// `netns`: the network namespace to join.
+    pub netns: Option<PathBuf>,
+    /// `control { socket PATH; }`.
+    pub socket: Option<PathBuf>,
+    /// `fib { ... }`.
+    pub fib: Fib,
+    /// `prefix-list NAME { ... }`.
+    pub prefix_lists: Vec<PrefixList>,
+    /// `ospf [v2|v3] { ... }`.
+    pub ospf: Vec<Ospf>,
+}
+
+/// What becomes of the routes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fib {
+    /// `mode dry-run|install`.
+    pub mode: FibMode,
+    /// `table`.
+    pub table: u32,
+    /// `metric N [plus-cost]`: the kernel's metric of the routes. A route of BGP with a
+    /// lower one is used before it.
+    pub metric: u32,
+    /// Whether the cost of a route is added to it, for whoever goes by the metric, as
+    /// `igp-cost kernel-metric` of bgpfcd does.
+    pub plus_cost: bool,
+}
+
+impl Default for Fib {
+    fn default() -> Fib {
+        Fib {
+            mode: FibMode::DryRun,
+            table: 254,
+            metric: 110,
+            plus_cost: false,
+        }
+    }
+}
+
+/// `ospf`: an OSPF process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ospf {
+    /// Where it is.
+    pub pos: Pos,
+    /// 2, or 3 with `v3`.
+    pub version: u8,
+    /// `family ipv4|ipv6`: whose routes these are; in version 3 either.
+    pub afi: Afi,
+    /// `instance`: the Instance ID of version 3 (RFC 5838 §2.1).
+    pub instance: u8,
+    /// `reference-bandwidth`, in Mbit/s: the cost of an interface without `cost` is
+    /// this divided by its speed.
+    pub reference_bandwidth: u32,
+    /// `maximum-paths`.
+    pub max_paths: u8,
+    /// `stub-router`: have others go around us (RFC 6987).
+    pub stub_router: bool,
+    /// `redistribute { ... }`, in order.
+    pub redistribute: Vec<Redistribute>,
+    /// `default-route`: tell everybody of a route to everywhere.
+    pub default_route: Option<Metric>,
+    /// `area ID { ... }`.
+    pub areas: Vec<Area>,
+}
+
+/// The metric of a route from outside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Metric {
+    /// `metric`.
+    pub metric: u32,
+    /// `type 1|2`.
+    pub type_2: bool,
+    /// `tag`.
+    pub tag: u32,
+}
+
+/// `redistribute PROTOCOL... { ... }`: the kernel's routes of these protocols.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Redistribute {
+    /// Where it is.
+    pub pos: Pos,
+    /// Their numbers (`rtm_protocol`).
+    pub protocols: Vec<u8>,
+    /// `prefix-list`: these of them.
+    pub prefix_list: Option<String>,
+    /// `maximum`: no more of them, as an IGP is not made for the routes of the
+    /// Internet.
+    pub maximum: u32,
+    /// What they are told with.
+    pub metric: Metric,
+}
+
+/// `area ID { ... }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Area {
+    /// Where it is.
+    pub pos: Pos,
+    /// Its number.
+    pub id: Ipv4Addr,
+    /// `stub` or `nssa`.
+    pub kind: AreaKind,
+    /// `range PREFIX [not-advertise]`, and whether it is advertised.
+    pub ranges: Vec<(Prefix, bool)>,
+    /// `interface NAME { ... }`.
+    pub interfaces: Vec<OspfInterface>,
+}
+
+/// What an area takes from outside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AreaKind {
+    /// Everything.
+    Normal,
+    /// `stub`.
+    Stub(Stub),
+    /// `nssa` (RFC 3101).
+    Nssa(Stub),
+}
+
+/// What a `stub` or `nssa` says further.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stub {
+    /// Whether the prefixes of other areas go in: not with `no-summary`.
+    pub summaries: bool,
+    /// `default-cost`.
+    pub default_cost: u32,
+}
+
+/// `interface NAME { ... }` of an area.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OspfInterface {
+    /// Where it is.
+    pub pos: Pos,
+    /// Its name; with a `*` at its end, all that begin so.
+    pub name: String,
+    /// `cost`.
+    pub cost: Option<u16>,
+    /// `type`; by default as the kernel has it.
+    pub kind: Option<LinkKind>,
+    /// `hello-interval`.
+    pub hello: u16,
+    /// `dead-interval`; four times the other by default (RFC 2328 §C.3).
+    pub dead: u32,
+    /// `retransmit-interval`.
+    pub retransmit: u16,
+    /// `transmit-delay`.
+    pub delay: u16,
+    /// `priority`.
+    pub priority: u8,
+    /// `ignore-mtu`.
+    pub ignore_mtu: bool,
+    /// `password-file` or `key`.
+    pub auth: Auth,
+}
+
+/// What kind of link an interface is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    /// `broadcast`.
+    Broadcast,
+    /// `point-to-point`.
+    PointToPoint,
+    /// `passive`: nobody is spoken to.
+    Passive,
+}
+
+/// How packets are authenticated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Auth {
+    /// Not at all.
+    None,
+    /// `password-file`: eight octets, for all to read (RFC 2328 §D.2).
+    Password(PathBuf),
+    /// `key ID { ... }`: digests; the first signs.
+    Keys(Vec<Key>),
+}
+
+/// `key ID { ... }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Key {
+    /// Its number.
+    pub id: u16,
+    /// `algorithm`.
+    pub algorithm: Algorithm,
+    /// `secret-file`.
+    pub secret_file: PathBuf,
+    /// `secret-format hex`.
+    pub hex: bool,
+}
+
+/// What makes the digests of a key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Algorithm {
+    /// `md5`: the secret in the hash, for old routers.
+    Md5,
+    /// `hmac-sha-1`.
+    HmacSha1,
+    /// `hmac-sha-256`, unless another is given (RFC 7166 §4.3).
+    #[default]
+    HmacSha256,
+    /// `hmac-sha-384`.
+    HmacSha384,
+    /// `hmac-sha-512`.
+    HmacSha512,
+}
+
+/// Parse and check the text of a file, which `name` names in errors.
+///
+/// # Errors
+/// Every problem found, in the order of the text.
+pub fn parse_str(name: &str, text: &str) -> Result<Config, ConfigErrors> {
+    parse_from(name, text, None)
+}
+
+fn parse_from(name: &str, text: &str, path: Option<&Path>) -> Result<Config, ConfigErrors> {
+    let (files, statements, errors) = Files::read(name, text, path);
+    if !errors.is_empty() {
+        return Err(ConfigErrors::new(files, errors));
+    }
+    lower::lower_igp(&statements).map_err(|errors| ConfigErrors::new(files, errors))
+}
+
+/// Read and parse a file.
+///
+/// # Errors
+/// [`LoadError::Io`] when it cannot be read, else as [`parse_str`].
+pub fn parse_file(path: &Path) -> Result<Config, LoadError> {
+    let name = path.display().to_string();
+    let text = std::fs::read_to_string(path).map_err(|e| LoadError::Io(name.clone(), e))?;
+    parse_from(&name, &text, Some(path)).map_err(LoadError::Config)
+}

@@ -101,6 +101,51 @@ fn areas_reach_each_other_by_their_border_routers() {
 }
 
 #[test]
+fn what_is_lost_is_sent_again_in_every_area() {
+    // The router-LSAs of a border router have the same key in both.
+    for (version, afi) in ALL {
+        for loss in 2..12 {
+            let mut net = Net::new(version, afi);
+            net.loss = Some(loss);
+            build(&mut net, &AreaConfig::default());
+            net.run(200 * SECOND);
+            net.loss = None;
+            net.run(60 * SECOND);
+            for (from, to) in [(1, 3), (3, 1)] {
+                let found = route(&net, from, loopback(afi, to));
+                assert_eq!(
+                    found,
+                    Some((PathKind::InterArea, 20, 1)),
+                    "{version:?} {loss}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_route_that_comes_and_goes_at_once_is_gone() {
+    // A neighbor takes no other instance within a second (§13 step 5 a), and may have the
+    // first yet to acknowledge, which has the sequence number of the one that flushes it.
+    for (version, afi) in ALL {
+        for wait in [1, 100, 400, 600, 900, 1100] {
+            let mut net = Net::new(version, afi);
+            build(&mut net, &AreaConfig::default());
+            for external in [Some(EXTERNAL), None] {
+                net.with(3, |o, now, out| {
+                    o.set_external(outside(afi), external, now);
+                    o.settle(now, out);
+                });
+                net.run(Duration::from_millis(wait));
+            }
+            net.run(30 * SECOND);
+            assert_eq!(route(&net, 1, outside(afi)), None, "{version:?} {wait}");
+            assert!(net.routers.values().all(|o| o.external.0.is_empty()));
+        }
+    }
+}
+
+#[test]
 fn a_range_goes_out_as_one() {
     for (version, afi) in ALL {
         let range = p(if afi == Afi::Ipv4 {

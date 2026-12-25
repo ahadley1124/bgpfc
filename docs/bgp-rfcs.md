@@ -76,6 +76,9 @@ protocols near the end is not counted.
   gives no labels, has no VRFs, and is no PE.
 - RFC 9012: the address of a tunnel's endpoint is not looked up in the registry
   of special-purpose addresses (§3.1).
+- RFC 2328, RFC 5340: virtual links, and networks on which not everybody hears
+  everybody, are not there. RFC 3101: each route of a not-so-stubby area is
+  translated by itself. RFC 5838: an IPv4 MTU that is not IPv6's is not told of.
 - RFC 7454: operator practice. [`hardening.md`](hardening.md) goes through it;
   what it asks of a tool other than the router, as generating prefix lists from
   a registry, bgpfc has none of.
@@ -335,15 +338,15 @@ What BGP works with, listed so that what is not planned is written down too.
 | [6483](https://datatracker.ietf.org/doc/html/rfc6483) | Validation of Route Origination Using the Resource Certificate Public Key Infrastructure (PKI) and Route Origin Authorizations (ROAs) | Informational | `done` | Its outcomes, as RFC 6811 has them. |
 | [8416](https://datatracker.ietf.org/doc/html/rfc8416) | Simplified Local Internet Number Resource Management with the RPKI (SLURM) | PS | `no` | Routinator can read such files itself. |
 | [8608](https://datatracker.ietf.org/doc/html/rfc8608) | BGPsec Algorithms, Key Formats, and Signature Formats | PS | `later` | AGENTS.md §9 step 31. |
-| [2328](https://datatracker.ietf.org/doc/html/rfc2328) | OSPF Version 2 | Internet Standard; updated by 5709, 6549, 6845, 6860, 7474, 8042, 9355, 9454 | `later` | AGENTS.md §9 step 30. |
-| [3101](https://datatracker.ietf.org/doc/html/rfc3101) | The OSPF Not-So-Stubby Area (NSSA) Option | PS | `later` | AGENTS.md §9 step 30. |
-| [5709](https://datatracker.ietf.org/doc/html/rfc5709) | OSPFv2 HMAC-SHA Cryptographic Authentication | PS; updated by 7474 | `later` | AGENTS.md §9 step 30. |
+| [2328](https://datatracker.ietf.org/doc/html/rfc2328) | OSPF Version 2 | Internet Standard; updated by 5709, 6549, 6845, 6860, 7474, 8042, 9355, 9454 | `partial` | The IGP daemon, [`igp.md`](igp.md): no virtual links, no NBMA networks. |
+| [3101](https://datatracker.ietf.org/doc/html/rfc3101) | The OSPF Not-So-Stubby Area (NSSA) Option | PS | `partial` | `nssa`; no ranges of translated routes. |
+| [5709](https://datatracker.ietf.org/doc/html/rfc5709) | OSPFv2 HMAC-SHA Cryptographic Authentication | PS; updated by 7474 | `done` | `key`. |
 | [7474](https://datatracker.ietf.org/doc/html/rfc7474) | Security Extension for OSPFv2 When Using Manual Key Management | PS | `later` | AGENTS.md §9 step 30. |
 | [3623](https://datatracker.ietf.org/doc/html/rfc3623) | Graceful OSPF Restart | PS | `later` | AGENTS.md §9 step 30. |
-| [6987](https://datatracker.ietf.org/doc/html/rfc6987) | OSPF Stub Router Advertisement | Informational; updated by 8770, 10041 | `later` | The word that BGP has converged, for the OSPF daemon beside it, is there (`convergence`); the native one is AGENTS.md §9 step 30. |
-| [5340](https://datatracker.ietf.org/doc/html/rfc5340) | OSPF for IPv6 | PS; updated by 6845, 6860, 7503, 8362, 9454 | `later` | AGENTS.md §9 step 30. |
-| [5838](https://datatracker.ietf.org/doc/html/rfc5838) | Support of Address Families in OSPFv3 | PS; updated by 6969, 7949, 8362, 9454 | `later` | AGENTS.md §9 step 30. |
-| [7166](https://datatracker.ietf.org/doc/html/rfc7166) | Supporting Authentication Trailer for OSPFv3 | PS | `later` | AGENTS.md §9 step 30. |
+| [6987](https://datatracker.ietf.org/doc/html/rfc6987) | OSPF Stub Router Advertisement | Informational; updated by 8770, 10041 | `done` | `stub-router`; with `convergence` of bgpfcd until BGP has converged. |
+| [5340](https://datatracker.ietf.org/doc/html/rfc5340) | OSPF for IPv6 | PS; updated by 6845, 6860, 7503, 8362, 9454 | `partial` | `ospf v3`; no virtual links, one interface to a link. |
+| [5838](https://datatracker.ietf.org/doc/html/rfc5838) | Support of Address Families in OSPFv3 | PS; updated by 6969, 7949, 8362, 9454 | `partial` | `family ipv4`; one MTU for both families. |
+| [7166](https://datatracker.ietf.org/doc/html/rfc7166) | Supporting Authentication Trailer for OSPFv3 | PS | `done` | `key`. |
 | [1195](https://datatracker.ietf.org/doc/html/rfc1195) | Use of OSI IS-IS for routing in TCP/IP and dual environments | PS; updated by 1349, 5302, 5304 | `later` | AGENTS.md §9 step 30. |
 | [5305](https://datatracker.ietf.org/doc/html/rfc5305) | IS-IS Extensions for Traffic Engineering | PS; updated by 5307, 8918 | `later` | AGENTS.md §9 step 30. |
 | [5308](https://datatracker.ietf.org/doc/html/rfc5308) | Routing IPv6 with IS-IS | PS; updated by 7775 | `later` | AGENTS.md §9 step 30. |

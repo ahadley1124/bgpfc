@@ -24,6 +24,8 @@
 
 pub mod filter;
 pub mod hops;
+#[cfg(not(miri))]
+pub mod interfaces;
 pub mod kernel;
 pub mod mirror;
 #[cfg(not(miri))]
@@ -33,7 +35,7 @@ pub mod nft;
 pub mod reconcile;
 pub mod route;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use bgpfc_wire::prefix::Prefix;
@@ -174,6 +176,10 @@ pub struct Fib {
     mode: Mode,
     table: u32,
     protocol: u8,
+    /// The metric of its routes (`RTA_PRIORITY`).
+    metric: u32,
+    /// Those of the routes that have another.
+    metrics: HashMap<Prefix, u32>,
     /// The desired and the installed routes.
     routes: Routes,
     seq: u32,
@@ -198,6 +204,8 @@ impl Fib {
             mode,
             table,
             protocol,
+            metric: route::METRIC,
+            metrics: HashMap::new(),
             routes: Routes::new(),
             seq: 1,
             #[cfg(not(miri))]
@@ -207,6 +215,13 @@ impl Fib {
             #[cfg(not(miri))]
             buf: Vec::new(),
         }
+    }
+
+    /// Give the routes `metric` instead of bgpfcd's ([`route::METRIC`]): the kernel
+    /// uses the route with the lowest, and those of an IGP come after BGP's.
+    #[must_use]
+    pub fn with_metric(self, metric: u32) -> Fib {
+        Fib { metric, ..self }
     }
 
     /// The mode.
@@ -266,6 +281,7 @@ impl Fib {
     #[cfg(not(miri))]
     pub fn sync_keeping(&mut self, keep: &[Afi]) -> Result<Vec<Applied>, FibError> {
         let mut installed = Table::new();
+        self.metrics.clear();
         for afi in [Afi::Ipv4, Afi::Ipv6] {
             for r in self.dump(afi)? {
                 if r.protocol == self.protocol
@@ -275,6 +291,11 @@ impl Fib {
                     // The kernel reports the interface, which a delete
                     // may name.
                     installed.insert(r.dst, hops);
+                    // Our routes of before may have had another metric.
+                    let metric = r.priority.unwrap_or(0);
+                    if metric != self.metric {
+                        self.metrics.insert(r.dst, metric);
+                    }
                 }
             }
         }
@@ -300,6 +321,37 @@ impl Fib {
     pub fn set(&mut self, change: Change) -> Option<Applied> {
         let op = self.plan_one(change)?;
         self.run(&[op]).pop()
+    }
+
+    /// [`Fib::set_all`] for one change, whose route is to have `metric` instead of the
+    /// others'. The kernel tells routes apart by it, so one whose metric changes is
+    /// removed first.
+    pub fn set_with_metric(&mut self, change: Change, metric: u32, out: &mut Vec<Applied>) {
+        let prefix = change.prefix;
+        if self.metric_of(&prefix) != metric {
+            if let Some(hop) = self.routes.installed(&prefix) {
+                out.extend(self.run(&[Op::Delete { prefix, hop }]));
+            }
+            self.metrics.insert(prefix, metric);
+        }
+        let gone = change.hop.is_none();
+        out.extend(self.set(change));
+        if gone {
+            self.metrics.remove(&prefix);
+        }
+    }
+
+    fn metric_of(&self, prefix: &Prefix) -> u32 {
+        self.metrics.get(prefix).copied().unwrap_or(self.metric)
+    }
+
+    /// The route to `prefix` through `hops`, as the kernel is told of it.
+    #[cfg(not(miri))]
+    fn message(&self, prefix: Prefix, hops: &Hops) -> RouteMsg {
+        RouteMsg {
+            priority: Some(self.metric_of(&prefix)),
+            ..RouteMsg::through(prefix, hops, self.table, self.protocol)
+        }
     }
 
     /// Apply changes of the RIB's routes, in order, adding what was done
@@ -470,16 +522,11 @@ impl Fib {
                 // A batch changes a prefix once at most, so what is
                 // installed is what the operation finds.
                 Op::Set { prefix, hop } if self.routes.installed(prefix).is_some() => {
-                    RouteMsg::through(*prefix, hop, self.table, self.protocol)
-                        .encode_set_with(seq, ack)
+                    self.message(*prefix, hop).encode_set_with(seq, ack)
                 }
-                Op::Set { prefix, hop } => {
-                    RouteMsg::through(*prefix, hop, self.table, self.protocol)
-                        .encode_add_with(seq, ack)
-                }
+                Op::Set { prefix, hop } => self.message(*prefix, hop).encode_add_with(seq, ack),
                 Op::Delete { prefix, hop } => {
-                    RouteMsg::through(*prefix, hop, self.table, self.protocol)
-                        .encode_delete_with(seq, ack)
+                    self.message(*prefix, hop).encode_delete_with(seq, ack)
                 }
             });
         }

@@ -143,7 +143,7 @@ fn octets<const N: usize>(b: &[u8], at: usize) -> Option<[u8; N]> {
 }
 
 /// The address in a `struct sockaddr_in` or `sockaddr_in6`.
-fn source(b: &[u8]) -> Option<SocketAddr> {
+pub(crate) fn source(b: &[u8]) -> Option<SocketAddr> {
     let family = c_int::from(ffi::sa_family_t::from_ne_bytes(octets(b, 0)?));
     let port = u16::from_be_bytes(octets(b, 2)?);
     match family {
@@ -160,7 +160,7 @@ fn source(b: &[u8]) -> Option<SocketAddr> {
 
 /// The destination address and the TTL in the control messages `b`, each a
 /// `struct cmsghdr` and its data, padded to the size of a word (`cmsg(3)`).
-fn parse_control(mut b: &[u8]) -> (Option<IpAddr>, Option<u8>) {
+pub(crate) fn parse_control(mut b: &[u8]) -> (Option<IpAddr>, Option<u8>) {
     const WORD: usize = size_of::<usize>();
     // `size_t cmsg_len; int cmsg_level; int cmsg_type;`, <bits/socket.h>.
     const HEADER: usize = WORD + 8;

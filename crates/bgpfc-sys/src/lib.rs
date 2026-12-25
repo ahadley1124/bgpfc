@@ -35,7 +35,10 @@
 //! And it tells the TTL and the destination of the UDP datagrams it
 //! receives, and sends some with a TTL and a DS field, for BFD (RFC 5881).
 //!
-//! And it turns interface names into indexes and back.
+//! And it turns interface names into indexes and back, and says how fast a link is.
+//!
+//! And it opens raw sockets on one interface, for the OSPF of `bgpfc-igpd` (RFC
+//! 2328 §A.1, RFC 5340 §A.1).
 //!
 //! And it has the C library return freed memory to the system
 //! (`malloc_trim(3)`).
@@ -55,6 +58,7 @@ mod netlink;
 mod netns;
 mod privilege;
 mod process;
+mod raw;
 mod signal;
 mod tcp;
 mod udp;
@@ -67,7 +71,7 @@ pub use caps::{Capability, Effective, drop_capability, keep_capabilities, keep_o
 pub use connect::{TcpConnect, mark_routing_traffic, min_ttl, set_min_ttl, set_ttl, ttl};
 pub use inherit::clear_ambient_capabilities;
 pub use inherit::inherit_only_standard_streams;
-pub use interface::{interface_index, interface_name};
+pub use interface::{interface_index, interface_name, link_speed};
 pub use listen::{mark_listener, save_syns, set_listener_ttl, syn_ttl};
 pub use memory::give_back_free_memory;
 pub use netlink::NetlinkSocket;
@@ -76,6 +80,7 @@ pub use privilege::{Identity, drop_to, is_root, lookup_group, lookup_user};
 pub use process::send_signal_to_group;
 pub use process::wait_for_exit;
 pub use process::{ChildSignal, send_signal, set_parent_death_signal};
+pub use raw::{Packet, RawOptions, RawSocket};
 pub use signal::{Signal, Signals};
 pub use tcp::{TcpKeepalive, set_tcp_keepalive, tcp_keepalive};
 pub use udp::{Datagram, UdpReceiver, udp_sender};

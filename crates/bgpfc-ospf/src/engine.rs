@@ -330,7 +330,10 @@ impl Ospf {
         let index = config.index;
         match self.interfaces.get_mut(&index) {
             Some(i) if i.config == config => return,
-            Some(i) if i.config.same_session(&config) => i.config = config,
+            Some(i) if i.config.same_session(&config) => {
+                i.config = config;
+                self.spf.request(now);
+            }
             _ => {
                 self.interface_down(index, now, out);
                 let new = Interface::new(config, now);
@@ -361,7 +364,25 @@ impl Ospf {
         self.own.retain(|(at, _)| *at != At::Link(index));
         self.leaving.retain(|(at, _)| *at != At::Link(index));
         self.changed(now);
+        self.spf.request(now);
         self.finish(now, out);
+    }
+
+    /// Tell everybody that we are gone (§14.1): what we said is flushed. Nothing is to be
+    /// done with the process afterwards.
+    pub fn stop(&mut self, now: Instant, out: &mut Vec<Output>) {
+        let databases = [At::As]
+            .into_iter()
+            .chain(self.areas.keys().map(|a| At::Area(*a)));
+        let ours: Vec<(At, LsaKey)> = databases
+            .filter_map(|at| Some((at, self.db(at)?)))
+            .flat_map(|(at, db)| db.0.keys().map(move |key| (at, *key)))
+            .filter(|(_, key)| self.is_own(*key))
+            .collect();
+        for (at, key) in ours {
+            self.expire(at, key, now);
+        }
+        self.send_flood(now, out);
     }
 
     /// Take `config` in place of what there was, with the interfaces to be brought
@@ -395,13 +416,13 @@ impl Ospf {
             self.config = config;
         }
         self.changed(now);
+        self.spf.request(now);
         self.finish(now, out);
     }
 
-    /// Something that our LSAs or the routes depend on is another.
+    /// Something that our LSAs depend on is another. The routes follow from those.
     pub(crate) fn changed(&mut self, now: Instant) {
         self.originate_at = Some(now);
-        self.spf.request(now);
     }
 
     pub(crate) fn interface_changed(&self, index: u32, out: &mut Vec<Output>) {
@@ -892,6 +913,13 @@ impl Ospf {
         self.let_go.extend(&self.leaving);
         if (from == State::Full) != (state == State::Full) {
             self.changed(now);
+            let all = self.interfaces.values().flat_map(|i| i.neighbors.values());
+            if state == State::Full && all.filter(|n| n.state == State::Full).count() == 1 {
+                // The delays keep routers in step (RFC 8405 §4), and until now there
+                // was nobody to be in step with.
+                self.spf = Schedule::default();
+                self.spf.request(now);
+            }
         }
         // §9.2, NeighborChange: one that comes or goes.
         let waits = self.interfaces[&index].state == InterfaceState::Waiting;

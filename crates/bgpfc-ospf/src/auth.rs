@@ -73,8 +73,8 @@ impl std::fmt::Display for Refused {
 
 /// "the hexadecimal value 0x878FE1F3 repeated" (RFC 5709 §3.3).
 const PAD: [u8; 4] = [0x87, 0x8f, 0xe1, 0xf3];
-/// The Cryptographic Protocol ID of version 3 (RFC 7166 §4.4).
-const PROTOCOL: [u8; 2] = [0, 2];
+/// The Cryptographic Protocol ID of version 3 (RFC 7166 §4.4, §7).
+const PROTOCOL: [u8; 2] = [0, 1];
 /// Octets of an Authentication Trailer before the digest.
 const TRAILER: usize = 16;
 

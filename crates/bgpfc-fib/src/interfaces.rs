@@ -1,0 +1,299 @@
+//! The interfaces of this host as an IGP needs them: what kind of link each is on,
+//! its MTU, and its addresses with their prefix lengths. Read whole whenever
+//! anything about them changes, as there are few of them and changes are rare.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::time::Duration;
+
+use bgpfc_sys::NetlinkSocket;
+
+use crate::FibError;
+use crate::kernel::{
+    self, RTM_DELADDR, RTM_DELLINK, RTM_NEWADDR, RTM_NEWLINK, RTNLGRP_IPV4_IFADDR,
+    RTNLGRP_IPV6_IFADDR, RTNLGRP_LINK,
+};
+use crate::netlink::{self, Attr, Message, NetlinkError};
+
+/// `IFLA_MTU`, `<linux/if_link.h>`.
+const IFLA_MTU: u16 = 4;
+/// `IFF_UP`, `IFF_LOOPBACK`, `IFF_POINTOPOINT` and `IFF_RUNNING`, `<linux/if.h>`.
+const IFF_UP: u32 = 0x1;
+const IFF_LOOPBACK: u32 = 0x8;
+const IFF_POINTOPOINT: u32 = 0x10;
+const IFF_RUNNING: u32 = 0x40;
+/// `IFA_FLAGS`, `<linux/if_addr.h>`: all 32 bits of the flags.
+const IFA_FLAGS: u16 = 8;
+/// `IFA_F_DADFAILED`, `IFA_F_DEPRECATED` and `IFA_F_TENTATIVE`: the address is not, or
+/// not yet, to be used.
+const NOT_USABLE: u32 = 0x08 | 0x20 | 0x40;
+/// Changes that come within this are one.
+const GATHER: Duration = Duration::from_millis(10);
+/// Room for a datagram ([`crate::monitor`]).
+const BUF: usize = 64 << 10;
+
+/// An interface.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Interface {
+    /// `ifi_index`.
+    pub index: u32,
+    /// Its name.
+    pub name: String,
+    /// Whether it is up, and has a carrier (`IFF_UP`, `IFF_RUNNING`).
+    pub up: bool,
+    /// Whether it is the loopback interface (`IFF_LOOPBACK`).
+    pub loopback: bool,
+    /// Whether its link has two ends (`IFF_POINTOPOINT`).
+    pub point_to_point: bool,
+    /// Its MTU.
+    pub mtu: u32,
+    /// Its addresses, with the lengths of their prefixes, in the order that the kernel
+    /// has them: the first of IPv4 is the primary one.
+    pub addresses: Vec<(IpAddr, u8)>,
+}
+
+/// The interfaces, and those of them that were down in between.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Interfaces {
+    /// All of them, by index.
+    pub all: BTreeMap<u32, Interface>,
+    /// Those that went down or away since the last time, whatever they are now: the
+    /// kernel removed the routes through them.
+    pub lost: Vec<u32>,
+}
+
+/// Decode an `RTM_NEWLINK` payload: all but the addresses.
+fn link(payload: &[u8]) -> Result<Option<Interface>, NetlinkError> {
+    let Some(known) = kernel::decode_link(payload)? else {
+        return Ok(None);
+    };
+    // invariant: decode_link found a whole `struct ifinfomsg`, whose flags are at 8.
+    let (head, rest) = payload.split_at(kernel::IFINFOMSG_LEN);
+    let flags = u32::from_ne_bytes([head[8], head[9], head[10], head[11]]);
+    let mut mtu = 0;
+    for Attr { ty, value } in netlink::parse_attrs(rest)? {
+        if ty == IFLA_MTU {
+            mtu = value.first_chunk().map_or(0, |v| u32::from_ne_bytes(*v));
+        }
+    }
+    Ok(Some(Interface {
+        index: known.index,
+        name: known.name,
+        up: flags & (IFF_UP | IFF_RUNNING) == IFF_UP | IFF_RUNNING,
+        loopback: flags & IFF_LOOPBACK != 0,
+        point_to_point: flags & IFF_POINTOPOINT != 0,
+        mtu,
+        addresses: Vec::new(),
+    }))
+}
+
+/// Decode an `RTM_NEWADDR` payload: the interface, the address and its prefix length;
+/// `None` for one that is not to be used.
+fn address(payload: &[u8]) -> Result<Option<(u32, IpAddr, u8)>, NetlinkError> {
+    let Some(known) = kernel::decode_address(payload)? else {
+        return Ok(None);
+    };
+    // invariant: decode_address found a whole `struct ifaddrmsg`: the family, the
+    // prefix length, eight bits of flags, the scope and the index.
+    let (head, rest) = payload.split_at(kernel::IFADDRMSG_LEN);
+    let mut flags = u32::from(head[2]);
+    for Attr { ty, value } in netlink::parse_attrs(rest)? {
+        if ty == IFA_FLAGS {
+            flags = value
+                .first_chunk()
+                .map_or(flags, |v| u32::from_ne_bytes(*v));
+        }
+    }
+    Ok((flags & NOT_USABLE == 0).then_some((known.index, known.addr, head[1])))
+}
+
+/// Take one message of a dump, or one that came in between; whether it ended the dump
+/// `seq`.
+fn take(m: &Message<'_>, seq: u32, found: &mut Interfaces) -> Result<bool, FibError> {
+    let lost = &mut found.lost;
+    match m.header.ty {
+        netlink::NLMSG_DONE if m.header.seq == seq => return Ok(true),
+        netlink::NLMSG_ERROR if m.header.seq == seq => {
+            return Err(FibError::Kernel(-netlink::parse_error(m.payload)?));
+        }
+        RTM_NEWLINK if m.header.seq == seq => {
+            if let Some(i) = link(m.payload)? {
+                found.all.insert(i.index, i);
+            }
+        }
+        RTM_NEWADDR if m.header.seq == seq => {
+            if let Some((index, addr, len)) = address(m.payload)?
+                && let Some(i) = found.all.get_mut(&index)
+            {
+                i.addresses.push((addr, len));
+            }
+        }
+        // Notifications: what is there is read whole, but not that something was gone.
+        RTM_NEWLINK => lost.extend(link(m.payload)?.filter(|i| !i.up).map(|i| i.index)),
+        RTM_DELLINK => lost.extend(link(m.payload)?.map(|i| i.index)),
+        RTM_DELADDR => lost.extend(kernel::decode_address(m.payload)?.map(|a| a.index)),
+        _ => {}
+    }
+    Ok(false)
+}
+
+/// Follows the interfaces.
+#[derive(Debug)]
+pub struct Watch {
+    socket: NetlinkSocket,
+    seq: u32,
+    buf: Vec<u8>,
+    /// What was lost since the last read.
+    lost: Vec<u32>,
+    dirty: bool,
+}
+
+impl Watch {
+    /// Subscribe to what happens to interfaces and addresses.
+    ///
+    /// # Errors
+    /// The socket's.
+    pub fn open() -> Result<Watch, FibError> {
+        let groups = [RTNLGRP_LINK, RTNLGRP_IPV4_IFADDR, RTNLGRP_IPV6_IFADDR];
+        Ok(Watch {
+            socket: NetlinkSocket::open_subscribed(&groups)?,
+            seq: 0,
+            buf: vec![0; BUF],
+            lost: Vec::new(),
+            dirty: true,
+        })
+    }
+
+    /// Wait for up to `timeout` until something changed, and read all of it; `None` if
+    /// nothing did. The first time it is read at once.
+    ///
+    /// # Errors
+    /// The socket's, or a malformed reply.
+    pub fn next(&mut self, timeout: Duration) -> Result<Option<Interfaces>, FibError> {
+        if !self.dirty && !self.socket.wait(Some(timeout))? {
+            return Ok(None);
+        }
+        while self.socket.wait(Some(GATHER))? {
+            self.receive(0, &mut Interfaces::default())?;
+        }
+        let mut found = Interfaces::default();
+        for request in [kernel::encode_link_dump, kernel::encode_address_dump] {
+            self.seq = self.seq.wrapping_add(1).max(1);
+            self.socket.send(&request(self.seq))?;
+            while !self.receive(self.seq, &mut found)? {}
+        }
+        self.dirty = false;
+        found.lost = std::mem::take(&mut self.lost);
+        found.lost.sort_unstable();
+        found.lost.dedup();
+        Ok(Some(found))
+    }
+
+    /// Take the next datagram; whether it ended the dump `seq`.
+    fn receive(&mut self, seq: u32, found: &mut Interfaces) -> Result<bool, FibError> {
+        let n = match self.socket.recv(&mut self.buf) {
+            Ok(n) => n,
+            // Something was missed, which the read that follows makes good.
+            Err(e) if e.raw_os_error() == Some(crate::monitor::ENOBUFS) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let mut done = false;
+        for m in netlink::parse(&self.buf[..n])? {
+            done |= take(&m, seq, found)?;
+            // Something changed while it was read: it is read again.
+            self.dirty |= seq != 0 && m.header.seq != seq;
+        }
+        self.lost.append(&mut found.lost);
+        Ok(done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn attr(ty: u16, value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        netlink::push_attr(&mut out, ty, value);
+        out
+    }
+
+    fn message(ty: u16, seq: u32, parts: &[&[u8]]) -> Vec<u8> {
+        netlink::encode(ty, 0, seq, &parts.concat())
+    }
+
+    fn feed(messages: &[Vec<u8>], found: &mut Interfaces) -> bool {
+        let octets = messages.concat();
+        let all = netlink::parse(&octets).unwrap();
+        all.iter()
+            .map(|m| take(m, 1, found).unwrap())
+            .fold(false, |a, b| a | b)
+    }
+
+    /// `struct ifinfomsg` of interface 2 with `flags`, and its name and MTU.
+    fn eth0(flags: u32) -> Vec<u8> {
+        let mut head = vec![0; 16];
+        head[4..8].copy_from_slice(&2u32.to_ne_bytes());
+        head[8..12].copy_from_slice(&flags.to_ne_bytes());
+        [head, attr(3, b"eth0\0"), attr(4, &9000u32.to_ne_bytes())].concat()
+    }
+
+    fn addr(family: u8, len: u8, flags: u32, address: &[u8]) -> Vec<u8> {
+        let mut head = vec![family, len, 0, 0];
+        head.extend(2u32.to_ne_bytes());
+        [head, attr(1, address), attr(8, &flags.to_ne_bytes())].concat()
+    }
+
+    #[test]
+    fn a_dump_says_what_there_is() {
+        let mut found = Interfaces::default();
+        let link_local = "fe80::1".parse::<std::net::Ipv6Addr>().unwrap();
+        let done = feed(
+            &[
+                message(RTM_NEWLINK, 1, &[&eth0(0x1043)]),
+                message(RTM_NEWADDR, 1, &[&addr(2, 24, 0x80, &[192, 0, 2, 1])]),
+                message(RTM_NEWADDR, 1, &[&addr(10, 64, 0x80, &link_local.octets())]),
+                // Tentative: another may have it.
+                message(RTM_NEWADDR, 1, &[&addr(10, 64, 0x40, &[1; 16])]),
+                message(netlink::NLMSG_DONE, 1, &[&[0; 4]]),
+            ],
+            &mut found,
+        );
+        assert!(done && found.lost.is_empty());
+        let expected = Interface {
+            index: 2,
+            name: "eth0".to_owned(),
+            up: true,
+            loopback: false,
+            point_to_point: false,
+            mtu: 9000,
+            addresses: vec![([192, 0, 2, 1].into(), 24), (link_local.into(), 64)],
+        };
+        assert_eq!(found.all.into_values().collect::<Vec<_>>(), [expected]);
+    }
+
+    #[test]
+    fn what_was_down_in_between_is_noted() {
+        let mut found = Interfaces::default();
+        // Up without a carrier, then up; and an address that goes.
+        feed(&[message(RTM_NEWLINK, 0, &[&eth0(0x1003)])], &mut found);
+        assert_eq!(found.lost, [2]);
+        found.lost.clear();
+        feed(&[message(RTM_NEWLINK, 0, &[&eth0(0x1043)])], &mut found);
+        assert_eq!(found.lost, []);
+        let gone = addr(2, 24, 0, &[192, 0, 2, 1]);
+        feed(&[message(RTM_DELADDR, 0, &[&gone])], &mut found);
+        feed(&[message(RTM_DELLINK, 0, &[&eth0(0)])], &mut found);
+        assert_eq!(found.lost, [2, 2]);
+        assert!(found.all.is_empty(), "read by dumps alone");
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn the_loopback_interface_is_found() {
+        let mut watch = Watch::open().unwrap();
+        let found = watch.next(Duration::ZERO).unwrap().unwrap();
+        let lo = found.all.values().find(|i| i.name == "lo").unwrap();
+        assert!(lo.loopback && lo.mtu > 0);
+    }
+}

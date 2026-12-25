@@ -621,6 +621,74 @@ pub fn bgpfcctl_path() -> PathBuf {
     candidate
 }
 
+/// A `bgpfc-igpd` with its control socket.
+pub struct Igpd {
+    /// The process.
+    pub daemon: Daemon,
+    /// Its control socket.
+    pub socket: PathBuf,
+    /// Its configuration file.
+    pub config: PathBuf,
+}
+
+impl Igpd {
+    /// Start one in namespace `ns` with `config`, to which the control socket and a log
+    /// level are added.
+    ///
+    /// # Panics
+    /// If the configuration cannot be written, or the binary cannot be built or spawned.
+    #[must_use]
+    pub fn start(lab: &Lab, ns: &str, config: &str) -> Igpd {
+        let binary = bgpfcd_path().with_file_name("bgpfc-igpd");
+        if !binary.exists() {
+            let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+                .args(["build", "-p", "bgpfc-igpd", "-q"])
+                .status()
+                .expect("cargo build -p bgpfc-igpd");
+            assert!(status.success(), "building bgpfc-igpd");
+        }
+        let igpd = Igpd {
+            socket: lab.dir.join(format!("igpd-{ns}.sock")),
+            config: lab.dir.join(format!("igpd-{ns}.conf")),
+            daemon: {
+                let path = lab.dir.join(format!("igpd-{ns}.conf"));
+                fs::write(&path, Igpd::whole(lab, ns, config)).expect("igpd config");
+                let mut cmd = lab.exec(ns, binary.to_str().expect("path"));
+                cmd.arg("-c").arg(&path);
+                Daemon::start(cmd, lab.dir.join(format!("igpd-{ns}.log")))
+            },
+        };
+        let up = wait_for(Duration::from_secs(10), || igpd.socket.exists());
+        assert!(up, "bgpfc-igpd:\n{}", igpd.daemon.log_text());
+        igpd
+    }
+
+    fn whole(lab: &Lab, ns: &str, config: &str) -> String {
+        let socket = lab.dir.join(format!("igpd-{ns}.sock"));
+        format!(
+            "log {{ level debug; }} control {{ socket \"{}\"; }}\n{config}",
+            socket.display()
+        )
+    }
+
+    /// Have it run with another configuration, by a reload.
+    ///
+    /// # Panics
+    /// If the file cannot be written, or the reload is refused.
+    pub fn reload(&self, lab: &Lab, ns: &str, config: &str) {
+        fs::write(&self.config, Igpd::whole(lab, ns, config)).expect("igpd config");
+        let (said, ok) = bgpfcctl(&self.socket, &["reload"]);
+        assert!(ok, "reload: {said}");
+    }
+
+    /// What `bgpfcctl` shows for `words`.
+    #[must_use]
+    pub fn show(&self, words: &str) -> String {
+        let words: Vec<&str> = words.split_whitespace().collect();
+        bgpfcctl(&self.socket, &[&["show"], &words[..]].concat()).0
+    }
+}
+
 /// Run `bgpfcctl -s socket args...`; stdout and stderr, and whether it
 /// succeeded.
 ///

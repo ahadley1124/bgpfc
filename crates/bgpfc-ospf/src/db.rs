@@ -23,8 +23,8 @@ pub(crate) struct Entry {
     pub(crate) arrived: Seconds,
     /// It is on its way out: kept until every neighbor knows (§14).
     pub(crate) leaving: bool,
-    /// A neighbor got it from us.
-    pub(crate) told: bool,
+    /// When a neighbor got it from us first, or zero.
+    pub(crate) told: Seconds,
 }
 
 // AGENTS.md §9, step 30: a database can have an LSA for every route.
@@ -83,7 +83,7 @@ impl Db {
             born: now - u32::from(age),
             arrived: now,
             leaving: age == MAX_AGE,
-            told: false,
+            told: 0,
             lsa,
         };
         let is_new = |old: &Entry| {

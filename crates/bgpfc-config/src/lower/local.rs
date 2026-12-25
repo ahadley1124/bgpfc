@@ -10,7 +10,7 @@ use crate::parser::{Arg, Statement};
 /// The names of the kernel's route protocols (`rtm_protocol`,
 /// `<linux/rtnetlink.h>` and, from 186 on, those that FRR writes): who
 /// installed a route. `static` and `ospf` are what several write.
-const PROTOCOLS: [(&str, &[u8]); 11] = [
+const PROTOCOLS: [(&str, &[u8]); 12] = [
     // RTPROT_KERNEL: the networks of the interfaces' addresses.
     ("connected", &[2]),
     // RTPROT_BOOT: `ip route add` without `proto`.
@@ -21,6 +21,7 @@ const PROTOCOLS: [(&str, &[u8]); 11] = [
     ("bird", &[12]),
     ("dhcp", &[16]),
     ("babel", &[42]),
+    ("bgp", &[186]),
     ("isis", &[187]),
     ("ospf", &[188]),
     ("rip", &[189]),
@@ -29,6 +30,8 @@ const PROTOCOLS: [(&str, &[u8]); 11] = [
 
 /// `RTPROT_BGP`: the routes of BGP daemons, bgpfcd's own among them.
 const RTPROT_BGP: u8 = 186;
+/// `RTPROT_OSPF`.
+const RTPROT_OSPF: u8 = 188;
 
 impl Lowerer {
     /// `originate { [policy NAME;] PREFIX [{ ... }] ... }`.
@@ -203,24 +206,40 @@ impl Lowerer {
 
     /// The numbers of the protocols `t` names, sorted, each once.
     fn protocols(&mut self, t: &Statement) -> Option<Vec<u8>> {
+        self.protocols_but(t, RTPROT_BGP, "BGP")
+    }
+
+    /// The protocols that an IGP can take routes of: all but its own.
+    pub(super) fn igp_protocols(&mut self, t: &Statement) -> Option<Vec<u8>> {
+        self.protocols_but(t, RTPROT_OSPF, "OSPF")
+    }
+
+    fn protocols_but(&mut self, t: &Statement, own: u8, whose: &str) -> Option<Vec<u8>> {
         if t.args.is_empty() || t.block.is_some() {
-            self.err(t.pos, "`protocol` takes one name or more");
+            self.err(t.pos, format!("`{}` takes one protocol or more", t.keyword));
             return None;
         }
         let mut numbers = Vec::new();
         for a in &t.args {
             if let Some((_, known)) = PROTOCOLS.iter().find(|(name, _)| *name == a.value) {
+                if known.contains(&own) {
+                    let message = format!("routes of {whose} would come back as our own");
+                    self.err(a.pos, message);
+                    return None;
+                }
                 numbers.extend_from_slice(known);
                 continue;
             }
-            let names: Vec<_> = PROTOCOLS.iter().map(|(name, _)| *name).collect();
+            let names: Vec<_> = PROTOCOLS
+                .iter()
+                .filter(|(_, n)| !n.contains(&own))
+                .map(|(name, _)| *name)
+                .collect();
             let what = format!("a protocol number or one of: {}", names.join(", "));
             let number = self.parse::<u8>(a, &what)?;
-            if number == RTPROT_BGP {
-                self.err(
-                    a.pos,
-                    "186 is that of the routes of BGP daemons, which would come back as our own",
-                );
+            if number == own {
+                let message = format!("{own} is that of the routes of {whose} daemons");
+                self.err(a.pos, message + ", which would come back as our own");
                 return None;
             }
             numbers.push(number);

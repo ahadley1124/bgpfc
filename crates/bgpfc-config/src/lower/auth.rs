@@ -121,7 +121,7 @@ impl Lowerer {
     }
 
     /// Whether the secret is in hexadecimal.
-    fn secret_format(&mut self, t: &Statement) -> Option<bool> {
+    pub(super) fn secret_format(&mut self, t: &Statement) -> Option<bool> {
         let a = self.arg(t)?;
         match a.value.as_str() {
             "text" => Some(false),

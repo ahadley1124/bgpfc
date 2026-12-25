@@ -14,6 +14,8 @@ pub enum Capability {
     NetBindService,
     /// `CAP_NET_ADMIN` (12): change routes.
     NetAdmin,
+    /// `CAP_NET_RAW` (13): raw sockets.
+    NetRaw,
     /// `CAP_SYS_ADMIN` (21): join a network namespace (`setns(2)`).
     SysAdmin,
 }
@@ -24,6 +26,7 @@ impl Capability {
         match self {
             Capability::NetBindService => 10,
             Capability::NetAdmin => 12,
+            Capability::NetRaw => 13,
             Capability::SysAdmin => 21,
         }
     }
@@ -34,6 +37,7 @@ impl fmt::Display for Capability {
         f.write_str(match self {
             Capability::NetBindService => "CAP_NET_BIND_SERVICE",
             Capability::NetAdmin => "CAP_NET_ADMIN",
+            Capability::NetRaw => "CAP_NET_RAW",
             Capability::SysAdmin => "CAP_SYS_ADMIN",
         })
     }

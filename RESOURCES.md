@@ -87,6 +87,19 @@ wider list of BGP RFCs, with how far bgpfc implements each.
 - [RFC 10093 - BGP Next Hop-Dependent Characteristics Attribute](https://datatracker.ietf.org/doc/html/rfc10093)
 - [RFC 4364 - BGP/MPLS IP Virtual Private Networks (VPNs)](https://datatracker.ietf.org/doc/html/rfc4364)
 
+## The IGP daemon
+
+- [RFC 2328 - OSPF Version 2](https://datatracker.ietf.org/doc/html/rfc2328)
+- [RFC 5340 - OSPF for IPv6](https://datatracker.ietf.org/doc/html/rfc5340)
+- [RFC 3101 - The OSPF Not-So-Stubby Area (NSSA) Option](https://datatracker.ietf.org/doc/html/rfc3101)
+- [RFC 5838 - Support of Address Families in OSPFv3](https://datatracker.ietf.org/doc/html/rfc5838)
+- [RFC 5709 - OSPFv2 HMAC-SHA Cryptographic Authentication](https://datatracker.ietf.org/doc/html/rfc5709)
+- [RFC 7166 - Supporting Authentication Trailer for OSPFv3](https://datatracker.ietf.org/doc/html/rfc7166)
+- [RFC 5250 - The OSPF Opaque LSA Option](https://datatracker.ietf.org/doc/html/rfc5250)
+- [RFC 3509 - Alternative Implementations of OSPF Area Border Routers](https://datatracker.ietf.org/doc/html/rfc3509)
+- [RFC 6987 - OSPF Stub Router Advertisement](https://datatracker.ietf.org/doc/html/rfc6987)
+- [RFC 8405 - Shortest Path First (SPF) Back-Off Delay Algorithm for Link-State IGPs](https://datatracker.ietf.org/doc/html/rfc8405)
+
 ## Sessions: authentication and failure detection
 
 - [RFC 2385 - Protection of BGP Sessions via the TCP MD5 Signature Option](https://datatracker.ietf.org/doc/html/rfc2385)

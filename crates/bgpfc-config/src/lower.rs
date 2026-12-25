@@ -27,6 +27,7 @@ mod bmp;
 mod convergence;
 mod dynamic;
 mod flowspec;
+mod igp;
 mod limits;
 mod local;
 mod mrt;
@@ -57,16 +58,13 @@ use crate::ast::{IgpCost, LimitOn, LocalAs, MaximumPrefix};
 use crate::community::CommunityKind;
 use crate::error::{ConfigError, Pos};
 use crate::parser::{Arg, Statement};
+pub(crate) use igp::lower_igp;
 use template::Template;
 
 /// Build a [`Config`] from top-level statements. On any error, `None` and
 /// at least one error.
 pub(crate) fn lower(statements: &[Statement]) -> Result<Config, Vec<ConfigError>> {
-    let mut l = Lowerer {
-        errors: Vec::new(),
-        warnings: Vec::new(),
-        aspa_pos: None,
-    };
+    let mut l = Lowerer::new();
     let cfg = l.file(statements);
     if l.errors.is_empty() {
         // invariant: `file` only returns `None` after pushing an error.
@@ -188,6 +186,14 @@ struct Named {
 }
 
 impl Lowerer {
+    fn new() -> Lowerer {
+        Lowerer {
+            errors: Vec::new(),
+            warnings: Vec::new(),
+            aspa_pos: None,
+        }
+    }
+
     fn err(&mut self, pos: Pos, message: impl Into<String>) {
         self.errors.push(ConfigError::new(pos, message));
     }
@@ -663,16 +669,7 @@ impl Lowerer {
                     });
                     mode.set(self, t.pos, v);
                 }
-                "table" => {
-                    let v = self.arg(t).and_then(|a| match a.value.as_str() {
-                        // <linux/rtnetlink.h> rt_class_t
-                        "main" => Some(254),
-                        "local" => Some(255),
-                        "default" => Some(253),
-                        _ => self.parse::<u32>(a, "a table name or number"),
-                    });
-                    table.set(self, t.pos, v);
-                }
+                "table" => table.read(self, t, Lowerer::fib_table),
                 "protocol" => {
                     let v = self.parse_arg::<u8>(t, "a protocol number (0-255)");
                     protocol.set(self, t.pos, v);
@@ -690,6 +687,16 @@ impl Lowerer {
             fib.protocol = p;
         }
         Some(fib)
+    }
+
+    fn fib_table(&mut self, t: &Statement) -> Option<u32> {
+        self.arg(t).and_then(|a| match a.value.as_str() {
+            // <linux/rtnetlink.h> rt_class_t
+            "main" => Some(254),
+            "local" => Some(255),
+            "default" => Some(253),
+            _ => self.parse::<u32>(a, "a table name or number"),
+        })
     }
 
     fn control(&mut self, s: &Statement) -> Option<Control> {

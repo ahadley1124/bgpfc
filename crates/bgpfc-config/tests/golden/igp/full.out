@@ -1,0 +1,347 @@
+Config {
+    router_id: 192.0.2.1,
+    log_level: Debug,
+    netns: Some(
+        "/run/netns/blue",
+    ),
+    socket: Some(
+        "/run/bgpfc-igpd/igpd.sock",
+    ),
+    fib: Fib {
+        mode: Install,
+        table: 254,
+        metric: 110,
+        plus_cost: true,
+    },
+    prefix_lists: [
+        PrefixList {
+            pos: Pos {
+                line: 7,
+                col: 1,
+            },
+            name: "LAN",
+            entries: [
+                PrefixEntry {
+                    prefix: 10.0.0.0/8,
+                    ge: None,
+                    le: Some(
+                        24,
+                    ),
+                },
+            ],
+        },
+    ],
+    ospf: [
+        Ospf {
+            pos: Pos {
+                line: 9,
+                col: 1,
+            },
+            version: 2,
+            afi: Ipv4,
+            instance: 0,
+            reference_bandwidth: 400000,
+            max_paths: 4,
+            stub_router: true,
+            redistribute: [
+                Redistribute {
+                    pos: Pos {
+                        line: 13,
+                        col: 5,
+                    },
+                    protocols: [
+                        2,
+                        4,
+                        196,
+                    ],
+                    prefix_list: Some(
+                        "LAN",
+                    ),
+                    maximum: 10000,
+                    metric: Metric {
+                        metric: 30,
+                        type_2: false,
+                        tag: 7,
+                    },
+                },
+                Redistribute {
+                    pos: Pos {
+                        line: 14,
+                        col: 5,
+                    },
+                    protocols: [
+                        186,
+                    ],
+                    prefix_list: None,
+                    maximum: 100,
+                    metric: Metric {
+                        metric: 20,
+                        type_2: true,
+                        tag: 0,
+                    },
+                },
+            ],
+            default_route: Some(
+                Metric {
+                    metric: 5,
+                    type_2: true,
+                    tag: 0,
+                },
+            ),
+            areas: [
+                Area {
+                    pos: Pos {
+                        line: 16,
+                        col: 5,
+                    },
+                    id: 0.0.0.0,
+                    kind: Normal,
+                    ranges: [
+                        (
+                            10.0.0.0/8,
+                            true,
+                        ),
+                        (
+                            10.9.0.0/16,
+                            false,
+                        ),
+                    ],
+                    interfaces: [
+                        OspfInterface {
+                            pos: Pos {
+                                line: 17,
+                                col: 9,
+                            },
+                            name: "lo",
+                            cost: None,
+                            kind: None,
+                            hello: 10,
+                            dead: 40,
+                            retransmit: 5,
+                            delay: 1,
+                            priority: 1,
+                            ignore_mtu: false,
+                            auth: None,
+                        },
+                        OspfInterface {
+                            pos: Pos {
+                                line: 18,
+                                col: 9,
+                            },
+                            name: "eth0",
+                            cost: Some(
+                                10,
+                            ),
+                            kind: None,
+                            hello: 1,
+                            dead: 4,
+                            retransmit: 5,
+                            delay: 1,
+                            priority: 1,
+                            ignore_mtu: false,
+                            auth: Password(
+                                "/etc/bgpfc/ospf.pw",
+                            ),
+                        },
+                        OspfInterface {
+                            pos: Pos {
+                                line: 19,
+                                col: 9,
+                            },
+                            name: "vlan*",
+                            cost: None,
+                            kind: Some(
+                                PointToPoint,
+                            ),
+                            hello: 5,
+                            dead: 15,
+                            retransmit: 3,
+                            delay: 2,
+                            priority: 0,
+                            ignore_mtu: true,
+                            auth: Keys(
+                                [
+                                    Key {
+                                        id: 1,
+                                        algorithm: HmacSha256,
+                                        secret_file: "/etc/bgpfc/ospf.key",
+                                        hex: false,
+                                    },
+                                    Key {
+                                        id: 2,
+                                        algorithm: Md5,
+                                        secret_file: "/etc/bgpfc/old.key",
+                                        hex: true,
+                                    },
+                                ],
+                            ),
+                        },
+                    ],
+                },
+                Area {
+                    pos: Pos {
+                        line: 28,
+                        col: 5,
+                    },
+                    id: 0.0.0.1,
+                    kind: Stub(
+                        Stub {
+                            summaries: false,
+                            default_cost: 5,
+                        },
+                    ),
+                    ranges: [],
+                    interfaces: [
+                        OspfInterface {
+                            pos: Pos {
+                                line: 28,
+                                col: 57,
+                            },
+                            name: "eth1",
+                            cost: None,
+                            kind: Some(
+                                Passive,
+                            ),
+                            hello: 10,
+                            dead: 40,
+                            retransmit: 5,
+                            delay: 1,
+                            priority: 1,
+                            ignore_mtu: false,
+                            auth: None,
+                        },
+                    ],
+                },
+                Area {
+                    pos: Pos {
+                        line: 29,
+                        col: 5,
+                    },
+                    id: 0.0.0.2,
+                    kind: Nssa(
+                        Stub {
+                            summaries: true,
+                            default_cost: 1,
+                        },
+                    ),
+                    ranges: [],
+                    interfaces: [
+                        OspfInterface {
+                            pos: Pos {
+                                line: 29,
+                                col: 20,
+                            },
+                            name: "eth2",
+                            cost: None,
+                            kind: Some(
+                                Broadcast,
+                            ),
+                            hello: 10,
+                            dead: 40,
+                            retransmit: 5,
+                            delay: 1,
+                            priority: 1,
+                            ignore_mtu: false,
+                            auth: None,
+                        },
+                    ],
+                },
+            ],
+        },
+        Ospf {
+            pos: Pos {
+                line: 31,
+                col: 1,
+            },
+            version: 3,
+            afi: Ipv6,
+            instance: 0,
+            reference_bandwidth: 100000,
+            max_paths: 16,
+            stub_router: false,
+            redistribute: [],
+            default_route: None,
+            areas: [
+                Area {
+                    pos: Pos {
+                        line: 31,
+                        col: 11,
+                    },
+                    id: 0.0.0.0,
+                    kind: Normal,
+                    ranges: [],
+                    interfaces: [
+                        OspfInterface {
+                            pos: Pos {
+                                line: 31,
+                                col: 20,
+                            },
+                            name: "eth0",
+                            cost: None,
+                            kind: None,
+                            hello: 10,
+                            dead: 40,
+                            retransmit: 5,
+                            delay: 1,
+                            priority: 1,
+                            ignore_mtu: false,
+                            auth: None,
+                        },
+                    ],
+                },
+            ],
+        },
+        Ospf {
+            pos: Pos {
+                line: 32,
+                col: 1,
+            },
+            version: 3,
+            afi: Ipv4,
+            instance: 65,
+            reference_bandwidth: 100000,
+            max_paths: 16,
+            stub_router: false,
+            redistribute: [],
+            default_route: None,
+            areas: [
+                Area {
+                    pos: Pos {
+                        line: 32,
+                        col: 37,
+                    },
+                    id: 0.0.0.0,
+                    kind: Normal,
+                    ranges: [],
+                    interfaces: [
+                        OspfInterface {
+                            pos: Pos {
+                                line: 32,
+                                col: 46,
+                            },
+                            name: "eth0",
+                            cost: None,
+                            kind: None,
+                            hello: 10,
+                            dead: 40,
+                            retransmit: 5,
+                            delay: 1,
+                            priority: 1,
+                            ignore_mtu: false,
+                            auth: Keys(
+                                [
+                                    Key {
+                                        id: 300,
+                                        algorithm: HmacSha256,
+                                        secret_file: "k",
+                                        hex: false,
+                                    },
+                                ],
+                            ),
+                        },
+                    ],
+                },
+            ],
+        },
+    ],
+}

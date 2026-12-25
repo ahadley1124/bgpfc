@@ -1,0 +1,22 @@
+[package]
+name = "bgpfc-igpd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Interior routing daemon beside bgpfcd: OSPF for IPv4 and IPv6"
+
+[dependencies]
+bgpfc-config.workspace = true
+bgpfc-control.workspace = true
+bgpfc-crypto.workspace = true
+bgpfc-fib.workspace = true
+bgpfc-log.workspace = true
+bgpfc-ospf.workspace = true
+bgpfc-policy.workspace = true
+bgpfc-sys.workspace = true
+bgpfc-wire.workspace = true
+
+[lints]
+workspace = true

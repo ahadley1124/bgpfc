@@ -134,9 +134,10 @@ impl Ospf {
             if same && !old.leaving && !at_once {
                 return;
             }
-            let due = old.arrived + MIN_INTERVAL;
-            // One that nobody has seen can be taken back.
-            if !at_once && !old.leaving && old.told && seconds < due {
+            // One that nobody has seen can be taken back; and a neighbor that saw it takes
+            // no other within a second (§13 step 5 a).
+            let due = (old.arrived + MIN_INTERVAL).max(old.told + 2);
+            if !at_once && !old.leaving && old.told > 0 && seconds < due {
                 let due = self.instant(due);
                 self.originate_at = Some(self.originate_at.map_or(due, |at| at.min(due)));
                 return;
