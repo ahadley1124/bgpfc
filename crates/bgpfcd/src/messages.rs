@@ -181,6 +181,15 @@ pub(crate) struct PeerReport {
     pub(crate) reflector: Option<Reflector>,
 }
 
+/// How far the end of root is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RootEnds {
+    /// About to come.
+    Soon,
+    /// It has come.
+    Now,
+}
+
 /// What the RIB thread tells the FIB thread, and what the control plane
 /// asks it.
 #[derive(Debug)]
@@ -223,6 +232,9 @@ pub(crate) enum FibMsg {
         /// Where the report goes.
         reply: SyncSender<FibReport>,
     },
+    /// bgpfcd stops being root: keep what installing routes takes
+    /// (`crate::fib::keep_net_admin_over`), and answer.
+    RootEnds(RootEnds, SyncSender<()>),
     /// Check that the kernel holds the routes installed, and install again
     /// those it lost (`bgpfc_fib::Fib::verify`).
     Verify,

@@ -56,7 +56,7 @@ pub use auth::{
     AoAlgorithm, AoKey, AoState, Secret, TcpAuth, ao_state, change_ao_keys, check_auth,
     set_accepted_auth, set_listener_auth, set_listener_range_auth,
 };
-pub use caps::{Capability, Effective, drop_capability};
+pub use caps::{Capability, Effective, drop_capability, keep_capabilities, keep_only};
 pub use connect::{TcpConnect, mark_routing_traffic, min_ttl, set_min_ttl, set_ttl, ttl};
 pub use inherit::clear_ambient_capabilities;
 pub use inherit::inherit_only_standard_streams;

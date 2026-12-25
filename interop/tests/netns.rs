@@ -485,3 +485,37 @@ fn the_sidecar_runs_in_the_namespace() {
     assert_ne!(ns_of(pid), ns_id(Path::new("/proc/self/ns/net")));
     assert_eq!(cap_eff(pid), 0, "Routinator holds no capability");
 }
+
+/// README, "Option B": bgpfcd that was root until it had opened its sockets
+/// installs routes, now and after `--user`, with one capability in one
+/// thread.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn routes_are_installed_after_the_drop_from_root() {
+    let lab = Lab::new("no", 44);
+    let bird = start_bird(&lab);
+    let ns_b = lab.b.clone();
+    let opts = bgpfcd_opts(&lab, "", &["--netns", &ns_b, "--user", "nobody"]);
+    let mut bgpfcd = start_bgpfcd(&lab, &ns_b, &opts);
+    assert_established(&lab, &bird, &bgpfcd);
+    let routes = || Daemon::ip_in(&lab, &ns_b, &["route", "show", "proto", "bgp"]);
+    let ok = wait_for(Duration::from_secs(20), || !routes().is_empty());
+    assert!(ok, "{}", bgpfcd.log_text());
+    let mut able = Vec::new();
+    for task in fs::read_dir(format!("/proc/{}/task", bgpfcd.pid())).unwrap() {
+        let task = task.unwrap().path();
+        let status = fs::read_to_string(task.join("status")).unwrap();
+        let of = |name: &str| {
+            let line = status.lines().find_map(|l| l.strip_prefix(name)).unwrap();
+            u64::from_str_radix(line.trim(), 16).unwrap()
+        };
+        let sets = (of("CapEff:"), of("CapPrm:"), of("CapAmb:"));
+        if sets != (0, 0, 0) {
+            assert_eq!(sets, (CAP_NET_ADMIN, CAP_NET_ADMIN, 0));
+            able.push(fs::read_to_string(task.join("comm")).unwrap());
+        }
+    }
+    assert_eq!(able, ["fib\n"]);
+    assert!(bgpfcd.terminate(Duration::from_secs(20)));
+    assert_eq!(routes(), "", "cleaned up at the end");
+}
