@@ -322,14 +322,14 @@ proptest! {
             let mut held: Vec<(IpAddr, Option<Asn>)> = rib
                 .candidates(V4, prefix(n))
                 .iter()
-                .map(|r| (r.peer, r.attrs.otc))
+                .map(|r| (r.peer, r.attrs.otc()))
                 .collect();
             expected.sort();
             held.sort();
             prop_assert_eq!(&held, &expected, "candidates for {}", prefix(n));
 
             // What every neighbor has been sent of the best route.
-            let best = rib.loc_rib(V4).find(|(p, _)| *p == prefix(n)).map(|(_, r)| (r.peer, r.attrs.otc));
+            let best = rib.loc_rib(V4).find(|(p, _)| *p == prefix(n)).map(|(_, r)| (r.peer, r.attrs.otc()));
             for (i, info) in infos.iter().enumerate() {
                 let want = match best {
                     None => Fate::No,

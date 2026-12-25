@@ -686,13 +686,13 @@ impl Policies for NextHopSelf {
         peer: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         _: RovState,
     ) -> Imported {
         let IpAddr::V4(local) = peer.local_addr else {
             return Verdict::Accept.into();
         };
-        let mut a = a.clone();
+        let mut a = a.unpack();
         a.next_hop = NextHop::Ipv4(local);
         Verdict::Modified(a).into()
     }
@@ -702,7 +702,7 @@ impl Policies for NextHopSelf {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Verdict::Accept
@@ -743,7 +743,7 @@ impl Policies for Counting {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Imported {
         *self.0.lock().unwrap() += 1;
@@ -755,7 +755,7 @@ impl Policies for Counting {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Verdict::Accept
@@ -790,7 +790,7 @@ fn only_destinations_of_the_changed_next_hop_are_decided_again() {
         &[65_003],
         "10.0.0.3",
     );
-    let before: Vec<Arc<PathAttrs>> = ["100.64.0.0/24", "100.64.1.0/24"]
+    let before: Vec<Arc<AttrSet>> = ["100.64.0.0/24", "100.64.1.0/24"]
         .iter()
         .map(|d| Arc::clone(rib.routes(V4, p(d))[0].attrs))
         .collect();
@@ -1191,7 +1191,7 @@ impl Policies for MaybeSelf {
         peer: &PeerInfo,
         f: AddressFamily,
         p: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         r: RovState,
     ) -> Imported {
         if self.0 {
@@ -1206,7 +1206,7 @@ impl Policies for MaybeSelf {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Verdict::Accept
@@ -1747,10 +1747,10 @@ impl Policies for DropHosts {
         _: &PeerInfo,
         _: AddressFamily,
         prefix: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         _: RovState,
     ) -> Imported {
-        let mut a = attrs.clone();
+        let mut a = attrs.unpack();
         if prefix.prefix_len() == 32 {
             a.marks.forward = Forward::Discard;
         }
@@ -1762,7 +1762,7 @@ impl Policies for DropHosts {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Verdict::Accept

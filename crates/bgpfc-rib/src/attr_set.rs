@@ -1,0 +1,456 @@
+//! The attributes of a route as the RIB keeps them.
+//!
+//! A full table has a set for every five or six of its routes, so what a set
+//! takes is, after the routes themselves, most of what the table does; and
+//! route selection reads the sets of a million destinations, each a wait for
+//! main memory. An [`AttrSet`] is therefore 48 octets, a cache line with the
+//! counts of its [`Arc`](std::sync::Arc), with what route selection asks for in
+//! it, and one allocation for all its lists, the path among them. What few
+//! routes have is apart. [`PathAttrs`] is the same with a field for each
+//! attribute, for making and changing one.
+
+use std::hash::{Hash, Hasher};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use bgpfc_wire::aigp::Aigp;
+use bgpfc_wire::as_path::PathRef;
+use bgpfc_wire::attribute::{Aggregator, Origin};
+use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
+use bgpfc_wire::mp::NextHop;
+use bgpfc_wire::types::{Asn, RouterId};
+
+use crate::attrs::{Chunks, Forward, Marks, PathAttrs, UnknownAttribute};
+use crate::nexthop::{Hop, KERNELS};
+use crate::reflection::Reflection;
+
+/// The path attributes of a route, packed. Equal ones are equal attributes,
+/// as [`PathAttrs::normalise`] left their lists.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AttrSet {
+    /// The next hop, the `AS_PATH`, and the three kinds of communities, one
+    /// after the other: as many words of each as the counts below say.
+    words: Box<[u32]>,
+    rare: Option<Box<Rare>>,
+    /// 0 without one, as route selection has it (RFC 4271 §9.1.2.2 c)).
+    /// Whether there is one is among the flags.
+    med: u32,
+    local_pref: u32,
+    /// The leftmost AS of the path, 0 if it is empty.
+    first_as: Asn,
+    path: u16,
+    /// What the path counts for in route selection.
+    hops: u16,
+    communities: u16,
+    ext_communities: u16,
+    large_communities: u16,
+    flags: Flags,
+}
+
+const _: () = assert!(size_of::<AttrSet>() == 48);
+
+/// Attributes that few routes have.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Rare {
+    aggregator: Option<Aggregator>,
+    unknown: Box<[UnknownAttribute]>,
+    otc: Option<Asn>,
+    reflection: Option<Box<Reflection>>,
+    aigp: Option<Box<Aigp>>,
+}
+
+/// What takes a few bits: ORIGIN, which attributes there are, and the marks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Flags(u16);
+
+impl Flags {
+    const ORIGIN: u16 = 0x3;
+    const MED: u16 = 1 << 2;
+    const LOCAL_PREF: u16 = 1 << 3;
+    const ATOMIC: u16 = 1 << 4;
+    /// The next hop is an IPv6 one, and has a link-local address with it.
+    const V6: u16 = 1 << 5;
+    const LINK_LOCAL: u16 = 1 << 6;
+    const OUR_MED: u16 = 1 << 7;
+    const OUR_NEXT_HOP: u16 = 1 << 8;
+    const DISCARD: u16 = 1 << 9;
+    const KERNEL: u16 = 1 << 10;
+
+    fn of(a: &PathAttrs) -> Flags {
+        let (v6, link_local) = match a.next_hop {
+            NextHop::Ipv4(_) => (false, false),
+            NextHop::Ipv6 { link_local, .. } => (true, link_local.is_some()),
+        };
+        let bits = [
+            (a.med.is_some(), Flags::MED),
+            (a.local_pref.is_some(), Flags::LOCAL_PREF),
+            (a.atomic_aggregate, Flags::ATOMIC),
+            (v6, Flags::V6),
+            (link_local, Flags::LINK_LOCAL),
+            (a.marks.med, Flags::OUR_MED),
+            (a.marks.next_hop, Flags::OUR_NEXT_HOP),
+            (a.marks.forward == Forward::Discard, Flags::DISCARD),
+            (a.marks.forward == Forward::Kernel, Flags::KERNEL),
+        ];
+        let origin = u16::from(a.origin as u8);
+        Flags(
+            bits.iter()
+                .filter(|(on, _)| *on)
+                .fold(origin, |f, (_, bit)| f | bit),
+        )
+    }
+
+    const fn has(self, bit: u16) -> bool {
+        self.0 & bit != 0
+    }
+}
+
+/// `n` words or members, as [`AttrSet`] counts them.
+fn count(n: usize) -> u16 {
+    // invariant: a message has at most 65535 octets (RFC 8654 §4), and no
+    // list has two of them for a word; policy adds what the configuration
+    // spells out.
+    u16::try_from(n).expect("invariant: fewer than 65536 words")
+}
+
+/// The high and the low 32 bits.
+fn halves(v: u64) -> [u32; 2] {
+    // invariant: 32 bits.
+    [v >> 32, v & 0xffff_ffff].map(|h| u32::try_from(h).unwrap_or_default())
+}
+
+fn words_of(a: Ipv6Addr) -> [u32; 4] {
+    let bits = a.to_bits();
+    [96, 64, 32, 0].map(|shift| {
+        // invariant: 32 bits.
+        u32::try_from(bits >> shift & 0xffff_ffff).unwrap_or_default()
+    })
+}
+
+fn v6_of(words: &[u32]) -> Ipv6Addr {
+    Ipv6Addr::from_bits(words.iter().fold(0, |a, w| a << 32 | u128::from(*w)))
+}
+
+impl From<PathAttrs> for AttrSet {
+    fn from(a: PathAttrs) -> AttrSet {
+        let flags = Flags::of(&a);
+        let path = a.as_path.words();
+        let n = 8
+            + path.len()
+            + a.communities.len()
+            + 2 * a.ext_communities.len()
+            + 3 * a.large_communities.len();
+        let mut words = Vec::with_capacity(n);
+        match a.next_hop {
+            NextHop::Ipv4(h) => words.push(h.to_bits()),
+            NextHop::Ipv6 { global, link_local } => {
+                words.extend(words_of(global));
+                words.extend(link_local.into_iter().flat_map(words_of));
+            }
+        }
+        words.extend(path);
+        words.extend(a.communities.iter().map(|c| c.0));
+        words.extend((a.ext_communities.iter()).flat_map(|c| halves(u64::from_be_bytes(c.0))));
+        words.extend((a.large_communities.iter()).flat_map(|c| [c.global, c.local1, c.local2]));
+        let rare = Rare {
+            aggregator: a.aggregator,
+            unknown: a.unknown,
+            otc: a.otc,
+            reflection: a.reflection,
+            aigp: a.aigp,
+        };
+        AttrSet {
+            words: words.into_boxed_slice(),
+            rare: (rare != Rare::default()).then(|| Box::new(rare)),
+            med: a.med.unwrap_or(0),
+            local_pref: a.local_pref.unwrap_or(0),
+            first_as: a.as_path.first_asn().unwrap_or(Asn(0)),
+            path: count(path.len()),
+            hops: count(a.as_path.hop_count()),
+            communities: count(a.communities.len()),
+            ext_communities: count(a.ext_communities.len()),
+            large_communities: count(a.large_communities.len()),
+            flags,
+        }
+    }
+}
+
+impl AttrSet {
+    /// The attributes a field each, to change them.
+    #[must_use]
+    pub fn unpack(&self) -> PathAttrs {
+        PathAttrs {
+            origin: self.origin(),
+            as_path: self.as_path().to_owned(),
+            next_hop: self.next_hop(),
+            med: self.med(),
+            marks: self.marks(),
+            local_pref: self.local_pref(),
+            atomic_aggregate: self.atomic_aggregate(),
+            aggregator: self.aggregator(),
+            communities: self.communities().collect(),
+            ext_communities: self.ext_communities().collect(),
+            large_communities: self.large_communities().collect(),
+            unknown: self.unknown().into(),
+            otc: self.otc(),
+            reflection: self.reflection().map(|r| Box::new(r.clone())),
+            aigp: self.aigp().map(|a| Box::new(a.clone())),
+        }
+    }
+
+    /// ORIGIN.
+    #[must_use]
+    pub fn origin(&self) -> Origin {
+        // invariant: made of one.
+        u8::try_from(self.flags.0 & Flags::ORIGIN)
+            .ok()
+            .and_then(Origin::from_u8)
+            .unwrap_or(Origin::Incomplete)
+    }
+
+    /// `MULTI_EXIT_DISC`.
+    #[must_use]
+    pub fn med(&self) -> Option<u32> {
+        self.flags.has(Flags::MED).then_some(self.med)
+    }
+
+    /// The same, 0 where there is none (RFC 4271 §9.1.2.2 c)).
+    pub(crate) fn med_or_0(&self) -> u32 {
+        self.med
+    }
+
+    /// `LOCAL_PREF`.
+    #[must_use]
+    pub fn local_pref(&self) -> Option<u32> {
+        (self.flags.has(Flags::LOCAL_PREF)).then_some(self.local_pref)
+    }
+
+    /// `ATOMIC_AGGREGATE`.
+    #[must_use]
+    pub fn atomic_aggregate(&self) -> bool {
+        self.flags.has(Flags::ATOMIC)
+    }
+
+    /// What our own policy says of the route.
+    #[must_use]
+    pub fn marks(&self) -> Marks {
+        Marks {
+            med: self.flags.has(Flags::OUR_MED),
+            next_hop: self.flags.has(Flags::OUR_NEXT_HOP),
+            forward: self.forward(),
+        }
+    }
+
+    fn forward(&self) -> Forward {
+        if self.flags.has(Flags::DISCARD) {
+            Forward::Discard
+        } else if self.flags.has(Flags::KERNEL) {
+            Forward::Kernel
+        } else {
+            Forward::NextHop
+        }
+    }
+
+    /// How many words the next hop takes.
+    fn next_hop_words(&self) -> usize {
+        match (self.flags.has(Flags::V6), self.flags.has(Flags::LINK_LOCAL)) {
+            (false, _) => 1,
+            (true, false) => 4,
+            (true, true) => 8,
+        }
+    }
+
+    /// The `n` words after the next hop and `before` more.
+    fn list(&self, before: usize, n: usize) -> &[u32] {
+        let from = self.next_hop_words() + before;
+        // invariant: the words are as many as the counts say.
+        &self.words[from..from + n]
+    }
+
+    /// `NEXT_HOP`, or the `MP_REACH_NLRI` next hop.
+    #[must_use]
+    pub fn next_hop(&self) -> NextHop {
+        // invariant: one word at least.
+        match &self.words[..self.next_hop_words()] {
+            [v4] => NextHop::Ipv4(Ipv4Addr::from_bits(*v4)),
+            v6 => {
+                let (global, link_local) = v6.split_at(4);
+                NextHop::Ipv6 {
+                    global: v6_of(global),
+                    link_local: (!link_local.is_empty()).then(|| v6_of(link_local)),
+                }
+            }
+        }
+    }
+
+    /// The next hop to resolve, as [`PathAttrs::next_hop_addr`] has it.
+    #[must_use]
+    pub fn next_hop_addr(&self) -> IpAddr {
+        match self.forward() {
+            Forward::Discard => return Hop::DISCARD.gateway,
+            Forward::Kernel => return KERNELS,
+            Forward::NextHop => {}
+        }
+        if self.flags.has(Flags::V6) {
+            v6_of(&self.words[..4]).into()
+        } else {
+            Ipv4Addr::from_bits(self.words[0]).into()
+        }
+    }
+
+    /// `AS_PATH`.
+    #[must_use]
+    pub fn as_path(&self) -> PathRef<'_> {
+        PathRef::from_words(self.list(0, self.path.into()))
+    }
+
+    /// What the path counts for in route selection:
+    /// [`hop_count`](bgpfc_wire::as_path::AsPath::hop_count).
+    pub(crate) fn hop_count(&self) -> u16 {
+        self.hops
+    }
+
+    /// The leftmost AS of the path, if it has one.
+    pub(crate) fn first_as(&self) -> Option<Asn> {
+        Some(self.first_as).filter(|a| *a != Asn(0))
+    }
+
+    fn community_words(&self) -> &[u32] {
+        self.list(self.path.into(), self.communities.into())
+    }
+
+    /// COMMUNITIES, sorted and unique.
+    pub fn communities(&self) -> impl ExactSizeIterator<Item = Community> + '_ {
+        self.community_words().iter().map(|c| Community(*c))
+    }
+
+    /// Whether the route carries `c`.
+    #[must_use]
+    pub fn has_community(&self, c: Community) -> bool {
+        self.community_words().binary_search(&c.0).is_ok()
+    }
+
+    /// Extended Communities, sorted and unique.
+    pub fn ext_communities(&self) -> impl ExactSizeIterator<Item = ExtendedCommunity> + '_ {
+        let before = usize::from(self.path) + usize::from(self.communities);
+        let words = self.list(before, 2 * usize::from(self.ext_communities));
+        words.as_chunks().0.iter().map(|[high, low]| {
+            let bits = u64::from(*high) << 32 | u64::from(*low);
+            ExtendedCommunity(bits.to_be_bytes())
+        })
+    }
+
+    /// Large Communities, sorted and unique.
+    pub fn large_communities(&self) -> impl ExactSizeIterator<Item = LargeCommunity> + '_ {
+        let n = 3 * usize::from(self.large_communities);
+        let words = &self.words[self.words.len() - n..];
+        let members = words.as_chunks().0.iter();
+        members.map(|&[global, local1, local2]| LargeCommunity {
+            global,
+            local1,
+            local2,
+        })
+    }
+
+    /// AGGREGATOR.
+    #[must_use]
+    pub fn aggregator(&self) -> Option<Aggregator> {
+        self.rare.as_ref()?.aggregator
+    }
+
+    /// The attributes that are only passed on, by type code.
+    #[must_use]
+    pub fn unknown(&self) -> &[UnknownAttribute] {
+        self.rare.as_ref().map_or(&[], |r| &r.unknown)
+    }
+
+    /// Only to Customer (RFC 9234 §5).
+    #[must_use]
+    pub fn otc(&self) -> Option<Asn> {
+        self.rare.as_ref()?.otc
+    }
+
+    /// `ORIGINATOR_ID` and `CLUSTER_LIST` (RFC 4456 §8).
+    #[must_use]
+    pub fn reflection(&self) -> Option<&Reflection> {
+        self.rare.as_ref()?.reflection.as_deref()
+    }
+
+    /// The Accumulated IGP Metric (RFC 7311).
+    #[must_use]
+    pub fn aigp(&self) -> Option<&Aigp> {
+        self.rare.as_ref()?.aigp.as_deref()
+    }
+
+    /// Octets on the heap beyond the set itself, for memory accounting.
+    #[must_use]
+    pub fn heap_size(&self) -> usize {
+        size_of_val::<[u32]>(&self.words)
+            + self.rare.as_ref().map_or(0, |r| {
+                size_of::<Rare>()
+                    + (r.unknown.iter())
+                        .map(|u| size_of::<UnknownAttribute>() + u.value.len())
+                        .sum::<usize>()
+            })
+    }
+}
+
+impl std::fmt::Debug for AttrSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.unpack().fmt(f)
+    }
+}
+
+// The interner hashes the attributes of every UPDATE. A derived Hash makes a
+// hasher call per field and per element, and SipHash costs about as much per
+// call as per eight octets hashed; this one writes the same as a few long runs
+// of octets. The lists come with their lengths, so different attributes rarely
+// meet; equal ones always hash alike, which is all `Eq` needs.
+impl Hash for AttrSet {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let mut w = Chunks::new(state);
+        for n in [
+            self.flags.0,
+            self.path,
+            self.communities,
+            self.ext_communities,
+            self.large_communities,
+        ] {
+            w.put(&n.to_ne_bytes());
+        }
+        for n in [self.med, self.local_pref].iter().chain(&self.words) {
+            w.put(&n.to_ne_bytes());
+        }
+        if let Some(r) = &self.rare {
+            r.write(&mut w);
+        }
+        w.flush();
+    }
+}
+
+impl Rare {
+    fn write<H: Hasher>(&self, w: &mut Chunks<'_, H>) {
+        let aggregator = self
+            .aggregator
+            .map_or([0; 2], |a| [a.asn.0, a.address.to_bits()]);
+        let otc = self.otc.map_or(0, |a| a.0);
+        for n in aggregator.into_iter().chain([otc]) {
+            w.put(&n.to_ne_bytes());
+        }
+        if let Some(r) = &self.reflection {
+            w.put(&r.originator.map_or(0, RouterId::to_u32).to_ne_bytes());
+            w.len(r.clusters.len());
+            for c in &r.clusters {
+                w.put(&c.0.to_ne_bytes());
+            }
+        }
+        if let Some(a) = &self.aigp {
+            w.len(a.as_bytes().len());
+            w.put(a.as_bytes());
+        }
+        for u in &self.unknown {
+            w.put(&[u.flags, u.code]);
+            w.len(u.value.len());
+            w.put(&u.value);
+        }
+    }
+}

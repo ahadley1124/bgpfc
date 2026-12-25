@@ -290,7 +290,7 @@ impl Policies for RejectDisabled {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         rov: RovState,
     ) -> Imported {
         if rov == RovState::Disabled {
@@ -305,7 +305,7 @@ impl Policies for RejectDisabled {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Verdict::Accept

@@ -326,7 +326,7 @@ pub(crate) struct RouteReport {
     /// The peer it came from.
     pub(crate) peer: IpAddr,
     /// Its attributes.
-    pub(crate) attrs: std::sync::Arc<bgpfc_rib::PathAttrs>,
+    pub(crate) attrs: std::sync::Arc<bgpfc_rib::AttrSet>,
     /// The Path Identifier its peer sent it with (RFC 7911 §3), for a
     /// family the peer sends them for.
     pub(crate) path_id: Option<bgpfc_wire::types::PathId>,
@@ -362,7 +362,7 @@ pub(crate) struct AdjRibsInRoute {
     /// The Path Identifier it came with (RFC 7911 §3).
     pub(crate) path_id: Option<bgpfc_wire::types::PathId>,
     /// Its attributes as the peer sent them.
-    pub(crate) received: std::sync::Arc<bgpfc_rib::PathAttrs>,
+    pub(crate) received: std::sync::Arc<bgpfc_rib::AttrSet>,
 }
 
 /// The RIB's answer.

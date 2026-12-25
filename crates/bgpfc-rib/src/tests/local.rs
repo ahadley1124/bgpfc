@@ -216,14 +216,14 @@ impl crate::Policies for Longer {
         peer: &PeerInfo,
         _: AddressFamily,
         prefix: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         _: RovState,
     ) -> crate::Imported {
         assert_eq!(LocalSource::of(peer.addr), Some(LocalSource::Redistributed));
         if prefix.prefix_len() < 24 {
             return Verdict::Reject.into();
         }
-        let mut a = attrs.clone();
+        let mut a = attrs.unpack();
         a.med = None;
         Verdict::Modified(a).into()
     }
@@ -233,7 +233,7 @@ impl crate::Policies for Longer {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Verdict::Accept

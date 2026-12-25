@@ -81,7 +81,7 @@ fn aggregate(rib: &Rib) -> Option<PathAttrs> {
     let own = LocalSource::Aggregated.addr();
     (routes.iter())
         .find(|r| r.peer == own)
-        .map(|r| PathAttrs::clone(r.attrs))
+        .map(|r| r.attrs.unpack())
 }
 
 /// RFC 9774, Appendix A: each contributing AS gets the more specific routes
@@ -245,7 +245,7 @@ proptest! {
             *q != p(NET) && p(NET).contains(q) && (!listed || q.prefix_len() == 25)
         };
         let best: Vec<(Prefix, IpAddr, BTreeSet<Asn>)> = (rib.loc_rib(V4))
-            .map(|(q, r)| (q, r.peer, r.attrs.as_path.asns().collect()))
+            .map(|(q, r)| (q, r.peer, r.attrs.as_path().asns().collect()))
             .collect();
         let inside: BTreeSet<Asn> = (best.iter())
             .filter(|(q, ..)| takes(q))

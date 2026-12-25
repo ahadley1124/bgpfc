@@ -729,13 +729,13 @@ impl Policies for RaiseFrom {
         from: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         _: RovState,
     ) -> Imported {
         if from.addr != self.0 {
             return Verdict::Accept.into();
         }
-        let mut a = a.clone();
+        let mut a = a.unpack();
         a.local_pref = Some(200);
         Verdict::Modified(a).into()
     }
@@ -745,7 +745,7 @@ impl Policies for RaiseFrom {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Verdict::Accept

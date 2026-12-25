@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use bgpfc_wire::as_path::AsPath;
+use bgpfc_wire::as_path::PathRef;
 use bgpfc_wire::prefix::Prefix;
 
 use crate::aspa::{AspaSet, PathDirection};
@@ -31,10 +31,10 @@ impl ValidationSource for ValidationData {
         self.vrps.validate(prefix, origin)
     }
 
-    fn aspa(&self, path: &AsPath, direction: PathDirection) -> AspaState {
+    fn aspa(&self, path: PathRef<'_>, direction: PathDirection) -> AspaState {
         self.aspas
             .as_ref()
-            .map_or(AspaState::Disabled, |set| set.verify(path, direction))
+            .map_or(AspaState::Disabled, |set| set.verify(&path, direction))
     }
 }
 
@@ -46,9 +46,9 @@ mod tests {
 
     #[test]
     fn no_records_and_no_verification_are_different() {
-        let path = AsPath::sequence(&[Asn(3), Asn(2), Asn(1)]);
+        let path = bgpfc_wire::as_path::AsPath::sequence(&[Asn(3), Asn(2), Asn(1)]);
         let mut data = ValidationData::default();
-        let aspa = |d: &ValidationData| d.aspa(&path, PathDirection::Downstream);
+        let aspa = |d: &ValidationData| d.aspa(path.by_ref(), PathDirection::Downstream);
         assert_eq!(aspa(&data), AspaState::Disabled);
         data.aspas = Some(Arc::default());
         assert_eq!(aspa(&data), AspaState::Unknown);

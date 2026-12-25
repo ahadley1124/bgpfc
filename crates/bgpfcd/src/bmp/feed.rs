@@ -20,7 +20,7 @@ use bgpfc_bmp::{Peer, Route, Stat, View, stat};
 use bgpfc_config::ast::BmpView;
 use bgpfc_fsm::Session;
 use bgpfc_rib::attrs::announced;
-use bgpfc_rib::{Batch, Change, Output, PathAttrs, Rib, Sink, Watch};
+use bgpfc_rib::{AttrSet, Batch, Change, Output, PathAttrs, Rib, Sink, Watch};
 use bgpfc_wire::capability::{Capability, NextHopEncoding};
 use bgpfc_wire::header::{MessageType, frame};
 use bgpfc_wire::open::OpenMessage;
@@ -303,7 +303,7 @@ impl Feed {
             self.routes((Some(addr), View::PrePolicy), family, &batch);
         }
         for (family, next_hop, prefixes, ids) in announced(update).filter(|a| taken(a.0)) {
-            let attrs = Arc::new(PathAttrs::from_update(&update.message, next_hop));
+            let attrs = Arc::new(PathAttrs::from_update(&update.message, next_hop).into());
             let mut batch = Batch::default();
             for (i, prefix) in prefixes.iter().enumerate() {
                 let id = ids.get(i).copied().unwrap_or_default();
@@ -721,7 +721,7 @@ fn gauges(kind: u16, routes: &[(AddressFamily, usize)]) -> impl Iterator<Item = 
     (routes.iter()).map(move |(f, n)| Stat::FamilyGauge(kind, *f, super::num(*n)))
 }
 
-fn announce(batch: &mut Batch, attrs: &Arc<PathAttrs>, prefix: Prefix, id: Option<PathId>) {
+fn announce(batch: &mut Batch, attrs: &Arc<AttrSet>, prefix: Prefix, id: Option<PathId>) {
     match id {
         Some(id) => batch.announce_path(attrs, prefix, id),
         None => batch.announce(attrs, prefix),

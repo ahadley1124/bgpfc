@@ -14,6 +14,7 @@ use bgpfc_wire::types::{ClusterId, RouterId};
 use bgpfc_wire::update::PeerKind;
 
 use crate::Loop;
+use crate::attr_set::AttrSet;
 use crate::attrs::PathAttrs;
 use crate::export::Source;
 use crate::peer::PeerInfo;
@@ -89,12 +90,8 @@ pub(crate) fn receive(from: &PeerInfo, attrs: &mut PathAttrs) {
 /// or its `CLUSTER_LIST` has our `CLUSTER_ID`. Both "SHOULD" be ignored,
 /// and are. Only a reflector has a `CLUSTER_ID`: a client may well have a
 /// router ID that an operator gave a cluster.
-pub(crate) fn looped(
-    local_id: Option<RouterId>,
-    from: &PeerInfo,
-    attrs: &PathAttrs,
-) -> Option<Loop> {
-    let r = attrs.reflection.as_ref()?;
+pub(crate) fn looped(local_id: Option<RouterId>, from: &PeerInfo, attrs: &AttrSet) -> Option<Loop> {
+    let r = attrs.reflection()?;
     if r.originator.is_some() && r.originator == local_id {
         return Some(Loop::Originator);
     }
@@ -122,11 +119,11 @@ pub(crate) fn send(reflection: Option<Box<Reflection>>, to: &PeerInfo) -> Option
 /// self all`, the operator's word that this router is in the forwarding
 /// path of all its clients, is the exception. `ORIGINATOR_ID` and
 /// `CLUSTER_LIST` are out of policy's reach altogether, as §10 has it.
-pub(crate) fn keep(own: &PathAttrs, policy: &mut PathAttrs) {
+pub(crate) fn keep(own: &AttrSet, policy: &mut PathAttrs) {
     if !policy.marks.next_hop {
-        policy.next_hop = own.next_hop;
+        policy.next_hop = own.next_hop();
     }
-    policy.as_path.clone_from(&own.as_path);
-    policy.local_pref = own.local_pref;
-    policy.med = own.med;
+    policy.as_path = own.as_path().to_owned();
+    policy.local_pref = own.local_pref();
+    policy.med = own.med();
 }

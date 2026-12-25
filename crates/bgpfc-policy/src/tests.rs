@@ -4,7 +4,7 @@
 use std::net::IpAddr;
 
 use bgpfc_rib::attrs::UnknownAttribute;
-use bgpfc_rib::{Imported, PathAttrs, PeerInfo, Policies, RovState, Verdict};
+use bgpfc_rib::{AttrSet, Imported, PathAttrs, PeerInfo, Policies, RovState, Verdict};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::community::{Community, LargeCommunity};
@@ -54,7 +54,7 @@ fn set(text: &str) -> PolicySet {
     PolicySet::compile(&cfg).unwrap()
 }
 
-fn route<'a>(prefix: &str, a: &'a PathAttrs) -> Route<'a> {
+fn route<'a>(prefix: &str, a: &'a AttrSet) -> Route<'a> {
     Route {
         egress: None,
         prefix: prefix.parse().unwrap(),
@@ -78,19 +78,22 @@ fn terms_run_in_order_and_undecided_rejects() {
         term rest { match origin egp; action accept; }
     }");
     let a = attrs(&[65_001]);
-    assert_eq!(s.evaluate("P", &route("10.1.0.0/16", &a)), Verdict::Reject);
     assert_eq!(
-        s.evaluate("P", &route("203.0.113.0/24", &a)),
+        s.evaluate("P", &route("10.1.0.0/16", &a.pack())),
+        Verdict::Reject
+    );
+    assert_eq!(
+        s.evaluate("P", &route("203.0.113.0/24", &a.pack())),
         Verdict::Accept
     );
     // `next` keeps the modification, then no term decides: rejected.
     assert_eq!(
-        s.evaluate("P", &route("198.51.100.128/25", &a)),
+        s.evaluate("P", &route("198.51.100.128/25", &a.pack())),
         Verdict::Reject
     );
     // Unknown policy.
     assert_eq!(
-        s.evaluate("NOPE", &route("203.0.113.0/24", &a)),
+        s.evaluate("NOPE", &route("203.0.113.0/24", &a.pack())),
         Verdict::Reject
     );
     assert!(s.has("P"));
@@ -98,7 +101,7 @@ fn terms_run_in_order_and_undecided_rejects() {
     // Empty policy: nothing decides.
     let e = set("policy E { }");
     assert_eq!(
-        e.evaluate("E", &route("203.0.113.0/24", &a)),
+        e.evaluate("E", &route("203.0.113.0/24", &a.pack())),
         Verdict::Reject
     );
 }
@@ -115,21 +118,22 @@ fn every_match_clause_kind() {
     }");
     let mut a = attrs(&[65_001, 5, 7]);
     assert_eq!(
-        s.evaluate("P", &route("203.0.113.0/24", &a)),
+        s.evaluate("P", &route("203.0.113.0/24", &a.pack())),
         Verdict::Accept
     );
     a.as_path = AsPath::sequence(&[Asn(65_001), Asn(8)]);
     assert_eq!(
-        s.evaluate("P", &route("203.0.113.0/24", &a)),
+        s.evaluate("P", &route("203.0.113.0/24", &a.pack())),
         Verdict::Reject
     );
     a.origin = Origin::Incomplete;
     assert_eq!(
-        s.evaluate("P", &route("203.0.113.0/24", &a)),
+        s.evaluate("P", &route("203.0.113.0/24", &a.pack())),
         Verdict::Accept
     );
     a.origin = Origin::Igp;
-    let mut r = route("203.0.113.0/24", &a);
+    let packed = a.pack();
+    let mut r = route("203.0.113.0/24", &packed);
     r.neighbor = ip("10.0.0.9");
     assert_eq!(s.evaluate("P", &r), Verdict::Accept);
     a.large_communities = vec![LargeCommunity {
@@ -139,7 +143,7 @@ fn every_match_clause_kind() {
     }]
     .into();
     assert_eq!(
-        s.evaluate("P", &route("203.0.113.0/24", &a)),
+        s.evaluate("P", &route("203.0.113.0/24", &a.pack())),
         Verdict::Accept
     );
     a.large_communities = Box::default();
@@ -148,7 +152,7 @@ fn every_match_clause_kind() {
     )]
     .into();
     assert_eq!(
-        s.evaluate("P", &route("203.0.113.0/24", &a)),
+        s.evaluate("P", &route("203.0.113.0/24", &a.pack())),
         Verdict::Accept
     );
 }
@@ -173,7 +177,7 @@ fn replacing_communities_spares_no_well_known_one() {
         local2: 3,
     }]
     .into();
-    let Verdict::Modified(m) = s.evaluate("P", &route("203.0.113.0/24", &a)) else {
+    let Verdict::Modified(m) = s.evaluate("P", &route("203.0.113.0/24", &a.pack())) else {
         panic!("expected a modification");
     };
     assert_eq!(*m.communities, [Community::new(65_000, 5)]);
@@ -201,7 +205,7 @@ fn attributes_that_are_only_passed_on_can_be_matched_and_removed() {
     };
     let run = |codes: &[u8]| {
         let a = with(codes);
-        match s.evaluate("P", &route("203.0.113.0/24", &a)) {
+        match s.evaluate("P", &route("203.0.113.0/24", &a.pack())) {
             Verdict::Modified(a) => {
                 let left: Vec<u8> = a.unknown.iter().map(|u| u.code).collect();
                 (left, a.local_pref)
@@ -223,7 +227,7 @@ fn private_asns_are_removed_before_a_prepend_of_the_same_term() {
         term d { match as-path \"^<reserved>+$\"; action reject; }
         term e { action accept; }
     }");
-    let run = |prefix, path: &[u32]| match s.evaluate("P", &route(prefix, &attrs(path))) {
+    let run = |prefix, path: &[u32]| match s.evaluate("P", &route(prefix, &attrs(path).pack())) {
         Verdict::Modified(a) => a.as_path.asns().map(|a| a.0).collect(),
         Verdict::Accept => path.to_vec(),
         Verdict::Reject => vec![],
@@ -254,7 +258,7 @@ fn a_path_cleaned_by_policy_leaves_no_private_as_in_as4_path() {
     };
     let a = attrs(&[4_200_000_001, 7]);
     assert!(has_as4_path(&a));
-    let Verdict::Modified(clean) = s.evaluate("P", &route("203.0.113.0/24", &a)) else {
+    let Verdict::Modified(clean) = s.evaluate("P", &route("203.0.113.0/24", &a.pack())) else {
         panic!("the policy changes the path");
     };
     assert!(!has_as4_path(&clean));
@@ -272,7 +276,7 @@ fn community_sets_match_remove_and_keep() {
             term keep { match community 1:1; set community keep set OWN; action accept; }
             term rest { action reject; }
         }");
-    let run = |a: &PathAttrs| match s.evaluate("P", &route("203.0.113.0/24", a)) {
+    let run = |a: &PathAttrs| match s.evaluate("P", &route("203.0.113.0/24", &a.pack())) {
         Verdict::Modified(a) => Some(a),
         Verdict::Accept => panic!("each term changes the route"),
         Verdict::Reject => None,
@@ -325,7 +329,7 @@ fn set_actions_modify_a_copy() {
         }
     }");
     let a = attrs(&[65_001]);
-    let Verdict::Modified(m) = s.evaluate("P", &route("203.0.113.0/24", &a)) else {
+    let Verdict::Modified(m) = s.evaluate("P", &route("203.0.113.0/24", &a.pack())) else {
         panic!("expected a modification");
     };
     assert_eq!(m.local_pref, Some(200));
@@ -343,7 +347,8 @@ fn set_actions_modify_a_copy() {
     // The original is untouched.
     assert_eq!(a.local_pref, None);
     // next-hop self with no address of the family keeps the next hop.
-    let mut r6 = route("203.0.113.0/24", &a);
+    let packed = a.pack();
+    let mut r6 = route("203.0.113.0/24", &packed);
     r6.local_addr = ip("2001:db8::1");
     let Verdict::Modified(m) = s.evaluate("P", &r6) else {
         panic!("expected a modification");
@@ -372,7 +377,7 @@ fn set_actions_modify_a_copy() {
         let s = set(&format!(
             "policy P {{ term t {{ {sets} action accept; }} }}"
         ));
-        let Verdict::Modified(m) = s.evaluate("P", &route("203.0.113.0/24", &a)) else {
+        let Verdict::Modified(m) = s.evaluate("P", &route("203.0.113.0/24", &a.pack())) else {
             panic!("expected a modification");
         };
         assert_eq!(m.next_hop, NextHop::Ipv4("10.0.0.254".parse().unwrap()));
@@ -384,7 +389,7 @@ fn set_actions_modify_a_copy() {
         term one { set community add 65000:1; action next; }
         term two { match community 65000:1; set med 3; action accept; }
     }");
-    let Verdict::Modified(m) = s.evaluate("Q", &route("203.0.113.0/24", &a)) else {
+    let Verdict::Modified(m) = s.evaluate("Q", &route("203.0.113.0/24", &a.pack())) else {
         panic!("expected a modification");
     };
     assert_eq!(m.med, Some(3));
@@ -394,7 +399,7 @@ fn set_actions_modify_a_copy() {
     let s = set("policy N { term t { set med none; action accept; } }");
     let mut with_med = attrs(&[65_001]);
     with_med.med = Some(5);
-    let Verdict::Modified(m) = s.evaluate("N", &route("203.0.113.0/24", &with_med)) else {
+    let Verdict::Modified(m) = s.evaluate("N", &route("203.0.113.0/24", &with_med.pack())) else {
         panic!("expected a modification");
     };
     assert_eq!((m.med, m.marks.med), (None, false));
@@ -430,7 +435,8 @@ fn match_rpki_sees_each_state_and_not_found_holds_for_disabled() {
     }");
     let a = attrs(&[65_001]);
     let med = |rov: RovState| {
-        let mut r = route("203.0.113.0/24", &a);
+        let packed = a.pack();
+        let mut r = route("203.0.113.0/24", &packed);
         r.rov = rov;
         match s.run("P", &r) {
             Imported {
@@ -451,7 +457,8 @@ fn match_rpki_sees_each_state_and_not_found_holds_for_disabled() {
         term rest { action reject; }
     }");
     for rov in RovState::ALL {
-        let mut r = route("203.0.113.0/24", &a);
+        let packed = a.pack();
+        let mut r = route("203.0.113.0/24", &packed);
         r.rov = rov;
         let accepted = matches!(rov, RovState::NotFound | RovState::Disabled);
         assert_eq!(
@@ -477,7 +484,8 @@ fn set_rpki_is_seen_by_later_terms_and_returned() {
     }");
     let a = attrs(&[65_001]);
     let run = |prefix: &str, a: &PathAttrs, rov: RovState| {
-        let mut r = route(prefix, a);
+        let packed = a.pack();
+        let mut r = route(prefix, &packed);
         r.rov = rov;
         s.run("P", &r)
     };
@@ -515,7 +523,8 @@ fn set_rpki_is_seen_by_later_terms_and_returned() {
         term u { match rpki valid; action reject; }
         term rest { action accept; }
     }");
-    let mut r = route("192.0.2.0/24", &a);
+    let packed = a.pack();
+    let mut r = route("192.0.2.0/24", &packed);
     r.rov = RovState::Valid;
     assert_eq!(
         s.run("Q", &r),
@@ -532,7 +541,8 @@ fn a_term_that_only_sets_the_state_keeps_the_attributes() {
         term t { set rpki valid; action accept; }
     }");
     let a = attrs(&[65_001]);
-    let mut r = route("203.0.113.0/24", &a);
+    let packed = a.pack();
+    let mut r = route("203.0.113.0/24", &packed);
     r.rov = RovState::Invalid;
     // No copy of the attributes, so the RIB keeps the received set.
     assert_eq!(
@@ -592,17 +602,20 @@ fn engine_applies_each_neighbors_policies() {
     };
     let a = attrs(&[65_001]);
     let p: Prefix = "203.0.113.0/24".parse().unwrap();
-    let Verdict::Modified(m) = engine.import(&peer, V4, p, &a, RovState::Disabled).verdict else {
+    let Verdict::Modified(m) = engine
+        .import(&peer, V4, p, &a.pack(), RovState::Disabled)
+        .verdict
+    else {
         panic!("import should set local-pref");
     };
     assert_eq!(m.local_pref, Some(50));
     assert_eq!(
-        engine.export(&peer, V4, p, &a, RovState::Disabled),
+        engine.export(&peer, V4, p, &a.pack(), RovState::Disabled),
         Verdict::Accept
     );
     let other: Prefix = "198.51.100.0/24".parse().unwrap();
     assert_eq!(
-        engine.export(&peer, V4, other, &a, RovState::Disabled),
+        engine.export(&peer, V4, other, &a.pack(), RovState::Disabled),
         Verdict::Reject
     );
     // An unconfigured peer gets nothing.
@@ -610,12 +623,12 @@ fn engine_applies_each_neighbors_policies() {
     stranger.addr = ip("10.0.0.2");
     assert_eq!(
         engine
-            .import(&stranger, V4, p, &a, RovState::Disabled)
+            .import(&stranger, V4, p, &a.pack(), RovState::Disabled)
             .verdict,
         Verdict::Reject
     );
     assert_eq!(
-        engine.export(&stranger, V4, p, &a, RovState::Disabled),
+        engine.export(&stranger, V4, p, &a.pack(), RovState::Disabled),
         Verdict::Reject
     );
     // The engine is given each route's RFC 6811 validation state, and no
@@ -624,15 +637,15 @@ fn engine_applies_each_neighbors_policies() {
     for rov in RovState::ALL {
         for prefix in [p, other] {
             assert_eq!(
-                engine.import(&peer, V4, prefix, &a, rov).verdict,
+                engine.import(&peer, V4, prefix, &a.pack(), rov).verdict,
                 engine
-                    .import(&peer, V4, prefix, &a, RovState::Disabled)
+                    .import(&peer, V4, prefix, &a.pack(), RovState::Disabled)
                     .verdict,
                 "{rov} {prefix}"
             );
             assert_eq!(
-                engine.export(&peer, V4, prefix, &a, rov),
-                engine.export(&peer, V4, prefix, &a, RovState::Disabled),
+                engine.export(&peer, V4, prefix, &a.pack(), rov),
+                engine.export(&peer, V4, prefix, &a.pack(), RovState::Disabled),
                 "{rov} {prefix}"
             );
         }
@@ -687,7 +700,7 @@ fn engine_finds_the_policies_of_dynamic_neighbors_by_range() {
         ("10.1.0.1", Verdict::Reject),
         ("192.0.2.9", Verdict::Reject),
     ] {
-        let got = engine.import(&peer_at(from), V4, p, &a, RovState::Disabled);
+        let got = engine.import(&peer_at(from), V4, p, &a.pack(), RovState::Disabled);
         assert_eq!(got, verdict.into(), "{from}");
     }
 }
@@ -711,19 +724,25 @@ fn engine_import_matches_the_looked_up_state_and_returns_the_set_one() {
     let a = attrs(&[65_001]);
     let p = |s: &str| -> Prefix { s.parse().unwrap() };
     assert_eq!(
-        engine.import(&peer, V4, p("198.51.100.0/24"), &a, RovState::Invalid),
+        engine.import(
+            &peer,
+            V4,
+            p("198.51.100.0/24"),
+            &a.pack(),
+            RovState::Invalid
+        ),
         Imported {
             verdict: Verdict::Accept,
             rov: Some(RovState::Valid)
         }
     );
     assert_eq!(
-        engine.import(&peer, V4, p("192.0.2.0/24"), &a, RovState::Invalid),
+        engine.import(&peer, V4, p("192.0.2.0/24"), &a.pack(), RovState::Invalid),
         Verdict::Reject.into()
     );
     for rov in [RovState::Valid, RovState::NotFound, RovState::Disabled] {
         assert_eq!(
-            engine.import(&peer, V4, p("192.0.2.0/24"), &a, rov),
+            engine.import(&peer, V4, p("192.0.2.0/24"), &a.pack(), rov),
             Verdict::Accept.into(),
             "{rov}"
         );
@@ -767,7 +786,7 @@ fn engine_reads_rov_only_with_a_match_rpki_clause() {
             let prefix: Prefix = prefix.parse().unwrap();
             let answers: Vec<Imported> = RovState::ALL
                 .into_iter()
-                .map(|rov| engine.import(&peer_at(addr), V4, prefix, &a, rov))
+                .map(|rov| engine.import(&peer_at(addr), V4, prefix, &a.pack(), rov))
                 .collect();
             assert!(answers.iter().all(|i| *i == answers[0]), "{addr} {prefix}");
         }
@@ -795,15 +814,15 @@ fn export_sees_the_state_it_is_given() {
     let a = attrs(&[65_001]);
     let p: Prefix = "203.0.113.0/24".parse().unwrap();
     assert_eq!(
-        engine.export(&peer, V4, p, &a, RovState::Invalid),
+        engine.export(&peer, V4, p, &a.pack(), RovState::Invalid),
         Verdict::Reject
     );
     assert_eq!(
-        engine.export(&peer, V4, p, &a, RovState::Valid),
+        engine.export(&peer, V4, p, &a.pack(), RovState::Valid),
         Verdict::Accept
     );
     for rov in [RovState::NotFound, RovState::Disabled] {
-        let Verdict::Modified(m) = engine.export(&peer, V4, p, &a, rov) else {
+        let Verdict::Modified(m) = engine.export(&peer, V4, p, &a.pack(), rov) else {
             panic!("{rov}");
         };
         assert_eq!(m.med, Some(7), "{rov}");
@@ -915,12 +934,12 @@ fn engine_tells_next_hop_self_what_the_session_negotiated() {
     };
     let a = attrs(&[65_001]);
     let p: Prefix = "203.0.113.0/24".parse().unwrap();
-    let Verdict::Modified(m) = engine.export(&peer, V4, p, &a, RovState::Disabled) else {
+    let Verdict::Modified(m) = engine.export(&peer, V4, p, &a.pack(), RovState::Disabled) else {
         panic!("next-hop self modifies");
     };
     assert_eq!(m.next_hop, a.next_hop);
     peer.extended_next_hop = vec![V4];
-    let Verdict::Modified(m) = engine.export(&peer, V4, p, &a, RovState::Disabled) else {
+    let Verdict::Modified(m) = engine.export(&peer, V4, p, &a.pack(), RovState::Disabled) else {
         panic!("next-hop self modifies");
     };
     assert_eq!(
@@ -979,7 +998,7 @@ fn engine_keeps_each_neighbors_policies_apart() {
         assert_eq!(
             local_pref(
                 engine
-                    .import(&peer("10.0.0.1"), V4, p, &a, RovState::Disabled)
+                    .import(&peer("10.0.0.1"), V4, p, &a.pack(), RovState::Disabled)
                     .verdict
             ),
             Some(50)
@@ -987,27 +1006,27 @@ fn engine_keeps_each_neighbors_policies_apart() {
         assert_eq!(
             local_pref(
                 engine
-                    .import(&peer("10.0.0.1"), V4, p, &a, RovState::Disabled)
+                    .import(&peer("10.0.0.1"), V4, p, &a.pack(), RovState::Disabled)
                     .verdict
             ),
             Some(50)
         );
         assert_eq!(
             engine
-                .import(&peer("10.0.0.9"), V4, p, &a, RovState::Disabled)
+                .import(&peer("10.0.0.9"), V4, p, &a.pack(), RovState::Disabled)
                 .verdict,
             Verdict::Reject
         );
         assert_eq!(
             local_pref(
                 engine
-                    .import(&peer("10.0.0.2"), V4, p, &a, RovState::Disabled)
+                    .import(&peer("10.0.0.2"), V4, p, &a.pack(), RovState::Disabled)
                     .verdict
             ),
             Some(200)
         );
         assert_eq!(
-            engine.export(&peer("10.0.0.2"), V4, p, &a, RovState::Disabled),
+            engine.export(&peer("10.0.0.2"), V4, p, &a.pack(), RovState::Disabled),
             Verdict::Reject
         );
     }

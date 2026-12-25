@@ -19,13 +19,13 @@ impl Policies for RejectOneRaiseRest {
         _: &PeerInfo,
         _: AddressFamily,
         p: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         _: RovState,
     ) -> Imported {
         if p == self.0 {
             return Verdict::Reject.into();
         }
-        let mut a = a.clone();
+        let mut a = a.unpack();
         a.local_pref = Some(200);
         Verdict::Modified(a).into()
     }
@@ -34,7 +34,7 @@ impl Policies for RejectOneRaiseRest {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Verdict::Accept
@@ -59,7 +59,7 @@ impl Policies for RejectUnvalidated {
         _: &PeerInfo,
         _: AddressFamily,
         p: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         rov: RovState,
     ) -> Imported {
         self.1.lock().unwrap().push((p, rov));
@@ -74,7 +74,7 @@ impl Policies for RejectUnvalidated {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Verdict::Accept
@@ -96,7 +96,7 @@ impl Policies for RejectSome {
         _: &PeerInfo,
         _: AddressFamily,
         p: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         rov: RovState,
     ) -> Imported {
         self.asked.lock().unwrap().push((p, rov));
@@ -111,7 +111,7 @@ impl Policies for RejectSome {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Verdict::Accept
@@ -122,7 +122,7 @@ impl Policies for RejectSome {
 }
 
 /// What the Adj-RIB-In holds for `prefix`: each peer's route as received.
-fn received(rib: &Rib, family: AddressFamily, prefix: Prefix) -> Vec<(IpAddr, Arc<PathAttrs>)> {
+fn received(rib: &Rib, family: AddressFamily, prefix: Prefix) -> Vec<(IpAddr, Arc<AttrSet>)> {
     routes(rib, family, prefix)
         .into_iter()
         .map(|(peer, r)| (peer, Arc::clone(r.received())))
@@ -160,13 +160,13 @@ fn accepted_routes_are_held_as_received_and_rejected_ones_are_dropped() {
     assert_eq!(f[0].prefix, p("192.0.2.0/24"));
     let c = rib.candidates(V4, p("192.0.2.0/24"));
     assert_eq!(c.len(), 1);
-    assert_eq!(c[0].attrs.local_pref, Some(200));
+    assert_eq!(c[0].attrs.local_pref(), Some(200));
     // It is held as received, for import policy to run on again.
     let held = received(&rib, V4, p("192.0.2.0/24"));
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].0, e1.addr);
-    assert_eq!(*held[0].1, a);
-    assert_eq!(held[0].1.local_pref, None);
+    assert_eq!(*held[0].1, a.pack());
+    assert_eq!(held[0].1.local_pref(), None);
     // Policy rejects the other whatever its validation state, so no
     // change of state could bring it back: it is not kept, takes no
     // memory, and is not counted.
@@ -222,7 +222,7 @@ fn a_route_import_policy_rejected_is_used_once_policy_accepts_it_again() {
     assert_eq!(m.len(), 1);
     assert_eq!(m[0].nlri, vec![rejected]);
     assert_eq!(
-        rib.candidates(V4, p("192.0.2.0/24"))[0].attrs.local_pref,
+        rib.candidates(V4, p("192.0.2.0/24"))[0].attrs.local_pref(),
         None
     );
     assert_eq!(
@@ -275,7 +275,10 @@ fn a_route_rejected_for_its_validation_state_alone_is_held() {
     });
     assert_eq!(fib(&out).len(), 1);
     assert!(rib.candidates(V4, held).is_empty());
-    assert_eq!(received(&rib, V4, held), vec![(e1.addr, Arc::new(a))]);
+    assert_eq!(
+        received(&rib, V4, held),
+        vec![(e1.addr, Arc::new(a.pack()))]
+    );
     assert_eq!(destinations(&rib, V4), vec![p("192.0.2.0/24"), held]);
     assert_eq!(
         rib.peer_stats(e1.addr).unwrap().received,
@@ -438,9 +441,9 @@ fn each_route_is_held_once_with_what_policy_made_of_it() {
     }
     for (_, r) in routes(&rib, V4, p("192.0.2.0/24")) {
         assert_eq!(r.held, None);
-        assert_eq!(r.received().local_pref, None);
-        assert_eq!(r.attrs.local_pref, Some(200));
-        assert_eq!(r.attrs.as_path, r.received().as_path);
+        assert_eq!(r.received().local_pref(), None);
+        assert_eq!(r.attrs.local_pref(), Some(200));
+        assert_eq!(r.attrs.as_path(), r.received().as_path());
     }
     assert_eq!(rib.candidates(V4, p("192.0.2.0/24")).len(), 6);
 }
@@ -533,9 +536,9 @@ fn the_adj_ribs_in_are_listed_as_received() {
             .map(|(prefix, routes)| {
                 let mut peers: Vec<IpAddr> = routes
                     .map(|r| {
-                        assert_eq!(r.attrs.local_pref, Some(200));
-                        assert_eq!(r.received.local_pref, None);
-                        assert_eq!(r.received.as_path, from_as(r.peer));
+                        assert_eq!(r.attrs.local_pref(), Some(200));
+                        assert_eq!(r.received.local_pref(), None);
+                        assert_eq!(r.received.as_path(), from_as(r.peer));
                         r.peer
                     })
                     .collect();

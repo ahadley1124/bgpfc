@@ -26,7 +26,8 @@ use std::sync::Arc;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId};
 
-use crate::attrs::{Interner, PathAttrs};
+use crate::attr_set::AttrSet;
+use crate::attrs::Interner;
 use crate::decision::{self, Candidate};
 use crate::export::{self, Batch};
 use crate::pacing::{Offer, Pace, Pacing, Tick};
@@ -48,7 +49,7 @@ pub(crate) struct SentPath {
     pub(crate) tx: u32,
     /// The attributes export policy left it, before the session rewrite of
     /// RFC 4271 §5.1: what a later change is compared with.
-    pub(crate) attrs: Arc<PathAttrs>,
+    pub(crate) attrs: Arc<AttrSet>,
 }
 
 /// What a peer has been sent of each prefix of one family.
@@ -526,12 +527,13 @@ mod tests {
     use bgpfc_wire::update::PeerKind;
 
     use super::*;
+    use crate::attrs::PathAttrs;
 
     const V4: AddressFamily = AddressFamily::IPV4_UNICAST;
     const LOCAL: Asn = Asn(65_000);
 
-    fn attrs(asn: u32) -> Arc<PathAttrs> {
-        Arc::new(PathAttrs {
+    fn attrs(asn: u32) -> Arc<AttrSet> {
+        Arc::new(AttrSet::from(PathAttrs {
             aigp: None,
             marks: crate::Marks::default(),
             origin: Origin::Igp,
@@ -547,7 +549,7 @@ mod tests {
             unknown: Box::default(),
             otc: None,
             reflection: None,
-        })
+        }))
     }
 
     fn info() -> PeerInfo {
@@ -575,7 +577,7 @@ mod tests {
         }
     }
 
-    fn sent(src: u32, rx: u32, tx: u32, a: &Arc<PathAttrs>) -> SentPath {
+    fn sent(src: u32, rx: u32, tx: u32, a: &Arc<AttrSet>) -> SentPath {
         SentPath {
             src: PeerId(src),
             rx,
@@ -584,7 +586,7 @@ mod tests {
         }
     }
 
-    fn chosen(src: u32, rx: u32, a: &Arc<PathAttrs>) -> Chosen {
+    fn chosen(src: u32, rx: u32, a: &Arc<AttrSet>) -> Chosen {
         Chosen {
             route: 0,
             src: PeerId(src),

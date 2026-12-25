@@ -12,6 +12,7 @@
 use bgpfc_wire::role::Role;
 use bgpfc_wire::types::Asn;
 
+use crate::attr_set::AttrSet;
 use crate::attrs::PathAttrs;
 use crate::peer::PeerInfo;
 
@@ -83,8 +84,8 @@ pub fn receive(from: &PeerInfo, attrs: &mut PathAttrs) -> Result<(), Asn> {
 /// where our Role is Customer (the neighbor is a Provider), Peer, or
 /// RS-Client (the neighbor is an RS).
 #[must_use]
-pub fn blocks_egress(attrs: &PathAttrs, to: &PeerInfo) -> bool {
-    attrs.otc.is_some()
+pub fn blocks_egress(attrs: &AttrSet, to: &PeerInfo) -> bool {
+    attrs.otc().is_some()
         && matches!(
             to.role,
             Some(Role::Customer | Role::Peer | Role::RouteServerClient)
@@ -203,8 +204,12 @@ mod tests {
             // Rule 2: to a Provider, Peer or RS (ours: Customer, Peer,
             // RS-Client), a route with the attribute is not sent.
             let blocked = matches!(role, Role::Customer | Role::Peer | Role::RouteServerClient);
-            assert_eq!(blocks_egress(&a(Some(Asn(7))), &to), blocked, "{role}");
-            assert!(!blocks_egress(&a(None), &to), "{role}");
+            assert_eq!(
+                blocks_egress(&a(Some(Asn(7))).pack(), &to),
+                blocked,
+                "{role}"
+            );
+            assert!(!blocks_egress(&a(None).pack(), &to), "{role}");
             // Rule 1: to a Customer, Peer or RS-Client (ours: Provider,
             // Peer, RS), one without it gets ours; one with it, its own.
             let marked = matches!(role, Role::Provider | Role::Peer | Role::RouteServer);
@@ -215,7 +220,7 @@ mod tests {
         // An unassigned Role, or none: untouched.
         for role in [Some(Role::Unknown(9)), None] {
             let to = with_role(role);
-            assert!(!blocks_egress(&a(Some(Asn(7))), &to));
+            assert!(!blocks_egress(&a(Some(Asn(7))).pack(), &to));
             assert_eq!(egress(local, None, &to), None);
             assert_eq!(egress(local, Some(Asn(7)), &to), Some(Asn(7)));
         }

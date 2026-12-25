@@ -14,7 +14,7 @@ use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::types::AddressFamily;
 
 use crate::Held;
-use crate::attrs::PathAttrs;
+use crate::attr_set::AttrSet;
 
 /// A peer's slot in the RIB's peer table. A route names its peer by slot;
 /// a slot is reused only after every route naming it has been removed.
@@ -79,8 +79,8 @@ impl Hint {
     /// The route has a `MULTI_EXIT_DISC` other than 0.
     const MED: u8 = 0x80;
 
-    pub(crate) fn of(attrs: &PathAttrs) -> Hint {
-        let med = attrs.med.is_some_and(|m| m > 0);
+    pub(crate) fn of(attrs: &AttrSet) -> Hint {
+        let med = attrs.med_or_0() > 0;
         Hint(Hint::tag(attrs.next_hop_addr()) | if med { Hint::MED } else { 0 })
     }
 
@@ -116,11 +116,11 @@ pub(crate) struct Route {
     /// validation state, which policy judges again when that changes. A
     /// route held for its next hop keeps the policy's: it is a candidate
     /// as it is once the next hop resolves.
-    pub(crate) attrs: Arc<PathAttrs>,
+    pub(crate) attrs: Arc<AttrSet>,
     /// Its attributes as its peer sent them, when import policy changed
     /// them: import policy runs on these again when the route's
     /// validation state changes. `None` when they are `attrs`.
-    pub(crate) received: Option<Arc<PathAttrs>>,
+    pub(crate) received: Option<Arc<AttrSet>>,
     /// The peer it came from.
     pub(crate) peer: PeerId,
     /// Its validation verdicts, on the route as received.
@@ -159,7 +159,7 @@ impl Route {
     }
 
     /// The attributes as the peer sent them.
-    pub(crate) fn received(&self) -> &Arc<PathAttrs> {
+    pub(crate) fn received(&self) -> &Arc<AttrSet> {
         self.received.as_ref().unwrap_or(&self.attrs)
     }
 
@@ -711,10 +711,11 @@ mod tests {
     use bgpfc_wire::mp::NextHop;
 
     use super::*;
+    use crate::attrs::PathAttrs;
 
     fn route(peer: u32) -> Route {
         Route {
-            attrs: Arc::new(PathAttrs {
+            attrs: Arc::new(AttrSet::from(PathAttrs {
                 aigp: None,
                 marks: crate::Marks::default(),
                 origin: Origin::Igp,
@@ -730,7 +731,7 @@ mod tests {
                 unknown: Box::default(),
                 otc: None,
                 reflection: None,
-            }),
+            })),
             received: None,
             peer: PeerId(peer),
             verdicts: Verdicts::new(RovState::Disabled, AspaState::Disabled),

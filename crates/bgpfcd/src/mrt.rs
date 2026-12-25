@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bgpfc_config::ast::{Mrt as Block, MrtFile};
 use bgpfc_mrt::{Message, NewEntry, Peer, PeerIndex, Session, StateChange};
-use bgpfc_rib::PathAttrs;
+use bgpfc_rib::AttrSet;
 use bgpfc_wire::types::{AddressFamily, Afi, RouterId};
 
 use crate::messages::{PAGE, RibMsg, RibQuery, RibReply};
@@ -662,13 +662,13 @@ impl TableWriter {
     ) -> Result<(), String> {
         // A neighbor's routes share their attributes, most of the time with
         // the prefixes next to them.
-        let mut encoded: HashMap<(*const PathAttrs, Afi), Vec<u8>> = HashMap::new();
+        let mut encoded: HashMap<(*const AttrSet, Afi), Vec<u8>> = HashMap::new();
         for (prefix, routes) in page {
             let afi = prefix.afi();
             for r in routes {
                 let key = (Arc::as_ptr(&r.received), afi);
                 if let std::collections::hash_map::Entry::Vacant(v) = encoded.entry(key) {
-                    let a = &r.received;
+                    let a = r.received.unpack();
                     v.insert(
                         bgpfc_mrt::attributes(afi, a.next_hop, &a.attributes())
                             .map_err(|e| format!("a route to {prefix}: {e}"))?,

@@ -6,11 +6,11 @@ use std::collections::HashSet;
 use std::mem::size_of;
 use std::sync::Arc;
 
-use bgpfc_wire::as_path::AsPath;
+use bgpfc_wire::as_path::{AsPath, PathRef};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 
-use crate::attrs::PathAttrs;
+use crate::attr_set::AttrSet;
 use crate::peer::PeerInfo;
 use crate::store::{Destination, Route};
 use crate::{PeerState, Rib};
@@ -60,8 +60,8 @@ impl Rib {
             ..Duplication::default()
         };
         let mut by_ptr: HashSet<usize> = HashSet::new();
-        let mut by_value: HashSet<&PathAttrs> = HashSet::new();
-        let mut paths: HashSet<&AsPath> = HashSet::new();
+        let mut by_value: HashSet<&AttrSet> = HashSet::new();
+        let mut paths: HashSet<PathRef<'_>> = HashSet::new();
         for table in self.tables.values() {
             d.destinations += table.len();
             for dest in table.values() {
@@ -71,8 +71,8 @@ impl Rib {
                     d.pre_policy += usize::from(c.received.is_some());
                     if by_ptr.insert(Arc::as_ptr(&c.attrs).addr()) {
                         by_value.insert(&c.attrs);
-                        paths.insert(&c.attrs.as_path);
-                        d.as_path_bytes += c.attrs.as_path.heap_size();
+                        paths.insert(c.attrs.as_path());
+                        d.as_path_bytes += c.attrs.as_path().heap_size();
                     }
                 }
             }
@@ -80,7 +80,7 @@ impl Rib {
         d.attr_sets = by_ptr.len();
         d.attr_values = by_value.len();
         d.as_paths = paths.len();
-        d.as_path_bytes_if_interned = paths.iter().map(|p| p.heap_size()).sum();
+        d.as_path_bytes_if_interned = paths.iter().map(PathRef::heap_size).sum();
         d.adj_rib_out = self
             .s
             .peers
@@ -156,10 +156,10 @@ pub fn type_sizes() -> Vec<(&'static str, usize)> {
         ),
         ("Destination", size_of::<Destination>()),
         ("Route [Adj-RIB-In route]", size_of::<Route>()),
-        ("PathAttrs", size_of::<PathAttrs>()),
+        ("AttrSet", size_of::<AttrSet>()),
         (
-            "Arc<PathAttrs> allocation",
-            size_of::<PathAttrs>() + 2 * size_of::<usize>(),
+            "Arc<AttrSet> allocation",
+            size_of::<AttrSet>() + 2 * size_of::<usize>(),
         ),
         ("AsPath", size_of::<AsPath>()),
         ("NextHop", size_of::<NextHop>()),

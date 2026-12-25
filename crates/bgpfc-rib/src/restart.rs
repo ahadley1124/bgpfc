@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use bgpfc_wire::community::Community;
 use bgpfc_wire::types::AddressFamily;
 
-use crate::attrs::PathAttrs;
+use crate::attr_set::AttrSet;
 use crate::multipath::Discard;
 use crate::nexthop::NextHops;
 use crate::store::{PeerId, Route, Table};
@@ -511,13 +511,13 @@ impl Rib {
             return 0;
         };
         // Each set of attributes once, however many routes have it.
-        let mut marked: HashMap<*const PathAttrs, Arc<PathAttrs>> = HashMap::new();
+        let mut marked: HashMap<*const AttrSet, Arc<AttrSet>> = HashMap::new();
         for (_, dest) in table.after(None) {
             for (r, _) in dest.iter().filter(|(r, _)| r.stale && r.peer == id) {
                 for a in std::iter::once(&r.attrs).chain(&r.received) {
                     if !a.has_community(Community::LLGR_STALE) {
                         marked.entry(Arc::as_ptr(a)).or_insert_with(|| {
-                            let mut a = (**a).clone();
+                            let mut a = a.unpack();
                             a.add_community(Community::LLGR_STALE);
                             self.s.cx.interner.intern(a)
                         });

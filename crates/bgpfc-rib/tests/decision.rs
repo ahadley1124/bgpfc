@@ -160,12 +160,13 @@ fn build(i: usize, d: &Drawn) -> Built {
 
 /// What `best` chooses among `routes` under `ranking`.
 fn chosen(routes: &[Built], ranking: Ranking) -> Option<usize> {
+    let packed: Vec<_> = routes.iter().map(|r| r.1.pack()).collect();
     best(
         routes.len(),
         |i| Candidate {
             cost: routes[i].4,
             from: routes[i].0,
-            attrs: &routes[i].1,
+            attrs: &packed[i],
             rov: routes[i].2,
             aspa: routes[i].3,
             // One route per peer: g) always decides.

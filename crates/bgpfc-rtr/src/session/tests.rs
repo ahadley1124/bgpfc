@@ -2194,7 +2194,7 @@ fn a_version_2_reply_commits_vrps_and_aspas_together() {
     assert!(change.aspa);
     let path = AsPath::sequence(&[Asn(3), Asn(1)]);
     assert_eq!(
-        change.source.aspa(&path, PathDirection::Upstream),
+        change.source.aspa(path.by_ref(), PathDirection::Upstream),
         AspaState::Valid
     );
     // One that changes neither commits nothing; one of the VRPs alone says

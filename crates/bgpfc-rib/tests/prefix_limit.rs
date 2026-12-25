@@ -12,7 +12,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
 use bgpfc_rib::{
-    Counted, Imported, Output, Over, PathAttrs, PeerInfo, Policies, PrefixLimit, Rib, RovState,
+    AttrSet, Counted, Imported, Output, Over, PeerInfo, Policies, PrefixLimit, Rib, RovState,
     Verdict,
 };
 use bgpfc_wire::as_path::AsPath;
@@ -99,7 +99,7 @@ impl Policies for RejectSome {
         _: &PeerInfo,
         _: AddressFamily,
         p: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         rov: RovState,
     ) -> Imported {
         let named = |by: fn(u8) -> bool| (0..12).any(|i| by(i) && prefix(i) == p);
@@ -115,7 +115,7 @@ impl Policies for RejectSome {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Verdict::Accept

@@ -234,7 +234,7 @@ impl AspaSet {
     /// procedures; RFC 4271 §6.3), as §5.1 asks: "they MUST be applied
     /// prior to ASPA verification".
     #[must_use]
-    pub fn verify(&self, path: &AsPath, direction: PathDirection) -> AspaState {
+    pub fn verify<W: AsRef<[u32]>>(&self, path: &AsPath<W>, direction: PathDirection) -> AspaState {
         // §5.5, §5.6 step 3: "If the AS_PATH has an AS_SET, then the
         // procedure halts with the outcome "Invalid"." Confederation
         // segments have no place in a path from another AS either

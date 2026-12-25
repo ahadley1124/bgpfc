@@ -24,7 +24,7 @@ impl Policies for ByPrefix {
         _: &PeerInfo,
         _: AddressFamily,
         p: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         _: RovState,
     ) -> crate::Imported {
         let IpAddr::V4(addr) = p.addr() else {
@@ -34,7 +34,7 @@ impl Policies for ByPrefix {
             0 => Verdict::Reject.into(),
             1 if self.strict => Verdict::Reject.into(),
             2 => {
-                let mut a = a.clone();
+                let mut a = a.unpack();
                 a.local_pref = Some(if self.strict { 50 } else { 200 });
                 Verdict::Modified(a).into()
             }
@@ -46,7 +46,7 @@ impl Policies for ByPrefix {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Verdict::Accept
@@ -62,9 +62,9 @@ struct Mirror {
     loc: BTreeMap<Prefix, PathAttrs>,
 }
 
-fn put<K: Ord>(map: &mut BTreeMap<K, PathAttrs>, key: K, attrs: Option<&Arc<PathAttrs>>) {
+fn put<K: Ord>(map: &mut BTreeMap<K, PathAttrs>, key: K, attrs: Option<&Arc<AttrSet>>) {
     match attrs {
-        Some(a) => map.insert(key, PathAttrs::clone(a)),
+        Some(a) => map.insert(key, a.unpack()),
         None => map.remove(&key),
     };
 }
@@ -95,7 +95,7 @@ impl Mirror {
                 .flat_map(|(p, routes)| {
                     routes
                         .filter_map(move |r| {
-                            let a = PathAttrs::clone(r.post_policy()?);
+                            let a = r.post_policy()?.unpack();
                             Some(((r.peer, p, r.path_id), a))
                         })
                         .collect::<Vec<_>>()
@@ -103,7 +103,7 @@ impl Mirror {
                 .collect(),
             loc: rib
                 .loc_rib(V4)
-                .map(|(p, r)| (p, PathAttrs::clone(r.attrs)))
+                .map(|(p, r)| (p, r.attrs.unpack()))
                 .collect(),
         }
     }
@@ -210,11 +210,7 @@ fn paged(rib: &Rib, to: IpAddr, scan: usize) -> Vec<(Prefix, Option<PathId>, Pat
     let mut from = None;
     loop {
         let Page { routes, next } = rib.adj_rib_out_after(to, V4, from, scan);
-        all.extend(
-            routes
-                .into_iter()
-                .map(|(p, i, a)| (p, i, PathAttrs::clone(&a))),
-        );
+        all.extend(routes.into_iter().map(|(p, i, a)| (p, i, a.unpack())));
         from = next;
         if from.is_none() {
             return all;
@@ -387,7 +383,7 @@ proptest! {
                 };
                 let whole: Vec<_> = whole
                     .into_iter()
-                    .map(|(p, i, a)| (p, i, PathAttrs::clone(&a)))
+                    .map(|(p, i, a)| (p, i, a.unpack()))
                     .collect();
                 prop_assert_eq!(paged(&rib, peer.addr, 3), whole);
             }
@@ -409,12 +405,12 @@ fn a_batch_is_described_as_it_is() {
         NextHop::Ipv4("192.0.2.1".parse().unwrap()),
     );
     attrs.as_path = AsPath::sequence(&[Asn(4_200_000_000)]);
-    let native = Arc::new(attrs.clone());
+    let native = Arc::new(attrs.pack());
     attrs.next_hop = NextHop::Ipv6 {
         global: "2001:db8::1".parse().unwrap(),
         link_local: None,
     };
-    let over_v6 = Arc::new(attrs);
+    let over_v6 = Arc::new(attrs.pack());
     let ctx = |add_path| DecodeContext {
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
@@ -442,10 +438,10 @@ fn a_batch_is_described_as_it_is() {
         let (_, next_hop, prefixes, ids) = crate::attrs::announced(update).next().unwrap();
         assert_eq!(
             (next_hop, prefixes, ids.len()),
-            (set.next_hop, &[prefix][..], 0)
+            (set.next_hop(), &[prefix][..], 0)
         );
         assert_eq!(update.discarded, []);
-        assert_eq!(update.message.as_path(), Some(&set.as_path));
+        assert_eq!(update.message.as_path(), Some(&set.as_path().to_owned()));
     }
 
     let mut paths = crate::Batch::default();

@@ -76,12 +76,40 @@ const KIND_SHIFT: u32 = 24;
 ///
 /// A full table holds one per attribute set, so it is one allocation of
 /// exactly its size: for each segment a header word (type and AS count),
-/// then its ASes. [`AsPath::segments`] reads it back.
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
-pub struct AsPath {
+/// then its ASes. [`AsPath::segments`] reads it back. As a [`PathRef`] it is
+/// one that is kept elsewhere.
+#[derive(Clone, Copy, Default, Hash)]
+pub struct AsPath<W = Box<[u32]>> {
     // invariant: a sequence of header words, each followed by as many
     // ASNs as its count, with a valid `SegmentType` in its top octet.
-    words: Box<[u32]>,
+    words: W,
+}
+
+impl<W: AsRef<[u32]>> Eq for AsPath<W> {}
+
+impl<W: AsRef<[u32]>, X: AsRef<[u32]>> PartialEq<AsPath<X>> for AsPath<W> {
+    fn eq(&self, other: &AsPath<X>) -> bool {
+        self.words.as_ref() == other.words.as_ref()
+    }
+}
+
+/// An `AS_PATH` among the words of something else.
+pub type PathRef<'a> = AsPath<&'a [u32]>;
+
+impl<'a> PathRef<'a> {
+    /// The path whose [`words`](AsPath::words) these are, and nothing else.
+    #[must_use]
+    pub const fn from_words(words: &'a [u32]) -> PathRef<'a> {
+        AsPath { words }
+    }
+
+    /// The path in an allocation of its own.
+    #[must_use]
+    pub fn to_owned(self) -> AsPath {
+        AsPath {
+            words: self.words.into(),
+        }
+    }
 }
 
 /// A segment of an [`AsPath`], borrowed from it.
@@ -219,18 +247,6 @@ impl AsPath {
         b.build()
     }
 
-    /// The segments, leftmost first.
-    #[must_use]
-    pub fn segments(&self) -> Segments<'_> {
-        Segments { rest: &self.words }
-    }
-
-    /// Octets the path holds on the heap, for memory accounting.
-    #[must_use]
-    pub fn heap_size(&self) -> usize {
-        size_of_val::<[u32]>(&self.words)
-    }
-
     /// Decode an `AS_PATH` or `AS4_PATH` value. `four_octet` selects the
     /// ASN width (RFC 6793 §3).
     ///
@@ -269,6 +285,84 @@ impl AsPath {
             }
         }
         Ok(b.build())
+    }
+
+    /// Reconstruct the full path from a two-octet `AS_PATH` and the
+    /// `AS4_PATH` that travelled with it (RFC 6793 §4.2.3).
+    ///
+    /// If `AS_PATH` has fewer ASes than `AS4_PATH`, `AS4_PATH` is ignored.
+    /// Otherwise as many leading ASes of `AS_PATH` as the difference are
+    /// prepended to `AS4_PATH`; a confederation segment is prepended when it
+    /// leads or is adjacent to a prepended segment.
+    #[must_use]
+    pub fn merge_as4(as_path: &AsPath, as4_path: &AsPath) -> AsPath {
+        let count = as_path.hop_count();
+        let count4 = as4_path.hop_count();
+        if count < count4 {
+            return as_path.clone();
+        }
+        let mut need = count - count4;
+        let mut b = Builder::with_capacity(as_path.words.len() + as4_path.words.len());
+        // The loop runs only while segments are being prepended, so every
+        // confederation segment it meets is leading or adjacent to one.
+        for seg in as_path.segments() {
+            if seg.kind.is_confed() {
+                b.segment(seg);
+                continue;
+            }
+            if need == 0 {
+                break;
+            }
+            match seg.kind {
+                SegmentType::Sequence if seg.len() <= need => {
+                    need -= seg.len();
+                    b.segment(seg);
+                }
+                SegmentType::Sequence => {
+                    b.segment(Segment {
+                        kind: SegmentType::Sequence,
+                        asns: &seg.asns[..need],
+                    });
+                    need = 0;
+                }
+                _ => {
+                    need -= 1;
+                    b.segment(seg);
+                }
+            }
+        }
+        for seg in as4_path.segments() {
+            b.segment(seg);
+        }
+        b.build()
+    }
+}
+
+impl<W: AsRef<[u32]>> AsPath<W> {
+    /// The path, borrowed.
+    pub fn by_ref(&self) -> PathRef<'_> {
+        AsPath {
+            words: self.words.as_ref(),
+        }
+    }
+
+    /// The words it is kept as.
+    pub fn words(&self) -> &[u32] {
+        self.words.as_ref()
+    }
+
+    /// The segments, leftmost first.
+    #[must_use]
+    pub fn segments(&self) -> Segments<'_> {
+        Segments {
+            rest: self.words.as_ref(),
+        }
+    }
+
+    /// Octets the path holds on the heap, for memory accounting.
+    #[must_use]
+    pub fn heap_size(&self) -> usize {
+        size_of_val::<[u32]>(self.words.as_ref())
     }
 
     /// Append the wire form. With `four_octet` false, non-mappable ASNs are
@@ -372,7 +466,8 @@ impl AsPath {
             .filter(|s| s.kind == SegmentType::Sequence && s.len() < MAX_SEGMENT_LEN);
         // One word more for an AS added to the first sequence, two for a
         // new segment.
-        let mut b = Builder::with_capacity(self.words.len() + if grow.is_some() { 1 } else { 2 });
+        let mut b =
+            Builder::with_capacity(self.words.as_ref().len() + if grow.is_some() { 1 } else { 2 });
         if let Some(seg) = grow {
             segments.next();
             b.header(SegmentType::Sequence, seg.len() + 1);
@@ -393,7 +488,7 @@ impl AsPath {
     /// (RFC 6793 §6).
     #[must_use]
     pub fn without_confed(&self) -> AsPath {
-        let mut b = Builder::with_capacity(self.words.len());
+        let mut b = Builder::with_capacity(self.words.as_ref().len());
         for seg in self.segments().filter(|s| !s.kind.is_confed()) {
             b.segment(seg);
         }
@@ -408,7 +503,7 @@ impl AsPath {
     /// where it is: the neighbor the path is for finds its loops by it.
     #[must_use]
     pub fn without_private(&self, leading_only: bool, replace: Option<Asn>, keep: Asn) -> AsPath {
-        let mut b = Builder::with_capacity(self.words.len());
+        let mut b = Builder::with_capacity(self.words.as_ref().len());
         let mut public_seen = false;
         for seg in self.segments() {
             let mut asns = Vec::with_capacity(seg.len());
@@ -429,59 +524,9 @@ impl AsPath {
         }
         b.build()
     }
-
-    /// Reconstruct the full path from a two-octet `AS_PATH` and the
-    /// `AS4_PATH` that travelled with it (RFC 6793 §4.2.3).
-    ///
-    /// If `AS_PATH` has fewer ASes than `AS4_PATH`, `AS4_PATH` is ignored.
-    /// Otherwise as many leading ASes of `AS_PATH` as the difference are
-    /// prepended to `AS4_PATH`; a confederation segment is prepended when it
-    /// leads or is adjacent to a prepended segment.
-    #[must_use]
-    pub fn merge_as4(as_path: &AsPath, as4_path: &AsPath) -> AsPath {
-        let count = as_path.hop_count();
-        let count4 = as4_path.hop_count();
-        if count < count4 {
-            return as_path.clone();
-        }
-        let mut need = count - count4;
-        let mut b = Builder::with_capacity(as_path.words.len() + as4_path.words.len());
-        // The loop runs only while segments are being prepended, so every
-        // confederation segment it meets is leading or adjacent to one.
-        for seg in as_path.segments() {
-            if seg.kind.is_confed() {
-                b.segment(seg);
-                continue;
-            }
-            if need == 0 {
-                break;
-            }
-            match seg.kind {
-                SegmentType::Sequence if seg.len() <= need => {
-                    need -= seg.len();
-                    b.segment(seg);
-                }
-                SegmentType::Sequence => {
-                    b.segment(Segment {
-                        kind: SegmentType::Sequence,
-                        asns: &seg.asns[..need],
-                    });
-                    need = 0;
-                }
-                _ => {
-                    need -= 1;
-                    b.segment(seg);
-                }
-            }
-        }
-        for seg in as4_path.segments() {
-            b.segment(seg);
-        }
-        b.build()
-    }
 }
 
-impl fmt::Debug for AsPath {
+impl<W: AsRef<[u32]>> fmt::Debug for AsPath<W> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.segments()).finish()
     }
@@ -513,7 +558,7 @@ impl fmt::Display for AsPathError {
 
 impl std::error::Error for AsPathError {}
 
-impl fmt::Display for AsPath {
+impl<W: AsRef<[u32]>> fmt::Display for AsPath<W> {
     /// `65001 65002 { 65003 65004 } ( 65005 )` style: sequences as numbers,
     /// sets in braces, confederation segments in parentheses / brackets.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

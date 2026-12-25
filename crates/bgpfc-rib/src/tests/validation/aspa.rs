@@ -201,7 +201,7 @@ impl ValidationSource for Counting {
     fn rov(&self, _: Prefix, _: RouteOrigin) -> RovState {
         RovState::NotFound
     }
-    fn aspa(&self, _: &AsPath, _: PathDirection) -> AspaState {
+    fn aspa(&self, _: bgpfc_wire::as_path::PathRef<'_>, _: PathDirection) -> AspaState {
         self.0.fetch_add(1, Ordering::Relaxed);
         AspaState::Unknown
     }

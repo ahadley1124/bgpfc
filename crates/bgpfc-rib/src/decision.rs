@@ -84,7 +84,7 @@ use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RovState};
 use bgpfc_wire::types::{Asn, RouterId};
 use bgpfc_wire::update::PeerKind;
 
-use crate::attrs::PathAttrs;
+use crate::attr_set::AttrSet;
 use crate::local::LocalSource;
 use crate::peer::{LongLived, PeerInfo};
 
@@ -128,7 +128,7 @@ pub struct Candidate<'a> {
     /// The peer the route came from.
     pub from: Neighbor,
     /// The route's attributes.
-    pub attrs: &'a PathAttrs,
+    pub attrs: &'a AttrSet,
     /// The validation state the route is used with: the one import
     /// policy set, else the one the lookup gave it (RFC 6811 §3).
     pub rov: RovState,
@@ -173,7 +173,7 @@ impl Candidate<'_> {
     /// internal peers, the policy-set or default value otherwise.
     #[must_use]
     pub fn degree_of_preference(&self) -> u32 {
-        self.attrs.local_pref.unwrap_or(DEFAULT_LOCAL_PREF)
+        self.attrs.local_pref().unwrap_or(DEFAULT_LOCAL_PREF)
     }
 
     /// The BGP Identifier of the speaker the route came from: the peer, or
@@ -181,8 +181,7 @@ impl Candidate<'_> {
     #[must_use]
     pub fn originator(&self) -> u32 {
         self.attrs
-            .reflection
-            .as_ref()
+            .reflection()
             .and_then(|r| r.originator)
             .map_or(self.from.router_id, RouterId::to_u32)
     }
@@ -190,10 +189,7 @@ impl Candidate<'_> {
     /// How many clusters reflected the route (RFC 4456 §9).
     #[must_use]
     pub fn cluster_list_length(&self) -> usize {
-        self.attrs
-            .reflection
-            .as_ref()
-            .map_or(0, |r| r.clusters.len())
+        self.attrs.reflection().map_or(0, |r| r.clusters.len())
     }
 
     /// The neighboring AS the route came through, for MED comparison
@@ -202,11 +198,12 @@ impl Candidate<'_> {
     /// import put there is none (RFC 7705 §3.3).
     #[must_use]
     pub fn neighbor_as(&self) -> Asn {
-        self.attrs
-            .as_path
-            .asns()
-            .find(|asn| Some(*asn) != self.from.prepended)
-            .unwrap_or(self.from.remote_as)
+        let first = self.attrs.first_as();
+        if first.is_some() && first == self.from.prepended {
+            let path = self.attrs.as_path();
+            return (path.asns().find(|asn| Some(*asn) != first)).unwrap_or(self.from.remote_as);
+        }
+        first.unwrap_or(self.from.remote_as)
     }
 }
 
@@ -214,8 +211,8 @@ impl Candidate<'_> {
 /// sequence is one, a whole `AS_SET` is one, confederation segments
 /// are zero.
 #[must_use]
-pub fn path_length(attrs: &PathAttrs) -> usize {
-    attrs.as_path.hop_count()
+pub fn path_length(attrs: &AttrSet) -> usize {
+    usize::from(attrs.hop_count())
 }
 
 /// One step of route selection, in the order [`ORDER`] applies them
@@ -374,7 +371,7 @@ impl Step {
             Step::PathVerification => with.key(|c| c.aspa != AspaState::Invalid),
             Step::DegreeOfPreference => with.key(Candidate::degree_of_preference),
             Step::AsPathLength => with.key(|c| Reverse(path_length(c.attrs))),
-            Step::Origin => with.key(|c| Reverse(c.attrs.origin)),
+            Step::Origin => with.key(|c| Reverse(c.attrs.origin())),
             Step::External => with.key(|c| c.from.kind == PeerKind::External),
             Step::RouterId => with.key(|c| Reverse(c.originator())),
             Step::ClusterList => with.key(|c| Reverse(c.cluster_list_length())),
@@ -420,14 +417,14 @@ impl<'a, F: Fn(usize) -> Candidate<'a>> WithKey<'a> for KeepMax<'_, '_, F> {
 /// What [`Step::AccumulatedMetric`] orders by: a route with a metric before
 /// one without.
 fn accumulated(c: &Candidate<'_>) -> Option<Reverse<u64>> {
-    let metric = c.attrs.aigp.as_ref()?.metric()?;
+    let metric = c.attrs.aigp()?.metric()?;
     Some(Reverse(metric.saturating_add(u64::from(c.cost))))
 }
 
 /// RFC 4271 §9.1.2.2 c): "If route n has no `MULTI_EXIT_DISC` attribute, the
 /// function returns the lowest possible `MULTI_EXIT_DISC` value (i.e., 0)."
 fn med(c: &Candidate<'_>) -> u32 {
-    c.attrs.med.unwrap_or(0)
+    c.attrs.med_or_0()
 }
 
 /// The index of the best of `n` candidates, or `None` when there is none.

@@ -55,7 +55,7 @@ fn bench(c: &mut Criterion) {
         egress: None,
         prefix: Prefix::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 0)), 24).unwrap(),
         family: AddressFamily::IPV4_UNICAST,
-        attrs: &a,
+        attrs: &a.pack(),
         neighbor: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         remote_as: Asn(65_001),
         local_as: Asn(65_000),

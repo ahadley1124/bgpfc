@@ -312,13 +312,13 @@ proptest! {
     ) {
         let null: Arc<dyn ValidationSource> = Arc::new(NullSource);
         prop_assert_eq!(null.rov(prefix, origin), RovState::Disabled);
-        prop_assert_eq!(null.aspa(&path, PathDirection::Upstream), AspaState::Disabled);
+        prop_assert_eq!(null.aspa(path.by_ref(), PathDirection::Upstream), AspaState::Disabled);
         let derived = RouteOrigin::from_as_path(&path, Asn(64_500));
         prop_assert_eq!(null.rov(prefix, derived), RovState::Disabled);
         // A VRP set never says Disabled for origins, and has no ASPA yet.
         let set: Arc<dyn ValidationSource> = Arc::new(vrps.into_iter().collect::<VrpSet>());
         prop_assert_ne!(set.rov(prefix, derived), RovState::Disabled);
-        prop_assert_eq!(set.aspa(&path, PathDirection::Upstream), AspaState::Disabled);
+        prop_assert_eq!(set.aspa(path.by_ref(), PathDirection::Upstream), AspaState::Disabled);
     }
 
     #[test]

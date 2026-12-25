@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bgpfc_rib::{
-    AspaMode, AspaState, Enforcement, Held, Hops, Imported, Multipath, Output, PathAttrs, PeerInfo,
-    Policies, Rib, RovState, Startup, Verdict,
+    AspaMode, AspaState, AttrSet, Enforcement, Held, Hops, Imported, Multipath, Output, PathAttrs,
+    PeerInfo, Policies, Rib, RovState, Startup, Verdict,
 };
 use bgpfc_rpki::{AffectedPrefixes, Aspa, AspaSet, ValidationChange, ValidationData, Vrp};
 use bgpfc_wire::as_path::AsPath;
@@ -248,7 +248,7 @@ impl Policies for ByState {
         _: &PeerInfo,
         _: AddressFamily,
         p: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         rov: RovState,
     ) -> Imported {
         if p == prefix(0) && rov == RovState::Invalid {
@@ -266,7 +266,7 @@ impl Policies for ByState {
         };
         let verdict = match local_pref {
             Some(lp) => {
-                let mut a = a.clone();
+                let mut a = a.unpack();
                 a.local_pref = Some(lp);
                 Verdict::Modified(a)
             }
@@ -280,13 +280,13 @@ impl Policies for ByState {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         rov: RovState,
     ) -> Verdict {
         if rov != RovState::Valid {
             return Verdict::Accept;
         }
-        let mut a = a.clone();
+        let mut a = a.unpack();
         a.communities = a
             .communities
             .iter()
@@ -399,16 +399,7 @@ fn outcome(rib: &Rib, infos: &[PeerInfo]) -> Outcome {
             let mut c: Vec<_> = rib
                 .routes(V4, prefix(i))
                 .iter()
-                .map(|c| {
-                    (
-                        c.peer,
-                        c.rov,
-                        c.rov_set,
-                        c.aspa,
-                        c.held,
-                        (**c.attrs).clone(),
-                    )
-                })
+                .map(|c| (c.peer, c.rov, c.rov_set, c.aspa, c.held, c.attrs.unpack()))
                 .collect();
             c.sort_by_key(|c| c.0);
             c
@@ -420,7 +411,7 @@ fn outcome(rib: &Rib, infos: &[PeerInfo]) -> Outcome {
         .map(|i| {
             let mut v: Vec<_> = rib
                 .adj_rib_out(i.addr, V4)
-                .map(|(p, a)| (p, (*a).clone()))
+                .map(|(p, a)| (p, a.unpack()))
                 .collect();
             v.sort_by_key(|e| e.0);
             v
@@ -594,7 +585,7 @@ impl Policies for PerPeer {
         peer: &PeerInfo,
         family: AddressFamily,
         p: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         rov: RovState,
     ) -> Imported {
         let IpAddr::V4(addr) = peer.addr else {
@@ -610,7 +601,7 @@ impl Policies for PerPeer {
         }
         match v.pref {
             Some(pref) => {
-                let mut a = a.clone();
+                let mut a = a.unpack();
                 a.local_pref = Some(pref);
                 Verdict::Modified(a).into()
             }
@@ -623,7 +614,7 @@ impl Policies for PerPeer {
         peer: &PeerInfo,
         family: AddressFamily,
         p: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         rov: RovState,
     ) -> Verdict {
         ByState.export(peer, family, p, a, rov)

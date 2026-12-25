@@ -11,7 +11,7 @@
 
 use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+
 use std::time::{Duration, Instant};
 
 use bgpfc_bench::pack::Packer;
@@ -284,8 +284,9 @@ fn decision(filter: Option<&str>, update: &DecodedUpdate) {
     let (_, next_hop, ..) = announced(update)
         .next()
         .expect("the synthetic UPDATE announces");
-    let attrs = Arc::new(PathAttrs::from_update(&update.message, next_hop));
+    let attrs = PathAttrs::from_update(&update.message, next_hop);
     for n in [1u8, 2, 4, 8, 16] {
+        let set = attrs.pack();
         let neighbors: Vec<Neighbor> = (1..=n)
             .map(|i| Neighbor {
                 long_lived: bgpfc_rib::LongLived::default(),
@@ -307,7 +308,7 @@ fn decision(filter: Option<&str>, update: &DecodedUpdate) {
                         |i| Candidate {
                             cost: 0,
                             from: neighbors[i],
-                            attrs: &attrs,
+                            attrs: &set,
                             rov: RovState::Disabled,
                             aspa: AspaState::Disabled,
                             path_id: 0,
@@ -320,7 +321,7 @@ fn decision(filter: Option<&str>, update: &DecodedUpdate) {
         );
     }
     let mut interner = Interner::default();
-    let held = (*attrs).clone();
+    let held = attrs.clone();
     let _ = interner.intern(held.clone());
     bench(
         filter,

@@ -40,12 +40,13 @@ use bgpfc_rpki::{
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::types::{AddressFamily, Afi, Asn};
 
+use crate::attr_set::AttrSet;
 use crate::export::Batch;
 use crate::nexthop::{NextHops, Shift};
 use crate::store::{Destination, Hint, PeerId, Route, Table, Verdicts};
 use crate::{
-    Acting, Decide, Dirty, Held, Interner, Judged, Output, PathAttrs, PeerInfo, PeerState,
-    Policies, Rib, Scratch, Sink, judge, verdict_on_path,
+    Acting, Decide, Dirty, Held, Interner, Judged, Output, PeerInfo, PeerState, Policies, Rib,
+    Scratch, Sink, judge, verdict_on_path,
 };
 
 /// A table walks its affected destinations in one pass, rather than one
@@ -312,7 +313,7 @@ fn aspa_slot(state: AspaState) -> usize {
 /// walk, so it never outlives the records it was made from, nor holds more
 /// than one entry for each set in the tables. Each entry holds its set, so
 /// that the address that is its key names no other while it is there.
-type PathMemo = HashMap<(usize, PathDirection), (Arc<PathAttrs>, AspaState)>;
+type PathMemo = HashMap<(usize, PathDirection), (Arc<AttrSet>, AspaState)>;
 
 impl Rib {
     /// The validation source changed (issue #56): use `change.source` from
@@ -903,7 +904,7 @@ impl Pass<'_> {
                 new.is_some_and(|r| match shift(shifts, r.next_hop()) {
                     Some(Shift::Moved) => true,
                     // Its metric is sent with the cost (RFC 7311 §3.4.3).
-                    Some(Shift::Recosted) => r.attrs.aigp.is_some(),
+                    Some(Shift::Recosted) => r.attrs.aigp().is_some(),
                     _ => false,
                 })
                     // One of several in use may be another candidate.
@@ -1103,10 +1104,10 @@ impl Pass<'_> {
         &mut self,
         prefix: Prefix,
         route: &Route,
-        received: &Arc<PathAttrs>,
+        received: &Arc<AttrSet>,
     ) -> Option<Verdict> {
         let origin = matches!(self.rejudge, Rejudge::Restated { rov: true, .. })
-            .then(|| RouteOrigin::from_as_path(&received.as_path, self.local_as));
+            .then(|| RouteOrigin::from_as_path(&received.as_path(), self.local_as));
         let rov = origin.map_or(route.verdicts.rov(), |origin| {
             self.source.rov(prefix, origin)
         });
@@ -1135,7 +1136,7 @@ impl Pass<'_> {
 
     /// The ASPA verdict for a route `peer` sent with `received`: the one
     /// this walk has made for the same attributes and direction, if it has.
-    fn verify(&mut self, peer: PeerId, received: &Arc<PathAttrs>) -> AspaState {
+    fn verify(&mut self, peer: PeerId, received: &Arc<AttrSet>) -> AspaState {
         let mode = self.acting.ranking.aspa;
         let info: Option<&PeerInfo> = self.peers[peer.index()].as_ref().map(|p| &p.info);
         let direction = info
@@ -1147,7 +1148,7 @@ impl Pass<'_> {
         self.verdicts
             .entry((Arc::as_ptr(received).addr(), direction))
             .or_insert_with(|| {
-                let path = &received.as_path;
+                let path = received.as_path();
                 (
                     Arc::clone(received),
                     verdict_on_path(self.source, mode, info, path),
