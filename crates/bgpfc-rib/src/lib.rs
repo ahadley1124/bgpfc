@@ -136,7 +136,7 @@ use nexthop::{Hop, KernelChange, KernelUpdate, NextHopReport, NextHops, NextHops
 use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
 
 use shutdown::Local;
-use store::{Destination, FamilyMap, Hint, Member, PeerId, PrefixMap, Route, Table, Verdicts};
+use store::{Destination, FamilyMap, Hint, PeerId, PrefixMap, Route, Table, Verdicts};
 
 /// What a policy decided about a route.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -917,6 +917,21 @@ fn verdict_on_path(
     }
 }
 
+/// A destination whose best route went from one to the other when a peer
+/// went, which the FIB has been told and the other peers have not.
+type Untold = (AddressFamily, Prefix, Option<Route>, Option<Route>);
+
+/// What is on its way while the routes of a peer go.
+#[derive(Default)]
+struct Leaving {
+    untold: Vec<Untold>,
+    batches: Batches,
+}
+
+/// How many of them are kept: enough to be ahead of the kernel, which takes
+/// longer to change that many routes than telling the peers does.
+const UNTOLD: usize = 1 << 17;
+
 /// UPDATEs being built during one input, per peer and family. A short
 /// list: an input reaches a handful of peers.
 #[derive(Default)]
@@ -1257,16 +1272,38 @@ impl Rib {
         self.s.tick(now);
         // Kept while its routes go, which export needs to tell apart.
         self.s.peer_mut(id).leaving = true;
-        let mut batches = Batches::default();
-        // Every table: the slot is free for another peer once this
-        // returns, so no route may still name it.
+        let mut leaving = Leaving::default();
+        // The FIB first, and the other peers some destinations later: until
+        // it has another route, the traffic is lost. That is the destinations
+        // the peer was the best for, which say so without a look at their
+        // routes.
         for (family, table) in self.tables.iter_mut() {
             table.retain(|prefix, dest| {
-                self.s
-                    .remove_route(family, prefix, dest, id, &mut batches, out)
+                if dest.first_peer() != id {
+                    return true;
+                }
+                if leaving.untold.len() == UNTOLD {
+                    self.s.tell_all(&mut leaving);
+                }
+                (self.s).remove_route((family, prefix), dest, id, &mut leaving, out)
             });
         }
-        self.s.emit(&mut batches, out);
+        self.s.tell_all(&mut leaving);
+        self.s.emit(&mut leaving.batches, out);
+        // Then its other routes, of every table: the slot is free for another
+        // peer once this returns, so no route may still name it.
+        for (family, table) in self.tables.iter_mut() {
+            table.retain(|prefix, dest| {
+                let kept = (self.s).remove_route((family, prefix), dest, id, &mut leaving, out);
+                if kept && !dest.ranked() {
+                    // For the next peer that goes.
+                    self.s.decide().rank(&self.s.nexthops, dest);
+                }
+                kept
+            });
+        }
+        self.s.tell_all(&mut leaving);
+        self.s.emit(&mut leaving.batches, out);
         self.s.remove(addr);
         self.s.nexthops.settle();
         self.aggregate(now, out);
@@ -2486,6 +2523,27 @@ impl Rib {
             .is_some_and(|id| self.s.peer(id).disabled.contains(&family))
     }
 
+    /// The first destination whose routes are not in the order it says: the
+    /// best first, and the best of the others second where that is known.
+    /// O(routes), for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn misplaced(&self) -> Option<Prefix> {
+        let (decide, hops) = (self.s.decide(), &self.s.nexthops);
+        let right = |d: &Destination| {
+            let n = d.candidates();
+            let first = d
+                .iter()
+                .next()
+                .is_none_or(|(r, _)| r.peer == d.first_peer());
+            let second = !d.ranked() || matches!(decide.pick(hops, d, 1, n), None | Some(1));
+            first && second && matches!(decide.pick(hops, d, 0, n), None | Some(0))
+        };
+        (self.tables.iter())
+            .find_map(|(_, t)| t.after(None).find(|(_, d)| !right(d)))
+            .map(|(p, _)| p)
+    }
+
     /// How many routes the Adj-RIBs-In hold, stale ones included.
     #[must_use]
     pub fn routes_held(&self) -> usize {
@@ -2718,11 +2776,10 @@ impl Sessions {
     /// has a route for each path (RFC 7911 §5).
     fn remove_route(
         &mut self,
-        family: AddressFamily,
-        prefix: Prefix,
+        (family, prefix): (AddressFamily, Prefix),
         dest: &mut Destination,
         id: PeerId,
-        batches: &mut Batches,
+        leaving: &mut Leaving,
         out: &mut impl Sink,
     ) -> bool {
         let Some(i) = dest.position_of_peer(id) else {
@@ -2741,6 +2798,8 @@ impl Sessions {
             return true;
         }
         let old = dest.best().cloned();
+        // The next one is the best then, and has been chosen already.
+        let chosen = i == 0 && dest.ranked();
         let removed = dest.remove(i);
         self.unlink(prefix, dest, &removed);
         // More only for a peer sent with ADD-PATH, so nothing is allocated
@@ -2751,21 +2810,36 @@ impl Sessions {
             self.unlink(prefix, dest, &r);
             more.push(r);
         }
-        self.decide().run(&self.nexthops, dest);
-        self.changed(
-            family,
-            prefix,
-            (old.as_ref(), dest.best()),
-            Some(dest),
-            batches,
-            out,
-        );
-        drop(old);
+        if !chosen || !more.is_empty() {
+            self.decide().run(&self.nexthops, dest);
+        }
+        if self.path_senders > 0 {
+            // They are told of the destination as a whole.
+            let best = (old.as_ref(), dest.best());
+            self.changed(family, prefix, best, Some(dest), &mut leaving.batches, out);
+            drop(old);
+        } else if self.deferred(family) {
+            drop(old);
+        } else {
+            self.forward(family, prefix, (old.as_ref(), dest.best()), Some(dest), out);
+            (leaving.untold).push((family, prefix, old, dest.best().cloned()));
+        }
         self.release_route(removed);
         for r in more {
             self.release_route(r);
         }
         !dest.is_empty()
+    }
+
+    /// Phase 3 for what a peer that is gone left `untold`.
+    fn tell_all(&mut self, leaving: &mut Leaving) {
+        for (family, prefix, old, new) in leaving.untold.drain(..) {
+            let best = (old.as_ref(), new.as_ref());
+            self.tell(family, prefix, best, None, &mut leaving.batches);
+            for r in old.into_iter().chain(new) {
+                self.release_route(r);
+            }
+        }
     }
 
     /// Note in the next-hop index that `removed` left `dest`, the
@@ -2785,12 +2859,8 @@ impl Sessions {
         }
     }
 
-    /// Phase 3 and the FIB change when the best route went from `old` to
-    /// `new`: the FIB when another route is chosen, or the chosen one goes
-    /// through another hop; Phase 3 when another route is chosen, and also
-    /// when the chosen one has another validation state, which export
-    /// policy may look at; nothing when it is the same route as it was,
-    /// through the same hop.
+    /// The FIB and Phase 3 when the best route went from `old` to `new`
+    /// ([`forward`](Self::forward), [`tell`](Self::tell)). O(1) for each peer.
     fn changed(
         &mut self,
         family: AddressFamily,
@@ -2807,11 +2877,21 @@ impl Sessions {
         if self.deferred(family) {
             return;
         }
-        let (route_changed, state_changed) = match (old, new) {
-            (None, None) => (false, false),
-            (Some(a), Some(b)) => (!a.same(b), !a.same_state(b)),
-            _ => (true, true),
-        };
+        self.forward(family, prefix, (old, new), dest, out);
+        self.tell(family, prefix, (old, new), dest, batches);
+    }
+
+    /// The FIB change when the best route went from `old` to `new`: when
+    /// another route is chosen, or the chosen one goes through another hop.
+    fn forward(
+        &mut self,
+        family: AddressFamily,
+        prefix: Prefix,
+        (old, new): (Option<&Route>, Option<&Route>),
+        dest: Option<&Destination>,
+        out: &mut impl Sink,
+    ) {
+        let route_changed = another(old, new);
         // RFC 4271 §9.3: the FIB follows the chosen route and the hop its
         // next hop resolves through; its validation state alone changes
         // nothing there. A best route's next hop resolves (`judge`), so
@@ -2845,6 +2925,25 @@ impl Sessions {
         if route_changed && let Some(chosen) = &mut self.chosen {
             chosen.push((family, prefix));
         }
+    }
+
+    /// Phase 3 when the best route went from `old` to `new`: when another
+    /// route is chosen, and also when the chosen one has another validation
+    /// state, which export policy may look at; nothing when it is the same
+    /// route as it was.
+    fn tell(
+        &mut self,
+        family: AddressFamily,
+        prefix: Prefix,
+        (old, new): (Option<&Route>, Option<&Route>),
+        dest: Option<&Destination>,
+        batches: &mut Batches,
+    ) {
+        let route_changed = another(old, new);
+        let state_changed = match (old, new) {
+            (Some(a), Some(b)) => !a.same_state(b),
+            _ => route_changed,
+        };
         // RFC 7311 §3.4.3: a change of the distance to the next hop is one of
         // the metric that is sent.
         let recosted = new.is_some_and(|r| {
@@ -3328,6 +3427,15 @@ fn count(state: &mut PeerState, family: AddressFamily, delta: isize) {
     state.pacing.or_default(family).note_routes(n);
 }
 
+/// Whether the best route is another one than it was.
+fn another(old: Option<&Route>, new: Option<&Route>) -> bool {
+    match (old, new) {
+        (None, None) => false,
+        (Some(a), Some(b)) => !a.same(b),
+        _ => true,
+    }
+}
+
 /// What export makes of a route for one peer, before the session rewrite.
 enum Exported {
     /// The route's own set: the policy accepted it unchanged.
@@ -3389,23 +3497,31 @@ impl Decide<'_> {
     /// Phase 2: put the best of `dest`'s candidates first.
     fn run(self, hops: &NextHops, dest: &mut Destination) {
         let n = dest.candidates();
-        let best = match &*dest {
-            Destination::One(r) => self.pick(hops, std::slice::from_ref(r), n),
-            Destination::Many(v) => self.pick(hops, v, n),
-            Destination::Paths(v) => self.pick(hops, v, n),
-        };
-        if let Some(i) = best {
+        if let Some(i) = self.pick(hops, dest, 0, n) {
             dest.promote(i);
+        }
+        self.rank(hops, dest);
+    }
+
+    /// Put the best of the candidates but the first second, where the
+    /// destination says that it is ([`Destination::ranked`]).
+    fn rank(self, hops: &NextHops, dest: &mut Destination) {
+        if matches!(dest, Destination::Many { .. }) {
+            match self.pick(hops, dest, 1, dest.candidates()) {
+                Some(i) => dest.rank_second(i),
+                None => dest.set_ranked(true),
+            }
         }
     }
 
-    /// The best of the first `n` of `routes`.
-    fn pick<T: Member>(self, hops: &NextHops, routes: &[T], n: usize) -> Option<usize> {
-        decision::best(
-            n,
-            |i| self.candidate(hops, routes[i].route(), routes[i].id()),
-            self.ranking,
-        )
+    /// The best of the candidates from `from` to `to`.
+    fn pick(self, hops: &NextHops, dest: &Destination, from: usize, to: usize) -> Option<usize> {
+        let candidate = |i: usize| {
+            // invariant: below the count of candidates.
+            let (route, id) = dest.candidate(from + i).unwrap();
+            self.candidate(hops, route, id)
+        };
+        decision::best(to.saturating_sub(from), candidate, self.ranking).map(|i| from + i)
     }
 
     /// As [`run`](Self::run), where the first route was the best and the one
@@ -3417,12 +3533,17 @@ impl Decide<'_> {
         if meds {
             return self.run(hops, dest);
         }
-        let candidate = |i| (dest.candidate(i)).map(|(r, id)| self.candidate(hops, r, id));
-        if dest.route(i).held.is_none()
-            && let (Some(new), Some(best)) = (candidate(i), candidate(0))
-            && decision::beats(&new, &best, self.ranking)
-        {
-            dest.promote(i);
+        let beats = |a: usize, b: usize| {
+            let candidate = |i| (dest.candidate(i)).map(|(r, id)| self.candidate(hops, r, id));
+            (candidate(a).zip(candidate(b)))
+                .is_some_and(|(a, b)| decision::beats(&a, &b, self.ranking))
+        };
+        if dest.route(i).held.is_none() && beats(i, 0) {
+            dest.overtake(i);
+        } else if !dest.ranked() {
+            self.rank(hops, dest);
+        } else if i > 1 && dest.route(i).held.is_none() && beats(i, 1) {
+            dest.rank_second(i);
         }
     }
 

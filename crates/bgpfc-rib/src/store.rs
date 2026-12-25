@@ -1,5 +1,5 @@
 //! How the RIB holds routes. A full table has a million destinations or
-//! more, so what one costs is what the RIB costs: a destination is 24
+//! more, so what one costs is what the RIB costs: a destination is 32
 //! octets in its table, with its first route inline and no allocation of
 //! its own until a second peer sends a route to it.
 
@@ -223,8 +223,8 @@ macro_rules! slots {
                 let $s = std::slice::from_ref(r);
                 $body
             }
-            Destination::Many(v) => {
-                let $s = &v[..];
+            Destination::Many { routes, .. } => {
+                let $s = &routes[..];
                 $body
             }
             Destination::Paths(v) => {
@@ -243,8 +243,8 @@ macro_rules! slots_mut {
                 let $s = std::slice::from_mut(r);
                 $body
             }
-            Destination::Many(v) => {
-                let $s = &mut v[..];
+            Destination::Many { routes, .. } => {
+                let $s = &mut routes[..];
                 $body
             }
             Destination::Paths(v) => {
@@ -258,8 +258,8 @@ macro_rules! slots_mut {
 /// Every route to one destination: the candidates first, the best of them
 /// first of all (Phase 2 moves it there), then the routes held for their
 /// validation state or their next hop (see [`Held`]). One route is held
-/// inline; more go in a boxed slice sized exactly, which keeps a destination at 24 octets beside a
-/// 24-octet route.
+/// inline; more go in a boxed slice sized exactly, which keeps a destination at
+/// 32 octets beside a 24-octet route.
 ///
 /// A route is told apart by its peer and its Path Identifier (RFC 7911
 /// §2: "the combination of the address prefix and the Path Identifier").
@@ -274,12 +274,35 @@ pub(crate) enum Destination {
     /// One route, the common case.
     One(Route),
     /// Two or more, or none while the destination is being removed.
-    Many(Box<[Route]>),
+    ///
+    /// Beside them is what a peer that goes leaves to ask of a million
+    /// destinations, so that it is asked here and not where the routes are.
+    Many {
+        /// The routes.
+        routes: Box<[Route]>,
+        /// The peer of the first; [`NOBODY`] while there is none.
+        first: PeerId,
+        /// The second candidate is the best of those but the first, so the
+        /// best once that goes, or there is none.
+        ranked: bool,
+    },
     /// Routes with Path Identifiers, at least one of them not zero.
     Paths(Box<[PathRoute]>),
 }
 
+/// No peer's slot.
+const NOBODY: PeerId = PeerId(u32::MAX);
+
 impl Destination {
+    /// A destination of several routes, or none.
+    fn many(routes: Vec<Route>, ranked: bool) -> Destination {
+        Destination::Many {
+            first: routes.first().map_or(NOBODY, |r| r.peer),
+            ranked,
+            routes: routes.into_boxed_slice(),
+        }
+    }
+
     /// A destination of one route, which `id` is the Path Identifier of.
     pub(crate) fn single(route: Route, id: u32) -> Destination {
         if id == 0 {
@@ -293,7 +316,7 @@ impl Destination {
     pub(crate) fn len(&self) -> usize {
         match self {
             Destination::One(_) => 1,
-            Destination::Many(v) => v.len(),
+            Destination::Many { routes, .. } => routes.len(),
             Destination::Paths(v) => v.len(),
         }
     }
@@ -317,7 +340,7 @@ impl Destination {
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&Route, u32)> {
         let (one, many, paths): (Option<&Route>, &[Route], &[PathRoute]) = match self {
             Destination::One(r) => (Some(r), &[], &[]),
-            Destination::Many(v) => (None, v, &[]),
+            Destination::Many { routes, .. } => (None, routes, &[]),
             Destination::Paths(v) => (None, &[], v),
         };
         one.into_iter()
@@ -333,7 +356,7 @@ impl Destination {
         // called for every route that comes and goes.
         let first = match self {
             Destination::One(r) => Some(r),
-            Destination::Many(v) => v.first(),
+            Destination::Many { routes, .. } => routes.first(),
             Destination::Paths(v) => v.first().map(|p| &p.route),
         };
         first.filter(|r| r.held.is_none())
@@ -395,7 +418,7 @@ impl Destination {
     fn into_paths(self) -> Vec<PathRoute> {
         match self {
             Destination::One(route) => vec![PathRoute { route, id: 0 }],
-            Destination::Many(v) => v
+            Destination::Many { routes, .. } => routes
                 .into_vec()
                 .into_iter()
                 .map(|route| PathRoute { route, id: 0 })
@@ -413,7 +436,7 @@ impl Destination {
         let mut routes: Vec<Route> = v.into_iter().map(|p| p.route).collect();
         match routes.len() {
             1 => Destination::One(routes.remove(0)),
-            _ => Destination::Many(routes.into_boxed_slice()),
+            _ => Destination::many(routes, false),
         }
     }
 
@@ -427,27 +450,28 @@ impl Destination {
             self.candidates()
         };
         match mem::take(self) {
-            Destination::Many(v) if v.is_empty() => {
+            Destination::Many { routes, .. } if routes.is_empty() => {
                 *self = if id == 0 {
                     Destination::One(route)
                 } else {
                     Destination::Paths(Box::new([PathRoute { route, id }]))
                 };
             }
-            Destination::Many(v) if id == 0 => {
+            Destination::Many { routes, ranked, .. } if id == 0 => {
                 // Grow by one: a destination keeps one route per peer, and
                 // a Vec's doubling would leave room nothing fills.
-                let mut v = v.into_vec();
+                let mut v = routes.into_vec();
                 v.reserve_exact(1);
                 v.insert(at, route);
-                *self = Destination::Many(v.into_boxed_slice());
+                *self = Destination::many(v, ranked && at > 0);
             }
             Destination::One(first) if id == 0 => {
-                *self = Destination::Many(if at == 0 {
-                    Box::new([route, first])
+                // Behind the first it is the one other, so the best of them.
+                *self = if at == 0 {
+                    Destination::many(vec![route, first], false)
                 } else {
-                    Box::new([first, route])
-                });
+                    Destination::many(vec![first, route], true)
+                };
             }
             // A Path Identifier other than zero, or a destination that
             // has some already.
@@ -464,14 +488,17 @@ impl Destination {
     pub(crate) fn remove(&mut self, i: usize) -> Route {
         match mem::take(self) {
             Destination::One(r) => r,
-            Destination::Many(v) => {
-                let mut v = v.into_vec();
+            Destination::Many { routes, ranked, .. } => {
+                let mut v = routes.into_vec();
                 let r = v.remove(i);
                 *self = if v.len() == 1 {
                     // invariant: len is 1.
                     Destination::One(v.pop().unwrap())
                 } else {
-                    Destination::Many(v.into_boxed_slice())
+                    // One further back that goes may have held another back,
+                    // by its MED alone.
+                    let ranked = ranked && i > 1 && !v.iter().any(|r| r.hint.has_med());
+                    Destination::many(v, ranked)
                 };
                 r
             }
@@ -489,6 +516,9 @@ impl Destination {
     /// when it changes kind. The route it replaces.
     pub(crate) fn replace(&mut self, i: usize, route: Route) -> Route {
         if self.route(i).held.is_some() == route.held.is_some() {
+            if i < 2 {
+                self.set_ranked(false);
+            }
             return mem::replace(self.route_mut(i), route);
         }
         let id = self.id(i);
@@ -500,12 +530,63 @@ impl Destination {
     /// Put the candidate at `i` first, as the best.
     pub(crate) fn promote(&mut self, i: usize) {
         slots_mut!(self, s => s.swap(0, i));
+        self.refresh_first();
+    }
+
+    /// Put the candidate at `i`, which beats the best, before it: it is now the
+    /// second.
+    pub(crate) fn overtake(&mut self, i: usize) {
+        slots_mut!(self, s => s[..=i].rotate_right(1));
+        self.refresh_first();
+        self.set_ranked(true);
+    }
+
+    /// Put the candidate at `i` second, as the best but for the first.
+    pub(crate) fn rank_second(&mut self, i: usize) {
+        slots_mut!(self, s => s.swap(1, i));
+        self.set_ranked(true);
+    }
+
+    /// Whether the second candidate is the best without the first, or there is
+    /// no second. Never known of routes with Path Identifiers.
+    pub(crate) fn ranked(&self) -> bool {
+        match self {
+            Destination::One(_) => true,
+            Destination::Many { ranked, .. } => *ranked,
+            Destination::Paths(_) => false,
+        }
+    }
+
+    /// Say whether it is.
+    pub(crate) fn set_ranked(&mut self, now: bool) {
+        if let Destination::Many { ranked, .. } = self {
+            *ranked = now;
+        }
+    }
+
+    /// The peer of the first route, the best if any is a candidate: without a
+    /// look at the routes of a destination that has several, but where they
+    /// have Path Identifiers.
+    pub(crate) fn first_peer(&self) -> PeerId {
+        match self {
+            Destination::One(r) => r.peer,
+            Destination::Many { first, .. } => *first,
+            Destination::Paths(v) => v.first().map_or(NOBODY, |p| p.route.peer),
+        }
+    }
+
+    fn refresh_first(&mut self) {
+        if let Destination::Many { first, routes, .. } = self {
+            *first = routes.first().map_or(NOBODY, |r| r.peer);
+        }
     }
 
     /// Put the candidates before the held routes, keeping the order within
     /// each.
     pub(crate) fn sort_candidates_first(&mut self) {
         slots_mut!(self, s => s.sort_by_key(|r| r.route().held.is_some()));
+        self.refresh_first();
+        self.set_ranked(false);
     }
 
     /// Heap octets owned beyond the destination itself.
@@ -513,7 +594,7 @@ impl Destination {
     pub(crate) fn heap_bytes(&self) -> usize {
         match self {
             Destination::One(_) => 0,
-            Destination::Many(v) => v.len() * size_of::<Route>(),
+            Destination::Many { routes, .. } => routes.len() * size_of::<Route>(),
             Destination::Paths(v) => v.len() * size_of::<PathRoute>(),
         }
     }
@@ -521,7 +602,7 @@ impl Destination {
 
 impl Default for Destination {
     fn default() -> Self {
-        Destination::Many(Box::default())
+        Destination::many(Vec::new(), true)
     }
 }
 
@@ -778,7 +859,9 @@ mod tests {
         // leaves room for the variant. Path Identifiers cost the routes of
         // peers that send none nothing.
         assert_eq!(size_of::<Route>(), 24);
-        assert_eq!(size_of::<Destination>(), 24);
+        // Eight more, for whose route is the best one of several and whether
+        // the next best is known: what a peer that goes asks of each.
+        assert_eq!(size_of::<Destination>(), 32);
     }
 
     #[test]
@@ -792,7 +875,7 @@ mod tests {
         d.push(route(3), 0);
         assert_eq!(peers(&d), vec![1, 2, 3]);
         match &d {
-            Destination::Many(v) => assert_eq!(v.len(), 3),
+            Destination::Many { routes, .. } => assert_eq!(routes.len(), 3),
             _ => panic!("three routes inline"),
         }
         assert_eq!(d.position(PeerId(3), 0), Some(2));
@@ -869,7 +952,7 @@ mod tests {
         d.push(route(1), 0);
         assert!(matches!(d, Destination::One(_)));
         d.push(route(2), 0);
-        assert!(matches!(d, Destination::Many(_)));
+        assert!(matches!(d, Destination::Many { .. }));
         // Peer 2 sends a second path, with identifier 7.
         assert_eq!(d.position(PeerId(2), 7), None);
         d.push(route(2), 7);
@@ -904,7 +987,7 @@ mod tests {
         assert!(matches!(d, Destination::Paths(_)), "(3, 4) is still here");
         assert_eq!(d.remove(1).peer, PeerId(3));
         assert_eq!(ids(&d), vec![(1, 0), (2, 0)]);
-        assert!(matches!(d, Destination::Many(_)));
+        assert!(matches!(d, Destination::Many { .. }));
         d.remove(0);
         assert!(matches!(d, Destination::One(_)));
     }

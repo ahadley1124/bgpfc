@@ -329,7 +329,7 @@ of microseconds.
 ```
 
 prints `size_of` for the structures a route is made of (`Prefix` 18,
-`Destination` 24 with its first route inline, `Route` 24 for each further
+`Destination` 32 with its first route inline, `Route` 24 for each further
 one, `AttrSet` 48, an installed IPv4 route in the FIB 9 octets on
 x86-64), and for the
 messages and the per-peer state.

@@ -77,13 +77,18 @@ fn update(i: u8, peers: u8, set: u32, routes: u32) -> DecodedUpdate {
 #[derive(Default)]
 struct Told {
     fib: usize,
+    /// When the FIB was told last.
+    at: Option<Instant>,
     messages: usize,
 }
 
 impl Sink for Told {
     fn put(&mut self, output: Output) {
         match output {
-            Output::Fib(_) => self.fib += 1,
+            Output::Fib(_) => {
+                self.fib += 1;
+                self.at = Some(Instant::now());
+            }
             Output::Send { messages, .. } => self.messages += messages.len(),
             _ => {}
         }
@@ -165,8 +170,9 @@ fn main() {
         let start = Instant::now();
         rib.peer_down(peer(i).addr, now, &mut told);
         println!(
-            "peer {i} down: {:7.1} ms, {} routes of the FIB, {} messages, {:6.1} MiB resident",
+            "peer {i} down: {:7.1} ms, {:7.1} until the FIB has all {} routes, {} messages, {:6.1} MiB",
             start.elapsed().as_secs_f64() * 1e3,
+            told.at.map_or(0.0, |at| (at - start).as_secs_f64() * 1e3),
             told.fib,
             told.messages,
             mib(resident().saturating_sub(before))

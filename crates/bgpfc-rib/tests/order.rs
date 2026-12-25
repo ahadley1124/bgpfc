@@ -423,6 +423,7 @@ fn outcome(rib: &Rib, infos: &[PeerInfo]) -> Outcome {
 /// What the RIB counts of each peer's routes, received and held, against
 /// the routes it holds (RFC 4271 §6.7, design §D1.4): after every input.
 fn check_counts(rib: &Rib, infos: &[PeerInfo]) {
+    assert_eq!(rib.misplaced(), None);
     for info in infos {
         let routes: Vec<_> = (0..3)
             .flat_map(|i| rib.routes(V4, prefix(i)))
