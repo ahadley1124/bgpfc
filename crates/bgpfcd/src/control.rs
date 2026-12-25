@@ -527,12 +527,17 @@ fn reply(ctx: &Ctx, cmd: &Command) -> Result<Reply, String> {
         }
         Command::ShowNeighbor(addr) => {
             let reports = peer_reports(ctx, Some(*addr))?;
-            if reports.is_empty() {
-                return Err(format!("no neighbor {addr}"));
-            }
+            let Some(report) = reports.all.first() else {
+                let why = if reports.silent.is_empty() {
+                    format!("no neighbor {addr}")
+                } else {
+                    format!("neighbor {addr} is busy and did not answer")
+                };
+                return Err(why);
+            };
             let stats = rib_peers(ctx)?;
             let restart = rib_restart(ctx)?;
-            Ok(render_neighbor(&reports[0], &stats, &restart))
+            Ok(render_neighbor(report, &stats, &restart))
         }
         // One destination and every route the Adj-RIBs-In hold for it.
         // Without one, execute answers with a listing.
@@ -629,8 +634,7 @@ struct StatusReport {
 
 fn status(ctx: &Ctx) -> Result<Reply, String> {
     let reports = peer_reports(ctx, None)?;
-    let established = reports
-        .iter()
+    let established = (reports.all.iter())
         .filter(|r| r.state == bgpfc_fsm::State::Established)
         .count();
     let (tx, rx) = sync_channel(1);
@@ -643,7 +647,7 @@ fn status(ctx: &Ctx) -> Result<Reply, String> {
         &StatusReport {
             local_as: ctx.local_as,
             router_id: ctx.router_id,
-            neighbors: reports.len(),
+            neighbors: reports.all.len() + reports.silent.len(),
             established,
             fib_mode,
             restart: rib_restart(ctx).ok(),
@@ -1520,30 +1524,44 @@ fn render_aspa(r: &RpkiReport, customer: Asn) -> Reply {
     }
 }
 
-/// Ask every peer thread (or one) for its state.
-fn peer_reports(ctx: &Ctx, only: Option<IpAddr>) -> Result<Vec<PeerReport>, String> {
-    let handles: Vec<_> = {
+/// How the neighbors do, as their threads say.
+#[derive(Default)]
+struct Reports {
+    all: Vec<PeerReport>,
+    /// Those whose threads did not answer in time.
+    silent: Vec<IpAddr>,
+}
+
+/// Ask every peer thread (or one) for its state: all at once, so that one that is busy keeps
+/// nobody waiting for longer than [`QUERY_TIMEOUT`].
+fn peer_reports(ctx: &Ctx, only: Option<IpAddr>) -> Result<Reports, String> {
+    let mut handles: Vec<_> = {
         let table = ctx
             .peers
             .read()
             .map_err(|_| "peer table poisoned".to_owned())?;
-        let mut v: Vec<_> = table
-            .values()
+        (table.values())
             .filter(|h| only.is_none_or(|a| h.addr == a))
             .cloned()
-            .collect();
-        v.sort_by_key(|h| h.addr);
-        v
+            .collect()
     };
-    let mut reports = Vec::with_capacity(handles.len());
-    for h in handles {
+    handles.sort_by_key(|h| h.addr);
+    let ask = |h: crate::peer::PeerHandle| {
         let (tx, rx) = sync_channel(1);
-        if h.tx.try_send(PeerInput::Report(tx)).is_err() {
-            continue;
-        }
-        if let Ok(mut r) = rx.recv_timeout(QUERY_TIMEOUT) {
-            r.range = h.range;
-            reports.push(r);
+        h.ask(tx);
+        (h, rx)
+    };
+    let asked: Vec<_> = handles.into_iter().map(ask).collect();
+    let until = Instant::now() + QUERY_TIMEOUT;
+    let mut reports = Reports::default();
+    for (h, rx) in asked {
+        let left = until.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(mut r) => {
+                r.range = h.range;
+                reports.all.push(r);
+            }
+            Err(_) => reports.silent.push(h.addr),
         }
     }
     Ok(reports)
@@ -2413,7 +2431,7 @@ fn peer_role(s: &bgpfc_fsm::Session) -> Option<bgpfc_wire::role::Role> {
 }
 
 fn render_neighbors(
-    reports: &[PeerReport],
+    reports: &Reports,
     stats: &[(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)],
     restart: &RestartReport,
 ) -> Reply {
@@ -2423,7 +2441,14 @@ fn render_neighbors(
     )];
     let mut j = Json::new();
     j.begin_array();
-    for r in reports {
+    for addr in &reports.silent {
+        lines.push(format!("{addr:<40} {:>10} busy", "-"));
+        j.begin_object()
+            .field_display("address", addr)
+            .field_str("state", "busy")
+            .end_object();
+    }
+    for r in &reports.all {
         let c = counts(stats, r.addr);
         lines.push(format!(
             "{:<40} {:>10} {:<12} {:>8}s {:>9} {:>9}",
@@ -4399,11 +4424,7 @@ mod tests {
             r.json
         );
         // The list of neighbors has it too.
-        let r = render_neighbors(
-            std::slice::from_ref(&report),
-            &[],
-            &RestartReport::default(),
-        );
+        let r = render_neighbors(&only(&report), &[], &RestartReport::default());
         assert!(r.json.contains(r#""ttl":1"#), "{}", r.json);
     }
 
@@ -4481,7 +4502,7 @@ mod tests {
             reflector: None,
             range: None,
         };
-        let r = render_neighbors(&[report], &[], &RestartReport::default());
+        let r = render_neighbors(&only(&report), &[], &RestartReport::default());
         assert_eq!(
             r.lines[1],
             format!(
@@ -5124,6 +5145,27 @@ mod tests {
             aspa: AspaState::Disabled,
             held: None,
         }
+    }
+
+    /// The report of one neighbor alone.
+    fn only(report: &PeerReport) -> Reports {
+        Reports {
+            all: vec![report.clone()],
+            silent: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_neighbor_that_does_not_answer_is_listed() {
+        let addr = "192.0.2.9".parse().unwrap();
+        let reports = Reports {
+            all: Vec::new(),
+            silent: vec![addr],
+        };
+        let r = render_neighbors(&reports, &[], &RestartReport::default());
+        let fields: Vec<_> = r.lines[1].split_whitespace().collect();
+        assert_eq!(fields, ["192.0.2.9", "-", "busy"]);
+        assert_eq!(r.json, r#"[{"address":"192.0.2.9","state":"busy"}]"#);
     }
 
     /// A neighbor up with Enhanced Route Refresh negotiated, and its report.
@@ -5881,11 +5923,7 @@ mod tests {
             range: None,
         };
         let all = [(info, stats)];
-        let r = render_neighbors(
-            std::slice::from_ref(&report),
-            &all,
-            &RestartReport::default(),
-        );
+        let r = render_neighbors(&only(&report), &all, &RestartReport::default());
         assert_eq!(
             r.lines[1],
             format!(

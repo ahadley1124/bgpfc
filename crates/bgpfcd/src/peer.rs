@@ -30,7 +30,9 @@ use std::net::{IpAddr, Shutdown, TcpStream};
 use std::num::NonZeroU8;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{
+    Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel,
+};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -146,6 +148,9 @@ pub(crate) struct PeerConfig {
     pub(crate) settings: NeighborSettings,
 }
 
+/// Who waits for a peer thread to say how it does.
+type Asked = Arc<Mutex<Vec<SyncSender<PeerReport>>>>;
+
 /// How other threads reach a peer thread.
 #[derive(Clone, Debug)]
 pub(crate) struct PeerHandle {
@@ -192,6 +197,8 @@ pub(crate) struct PeerHandle {
     pub(crate) refresh: Arc<Mutex<Vec<AddressFamily>>>,
     /// See [`PeerHandle::path_failed`].
     path_failure: Arc<Mutex<Option<String>>>,
+    /// See [`PeerHandle::ask`].
+    asked: Asked,
 }
 
 /// UPDATEs the RIB thread has encoded and the peer thread has not written
@@ -243,7 +250,24 @@ impl PeerHandle {
             prefix_limit: Arc::default(),
             refresh: Arc::default(),
             path_failure: Arc::default(),
+            asked: Arc::default(),
         }
+    }
+
+    /// Have the peer thread say how it does. Asked for here if the queue is
+    /// full, as it is while the peer sends a table or the RIB has much to send
+    /// it, for the thread to answer after its current input.
+    pub(crate) fn ask(&self, reply: SyncSender<PeerReport>) {
+        let Err(TrySendError::Full(PeerInput::Report(reply))) =
+            self.tx.try_send(PeerInput::Report(reply))
+        else {
+            return;
+        };
+        if let Ok(mut asked) = self.asked.lock() {
+            asked.push(reply);
+        }
+        // A wake-up; a thread whose queue is full is awake.
+        let _ = self.tx.try_send(PeerInput::Updates);
     }
 
     /// The handle of a neighbor from the `dynamic-neighbors` for `range`.
@@ -422,6 +446,8 @@ pub(crate) struct Peer {
     refresh: Arc<Mutex<Vec<AddressFamily>>>,
     /// See [`PeerHandle::path_failed`].
     path_failure: Arc<Mutex<Option<String>>>,
+    /// See [`PeerHandle::ask`].
+    asked: Asked,
     /// The BFD thread, to be told of each session.
     bfd: Option<Bfd>,
     /// The log of the `mrt` block.
@@ -476,6 +502,7 @@ pub(crate) fn prepare(
     let new_auth = Arc::default();
     let new_filters = Arc::default();
     let path_failure = Arc::default();
+    let asked = Asked::default();
     let unused = Arc::default();
     let handle = PeerHandle {
         addr: cfg.addr,
@@ -493,6 +520,7 @@ pub(crate) fn prepare(
         prefix_limit: Arc::clone(&prefix_limit),
         refresh: Arc::clone(&refresh),
         path_failure: Arc::clone(&path_failure),
+        asked: Arc::clone(&asked),
     };
     let fsm = Fsm::new(cfg.fsm.clone());
     let peer = Peer {
@@ -514,6 +542,7 @@ pub(crate) fn prepare(
         prefix_limit,
         refresh,
         path_failure,
+        asked,
         bfd: None,
         mrt: None,
         signing: None,
@@ -1010,41 +1039,7 @@ impl Peer {
                 self.request_routes(Some(&families), now);
             }
             PeerInput::Report(reply) => {
-                let _ = reply.send(PeerReport {
-                    addr: self.cfg.addr,
-                    local_as: self.fsm.local_as(),
-                    remote_as: self.cfg.fsm.remote_as,
-                    range: None,
-                    state: self.fsm.state(),
-                    since: now.saturating_duration_since(self.state_since),
-                    local_addr: self
-                        .conn
-                        .as_ref()
-                        .and_then(|c| c.stream.local_addr().ok())
-                        .map(crate::coordinator::address_of)
-                        .or(self.cfg.local),
-                    ttl: self.cfg.ttl,
-                    min_ttl: self.cfg.min_ttl,
-                    bfd: self.bfd.as_ref().and_then(|b| b.report(self.cfg.addr)),
-                    auth: self
-                        .cfg
-                        .auth
-                        .as_ref()
-                        .map(|a| a.report(self.conn.as_ref().map(|c| &c.stream))),
-                    drain: self.drain,
-                    last_error: self
-                        .last_error
-                        .as_ref()
-                        .map(|(e, at)| (e.clone(), now.saturating_duration_since(*at))),
-                    session: self.session.clone(),
-                    updates_in: self.updates_in,
-                    updates_out: self.updates_out,
-                    malformed: self.malformed.report(now),
-                    admin_down: self.fsm.is_admin_down(),
-                    restart_limit_reached: !self.fsm.automatic_start_allowed(),
-                    restart_time: self.cfg.fsm.graceful_restart.map(|g| g.restart_time),
-                    reflector: self.cfg.settings.reflector,
-                });
+                let _ = reply.send(self.report(now));
             }
             PeerInput::PrefixLimit(hit) => self.prefix_limit(hit, now),
             #[cfg(test)]
@@ -1090,6 +1085,45 @@ impl Peer {
         }
     }
 
+    /// What `show neighbor` says of the session.
+    fn report(&self, now: Instant) -> PeerReport {
+        PeerReport {
+            addr: self.cfg.addr,
+            local_as: self.fsm.local_as(),
+            remote_as: self.cfg.fsm.remote_as,
+            range: None,
+            state: self.fsm.state(),
+            since: now.saturating_duration_since(self.state_since),
+            local_addr: self
+                .conn
+                .as_ref()
+                .and_then(|c| c.stream.local_addr().ok())
+                .map(crate::coordinator::address_of)
+                .or(self.cfg.local),
+            ttl: self.cfg.ttl,
+            min_ttl: self.cfg.min_ttl,
+            bfd: self.bfd.as_ref().and_then(|b| b.report(self.cfg.addr)),
+            auth: self
+                .cfg
+                .auth
+                .as_ref()
+                .map(|a| a.report(self.conn.as_ref().map(|c| &c.stream))),
+            drain: self.drain,
+            last_error: self
+                .last_error
+                .as_ref()
+                .map(|(e, at)| (e.clone(), now.saturating_duration_since(*at))),
+            session: self.session.clone(),
+            updates_in: self.updates_in,
+            updates_out: self.updates_out,
+            malformed: self.malformed.report(now),
+            admin_down: self.fsm.is_admin_down(),
+            restart_limit_reached: !self.fsm.automatic_start_allowed(),
+            restart_time: self.cfg.fsm.graceful_restart.map(|g| g.restart_time),
+            reflector: self.cfg.settings.reflector,
+        }
+    }
+
     /// What the RIB thread flagged because the queue was full when it had
     /// something to say, and the keys a reload changed.
     fn flags(&mut self, now: Instant) {
@@ -1105,6 +1139,10 @@ impl Peer {
         // Before what waits to be written, and after it for a failure that
         // cut that short.
         self.check_path(now);
+        let asked = self.asked.lock().map(|mut a| std::mem::take(&mut *a));
+        for reply in asked.unwrap_or_default() {
+            let _ = reply.send(self.report(now));
+        }
         let families = self
             .refresh
             .lock()
@@ -2836,6 +2874,23 @@ mod tests {
             assert!(Instant::now() < deadline, "the neighbor stays idle");
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn a_question_is_answered_though_the_queue_is_full() {
+        let caps = refresh_caps(false);
+        let (mut peer, _rib, _theirs) = established(&caps, &caps);
+        let handle = PeerHandle {
+            asked: Arc::clone(&peer.asked),
+            ..PeerHandle::on(peer.cfg.addr, peer.tx.clone())
+        };
+        while handle.tx.try_send(PeerInput::Updates).is_ok() {}
+        let (reply, report) = sync_channel(1);
+        handle.ask(reply);
+        assert!(report.try_recv().is_err());
+        // After whatever comes next.
+        peer.input(PeerInput::Updates);
+        assert_eq!(report.try_recv().unwrap().state, State::Established);
     }
 
     /// RFC 5882 §4.2, RFC 9384 §3.
