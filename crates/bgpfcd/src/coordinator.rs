@@ -104,6 +104,11 @@ impl Listener {
 /// start.
 pub(crate) fn listen(addr: SocketAddr, door: Door, auths: &Auths) -> std::io::Result<Listener> {
     let listener = TcpListener::bind(addr)?;
+    // RFC 4271 Appendix E: BGP goes out as routing traffic, the SYN-ACKs
+    // included. A SHOULD: no reason to refuse to start.
+    if let Err(e) = bgpfc_sys::mark_listener(&listener) {
+        bgpfc_log::warn!("cannot set the dscp", address = addr, error = e);
+    }
     let handle = Listener(listener.try_clone()?);
     for (peer, auth) in auths {
         handle.authenticate(*peer, None, Some(auth))?;

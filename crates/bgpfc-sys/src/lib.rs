@@ -25,8 +25,8 @@
 //! It joins a network namespace (`setns(2)`), for a daemon told to run in
 //! one, and drops the capability that took (`capset(2)`).
 //!
-//! And it opens outgoing TCP connections with a TTL and a source address
-//! set before the SYN, and sets the TTL of an accepted one, which std
+//! And it opens outgoing TCP connections with a TTL, a DSCP and a source
+//! address set before the SYN, and sets the TTL of an accepted one, which std
 //! cannot either, for bgpfcd's BGP sessions (`multihop`, `local-address`).
 //!
 //! And it gives sockets their TCP MD5 (RFC 2385) and TCP-AO (RFC 5925)
@@ -57,10 +57,10 @@ pub use auth::{
     set_accepted_auth, set_listener_auth, set_listener_range_auth,
 };
 pub use caps::{Capability, Effective, drop_capability};
-pub use connect::{TcpConnect, min_ttl, set_min_ttl, set_ttl, ttl};
+pub use connect::{TcpConnect, mark_routing_traffic, min_ttl, set_min_ttl, set_ttl, ttl};
 pub use inherit::clear_ambient_capabilities;
 pub use inherit::inherit_only_standard_streams;
-pub use listen::{save_syns, set_listener_ttl, syn_ttl};
+pub use listen::{mark_listener, save_syns, set_listener_ttl, syn_ttl};
 pub use netlink::NetlinkSocket;
 pub use netns::{NetNs, NetNsError, NsId, threads};
 pub use privilege::{Identity, drop_to, is_root, lookup_group, lookup_user};
