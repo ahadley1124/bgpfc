@@ -80,6 +80,7 @@ const COORDINATOR_QUEUE: usize = 64;
 const RIB_QUEUE: usize = 1024;
 
 fn main() {
+    bgpfc_sys::keep_little_free_memory();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     #[cfg(feature = "profiling")]
     if argv.iter().any(|a| a == "--print-sizes") {

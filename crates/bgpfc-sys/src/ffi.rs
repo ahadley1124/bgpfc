@@ -451,6 +451,9 @@ unsafe extern "C" {
     // <malloc.h>, malloc_trim(3): glibc only.
     #[cfg(target_env = "gnu")]
     pub(crate) fn malloc_trim(pad: usize) -> c_int;
+    // <malloc.h>, mallopt(3): glibc only.
+    #[cfg(target_env = "gnu")]
+    pub(crate) fn mallopt(param: c_int, value: c_int) -> c_int;
     // <fcntl.h>, fcntl(2): variadic there, so variadic here; F_SETFD
     // reads an `int`.
     pub(crate) fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
