@@ -352,6 +352,7 @@ impl Rib {
         self.s.tick(now);
         // Before anything is removed, so that nothing is sent to it.
         self.s.peer_mut(id).leaving = true;
+        self.s.regroup();
         // RFC 7313 §4: a route refresh under way ends with the session. The
         // routes it left stale are among those kept below, where forwarding
         // goes on over them until the peer sends them again or its

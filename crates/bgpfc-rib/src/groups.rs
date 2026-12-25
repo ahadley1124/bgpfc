@@ -1,0 +1,339 @@
+//! Peers that are told the same: what a change of the best route makes of them is
+//! worked out and encoded once for all.
+//!
+//! What a peer is sent follows from the route, the session and export policy (RFC
+//! 4271 §9.2). A router has many neighbors and few policies, so that for most of
+//! them everything is the same but one thing: a peer is not sent its own routes.
+//! Those with a session alike and a policy that does not ask who they are form a
+//! group ([`Sessions::groups`]). Nothing is kept for one: a peer that is told apart
+//! for a while, such as one that is still being sent its first table, is in none
+//! meanwhile, and in one again afterwards.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+
+use bgpfc_wire::error::EncodeError;
+use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::types::{AddressFamily, Asn};
+
+use crate::attr_set::AttrSet;
+use crate::attrs::Forward;
+use crate::edge::Edge;
+use crate::export::{self, Batch};
+use crate::pacing::Pacing;
+use crate::store::{PeerId, Route};
+use crate::{
+    Batches, Counted, Exported, Exporting, Output, PeerInfo, Policies as _, Sessions, Sink, bgpsec,
+    count,
+};
+
+/// The families of which most routes are, and whose routes need nothing of a peer
+/// but what [`alike`] compares.
+const FAMILIES: [AddressFamily; 2] = [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST];
+
+/// Peers that are told the same of the routes of a family, two at least.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Group {
+    family: AddressFamily,
+    members: Vec<PeerId>,
+    addrs: Arc<[IpAddr]>,
+    /// Whether they are sent next hops of others.
+    keeps_next_hop: bool,
+}
+
+impl Group {
+    /// Whether a route with `attrs` goes through a member, which then is not told of
+    /// it (RFC 4271 §5.1.3): only where the next hop stays as it is.
+    fn is_through(&self, attrs: &AttrSet) -> bool {
+        self.keeps_next_hop && {
+            let next_hop = attrs.next_hop_addr().to_canonical();
+            (self.addrs.iter()).any(|a| a.to_canonical() == next_hop)
+        }
+    }
+}
+
+/// Every group, and the peers that are in none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Groups {
+    groups: Vec<Group>,
+    alone: [Vec<PeerId>; FAMILIES.len()],
+}
+
+impl Groups {
+    /// The peers that are in no group of `family`; `None` for a family that there are
+    /// no groups of.
+    ///
+    /// Time: O(1).
+    pub(crate) fn alone(&self, family: AddressFamily) -> Option<&[PeerId]> {
+        let n = FAMILIES.iter().position(|f| *f == family)?;
+        Some(&self.alone[n])
+    }
+}
+
+/// UPDATEs for a group, but for one of its members perhaps.
+pub(crate) struct Shared {
+    group: usize,
+    but: Option<PeerId>,
+    batch: Batch,
+    /// How many routes more each of them has with it.
+    more: isize,
+}
+
+/// Whether the sessions differ in nothing that export looks at.
+fn alike(a: &PeerInfo, b: &PeerInfo) -> bool {
+    // Who the peer is, and what is only about the routes it sends.
+    let common = |p: &PeerInfo| PeerInfo {
+        addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        remote_as: Asn(0),
+        router_id: a.router_id,
+        receive_families: Vec::new(),
+        route_refresh: false,
+        prefix_limits: Vec::new(),
+        add_path_receive: Vec::new(),
+        damping: None,
+        restart: None,
+        enhanced_refresh: None,
+        ..p.clone()
+    };
+    common(a) == common(b)
+}
+
+impl Sessions {
+    /// What a group is made of has changed.
+    pub(crate) fn regroup(&mut self) {
+        self.groups = None;
+    }
+
+    /// The groups as they are now.
+    ///
+    /// Time: O(1), and O(p g) the first time after a change, p the peers and g the
+    /// groups.
+    fn groups(&mut self) -> Arc<Groups> {
+        if let Some(groups) = &self.groups {
+            debug_assert_eq!(**groups, self.form_groups(), "a change was not told");
+            return Arc::clone(groups);
+        }
+        let groups = Arc::new(self.form_groups());
+        self.groups = Some(Arc::clone(&groups));
+        groups
+    }
+
+    fn form_groups(&self) -> Groups {
+        let mut all = Groups::default();
+        // Routing over SRv6 and aggregates look at who a peer is.
+        let none = self.services.is_some() || !self.summaries.is_empty();
+        for (family, alone) in FAMILIES.into_iter().zip(&mut all.alone) {
+            let mut found: Vec<Vec<PeerId>> = Vec::new();
+            for i in 0..self.peers.len() {
+                let id = PeerId::at(i);
+                if self.peers[i].is_none() {
+                    continue;
+                }
+                if none || !self.may_group(id, family) {
+                    alone.push(id);
+                    continue;
+                }
+                let info = &self.peer(id).info;
+                let fits = |g: &&mut Vec<PeerId>| {
+                    let first = &self.peer(g[0]).info;
+                    alike(first, info) && self.cx.policies.exports_alike(first, info)
+                };
+                match found.iter_mut().find(fits) {
+                    Some(g) => g.push(id),
+                    None => found.push(vec![id]),
+                }
+            }
+            for members in found {
+                if members.len() == 1 {
+                    alone.extend(members);
+                    continue;
+                }
+                all.groups.push(Group {
+                    family,
+                    addrs: members.iter().map(|id| self.peer(*id).info.addr).collect(),
+                    keeps_next_hop: export::keeps_next_hop(
+                        family,
+                        Forward::NextHop,
+                        &self.peer(members[0]).info,
+                    ),
+                    members,
+                });
+            }
+            alone.sort_unstable();
+        }
+        all
+    }
+
+    /// Whether what `id` is told of `family` follows from the route alone: nothing is
+    /// kept of what it has or waits for.
+    fn may_group(&self, id: PeerId, family: AddressFamily) -> bool {
+        let p = self.peer(id);
+        let i = &p.info;
+        !p.leaving
+            && i.speaks(family)
+            && i.advertisement_interval.is_zero()
+            && p.pacing.get(family).is_none_or(Pacing::holds_none)
+            && p.walks.is_empty()
+            && p.wanted.is_empty()
+            && i.path_limit(family).is_none()
+            && i.limit(Counted::Sent, family).is_none()
+            && !i.options.is_client()
+            && i.options.edge == Edge::None
+            && !i.options.aigp
+            && !bgpsec::sends(family, i)
+    }
+
+    /// Phase 3 for the peers in groups, as [`disseminate`](Self::disseminate) has it
+    /// for the others.
+    ///
+    /// Time: O(g), g the groups; O(p), p the peers, for those that are sent the next
+    /// hops of others.
+    pub(crate) fn tell_groups(
+        &mut self,
+        (family, prefix): (AddressFamily, Prefix),
+        (old, new): (Option<&Route>, Option<&Route>),
+        batches: &mut Batches,
+    ) -> Arc<Groups> {
+        let groups = self.groups();
+        let of = |r: Option<&Route>, g: &Group| {
+            (r.map(|r| r.peer)).filter(|p| g.members.binary_search(p).is_ok())
+        };
+        for (n, g) in groups.groups.iter().enumerate() {
+            if g.family != family {
+                continue;
+            }
+            // Those that one of the two routes is from, which they are not sent.
+            let (was, is) = (of(old, g), of(new, g));
+            let theirs = |id: &&PeerId| Some(**id) != was && Some(**id) != is;
+            let any = g.members.iter().find(theirs).copied();
+            let any = any.filter(|_| {
+                ![old, new]
+                    .into_iter()
+                    .flatten()
+                    .any(|r| g.is_through(&r.attrs))
+            });
+            let told = any.map(|any| {
+                let before = self.exported(self.exporting_before(), family, prefix, old, any);
+                let after = self.exported(self.exporting(), family, prefix, new, any);
+                (any, before, after)
+            });
+            let told = told.filter(|(_, before, after)| {
+                !(before.iter().chain(after)).any(|e| g.is_through(e.attrs()))
+            });
+            let Some((any, before, after)) = told else {
+                for id in &g.members {
+                    self.tell_one(*id, (family, prefix), (old, new), batches);
+                }
+                continue;
+            };
+            let to = &self.peer(any).info;
+            let same = |b: &Exported, a: &Exported| {
+                b.is(a) || export::same_rewrite(self.cx.us, family, b.attrs(), a.attrs(), to)
+            };
+            let had = before.is_some();
+            match (&before, after) {
+                (None, None) => {}
+                (Some(_), None) => {
+                    // The one that the route was from never had it.
+                    let shared = batches.shared(&groups, n, was);
+                    shared.batch.withdraw.push(prefix);
+                    shared.more -= 1;
+                }
+                (Some(b), Some(a)) if same(b, &a) => {
+                    for id in [was, is].into_iter().flatten().filter(|_| was != is) {
+                        self.tell_one(id, (family, prefix), (old, new), batches);
+                    }
+                }
+                (_, Some(a)) => {
+                    let a = a.intern(&mut self.nexthops.pool);
+                    let shared = batches.shared(&groups, n, is);
+                    shared.batch.announce(&a, prefix);
+                    shared.more += isize::from(!had);
+                    if was != is {
+                        if let (Some(id), true) = (was, had) {
+                            // The first it hears of it.
+                            count(self.peer_mut(id), family, 1);
+                        }
+                        if let (Some(id), true) = (is, had) {
+                            batches.get(id, family).withdraw.push(prefix);
+                            count(self.peer_mut(id), family, -1);
+                        }
+                    }
+                }
+            }
+        }
+        groups
+    }
+
+    /// Encode what there is for groups, and empty it.
+    pub(crate) fn emit_shared(&mut self, batches: &mut Batches, out: &mut impl Sink) {
+        let groups = std::mem::take(&mut batches.groups);
+        for mut s in batches.shared.drain(..) {
+            let g = &groups.groups[s.group];
+            if s.more != 0 {
+                for id in g.members.iter().filter(|id| Some(**id) != s.but) {
+                    if let Some(p) = &mut self.peers[id.index()] {
+                        count(p, g.family, s.more);
+                    }
+                }
+            }
+            let to = &self.peer(g.members[0]).info;
+            match s.batch.encode(self.cx.us, g.family, to, &self.cx.names) {
+                Ok(messages) if messages.is_empty() => {}
+                Ok(messages) => out.put(Output::SendAll {
+                    peers: Arc::clone(&g.addrs),
+                    but: s.but.map(|id| self.peer(id).info.addr),
+                    messages,
+                }),
+                Err(error) => self.not_encoded(g, s.but, &error, out),
+            }
+            for a in s.batch.take_sets() {
+                self.nexthops.pool.release(a);
+            }
+        }
+    }
+
+    fn not_encoded(
+        &self,
+        g: &Group,
+        but: Option<PeerId>,
+        error: &EncodeError,
+        out: &mut impl Sink,
+    ) {
+        for id in g.members.iter().filter(|id| Some(**id) != but) {
+            out.put(Output::EncodeFailed {
+                peer: self.peer(*id).info.addr,
+                error: error.clone(),
+            });
+        }
+    }
+
+    /// What the peers have was exported by.
+    pub(crate) fn exporting_before(&self) -> Exporting<'_> {
+        Exporting {
+            past: true,
+            validation: (self.validated_by.as_deref()).unwrap_or(&*self.cx.validation),
+            ..self.exporting()
+        }
+    }
+}
+
+impl Batches {
+    /// The UPDATEs for the one at `n` of `groups`, but for `but`.
+    fn shared(&mut self, groups: &Arc<Groups>, n: usize, but: Option<PeerId>) -> &mut Shared {
+        if self.shared.is_empty() {
+            self.groups = Arc::clone(groups);
+        }
+        let at = (self.shared.iter()).position(|s| s.group == n && s.but == but);
+        let at = at.unwrap_or_else(|| {
+            self.shared.push(Shared {
+                group: n,
+                but,
+                batch: Batch::default(),
+                more: 0,
+            });
+            self.shared.len() - 1
+        });
+        &mut self.shared[at]
+    }
+}

@@ -234,6 +234,11 @@ impl Summary {
 pub(crate) struct Summaries(BTreeMap<Prefix, Summary>);
 
 impl Summaries {
+    /// Whether there is no aggregate.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Whether `prefix` is an aggregate, or within one.
     pub(crate) fn cover(&self, prefix: Prefix) -> bool {
         self.0.keys().any(|p| p.contains(&prefix))
@@ -430,6 +435,7 @@ impl Rib {
             None => new.0.remove(&prefix),
         };
         self.s.summaries = Arc::new(new);
+        self.s.regroup();
         for id in peers {
             self.reexport_within(prefix, &old, id, now, out);
         }

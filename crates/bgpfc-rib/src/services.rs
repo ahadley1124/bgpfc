@@ -155,5 +155,6 @@ impl Rib {
     /// Time: O(1).
     pub fn set_services(&mut self, services: Services) {
         self.s.services = Some(services);
+        self.s.regroup();
     }
 }

@@ -79,6 +79,7 @@ use crate::messages::{
     RouteReport, StaleReport, TransitionsReport,
 };
 use crate::messages::{PrefixLimitHit, Which};
+use crate::outbox::{Sending, Shared};
 use crate::peer::SendError;
 use crate::restart::{self, RestartState};
 use crate::shrink::Shrink;
@@ -1022,6 +1023,9 @@ pub(crate) const FIB_BATCH: usize = 256;
 /// UPDATEs for one peer handed to its thread at once at the most, likewise.
 const PEER_BATCH: usize = 64;
 
+/// Octets of UPDATEs for several peers put together at the most, about.
+const SHARED_BATCH: usize = 1 << 18;
+
 /// How long outputs may wait for those of the next UPDATE, if that is there.
 const HOLD: Duration = Duration::from_millis(1);
 
@@ -1033,8 +1037,11 @@ struct Deliver<'a> {
     peers: &'a PeerTable,
     fib: &'a SyncSender<FibMsg>,
     changes: Vec<FibChange>,
-    /// UPDATEs for the peers.
+    /// UPDATEs for one peer each.
     updates: HashMap<IpAddr, Vec<Vec<u8>>>,
+    /// UPDATEs for several peers each, which they are sent after those in
+    /// `updates`. A peer may be among those of several, of a family each.
+    shared: Vec<(Arc<[IpAddr]>, Shared)>,
     /// When the oldest input was handled that has outputs here.
     since: Option<Instant>,
     /// Whether a batch of this input's changes went out with more to
@@ -1057,6 +1064,7 @@ impl<'a> Deliver<'a> {
             fib,
             changes: Vec::new(),
             updates: HashMap::new(),
+            shared: Vec::new(),
             since: None,
             open: false,
             selected: Vec::new(),
@@ -1071,10 +1079,16 @@ impl<'a> Deliver<'a> {
 
     /// `messages` are for `peer`, with those that are there already.
     fn hold(&mut self, peer: IpAddr, messages: Vec<Vec<u8>>) {
+        let mut lists = (self.shared.iter_mut()).filter(|(peers, _)| peers.contains(&peer));
+        match (lists.next(), lists.next()) {
+            (Some((_, shared)), None) => return shared.add_for(peer, &messages),
+            (Some(_), Some(_)) => self.send_shared(|peers| peers.contains(&peer)),
+            (None, _) => {}
+        }
         let held = self.updates.entry(peer).or_default();
         held.extend(messages);
         if held.len() >= PEER_BATCH {
-            send_updates(self.peers, peer, std::mem::take(held));
+            send_updates(self.peers, peer, Sending::Own(std::mem::take(held)));
         }
     }
 
@@ -1099,10 +1113,42 @@ impl<'a> Deliver<'a> {
             let some = !messages.is_empty();
             if some {
                 let next = Vec::with_capacity(messages.len());
-                send_updates(self.peers, *peer, std::mem::replace(messages, next));
+                let messages = std::mem::replace(messages, next);
+                send_updates(self.peers, *peer, Sending::Own(messages));
             }
             some
         });
+        self.send_shared(|_| true);
+    }
+
+    /// Send what there is for the lists of peers that `which` picks.
+    fn send_shared(&mut self, which: impl Fn(&[IpAddr]) -> bool) {
+        for (peers, shared) in self.shared.extract_if(.., |(peers, _)| which(peers)) {
+            let shared = Arc::new(shared);
+            for peer in peers.iter() {
+                // What was for it alone before.
+                if let Some(own) = self.updates.get_mut(peer).filter(|m| !m.is_empty()) {
+                    send_updates(self.peers, *peer, Sending::Own(std::mem::take(own)));
+                }
+                send_updates(self.peers, *peer, Sending::Shared(Arc::clone(&shared)));
+            }
+        }
+    }
+
+    /// `messages` are for all of `peers` but `but`.
+    fn share(&mut self, peers: &Arc<[IpAddr]>, but: Option<IpAddr>, messages: &[Vec<u8>]) {
+        let at = (self.shared.iter()).position(|(p, _)| Arc::ptr_eq(p, peers));
+        let at = at.unwrap_or_else(|| {
+            // Those of another list that has some of these peers go before.
+            self.send_shared(|p| p.iter().any(|a| peers.contains(a)));
+            self.shared.push((Arc::clone(peers), Shared::default()));
+            self.shared.len() - 1
+        });
+        let shared = &mut self.shared[at].1;
+        shared.add(messages, but);
+        if shared.len() >= SHARED_BATCH {
+            self.send_shared(|p| std::ptr::eq(p, &raw const **peers));
+        }
     }
 
     /// Send the changes held, `more` if the input has more to come.
@@ -1210,12 +1256,12 @@ fn handle_of(peers: &PeerTable, peer: IpAddr) -> Option<crate::peer::PeerHandle>
 }
 
 /// Queue `messages` for `peer`'s thread to send.
-fn send_updates(peers: &PeerTable, peer: IpAddr, messages: Vec<Vec<u8>>) {
+fn send_updates(peers: &PeerTable, peer: IpAddr, sending: Sending) {
     let Some(handle) = handle_of(peers, peer) else {
         return;
     };
-    bgpfc_log::debug!("rib: send", peer = peer, messages = messages.len());
-    match handle.send_updates(messages) {
+    bgpfc_log::debug!("rib: send", peer = peer, octets = sending.octets());
+    match handle.send_updates(sending) {
         Ok(()) => {}
         Err(SendError::Overrun) => {
             // AGENTS.md §3: never drop updates silently; the
@@ -1240,6 +1286,11 @@ impl Sink for Deliver<'_> {
             Output::Label { label, hop } => self.lead(label, hop),
             Output::OutOfLabels => bgpfc_log::error!(NO_LABEL),
             Output::Send { peer, messages } => self.hold(peer, messages),
+            Output::SendAll {
+                peers,
+                but,
+                messages,
+            } => self.share(&peers, but, &messages),
             Output::EncodeFailed { peer, error } => {
                 bgpfc_log::error!("rib: cannot encode update", peer = peer, error = error);
             }

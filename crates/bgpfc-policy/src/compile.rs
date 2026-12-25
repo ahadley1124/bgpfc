@@ -34,7 +34,12 @@ impl PolicySet {
                 .iter()
                 .any(|t| t.clauses.iter().any(|c| matches!(c, Clause::Rpki(_))));
             set.names.insert(p.name.clone(), set.policies.len());
-            set.policies.push(Policy { terms, reads_rov });
+            let reads_peer = terms.iter().any(Term::reads_peer);
+            set.policies.push(Policy {
+                terms,
+                reads_rov,
+                reads_peer,
+            });
         }
         if errors.is_empty() {
             Ok(set)

@@ -106,12 +106,30 @@ struct Term {
     action: Action,
 }
 
+impl Term {
+    /// Whether what it does with a route depends on the address or the AS of the
+    /// neighbor.
+    fn reads_peer(&self) -> bool {
+        let clause = |c: &Clause| {
+            matches!(
+                c,
+                Clause::Neighbor(_) | Clause::PeerCommunity(_) | Clause::PeerLargeCommunity(..)
+            )
+        };
+        // The AS of the neighbor is not taken for a private one.
+        let set = |s: &Set| matches!(s, Set::Action(SetAction::RemovePrivate { .. }));
+        self.clauses.iter().any(clause) || self.sets.iter().any(set)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Policy {
     terms: Vec<Term>,
     /// Whether a term matches the validation state: without one, the
     /// verdict and the state set are the same whatever the route's state.
     reads_rov: bool,
+    /// Whether it depends on who the neighbor is.
+    reads_peer: bool,
 }
 
 /// Every policy and prefix list of a configuration, compiled.
@@ -584,6 +602,13 @@ impl Policies for Engine {
     fn export_reads_rov(&self, peer: &PeerInfo) -> bool {
         self.policies_of(peer)
             .is_some_and(|p| self.set.reads_rov_at(p.1))
+    }
+
+    /// Whether the two export with one policy that does not ask who the neighbor is.
+    fn exports_alike(&self, a: &PeerInfo, b: &PeerInfo) -> bool {
+        let policy = |p: &PeerInfo| self.policies_of(p).and_then(|p| p.1);
+        policy(a) == policy(b)
+            && (policy(a).and_then(|p| self.set.policies.get(p))).is_none_or(|p| !p.reads_peer)
     }
 
     /// Whether the neighbor's import policy has a `match rpki` clause. A

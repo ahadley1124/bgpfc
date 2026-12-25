@@ -261,11 +261,12 @@ fn withdraw(info: &PeerInfo, p: Prefix, path: u32) -> DecodedUpdate {
 type View = BTreeMap<(Prefix, u32), PathAttrs>;
 
 /// Apply what the RIB asked to send to each peer to that peer's table.
-fn deliver(out: Vec<Output>, infos: &[PeerInfo], views: &mut [View]) {
-    for o in out {
-        let Output::Send { peer, messages } = o else {
-            continue;
-        };
+fn deliver(out: &[Output], infos: &[PeerInfo], views: &mut [View]) {
+    let each = |(peers, messages): (Vec<IpAddr>, &[Vec<u8>])| {
+        let messages = messages.to_vec();
+        peers.into_iter().map(move |peer| (peer, messages.clone()))
+    };
+    for (peer, messages) in out.iter().filter_map(Output::updates).flat_map(each) {
         let i = infos.iter().position(|p| p.addr == peer).unwrap();
         let with_ids = infos[i].path_limit(V4).is_some();
         let ctx = DecodeContext {
@@ -422,7 +423,7 @@ impl World {
             let mut out = Vec::new();
             rib.peer_up(info.clone(), now, &mut out);
             views[i].clear();
-            deliver(out, &infos, &mut views);
+            deliver(&out, &infos, &mut views);
         }
         World {
             infos,
@@ -463,7 +464,7 @@ impl World {
                 let i = usize::from(*peer);
                 self.rib.peer_down(self.infos[i].addr, now, &mut out);
                 self.views[i].clear();
-                deliver(std::mem::take(&mut out), &self.infos, &mut self.views);
+                deliver(&std::mem::take(&mut out), &self.infos, &mut self.views);
                 self.views[i].clear();
                 self.rib.peer_up(self.infos[i].clone(), now, &mut out);
                 fresh = Some(i);
@@ -492,7 +493,7 @@ impl World {
         if let Some(addr) = next {
             self.rib.more(addr, now, &mut out);
         }
-        deliver(out, &self.infos, &mut self.views);
+        deliver(&out, &self.infos, &mut self.views);
         fresh
     }
 
@@ -570,7 +571,7 @@ fn run(
         let Some(addr) = next else { break };
         let mut out = Vec::new();
         w.rib.more(addr, w.now, &mut out);
-        deliver(out, &w.infos, &mut w.views);
+        deliver(&out, &w.infos, &mut w.views);
     }
     check_views(&w.rib, &w.infos, &w.views)?;
     if !interval.is_zero() {
@@ -578,7 +579,7 @@ fn run(
         w.now += Duration::from_secs(3_600);
         let mut out = Vec::new();
         w.rib.flush(w.now, &mut out);
-        deliver(out, &w.infos, &mut w.views);
+        deliver(&out, &w.infos, &mut w.views);
         check_views(&w.rib, &w.infos, &w.views)?;
         same_as_expected(&w.rib, &w.infos, &w.policy)?;
     }
