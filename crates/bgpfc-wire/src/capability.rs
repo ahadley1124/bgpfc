@@ -398,20 +398,27 @@ impl FilterTuple {
     const HEAD: usize = 5;
 
     fn encode(tuples: &[FilterTuple], out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        // Each in an entry of its own.
-        let len = tuples.len() * (Self::HEAD + 2);
+        // The types of one family that follow each other go in one entry, of 255 at most,
+        // so that what was read is never longer when it is written.
+        let entries = tuples.chunk_by(|a, b| a.family == b.family);
+        let entries: Vec<_> = entries.flat_map(|e| e.chunks(u8::MAX.into())).collect();
+        let len = entries.len() * Self::HEAD + tuples.len() * 2;
         out.put_u8(u8::try_from(len).map_err(|_| EncodeError::TooLong {
             what: "outbound route filtering capability",
             len,
             max: usize::from(u8::MAX),
         })?);
-        for t in tuples {
-            out.put_u16(t.family.afi.to_u16());
+        for entry in entries {
+            let family = entry[0].family;
+            out.put_u16(family.afi.to_u16());
             out.put_u8(0);
-            out.put_u8(t.family.safi.to_u8());
-            out.put_u8(1);
-            out.put_u8(t.kind);
-            out.put_u8(t.mode.to_u8());
+            out.put_u8(family.safi.to_u8());
+            // invariant: chunks of 255 at most.
+            out.put_u8(u8::try_from(entry.len()).unwrap_or(u8::MAX));
+            for t in entry {
+                out.put_u8(t.kind);
+                out.put_u8(t.mode.to_u8());
+            }
         }
         Ok(())
     }
@@ -742,7 +749,16 @@ mod tests {
         // As FRR has it: several types of a family together, the old one of
         // before RFC 5292 among them, and a value there is none of.
         let theirs = read(&[3, 11, 0, 1, 0, 1, 3, 64, 2, 128, 2, 65, 9]);
+        let mut again = Vec::new();
+        theirs.encode(&mut again).unwrap();
+        assert_eq!(again, [3, 9, 0, 1, 0, 1, 2, 64, 2, 128, 2]);
         assert_eq!(filter_abilities(&[theirs], v4), (false, true));
+        // As many types as there is room for.
+        let mut all = vec![3, 255, 0, 1, 0, 1, 125];
+        all.extend((0..125).flat_map(|kind| [kind, 1]));
+        again.clear();
+        read(&all).encode(&mut again).unwrap();
+        assert_eq!(again, all);
         assert_eq!(filter_abilities(&[ours], v4), (true, false));
         // Cut short: kept as it is and good for nothing.
         let cut = read(&[3, 6, 0, 1, 0, 1, 2, 64]);
