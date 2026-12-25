@@ -515,10 +515,66 @@ Config {
     warnings: [
         ConfigError {
             pos: Pos {
+                line: 11,
+                col: 1,
+            },
+            message: "dynamic-neighbors 10.0.0.0/16: import policy `A` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 11,
+                col: 1,
+            },
+            message: "dynamic-neighbors 10.0.0.0/16: export policy `A` announces every route there is (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 12,
+                col: 1,
+            },
+            message: "dynamic-neighbors 10.0.1.0/24: import policy `A` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 12,
+                col: 1,
+            },
+            message: "dynamic-neighbors 10.0.1.0/24: export policy `A` announces every route there is (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 23,
+                col: 1,
+            },
+            message: "dynamic-neighbors 192.0.2.0/31: import policy `A` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 23,
+                col: 1,
+            },
+            message: "dynamic-neighbors 192.0.2.0/31: export policy `A` announces every route there is (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
                 line: 28,
                 col: 1,
             },
             message: "dynamic-neighbors 0.0.0.0/0 takes a session from any address, unsigned",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 28,
+                col: 1,
+            },
+            message: "dynamic-neighbors 0.0.0.0/0: import policy `A` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 28,
+                col: 1,
+            },
+            message: "dynamic-neighbors 0.0.0.0/0: export policy `A` announces every route there is (docs/hardening.md)",
         },
     ],
 }

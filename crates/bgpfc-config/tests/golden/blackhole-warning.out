@@ -307,5 +307,19 @@ Config {
             },
             message: "term `drop` of policy `loose` drops the traffic to whatever prefix a neighbor names; add a `match prefix-list` of its own (RFC 7999 §3.3)",
         },
+        ConfigError {
+            pos: Pos {
+                line: 7,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.2: export policy `out` announces every route there is (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 8,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.3: export policy `out` announces every route there is (docs/hardening.md)",
+        },
     ],
 }

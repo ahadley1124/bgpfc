@@ -430,5 +430,76 @@ Config {
         },
     ],
     dynamic: [],
-    warnings: [],
+    warnings: [
+        ConfigError {
+            pos: Pos {
+                line: 7,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.2: import policy `A` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 7,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.2: export policy `A` announces every route there is (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 8,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.3: import policy `A` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 8,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.3: export policy `A` announces every route there is (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 9,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.4: import policy `A` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 9,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.4: export policy `A` announces every route there is (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 13,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.5: import policy `A` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 13,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.5: export policy `A` announces every route there is (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 14,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.6: import policy `A` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 14,
+                col: 1,
+            },
+            message: "neighbor 192.0.2.6: export policy `A` announces every route there is (docs/hardening.md)",
+        },
+    ],
 }

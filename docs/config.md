@@ -1,7 +1,9 @@
 # Configuration language
 
 This is the authoritative grammar for `bgpfcd` configuration files
-(AGENTS.md §3, "Config"). `contrib/bgpfc.conf` is a complete example. Parsing
+(AGENTS.md §3, "Config"). `contrib/bgpfc.conf` is a complete example, and
+`contrib/examples/` has one for each kind of network, which
+[`docs/hardening.md`](hardening.md) explains. Parsing
 and validation live in `crates/bgpfc-config`; every change to that crate
 updates this file in the same commit.
 
@@ -2612,7 +2614,9 @@ the start and at each reload. They are a neighbor whose address is our
 `router-id` or the `local-address` of a session, so probably this router
 itself, and a `local-as` or `remote-as` of 65535 or 4294967295, the last AS
 number of each range, which "MUST NOT be advertised to the global Internet"
-(RFC 7300 §4, §5).
+(RFC 7300 §4, §5); and an external neighbor whose routes
+are all accepted with no `maximum-prefix`, or that is announced every route
+there is ([`docs/hardening.md`](hardening.md)).
 
 **Reload.** On `SIGHUP` or `bgpfcctl reload` the file is parsed again. If
 it fails, the running configuration stays and the errors are logged.
