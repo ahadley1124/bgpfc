@@ -389,6 +389,9 @@ and stop the daemon with Ctrl-C (SIGINT is a clean shutdown).
   attribute set goes with its last route, so `interned` drops to zero
   with the routes and what stays is the maps' own capacity, under a
   megabyte. The same figure after every flap cycle means nothing leaks.
+- **`rss_kb` after routes went.** The C library keeps freed memory; bgpfcd has
+  it return it a second after half of the routes have gone, so `rss_kb` falls
+  then and not before.
 - **`hwm_kb` against `peak`.** They stay close. RIB outputs go to the FIB
   thread in bounded batches as they are produced, so a peer with a full
   table going down builds no table-sized list (it raised RSS by 150 MB

@@ -78,6 +78,7 @@ use crate::messages::{
 use crate::messages::{PrefixLimitHit, Which};
 use crate::peer::SendError;
 use crate::restart::{self, RestartState};
+use crate::shrink::Shrink;
 
 /// Start the RIB thread on `rib`, with the configured per-neighbor
 /// settings.
@@ -118,11 +119,15 @@ fn run(
     };
     let mut transitions = Transitions::default();
     let mut start: Option<Box<Tracker>> = None;
+    let mut shrink = Shrink::default();
     #[cfg(feature = "profiling")]
     let mut loads = crate::profiling::Loads::from_env();
     loop {
         let due = (start.as_ref()).and_then(|s| s.next_deadline(Instant::now()));
-        let due = rib.next_deadline().into_iter().chain(due).min();
+        let due = (rib.next_deadline().into_iter())
+            .chain(due)
+            .chain(shrink.next_deadline())
+            .min();
         #[cfg(not(feature = "profiling"))]
         let Ok(msg) = next(rx, due) else {
             return;
@@ -135,6 +140,7 @@ fn run(
         #[cfg(feature = "profiling")]
         let seen = msg.as_ref().map(|m| loads.before(m));
         if let Some(msg) = msg {
+            shrink.changed(now);
             feed.before(&rib, &msg);
             if let Some(start) = &mut start {
                 start.before(&msg, now);
@@ -165,6 +171,14 @@ fn run(
         selection_done(&rib, &mut out, restart);
         if let Some(start) = &mut start {
             start.after(&rib, fib, now);
+        }
+        if shrink.check(|| rib.routes_held(), now) {
+            let begun = Instant::now();
+            bgpfc_sys::give_back_free_memory();
+            bgpfc_log::debug!(
+                "rib: free memory returned",
+                milliseconds = begun.elapsed().as_millis()
+            );
         }
         #[cfg(feature = "profiling")]
         if let Some(seen) = seen {
