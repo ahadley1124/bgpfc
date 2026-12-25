@@ -1711,6 +1711,46 @@ fn attributes_round_trip_through_an_update() {
     assert_eq!(a.next_hop_afi(), bgpfc_wire::types::Afi::Ipv4);
 }
 
+/// RFC 10093 §2.2, §2.3: the Next Hop-Dependent Characteristics go with
+/// the next hop they name, and only with it.
+#[test]
+fn characteristics_go_no_further_than_their_next_hop() {
+    use crate::attrs::UnknownAttribute;
+    let about = |next_hop: [u8; 4]| UnknownAttribute {
+        flags: 0xc0,
+        code: 39,
+        value: [&[0, 1, 1, 4][..], &next_hop, &[0, 1, 0, 0]].concat(),
+    };
+    let other = UnknownAttribute {
+        flags: 0xc0,
+        code: 99,
+        value: vec![1],
+    };
+    let codes = |a: &PathAttrs| a.unknown.iter().map(|u| u.code).collect::<Vec<_>>();
+    let mut a = attrs(&[65_001], "10.0.0.7");
+    a.unknown = vec![about([10, 0, 0, 7]), other.clone()].into();
+    let us = Asn(65_000);
+    // An internal peer gets the next hop as it is, an external one ours.
+    let internal = peer("10.0.0.3", 65_000, 3);
+    let kept = crate::export::rewrite(us, V4, &a, &internal);
+    assert_eq!(codes(&kept), [39, 99]);
+    // The attribute is known, so its Partial bit is left as it was.
+    let sent = kept.to_update(V4, vec![p("192.0.2.0/24")]);
+    let flags = |code| {
+        let mut found = sent.attributes.iter().filter(|a| a.code() == code);
+        found.next().map(PathAttribute::flags)
+    };
+    assert_eq!((flags(39), flags(99)), (Some(0xc0), Some(0xe0)));
+    let external = peer("10.0.0.2", 65_002, 2);
+    assert_eq!(codes(&crate::export::rewrite(us, V4, &a, &external)), [99]);
+    // Policy that set another next hop towards an internal peer.
+    a.next_hop = NextHop::Ipv4(Ipv4Addr::new(10, 0, 0, 254));
+    assert_eq!(codes(&crate::export::rewrite(us, V4, &a, &internal)), [99]);
+    // Received with a next hop that someone on the way changed.
+    a.drop_foreign_characteristics(Some((RouterId::new(7).unwrap(), Asn(65_001))));
+    assert_eq!(codes(&a), [99]);
+}
+
 #[test]
 fn only_to_customer_is_part_of_the_attribute_set() {
     // RFC 9234 §5: kept as received and "preserved unchanged".

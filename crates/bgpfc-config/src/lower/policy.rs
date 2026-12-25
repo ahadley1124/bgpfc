@@ -4,7 +4,7 @@
 use std::str::FromStr;
 
 use bgpfc_rpki::RovState;
-use bgpfc_wire::attribute::Origin;
+use bgpfc_wire::attribute::{Origin, expected_flags};
 use bgpfc_wire::prefix::Prefix;
 
 use super::{Lowerer, Once};
@@ -227,6 +227,10 @@ impl Lowerer {
                 let a = one(self)?;
                 self.parse(a, "an IP address").map(Match::Neighbor)
             }
+            "attribute" => {
+                let a = one(self)?;
+                self.attribute(a).map(Match::Attribute)
+            }
             "rpki" => {
                 // RFC 6811 §3: policy matches the validation state.
                 let a = one(self)?;
@@ -253,6 +257,24 @@ impl Lowerer {
                 None
             }
         }
+    }
+
+    /// The type code of a path attribute bgpfcd passes on without using it.
+    /// Policy that removed one it does use would break the route, or has a
+    /// statement of its own for it.
+    fn attribute(&mut self, a: &Arg) -> Option<u8> {
+        let code: u8 = self.parse(a, "an attribute type code (0 to 255)")?;
+        if expected_flags(code).is_some() {
+            self.err(
+                a.pos,
+                format!(
+                    "bgpfcd uses attribute {code} itself; only those it just passes on can be \
+                     named here"
+                ),
+            );
+            return None;
+        }
+        Some(code)
     }
 
     /// A MED to set, or `none` to remove it: RFC 4271 §5.1.4, "a mechanism
@@ -339,6 +361,16 @@ impl Lowerer {
                         .values(kind, vals, "a large community (`a:b:c`)")
                         .map(|v| SetAction::LargeCommunity(op, v)),
                 }
+            }
+            "attribute" => {
+                if rest.first().map(|a| a.value.as_str()) != Some("remove") || rest.len() < 2 {
+                    self.err(kind.pos, "expected `set attribute remove CODE...`");
+                    return None;
+                }
+                (rest[1..].iter())
+                    .map(|a| self.attribute(a))
+                    .collect::<Option<Vec<_>>>()
+                    .map(SetAction::RemoveAttributes)
             }
             "as-path" => {
                 if rest.first().map(|a| a.value.as_str()) != Some("prepend") {

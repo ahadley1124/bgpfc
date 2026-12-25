@@ -140,6 +140,7 @@ match        = "prefix" prefix-entry
              | "large-community" large-community
              | "origin" ( "igp" | "egp" | "incomplete" )
              | "neighbor" ip
+             | "attribute" u8                               (* a type code; see "Policies" *)
              | "rpki" rov-state ;
 rov-state    = "valid" | "invalid" | "not-found" | "disabled" ;
 set          = "local-pref" u32
@@ -147,6 +148,7 @@ set          = "local-pref" u32
              | "community" op community { community }
              | "ext-community" op ext-community { ext-community }
              | "large-community" op large-community { large-community }
+             | "attribute" "remove" u8 { u8 }
              | "as-path" "prepend" asn { asn }
              | "next-hop" "self" [ "all" ]                  (* all: also on reflected routes *)
              | "rpki" ( "valid" | "invalid" | "not-found" ) ;   (* import policies only *)
@@ -264,6 +266,26 @@ the ORIGIN attribute; `neighbor` compares the peer the route was received
 from (import) or is being sent to (export); `rpki` compares the route's
 origin validation state (RFC 6811 §3: "the ability to match and set the
 validation state of routes"; see **RPKI** below).
+
+`match attribute CODE` holds when the route carries a path attribute with
+that type code, and `set attribute remove CODE...` leaves such attributes
+out. Both are for attributes bgpfcd has no use for itself and only passes
+on, as RFC 4271 §5 asks for one that is optional and transitive; naming one
+it uses, such as 8 (COMMUNITIES), is an error. Some of these are meant to
+stay inside a network: the Tunnel Encapsulation attribute (23), which RFC
+9012 §11 wants filtered on every external session in both directions, and
+the Prefix-SID attribute (40), which RFC 8669 §5 says not to send outside the
+AS. A term that takes both off, to put first in the import and export
+policies of external neighbors:
+
+```
+term scope { set attribute remove 23 40; action next; }
+```
+
+It also serves for an attribute that some router on the way cannot take.
+The Next Hop-Dependent Characteristics attribute (39, RFC 10093) needs no
+term: it names the next hop it is about, and bgpfcd drops it where the
+route's next hop is another, on routes received and on routes sent.
 
 `match rpki not-found` also holds for a route that is not validated
 (`disabled`): RFC 6811 §2 says such a route SHOULD read as NotFound, so a

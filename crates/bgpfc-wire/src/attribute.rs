@@ -74,6 +74,8 @@ pub mod code {
     pub const LARGE_COMMUNITIES: u8 = 32;
     /// Only to Customer, OTC (RFC 9234 §5, §7).
     pub const ONLY_TO_CUSTOMER: u8 = 35;
+    /// Next Hop-Dependent Characteristics (RFC 10093 §2.1).
+    pub const NEXT_HOP_CHARACTERISTICS: u8 = 39;
 }
 
 /// ORIGIN values (RFC 4271 §4.3 a).
@@ -163,7 +165,9 @@ pub enum PathAttribute {
     OnlyToCustomer(Asn),
     /// An optional transitive attribute this implementation does not know,
     /// carried unchanged with its flags so that it can be passed on with
-    /// the Partial bit set (RFC 4271 §5).
+    /// the Partial bit set (RFC 4271 §5). And one it only passes on, the
+    /// Next Hop-Dependent Characteristics ([`nhc`](crate::nhc)), which it
+    /// recognises, so without that bit.
     Unknown {
         /// Attribute Flags as received, Extended Length bit cleared.
         flags: u8,

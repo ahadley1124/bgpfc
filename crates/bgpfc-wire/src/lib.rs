@@ -32,6 +32,7 @@ pub mod error;
 pub mod header;
 pub mod keepalive;
 pub mod mp;
+pub mod nhc;
 pub mod notification;
 pub mod open;
 pub mod prefix;

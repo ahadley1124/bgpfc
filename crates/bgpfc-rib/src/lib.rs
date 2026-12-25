@@ -3101,6 +3101,7 @@ fn admit(
     // ("The operator MUST NOT have the ability to modify the procedures").
     otc::receive(info, &mut built).map_err(Refused::Leak)?;
     reflection::receive(info, &mut built);
+    built.drop_foreign_characteristics(Some((info.router_id, info.remote_as)));
     let attrs = cx.interner.intern(built);
     // RFC 4271 §9.1.2: a route whose AS_PATH contains our AS is an AS loop
     // and is excluded from Phase 2. RFC 4271 §6.3 and RFC 7606 §7.2: on an
