@@ -1,8 +1,9 @@
 //! How long a RIB takes to converge, and what it costs to hold, with several
 //! full tables: a peer comes up, single routes change, the peer that is best
 //! for its share of the destinations goes down. `BGPFC_BENCH_ROUTES` (1000000)
-//! and `BGPFC_BENCH_PEERS` (9) say how many. Std only: criterion would build
-//! the tables anew for each sample.
+//! and `BGPFC_BENCH_PEERS` (9) say how many, and `BGPFC_BENCH_MIXED=1` has the
+//! prefixes of a path lie anywhere, as they do in the Internet, and not one after
+//! the other. Std only: criterion would build the tables anew for each sample.
 
 use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr};
@@ -18,6 +19,24 @@ use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 
 /// Prefixes that share a path, about what the Internet has.
 const PER_PATH: u32 = 6;
+
+/// Prefix number `n`: a /24, the next one after that of `n - 1` unless they are
+/// `mixed`.
+fn prefix(n: u32, mixed: bool) -> Prefix {
+    // Each step makes each of 2^21 numbers another one of them.
+    let n = if mixed {
+        (0..3).fold(n, |n, _| {
+            let n = (n ^ n >> 11).wrapping_mul(0x9e37_79b1) & 0x1f_ffff;
+            n ^ n >> 9
+        })
+    } else {
+        n
+    };
+    Prefix::V4 {
+        addr: Ipv4Addr::from(0x0100_0000 + (n << 8)),
+        len: 24,
+    }
+}
 
 fn peer(i: u8) -> PeerInfo {
     PeerInfo {
@@ -48,7 +67,7 @@ fn peer(i: u8) -> PeerInfo {
 
 /// The part of peer `i`'s table that has path number `set`. Its paths are
 /// shortest for every `peers`th set.
-fn update(i: u8, peers: u8, set: u32, routes: u32) -> DecodedUpdate {
+fn update(i: u8, peers: u8, set: u32, (routes, mixed): (u32, bool)) -> DecodedUpdate {
     let first = set * PER_PATH;
     let mut path = vec![Asn(65_000 + u32::from(i))];
     let longer = u32::from(i) != 1 + set % u32::from(peers);
@@ -62,10 +81,7 @@ fn update(i: u8, peers: u8, set: u32, routes: u32) -> DecodedUpdate {
                 PathAttribute::Communities(vec![Community(set), Community(set + 1)]),
             ],
             nlri: (first..(first + PER_PATH).min(routes))
-                .map(|n| Prefix::V4 {
-                    addr: Ipv4Addr::from(0x0100_0000 + (n << 8)),
-                    len: 24,
-                })
+                .map(|n| prefix(n, mixed))
                 .collect(),
             ..UpdateMessage::default()
         },
@@ -121,6 +137,8 @@ fn setting(name: &str, default: u32) -> u32 {
 fn main() {
     let routes = setting("BGPFC_BENCH_ROUTES", 1_000_000);
     let peers = u8::try_from(setting("BGPFC_BENCH_PEERS", 9)).unwrap_or(9);
+    let mixed = setting("BGPFC_BENCH_MIXED", 0) != 0;
+    assert!(!mixed || routes + PER_PATH <= 1 << 21, "each prefix once");
     let sets = routes.div_ceil(PER_PATH);
     let now = Instant::now();
     let mut rib = Rib::new(Asn(64_500));
@@ -132,7 +150,7 @@ fn main() {
         rib.peer_up(peer(i), now, &mut told);
         for from in (0..sets).step_by(1024) {
             let part: Vec<DecodedUpdate> = (from..(from + 1024).min(sets))
-                .map(|set| update(i, peers, set, routes))
+                .map(|set| update(i, peers, set, (routes, mixed)))
                 .collect();
             let start = Instant::now();
             let mut at = start;
@@ -155,12 +173,8 @@ fn main() {
     let changes: Vec<DecodedUpdate> = (0..100_000)
         .map(|k| {
             let set = k * 97 % sets;
-            let mut u = update(1, peers, set + 1, routes + PER_PATH);
-            let n = set * PER_PATH;
-            u.message.nlri = vec![Prefix::V4 {
-                addr: Ipv4Addr::from(0x0100_0000 + (n << 8)),
-                len: 24,
-            }];
+            let mut u = update(1, peers, set + 1, (routes + PER_PATH, mixed));
+            u.message.nlri = vec![prefix(set * PER_PATH, mixed)];
             u
         })
         .collect();
