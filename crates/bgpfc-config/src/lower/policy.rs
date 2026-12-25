@@ -1,0 +1,421 @@
+//! `prefix-list` and `policy` blocks (`docs/config.md`, "Prefix lists",
+//! "Policies").
+
+use std::str::FromStr;
+
+use bgpfc_rpki::RovState;
+use bgpfc_wire::attribute::{Origin, expected_flags};
+use bgpfc_wire::prefix::Prefix;
+
+use super::{Lowerer, Once};
+use crate::ast::{Action, CommunityOp, Match, Policy, PrefixEntry, PrefixList, SetAction, Term};
+use crate::error::Pos;
+use crate::parser::{Arg, Statement};
+
+impl Lowerer {
+    /// `PREFIX [ge N] [le N]` from `args`.
+    fn prefix_entry(&mut self, pos: Pos, args: &[Arg]) -> Option<PrefixEntry> {
+        let Some(first) = args.first() else {
+            self.err(pos, "expected a prefix");
+            return None;
+        };
+        let prefix: Prefix = self.parse(first, "a prefix (`address/length`)")?;
+        let max = match prefix {
+            Prefix::V4 { .. } => 32,
+            Prefix::V6 { .. } => 128,
+        };
+        let mut ge = None;
+        let mut le = None;
+        let mut rest = args[1..].iter();
+        while let Some(kw) = rest.next() {
+            let Some(n) = rest.next() else {
+                self.err(kw.pos, format!("`{}` needs a length", kw.value));
+                return None;
+            };
+            let len: u8 = self.parse(n, "a prefix length")?;
+            if len > max || len < prefix.prefix_len() {
+                self.err(
+                    n.pos,
+                    format!(
+                        "length {len} is not between {} and {max}",
+                        prefix.prefix_len()
+                    ),
+                );
+                return None;
+            }
+            match kw.value.as_str() {
+                "ge" => ge = Some(len),
+                "le" => le = Some(len),
+                _ => {
+                    self.err(
+                        kw.pos,
+                        format!("expected `ge` or `le`, found `{}`", kw.value),
+                    );
+                    return None;
+                }
+            }
+        }
+        if let (Some(g), Some(l)) = (ge, le)
+            && g > l
+        {
+            self.err(pos, format!("`ge {g}` is greater than `le {l}`"));
+            return None;
+        }
+        Some(PrefixEntry { prefix, ge, le })
+    }
+
+    pub(super) fn prefix_list(&mut self, s: &Statement) -> Option<PrefixList> {
+        let block = self.block(s, 1)?;
+        let name = s.args[0].value.clone();
+        let mut entries = Vec::new();
+        for t in block {
+            if t.block.is_some() {
+                self.err(t.pos, "a prefix-list entry does not take a block");
+                continue;
+            }
+            // The prefix is the statement's keyword; `ge`/`le` follow.
+            let mut args = vec![Arg {
+                pos: t.pos,
+                value: t.keyword.clone(),
+                quoted: false,
+            }];
+            args.extend(t.args.iter().cloned());
+            entries.extend(self.prefix_entry(t.pos, &args));
+        }
+        Some(PrefixList {
+            pos: s.pos,
+            name,
+            entries,
+        })
+    }
+
+    pub(super) fn policy(&mut self, s: &Statement) -> Option<Policy> {
+        let block = self.block(s, 1)?;
+        let name = s.args[0].value.clone();
+        let mut terms: Vec<Term> = Vec::new();
+        for t in block {
+            match t.keyword.as_str() {
+                "term" => {
+                    if let Some(term) = self.term(t) {
+                        if terms.iter().any(|u| u.name == term.name) {
+                            self.err(
+                                t.pos,
+                                format!("term `{}` is defined twice in policy `{name}`", term.name),
+                            );
+                        }
+                        terms.push(term);
+                    }
+                }
+                _ => self.unknown(t, "`policy`"),
+            }
+        }
+        Some(Policy {
+            pos: s.pos,
+            name,
+            terms,
+        })
+    }
+
+    fn term(&mut self, s: &Statement) -> Option<Term> {
+        let block = self.block(s, 1)?;
+        let name = s.args[0].value.clone();
+        let mut matches = Vec::new();
+        let mut sets = Vec::new();
+        let mut action = Once::new("action");
+        for t in block {
+            match t.keyword.as_str() {
+                "match" => matches.extend(self.match_clause(t)),
+                "set" => sets.extend(self.set_action(t)),
+                "action" => {
+                    let v = self.arg(t).and_then(|a| match a.value.as_str() {
+                        "accept" => Some(Action::Accept),
+                        "reject" => Some(Action::Reject),
+                        "next" => Some(Action::Next),
+                        _ => {
+                            self.err(
+                                a.pos,
+                                format!("`{}` is not `accept`, `reject` or `next`", a.value),
+                            );
+                            None
+                        }
+                    });
+                    action.set(self, t.pos, v);
+                }
+                _ => self.unknown(t, "`term`"),
+            }
+        }
+        if !action.seen {
+            self.err(s.pos, format!("term `{name}` has no `action`"));
+        }
+        let action = action.value?;
+        Some(Term {
+            pos: s.pos,
+            name,
+            matches,
+            sets,
+            action,
+        })
+    }
+
+    fn match_clause(&mut self, s: &Statement) -> Option<Match> {
+        if s.block.is_some() {
+            self.err(s.pos, "`match` does not take a block");
+            return None;
+        }
+        let Some(kind) = s.args.first() else {
+            self.err(s.pos, "`match` needs a clause");
+            return None;
+        };
+        let rest = &s.args[1..];
+        let one = |l: &mut Lowerer| -> Option<&Arg> {
+            if rest.len() == 1 {
+                Some(&rest[0])
+            } else {
+                l.err(
+                    kind.pos,
+                    format!(
+                        "`match {}` takes one value, found {}",
+                        kind.value,
+                        rest.len()
+                    ),
+                );
+                None
+            }
+        };
+        match kind.value.as_str() {
+            "prefix" => self.prefix_entry(kind.pos, rest).map(Match::Prefix),
+            "prefix-list" => one(self).map(|a| Match::PrefixList(a.value.clone())),
+            "as-path" => {
+                let a = one(self)?;
+                if !a.quoted {
+                    self.err(a.pos, "an as-path regex must be a quoted string");
+                    return None;
+                }
+                Some(Match::AsPath(a.value.clone()))
+            }
+            "community" => {
+                let a = one(self)?;
+                self.parse(a, "a community (`asn:value`)")
+                    .map(Match::Community)
+            }
+            "ext-community" => {
+                let a = one(self)?;
+                self.parse(a, "an extended community")
+                    .map(Match::ExtCommunity)
+            }
+            "large-community" => {
+                let a = one(self)?;
+                self.parse(a, "a large community (`a:b:c`)")
+                    .map(Match::LargeCommunity)
+            }
+            "origin" => {
+                let a = one(self)?;
+                match a.value.as_str() {
+                    "igp" => Some(Match::Origin(Origin::Igp)),
+                    "egp" => Some(Match::Origin(Origin::Egp)),
+                    "incomplete" => Some(Match::Origin(Origin::Incomplete)),
+                    _ => {
+                        self.err(
+                            a.pos,
+                            format!("`{}` is not `igp`, `egp` or `incomplete`", a.value),
+                        );
+                        None
+                    }
+                }
+            }
+            "neighbor" => {
+                let a = one(self)?;
+                self.parse(a, "an IP address").map(Match::Neighbor)
+            }
+            "attribute" => {
+                let a = one(self)?;
+                self.attribute(a).map(Match::Attribute)
+            }
+            "rpki" => {
+                // RFC 6811 §3: policy matches the validation state.
+                let a = one(self)?;
+                self.parse(a, "`valid`, `invalid`, `not-found` or `disabled`")
+                    .map(Match::Rpki)
+            }
+            _ => {
+                self.err(kind.pos, format!("unknown match clause `{}`", kind.value));
+                None
+            }
+        }
+    }
+
+    fn community_op(&mut self, a: &Arg) -> Option<CommunityOp> {
+        match a.value.as_str() {
+            "add" => Some(CommunityOp::Add),
+            "remove" => Some(CommunityOp::Remove),
+            "replace" => Some(CommunityOp::Replace),
+            _ => {
+                self.err(
+                    a.pos,
+                    format!("`{}` is not `add`, `remove` or `replace`", a.value),
+                );
+                None
+            }
+        }
+    }
+
+    /// The type code of a path attribute bgpfcd passes on without using it.
+    /// Policy that removed one it does use would break the route, or has a
+    /// statement of its own for it.
+    fn attribute(&mut self, a: &Arg) -> Option<u8> {
+        let code: u8 = self.parse(a, "an attribute type code (0 to 255)")?;
+        if expected_flags(code).is_some() {
+            self.err(
+                a.pos,
+                format!(
+                    "bgpfcd uses attribute {code} itself; only those it just passes on can be \
+                     named here"
+                ),
+            );
+            return None;
+        }
+        Some(code)
+    }
+
+    /// A MED to set, or `none` to remove it: RFC 4271 §5.1.4, "a mechanism
+    /// (based on local configuration) that allows the `MULTI_EXIT_DISC`
+    /// attribute to be removed from a route".
+    fn med(&mut self, a: &Arg) -> Option<SetAction> {
+        if a.value == "none" {
+            return Some(SetAction::Med(None));
+        }
+        self.parse(a, "a number or `none`")
+            .map(|v| SetAction::Med(Some(v)))
+    }
+
+    fn values<T: FromStr>(&mut self, kind: &Arg, args: &[Arg], what: &str) -> Option<Vec<T>> {
+        if args.is_empty() {
+            self.err(
+                kind.pos,
+                format!("`set {}` needs at least one value", kind.value),
+            );
+            return None;
+        }
+        args.iter().map(|a| self.parse(a, what)).collect()
+    }
+
+    /// `set next-hop self [all]`.
+    fn next_hop(&mut self, kind: &Arg, rest: &[Arg]) -> Option<SetAction> {
+        let words: Vec<_> = rest.iter().map(|a| a.value.as_str()).collect();
+        match words[..] {
+            ["self"] => Some(SetAction::NextHopSelf { all: false }),
+            ["self", "all"] => Some(SetAction::NextHopSelf { all: true }),
+            _ => {
+                let pos = rest.first().map_or(kind.pos, |a| a.pos);
+                self.err(pos, "only `set next-hop self [all]` is supported");
+                None
+            }
+        }
+    }
+
+    fn set_action(&mut self, s: &Statement) -> Option<SetAction> {
+        if s.block.is_some() {
+            self.err(s.pos, "`set` does not take a block");
+            return None;
+        }
+        let Some(kind) = s.args.first() else {
+            self.err(s.pos, "`set` needs an action");
+            return None;
+        };
+        let rest = &s.args[1..];
+        let one = |l: &mut Lowerer| -> Option<&Arg> {
+            if rest.len() == 1 {
+                Some(&rest[0])
+            } else {
+                l.err(
+                    kind.pos,
+                    format!("`set {}` takes one value, found {}", kind.value, rest.len()),
+                );
+                None
+            }
+        };
+        match kind.value.as_str() {
+            "local-pref" => {
+                let a = one(self)?;
+                self.parse(a, "a number").map(SetAction::LocalPref)
+            }
+            "med" => {
+                let a = one(self)?;
+                self.med(a)
+            }
+            "community" | "ext-community" | "large-community" => {
+                let Some(op) = rest.first() else {
+                    self.err(kind.pos, "expected `add`, `remove` or `replace`");
+                    return None;
+                };
+                let op = self.community_op(op)?;
+                let vals = &rest[1..];
+                match kind.value.as_str() {
+                    "community" => self
+                        .values(kind, vals, "a community (`asn:value`)")
+                        .map(|v| SetAction::Community(op, v)),
+                    "ext-community" => self
+                        .values(kind, vals, "an extended community")
+                        .map(|v| SetAction::ExtCommunity(op, v)),
+                    _ => self
+                        .values(kind, vals, "a large community (`a:b:c`)")
+                        .map(|v| SetAction::LargeCommunity(op, v)),
+                }
+            }
+            "attribute" => {
+                if rest.first().map(|a| a.value.as_str()) != Some("remove") || rest.len() < 2 {
+                    self.err(kind.pos, "expected `set attribute remove CODE...`");
+                    return None;
+                }
+                (rest[1..].iter())
+                    .map(|a| self.attribute(a))
+                    .collect::<Option<Vec<_>>>()
+                    .map(SetAction::RemoveAttributes)
+            }
+            "as-path" => {
+                if rest.first().map(|a| a.value.as_str()) != Some("prepend") {
+                    self.err(kind.pos, "expected `set as-path prepend ASN...`");
+                    return None;
+                }
+                let vals = &rest[1..];
+                if vals.is_empty() {
+                    self.err(kind.pos, "`set as-path prepend` needs at least one AS");
+                    return None;
+                }
+                vals.iter()
+                    .map(|a| self.asn(a))
+                    .collect::<Option<Vec<_>>>()
+                    .map(SetAction::AsPathPrepend)
+            }
+            "next-hop" => self.next_hop(kind, rest),
+            "rpki" => {
+                // RFC 6811 §3: policy sets the validation state. `disabled`
+                // says that no lookup was made, which is not policy's to
+                // say.
+                let a = one(self)?;
+                match a.value.parse::<RovState>() {
+                    Ok(RovState::Disabled) => {
+                        self.err(
+                            a.pos,
+                            "`set rpki` takes `valid`, `invalid` or `not-found`: `disabled` means \
+                             validation is off, which policy cannot set",
+                        );
+                        None
+                    }
+                    Ok(state) => Some(SetAction::Rpki(state)),
+                    Err(_) => {
+                        self.err(
+                            a.pos,
+                            format!("`{}` is not `valid`, `invalid` or `not-found`", a.value),
+                        );
+                        None
+                    }
+                }
+            }
+            _ => {
+                self.err(kind.pos, format!("unknown set action `{}`", kind.value));
+                None
+            }
+        }
+    }
+}

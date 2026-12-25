@@ -8,7 +8,8 @@
 //! RFC 7911 §3 (the Path Identifiers of announced and sent prefixes);
 //! RFC 4456 §8 (`ORIGINATOR_ID` and `CLUSTER_LIST`);
 //! RFC 9234 §5 (the Only to Customer attribute, kept in the set so that it
-//! is passed on unchanged).
+//! is passed on unchanged); RFC 10093 §2.2, §2.3 (Next Hop-Dependent
+//! Characteristics only with the next hop they are about).
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher, RandomState};
@@ -16,9 +17,10 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use bgpfc_wire::as_path::AsPath;
-use bgpfc_wire::attribute::{Aggregator, Origin, PathAttribute, flags};
+use bgpfc_wire::attribute::{Aggregator, Origin, PathAttribute, code, flags};
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::mp::{MpReach, NextHop};
+use bgpfc_wire::nhc::Nhc;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Afi, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PathIds, UpdateMessage};
@@ -75,7 +77,8 @@ pub struct PathAttrs {
     pub ext_communities: Box<[ExtendedCommunity]>,
     /// Large Communities, sorted and unique.
     pub large_communities: Box<[LargeCommunity]>,
-    /// Unknown optional transitive attributes, by type code.
+    /// Optional transitive attributes that are only passed on, by type code:
+    /// those not known, and the Next Hop-Dependent Characteristics.
     pub unknown: Box<[UnknownAttribute]>,
     /// Only to Customer: the AS that marked the route as not for a
     /// provider, a peer or a route server (RFC 9234 §5). "Once the OTC
@@ -220,6 +223,24 @@ impl PathAttrs {
         self.unknown.sort_by_key(|u| u.code);
     }
 
+    /// Leave out Next Hop-Dependent Characteristics that are not about the
+    /// route's next hop, which it came with from `sender`, or which we gave
+    /// it (`None`). RFC 10093 §2.3 for a route received: "If the two do not
+    /// match ... the NHC MUST be discarded"; §2.2 for one we send: "If S has
+    /// changed N, it MUST NOT propagate the NHC unchanged", and bgpfc has no
+    /// characteristic of its own to put in a new one.
+    pub(crate) fn drop_foreign_characteristics(&mut self, sender: Option<(RouterId, Asn)>) {
+        let foreign = |u: &UnknownAttribute| {
+            u.code == code::NEXT_HOP_CHARACTERISTICS
+                && !Nhc::decode(&u.value).is_some_and(|n| n.describes(&self.next_hop, sender))
+        };
+        if self.unknown.iter().any(foreign) {
+            let mut kept = std::mem::take(&mut self.unknown).into_vec();
+            kept.retain(|u| u.code != code::NEXT_HOP_CHARACTERISTICS);
+            self.unknown = kept.into_boxed_slice();
+        }
+    }
+
     /// The next hop as an address (the global one for IPv6).
     #[must_use]
     pub fn next_hop_addr(&self) -> IpAddr {
@@ -282,7 +303,9 @@ impl PathAttrs {
     fn to_attributes(&self) -> Vec<PathAttribute> {
         let mut out = self.attributes();
         for a in &mut out {
-            if let PathAttribute::Unknown { flags, .. } = a {
+            if let PathAttribute::Unknown { flags, code, .. } = a
+                && *code != code::NEXT_HOP_CHARACTERISTICS
+            {
                 // RFC 4271 §5: an unrecognised optional transitive
                 // attribute is passed on with the Partial bit set.
                 *flags |= flags::PARTIAL;

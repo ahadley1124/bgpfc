@@ -37,6 +37,7 @@ use crate::attribute::{
 use crate::community::{decode_communities, decode_extended_communities, decode_large_communities};
 use crate::error::{DecodeError, EncodeError, UpdateSubcode};
 use crate::mp::{MpReach, MpUnreach, NextHop, family_of, is_host_ipv4};
+use crate::nhc::Nhc;
 use crate::prefix::{
     Prefix, decode_prefixes, decode_prefixes_with_ids, encode_prefixes, encode_prefixes_with_ids,
 };
@@ -635,6 +636,7 @@ impl State {
 }
 
 /// What one attribute turned out to be.
+#[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     Keep(PathAttribute),
     /// An MP attribute, with the Path Identifiers of its NLRI (RFC 7911
@@ -708,6 +710,9 @@ fn decode_attributes(
 /// Classify and decode one attribute. `Err` is a session reset; everything
 /// milder is an [`Outcome`].
 fn decode_one(raw: &RawAttribute<'_>, ctx: DecodeContext) -> Result<Outcome, UpdateError> {
+    if raw.code == code::NEXT_HOP_CHARACTERISTICS {
+        return Ok(next_hop_characteristics(raw, ctx.peer));
+    }
     let Some(expected) = expected_flags(raw.code) else {
         return unknown_attribute(raw);
     };
@@ -853,6 +858,26 @@ fn cluster_list(value: &[u8]) -> Option<Vec<ClusterId>> {
             .map(|id| ClusterId(u32::from_be_bytes(*id)))
             .collect()
     })
+}
+
+/// RFC 10093 §2.4: a malformed one is an "attribute discard", with flags
+/// that are not those of an optional transitive attribute (§2.1) as well,
+/// since nothing depends on it. One with nothing to keep is left out.
+fn next_hop_characteristics(raw: &RawAttribute<'_>, peer: PeerKind) -> Outcome {
+    if raw.category_bits() != flags::OPTIONAL | flags::TRANSITIVE {
+        return discard_malformed(raw);
+    }
+    let Some(nhc) = Nhc::decode(raw.value) else {
+        return discard_malformed(raw);
+    };
+    nhc.received(peer == PeerKind::External)
+        .map_or(Outcome::Ignore, |value| {
+            Outcome::Keep(PathAttribute::Unknown {
+                flags: raw.flags & (flags::OPTIONAL | flags::TRANSITIVE | flags::PARTIAL),
+                code: raw.code,
+                value,
+            })
+        })
 }
 
 /// RFC 4271 §5 and §6.3 for a type code this implementation does not know.
@@ -1623,6 +1648,40 @@ mod tests {
             UpdateSubcode::MalformedAttributeList as u8
         );
         assert_eq!(d.message.nlri, vec![p("10.0.0.0/8")]);
+    }
+
+    /// RFC 10093 §2.4: whatever is wrong with it costs the route nothing.
+    #[test]
+    fn next_hop_characteristics_are_kept_or_discarded() {
+        let value = [0, 1, 1, 4, 192, 0, 2, 1, 0, 1, 0, 0, 0xff, 0x78, 0, 0];
+        let kept = |flags, value: &[u8]| {
+            Outcome::Keep(PathAttribute::Unknown {
+                flags,
+                code: code::NEXT_HOP_CHARACTERISTICS,
+                value: value.to_vec(),
+            })
+        };
+        let decode = |flags, value: &[u8], peer| {
+            let mut bytes = Vec::new();
+            encode_attribute(flags, code::NEXT_HOP_CHARACTERISTICS, value, &mut bytes).unwrap();
+            let mut r = Reader::new(&bytes);
+            let raw = parse_raw(&mut r).unwrap();
+            let ctx = DecodeContext { peer, ..EBGP4 };
+            decode_one(&raw, ctx).unwrap()
+        };
+        let internal = PeerKind::Internal;
+        assert_eq!(decode(0xc0, &value, internal), kept(0xc0, &value));
+        assert_eq!(decode(0xe0, &value, internal), kept(0xe0, &value));
+        // §2.3.1: no private characteristic from another AS.
+        let external = PeerKind::External;
+        assert_eq!(decode(0xc0, &value, external), kept(0xc0, &value[..12]));
+        assert_eq!(decode(0xc0, &value[..8], external), Outcome::Ignore);
+        let malformed = |o: &Outcome| matches!(o, Outcome::Discard(DiscardReason::Malformed(_)));
+        for flags in [0x40, 0x80, 0x00] {
+            assert!(malformed(&decode(flags, &value, internal)), "{flags}");
+        }
+        assert!(malformed(&decode(0xc0, &value[..10], internal)));
+        assert!(malformed(&decode(0xc0, &[], internal)));
     }
 
     #[test]

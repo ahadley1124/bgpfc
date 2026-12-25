@@ -686,6 +686,29 @@ tests" are `crates/bgpfc-rib/src/tests/multipath.rs`, "interop multipath"
 | 4 | A zero value is not malformed | MUST NOT | done | rib/multipath.rs `link_bandwidth` | rib multipath tests `the_bandwidth_of_a_route_is_the_lowest_valid_one` |
 | 4 | A path without a valid one: equal shares | SHOULD | done | rib/multipath.rs `share` | rib multipath tests `weights_follow_the_bandwidths_if_every_route_has_one` |
 
+## RFC 10093 — Next Hop-Dependent Characteristics
+
+bgpfc describes no characteristic of its own and acts on none; it keeps the
+attribute with the routes it passes on.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 2.1 | Accept several instances of a characteristic, in any order | MUST | done | wire/nhc.rs `Nhc::decode` | nhc.rs `what_is_taken_from_a_neighbor` |
+| 2.1 | Sent in the order of their codes, none twice | MUST | n/a (bgpfc writes none; those passed on stay as they are, §2.2) | | |
+| 2.2 | With the next hop unchanged, propagate the attribute unchanged | SHOULD | done | rib/export.rs `rewrite` | rib tests `characteristics_go_no_further_than_their_next_hop`, interop matrix `characteristics_stay_with_their_next_hop` |
+| 2.2 | With the next hop changed, never propagate it unchanged | MUST NOT | done (dropped) | rib/attrs.rs `drop_foreign_characteristics` | the same |
+| 2.2 | With the next hop changed, include a newly constructed one | SHOULD | n/a (there is no characteristic to put in it) | | |
+| 2.2 | Configuration controls whether a given characteristic is propagated | SHOULD | partial (`set attribute remove 39` takes off the whole attribute) | policy/lib.rs | policy tests `attributes_that_are_only_passed_on_can_be_matched_and_removed` |
+| 2.2.1 | A route sent with a link-local next hop alone has a BGPID | MUST | n/a (none is sent) | | |
+| 2.3 | Compare the next hop named with the route's, and discard the attribute where they differ | MUST | done | rib/lib.rs `admit`, wire/nhc.rs `describes` | rib tests, nhc.rs `it_describes_the_next_hop_it_names` |
+| 2.3 | Ignore unknown codes, without an error | MUST / MUST NOT | done | wire/nhc.rs | nhc.rs `what_is_taken_from_a_neighbor` |
+| 2.3 | Not used in route selection | SHOULD NOT | done | rib/decision.rs | |
+| 2.3.1 | From an external peer, remove characteristics for private and experimental use | SHOULD | done | wire/nhc.rs `received` | nhc.rs `what_is_taken_from_a_neighbor` |
+| 2.4 | A malformed attribute is an attribute discard | SHALL | done | wire/update.rs `next_hop_characteristics` | update.rs `next_hop_characteristics_are_kept_or_discarded` |
+| 2.4 | One without characteristics is not propagated | MUST NOT | done | wire/nhc.rs `received` | the same |
+| 3.3 | With a link-local next hop alone, the BGPID must be the sender's | MUST NOT | done | wire/nhc.rs `describes` | nhc.rs `a_link_local_next_hop_needs_the_identifier_of_the_sender` |
+| 3.4 | A malformed BGPID, and any after the first, is disregarded and not propagated | MUST / MUST NOT | done | wire/nhc.rs `received` | nhc.rs `what_is_taken_from_a_neighbor` |
+
 ## RFC 7911 — Advertisement of Multiple Paths (ADD-PATH)
 
 In this section "rib add-path" is `crates/bgpfc-rib/src/tests/add_path.rs`,

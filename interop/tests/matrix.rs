@@ -299,6 +299,34 @@ fn a_malformed_update_withdraws_its_routes_and_resets_nothing() {
 /// again for FRR, a NEW speaker (§4.2.3). BIRD, made an OLD one, is sent
 /// `AS_TRANS` for both four-octet ASes, and puts the path together itself
 /// from the `AS4_PATH` bgpfcd sends with it (§4.2.2).
+/// RFC 10093 §2.2: Next Hop-Dependent Characteristics end where the next
+/// hop changes, which is at bgpfcd for external neighbors, while an
+/// attribute it does not know goes on (RFC 4271 §5).
+#[test]
+#[ignore = "needs root, frr, bird and iproute2"]
+fn characteristics_stay_with_their_next_hop() {
+    let mut r = Relay::start(("mc", 44), BGPFC_AS, false, false);
+    let hop = r.stub_addr.octets();
+    // The next hop is 4 octets of IPv4 unicast, then ELCv3 without a value.
+    let characteristics = [&[0, 1, 1, 4][..], &hop, &[0, 1, 0, 0]].concat();
+    r.stub.send(&announce(
+        &[
+            ORIGIN_IGP.to_vec(),
+            as_path(&[STUB_AS]),
+            next_hop(r.stub_addr),
+            attribute(0xc0, 39, &characteristics),
+            attribute(0xc0, 99, &[0xab]),
+        ],
+        &[[192, 0, 2]],
+    ));
+    r.both("192.0.2.0/24", true, "with attributes 39 and 99");
+    let route = r.bird_route("192.0.2.0/24");
+    // BIRD names attributes it does not know by their code in hexadecimal.
+    assert!(route.contains("BGP.63 [t]: ab"), "{route}");
+    assert!(!route.contains("BGP.27"), "{route}");
+    assert!(!r.stub.is_closed(), "{}", r.bgpfcd.log_text());
+}
+
 #[test]
 #[ignore = "needs root, frr, bird and iproute2"]
 fn old_speakers_on_both_sides_of_a_four_octet_as() {

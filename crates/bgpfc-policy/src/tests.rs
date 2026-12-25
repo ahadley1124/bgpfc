@@ -3,6 +3,7 @@
 
 use std::net::IpAddr;
 
+use bgpfc_rib::attrs::UnknownAttribute;
 use bgpfc_rib::{Imported, PathAttrs, PeerInfo, Policies, RovState, Verdict};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::Origin;
@@ -174,6 +175,40 @@ fn replacing_communities_spares_no_well_known_one() {
     };
     assert_eq!(*m.communities, [Community::new(65_000, 5)]);
     assert_eq!(m.large_communities, a.large_communities);
+}
+
+#[test]
+fn attributes_that_are_only_passed_on_can_be_matched_and_removed() {
+    let s = set("policy P {
+        term edge { set attribute remove 23 40; action next; }
+        term odd { match attribute 99; set local-pref 1; action accept; }
+        term gone { match attribute 23; action reject; }
+        term rest { action accept; }
+    }");
+    let with = |codes: &[u8]| {
+        let mut a = attrs(&[65_001]);
+        a.unknown = (codes.iter())
+            .map(|&code| UnknownAttribute {
+                flags: 0xc0,
+                code,
+                value: vec![code],
+            })
+            .collect();
+        a
+    };
+    let run = |codes: &[u8]| {
+        let a = with(codes);
+        match s.evaluate("P", &route("203.0.113.0/24", &a)) {
+            Verdict::Modified(a) => {
+                let left: Vec<u8> = a.unknown.iter().map(|u| u.code).collect();
+                (left, a.local_pref)
+            }
+            other => panic!("{codes:?}: {other:?}"),
+        }
+    };
+    assert_eq!(run(&[23, 39, 40, 99]), (vec![39, 99], Some(1)));
+    assert_eq!(run(&[23, 40]), (vec![], None));
+    assert_eq!(run(&[39]), (vec![39], None));
 }
 
 #[test]

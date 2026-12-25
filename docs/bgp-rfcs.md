@@ -162,7 +162,7 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 | [8092](https://datatracker.ietf.org/doc/html/rfc8092) | BGP Large Communities Attribute | PS | `done` |  |
 | [8195](https://datatracker.ietf.org/doc/html/rfc8195) | Use of BGP Large Communities | Informational | `n/a` | How to structure large communities; expressible in policy. |
 | [10005](https://datatracker.ietf.org/doc/html/rfc10005) | BGP Link Bandwidth Extended Community | PS | `done` | Weights for `maximum-paths`; set by policy as any extended community. |
-| [10093](https://datatracker.ietf.org/doc/html/rfc10093) | BGP Next Hop-Dependent Characteristics Attribute | PS | `later` | AGENTS.md §9 step 26. Passed on as an unrecognised optional transitive attribute until then, also where the next hop changes. |
+| [10093](https://datatracker.ietf.org/doc/html/rfc10093) | BGP Next Hop-Dependent Characteristics Attribute | PS | `done` | Passed on with the next hop it is about and dropped with any other; bgpfc has no characteristic of its own to send. |
 | [5543](https://datatracker.ietf.org/doc/html/rfc5543) | BGP Traffic Engineering Attribute | PS; updated by 7606 | `no` | Dropped, as an unrecognised optional non-transitive attribute. |
 | [7311](https://datatracker.ietf.org/doc/html/rfc7311) | The Accumulated IGP Metric Attribute for BGP | PS | `later` | AGENTS.md §9 step 27. |
 | [1930](https://datatracker.ietf.org/doc/html/rfc1930) | Guidelines for creation, selection, and registration of an Autonomous System (AS) | BCP 6; updated by 6996, 7300 | `n/a` |  |
@@ -183,7 +183,7 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 | [4760](https://datatracker.ietf.org/doc/html/rfc4760) | Multiprotocol Extensions for BGP-4 | DS; updated by 7606 | `done` |  |
 | [2545](https://datatracker.ietf.org/doc/html/rfc2545) | Use of BGP-4 Multiprotocol Extensions for IPv6 Inter-Domain Routing | PS | `partial` | bgpfc tracks no interfaces, so it never sends a link-local next hop where it shares a subnet with the next hop and the peer (§3, MUST, partial). |
 | [4798](https://datatracker.ietf.org/doc/html/rfc4798) | Connecting IPv6 Islands over IPv4 MPLS Using IPv6 Provider Edge Routers (6PE) | PS | `later` | AGENTS.md §9 step 29. |
-| [9012](https://datatracker.ietf.org/doc/html/rfc9012) | The BGP Tunnel Encapsulation Attribute | PS; updated by 9830 | `later` | AGENTS.md §9 step 29. |
+| [9012](https://datatracker.ietf.org/doc/html/rfc9012) | The BGP Tunnel Encapsulation Attribute | PS; updated by 9830 | `later` | AGENTS.md §9 step 29. Until then `set attribute remove 23` keeps it from external neighbors (§11). |
 
 ## Scaling and convergence
 

@@ -171,6 +171,9 @@ Config {
                         Neighbor(
                             10.0.0.2,
                         ),
+                        Attribute(
+                            99,
+                        ),
                         Rpki(
                             NotFound,
                         ),
@@ -203,6 +206,12 @@ Config {
                                 65000:0:0,
                             ],
                         ),
+                        RemoveAttributes(
+                            [
+                                23,
+                                40,
+                            ],
+                        ),
                         AsPathPrepend(
                             [
                                 Asn(
@@ -224,7 +233,7 @@ Config {
                 },
                 Term {
                     pos: Pos {
-                        line: 37,
+                        line: 39,
                         col: 5,
                     },
                     name: "b",
@@ -240,14 +249,14 @@ Config {
         },
         Policy {
             pos: Pos {
-                line: 39,
+                line: 41,
                 col: 1,
             },
             name: "OUT",
             terms: [
                 Term {
                     pos: Pos {
-                        line: 39,
+                        line: 41,
                         col: 14,
                     },
                     name: "all",
@@ -262,7 +271,7 @@ Config {
     neighbors: [
         Neighbor {
             pos: Pos {
-                line: 40,
+                line: 42,
                 col: 1,
             },
             addr: 10.0.0.2,
@@ -354,7 +363,7 @@ Config {
         },
         Neighbor {
             pos: Pos {
-                line: 62,
+                line: 64,
                 col: 1,
             },
             addr: 2001:db8::2,
@@ -450,7 +459,7 @@ Config {
         },
         Neighbor {
             pos: Pos {
-                line: 80,
+                line: 82,
                 col: 1,
             },
             addr: 2001:db8::3,

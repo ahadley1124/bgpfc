@@ -60,6 +60,7 @@ enum Clause {
     LargeCommunity(LargeCommunity),
     Origin(Origin),
     Neighbor(IpAddr),
+    Attribute(u8),
     Rpki(RovState),
 }
 
@@ -173,6 +174,7 @@ impl PolicySet {
                         Match::LargeCommunity(c) => Clause::LargeCommunity(*c),
                         Match::Origin(o) => Clause::Origin(*o),
                         Match::Neighbor(a) => Clause::Neighbor(*a),
+                        Match::Attribute(code) => Clause::Attribute(*code),
                         Match::Rpki(state) => Clause::Rpki(*state),
                     };
                     clauses.push(clause);
@@ -306,6 +308,7 @@ impl PolicySet {
             Clause::LargeCommunity(c) => attrs.large_communities.binary_search(c).is_ok(),
             Clause::Origin(o) => attrs.origin == *o,
             Clause::Neighbor(a) => route.neighbor == *a,
+            Clause::Attribute(code) => attrs.unknown.iter().any(|u| u.code == *code),
             // RFC 6811 §3; `not-found` holds for `disabled` too (RFC 6811
             // §2: a route not validated SHOULD read as NotFound).
             Clause::Rpki(wanted) => rov.satisfies(*wanted),
@@ -329,6 +332,13 @@ fn apply(set: &SetAction, a: &mut PathAttrs, route: &Route<'_>) {
         SetAction::Community(op, vals) => edit(&mut a.communities, *op, vals),
         SetAction::ExtCommunity(op, vals) => edit(&mut a.ext_communities, *op, vals),
         SetAction::LargeCommunity(op, vals) => edit(&mut a.large_communities, *op, vals),
+        SetAction::RemoveAttributes(codes) => {
+            if a.unknown.iter().any(|u| codes.contains(&u.code)) {
+                let mut kept = std::mem::take(&mut a.unknown).into_vec();
+                kept.retain(|u| !codes.contains(&u.code));
+                a.unknown = kept.into_boxed_slice();
+            }
+        }
         SetAction::AsPathPrepend(asns) => {
             // `prepend 1 2` yields `1 2 <path>`: prepend from the right.
             for asn in asns.iter().rev() {

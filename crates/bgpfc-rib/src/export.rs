@@ -16,7 +16,9 @@
 //! each prefix sent to a peer that takes several paths); RFC 9234 §5 (a
 //! route with the Only to Customer attribute is not sent to a provider, a
 //! peer or a route server, and one without it gets ours when sent to a
-//! customer, a peer or an RS-Client); RFC 4724 §2 (the End-of-RIB marker).
+//! customer, a peer or an RS-Client); RFC 10093 §2.2 (Next Hop-Dependent
+//! Characteristics only with the next hop they are about); RFC 4724 §2 (the
+//! End-of-RIB marker).
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -239,6 +241,8 @@ pub fn rewrite(
     // NOTE(interop): FRR likewise passes a received link-local address on
     // only when configured to (`nexthop-local unchanged`).
     out.next_hop = global_only(out.next_hop);
+    // Whether this changed the next hop or export policy did.
+    out.drop_foreign_characteristics(None);
     out
 }
 

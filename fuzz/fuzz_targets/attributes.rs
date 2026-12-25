@@ -8,6 +8,7 @@ use bgpfc_wire::community::{
     decode_communities, decode_extended_communities, decode_large_communities,
 };
 use bgpfc_wire::mp::{MpReach, MpUnreach};
+use bgpfc_wire::nhc::Nhc;
 use bgpfc_wire::prefix::{decode_prefixes, decode_prefixes_with_ids, encode_prefixes_with_ids};
 use bgpfc_wire::reader::Reader;
 use bgpfc_wire::types::{AddressFamily, Afi};
@@ -65,6 +66,14 @@ fuzz_target!(|data: &[u8]| {
         let mut again = Vec::new();
         m.encode_with(&ids, &mut again);
         assert_eq!(MpUnreach::decode_with(&again, add_path).unwrap(), (m, ids));
+    }
+    // RFC 10093: what is kept of the characteristics is kept as it is by
+    // the next speaker.
+    for external in [false, true] {
+        if let Some(kept) = Nhc::decode(data).and_then(|nhc| nhc.received(external)) {
+            let again = Nhc::decode(&kept).unwrap().received(external);
+            assert_eq!(again.as_ref(), Some(&kept));
+        }
     }
     let mut r = Reader::new(data);
     while !r.is_empty() {

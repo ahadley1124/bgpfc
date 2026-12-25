@@ -282,7 +282,25 @@ fn mp_unreach() -> impl Strategy<Value = MpUnreach> {
 }
 
 fn unknown_code() -> impl Strategy<Value = u8> {
-    prop_oneof![11u8..=13, 19u8..=31, 33u8..=34, 36u8..=255]
+    prop_oneof![11u8..=13, 19u8..=31, 33u8..=34, 36u8..=38, 40u8..=255]
+}
+
+/// The value of a well-formed Next Hop-Dependent Characteristics attribute
+/// (RFC 10093 §2.1) with nothing in it that is taken out on receipt: some
+/// next hop, and characteristics with codes of no special meaning.
+fn characteristics() -> impl Strategy<Value = Vec<u8>> {
+    let next_hop = vec(any::<u8>(), 0..=32);
+    let characteristic = (4u16..65_400, vec(any::<u8>(), 0..=12));
+    (next_hop, vec(characteristic, 1..=4)).prop_map(|(next_hop, characteristics)| {
+        let mut value = vec![0, 1, 1, u8::try_from(next_hop.len()).unwrap()];
+        value.extend(next_hop);
+        for (code, v) in characteristics {
+            value.extend(code.to_be_bytes());
+            value.extend(u16::try_from(v.len()).unwrap().to_be_bytes());
+            value.extend(v);
+        }
+        value
+    })
 }
 
 /// The optional attributes, each present or not.
@@ -329,13 +347,18 @@ fn optional_attributes() -> impl Strategy<Value = Vec<PathAttribute>> {
         ),
         proptest::option::of(any::<u32>().prop_map(|a| PathAttribute::OnlyToCustomer(Asn(a)))),
         proptest::option::of(
-            (unknown_code(), any::<bool>(), vec(any::<u8>(), 0..=300)).prop_map(
-                |(code, partial, value)| PathAttribute::Unknown {
+            (
+                prop_oneof![
+                    4 => (unknown_code(), vec(any::<u8>(), 0..=300)),
+                    1 => (Just(39u8), characteristics()),
+                ],
+                any::<bool>(),
+            )
+                .prop_map(|((code, value), partial)| PathAttribute::Unknown {
                     flags: 0xc0 | if partial { 0x20 } else { 0 },
                     code,
                     value,
-                },
-            ),
+                }),
         ),
     )
         .prop_map(|(med, lp, aa, agg, cs, org, cl, ecs, lcs, otc, unk)| {

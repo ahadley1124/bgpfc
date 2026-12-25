@@ -973,6 +973,8 @@ pub enum Match {
     Origin(Origin),
     /// `match neighbor ADDR`.
     Neighbor(IpAddr),
+    /// `match attribute CODE`: a path attribute that is only passed on.
+    Attribute(u8),
     /// `match rpki valid|invalid|not-found|disabled`: the route's origin
     /// validation state (RFC 6811 §3: "the ability to match and set the
     /// validation state of routes"), as
@@ -1006,6 +1008,9 @@ pub enum SetAction {
     ExtCommunity(CommunityOp, Vec<ExtendedCommunity>),
     /// `set large-community add|remove|replace C...`.
     LargeCommunity(CommunityOp, Vec<LargeCommunity>),
+    /// `set attribute remove CODE...`: path attributes that are only passed
+    /// on, left out.
+    RemoveAttributes(Vec<u8>),
     /// `set as-path prepend ASN...`.
     AsPathPrepend(Vec<Asn>),
     /// `set next-hop self [all]`.
