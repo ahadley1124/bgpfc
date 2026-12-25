@@ -69,6 +69,17 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
 
     for policy in &cfg.policies {
         for term in &policy.terms {
+            for (kind, name) in term.community_sets() {
+                if cfg.community_set(kind, name).is_none() {
+                    err(
+                        term.pos,
+                        format!(
+                            "term `{}` in policy `{}` uses undefined {kind}-set `{name}`",
+                            term.name, policy.name
+                        ),
+                    );
+                }
+            }
             for m in &term.matches {
                 if let Match::PrefixList(name) = m
                     && cfg.prefix_list(name).is_none()

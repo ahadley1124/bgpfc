@@ -124,6 +124,7 @@ Config {
             ],
         },
     ],
+    community_sets: [],
     policies: [
         Policy {
             pos: Pos {

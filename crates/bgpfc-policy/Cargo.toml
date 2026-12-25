@@ -14,6 +14,7 @@ bgpfc-wire.workspace = true
 
 [dev-dependencies]
 criterion = "0.5"
+proptest = "1.11"
 
 [lints]
 workspace = true

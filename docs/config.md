@@ -130,6 +130,10 @@ tal          = word ;   (* a TAL Routinator 0.15 bundles: afrinic apnic arin lac
 prefix-list  = "prefix-list" name "{" { prefix-entry ";" } "}" ;
 prefix-entry = prefix [ "ge" u8 ] [ "le" u8 ] ;
 
+community-set
+             = ( "community-set" | "ext-community-set" | "large-community-set" ) name
+                   "{" { community-pattern ";" } "}" ;       (* see "Community sets" *)
+
 policy       = "policy" name "{" { term } "}" ;
 term         = "term" name "{" { "match" match ";" } { "set" set ";" } "action" action ";" "}" ;
 match        = "prefix" prefix-entry
@@ -138,6 +142,7 @@ match        = "prefix" prefix-entry
              | "community" community
              | "ext-community" ext-community
              | "large-community" large-community
+             | ( "community-set" | "ext-community-set" | "large-community-set" ) name
              | "origin" ( "igp" | "egp" | "incomplete" )
              | "neighbor" ip
              | "attribute" u8                               (* a type code; see "Policies" *)
@@ -148,6 +153,8 @@ set          = "local-pref" u32
              | "community" op community { community }
              | "ext-community" op ext-community { ext-community }
              | "large-community" op large-community { large-community }
+             | ( "community" | "ext-community" | "large-community" )
+                   ( "remove" | "keep" ) "set" name
              | "attribute" "remove" u8 { u8 }
              | "as-path" "prepend" asn { asn }
              | "as-path" "remove-private" ( "leading" | "all" ) [ "replace" ]   (* export policies only *)
@@ -230,6 +237,7 @@ Value syntax:
 | `community` | `asn:value` with 16-bit halves, or a well-known one by name: `no-export`, `no-advertise`, `no-export-subconfed` (RFC 1997), `no-peer` (RFC 3765), `accept-own` (RFC 7611), `blackhole` (RFC 7999), `graceful-shutdown` (RFC 8326), `llgr-stale`, `no-llgr` (RFC 9494). Output uses the names too; bgpfcd acts by itself on the first three only |
 | `ext-community` | `as2:SUB:ASN:LOCAL`, `as4:SUB:ASN:LOCAL`, `ipv4:SUB:ADDR:LOCAL` (prefix the kind with `nt-` for non-transitive), or `0x` and 16 hex digits |
 | `large-community` | `global:local1:local2`, each 32-bit |
+| `community-pattern` | a `community`, `ext-community` or `large-community`, whichever the set is of, in which `*` (any) or `A-B` (from A to B) may stand for a number; not for the form of an extended community (`as2`), nor `A-B` for its address |
 | `name` | any word |
 | `path` | any word or string |
 | `netns` | a name in `/run/netns`: one path component, not empty, without `/`, not `.` or `..`, at most 255 octets (iproute2's rule); or an absolute path, starting with `/` |
@@ -255,10 +263,38 @@ values it names and no others (RFC 8642 §6 asks that this be documented).
 as well, `no-export`, `no-advertise`, `no-export-subconfed` and
 `graceful-shutdown` among them, and one that becomes well-known later will
 be taken away just the same. To keep one, name it in the list, or use
-`remove` and `add`. Each of the three kinds is a list of its own: `set
+`remove` and `add`, or `keep` with a community set. Each of the three kinds is a list of its own: `set
 community replace` leaves extended and large communities as they are, and
 `set ext-community replace` and `set large-community replace` the other
 two.
+
+**Community sets.** `community-set`, `ext-community-set` and
+`large-community-set` name a set of communities of their kind. Each kind has
+names of its own. `match community-set NAME` holds when the route carries
+any community of the set. `set community remove set NAME` takes the members
+of the set away, and `set community keep set NAME` all the others; the other
+two kinds have the same. To begin the import policy of an external neighbor,
+take away what only our own routers may say (RFC 7454 §11), and nothing
+else:
+
+```
+community-set OURS { 65000:*; }
+large-community-set OURS { 65000:*:*; }
+
+term scrub {
+    set community remove set OURS;
+    set large-community remove set OURS;
+    action next;
+}
+```
+
+A route with `no-peer` (RFC 3765) need not go to neighbors that are only
+peers, which is for the export policy towards one to say; bgpfcd does not
+act on it by itself:
+
+```
+term no-peer { match community no-peer; action reject; }
+```
 
 Match clauses: `prefix` and `prefix-list` compare the route's NLRI;
 `as-path` is a regular expression over AS numbers (below); the three

@@ -1,0 +1,120 @@
+//! From the policies of the configuration to those that run: names looked
+//! up, patterns compiled.
+
+use bgpfc_config::ast::{Config, Match, SetAction, Term as Source};
+use bgpfc_config::community::CommunityKind;
+
+use crate::{
+    AsPathRegex, Clause, CommunitySet, Policy, PolicyError, PolicySet, PrefixList, PrefixRule, Set,
+    Term,
+};
+
+impl PolicySet {
+    /// Compile every policy in `cfg`. The configuration has already been
+    /// validated, so references resolve; only AS-path regexes can fail.
+    ///
+    /// # Errors
+    /// One [`PolicyError`] per term whose regex does not compile.
+    pub fn compile(cfg: &Config) -> Result<PolicySet, Vec<PolicyError>> {
+        let mut errors = Vec::new();
+        let mut set = PolicySet {
+            prefix_lists: (cfg.prefix_lists.iter())
+                .map(|l| PrefixList::new(&l.entries))
+                .collect(),
+            community_sets: (cfg.community_sets.iter())
+                .map(|s| CommunitySet::new(&s.entries))
+                .collect(),
+            ..PolicySet::default()
+        };
+        for p in &cfg.policies {
+            let terms: Vec<Term> = (p.terms.iter())
+                .map(|t| term(cfg, t, &mut errors))
+                .collect();
+            let reads_rov = terms
+                .iter()
+                .any(|t| t.clauses.iter().any(|c| matches!(c, Clause::Rpki(_))));
+            set.names.insert(p.name.clone(), set.policies.len());
+            set.policies.push(Policy { terms, reads_rov });
+        }
+        if errors.is_empty() {
+            Ok(set)
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+/// One term, without the clauses and actions that are in `errors`.
+fn term(cfg: &Config, t: &Source, errors: &mut Vec<PolicyError>) -> Term {
+    let mut note = |message| {
+        errors.push(PolicyError {
+            pos: t.pos,
+            message,
+        });
+    };
+    let mut clauses = Vec::new();
+    for m in &t.matches {
+        match clause(cfg, m) {
+            Ok(c) => clauses.push(c),
+            Err(e) => note(format!("term `{}`: {e}", t.name)),
+        }
+    }
+    let mut sets = Vec::new();
+    // The term's clauses are tested before any of its actions, so where `set
+    // rpki` stands among them does not matter, and a later one replaces an
+    // earlier one.
+    let mut rov = None;
+    for s in &t.sets {
+        match s {
+            SetAction::Rpki(state) => rov = Some(*state),
+            SetAction::FilterCommunities { kind, keep, set } => {
+                match community_set(cfg, *kind, set) {
+                    Ok(set) => sets.push(Set::Filter {
+                        kind: *kind,
+                        keep: *keep,
+                        set,
+                    }),
+                    Err(e) => note(format!("term `{}`: {e}", t.name)),
+                }
+            }
+            other => sets.push(Set::Action(other.clone())),
+        }
+    }
+    Term {
+        clauses,
+        sets,
+        rov,
+        action: t.action,
+    }
+}
+
+/// One clause, or what is wrong with it.
+fn clause(cfg: &Config, m: &Match) -> Result<Clause, String> {
+    Ok(match m {
+        Match::Prefix(e) => Clause::Prefix(PrefixRule::new(e)),
+        Match::PrefixList(name) => (cfg.prefix_lists.iter())
+            .position(|l| l.name == *name)
+            .map(Clause::PrefixList)
+            .ok_or_else(|| format!("undefined prefix-list `{name}`"))?,
+        Match::AsPath(pattern) => AsPathRegex::new(pattern)
+            .map(Clause::AsPath)
+            .map_err(|e| format!("as-path regex \"{pattern}\" {e}"))?,
+        Match::Community(c) => Clause::Community(*c),
+        Match::ExtCommunity(c) => Clause::ExtCommunity(*c),
+        Match::LargeCommunity(c) => Clause::LargeCommunity(*c),
+        Match::CommunitySet(kind, name) => {
+            Clause::CommunitySet(*kind, community_set(cfg, *kind, name)?)
+        }
+        Match::Origin(o) => Clause::Origin(*o),
+        Match::Neighbor(a) => Clause::Neighbor(*a),
+        Match::Attribute(code) => Clause::Attribute(*code),
+        Match::Rpki(state) => Clause::Rpki(*state),
+    })
+}
+
+/// Where the set `name` of `kind` is among those of the configuration.
+fn community_set(cfg: &Config, kind: CommunityKind, name: &str) -> Result<usize, String> {
+    (cfg.community_sets.iter())
+        .position(|s| s.kind == kind && s.name == name)
+        .ok_or_else(|| format!("undefined {kind}-set `{name}`"))
+}

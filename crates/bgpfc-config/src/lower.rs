@@ -41,11 +41,13 @@ use bgpfc_wire::role::{LocalRole, Role};
 use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, RouterId};
 
 use crate::ast::{
-    AddPathSend, Authentication, Bfd, Client, Config, Control, DEFAULT_REFRESH_STALE_TIME,
-    DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME, DynamicNeighbors,
-    EnhancedRefresh, Fib, FibMode, GracefulRestart, GracefulShutdown, Http, Multipath, Neighbor,
-    Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar, SendHoldTime, label,
+    AddPathSend, Authentication, Bfd, Client, CommunitySet, Config, Control,
+    DEFAULT_REFRESH_STALE_TIME, DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME,
+    DynamicNeighbors, EnhancedRefresh, Fib, FibMode, GracefulRestart, GracefulShutdown, Http,
+    Multipath, Neighbor, Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar,
+    SendHoldTime, label,
 };
+use crate::community::CommunityKind;
 use crate::error::{ConfigError, Pos};
 use crate::parser::{Arg, Statement};
 use template::Template;
@@ -100,6 +102,17 @@ impl<T> Once<T> {
         self.seen = true;
         self.value = value;
     }
+
+    /// [`Once::set`] with what `read` makes of the statement.
+    fn read(
+        &mut self,
+        l: &mut Lowerer,
+        s: &Statement,
+        read: impl FnOnce(&mut Lowerer, &Statement) -> Option<T>,
+    ) {
+        let value = read(l, s);
+        self.set(l, s.pos, value);
+    }
 }
 
 /// Where errors about the file as a whole point.
@@ -151,6 +164,14 @@ impl RoutingBuilder {
             ..self.maximum_paths.value.unwrap_or_default()
         }
     }
+}
+
+/// The blocks that policies are made of.
+#[derive(Default)]
+struct Named {
+    prefix_lists: Vec<PrefixList>,
+    community_sets: Vec<CommunitySet>,
+    policies: Vec<Policy>,
 }
 
 impl Lowerer {
@@ -279,18 +300,26 @@ impl Lowerer {
         );
     }
 
-    /// A `prefix-list` or `policy` block, added to those of its kind. It is
-    /// an error for it to have the name of an earlier one.
-    fn named(&mut self, s: &Statement, lists: &mut Vec<PrefixList>, policies: &mut Vec<Policy>) {
+    /// A `prefix-list`, `policy` or `community-set` block, added to those of
+    /// its kind. It is an error for it to have the name of an earlier one.
+    fn named(&mut self, s: &Statement, all: &mut Named) {
         let (name, twice) = if s.keyword == "policy" {
             let Some(p) = self.policy(s) else { return };
-            let twice = policies.iter().any(|q| q.name == p.name);
-            policies.push(p.clone());
+            let twice = all.policies.iter().any(|q| q.name == p.name);
+            all.policies.push(p.clone());
+            (p.name, twice)
+        } else if let Some(kind) = CommunityKind::of(&s.keyword) {
+            let Some(p) = self.community_set(s, kind) else {
+                return;
+            };
+            let same = |q: &CommunitySet| q.kind == kind && q.name == p.name;
+            let twice = all.community_sets.iter().any(same);
+            all.community_sets.push(p.clone());
             (p.name, twice)
         } else {
             let Some(p) = self.prefix_list(s) else { return };
-            let twice = lists.iter().any(|q| q.name == p.name);
-            lists.push(p.clone());
+            let twice = all.prefix_lists.iter().any(|q| q.name == p.name);
+            all.prefix_lists.push(p.clone());
             (p.name, twice)
         };
         if twice {
@@ -310,18 +339,14 @@ impl Lowerer {
         let mut bmp_stations = Vec::new();
         let mut netns = Once::new("netns");
         let mut listen = Vec::new();
-        let mut prefix_lists: Vec<PrefixList> = Vec::new();
-        let mut policies: Vec<Policy> = Vec::new();
+        let mut named = Named::default();
         let mut ao_chains = Vec::new();
         let mut neighbors = Vec::new();
         let mut dynamic: Vec<DynamicNeighbors> = Vec::new();
         let templates = self.templates(statements);
         for s in statements {
             match s.keyword.as_str() {
-                "router-id" => {
-                    let v = self.router_id(s);
-                    router_id.set(self, s.pos, v);
-                }
+                "router-id" => router_id.read(self, s, Self::router_id),
                 "local-as" => {
                     let v = self.arg(s).and_then(|a| self.speaker_asn(a));
                     local_as.set(self, s.pos, v);
@@ -330,33 +355,19 @@ impl Lowerer {
                 | "client-to-client-reflection"
                 | "maximum-paths"
                 | "multipath-relax" => routing.statement(self, s),
-                "log" => {
-                    let v = self.log(s);
-                    log_level.set(self, s.pos, v);
-                }
+                "log" => log_level.read(self, s, Self::log),
                 "listen" => listen.extend(self.listen(s)),
-                "fib" => {
-                    let v = self.fib(s);
-                    fib.set(self, s.pos, v);
-                }
-                "control" => {
-                    let v = self.control(s);
-                    control.set(self, s.pos, v);
-                }
-                "rpki" => {
-                    let v = self.rpki(s);
-                    rpki.set(self, s.pos, v);
-                }
-                "mrt" => {
-                    let v = self.mrt(s);
-                    mrt.set(self, s.pos, v);
-                }
+                "fib" => fib.read(self, s, Self::fib),
+                "control" => control.read(self, s, Self::control),
+                "rpki" => rpki.read(self, s, Self::rpki),
+                "mrt" => mrt.read(self, s, Self::mrt),
                 "bmp-station" => self.bmp_station(s, &mut bmp_stations),
-                "netns" => {
-                    let v = self.netns(s);
-                    netns.set(self, s.pos, v);
-                }
-                "prefix-list" | "policy" => self.named(s, &mut prefix_lists, &mut policies),
+                "netns" => netns.read(self, s, Self::netns),
+                "prefix-list"
+                | "policy"
+                | "community-set"
+                | "ext-community-set"
+                | "large-community-set" => self.named(s, &mut named),
                 "tcp-ao" => ao_chains.extend(self.ao_chain(s)),
                 "template" => {} // read above
                 "neighbor" => neighbors.extend(self.neighbor(s, &templates)),
@@ -391,8 +402,9 @@ impl Lowerer {
             mrt: mrt.value.unwrap_or_default(),
             bmp_stations,
             netns: netns.value,
-            prefix_lists,
-            policies,
+            prefix_lists: named.prefix_lists,
+            community_sets: named.community_sets,
+            policies: named.policies,
             ao_chains,
             neighbors,
             dynamic,

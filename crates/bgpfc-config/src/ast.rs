@@ -16,6 +16,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::role::LocalRole;
 use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, RouterId};
 
+use crate::community::{CommunityKind, CommunityPattern};
 use crate::error::{ConfigError, Pos};
 
 /// `maximum-paths` and `multipath-relax`: how many routes to a destination,
@@ -83,6 +84,9 @@ pub struct Config {
     pub netns: Option<PathBuf>,
     /// `prefix-list NAME { ... }` blocks, in file order.
     pub prefix_lists: Vec<PrefixList>,
+    /// `community-set`, `ext-community-set` and `large-community-set` blocks,
+    /// in file order.
+    pub community_sets: Vec<CommunitySet>,
     /// `policy NAME { ... }` blocks, in file order.
     pub policies: Vec<Policy>,
     /// `tcp-ao NAME { ... }` blocks, in file order.
@@ -101,6 +105,14 @@ impl Config {
     #[must_use]
     pub fn prefix_list(&self, name: &str) -> Option<&PrefixList> {
         self.prefix_lists.iter().find(|p| p.name == name)
+    }
+
+    /// The set of communities of `kind` called `name`.
+    #[must_use]
+    pub fn community_set(&self, kind: CommunityKind, name: &str) -> Option<&CommunitySet> {
+        self.community_sets
+            .iter()
+            .find(|s| s.kind == kind && s.name == name)
     }
 
     /// The `tcp-ao` key chain called `name`.
@@ -926,6 +938,19 @@ pub struct PrefixList {
     pub entries: Vec<PrefixEntry>,
 }
 
+/// A named set of communities of one kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommunitySet {
+    /// Where it is defined.
+    pub pos: Pos,
+    /// The kind; each has names of its own.
+    pub kind: CommunityKind,
+    /// Its name.
+    pub name: String,
+    /// Its entries, in file order.
+    pub entries: Vec<CommunityPattern>,
+}
+
 /// A named, ordered list of terms (AGENTS.md §3, "Policy").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Policy {
@@ -953,6 +978,21 @@ pub struct Term {
     pub action: Action,
 }
 
+impl Term {
+    /// The sets of communities the term names, in its clauses and actions.
+    pub fn community_sets(&self) -> impl Iterator<Item = (CommunityKind, &str)> {
+        let matched = self.matches.iter().filter_map(|m| match m {
+            Match::CommunitySet(kind, name) => Some((*kind, name.as_str())),
+            _ => None,
+        });
+        let filtered = self.sets.iter().filter_map(|s| match s {
+            SetAction::FilterCommunities { kind, set, .. } => Some((*kind, set.as_str())),
+            _ => None,
+        });
+        matched.chain(filtered)
+    }
+}
+
 /// A `match` clause.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Match {
@@ -969,6 +1009,8 @@ pub enum Match {
     ExtCommunity(ExtendedCommunity),
     /// `match large-community C`.
     LargeCommunity(LargeCommunity),
+    /// `match community-set NAME`, or of another kind: any member of the set.
+    CommunitySet(CommunityKind, String),
     /// `match origin igp|egp|incomplete`.
     Origin(Origin),
     /// `match neighbor ADDR`.
@@ -1008,6 +1050,16 @@ pub enum SetAction {
     ExtCommunity(CommunityOp, Vec<ExtendedCommunity>),
     /// `set large-community add|remove|replace C...`.
     LargeCommunity(CommunityOp, Vec<LargeCommunity>),
+    /// `set community remove set NAME` or `keep set NAME`, or for another
+    /// kind.
+    FilterCommunities {
+        /// Which attribute.
+        kind: CommunityKind,
+        /// Whether the members of the set stay and the rest goes.
+        keep: bool,
+        /// The set.
+        set: String,
+    },
     /// `set attribute remove CODE...`: path attributes that are only passed
     /// on, left out.
     RemoveAttributes(Vec<u8>),

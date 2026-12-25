@@ -8,9 +8,21 @@ use bgpfc_wire::attribute::{Origin, expected_flags};
 use bgpfc_wire::prefix::Prefix;
 
 use super::{Lowerer, Once};
-use crate::ast::{Action, CommunityOp, Match, Policy, PrefixEntry, PrefixList, SetAction, Term};
+use crate::ast::{
+    Action, CommunityOp, CommunitySet, Match, Policy, PrefixEntry, PrefixList, SetAction, Term,
+};
+use crate::community::{CommunityKind, CommunityPattern};
 use crate::error::Pos;
 use crate::parser::{Arg, Statement};
+
+/// How a community of `kind` is written.
+fn example(kind: CommunityKind) -> &'static str {
+    match kind {
+        CommunityKind::Standard => "`65000:100`",
+        CommunityKind::Extended => "`as2:2:65000:100`",
+        CommunityKind::Large => "`65000:1:2`",
+    }
+}
 
 impl Lowerer {
     /// `PREFIX [ge N] [le N]` from `args`.
@@ -85,6 +97,38 @@ impl Lowerer {
         Some(PrefixList {
             pos: s.pos,
             name,
+            entries,
+        })
+    }
+
+    /// The entries of a set of communities, each a statement of its own.
+    pub(super) fn community_set(
+        &mut self,
+        s: &Statement,
+        kind: CommunityKind,
+    ) -> Option<CommunitySet> {
+        let block = self.block(s, 1)?;
+        let mut entries = Vec::new();
+        for t in block {
+            let pattern = (t.block.is_none() && t.args.is_empty())
+                .then(|| CommunityPattern::parse(kind, &t.keyword))
+                .flatten();
+            if pattern.is_none() {
+                self.err(
+                    t.pos,
+                    format!(
+                        "expected one entry of the kind of {}, with `*` or `A-B` for any of its \
+                         numbers",
+                        example(kind)
+                    ),
+                );
+            }
+            entries.extend(pattern);
+        }
+        Some(CommunitySet {
+            pos: s.pos,
+            kind,
+            name: s.args[0].value.clone(),
             entries,
         })
     }
@@ -208,6 +252,10 @@ impl Lowerer {
                 self.parse(a, "a large community (`a:b:c`)")
                     .map(Match::LargeCommunity)
             }
+            "community-set" | "ext-community-set" | "large-community-set" => {
+                let kind = CommunityKind::of(&kind.value)?;
+                one(self).map(|a| Match::CommunitySet(kind, a.value.clone()))
+            }
             "origin" => {
                 let a = one(self)?;
                 match a.value.as_str() {
@@ -252,11 +300,33 @@ impl Lowerer {
             _ => {
                 self.err(
                     a.pos,
-                    format!("`{}` is not `add`, `remove` or `replace`", a.value),
+                    format!("`{}` is not `add`, `remove`, `replace` or `keep`", a.value),
                 );
                 None
             }
         }
+    }
+
+    /// `set community remove set NAME` or `set community keep set NAME`.
+    fn filter_communities(&mut self, kind: &Arg, rest: &[Arg]) -> Option<SetAction> {
+        let words: Vec<_> = rest.iter().map(|a| a.value.as_str()).collect();
+        let ([op @ ("remove" | "keep"), "set", name], Some(of)) =
+            (&words[..], CommunityKind::of(&kind.value))
+        else {
+            self.err(
+                kind.pos,
+                format!(
+                    "expected `set {} remove set NAME` or `keep set NAME`",
+                    kind.value
+                ),
+            );
+            return None;
+        };
+        Some(SetAction::FilterCommunities {
+            kind: of,
+            keep: *op == "keep",
+            set: (*name).to_owned(),
+        })
     }
 
     /// `set as-path prepend ASN...` or `set as-path remove-private
@@ -377,9 +447,12 @@ impl Lowerer {
             }
             "community" | "ext-community" | "large-community" => {
                 let Some(op) = rest.first() else {
-                    self.err(kind.pos, "expected `add`, `remove` or `replace`");
+                    self.err(kind.pos, "expected `add`, `remove`, `replace` or `keep`");
                     return None;
                 };
+                if op.value == "keep" || rest.get(1).is_some_and(|a| a.value == "set") {
+                    return self.filter_communities(kind, rest);
+                }
                 let op = self.community_op(op)?;
                 let vals = &rest[1..];
                 match kind.value.as_str() {
