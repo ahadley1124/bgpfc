@@ -7,7 +7,7 @@ use std::fmt;
 use std::num::NonZeroU8;
 
 use crate::packet::{HEADER, Packet};
-use crate::sha1::sha1;
+use bgpfc_crypto::Hash;
 
 /// Auth Len of both types.
 const SECTION: u8 = 28;
@@ -63,12 +63,8 @@ impl Auth {
         let mut out = packet.header(SECTION);
         out.extend_from_slice(&[self.kind(), SECTION, self.key_id, 0]);
         out.extend_from_slice(&sequence.to_be_bytes());
-        let hash = {
-            let mut keyed = out.clone();
-            keyed.extend_from_slice(&self.key.0);
-            sha1(&keyed)
-        };
-        out.extend_from_slice(&hash);
+        let hash = Hash::Sha1.digest(&[&out, &self.key.0]);
+        out.extend_from_slice(hash.as_bytes());
         out
     }
 
@@ -83,13 +79,9 @@ impl Auth {
         if *kind != self.kind() || *id != self.key_id {
             return None;
         }
-        let mut keyed = octets.get(..HASH_AT)?.to_vec();
-        keyed.extend_from_slice(&self.key.0);
-        let good = sha1(&keyed);
-        // In a time that does not tell how much of a forged hash is right.
-        let equal =
-            hash.len() == good.len() && hash.iter().zip(good).fold(0, |d, (a, b)| d | (a ^ b)) == 0;
-        equal.then(|| u32::from_be_bytes([*s0, *s1, *s2, *s3]))
+        let good = Hash::Sha1.digest(&[octets.get(..HASH_AT)?, &self.key.0]);
+        good.matches(hash)
+            .then(|| u32::from_be_bytes([*s0, *s1, *s2, *s3]))
     }
 
     /// Whether a packet numbered `sequence` may follow the one numbered

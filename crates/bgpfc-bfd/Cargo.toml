@@ -7,6 +7,9 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Bidirectional Forwarding Detection (RFC 5880): packets, authentication and sessions"
 
+[dependencies]
+bgpfc-crypto.workspace = true
+
 # AGENTS.md §1.2: verification only; never a normal dependency.
 [dev-dependencies]
 proptest = "1.11"
