@@ -267,6 +267,7 @@ fn deliver(out: Vec<Output>, infos: &[PeerInfo], views: &mut [View]) {
         let i = infos.iter().position(|p| p.addr == peer).unwrap();
         let with_ids = infos[i].path_limit(V4).is_some();
         let ctx = DecodeContext {
+            confederation: bgpfc_wire::update::Confederation::Outside,
             next_hops: bgpfc_wire::update::NextHops::Global,
             four_octet_as: true,
             peer: infos[i].kind,

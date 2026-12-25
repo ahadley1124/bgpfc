@@ -31,6 +31,7 @@ mod add_path;
 mod adj_rib_in;
 mod aggregate;
 mod aigp;
+mod confederation;
 mod egress;
 mod limits;
 mod local;
@@ -230,6 +231,7 @@ fn withdraw(prefixes: &[&str]) -> DecodedUpdate {
 /// Decode what the RIB asked us to send to `to`.
 fn decode_sent(messages: &[Vec<u8>], to: &PeerInfo) -> Vec<UpdateMessage> {
     let ctx = DecodeContext {
+        confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: to.four_octet_as,
         peer: to.kind,
@@ -2115,6 +2117,7 @@ fn a_path_with_confederation_segments_enters_no_table() {
         })
         .unwrap();
     let ctx = DecodeContext {
+        confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
         peer: PeerKind::External,

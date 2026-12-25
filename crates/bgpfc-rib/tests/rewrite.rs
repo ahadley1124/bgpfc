@@ -211,10 +211,10 @@ proptest! {
             AddressFamily::IPV4_UNICAST
         };
         let equal = rewrite(LOCAL_AS, family, &a.pack(), &to) == rewrite(LOCAL_AS, family, &b.pack(), &to);
-        prop_assert_eq!(same_rewrite(LOCAL_AS, family, &a.pack(), &b.pack(), &to), equal);
+        prop_assert_eq!(same_rewrite(LOCAL_AS.into(), family, &a.pack(), &b.pack(), &to), equal);
         prop_assert_eq!(&a.pack().unpack(), &a);
         prop_assert_eq!(a.pack() == b.pack(), a == b);
-        prop_assert!(same_rewrite(LOCAL_AS, family, &a.pack(), &a.pack(), &to));
+        prop_assert!(same_rewrite(LOCAL_AS.into(), family, &a.pack(), &a.pack(), &to));
     }
 }
 

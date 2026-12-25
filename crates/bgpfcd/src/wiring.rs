@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 use bgpfc_config::ast::{self, LimitAction, LimitOn, MaximumPrefix, Neighbor};
 use bgpfc_fsm::{Config, Damping, SendHoldTime};
 use bgpfc_rib::nexthop::IgpCost;
-use bgpfc_rib::{Aggregation, LocalAs, LongLived, Network, Origination, SessionOptions};
+use bgpfc_rib::{Aggregation, Ases, LocalAs, LongLived, Network, Origination, SessionOptions};
 use bgpfc_rib::{Counted, Output, Over, PathLimit, Policies, PrefixLimit, Reflector, Rib};
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, NextHopEncoding};
-use bgpfc_wire::types::{Afi, Asn};
+use bgpfc_wire::types::Afi;
+use bgpfc_wire::update::{Confederation, PeerKind};
 
 use crate::auth::PeerAuth;
 use crate::messages::{AddPathLimits, Intervals, NeighborSettings, PrefixLimits, RibSettings};
@@ -20,21 +21,38 @@ use crate::rpki;
 /// some milliseconds of the RIB thread's time.
 const TABLE_PAGE: usize = 8192;
 
+/// The ASes we are in.
+pub(crate) fn ases(config: &bgpfc_config::Config) -> Ases {
+    Ases {
+        member: config.local_as,
+        outside: config.outside_as(),
+    }
+}
+
 /// The per-peer configuration for `n`.
 pub(crate) fn peer_config(
     config: &bgpfc_config::Config,
     n: &Neighbor,
     auth: Option<&PeerAuth>,
 ) -> PeerConfig {
-    let (local_as, router_id) = (config.local_as, config.router_id);
+    let (kind, router_id) = (config.kind(n), config.router_id);
+    // RFC 5065 §4: the Confederation Identifier outside, the Member-AS Number
+    // inside.
+    let local_as = match kind {
+        PeerKind::External => config.outside_as(),
+        PeerKind::Internal | PeerKind::Confederation => config.local_as,
+    };
     // RFC 7705: an external neighbor knows us by `local-as`, and an internal
     // one may (§3.3, §4.2).
-    let external = n.remote_as != local_as;
+    let external = kind == PeerKind::External;
     let mut fsm = match n.local_as {
         Some(l) if external => Config::new(l.asn, router_id, n.remote_as),
         _ => Config::new(local_as, router_id, n.remote_as),
     };
     fsm.alias = n.local_as.filter(|_| !external).map(|l| l.asn);
+    if config.confederation.is_some() && !external {
+        fsm.confederation = Confederation::Member;
+    }
     fsm.hold_time = n.hold_time;
     fsm.keepalive_time = n.keepalive_time;
     fsm.connect_retry_time = n.connect_retry_time;
@@ -98,7 +116,7 @@ pub(crate) fn peer_config(
     fsm.long_lived.clone_from(&n.long_lived);
     // RFC 4271 §10: jitter from something that differs per process.
     fsm.jitter_seed = jitter_seed(&n.addr);
-    let ttls = ttls(local_as, n);
+    let ttls = ttls(kind, n);
     PeerConfig {
         addr: n.addr,
         port: n.port,
@@ -153,12 +171,13 @@ struct Ttls {
 }
 
 /// The TTLs for `n`. As FRR and BIRD do: an external neighbor is taken to
-/// be directly connected, TTL 1, unless `multihop` says otherwise; an
+/// be directly connected, TTL 1, unless `multihop` says otherwise, and so is
+/// one in another Member-AS of our confederation; an
 /// internal one keeps the system's TTL (`None`) unless `multihop` sets one
 /// (`docs/config.md`, "Neighbors"). With `ttl-security HOPS`, RFC 5082 §3:
 /// 255 is sent, and a packet from HOPS away arrives with at least 256 -
 /// HOPS, as each router on the way takes one off.
-fn ttls(local_as: Asn, n: &Neighbor) -> Ttls {
+fn ttls(kind: PeerKind, n: &Neighbor) -> Ttls {
     if let Some(hops) = n.ttl_security {
         return Ttls {
             sent: Some(NonZeroU8::MAX),
@@ -166,7 +185,7 @@ fn ttls(local_as: Asn, n: &Neighbor) -> Ttls {
             single_hop: false,
         };
     }
-    let external = n.remote_as != local_as;
+    let external = kind != PeerKind::Internal;
     let (sent, single_hop) = match n.multihop {
         Some(ttl) => (Some(ttl), false),
         None if external => (Some(NonZeroU8::MIN), true),
@@ -301,7 +320,7 @@ fn aggregation(config: &bgpfc_config::Config, a: &ast::Aggregate) -> Aggregation
     Aggregation {
         contributors: list.map(|l| l.entries.iter().map(range).collect()),
         // Ours is the default.
-        origin_as: a.origin_as.filter(|asn| *asn != config.local_as),
+        origin_as: a.origin_as.filter(|asn| *asn != config.outside_as()),
         summary_only: a.summary_only,
         communities: a.communities.clone(),
         large_communities: a.large_communities.clone(),
@@ -364,7 +383,7 @@ pub(crate) fn multipath(config: &bgpfc_config::Config) -> bgpfc_rib::Multipath {
 /// `mode disabled`. `Rib` itself starts with `off` and `accept`, and acts
 /// on nothing until told.
 pub(crate) fn rib(config: &bgpfc_config::Config, policies: Box<dyn Policies>) -> Rib {
-    let mut rib = Rib::with_policies(config.local_as, policies);
+    let mut rib = Rib::with_policies(ases(config), policies);
     rib.set_page(TABLE_PAGE);
     rib.set_jitter_seed(jitter_seed(&"rib"));
     // RFC 4456 §8: the ORIGINATOR_ID our own routes come back with.
@@ -411,6 +430,8 @@ pub(crate) fn jitter_seed(salt: &impl std::hash::Hash) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use bgpfc_wire::types::Asn;
+
     use super::*;
     use bgpfc_wire::types::AddressFamily;
     use std::net::IpAddr;
@@ -952,6 +973,45 @@ mod tests {
         assert_eq!(p.fsm.local_as, Asn(65_000));
         assert_eq!(p.fsm.alias, Some(Asn(64_510)));
         assert_eq!(p.settings.options.local_as, None);
+    }
+
+    /// RFC 5065 §4: the Member-AS Number inside, the Confederation Identifier
+    /// outside.
+    #[test]
+    fn a_confederation_reaches_the_open_and_the_rib() {
+        let cfg = bgpfc_config::parse_str(
+            "t",
+            "router-id 192.0.2.1; local-as 65001;
+             confederation { identifier 64500; members 65002 65003; }
+             policy A { term t { action accept; } }
+             template T { import A; export A; }
+             neighbor 192.0.2.2 { template T; remote-as 65001; }
+             neighbor 192.0.2.3 { template T; remote-as 65002; }
+             neighbor 192.0.2.4 { template T; remote-as 65004; }",
+        )
+        .unwrap();
+        let (member, outside) = (Asn(65_001), Asn(64_500));
+        assert_eq!(ases(&cfg), Ases { member, outside });
+        for (i, local_as, confederation, ttl, aigp) in [
+            (0, member, Confederation::Member, None, true),
+            (1, member, Confederation::Member, Some(NonZeroU8::MIN), true),
+            (
+                2,
+                outside,
+                Confederation::Outside,
+                Some(NonZeroU8::MIN),
+                false,
+            ),
+        ] {
+            let p = peer_config(&cfg, &cfg.neighbors[i], None);
+            assert_eq!(
+                (p.fsm.local_as, p.fsm.confederation),
+                (local_as, confederation)
+            );
+            assert_eq!(p.ttl, ttl);
+            assert_eq!(p.settings.options.aigp, aigp);
+            assert_eq!(p.settings.options.on_link_next_hops, i == 2);
+        }
     }
 
     #[test]

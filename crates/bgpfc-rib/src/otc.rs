@@ -14,7 +14,7 @@ use bgpfc_wire::types::Asn;
 
 use crate::attr_set::AttrSet;
 use crate::attrs::PathAttrs;
-use crate::peer::PeerInfo;
+use crate::peer::{Ases, PeerInfo};
 
 /// What RFC 9234 §5 makes of a route received on a session with a Role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,8 +110,8 @@ pub fn marks_egress(to: &PeerInfo) -> bool {
 /// it has ("Once the OTC Attribute has been set, it MUST be preserved
 /// unchanged"), else ours if the egress procedure adds it.
 #[must_use]
-pub fn egress(local_as: Asn, otc: Option<Asn>, to: &PeerInfo) -> Option<Asn> {
-    otc.or_else(|| marks_egress(to).then(|| to.known_as(local_as)))
+pub fn egress(us: Ases, otc: Option<Asn>, to: &PeerInfo) -> Option<Asn> {
+    otc.or_else(|| marks_egress(to).then(|| to.known_as(us)))
 }
 
 #[cfg(test)]
@@ -214,15 +214,23 @@ mod tests {
             // Peer, RS), one without it gets ours; one with it, its own.
             let marked = matches!(role, Role::Provider | Role::Peer | Role::RouteServer);
             assert_eq!(marks_egress(&to), marked, "{role}");
-            assert_eq!(egress(local, None, &to), marked.then_some(local), "{role}");
-            assert_eq!(egress(local, Some(Asn(7)), &to), Some(Asn(7)), "{role}");
+            assert_eq!(
+                egress(local.into(), None, &to),
+                marked.then_some(local),
+                "{role}"
+            );
+            assert_eq!(
+                egress(local.into(), Some(Asn(7)), &to),
+                Some(Asn(7)),
+                "{role}"
+            );
         }
         // An unassigned Role, or none: untouched.
         for role in [Some(Role::Unknown(9)), None] {
             let to = with_role(role);
             assert!(!blocks_egress(&a(Some(Asn(7))).pack(), &to));
-            assert_eq!(egress(local, None, &to), None);
-            assert_eq!(egress(local, Some(Asn(7)), &to), Some(Asn(7)));
+            assert_eq!(egress(local.into(), None, &to), None);
+            assert_eq!(egress(local.into(), Some(Asn(7)), &to), Some(Asn(7)));
         }
     }
 }

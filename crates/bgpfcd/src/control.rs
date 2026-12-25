@@ -2664,6 +2664,21 @@ fn peer_text(peer: std::net::IpAddr) -> String {
     LocalSource::of(peer).map_or_else(|| peer.to_string(), |s| s.as_str().to_owned())
 }
 
+/// The Member-ASes of our confederation that the route came through (RFC 5065
+/// §3), the last one first.
+fn member_asns(a: &bgpfc_rib::AttrSet) -> Vec<Asn> {
+    let path = a.as_path();
+    (path.segments().filter(|s| s.kind.is_confed()))
+        .flat_map(bgpfc_wire::Segment::asns)
+        .collect()
+}
+
+/// The same as `(65001 65002)`, as other daemons write them.
+fn member_path(a: &bgpfc_rib::AttrSet) -> Option<String> {
+    let asns: Vec<String> = member_asns(a).iter().map(|asn| asn.0.to_string()).collect();
+    (!asns.is_empty()).then(|| format!("({})", asns.join(" ")))
+}
+
 /// One route of `show routes`: `*` marks the best, `!` a held route. A
 /// Path Identifier the neighbor sent (RFC 7911 §3) follows the peer, then
 /// the AS of the Only to Customer attribute (RFC 9234 §5), then what route
@@ -2676,7 +2691,10 @@ fn peer_text(peer: std::net::IpAddr) -> String {
 /// it outgrows its column then.
 fn route_line(r: &RouteReport) -> String {
     let a = &r.attrs;
-    let path: Vec<String> = a.as_path().asns().map(|x| x.0.to_string()).collect();
+    let path: Vec<String> = member_path(a)
+        .into_iter()
+        .chain(a.as_path().outside_asns().map(|x| x.0.to_string()))
+        .collect();
     let rov = match r.rov_set {
         Some(set) => format!("{}>{}", r.rov, set),
         None => r.rov.as_str().to_owned(),
@@ -2774,10 +2792,19 @@ fn route_json(j: &mut Json, r: &RouteReport) {
         .field_bool("stale", r.stale)
         .key("as_path")
         .begin_array();
-    for asn in a.as_path().asns() {
+    for asn in a.as_path().outside_asns() {
         j.number(asn.0);
     }
-    j.end_array().key("communities").begin_array();
+    j.end_array();
+    // Only where there is one: most networks have no confederation.
+    if a.as_path().contains_confed() {
+        j.key("member_path").begin_array();
+        for asn in member_asns(a) {
+            j.number(asn.0);
+        }
+        j.end_array();
+    }
+    j.key("communities").begin_array();
     for c in a.communities() {
         j.display(c);
     }

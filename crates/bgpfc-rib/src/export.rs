@@ -32,14 +32,14 @@ use bgpfc_wire::header::{HEADER_LEN, MessageType, frame};
 use bgpfc_wire::mp::{MpUnreach, NextHop};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
-use bgpfc_wire::types::{AddressFamily, Asn, PathId};
+use bgpfc_wire::types::{AddressFamily, PathId};
 use bgpfc_wire::update::{AddPathFamilies, EncodeContext, PathIds, PeerKind, UpdateMessage};
 
 use crate::attr_set::AttrSet;
 use crate::attrs::{Forward, Marks, PathAttrs, add_paths};
 use crate::decision::DEFAULT_LOCAL_PREF;
 use crate::otc;
-use crate::peer::PeerInfo;
+use crate::peer::{Ases, PeerInfo};
 use crate::reflection;
 
 /// Where a Loc-RIB route came from, for the export rules.
@@ -87,10 +87,10 @@ pub fn eligible(family: AddressFamily, source: Source, to: &PeerInfo) -> bool {
 }
 
 /// The attributes to advertise to `to`, or `None` when the route is not
-/// advertised to that peer at all. `local_as` is our AS.
+/// advertised to that peer at all. `us` is our AS.
 #[must_use]
 pub fn export(
-    local_as: Asn,
+    us: impl Into<Ases>,
     family: AddressFamily,
     source: Source,
     attrs: &AttrSet,
@@ -99,7 +99,7 @@ pub fn export(
     if !eligible(family, source, to) || !permitted(family, attrs, to) {
         return None;
     }
-    Some(rewrite(local_as, family, attrs, to))
+    Some(rewrite(us, family, attrs, to))
 }
 
 /// The End-of-RIB marker for `family` as sent to `to`, framed (RFC 4724
@@ -123,7 +123,7 @@ pub fn end_of_rib(family: AddressFamily, to: &PeerInfo) -> Result<Vec<u8>, Encod
 
 /// Whether attributes allow a route of `family` to `to` at all: RFC 1997
 /// `NO_ADVERTISE` goes nowhere; `NO_EXPORT` and `NO_EXPORT_SUBCONFED` stay
-/// inside the AS (no confederations here). RFC 8950 §4: an IPv6 next hop
+/// inside the AS or, of a confederation, the Member-AS. RFC 8950 §4: an IPv6 next hop
 /// for IPv4 NLRI goes only to a peer that advertised the capability for
 /// the family, and §5: a next hop passed on unchanged keeps its encoding,
 /// so a peer that cannot take it does not get the route at all. RFC 9234
@@ -135,10 +135,17 @@ pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool 
     if attrs.has_community(Community::NO_ADVERTISE) || otc::blocks_egress(attrs, to) {
         return false;
     }
-    if to.kind == PeerKind::External
-        && (attrs.has_community(Community::NO_EXPORT)
-            || attrs.has_community(Community::NO_EXPORT_SUBCONFED))
-    {
+    // RFC 1997: NO_EXPORT stays inside the "BGP confederation boundary",
+    // NO_EXPORT_SUBCONFED inside the Member-AS.
+    let stays = match to.kind {
+        PeerKind::Internal => false,
+        PeerKind::Confederation => attrs.has_community(Community::NO_EXPORT_SUBCONFED),
+        PeerKind::External => {
+            attrs.has_community(Community::NO_EXPORT)
+                || attrs.has_community(Community::NO_EXPORT_SUBCONFED)
+        }
+    };
+    if stays {
         return false;
     }
     // One whose traffic we drop has no next hop but us.
@@ -193,9 +200,15 @@ fn own_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextHop> {
 }
 
 /// What `attrs` become on the session to `to` (RFC 4271 §5.1): the
-/// attributes an UPDATE to that peer carries. `local_as` is our AS.
+/// attributes an UPDATE to that peer carries. `us` is our AS.
 #[must_use]
-pub fn rewrite(local_as: Asn, family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> PathAttrs {
+pub fn rewrite(
+    us: impl Into<Ases>,
+    family: AddressFamily,
+    attrs: &AttrSet,
+    to: &PeerInfo,
+) -> PathAttrs {
+    let us = us.into();
     let mut out = attrs.unpack();
     // The marks have done their work once `sent_med` and `sent_next_hop` have
     // read them: they are no part of what is sent.
@@ -209,10 +222,16 @@ pub fn rewrite(local_as: Asn, family: AddressFamily, attrs: &AttrSet, to: &PeerI
             // "first append the globally configured ASN to the AS_PATH
             // immediately followed by the "Local AS" value"; with "Replace
             // Old AS" it "MUST append only the configured "Local AS"".
+            // RFC 5065 §4.1 c): confederation segments "MUST be removed".
+            let path = if out.as_path.contains_confed() {
+                out.as_path.without_confed()
+            } else {
+                out.as_path
+            };
             out.as_path = match to.options.local_as {
-                None => out.as_path.prepend(local_as),
-                Some(l) if l.replace => out.as_path.prepend(l.asn),
-                Some(l) => out.as_path.prepend(local_as).prepend(l.asn),
+                None => path.prepend(us.outside),
+                Some(l) if l.replace => path.prepend(l.asn),
+                Some(l) => path.prepend(us.outside).prepend(l.asn),
             };
             // RFC 4271 §5.1.4: a MED received from a neighboring AS is not
             // propagated to other neighboring ASes. One export policy set
@@ -232,7 +251,12 @@ pub fn rewrite(local_as: Asn, family: AddressFamily, attrs: &AttrSet, to: &PeerI
                     .collect();
             }
         }
-        PeerKind::Internal => {
+        PeerKind::Internal | PeerKind::Confederation => {
+            // RFC 5065 §4.1 b): to another Member-AS with ours in front. The
+            // rest stays as within one (§5.2).
+            if to.kind == PeerKind::Confederation {
+                out.as_path = out.as_path.prepend_member(us.member);
+            }
             // RFC 4271 §5.1.2 b), §5.1.3, §5.1.4: AS_PATH, NEXT_HOP and MED
             // are passed on unchanged. §5.1.5: LOCAL_PREF is included,
             // computed as the degree of preference.
@@ -241,7 +265,7 @@ pub fn rewrite(local_as: Asn, family: AddressFamily, attrs: &AttrSet, to: &PeerI
     }
     // RFC 9234 §5: the egress procedure adds the attribute, with our AS, to
     // a route sent to a customer, a peer or an RS-Client that has none.
-    out.otc = otc::egress(local_as, attrs.otc(), to);
+    out.otc = otc::egress(us, attrs.otc(), to);
     // RFC 7311 §3.3: "The AIGP attribute MUST NOT be sent on any BGP session
     // for which AIGP_SESSION is disabled."
     if !to.options.aigp {
@@ -311,10 +335,10 @@ fn sent_next_hop(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> NextH
 /// without making either: what the session overwrites or drops is not
 /// compared. When true the rewrites are equal, so the peer needs no new
 /// UPDATE; it may be false for some equal rewrites, which only costs a
-/// redundant one. `local_as` is our AS.
+/// redundant one. `us` is our AS.
 #[must_use]
 pub fn same_rewrite(
-    local_as: Asn,
+    us: Ases,
     family: AddressFamily,
     a: &AttrSet,
     b: &AttrSet,
@@ -328,7 +352,7 @@ pub fn same_rewrite(
         && a.large_communities().eq(b.large_communities())
         && a.unknown() == b.unknown()
         && (!to.options.aigp || a.aigp() == b.aigp())
-        && otc::egress(local_as, a.otc(), to) == otc::egress(local_as, b.otc(), to)
+        && otc::egress(us, a.otc(), to) == otc::egress(us, b.otc(), to)
         && sent_next_hop(family, a, to) == sent_next_hop(family, b, to);
     kept && match to.kind {
         PeerKind::External => {
@@ -338,7 +362,7 @@ pub fn same_rewrite(
                     .filter(transitive)
                     .eq(b.ext_communities().filter(transitive))
         }
-        PeerKind::Internal => {
+        PeerKind::Internal | PeerKind::Confederation => {
             a.med() == b.med()
                 && (to.reflector.is_none() || a.reflection() == b.reflection())
                 && a.ext_communities().eq(b.ext_communities())
@@ -480,13 +504,13 @@ impl Batch {
     /// Encode as framed UPDATE messages no longer than the peer allows.
     /// The announced sets are as the export policy left them; each is
     /// given the session rewrite (RFC 4271 §5.1, [`rewrite`]) here, once
-    /// for all its prefixes. `local_as` is our AS.
+    /// for all its prefixes. `us` is our AS.
     ///
     /// # Errors
     /// [`EncodeError`] if an attribute set cannot be encoded at all.
     pub fn encode(
         &self,
-        local_as: Asn,
+        us: Ases,
         family: AddressFamily,
         to: &PeerInfo,
     ) -> Result<Vec<Vec<u8>>, EncodeError> {
@@ -507,7 +531,7 @@ impl Batch {
             family,
             ctx,
             (max, max),
-            |attrs| rewrite(local_as, family, attrs, to),
+            |attrs| rewrite(us, family, attrs, to),
             PathAttrs::to_update,
         )
     }

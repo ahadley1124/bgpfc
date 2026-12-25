@@ -335,7 +335,7 @@ fn run(
         Arc::clone(&table),
         fib_tx.clone(),
         Arc::clone(&restart),
-        bmp::Feed::new(config.local_as, config.router_id),
+        bmp::Feed::new(wiring::ases(&config), config.router_id),
     );
     before_peers(&config, &rib_tx, &coord_tx);
     bmp.configure(&config.bmp_stations);

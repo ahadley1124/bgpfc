@@ -447,7 +447,7 @@ impl Rib {
             let attrs = cx.interner.intern(attrs);
             // RFC 8481 §4: validated like any route, with our AS as the
             // origin (RFC 6811 §2, an empty `AS_PATH`).
-            let origin = RouteOrigin::from_as_path(&attrs.as_path(), cx.local_as);
+            let origin = RouteOrigin::from_as_path(&attrs.as_path(), cx.us.outside);
             if cx.validation.rov(prefix, origin) == RovState::Invalid {
                 scratch
                     .ignored
@@ -492,7 +492,7 @@ impl Rib {
         PeerInfo {
             addr: source.addr(),
             local_addr: source.addr(),
-            remote_as: self.s.cx.local_as,
+            remote_as: self.s.cx.us.member,
             // The lowest identifier there is (RFC 6286 §2.1), where nobody
             // told ours.
             router_id: (self.s.cx.router_id)

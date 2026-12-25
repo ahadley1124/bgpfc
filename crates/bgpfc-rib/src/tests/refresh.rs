@@ -99,6 +99,7 @@ enum Sent {
 fn sent(out: &[Output], to: &PeerInfo) -> Vec<Sent> {
     // The UPDATEs of a peer sent several paths carry Path Identifiers.
     let ctx = DecodeContext {
+        confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: to.four_octet_as,
         peer: to.kind,

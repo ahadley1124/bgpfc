@@ -162,6 +162,12 @@ impl From<Enforcement> for Ranking {
     }
 }
 
+/// The neighboring AS of the routes that begin in our own, whichever
+/// Member-AS of a confederation they come from. RFC 5065 §5.3: "If the
+/// `AS_PATH` is internal to the local confederation ..., consider the neighbor
+/// AS to be the local AS." No AS has the number (RFC 7607).
+const THE_LOCAL_AS: Asn = Asn(0);
+
 /// The `LOCAL_PREF` assumed for routes without one (external routes the
 /// import policy did not set it on). RFC 4271 §9.1.1 leaves the degree of
 /// preference of external routes to local policy; 100 is what BIRD and
@@ -198,12 +204,16 @@ impl Candidate<'_> {
     /// import put there is none (RFC 7705 §3.3).
     #[must_use]
     pub fn neighbor_as(&self) -> Asn {
+        let own = || match self.from.kind {
+            PeerKind::External => self.from.remote_as,
+            PeerKind::Internal | PeerKind::Confederation => THE_LOCAL_AS,
+        };
         let first = self.attrs.first_as();
         if first.is_some() && first == self.from.prepended {
             let path = self.attrs.as_path();
-            return (path.asns().find(|asn| Some(*asn) != first)).unwrap_or(self.from.remote_as);
+            return (path.outside_asns().find(|asn| Some(*asn) != first)).unwrap_or_else(own);
         }
-        first.unwrap_or(self.from.remote_as)
+        first.unwrap_or_else(own)
     }
 }
 

@@ -40,7 +40,7 @@ use bgpfc_wire::notification::NotificationMessage;
 use bgpfc_wire::open::OpenMessage;
 use bgpfc_wire::role::{LocalRole, Role};
 use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RestartTime, RouterId};
-pub use bgpfc_wire::update::PeerKind;
+pub use bgpfc_wire::update::{Confederation, PeerKind};
 
 pub use machine::{Fsm, SEND_HOLD_TIMER_EXPIRED};
 pub use timers::Timer;
@@ -548,6 +548,11 @@ pub struct Config {
     /// `CollisionDetectEstablishedState`: honour an `OpenCollisionDump` while
     /// Established.
     pub collision_detect_established: bool,
+    /// Whether the peer is in the confederation that we are in, `remote_as` its
+    /// Member-AS (RFC 5065 §1.2). `local_as` is ours then: "A member of a
+    /// BGP confederation MUST use its Member-AS Number in all transactions with
+    /// peers that are members of the same confederation" (§4).
+    pub confederation: Confederation,
 }
 
 impl Config {
@@ -591,6 +596,7 @@ impl Config {
             passive: false,
             send_notification_without_open: false,
             collision_detect_established: false,
+            confederation: bgpfc_wire::update::Confederation::Outside,
         }
     }
 }

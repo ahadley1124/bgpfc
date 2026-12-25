@@ -19,7 +19,7 @@ use bgpfc_wire::notification::NotificationMessage;
 use bgpfc_wire::open::OpenMessage;
 use bgpfc_wire::role::{LocalRole, Role};
 use bgpfc_wire::types::{AddressFamily, Asn, HoldTime};
-use bgpfc_wire::update::PeerKind;
+use bgpfc_wire::update::{Confederation, PeerKind};
 
 use crate::timers::{Jitter, Timer};
 use crate::{
@@ -908,7 +908,11 @@ impl Fsm {
     /// OPEN passed the Bad Peer AS check, so this is the same before and
     /// after it.
     fn ebgp_role(&self) -> Option<LocalRole> {
-        self.config.role.filter(|_| !self.config.is_internal())
+        // RFC 9234 §5: within a confederation the procedures are "NOT
+        // RECOMMENDED".
+        self.config.role.filter(|_| {
+            !self.config.is_internal() && self.config.confederation == Confederation::Outside
+        })
     }
 
     /// RFC 9234 §4.2: the Role the session runs with, or the Role Mismatch
@@ -1062,6 +1066,8 @@ impl Fsm {
             // RFC 4271 §8.2.2: same AS means an internal connection.
             peer: if self.config.is_internal() {
                 PeerKind::Internal
+            } else if self.config.confederation == Confederation::Member {
+                PeerKind::Confederation
             } else {
                 PeerKind::External
             },

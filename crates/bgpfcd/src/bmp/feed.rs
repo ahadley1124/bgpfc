@@ -37,7 +37,7 @@ const FAMILIES: [AddressFamily; 2] = [AddressFamily::IPV4_UNICAST, AddressFamily
 pub(crate) struct Feed {
     /// This router's Loc-RIB as a peer (RFC 9069 §5.1).
     me: Peer,
-    local_as: Asn,
+    us: bgpfc_rib::Ases,
     /// The Peer Up of it.
     me_up: Arc<[u8]>,
     /// The sessions that are up, whether or not a station is there to hear
@@ -174,15 +174,16 @@ impl Subscriber {
 }
 
 impl Feed {
-    pub(crate) fn new(local_as: Asn, router_id: RouterId) -> Feed {
+    pub(crate) fn new(us: impl Into<bgpfc_rib::Ases>, router_id: RouterId) -> Feed {
+        let us = us.into();
         let me = Peer::LocRib {
-            asn: local_as,
+            asn: us.member,
             router_id: router_id.to_u32().into(),
         };
-        let open = open_of(local_as, router_id);
+        let open = open_of(us.member, router_id);
         Feed {
             me,
-            local_as,
+            us,
             me_up: whole(|o| bgpfc_bmp::loc_rib_up(o, &me, Some(SystemTime::now()), &open)),
             sessions: BTreeMap::new(),
             subscribers: Vec::new(),
@@ -601,7 +602,7 @@ impl Feed {
                     announce(&mut batch, attrs, *prefix, *id);
                 }
                 // What it was sent, so with what the session rewrites.
-                let sent = batch.encode(self.local_as, family, info);
+                let sent = batch.encode(self.us, family, info);
                 for m in sent.unwrap_or_else(|e| failed(&e)) {
                     put((Some(*addr), View::AdjRibOut), !info.four_octet_as, &m);
                 }

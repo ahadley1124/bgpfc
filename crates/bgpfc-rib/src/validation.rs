@@ -590,7 +590,7 @@ impl Rib {
             let cx = &mut self.s.cx;
             let mut pass = Pass {
                 family,
-                local_as: cx.local_as,
+                local_as: cx.us.outside,
                 source: &*cx.validation,
                 peers: &mut self.s.peers,
                 policies: &*cx.policies,
@@ -670,7 +670,7 @@ impl Rib {
             let cx = &mut self.s.cx;
             let mut pass = Pass {
                 family,
-                local_as: cx.local_as,
+                local_as: cx.us.outside,
                 source: &*cx.validation,
                 peers: &mut self.s.peers,
                 policies: &*cx.policies,

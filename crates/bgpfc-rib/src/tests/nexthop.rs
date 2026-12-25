@@ -1951,6 +1951,7 @@ fn link_local_neighbors_are_told_apart_by_their_link() {
 /// addresses.
 fn decode_link_local(out: &[Output], to: &PeerInfo) -> Vec<NextHop> {
     let ctx = DecodeContext {
+        confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::LinkLocal,
         four_octet_as: true,
         peer: to.kind,

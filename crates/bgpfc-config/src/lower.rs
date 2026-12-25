@@ -46,10 +46,10 @@ use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, RouterId};
 
 use crate::ast::{
-    AddPathSend, Authentication, Bfd, CommunitySet, Config, Control, DEFAULT_REFRESH_STALE_TIME,
-    DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME, DynamicNeighbors,
-    EnhancedRefresh, Fib, FibMode, GracefulRestart, Http, Multipath, Neighbor, Policy, PrefixList,
-    Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar, SendHoldTime, label,
+    AddPathSend, Authentication, Bfd, CommunitySet, Confederation, Config, Control,
+    DEFAULT_REFRESH_STALE_TIME, DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME,
+    DynamicNeighbors, EnhancedRefresh, Fib, FibMode, GracefulRestart, Http, Multipath, Neighbor,
+    Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar, SendHoldTime, label,
 };
 use crate::ast::{IgpCost, LimitOn, LocalAs, MaximumPrefix};
 use crate::community::CommunityKind;
@@ -131,6 +131,7 @@ struct RoutingBuilder {
     maximum_paths: Once<Multipath>,
     multipath_relax: Once<bool>,
     igp_cost: Once<IgpCost>,
+    confederation: Once<Confederation>,
 }
 
 impl RoutingBuilder {
@@ -141,6 +142,7 @@ impl RoutingBuilder {
             maximum_paths: Once::new("maximum-paths"),
             multipath_relax: Once::new("multipath-relax"),
             igp_cost: Once::new("igp-cost"),
+            confederation: Once::new("confederation"),
         }
     }
 
@@ -159,6 +161,7 @@ impl RoutingBuilder {
                 self.maximum_paths.set(l, s.pos, v);
             }
             "igp-cost" => self.igp_cost.read(l, s, Lowerer::igp_cost),
+            "confederation" => self.confederation.read(l, s, Lowerer::confederation),
             _ => {
                 let v = l.yes_no(s);
                 self.multipath_relax.set(l, s.pos, v);
@@ -291,6 +294,34 @@ impl Lowerer {
     /// The AS of a speaker, ours or a neighbor's. RFC 6793 §9 reserves
     /// `AS_TRANS`: it stands for an AS that does not fit two octets, and is
     /// nobody's own.
+    /// `confederation { identifier ASN; members ASN...; }` (RFC 5065).
+    fn confederation(&mut self, s: &Statement) -> Option<Confederation> {
+        let mut identifier = Once::new("identifier");
+        let mut members = Vec::new();
+        for t in self.block(s, 0)? {
+            match t.keyword.as_str() {
+                "identifier" => {
+                    let v = self.arg(t).and_then(|a| self.speaker_asn(a));
+                    identifier.set(self, t.pos, v);
+                }
+                "members" if t.args.is_empty() || t.block.is_some() => {
+                    self.err(t.pos, "`members` takes one AS number or more");
+                }
+                "members" => members.extend(t.args.iter().filter_map(|a| self.speaker_asn(a))),
+                _ => self.unknown(t, "a `confederation`"),
+            }
+        }
+        if !identifier.seen {
+            self.err(s.pos, "`confederation` needs an `identifier`");
+        }
+        members.sort_unstable();
+        members.dedup();
+        Some(Confederation {
+            identifier: identifier.value?,
+            members,
+        })
+    }
+
     fn speaker_asn(&mut self, a: &Arg) -> Option<Asn> {
         let asn = self.asn(a)?;
         if asn == Asn::TRANS {
@@ -398,6 +429,7 @@ impl Lowerer {
                 | "client-to-client-reflection"
                 | "maximum-paths"
                 | "igp-cost"
+                | "confederation"
                 | "multipath-relax" => routing.statement(self, s),
                 "log" => log_level.read(self, s, Self::log),
                 "listen" => listen.extend(self.listen(s)),
@@ -439,6 +471,7 @@ impl Lowerer {
         Some(Config {
             router_id: router_id.value?,
             local_as: local_as.value?,
+            confederation: routing.confederation.value.take(),
             cluster_id: routing.cluster_id.value,
             client_to_client: routing.client_to_client.value.unwrap_or(true),
             multipath: routing.multipath(),

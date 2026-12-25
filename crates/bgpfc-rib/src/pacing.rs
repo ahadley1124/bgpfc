@@ -78,7 +78,7 @@ pub const IBGP_DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 pub const fn default_interval(kind: PeerKind) -> Duration {
     match kind {
         PeerKind::External => EBGP_DEFAULT_INTERVAL,
-        PeerKind::Internal => IBGP_DEFAULT_INTERVAL,
+        PeerKind::Internal | PeerKind::Confederation => IBGP_DEFAULT_INTERVAL,
     }
 }
 
