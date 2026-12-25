@@ -2,7 +2,7 @@
 //! ([`Hops`], multipath).
 
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 /// What a route goes through: the immediate next hop, and the interface
@@ -27,9 +27,29 @@ pub struct Hop {
     pub onlink: bool,
 }
 
+impl Hop {
+    /// Nowhere: what goes to the destination is dropped (`RTN_BLACKHOLE`). The
+    /// unspecified address is no host's, so it is the gateway of no other
+    /// hop (RFC 1122 §3.2.1.3).
+    pub const DISCARD: Hop = Hop {
+        gateway: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        oif: None,
+        onlink: false,
+    };
+
+    /// Whether it is [`Hop::DISCARD`].
+    #[must_use]
+    pub fn is_discard(&self) -> bool {
+        *self == Hop::DISCARD
+    }
+}
+
 impl fmt::Display for Hop {
-    /// `GATEWAY`, or `GATEWAY dev OIF`, then ` onlink` if so.
+    /// `blackhole`, `GATEWAY`, or `GATEWAY dev OIF`, then ` onlink` if so.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_discard() {
+            return f.write_str("blackhole");
+        }
         match self.oif {
             Some(oif) => write!(f, "{} dev {oif}", self.gateway)?,
             None => write!(f, "{}", self.gateway)?,

@@ -30,6 +30,8 @@ pub const RT_TABLE_MAIN: u32 = 254;
 const RT_TABLE_UNSPEC: u8 = 0;
 /// `RTN_UNICAST`.
 pub(crate) const RTN_UNICAST: u8 = 1;
+/// `RTN_BLACKHOLE`: the kernel drops what the route matches.
+pub(crate) const RTN_BLACKHOLE: u8 = 6;
 /// `RT_SCOPE_UNIVERSE`.
 const RT_SCOPE_UNIVERSE: u8 = 0;
 /// `RT_SCOPE_NOWHERE`: what `ip route del` sends.
@@ -77,7 +79,8 @@ pub(crate) const RTMSG_LEN: usize = 12;
 /// goes in only where none has it ([`RouteMsg::encode_add_with`]).
 pub const METRIC: u32 = 20;
 
-/// A unicast route as this daemon installs or reads it.
+/// A route as this daemon installs or reads it: a unicast one, or one that
+/// drops what it matches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteMsg {
     /// The destination.
@@ -106,13 +109,16 @@ impl RouteMsg {
     /// A unicast route to `dst` through `hops`, with our metric: of one
     /// hop its gateway, its interface as `RTA_OIF` when it has one, and
     /// `RTNH_F_ONLINK` when the gateway is on its link though no route
-    /// covers it; several as `RTA_MULTIPATH`.
+    /// covers it; several as `RTA_MULTIPATH`. Through [`Hop::DISCARD`] it is
+    /// a blackhole route, which goes nowhere and names nothing.
     #[must_use]
-    pub fn unicast(dst: Prefix, hops: &Hops, table: u32, protocol: u8) -> RouteMsg {
+    pub fn through(dst: Prefix, hops: &Hops, table: u32, protocol: u8) -> RouteMsg {
         let one = match hops {
             Hops::One(hop) => Some(*hop),
             Hops::Several(_) => None,
         };
+        let discard = one.is_some_and(|h| h.is_discard());
+        let one = one.filter(|_| !discard);
         RouteMsg {
             dst,
             table,
@@ -120,13 +126,13 @@ impl RouteMsg {
             gateway: one.map(|h| h.gateway),
             oif: one.and_then(|h| h.oif),
             priority: Some(METRIC),
-            kind: RTN_UNICAST,
+            kind: if discard { RTN_BLACKHOLE } else { RTN_UNICAST },
             flags: if one.is_some_and(|h| h.onlink) {
                 u32::from(RTNH_F_ONLINK)
             } else {
                 0
             },
-            multipath: one.is_none().then(|| hops.clone()),
+            multipath: matches!(hops, Hops::Several(_)).then(|| hops.clone()),
         }
     }
 
@@ -134,6 +140,10 @@ impl RouteMsg {
     /// is none of ours.
     #[must_use]
     pub fn hops(&self) -> Option<Hops> {
+        if self.kind == RTN_BLACKHOLE {
+            // Of an IPv6 one the kernel names the interface `lo`.
+            return Some(Hops::One(Hop::DISCARD));
+        }
         if let Some(hops) = &self.multipath {
             return Some(hops.clone());
         }
@@ -174,7 +184,7 @@ impl RouteMsg {
             scope,
             kind,
         ];
-        // rtm_flags: what `unicast` set, RTNH_F_ONLINK or nothing.
+        // rtm_flags: what `through` set, RTNH_F_ONLINK or nothing.
         p.extend_from_slice(&self.flags.to_ne_bytes());
         netlink::push_attr(&mut p, RTA_DST, &addr_bytes(self.dst.addr()));
         if let Some(gw) = self.gateway {
@@ -222,7 +232,7 @@ impl RouteMsg {
                 | netlink::NLM_F_CREATE
                 | netlink::NLM_F_EXCL,
             seq,
-            &self.payload(RT_SCOPE_UNIVERSE, RTN_UNICAST),
+            &self.payload(RT_SCOPE_UNIVERSE, self.kind),
         )
     }
 
@@ -238,7 +248,7 @@ impl RouteMsg {
                 | netlink::NLM_F_CREATE
                 | netlink::NLM_F_REPLACE,
             seq,
-            &self.payload(RT_SCOPE_UNIVERSE, RTN_UNICAST),
+            &self.payload(RT_SCOPE_UNIVERSE, self.kind),
         )
     }
 
@@ -277,7 +287,8 @@ impl RouteMsg {
     }
 
     /// Decode an `RTM_NEWROUTE` payload from a dump. `None` for a route
-    /// this daemon could never have installed (not unicast, cloned, or a
+    /// this daemon could never have installed (neither unicast nor a
+    /// blackhole, cloned, or a
     /// family or address it cannot represent).
     ///
     /// # Errors
@@ -320,7 +331,7 @@ impl RouteMsg {
                 _ => {}
             }
         }
-        if kind != RTN_UNICAST || flags & RTM_F_CLONED != 0 {
+        if !matches!(kind, RTN_UNICAST | RTN_BLACKHOLE) || flags & RTM_F_CLONED != 0 {
             return Ok(None);
         }
         let dst = match dst {
@@ -556,7 +567,7 @@ mod tests {
 
     #[test]
     fn requests_match_iproute2_captures() {
-        let r = RouteMsg::unicast(
+        let r = RouteMsg::through(
             p("192.0.2.0/24"),
             &h("127.0.0.1"),
             RT_TABLE_MAIN,
@@ -570,12 +581,12 @@ mod tests {
             normalise(r.encode_delete(5)),
             framed(RTM_DELROUTE, &DEL4_PAYLOAD)
         );
-        let r6 = RouteMsg::unicast(p("2001:db8:1::/48"), &h("::1"), RT_TABLE_MAIN, RTPROT_BGP);
+        let r6 = RouteMsg::through(p("2001:db8:1::/48"), &h("::1"), RT_TABLE_MAIN, RTPROT_BGP);
         assert_eq!(
             normalise(r6.encode_set(1)),
             framed(RTM_NEWROUTE, &ADD6_PAYLOAD)
         );
-        let mut t = RouteMsg::unicast(p("203.0.113.0/24"), &h("127.0.0.1"), 300, RTPROT_BGP);
+        let mut t = RouteMsg::through(p("203.0.113.0/24"), &h("127.0.0.1"), 300, RTPROT_BGP);
         t.priority = None;
         assert_eq!(
             normalise(t.encode_set(1)),
@@ -655,7 +666,7 @@ mod tests {
     #[test]
     fn ipv4_route_with_ipv6_gateway_matches_iproute2() {
         // RFC 8950 §3 next hop in the FIB: RTA_VIA, never RTA_GATEWAY.
-        let r = RouteMsg::unicast(
+        let r = RouteMsg::through(
             p("198.51.100.0/24"),
             &h("2001:db8::1"),
             RT_TABLE_MAIN,
@@ -718,7 +729,7 @@ mod tests {
             ("0.0.0.0/0", "10.0.0.1", 300),
             ("::/0", "2001:db8::1", RT_TABLE_MAIN),
         ] {
-            let r = RouteMsg::unicast(p(prefix), &h(gw), table, RTPROT_BGP);
+            let r = RouteMsg::through(p(prefix), &h(gw), table, RTPROT_BGP);
             let m = r.encode_set(1);
             let back = RouteMsg::decode(&m[netlink::HEADER_LEN..])
                 .unwrap()
@@ -726,9 +737,9 @@ mod tests {
             assert_eq!(back, r, "{prefix}");
         }
         // Not unicast, cloned, unknown family: None.
-        let r = RouteMsg::unicast(p("192.0.2.0/24"), &h("10.0.0.1"), RT_TABLE_MAIN, RTPROT_BGP);
+        let r = RouteMsg::through(p("192.0.2.0/24"), &h("10.0.0.1"), RT_TABLE_MAIN, RTPROT_BGP);
         let mut m = r.encode_set(1);
-        m[netlink::HEADER_LEN + 7] = 6; // RTN_BLACKHOLE
+        m[netlink::HEADER_LEN + 7] = 7; // RTN_UNREACHABLE
         assert_eq!(RouteMsg::decode(&m[netlink::HEADER_LEN..]).unwrap(), None);
         let mut m = r.encode_set(1);
         m[netlink::HEADER_LEN + 8..netlink::HEADER_LEN + 12]
@@ -744,6 +755,33 @@ mod tests {
         assert_eq!(RouteMsg::decode(&m[netlink::HEADER_LEN..]).unwrap(), None);
     }
 
+    /// `strace -e trace=sendmsg ip route add blackhole 203.0.113.0/24 proto
+    /// 186 metric 20`, from `struct rtmsg` on: `rtm_type` 6 and no gateway.
+    #[test]
+    fn a_blackhole_route_is_what_iproute2_sends() {
+        let ip_route = [
+            0x02, 0x18, 0x00, 0x00, 0xfe, 0xba, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, // rtmsg
+            0x08, 0x00, 0x01, 0x00, 0xcb, 0x00, 0x71, 0x00, // RTA_DST
+            0x08, 0x00, 0x06, 0x00, 0x14, 0x00, 0x00, 0x00, // RTA_PRIORITY 20
+        ];
+        let discard = Hops::One(Hop::DISCARD);
+        let dst = p("203.0.113.0/24");
+        let r = RouteMsg::through(dst, &discard, RT_TABLE_MAIN, RTPROT_BGP);
+        for m in [r.encode_set(1), r.encode_add_with(1, true)] {
+            assert_eq!(m[netlink::HEADER_LEN..], ip_route);
+        }
+        let back = RouteMsg::decode(&ip_route).unwrap().unwrap();
+        assert_eq!((back.hops(), &back), (Some(discard.clone()), &r));
+        // An IPv6 one comes back on `lo`, which says nothing of where it
+        // goes.
+        let dst = p("2001:db8::/32");
+        let mut r = RouteMsg::through(dst, &discard, RT_TABLE_MAIN, RTPROT_BGP);
+        r.oif = Some(1);
+        let back = RouteMsg::decode(&r.encode_set(1)[netlink::HEADER_LEN..]);
+        assert_eq!(back.unwrap().unwrap().hops(), Some(discard));
+        assert_eq!(Hop::DISCARD.to_string(), "blackhole");
+    }
+
     /// A hop with an interface: `RTA_OIF` after the gateway, as `ip route
     /// add ... via GATEWAY dev DEV` sends it, in a set and in a delete,
     /// and back.
@@ -754,7 +792,7 @@ mod tests {
             oif: Some(3),
             onlink: false,
         };
-        let r = RouteMsg::unicast(p("192.0.2.0/24"), &hop.into(), RT_TABLE_MAIN, RTPROT_BGP);
+        let r = RouteMsg::through(p("192.0.2.0/24"), &hop.into(), RT_TABLE_MAIN, RTPROT_BGP);
         assert_eq!(r.oif, Some(3));
         for m in [r.encode_set(1), r.encode_delete(1)] {
             let attrs = netlink::parse_attrs(&m[netlink::HEADER_LEN + RTMSG_LEN..]).unwrap();
@@ -820,7 +858,7 @@ mod tests {
             weight,
         };
         let hops = Hops::new(vec![on("10.2.0.2", 2, 3), on("10.1.0.2", 3, 1)]).unwrap();
-        let r = RouteMsg::unicast(p("203.0.113.0/24"), &hops, RT_TABLE_MAIN, RTPROT_BGP);
+        let r = RouteMsg::through(p("203.0.113.0/24"), &hops, RT_TABLE_MAIN, RTPROT_BGP);
         let set = r.encode_set(1);
         assert_eq!(
             parts(&set[netlink::HEADER_LEN..]),
@@ -833,7 +871,7 @@ mod tests {
         let mut onlink = on("2001:db8::1", 4, 256);
         onlink.hop.onlink = true;
         let hops = Hops::new(vec![onlink, on("10.1.0.2", 3, 1)]).unwrap();
-        let r = RouteMsg::unicast(p("203.0.113.0/24"), &hops, RT_TABLE_MAIN, RTPROT_BGP);
+        let r = RouteMsg::through(p("203.0.113.0/24"), &hops, RT_TABLE_MAIN, RTPROT_BGP);
         let set = r.encode_set(1);
         let back = RouteMsg::decode(&set[netlink::HEADER_LEN..]).unwrap();
         assert_eq!(back.unwrap().hops(), Some(hops));
@@ -857,7 +895,7 @@ mod tests {
             oif: Some(3),
             onlink: true,
         };
-        let r = RouteMsg::unicast(p("203.0.113.0/24"), &hop.into(), RT_TABLE_MAIN, RTPROT_BGP);
+        let r = RouteMsg::through(p("203.0.113.0/24"), &hop.into(), RT_TABLE_MAIN, RTPROT_BGP);
         assert!(r.onlink());
         let set = r.encode_set(1);
         assert_eq!(
@@ -878,7 +916,7 @@ mod tests {
                 .onlink()
         );
         // Without it, nothing in rtm_flags.
-        let plain = RouteMsg::unicast(
+        let plain = RouteMsg::through(
             p("203.0.113.0/24"),
             &Hop {
                 onlink: false,

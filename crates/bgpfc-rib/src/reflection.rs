@@ -123,7 +123,7 @@ pub(crate) fn send(reflection: Option<Box<Reflection>>, to: &PeerInfo) -> Option
 /// path of all its clients, is the exception. `ORIGINATOR_ID` and
 /// `CLUSTER_LIST` are out of policy's reach altogether, as §10 has it.
 pub(crate) fn keep(own: &PathAttrs, policy: &mut PathAttrs) {
-    if !policy.policy_next_hop {
+    if !policy.marks.next_hop {
         policy.next_hop = own.next_hop;
     }
     policy.as_path.clone_from(&own.as_path);

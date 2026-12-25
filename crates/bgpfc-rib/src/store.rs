@@ -656,14 +656,13 @@ mod tests {
     fn route(peer: u32) -> Route {
         Route {
             attrs: Arc::new(PathAttrs {
+                marks: crate::Marks::default(),
                 origin: Origin::Igp,
                 as_path: AsPath::empty(),
                 next_hop: NextHop::Ipv4(Ipv4Addr::LOCALHOST),
                 med: None,
                 local_pref: None,
                 atomic_aggregate: false,
-                policy_med: false,
-                policy_next_hop: false,
                 aggregator: None,
                 communities: Box::default(),
                 ext_communities: Box::default(),

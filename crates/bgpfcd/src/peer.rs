@@ -2851,6 +2851,7 @@ mod tests {
         let enh = Capability::ExtendedNextHop(vec![NextHopEncoding::IPV4_UNICAST_VIA_IPV6]);
         let mp = Capability::Multiprotocol(v4);
         let attrs = bgpfc_rib::PathAttrs {
+            marks: bgpfc_rib::Marks::default(),
             origin: Origin::Igp,
             as_path: AsPath::sequence(&[Asn(65_001)]),
             next_hop: NextHop::Ipv6 {
@@ -2860,8 +2861,6 @@ mod tests {
             med: None,
             local_pref: None,
             atomic_aggregate: false,
-            policy_med: false,
-            policy_next_hop: false,
             aggregator: None,
             communities: Box::default(),
             ext_communities: Box::default(),

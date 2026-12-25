@@ -1092,6 +1092,9 @@ pub enum SetAction {
         /// next hop RFC 4456 §10 has it leave alone otherwise.
         all: bool,
     },
+    /// `set next-hop blackhole`: the traffic to the route is dropped here
+    /// (RFC 7999 §3.3). Only in import policies.
+    Blackhole,
     /// `set rpki valid|invalid|not-found`: the validation state the route
     /// is used with from then on in place of the one the lookup gave it
     /// (RFC 6811 §3). Never `disabled`, and only in import policies:

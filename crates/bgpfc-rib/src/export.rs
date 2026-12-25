@@ -34,7 +34,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId};
 use bgpfc_wire::update::{AddPathFamilies, EncodeContext, PathIds, PeerKind, UpdateMessage};
 
-use crate::attrs::{PathAttrs, add_paths};
+use crate::attrs::{Marks, PathAttrs, add_paths};
 use crate::decision::DEFAULT_LOCAL_PREF;
 use crate::otc;
 use crate::peer::PeerInfo;
@@ -139,27 +139,49 @@ pub fn permitted(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> boo
     {
         return false;
     }
+    // One whose traffic we drop has no next hop but us.
+    if attrs.marks.discard && own_next_hop(family, to).is_none() {
+        return false;
+    }
     // Our own address, when the rewrite puts it there, is one the peer
     // takes (see `rewrite`). RFC 4271 §5.1.3: a route "SHALL NOT be
     // advertised to a peer using an address of that peer as `NEXT_HOP`": the
     // RFC says so of the routes a speaker originates, and it is no use to
     // the peer in any other.
-    !keeps_next_hop(family, to)
+    !keeps_next_hop(family, attrs, to)
         || (to.takes_next_hop(family, &attrs.next_hop)
             && attrs.next_hop_addr().to_canonical() != to.addr.to_canonical())
 }
 
 /// Whether the session rewrite leaves the `NEXT_HOP` as received: an
 /// external session overwrites it with our address when that is of the
-/// NLRI's family, or an IPv6 one for IPv4 NLRI under RFC 8950.
-fn keeps_next_hop(family: AddressFamily, to: &PeerInfo) -> bool {
-    !(to.kind == PeerKind::External
-        && match (family, to.local_addr) {
-            (AddressFamily::IPV4_UNICAST, IpAddr::V4(_))
-            | (AddressFamily::IPV6_UNICAST, IpAddr::V6(_)) => true,
-            (AddressFamily::IPV4_UNICAST, IpAddr::V6(_)) => to.extended_next_hop.contains(&family),
-            _ => false,
-        })
+/// NLRI's family, or an IPv6 one for IPv4 NLRI under RFC 8950. So does an
+/// internal one for a route whose traffic we drop: what a peer sends for it
+/// is to come here.
+fn keeps_next_hop(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> bool {
+    !((to.kind == PeerKind::External || attrs.marks.discard) && own_next_hop(family, to).is_some())
+}
+
+/// Our address on the session as the next hop of a route of `family`, if it
+/// can be one.
+///
+/// RFC 4271 §5.1.3: the next hop is our address on the session when it is of
+/// the NLRI's family (RFC 2545 §3 for IPv6). RFC 8950 §5: on a session over
+/// IPv6 our own address is an IPv6 one, which IPv4 NLRI may carry to a peer
+/// that advertised RFC 8950 §4 Extended Next Hop Encoding, where we did too.
+fn own_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextHop> {
+    let v6 = |global| NextHop::Ipv6 {
+        global,
+        link_local: None,
+    };
+    match (family, to.local_addr) {
+        (AddressFamily::IPV4_UNICAST, IpAddr::V4(a)) => Some(NextHop::Ipv4(a)),
+        (AddressFamily::IPV4_UNICAST, IpAddr::V6(a)) if to.extended_next_hop.contains(&family) => {
+            Some(v6(a))
+        }
+        (AddressFamily::IPV6_UNICAST, IpAddr::V6(a)) => Some(v6(a)),
+        _ => None,
+    }
 }
 
 /// What `attrs` become on the session to `to` (RFC 4271 §5.1): the
@@ -172,10 +194,9 @@ pub fn rewrite(
     to: &PeerInfo,
 ) -> PathAttrs {
     let mut out = attrs.clone();
-    // The mark has done its work once `sent_med` has read it: whose MED it
-    // was is no part of what is sent.
-    out.policy_med = false;
-    out.policy_next_hop = false;
+    // The marks have done their work once `sent_med` and `sent_next_hop` have
+    // read them: they are no part of what is sent.
+    out.marks = Marks::default();
     out.reflection = reflection::send(out.reflection, to);
     match to.kind {
         PeerKind::External => {
@@ -189,30 +210,6 @@ pub fn rewrite(
                 None => attrs.as_path.prepend(local_as),
                 Some(l) if l.replace => attrs.as_path.prepend(l.asn),
                 Some(l) => attrs.as_path.prepend(local_as).prepend(l.asn),
-            };
-            // RFC 4271 §5.1.3: the next hop is our address on the session
-            // when it is of the NLRI's family (RFC 2545 §3 for IPv6). RFC
-            // 8950 §5: on a session over IPv6 our own address is an IPv6
-            // one, which IPv4 NLRI may carry to a peer that advertised RFC
-            // 8950 §4 Extended Next Hop Encoding, where we did too.
-            // NOTE(interop): otherwise, for a family the session address
-            // does not belong to (IPv4 routes over an IPv6 session), the
-            // next hop is left as received, as BIRD does without RFC 8950.
-            out.next_hop = match (family, to.local_addr) {
-                (AddressFamily::IPV4_UNICAST, IpAddr::V4(a)) => NextHop::Ipv4(a),
-                (AddressFamily::IPV4_UNICAST, IpAddr::V6(a))
-                    if to.extended_next_hop.contains(&family) =>
-                {
-                    NextHop::Ipv6 {
-                        global: a,
-                        link_local: None,
-                    }
-                }
-                (AddressFamily::IPV6_UNICAST, IpAddr::V6(a)) => NextHop::Ipv6 {
-                    global: a,
-                    link_local: None,
-                },
-                _ => attrs.next_hop,
             };
             // RFC 4271 §5.1.4: a MED received from a neighboring AS is not
             // propagated to other neighboring ASes. One export policy set
@@ -253,7 +250,7 @@ pub fn rewrite(
     // link-local IPv6 address"). It stays IPv6, so RFC 8950 §5 still holds.
     // NOTE(interop): FRR likewise passes a received link-local address on
     // only when configured to (`nexthop-local unchanged`).
-    out.next_hop = global_only(out.next_hop);
+    out.next_hop = sent_next_hop(family, attrs, to);
     // Whether this changed the next hop or export policy did.
     out.drop_foreign_characteristics(None);
     out
@@ -262,7 +259,7 @@ pub fn rewrite(
 /// The MED an external peer is sent: the one export policy set, never a
 /// received one (RFC 4271 §5.1.4).
 fn sent_med(attrs: &PathAttrs) -> Option<u32> {
-    attrs.med.filter(|_| attrs.policy_med)
+    attrs.med.filter(|_| attrs.marks.med)
 }
 
 /// `next_hop` without its link-local address, if any (RFC 2545 §3).
@@ -274,6 +271,16 @@ fn global_only(next_hop: NextHop) -> NextHop {
         },
         v4 @ NextHop::Ipv4(_) => v4,
     }
+}
+
+/// The next hop that [`rewrite`] gives a route with `attrs`.
+///
+/// NOTE(interop): for a family the session address does not belong to (IPv4
+/// routes over an IPv6 session), it is left as received, as BIRD does
+/// without RFC 8950.
+fn sent_next_hop(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> NextHop {
+    let own = own_next_hop(family, to).filter(|_| !keeps_next_hop(family, attrs, to));
+    global_only(own.unwrap_or(attrs.next_hop))
 }
 
 /// Whether [`rewrite`] makes `a` and `b` the same for `to`, worked out
@@ -297,7 +304,7 @@ pub fn same_rewrite(
         && a.large_communities == b.large_communities
         && a.unknown == b.unknown
         && otc::egress(local_as, a.otc, to) == otc::egress(local_as, b.otc, to)
-        && (!keeps_next_hop(family, to) || global_only(a.next_hop) == global_only(b.next_hop));
+        && sent_next_hop(family, a, to) == sent_next_hop(family, b, to);
     kept && match to.kind {
         PeerKind::External => {
             let transitive = |x: &&ExtendedCommunity| x.is_transitive();

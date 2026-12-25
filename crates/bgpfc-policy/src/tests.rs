@@ -23,14 +23,13 @@ fn ip(s: &str) -> IpAddr {
 
 fn attrs(path: &[u32]) -> PathAttrs {
     PathAttrs {
+        marks: bgpfc_rib::Marks::default(),
         origin: Origin::Igp,
         as_path: AsPath::sequence(&path.iter().map(|a| Asn(*a)).collect::<Vec<_>>()),
         next_hop: NextHop::Ipv4("10.0.0.1".parse().unwrap()),
         med: None,
         local_pref: None,
         atomic_aggregate: false,
-        policy_med: false,
-        policy_next_hop: false,
         aggregator: None,
         communities: vec![Community::new(65_001, 1)].into(),
         ext_communities: Box::default(),
@@ -363,7 +362,7 @@ fn set_actions_modify_a_copy() {
     );
     // RFC 4456 §10: only `all` holds for a route that is reflected; the
     // last action of the kind decides.
-    assert!(!m.policy_next_hop);
+    assert!(!m.marks.next_hop);
     for (sets, all) in [
         ("set next-hop self all;", true),
         ("set next-hop self all; set next-hop self;", false),
@@ -375,7 +374,7 @@ fn set_actions_modify_a_copy() {
             panic!("expected a modification");
         };
         assert_eq!(m.next_hop, NextHop::Ipv4("10.0.0.254".parse().unwrap()));
-        assert_eq!(m.policy_next_hop, all, "{sets}");
+        assert_eq!(m.marks.next_hop, all, "{sets}");
     }
     // Modifications accumulate across `next` terms, and the later term
     // sees them.
@@ -387,7 +386,7 @@ fn set_actions_modify_a_copy() {
         panic!("expected a modification");
     };
     assert_eq!(m.med, Some(3));
-    assert!(m.policy_med);
+    assert!(m.marks.med);
     assert!(m.has_community(Community::new(65_000, 1)));
     // RFC 4271 §5.1.4: a MED can be removed from a route.
     let s = set("policy N { term t { set med none; action accept; } }");
@@ -396,7 +395,7 @@ fn set_actions_modify_a_copy() {
     let Verdict::Modified(m) = s.evaluate("N", &route("203.0.113.0/24", &with_med)) else {
         panic!("expected a modification");
     };
-    assert_eq!((m.med, m.policy_med), (None, false));
+    assert_eq!((m.med, m.marks.med), (None, false));
 }
 
 #[test]

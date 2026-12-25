@@ -39,7 +39,7 @@ use bgpfc_control::http;
 use bgpfc_control::json::Json;
 use bgpfc_control::proto;
 use bgpfc_fib::{Hops, Mode};
-use bgpfc_rib::nexthop::Resolution;
+use bgpfc_rib::nexthop::{Hop, Resolution};
 use bgpfc_rib::{AspaState, Counted, Held, RouteStatus};
 use bgpfc_rpki::{RouteOrigin, RovState, Startup, Vrp, VrpSet};
 use bgpfc_sidecar::SidecarState;
@@ -2301,7 +2301,9 @@ fn render_neighbor(
 /// A gateway as the listings write it: ` onlink` after one on the
 /// interface's link that no route covers (`RTNH_F_ONLINK`).
 fn gateway_text(gateway: std::net::IpAddr, onlink: bool) -> String {
-    if onlink {
+    if gateway == Hop::DISCARD.gateway {
+        "blackhole".to_owned()
+    } else if onlink {
         format!("{gateway} onlink")
     } else {
         gateway.to_string()
@@ -2461,7 +2463,7 @@ fn render_next_hops(r: &NextHopsReport) -> Reply {
         let onlink = hop.is_some_and(|h| h.onlink);
         lines.push(format!(
             "{:<39} {:<10} {:<39} {:<15} {:<43} {:>8}",
-            n.addr.to_string(),
+            gateway_text(n.addr, false),
             match n.resolution {
                 Resolution::Resolved { .. } => "resolved",
                 Resolution::Unresolved => "unresolved",
@@ -2473,9 +2475,9 @@ fn render_next_hops(r: &NextHopsReport) -> Reply {
             n.routes
         ));
         j.begin_object()
-            .field_display("next_hop", n.addr)
+            .field_display("next_hop", gateway_text(n.addr, false))
             .field_bool("resolved", hop.is_some())
-            .field_opt("gateway", hop.map(|h| h.gateway))
+            .field_opt("gateway", hop.map(|h| gateway_text(h.gateway, false)))
             .field_opt_num("oif", hop.and_then(|h| h.oif))
             .field_opt("interface", n.interface.as_deref())
             .field_opt("through", through)
@@ -2547,7 +2549,7 @@ fn route_line(r: &RouteReport) -> String {
             (false, None) => " ",
         },
         r.prefix.to_string(),
-        a.next_hop_addr(),
+        gateway_text(a.next_hop_addr(), false),
         a.origin.to_string(),
         a.local_pref.map_or("-".to_owned(), |v| v.to_string()),
         a.med.map_or("-".to_owned(), |v| v.to_string()),
@@ -2597,7 +2599,7 @@ fn reflection_text(r: &bgpfc_rib::Reflection) -> String {
 
 /// The `gateway`, `oif` and, if set, `onlink` fields of a hop.
 fn hop_json(j: &mut Json, hop: &bgpfc_fib::Hop) {
-    j.field_display("gateway", hop.gateway)
+    j.field_display("gateway", gateway_text(hop.gateway, false))
         .field_opt_num("oif", hop.oif);
     if hop.onlink {
         j.field_bool("onlink", true);
@@ -2608,7 +2610,7 @@ fn route_json(j: &mut Json, r: &RouteReport) {
     let a = &r.attrs;
     j.begin_object()
         .field_display("prefix", r.prefix)
-        .field_display("next_hop", a.next_hop_addr())
+        .field_display("next_hop", gateway_text(a.next_hop_addr(), false))
         .field_display("origin", a.origin)
         .field_opt_num("local_pref", a.local_pref)
         .field_opt_num("med", a.med)
@@ -4448,14 +4450,13 @@ mod tests {
             prefix: prefix.parse().unwrap(),
             peer: IpAddr::V4(peer),
             attrs: Arc::new(bgpfc_rib::PathAttrs {
+                marks: bgpfc_rib::Marks::default(),
                 origin: Origin::Igp,
                 as_path: AsPath::sequence(&path),
                 next_hop: NextHop::Ipv4(peer),
                 med,
                 local_pref,
                 atomic_aggregate: false,
-                policy_med: false,
-                policy_next_hop: false,
                 aggregator: None,
                 communities: vec![Community(0xFBFF_0064)].into(),
                 ext_communities: Box::default(),

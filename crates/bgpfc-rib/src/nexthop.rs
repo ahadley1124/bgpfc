@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 
@@ -144,6 +144,23 @@ pub struct Hop {
     pub onlink: bool,
 }
 
+impl Hop {
+    /// Nowhere: what goes to the destination is dropped (RFC 7999 §3.3). The
+    /// unspecified address is no host's, so it is the gateway of no other
+    /// hop (RFC 1122 §3.2.1.3).
+    pub const DISCARD: Hop = Hop {
+        gateway: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        oif: None,
+        onlink: false,
+    };
+
+    /// Whether it is [`Hop::DISCARD`].
+    #[must_use]
+    pub fn is_discard(&self) -> bool {
+        *self == Hop::DISCARD
+    }
+}
+
 /// What a next hop resolves to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resolution {
@@ -207,10 +224,13 @@ pub struct NextHopReport {
 }
 
 impl fmt::Display for NextHopReport {
-    /// `ADDR unresolved`, `ADDR is our own address`, or `ADDR via GATEWAY dev NAME` (`dev` with the
+    /// `blackhole`, `ADDR unresolved`, `ADDR is our own address`, or `ADDR via GATEWAY dev NAME` (`dev` with the
     /// index when the name is unknown, nothing without an interface), then
     /// ` onlink` when the gateway is, and ` cost N` when there is one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.addr == Hop::DISCARD.gateway {
+            return f.write_str("blackhole");
+        }
         match self.resolution {
             Resolution::Unresolved => write!(f, "{} unresolved", self.addr),
             Resolution::Ours => write!(f, "{} is our own address", self.addr),
@@ -622,6 +642,14 @@ impl NextHops {
     /// What `addr` resolves to against the copy, or to itself without
     /// one.
     fn resolve(&self, addr: IpAddr) -> Resolution {
+        if addr == Hop::DISCARD.gateway {
+            // Whatever the kernel has: there is nothing to reach.
+            return Resolution::Resolved {
+                hop: Hop::DISCARD,
+                through: None,
+                cost: 0,
+            };
+        }
         match &self.kernel {
             Some(k) => k.resolve(addr),
             None => Resolution::Resolved {

@@ -90,14 +90,13 @@ fn announce(last: u8, prefixes: &BTreeMap<u8, u8>) -> Vec<DecodedUpdate> {
             let mut path = vec![Asn(65_000 + u32::from(last))];
             path.extend((0..extra).map(|i| Asn(64_000 + u32::from(i))));
             let attrs = PathAttrs {
+                marks: bgpfc_rib::Marks::default(),
                 origin: Origin::Igp,
                 as_path: AsPath::sequence(&path),
                 next_hop: NextHop::Ipv4(Ipv4Addr::new(10, 0, 0, last)),
                 med: None,
                 local_pref: None,
                 atomic_aggregate: false,
-                policy_med: false,
-                policy_next_hop: false,
                 aggregator: None,
                 communities: Box::default(),
                 ext_communities: Box::default(),

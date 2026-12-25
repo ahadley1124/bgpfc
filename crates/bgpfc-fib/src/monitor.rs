@@ -378,7 +378,7 @@ mod tests {
             oif: Some(2),
             onlink: false,
         };
-        let mut part = RouteMsg::unicast(
+        let mut part = RouteMsg::through(
             "192.0.2.0/24".parse().unwrap(),
             &hop.into(),
             RT_TABLE_MAIN,
@@ -957,6 +957,47 @@ mod root_tests {
             // unclear: whose route it replaced, the kernel does not say.
             ip("route replace 10.255.0.30/32 proto static metric 20 via 10.1.0.6");
             assert!(follow(&mut copy, &mut monitor, "192.0.2.4/32"));
+        });
+    }
+
+    /// A route that drops its traffic goes in, is found again as it is, and
+    /// changes to one through a gateway and back.
+    #[test]
+    #[ignore = "needs CAP_SYS_ADMIN and CAP_NET_ADMIN"]
+    fn netns_a_blackhole_route_comes_and_goes() {
+        in_namespace(|| {
+            ip("link set lo up");
+            ip("link add bh1 type veth peer name bh2");
+            ip("addr add 10.1.0.1/24 dev bh1");
+            ip("link set bh1 up");
+            ip("link set bh2 up");
+            let mut fib = Fib::new(Mode::Install, RT_TABLE_MAIN, RTPROT_BGP);
+            fib.open().unwrap();
+            let discard = crate::Hops::One(crate::Hop::DISCARD);
+            let gateway = crate::Hops::One(crate::Hop {
+                gateway: IpAddr::from([10, 1, 0, 2]),
+                oif: Some(index_of("bh1")),
+                onlink: false,
+            });
+            for (hop, shown) in [
+                (Some(&discard), "blackhole 203.0.113.0/24"),
+                (Some(&gateway), "203.0.113.0/24 via 10.1.0.2"),
+                (Some(&discard), "blackhole 203.0.113.0/24"),
+                (None, ""),
+            ] {
+                let done = fib.set(Change {
+                    prefix: "203.0.113.0/24".parse().unwrap(),
+                    hop: hop.cloned(),
+                    previous: None,
+                });
+                assert!(done.unwrap().result.is_ok());
+                let mut out = Vec::new();
+                let found = fib.verify(&mut out).unwrap();
+                assert!(found.is_empty() && out.is_empty(), "{found:?}");
+                let routes = routes_to("203.0.113.0/24");
+                assert!(routes.starts_with(shown), "{routes}, not {shown}");
+                assert_eq!(routes.lines().count(), usize::from(hop.is_some()));
+            }
         });
     }
 

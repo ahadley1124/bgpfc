@@ -93,7 +93,7 @@ proptest! {
         table in prop_oneof![Just(RT_TABLE_MAIN), 1u32..=u32::MAX],
     ) {
         let dst = Prefix::new(IpAddr::V4(Ipv4Addr::from(addr)), len).unwrap();
-        let r = RouteMsg::unicast(dst, &Hop { gateway: gw, oif, onlink }.into(), table, RTPROT_BGP);
+        let r = RouteMsg::through(dst, &Hop { gateway: gw, oif, onlink }.into(), table, RTPROT_BGP);
         let m = r.encode_set(7);
         prop_assert_eq!(RouteMsg::decode(&m[HEADER_LEN..]).unwrap(), Some(r));
     }
@@ -104,7 +104,7 @@ proptest! {
         let dst: Prefix = if v6 { "2001:db8::/32" } else { "198.51.100.0/24" }.parse().unwrap();
         // RFC 8950 goes one way: no IPv6 route has an IPv4 gateway.
         prop_assume!(!v6 || hops.iter().all(|h| h.hop.gateway.is_ipv6()));
-        let r = RouteMsg::unicast(dst, &hops, RT_TABLE_MAIN, RTPROT_BGP);
+        let r = RouteMsg::through(dst, &hops, RT_TABLE_MAIN, RTPROT_BGP);
         let m = r.encode_set(7);
         let back = RouteMsg::decode(&m[HEADER_LEN..]).unwrap().unwrap();
         prop_assert_eq!(back.hops(), Some(hops));

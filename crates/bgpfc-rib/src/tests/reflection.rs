@@ -263,7 +263,7 @@ impl Policies for Meddling {
         // Import policy reaches the reflection attributes no more.
         let mut a = a.clone();
         a.reflection = None;
-        a.policy_next_hop = true;
+        a.marks.next_hop = true;
         Verdict::Modified(a).into()
     }
 
@@ -280,7 +280,7 @@ impl Policies for Meddling {
             return Verdict::Reject;
         };
         a.next_hop = NextHop::Ipv4(us);
-        a.policy_next_hop = self.all;
+        a.marks.next_hop = self.all;
         a.as_path = a.as_path.prepend(Asn(65_000));
         a.local_pref = Some(1);
         a.med = Some(1);

@@ -135,14 +135,13 @@ fn build(i: usize, d: &Drawn) -> Built {
         .map(|a| Asn(*a))
         .collect();
     let attrs = PathAttrs {
+        marks: bgpfc_rib::Marks::default(),
         origin: d.origin,
         as_path: AsPath::sequence(&path),
         next_hop: NextHop::Ipv4(Ipv4Addr::new(10, 0, 0, 1)),
         med: d.med,
         local_pref: d.local_pref,
         atomic_aggregate: false,
-        policy_med: false,
-        policy_next_hop: false,
         aggregator: None,
         communities: Box::default(),
         ext_communities: Box::default(),

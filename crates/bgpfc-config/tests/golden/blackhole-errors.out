@@ -1,0 +1,3 @@
+blackhole-errors.conf:4:15: term `drop` of policy `drop` drops traffic, which only an import policy can do; `drop` is the export policy of neighbor 192.0.2.2
+  policy drop { term drop { match prefix-list customer; set next-hop blackhole; action accept; } }
+                ^

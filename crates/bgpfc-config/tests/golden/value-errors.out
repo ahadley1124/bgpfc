@@ -58,7 +58,7 @@ value-errors.conf:18:28: an as-path regex must be a quoted string
 value-errors.conf:19:18: expected `set as-path prepend ASN...` or `set as-path remove-private leading|all [replace]`
       term v { set as-path 65000; set next-hop peer; set local-pref x; set med nothing; action accept; }
                    ^
-value-errors.conf:19:46: only `set next-hop self [all]` is supported
+value-errors.conf:19:46: only `set next-hop self [all]` and `set next-hop blackhole` are supported
       term v { set as-path 65000; set next-hop peer; set local-pref x; set med nothing; action accept; }
                                                ^
 value-errors.conf:19:67: `x` is not a number
