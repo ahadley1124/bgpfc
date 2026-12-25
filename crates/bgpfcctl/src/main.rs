@@ -3,7 +3,7 @@
 //! the daemon's body lines are printed as they are.
 #![forbid(unsafe_code)]
 
-use std::io::{BufReader, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::os::unix::net::UnixStream;
 
 use bgpfc_control::proto::{Request, Response};
@@ -70,31 +70,31 @@ fn main() {
         eprint!("{USAGE}");
         std::process::exit(2);
     }
-    let response = match talk(&socket, &args) {
-        Ok(r) => r,
+    match talk(&socket, &args) {
+        Ok(Ok(())) => {}
+        Ok(Err(m)) => {
+            eprintln!("bgpfcctl: {m}");
+            std::process::exit(1);
+        }
+        // Whoever read the lines has enough of them.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
         Err(e) => {
             eprintln!("bgpfcctl: {socket}: {e}");
             std::process::exit(1);
         }
-    };
-    let out = std::io::stdout();
-    let mut out = out.lock();
-    for line in &response.lines {
-        let _ = writeln!(out, "{line}");
-    }
-    if let Err(m) = response.status {
-        eprintln!("bgpfcctl: {m}");
-        std::process::exit(1);
     }
 }
 
-fn talk(socket: &str, words: &[String]) -> std::io::Result<Response> {
+/// Print the answer to `words` as it comes. What it returns is whether bgpfcd did
+/// what it was asked.
+fn talk(socket: &str, words: &[String]) -> std::io::Result<Result<(), String>> {
     let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
-    stream.write_all(Request::format(words).as_bytes())?;
-    stream.flush()?;
+    // Of another kind than when nobody reads what is printed.
+    (stream.write_all(Request::format(words).as_bytes())).map_err(std::io::Error::other)?;
     let mut reader = BufReader::new(stream);
-    Response::read_from(&mut reader)
+    let mut out = BufWriter::new(std::io::stdout().lock());
+    Response::relay(&mut reader, &mut out)
 }
 
 #[cfg(test)]

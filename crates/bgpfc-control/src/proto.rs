@@ -11,7 +11,7 @@
 //! that would start with `.` is sent as `..` (dot-stuffing, as in SMTP).
 
 use std::fmt;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 
 /// Longest request line accepted.
 pub const MAX_REQUEST_LEN: usize = 4096;
@@ -168,37 +168,80 @@ impl Response {
     /// An I/O error, or `InvalidData` for a malformed status line or a
     /// stream that ends before the `.` line.
     pub fn read_from(r: &mut impl BufRead) -> io::Result<Response> {
-        let mut status = String::new();
-        if r.read_line(&mut status)? == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "no response"));
-        }
-        let status = status.trim_end_matches(['\r', '\n']);
-        let status = if status == "+ok" {
-            Ok(())
-        } else if let Some(m) = status.strip_prefix("-error: ") {
-            Err(m.to_owned())
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "bad status line",
-            ));
-        };
+        let status = read_status(r)?;
         let mut lines = Vec::new();
-        loop {
-            let mut line = String::new();
-            if r.read_line(&mut line)? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "response not terminated",
-                ));
-            }
-            let line = line.trim_end_matches(['\r', '\n']);
-            if line == "." {
-                break;
-            }
-            lines.push(line.strip_prefix('.').unwrap_or(line).to_owned());
-        }
+        read_lines(r, |_, line| {
+            lines.push(String::from_utf8_lossy(line).into_owned());
+            Ok(())
+        })?;
         Ok(Response { status, lines })
+    }
+
+    /// Read a response in wire form and write its lines to `w` as they come, for
+    /// one that is too long to hold whole. The status is what it returns.
+    ///
+    /// # Errors
+    /// As [`Response::read_from`], and the write failure.
+    pub fn relay(
+        r: &mut BufReader<impl Read>,
+        w: &mut impl Write,
+    ) -> io::Result<Result<(), String>> {
+        let status = read_status(r)?;
+        read_lines(r, |r, line| {
+            w.write_all(line)?;
+            w.write_all(b"\n")?;
+            // Before there may be a wait for more.
+            if r.buffer().is_empty() {
+                w.flush()
+            } else {
+                Ok(())
+            }
+        })?;
+        w.flush()?;
+        Ok(status)
+    }
+}
+
+fn read_status(r: &mut impl BufRead) -> io::Result<Result<(), String>> {
+    let mut status = String::new();
+    if r.read_line(&mut status)? == 0 {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "no response"));
+    }
+    let status = status.trim_end_matches(['\r', '\n']);
+    if status == "+ok" {
+        Ok(Ok(()))
+    } else if let Some(m) = status.strip_prefix("-error: ") {
+        Ok(Err(m.to_owned()))
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad status line",
+        ))
+    }
+}
+
+/// Give `each` the lines of a body as they come, without what the wire form adds.
+fn read_lines<R: BufRead>(
+    r: &mut R,
+    mut each: impl FnMut(&R, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if r.read_until(b'\n', &mut line)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "response not terminated",
+            ));
+        }
+        while let Some(b'\r' | b'\n') = line.last() {
+            line.pop();
+        }
+        match &line[..] {
+            b"." => return Ok(()),
+            [b'.', rest @ ..] => each(r, rest)?,
+            whole => each(r, whole)?,
+        }
     }
 }
 
@@ -264,6 +307,28 @@ mod tests {
         let back = Request::parse(line.trim_end()).unwrap();
         assert_eq!(back.words, ["clear", "a b", "", "q"]);
         assert_eq!(RequestError::Empty.to_string(), "empty request");
+    }
+
+    /// Line by line as they come, and an end without the last line is an error.
+    #[test]
+    fn a_response_is_relayed_as_it_is_read() {
+        for r in [
+            Response::ok(vec!["a".into(), ".b".into(), String::new(), ".".into()]),
+            Response::error("no"),
+        ] {
+            let mut wire = Vec::new();
+            r.write_to(&mut wire).unwrap();
+            for room in [1, 3, 100] {
+                let mut out = Vec::new();
+                let mut reader = BufReader::with_capacity(room, &wire[..]);
+                assert_eq!(Response::relay(&mut reader, &mut out).unwrap(), r.status);
+                let out = String::from_utf8(out).unwrap();
+                assert_eq!(out.split_terminator('\n').collect::<Vec<_>>(), r.lines);
+            }
+            let cut = &wire[..wire.len() - 2];
+            let e = Response::relay(&mut BufReader::new(cut), &mut Vec::new()).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof);
+        }
     }
 
     #[test]
