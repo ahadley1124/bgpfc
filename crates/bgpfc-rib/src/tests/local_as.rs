@@ -103,8 +103,8 @@ fn med_is_not_compared_across_the_neighbors_of_the_old_as() {
 #[test]
 fn otc_names_the_as_the_neighbor_knows() {
     let mut customer = known_by(peer("10.0.0.2", 64_496, 2), true, true);
-    assert_eq!(crate::otc::egress(LOCAL_AS, None, &customer), None);
+    assert_eq!(crate::otc::egress(LOCAL_AS.into(), None, &customer), None);
     customer.role = Some(Role::Provider);
-    let otc = crate::otc::egress(LOCAL_AS, None, &customer);
+    let otc = crate::otc::egress(LOCAL_AS.into(), None, &customer);
     assert_eq!(otc, Some(Asn(OLD)));
 }

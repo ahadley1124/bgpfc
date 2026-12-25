@@ -247,8 +247,9 @@ impl PolicySet {
             Clause::Prefix(r) => r.matches(route.prefix),
             Clause::PrefixList(i) => self.prefix_lists[*i].matches(route.prefix),
             Clause::AsPath(re) => {
+                // The path as the world sees it: without Member-ASes.
                 let path = attrs.as_path();
-                re.matches(path.asns(), path.asns().count())
+                re.matches(path.outside_asns(), path.outside_asns().count())
             }
             Clause::Community(c) => attrs.has_community(*c),
             Clause::ExtCommunity(c) => attrs.ext_communities().any(|a| a == *c),
@@ -415,7 +416,7 @@ impl Engine {
         Ok(Engine {
             set,
             own,
-            local_as: cfg.local_as,
+            local_as: cfg.outside_as(),
             neighbors,
             dynamic,
             last: AtomicUsize::new(0),

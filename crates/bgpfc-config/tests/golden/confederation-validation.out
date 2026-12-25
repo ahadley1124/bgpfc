@@ -1,0 +1,21 @@
+confederation-validation.conf:1:1: `identifier 65002` of the confederation is one of its Member-ASes
+  router-id 192.0.2.1;
+  ^
+confederation-validation.conf:5:1: neighbor 192.0.2.2: remote-as 65002 is our confederation, whose members know each other by their Member-AS Numbers (RFC 5065 §4)
+  neighbor 192.0.2.2 { remote-as 65002; import A; export A; }
+  ^
+confederation-validation.conf:6:1: neighbor 192.0.2.3: role peer needs an external session, but remote-as 65003 is in our confederation (RFC 9234 §4)
+  neighbor 192.0.2.3 {
+  ^
+confederation-validation.conf:6:1: neighbor 192.0.2.3: `enforce-first-as` is for external sessions, but remote-as 65003 is in our confederation
+  neighbor 192.0.2.3 {
+  ^
+confederation-validation.conf:6:1: neighbor 192.0.2.3: `graceful-shutdown yes` needs an external session, but remote-as 65003 is in our confederation (RFC 8326 §4)
+  neighbor 192.0.2.3 {
+  ^
+confederation-validation.conf:6:1: neighbor 192.0.2.3: `route-reflector-client yes` needs an internal session, but remote-as 65003 is not our own AS (RFC 4456 §6)
+  neighbor 192.0.2.3 {
+  ^
+confederation-validation.conf:10:1: neighbor 192.0.2.4: `local-as` is not for a neighbor in our confederation, AS 65003
+  neighbor 192.0.2.4 { remote-as 65003; import A; export A; local-as 64510; }
+  ^

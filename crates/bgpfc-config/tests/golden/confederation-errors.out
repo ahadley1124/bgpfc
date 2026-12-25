@@ -1,0 +1,27 @@
+confederation-errors.conf:3:1: `confederation` takes 0 arguments before its block, found 1
+  confederation 64500 { members 65002; }
+  ^
+confederation-errors.conf:4:1: `confederation` needs an `identifier`
+  confederation { members; }
+  ^
+confederation-errors.conf:4:1: `confederation` is given more than once
+  confederation { members; }
+  ^
+confederation-errors.conf:4:17: `members` takes one AS number or more
+  confederation { members; }
+                  ^
+confederation-errors.conf:5:1: `confederation` is given more than once
+  confederation { identifier 0; members 65002 x; peers 65003; identifier 64500; }
+  ^
+confederation-errors.conf:5:28: AS 0 is reserved (RFC 7607)
+  confederation { identifier 0; members 65002 x; peers 65003; identifier 64500; }
+                             ^
+confederation-errors.conf:5:45: `x` is not an AS number
+  confederation { identifier 0; members 65002 x; peers 65003; identifier 64500; }
+                                              ^
+confederation-errors.conf:5:48: unknown statement `peers` in a `confederation`
+  confederation { identifier 0; members 65002 x; peers 65003; identifier 64500; }
+                                                 ^
+confederation-errors.conf:5:61: `identifier` is given more than once
+  confederation { identifier 0; members 65002 x; peers 65003; identifier 64500; }
+                                                              ^

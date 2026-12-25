@@ -270,6 +270,7 @@ impl Stub {
     /// events, KEEPALIVEs skipped.
     fn events(&mut self, n: usize, daemon: &Daemon) -> Vec<Event> {
         let ctx = DecodeContext {
+            confederation: bgpfc_wire::update::Confederation::Outside,
             next_hops: bgpfc_wire::update::NextHops::Global,
             four_octet_as: true,
             peer: PeerKind::External,

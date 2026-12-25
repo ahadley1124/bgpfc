@@ -55,7 +55,7 @@ pub struct Reflector {
 /// - from a non-client: "Reflect to all the Clients".
 #[must_use]
 pub fn redistributes(source: Source, to: &PeerInfo) -> bool {
-    if source.kind == PeerKind::External || to.kind == PeerKind::External {
+    if source.kind != PeerKind::Internal || to.kind != PeerKind::Internal {
         return true;
     }
     match to.reflector {

@@ -762,6 +762,10 @@ A neighbor's `dynamic` member (`dynamic, from PREFIX` in `show neighbor`) is
 the range of the `dynamic-neighbors` block it comes from (`docs/config.md`,
 "Dynamic neighbors"), or `null` (no line) for one with a `neighbor` block.
 
+In a confederation (RFC 5065), a route's Member-ASes come first in the path that
+`show routes` prints, in parentheses, as in `(65002) 64510`. In JSON they are in
+`member_path`, which only a route that has some has, and not in `as_path`.
+
 A neighbor's `route_reflector` member (`route-reflector client` or
 `route-reflector non-client` in `show neighbor`) is what the neighbor is to
 this router as a reflector, or `null` (no line) for an external neighbor

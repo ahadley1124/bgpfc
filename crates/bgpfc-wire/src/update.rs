@@ -49,8 +49,10 @@ use crate::types::{AddressFamily, Afi, Asn, ClusterId, PathId};
 /// attributes are expected and which are ignored).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerKind {
-    /// Internal BGP: same AS.
+    /// Internal BGP: same AS, or same Member-AS of a confederation.
     Internal,
+    /// Another Member-AS of our confederation (RFC 5065 §1.2).
+    Confederation,
     /// External BGP: different AS.
     External,
 }
@@ -116,6 +118,16 @@ pub enum NextHops {
     LinkLocal,
 }
 
+/// Where a peer is to the confederation that we are in, if any (RFC 5065 §1.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Confederation {
+    /// Not in it, or there is none.
+    #[default]
+    Outside,
+    /// In it, of our Member-AS or of another.
+    Member,
+}
+
 /// What the decoder needs to know about the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeContext {
@@ -125,6 +137,8 @@ pub struct DecodeContext {
     pub four_octet_as: bool,
     /// Internal or external session.
     pub peer: PeerKind,
+    /// Whether the peer's paths may have confederation segments.
+    pub confederation: Confederation,
     /// Accept `AS_SET` segments. RFC 9774 §3 deprecates them and requires
     /// treat-as-withdraw unless an operator explicitly configures otherwise.
     pub allow_as_set: bool,
@@ -768,7 +782,7 @@ fn decode_one(raw: &RawAttribute<'_>, ctx: DecodeContext) -> Result<Outcome, Upd
             },
             _ => length_error(),
         },
-        code::AS_PATH => decode_as_path(raw, ctx.four_octet_as, ctx.allow_as_set),
+        code::AS_PATH => decode_as_path(raw, ctx),
         // RFC 7606 §7.3: the length. Whether it is a host address is
         // `invalid_next_hop`'s; the semantic checks of RFC 4271 §6.3 are
         // the RIB's (log and ignore the route, never reset).
@@ -785,7 +799,7 @@ fn decode_one(raw: &RawAttribute<'_>, ctx: DecodeContext) -> Result<Outcome, Upd
         // the approach of 'attribute discard'" from an external neighbor,
         // whatever they hold.
         code::LOCAL_PREF | code::ORIGINATOR_ID | code::CLUSTER_LIST
-            if ctx.peer == PeerKind::External =>
+            if crosses_no_border(raw.code, ctx.peer) =>
         {
             Outcome::Discard(DiscardReason::FromExternalPeer)
         }
@@ -925,25 +939,39 @@ fn unknown_attribute(raw: &RawAttribute<'_>) -> Result<Outcome, UpdateError> {
     }))
 }
 
-fn decode_as_path(raw: &RawAttribute<'_>, four_octet: bool, allow_as_set: bool) -> Outcome {
+/// Whether an attribute for use within an AS is not to be taken from `peer`.
+/// RFC 5065 §5.2: "the restriction against sending the `LOCAL_PREF` attribute to
+/// peers in a neighboring autonomous system within the same confederation is
+/// removed." Reflection stays within a Member-AS.
+fn crosses_no_border(code: u8, peer: PeerKind) -> bool {
+    match peer {
+        PeerKind::External => true,
+        PeerKind::Internal => false,
+        PeerKind::Confederation => code != self::code::LOCAL_PREF,
+    }
+}
+
+fn decode_as_path(raw: &RawAttribute<'_>, ctx: DecodeContext) -> Outcome {
     let malformed = || {
         Outcome::Withdraw(DecodeError::update(
             UpdateSubcode::MalformedAsPath,
             raw.raw.to_vec(),
         ))
     };
-    match AsPath::decode(raw.value, four_octet) {
+    match AsPath::decode(raw.value, ctx.four_octet_as) {
         // RFC 7606 §7.2.
         Err(_) => malformed(),
         // RFC 7607 §2: AS 0 is malformed, handled per RFC 7606 §3 e).
         Ok(p) if p.contains_as0() => malformed(),
         // RFC 5065 §5: confederation segments from a neighbor "not located
         // in the same confederation" are a malformed AS_PATH, which RFC
-        // 7606 §7.2 treats as a withdrawal. bgpfc is in no confederation,
-        // so no neighbor, internal or external, is in the same one.
-        Ok(p) if p.contains_confed() => malformed(),
+        // 7606 §7.2 treats as a withdrawal.
+        Ok(p) if p.contains_confed() && ctx.confederation == Confederation::Outside => malformed(),
+        // §5: so is one from another Member-AS "that does not have
+        // AS_CONFED_SEQUENCE as the first segment".
+        Ok(p) if ctx.peer == PeerKind::Confederation && !p.starts_in_confed() => malformed(),
         // RFC 9774 §3: AS_SET is treat-as-withdraw unless configured.
-        Ok(p) if p.contains_set() && !allow_as_set => malformed(),
+        Ok(p) if p.contains_set() && !ctx.allow_as_set => malformed(),
         Ok(p) => Outcome::Keep(PathAttribute::AsPath(p)),
     }
 }
@@ -1275,6 +1303,7 @@ mod tests {
     }
 
     const EBGP2: DecodeContext = DecodeContext {
+        confederation: Confederation::Outside,
         next_hops: crate::update::NextHops::Global,
         four_octet_as: false,
         peer: PeerKind::External,
@@ -1906,6 +1935,56 @@ mod tests {
             d.treated_as_withdraw.unwrap().subcode,
             UpdateSubcode::AttributeLengthError as u8
         );
+    }
+
+    /// RFC 5065 §5: what a member of our confederation may send, our own
+    /// Member-AS and another.
+    #[test]
+    fn as_paths_within_a_confederation() {
+        let segment = |kind, asn| AsPathSegment {
+            kind,
+            asns: vec![Asn(asn)],
+        };
+        let member = segment(SegmentType::ConfedSequence, 65_001);
+        let outside = segment(SegmentType::Sequence, 64_510);
+        let mut m = announce();
+        m.attributes.push(PathAttribute::LocalPref(100));
+        for (path, from_ours, from_another) in [
+            (vec![member.clone(), outside.clone()], true, true),
+            (vec![member.clone()], true, true),
+            (vec![outside.clone()], true, false),
+            (vec![outside, member], true, false),
+            (vec![], true, false),
+            // RFC 9774 §3.
+            (vec![segment(SegmentType::ConfedSet, 65_001)], false, false),
+        ] {
+            let path = AsPath::from_segments(&path);
+            m.attributes[1] = PathAttribute::AsPath(path.clone());
+            let wire = m.encode(&ENC4).unwrap();
+            for (peer, taken) in [
+                (PeerKind::Internal, from_ours),
+                (PeerKind::Confederation, from_another),
+            ] {
+                let ctx = DecodeContext {
+                    peer,
+                    confederation: Confederation::Member,
+                    ..EBGP4
+                };
+                let d = UpdateMessage::decode(&wire, &ctx).unwrap();
+                if taken {
+                    assert_eq!(d.treated_as_withdraw, None, "{peer:?} {path:?}");
+                    assert_eq!(d.message.as_path(), Some(&path));
+                    // §5.2: LOCAL_PREF comes along.
+                    assert_eq!(d.discarded, []);
+                } else {
+                    assert_eq!(
+                        d.treated_as_withdraw.unwrap().subcode,
+                        UpdateSubcode::MalformedAsPath as u8,
+                        "{peer:?} {path:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

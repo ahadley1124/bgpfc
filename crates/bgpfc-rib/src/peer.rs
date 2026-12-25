@@ -13,6 +13,7 @@
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
+use bgpfc_wire::as_path::PathRef;
 use bgpfc_wire::community::Community;
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::role::Role;
@@ -156,6 +157,39 @@ impl LongLived {
     }
 }
 
+/// The ASes that we are in. Without a confederation both are the same one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ases {
+    /// Our Member-AS Number, which our own Member-AS and the others of the
+    /// confederation know us by (RFC 5065 §4).
+    pub member: Asn,
+    /// Our AS Confederation Identifier, "the "externally visible" AS number"
+    /// (RFC 5065 §4).
+    pub outside: Asn,
+}
+
+impl From<Asn> for Ases {
+    fn from(asn: Asn) -> Ases {
+        Ases {
+            member: asn,
+            outside: asn,
+        }
+    }
+}
+
+impl Ases {
+    /// Whether a route with `path` has been here before. RFC 5065 §4: our
+    /// Confederation Identifier anywhere, or our Member-AS Number in a
+    /// confederation segment. Anywhere else the latter, a private number as a
+    /// rule, is that of another network.
+    pub(crate) fn are_in(self, path: PathRef<'_>) -> bool {
+        path.contains(self.outside)
+            || (self.member != self.outside
+                && (path.segments().filter(|s| s.kind.is_confed()))
+                    .any(|s| s.asns().any(|a| a == self.member)))
+    }
+}
+
 /// The AS an external neighbor still knows us by while we move from one AS
 /// to another (RFC 7705 §3.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,11 +227,15 @@ impl PeerInfo {
             .map(|l| l.asn)
     }
 
-    /// The AS we are in, `ours`, as the peer knows it: the one its session
-    /// has with us (RFC 7705 §3.3).
+    /// The AS we are in, of `ours`, as the peer knows it: the one its session
+    /// has with us (RFC 7705 §3.3, RFC 5065 §4).
     #[must_use]
-    pub fn known_as(&self, ours: Asn) -> Asn {
-        self.options.local_as.map_or(ours, |l| l.asn)
+    pub fn known_as(&self, ours: Ases) -> Asn {
+        let own = match self.kind {
+            PeerKind::External => ours.outside,
+            PeerKind::Internal | PeerKind::Confederation => ours.member,
+        };
+        self.options.local_as.map_or(own, |l| l.asn)
     }
 
     /// The largest UPDATE we may send this peer (RFC 4271 §4.1, RFC 8654

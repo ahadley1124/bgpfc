@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
-use bgpfc_wire::types::Asn;
+use bgpfc_wire::update::PeerKind;
 
 use crate::ast::{
     Action, Authentication, Config, Match, MaximumPrefix, Neighbor, SendHoldTime, SetAction,
@@ -165,6 +165,7 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
     }
 
     let mut seen = HashSet::new();
+    confederation(cfg, &mut err);
     for n in cfg.neighbor_blocks() {
         if let Some(Authentication::Ao { chain }) = &n.authentication
             && !chains.contains(chain)
@@ -186,7 +187,7 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
                 );
             }
         }
-        neighbor(n, cfg.local_as, &mut err);
+        neighbor(n, cfg, &mut err);
     }
     dynamic(cfg, &mut err);
 
@@ -268,7 +269,7 @@ fn unfiltered(cfg: &Config, warnings: &mut Vec<ConfigError>) {
     };
     for n in cfg
         .neighbor_blocks()
-        .filter(|n| n.remote_as != cfg.local_as)
+        .filter(|n| cfg.kind(n) == PeerKind::External)
     {
         if open(&n.import) && n.maximum_prefix.is_empty() {
             warnings.push(ConfigError::new(
@@ -295,19 +296,49 @@ fn unfiltered(cfg: &Config, warnings: &mut Vec<ConfigError>) {
     }
 }
 
+/// RFC 5065 §1.2: the identifier is "an externally visible autonomous system
+/// number", and the Member-AS Numbers "visible internal to a BGP confederation".
+fn confederation(cfg: &Config, err: &mut impl FnMut(Pos, String)) {
+    let Some(c) = &cfg.confederation else { return };
+    let start = Pos { line: 1, col: 1 };
+    if c.identifier == cfg.local_as || c.members.contains(&c.identifier) {
+        let text = format!(
+            "`identifier {}` of the confederation is one of its Member-ASes",
+            c.identifier.0
+        );
+        err(start, text);
+    }
+    for n in cfg.neighbor_blocks() {
+        if n.remote_as == c.identifier {
+            let text = format!(
+                "{}: remote-as {} is our confederation, whose members know each other by \
+                 their Member-AS Numbers (RFC 5065 §4)",
+                n.label(),
+                n.remote_as.0
+            );
+            err(n.pos, text);
+        }
+    }
+}
+
 /// The statements that only make sense on a session with another AS.
-fn external_only(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
+fn external_only(n: &Neighbor, kind: PeerKind, err: &mut impl FnMut(Pos, String)) {
+    if kind == PeerKind::External {
+        return;
+    }
+    let what = match kind {
+        PeerKind::Internal => "our own AS",
+        _ => "in our confederation",
+    };
     // RFC 9234 §4: "The BGP Role characterizes the relationship between the
     // eBGP speakers forming a session"; §5 asks that the OTC procedures not
     // be used inside an AS. A session to our own AS is internal, so a Role
     // there is a mistake worth naming.
-    if let Some(local) = n.role
-        && n.remote_as == local_as
-    {
+    if let Some(local) = n.role {
         err(
             n.pos,
             format!(
-                "{}: role {} needs an external session, but remote-as {} is our own AS (RFC 9234 §4)",
+                "{}: role {} needs an external session, but remote-as {} is {what} (RFC 9234 §4)",
                 n.label(),
                 local.role,
                 n.remote_as.0
@@ -315,23 +346,23 @@ fn external_only(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String))
         );
     }
     // RFC 4271 §6.3 has the check for external peers alone.
-    if n.first_as == crate::ast::FirstAs::Any && n.remote_as == local_as {
+    if n.first_as == crate::ast::FirstAs::Any {
         err(
             n.pos,
             format!(
-                "{}: `enforce-first-as` is for external sessions, but remote-as {} is our own AS",
+                "{}: `enforce-first-as` is for external sessions, but remote-as {} is {what}",
                 n.label(),
                 n.remote_as.0
             ),
         );
     }
     // RFC 8326 §4 is a "Procedure for EBGP Graceful Shutdown".
-    if n.graceful_shutdown == crate::ast::GracefulShutdown::On && n.remote_as == local_as {
+    if n.graceful_shutdown == crate::ast::GracefulShutdown::On {
         err(
             n.pos,
             format!(
                 "{}: `graceful-shutdown yes` needs an external session, but remote-as {} \
-                 is our own AS (RFC 8326 §4)",
+                 is {what} (RFC 8326 §4)",
                 n.label(),
                 n.remote_as.0
             ),
@@ -341,8 +372,8 @@ fn external_only(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String))
 
 /// RFC 4456 §6: "The internal peers of an RR are divided into two groups:
 /// 1) Client peers 2) Non-Client peers".
-fn internal_only(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
-    if n.client == crate::ast::Client::Yes && n.remote_as != local_as {
+fn internal_only(n: &Neighbor, kind: PeerKind, err: &mut impl FnMut(Pos, String)) {
+    if n.client == crate::ast::Client::Yes && kind != PeerKind::Internal {
         err(
             n.pos,
             format!(
@@ -356,10 +387,22 @@ fn internal_only(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String))
 
 /// RFC 7705 §3.3: "a local ASN will be provided in the configuration that is
 /// different from the globally configured ASN of the BGP router."
-fn local_as(n: &Neighbor, global: Asn, err: &mut impl FnMut(Pos, String)) {
+fn local_as(n: &Neighbor, cfg: &Config, err: &mut impl FnMut(Pos, String)) {
     let Some(l) = n.local_as else { return };
+    let kind = cfg.kind(n);
+    let global = match kind {
+        PeerKind::External => cfg.outside_as(),
+        _ => cfg.local_as,
+    };
     let mut err = |what: String| err(n.pos, format!("{}: {what}", n.label()));
-    if l.asn == global {
+    if kind == PeerKind::Confederation {
+        // RFC 5065 §4: "MUST use its Member-AS Number in all transactions with
+        // peers that are members of the same confederation".
+        err(format!(
+            "`local-as` is not for a neighbor in our confederation, AS {}",
+            n.remote_as.0
+        ));
+    } else if l.asn == global {
         err(format!("`local-as {}` is our own AS already", l.asn.0));
     } else if l.asn == n.remote_as {
         err(format!(
@@ -367,7 +410,7 @@ fn local_as(n: &Neighbor, global: Asn, err: &mut impl FnMut(Pos, String)) {
              across two ASes give both sides our AS as `remote-as` (RFC 7705 §4)",
             l.asn.0
         ));
-    } else if n.remote_as == global && (l.no_prepend || l.replace) {
+    } else if kind == PeerKind::Internal && (l.no_prepend || l.replace) {
         err(
             "`no-prepend` and `replace-as` need an external session: internal \
              ones leave the AS_PATH alone (RFC 7705 §4.2)"
@@ -406,7 +449,7 @@ fn family_statements(n: &Neighbor, err: &mut impl FnMut(Pos, String)) {
 }
 
 /// The checks of one neighbor's own statements against each other.
-fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
+fn neighbor(n: &Neighbor, cfg: &Config, err: &mut impl FnMut(Pos, String)) {
     if n.range.is_none()
         && let Some(problem) = neighbor_address_problem(n.addr)
     {
@@ -480,9 +523,9 @@ fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
         }
     }
     family_statements(n, err);
-    external_only(n, local_as, err);
-    internal_only(n, local_as, err);
-    self::local_as(n, local_as, err);
+    external_only(n, cfg.kind(n), err);
+    internal_only(n, cfg.kind(n), err);
+    self::local_as(n, cfg, err);
     // RFC 5082 §3 has everything sent with TTL 255, and `ttl-security` says
     // how far away the neighbor is, so `multihop` has nothing left to say.
     if n.ttl_security.is_some() && n.multihop.is_some() {

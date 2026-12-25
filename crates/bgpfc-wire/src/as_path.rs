@@ -415,6 +415,13 @@ impl<W: AsRef<[u32]>> AsPath<W> {
         self.segments().flat_map(Segment::asns)
     }
 
+    /// Those outside our confederation, leftmost first: every ASN but those in
+    /// confederation segments (RFC 5065 §3), which are of nobody's concern
+    /// further away.
+    pub fn outside_asns(&self) -> impl Iterator<Item = Asn> + '_ {
+        (self.segments().filter(|s| !s.kind.is_confed())).flat_map(Segment::asns)
+    }
+
     /// The leftmost AS, if any (what RFC 4271 §6.3 compares to the sending
     /// external peer's AS).
     #[must_use]
@@ -441,6 +448,12 @@ impl<W: AsRef<[u32]>> AsPath<W> {
         self.segments().any(|s| s.kind.is_confed())
     }
 
+    /// Whether the first segment is an `AS_CONFED_SEQUENCE` (RFC 5065 §5).
+    #[must_use]
+    pub fn starts_in_confed(&self) -> bool {
+        (self.segments().next()).is_some_and(|s| s.kind == SegmentType::ConfedSequence)
+    }
+
     /// Whether AS 0 appears anywhere (RFC 7607 §2: malformed).
     #[must_use]
     pub fn contains_as0(&self) -> bool {
@@ -459,22 +472,34 @@ impl<W: AsRef<[u32]>> AsPath<W> {
     /// sequence already holds 255 ASes (§5.1.2 b 1, §4.3).
     #[must_use]
     pub fn prepend(&self, asn: Asn) -> AsPath {
+        self.prepend_as(SegmentType::Sequence, asn)
+    }
+
+    /// The path with the Member-AS `asn` prepended, as sent to another one of
+    /// the confederation: to the leading `AS_CONFED_SEQUENCE`, or in a new one
+    /// (RFC 5065 §4.1 b)).
+    #[must_use]
+    pub fn prepend_member(&self, asn: Asn) -> AsPath {
+        self.prepend_as(SegmentType::ConfedSequence, asn)
+    }
+
+    fn prepend_as(&self, kind: SegmentType, asn: Asn) -> AsPath {
         let mut segments = self.segments();
         let grow = segments
             .clone()
             .next()
-            .filter(|s| s.kind == SegmentType::Sequence && s.len() < MAX_SEGMENT_LEN);
+            .filter(|s| s.kind == kind && s.len() < MAX_SEGMENT_LEN);
         // One word more for an AS added to the first sequence, two for a
         // new segment.
         let mut b =
             Builder::with_capacity(self.words.as_ref().len() + if grow.is_some() { 1 } else { 2 });
         if let Some(seg) = grow {
             segments.next();
-            b.header(SegmentType::Sequence, seg.len() + 1);
+            b.header(kind, seg.len() + 1);
             b.0.push(asn.0);
             b.0.extend_from_slice(seg.asns);
         } else {
-            b.header(SegmentType::Sequence, 1);
+            b.header(kind, 1);
             b.0.push(asn.0);
         }
         for seg in segments {
@@ -506,6 +531,12 @@ impl<W: AsRef<[u32]>> AsPath<W> {
         let mut b = Builder::with_capacity(self.words.as_ref().len());
         let mut public_seen = false;
         for seg in self.segments() {
+            // Member-AS numbers are private ones as a rule, and go when the
+            // route leaves the confederation.
+            if seg.kind.is_confed() {
+                b.segment(seg);
+                continue;
+            }
             let mut asns = Vec::with_capacity(seg.len());
             for asn in seg.asns() {
                 let private = asn.is_private() || asn.is_reserved();

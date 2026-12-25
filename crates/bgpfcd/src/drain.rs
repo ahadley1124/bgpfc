@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use bgpfc_config::Config;
 use bgpfc_config::ast::GracefulShutdown;
+use bgpfc_wire::update::PeerKind;
 
 /// How long a session is drained before it closes, unless the operator
 /// says: RFC 8326 §4.2 has the operator wait "for BGP routing convergence on
@@ -91,7 +92,7 @@ fn external(config: &Config) -> impl Iterator<Item = IpAddr> {
     config
         .neighbors
         .iter()
-        .filter(|n| n.remote_as != config.local_as)
+        .filter(|n| config.kind(n) == PeerKind::External)
         .map(|n| n.addr)
 }
 

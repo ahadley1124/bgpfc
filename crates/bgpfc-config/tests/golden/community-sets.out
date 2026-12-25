@@ -5,6 +5,7 @@ Config {
     local_as: Asn(
         65000,
     ),
+    confederation: None,
     cluster_id: None,
     client_to_client: true,
     multipath: Multipath {

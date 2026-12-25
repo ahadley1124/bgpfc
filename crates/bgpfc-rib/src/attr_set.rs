@@ -35,7 +35,7 @@ pub struct AttrSet {
     /// Whether there is one is among the flags.
     med: u32,
     local_pref: u32,
-    /// The leftmost AS of the path, 0 if it is empty.
+    /// The leftmost AS of the path outside our confederation, 0 without one.
     first_as: Asn,
     path: u16,
     /// What the path counts for in route selection.
@@ -163,7 +163,7 @@ impl From<PathAttrs> for AttrSet {
             rare: (rare != Rare::default()).then(|| Box::new(rare)),
             med: a.med.unwrap_or(0),
             local_pref: a.local_pref.unwrap_or(0),
-            first_as: a.as_path.first_asn().unwrap_or(Asn(0)),
+            first_as: a.as_path.outside_asns().next().unwrap_or(Asn(0)),
             path: count(path.len()),
             hops: count(a.as_path.hop_count()),
             communities: count(a.communities.len()),
@@ -309,7 +309,8 @@ impl AttrSet {
         self.hops
     }
 
-    /// The leftmost AS of the path, if it has one.
+    /// The leftmost AS of the path outside our confederation (RFC 5065), if
+    /// it has one.
     pub(crate) fn first_as(&self) -> Option<Asn> {
         Some(self.first_as).filter(|a| *a != Asn(0))
     }

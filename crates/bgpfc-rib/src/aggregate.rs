@@ -366,7 +366,7 @@ impl Rib {
 
     /// The attributes of the aggregate `prefix`, if it has contributors.
     pub(crate) fn aggregated(&self, prefix: Prefix) -> Option<PathAttrs> {
-        let us = (self.s.cx.local_as, self.s.cx.router_id);
+        let us = (self.s.cx.us.outside, self.s.cx.router_id);
         self.aggregates.0.get(&prefix)?.attributes(prefix, us)
     }
 

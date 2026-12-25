@@ -15,6 +15,7 @@ use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::role::LocalRole;
 use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, RouterId};
+use bgpfc_wire::update::PeerKind;
 
 use crate::community::{CommunityKind, CommunityPattern};
 use crate::error::{ConfigError, Pos};
@@ -119,6 +120,15 @@ impl Default for Multipath {
     }
 }
 
+/// `confederation` (RFC 5065).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Confederation {
+    /// `identifier`: the AS Confederation Identifier.
+    pub identifier: Asn,
+    /// `members`: the Member-AS Numbers of the others, in order.
+    pub members: Vec<Asn>,
+}
+
 /// A whole configuration file, after validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -126,6 +136,8 @@ pub struct Config {
     pub router_id: RouterId,
     /// `local-as`: our AS (RFC 4271 §4.2; never 0, RFC 7607 §2).
     pub local_as: Asn,
+    /// `confederation`: the one we are in, with `local-as` our Member-AS.
+    pub confederation: Option<Confederation>,
     /// `cluster-id`: our `CLUSTER_ID` as a route reflector (RFC 4456 §7).
     /// `None` takes the `router-id`: a cluster with a single reflector
     /// "will be identified by the BGP Identifier of the RR".
@@ -217,6 +229,26 @@ impl Config {
         let redistribute =
             (self.redistribute.as_ref()).map(|r| ("redistribute kernel", r.pos, r.policy.as_str()));
         originate.into_iter().chain(redistribute)
+    }
+
+    /// The AS that neighbors outside our confederation know us by: its
+    /// identifier, or `local-as` where there is none (RFC 5065 §4).
+    #[must_use]
+    pub fn outside_as(&self) -> Asn {
+        (self.confederation.as_ref()).map_or(self.local_as, |c| c.identifier)
+    }
+
+    /// What kind of a neighbor `n` is.
+    #[must_use]
+    pub fn kind(&self, n: &Neighbor) -> PeerKind {
+        let member = |c: &Confederation| c.members.contains(&n.remote_as);
+        if n.remote_as == self.local_as {
+            PeerKind::Internal
+        } else if self.confederation.as_ref().is_some_and(member) {
+            PeerKind::Confederation
+        } else {
+            PeerKind::External
+        }
     }
 
     /// What this router is to `n` as a route reflector (RFC 4456 §6).

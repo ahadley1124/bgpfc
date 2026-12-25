@@ -138,7 +138,9 @@ impl ConfigDiff {
     /// Compare `old` with `new`.
     #[must_use]
     pub fn between(old: &Config, new: &Config) -> ConfigDiff {
-        let identity_changed = old.router_id != new.router_id || old.local_as != new.local_as;
+        let identity_changed = old.router_id != new.router_id
+            || old.local_as != new.local_as
+            || old.confederation != new.confederation;
         let mut d = ConfigDiff::default();
         for (changed, what) in [
             (identity_changed, GlobalChange::Identity),

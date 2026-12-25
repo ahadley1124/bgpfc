@@ -65,7 +65,9 @@ impl Multipath {
     pub fn limit(self, kind: PeerKind) -> usize {
         usize::from(match kind {
             PeerKind::External => self.external,
-            PeerKind::Internal => self.internal,
+            // RFC 5065 §5.3: "treat a route that is learned from a peer that is
+            // in the same confederation ... as "internal"."
+            PeerKind::Internal | PeerKind::Confederation => self.internal,
         })
     }
 

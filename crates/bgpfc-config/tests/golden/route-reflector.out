@@ -5,6 +5,7 @@ Config {
     local_as: Asn(
         65000,
     ),
+    confederation: None,
     cluster_id: Some(
         ClusterId(
             3221226084,

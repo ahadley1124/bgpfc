@@ -116,7 +116,7 @@ pub use export::{Batch, Source};
 pub use limits::{Counted, LimitReport, Over, PrefixLimit};
 pub use monitor::{Change, Watch};
 pub use multipath::{Hops, Multipath};
-pub use peer::{EnhancedRefresh, LocalAs, LongLived, PathLimit, PeerInfo, SessionOptions};
+pub use peer::{Ases, EnhancedRefresh, LocalAs, LongLived, PathLimit, PeerInfo, SessionOptions};
 pub use reflection::{Reflection, Reflector};
 pub use refresh::{RefreshIgnored, RefreshReport};
 pub use reimport::Reimport;
@@ -863,7 +863,8 @@ struct Sessions {
 
 /// What import and export apply to a route.
 struct Context {
-    local_as: Asn,
+    /// The AS we are in, and the one the outside knows.
+    us: Ases,
     /// Our BGP Identifier, which an `ORIGINATOR_ID` may name (RFC 4456
     /// §8).
     router_id: Option<RouterId>,
@@ -1084,13 +1085,13 @@ impl Scratch {
 }
 
 impl Rib {
-    /// An empty RIB for a speaker in `local_as` that accepts every route.
+    /// An empty RIB for a speaker in `us` that accepts every route.
     #[must_use]
-    pub fn new(local_as: Asn) -> Rib {
-        Rib::with_policies(local_as, Box::new(AcceptAll))
+    pub fn new(us: impl Into<Ases>) -> Rib {
+        Rib::with_policies(us, Box::new(AcceptAll))
     }
 
-    /// An empty RIB for a speaker in `local_as` with the given policies.
+    /// An empty RIB for a speaker in `us` with the given policies.
     /// Validation is off ([`NullSource`]: every route `Disabled`) until
     /// [`Rib::validation_changed`] gives it a source, and nothing acts on
     /// the state beyond policy ([`Enforcement::Off`], [`Startup::Accept`],
@@ -1098,14 +1099,14 @@ impl Rib {
     /// [`Rib::set_startup`] and [`Rib::set_aspa`] say otherwise. Every next hop resolves to itself until [`Rib::kernel`]
     /// gives the kernel's routing table.
     #[must_use]
-    pub fn with_policies(local_as: Asn, policies: Box<dyn Policies>) -> Rib {
+    pub fn with_policies(us: impl Into<Ases>, policies: Box<dyn Policies>) -> Rib {
         Rib {
             locals: Locals::default(),
             aggregates: Aggregates::default(),
             tables: FamilyMap::default(),
             s: Sessions {
                 cx: Context {
-                    local_as,
+                    us: us.into(),
                     router_id: None,
                     policies: Arc::new(Local::new(policies)),
                     interner: Interner::default(),
@@ -1200,7 +1201,7 @@ impl Rib {
     /// Our AS.
     #[must_use]
     pub fn local_as(&self) -> Asn {
-        self.s.cx.local_as
+        self.s.cx.us.member
     }
 
     /// A session reached Established: remember the peer and send it the
@@ -1821,7 +1822,7 @@ impl Rib {
             // (RFC 6793 §4.2.3), so that a two-octet peer's route does not
             // seem to come from AS_TRANS. Every route of this part of the
             // UPDATE has the same path, and so the same origin.
-            let origin = RouteOrigin::from_as_path(&attrs.as_path(), cx.local_as);
+            let origin = RouteOrigin::from_as_path(&attrs.as_path(), cx.us.outside);
             let part = Part {
                 family,
                 peer: id,
@@ -2945,7 +2946,7 @@ impl Sessions {
         best: &'a Route,
         to: &PeerInfo,
     ) -> Egress<'a> {
-        let ours = self.cx.local_as;
+        let ours = self.cx.us.outside;
         Egress {
             // RFC 6811 §3: the state policy set is the one the route is used
             // with, here too.
@@ -3148,7 +3149,7 @@ impl Sessions {
             (Some(b), Some(a))
                 if b.is(&a)
                     || export::same_rewrite(
-                        self.cx.local_as,
+                        self.cx.us,
                         family,
                         b.attrs(),
                         a.attrs(),
@@ -3247,7 +3248,7 @@ impl Sessions {
             (Some(b), Some(a))
                 if b.is(&a)
                     || export::same_rewrite(
-                        self.cx.local_as,
+                        self.cx.us,
                         family,
                         b.attrs(),
                         a.attrs(),
@@ -3287,7 +3288,7 @@ impl Sessions {
             (Some(b), Some(a))
                 if b.is(&a)
                     || export::same_rewrite(
-                        self.cx.local_as,
+                        self.cx.us,
                         family,
                         b.attrs(),
                         a.attrs(),
@@ -3306,7 +3307,7 @@ impl Sessions {
         if !batch.is_empty() {
             self.queue_sweep(id, family);
         }
-        Sessions::encode(self.cx.local_as, &self.peer(id).info, family, &batch, out);
+        Sessions::encode(self.cx.us, &self.peer(id).info, family, &batch, out);
         for a in batch.take_sets() {
             self.cx.interner.release(a);
         }
@@ -3323,7 +3324,7 @@ impl Sessions {
             if !batch.is_empty() {
                 self.queue_sweep(*id, *family);
             }
-            Sessions::encode(self.cx.local_as, &self.peer(*id).info, *family, batch, out);
+            Sessions::encode(self.cx.us, &self.peer(*id).info, *family, batch, out);
             // The sets a policy changed are held by nothing else.
             for a in batch.take_sets() {
                 self.cx.interner.release(a);
@@ -3332,17 +3333,11 @@ impl Sessions {
         batches.0.clear();
     }
 
-    fn encode(
-        local_as: Asn,
-        to: &PeerInfo,
-        family: AddressFamily,
-        batch: &Batch,
-        out: &mut impl Sink,
-    ) {
+    fn encode(us: Ases, to: &PeerInfo, family: AddressFamily, batch: &Batch, out: &mut impl Sink) {
         if batch.is_empty() {
             return;
         }
-        out.put(match batch.encode(local_as, family, to) {
+        out.put(match batch.encode(us, family, to) {
             // Every route was past the limit.
             Ok(messages) if messages.is_empty() => return,
             Ok(messages) => Output::Send {
@@ -3758,15 +3753,17 @@ fn admit(
     // import policy can make it usable, and our AS is fixed for the life of
     // the RIB.
     let leftmost_ok = info.kind == PeerKind::Internal
-        || attrs.first_as().is_some_and(|asn| {
+        || attrs.as_path().first_asn().is_some_and(|asn| {
             asn == info.remote_as
                 || info.role == Some(Role::RouteServerClient)
                 || info.options.any_first_as
         });
     // Of the ASes we are in, the one the neighbor knows us by as well
     // (RFC 7705 §3.3): its own path does not come through us.
-    let ours = [cx.local_as, info.known_as(cx.local_as)];
-    let by = if ours.iter().any(|asn| attrs.as_path().contains(*asn)) {
+    let known_as = info.known_as(cx.us);
+    let us_again = cx.us.are_in(attrs.as_path())
+        || (known_as != cx.us.member && attrs.as_path().contains(known_as));
+    let by = if us_again {
         Some(Loop::As)
     } else {
         reflection::looped(cx.router_id, info, &attrs)

@@ -24,14 +24,14 @@ use std::cmp::Reverse;
 use std::sync::Arc;
 
 use bgpfc_wire::prefix::Prefix;
-use bgpfc_wire::types::{AddressFamily, Asn, PathId};
+use bgpfc_wire::types::{AddressFamily, PathId};
 
 use crate::attr_set::AttrSet;
 use crate::attrs::Interner;
 use crate::decision::{self, Candidate};
 use crate::export::{self, Batch};
 use crate::pacing::{Offer, Pace, Pacing, Tick};
-use crate::peer::{PathLimit, PeerInfo};
+use crate::peer::{Ases, PathLimit, PeerInfo};
 use crate::store::{Destination, PeerId, PrefixMap};
 use crate::{Batches, Deadline, Exported, PeerState, Sessions, count};
 
@@ -140,7 +140,7 @@ fn plan(
     old: &[SentPath],
     (chosen, displaced): (&[Chosen], &[Chosen]),
     how: Sync,
-    (local_as, family): (Asn, AddressFamily),
+    (us, family): (Ases, AddressFamily),
     info: &PeerInfo,
 ) -> Plan {
     let mut plan = Plan::default();
@@ -164,7 +164,7 @@ fn plan(
         };
         let same = match &path.exported {
             Exported::Own(a) if Arc::ptr_eq(a, &sent.attrs) => true,
-            e => export::same_rewrite(local_as, family, &sent.attrs, e.attrs(), info),
+            e => export::same_rewrite(us, family, &sent.attrs, e.attrs(), info),
         };
         if how == Sync::Full || !same {
             plan.announce.push(Announce {
@@ -320,7 +320,7 @@ impl Sessions {
             old,
             (open.chosen(), open.displaced()),
             how,
-            (self.cx.local_as, family),
+            (self.cx.us, family),
             &self.peer(id).info,
         );
         if plan.withdraw.is_empty() && plan.announce.is_empty() {
@@ -529,6 +529,8 @@ mod tests {
     use bgpfc_wire::types::RouterId;
     use bgpfc_wire::update::PeerKind;
 
+    use bgpfc_wire::types::Asn;
+
     use super::*;
     use crate::attrs::PathAttrs;
 
@@ -606,7 +608,7 @@ mod tests {
             &[],
             (&[chosen(1, 0, &a), chosen(2, 0, &a), chosen(1, 7, &a)], &[]),
             Sync::Change,
-            (LOCAL, V4),
+            (LOCAL.into(), V4),
             &info(),
         );
         assert_eq!(
@@ -640,7 +642,7 @@ mod tests {
         let a = attrs(65_001);
         let old = [sent(1, 0, 1, &a), sent(2, 0, 3, &a), sent(3, 0, 4, &a)];
         let new: Vec<Chosen> = (1..=6).map(|src| chosen(src, 0, &a)).collect();
-        let p = plan(&old, (&new, &[]), Sync::Change, (LOCAL, V4), &info());
+        let p = plan(&old, (&new, &[]), Sync::Change, (LOCAL.into(), V4), &info());
         assert_eq!(p.withdraw, vec![]);
         assert_eq!(
             p.announce
@@ -659,7 +661,7 @@ mod tests {
         // Now (2, 0) with other attributes, (3, 0) as it was, and a new
         // (5, 0); (1, 0) is gone.
         let new = [chosen(2, 0, &b), chosen(3, 0, &a), chosen(5, 0, &a)];
-        let p = plan(&old, (&new, &[]), Sync::Change, (LOCAL, V4), &info());
+        let p = plan(&old, (&new, &[]), Sync::Change, (LOCAL.into(), V4), &info());
         assert_eq!(
             p.withdraw,
             vec![Withdraw {
@@ -685,7 +687,7 @@ mod tests {
             ]
         );
         // A route refresh sends them all again, under the same identifiers.
-        let p = plan(&old, (&new, &[]), Sync::Full, (LOCAL, V4), &info());
+        let p = plan(&old, (&new, &[]), Sync::Full, (LOCAL.into(), V4), &info());
         assert_eq!(
             p.withdraw,
             vec![Withdraw {
@@ -711,7 +713,7 @@ mod tests {
             &old,
             (&[chosen(3, 0, &a)], &[chosen(2, 0, &a)]),
             Sync::Change,
-            (LOCAL, V4),
+            (LOCAL.into(), V4),
             &info(),
         );
         assert_eq!(
@@ -737,7 +739,7 @@ mod tests {
             &old,
             (&[chosen(1, 6, &a)], &[]),
             Sync::Change,
-            (LOCAL, V4),
+            (LOCAL.into(), V4),
             &info(),
         );
         assert_eq!(
@@ -760,7 +762,7 @@ mod tests {
             &old,
             (&[chosen(1, 5, &a)], &[]),
             Sync::Change,
-            (LOCAL, V4),
+            (LOCAL.into(), V4),
             &info(),
         );
         assert_eq!(p, Plan::default());

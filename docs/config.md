@@ -44,6 +44,8 @@ config       = { global | prefix-list | policy | tcp-ao | template | neighbor
 global       = "include" argument ";"            (* repeatable; see "Files" *)
              | "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
              | "local-as" asn ";"                (* required; never 0 *)
+             | "confederation" "{" "identifier" asn ";" { "members" asn { asn } ";" } "}"
+                                                 (* see "Confederations" *)
              | "cluster-id" ipv4 ";"             (* default the router-id; not 0.0.0.0 *)
              | "client-to-client-reflection" yes-no ";"   (* default yes *)
              | "maximum-paths" [ "external" paths ] [ "internal" paths ] ";"
@@ -1327,6 +1329,32 @@ mode dry-run; }`, the default. A reload that makes bgpfcd a reflector, or
 none, or changes the `cluster-id` or `client-to-client-reflection`, resets
 the sessions of all internal neighbors, and one that only changes which
 neighbors are clients resets those.
+
+**Confederations.** A large AS can be split into Member-ASes, so that not every
+router of it needs a session with every other (RFC 5065). `local-as` is then our
+Member-AS, a private number as a rule, `identifier` the AS that the world knows
+the whole confederation by, and `members` the other Member-ASes that we have
+sessions with:
+
+```
+local-as 65001;
+confederation { identifier 64500; members 65002 65003; }
+```
+
+A neighbor whose `remote-as` is one of `members` is in our confederation. It is
+sent our Member-AS Number, and routes with the next hop, LOCAL_PREF and MED that
+they have (§5.2), as within one AS: it needs a route to those next hops, or `set
+next-hop self` in our export policy. What it sends counts as internal in route
+selection, the Member-ASes in the path do not make the path longer (§5.3), and
+`no-export` lets a route go to it while `no-export-subconfed` does not. Like an
+external neighbor it is one hop away unless `multihop` says otherwise. It cannot
+have a `role`, `local-as` or `route-reflector-client`.
+
+Every other neighbor sees the one AS `identifier`, in the OPEN and in the paths,
+from which the Member-ASes are taken (§4.1 c)). An `as-path` clause and
+`as-path prepend` in a policy, `redistribute`, `aggregate` and origin validation
+do as well. A route whose path has our `identifier`, or `local-as` among its
+Member-ASes, has been here before and is ignored.
 
 **BGP Roles.** `role customer;` says that our Role on the session is
 Customer: the neighbor is our transit provider (RFC 9234 §4). The names
@@ -2628,7 +2656,8 @@ constraints above; `extended-next-hop` only with `ipv4-unicast` in
 `families`; `maximum-prefix` and `add-path` only for a family in
 `families`; a `role` only on an external session, and `role-strict yes`
 only with a `role`; `route-reflector-client yes` only on an internal
-session; `restart-time` and `stale-time` only with
+session; none of these for a neighbor in our confederation, whose
+`identifier` is no Member-AS and no neighbor's `remote-as`; `restart-time` and `stale-time` only with
 `graceful-restart yes`; `refresh-stale-time` not with
 `enhanced-refresh no`; `multihop` from 1 to 255; `ttl-security` from 1 to
 254 and not with `multihop`; `graceful-shutdown yes` only on an external
@@ -2693,8 +2722,8 @@ without a reset. So do a changed `graceful-shutdown` (see **Graceful
 shutdown**) and a changed `bfd` (see **BFD**), and a changed `maximum-prefix`:
 a session that already holds more routes than its new limit ends as if it
 had just exceeded it, and a raised limit does not start a neighbor the old
-one stopped (`bgpfcctl clear neighbor` does). A changed `router-id` or
-`local-as` resets every session, and a changed `cluster-id` or
+one stopped (`bgpfcctl clear neighbor` does). A changed `router-id`,
+`local-as` or `confederation` resets every session, and a changed `cluster-id` or
 `client-to-client-reflection`, or the first client, those of the internal
 neighbors (see **Route reflection**). A changed `maximum-paths` or
 `multipath-relax` resets none: the kernel gets the routes it changes.

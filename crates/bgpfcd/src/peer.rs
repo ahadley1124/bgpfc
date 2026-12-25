@@ -1722,6 +1722,7 @@ impl Peer {
             } else {
                 NextHops::Global
             },
+            confederation: self.cfg.fsm.confederation,
             ..decode_context(self.session.as_ref(), self.cfg.allow_as_set)
         };
         match UpdateMessage::decode(body, &ctx) {
@@ -2057,6 +2058,7 @@ fn decode_context(session: Option<&Session>, allow_as_set: bool) -> DecodeContex
             next_hops: bgpfc_wire::update::NextHops::Global,
             four_octet_as: s.four_octet_as,
             peer: s.peer,
+            confederation: bgpfc_wire::update::Confederation::Outside,
             allow_as_set,
             // RFC 8950 §3, §4: once we advertised the capability, whether
             // or not the peer did; without it RFC 7606 §7.11 expects four
@@ -2072,6 +2074,7 @@ fn decode_context(session: Option<&Session>, allow_as_set: bool) -> DecodeContex
             next_hops: bgpfc_wire::update::NextHops::Global,
             four_octet_as: false,
             peer: PeerKind::External,
+            confederation: bgpfc_wire::update::Confederation::Outside,
             allow_as_set,
             extended_next_hop: false,
             add_path: bgpfc_wire::update::AddPathFamilies::NONE,

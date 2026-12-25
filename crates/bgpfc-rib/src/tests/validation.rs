@@ -282,10 +282,8 @@ fn states_are_set_on_arrival_from_the_source() {
         ("198.18.0.0/15", 24, 4_200_000_000),
         ("2001:db8::/32", 48, 64_496),
     ]);
-    assert_eq!(
-        outputs(|o| rib.validation_changed(all(set), now(), o)),
-        vec![]
-    );
+    let out = outputs(|o| rib.validation_changed(all(set), now(), o));
+    assert_eq!(out, vec![]);
     let e1 = peer("10.0.0.1", 65_001, 1);
     let i1 = peer("10.0.0.2", 65_000, 2);
     let mut old = peer("10.0.0.3", 65_003, 3);
@@ -345,6 +343,7 @@ fn states_are_set_on_arrival_from_the_source() {
         })
         .unwrap();
     let ctx = DecodeContext {
+        confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: false,
         peer: PeerKind::External,

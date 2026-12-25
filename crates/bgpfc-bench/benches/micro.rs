@@ -73,6 +73,7 @@ fn ns(ps: u64) -> String {
 }
 
 const CTX: DecodeContext = DecodeContext {
+    confederation: bgpfc_wire::update::Confederation::Outside,
     next_hops: bgpfc_wire::update::NextHops::Global,
     four_octet_as: true,
     peer: PeerKind::External,
