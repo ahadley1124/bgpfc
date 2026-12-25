@@ -90,6 +90,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bgpfc-igpd"
+version = "1.1.0"
+dependencies = [
+ "bgpfc-config",
+ "bgpfc-control",
+ "bgpfc-crypto",
+ "bgpfc-fib",
+ "bgpfc-log",
+ "bgpfc-ospf",
+ "bgpfc-policy",
+ "bgpfc-sys",
+ "bgpfc-wire",
+]
+
+[[package]]
 name = "bgpfc-log"
 version = "1.1.0"
 

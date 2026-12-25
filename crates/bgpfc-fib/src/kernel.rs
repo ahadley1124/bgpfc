@@ -82,7 +82,7 @@ const RTNH_F_DEAD: u8 = 1;
 /// `sizeof(struct ifinfomsg)`: `ifi_family` u8, pad u8, `ifi_type` u16,
 /// `ifi_index` int, `ifi_flags` u32, `ifi_change` u32
 /// (`<linux/rtnetlink.h>`).
-const IFINFOMSG_LEN: usize = 16;
+pub(crate) const IFINFOMSG_LEN: usize = 16;
 /// `IFLA_IFNAME` (`<linux/if_link.h>`): the name, NUL-terminated.
 const IFLA_IFNAME: u16 = 3;
 /// `IFF_UP` (`<linux/if.h>`): administratively up.
@@ -90,7 +90,7 @@ const IFF_UP: u32 = 0x1;
 /// `sizeof(struct ifaddrmsg)`: `ifa_family`, `ifa_prefixlen`,
 /// `ifa_flags`, `ifa_scope` (u8 each), `ifa_index` u32
 /// (`<linux/if_addr.h>`).
-const IFADDRMSG_LEN: usize = 8;
+pub(crate) const IFADDRMSG_LEN: usize = 8;
 /// `IFA_ADDRESS` and `IFA_LOCAL`, `<linux/if_addr.h>`.
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;

@@ -416,8 +416,8 @@ impl Ospf {
             let entry = at
                 .and_then(|at| self.db_mut(at))
                 .and_then(|db| db.0.get_mut(key));
-            if let Some(e) = entry {
-                e.told = true;
+            if let Some(e) = entry.filter(|e| e.told == 0) {
+                e.told = seconds;
             }
         }
         match found {

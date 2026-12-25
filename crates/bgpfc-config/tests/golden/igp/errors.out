@@ -1,0 +1,105 @@
+errors.conf:1:11: router-id must not be 0.0.0.0
+  router-id 0.0.0.0;
+            ^
+errors.conf:2:1: unknown statement `local-as` in the configuration
+  local-as 65000;
+  ^
+errors.conf:3:14: `0` is not a number from 1 to 2147483647
+  fib { metric 0; mode maybe; metric 1 2; }
+               ^
+errors.conf:3:22: `maybe` is not `dry-run` or `install`
+  fib { metric 0; mode maybe; metric 1 2; }
+                       ^
+errors.conf:3:38: `2` is not `plus-cost`
+  fib { metric 0; mode maybe; metric 1 2; }
+                                       ^
+errors.conf:5:5: `instance` is of `ospf v3` alone
+      instance 3;
+      ^
+errors.conf:6:19: `0` is not a number from 1 to 64
+      maximum-paths 0;
+                    ^
+errors.conf:7:18: routes of OSPF would come back as our own
+      redistribute ospf;
+                   ^
+errors.conf:8:5: prefix-list `MISSING` is not defined
+      redistribute bgp { prefix-list MISSING; metric 16777215; type 3; colour 1; }
+      ^
+errors.conf:8:52: `16777215` is not a number from 0 to 16777214
+      redistribute bgp { prefix-list MISSING; metric 16777215; type 3; colour 1; }
+                                                     ^
+errors.conf:8:67: `3` is not `1` or `2`
+      redistribute bgp { prefix-list MISSING; metric 16777215; type 3; colour 1; }
+                                                                    ^
+errors.conf:8:70: unknown statement `colour` in `redistribute`
+      redistribute bgp { prefix-list MISSING; metric 16777215; type 3; colour 1; }
+                                                                       ^
+errors.conf:9:10: `here` is not an area
+      area here { interface eth0; }
+           ^
+errors.conf:10:5: the backbone is no stub area (RFC 2328 §3.6)
+      area 0 {
+      ^
+errors.conf:10:5: range 2001:db8::/32 is not of the family
+      area 0 {
+      ^
+errors.conf:12:31: `0` is not a number from 1 to 65534
+          interface eth0 { cost 0; type ring; hello-interval 40; }
+                                ^
+errors.conf:12:39: `ring` is not `broadcast` or `point-to-point` or `passive`
+          interface eth0 { cost 0; type ring; hello-interval 40; }
+                                        ^
+errors.conf:13:9: `dead-interval` has to be longer than `hello-interval`
+          interface eth0 { hello-interval 10; dead-interval 10; }
+          ^
+errors.conf:13:9: interface `eth0` is in two places
+          interface eth0 { hello-interval 10; dead-interval 10; }
+          ^
+errors.conf:14:45: an interface has one `password-file`, or keys
+          interface eth1 { password-file "a"; key 1 { secret-file "b"; } }
+                                              ^
+errors.conf:15:26: `key` needs a `secret-file`
+          interface eth2 { key 256 { } key 1 { secret-file "x"; } key 1 { secret-file "y"; } }
+                           ^
+errors.conf:15:30: `256` is not a number from 0 to 255
+          interface eth2 { key 256 { } key 1 { secret-file "x"; } key 1 { secret-file "y"; } }
+                               ^
+errors.conf:15:65: two keys have the number 1
+          interface eth2 { key 256 { } key 1 { secret-file "x"; } key 1 { secret-file "y"; } }
+                                                                  ^
+errors.conf:17:9: `range` takes a prefix and `not-advertise`
+          range 10.0.0.0/8 maybe;
+          ^
+errors.conf:19:5: area 0.0.0.0 is defined twice
+      area 0 { stub; nssa { no-summary yes; } }
+      ^
+errors.conf:19:5: the backbone is no stub area (RFC 2328 §3.6)
+      area 0 { stub; nssa { no-summary yes; } }
+      ^
+errors.conf:19:20: `stub` or `nssa` is given more than once
+      area 0 { stub; nssa { no-summary yes; } }
+                     ^
+errors.conf:19:27: `no-summary` takes no arguments, found 1
+      area 0 { stub; nssa { no-summary yes; } }
+                            ^
+errors.conf:21:1: `ospf` has no `area`
+  ospf { }
+  ^
+errors.conf:21:1: another `ospf` has this version and instance
+  ospf { }
+  ^
+errors.conf:22:24: instances of this family are 64 to 95, not 3 (RFC 5838 §2.1)
+  ospf v3 { family ipv4; instance 3; area 0 { interface e { password-file "a"; key 1 { algorithm md5; secret-file "b"; } } } }
+                         ^
+errors.conf:22:59: `password-file` is of version 2 alone; use a `key`
+  ospf v3 { family ipv4; instance 3; area 0 { interface e { password-file "a"; key 1 { algorithm md5; secret-file "b"; } } } }
+                                                            ^
+errors.conf:22:78: an interface has one `password-file`, or keys
+  ospf v3 { family ipv4; instance 3; area 0 { interface e { password-file "a"; key 1 { algorithm md5; secret-file "b"; } } } }
+                                                                               ^
+errors.conf:22:96: `md5` is not `hmac-sha-256` or `hmac-sha-1` or `hmac-sha-384` or `hmac-sha-512`
+  ospf v3 { family ipv4; instance 3; area 0 { interface e { password-file "a"; key 1 { algorithm md5; secret-file "b"; } } } }
+                                                                                                 ^
+errors.conf:23:1: `ospf` takes `v2` or `v3`, and a block
+  ospf v4 { }
+  ^

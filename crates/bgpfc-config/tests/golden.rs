@@ -19,8 +19,24 @@ fn render(name: &str, text: &str) -> String {
 
 #[test]
 fn golden_files() {
-    let dir = golden_dir();
-    let mut confs: Vec<PathBuf> = fs::read_dir(&dir)
+    compare(&golden_dir(), render);
+}
+
+/// The files of the IGP daemon.
+#[test]
+fn golden_files_of_the_igp() {
+    compare(
+        &golden_dir().join("igp"),
+        |name, text| match bgpfc_config::igp::parse_str(name, text) {
+            Ok(cfg) => format!("{cfg:#?}\n"),
+            Err(e) => format!("{e}\n"),
+        },
+    );
+}
+
+/// Compare what `render` makes of every `*.conf` in `dir` with the `.out` next to it.
+fn compare(dir: &Path, render: impl Fn(&str, &str) -> String) {
+    let mut confs: Vec<PathBuf> = fs::read_dir(dir)
         .expect("golden dir")
         .map(|e| e.expect("entry").path())
         .filter(|p| p.extension().is_some_and(|x| x == "conf"))

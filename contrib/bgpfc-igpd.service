@@ -1,0 +1,43 @@
+# systemd unit for bgpfc-igpd (docs/igp.md): an unprivileged user with the two
+# capabilities that the daemon needs. Install with
+#   install -m 644 contrib/bgpfc-igpd.service /etc/systemd/system/
+#   useradd --system --home /run/bgpfc-igpd --shell /usr/sbin/nologin bgpfc-igpd
+#   systemctl daemon-reload && systemctl enable --now bgpfc-igpd
+[Unit]
+Description=bgpfc interior routing daemon
+Documentation=https://github.com/ahadley1124/bgpfc
+After=network-pre.target
+Wants=network-pre.target
+
+[Service]
+User=bgpfc-igpd
+Group=bgpfc-igpd
+ExecStartPre=/usr/local/bin/bgpfc-igpd -c /etc/bgpfc/igpd.conf --check
+ExecStart=/usr/local/bin/bgpfc-igpd -c /etc/bgpfc/igpd.conf
+ExecReload=/bin/kill -HUP $MAINPID
+# It says goodbye to its neighbors and removes its routes.
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=2
+
+# CAP_NET_RAW for its sockets, CAP_NET_ADMIN for install mode.
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=yes
+RuntimeDirectory=bgpfc-igpd
+
+# Hardening: nothing below is needed by the daemon.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

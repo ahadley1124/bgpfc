@@ -27,7 +27,7 @@ IGP, and with the RFC 5838 address-family extension it can also carry IPv4.
 | BIRD 3.4 | yes | `protocol ospf v3`; IPv6, or IPv4 via RFC 5838 |
 | FRR 10.9-dev | yes | `ospf6d`; IPv6 only, no virtual links |
 | GoBGP 4.11 | no | BGP only; can take OSPFv3 routes from FRR's zebra |
-| bgpfc | not planned | BGP-only daemon (AGENTS.md §1) |
+| bgpfc | partial | `bgpfc-igpd`: IPv6, and IPv4 (RFC 5838); authentication trailer; no virtual links or graceful restart |
 
 ## BIRD
 
@@ -123,8 +123,9 @@ redistribute into BGP. Sources: `gobgp docs/sources/zebra.md`,
 
 ## bgpfc
 
-Not planned. bgpfc runs no IGP (AGENTS.md §1; COMPLIANCE.md 9.1.2,
-9.1.2.2 e).
+Partial. `ospf v3 { ... }` in `bgpfc-igpd` ([`docs/igp.md`](../../docs/igp.md)), with all that
+version 2 has there. `family ipv4` in a second block routes for IPv4 (RFC 5838). `key`
+adds the Authentication Trailer (RFC 7166), with HMAC-SHA-256 unless told otherwise.
 
 ## Differences that matter
 

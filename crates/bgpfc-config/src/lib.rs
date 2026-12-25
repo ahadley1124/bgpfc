@@ -34,6 +34,7 @@ pub mod community;
 pub mod diff;
 pub mod error;
 mod files;
+pub mod igp;
 pub mod lexer;
 mod lower;
 pub mod parser;

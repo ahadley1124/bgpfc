@@ -171,7 +171,7 @@ pub fn min_ttl(stream: &TcpStream) -> io::Result<u8> {
 /// RFC 4271 Appendix E: "bits 0-2 of the DSCP field set to 110 (binary)",
 /// which with the other three clear is CS6, the class selector of routing
 /// traffic (RFC 2474 §4.2.2.2). The DSCP is the upper six bits of the octet.
-const CS6_OCTET: c_int = 0b1100_0000;
+pub(crate) const CS6_OCTET: c_int = 0b1100_0000;
 
 /// Send every later segment of `stream` with DSCP CS6: `IP_TOS`, and on an
 /// IPv6 socket `IPV6_TCLASS` as well, since an IPv4-mapped peer is sent the
@@ -282,7 +282,7 @@ impl RawAddr {
 
     /// A pointer to the address as a generic `sockaddr`, valid while
     /// `self` is.
-    fn as_ptr(&self) -> *const ffi::sockaddr {
+    pub(crate) fn as_ptr(&self) -> *const ffi::sockaddr {
         match self {
             RawAddr::V4(a) => (&raw const *a).cast::<ffi::sockaddr>(),
             RawAddr::V6(a) => (&raw const *a).cast::<ffi::sockaddr>(),
@@ -290,7 +290,7 @@ impl RawAddr {
     }
 
     /// The length of the address behind [`as_ptr`](Self::as_ptr).
-    fn len(&self) -> ffi::socklen_t {
+    pub(crate) fn len(&self) -> ffi::socklen_t {
         let n = match self {
             RawAddr::V4(_) => size_of::<ffi::sockaddr_in>(),
             RawAddr::V6(_) => size_of::<ffi::sockaddr_in6>(),

@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-use crate::config::Kind;
+use crate::config::{Config, Kind};
 use crate::engine::{At, Ospf, Output};
 use crate::exchange::takes_opaque;
 use crate::interface::{Interface, InterfaceState, neighbor_identity};
@@ -196,11 +196,11 @@ impl Ospf {
         let version = self.config.version;
         let seconds = self.seconds(now);
         let header = lsa.header(version);
-        for n in self
-            .interfaces
-            .values_mut()
-            .flat_map(|i| i.neighbors.values_mut())
-        {
+        // An area's router-LSA has the key of another area's.
+        let config = &self.config;
+        let there = self.interfaces.values_mut();
+        let there = there.filter(|i| is_in_scope(config, at, i));
+        for n in there.flat_map(|i| i.neighbors.values_mut()) {
             n.unacknowledged.remove(&header.key);
         }
         let own = self.is_own(header.key);
@@ -248,15 +248,9 @@ impl Ospf {
         now: Instant,
     ) -> bool {
         let version = self.config.version;
-        let areas = &self.config.areas;
         let (mut back, mut told) = (false, false);
         for (index, i) in &mut self.interfaces {
-            let in_scope = match at {
-                At::Link(link) => link == *index,
-                At::Area(area) => area == i.config.area,
-                At::As => (areas.get(&i.config.area)).is_some_and(|a| a.kind.takes_externals()),
-            };
-            if !in_scope {
+            if !is_in_scope(&self.config, at, i) {
                 continue;
             }
             let again = now + Duration::from_secs(i.config.retransmit.into());
@@ -306,8 +300,10 @@ impl Ospf {
             }
             i.flood.insert(key);
         }
-        if told && let Some(e) = self.db_mut(at).and_then(|db| db.0.get_mut(&key)) {
-            e.told = true;
+        let seconds = self.seconds(now);
+        let entry = self.db_mut(at).and_then(|db| db.0.get_mut(&key));
+        if let Some(e) = entry.filter(|e| told && e.told == 0) {
+            e.told = seconds;
         }
         back
     }
@@ -400,8 +396,10 @@ impl Ospf {
                 continue;
             };
             let same = (self.db(at).and_then(|db| db.get(&header.key))).is_none_or(|e| {
+                // One that is flushed has the number and checksum that it had before.
                 let ours = e.lsa.header(version);
                 (ours.sequence, ours.checksum) == (header.sequence, header.checksum)
+                    && e.leaving == header.is_max_age()
             });
             let Some(n) = self
                 .neighbor_of(index, router)
@@ -450,7 +448,9 @@ impl Ospf {
             if !self.leaving.contains(&(at, key)) {
                 continue;
             }
-            let mut neighbors = self.interfaces.values().flat_map(|i| i.neighbors.values());
+            let there = self.interfaces.values();
+            let there = there.filter(|i| is_in_scope(&self.config, at, i));
+            let mut neighbors = there.flat_map(|i| i.neighbors.values());
             if neighbors.any(|n| n.unacknowledged.contains_key(&key)) {
                 continue;
             }
@@ -510,5 +510,14 @@ impl Ospf {
         let header = lsa.header(version);
         self.install(at, lsa, now);
         self.flood(at, key, &header, None, now);
+    }
+}
+
+/// Whether LSAs of the database `at` go out of `i` (§13.3).
+fn is_in_scope(config: &Config, at: At, i: &Interface) -> bool {
+    match at {
+        At::Link(link) => link == i.config.index,
+        At::Area(area) => area == i.config.area,
+        At::As => (config.areas.get(&i.config.area)).is_some_and(|a| a.kind.takes_externals()),
     }
 }

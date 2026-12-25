@@ -169,8 +169,8 @@ sections.
 
 | Feature | BIRD | FRR | GoBGP | bgpfc | Key standards |
 |---|---|---|---|---|---|
-| [OSPFv2](ospfv2/) | yes | yes | no | not planned | RFC 2328, 3101, 5250, 3623, 5709, 7474, 6549, 6987, 7770, 4576/4577, 3630, 7684, 8665 |
-| [OSPFv3](ospfv3/) | yes | yes | no | not planned | RFC 5340, 5838, 7166, 5187, 3101 |
+| [OSPFv2](ospfv2/) | yes | yes | no | partial | RFC 2328, 3101, 5250, 3623, 5709, 7474, 6549, 6987, 7770, 4576/4577, 3630, 7684, 8665 |
+| [OSPFv3](ospfv3/) | yes | yes | no | partial | RFC 5340, 5838, 7166, 5187, 3101 |
 | [IS-IS](isis/) | no | yes | no | not planned | ISO 10589, RFC 1195, 5305, 5308, 5120, 5304, 5310, 7602, 8667, 9352, 9350 |
 | [OpenFabric](openfabric/) | no | yes | no | not planned | draft-white-openfabric-06 |
 | [RIP (RIPv1/RIPv2)](rip/) | yes | yes | no | not planned | RFC 1058, 2453, 2082, 4822, 2091 |

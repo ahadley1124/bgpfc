@@ -5,7 +5,8 @@ A BGP-4 routing daemon for Linux, written in Rust using **only the standard libr
 bgpfc speaks BGP to its neighbors, runs the RFC 4271 decision process, applies
 per-neighbor import/export policy, and installs best paths into the Linux kernel
 routing table over rtnetlink. It also ships with `bgpfcctl`, a command-line
-client, and a small localhost HTTP/JSON API for inspecting the running daemon.
+client, a small localhost HTTP/JSON API for inspecting the running daemon, and
+`bgpfc-igpd`, a daemon for OSPF ([`docs/igp.md`](docs/igp.md)).
 
 > **Status:** 1.1.0. Tested against BIRD, FRR and GoBGP, but young: it has not
 > run in production anywhere.
@@ -115,6 +116,11 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
 - BGP Roles and the Only to Customer attribute (RFC 9234, `role` per neighbor),
   with the Role Mismatch NOTIFICATION and an optional strict mode; interop
   tests against BIRD 2.14.
+- An IGP of its own, in a daemon of its own (`bgpfc-igpd`, [`docs/igp.md`](docs/igp.md)):
+  OSPF for IPv4 and IPv6 (RFC 2328, RFC 5340), with areas, stub and not-so-stubby areas,
+  equal-cost paths, HMAC-SHA authentication, and costs by the speed of a link. Its routes
+  go into the kernel, where bgpfcd resolves next hops and has the cost of each from.
+  Tested with BIRD and FRR.
 - Flow specifications (RFC 8955, RFC 8956), with `families ipv4-flowspec` or
   `ipv6-flowspec`: rules that say which traffic to filter, used and handed on
   only if the traffic is their sender's (RFC 9117); tested with GoBGP, BIRD and

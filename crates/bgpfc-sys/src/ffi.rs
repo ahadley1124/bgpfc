@@ -62,6 +62,9 @@ pub(crate) const SO_KEEPALIVE: c_int = 9;
 pub(crate) const SO_RCVBUF: c_int = 8;
 pub(crate) const SO_RCVBUFFORCE: c_int = 33;
 pub(crate) const SO_SNDBUFFORCE: c_int = 32;
+pub(crate) const SO_BINDTODEVICE: c_int = 25;
+// <linux/socket.h>
+pub(crate) const MSG_TRUNC: c_int = 0x20;
 // <linux/in.h>
 pub(crate) const IPPROTO_IP: c_int = 0;
 pub(crate) const IPPROTO_TCP: c_int = 6;
@@ -71,8 +74,17 @@ pub(crate) const IP_TTL: c_int = 2;
 pub(crate) const IP_PKTINFO: c_int = 8;
 pub(crate) const IP_RECVTTL: c_int = 12;
 pub(crate) const IP_MINTTL: c_int = 21;
+pub(crate) const IP_MULTICAST_IF: c_int = 32;
+pub(crate) const IP_MULTICAST_TTL: c_int = 33;
+pub(crate) const IP_MULTICAST_LOOP: c_int = 34;
+pub(crate) const IP_ADD_MEMBERSHIP: c_int = 35;
 // <linux/in6.h>
 pub(crate) const IPV6_UNICAST_HOPS: c_int = 16;
+pub(crate) const IPV6_CHECKSUM: c_int = 7;
+pub(crate) const IPV6_MULTICAST_IF: c_int = 17;
+pub(crate) const IPV6_MULTICAST_HOPS: c_int = 18;
+pub(crate) const IPV6_MULTICAST_LOOP: c_int = 19;
+pub(crate) const IPV6_ADD_MEMBERSHIP: c_int = 20;
 pub(crate) const IPV6_V6ONLY: c_int = 26;
 pub(crate) const IPV6_RECVPKTINFO: c_int = 49;
 pub(crate) const IPV6_PKTINFO: c_int = 50;
@@ -114,6 +126,9 @@ pub(crate) const CLONE_NEWNET: c_int = 0x4000_0000;
 // `_IO(type, nr)` is `(type << 8) | nr` (<asm-generic/ioctl.h>: no
 // direction and no size bits).
 pub(crate) const NS_GET_NSTYPE: c_ulong = 0xb703;
+// <linux/sockios.h>, <linux/ethtool.h>
+pub(crate) const SIOCETHTOOL: c_ulong = 0x8946;
+pub(crate) const ETHTOOL_GSET: u32 = 1;
 // <linux/capability.h>
 pub(crate) const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 pub(crate) const LINUX_CAPABILITY_U32S_3: usize = 2;
@@ -303,6 +318,22 @@ pub(crate) const fn bit_field(n: u32) -> u32 {
     }
 }
 
+/// `struct ifreq`, `<linux/if.h>`: a name, and a union of 24 octets of which
+/// `ifru_data`, a pointer, is what `SIOCETHTOOL` reads.
+#[repr(C)]
+pub(crate) struct ifreq_data {
+    pub(crate) ifr_name: [u8; IFNAMSIZ],
+    pub(crate) ifr_data: *mut c_void,
+    pub(crate) rest: [u8; 24 - size_of::<usize>()],
+}
+
+/// `struct ethtool_cmd`, `<linux/ethtool.h>`, as octets: 44 of them, words of 32
+/// bits aligned.
+#[repr(C, align(4))]
+pub(crate) struct ethtool_cmd {
+    pub(crate) octets: [u8; 44],
+}
+
 /// `struct pollfd`, `<asm-generic/poll.h>`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -354,6 +385,7 @@ unsafe extern "C" {
         addrlen: socklen_t,
     ) -> ssize_t;
     pub(crate) fn recv(fd: c_int, buf: *mut c_void, len: size_t, flags: c_int) -> ssize_t;
+    pub(crate) fn sendmsg(fd: c_int, msg: *const msghdr, flags: c_int) -> ssize_t; // sendmsg(2)
     pub(crate) fn recvmsg(fd: c_int, msg: *mut msghdr, flags: c_int) -> ssize_t; // recvmsg(2)
     pub(crate) fn setsockopt(
         fd: c_int,
@@ -490,6 +522,18 @@ mod tests {
     /// `recvmsg(2)`'s types, also under AGENTS.md §1.4.
     #[test]
     #[cfg(target_pointer_width = "64")]
+    fn interface_request_layouts_match_the_headers() {
+        // sizeof(struct ifreq) == 40 and sizeof(struct ethtool_cmd) == 44 on
+        // 64-bit targets.
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!((size_of::<ifreq_data>(), align_of::<ifreq_data>()), (40, 8));
+        assert_eq!(
+            (size_of::<ethtool_cmd>(), align_of::<ethtool_cmd>()),
+            (44, 4)
+        );
+    }
+
+    #[test]
     fn message_layouts_match_the_headers() {
         use std::mem::offset_of;
         assert_eq!((size_of::<iovec>(), align_of::<iovec>()), (16, 8));
