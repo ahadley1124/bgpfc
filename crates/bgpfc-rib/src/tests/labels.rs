@@ -181,6 +181,7 @@ fn ipv6_goes_over_ipv4_with_labels() {
         networks: [(
             p("2001:db8:1::/48"),
             crate::Network {
+                prefix_sid: None,
                 if_route: false,
                 discard: false,
                 communities: Vec::new(),
@@ -226,4 +227,137 @@ fn labels_follow_the_way_to_the_next_hop_and_run_out() {
         assert_eq!(out_of, n == 4);
         assert_eq!(fib(&out).len(), 1);
     }
+}
+
+/// RFC 8669: a RIB as [`rib`], with 100 to 109 for the prefixes that bring an index, and its
+/// neighbors in its segment routing domain.
+fn with_block(peers: &mut [PeerInfo]) -> Rib {
+    let mut rib = Rib::new(LOCAL_AS);
+    rib.set_labels(label(16)..=label(19));
+    rib.set_label_block(&(label(100)..=label(109)));
+    outputs(|out| rib.kernel(table(&[connected("10.0.0.0/24", 2)]), now(), out));
+    for info in peers {
+        info.options.sr_domain = crate::SrDomain::Inside;
+        outputs(|out| rib.peer_up(info.clone(), now(), out));
+    }
+    rib
+}
+
+/// [`route`] with the index `n` for its label.
+fn indexed(prefix: &str, n: u32, next_hop: &str, index: u32) -> DecodedUpdate {
+    let mut u = route(prefix, n, next_hop, &[65_001]);
+    u.message.attributes.push(PathAttribute::Unknown {
+        flags: 0xc0,
+        code: bgpfc_wire::tunnel::PREFIX_SID,
+        value: bgpfc_wire::tunnel::prefix_sid(index, (16_000, 100)),
+    });
+    u
+}
+
+#[test]
+fn a_prefix_with_an_index_gets_its_label_of_the_block() {
+    let mut peers = [
+        labeled("10.0.0.1", 65_001, 1),
+        labeled("10.0.0.2", 65_002, 2),
+    ];
+    let mut rib = with_block(&mut peers);
+    let [from, to] = &peers;
+    let mut send = |u: DecodedUpdate| outputs(|out| rib.update(from.addr, &u, now(), out));
+    let out = send(indexed("192.0.2.0/24", 500, "10.0.0.1", 5));
+    let label_105 = "105 to 10.0.0.1 label 500".to_owned();
+    assert!(ours(&out).contains(&label_105), "{:?}", ours(&out));
+    assert_eq!(told(&out, to), ["192.0.2.0/24 label 105 via 10.0.0.254"]);
+    // §5: "SHOULD advertise the BGP Prefix-SID received with the path without modification".
+    let m = &decode_sent(sends(&out, to.addr)[0], to)[0];
+    let sid = |a: &&PathAttribute| matches!(a, PathAttribute::Unknown { code: 40, .. });
+    assert_eq!(
+        m.attributes.iter().find(sid),
+        indexed("192.0.2.0/24", 500, "10.0.0.1", 5)
+            .message
+            .attributes
+            .last()
+    );
+    // The label it came with is another: ours stays, and leads there.
+    let out = send(indexed("192.0.2.0/24", 501, "10.0.0.1", 5));
+    assert!(ours(&out).contains(&"105 to 10.0.0.1 label 501".to_owned()));
+    // One past the block (§4.1, "conflicting"): a label as any.
+    let out = send(indexed("198.51.100.0/24", 501, "10.0.0.1", 10));
+    assert_eq!(told(&out, to), ["198.51.100.0/24 label 17 via 10.0.0.254"]);
+    // It goes with the route.
+    let out = send(route("192.0.2.0/24", 501, "10.0.0.1", &[65_001]));
+    assert_eq!(ours(&out), ["105 -"]);
+    assert_eq!(told(&out, to), ["192.0.2.0/24 label 17 via 10.0.0.254"]);
+}
+
+/// §4.1: "If multiple different prefixes are received with the same label index, all of the
+/// different prefixes MUST have their BGP Prefix-SID attribute considered to be "conflicting"",
+/// and "all impacted prefixes revert to using the label indices" when that is over.
+#[test]
+fn two_prefixes_with_one_index_have_none() {
+    let mut peers = [
+        labeled("10.0.0.1", 65_001, 1),
+        labeled("10.0.0.2", 65_002, 2),
+    ];
+    let mut rib = with_block(&mut peers);
+    let [from, to] = peers.clone();
+    let mut send = |u: DecodedUpdate| outputs(|out| rib.update(from.addr, &u, now(), out));
+    send(indexed("192.0.2.0/24", 500, "10.0.0.1", 5));
+    let out = send(indexed("198.51.100.0/24", 500, "10.0.0.1", 5));
+    assert_eq!(ours(&out), ["105 -"]);
+    let mut all = told(&out, &to);
+    all.sort();
+    assert_eq!(
+        all,
+        [
+            "192.0.2.0/24 label 16 via 10.0.0.254",
+            "198.51.100.0/24 label 16 via 10.0.0.254"
+        ]
+    );
+    let out = send(indexed("198.51.100.0/24", 500, "10.0.0.1", 6));
+    let mut leads = ours(&out);
+    leads.sort();
+    assert_eq!(
+        leads,
+        ["105 to 10.0.0.1 label 500", "106 to 10.0.0.1 label 500"]
+    );
+    assert_eq!(told(&out, &to).len(), 2);
+    // Where the neighbor goes, so do its prefixes and their labels.
+    let out = outputs(|out| rib.peer_down(from.addr, now(), out));
+    let mut leads: Vec<String> = ours(&out);
+    leads.retain(|l| l.starts_with("10"));
+    leads.sort();
+    assert_eq!(leads, ["105 -", "106 -"]);
+}
+
+/// §5: outside of the domain nobody is told of it, and an attribute without the index is none.
+#[test]
+fn an_index_stays_in_the_domain() {
+    let mut peers = [
+        labeled("10.0.0.1", 65_001, 1),
+        labeled("10.0.0.2", 65_002, 2),
+    ];
+    let mut rib = with_block(&mut peers);
+    let outside = labeled("10.0.0.3", 65_003, 3);
+    outputs(|out| rib.peer_up(outside.clone(), now(), out));
+    let has = |out: &[Output], to: &PeerInfo| {
+        let m = &decode_sent(sends(out, to.addr)[0], to)[0];
+        let sid = |a: &PathAttribute| matches!(a, PathAttribute::Unknown { code: 40, .. });
+        m.attributes.iter().any(sid)
+    };
+    let u = indexed("192.0.2.0/24", 500, "10.0.0.1", 5);
+    let out = outputs(|out| rib.update(peers[0].addr, &u, now(), out));
+    assert_eq!((has(&out, &peers[1]), has(&out, &outside)), (true, false));
+    assert_eq!(
+        told(&out, &outside),
+        ["192.0.2.0/24 label 105 via 10.0.0.254"]
+    );
+    // Another TLV alone.
+    let mut u = route("198.51.100.0/24", 500, "10.0.0.1", &[65_001]);
+    u.message.attributes.push(PathAttribute::Unknown {
+        flags: 0xc0,
+        code: 40,
+        value: vec![9, 0, 1, 0],
+    });
+    let out = outputs(|out| rib.update(peers[0].addr, &u, now(), out));
+    assert!(!has(&out, &peers[1]));
 }

@@ -1366,6 +1366,14 @@ builds no tunnel and originates none of them; what the RFCs ask of who does is
 | 9012 §3.1 | An endpoint in a block that is no destination is malformed | MUST | partial (its length is checked, its address is not) | | |
 | 9012 §13 | Unknown tunnels and sub-TLVs stay | MUST | done | wire/tunnel.rs | the same |
 | 9012 §11 | The attribute and the Encapsulation Extended Community filtered both ways, by default on external sessions, per session | MUST / SHOULD | done (`segment-routing`) | rib/attrs.rs `leave_sr_domain` | rib tests `tunnels_are_for_our_segment_routing_domain` |
+| 8669 §3.1 | The Label-Index TLV, 7 octets long, ignored where there is no label | MUST | done | wire/tunnel.rs `label_index`, rib/sids.rs `index_of` | tunnel.rs `a_label_index_is_read_as_written` |
+| 8669 §3.2 | The Originator SRGB TLV is not changed on the way | MUST NOT | done | | rib labels tests `a_prefix_with_an_index_gets_its_label_of_the_block` |
+| 8669 §4 | From outside the domain it is discarded unless configured otherwise | MUST | done (`segment-routing`; not logged, as it is what the default is for) | rib/attrs.rs `leave_sr_domain` | rib labels tests `an_index_stays_in_the_domain` |
+| 8669 §4.1 | Without a Label-Index TLV it is invalid | MUST | done | rib/lib.rs `admit` | as above |
+| 8669 §4.1 | The label at the index of the best route in our block is that of the prefix | SHOULD | done | rib/sids.rs | rib labels tests `a_prefix_with_an_index_gets_its_label_of_the_block`, interop vpn `prefix_sids_with_frr` |
+| 8669 §4.1 | An index out of our block, or of several prefixes, is ignored: a label as any other, and the attribute passed on | MUST / SHOULD | done (not logged) | rib/sids.rs `label` | rib labels tests `two_prefixes_with_one_index_have_none` |
+| 8669 §4.1 | When a conflict ends the prefixes have their labels back | SHOULD | done | rib/sids.rs `follow_sids` | as above |
+| 8669 §5.1 | A prefix of our own has the index configured, and may have our block with it | MUST / MAY | done | bgpfcd/wiring.rs `origination`, wire/tunnel.rs `prefix_sid` | interop vpn `prefix_sids_with_frr` |
 | 8669 §5 | The Prefix-SID attribute stays in the domain, and in the AS by default | SHOULD | done | the same | the same |
 | 8669 §5 | Passed on unmodified, unknown TLVs too | SHOULD / MUST | done | | |
 | 8669 §6 | A malformed one is ignored and not passed on | MUST | done | rib/attrs.rs `check_tunnels` | tunnel.rs `a_prefix_sid_is_a_list_of_tlvs` |

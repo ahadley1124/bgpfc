@@ -46,6 +46,9 @@ pub struct Network {
     /// `discard yes`: with a kernel route that drops what no more specific
     /// one takes.
     pub discard: bool,
+    /// `label-index N`: its place in the block of labels, for a route with labels (RFC
+    /// 8669 §3.1).
+    pub label_index: Option<u32>,
     /// `community`.
     pub communities: Vec<Community>,
     /// `large-community`.
@@ -517,6 +520,8 @@ pub struct Mpls {
     pub first: Label,
     /// The last one.
     pub last: Label,
+    /// `srgb FIRST LAST`: the labels for prefixes that bring an index (RFC 8669 §4.1).
+    pub srgb: Option<(Label, Label)>,
 }
 
 /// `vrf NAME`: the VRF that bgpfcd is of.

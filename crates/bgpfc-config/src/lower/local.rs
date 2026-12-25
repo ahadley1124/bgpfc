@@ -76,12 +76,14 @@ impl Lowerer {
         }
         let mut if_route = Once::new("if-route");
         let mut discard = Once::new("discard");
+        let mut label_index = Once::new("label-index");
         let mut communities = Once::new("community");
         let mut large_communities = Once::new("large-community");
         for o in t.block.iter().flatten() {
             match o.keyword.as_str() {
                 "if-route" => if_route.read(self, o, Self::yes_no),
                 "discard" => discard.read(self, o, Self::yes_no),
+                "label-index" => label_index.read(self, o, |l, o| l.parse_arg(o, "a number")),
                 "community" => {
                     let v = self.each(o, "a community (`asn:value`)");
                     communities.set(self, o.pos, v);
@@ -97,6 +99,7 @@ impl Lowerer {
             prefix,
             if_route: if_route.value.unwrap_or(false),
             discard: discard.value.unwrap_or(false),
+            label_index: label_index.value,
             communities: communities.value.unwrap_or_default(),
             large_communities: large_communities.value.unwrap_or_default(),
         })

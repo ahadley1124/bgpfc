@@ -65,7 +65,8 @@ global       = "include" argument ";"            (* repeatable; see "Files" *)
              | "convergence" "{" { convergence-item } "}"   (* once; see "Convergence" *)
              | "mrt" "{" { mrt-item } "}"        (* once; none: nothing is written *)
              | "bmp-station" name "{" { bmp-item } "}"   (* repeatable; each name once *)
-             | "mpls" "{" "labels" u20 u20 ";" "}"          (* once; see "Labels" *)
+             | "mpls" "{" "labels" u20 u20 ";" [ "srgb" u20 u20 ";" ] "}"
+                                                 (* once; see "Labels" and "Prefix-SIDs" *)
              | "bgpsec" "{" "key-file" path ";" "}"         (* once; see "Signed paths" *)
              | "netns" netns ";"                 (* once; default: the namespace
                                                     bgpfcd is started in *)
@@ -290,6 +291,7 @@ neighbor-item
 network      = ";" | "{" { network-item } "}" ;
 network-item = "if-route" yes-no ";"                 (* default no *)
              | "discard" yes-no ";"                  (* default no *)
+             | "label-index" u32 ";"                 (* see "Prefix-SIDs" *)
              | "community" community { community } ";"
              | "large-community" large-community { large-community } ";" ;
 aggregate-item = "contributors" name ";"             (* a prefix-list; default every more specific route *)
@@ -1021,6 +1023,29 @@ neighbor 192.0.2.2 {
   for the next restart.
 
 Without the block bgpfcd only passes such routes on, as said above.
+
+**Prefix-SIDs.** A label is each router's own matter, so a path through a network of
+labels reads differently at each hop. With an index for a prefix (RFC 8669) every
+router gives it the label at that place in a block of its own, and where the blocks are
+the same, so is the label:
+
+```
+mpls { labels 24000 24999; srgb 16000 23999; }
+originate { 192.0.2.1/32 { label-index 1; } }
+neighbor 198.51.100.1 { remote-as 65001; families ipv4-labeled; segment-routing yes;
+    import ANY; export ANY; }
+```
+
+- `srgb` is that block, the Segment Routing Global Block, apart from `labels`. The
+  best route to a prefix brings the index, in its Prefix-SID attribute, and where
+  bgpfcd is the next hop the prefix goes on with the label for it: 16001 here.
+- `label-index` gives one to a prefix of our own. The attribute says where our block
+  is, too. That no two prefixes in the network have the same one is for you to see to.
+- An index that is not in our block, or that several prefixes have, counts for nothing:
+  each of them gets a label of `labels`, as one without an index, until there is one
+  prefix left. The attribute goes on all the same.
+- The attribute is taken from neighbors with `segment-routing`, and sent to them, where
+  the routes have labels.
 
 **Segment routing.** `ipv4-sr-policy` and `ipv6-sr-policy` carry SR Policies
 (RFC 9830) from a controller to the routers that they are for. bgpfcd checks

@@ -35,6 +35,7 @@ use bgpfc_wire::mp::{MpUnreach, NextHop};
 use bgpfc_wire::nlri::{Codec, Objects};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
+use bgpfc_wire::tunnel;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId};
 use bgpfc_wire::update::{AddPathFamilies, EncodeContext, PathIds, PeerKind, UpdateMessage};
 
@@ -368,6 +369,11 @@ pub fn rewrite(
     }
     if to.options.sr_domain == SrDomain::Outside {
         out.leave_sr_domain();
+    }
+    // RFC 8669 §5: ours "MAY be attached to BGP IPv4/IPv6 Labeled Unicast prefixes", and says
+    // nothing about others (§3.1). What came with a route goes on as it is.
+    if attrs.marks().forward == Forward::Kernel && !to.options.edge.labels(family) {
+        out.remove_unknown(tunnel::PREFIX_SID);
     }
     // Whether this changed the next hop or export policy did.
     out.drop_foreign_characteristics(None);
