@@ -530,6 +530,14 @@ row per requirement:
 - **Parsing**: use a small `Reader<'a>` cursor (`u8()`, `u16_be()`,
   `take(n)`, ...) that returns `Result`. Do not use manual offset arithmetic
   on raw slices.
+- **Complexity**: what is done for each route of a table is O(1), in time that
+  the number of routes does not change: at most O(the routes to that
+  destination) or O(the peers) at once. No input is handled in O(routes ×
+  peers) looks at main memory where O(routes) would do, and none in
+  O(routes²). A function the RIB runs for each route says in its doc comment
+  what it costs. `cargo bench -p bgpfc-rib --bench convergence` has several full
+  tables come and go; quote it, and what it was before, when a change touches
+  that path.
 - **Allocation**: avoid per-route heap churn in hot paths. Attribute sets are
   interned or shared with `Arc` across routes with identical attributes.
 - **Docs**: every `pub` item has a doc comment. Module docs list the RFCs the
@@ -786,7 +794,9 @@ decisions after reviewing step 14, and the answers that followed.
     `policy`.
 30. **A native IGP**, as a daemon of its own in this workspace, so that it can
     fail without taking BGP down: OSPFv2 (#163), OSPFv3 (#164) and IS-IS
-    (#165). §2 gets its crates with the first PR.
+    (#165). §2 gets its crates with the first PR. A route takes 24 octets in
+    OSPF and 16 in IS-IS, with traffic engineering apart, and the buffers of
+    the shortest-path computation are kept from one to the next.
 31. **BGPsec (#162)**, off by default. Its cryptography is hand-written like
     everything else here (§1.1), so the documentation says that it has had no
     outside review.
