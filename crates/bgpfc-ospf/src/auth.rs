@@ -6,6 +6,8 @@
 use std::net::IpAddr;
 
 use bgpfc_crypto::{Digest, Hash};
+use bgpfc_igp::pad as pad_octets;
+pub use bgpfc_igp::{Key, Refused};
 
 use crate::Version;
 use crate::packet::{Frame, Options};
@@ -22,17 +24,6 @@ pub enum Auth {
     Keys(Vec<Key>),
 }
 
-/// A shared secret.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Key {
-    /// Its number, of which version 2 has eight bits.
-    pub id: u16,
-    /// What makes the digests: MD5 in version 2 alone, or HMAC with SHA.
-    pub hash: Hash,
-    /// The secret.
-    pub secret: Vec<u8>,
-}
-
 impl std::fmt::Debug for Auth {
     /// Without the secrets.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -44,79 +35,38 @@ impl std::fmt::Debug for Auth {
     }
 }
 
-impl std::fmt::Debug for Key {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "key {} {:?}", self.id, self.hash)
-    }
-}
-
-/// Why a packet is not who it says it is from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Refused {
-    /// Its authentication is of another type than the link's.
-    Type,
-    /// Its key is none of the link's.
-    Key,
-    /// Its password or digest is wrong.
-    Digest,
-}
-
-impl std::fmt::Display for Refused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Refused::Type => "authentication type mismatch",
-            Refused::Key => "unknown key",
-            Refused::Digest => "authentication failed",
-        })
-    }
-}
-
-/// "the hexadecimal value 0x878FE1F3 repeated" (RFC 5709 §3.3).
-const PAD: [u8; 4] = [0x87, 0x8f, 0xe1, 0xf3];
 /// The Cryptographic Protocol ID of version 3 (RFC 7166 §4.4, §7).
 const PROTOCOL: [u8; 2] = [0, 1];
 /// Octets of an Authentication Trailer before the digest.
 const TRAILER: usize = 16;
 
-impl Key {
-    /// The digest of a packet of version 2, with its key ID and sequence number
-    /// filled in.
-    fn digest_v2(&self, packet: &[u8]) -> Digest {
-        if self.hash == Hash::Md5 {
-            // §D.4.3: "the 16 byte MD5 key is appended", cut or padded.
-            let mut secret = [0; 16];
-            for (to, from) in secret.iter_mut().zip(&self.secret) {
-                *to = *from;
-            }
-            return self.hash.digest(&[packet, &secret]);
+/// The digest of a packet of version 2, with its key ID and sequence number
+/// filled in.
+fn digest_v2(key: &Key, packet: &[u8]) -> Digest {
+    if key.hash == Hash::Md5 {
+        // §D.4.3: "the 16 byte MD5 key is appended", cut or padded.
+        let mut secret = [0; 16];
+        for (to, from) in secret.iter_mut().zip(&key.secret) {
+            *to = *from;
         }
-        let pad = PAD.repeat(self.hash.len() / 4);
-        self.hash.hmac(&self.sized(&[]), &[packet, &pad])
+        return key.hash.digest(&[packet, &secret]);
     }
+    let pad = pad_octets(key.hash.len());
+    key.hash.hmac(&key.sized(&[]), &[packet, &pad])
+}
 
-    /// The digest of a packet of version 3 from `source` with the first octets of
-    /// its trailer.
-    fn digest_v3(&self, source: IpAddr, packet: &[u8], trailer: &[u8]) -> Digest {
-        // §4.5: "the first 16 octets contain the IPv6 source address".
-        let mut pad = match source {
-            IpAddr::V4(a) => a.to_ipv6_mapped().octets(),
-            IpAddr::V6(a) => a.octets(),
-        }
-        .to_vec();
-        pad.extend(PAD.repeat((self.hash.len() - 16) / 4));
-        let parts = [packet, trailer, &pad];
-        self.hash.hmac(&self.sized(&PROTOCOL), &parts)
+/// The digest of a packet of version 3 from `source` with the first octets of
+/// its trailer.
+fn digest_v3(key: &Key, source: IpAddr, packet: &[u8], trailer: &[u8]) -> Digest {
+    // §4.5: "the first 16 octets contain the IPv6 source address".
+    let mut pad = match source {
+        IpAddr::V4(a) => a.to_ipv6_mapped().octets(),
+        IpAddr::V6(a) => a.octets(),
     }
-
-    /// The secret and `more`, hashed if longer than a digest (RFC 5709 §3.3 (1)).
-    fn sized(&self, more: &[u8]) -> Vec<u8> {
-        let key = [&self.secret, more].concat();
-        if key.len() > self.hash.len() {
-            self.hash.digest(&[&key]).as_bytes().to_vec()
-        } else {
-            key
-        }
-    }
+    .to_vec();
+    pad.extend(pad_octets(key.hash.len() - 16));
+    let parts = [packet, trailer, &pad];
+    key.hash.hmac(&key.sized(&PROTOCOL), &parts)
 }
 
 impl Auth {
@@ -157,7 +107,7 @@ impl Auth {
                 packet[14..16].copy_from_slice(&[0, 2]);
                 packet[16..20].copy_from_slice(&[0, 0, key.id.to_be_bytes()[1], len]);
                 packet[20..24].copy_from_slice(&sequence.to_be_bytes()[4..]);
-                let digest = key.digest_v2(packet);
+                let digest = digest_v2(key, packet);
                 packet.extend_from_slice(digest.as_bytes());
             }
             (Version::V2, None) => {
@@ -179,7 +129,7 @@ impl Auth {
                 trailer.extend_from_slice(&[0, 0]);
                 trailer.extend_from_slice(&key.id.to_be_bytes());
                 trailer.extend_from_slice(&sequence.to_be_bytes());
-                let digest = key.digest_v3(source, packet, &trailer);
+                let digest = digest_v3(key, source, packet, &trailer);
                 packet.extend_from_slice(&trailer);
                 packet.extend_from_slice(digest.as_bytes());
             }
@@ -214,7 +164,7 @@ impl Auth {
                 found.peek().ok_or(Refused::Key)?;
                 let digest = (frame.trailer.get(..usize::from(len))).ok_or(Refused::Digest)?;
                 found
-                    .any(|k| k.digest_v2(frame.packet).matches(digest))
+                    .any(|k| digest_v2(k, frame.packet).matches(digest))
                     .then(|| Some(u32::from_be_bytes(sequence).into()))
                     .ok_or(Refused::Digest)
             }
@@ -240,7 +190,7 @@ impl Auth {
         let digest = trailer.get(TRAILER..len).ok_or(Refused::Digest)?;
         let head = &trailer[..TRAILER];
         found
-            .any(|k| k.digest_v3(source, packet, head).matches(digest))
+            .any(|k| digest_v3(k, source, packet, head).matches(digest))
             .then(|| Some(u64::from_be_bytes(*sequence)))
             .ok_or(Refused::Digest)
     }

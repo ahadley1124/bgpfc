@@ -18,7 +18,8 @@ One row per MUST / SHOULD / MAY in each in-scope RFC (AGENTS.md §6).
   and "rib decision.rs" and "rib order.rs" the property tests in
   `crates/bgpfc-rib/tests/`),
   `ospf/` is `crates/bgpfc-ospf/src/` (`routes.rs`, `areas.rs`, `refused.rs` and
-  `packets.rs` are its tests), `policy/` is `crates/bgpfc-policy/src/` ("policy tests" are
+  `packets.rs` are its tests), `isis/` is `crates/bgpfc-isis/src/` ("isis
+  routes.rs" and so on are its tests), `igp/` is `crates/bgpfc-igp/src/`, `policy/` is `crates/bgpfc-policy/src/` ("policy tests" are
   `crates/bgpfc-policy/src/tests.rs`), `fib/` is `crates/bgpfc-fib/src/`,
   `sys/` is `crates/bgpfc-sys/src/`, `rpki/` is `crates/bgpfc-rpki/src/`
   ("rpki properties" are `crates/bgpfc-rpki/tests/properties.rs`), `rtr/`
@@ -1369,6 +1370,80 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | 6987 §2 | A router that others go around | | done (`stub-router`) | ospf/origin.rs `links` | routes.rs `a_stub_router_is_gone_around` |
 | 8405 §5, §6 | The states of the back-off, and the defaults | SHOULD | done | ospf/schedule.rs | |
 | 8405 §6 | The parameters configurable | MUST | todo (always the defaults) | | |
+
+## RFC 1142 (ISO 10589) / 3719 — IS-IS
+
+The IS-IS of the IGP daemon, `bgpfc-igpd`; the protocol is in `bgpfc-isis`. ISO 10589 is
+cited by the sections of RFC 1142, which has its text; the RFCs of the working group say what
+of it is done otherwise today, and RFC 3719 first. "MUST" stands for its "shall". `sim`
+stands for the simulated networks of `isis/tests/`.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 3719 §3.2 | Up to three area addresses; others than 0 or 3 in a PDU are refused | MUST | done | isis/pdu.rs `Frame::read`, config/lower/isis.rs | isis refused.rs `what_is_not_right_is_dropped`, config golden |
+| 3719 §3.1, §3.3 | System IDs of six octets, both versions 1 | MUST | done | isis/pdu.rs `Frame::read` | isis refused.rs |
+| 1142 §7.2.3, §8.4.4, §8.4.5 | A LAN is a node; who speaks for it is chosen by priority and address, after two hello intervals, and purges its LSPs when it resigns | MUST | done | isis/hello.rs `elect`, isis/origin.rs | isis routes.rs `a_lan_has_somebody_who_speaks_for_it` |
+| 1142 §7.2.3 | One who takes over purges what the one before said of the LAN | MUST | deviates (it says nothing, as FRR: without a link to it that both ends report, the old one leads nowhere, and it ends by itself) | | isis routes.rs |
+| 1142 §7.2.8.1, §7.2.8.2 | Not through an overloaded router; a link counts if both ends report it | MUST | done | isis/spf.rs `paths` | isis routes.rs `an_overloaded_router_is_gone_around`, sim |
+| 1142 §7.2.9 | The Attached bit, and the way out of an area by the nearest router that has it | MUST | done | isis/spf.rs `leads_out`, `offer` | isis levels.rs `an_area_knows_itself_and_the_way_out` |
+| 1142 §7.2.10 | Repair of partitioned areas | MAY | n/a (not done by anybody for IP) | | |
+| 1142 §7.3.4 to §7.3.10 | Our LSPs, in up to 256 parts, anew after a change and within 15 minutes | MUST | done | isis/origin.rs, isis/fragment.rs | isis routes.rs `many_prefixes_are_told_in_many_lsps`, `lsps_are_renewed_and_those_of_the_dead_go` |
+| 1142 §7.3.6, §7.3.21 | 30 s between two versions of one LSP | MUST | deviates (a second: 30 s is a default of the time, and all of today have less) | isis/engine.rs `ORIGINATE_GAP` | |
+| 1142 §7.3.11 | The checksum | MUST | done | igp/checksum.rs | igp `a_checksum_makes_both_sums_zero` |
+| 1142 §7.3.14, §7.3.15 | Flooding: the newer is kept, spread, acknowledged and sent again | MUST | done | isis/flood.rs | sim, with one packet in 4 to 20 lost |
+| 1142 §7.3.14 e, i, 3719 §7, §8 | An LSP with a wrong checksum, or zero, is dropped and not purged | SHOULD | done | isis/flood.rs `take_lsp` | isis refused.rs |
+| 1142 §7.3.15.6 | On a LAN 30 LSPs a second at most, ten together | MUST | deviates (ten every 33 ms: a slow receiver asks for what it lost) | isis/flood.rs `send_lsps` | |
+| 1142 §7.3.16.1 | Numbers of LSPs: past what others have in our name, and silence after the last one | MUST | done | isis/flood.rs `take_lsp`, `is_mute` | isis refused.rs `what_others_say_in_our_name_is_put_right` |
+| 1142 §7.3.16.2 | Two LSPs with one number are both purged | MUST | done | isis/flood.rs `take_lsp` | isis refused.rs `two_lsps_of_one_number_are_both_forgotten` |
+| 1142 §7.3.16.3, 3719 §2.1 | Lifetimes, and those longer than our own taken | MUST | done | isis/db.rs | isis routes.rs |
+| 1142 §7.3.16.4 | Purges are spread and remembered for a while | MUST | done | isis/flood.rs `purge`, `sweep` | isis refused.rs, routes.rs `one_that_stops_says_so` |
+| 1142 §7.3.17 | Lists of all LSPs from who speaks for a LAN, and at the start of a link of two | MUST | done | isis/flood.rs `send_lists` | sim |
+| 1142 §7.3.19 | Without room for an LSP it is neither kept nor acknowledged, and the Overload bit is set | MUST | done (65,536 LSPs a level; until the next start) | isis/flood.rs `take_lsp` | |
+| 1142 §8.2.4 | Hellos on a link of two, and which levels follow from them | MUST | done | isis/hello.rs `take_hello` | isis levels.rs `level_1_is_of_one_area_and_level_2_of_all` |
+| 1142 §8.4 | Hellos on a LAN | MUST | done | isis/hello.rs | sim |
+| 3719 §6 | Hellos are padded until the neighbor is up; whether others do is no test | SHOULD | done | isis/hello.rs `pad` | |
+| 5309 §4.1, §4.5 | A LAN with two routers as a link of two; hellos of the other kind, and of another system, are dropped | MUST | done | isis/engine.rs `take`, isis/hello.rs `peer` | interop isis.rs `isis_with_frr` |
+
+## RFC 1195 / 5305 / 5308 / 5302 / 5120 — IS-IS for IP
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 1195 §3, §4 | Prefixes by IP Internal and External Reachability, with metrics of six bits | MUST | n/a (RFC 5305 in their place) | | |
+| 1195 §5 | Protocols Supported and IP Interface Address in hellos and LSPs | MUST | done | isis/hello.rs `hello`, isis/origin.rs `first` | isis packets.rs, interop isis.rs |
+| 1195 §3.10.1 | A router of level 1 leaves its area by a router of level 2 | MUST | done | isis/spf.rs | isis levels.rs |
+| 5305 §3 | Metrics of 24 bits; a link of the greatest is not used | MUST | done | isis/spf.rs `paths` | seed `links-of-the-largest-metric` |
+| 5305 §3 | Path metrics end at `MAX_PATH_METRIC` | MUST | done | isis/spf.rs | |
+| 5305 §3.1 to §3.7 | What traffic engineering wants to know of a link | MAY | n/a (kept in the LSP and passed on) | | |
+| 5305 §4, §4.1 | Prefixes with metrics of 32 bits; one over `MAX_PATH_METRIC` is not used; the up/down bit | MUST | done | isis/tlv.rs `Reach`, isis/spf.rs `offer` | isis packets.rs `an_lsp_is_read` |
+| 5305 §4.3 | The Traffic Engineering Router ID | MAY | done | isis/origin.rs `first` | |
+| 5308 §2 | IPv6 Reachability, never of link-local prefixes, neither told nor taken | MUST | done | isis/tlv.rs, isis/spf.rs `is_link_local` | isis packets.rs |
+| 5308 §3 | Link-local addresses in hellos, the others in LSPs | MUST | done | isis/hello.rs, isis/origin.rs | interop isis.rs |
+| 5308 §4 | The NLPID of IPv6 | MUST | done | isis/hello.rs `protocols` | |
+| 5308 §5 | Which of several paths is taken | MUST | done | isis/table.rs `PathKind` | isis levels.rs |
+| 5302 §3.2 | The same for IPv4 | MUST | done | isis/table.rs | isis levels.rs |
+| 5302 §3.3 | Up go the prefixes of level 1 that are used, without those that came down; the bit is ignored in level 2 | SHOULD | done | isis/spf.rs `pass_on` | isis levels.rs `level_1_is_told_of_what_the_operator_wants` |
+| 5302 §3.3 | By default nothing goes down | RECOMMENDED | done (`leak`) | isis/config.rs `Leak` | isis levels.rs |
+| 5130 §3.1 | The administrative tag of a prefix | MAY | done | isis/tlv.rs | isis levels.rs `routes_from_outside_go_to_the_highest_level` |
+| 5120 §2 | Neighbors on a LAN whatever their topologies | MUST | done | isis/hello.rs | |
+| 5120 §3 | A neighbor is told in the topologies that it takes part in, and a LAN in the standard one | MUST | done | isis/origin.rs `adjacent`, `lan_items` | sim |
+| 5120 §4 | Overload and Attached bits by topology | MUST | done | isis/origin.rs `first`, isis/spf.rs | isis levels.rs, routes.rs |
+| 5120 §6 | A calculation for each topology, with links that both ends have in it | MUST | done (topologies 0 and 2) | isis/spf.rs `compute` | sim, interop isis.rs `multi_topology_with_frr` |
+| 5120 §7.1 to §7.4 | The TLVs; those of topology 0 in them ignored | MUST | done | isis/tlv.rs `in_topology` | isis packets.rs `a_topology_of_its_own_is_read` |
+
+## RFC 5301 / 5303 / 5304 / 5310 / 6232 / 6233 — IS-IS, further
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 5301 §3 | Our name in the first LSP, and those of others shown | MAY | done | isis/origin.rs `first`, isis/engine.rs `hostname` | isis routes.rs |
+| 5303 §3.1, §3.2 | The three-way handshake, with circuit IDs of 32 bits, and without it with who does not know it | MUST | done | isis/hello.rs `peer` | seed `handshake`, sim |
+| 5304 §2 | HMAC-MD5 of hellos, LSPs and lists, over what does not change on the way | MUST | done | isis/auth.rs | isis packets.rs `pdus_are_signed_as_the_rfcs_say`, interop isis.rs |
+| 5304 §2 | A PDU with a wrong digest is dropped, and a purge that is not signed | MUST | done | isis/flood.rs `check_purge` | isis refused.rs `a_purge_has_to_be_signed_and_empty` |
+| 5304 §2.1 | An old LSP of ours with an old password has its number passed | SHOULD | todo | | |
+| 5310 §3.1 to §3.5 | HMAC-SHA with Key IDs | MUST | done (with keys of our own choosing first, all taken) | isis/auth.rs | isis packets.rs |
+| 6232 §3 | A purge says who made it | SHOULD | done | isis/flood.rs `purge` | isis refused.rs |
+| 6232 §3 | Who gets one that does not say so adds itself and the sender | SHOULD | todo | | |
+| 6232 §3, 6233 §3 | An LSP that is alive does not say so, or is dropped | MUST | done | isis/flood.rs `check_purge` | isis refused.rs |
+| 6233 §3 | With authentication, a purge has no more than it may | MUST | done | isis/flood.rs `check_purge` | isis refused.rs |
 
 ## RFC 9552 — BGP Link-State
 

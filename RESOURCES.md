@@ -99,6 +99,23 @@ wider list of BGP RFCs, with how far bgpfc implements each.
 - [RFC 3509 - Alternative Implementations of OSPF Area Border Routers](https://datatracker.ietf.org/doc/html/rfc3509)
 - [RFC 6987 - OSPF Stub Router Advertisement](https://datatracker.ietf.org/doc/html/rfc6987)
 - [RFC 8405 - Shortest Path First (SPF) Back-Off Delay Algorithm for Link-State IGPs](https://datatracker.ietf.org/doc/html/rfc8405)
+- [RFC 7474 - Security Extension for OSPFv2 When Using Manual Key Management](https://datatracker.ietf.org/doc/html/rfc7474)
+- [RFC 1142 - OSI IS-IS Intra-domain Routing Protocol](https://datatracker.ietf.org/doc/html/rfc1142), the text of ISO 10589
+- [RFC 1195 - Use of OSI IS-IS for Routing in TCP/IP and Dual Environments](https://datatracker.ietf.org/doc/html/rfc1195)
+- [RFC 3719 - Recommendations for Interoperable Networks using IS-IS](https://datatracker.ietf.org/doc/html/rfc3719)
+- [RFC 3277 - IS-IS Transient Blackhole Avoidance](https://datatracker.ietf.org/doc/html/rfc3277)
+- [RFC 5120 - M-ISIS: Multi Topology Routing in IS-ISs](https://datatracker.ietf.org/doc/html/rfc5120)
+- [RFC 5130 - A Policy Control Mechanism in IS-IS Using Administrative Tags](https://datatracker.ietf.org/doc/html/rfc5130)
+- [RFC 5301 - Dynamic Hostname Exchange Mechanism for IS-IS](https://datatracker.ietf.org/doc/html/rfc5301)
+- [RFC 5302 - Domain-Wide Prefix Distribution with Two-Level IS-IS](https://datatracker.ietf.org/doc/html/rfc5302)
+- [RFC 5303 - Three-Way Handshake for IS-IS Point-to-Point Adjacencies](https://datatracker.ietf.org/doc/html/rfc5303)
+- [RFC 5304 - IS-IS Cryptographic Authentication](https://datatracker.ietf.org/doc/html/rfc5304)
+- [RFC 5305 - IS-IS Extensions for Traffic Engineering](https://datatracker.ietf.org/doc/html/rfc5305)
+- [RFC 5308 - Routing IPv6 with IS-IS](https://datatracker.ietf.org/doc/html/rfc5308)
+- [RFC 5309 - Point-to-Point Operation over LAN in Link State Routing Protocols](https://datatracker.ietf.org/doc/html/rfc5309)
+- [RFC 5310 - IS-IS Generic Cryptographic Authentication](https://datatracker.ietf.org/doc/html/rfc5310)
+- [RFC 6232 - Purge Originator Identification TLV for IS-IS](https://datatracker.ietf.org/doc/html/rfc6232)
+- [RFC 6233 - IS-IS Registry Extension for Purges](https://datatracker.ietf.org/doc/html/rfc6233)
 
 ## Sessions: authentication and failure detection
 
@@ -109,26 +126,6 @@ wider list of BGP RFCs, with how far bgpfc implements each.
 - [RFC 5881 - Bidirectional Forwarding Detection (BFD) for IPv4 and IPv6 (Single Hop)](https://datatracker.ietf.org/doc/html/rfc5881)
 - [RFC 5882 - Generic Application of Bidirectional Forwarding Detection (BFD)](https://datatracker.ietf.org/doc/html/rfc5882)
 - [RFC 5883 - Bidirectional Forwarding Detection (BFD) for Multihop Paths](https://datatracker.ietf.org/doc/html/rfc5883)
-
-## Later: IGPs (AGENTS.md §9 step 30)
-
-- [RFC 2328 - OSPF Version 2](https://datatracker.ietf.org/doc/html/rfc2328)
-- [RFC 3101 - The OSPF Not-So-Stubby Area (NSSA) Option](https://datatracker.ietf.org/doc/html/rfc3101)
-- [RFC 3623 - Graceful OSPF Restart](https://datatracker.ietf.org/doc/html/rfc3623)
-- [RFC 5709 - OSPFv2 HMAC-SHA Cryptographic Authentication](https://datatracker.ietf.org/doc/html/rfc5709)
-- [RFC 7474 - Security Extension for OSPFv2 When Using Manual Key Management](https://datatracker.ietf.org/doc/html/rfc7474)
-- [RFC 5340 - OSPF for IPv6](https://datatracker.ietf.org/doc/html/rfc5340)
-- [RFC 5838 - Support of Address Families in OSPFv3](https://datatracker.ietf.org/doc/html/rfc5838)
-- [RFC 7166 - Supporting Authentication Trailer for OSPFv3](https://datatracker.ietf.org/doc/html/rfc7166)
-- [RFC 1195 - Use of OSI IS-IS for routing in TCP/IP and dual environments](https://datatracker.ietf.org/doc/html/rfc1195)
-- [RFC 5301 - Dynamic Hostname Exchange Mechanism for IS-IS](https://datatracker.ietf.org/doc/html/rfc5301)
-- [RFC 5302 - Domain-Wide Prefix Distribution with Two-Level IS-IS](https://datatracker.ietf.org/doc/html/rfc5302)
-- [RFC 5303 - Three-Way Handshake for IS-IS Point-to-Point Adjacencies](https://datatracker.ietf.org/doc/html/rfc5303)
-- [RFC 5305 - IS-IS Extensions for Traffic Engineering](https://datatracker.ietf.org/doc/html/rfc5305)
-- [RFC 5308 - Routing IPv6 with IS-IS](https://datatracker.ietf.org/doc/html/rfc5308)
-- [RFC 5310 - IS-IS Generic Cryptographic Authentication](https://datatracker.ietf.org/doc/html/rfc5310)
-- [RFC 6987 - OSPF Stub Router Advertisement](https://datatracker.ietf.org/doc/html/rfc6987)
-- [RFC 3277 - Intermediate System to Intermediate System (IS-IS) Transient Blackhole Avoidance](https://datatracker.ietf.org/doc/html/rfc3277)
 
 ## RPKI infrastructure (background for an RTR client)
 

@@ -1,14 +1,16 @@
 //! What the link-state protocols, OSPF and IS-IS, have in common: the checksum of what
-//! they flood, when to calculate routes, and next hops.
+//! they flood, the secrets they sign with, when to calculate routes, and next hops.
 #![forbid(unsafe_code)]
 
 pub mod checksum;
+mod key;
 mod schedule;
 
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::IpAddr;
 
+pub use key::{Key, Refused, pad};
 pub use schedule::Schedule;
 
 /// Where a route goes: out of an interface, and to a router on it unless the
