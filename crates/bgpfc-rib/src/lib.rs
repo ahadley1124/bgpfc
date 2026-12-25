@@ -110,7 +110,7 @@ pub use export::{Batch, Source};
 pub use limits::{Counted, LimitReport, Over, PrefixLimit};
 pub use monitor::{Change, Watch};
 pub use multipath::{Hops, Multipath};
-pub use peer::{EnhancedRefresh, PathLimit, PeerInfo};
+pub use peer::{EnhancedRefresh, LocalAs, PathLimit, PeerInfo, SessionOptions};
 pub use reflection::{Reflection, Reflector};
 pub use refresh::{RefreshIgnored, RefreshReport};
 pub use reimport::Reimport;
@@ -3226,7 +3226,10 @@ fn admit(
             .as_path
             .first_asn()
             .is_some_and(|asn| asn == info.remote_as || info.role == Some(Role::RouteServerClient));
-    let by = if attrs.as_path.contains(cx.local_as) {
+    // Of the ASes we are in, the one the neighbor knows us by as well
+    // (RFC 7705 §3.3): its own path does not come through us.
+    let ours = [cx.local_as, info.known_as(cx.local_as)];
+    let by = if ours.iter().any(|asn| attrs.as_path.contains(*asn)) {
         Some(Loop::As)
     } else {
         reflection::looped(cx.router_id, info, &attrs)
@@ -3577,12 +3580,23 @@ fn judge(
     attrs: &Arc<PathAttrs>,
     (rov, aspa): (RovState, AspaState),
 ) -> Judged {
+    // RFC 7705 §3.3: "The router SHOULD append the configured "Local AS" ASN
+    // in the AS_PATH attribute before installing the route or advertising
+    // the UPDATE to an iBGP neighbor." The Adj-RIB-In keeps the path as
+    // received, which is what validation and the checks of the leftmost AS
+    // are about.
+    let migrated = info.prepended_inbound().map(|asn| {
+        let mut a = PathAttrs::clone(attrs);
+        a.as_path = a.as_path.prepend(asn);
+        a
+    });
+    let seen = migrated.as_ref().unwrap_or(attrs);
     let Imported {
         verdict,
         rov: rov_set,
-    } = policies.import(info, family, prefix, attrs, rov);
+    } = policies.import(info, family, prefix, seen, rov);
     let attrs = match verdict {
-        Verdict::Accept => Arc::clone(attrs),
+        Verdict::Accept => migrated.map_or_else(|| Arc::clone(attrs), |a| interner.intern(a)),
         Verdict::Modified(mut a) => {
             // RFC 9234 §5: the ingress procedure has run, and no policy may
             // undo it or change the attribute (see `exported`).
@@ -3599,7 +3613,7 @@ fn judge(
             let admitted = policies.import_reads_rov(info)
                 && RovState::ALL.into_iter().filter(|s| *s != rov).any(|s| {
                     !matches!(
-                        policies.import(info, family, prefix, attrs, s).verdict,
+                        policies.import(info, family, prefix, seen, s).verdict,
                         Verdict::Reject
                     )
                 });

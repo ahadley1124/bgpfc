@@ -108,7 +108,7 @@ Example objects:
  "graceful_restart":{"deferred":[]},
  "rpki":{"mode":"sidecar","validation":"active"},"alarms":["rpki-sidecar-failed"]}
 
-[{"address":"198.51.100.1","remote_as":64511,"state":"Established","since_seconds":120,
+[{"address":"198.51.100.1","remote_as":64511,"local_as":65000,"state":"Established","since_seconds":120,
   "local_address":"198.51.100.2","ttl":1,"min_ttl":null,"dynamic":null,"route_reflector":null,
   "authentication":{"type":"tcp-ao","chain":"CORE","send_id":1,"asked_recv_id":1,
                     "segments_good":412,"segments_bad":0},

@@ -937,6 +937,7 @@ impl Peer {
             PeerInput::Report(reply) => {
                 let _ = reply.send(PeerReport {
                     addr: self.cfg.addr,
+                    local_as: self.fsm.local_as(),
                     remote_as: self.cfg.fsm.remote_as,
                     range: None,
                     state: self.fsm.state(),
@@ -1476,7 +1477,7 @@ impl Peer {
     fn mrt_session(&self, conn: Option<&Conn>) -> bgpfc_mrt::Session {
         bgpfc_mrt::Session {
             peer_as: self.cfg.fsm.remote_as,
-            local_as: self.cfg.fsm.local_as,
+            local_as: self.fsm.local_as(),
             peer: self.cfg.addr,
             local: conn.and_then(|c| c.local),
         }
@@ -1782,7 +1783,7 @@ impl Peer {
         };
         let config = self.fsm.config();
         let keep_pending = preserved_initiator(
-            (config.router_id, config.local_as),
+            (config.router_id, self.fsm.local_as()),
             (open.router_id, open.asn()),
         ) == Some(pending.initiator);
         bgpfc_log::info!(

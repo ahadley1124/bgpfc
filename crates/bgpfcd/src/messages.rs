@@ -15,7 +15,7 @@ use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime};
 
 use bgpfc_fsm::Session;
-use bgpfc_rib::{PrefixLimit, Reflector};
+use bgpfc_rib::{PrefixLimit, Reflector, SessionOptions};
 use bgpfc_wire::error::{CeaseSubcode, DecodeError};
 use bgpfc_wire::notification::NotificationMessage;
 use bgpfc_wire::open::OpenMessage;
@@ -134,6 +134,8 @@ pub(crate) struct PeerReport {
     pub(crate) addr: IpAddr,
     /// Configured remote AS.
     pub(crate) remote_as: bgpfc_wire::types::Asn,
+    /// The AS our next OPEN to it names, or the last one did (RFC 7705).
+    pub(crate) local_as: bgpfc_wire::types::Asn,
     /// The prefix of its `dynamic-neighbors`, if it comes from one: what the
     /// peer table says, as a reload may move it.
     pub(crate) range: Option<Prefix>,
@@ -498,6 +500,8 @@ pub(crate) struct NeighborSettings {
     /// What we are to the neighbor as a route reflector (RFC 4456 §6);
     /// `None` if we are none, or the neighbor is external.
     pub(crate) reflector: Option<Reflector>,
+    /// The rest of what the RIB acts on.
+    pub(crate) options: SessionOptions,
 }
 
 /// What peer threads tell the RIB thread.

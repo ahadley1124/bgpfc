@@ -102,6 +102,7 @@ fn peer() -> PeerInfo {
         restart: None,
         enhanced_refresh: None,
         reflector: None,
+        options: bgpfc_rib::SessionOptions::default(),
     }
 }
 
@@ -286,6 +287,7 @@ fn decision(filter: Option<&str>, update: &DecodedUpdate) {
     for n in [1u8, 2, 4, 8, 16] {
         let neighbors: Vec<Neighbor> = (1..=n)
             .map(|i| Neighbor {
+                prepended: None,
                 addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)),
                 kind: PeerKind::External,
                 router_id: u32::from(i),

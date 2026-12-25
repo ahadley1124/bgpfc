@@ -1,0 +1,12 @@
+local-as-errors.conf:4:59: `local-as` takes an AS number, `no-prepend` and `replace-as`
+  neighbor 192.0.2.2 { remote-as 65001; import A; export A; local-as; }
+                                                            ^
+local-as-errors.conf:5:68: AS 0 is reserved (RFC 7607)
+  neighbor 192.0.2.3 { remote-as 65001; import A; export A; local-as 0; }
+                                                                     ^
+local-as-errors.conf:6:74: `prepend` is not `no-prepend` or `replace-as`
+  neighbor 192.0.2.4 { remote-as 65001; import A; export A; local-as 64510 prepend; }
+                                                                           ^
+local-as-errors.conf:7:75: `local-as` is given more than once
+  neighbor 192.0.2.5 { remote-as 65001; import A; export A; local-as 64510; local-as 64511; }
+                                                                            ^

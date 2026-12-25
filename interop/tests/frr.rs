@@ -233,6 +233,115 @@ fn prefix_limits_that_leave_the_session_up() {
     assert_eq!(log.matches("session established").count(), 2, "{log}");
 }
 
+/// The AS bgpfcd was in, which FRR still knows it by (RFC 7705).
+const OLD_AS: u32 = 64_510;
+
+/// RFC 7705 §3.3: FRR has its session with our old AS and sees that alone in
+/// front of the paths, and it is in none of the paths BIRD gets.
+/// `no-prepend` and `replace-as` go with a reload, which puts the AS there.
+#[test]
+#[ignore = "needs root, frr, bird and iproute2"]
+fn frr_keeps_its_session_with_the_old_as() {
+    let mut lab = Lab::new("la", 15);
+    let ns_c = lab.add_c();
+    let frr = Frr::start(
+        &lab,
+        &lab.b.clone(),
+        &OtherOpts {
+            local_as: FRR_AS,
+            local: lab.b_addr,
+            neighbor: lab.a_addr,
+            remote_as: OLD_AS,
+            networks: vec!["192.0.2.0/24".to_owned()],
+        },
+    );
+    let bird = Bird::start(
+        &lab,
+        &ns_c,
+        &BirdOpts {
+            local_as: BIRD_AS,
+            local: lab.c_addr,
+            local_port: 179,
+            neighbor: lab.a2_addr,
+            neighbor_port: 179,
+            remote_as: BGPFC_AS,
+            hold_time: 30,
+            passive: true,
+            statics: vec!["203.0.113.0/24".to_owned()],
+            channel: String::new(),
+            protocol: String::new(),
+            export: String::new(),
+        },
+    );
+    let opts = |options: &str| {
+        let mut to_frr = NeighborOpts::new(lab.b_addr, FRR_AS);
+        to_frr.extra = format!("local-as {OLD_AS} {options}; advertisement-interval 0;");
+        BgpfcdOpts {
+            local_as: BGPFC_AS,
+            router_id: lab.a_addr,
+            listen: vec![lab.a_addr.into(), lab.a2_addr.into()],
+            neighbors: vec![to_frr, NeighborOpts::new(lab.c_addr, BIRD_AS)],
+            extra: String::new(),
+            args: Vec::new(),
+            from_host: false,
+        }
+    };
+    let bgpfcd = start_bgpfcd(&lab, &lab.a.clone(), &opts("no-prepend replace-as"));
+    let settled = |at_frr: &str, at_bird: &str| {
+        let views = || {
+            (
+                frr_as_paths(&frr.vtysh(&lab, "show bgp ipv4 unicast 203.0.113.0/24")),
+                bird.birdc(&lab, &["show", "route", "all"]),
+            )
+        };
+        let ok = wait_for(ESTABLISH, || {
+            let (frr_has, bird_has) = views();
+            frr_has == [at_frr] && bird_has.contains(&format!("BGP.as_path: {at_bird}\n"))
+        });
+        assert!(ok, "{:?}\n{}", views(), bgpfcd.log_text());
+    };
+    settled("64510 65002", "65000 4200000001");
+    let _ = interop::bgpfcd_config(&lab, &lab.a, &opts(""));
+    bgpfcd.reload();
+    settled("64510 65000 65002", "65000 64510 4200000001");
+    // Of the two sessions, the reload reset that one.
+    let log = bgpfcd.log_text();
+    assert_eq!(log.matches("session established").count(), 3, "{log}");
+}
+
+/// RFC 7705 §4.2: FRR is in the old AS still and takes no other for an
+/// internal session. It refuses our AS, and is then sent the old one.
+#[test]
+#[ignore = "needs root, frr and iproute2"]
+fn an_internal_session_with_frr_in_the_old_as() {
+    let lab = Lab::new("li", 16);
+    let frr = Frr::start(
+        &lab,
+        &lab.b.clone(),
+        &OtherOpts {
+            local_as: OLD_AS,
+            local: lab.b_addr,
+            neighbor: lab.a_addr,
+            remote_as: OLD_AS,
+            networks: vec!["192.0.2.0/24".to_owned()],
+        },
+    );
+    let mut to_frr = NeighborOpts::new(lab.b_addr, BGPFC_AS);
+    to_frr.extra = format!("local-as {OLD_AS}; connect-retry-time 5;");
+    let opts = BgpfcdOpts::single(BGPFC_AS, lab.a_addr, to_frr);
+    let bgpfcd = start_bgpfcd(&lab, &lab.a.clone(), &opts);
+    let ok = wait_for(ESTABLISH, || {
+        let log = bgpfcd.log_text();
+        log.contains("session established") && log.contains("prefix=192.0.2.0/24")
+    });
+    let log = bgpfcd.log_text();
+    assert!(ok, "{log}\n{}", frr.summary(&lab));
+    assert!(log.contains("remote_as=AS64510"), "{log}");
+    // Internal: its routes are passed on with no AS added, and the default
+    // interval between them is that of an internal session.
+    assert!(log.contains("advertisement_interval=5"), "{log}");
+}
+
 /// Have FRR withdraw the first of its routes that BIRD has: which it is.
 fn take_one_back(lab: &Lab, frr: &Frr, bird: &Bird) -> String {
     let routes = bird.birdc(lab, &["show", "route"]);

@@ -222,6 +222,28 @@ fn internal_only(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String))
     }
 }
 
+/// RFC 7705 §3.3: "a local ASN will be provided in the configuration that is
+/// different from the globally configured ASN of the BGP router."
+fn local_as(n: &Neighbor, global: Asn, err: &mut impl FnMut(Pos, String)) {
+    let Some(l) = n.local_as else { return };
+    let mut err = |what: String| err(n.pos, format!("{}: {what}", n.label()));
+    if l.asn == global {
+        err(format!("`local-as {}` is our own AS already", l.asn.0));
+    } else if l.asn == n.remote_as {
+        err(format!(
+            "`local-as {}` is the neighbor's own AS; for an internal session \
+             across two ASes give both sides our AS as `remote-as` (RFC 7705 §4)",
+            l.asn.0
+        ));
+    } else if n.remote_as == global && (l.no_prepend || l.replace) {
+        err(
+            "`no-prepend` and `replace-as` need an external session: internal \
+             ones leave the AS_PATH alone (RFC 7705 §4.2)"
+                .to_owned(),
+        );
+    }
+}
+
 /// The checks of one neighbor's own statements against each other.
 fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
     if n.range.is_none()
@@ -309,6 +331,7 @@ fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
     }
     external_only(n, local_as, err);
     internal_only(n, local_as, err);
+    self::local_as(n, local_as, err);
     // RFC 5082 §3 has everything sent with TTL 255, and `ttl-security` says
     // how far away the neighbor is, so `multihop` has nothing left to say.
     if n.ttl_security.is_some() && n.multihop.is_some() {

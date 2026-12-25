@@ -366,6 +366,7 @@ Config {
             ),
             graceful_shutdown: Off,
             client: No,
+            local_as: None,
         },
         Neighbor {
             pos: Pos {
@@ -472,6 +473,7 @@ Config {
             ),
             graceful_shutdown: Off,
             client: No,
+            local_as: None,
         },
         Neighbor {
             pos: Pos {
@@ -533,6 +535,7 @@ Config {
             ),
             graceful_shutdown: Off,
             client: No,
+            local_as: None,
         },
     ],
     dynamic: [],

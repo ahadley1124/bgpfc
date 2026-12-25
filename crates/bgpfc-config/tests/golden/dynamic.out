@@ -154,6 +154,7 @@ Config {
             role: None,
             graceful_shutdown: Off,
             client: No,
+            local_as: None,
         },
     ],
     dynamic: [
@@ -217,6 +218,7 @@ Config {
                 role: None,
                 graceful_shutdown: Off,
                 client: No,
+                local_as: None,
             },
         },
         DynamicNeighbors {
@@ -281,6 +283,7 @@ Config {
                 role: None,
                 graceful_shutdown: Off,
                 client: No,
+                local_as: None,
             },
         },
         DynamicNeighbors {
@@ -347,6 +350,7 @@ Config {
                 role: None,
                 graceful_shutdown: Off,
                 client: Yes,
+                local_as: None,
             },
         },
         DynamicNeighbors {
@@ -411,6 +415,7 @@ Config {
                 role: None,
                 graceful_shutdown: Off,
                 client: No,
+                local_as: None,
             },
         },
         DynamicNeighbors {
@@ -473,6 +478,7 @@ Config {
                 role: None,
                 graceful_shutdown: Off,
                 client: No,
+                local_as: None,
             },
         },
     ],

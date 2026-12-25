@@ -587,6 +587,7 @@ fn engine_applies_each_neighbors_policies() {
         restart: None,
         enhanced_refresh: None,
         reflector: None,
+        options: bgpfc_rib::SessionOptions::default(),
     };
     let a = attrs(&[65_001]);
     let p: Prefix = "203.0.113.0/24".parse().unwrap();
@@ -658,6 +659,7 @@ fn peer_at(addr: &str) -> PeerInfo {
         restart: None,
         enhanced_refresh: None,
         reflector: None,
+        options: bgpfc_rib::SessionOptions::default(),
     }
 }
 
@@ -908,6 +910,7 @@ fn engine_tells_next_hop_self_what_the_session_negotiated() {
         restart: None,
         enhanced_refresh: None,
         reflector: None,
+        options: bgpfc_rib::SessionOptions::default(),
     };
     let a = attrs(&[65_001]);
     let p: Prefix = "203.0.113.0/24".parse().unwrap();
@@ -961,6 +964,7 @@ fn engine_keeps_each_neighbors_policies_apart() {
         restart: None,
         enhanced_refresh: None,
         reflector: None,
+        options: bgpfc_rib::SessionOptions::default(),
     };
     let local_pref = |v: Verdict| match v {
         Verdict::Modified(m) => m.local_pref,

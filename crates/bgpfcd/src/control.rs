@@ -1808,6 +1808,7 @@ fn write_neighbor(
     j.begin_object()
         .field_display("address", r.addr)
         .field_num("remote_as", r.remote_as.0)
+        .field_num("local_as", r.local_as.0)
         .field_display("state", r.state)
         .field_num("since_seconds", r.since.as_secs())
         .field_opt("local_address", r.local_addr)
@@ -2239,7 +2240,7 @@ fn render_neighbor(
     let all = counts(stats, r.addr);
     let mut lines = vec![
         format!("neighbor {}", r.addr),
-        format!("  remote-as {}", r.remote_as),
+        format!("  remote-as {} local-as {}", r.remote_as, r.local_as),
         format!("  state {} for {}s", r.state, r.since.as_secs()),
         format!(
             "  local address {}",
@@ -3250,6 +3251,7 @@ mod tests {
             peer_capabilities: Vec::new(),
         };
         let mut report = PeerReport {
+            local_as: Asn(65_000),
             addr: "2001:db8::2".parse().unwrap(),
             remote_as: Asn(65_001),
             state: bgpfc_fsm::State::Established,
@@ -3367,6 +3369,7 @@ mod tests {
             s.add_path_send = vec![v4, v6];
         }
         let info = bgpfc_rib::PeerInfo {
+            options: bgpfc_rib::SessionOptions::default(),
             addr,
             local_addr: "192.0.2.1".parse().unwrap(),
             remote_as: Asn(65_001),
@@ -3452,6 +3455,7 @@ mod tests {
         let v4 = AddressFamily::IPV4_UNICAST;
         let v6 = AddressFamily::IPV6_UNICAST;
         let info = bgpfc_rib::PeerInfo {
+            options: bgpfc_rib::SessionOptions::default(),
             addr,
             local_addr: "192.0.2.1".parse().unwrap(),
             remote_as: Asn(65_001),
@@ -3483,6 +3487,7 @@ mod tests {
             over: vec![(v4, bgpfc_rib::Counted::Sent)],
         };
         let report = PeerReport {
+            local_as: Asn(65_000),
             addr,
             remote_as: Asn(65_001),
             state: bgpfc_fsm::State::Established,
@@ -3736,6 +3741,7 @@ mod tests {
     #[test]
     fn neighbor_detail_shows_the_local_address_ttl_and_last_error() {
         let mut report = PeerReport {
+            local_as: Asn(65_000),
             addr: "10.255.7.3".parse().unwrap(),
             remote_as: Asn(65_003),
             state: bgpfc_fsm::State::Active,
@@ -3816,6 +3822,7 @@ mod tests {
     #[test]
     fn neighbor_detail_says_when_the_restart_limit_stopped_it() {
         let mut report = PeerReport {
+            local_as: Asn(65_000),
             addr: "192.0.2.2".parse().unwrap(),
             remote_as: Asn(65_001),
             state: bgpfc_fsm::State::Idle,
@@ -3864,6 +3871,7 @@ mod tests {
     #[test]
     fn neighbors_and_fib_render_in_columns() {
         let report = PeerReport {
+            local_as: Asn(65_000),
             addr: "192.0.2.2".parse().unwrap(),
             remote_as: Asn(65_001),
             state: bgpfc_fsm::State::Idle,
@@ -4445,6 +4453,7 @@ mod tests {
         use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
         let v4 = AddressFamily::IPV4_UNICAST;
         PeerReport {
+            local_as: Asn(65_000),
             addr,
             remote_as: Asn(65_001),
             state: bgpfc_fsm::State::Established,
@@ -4615,6 +4624,7 @@ mod tests {
             peer_capabilities: vec![Capability::Role(Role::Provider)],
         };
         let mut report = PeerReport {
+            local_as: Asn(65_000),
             addr: "192.0.2.2".parse().unwrap(),
             remote_as: Asn(65_001),
             state: bgpfc_fsm::State::Established,
@@ -4712,6 +4722,7 @@ mod tests {
             peer_capabilities: Vec::new(),
         };
         let report = PeerReport {
+            local_as: Asn(65_000),
             addr,
             remote_as: Asn(65_001),
             state: bgpfc_fsm::State::Established,
@@ -4780,6 +4791,7 @@ mod tests {
         let v6 = AddressFamily::IPV6_UNICAST;
         let addr: IpAddr = "192.0.2.2".parse().unwrap();
         let mut report = PeerReport {
+            local_as: Asn(65_000),
             addr,
             remote_as: Asn(65_001),
             state: bgpfc_fsm::State::Active,
@@ -5112,6 +5124,7 @@ mod tests {
         let addr: IpAddr = "192.0.2.2".parse().unwrap();
         let v4 = AddressFamily::IPV4_UNICAST;
         let info = bgpfc_rib::PeerInfo {
+            options: bgpfc_rib::SessionOptions::default(),
             addr,
             local_addr: "192.0.2.1".parse().unwrap(),
             remote_as: Asn(65_001),
@@ -5140,6 +5153,7 @@ mod tests {
             over: Vec::new(),
         };
         let report = PeerReport {
+            local_as: Asn(65_000),
             addr,
             remote_as: Asn(65_001),
             state: bgpfc_fsm::State::Established,

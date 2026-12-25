@@ -85,6 +85,7 @@ fn peer(i: u8) -> PeerInfo {
         restart: None,
         enhanced_refresh: None,
         reflector: None,
+        options: bgpfc_rib::SessionOptions::default(),
     }
 }
 

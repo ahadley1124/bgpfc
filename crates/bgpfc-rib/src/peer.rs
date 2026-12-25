@@ -107,6 +107,31 @@ pub struct PeerInfo {
     /// internal session of a router that is one; `None` on every session
     /// of a router that is not, and on external ones.
     pub reflector: Option<Reflector>,
+    /// What the neighbor's block says that only the RIB acts on.
+    pub options: SessionOptions,
+}
+
+/// Settings of a session that are neither negotiated nor in an OPEN. All
+/// are off by default.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionOptions {
+    /// An AS of our own other than the one we are in, which the external
+    /// neighbor knows us by (RFC 7705 §3).
+    pub local_as: Option<LocalAs>,
+}
+
+/// The AS an external neighbor still knows us by while we move from one AS
+/// to another (RFC 7705 §3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalAs {
+    /// "Local AS": what our OPEN names.
+    pub asn: Asn,
+    /// It is put in front of the `AS_PATH` of the neighbor's routes, unless
+    /// "No Prepend Inbound" is on.
+    pub prepend_inbound: bool,
+    /// The routes we send have it instead of our AS ("Replace Old AS"),
+    /// not in front of it.
+    pub replace: bool,
 }
 
 /// Enhanced Route Refresh on a session (RFC 7313 §4).
@@ -124,6 +149,21 @@ pub struct EnhancedRefresh {
 }
 
 impl PeerInfo {
+    /// The AS that import puts in front of the path of the peer's routes
+    /// (RFC 7705 §3.3).
+    pub(crate) fn prepended_inbound(&self) -> Option<Asn> {
+        (self.options.local_as)
+            .filter(|l| l.prepend_inbound)
+            .map(|l| l.asn)
+    }
+
+    /// The AS we are in, `ours`, as the peer knows it: the one its session
+    /// has with us (RFC 7705 §3.3).
+    #[must_use]
+    pub fn known_as(&self, ours: Asn) -> Asn {
+        self.options.local_as.map_or(ours, |l| l.asn)
+    }
+
     /// The largest UPDATE we may send this peer (RFC 4271 §4.1, RFC 8654
     /// §4), header included.
     #[must_use]

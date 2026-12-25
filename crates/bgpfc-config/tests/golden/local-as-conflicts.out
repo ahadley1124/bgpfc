@@ -1,0 +1,9 @@
+local-as-conflicts.conf:4:1: neighbor 192.0.2.2: `local-as 65000` is our own AS already
+  neighbor 192.0.2.2 { remote-as 65001; import A; export A; local-as 65000; }
+  ^
+local-as-conflicts.conf:5:1: neighbor 192.0.2.3: `local-as 65001` is the neighbor's own AS; for an internal session across two ASes give both sides our AS as `remote-as` (RFC 7705 §4)
+  neighbor 192.0.2.3 { remote-as 65001; import A; export A; local-as 65001; }
+  ^
+local-as-conflicts.conf:6:1: neighbor 192.0.2.4: `no-prepend` and `replace-as` need an external session: internal ones leave the AS_PATH alone (RFC 7705 §4.2)
+  neighbor 192.0.2.4 { remote-as 65000; import A; export A; local-as 64510 no-prepend; }
+  ^

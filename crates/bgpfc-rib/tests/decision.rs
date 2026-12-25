@@ -117,6 +117,7 @@ fn addr(i: usize) -> IpAddr {
 fn build(i: usize, d: &Drawn) -> Built {
     let neighbor = NEIGHBORS[d.neighbor];
     let from = Neighbor {
+        prepended: None,
         addr: addr(i),
         kind: if d.internal {
             PeerKind::Internal

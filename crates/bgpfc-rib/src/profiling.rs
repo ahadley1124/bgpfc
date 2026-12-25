@@ -205,6 +205,7 @@ mod tests {
             restart: None,
             enhanced_refresh: None,
             reflector: None,
+            options: crate::SessionOptions::default(),
         }
     }
 

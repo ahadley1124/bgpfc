@@ -71,7 +71,7 @@ protocols near the end is not counted.
   Role is the operator's policy to keep from a provider.
 
 **Later** (AGENTS.md §9 steps 26 to 31): 2439, 4364, 4659, 4684, 4798, 5065,
-5291, 5292, 6996, 7196, 7300, 7311, 7432, 7705, 7947, 7999, 8205, 8208,
+5291, 5292, 6996, 7196, 7300, 7311, 7432, 7947, 7999, 8205, 8208,
 8277, 8669, 8893, 8955, 8956, 9012, 9117, 9252, 9494, 9552, 9830, 10085,
 10093.
 
@@ -139,7 +139,7 @@ RFC 4271 is the current BGP-4 specification; a revision (rfc4271bis) is a workin
 | [4893](https://datatracker.ietf.org/doc/html/rfc4893) | BGP Support for Four-octet AS Number Space | PS; obsoleted by 6793 | `n/a` |  |
 | [6793](https://datatracker.ietf.org/doc/html/rfc6793) | BGP Support for Four-Octet Autonomous System (AS) Number Space | PS | `done` |  |
 | [7607](https://datatracker.ietf.org/doc/html/rfc7607) | Codification of AS 0 Processing | PS | `done` |  |
-| [7705](https://datatracker.ietf.org/doc/html/rfc7705) | Autonomous System Migration Mechanisms and Their Effects on the BGP AS_PATH Attribute | PS | `later` | AGENTS.md §9 step 26. There is no per-neighbor `local-as`. |
+| [7705](https://datatracker.ietf.org/doc/html/rfc7705) | Autonomous System Migration Mechanisms and Their Effects on the BGP AS_PATH Attribute | PS | `done` | `local-as` per neighbor, with `no-prepend` and `replace-as` (§3), and between internal neighbors in two ASes (§4) |
 | [6472](https://datatracker.ietf.org/doc/html/rfc6472) | Recommendation for Not Using AS_SET and AS_CONFED_SET in BGP | BCP 172; obsoleted by 9774 | `n/a` |  |
 | [9774](https://datatracker.ietf.org/doc/html/rfc9774) | Deprecation of AS_SET and AS_CONFED_SET in BGP | PS | `done` | `allow-as-set yes` per neighbor accepts `AS_SET` against §3. |
 | [6938](https://datatracker.ietf.org/doc/html/rfc6938) | Deprecation of BGP Path Attributes: DPA, ADVERTISER, and RCID_PATH / CLUSTER_ID | PS | `n/a` | IANA only. Received ones are unrecognised optional attributes (RFC 4271 §5). |

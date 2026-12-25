@@ -110,7 +110,7 @@ pub fn marks_egress(to: &PeerInfo) -> bool {
 /// unchanged"), else ours if the egress procedure adds it.
 #[must_use]
 pub fn egress(local_as: Asn, otc: Option<Asn>, to: &PeerInfo) -> Option<Asn> {
-    otc.or_else(|| marks_egress(to).then_some(local_as))
+    otc.or_else(|| marks_egress(to).then(|| to.known_as(local_as)))
 }
 
 #[cfg(test)]

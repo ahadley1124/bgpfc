@@ -69,6 +69,7 @@ fn info(limit: u32) -> PeerInfo {
         restart: None,
         enhanced_refresh: None,
         reflector: None,
+        options: bgpfc_rib::SessionOptions::default(),
     }
 }
 

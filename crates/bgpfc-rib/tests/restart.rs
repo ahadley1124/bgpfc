@@ -57,6 +57,7 @@ fn info(last: u8, restart: Option<Restart>) -> PeerInfo {
         restart,
         enhanced_refresh: None,
         reflector: None,
+        options: bgpfc_rib::SessionOptions::default(),
     }
 }
 

@@ -176,7 +176,15 @@ pub fn rewrite(
         PeerKind::External => {
             // RFC 4271 §5.1.2 c): prepend our AS. RFC 9774 §5: as a
             // sequence; never a set.
-            out.as_path = attrs.as_path.prepend(local_as);
+            // RFC 7705 §3.3: towards a neighbor that knows us by another AS,
+            // "first append the globally configured ASN to the AS_PATH
+            // immediately followed by the "Local AS" value"; with "Replace
+            // Old AS" it "MUST append only the configured "Local AS"".
+            out.as_path = match to.options.local_as {
+                None => attrs.as_path.prepend(local_as),
+                Some(l) if l.replace => attrs.as_path.prepend(l.asn),
+                Some(l) => attrs.as_path.prepend(local_as).prepend(l.asn),
+            };
             // RFC 4271 §5.1.3: the next hop is our address on the session
             // when it is of the NLRI's family (RFC 2545 §3 for IPv6). RFC
             // 8950 §5: on a session over IPv6 our own address is an IPv6

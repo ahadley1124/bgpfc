@@ -179,6 +179,7 @@ fn peer() -> impl Strategy<Value = PeerInfo> {
             client: true,
             client_to_client: true,
         }),
+        options: bgpfc_rib::SessionOptions::default(),
     })
 }
 

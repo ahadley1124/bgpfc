@@ -381,6 +381,7 @@ fn session_up(settings: &RibSettings, up: &SessionUp<'_>) -> PeerInfo {
     info.prefix_limits = limits;
     info.restart = restart::rib_restart(session, neighbor.stale_time);
     info.reflector = neighbor.reflector;
+    info.options = neighbor.options;
     info.enhanced_refresh = enhanced_refresh(session, neighbor.refresh_stale_time);
     info.add_path_send = add_path_send(settings, peer, &session.add_path_send);
     if !info.add_path_receive.is_empty() || !info.add_path_send.is_empty() {
@@ -814,6 +815,7 @@ fn peer_info(peer: IpAddr, local_addr: IpAddr, s: &Session, interval: Duration) 
         restart: None,
         enhanced_refresh: None,
         reflector: None,
+        options: bgpfc_rib::SessionOptions::default(),
     }
 }
 

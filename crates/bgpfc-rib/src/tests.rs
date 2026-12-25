@@ -28,6 +28,7 @@ use crate::{Counted, FibChange, Hops, Output, Over, PrefixLimit, Rib};
 mod add_path;
 mod adj_rib_in;
 mod limits;
+mod local_as;
 mod monitor;
 mod multipath;
 mod nexthop;
@@ -144,6 +145,7 @@ pub(crate) fn peer(addr: &str, remote_as: u32, router_id: u32) -> PeerInfo {
         restart: None,
         enhanced_refresh: None,
         reflector: None,
+        options: crate::SessionOptions::default(),
     }
 }
 

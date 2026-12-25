@@ -520,6 +520,21 @@ mod tests {
     }
 
     #[test]
+    fn local_as_is_a_session_parameter() {
+        // RFC 7705 §3.3: it is in the OPEN, and in the paths both ways.
+        let with = |text: &str| cfg(&BASE.replace("remote-as 65002;", text));
+        let mut old = cfg(BASE);
+        for options in ["", "no-prepend", "replace-as", "no-prepend replace-as"] {
+            let new = with(&format!("remote-as 65002; local-as 64510 {options};"));
+            let diff = ConfigDiff::between(&old, &new);
+            assert_eq!(diff.reset, vec![addr("192.0.2.3")], "{options}");
+            old = new;
+        }
+        let turned = with("remote-as 65002; local-as 64510 replace-as no-prepend;");
+        assert!(ConfigDiff::between(&old, &turned).is_empty());
+    }
+
+    #[test]
     fn a_role_or_strict_mode_is_a_session_parameter() {
         // RFC 9234 §4.1, §4.2: the Role is in the OPEN and strict mode
         // decides whether the OPEN is acceptable, and the Only to Customer
