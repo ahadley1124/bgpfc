@@ -262,7 +262,9 @@ runtime and no hand-rolled epoll.
 - **Freed memory** (`shrink.rs`): once the Adj-RIBs-In hold half the routes
   they did, the RIB thread has the C library return what is free to the system
   (`malloc_trim(3)`; glibc gives nearly none back by itself). So does the
-  coordinator once a hundred dynamic neighbors have gone.
+  coordinator once a hundred dynamic neighbors have gone. That leaves alone what
+  is free at the end of each thread's heap, of which glibc is told at the start
+  to keep no more than a mebibyte (`mallopt(3)`).
 - **Convergence** (`convergence.rs`, `lifecycle.rs`): the RIB thread follows
   when the neighbors have sent their routes and the FIB thread has installed
   them, and tells the coordinator once a start, which tells systemd and runs
