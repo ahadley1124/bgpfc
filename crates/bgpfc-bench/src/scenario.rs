@@ -27,6 +27,7 @@ use crate::mrt::PeerRoutes;
 use crate::pack::{PackError, Packer};
 use crate::rng::Rng;
 use crate::speaker::{Endpoint, Negotiated, Session, SessionError, SpeakerOpts};
+use crate::swing;
 use crate::synth::{SynthOpts, generate};
 use crate::table::{Table, family_of};
 
@@ -51,6 +52,12 @@ pub enum Scenario {
         /// Pause between the Cease and the new connection.
         gap: Duration,
     },
+    /// More of the table and less of it, other paths for it, and sessions that
+    /// end without a word, at random for `duration`.
+    Swing {
+        /// How long.
+        duration: Duration,
+    },
 }
 
 impl Scenario {
@@ -62,6 +69,7 @@ impl Scenario {
             Scenario::Churn { .. } => "churn",
             Scenario::WithdrawAll => "withdraw-all",
             Scenario::Flap { .. } => "flap",
+            Scenario::Swing { .. } => "swing",
         }
     }
 }
@@ -71,8 +79,10 @@ impl Scenario {
 pub enum Source {
     /// A generated IPv4 table ([`crate::synth`]).
     Synthetic {
-        /// Number of prefixes.
+        /// Number of IPv4 prefixes.
         prefixes: usize,
+        /// Number of IPv6 prefixes.
+        prefixes6: usize,
         /// Number of attribute sets.
         attr_sets: usize,
         /// PRNG seed.
@@ -89,7 +99,15 @@ impl Source {
     #[must_use]
     pub fn families(&self) -> Vec<AddressFamily> {
         match self {
-            Source::Synthetic { .. } => vec![AddressFamily::IPV4_UNICAST],
+            Source::Synthetic {
+                prefixes,
+                prefixes6,
+                ..
+            } => {
+                let v4 = (*prefixes > 0).then_some(AddressFamily::IPV4_UNICAST);
+                let v6 = (*prefixes6 > 0).then_some(AddressFamily::IPV6_UNICAST);
+                v4.into_iter().chain(v6).collect()
+            }
             Source::Mrt(r) => r.families(),
         }
     }
@@ -100,11 +118,13 @@ impl Source {
         match self {
             Source::Synthetic {
                 prefixes,
+                prefixes6,
                 attr_sets,
                 seed,
                 next_hops,
             } => generate(&SynthOpts {
                 prefixes: *prefixes,
+                prefixes6: *prefixes6,
                 attr_sets: *attr_sets,
                 seed: *seed,
                 local_as,
@@ -220,7 +240,7 @@ pub fn per_second(n: u64, d: Duration) -> u64 {
     u64::try_from(u128::from(n) * 1_000_000 / us).unwrap_or(u64::MAX)
 }
 
-fn say(out: &mut dyn Write, line: &Line) -> io::Result<()> {
+pub(crate) fn say(out: &mut dyn Write, line: &Line) -> io::Result<()> {
     writeln!(out, "loadgen {line}")?;
     out.flush()
 }
@@ -244,7 +264,8 @@ pub fn run(plan: &Plan, out: &mut dyn Write) -> Result<(), RunError> {
     say(out, &phase.line())?;
 
     match &plan.scenario {
-        Scenario::Load => {}
+        // The swings begin with the table there.
+        Scenario::Load | Scenario::Swing { .. } => {}
         Scenario::Churn { rate, duration } => {
             let p = churn(&session, &table, *rate, *duration, plan.seed)?;
             say(out, &p.line())?;
@@ -269,6 +290,10 @@ pub fn run(plan: &Plan, out: &mut dyn Write) -> Result<(), RunError> {
         }
     }
 
+    if let Scenario::Swing { duration } = plan.scenario {
+        session = swing::run(plan, session, &table, duration, out)?;
+    }
+
     let closed = session.wait_closed(plan.hold);
     let mut l = Line::default();
     l.field("event", "closed")
@@ -282,7 +307,11 @@ pub fn run(plan: &Plan, out: &mut dyn Write) -> Result<(), RunError> {
     Ok(())
 }
 
-fn establish(plan: &Plan, out: &mut dyn Write, cycle: Option<u32>) -> Result<Session, RunError> {
+pub(crate) fn establish(
+    plan: &Plan,
+    out: &mut dyn Write,
+    cycle: Option<u32>,
+) -> Result<Session, RunError> {
     let started = Instant::now();
     let s = Session::establish(&plan.endpoint, &plan.speaker, plan.timeout)?;
     let n = &s.negotiated;
@@ -355,7 +384,7 @@ fn send_table(
     })
 }
 
-fn end_of_rib(
+pub(crate) fn end_of_rib(
     session: &Session,
     packer: &Packer,
     families: &[AddressFamily],

@@ -26,6 +26,7 @@ session:
 
 table (synthetic unless --mrt):
   --prefixes N          IPv4 prefixes (default 1000000)
+  --prefixes6 N         IPv6 prefixes, through 2001:db8:ffff::1-4 (default 0)
   --attr-sets N         distinct attribute sets / AS_PATHs (default 50000)
   --seed N              PRNG seed for the table and churn (default 1)
   --next-hop A,B,...    next hops to draw from (default 192.0.2.1-4)
@@ -34,9 +35,10 @@ table (synthetic unless --mrt):
   --mrt-list            print the file's peers and route counts, then exit
 
 scenario:
-  --scenario NAME       load | churn | withdraw-all | flap (default load)
+  --scenario NAME       load | churn | withdraw-all | flap | swing
+                        (default load)
   --rate N              churn: UPDATEs per second (default 1000)
-  --duration SECS       churn: how long (default 10)
+  --duration SECS       churn, swing: how long (default 10)
   --cycles N            flap: how many resets (default 3)
   --gap SECS            flap: pause before reconnecting (default 1)
   --hold SECS           afterwards keep the session SECS seconds
@@ -99,6 +101,7 @@ fn plan(flags: &mut Flags) -> Result<Option<Plan>, String> {
         }
         None => Source::Synthetic {
             prefixes: flags.get_or("--prefixes", 1_000_000usize)?,
+            prefixes6: flags.get_or("--prefixes6", 0usize)?,
             attr_sets: flags.get_or("--attr-sets", 50_000usize)?,
             seed,
             next_hops: match flags.value("--next-hop")? {
@@ -117,6 +120,9 @@ fn plan(flags: &mut Flags) -> Result<Option<Plan>, String> {
             duration: secs(flags, "--duration", 10)?,
         },
         "withdraw-all" => Scenario::WithdrawAll,
+        "swing" => Scenario::Swing {
+            duration: secs(flags, "--duration", 10)?,
+        },
         "flap" => Scenario::Flap {
             cycles: flags.get_or("--cycles", 3u32)?,
             gap: secs(flags, "--gap", 1)?,

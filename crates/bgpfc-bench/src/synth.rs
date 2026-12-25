@@ -1,7 +1,9 @@
-//! A synthetic IPv4 table, the same for the same options and seed.
+//! A synthetic table, the same for the same options and seed: IPv4, and IPv6 if
+//! asked for.
 //!
 //! Prefix lengths follow the shape of the public IPv4 table: about 62 %
-//! /24, a third between /23 and /16, and a few shorter ones. Each route
+//! /24, a third between /23 and /16, and a few shorter ones; of the IPv6 one
+//! close to half are /48, and the rest between /47 and /28. Each route
 //! takes one of `attr_sets` attribute sets, every set with its own
 //! `AS_PATH` of 2 to 8 ASes; the choice is skewed (`i = u²/M` for uniform
 //! `u`), so a few paths carry thousands of prefixes and most carry a few,
@@ -9,7 +11,7 @@
 //! RFC 4271 §5.1.5) and communities vary between sets.
 
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
@@ -24,8 +26,11 @@ use crate::table::{AttrSet, Route, Table};
 /// What to generate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SynthOpts {
-    /// Number of distinct prefixes.
+    /// Number of distinct IPv4 prefixes.
     pub prefixes: usize,
+    /// Number of distinct IPv6 prefixes, with attribute sets of their own, in
+    /// the same proportion.
+    pub prefixes6: usize,
     /// Number of distinct attribute sets (and `AS_PATH`s).
     pub attr_sets: usize,
     /// PRNG seed.
@@ -48,6 +53,7 @@ impl SynthOpts {
     pub fn new(local_as: Asn, peer_as: Asn) -> SynthOpts {
         SynthOpts {
             prefixes: 1_000_000,
+            prefixes6: 0,
             attr_sets: 50_000,
             seed: 1,
             local_as,
@@ -93,7 +99,7 @@ pub fn generate(o: &SynthOpts) -> Table {
     assert!(!o.next_hops.is_empty(), "no next hops to draw from");
     assert!(o.prefixes <= 14_000_000, "too many prefixes for IPv4");
     let mut rng = Rng::new(o.seed);
-    let sets = attribute_sets(o, &mut rng);
+    let mut sets = attribute_sets(o, &mut rng);
     let mut seen: HashSet<Prefix> = HashSet::with_capacity(o.prefixes);
     let mut routes = Vec::with_capacity(o.prefixes);
     let m = sets.len() as u64;
@@ -105,7 +111,68 @@ pub fn generate(o: &SynthOpts) -> Table {
             prefix,
         });
     }
+    if o.prefixes6 > 0 {
+        add_ipv6(o, &mut rng, &mut sets, &mut routes);
+    }
     Table { sets, routes }
+}
+
+/// IPv6 prefix lengths and their weight per 10 000 prefixes.
+const LENGTHS6: [(u8, u32); 9] = [
+    (48, 4700),
+    (44, 1300),
+    (40, 1100),
+    (32, 1300),
+    (46, 500),
+    (36, 400),
+    (47, 350),
+    (29, 250),
+    (28, 100),
+];
+
+/// The IPv6 routes, of global unicast addresses, each through one of four next
+/// hops of one documentation network.
+fn add_ipv6(o: &SynthOpts, rng: &mut Rng, sets: &mut Vec<AttrSet>, routes: &mut Vec<Route>) {
+    let first = sets.len();
+    let wanted = (o.attr_sets as u64 * o.prefixes6 as u64 / o.prefixes.max(1) as u64).max(1);
+    // As for IPv4, with the next hop another.
+    let mut own = SynthOpts {
+        attr_sets: usize::try_from(wanted).unwrap_or(o.attr_sets),
+        ..o.clone()
+    };
+    if o.prefixes == 0 {
+        own.attr_sets = o.attr_sets;
+    }
+    for mut set in attribute_sets(&own, rng) {
+        let host = u16::try_from(rng.range(1, 4)).unwrap_or(1);
+        set.next_hop = NextHop::Ipv6 {
+            global: Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, host),
+            link_local: None,
+        };
+        sets.push(set);
+    }
+    let m = (sets.len() - first) as u64;
+    let mut seen: HashSet<Prefix> = HashSet::with_capacity(o.prefixes6);
+    while seen.len() < o.prefixes6 {
+        let pick = u32::try_from(rng.below(10_000)).unwrap_or(0);
+        let mut acc = 0;
+        let len = (LENGTHS6.iter())
+            .find(|(_, w)| {
+                acc += w;
+                pick < acc
+            })
+            .map_or(48, |(l, _)| *l);
+        let bits = u128::from(rng.below(1 << 61)) << 64 | 1 << 125;
+        let Some(prefix) = Prefix::new(IpAddr::V6(Ipv6Addr::from_bits(bits)), len) else {
+            continue;
+        };
+        if seen.insert(prefix) {
+            routes.push(Route {
+                set: skewed(rng, m) + u32::try_from(first).unwrap_or(0),
+                prefix,
+            });
+        }
+    }
 }
 
 /// `u² / m` for `u` uniform in `0..m`, computed at 2^16 times the
