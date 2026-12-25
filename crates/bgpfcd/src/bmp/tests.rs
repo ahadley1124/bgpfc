@@ -169,7 +169,12 @@ impl Taken {
                 return Some(self.octets.drain(..len).collect());
             }
             let mut part = [0; 4096];
-            match self.stream.read(&mut part).unwrap() {
+            let got = match self.stream.read(&mut part) {
+                // A read with a timeout is, when the machine was suspended.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                got => got.unwrap(),
+            };
+            match got {
                 0 => {
                     assert!(self.octets.is_empty(), "part of a message at the end");
                     return None;
