@@ -537,7 +537,9 @@ row per requirement:
   destination) or O(the peers) at once. No input is handled in O(routes ×
   peers) looks at main memory where O(routes) would do, and none in
   O(routes²). A function the RIB runs for each route says in its doc comment
-  what it costs. `cargo bench -p bgpfc-rib --bench convergence` has several full
+  what it costs, as `Time: O(1).`; `bgpfc-rib/tests/complexity.rs` holds the
+  files where that matters most to it, and `const` assertions the sizes of what
+  there is one of for each route. `cargo bench -p bgpfc-rib --bench convergence` has several full
   tables come and go; quote it, and what it was before, when a change touches
   that path.
 - **Allocation**: avoid per-route heap churn in hot paths. Attribute sets are

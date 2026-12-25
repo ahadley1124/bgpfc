@@ -55,6 +55,8 @@ pub struct Source {
 
 impl Source {
     /// The routes of the peer `info` describes.
+    ///
+    /// Time: O(1).
     #[must_use]
     pub fn of(info: &PeerInfo) -> Source {
         Source {
@@ -68,6 +70,8 @@ impl Source {
 /// Whether a route from `source` may be advertised to `to` at all,
 /// before any policy: the family is negotiated, it is not the source peer,
 /// and it is not internal-to-internal, unless we reflect it (RFC 4456 §6).
+///
+/// Time: O(1).
 #[must_use]
 pub fn eligible(family: AddressFamily, source: Source, to: &PeerInfo) -> bool {
     if !to.speaks(family) {
@@ -88,6 +92,8 @@ pub fn eligible(family: AddressFamily, source: Source, to: &PeerInfo) -> bool {
 
 /// The attributes to advertise to `to`, or `None` when the route is not
 /// advertised to that peer at all. `us` is our AS.
+///
+/// Time: O(a), a the size of the attributes.
 #[must_use]
 pub fn export(
     us: impl Into<Ases>,
@@ -109,6 +115,8 @@ pub fn export(
 ///
 /// # Errors
 /// [`EncodeError`] if it cannot be encoded, which a marker never cannot.
+///
+/// Time: O(1).
 pub fn end_of_rib(family: AddressFamily, to: &PeerInfo) -> Result<Vec<u8>, EncodeError> {
     let ctx = EncodeContext {
         four_octet_as: to.four_octet_as,
@@ -130,6 +138,8 @@ pub fn end_of_rib(family: AddressFamily, to: &PeerInfo) -> Result<Vec<u8>, Encod
 /// §5: a route with the Only to Customer attribute does not go to a
 /// provider, a peer or a route server; no policy can change that, as this
 /// is asked of what policy leaves.
+///
+/// Time: O(a), a the size of the attributes.
 #[must_use]
 pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool {
     if attrs.has_community(Community::NO_ADVERTISE) || otc::blocks_egress(attrs, to) {
@@ -172,6 +182,8 @@ pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool 
 /// NLRI's family, or an IPv6 one for IPv4 NLRI under RFC 8950. So does an
 /// internal one for a route whose traffic we drop: what a peer sends for it
 /// is to come here.
+///
+/// Time: O(1).
 pub(crate) fn keeps_next_hop(family: AddressFamily, forward: Forward, to: &PeerInfo) -> bool {
     !((to.kind == PeerKind::External || forward != Forward::NextHop)
         && own_next_hop(family, to).is_some())
@@ -201,6 +213,8 @@ fn own_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextHop> {
 
 /// What `attrs` become on the session to `to` (RFC 4271 §5.1): the
 /// attributes an UPDATE to that peer carries. `us` is our AS.
+///
+/// Time: O(a), a the size of the attributes.
 #[must_use]
 pub fn rewrite(
     us: impl Into<Ases>,
@@ -336,6 +350,8 @@ fn sent_next_hop(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> NextH
 /// compared. When true the rewrites are equal, so the peer needs no new
 /// UPDATE; it may be false for some equal rewrites, which only costs a
 /// redundant one. `us` is our AS.
+///
+/// Time: O(a), a the size of the attributes.
 #[must_use]
 pub fn same_rewrite(
     us: Ases,
@@ -397,6 +413,8 @@ pub struct Batch {
 
 impl Batch {
     /// Record an announcement.
+    ///
+    /// Time: O(1) amortized.
     pub fn announce(&mut self, attrs: &Arc<AttrSet>, prefix: Prefix) {
         // The prefixes of an UPDATE share a set: try the last one first.
         if let Some((last, prefixes)) = self.announce.last_mut()
@@ -416,6 +434,8 @@ impl Batch {
 
     /// Record the announcement of path `id` of `prefix` (RFC 7911 §3).
     /// A batch takes either these or [`Batch::announce`], not both.
+    ///
+    /// Time: O(1) amortized.
     pub fn announce_path(&mut self, attrs: &Arc<AttrSet>, prefix: Prefix, id: PathId) {
         let at = match self.index.entry(Arc::as_ptr(attrs).addr()) {
             Entry::Occupied(e) => *e.get(),
@@ -434,6 +454,8 @@ impl Batch {
 
     /// Record the withdrawal of path `id` of `prefix` (RFC 7911 §3). A
     /// batch takes either these or plain withdrawals.
+    ///
+    /// Time: O(1).
     pub fn withdraw_path(&mut self, prefix: Prefix, id: PathId) {
         self.withdraw.push(prefix);
         self.withdraw_ids.push(id);
@@ -445,6 +467,8 @@ impl Batch {
     /// makes room, as it goes out first. A route it was not sent needs no
     /// withdrawal, unless `renewed`: then it may have routes that `sent` does
     /// not tell of, and those left out are withdrawn. Whether any was.
+    ///
+    /// Time: O(n), n the routes of the batch.
     pub(crate) fn hold_to(
         &mut self,
         sent: &mut HashSet<(Prefix, u32)>,
@@ -487,6 +511,8 @@ impl Batch {
     }
 
     /// Empty the batch, giving back the sets it announced.
+    ///
+    /// Time: O(1), and each set O(1).
     pub fn take_sets(&mut self) -> impl Iterator<Item = Arc<AttrSet>> + '_ {
         self.withdraw.clear();
         self.withdraw_ids.clear();
@@ -496,6 +522,8 @@ impl Batch {
     }
 
     /// Whether nothing is queued.
+    ///
+    /// Time: O(1).
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.withdraw.is_empty() && self.announce.is_empty()
@@ -508,6 +536,8 @@ impl Batch {
     ///
     /// # Errors
     /// [`EncodeError`] if an attribute set cannot be encoded at all.
+    ///
+    /// Time: O(n), n the octets sent.
     pub fn encode(
         &self,
         us: Ases,
@@ -543,6 +573,8 @@ impl Batch {
     ///
     /// # Errors
     /// [`EncodeError`] if an attribute set cannot be encoded at all.
+    ///
+    /// Time: O(n), n the octets sent.
     pub fn describe(&self, family: AddressFamily) -> Result<Vec<Vec<u8>>, EncodeError> {
         let with_ids = !(self.withdraw_ids.is_empty() && self.announce_ids.is_empty());
         let ctx = EncodeContext {

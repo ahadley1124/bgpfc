@@ -22,6 +22,7 @@ use crate::attr_set::AttrSet;
 pub(crate) struct PeerId(pub(crate) u32);
 
 impl PeerId {
+    /// Time: O(1).
     pub(crate) fn index(self) -> usize {
         // invariant: slots are created by pushing onto a Vec, so the index
         // fits in usize.
@@ -39,12 +40,15 @@ impl PeerId {
 pub(crate) struct Verdicts(u8);
 
 impl Verdicts {
+    /// Time: O(1).
     pub(crate) const fn new(rov: RovState, aspa: AspaState) -> Verdicts {
         // Declaration order, as in `ALL`; each has four values.
         Verdicts(rov as u8 | (aspa as u8) << 2)
     }
 
     /// The same with `set` as the state import policy set.
+    ///
+    /// Time: O(1).
     pub(crate) const fn with_set(self, set: Option<RovState>) -> Verdicts {
         let set = match set {
             None => 0,
@@ -54,16 +58,20 @@ impl Verdicts {
     }
 
     /// The state import policy set.
+    ///
+    /// Time: O(1).
     pub(crate) fn rov_set(self) -> Option<RovState> {
         RovState::ALL
             .get(usize::from(self.0 >> 4).checked_sub(1)?)
             .copied()
     }
 
+    /// Time: O(1).
     pub(crate) fn rov(self) -> RovState {
         RovState::ALL[usize::from(self.0 & 3)]
     }
 
+    /// Time: O(1).
     pub(crate) fn aspa(self) -> AspaState {
         AspaState::ALL[usize::from(self.0 >> 2 & 3)]
     }
@@ -79,6 +87,7 @@ impl Hint {
     /// The route has a `MULTI_EXIT_DISC` other than 0.
     const MED: u8 = 0x80;
 
+    /// Time: O(1).
     pub(crate) fn of(attrs: &AttrSet) -> Hint {
         let med = attrs.med_or_0() > 0;
         Hint(Hint::tag(attrs.next_hop_addr()) | if med { Hint::MED } else { 0 })
@@ -97,6 +106,8 @@ impl Hint {
     }
 
     /// Whether the route has a MED that another route's can be lower than.
+    ///
+    /// Time: O(1).
     pub(crate) fn has_med(self) -> bool {
         self.0 & Hint::MED != 0
     }
@@ -142,23 +153,31 @@ pub(crate) struct Route {
 
 impl Route {
     /// Whether `other` is the same route: same peer, same attribute set.
+    ///
+    /// Time: O(1).
     pub(crate) fn same(&self, other: &Route) -> bool {
         self.peer == other.peer && Arc::ptr_eq(&self.attrs, &other.attrs)
     }
 
     /// Whether `other` has the same validation verdicts, and is used with
     /// the same state, which export policy may look at.
+    ///
+    /// Time: O(1).
     pub(crate) fn same_state(&self, other: &Route) -> bool {
         self.verdicts == other.verdicts
     }
 
     /// The validation state the route is used with: the one import policy
     /// set, else the one the lookup gave it.
+    ///
+    /// Time: O(1).
     pub(crate) fn effective_rov(&self) -> RovState {
         self.verdicts.rov_set().unwrap_or(self.verdicts.rov())
     }
 
     /// The attributes as the peer sent them.
+    ///
+    /// Time: O(1).
     pub(crate) fn received(&self) -> &Arc<AttrSet> {
         self.received.as_ref().unwrap_or(&self.attrs)
     }
@@ -166,6 +185,8 @@ impl Route {
     /// The next hop the route is used with, the key of the next-hop index:
     /// that of its attributes after import policy, the global address for
     /// IPv6.
+    ///
+    /// Time: O(1).
     pub(crate) fn next_hop(&self) -> IpAddr {
         self.attrs.next_hop_addr()
     }
@@ -304,6 +325,8 @@ impl Destination {
     }
 
     /// A destination of one route, which `id` is the Path Identifier of.
+    ///
+    /// Time: O(1).
     pub(crate) fn single(route: Route, id: u32) -> Destination {
         if id == 0 {
             Destination::One(route)
@@ -313,6 +336,8 @@ impl Destination {
     }
 
     /// How many routes the destination holds.
+    ///
+    /// Time: O(1).
     pub(crate) fn len(&self) -> usize {
         match self {
             Destination::One(_) => 1,
@@ -322,21 +347,29 @@ impl Destination {
     }
 
     /// The `i`th route; the candidates come first.
+    ///
+    /// Time: O(1).
     pub(crate) fn route(&self, i: usize) -> &Route {
         slots!(self, s => s[i].route())
     }
 
     /// The `i`th route, mutably.
+    ///
+    /// Time: O(1).
     pub(crate) fn route_mut(&mut self, i: usize) -> &mut Route {
         slots_mut!(self, s => s[i].route_mut())
     }
 
     /// The Path Identifier of the `i`th route; zero if its peer sent none.
+    ///
+    /// Time: O(1).
     pub(crate) fn id(&self, i: usize) -> u32 {
         slots!(self, s => s[i].id())
     }
 
     /// Every route with its Path Identifier, candidates first.
+    ///
+    /// Time: O(1), and each route O(1).
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&Route, u32)> {
         let (one, many, paths): (Option<&Route>, &[Route], &[PathRoute]) = match self {
             Destination::One(r) => (Some(r), &[], &[]),
@@ -351,6 +384,8 @@ impl Destination {
 
     /// The best route, if any: the first, unless that is held, which only
     /// happens when every route is.
+    ///
+    /// Time: O(1).
     pub(crate) fn best(&self) -> Option<&Route> {
         // One match, as `routes().first()` was before identifiers: this is
         // called for every route that comes and goes.
@@ -363,20 +398,27 @@ impl Destination {
     }
 
     /// How many of the routes are candidates; they come first.
+    ///
+    /// Time: O(k), k the routes to the destination.
     pub(crate) fn candidates(&self) -> usize {
         slots!(self, s => s.partition_point(|r| r.route().held.is_none()))
     }
 
+    /// Time: O(1).
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// The candidate at `i`, with its Path Identifier.
+    ///
+    /// Time: O(1).
     pub(crate) fn candidate(&self, i: usize) -> Option<(&Route, u32)> {
         slots!(self, s => s.get(i).map(|r| (r.route(), r.id())))
     }
 
     /// Whether a route here, but the one at `except`, has next hop `addr`.
+    ///
+    /// Time: O(k), k the routes to the destination.
     pub(crate) fn has_next_hop(&self, addr: IpAddr, except: Option<usize>) -> bool {
         let tag = Hint::tag(addr);
         slots!(self, s => s
@@ -390,17 +432,23 @@ impl Destination {
 
     /// The index of the route `peer` sent with Path Identifier `id` (zero
     /// for a peer that sends none).
+    ///
+    /// Time: O(k), k the routes to the destination.
     pub(crate) fn position(&self, peer: PeerId, id: u32) -> Option<usize> {
         slots!(self, s => s.iter().position(|r| r.route().peer == peer && r.id() == id))
     }
 
     /// The index of a route `peer` sent, whichever its identifier.
+    ///
+    /// Time: O(k), k the routes to the destination.
     pub(crate) fn position_of_peer(&self, peer: PeerId) -> Option<usize> {
         slots!(self, s => s.iter().position(|r| r.route().peer == peer))
     }
 
     /// The index of a stale route `peer` sent (RFC 4724 §4.2), whichever
     /// its identifier.
+    ///
+    /// Time: O(k), k the routes to the destination.
     pub(crate) fn position_stale(&self, peer: PeerId) -> Option<usize> {
         slots!(self, s => s.iter().position(|r| {
             let r = r.route();
@@ -410,6 +458,8 @@ impl Destination {
 
     /// Mark every route `peer` sent as stale, or no longer stale. How many
     /// there were.
+    ///
+    /// Time: O(k), k the routes to the destination.
     pub(crate) fn set_stale(&mut self, peer: PeerId, stale: bool) -> usize {
         slots_mut!(self, s => s.iter_mut().filter(|r| r.route().peer == peer).map(|r| r.route_mut().stale = stale).count())
     }
@@ -443,6 +493,8 @@ impl Destination {
     /// Add a route from a peer that has none here yet with this
     /// identifier: a candidate after the other candidates, a held route at
     /// the end.
+    ///
+    /// Time: O(k), k the routes to the destination.
     pub(crate) fn push(&mut self, route: Route, id: u32) {
         let at = if route.held.is_some() {
             self.len()
@@ -485,6 +537,8 @@ impl Destination {
     }
 
     /// Remove the route at `i`, keeping the order of the others.
+    ///
+    /// Time: O(k), k the routes to the destination.
     pub(crate) fn remove(&mut self, i: usize) -> Route {
         match mem::take(self) {
             Destination::One(r) => r,
@@ -514,6 +568,8 @@ impl Destination {
     /// Replace the route at `i` with `route` of the same peer and
     /// identifier, moving it between the candidates and the held routes
     /// when it changes kind. The route it replaces.
+    ///
+    /// Time: O(k), k the routes to the destination.
     pub(crate) fn replace(&mut self, i: usize, route: Route) -> Route {
         if self.route(i).held.is_some() == route.held.is_some() {
             if i < 2 {
@@ -528,6 +584,8 @@ impl Destination {
     }
 
     /// Put the candidate at `i` first, as the best.
+    ///
+    /// Time: O(1).
     pub(crate) fn promote(&mut self, i: usize) {
         slots_mut!(self, s => s.swap(0, i));
         self.refresh_first();
@@ -535,6 +593,8 @@ impl Destination {
 
     /// Put the candidate at `i`, which beats the best, before it: it is now the
     /// second.
+    ///
+    /// Time: O(k), k the routes to the destination.
     pub(crate) fn overtake(&mut self, i: usize) {
         slots_mut!(self, s => s[..=i].rotate_right(1));
         self.refresh_first();
@@ -542,6 +602,8 @@ impl Destination {
     }
 
     /// Put the candidate at `i` second, as the best but for the first.
+    ///
+    /// Time: O(1).
     pub(crate) fn rank_second(&mut self, i: usize) {
         slots_mut!(self, s => s.swap(1, i));
         self.set_ranked(true);
@@ -549,6 +611,8 @@ impl Destination {
 
     /// Whether the second candidate is the best without the first, or there is
     /// no second. Never known of routes with Path Identifiers.
+    ///
+    /// Time: O(1).
     pub(crate) fn ranked(&self) -> bool {
         match self {
             Destination::One(_) => true,
@@ -558,6 +622,8 @@ impl Destination {
     }
 
     /// Say whether it is.
+    ///
+    /// Time: O(1).
     pub(crate) fn set_ranked(&mut self, now: bool) {
         if let Destination::Many { ranked, .. } = self {
             *ranked = now;
@@ -567,6 +633,8 @@ impl Destination {
     /// The peer of the first route, the best if any is a candidate: without a
     /// look at the routes of a destination that has several, but where they
     /// have Path Identifiers.
+    ///
+    /// Time: O(1).
     pub(crate) fn first_peer(&self) -> PeerId {
         match self {
             Destination::One(r) => r.peer,
@@ -583,6 +651,9 @@ impl Destination {
 
     /// Put the candidates before the held routes, keeping the order within
     /// each.
+    ///
+    /// Time: O(k log k), k the routes to the destination, for a change of
+    /// policy or validation.
     pub(crate) fn sort_candidates_first(&mut self) {
         slots_mut!(self, s => s.sort_by_key(|r| r.route().held.is_some()));
         self.refresh_first();
@@ -590,6 +661,8 @@ impl Destination {
     }
 
     /// Heap octets owned beyond the destination itself.
+    ///
+    /// Time: O(1).
     #[cfg(feature = "profiling")]
     pub(crate) fn heap_bytes(&self) -> usize {
         match self {
@@ -605,6 +678,21 @@ impl Default for Destination {
         Destination::many(Vec::new(), true)
     }
 }
+
+// A full table holds one of these for each destination and each route: another
+// eight octets are another ten megabytes or more, and are to be a decision. The
+// validation states of a route (looked up and set by policy) and the attributes
+// it was received with fit beside the inline one, as the slice of several
+// routes leaves room for the variant. Path Identifiers cost the routes of peers
+// that send none nothing.
+const _: () = assert!(size_of::<Route>() == 24);
+const _: () = assert!(size_of::<Option<Route>>() == 24);
+// Eight more than a route, for whose route is the best one of several and
+// whether the next best is known: what a peer that goes asks of each.
+const _: () = assert!(size_of::<Destination>() == 32);
+const _: () = assert!(size_of::<PathRoute>() == 32);
+const _: () = assert!(size_of::<Ipv4Key>() == 5);
+const _: () = assert!(size_of::<Prefix>() == 18);
 
 /// One family's values by prefix, in prefix order. IPv4 prefixes are
 /// keyed by a 5-octet [`Ipv4Key`] rather than an 18-octet [`Prefix`]: a
@@ -630,16 +718,19 @@ impl<V> Default for PrefixMap<V> {
 }
 
 impl<V> PrefixMap<V> {
+    /// Time: O(1).
     #[cfg(any(test, feature = "profiling"))]
     pub(crate) fn len(&self) -> usize {
         self.v4.len() + self.v6.len()
     }
 
+    /// Time: O(1).
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.v4.is_empty() && self.v6.is_empty()
     }
 
+    /// Time: O(log n).
     pub(crate) fn get(&self, prefix: Prefix) -> Option<&V> {
         match Ipv4Key::new(prefix) {
             Some(k) => self.v4.get(&k),
@@ -648,11 +739,15 @@ impl<V> PrefixMap<V> {
     }
 
     /// Every entry, in prefix order (IPv4 sorts first).
+    ///
+    /// Time: O(log n), and each entry O(1).
     pub(crate) fn iter(&self) -> impl Iterator<Item = (Prefix, &V)> {
         self.after(None)
     }
 
     /// The entries after `from` (all of them for `None`), in prefix order.
+    ///
+    /// Time: O(log n), and each entry O(1).
     pub(crate) fn after(&self, from: Option<Prefix>) -> impl Iterator<Item = (Prefix, &V)> {
         let (v4, v6) = match from {
             None => (Some(self.v4.range(..)), self.v6.range(..)),
@@ -670,17 +765,21 @@ impl<V> PrefixMap<V> {
             .chain(v6.map(|(p, v)| (*p, v)))
     }
 
+    /// Time: O(1), and each entry O(1).
     #[cfg(feature = "profiling")]
     pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
         self.v4.values().chain(self.v6.values())
     }
 
+    /// Time: O(n).
     #[cfg(test)]
     pub(crate) fn into_values(self) -> impl Iterator<Item = V> {
         self.v4.into_values().chain(self.v6.into_values())
     }
 
     /// Every entry, taken out, in prefix order.
+    ///
+    /// Time: O(1), and each entry O(1).
     pub(crate) fn into_entries(self) -> impl Iterator<Item = (Prefix, V)> {
         self.v4
             .into_iter()
@@ -688,6 +787,7 @@ impl<V> PrefixMap<V> {
             .chain(self.v6)
     }
 
+    /// Time: O(log n).
     pub(crate) fn insert(&mut self, prefix: Prefix, value: V) -> Option<V> {
         match Ipv4Key::new(prefix) {
             Some(k) => self.v4.insert(k, value),
@@ -695,6 +795,7 @@ impl<V> PrefixMap<V> {
         }
     }
 
+    /// Time: O(log n).
     pub(crate) fn remove(&mut self, prefix: Prefix) -> Option<V> {
         match Ipv4Key::new(prefix) {
             Some(k) => self.v4.remove(&k),
@@ -703,12 +804,16 @@ impl<V> PrefixMap<V> {
     }
 
     /// Every entry, mutably, in prefix order.
+    ///
+    /// Time: O(n), one pass.
     pub(crate) fn for_each_mut(&mut self, mut each: impl FnMut(&mut V)) {
         self.v4.values_mut().for_each(&mut each);
         self.v6.values_mut().for_each(&mut each);
     }
 
     /// Keep the entries `keep` says to, in prefix order.
+    ///
+    /// Time: O(n), one pass.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(Prefix, &mut V) -> bool) {
         self.v4.retain(|k, v| keep(k.prefix(), v));
         self.v6.retain(|p, v| keep(*p, v));
@@ -727,10 +832,12 @@ impl<T> Default for FamilyMap<T> {
 }
 
 impl<T> FamilyMap<T> {
+    /// Time: O(f), f the families, a few.
     pub(crate) fn get(&self, family: AddressFamily) -> Option<&T> {
         self.0.iter().find(|(f, _)| *f == family).map(|(_, v)| v)
     }
 
+    /// Time: O(f), f the families, a few.
     pub(crate) fn get_mut(&mut self, family: AddressFamily) -> Option<&mut T> {
         self.0
             .iter_mut()
@@ -738,6 +845,7 @@ impl<T> FamilyMap<T> {
             .map(|(_, v)| v)
     }
 
+    /// Time: O(f), f the families, a few.
     pub(crate) fn insert(&mut self, family: AddressFamily, value: T) {
         match self.get_mut(family) {
             Some(v) => *v = value,
@@ -745,33 +853,40 @@ impl<T> FamilyMap<T> {
         }
     }
 
+    /// Time: O(f), f the families, a few.
     pub(crate) fn remove(&mut self, family: AddressFamily) -> Option<T> {
         let i = self.0.iter().position(|(f, _)| *f == family)?;
         Some(self.0.swap_remove(i).1)
     }
 
+    /// Time: O(1), and each entry O(1).
     pub(crate) fn iter(&self) -> impl Iterator<Item = (AddressFamily, &T)> {
         self.0.iter().map(|(f, v)| (*f, v))
     }
 
+    /// Time: O(1).
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
+    /// Time: O(1), and each entry O(1).
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = (AddressFamily, &mut T)> {
         self.0.iter_mut().map(|(f, v)| (*f, v))
     }
 
+    /// Time: O(1), and each entry O(1).
     pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
         self.0.iter().map(|(_, v)| v)
     }
 
+    /// Time: O(1), and each entry O(1).
     pub(crate) fn into_values(self) -> impl Iterator<Item = T> {
         self.0.into_iter().map(|(_, v)| v)
     }
 }
 
 impl<T: Default> FamilyMap<T> {
+    /// Time: O(f), f the families, a few.
     pub(crate) fn or_default(&mut self, family: AddressFamily) -> &mut T {
         let i = if let Some(i) = self.0.iter().position(|(f, _)| *f == family) {
             i
@@ -849,19 +964,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn layout_stays_small() {
-        // A full table holds one of these per destination and per route:
-        // a route's validation states (looked up and set by policy) and
-        // the attributes it was received with fit beside the inline one, as the slice of several routes
-        // leaves room for the variant. Path Identifiers cost the routes of
-        // peers that send none nothing.
-        assert_eq!(size_of::<Route>(), 24);
-        // Eight more, for whose route is the best one of several and whether
-        // the next best is known: what a peer that goes asks of each.
-        assert_eq!(size_of::<Destination>(), 32);
     }
 
     #[test]

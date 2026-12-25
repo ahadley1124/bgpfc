@@ -126,21 +126,26 @@ fn main() {
     let before = resident();
     for i in 1..=peers {
         // Only the RIB's part is timed, not the making of the messages.
-        let mut spent = Duration::ZERO;
+        let (mut spent, mut longest) = (Duration::ZERO, Duration::ZERO);
         rib.peer_up(peer(i), now, &mut told);
         for from in (0..sets).step_by(1024) {
             let part: Vec<DecodedUpdate> = (from..(from + 1024).min(sets))
                 .map(|set| update(i, peers, set, routes))
                 .collect();
             let start = Instant::now();
+            let mut at = start;
             for u in &part {
                 rib.update(peer(i).addr, u, now, &mut told);
+                let done = Instant::now();
+                longest = longest.max(done - at);
+                at = done;
             }
-            spent += start.elapsed();
+            spent += at - start;
         }
         println!(
-            "peer {i} up: {:7.1} ms, {:6.1} MiB resident",
+            "peer {i} up: {:7.1} ms, {:5.1} for one UPDATE at most, {:6.1} MiB resident",
             spent.as_secs_f64() * 1e3,
+            longest.as_secs_f64() * 1e3,
             mib(resident().saturating_sub(before))
         );
     }
