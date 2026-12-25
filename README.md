@@ -598,8 +598,9 @@ As root, bgpfcd binds port 179 and opens its rtnetlink socket. It then calls
 `setgroups`, `setgid`, and `setuid` to switch to the given user, and confirms
 that it cannot regain root.
 
-The already-open sockets keep working, because Linux checks netlink permissions
-against the credentials of whoever opened the socket. The trade-off is that a
+The thread that installs routes keeps `CAP_NET_ADMIN`, since Linux asks it of
+whoever sends such a request; every other thread, and Routinator, is left with
+no capability at all. The other sockets keep working as they are open. The trade-off is that a
 reload cannot open new listen sockets or a new netlink socket. Changes like that
 need a restart.
 

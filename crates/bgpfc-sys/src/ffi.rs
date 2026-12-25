@@ -114,6 +114,7 @@ pub(crate) const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 pub(crate) const LINUX_CAPABILITY_U32S_3: usize = 2;
 // <linux/prctl.h>
 pub(crate) const PR_SET_PDEATHSIG: c_int = 1;
+pub(crate) const PR_SET_KEEPCAPS: c_int = 8;
 pub(crate) const PR_CAP_AMBIENT: c_int = 47;
 pub(crate) const PR_CAP_AMBIENT_CLEAR_ALL: c_ulong = 4;
 // <asm-generic/fcntl.h>

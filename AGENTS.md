@@ -283,6 +283,9 @@ tests can drive time deterministically.
   that names any capability that is missing and needed.
 - **Root, then drop.** Open listeners and the netlink socket first. Then call
   `setgroups` → `setgid` → `setuid`, and verify that `setuid(0)` now fails.
+  The FIB thread alone keeps a capability over it, `CAP_NET_ADMIN`
+  (`fib::keep_net_admin_over`): the kernel asks it of the thread that sends
+  a change of routes, whoever opened the socket.
 - **Network namespace** (`netns`, `--netns`). Join it first, in both modes:
   on the main thread while it is the only thread, before any socket is
   opened and before the privilege drop, as `setns(2)` acts on the calling

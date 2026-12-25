@@ -298,9 +298,7 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
             token: read_token(&config),
         },
     );
-    if let Some(user) = &opts.user {
-        privileges::drop(user, opts.group.as_deref());
-    }
+    drop_root(opts, &fib_tx);
     mrt.configure(&config.mrt);
 
     // No validation source yet (issue #56): every route is `disabled`
@@ -375,6 +373,13 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
         restart,
     };
     coord.run(&coord_rx);
+}
+
+/// Stop being root, if `--user` says who to be instead.
+fn drop_root(opts: &args::Args, fib: &SyncSender<FibMsg>) {
+    if let Some(user) = &opts.user {
+        fib::keep_net_admin_over(fib, || privileges::drop(user, opts.group.as_deref()));
+    }
 }
 
 /// What a file the configuration names was read for, or the end of bgpfcd.

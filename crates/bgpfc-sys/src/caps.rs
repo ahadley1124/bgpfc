@@ -95,13 +95,46 @@ impl Effective {
 ///
 /// # Errors
 /// The `capget(2)` or `capset(2)` failure.
-#[allow(unsafe_code, reason = "capget and capset with borrowed structs")]
 pub fn drop_capability(cap: Capability) -> io::Result<()> {
+    change_sets(|sets| without(sets, cap))
+}
+
+/// Have the calling thread keep the capabilities it may use through the
+/// `setuid(2)` that ends root ([`crate::drop_to`]), which otherwise takes
+/// them all (`capabilities(7)`, `PR_SET_KEEPCAPS`). It has them all, and can
+/// use none, until it calls [`keep_only`], which it is to do at once.
+///
+/// # Errors
+/// The `prctl(2)` failure.
+#[allow(unsafe_code, reason = "prctl with an integer argument")]
+pub fn keep_capabilities() -> io::Result<()> {
+    let (on, unused): (std::ffi::c_ulong, std::ffi::c_ulong) = (1, 0);
+    // SAFETY: PR_SET_KEEPCAPS takes one integer and no pointer; the C wrapper
+    // reads all four arguments.
+    if unsafe { ffi::prctl(ffi::PR_SET_KEEPCAPS, on, unused, unused, unused) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Leave the calling thread `cap` alone of what it is permitted, and let it
+/// use it. A program it starts does not inherit it.
+///
+/// # Errors
+/// The `capget(2)` or `capset(2)` failure: `PermissionDenied` if the thread
+/// is not permitted `cap`.
+pub fn keep_only(cap: Capability) -> io::Result<()> {
+    change_sets(|_| only(cap))
+}
+
+/// Give the calling thread the sets that `change` makes of those it has.
+#[allow(unsafe_code, reason = "capget and capset with borrowed structs")]
+fn change_sets(change: impl FnOnce(Sets) -> Sets) -> io::Result<()> {
     let mut header = ffi::cap_user_header {
         version: ffi::LINUX_CAPABILITY_VERSION_3,
         pid: 0,
     };
-    let mut sets = [ffi::cap_user_data::default(); ffi::LINUX_CAPABILITY_U32S_3];
+    let mut sets = Sets::default();
     // SAFETY: `header` and `sets` live on this frame for the whole call.
     // With version 3 the kernel writes LINUX_CAPABILITY_U32S_3 structs to
     // `sets`, which has room for exactly that many; with another version it
@@ -109,7 +142,7 @@ pub fn drop_capability(cap: Capability) -> io::Result<()> {
     if unsafe { ffi::capget(&raw mut header, sets.as_mut_ptr()) } < 0 {
         return Err(io::Error::last_os_error());
     }
-    let sets = without(sets, cap);
+    let sets = change(sets);
     // SAFETY: as above; `capset` reads LINUX_CAPABILITY_U32S_3 structs from
     // `sets`, which holds that many, and writes at most `header`'s version.
     if unsafe { ffi::capset(&raw mut header, sets.as_ptr()) } < 0 {
@@ -118,11 +151,21 @@ pub fn drop_capability(cap: Capability) -> io::Result<()> {
     Ok(())
 }
 
+/// The capability sets of a thread, as `capget(2)` fills them.
+type Sets = [ffi::cap_user_data; ffi::LINUX_CAPABILITY_U32S_3];
+
+/// Sets with `cap` permitted and effective, and nothing else.
+fn only(cap: Capability) -> Sets {
+    let mut sets = Sets::default();
+    if let Some(set) = sets.get_mut((cap.bit() / 32) as usize) {
+        set.permitted = 1 << (cap.bit() % 32);
+        set.effective = set.permitted;
+    }
+    sets
+}
+
 /// `sets`, as `capget(2)` fills them, with `cap` cleared from all three.
-fn without(
-    mut sets: [ffi::cap_user_data; ffi::LINUX_CAPABILITY_U32S_3],
-    cap: Capability,
-) -> [ffi::cap_user_data; ffi::LINUX_CAPABILITY_U32S_3] {
+fn without(mut sets: Sets, cap: Capability) -> Sets {
     // Bits 0-31 are in the first struct, 32-63 in the second
     // (<linux/capability.h>, `CAP_TO_INDEX` and `CAP_TO_MASK`).
     let (index, mask) = ((cap.bit() / 32) as usize, 1u32 << (cap.bit() % 32));
@@ -199,6 +242,14 @@ mod tests {
         // A capability not held: nothing changes.
         let none = [ffi::cap_user_data::default(); ffi::LINUX_CAPABILITY_U32S_3];
         assert_eq!(without(none, Capability::NetAdmin), none);
+    }
+
+    #[test]
+    fn only_has_one_bit() {
+        let [low, high] = only(Capability::NetAdmin);
+        assert_eq!((low.effective, low.permitted), (1 << 12, 1 << 12));
+        assert_eq!(low.inheritable, 0);
+        assert_eq!(high, ffi::cap_user_data::default());
     }
 
     /// The `CapEff` of the calling thread (`/proc/thread-self/status`):

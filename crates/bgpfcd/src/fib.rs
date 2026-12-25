@@ -65,7 +65,7 @@ use bgpfc_log::Level;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Afi};
 
-use crate::messages::{FibMsg, FibReport, PAGE};
+use crate::messages::{FibMsg, FibReport, PAGE, RootEnds};
 use crate::restart::RestartState;
 use crate::rib::{Line, listed, log_line};
 
@@ -153,6 +153,36 @@ pub(crate) fn start(
         })
         .expect("spawning the fib thread");
     Ok((tx, kept))
+}
+
+/// Run `drop`, which ends root, with the FIB thread keeping `CAP_NET_ADMIN`,
+/// and it alone, over it. Linux asks for the capability of whoever sends a
+/// request that changes routes, not only of whoever opened the socket
+/// (`netlink_net_capable`, `net/netlink/af_netlink.c`), and capabilities belong
+/// to a thread: the others, and what they start, are left with none.
+pub(crate) fn keep_net_admin_over(fib: &SyncSender<FibMsg>, drop: impl FnOnce()) {
+    let ask = |step| {
+        let (tx, rx) = sync_channel(1);
+        if fib.send(FibMsg::RootEnds(step, tx)).is_ok() {
+            let _ = rx.recv();
+        }
+    };
+    ask(RootEnds::Soon);
+    drop();
+    ask(RootEnds::Now);
+}
+
+/// The thread's part in [`keep_net_admin_over`]. If a step fails bgpfcd goes
+/// on, and each route it then cannot install is logged as well.
+fn root_ends(step: RootEnds, reply: &SyncSender<()>) {
+    let done = match step {
+        RootEnds::Soon => bgpfc_sys::keep_capabilities(),
+        RootEnds::Now => bgpfc_sys::keep_only(bgpfc_sys::Capability::NetAdmin),
+    };
+    if let Err(e) = done {
+        bgpfc_log::error!("fib: cannot keep CAP_NET_ADMIN without root", error = e);
+    }
+    let _ = reply.send(());
 }
 
 /// The RIB's hop of a route as the FIB takes it: the gateway, and the
@@ -315,6 +345,7 @@ fn serve(
                 fold.add(&applied, debug(), now(), out);
                 fold.end_change();
             }
+            FibMsg::RootEnds(step, reply) => root_ends(step, &reply),
             FibMsg::Mode(reply) => {
                 let _ = reply.send(fib.mode());
             }

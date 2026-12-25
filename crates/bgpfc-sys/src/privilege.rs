@@ -171,7 +171,29 @@ mod tests {
         assert!(is_root(), "run as root");
         let passwd = std::fs::read_to_string("/etc/passwd").unwrap();
         let id = lookup_user(&passwd, "nobody").expect("nobody exists");
+        // A thread that asked to keeps one capability, and only it does.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (ready, asked) = std::sync::mpsc::channel();
+        let effective = || {
+            let status = std::fs::read_to_string("/proc/thread-self/status").unwrap();
+            crate::Effective::parse(&status).unwrap()
+        };
+        let keeper = std::thread::spawn(move || {
+            crate::keep_capabilities().unwrap();
+            ready.send(()).unwrap();
+            wait.recv().unwrap();
+            let none = effective();
+            crate::keep_only(crate::Capability::NetAdmin).unwrap();
+            (none, effective())
+        });
+        asked.recv().unwrap();
         drop_to(id).unwrap();
         assert!(!is_root());
+        go.send(()).unwrap();
+        let (none, one) = keeper.join().unwrap();
+        let parse = |s: &str| crate::Effective::parse(&format!("CapEff: {s}")).unwrap();
+        assert_eq!((none, one), (parse("0"), parse("1000")));
+        assert_eq!(effective(), parse("0"));
+        assert!(crate::keep_only(crate::Capability::NetAdmin).is_err());
     }
 }
