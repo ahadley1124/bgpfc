@@ -1916,11 +1916,10 @@ impl Peer {
                             error = d.error
                         );
                     }
-                    let taken = self
-                        .session
-                        .as_ref()
-                        .map_or(&[][..], |s| &s.receive_families);
-                    for family in unadvertised(&decoded.message, taken) {
+                    // None are left of a session that ended with this message.
+                    let taken = self.session.as_ref().map(|s| &s.receive_families[..]);
+                    let not_taken = taken.map(|taken| unadvertised(&decoded.message, taken));
+                    for family in not_taken.into_iter().flatten() {
                         // RFC 4760 §8: the RIB ignores them.
                         bgpfc_log::warn!(
                             "ignoring routes of a family we did not advertise",
