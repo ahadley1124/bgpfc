@@ -11,6 +11,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::as_path::{AsPath, AsPathSegment, Segment, SegmentType};
 use bgpfc_wire::attribute::{Aggregator, Origin, PathAttribute, code};
 use bgpfc_wire::capability::{
@@ -281,8 +282,39 @@ fn mp_unreach() -> impl Strategy<Value = MpUnreach> {
     ]
 }
 
+/// The value of an AIGP attribute (RFC 7311 §3): a metric, or none, among
+/// TLVs of other types.
+fn aigp() -> impl Strategy<Value = Aigp> {
+    let other = || vec((2u8.., vec(any::<u8>(), 0..=9)), 0..=2);
+    let metric = proptest::option::of(0..u64::MAX);
+    (other(), metric, other()).prop_map(|(before, metric, after)| {
+        let mut value = Vec::new();
+        let others = |value: &mut Vec<u8>, list: Vec<(u8, Vec<u8>)>| {
+            for (kind, v) in list {
+                value.extend([kind, 0, u8::try_from(v.len() + 3).unwrap()]);
+                value.extend(v);
+            }
+        };
+        others(&mut value, before);
+        if let Some(m) = metric {
+            value.extend(Aigp::new(m).as_bytes());
+        }
+        others(&mut value, after);
+        let a = Aigp::decode(&value).unwrap();
+        assert_eq!(a.metric(), metric);
+        a
+    })
+}
+
 fn unknown_code() -> impl Strategy<Value = u8> {
-    prop_oneof![11u8..=13, 19u8..=31, 33u8..=34, 36u8..=38, 40u8..=255]
+    prop_oneof![
+        11u8..=13,
+        19u8..=25,
+        27u8..=31,
+        33u8..=34,
+        36u8..=38,
+        40u8..=255
+    ]
 }
 
 /// The value of a well-formed Next Hop-Dependent Characteristics attribute
@@ -318,9 +350,10 @@ fn optional_attributes() -> impl Strategy<Value = Vec<PathAttribute>> {
         proptest::option::of(
             vec(any::<u32>().prop_map(Community), 1..=6).prop_map(PathAttribute::Communities),
         ),
-        proptest::option::of(
+        proptest::option::of(prop_oneof![
             any::<u32>().prop_map(|id| PathAttribute::OriginatorId(Ipv4Addr::from(id).into())),
-        ),
+            aigp().prop_map(PathAttribute::Aigp),
+        ]),
         proptest::option::of(
             vec(any::<u32>().prop_map(ClusterId), 1..=6).prop_map(PathAttribute::ClusterList),
         ),

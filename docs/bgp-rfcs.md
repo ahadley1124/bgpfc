@@ -26,14 +26,14 @@ DS is Draft Standard. `scripts/new-rfcs.sh` looks for newer ones.
 
 ## Where bgpfc stands
 
-Of the 177 BGP RFCs below, 43 are `done`, 6 `partial`,
-25 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
+Of the 177 BGP RFCs below, 44 are `done`, 6 `partial`,
+24 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
 protocols near the end is not counted.
 
 **Done:** 1997, 2385, 2545, 2918, 4360, 4456, 4486, 4760, 5396, 5492, 5668,
-6286, 6608, 6793, 6811, 6996, 7300, 7606, 7607, 7705, 7854, 7911, 7999, 8092,
-8212, 8326, 8538, 8642, 8654, 8671, 8893, 8950, 9003, 9069, 9072, 9319, 9324,
-9384, 9687, 9736, 9774, 10005, 10093.
+6286, 6608, 6793, 6811, 6996, 7300, 7311, 7606, 7607, 7705, 7854, 7911, 7999,
+8092, 8212, 8326, 8538, 8642, 8654, 8671, 8893, 8950, 9003, 9069, 9072, 9319,
+9324, 9384, 9687, 9736, 9774, 10005, 10093.
 
 **Partial, with what is left:**
 
@@ -72,8 +72,8 @@ protocols near the end is not counted.
   bgpfc has; there is no guide that goes through all of it yet (step 27).
 
 **Later** (AGENTS.md §9 steps 26 to 31): 2439, 4364, 4659, 4684, 4798, 5065,
-5291, 5292, 7196, 7311, 7432, 7947, 8205, 8208, 8277, 8669, 8955, 8956, 9012,
-9117, 9252, 9494, 9552, 9830, 10085.
+5291, 5292, 7196, 7432, 7947, 8205, 8208, 8277, 8669, 8955, 8956, 9012, 9117,
+9252, 9494, 9552, 9830, 10085.
 
 Also used by bgpfc: the Internet-Drafts draft-ietf-sidrops-8210bis-32 and
 draft-ietf-sidrops-aspa-verification-29 (RTR version 2 and ASPA, tracked in
@@ -164,7 +164,7 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 | [10005](https://datatracker.ietf.org/doc/html/rfc10005) | BGP Link Bandwidth Extended Community | PS | `done` | Weights for `maximum-paths`; set by policy as any extended community. |
 | [10093](https://datatracker.ietf.org/doc/html/rfc10093) | BGP Next Hop-Dependent Characteristics Attribute | PS | `done` | Passed on with the next hop it is about and dropped with any other; bgpfc has no characteristic of its own to send. |
 | [5543](https://datatracker.ietf.org/doc/html/rfc5543) | BGP Traffic Engineering Attribute | PS; updated by 7606 | `no` | Dropped, as an unrecognised optional non-transitive attribute. |
-| [7311](https://datatracker.ietf.org/doc/html/rfc7311) | The Accumulated IGP Metric Attribute for BGP | PS | `later` | AGENTS.md §9 step 27. |
+| [7311](https://datatracker.ietf.org/doc/html/rfc7311) | The Accumulated IGP Metric Attribute for BGP | PS | `done` | `aigp` per neighbor, `set aigp`; next hops are never resolved through BGP routes, so §3.4.3's recursion does not arise. |
 | [1930](https://datatracker.ietf.org/doc/html/rfc1930) | Guidelines for creation, selection, and registration of an Autonomous System (AS) | BCP 6; updated by 6996, 7300 | `n/a` |  |
 | [6996](https://datatracker.ietf.org/doc/html/rfc6996) | Autonomous System (AS) Reservation for Private Use | BCP 6 | `done` | `set as-path remove-private` (§4); `<private>` in `match as-path`. |
 | [7300](https://datatracker.ietf.org/doc/html/rfc7300) | Reservation of Last Autonomous System (AS) Numbers | BCP 6 | `done` | bgpfcd warns of 65535 and 4294967295 in `local-as` and `remote-as` (§5). `set as-path remove-private` takes them off (§4). |

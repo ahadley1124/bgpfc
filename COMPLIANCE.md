@@ -736,6 +736,28 @@ attribute with the routes it passes on.
 | 7300 §5 | A warning for one configured as the local AS | MAY | done | config/lower.rs `speaker_asn` | config golden `warnings` |
 | 7300 §5 | Tools that filter private ASNs include the last ones | MAY | done | wire/as_path.rs `without_private` | as_path.rs `private_asns_are_taken_out` |
 
+## RFC 7311 — Accumulated IGP Metric Attribute
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 3 | One AIGP TLV when the attribute is created; of several received the first counts, and the others are passed along unchanged | SHOULD / MUST | done | wire/aigp.rs | aigp.rs `the_first_metric_counts_and_the_rest_is_kept` |
+| 3.2 | A malformed attribute, or one with the Transitive bit, is ignored and not passed along | MUST | done (attribute discard) | wire/update.rs `accumulated_metric` | update.rs `a_malformed_aigp_attribute_is_discarded` |
+| 3.2 | Several TLVs of a type, or unknown ones, do not make it malformed | MUST NOT | done | wire/aigp.rs `first` | aigp.rs `the_first_metric_counts_and_the_rest_is_kept` |
+| 3.2 | One whose first value is the maximum is malformed | SHOULD | done | wire/aigp.rs `decode` | aigp.rs `a_metric_is_capped` |
+| 3.3 | AIGP_SESSION for each session: on for IBGP, off for EBGP by default | MUST / SHOULD | done (`aigp`) | bgpfcd/wiring.rs | config golden `aigp.conf` |
+| 3.3 | With it off the attribute is not sent, and one received is ignored and not passed along | MUST NOT / MUST | done | rib/export.rs `rewrite`, rib/lib.rs `admit` | rib/tests/aigp.rs `the_metric_grows_with_the_next_hop` |
+| 3.3 | That one was received there is logged, rate-limited | SHOULD | done (once a session) | bgpfcd/peer.rs | |
+| 3.4.1 | AIGP_ORIGINATE, off by default | MUST | done (`set aigp`) | policy/lib.rs `apply` | config golden `aigp.conf` |
+| 3.4.1 | Not added to a route whose path leads outside the domain | MUST NOT | operator's policy (`docs/config.md` says so) | | |
+| 3.4.1 | Not added to a route we do not become the next hop of | MUST NOT | done | rib/lib.rs `accumulate` | rib/tests/aigp.rs `the_metric_grows_with_the_next_hop` |
+| 3.4.1 | Origination for the routes of one IGP | SHOULD | done (`redistribute kernel` with `protocol`) | policy/lib.rs `apply` | interop/tests/igp.rs `the_nearest_exit_across_two_ases` |
+| 3.4.2 | The originator sends a changed distance | SHOULD | done (no threshold) | rib/local.rs | the same |
+| 3.4.3 | The value stays unless the next hop is changed | MUST NOT | done | rib/lib.rs `accumulate` | rib/tests/aigp.rs `the_metric_grows_with_the_next_hop` |
+| 3.4.3 | It is increased by the distance to the old next hop, not by zero, and capped | MUST | done | rib/lib.rs `accumulate`, wire/aigp.rs `plus` | the same; aigp.rs `a_metric_is_capped` |
+| 3.4.3 | Recursive next hops: each BGP route's metric is added | MUST | n/a (a next hop is not resolved through a BGP route) | rib/nexthop.rs | |
+| 4.1 | Before the other tie-breaks: routes without it go, then those without the lowest sum of value and distance | MUST | done | rib/decision.rs `Step::AccumulatedMetric` | rib/tests/aigp.rs `the_lowest_sum_wins` |
+| 4.2 | The interior cost includes the metric of a BGP route to the next hop | MUST | n/a (as 3.4.3) | | |
+
 ## RFC 7705 — AS migration
 
 | RFC § | Requirement (short) | Level | Status | Code | Test |

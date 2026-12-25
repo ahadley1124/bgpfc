@@ -1,0 +1,6 @@
+aigp.conf:7:1: `redistribute kernel` has no `protocol`
+  redistribute kernel { policy OWN; protocols ospf; }
+  ^
+aigp.conf:7:35: unknown statement `protocols` in `redistribute`
+  redistribute kernel { policy OWN; protocols ospf; }
+                                    ^

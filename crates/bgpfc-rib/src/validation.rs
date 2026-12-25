@@ -900,7 +900,12 @@ impl Pass<'_> {
         };
         let moved = match self.rejudge {
             Rejudge::NextHop(shifts) => {
-                new.is_some_and(|r| shift(shifts, r.next_hop()) == Some(Shift::Moved))
+                new.is_some_and(|r| match shift(shifts, r.next_hop()) {
+                    Some(Shift::Moved) => true,
+                    // Its metric is sent with the cost (RFC 7311 §3.4.3).
+                    Some(Shift::Recosted) => r.attrs.aigp.is_some(),
+                    _ => false,
+                })
                     // One of several in use may be another candidate.
                     || self.paths
                         && dest

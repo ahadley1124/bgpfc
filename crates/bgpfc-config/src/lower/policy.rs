@@ -9,7 +9,8 @@ use bgpfc_wire::prefix::Prefix;
 
 use super::{Lowerer, Once};
 use crate::ast::{
-    Action, CommunityOp, CommunitySet, Match, Policy, PrefixEntry, PrefixList, SetAction, Term,
+    Action, CommunityOp, CommunitySet, Match, Policy, PrefixEntry, PrefixList, SetAction, SetAigp,
+    Term,
 };
 use crate::community::{CommunityKind, CommunityPattern};
 use crate::error::Pos;
@@ -390,6 +391,24 @@ impl Lowerer {
             .map(|v| SetAction::Med(Some(v)))
     }
 
+    /// `none`, `kernel-metric`, or a number below the highest, which RFC 7311
+    /// §3.2 has a receiver take for malformed.
+    fn aigp(&mut self, a: &Arg) -> Option<SetAction> {
+        let set = match a.value.as_str() {
+            "none" => SetAigp::None,
+            "kernel-metric" => SetAigp::KernelMetric,
+            n => match n.parse::<u64>() {
+                Ok(n) if n != u64::MAX => SetAigp::Value(n),
+                _ => {
+                    let text = format!("`{n}` is not a metric, `kernel-metric` or `none`");
+                    self.err(a.pos, text);
+                    return None;
+                }
+            },
+        };
+        Some(SetAction::Aigp(set))
+    }
+
     fn values<T: FromStr>(&mut self, kind: &Arg, args: &[Arg], what: &str) -> Option<Vec<T>> {
         if args.is_empty() {
             self.err(
@@ -448,6 +467,10 @@ impl Lowerer {
             "med" => {
                 let a = one(self)?;
                 self.med(a)
+            }
+            "aigp" => {
+                let a = one(self)?;
+                self.aigp(a)
             }
             "community" | "ext-community" | "large-community" => {
                 let Some(op) = rest.first() else {

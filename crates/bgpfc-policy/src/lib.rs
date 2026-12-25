@@ -22,12 +22,13 @@ use std::net::IpAddr;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 
-use bgpfc_config::ast::{Action, CommunityOp, Config, Neighbor, SetAction};
+use bgpfc_config::ast::{Action, CommunityOp, Config, Neighbor, SetAction, SetAigp};
 use bgpfc_config::community::CommunityKind;
 use bgpfc_config::error::Pos;
 use bgpfc_rib::{
     Egress, Forward, Imported, LocalSource, PathAttrs, PeerInfo, Policies, RovState, Verdict,
 };
+use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::mp::NextHop;
@@ -268,6 +269,15 @@ fn apply(set: &SetAction, a: &mut PathAttrs, route: &Route<'_>) {
             // AS's, so an external peer may be sent it. (On import the RIB
             // drops the mark: there it is a preference of this AS.)
             a.marks.med = v.is_some();
+        }
+        SetAction::Aigp(set) => {
+            let metric = match set {
+                SetAigp::None => None,
+                SetAigp::Value(v) => Some(*v),
+                // The MED a kernel route comes with (`redistribute`).
+                SetAigp::KernelMetric => route.attrs.med.map(u64::from),
+            };
+            a.aigp = metric.map(|m| Box::new(Aigp::new(m)));
         }
         SetAction::Community(op, vals) => edit(&mut a.communities, *op, vals),
         SetAction::ExtCommunity(op, vals) => edit(&mut a.ext_communities, *op, vals),

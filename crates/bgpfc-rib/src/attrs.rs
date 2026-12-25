@@ -16,6 +16,7 @@ use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher, RandomState};
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Aggregator, Origin, PathAttribute, code, flags};
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
@@ -113,6 +114,9 @@ pub struct PathAttrs {
     /// `ORIGINATOR_ID` and `CLUSTER_LIST` (RFC 4456 §8), on routes from
     /// internal peers only.
     pub reflection: Option<Box<Reflection>>,
+    /// The Accumulated IGP Metric (RFC 7311), from the sessions that it is
+    /// enabled on.
+    pub aigp: Option<Box<Aigp>>,
 }
 
 /// Sort `list` and drop repeats; the common case, already so, allocates
@@ -192,6 +196,7 @@ impl PathAttrs {
             large_communities: Box::default(),
             unknown: Box::default(),
             otc: None,
+            aigp: None,
             reflection: None,
         };
         let mut unknown = Vec::new();
@@ -210,6 +215,7 @@ impl PathAttrs {
                 }
                 PathAttribute::LargeCommunities(c) => attrs.large_communities = c.as_slice().into(),
                 PathAttribute::OnlyToCustomer(a) => attrs.otc = Some(*a),
+                PathAttribute::Aigp(a) => attrs.aigp = Some(Box::new(a.clone())),
                 PathAttribute::OriginatorId(id) => originator = Some(*id),
                 PathAttribute::ClusterList(list) => clusters = Some(list),
                 PathAttribute::Unknown { flags, code, value } => {
@@ -379,6 +385,9 @@ impl PathAttrs {
                 self.ext_communities.to_vec(),
             ));
         }
+        if let Some(a) = &self.aigp {
+            out.push(PathAttribute::Aigp((**a).clone()));
+        }
         if !self.large_communities.is_empty() {
             out.push(PathAttribute::LargeCommunities(
                 self.large_communities.to_vec(),
@@ -492,6 +501,14 @@ impl Hash for PathAttrs {
                 for c in &r.clusters {
                     w.put(&c.0.to_be_bytes());
                 }
+            }
+            None => w.put(&[0]),
+        }
+        match &self.aigp {
+            Some(a) => {
+                w.put(&[1]);
+                w.len(a.as_bytes().len());
+                w.put(a.as_bytes());
             }
             None => w.put(&[0]),
         }

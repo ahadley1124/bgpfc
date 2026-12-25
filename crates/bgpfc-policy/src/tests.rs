@@ -23,6 +23,7 @@ fn ip(s: &str) -> IpAddr {
 
 fn attrs(path: &[u32]) -> PathAttrs {
     PathAttrs {
+        aigp: None,
         marks: bgpfc_rib::Marks::default(),
         origin: Origin::Igp,
         as_path: AsPath::sequence(&path.iter().map(|a| Asn(*a)).collect::<Vec<_>>()),

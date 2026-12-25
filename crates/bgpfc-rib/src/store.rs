@@ -656,6 +656,7 @@ mod tests {
     fn route(peer: u32) -> Route {
         Route {
             attrs: Arc::new(PathAttrs {
+                aigp: None,
                 marks: crate::Marks::default(),
                 origin: Origin::Igp,
                 as_path: AsPath::empty(),

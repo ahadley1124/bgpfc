@@ -22,7 +22,9 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
 use bgpfc_wire::types::Asn;
 
-use crate::ast::{Authentication, Config, Match, MaximumPrefix, Neighbor, SendHoldTime, SetAction};
+use crate::ast::{
+    Authentication, Config, Match, MaximumPrefix, Neighbor, SendHoldTime, SetAction, SetAigp,
+};
 use crate::error::{ConfigError, Pos};
 
 /// `set` actions in a policy of the direction they do nothing for.
@@ -42,6 +44,7 @@ fn misplaced_actions(cfg: &Config, err: &mut impl FnMut(Pos, String)) {
             (cfg.own_policies()).find_map(|(what, _, name)| (name == policy.name).then_some(what));
         let import = of(|n| &n.import).or_else(|| ours.map(|what| format!("`{what}`")));
         let export = of(|n| &n.export);
+        let of_neighbor = of(|n| &n.import).or_else(|| export.clone());
         for term in &policy.terms {
             let sets = |wanted: fn(&SetAction) -> bool| term.sets.iter().any(wanted);
             for (wanted, does, only, is, user) in [
@@ -65,6 +68,13 @@ fn misplaced_actions(cfg: &Config, err: &mut impl FnMut(Pos, String)) {
                     "export",
                     "import",
                     &import,
+                ),
+                (
+                    sets(|s| matches!(s, SetAction::Aigp(SetAigp::KernelMetric))),
+                    "takes the metric of a kernel route",
+                    "`redistribute`",
+                    "import or export",
+                    &of_neighbor,
                 ),
             ] {
                 let Some(user) = user.as_ref().filter(|_| wanted) else {

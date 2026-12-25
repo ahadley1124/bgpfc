@@ -20,21 +20,24 @@
 //! 4. [`Step::DegreeOfPreference`]: the highest degree of preference
 //!    (§9.1.1, §9.1.2), `LOCAL_PREF` or 100. Phase 2 breaks ties among
 //!    the routes that share it, so it comes first.
-//! 5. [`Step::AsPathLength`]: §9.1.2.2 a), the shortest `AS_PATH`.
-//! 6. [`Step::Origin`]: §9.1.2.2 b), the lowest ORIGIN.
-//! 7. [`Step::Med`]: §9.1.2.2 c), the lowest `MULTI_EXIT_DISC` of each
+//! 5. [`Step::AccumulatedMetric`]: RFC 7311 §4.1, the routes with an
+//!    accumulated IGP metric, and the lowest of it with the cost to the next
+//!    hop added.
+//! 6. [`Step::AsPathLength`]: §9.1.2.2 a), the shortest `AS_PATH`.
+//! 7. [`Step::Origin`]: §9.1.2.2 b), the lowest ORIGIN.
+//! 8. [`Step::Med`]: §9.1.2.2 c), the lowest `MULTI_EXIT_DISC` of each
 //!    neighboring AS, among the routes still under consideration only: a
 //!    route an earlier step removed no longer counts, however low its MED.
-//! 8. [`Step::External`]: §9.1.2.2 d), routes received via EBGP over those
+//! 9. [`Step::External`]: §9.1.2.2 d), routes received via EBGP over those
 //!    received via IBGP.
-//! 9. [`Step::InteriorCost`]: §9.1.2.2 e), the lowest interior cost to
-//!    `NEXT_HOP`, where the operator says what that is
-//!    ([`IgpCost`](crate::nexthop::IgpCost)); else every cost is 0.
-//! 10. [`Step::RouterId`]: §9.1.2.2 f), the lowest BGP Identifier, that of
+//! 10. [`Step::InteriorCost`]: §9.1.2.2 e), the lowest interior cost to
+//!     `NEXT_HOP`, where the operator says what that is
+//!     ([`IgpCost`](crate::nexthop::IgpCost)); else every cost is 0.
+//! 11. [`Step::RouterId`]: §9.1.2.2 f), the lowest BGP Identifier, that of
 //!     the route's originator where a route reflector says who that is (RFC
 //!     4456 §9).
-//! 11. [`Step::ClusterList`]: RFC 4456 §9, the shortest `CLUSTER_LIST`.
-//! 12. [`Step::PeerAddress`]: §9.1.2.2 g), the lowest peer address.
+//! 12. [`Step::ClusterList`]: RFC 4456 §9, the shortest `CLUSTER_LIST`.
+//! 13. [`Step::PeerAddress`]: §9.1.2.2 g), the lowest peer address.
 //!
 //! Steps 4 to 12 are the RFCs' own, in their order, applied as written, so
 //! that bgpfcd chooses as every BGP speaker of the AS that follows the
@@ -242,6 +245,11 @@ pub enum Step {
     /// `LOCAL_PREF`, or [`DEFAULT_LOCAL_PREF`] when unset. Phase 2 breaks
     /// ties among the routes that have it, so it comes first.
     DegreeOfPreference,
+    /// RFC 7311 §4.1, "BEFORE any of the tie-breaking procedures": the routes
+    /// with an accumulated IGP metric over those without, and of these the
+    /// lowest sum of it and the interior cost to the next hop. Without one in
+    /// any route the step removes none.
+    AccumulatedMetric,
     /// RFC 4271 §9.1.2.2 a): the fewest AS numbers in `AS_PATH`, an
     /// `AS_SET` counting one and confederation segments none (see
     /// [`path_length`]).
@@ -286,11 +294,12 @@ pub enum Step {
 /// The steps of route selection, in the order they apply. RFC 4271
 /// §9.1.2.2: "The criteria MUST be applied in the order specified."
 /// RFC 4456 §9 puts [`Step::ClusterList`] between two of them.
-pub const ORDER: [Step; 13] = [
+pub const ORDER: [Step; 14] = [
     Step::Originated,
     Step::Validation,
     Step::PathVerification,
     Step::DegreeOfPreference,
+    Step::AccumulatedMetric,
     Step::AsPathLength,
     Step::Origin,
     Step::Med,
@@ -304,7 +313,7 @@ pub const ORDER: [Step; 13] = [
 
 /// How many of [`ORDER`] are preferences, through the interior cost; the
 /// others break ties.
-const PREFERENCES: usize = 9;
+const PREFERENCES: usize = 10;
 
 impl Step {
     /// Whether this step takes part in route selection under
@@ -358,6 +367,7 @@ impl Step {
             Step::External => with.key(|c| c.from.kind == PeerKind::External),
             Step::RouterId => with.key(|c| Reverse(c.originator())),
             Step::ClusterList => with.key(|c| Reverse(c.cluster_list_length())),
+            Step::AccumulatedMetric => with.key(accumulated),
             Step::PeerAddress => with.key(|c| Reverse(c.from.addr)),
             Step::PathId => with.key(|c| Reverse(c.path_id)),
             Step::InteriorCost => with.key(|c| Reverse(c.cost)),
@@ -394,6 +404,13 @@ impl<'a, F: Fn(usize) -> Candidate<'a>> WithKey<'a> for KeepMax<'_, '_, F> {
         let KeepMax(considered, candidate) = self;
         considered.keep_max(|i| key(&candidate(i)));
     }
+}
+
+/// What [`Step::AccumulatedMetric`] orders by: a route with a metric before
+/// one without.
+fn accumulated(c: &Candidate<'_>) -> Option<Reverse<u64>> {
+    let metric = c.attrs.aigp.as_ref()?.metric()?;
+    Some(Reverse(metric.saturating_add(u64::from(c.cost))))
 }
 
 /// RFC 4271 §9.1.2.2 c): "If route n has no `MULTI_EXIT_DISC` attribute, the

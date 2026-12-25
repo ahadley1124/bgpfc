@@ -29,6 +29,7 @@
 use std::fmt;
 use std::net::Ipv4Addr;
 
+use crate::aigp::Aigp;
 use crate::as_path::AsPath;
 use crate::attribute::{
     Aggregator, Origin, PathAttribute, RawAttribute, code, encode_attribute, expected_flags, flags,
@@ -728,8 +729,8 @@ fn decode_attributes(
 /// Classify and decode one attribute. `Err` is a session reset; everything
 /// milder is an [`Outcome`].
 fn decode_one(raw: &RawAttribute<'_>, ctx: DecodeContext) -> Result<Outcome, UpdateError> {
-    if raw.code == code::NEXT_HOP_CHARACTERISTICS {
-        return Ok(next_hop_characteristics(raw, ctx.peer));
+    if let Some(outcome) = lenient(raw, ctx.peer) {
+        return Ok(outcome);
     }
     let Some(expected) = expected_flags(raw.code) else {
         return unknown_attribute(raw);
@@ -988,6 +989,26 @@ fn invalid_next_hop(
         _ => true,
     };
     (!valid).then(|| DecodeError::update(UpdateSubcode::InvalidNextHop, raw.raw.to_vec()))
+}
+
+/// An attribute that is left out whatever is wrong with it, its flags
+/// included.
+fn lenient(raw: &RawAttribute<'_>, peer: PeerKind) -> Option<Outcome> {
+    match raw.code {
+        code::NEXT_HOP_CHARACTERISTICS => Some(next_hop_characteristics(raw, peer)),
+        code::AIGP => Some(accumulated_metric(raw)),
+        _ => None,
+    }
+}
+
+/// RFC 7311 §3.2: a malformed attribute "MUST be quietly ignored and not
+/// passed along", which is "attribute discard", and so is one with "the
+/// transitive bit set".
+fn accumulated_metric(raw: &RawAttribute<'_>) -> Outcome {
+    match Aigp::decode(raw.value) {
+        Some(a) if raw.category_bits() == flags::OPTIONAL => Outcome::Keep(PathAttribute::Aigp(a)),
+        _ => discard_malformed(raw),
+    }
 }
 
 fn discard_malformed(raw: &RawAttribute<'_>) -> Outcome {
@@ -2797,5 +2818,43 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// RFC 7311 §3.2: a malformed metric, or one with the Transitive bit, is
+    /// left out, and the route stays.
+    #[test]
+    fn a_malformed_aigp_attribute_is_discarded() {
+        let tlv = [1, 0, 11, 0, 0, 0, 0, 0, 0, 1, 44];
+        for (flags, value, metric) in [
+            (0x80, &tlv[..], Some(300)),
+            (0xc0, &tlv[..], None),
+            (0x80, &tlv[..10], None),
+            (
+                0x80,
+                &[1, 0, 11, 255, 255, 255, 255, 255, 255, 255, 255],
+                None,
+            ),
+        ] {
+            let mut attributes = vec![0x40, 1, 1, 0, 0x40, 2, 0, 0x40, 3, 4, 192, 0, 2, 1];
+            attributes.extend([0x40, 5, 4, 0, 0, 0, 100]);
+            attributes.extend([flags, 26, u8::try_from(value.len()).unwrap()]);
+            attributes.extend(value);
+            let mut body = vec![0, 0];
+            body.extend(u16::try_from(attributes.len()).unwrap().to_be_bytes());
+            body.extend(&attributes);
+            body.extend([24, 203, 0, 113]);
+            let ctx = DecodeContext {
+                peer: PeerKind::Internal,
+                ..IBGP4
+            };
+            let d = UpdateMessage::decode(&body, &ctx).unwrap();
+            assert_eq!(d.treated_as_withdraw, None);
+            assert_eq!(d.discarded.len(), usize::from(metric.is_none()));
+            let found = d.message.attributes.iter().find_map(|a| match a {
+                PathAttribute::Aigp(a) => a.metric(),
+                _ => None,
+            });
+            assert_eq!(found, metric);
+        }
     }
 }

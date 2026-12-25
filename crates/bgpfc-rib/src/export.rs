@@ -163,7 +163,7 @@ pub fn permitted(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> boo
 /// NLRI's family, or an IPv6 one for IPv4 NLRI under RFC 8950. So does an
 /// internal one for a route whose traffic we drop: what a peer sends for it
 /// is to come here.
-fn keeps_next_hop(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> bool {
+pub(crate) fn keeps_next_hop(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> bool {
     !((to.kind == PeerKind::External || attrs.marks.forward != Forward::NextHop)
         && own_next_hop(family, to).is_some())
 }
@@ -245,6 +245,11 @@ pub fn rewrite(
     // RFC 9234 §5: the egress procedure adds the attribute, with our AS, to
     // a route sent to a customer, a peer or an RS-Client that has none.
     out.otc = otc::egress(local_as, attrs.otc, to);
+    // RFC 7311 §3.3: "The AIGP attribute MUST NOT be sent on any BGP session
+    // for which AIGP_SESSION is disabled."
+    if !to.options.aigp {
+        out.aigp = None;
+    }
     out.next_hop = sent_next_hop(family, attrs, to);
     // Whether this changed the next hop or export policy did.
     out.drop_foreign_characteristics(None);
@@ -324,6 +329,7 @@ pub fn same_rewrite(
         && a.communities == b.communities
         && a.large_communities == b.large_communities
         && a.unknown == b.unknown
+        && (!to.options.aigp || a.aigp == b.aigp)
         && otc::egress(local_as, a.otc, to) == otc::egress(local_as, b.otc, to)
         && sent_next_hop(family, a, to) == sent_next_hop(family, b, to);
     kept && match to.kind {

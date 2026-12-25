@@ -138,11 +138,11 @@ Example objects:
   "graceful_restart":null,"refreshing":[]}]
 
 [{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","local_pref":100,"med":null,
-  "otc":64511,"peer":"198.51.100.1","path_id":7,"best":true,"multipath":false,"rov":"valid","rov_set":null,"aspa":"unknown","held":null,
+  "otc":64511,"aigp":null,"peer":"198.51.100.1","path_id":7,"best":true,"multipath":false,"rov":"valid","rov_set":null,"aspa":"unknown","held":null,
   "stale":false,"as_path":[64511],"communities":[],"large_communities":[],
   "originator_id":null,"cluster_list":[]},
  {"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","local_pref":null,"med":null,
-  "otc":null,"peer":"198.51.100.2","best":false,"multipath":false,"rov":"invalid","rov_set":null,"aspa":"disabled","held":"enforcement",
+  "otc":null,"aigp":null,"peer":"198.51.100.2","best":false,"multipath":false,"rov":"invalid","rov_set":null,"aspa":"disabled","held":"enforcement",
   "stale":false,"as_path":[64497],"communities":[],"large_communities":[],
   "originator_id":"198.51.100.9","cluster_list":["198.51.100.2"]}]
 
@@ -762,6 +762,9 @@ this router as a reflector, or `null` (no line) for an external neighbor
 and where this router is none (`docs/config.md`, "Route reflection").
 
 ## Only to Customer
+
+A route's `aigp` member (an `aigp N` suffix on its line) is its accumulated IGP
+metric (RFC 7311), as received or as import policy set it.
 
 A neighbor with a `role` (`docs/config.md`, "BGP Roles") takes part in the
 RFC 9234 §5 procedures, which `show routes` and `GET /v1/routes` make

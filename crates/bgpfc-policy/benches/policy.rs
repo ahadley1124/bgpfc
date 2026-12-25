@@ -29,6 +29,7 @@ policy IN {
 
 fn attrs() -> PathAttrs {
     PathAttrs {
+        aigp: None,
         marks: bgpfc_rib::Marks::default(),
         origin: Origin::Igp,
         as_path: AsPath::sequence(&[Asn(65_001), Asn(3356), Asn(174), Asn(7018)]),

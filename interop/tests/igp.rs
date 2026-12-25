@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use interop::{
-    BgpfcdOpts, Bird, BirdOpts, Lab, NeighborOpts, bgpfcctl, bgpfcd_config, start_bgpfcd, wait_for,
+    BgpfcdOpts, Bird, BirdOpts, Daemon, Lab, NeighborOpts, bgpfcctl, bgpfcd_config, start_bgpfcd,
+    wait_for,
 };
 
 const AS: u32 = 65_000;
@@ -249,6 +250,91 @@ fn igp_routes_and_a_network_of_our_own_are_announced() {
     fs::write(&conf, text.replace(route, "")).unwrap();
     let _ = b.birdc(&lab, &["configure"]);
     settled(&["10.80.2.0/24", "192.0.2.0/24"]);
+}
+
+/// RFC 7311: the cost of an OSPF route goes with it to another AS, follows
+/// OSPF, and the metric that comes from there is taken and shown.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn the_nearest_exit_across_two_ases() {
+    let mut lab = Lab::new("ai", 26);
+    let ns_c = lab.add_c();
+    let (to_b, to_c) = (lab.a_link(), lab.a2_link());
+    let nobody = |local: Ipv4Addr| Ipv4Addr::from(u32::from(local) + 200);
+    let bird = |ns: &str, local, neighbor, statics: &str, channel: &str, extra: &str| {
+        let opts = BirdOpts {
+            local_as: 65_002,
+            local,
+            local_port: 179,
+            neighbor,
+            neighbor_port: 179,
+            remote_as: AS,
+            hold_time: 30,
+            passive: true,
+            statics: vec![statics.to_owned()],
+            channel: channel.to_owned(),
+            protocol: String::new(),
+            export: "filter { if source != RTS_STATIC then reject;
+                igp_metric = 77; accept; }"
+                .to_owned(),
+        };
+        Bird::start_with(&lab, ns, &opts, extra)
+    };
+    let ospf_b = ospf(&[("v*", 10)], false);
+    let _b = bird(
+        &lab.b,
+        lab.b_addr,
+        nobody(lab.b_addr),
+        "10.80.1.0/24",
+        "",
+        &ospf_b,
+    );
+    let aigp = "aigp originate;";
+    let c = bird(&ns_c, lab.c_addr, lab.a2_addr, "10.90.1.0/24", aigp, "");
+    let igp = igp_daemon(&lab, &[(&to_b, 30), (&to_c, 20)]);
+    let mut neighbor = NeighborOpts::new(lab.c_addr, 65_002);
+    neighbor.extra = "aigp yes; advertisement-interval 0;".to_owned();
+    let mut opts = BgpfcdOpts::single(AS, lab.a2_addr, neighbor);
+    let socket = lab.dir.join("ctl.sock");
+    opts.extra = format!(
+        "control {{ socket {}; }} igp-cost kernel-metric;
+         policy OSPF {{ term t {{ match prefix 10.80.0.0/16 le 24;
+             set aigp kernel-metric; action accept; }} }}
+         redistribute kernel {{ protocol bird; policy OSPF; }}\n",
+        socket.display()
+    );
+    let bgpfcd = start_bgpfcd(&lab, &lab.a.clone(), &opts);
+    let kernel_metric = || {
+        let out = Daemon::ip_in(&lab, &lab.a, &["route", "show", "10.80.1.0/24"]);
+        out.split("metric ")
+            .nth(1)?
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()
+    };
+    let same = |not: Option<u64>| {
+        let found = wait_for(WAIT, || {
+            let metric = kernel_metric();
+            let all = c.birdc(&lab, &["show", "route", "all", "10.80.1.0/24"]);
+            metric != not && metric.is_some_and(|m| all.contains(&format!("BGP.aigp: {m}\n")))
+        });
+        let all = c.birdc(&lab, &["show", "route", "all"]);
+        assert!(found, "{:?}\n{all}\n{}", kernel_metric(), bgpfcd.log_text());
+        kernel_metric()
+    };
+    let before = same(None);
+    let conf: PathBuf = lab.dir.join(format!("bird-{}.conf", lab.a));
+    let text = fs::read_to_string(&conf).unwrap();
+    fs::write(&conf, text.replace("cost 30;", "cost 5;")).unwrap();
+    let _ = igp.birdc(&lab, &["configure"]);
+    same(before);
+    let routes = || bgpfcctl(&socket, &["show", "routes", "10.90.1.0/24"]).0;
+    assert!(
+        wait_for(WAIT, || routes().contains(" aigp 77")),
+        "{}",
+        routes()
+    );
 }
 
 /// RFC 6987 and RFC 3277: B reaches C through A, which is nearer than the
