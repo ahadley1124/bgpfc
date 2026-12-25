@@ -64,9 +64,11 @@ fn term(cfg: &Config, t: &Source, errors: &mut Vec<PolicyError>) -> Term {
     // rpki` stands among them does not matter, and a later one replaces an
     // earlier one.
     let mut rov = None;
+    let mut undamped = false;
     for s in &t.sets {
         match s {
             SetAction::Rpki(state) => rov = Some(*state),
+            SetAction::Undamped => undamped = true,
             SetAction::FilterCommunities { kind, keep, set } => {
                 match community_set(cfg, *kind, set) {
                     Ok(set) => sets.push(Set::Filter {
@@ -84,6 +86,7 @@ fn term(cfg: &Config, t: &Source, errors: &mut Vec<PolicyError>) -> Term {
         clauses,
         sets,
         rov,
+        undamped,
         action: t.action,
     }
 }

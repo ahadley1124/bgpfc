@@ -43,6 +43,8 @@ failure, 2 on a usage error.
 | `show mrt` | the files of the `mrt` block (`docs/config.md`, "MRT files"): the file updates go to, how many records were written to it and its forerunners and how many were lost, what keeps them from being written if something does, and what became of the last table |
 | `show bmp` | each `bmp-station` (`docs/config.md`, "Monitoring stations"): whether it is connected and since when, what it monitors, the messages and octets it was sent since bgpfcd started or its block changed, the octets that wait for it, how many sessions it lost for being too slow, and why it is not connected or why the last session ended |
 | `dump mrt FILE` | write the Adj-RIBs-In to FILE, an absolute path, in the format of RFC 6396, as the user bgpfcd runs as; a file that is there is replaced once the new one is whole. The answer comes when it is written; after 25 seconds it says that the writing goes on. Not served over HTTP |
+| `show damping [ADDR]` | the routes that flapped lately (`docs/config.md`, "Route flap damping"), of one neighbor or of all: the penalty of each now, and for a held one the time until it is used again if it stays at rest, else `in use` |
+| `clear damping [ADDR]` | forgets what the routes of a neighbor, or of all, did; the held ones are used again at once |
 | `clear neighbor ADDR [soft\|hard-reset]` | without a keyword, a session reset: Cease / Administrative Reset (RFC 4486 §4), then reconnect; this is the manual start that brings back a neighbor the `restart-limit` left Idle. Where the neighbor and bgpfcd exchanged the Graceful Notification bit, it is a graceful reset: both keep the other's routes as stale ones (RFC 8538 §4). `soft`: ROUTE-REFRESH for every family (RFC 2918 §4) and a full resend of our Adj-RIB-Out, which with Enhanced Route Refresh negotiated is bracketed by a BoRR and an EoRR per family (RFC 7313 §4); refused if the peer did not advertise the capability. `hard-reset`: the Administrative Reset inside a Cease / Hard Reset (RFC 8538 §3, §5.2), so that both sides delete the other's routes at once; to a neighbor that did not send the Graceful Notification bit it is the plain reset, which ends the session the same way (RFC 8538 §4) |
 | `clear neighbor ADDR [hard-reset] MESSAGE` | a reset carrying a Shutdown Communication (RFC 9003; with `hard-reset`, inside the Hard Reset, RFC 8538 §5.2); at most 128 octets (RFC 9003 §3) |
 | `graceful-shutdown ADDR\|all [wait SECONDS] [message TEXT]` | mark the routes of an external neighbor, or of all of them, for others to move off, and close the session SECONDS later (300 by default), with TEXT as the Shutdown Communication (see [Graceful shutdown](#graceful-shutdown)) |
@@ -99,6 +101,8 @@ connections are served at once (`503`); reads and writes time out after
 | `GET /v1/rpki/transitions` | `show rpki transitions` |
 | `GET /v1/rpki/validate?prefix=P&origin=ASN` | `show rpki validate` (`400` without both) |
 | `GET /v1/rpki/aspa?asn=ASN` | `show rpki aspa` (`400` without `asn`) |
+| `GET /v1/damping` | `show damping`: per route `prefix`, `peer`, `path_id` if it has one, `penalty` and `reuse_in_seconds`, `null` for one in use |
+| `POST /v1/damping/clear` | `clear damping` |
 | `POST /v1/reload` | `reload` |
 | `POST /v1/neighbors/{addr}/clear[?soft=1\|hard=1][&message=TEXT]` | `clear neighbor` (`400` for `soft` with `hard`, or with a message) |
 | `POST /v1/neighbors/{addr\|all}/graceful-shutdown[?wait=N][&message=TEXT]`, `POST /v1/neighbors/{addr\|all}/graceful-shutdown?cancel=1` | `graceful-shutdown` (`400` for `cancel` with `wait` or `message`) |
@@ -455,7 +459,8 @@ enforcement` (the `enforcement` rules out the state it is used with),
 full set to give it a state) or `held by policy` (the import policy
 rejects it in its state and would accept it in another); the JSON has
 `held` (`enforcement`, `startup`, `policy` or `null`, and `next-hop` or
-`off-link` for a route held for its next hop, see [Next hops](#next-hops)). A held route keeps the attributes its neighbor sent, and is shown
+`off-link` for a route held for its next hop, see [Next hops](#next-hops), and
+`damped` for one that flaps, see `docs/config.md`, "Route flap damping"). A held route keeps the attributes its neighbor sent, and is shown
 with them: the import policy runs on them again when the route is used
 again, so what the policy sets, such as a `set local-pref`, shows only
 then. `show routes held` lists every held route of a family, and `show

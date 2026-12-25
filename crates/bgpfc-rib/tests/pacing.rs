@@ -41,6 +41,7 @@ fn peers(paced: bool) -> Vec<PeerInfo> {
         .map(|i| {
             let internal = i == 3;
             PeerInfo {
+                damping: None,
                 filters: Vec::new(),
                 addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, i + 1)),
                 local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 254)),

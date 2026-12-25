@@ -39,6 +39,7 @@ fn prefix(i: u8) -> Prefix {
 
 fn info(last: u8, restart: Option<Restart>) -> PeerInfo {
     PeerInfo {
+        damping: None,
         filters: Vec::new(),
         addr: addr(last),
         local_addr: addr(254),

@@ -521,6 +521,7 @@ fn held_routes_are_marked_and_removed_with_the_rest() {
             _: RovState,
         ) -> Imported {
             Imported {
+                undamped: false,
                 verdict: Verdict::Accept,
                 rov: Some(RovState::Invalid),
             }

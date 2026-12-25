@@ -460,6 +460,31 @@ impl Lowerer {
         }
     }
 
+    /// `set rpki STATE`.
+    fn set_rpki(&mut self, a: &Arg) -> Option<SetAction> {
+        // RFC 6811 §3: policy sets the validation state. `disabled`
+        // says that no lookup was made, which is not policy's to
+        // say.
+        match a.value.parse::<RovState>() {
+            Ok(RovState::Disabled) => {
+                self.err(
+                    a.pos,
+                    "`set rpki` takes `valid`, `invalid` or `not-found`: `disabled` means \
+                     validation is off, which policy cannot set",
+                );
+                None
+            }
+            Ok(state) => Some(SetAction::Rpki(state)),
+            Err(_) => {
+                self.err(
+                    a.pos,
+                    format!("`{}` is not `valid`, `invalid` or `not-found`", a.value),
+                );
+                None
+            }
+        }
+    }
+
     fn set_action(&mut self, s: &Statement) -> Option<SetAction> {
         if s.block.is_some() {
             self.err(s.pos, "`set` does not take a block");
@@ -528,29 +553,14 @@ impl Lowerer {
             }
             "as-path" => self.set_as_path(kind, rest),
             "next-hop" => self.next_hop(kind, rest),
-            "rpki" => {
-                // RFC 6811 §3: policy sets the validation state. `disabled`
-                // says that no lookup was made, which is not policy's to
-                // say.
+            "rpki" => one(self).and_then(|a| self.set_rpki(a)),
+            "damping" => {
                 let a = one(self)?;
-                match a.value.parse::<RovState>() {
-                    Ok(RovState::Disabled) => {
-                        self.err(
-                            a.pos,
-                            "`set rpki` takes `valid`, `invalid` or `not-found`: `disabled` means \
-                             validation is off, which policy cannot set",
-                        );
-                        None
-                    }
-                    Ok(state) => Some(SetAction::Rpki(state)),
-                    Err(_) => {
-                        self.err(
-                            a.pos,
-                            format!("`{}` is not `valid`, `invalid` or `not-found`", a.value),
-                        );
-                        None
-                    }
+                if a.value != "off" {
+                    self.err(a.pos, "expected `set damping off`");
+                    return None;
                 }
+                Some(SetAction::Undamped)
             }
             _ => {
                 self.err(kind.pos, format!("unknown set action `{}`", kind.value));

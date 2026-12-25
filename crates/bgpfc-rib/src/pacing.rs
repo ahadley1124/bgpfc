@@ -84,7 +84,7 @@ pub const fn default_interval(kind: PeerKind) -> Duration {
 
 /// Whole seconds since the RIB's epoch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Tick(u32);
+pub(crate) struct Tick(pub(crate) u32);
 
 impl Tick {
     /// `secs` seconds later.

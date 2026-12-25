@@ -684,6 +684,22 @@ station.
 | 4.3 | Configuration knobs to inform neighbors before a shutdown | SHOULD | done (`bgpfcctl graceful-shutdown`, the HTTP API, `graceful-shutdown yes`) | bgpfcd/control.rs `parse_shutdown`, config/lower.rs | bgpfcd/control.rs `graceful_shutdown_reads_the_same_on_the_socket_and_over_http`, interop shutdown `the_file_drains_a_session_without_closing_it` |
 | 6 | An ISP that does not tolerate its use for traffic engineering monitors it | SHOULD | n/a (the operator's; `show routes` shows the community) | | |
 
+## RFC 2439, RFC 7196 — Route flap damping
+
+Off unless `damping` is set for a neighbor.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 2439 §4.2 | Cutoff and reuse thresholds, maximum hold down time and decay half-life, configurable per peer | info | done (one half-life, whether the route is reachable or not) | config/ast.rs `Damping`, rib/damping.rs | config goldens `damping*.conf`; rib/damping.rs tests |
+| 2439 §4.4.1 | A time to decay to the reuse threshold that is never above the maximum | info | done (as a ceiling of the penalty) | rib/damping.rs `Damping::ceiling` | rib/damping.rs `the_ceiling_is_what_the_longest_time_allows` |
+| 2439 §4.4.2 | No memory for stable routes; that of unstable ones freed below half the reuse threshold | info | done | rib/damping.rs `Damper::release` | rib/damping.rs `a_route_is_suppressed_by_flapping_and_used_again_at_rest` |
+| 2439 §4.8.2, §4.8.4 | A withdrawal and a change of the route are penalised | info | done (1000 and 500) | rib/damping.rs `Damper::note` | rib tests `a_flapping_route_is_held_until_it_is_at_rest` |
+| 2439 §4.8.5 | A peer that goes down: its routes or its session marked unstable | may | done (its session, by the FSM's damped restarts, RFC 4271 §8.1.1) | fsm/machine.rs | |
+| 2439 §4.8.7 | Reuse by timer lists | info | done (looked at every ten seconds) | rib/damping.rs `Damper::due` | rib/tests/sent.rs (as if there were no damping once the routes are at rest) |
+| 7196 §6 | The internal maximum of a penalty at least 50,000 | MUST | done | rib/damping.rs `CEILING` | rib/damping.rs `the_ceiling_is_what_the_longest_time_allows` |
+| 7196 §6 | The default parameters of existing implementations stay | SHOULD NOT change | n/a (there were none) | | |
+| 7196 §6 | A suppress threshold of 6,000 or more | SHOULD (operators) | done (the default; less is warned of) | config/validate.rs `unfiltered` | config golden `damping.conf` |
+
 ## RFC 4456 — BGP route reflection
 
 A `route-reflector-client` makes bgpfcd a route reflector to its internal

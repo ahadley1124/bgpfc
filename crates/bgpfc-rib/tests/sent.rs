@@ -11,11 +11,14 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bgpfc_rib::attrs::announced;
 use bgpfc_rib::export::rewrite;
-use bgpfc_rib::{AttrSet, Imported, Output, PathAttrs, PeerInfo, Policies, Rib, RovState, Verdict};
+use bgpfc_rib::{
+    AttrSet, Damping, Imported, Output, PathAttrs, PeerInfo, Policies, Rib, RovState, Verdict,
+};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
 use bgpfc_wire::community::Community;
@@ -32,6 +35,7 @@ const V4: AddressFamily = AddressFamily::IPV4_UNICAST;
 fn peers() -> Vec<PeerInfo> {
     (0..4u8)
         .map(|i| PeerInfo {
+            damping: None,
             filters: Vec::new(),
             addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, i + 1)),
             local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 254)),
@@ -288,12 +292,22 @@ proptest! {
         page in prop_oneof![1usize..4, Just(usize::MAX)],
         route_server in any::<bool>(),
         filters in any::<bool>(),
+        damping in any::<bool>(),
     ) {
         let mut infos = peers();
         for info in infos.iter_mut().filter(|p| p.kind == PeerKind::External) {
             if route_server {
                 info.options.route_server = bgpfc_rib::RouteServer::ForClient;
             }
+        }
+        // Two withdrawals are too many.
+        for info in infos.iter_mut().filter(|p| damping && p.kind == PeerKind::External) {
+            info.damping = Some(Damping {
+                suppress: 1500,
+                reuse: 750,
+                half_life: 60,
+                max_suppress: 300,
+            });
         }
         for info in infos.iter_mut().filter(|_| filters) {
             info.filters = vec![(V4, 3)];
@@ -390,7 +404,31 @@ proptest! {
             rib.refresh(info.addr, V4, later, &mut out);
         }
         deliver(out, &infos, &mut views);
-        prop_assert_eq!(rib.next_deadline(), None);
+        // The routes at rest are used again, and what they did forgotten: it is
+        // as if there were no damping.
+        while let Some(at) = rib.next_deadline() {
+            let mut out = Vec::new();
+            rib.flush(at, &mut out);
+            deliver(out, &infos, &mut views);
+        }
+        prop_assert_eq!(rib.damped(None, later), vec![]);
+        let policy = steps.iter().rev().find_map(|s| match s {
+            Step::Policy(which) => Some(*which),
+            _ => None,
+        });
+        let mut fresh = Rib::with_policies(LOCAL_AS, Box::new(Picky(policy.unwrap_or(false))));
+        for (info, theirs) in infos.iter().zip(&theirs) {
+            let info = PeerInfo { damping: None, ..info.clone() };
+            fresh.peer_up(info.clone(), now, &mut Vec::new());
+            for (n, (path, med)) in theirs {
+                let u = update(&info, prefix(*n), path, *med);
+                fresh.update(info.addr, &u, now, &mut Vec::new());
+            }
+        }
+        let best = |rib: &Rib| -> Vec<_> {
+            rib.loc_rib(V4).map(|(p, r)| (p, r.peer, Arc::clone(r.attrs))).collect()
+        };
+        prop_assert_eq!(best(&rib), best(&fresh));
         loop {
             let next = rib.unfinished().next();
             let Some(addr) = next else { break };

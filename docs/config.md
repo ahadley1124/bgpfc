@@ -100,6 +100,8 @@ control-item = "socket" path ";"
                        [ "writes" yes-no ";" ]        (* default no *)
                        [ "token-file" path ";" ] "}" ;
 
+damping-item = ( "suppress" | "reuse" | "half-life" | "max-suppress" ) u32 ";" ;   (* each once *)
+
 rpki-item    = "mode" ( "disabled" | "external" | "sidecar" ) ";"   (* required *)
              | "enforcement" ( "drop-invalid" | "prefer-valid" | "off" ) ";"   (* default drop-invalid *)
              | "startup" ( "accept" | "hold" ) ";"     (* default accept *)
@@ -178,6 +180,7 @@ set          = "local-pref" u32
              | "as-path" "remove-private" ( "leading" | "all" ) [ "replace" ]   (* export policies only *)
              | "next-hop" "self" [ "all" ]                  (* all: also on reflected routes *)
              | "next-hop" "blackhole"                       (* import policies only; see "Blackhole" *)
+             | "damping" "off"                  (* import policies only *)
              | "rpki" ( "valid" | "invalid" | "not-found" ) ;   (* import policies only *)
 op           = "add" | "remove" | "replace" ;
 action       = "accept" | "reject" | "next" ;
@@ -246,6 +249,9 @@ neighbor-item
              | "stale-time" u16 ";"                  (* 1-65535; default 360; needs graceful-restart yes *)
              | "long-lived-graceful-restart" family u32 ";"   (* once per family; 0-16777215 seconds;
                                                         needs graceful-restart yes *)
+             | "damping" ( yes-no ";" | "{" { damping-item } "}" )
+                                                     (* default no; external neighbors only;
+                                                        see "Route flap damping" *)
              | "orf-prefix" ( "send" name | "receive" [ u32 ] ) ";"
                                                      (* each once; default neither; `receive`
                                                         takes 1000 entries; see "Route filters" *)
@@ -1295,6 +1301,43 @@ with no BoRR before it, and a message of a Message Subtype other than 0, 1
 or 2 (§5). A BoRR or EoRR that is not four octets long is answered with a
 NOTIFICATION, ROUTE-REFRESH Message Error / Invalid Message Length,
 carrying the message, or as much of it as a NOTIFICATION can hold (§5).
+
+**Route flap damping.** A route that comes and goes makes work for every router
+that hears of it, and carries traffic badly. With `damping yes;` a route of an
+external neighbor that flaps too much is held until it has been at rest for a
+while (RFC 2439). It is off by default, and many networks do well without it:
+it also takes a route away that may be the only one there, and the usual values
+of the past did so to prefixes that were merely busy (RFC 7196 §1). The ones here
+are those of RFC 7196.
+
+Each withdrawal gives a route a penalty of 1000, and each announcement with other
+attributes one of 500. A penalty halves every `half-life` seconds. From
+`suppress` on the route is held; it is used again once the penalty has fallen
+below `reuse`, which takes no longer than `max-suppress` seconds after it came to
+rest: no penalty goes further than that allows, nor past 50,000.
+
+| | default | |
+|---|---|---|
+| `suppress` | 6000 | RFC 7196 §6: 6000 or more, or 12000 to be careful; less is warned of |
+| `reuse` | 750 | below `suppress` |
+| `half-life` | 900 | 1 to 86400 seconds |
+| `max-suppress` | 3600 | `half-life` to 86400 seconds; `suppress` must be within its reach |
+
+```
+neighbor 192.0.2.2 {
+  remote-as 64511; import CUSTOMER; export FULL;
+  damping { suppress 12000; }
+}
+```
+
+`set damping off;` in an import policy has the routes of a term used however they
+flap, such as those to the root name servers. A held route is in `show routes
+held` with the reason `damped`. `bgpfcctl show damping` lists the routes that
+flapped lately, with their penalties, and `clear damping` forgets them all.
+
+Nothing is kept for a route that is at rest. A neighbor can have 65536 that are
+not; any past that are used as without damping. What a neighbor's routes did is
+forgotten with its session, and a change of `damping` resets the session.
 
 **Route filters.** A neighbor that sends a full table to a router that wants a
 few prefixes of it sends most of it in vain. With `orf-prefix send NAME;` bgpfcd
@@ -2728,6 +2771,7 @@ constraints above; `extended-next-hop` only with `ipv4-unicast` in
 `families`; `maximum-prefix` and `add-path` only for a family in
 `families`; a `role` only on an external session, and `role-strict yes`
 only with a `role`; the prefix list of `orf-prefix send` is defined;
+`damping` only on an external session, with values that can be reached;
 `route-server-client yes` only on an external session, and
 `route-reflector-client yes` only on an internal
 session; none of these for a neighbor in our confederation, whose
