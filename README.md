@@ -150,6 +150,8 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
   and every change of a session's state, in a file per quarter of an hour or
   another period, and the Adj-RIBs-In as a table every so often or at
   `bgpfcctl dump mrt FILE`. Tested with `bgpdump`.
+- `template` blocks for what neighbors have in common ([`docs/config.md`](docs/config.md),
+  "Templates").
 - BGP Monitoring Protocol (RFC 7854, RFC 8671, RFC 9069), off unless there
   is a `bmp-station` block ([`docs/config.md`](docs/config.md), "Monitoring
   stations"): sessions, the Adj-RIBs-In before and after import policy, what

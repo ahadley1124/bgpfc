@@ -25,6 +25,7 @@ mod auth;
 mod bfd;
 mod bmp;
 mod mrt;
+mod template;
 
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU8;
@@ -47,6 +48,7 @@ use crate::ast::{
 };
 use crate::error::{ConfigError, Pos};
 use crate::parser::{Arg, Statement};
+use template::Template;
 
 /// Build a [`Config`] from top-level statements. On any error, `None` and
 /// at least one error.
@@ -312,6 +314,7 @@ impl Lowerer {
         let mut policies: Vec<Policy> = Vec::new();
         let mut ao_chains = Vec::new();
         let mut neighbors = Vec::new();
+        let templates = self.templates(statements);
         for s in statements {
             match s.keyword.as_str() {
                 "router-id" => {
@@ -354,7 +357,8 @@ impl Lowerer {
                 }
                 "prefix-list" | "policy" => self.named(s, &mut prefix_lists, &mut policies),
                 "tcp-ao" => ao_chains.extend(self.ao_chain(s)),
-                "neighbor" => neighbors.extend(self.neighbor(s)),
+                "template" => {} // read above
+                "neighbor" => neighbors.extend(self.neighbor(s, &templates)),
                 _ => self.unknown(s, "the file"),
             }
         }
@@ -1458,14 +1462,17 @@ impl Lowerer {
         }
     }
 
-    fn neighbor(&mut self, s: &Statement) -> Option<Neighbor> {
+    fn neighbor(&mut self, s: &Statement, templates: &[Template<'_>]) -> Option<Neighbor> {
         let block = self.block(s, 1)?;
         let addr: IpAddr = self.parse(&s.args[0], "an IP address")?;
-        let mut b = NeighborBuilder::new();
-        for t in block {
+        let template = self.builder_with_template(block, templates);
+        let found = template.is_some();
+        let mut b = template.unwrap_or_else(|| NeighborBuilder::new("`neighbor`"));
+        for t in block.iter().filter(|t| t.keyword != "template") {
             b.statement(self, t);
         }
-        b.finish(self, s.pos, addr)
+        // Without its template a neighbor would seem to lack what that has.
+        found.then(|| b.finish(self, s.pos, addr)).flatten()
     }
 
     fn families(&mut self, s: &Statement) -> Option<Vec<AddressFamily>> {
@@ -1951,6 +1958,8 @@ impl SidecarBuilder {
 
 /// The statements of one `neighbor` block, each at most once.
 struct NeighborBuilder {
+    /// What the statements are in, for the error about an unknown one.
+    context: &'static str,
     remote_as: Once<Asn>,
     description: Once<String>,
     port: Once<u16>,
@@ -2002,8 +2011,9 @@ struct NeighborBuilder {
 }
 
 impl NeighborBuilder {
-    fn new() -> Self {
+    fn new(context: &'static str) -> Self {
         NeighborBuilder {
+            context,
             remote_as: Once::new("remote-as"),
             description: Once::new("description"),
             port: Once::new("port"),
@@ -2152,7 +2162,7 @@ impl NeighborBuilder {
                 }
                 self.role_strict.set(l, t.pos, v);
             }
-            _ => l.unknown(t, "`neighbor`"),
+            _ => l.unknown(t, self.context),
         }
     }
 
@@ -2409,7 +2419,12 @@ impl NeighborBuilder {
         }
     }
 
-    fn finish(self, l: &mut Lowerer, pos: Pos, addr: IpAddr) -> Option<Neighbor> {
+    fn finish(mut self, l: &mut Lowerer, pos: Pos, addr: IpAddr) -> Option<Neighbor> {
+        // By family, so that a statement moved within the block, or to a
+        // template, is no change to a reload.
+        self.maximum_prefix.sort_unstable_by_key(|(f, _)| *f);
+        self.add_path_receive.sort_unstable_by_key(|(f, _)| *f);
+        self.add_path_send.sort_unstable_by_key(|(f, _)| *f);
         for (present, kw) in [
             (self.remote_as.seen, "remote-as"),
             (self.import.seen, "import"),

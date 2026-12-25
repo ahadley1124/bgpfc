@@ -1,0 +1,12 @@
+template-validation.conf:6:1: neighbor 192.0.2.2 exports undefined policy `C`
+  neighbor 192.0.2.2 { template t; remote-as 65001; hold-time 30; }
+  ^
+template-validation.conf:6:1: neighbor 192.0.2.2: keepalive-time 30s must be below hold-time 30s
+  neighbor 192.0.2.2 { template t; remote-as 65001; hold-time 30; }
+  ^
+template-validation.conf:7:1: neighbor 192.0.2.3 exports undefined policy `C`
+  neighbor 192.0.2.3 { template t; remote-as 65000; }
+  ^
+template-validation.conf:7:1: neighbor 192.0.2.3: role customer needs an external session, but remote-as 65000 is our own AS (RFC 9234 §4)
+  neighbor 192.0.2.3 { template t; remote-as 65000; }
+  ^

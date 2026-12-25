@@ -753,8 +753,8 @@ mod tests {
         assert_eq!(
             s.prefix_limits.get(&"192.0.2.2".parse::<IpAddr>().unwrap()),
             Some(&vec![
-                (AddressFamily::IPV6_UNICAST, 20),
-                (AddressFamily::IPV4_UNICAST, 10)
+                (AddressFamily::IPV4_UNICAST, 10),
+                (AddressFamily::IPV6_UNICAST, 20)
             ])
         );
         assert_eq!(
