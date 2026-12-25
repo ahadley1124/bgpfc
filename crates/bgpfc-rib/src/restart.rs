@@ -674,6 +674,9 @@ impl Rib {
     /// tell the caller to bring the forwarding state up to date, then send
     /// every peer its table, each ended by the End-of-RIB marker.
     fn end_deferral(&mut self, family: AddressFamily, now: Instant, out: &mut impl Sink) {
+        // The aggregates have not followed the tables; nobody hears of them
+        // yet, as of anything else.
+        self.recount_all(now, out);
         self.s.deferral.remove(family);
         self.s.cancel_timers(|w| w == What::Deferral(family));
         if self.s.multipath.enabled() {

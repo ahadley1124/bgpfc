@@ -48,6 +48,27 @@ pub struct Network {
     pub large_communities: Vec<LargeCommunity>,
 }
 
+/// An `aggregate` block (RFC 4271 §9.2.2.2, RFC 9774 §5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Aggregate {
+    /// Where it is.
+    pub pos: Pos,
+    /// The aggregate.
+    pub prefix: Prefix,
+    /// `contributors`: the `prefix-list` with those that count among the
+    /// more specific routes; none for all.
+    pub contributors: Option<String>,
+    /// `origin-as`: the AS its `AS_PATH` ends in, if not ours.
+    pub origin_as: Option<Asn>,
+    /// `summary-only yes`: external neighbors do not get the contributors
+    /// beside it.
+    pub summary_only: bool,
+    /// `community`.
+    pub communities: Vec<Community>,
+    /// `large-community`.
+    pub large_communities: Vec<LargeCommunity>,
+}
+
 /// The `redistribute kernel` block (RFC 4271 §9.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Redistribute {
@@ -121,6 +142,8 @@ pub struct Config {
     pub originate: Option<Originate>,
     /// `redistribute kernel`: the kernel's routes we announce.
     pub redistribute: Option<Redistribute>,
+    /// `aggregate`, by prefix.
+    pub aggregates: Vec<Aggregate>,
     /// `log { level ...; }`.
     pub log_level: bgpfc_log::Level,
     /// `listen { ... }` blocks; `[::]:179` when none is given.

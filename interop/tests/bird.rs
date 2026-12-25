@@ -1393,3 +1393,92 @@ fn a_route_server_leaves_its_as_out() {
     assert!(ok, "{}\n{}", routes(), bgpfcd.log_text());
     assert!(routes().contains(" 65009 "), "{}", routes());
 }
+
+/// RFC 9774 §6.2: B, whose routes make the aggregate, does not get it, and C
+/// gets it alone, until a route of its own contributes too: then it gets the
+/// more specific routes instead.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn an_aggregate_goes_to_those_who_do_not_contribute() {
+    const NET: &str = "192.0.2.0/24";
+    let mut lab = Lab::new("ag", 22);
+    let ns_c = lab.add_c();
+    let bird = |ns: &str, local, neighbor, local_as, statics: &[&str]| {
+        let opts = BirdOpts {
+            local_as,
+            local,
+            local_port: 179,
+            neighbor,
+            neighbor_port: 179,
+            remote_as: 65_000,
+            hold_time: 30,
+            passive: true,
+            statics: statics.iter().map(|s| (*s).to_owned()).collect(),
+            channel: String::new(),
+            protocol: String::new(),
+            export: String::new(),
+        };
+        Bird::start(&lab, ns, &opts)
+    };
+    let halves = ["192.0.2.0/25", "192.0.2.128/25"];
+    let b = bird(&lab.b, lab.b_addr, lab.a_addr, 65_001, &halves);
+    let c = bird(&ns_c, lab.c_addr, lab.a2_addr, 65_002, &["203.0.113.0/24"]);
+    let neighbor = |addr, asn| {
+        let mut n = NeighborOpts::new(addr, asn);
+        n.extra = "advertisement-interval 0;".to_owned();
+        n
+    };
+    let opts = BgpfcdOpts {
+        local_as: 65_000,
+        router_id: lab.a_addr,
+        listen: vec![lab.a_addr.into(), lab.a2_addr.into()],
+        neighbors: vec![neighbor(lab.b_addr, 65_001), neighbor(lab.c_addr, 65_002)],
+        extra: format!("fib {{ mode install; }} aggregate {NET} {{ summary-only yes; }}\n"),
+        args: Vec::new(),
+        from_host: false,
+    };
+    let bgpfcd = start_bgpfcd(&lab, &lab.a.clone(), &opts);
+    // The routes each has from bgpfcd.
+    let has = |bird: &Bird| -> Vec<String> {
+        let mut nets: Vec<String> = (bird.birdc(&lab, &["show", "route", "protocol", "peer"]))
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .filter(|w| w.contains('/'))
+            .map(str::to_owned)
+            .collect();
+        nets.sort_unstable();
+        nets
+    };
+    let settled = |bird: &Bird, want: &[&str]| {
+        let ok = wait_for(Duration::from_secs(40), || has(bird) == want);
+        assert!(ok, "{:?}, not {want:?}\n{}", has(bird), bgpfcd.log_text());
+    };
+    settled(&c, &[NET]);
+    settled(&b, &["203.0.113.0/24"]);
+    let shown = c.birdc(&lab, &["show", "route", "all", NET]);
+    for line in [
+        "BGP.as_path: 65000\n",
+        "BGP.atomic_aggr:",
+        &format!("BGP.aggregator: {} AS65000", lab.a_addr),
+    ] {
+        assert!(shown.contains(line), "{line}:\n{shown}");
+    }
+    let table = lab.exec(&lab.a, "ip").arg("route").output().expect("ip");
+    let table = String::from_utf8_lossy(&table.stdout).into_owned();
+    assert!(
+        table.contains(&format!("blackhole {NET} proto bgp")),
+        "{table}"
+    );
+    // C contributes too.
+    let conf = lab.dir.join(format!("bird-{ns_c}.conf"));
+    let text = std::fs::read_to_string(&conf).unwrap();
+    let more = "    route 203.0.113.0/24 blackhole;\n    route 192.0.2.64/26 blackhole;\n";
+    std::fs::write(
+        &conf,
+        text.replace("    route 203.0.113.0/24 blackhole;\n", more),
+    )
+    .unwrap();
+    let _ = c.birdc(&lab, &["configure"]);
+    settled(&c, &halves);
+    settled(&b, &["192.0.2.64/26", "203.0.113.0/24"]);
+}

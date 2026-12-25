@@ -49,6 +49,7 @@ global       = "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
              | "multipath-relax" yes-no ";"      (* default no *)
              | "igp-cost" ( "kernel-metric" | "off" ) ";"   (* default off *)
              | "originate" "{" { "policy" name ";" | prefix network } "}"   (* see "Our own routes" *)
+             | "aggregate" prefix ( ";" | "{" { aggregate-item } "}" )   (* repeatable; see "Aggregates" *)
              | "redistribute" "kernel" "{" "protocol" protocol { protocol } ";" "policy" name ";" "}"
              | "log" "{" [ "level" level ";" ] "}"
              | "listen" "{" "address" ip ";" [ "port" u16 ";" ] "}"   (* repeatable *)
@@ -238,6 +239,11 @@ neighbor-item
 network      = ";" | "{" { network-item } "}" ;
 network-item = "if-route" yes-no ";"                 (* default no *)
              | "discard" yes-no ";"                  (* default no *)
+             | "community" community { community } ";"
+             | "large-community" large-community { large-community } ";" ;
+aggregate-item = "contributors" name ";"             (* a prefix-list; default every more specific route *)
+             | "origin-as" asn ";"                   (* default ours *)
+             | "summary-only" yes-no ";"             (* default no *)
              | "community" community { community } ";"
              | "large-community" large-community { large-community } ";" ;
 protocol     = "connected" | "static" | "boot" | "dhcp" | "ra" | "ospf" | "isis" | "rip"
@@ -2149,6 +2155,42 @@ started under another name. bgpfcd takes no part in that for the routes it
 installs, but an IGP that takes routes out of BGP on one router and brings
 them here on another can. Let the policy of `redistribute` name the prefixes
 that belong inside, not all but those that do not.
+
+**Aggregates.** `aggregate 192.0.2.0/23;` announces that prefix while the
+Loc-RIB has a more specific route within it, a contributor (RFC 4271
+§9.2.2.2):
+
+```
+prefix-list customers-24 { 192.0.2.0/23 ge 24 le 24; }
+
+aggregate 192.0.2.0/23 {
+    contributors customers-24;
+    summary-only yes;
+}
+```
+
+- It is a route of our own like the ones above: it wins over learned ones, is
+  validated, is paced when it comes and goes, and shows as `aggregated`. It
+  always has a kernel route that drops what no contributor takes (RFC 4632
+  §5.1).
+- Its AS_PATH is empty, so that we are its origin, whatever contributes. RFC
+  9774 §5.2 asks for an origin that never changes, since a ROA has to name
+  it. With `origin-as 65010;` that AS is: the path is then the part that the
+  contributors' paths have in common, up to that AS. A route whose path does
+  not have it does not contribute, and where the paths to it have nothing in
+  common there is no aggregate. There is never an AS_SET.
+- ORIGIN is the worst of the contributors'. ATOMIC_AGGREGATE says that ASes
+  were left out, and AGGREGATOR has our AS and the `router-id`. Communities
+  are those of the block: the contributors' are not merged, `no-export`
+  among them, so give the aggregate its own.
+- Routes with different MEDs are not to be merged (RFC 4271 §9.2.2.2): the
+  attributes are those of the contributors without one, or with the lowest.
+  The others keep the aggregate alive all the same.
+- An external neighbor whose AS is in the path of a contributor gets the
+  contributors, and never the aggregate (RFC 9774 §6.2). `summary-only yes`
+  spares the other external neighbors the contributors. Internal neighbors
+  get all of it, for theirs to do likewise.
+- An aggregate does not contribute to a larger one.
 
 **Working with an IGP.** An OSPF or IS-IS daemon beside bgpfcd puts its
 routes in the kernel's main table, and that is all bgpfcd needs of it: next

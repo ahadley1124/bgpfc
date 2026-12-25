@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use bgpfc_config::ast::{self, LimitAction, LimitOn, MaximumPrefix, Neighbor};
 use bgpfc_fsm::{Config, Damping, SendHoldTime};
 use bgpfc_rib::nexthop::IgpCost;
+use bgpfc_rib::{Aggregation, LocalAs, Network, Origination, SessionOptions};
 use bgpfc_rib::{Counted, Output, Over, PathLimit, Policies, PrefixLimit, Reflector, Rib};
-use bgpfc_rib::{LocalAs, Network, Origination, SessionOptions};
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, NextHopEncoding};
 use bgpfc_wire::types::{Afi, Asn};
 
@@ -272,7 +272,29 @@ pub(crate) fn multipath_note(config: &bgpfc_config::Config) -> String {
     )
 }
 
-/// `originate` and `redistribute` as the RIB takes them.
+/// An `aggregate` as the RIB takes it.
+fn aggregation(config: &bgpfc_config::Config, a: &ast::Aggregate) -> Aggregation {
+    // Those of an entry as the policies have them (`docs/config.md`).
+    let range = |e: &ast::PrefixEntry| {
+        let own = e.prefix.prefix_len();
+        let longest = if e.prefix.addr().is_ipv4() { 32 } else { 128 };
+        match (e.ge, e.le) {
+            (None, None) => (e.prefix, own, own),
+            (ge, le) => (e.prefix, ge.unwrap_or(own), le.unwrap_or(longest)),
+        }
+    };
+    let list = a.contributors.as_ref().and_then(|l| config.prefix_list(l));
+    Aggregation {
+        contributors: list.map(|l| l.entries.iter().map(range).collect()),
+        // Ours is the default.
+        origin_as: a.origin_as.filter(|asn| *asn != config.local_as),
+        summary_only: a.summary_only,
+        communities: a.communities.clone(),
+        large_communities: a.large_communities.clone(),
+    }
+}
+
+/// `originate`, `redistribute` and `aggregate` as the RIB takes them.
 pub(crate) fn origination(config: &bgpfc_config::Config) -> Origination {
     let network = |n: &ast::Network| Network {
         if_route: n.if_route,
@@ -287,6 +309,9 @@ pub(crate) fn origination(config: &bgpfc_config::Config) -> Origination {
             .collect(),
         protocols: (config.redistribute.iter())
             .flat_map(|r| r.protocols.iter().copied())
+            .collect(),
+        aggregates: (config.aggregates.iter())
+            .map(|a| (a.prefix, aggregation(config, a)))
             .collect(),
     }
 }

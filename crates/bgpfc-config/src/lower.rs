@@ -376,6 +376,7 @@ impl Lowerer {
         let mut netns = Once::new("netns");
         let mut originate = Once::new("originate");
         let mut redistribute = Once::new("redistribute");
+        let mut aggregates = Vec::new();
         let mut listen = Vec::new();
         let mut named = Named::default();
         let mut ao_chains = Vec::new();
@@ -404,6 +405,7 @@ impl Lowerer {
                 "netns" => netns.read(self, s, Self::netns),
                 "originate" => originate.read(self, s, Self::originate),
                 "redistribute" => redistribute.read(self, s, Self::redistribute),
+                "aggregate" => self.aggregate(s, &mut aggregates),
                 "prefix-list"
                 | "policy"
                 | "community-set"
@@ -438,6 +440,7 @@ impl Lowerer {
             igp_cost: routing.igp_cost.value.unwrap_or_default(),
             originate: originate.value,
             redistribute: redistribute.value,
+            aggregates,
             log_level: log_level.value.unwrap_or(bgpfc_log::Level::Info),
             listen,
             fib: fib.value.unwrap_or_default(),

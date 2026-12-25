@@ -67,6 +67,7 @@ Config {
             policy: "OSPF",
         },
     ),
+    aggregates: [],
     log_level: Info,
     listen: [
         [::]:179,

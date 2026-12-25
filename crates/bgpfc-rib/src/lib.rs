@@ -65,6 +65,7 @@
 #![forbid(unsafe_code)]
 
 mod addpath;
+pub mod aggregate;
 pub mod attrs;
 pub mod decision;
 pub mod export;
@@ -121,6 +122,8 @@ pub use validation::{
 };
 
 use addpath::{Sent, Sync};
+pub use aggregate::Aggregation;
+use aggregate::{Aggregates, Moved, Seen, Summaries};
 use limits::{Limits, Past};
 use local::Locals;
 pub use local::{LocalSource, Network, Origination};
@@ -701,6 +704,8 @@ struct Deadline {
 pub struct Rib {
     /// The routes of our own.
     locals: Locals,
+    /// The aggregates among them.
+    aggregates: Aggregates,
     /// Adj-RIBs-In and Loc-RIB together: every route per destination,
     /// the best first.
     tables: FamilyMap<Table>,
@@ -756,6 +761,11 @@ struct Sessions {
     /// Peers and families that have room again under the limit on what the
     /// peer is sent, to be sent whole ([`Rib::send_held_back`]).
     room: Vec<(PeerId, AddressFamily)>,
+    /// Which routes aggregation keeps from whom.
+    summaries: Arc<Summaries>,
+    /// The best routes that changed within aggregates since
+    /// [`Rib::aggregate`] last looked.
+    moved: Vec<Moved>,
 }
 
 /// What import and export apply to a route.
@@ -983,6 +993,7 @@ impl Rib {
     pub fn with_policies(local_as: Asn, policies: Box<dyn Policies>) -> Rib {
         Rib {
             locals: Locals::default(),
+            aggregates: Aggregates::default(),
             tables: FamilyMap::default(),
             s: Sessions {
                 cx: Context {
@@ -1017,6 +1028,8 @@ impl Rib {
                 nexthops: NextHops::default(),
                 chosen: None,
                 room: Vec::new(),
+                summaries: Arc::default(),
+                moved: Vec::new(),
             },
             scratch: Scratch::default(),
         }
@@ -1166,6 +1179,7 @@ impl Rib {
         self.s.emit(&mut batches, out);
         self.s.remove(addr);
         self.s.nexthops.settle();
+        self.aggregate(now, out);
         self.forget_waiting(addr, now, out);
     }
 
@@ -1332,7 +1346,11 @@ impl Rib {
                 let best = table
                     .and_then(|t| t.get(prefix))
                     .and_then(Destination::best);
-                if self.s.exported(None, family, prefix, best, id).is_none() {
+                if self
+                    .s
+                    .exported(self.s.exporting(), family, prefix, best, id)
+                    .is_none()
+                {
                     batch.withdraw.push(prefix);
                 }
                 self.s.cx.interner.release(has);
@@ -1341,7 +1359,9 @@ impl Rib {
         let mut n = 0;
         if let Some(table) = table {
             for (prefix, dest) in table.iter() {
-                let a = self.s.exported(None, family, prefix, dest.best(), id);
+                let a = self
+                    .s
+                    .exported(self.s.exporting(), family, prefix, dest.best(), id);
                 n += usize::from(a.is_some());
                 self.s.compare(id, family, prefix, None, a, &mut batch);
             }
@@ -1376,8 +1396,14 @@ impl Rib {
         }
         if let Some(table) = self.tables.get(family) {
             for (prefix, dest) in table.iter() {
-                let before = self.s.exported(Some(old), family, prefix, dest.best(), id);
-                let after = self.s.exported(None, family, prefix, dest.best(), id);
+                let before = Exporting {
+                    policies: old,
+                    ..self.s.exporting()
+                };
+                let before = self.s.exported(before, family, prefix, dest.best(), id);
+                let after = self
+                    .s
+                    .exported(self.s.exporting(), family, prefix, dest.best(), id);
                 self.s.offer(id, family, prefix, before, after, &mut batch);
             }
         }
@@ -1552,7 +1578,9 @@ impl Rib {
                     .get(family)
                     .and_then(|t| t.get(d.prefix))
                     .and_then(Destination::best);
-                let after = self.s.exported(None, family, d.prefix, best, id);
+                let after = self
+                    .s
+                    .exported(self.s.exporting(), family, d.prefix, best, id);
                 self.s
                     .release(id, family, d.prefix, held, after, &mut batch);
             }
@@ -1869,6 +1897,7 @@ impl Rib {
         scratch.trim();
         self.s.nexthops.settle();
         self.send_held_back(now, out);
+        self.aggregate(now, out);
     }
 
     /// The Loc-RIB of `family`, best routes in prefix order.
@@ -2253,7 +2282,10 @@ impl Rib {
                 if pacing.and_then(|p| p.held(prefix)).is_some() {
                     continue;
                 }
-                match self.s.exported(None, family, prefix, dest.best(), id) {
+                match self
+                    .s
+                    .exported(self.s.exporting(), family, prefix, dest.best(), id)
+                {
                     Some(Exported::Own(a)) => out.push((prefix, a)),
                     Some(Exported::Changed(a)) => out.push((prefix, Arc::new(a))),
                     None => {}
@@ -2640,6 +2672,11 @@ impl Sessions {
                 previous,
             }));
         }
+        if route_changed && self.summaries.cover(prefix) {
+            let own = self.id(LocalSource::Aggregated.addr());
+            let seen = |r: Option<&Route>| r.and_then(|r| Seen::of(r, own));
+            self.moved.push((prefix, seen(old), seen(new)));
+        }
         if route_changed && let Some(chosen) = &mut self.chosen {
             chosen.push((family, prefix));
         }
@@ -2682,22 +2719,30 @@ impl Sessions {
             if old.is_none_or(|r| r.peer == id) && new.is_none_or(|r| r.peer == id) {
                 continue;
             }
-            let before = self.exported(None, family, prefix, old, id);
-            let after = self.exported(None, family, prefix, new, id);
+            let before = self.exported(self.exporting(), family, prefix, old, id);
+            let after = self.exported(self.exporting(), family, prefix, new, id);
             let batch = batches.get(id, family);
             self.offer(id, family, prefix, before, after, batch);
         }
     }
 
-    /// What export makes of `best` for peer `to`, under `policies` when
-    /// given (the ones replaced, in a re-export), else the current ones:
+    /// What decides on exports now.
+    fn exporting(&self) -> Exporting<'_> {
+        Exporting {
+            policies: &*self.cx.policies,
+            summaries: &self.summaries,
+        }
+    }
+
+    /// What export makes of `best` for peer `to`, by the policies and
+    /// aggregates of `by`, the current ones or, in a re-export, those before:
     /// the route's own set when the policy accepts it unchanged (RFC 4271
     /// §9.1.3), else the policy's. `None` when it is not advertised to
     /// `to`. The session rewrite of §5.1 is the encoder's
     /// (`Batch::encode`).
     fn exported(
         &self,
-        policies: Option<&dyn Policies>,
+        by: Exporting<'_>,
         family: AddressFamily,
         prefix: Prefix,
         best: Option<&Route>,
@@ -2711,6 +2756,10 @@ impl Sessions {
         if !export::eligible(family, source, to) {
             return None;
         }
+        let aggregate = source.peer == LocalSource::Aggregated.addr();
+        if by.summaries.hide(prefix, aggregate, to) {
+            return None;
+        }
         let reflected = reflection::reflected(source, to);
         // RFC 4456 §8: no route is reflected without an ORIGINATOR_ID. One
         // kept from a session before we were a reflector (a stale route,
@@ -2718,10 +2767,9 @@ impl Sessions {
         if reflected && best.attrs.reflection.is_none() {
             return None;
         }
-        let policies = policies.unwrap_or(&*self.cx.policies);
         // RFC 6811 §3: the state policy set is the one the route is used
         // with, here too.
-        match policies.export(to, family, prefix, &best.attrs, best.effective_rov()) {
+        match (by.policies).export(to, family, prefix, &best.attrs, best.effective_rov()) {
             Verdict::Reject => None,
             Verdict::Accept => export::permitted(family, &best.attrs, to)
                 .then(|| Exported::Own(Arc::clone(&best.attrs))),
@@ -3044,6 +3092,13 @@ fn shrink_heap<T: Ord>(heap: &mut BinaryHeap<T>) {
     if heap.capacity() > 64 && heap.len() < heap.capacity() / 4 {
         heap.shrink_to(heap.len() * 2);
     }
+}
+
+/// What decides whether a peer gets a route, beside the route.
+#[derive(Clone, Copy)]
+struct Exporting<'a> {
+    policies: &'a dyn Policies,
+    summaries: &'a Summaries,
 }
 
 /// What Phase 2 needs of the RIB: the peers the routes name, and the

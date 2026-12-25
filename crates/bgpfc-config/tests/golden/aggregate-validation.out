@@ -1,0 +1,3 @@
+aggregate-validation.conf:3:1: aggregate 192.0.2.0/24 uses undefined prefix-list `P`
+  aggregate 192.0.2.0/24 { contributors P; }
+  ^

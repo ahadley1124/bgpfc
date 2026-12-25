@@ -15,6 +15,7 @@ Config {
     igp_cost: Off,
     originate: None,
     redistribute: None,
+    aggregates: [],
     log_level: Info,
     listen: [
         [::]:179,

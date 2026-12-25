@@ -1,0 +1,18 @@
+aggregate-errors.conf:3:1: `aggregate` takes a prefix, and options in a block after it
+  aggregate;
+  ^
+aggregate-errors.conf:4:11: `192.0.2.0` is not a prefix
+  aggregate 192.0.2.0;
+            ^
+aggregate-errors.conf:5:1: nothing is more specific than 192.0.2.1/32
+  aggregate 192.0.2.1/32;
+  ^
+aggregate-errors.conf:7:1: aggregate 192.0.2.0/24 is defined twice
+  aggregate 192.0.2.0/24 { origin-as 0; discard no; }
+  ^
+aggregate-errors.conf:7:36: AS 0 is reserved (RFC 7607)
+  aggregate 192.0.2.0/24 { origin-as 0; discard no; }
+                                     ^
+aggregate-errors.conf:7:39: unknown statement `discard` in `aggregate`
+  aggregate 192.0.2.0/24 { origin-as 0; discard no; }
+                                        ^
