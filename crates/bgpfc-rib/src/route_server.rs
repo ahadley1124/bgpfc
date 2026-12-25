@@ -19,7 +19,8 @@ use bgpfc_wire::types::AddressFamily;
 
 use crate::attr_set::AttrSet;
 use crate::peer::PathLimit;
-use crate::store::{Destination, PeerId, PrefixMap, Route};
+use crate::prefix_map::PrefixMap;
+use crate::store::{Destination, PeerId, Route};
 use crate::{Batches, Exported, Exporting, Sessions};
 
 /// What a client was last decided to be sent of a destination whose best route

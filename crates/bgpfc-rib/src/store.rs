@@ -4,20 +4,18 @@
 //! its own until a second peer sends a route to it, and a route is 8
 //! ([`Packed`]).
 
-use std::collections::BTreeMap;
 use std::mem;
 use std::net::IpAddr;
-use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::Arc;
 
 use bgpfc_rpki::{AspaState, RovState};
-use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::types::AddressFamily;
 
 use crate::Held;
 use crate::attr_set::AttrSet;
 use crate::nexthop::Target;
 use crate::pool::{AttrPool, Packed};
+use crate::prefix_map::PrefixMap;
 
 /// A peer's slot in the RIB's peer table. A route names its peer by slot;
 /// a slot is reused only after every route naming it has been removed.
@@ -720,134 +718,9 @@ impl Default for Destination {
 // Path Identifiers cost the routes of peers that send none nothing.
 const _: () = assert!(size_of::<Destination>() == 24);
 const _: () = assert!(size_of::<PathRoute>() == 12);
-const _: () = assert!(size_of::<Ipv4Key>() == 5);
-const _: () = assert!(size_of::<Prefix>() == 18);
-
-/// One family's values by prefix, in prefix order. IPv4 prefixes are
-/// keyed by a 5-octet [`Ipv4Key`] rather than an 18-octet [`Prefix`]: a
-/// full table is mostly B-tree nodes, eleven keys each. A family has one
-/// kind of prefix, so one of the two maps stays empty, which costs
-/// nothing.
-#[derive(Debug)]
-pub(crate) struct PrefixMap<V> {
-    pub(crate) v4: BTreeMap<Ipv4Key, V>,
-    pub(crate) v6: BTreeMap<Prefix, V>,
-}
 
 /// One family's destinations.
 pub(crate) type Table = PrefixMap<Destination>;
-
-impl<V> Default for PrefixMap<V> {
-    fn default() -> Self {
-        PrefixMap {
-            v4: BTreeMap::new(),
-            v6: BTreeMap::new(),
-        }
-    }
-}
-
-impl<V> PrefixMap<V> {
-    /// Time: O(1).
-    #[cfg(any(test, feature = "profiling"))]
-    pub(crate) fn len(&self) -> usize {
-        self.v4.len() + self.v6.len()
-    }
-
-    /// Time: O(1).
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.v4.is_empty() && self.v6.is_empty()
-    }
-
-    /// Time: O(log n).
-    pub(crate) fn get(&self, prefix: Prefix) -> Option<&V> {
-        match Ipv4Key::new(prefix) {
-            Some(k) => self.v4.get(&k),
-            None => self.v6.get(&prefix),
-        }
-    }
-
-    /// Every entry, in prefix order (IPv4 sorts first).
-    ///
-    /// Time: O(log n), and each entry O(1).
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (Prefix, &V)> {
-        self.after(None)
-    }
-
-    /// The entries after `from` (all of them for `None`), in prefix order.
-    ///
-    /// Time: O(log n), and each entry O(1).
-    pub(crate) fn after(&self, from: Option<Prefix>) -> impl Iterator<Item = (Prefix, &V)> {
-        let (v4, v6) = match from {
-            None => (Some(self.v4.range(..)), self.v6.range(..)),
-            Some(p) => match Ipv4Key::new(p) {
-                Some(k) => (
-                    Some(self.v4.range((Excluded(k), Unbounded))),
-                    self.v6.range(..),
-                ),
-                None => (None, self.v6.range((Excluded(p), Unbounded))),
-            },
-        };
-        v4.into_iter()
-            .flatten()
-            .map(|(k, v)| (k.prefix(), v))
-            .chain(v6.map(|(p, v)| (*p, v)))
-    }
-
-    /// Time: O(1), and each entry O(1).
-    #[cfg(feature = "profiling")]
-    pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
-        self.v4.values().chain(self.v6.values())
-    }
-
-    /// Time: O(n).
-    #[cfg(test)]
-    pub(crate) fn into_values(self) -> impl Iterator<Item = V> {
-        self.v4.into_values().chain(self.v6.into_values())
-    }
-
-    /// Every entry, taken out, in prefix order.
-    ///
-    /// Time: O(1), and each entry O(1).
-    pub(crate) fn into_entries(self) -> impl Iterator<Item = (Prefix, V)> {
-        self.v4
-            .into_iter()
-            .map(|(k, v)| (k.prefix(), v))
-            .chain(self.v6)
-    }
-
-    /// Time: O(log n).
-    pub(crate) fn insert(&mut self, prefix: Prefix, value: V) -> Option<V> {
-        match Ipv4Key::new(prefix) {
-            Some(k) => self.v4.insert(k, value),
-            None => self.v6.insert(prefix, value),
-        }
-    }
-
-    /// Time: O(log n).
-    pub(crate) fn remove(&mut self, prefix: Prefix) -> Option<V> {
-        match Ipv4Key::new(prefix) {
-            Some(k) => self.v4.remove(&k),
-            None => self.v6.remove(&prefix),
-        }
-    }
-
-    /// Every entry, mutably, in prefix order.
-    ///
-    /// Time: O(n), one pass.
-    pub(crate) fn for_each_mut(&mut self, mut each: impl FnMut(&mut V)) {
-        self.v4.values_mut().for_each(&mut each);
-        self.v6.values_mut().for_each(&mut each);
-    }
-
-    /// Keep the entries `keep` says to, in prefix order.
-    ///
-    /// Time: O(n), one pass.
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(Prefix, &mut V) -> bool) {
-        self.v4.retain(|k, v| keep(k.prefix(), v));
-        self.v6.retain(|p, v| keep(*p, v));
-    }
-}
 
 /// Values per address family. A session has one or two families, so a
 /// short list searched in order costs less on every route than hashing.
@@ -1142,42 +1015,6 @@ mod tests {
         d.push(kept(1), 0);
         assert!(matches!(d, Destination::One(_)));
         assert_eq!(d.position(PeerId(1), 0), Some(0));
-    }
-
-    #[test]
-    fn prefix_map_holds_both_kinds_in_prefix_order() {
-        let p = |s: &str| s.parse::<Prefix>().unwrap();
-        let mut m: PrefixMap<u32> = PrefixMap::default();
-        assert!(m.is_empty());
-        assert_eq!(m.insert(p("2001:db8::/32"), 1), None);
-        assert_eq!(m.insert(p("192.0.2.0/24"), 2), None);
-        assert_eq!(m.insert(p("10.0.0.0/8"), 3), None);
-        assert_eq!(m.insert(p("10.0.0.0/8"), 4), Some(3));
-        assert_eq!(m.insert(p("10.0.0.0/16"), 5), None);
-        assert_eq!(m.len(), 4);
-        assert_eq!(m.get(p("192.0.2.0/24")), Some(&2));
-        assert_eq!(m.get(p("192.0.2.0/25")), None);
-        let order: Vec<String> = m.iter().map(|(p, _)| p.to_string()).collect();
-        assert_eq!(
-            order,
-            ["10.0.0.0/8", "10.0.0.0/16", "192.0.2.0/24", "2001:db8::/32"]
-        );
-        let after = |from: &str| -> Vec<String> {
-            m.after(Some(p(from))).map(|(p, _)| p.to_string()).collect()
-        };
-        assert_eq!(
-            after("10.0.0.0/8"),
-            ["10.0.0.0/16", "192.0.2.0/24", "2001:db8::/32"]
-        );
-        assert_eq!(after("192.0.2.0/24"), ["2001:db8::/32"]);
-        assert_eq!(after("::/0"), ["2001:db8::/32"]);
-        assert_eq!(after("2001:db8::/32"), Vec::<String>::new());
-        assert_eq!(m.remove(p("2001:db8::/32")), Some(1));
-        m.retain(|p, v| {
-            *v += 1;
-            p.prefix_len() <= 16
-        });
-        assert_eq!(m.into_values().collect::<Vec<_>>(), vec![5, 6]);
     }
 
     #[test]

@@ -2289,7 +2289,11 @@ fn prefix_limit_counts_accepted_routes_and_ends_the_session() {
     assert!(rib.peer(e1.addr).is_none());
     assert_eq!(rib.peer_stats(e1.addr), None);
     // Nothing of e1 is left.
-    assert!(rib.tables.values().all(crate::store::PrefixMap::is_empty));
+    assert!(
+        rib.tables
+            .values()
+            .all(crate::prefix_map::PrefixMap::is_empty)
+    );
     // What e1 sends until its session is down is ignored, and the end of
     // the session has nothing left to remove.
     let out = outputs(|o| rib.update(e1.addr, &announce(&["192.0.2.0/24"], &a), now(), o));

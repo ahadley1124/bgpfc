@@ -68,6 +68,7 @@ impl Rib {
         let mut paths: HashSet<PathRef<'_>> = HashSet::new();
         for table in self.tables.values() {
             d.destinations += table.len();
+            d.table_bytes += table.heap_bytes();
             for dest in table.values() {
                 d.candidate_bytes += dest.heap_bytes();
                 for (c, _) in dest.iter() {
@@ -115,6 +116,9 @@ impl Rib {
 pub struct Duplication {
     /// Destinations, all families.
     pub destinations: usize,
+    /// Heap octets of the tables of destinations, each with its key and its
+    /// first route.
+    pub table_bytes: usize,
     /// Routes in all Adj-RIBs-In: one candidate each.
     pub routes: usize,
     /// Distinct attribute sets the routes use, by allocation.
@@ -155,8 +159,8 @@ pub struct Duplication {
 pub fn type_sizes() -> Vec<(&'static str, usize)> {
     vec![
         ("Prefix", size_of::<Prefix>()),
-        // A B-tree node keeps keys and values in separate arrays, so an
-        // entry costs the two sizes added, without padding between.
+        // A table keeps keys and values in separate arrays, so an entry
+        // costs the two sizes added, without padding between.
         (
             "Ipv4Key + Destination [IPv4 Loc-RIB entry]",
             size_of::<Ipv4Key>() + size_of::<Destination>(),

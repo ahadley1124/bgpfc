@@ -87,6 +87,7 @@ pub mod otc;
 pub mod pacing;
 pub mod peer;
 mod pool;
+mod prefix_map;
 #[cfg(feature = "profiling")]
 pub mod profiling;
 pub mod reflection;
@@ -104,8 +105,7 @@ mod validation;
 mod walk;
 
 use std::cmp::Reverse;
-use std::collections::btree_map::Entry as Slot;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -161,8 +161,9 @@ use nexthop::{
 use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
 
 use pool::{AttrPool, Packed};
+use prefix_map::{Key, Map, PrefixMap};
 use shutdown::Local;
-use store::{Destination, FamilyMap, PeerId, PrefixMap, Route, Table, Verdicts};
+use store::{Destination, FamilyMap, PeerId, Route, Table, Verdicts};
 use walk::Walk;
 
 /// What a policy decided about a route.
@@ -4318,18 +4319,17 @@ fn withdraw_each(
     }
 }
 
-fn withdraw_in<K: Ord>(
+fn withdraw_in<K: Key>(
     decide: Decide<'_>,
     nexthops: &mut NextHops,
-    map: &mut BTreeMap<K, Destination>,
+    map: &mut Map<K, Destination>,
     key: K,
     (family, prefix, (id, path)): (AddressFamily, Prefix, (PeerId, u32)),
     scratch: &mut Scratch,
 ) {
-    let Slot::Occupied(mut slot) = map.entry(key) else {
+    let Some(dest) = map.get_mut(key) else {
         return;
     };
-    let dest = slot.get_mut();
     let Some(i) = dest.position(id, path) else {
         return;
     };
@@ -4346,7 +4346,7 @@ fn withdraw_in<K: Ord>(
     decide.run(nexthops, dest);
     let new = nexthops.best(dest);
     if dest.is_empty() {
-        slot.remove();
+        map.remove(key);
     }
     scratch.dirty.push(Dirty {
         family,
@@ -4376,28 +4376,27 @@ fn announce(
     }
 }
 
-fn announce_in<K: Ord>(
+fn announce_in<K: Key>(
     decide: Decide<'_>,
     nexthops: &mut NextHops,
-    map: &mut BTreeMap<K, Destination>,
+    map: &mut Map<K, Destination>,
     key: K,
     (family, prefix): (AddressFamily, Prefix),
     (route, path): (Route, u32),
     scratch: &mut Scratch,
 ) {
-    let (old, new) = match map.entry(key) {
-        Slot::Vacant(slot) => {
+    let (old, new) = match map.get_mut(key) {
+        None => {
             // A new destination: its one route is the best, unless it is
             // held.
             let new = route.held.is_none().then(|| route.clone());
             nexthops.link(route.next_hop(), prefix, true);
             scratch.note_added(family, &route);
             scratch.touch((route.peer, path), (family, prefix), None, Some(&route));
-            slot.insert(Destination::single(nexthops.pool.pack(&route), path));
+            map.insert_new(key, Destination::single(nexthops.pool.pack(&route), path));
             (None, new)
         }
-        Slot::Occupied(mut slot) => {
-            let dest = slot.get_mut();
+        Some(dest) => {
             let old = nexthops.best(dest);
             let from = (route.peer, path);
             // Whether the best is still the first.

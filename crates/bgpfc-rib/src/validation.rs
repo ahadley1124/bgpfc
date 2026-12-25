@@ -27,7 +27,7 @@
 //! path an ASPA record made Invalid is evaluated again when the records
 //! change).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -51,14 +51,6 @@ use crate::{
     Acting, Decide, Dirty, Held, Interner, Judged, Output, PeerInfo, PeerState, Policies, Rib,
     Scratch, Sink, bgpsec, judge, unused, verdict_on_path,
 };
-
-/// A table walks its affected destinations in one pass, rather than one
-/// range query per range, once it has fewer than this many destinations
-/// per range (see [`Rib::validation_changed`]). On a full table a range
-/// query costs about 0.6 µs and a pass about 35 ns per destination, so
-/// the pass is cheaper from about one range per 17 destinations
-/// (`benches/rib.rs`, `revalidate_*`).
-const DENSE: usize = 16;
 
 /// What became of a route a change of validation state moved, once the
 /// decision process ran.
@@ -340,17 +332,12 @@ impl Rib {
     /// Finding the affected routes: a table is in prefix order, and the
     /// prefixes one changed prefix covers (RFC 6811 §2) are one range of
     /// that order, so the changed prefixes become ranges, sorted, those
-    /// inside another dropped. A small delta then costs a range query per
-    /// range, a descent of the tree plus the routes in range, and never
-    /// visits a destination outside the ranges: 1000 changed VRP prefixes
-    /// against a full table are 1000 descents, not a scan. A table with
-    /// fewer than 16 destinations per range is walked once instead,
-    /// alongside the sorted ranges, as that is then the cheaper of the
-    /// two: a step and a comparison or two per destination, against a
-    /// descent of the tree per range. [`AffectedPrefixes::All`] is one
-    /// pass over every table. Either way the cost of the routes whose
-    /// state changes, through import policy and the decision process,
-    /// soon outweighs that of finding them.
+    /// inside another dropped. A delta then costs finding the first prefix of
+    /// each range and a lookup for each destination in one, and never visits
+    /// a destination outside. [`AffectedPrefixes::All`] is every destination
+    /// of every table. Either way the cost of the routes whose state changes,
+    /// through import policy and the decision process, soon outweighs that of
+    /// finding them.
     ///
     /// Where `change.aspa` says that ASPA verdicts may differ, and the
     /// ASPA mode has paths verified, every table is walked and every path
@@ -622,50 +609,32 @@ impl Rib {
             };
             match ranges {
                 None => {
-                    for (k, d) in &mut table.v4 {
-                        pass.destination(k.prefix(), d);
-                    }
-                    for (p, d) in &mut table.v6 {
-                        pass.destination(*p, d);
-                    }
+                    table.v4.visit(|k, d| pass.destination(k.prefix(), d));
+                    table.v6.visit(|p, d| pass.destination(p, d));
                 }
                 Some(ranges) => {
-                    let ranges = of_family(ranges, family);
-                    let dense =
-                        ranges.len().saturating_mul(DENSE) >= table.v4.len() + table.v6.len();
-                    let v4: Vec<RangeInclusive<Ipv4Key>> = ranges
-                        .iter()
-                        .filter_map(|r| Some(Ipv4Key::new(*r.start())?..=Ipv4Key::new(*r.end())?))
-                        .collect();
-                    let visit4 = |k: &Ipv4Key, d: &mut Destination| pass.destination(k.prefix(), d);
-                    if dense {
-                        walk_alongside(&mut table.v4, &v4, visit4);
-                    } else {
-                        walk_ranges(&mut table.v4, &v4, visit4);
-                    }
-                    let visit6 = |p: &Prefix, d: &mut Destination| pass.destination(*p, d);
-                    if dense {
-                        walk_alongside(&mut table.v6, ranges, visit6);
-                    } else {
-                        walk_ranges(&mut table.v6, ranges, visit6);
+                    for range in of_family(ranges, family) {
+                        let ends = (Ipv4Key::new(*range.start()), Ipv4Key::new(*range.end()));
+                        if let (Some(first), Some(last)) = ends {
+                            (table.v4).visit_range(&(first..=last), |k, d| {
+                                pass.destination(k.prefix(), d);
+                            });
+                        } else {
+                            (table.v6).visit_range(range, |p, d| pass.destination(p, d));
+                        }
                     }
                 }
             }
             for prefix in empty.drain(..) {
-                match Ipv4Key::new(prefix) {
-                    Some(k) => table.v4.remove(&k),
-                    None => table.v6.remove(&prefix),
-                };
+                table.remove(prefix);
             }
         }
         tally
     }
 
     /// Visit the destinations `v4` and `v6` (sorted, each once) of every
-    /// table with a [`Pass`] that judges again what `rejudge` names. A table they hold at
-    /// least one in [`DENSE`] destinations of is walked once alongside
-    /// them, else each is looked up. The scratch gets the destinations to
-    /// run Phase 3 for.
+    /// table with a [`Pass`] that judges again what `rejudge` names. The scratch gets the
+    /// destinations to run Phase 3 for.
     pub(crate) fn walk_points(
         &mut self,
         v4: &[Ipv4Key],
@@ -701,12 +670,16 @@ impl Rib {
                 relinked: false,
                 paths: self.s.path_senders > 0 || self.s.multipath.enabled(),
             };
-            let size = table.v4.len() + table.v6.len();
-            let dense = (v4.len() + v6.len()).saturating_mul(DENSE) >= size;
-            walk_points(&mut table.v4, v4, dense, |k, d| {
-                pass.destination(k.prefix(), d);
-            });
-            walk_points(&mut table.v6, v6, dense, |p, d| pass.destination(*p, d));
+            for k in v4 {
+                if let Some(d) = table.v4.get_mut(*k) {
+                    pass.destination(k.prefix(), d);
+                }
+            }
+            for p in v6 {
+                if let Some(d) = table.v6.get_mut(*p) {
+                    pass.destination(*p, d);
+                }
+            }
         }
         tally
     }
@@ -1387,70 +1360,6 @@ fn of_family(
     }
 }
 
-/// Visit the destinations of `table` at `keys` (sorted, each once): in one
-/// pass over the table alongside them when `dense`, else a lookup each.
-fn walk_points<K: Ord, T>(
-    table: &mut BTreeMap<K, T>,
-    keys: &[K],
-    dense: bool,
-    mut visit: impl FnMut(&K, &mut T),
-) {
-    if keys.is_empty() {
-        return;
-    }
-    if !dense {
-        for k in keys {
-            if let Some(v) = table.get_mut(k) {
-                visit(k, v);
-            }
-        }
-        return;
-    }
-    let mut keys = keys.iter().peekable();
-    for (k, v) in table.iter_mut() {
-        while keys.next_if(|x| *x < k).is_some() {}
-        let Some(next) = keys.peek() else {
-            return;
-        };
-        if *next == k {
-            visit(k, v);
-        }
-    }
-}
-
-/// Visit the destinations of `table` within `ranges` (sorted, disjoint)
-/// with a range query per range.
-fn walk_ranges<K: Ord + Clone, T>(
-    table: &mut BTreeMap<K, T>,
-    ranges: &[RangeInclusive<K>],
-    mut visit: impl FnMut(&K, &mut T),
-) {
-    for range in ranges {
-        for (prefix, value) in table.range_mut(range.clone()) {
-            visit(prefix, value);
-        }
-    }
-}
-
-/// Visit the destinations of `table` within `ranges` (sorted, disjoint)
-/// in one pass over the table, moving through the ranges alongside.
-fn walk_alongside<K: Ord, T>(
-    table: &mut BTreeMap<K, T>,
-    ranges: &[RangeInclusive<K>],
-    mut visit: impl FnMut(&K, &mut T),
-) {
-    let mut ranges = ranges.iter().peekable();
-    for (prefix, value) in table.iter_mut() {
-        while ranges.next_if(|r| r.end() < prefix).is_some() {}
-        let Some(range) = ranges.peek() else {
-            return;
-        };
-        if range.start() <= prefix {
-            visit(prefix, value);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::IpAddr;
@@ -1458,6 +1367,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::prefix_map::PrefixMap;
 
     fn p(s: &str) -> Prefix {
         s.parse().unwrap()
@@ -1557,31 +1467,29 @@ mod tests {
     }
 
     proptest! {
-        /// Both walks visit exactly the destinations some changed prefix
+        /// The walk visits exactly the destinations some changed prefix
         /// covers, each once and in order.
         #[test]
-        fn walks_visit_exactly_the_covered_destinations(
+        fn visits_exactly_the_covered_destinations(
             table in proptest::collection::btree_set(prefix(), 0..40),
             changed in proptest::collection::vec(prefix(), 0..12),
         ) {
             let changed: PrefixSet = changed.into_iter().collect();
             let expected: Vec<Prefix> =
                 table.iter().copied().filter(|t| changed.covers(*t)).collect();
-            let mut table: BTreeMap<Prefix, u8> = table.into_iter().map(|t| (t, 0)).collect();
-            let ranges = covered_ranges(&changed);
-            for alongside in [false, true] {
-                let mut seen = Vec::new();
-                for family in [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST] {
-                    let ranges = of_family(&ranges, family);
-                    let visit = |p: &Prefix, _: &mut u8| seen.push(*p);
-                    if alongside {
-                        walk_alongside(&mut table, ranges, visit);
-                    } else {
-                        walk_ranges(&mut table, ranges, visit);
-                    }
-                }
-                prop_assert_eq!(&seen, &expected, "alongside: {}", alongside);
+            let mut tables: PrefixMap<()> = PrefixMap::default();
+            for t in table {
+                tables.insert(t, ());
             }
+            let mut seen = Vec::new();
+            for range in covered_ranges(&changed) {
+                if let (Some(a), Some(b)) = (Ipv4Key::new(*range.start()), Ipv4Key::new(*range.end())) {
+                    tables.v4.visit_range(&(a..=b), |k, ()| seen.push(k.prefix()));
+                } else {
+                    tables.v6.visit_range(&range, |p, ()| seen.push(p));
+                }
+            }
+            prop_assert_eq!(&seen, &expected);
         }
     }
 }

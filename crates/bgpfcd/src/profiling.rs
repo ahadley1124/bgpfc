@@ -410,6 +410,7 @@ fn duplication(peer: IpAddr, rib: &Rib) -> Line {
     let mut l = Line::new("duplication");
     l.field("peer", peer)
         .field("destinations", d.destinations)
+        .field("table_bytes", d.table_bytes)
         .field("routes", d.routes)
         .field("attr_sets", d.attr_sets)
         .field("attr_values", d.attr_values)
@@ -519,6 +520,7 @@ mod tests {
         let text = duplication("192.0.2.1".parse().unwrap(), &rib).to_string();
         assert!(text.starts_with("event=duplication "), "{text}");
         for key in [
+            "table_bytes",
             "routes",
             "attr_sets",
             "as_paths",

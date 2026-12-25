@@ -32,7 +32,8 @@ use crate::decision::{self, Candidate};
 use crate::export::{self, Batch};
 use crate::pacing::{Offer, Pace, Pacing, Tick};
 use crate::peer::{Ases, PathLimit, PeerInfo};
-use crate::store::{Destination, PeerId, PrefixMap};
+use crate::prefix_map::PrefixMap;
+use crate::store::{Destination, PeerId};
 use crate::{Batches, Deadline, Exported, PeerState, Sessions, count};
 
 /// A path sent to a peer: where it came from, the identifier we gave it,

@@ -311,6 +311,7 @@ of microseconds.
 | Field | Meaning |
 |---|---|
 | `destinations`, `routes` | destinations, and routes (candidates) over all of them |
+| `table_bytes` | heap octets of the tables: each destination with its key, twice, and its first route |
 | `attr_sets` | distinct attribute sets the routes use, by allocation |
 | `attr_values` | distinct attribute sets by value; equal to `attr_sets` while interning works |
 | `interned` | sets the interner holds. A set goes with its last route; one still held elsewhere at that moment (a control-plane reply, say) goes at the next sweep |
@@ -369,8 +370,8 @@ and stop the daemon with Ctrl-C (SIGINT is a clean shutdown).
 
 - **Per-prefix allocations.** A synthetic load makes about one allocation
   per prefix (`allocs` on the `table_load` line), two thirds of them
-  still live at the end (`allocs` minus `deallocs`): B-tree nodes of the
-  RIB and FIB tables, and the attribute sets with their paths and
+  still live at the end (`allocs` minus `deallocs`): the buckets of the RIB's
+  tables, B-tree nodes of the FIB's, and the attribute sets with their paths and
   communities. A new destination holds its route inline; only a
   second peer's route to it allocates (`candidate_bytes`), sized exactly.
   An UPDATE's own work reuses buffers kept in the RIB. Much more than one
@@ -399,8 +400,8 @@ and stop the daemon with Ctrl-C (SIGINT is a clean shutdown).
   before).
 - **Which thread is the bottleneck.** During a load the RIB thread is:
   `rib_update` is most of `load_us`, and the queue wait
-  (`update_total` minus `rib_update`) is long. Its time per route grows
-  with the table, because each B-tree lookup misses the cache more. In
+  (`update_total` minus `rib_update`) is long. Its time per route
+  grows with the table as long as the processor's cache has part of it. In
   install mode the FIB thread is: netlink requests go to the kernel 256
   to a message with one acknowledgement, and most of the time is the
   kernel's.

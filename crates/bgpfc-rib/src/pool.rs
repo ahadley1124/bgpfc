@@ -361,6 +361,8 @@ impl AttrPool {
     }
 
     /// Check that `routes`, all there are, are what the entries say.
+    ///
+    /// Time: O(n).
     #[cfg(test)]
     pub(crate) fn check<'a>(&self, routes: impl Iterator<Item = &'a Packed>) {
         let mut have = std::collections::HashMap::<usize, u32>::new();
