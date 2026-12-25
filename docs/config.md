@@ -192,7 +192,8 @@ ao-item      = "secret-file" path ";"                (* required *)
              | "include-tcp-options" yes-no ";" ;    (* default yes *)
 
 template     = "template" name "{" { neighbor-item } "}" ;     (* see "Templates" *)
-neighbor     = "neighbor" ip "{" [ "template" name ";" ] { neighbor-item } "}" ;
+neighbor     = "neighbor" ( ip | link-local ) "{" [ "template" name ";" ] { neighbor-item } "}" ;
+link-local   = argument ;                        (* `fe80::1%eth0`: an address in fe80::/64 and its interface *)
                                                      (* template: once, anywhere in the block *)
 dynamic-neighbors
              = "dynamic-neighbors" prefix "{" [ "template" name ";" ]
@@ -842,6 +843,37 @@ no way to be given. An address the host does not have fails every
 connect with `Cannot assign requested address`. Without
 `local-address` the kernel picks the source address by route, and a
 connection the neighbor opens is accepted on any local address.
+
+**Link-local neighbors.** A link between two routers needs no addresses of
+its own: `neighbor fe80::1%eth0 { ... }` is the router with that link-local
+address on `eth0` (RFC 4007 §11.2). The same address on another interface is
+another neighbor.
+
+```
+neighbor fe80::1%eth0 {
+    remote-as 65001;
+    families ipv4-unicast ipv6-unicast;
+    extended-next-hop yes;      # IPv4 routes too (RFC 8950)
+    import ANY; export ANY;
+}
+```
+
+- The interface may come later: it is looked for at each connection.
+- The next hop of the neighbor's routes is its link-local address, whatever
+  global address it sends beside it. They are installed through it on that
+  interface, IPv4 routes too, and withdrawn when the interface goes. What we
+  send has our link-local address, which is of use on that link alone: a
+  route from such a neighbor goes to an internal one with `next-hop self`
+  only.
+- Everything shows the address as it is written here, as do requests to
+  `bgpfcctl` and the HTTP API (`%25` in a URL). MRT files and BMP have no
+  place for the interface, and have the address without it.
+- There is no BFD and no `multihop` with one, and `dynamic-neighbors` has no
+  link-local range. bgpfcd does not find the neighbor by itself, as FRR's
+  `neighbor eth0 interface` does from router advertisements: give each router
+  a fixed address, with `ip -6 addr add fe80::1/64 dev eth0`. In FRR the
+  other end is `neighbor fe80::2 interface eth0`, in BIRD `neighbor
+  fe80::2%'eth0' as 65000;`.
 
 `extended-next-hop yes` advertises the Extended Next Hop Encoding
 capability of RFC 8950 for IPv4 unicast, which must then be in `families`.
@@ -2505,8 +2537,9 @@ reported with the position of the item at fault: every `prefix-list` and
 `policy` reference resolves; no neighbor and no `dynamic-neighbors`
 range is defined twice; a neighbor's
 address is one a TCP session can go to, so not unspecified, multicast, the
-IPv4 broadcast address or IPv6 link-local (there is no way yet to name the
-interface it is on), and a range is neither multicast nor link-local nor
+IPv4 broadcast address or an IPv6 link-local one without its interface; one
+with it has no `multihop`, `local-address` or `bfd`, and if signed an address
+that no neighbor on another link has; and a range is neither multicast nor link-local nor
 a single address; no `tcp-ao` for a range, and a `password-file` for every
 block inside a range that has one; `local-as` and `remote-as` are not 23456, `AS_TRANS`
 (RFC 6793 §9); every neighbor

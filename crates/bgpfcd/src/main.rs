@@ -125,6 +125,7 @@ fn main() {
         return;
     }
     // Logging opens no socket and starts no thread: stderr only.
+    bgpfc_log::rewrite_lines(bgpfc_wire::scope::show);
     bgpfc_log::init(config.log_level);
     // Before anything that starts a thread or opens a socket, which would
     // stay outside the namespace (docs/config.md, "Network namespace"):

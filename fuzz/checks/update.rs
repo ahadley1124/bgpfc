@@ -12,6 +12,7 @@ use bgpfc_wire::update::{AddPathFamilies, DecodeContext, EncodeContext, PeerKind
 
 const PLAIN: [DecodeContext; 4] = [
     DecodeContext {
+        next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
         peer: PeerKind::Internal,
         allow_as_set: true,
@@ -19,6 +20,7 @@ const PLAIN: [DecodeContext; 4] = [
         add_path: bgpfc_wire::update::AddPathFamilies::NONE,
     },
     DecodeContext {
+        next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: false,
         peer: PeerKind::Internal,
         allow_as_set: true,
@@ -26,6 +28,7 @@ const PLAIN: [DecodeContext; 4] = [
         add_path: bgpfc_wire::update::AddPathFamilies::NONE,
     },
     DecodeContext {
+        next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
         peer: PeerKind::External,
         allow_as_set: false,
@@ -33,6 +36,7 @@ const PLAIN: [DecodeContext; 4] = [
         add_path: bgpfc_wire::update::AddPathFamilies::NONE,
     },
     DecodeContext {
+        next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: false,
         peer: PeerKind::External,
         allow_as_set: false,

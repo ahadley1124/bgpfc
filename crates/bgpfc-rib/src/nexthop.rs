@@ -32,6 +32,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
+use bgpfc_wire::scope;
 
 use crate::Held;
 use crate::peer::PeerInfo;
@@ -371,6 +372,13 @@ impl Family {
     }
 }
 
+/// What covers every link-local next hop: those that a change of the
+/// interfaces may move.
+fn link_locals() -> Prefix {
+    // invariant: the length is one of IPv6's.
+    Prefix::new(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)), 10).unwrap()
+}
+
 /// The copy of the kernel's routes a next hop may resolve through.
 #[derive(Debug, Default)]
 pub(crate) struct Kernel {
@@ -682,6 +690,22 @@ impl NextHops {
                 cost: 0,
             };
         }
+        if let Some(name) = scope::interface(addr) {
+            // The interface is all there is to find.
+            let oif = (self.names.iter()).find_map(|(i, n)| (*n == name).then_some(*i));
+            return match oif {
+                None => Resolution::Unresolved,
+                oif @ Some(_) => Resolution::Resolved {
+                    hop: Hop {
+                        gateway: scope::raw(addr),
+                        oif,
+                        onlink: false,
+                    },
+                    through: None,
+                    cost: 0,
+                },
+            };
+        }
         match &self.kernel {
             Some(k) => k.resolve(addr),
             None => Resolution::Resolved {
@@ -970,9 +994,15 @@ impl NextHops {
                         }
                         KernelChange::Link { index, name } => {
                             self.names.insert(index, name);
+                            if let Some(t) = &mut touched {
+                                t.push(link_locals());
+                            }
                         }
                         KernelChange::LinkGone(index) => {
                             self.names.remove(&index);
+                            if let Some(t) = &mut touched {
+                                t.push(link_locals());
+                            }
                         }
                         KernelChange::LinkLocal(index, addr) => {
                             match addr {

@@ -1144,7 +1144,12 @@ impl Frr {
             "--log-level",
             "debug",
             "-l",
-            &opts.local.to_string(),
+            // One listener, of the family of its sessions.
+            &if global.contains("neighbor fe80:") {
+                "::".to_owned()
+            } else {
+                opts.local.to_string()
+            },
         ]);
         let daemon = Daemon::start(cmd, lab.dir.join(format!("frr-{ns}.log")));
         Frr {

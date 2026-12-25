@@ -78,7 +78,8 @@ impl ConfigErrors {
             if i > 0 {
                 writeln!(f)?;
             }
-            writeln!(f, "{}:{}: {}", self.file, e.pos, e.message)?;
+            let message = bgpfc_wire::scope::show(&e.message);
+            writeln!(f, "{}:{}: {message}", self.file, e.pos)?;
             if let Some(line) = self
                 .source
                 .lines()

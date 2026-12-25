@@ -181,7 +181,7 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 | [2283](https://datatracker.ietf.org/doc/html/rfc2283) | Multiprotocol Extensions for BGP-4 | PS; obsoleted by 2858 | `n/a` |  |
 | [2858](https://datatracker.ietf.org/doc/html/rfc2858) | Multiprotocol Extensions for BGP-4 | PS; obsoleted by 4760 | `n/a` |  |
 | [4760](https://datatracker.ietf.org/doc/html/rfc4760) | Multiprotocol Extensions for BGP-4 | DS; updated by 7606 | `done` |  |
-| [2545](https://datatracker.ietf.org/doc/html/rfc2545) | Use of BGP-4 Multiprotocol Extensions for IPv6 Inter-Domain Routing | PS | `done` | Our link-local address goes with our own next hop to a peer on the same network (§3). A received one is not used: the global address resolves. |
+| [2545](https://datatracker.ietf.org/doc/html/rfc2545) | Use of BGP-4 Multiprotocol Extensions for IPv6 Inter-Domain Routing | PS | `done` | Our link-local address goes with our own next hop to a peer on the same network (§3). A received one is used on a session between link-local addresses alone. |
 | [4798](https://datatracker.ietf.org/doc/html/rfc4798) | Connecting IPv6 Islands over IPv4 MPLS Using IPv6 Provider Edge Routers (6PE) | PS | `later` | AGENTS.md §9 step 29. |
 | [9012](https://datatracker.ietf.org/doc/html/rfc9012) | The BGP Tunnel Encapsulation Attribute | PS; updated by 9830 | `later` | AGENTS.md §9 step 29. Until then `set attribute remove 23` keeps it from external neighbors (§11). |
 

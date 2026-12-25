@@ -88,6 +88,7 @@ impl Mirror {
             view != BmpView::AdjRibOut && peer.is_some_and(|a| self.add_path.contains(&a));
         let families = [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST];
         let ctx = DecodeContext {
+            next_hops: bgpfc_wire::update::NextHops::Global,
             four_octet_as: p.flags & flag::A == 0,
             peer: PeerKind::Internal,
             allow_as_set: true,

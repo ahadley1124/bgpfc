@@ -223,6 +223,7 @@ fn withdraw(prefixes: &[&str]) -> DecodedUpdate {
 /// Decode what the RIB asked us to send to `to`.
 fn decode_sent(messages: &[Vec<u8>], to: &PeerInfo) -> Vec<UpdateMessage> {
     let ctx = DecodeContext {
+        next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: to.four_octet_as,
         peer: to.kind,
         allow_as_set: false,
@@ -2075,6 +2076,7 @@ fn a_path_with_confederation_segments_enters_no_table() {
         })
         .unwrap();
     let ctx = DecodeContext {
+        next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
         peer: PeerKind::External,
         allow_as_set: true,

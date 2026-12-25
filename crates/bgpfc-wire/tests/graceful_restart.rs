@@ -45,6 +45,7 @@ fn body(s: &str, kind: MessageType) -> Vec<u8> {
 
 fn ctx(families: &[AddressFamily]) -> DecodeContext {
     DecodeContext {
+        next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
         peer: PeerKind::External,
         allow_as_set: false,

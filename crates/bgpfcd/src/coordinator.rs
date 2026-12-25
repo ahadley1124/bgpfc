@@ -15,13 +15,14 @@
 //! the listeners before its SYN arrives.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, SocketAddrV6, TcpListener, TcpStream};
 use std::num::NonZeroU8;
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread;
 
 use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::scope;
 
 use crate::auth::{Auths, PeerAuth};
 use crate::control::CoordMsg;
@@ -88,8 +89,9 @@ impl Listener {
         old: Option<&PeerAuth>,
         new: Option<&PeerAuth>,
     ) -> std::io::Result<()> {
-        let (addr, old, new) = (peer.addr(), old.map(|a| &a.keys), new.map(|a| &a.keys));
-        if peer == Prefix::host(addr) {
+        let addr = scope::raw(peer.addr());
+        let (old, new) = (old.map(|a| &a.keys), new.map(|a| &a.keys));
+        if peer == Prefix::host(peer.addr()) {
             bgpfc_sys::set_listener_auth(&self.0, addr, old, new)
         } else {
             bgpfc_sys::set_listener_range_auth(&self.0, (addr, peer.prefix_len()), old, new)
@@ -129,7 +131,7 @@ fn accept_loop(listener: &TcpListener, door: &Door) {
                 continue;
             }
         };
-        let ip = canonical(from.ip());
+        let ip = address_of(from);
         let peer = door.peers.read().ok().and_then(|t| t.get(&ip).cloned());
         let Some(peer) = peer else {
             if door.in_range(ip) {
@@ -184,12 +186,12 @@ pub(crate) fn pass_on(stream: TcpStream, peer: &PeerHandle) {
 pub(crate) fn admit(stream: &TcpStream, peer: &PeerHandle) -> bool {
     if let Some(local) = peer.local {
         match stream.local_addr() {
-            Ok(to) if canonical(to.ip()) == local => {}
+            Ok(to) if address_of(to) == local => {}
             Ok(to) => {
                 bgpfc_log::info!(
                     "connection to another local address, closing",
                     peer = peer.addr,
-                    to = canonical(to.ip()),
+                    to = address_of(to),
                     local_address = local
                 );
                 return false;
@@ -254,6 +256,31 @@ fn secured(stream: &TcpStream, peer: IpAddr, least: NonZeroU8) -> bool {
             bgpfc_log::warn!("cannot check the ttl, closing", peer = peer, error = e);
             false
         }
+    }
+}
+
+/// The address at one end of a connection as the peer table has it: a
+/// link-local one with the interface it is on.
+pub(crate) fn address_of(end: SocketAddr) -> IpAddr {
+    if let SocketAddr::V6(v6) = end
+        && v6.scope_id() != 0
+        && let Ok(name) = bgpfc_sys::interface_name(v6.scope_id())
+        && let Some(scoped) = scope::scoped(*v6.ip(), &name)
+    {
+        return IpAddr::V6(scoped);
+    }
+    canonical(end.ip())
+}
+
+/// Where to connect to for `addr`: the interface of a link-local one is looked
+/// up each time, as it may have come since.
+pub(crate) fn target_of(addr: IpAddr, port: u16) -> std::io::Result<SocketAddr> {
+    match (scope::interface(addr), scope::raw(addr)) {
+        (Some(name), IpAddr::V6(v6)) => {
+            let index = bgpfc_sys::interface_index(&name)?;
+            Ok(SocketAddr::V6(SocketAddrV6::new(v6, port, 0, index)))
+        }
+        _ => Ok(SocketAddr::new(addr, port)),
     }
 }
 

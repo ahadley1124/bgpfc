@@ -20,6 +20,7 @@ mod checks;
 fn reaction(body: &[u8], add_path: bool) -> &'static str {
     let families = [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST];
     let ctx = DecodeContext {
+        next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
         peer: PeerKind::External,
         allow_as_set: false,

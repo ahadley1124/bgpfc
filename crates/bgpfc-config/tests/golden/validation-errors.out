@@ -58,7 +58,7 @@ validation-errors.conf:33:1: neighbor :: is the unspecified address, which is no
 validation-errors.conf:34:1: neighbor ff02::5 is a multicast address; a session needs a unicast one
   neighbor ff02::5 { remote-as 65001; import A; export A; }
   ^
-validation-errors.conf:35:1: neighbor fe80::1 is link-local, which needs an interface bgpfcd cannot be given
+validation-errors.conf:35:1: neighbor fe80::1 is link-local, which needs its interface: such as `neighbor fe80::1%eth0`
   neighbor fe80::1 { remote-as 65001; import A; export A; }
   ^
 validation-errors.conf:36:1: neighbor 127.0.0.9: local-address 192.0.2.1 is not a loopback address, and the neighbor's is

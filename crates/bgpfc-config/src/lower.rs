@@ -41,6 +41,7 @@ use std::time::Duration;
 use bgpfc_rpki::{AspaMode, Enforcement, Startup};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::role::{LocalRole, Role};
+use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, RouterId};
 
 use crate::ast::{
@@ -1171,7 +1172,17 @@ impl Lowerer {
 
     fn neighbor(&mut self, s: &Statement, templates: &[Template<'_>]) -> Option<Neighbor> {
         let block = self.block(s, 1)?;
-        let addr: IpAddr = self.parse(&s.args[0], "an IP address")?;
+        let word = &s.args[0];
+        let Some(addr) = scope::parse(&word.value) else {
+            let hint = if word.value.contains('%') {
+                " with an interface, such as `fe80::1%eth0`"
+            } else {
+                ""
+            };
+            let text = format!("`{}` is not an IP address{hint}", word.value);
+            self.err(word.pos, text);
+            return None;
+        };
         self.neighbor_block(s.pos, block, templates, "`neighbor`", (addr, None))
     }
 

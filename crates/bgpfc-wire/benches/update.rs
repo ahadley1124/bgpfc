@@ -57,6 +57,7 @@ fn message_with_paths(prefixes: u32) -> UpdateMessage {
 
 fn bench(c: &mut Criterion) {
     let ctx = DecodeContext {
+        next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
         peer: PeerKind::External,
         allow_as_set: false,

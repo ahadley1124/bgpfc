@@ -102,6 +102,7 @@ use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::role::Role;
 use bgpfc_wire::route_refresh::RouteRefreshMessage;
+use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 
@@ -1815,6 +1816,7 @@ impl Rib {
                 continue;
             }
             let paths = (prefixes, path_ids);
+            let next_hop = on_link(next_hop, info.addr);
             let attrs = match admit(cx, info, &update.message, next_hop) {
                 Ok(attrs) => attrs,
                 // Not kept in the Adj-RIB-In, and what the peer sent before
@@ -3983,4 +3985,17 @@ fn judge(
     // goes back to the interner.
     interner.release(attrs);
     Judged::Held { by, rov_set }
+}
+
+/// The next hop of a route from `peer`: on a session between link-local
+/// addresses its link-local one, if it has one, on the link of the session.
+/// Its global address, if there is one too, need not be on a network of ours.
+fn on_link(next_hop: NextHop, peer: IpAddr) -> NextHop {
+    match next_hop.link_local() {
+        Some(link_local) if scope::is_scoped(peer) => NextHop::Ipv6 {
+            global: scope::on_link_of(link_local, peer),
+            link_local: None,
+        },
+        _ => next_hop,
+    }
 }

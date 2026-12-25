@@ -19,6 +19,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::scope;
 use bgpfc_wire::types::Asn;
 
 use crate::ast::{Authentication, Config, Match, MaximumPrefix, Neighbor, SendHoldTime, SetAction};
@@ -165,6 +166,7 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
         if n.range.is_none() && !seen.insert(n.addr) {
             err(n.pos, format!("neighbor {} is defined twice", n.addr));
         }
+        signed_twin(cfg, n, &mut err);
         for (what, name) in [("import", &n.import), ("export", &n.export)] {
             if cfg.policy(name).is_none() {
                 err(
@@ -324,6 +326,9 @@ fn neighbor(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String)) {
     {
         err(n.pos, format!("{} {problem}", n.label()));
     }
+    if scope::is_scoped(n.addr) {
+        link_local_neighbor(n, err);
+    }
     let hold = Duration::from_secs(u64::from(n.hold_time.secs()));
     // RFC 4271 §10: a KeepaliveTime of at least the Hold Time would
     // let the peer's HoldTimer expire.
@@ -471,6 +476,42 @@ fn dynamic(cfg: &Config, err: &mut impl FnMut(Pos, String)) {
     }
 }
 
+/// The kernel has the keys of sessions by address, whatever the link: two
+/// neighbors with one link-local address cannot be told apart by them.
+fn signed_twin(cfg: &Config, n: &Neighbor, err: &mut impl FnMut(Pos, String)) {
+    let twin = |o: &&Neighbor| o.addr != n.addr && scope::raw(o.addr) == scope::raw(n.addr);
+    if n.authentication.is_some()
+        && scope::is_scoped(n.addr)
+        && let Some(other) = cfg.neighbors.iter().find(twin)
+    {
+        let text = format!(
+            "{}: a signed session needs an address of its own, and {} is one on another link",
+            n.label(),
+            other.label()
+        );
+        err(n.pos, text);
+    }
+}
+
+/// What a neighbor at a link-local address cannot have. RFC 4291 §2.5.6: no
+/// router forwards to or from one.
+fn link_local_neighbor(n: &Neighbor, err: &mut impl FnMut(Pos, String)) {
+    for (given, word, why) in [
+        (n.multihop.is_some(), "multihop", "is on the link"),
+        (
+            n.local_address.is_some(),
+            "local-address",
+            "is reached from our own address on the link",
+        ),
+        (n.bfd.is_some(), "bfd", "cannot have a BFD session yet"),
+    ] {
+        if given {
+            let text = format!("{}: `{word}`: a link-local neighbor {why}", n.label());
+            err(n.pos, text);
+        }
+    }
+}
+
 /// Why no session can come up with a neighbor at `addr`, if none can: a
 /// session is a TCP connection (RFC 4271 §8.2.1) to one host.
 pub(crate) fn neighbor_address_problem(addr: IpAddr) -> Option<&'static str> {
@@ -482,8 +523,8 @@ pub(crate) fn neighbor_address_problem(addr: IpAddr) -> Option<&'static str> {
         }
         // Connecting to one needs the interface it is on (ipv6(7),
         // `sin6_scope_id`).
-        IpAddr::V6(v6) if v6.is_unicast_link_local() => {
-            Some("is link-local, which needs an interface bgpfcd cannot be given")
+        IpAddr::V6(v6) if v6.is_unicast_link_local() && !scope::is_scoped(addr) => {
+            Some("is link-local, which needs its interface: such as `neighbor fe80::1%eth0`")
         }
         _ => None,
     }

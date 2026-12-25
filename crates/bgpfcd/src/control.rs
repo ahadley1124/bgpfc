@@ -44,6 +44,7 @@ use bgpfc_rib::{AspaState, Counted, Held, LocalSource, RouteStatus};
 use bgpfc_rpki::{RouteOrigin, RovState, Startup, Vrp, VrpSet};
 use bgpfc_sidecar::SidecarState;
 use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 
 use crate::auth::AuthReport;
@@ -444,7 +445,7 @@ fn http_shutdown(target: &str, r: &http::Request) -> Result<Order, String> {
 }
 
 fn parse_addr(a: &str) -> Result<IpAddr, String> {
-    a.parse().map_err(|_| format!("`{a}` is not an IP address"))
+    scope::parse(a).ok_or_else(|| format!("`{a}` is not an IP address"))
 }
 
 /// An origin AS: `64496` or `AS64496`.
@@ -2997,7 +2998,7 @@ impl<'a> Listing<'a> {
             Listing::Routes(mut pages) => {
                 out.line(ROUTES_HEADER).map_err(io)?;
                 while let Some(r) = pages.take()? {
-                    out.line(&route_line(&r)).map_err(io)?;
+                    out.line(&scope::show(&route_line(&r))).map_err(io)?;
                 }
             }
             Listing::Fib {
@@ -3045,7 +3046,8 @@ impl<'a> Listing<'a> {
             if !std::mem::take(&mut first) {
                 out.write_all(b",").map_err(io)?;
             }
-            out.write_all(j.finish().as_bytes()).map_err(io)
+            out.write_all(scope::show(&j.finish()).as_bytes())
+                .map_err(io)
         };
         match self {
             Listing::Routes(mut pages) => {
@@ -3132,7 +3134,10 @@ fn unix_connection(stream: &UnixStream, ctx: &Ctx) {
         .and_then(|req| Command::parse(&req.words))
         .and_then(|c| execute(ctx, &c));
     let _ = match answer {
-        Ok(Answer::Reply(reply)) => proto::Response::ok(reply.lines).write_to(&mut w),
+        Ok(Answer::Reply(reply)) => {
+            let lines = reply.lines.iter().map(|l| scope::show(l).into_owned());
+            proto::Response::ok(lines.collect()).write_to(&mut w)
+        }
         Ok(Answer::Listing(listing)) => {
             // A write per line would be several million system calls.
             let mut b = BufWriter::with_capacity(LISTING_BUFFER, &mut w);
@@ -3147,7 +3152,7 @@ fn unix_connection(stream: &UnixStream, ctx: &Ctx) {
                 }
             })
         }
-        Err(e) => proto::Response::error(e).write_to(&mut w),
+        Err(e) => proto::Response::error(scope::show(&e)).write_to(&mut w),
     };
 }
 
@@ -3242,7 +3247,10 @@ fn http_respond<'a>(ctx: &'a Ctx, req: &http::Request) -> HttpAnswer<'a> {
         ));
     }
     match execute(ctx, &cmd) {
-        Ok(Answer::Reply(reply)) => HttpAnswer::Response(http::Response::json(200, reply.json)),
+        Ok(Answer::Reply(reply)) => {
+            let json = scope::show(&reply.json).into_owned();
+            HttpAnswer::Response(http::Response::json(200, json))
+        }
         Ok(Answer::Listing(listing)) => HttpAnswer::Listing(listing),
         Err(e) => HttpAnswer::Response(http::Response::error(
             if e.starts_with("no neighbor") {

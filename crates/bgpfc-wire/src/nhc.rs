@@ -13,6 +13,7 @@ use std::net::Ipv6Addr;
 
 use crate::mp::NextHop;
 use crate::reader::Reader;
+use crate::scope::raw_v6;
 use crate::types::{Asn, RouterId};
 
 /// The BGP Identifier Characteristic (RFC 10093 §3.1).
@@ -95,7 +96,7 @@ impl<'a> Nhc<'a> {
             NextHop::Ipv6 { global, .. } => {
                 let same = matches!(self.next_hop.len(), 16 | 32)
                     && (self.next_hop.first_chunk::<16>())
-                        .is_some_and(|a| Ipv6Addr::from(*a) == *global);
+                        .is_some_and(|a| Ipv6Addr::from(*a) == raw_v6(*global));
                 same && (!global.is_unicast_link_local()
                     || sender.is_some_and(|sender| self.bgpid() == Some(sender)))
             }

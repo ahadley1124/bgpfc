@@ -31,6 +31,7 @@ use bgpfc_wire::error::EncodeError;
 use bgpfc_wire::header::{HEADER_LEN, MessageType, frame};
 use bgpfc_wire::mp::{MpUnreach, NextHop};
 use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId};
 use bgpfc_wire::update::{AddPathFamilies, EncodeContext, PathIds, PeerKind, UpdateMessage};
 
@@ -141,6 +142,10 @@ pub fn permitted(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> boo
     }
     // One whose traffic we drop has no next hop but us.
     if attrs.marks.forward != Forward::NextHop && own_next_hop(family, to).is_none() {
+        return false;
+    }
+    // A link-local next hop is of use on its own link alone.
+    if keeps_next_hop(family, attrs, to) && scope::is_scoped(attrs.next_hop_addr()) {
         return false;
     }
     // Our own address, when the rewrite puts it there, is one the peer
@@ -263,7 +268,23 @@ fn sent_med(attrs: &PathAttrs) -> Option<u32> {
 /// Address of Next Hop field by removing the link-local IPv6 address").
 /// NOTE(interop): FRR likewise passes a received link-local address on only
 /// when configured to (`nexthop-local unchanged`).
+///
+/// On a session between link-local addresses ours is all that the peer needs,
+/// and it goes in both places. NOTE(interop): RFC 2545 §3 has a global address
+/// in the first, which nobody could use; FRR and BIRD take, and FRR sends, the
+/// link-local one there.
 fn with_link_local(next_hop: NextHop, to: &PeerInfo) -> NextHop {
+    match (next_hop, to.local_addr) {
+        (NextHop::Ipv6 { global, .. }, IpAddr::V6(ours))
+            if global == ours && scope::is_scoped(to.local_addr) =>
+        {
+            return NextHop::Ipv6 {
+                global,
+                link_local: Some(scope::raw_v6(ours)),
+            };
+        }
+        _ => {}
+    }
     match next_hop {
         NextHop::Ipv6 { global, .. } => NextHop::Ipv6 {
             global,

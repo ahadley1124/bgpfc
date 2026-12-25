@@ -39,6 +39,7 @@ pub mod prefix;
 pub mod reader;
 pub mod role;
 pub mod route_refresh;
+pub mod scope;
 pub mod types;
 pub mod update;
 

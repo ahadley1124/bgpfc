@@ -26,7 +26,7 @@
 //! "Neighbors").
 
 use std::io::{self, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpStream};
 use std::num::NonZeroU8;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -46,7 +46,7 @@ use bgpfc_wire::open::OpenMessage;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::route_refresh::{RefreshSubtype, RouteRefreshMessage};
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
-use bgpfc_wire::update::{DecodeContext, PeerKind, UpdateMessage};
+use bgpfc_wire::update::{DecodeContext, NextHops, PeerKind, UpdateMessage};
 
 use crate::auth::PeerAuth;
 use crate::bfd::Bfd;
@@ -946,7 +946,7 @@ impl Peer {
                         .conn
                         .as_ref()
                         .and_then(|c| c.stream.local_addr().ok())
-                        .map(|a| crate::coordinator::canonical(a.ip()))
+                        .map(crate::coordinator::address_of)
                         .or(self.cfg.local),
                     ttl: self.cfg.ttl,
                     min_ttl: self.cfg.min_ttl,
@@ -1263,7 +1263,7 @@ impl Peer {
         let local = stream.local_addr().ok();
         Conn {
             id,
-            local: local.map(|a| crate::coordinator::canonical(a.ip())),
+            local: local.map(crate::coordinator::address_of),
             ports: (
                 local.map_or(0, |a| a.port()),
                 stream.peer_addr().map_or(0, |a| a.port()),
@@ -1285,7 +1285,7 @@ impl Peer {
     fn start_connect(&mut self) {
         self.attempt += 1;
         let attempt = self.attempt;
-        let target = SocketAddr::new(self.cfg.addr, self.cfg.port);
+        let (addr, port) = (self.cfg.addr, self.cfg.port);
         let tx = self.tx.clone();
         let connect = bgpfc_sys::TcpConnect {
             ttl: self.cfg.ttl,
@@ -1296,7 +1296,8 @@ impl Peer {
         let spawned = thread::Builder::new()
             .name(format!("connect-{}", self.cfg.addr))
             .spawn(move || {
-                let result = connect.connect(target, CONNECT_TIMEOUT);
+                let result = crate::coordinator::target_of(addr, port)
+                    .and_then(|target| connect.connect(target, CONNECT_TIMEOUT));
                 let _ = tx.send(PeerInput::Connected { attempt, result });
             });
         if spawned.is_err() {
@@ -1684,7 +1685,14 @@ impl Peer {
         let started = bgpfc_prof::now();
         #[cfg(feature = "profiling")]
         bgpfc_prof::metrics::UPDATES_RECEIVED.inc();
-        let ctx = decode_context(self.session.as_ref(), self.cfg.allow_as_set);
+        let ctx = DecodeContext {
+            next_hops: if bgpfc_wire::scope::is_scoped(self.cfg.addr) {
+                NextHops::LinkLocal
+            } else {
+                NextHops::Global
+            },
+            ..decode_context(self.session.as_ref(), self.cfg.allow_as_set)
+        };
         match UpdateMessage::decode(body, &ctx) {
             Ok(decoded) => {
                 let established = self.fsm.state() == State::Established;
@@ -2002,6 +2010,7 @@ fn close_with_cease(mut conn: Conn, subcode: CeaseSubcode) {
 fn decode_context(session: Option<&Session>, allow_as_set: bool) -> DecodeContext {
     match session {
         Some(s) => DecodeContext {
+            next_hops: bgpfc_wire::update::NextHops::Global,
             four_octet_as: s.four_octet_as,
             peer: s.peer,
             allow_as_set,
@@ -2016,6 +2025,7 @@ fn decode_context(session: Option<&Session>, allow_as_set: bool) -> DecodeContex
             add_path: bgpfc_wire::update::AddPathFamilies::of(&s.add_path_receive),
         },
         None => DecodeContext {
+            next_hops: bgpfc_wire::update::NextHops::Global,
             four_octet_as: false,
             peer: PeerKind::External,
             allow_as_set,
