@@ -232,6 +232,12 @@ pub(crate) enum FibMsg {
         /// Where the report goes.
         reply: SyncSender<FibReport>,
     },
+    /// Have packets that come with a label or to a SID of ours go this way from now on, or
+    /// nowhere.
+    Arrival(
+        bgpfc_fib::arrivals::Arrival,
+        Option<bgpfc_fib::arrivals::Way>,
+    ),
     /// bgpfcd stops being root: keep what installing routes takes
     /// (`crate::fib::keep_net_admin_over`), and answer.
     RootEnds(RootEnds, SyncSender<()>),
@@ -700,13 +706,16 @@ pub(crate) enum RibMsg {
     /// it on, with its routes for the reconcile going to install. The
     /// FIB replies with the number of operations it took.
     FibMode(bgpfc_fib::Mode, SyncSender<usize>),
-    /// The kernel's routing table, whole or what changed in it, from the
+    /// One of the kernel's routing tables, whole or what changed in it, from the
     /// kernel thread (`crate::kernel`): resolve again the next hops it may
     /// change, and decide again the destinations of those whose
     /// resolution it changed (RFC 4271 §9.1.2). On the same bounded
     /// channel as the peers, so a busy RIB slows the kernel thread, whose
     /// socket may then overflow and is read again whole.
-    Kernel(bgpfc_rib::nexthop::KernelUpdate),
+    Kernel(
+        bgpfc_rib::nexthop::KernelTable,
+        bgpfc_rib::nexthop::KernelUpdate,
+    ),
     /// Forget what the routes of a neighbor, or of all, did, and use those that
     /// damping holds: how many there were.
     ClearDamping(Option<IpAddr>, SyncSender<usize>),

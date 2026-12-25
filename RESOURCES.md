@@ -68,6 +68,7 @@ wider list of BGP RFCs, with how far bgpfc implements each.
 - [RFC 4798 - Connecting IPv6 Islands over IPv4 MPLS Using IPv6 Provider Edge Routers (6PE)](https://datatracker.ietf.org/doc/html/rfc4798)
 - [RFC 4364 - BGP/MPLS IP Virtual Private Networks (VPNs)](https://datatracker.ietf.org/doc/html/rfc4364)
 - [RFC 4659 - BGP-MPLS IP VPN Extension for IPv6 VPN](https://datatracker.ietf.org/doc/html/rfc4659)
+- [RFC 9252 - BGP Overlay Services Based on Segment Routing over IPv6 (SRv6)](https://datatracker.ietf.org/doc/html/rfc9252)
 - [RFC 4684 - Constrained Route Distribution for BGP/MPLS IP VPNs](https://datatracker.ietf.org/doc/html/rfc4684)
 - [RFC 7432 - BGP MPLS-Based Ethernet VPN](https://datatracker.ietf.org/doc/html/rfc7432)
 - [RFC 9136 - IP Prefix Advertisement in EVPN](https://datatracker.ietf.org/doc/html/rfc9136)

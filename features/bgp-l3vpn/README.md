@@ -27,7 +27,7 @@ with labeled unicast.
 | BIRD 3.4 | yes | `vpn4`/`vpn6` channels, `protocol l3vpn` maps VRF tables to VPN tables; MPLS marked experimental |
 | FRR 10.9-dev | yes | `bgpd` `ipv4 vpn`/`ipv6 vpn`, per-VRF `rd vpn export`, `rt vpn`, `label vpn export`; also SRv6 backend |
 | GoBGP 4.11 | partial | `l3vpn-ipv4-unicast`; `[[vrfs]]` with RD/RTs; VPN routes into kernel VRFs only through zebra |
-| bgpfc | partial | route reflector for IPv4 and IPv6 VPN routes, RFC 4684 route target constraints; no VRFs |
+| bgpfc | yes | a VRF of the kernel's for each bgpfcd (`vrf NAME { rd ...; }`), one label or SID each; route reflector with RFC 4684 route target constraints; no LDP, no leaking within a router |
 
 ## BIRD
 

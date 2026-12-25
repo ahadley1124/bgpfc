@@ -11,6 +11,7 @@ use bgpfc_wire::attribute::PathAttribute;
 use bgpfc_wire::flow;
 use bgpfc_wire::link_state;
 use bgpfc_wire::nlri::Codec;
+use bgpfc_wire::srv6;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::{AddPathFamilies, DecodeContext, EncodeContext, PeerKind, UpdateMessage};
 
@@ -121,6 +122,9 @@ pub(crate) fn check(data: &[u8]) {
             }
             if let PathAttribute::Unknown { value, .. } = a {
                 let _ = link_state::attribute(value);
+                if let Ok(Some(service)) = srv6::service(value) {
+                    let _ = service.sid(None);
+                }
             }
         }
         if d.treated_as_withdraw.is_some()

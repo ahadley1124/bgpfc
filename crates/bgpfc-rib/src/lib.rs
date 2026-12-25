@@ -70,6 +70,7 @@ pub mod attr_set;
 pub mod attrs;
 mod damping;
 pub mod decision;
+pub mod edge;
 pub mod export;
 mod flows;
 pub mod limits;
@@ -114,6 +115,7 @@ use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 
+use crate::edge::Edge;
 use crate::flows::{Flows, Unicast};
 pub use attr_set::AttrSet;
 pub use attrs::{Forward, Interner, Marks, PathAttrs};
@@ -146,7 +148,10 @@ use limits::{Limits, Past};
 use local::Locals;
 pub use local::{LocalSource, Network, Origination};
 use nexthop::IgpCost;
-use nexthop::{Hop, KernelChange, KernelUpdate, NextHopReport, NextHops, NextHopsChanged, Shift};
+use nexthop::{
+    Hop, KernelChange, KernelTable, KernelUpdate, NextHopReport, NextHops, NextHopsChanged, Shift,
+    Target,
+};
 use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
 
 use shutdown::Local;
@@ -1298,6 +1303,10 @@ impl Rib {
     /// §4.2).
     pub fn peer_up(&mut self, mut info: PeerInfo, now: Instant, out: &mut impl Sink) {
         let addr = info.addr;
+        if info.options.edge != Edge::None {
+            self.ask_as_member(&info, out);
+            info.turn_inward();
+        }
         let families = info.families.clone();
         info.options.link_local = self.s.link_local(&info);
         // RFC 7313 §4: a peer that advertised Graceful Restart sends the
@@ -1421,13 +1430,17 @@ impl Rib {
     pub fn set_prefix_limits(
         &mut self,
         addr: IpAddr,
-        limits: Vec<PrefixLimit>,
+        mut limits: Vec<PrefixLimit>,
         now: Instant,
         out: &mut impl Sink,
     ) {
         let Some(id) = self.s.up_id(addr) else {
             return;
         };
+        let edge = self.s.peer(id).info.options.edge;
+        for l in &mut limits {
+            l.family = edge.inner(l.family);
+        }
         let state = self.s.peer_mut(id);
         let old = std::mem::replace(&mut state.info.prefix_limits, limits);
         let ends = |l: &&PrefixLimit| {
@@ -1470,9 +1483,10 @@ impl Rib {
         {
             *d = 0;
         }
+        let edge = self.s.peer(id).info.options.edge;
         out.put(Output::PrefixLimitExceeded {
             peer: addr,
-            family: limit.family,
+            family: edge.outer(limit.family),
             limit: limit.max,
             restart: match limit.over {
                 Over::End { restart } => restart,
@@ -1507,6 +1521,7 @@ impl Rib {
         let Some(id) = self.s.up_id(addr) else {
             return;
         };
+        let family = self.s.peer(id).info.options.edge.inner(family);
         // RFC 5291 §6: a request without filters also says that those sent
         // before are to be used.
         if self.heard(id, family, now, out) || !self.can_advertise(id, family) {
@@ -1780,8 +1795,29 @@ impl Rib {
         let Some(id) = self.s.up_id(addr) else {
             return;
         };
-        let numbered = self.numbered(update);
-        let update = numbered.as_ref().unwrap_or(update);
+        if self.s.peer(id).info.options.edge == Edge::None {
+            let numbered = self.numbered(update);
+            self.take(id, numbered.as_ref().unwrap_or(update), now, out);
+            return;
+        }
+        let imported = self.s.cx.names.import(update);
+        if let Some((family, routes)) = imported.unusable {
+            out.put(Output::BadTunnels {
+                peer: addr,
+                family,
+                routes,
+            });
+        }
+        for update in imported.updates {
+            if self.s.up_id(addr).is_some() {
+                self.take(id, &update, now, out);
+            }
+        }
+    }
+
+    /// The UPDATE `update` of the peer `id`, whose destinations are the RIB's.
+    fn take(&mut self, id: PeerId, update: &DecodedUpdate, now: Instant, out: &mut impl Sink) {
+        let addr = self.s.peer(id).info.addr;
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.damps = self.s.peer(id).damper.is_some();
         if let Some(limit) = self.apply(id, update, &mut scratch) {
@@ -2255,7 +2291,7 @@ impl Rib {
     ) -> impl Iterator<Item = (Prefix, Hops)> {
         // The routes of one peer share their next hop: one lookup for a
         // run of them.
-        let mut last: Option<(IpAddr, Option<Hop>)> = None;
+        let mut last: Option<(Target, Option<Hop>)> = None;
         routes.filter_map(move |(p, d)| {
             if let Some(hops) = self.s.several.get(p) {
                 return Some((p, hops.clone()));
@@ -2271,6 +2307,51 @@ impl Rib {
             };
             Some((p, Hops::One(hop?)))
         })
+    }
+
+    /// The RIB is that of `vrf`, of a VPN. Before any neighbor comes.
+    ///
+    /// Time: O(1).
+    pub fn set_vrf(&mut self, vrf: edge::Vrf) {
+        self.s.cx.names.set_vrf(vrf);
+    }
+
+    /// Tell a neighbor in the VPN which routes are for us (RFC 4684 §3), if it wants to know.
+    fn ask_as_member(&self, info: &PeerInfo, out: &mut impl Sink) {
+        let family = AddressFamily::ROUTE_TARGET;
+        let Some(vrf) = (self.s.cx.names.vrf()).filter(|_| info.speaks(family)) else {
+            return;
+        };
+        out.put(match vrf.ask(self.s.cx.us.member, info) {
+            Ok(messages) => Output::Send {
+                peer: info.addr,
+                messages,
+            },
+            Err(error) => Output::EncodeFailed {
+                peer: info.addr,
+                error,
+            },
+        });
+    }
+
+    /// [`Rib::kernel`] for `table`: that of the routes of the RIB, or, for the RIB of a VRF, the
+    /// main one, where the next hops are found of the routes that came with a label or a SID.
+    ///
+    /// Time: as [`Rib::kernel`].
+    pub fn kernel_table(
+        &mut self,
+        table: KernelTable,
+        update: KernelUpdate,
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
+        match table {
+            KernelTable::Own => self.kernel(update, now, out),
+            KernelTable::Core => {
+                let shifts = self.s.nexthops.update(table, update);
+                self.next_hops_moved(&shifts, now, out);
+            }
+        }
     }
 
     /// A change of the kernel's routing table, or the whole table
@@ -2304,7 +2385,7 @@ impl Rib {
             KernelUpdate::Table { .. } => Vec::new(),
         };
         let followed = Rib::followed(&update);
-        let shifts = self.s.nexthops.update(update);
+        let shifts = self.s.nexthops.update(KernelTable::Own, update);
         self.next_hops_moved(&shifts, now, out);
         self.follow_kernel(followed, now, out);
         self.offer_again(&freed, out);
@@ -2343,7 +2424,7 @@ impl Rib {
     /// RFC 4271 §9.1.2: "If either the immediate next-hop or the IGP cost to
     /// the `NEXT_HOP` (where the `NEXT_HOP` is resolved through an IGP route)
     /// changes, Phase 2 Route Selection MUST be performed again."
-    fn next_hops_moved(&mut self, shifts: &[(IpAddr, Shift)], now: Instant, out: &mut impl Sink) {
+    fn next_hops_moved(&mut self, shifts: &[(Target, Shift)], now: Instant, out: &mut impl Sink) {
         if shifts.is_empty() {
             self.s.nexthops.settle();
             return;
@@ -2438,7 +2519,7 @@ impl Rib {
     /// a next hop that does.
     #[cfg(test)]
     pub(crate) fn check_next_hops(&self) {
-        let mut want: HashMap<IpAddr, nexthop::Uses> = HashMap::new();
+        let mut want: HashMap<Target, nexthop::Uses> = HashMap::new();
         for (_, table) in self.tables.iter() {
             for (prefix, dest) in table.iter() {
                 for (r, _) in dest.iter() {
@@ -2449,7 +2530,7 @@ impl Rib {
                         Some(k) => uses.1.insert(k),
                         None => uses.2.insert(prefix),
                     };
-                    if key == nexthop::KERNELS {
+                    if key.addr == nexthop::KERNELS {
                         assert_eq!(r.held, None, "{prefix}");
                         continue;
                     }
@@ -2457,8 +2538,8 @@ impl Rib {
                     let hop = self.s.nexthops.resolution(key).hop();
                     let resolved = hop.is_some();
                     let on_link = !info.options.on_link_next_hops
-                        || hop.is_some_and(|h| h.gateway == key)
-                        || key == info.addr;
+                        || hop.is_some_and(|h| h.gateway == key.addr)
+                        || key.addr == info.addr;
                     match r.held {
                         None => {
                             assert!(resolved && on_link, "{prefix}: candidate through {key}");
@@ -3850,7 +3931,7 @@ fn receive(
             scratch.input.off_link += 1;
             scratch
                 .off_link
-                .get_or_insert((family, prefix, route.next_hop()));
+                .get_or_insert((family, prefix, route.next_hop().addr));
         }
         let table = tables.or_default(family);
         let route = (route, path);
@@ -3963,6 +4044,7 @@ fn admit(
         return Err(Refused::OwnNextHop(next_hop));
     }
     let mut built = PathAttrs::from_update(message, next_hop);
+    built.nlri_rest = part.rest.into();
     if family.is_unicast() {
         // RFC 9234 §5 ingress, once for this part of the UPDATE. A leak is not
         // kept, as for the checks below: no import policy may make it eligible
@@ -3970,7 +4052,6 @@ fn admit(
         otc::receive(info, &mut built).map_err(Refused::Leak)?;
     } else {
         built.marks.forward = Forward::Nowhere;
-        built.nlri_rest = part.rest.into();
         built.marks.preferred = members::echoes(family, info);
     }
     reflection::receive(info, &mut built);
@@ -4446,7 +4527,7 @@ fn judge(
         if let Some(by) = unused.filter(|by| *by != Held::Damped || !undamped) {
             return Judged::Unresolved { by, attrs, rov_set };
         }
-        return match nexthops.holds(attrs.next_hop_addr(), info) {
+        return match nexthops.holds(attrs.target(), info) {
             None => Judged::Accepted { attrs, rov_set },
             Some(by) => Judged::Unresolved { by, attrs, rov_set },
         };

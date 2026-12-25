@@ -44,7 +44,7 @@ use crate::attr_set::AttrSet;
 use crate::export::Batch;
 use crate::flows::Flows;
 use crate::names::Names;
-use crate::nexthop::{NextHops, Shift};
+use crate::nexthop::{NextHops, Shift, Target};
 use crate::store::{Destination, Hint, PeerId, Route, Table, Verdicts};
 use crate::{
     Acting, Decide, Dirty, Held, Interner, Judged, Output, PeerInfo, PeerState, Policies, Rib,
@@ -588,7 +588,7 @@ impl Rib {
         // Empty destinations to remove once a table's walk is done.
         let mut empty: Vec<Prefix> = Vec::new();
         let mut moves: Vec<Move> = Vec::new();
-        let mut keys: Vec<IpAddr> = Vec::new();
+        let mut keys: Vec<Target> = Vec::new();
         let mut verdicts = PathMemo::new();
         // IPv4 before IPv6, whichever table came first, for the order of
         // the sample and the transitions.
@@ -668,7 +668,7 @@ impl Rib {
         &mut self,
         v4: &[Ipv4Key],
         v6: &[Prefix],
-        shifts: &[(IpAddr, Shift)],
+        shifts: &[(Target, Shift)],
         scratch: &mut Scratch,
     ) -> Tally {
         let mut tally = Tally::default();
@@ -753,7 +753,7 @@ pub(crate) enum Rejudge<'a> {
     /// routes held for their next hop, and a destination whose best route
     /// goes through a next hop that moved is noted for the FIB. Sorted by
     /// next hop.
-    NextHop(&'a [(IpAddr, Shift)]),
+    NextHop(&'a [(Target, Shift)]),
 }
 
 /// What validating routes again needs of the RIB, borrowed apart from
@@ -785,7 +785,7 @@ struct Pass<'a> {
     moves: &'a mut Vec<Move>,
     /// The next hops the destination's routes had before they were
     /// judged again, for the next-hop index.
-    keys: &'a mut Vec<IpAddr>,
+    keys: &'a mut Vec<Target>,
     /// The ASPA verdicts the walk has made.
     verdicts: &'a mut PathMemo,
     /// Whether a route of the destination changed next hop, or went.
@@ -1091,7 +1091,7 @@ impl Pass<'_> {
         route.hint = Hint::of(&attrs);
         let replaced = std::mem::replace(&mut route.attrs, attrs);
         let unchanged = Arc::ptr_eq(&replaced, &route.attrs);
-        self.relink(replaced.next_hop_addr(), route.next_hop(), gone);
+        self.relink(replaced.target(), route.next_hop(), gone);
         let altered = gone || !unchanged || was != (rov_set, held);
         if altered {
             self.tally.changed += 1;
@@ -1179,7 +1179,7 @@ impl Pass<'_> {
     /// `now`, or that is `gone`, in the next-hop index; which next hops the
     /// destination has a route through is worked out once all its routes
     /// are judged ([`NextHops::remark`]).
-    fn relink(&mut self, was: IpAddr, now: IpAddr, gone: bool) {
+    fn relink(&mut self, was: Target, now: Target, gone: bool) {
         if gone || was != now {
             self.nexthops.count(was, false);
             if !gone {
@@ -1195,7 +1195,7 @@ impl Pass<'_> {
     /// candidate, and nothing else changes. Neither policy nor the
     /// validation rules run: they admitted the route before its next hop
     /// was looked at (`judge`), and their own changes judge it again.
-    fn follow(&mut self, route: &mut Route, shifts: &[(IpAddr, Shift)]) -> Redone {
+    fn follow(&mut self, route: &mut Route, shifts: &[(Target, Shift)]) -> Redone {
         let next_hop = route.next_hop();
         let for_its_next_hop = matches!(route.held, None | Some(Held::NextHop | Held::OffLink));
         let Some(how) = shift(shifts, next_hop).filter(|_| for_its_next_hop) else {
@@ -1238,7 +1238,7 @@ impl Pass<'_> {
 }
 
 /// How `shifts` (sorted by next hop) say `next_hop` moved, if they name it.
-fn shift(shifts: &[(IpAddr, Shift)], next_hop: IpAddr) -> Option<Shift> {
+fn shift(shifts: &[(Target, Shift)], next_hop: Target) -> Option<Shift> {
     shifts
         .binary_search_by_key(&next_hop, |(a, _)| *a)
         .ok()

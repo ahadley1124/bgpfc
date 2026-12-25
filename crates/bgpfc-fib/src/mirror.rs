@@ -371,6 +371,7 @@ mod tests {
             gateway: Some(gateway.parse().unwrap()),
             oif,
             flags: 0,
+            labels: bgpfc_wire::encap::Stack::default(),
         }
     }
 
@@ -396,6 +397,7 @@ mod tests {
             gateway: Some(gateway.parse().unwrap()),
             oif,
             onlink: false,
+            labels: bgpfc_wire::encap::Stack::default(),
         }
     }
 

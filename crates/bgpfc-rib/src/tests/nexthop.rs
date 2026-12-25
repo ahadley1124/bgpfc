@@ -29,6 +29,7 @@ pub(super) fn connected(prefix: &str, oif: u32) -> KernelRoute {
             gateway: None,
             oif,
             onlink: false,
+            labels: bgpfc_wire::encap::Stack::default(),
         },
     }
 }
@@ -42,6 +43,7 @@ fn via(prefix: &str, gateway: &str, oif: u32, metric: u32) -> KernelRoute {
             gateway: Some(ip(gateway)),
             oif,
             onlink: false,
+            labels: bgpfc_wire::encap::Stack::default(),
         },
     }
 }
@@ -79,6 +81,7 @@ fn hop(gateway: &str, oif: Option<u32>) -> Hop {
         gateway: ip(gateway),
         oif,
         onlink: false,
+        encap: bgpfc_wire::encap::Encap::None,
     }
 }
 
@@ -171,7 +174,7 @@ fn kept(rib: &Rib, prefix: &str) -> Vec<(IpAddr, Option<Held>)> {
 fn resolution(rib: &Rib, next_hop: &str) -> Resolution {
     rib.next_hops()
         .into_iter()
-        .find(|r| r.addr == ip(next_hop))
+        .find(|r| r.to.addr == ip(next_hop))
         .map(|r| r.resolution)
         .unwrap()
 }
@@ -199,7 +202,7 @@ fn without_a_kernel_table_every_next_hop_resolves_to_itself() {
     assert_eq!(
         rib.next_hops(),
         vec![NextHopReport {
-            addr: ip("203.0.113.99"),
+            to: ip("203.0.113.99").into(),
             resolution: Resolution::Resolved {
                 cost: 0,
                 hop: hop("203.0.113.99", None),
@@ -287,7 +290,7 @@ fn a_route_comes_back_when_its_next_hop_resolves() {
     assert_eq!(
         r.next_hops,
         vec![NextHopReport {
-            addr: ip("203.0.113.99"),
+            to: ip("203.0.113.99").into(),
             resolution: Resolution::Resolved {
                 cost: 0,
                 hop: hop("10.0.0.9", Some(2)),
@@ -509,6 +512,7 @@ fn an_onlink_gateway_is_installed_onlink() {
             gateway: gateway.map(ip),
             oif: 3,
             onlink: true,
+            labels: bgpfc_wire::encap::Stack::default(),
         },
     };
     kernel(
@@ -535,7 +539,7 @@ fn an_onlink_gateway_is_installed_onlink() {
     let report = rib
         .next_hops()
         .into_iter()
-        .find(|n| n.addr == ip("10.255.0.30"))
+        .find(|n| n.to.addr == ip("10.255.0.30"))
         .unwrap();
     assert_eq!(
         report.to_string(),
@@ -718,7 +722,7 @@ fn the_next_hop_is_the_one_import_policy_set() {
     let (e1, _) = two_peers(&mut rib);
     let out = send(&mut rib, &e1, &["192.0.2.0/24"], &[65_001], "203.0.113.99");
     assert_eq!(fib(&out)[0].next_hop, Some(hops("10.0.0.254", Some(2))));
-    let addrs: Vec<IpAddr> = rib.next_hops().iter().map(|r| r.addr).collect();
+    let addrs: Vec<IpAddr> = rib.next_hops().iter().map(|r| r.to.addr).collect();
     assert_eq!(addrs, vec![ip("10.0.0.254")]);
     // The connected network goes: held, with the policy's next hop.
     let out = change(
@@ -1048,6 +1052,7 @@ fn kernel_route() -> impl Strategy<Value = KernelRoute> {
                     gateway: Some(IpAddr::from([10, 9, 0, u8::try_from(g).unwrap()])),
                     oif: g + 2,
                     onlink: false,
+                    labels: bgpfc_wire::encap::Stack::default(),
                 },
                 None => Via::Unreachable,
             },
@@ -1597,8 +1602,11 @@ fn a_next_hop_that_is_any_address_of_ours_is_held() {
     // §2.5.5.2).
     let v6 = Prefix::new(ip("::ffff:10.0.7.7"), 128).unwrap();
     let mut k = NextHops::default();
-    k.update(table_with(&[lan], &[ip("10.0.7.7")]));
-    assert_eq!(k.report(v6.addr()).resolution, Resolution::Ours);
+    k.update(
+        crate::nexthop::KernelTable::Own,
+        table_with(&[lan], &[ip("10.0.7.7")]),
+    );
+    assert_eq!(k.report(v6.addr().into()).resolution, Resolution::Ours);
 }
 
 /// RFC 4271 §6.3 b): from a neighbor a hop away, its own address or one on a

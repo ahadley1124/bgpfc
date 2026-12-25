@@ -18,7 +18,7 @@ use bgpfc_wire::header::MessageType;
 use bgpfc_wire::notification::NotificationMessage;
 use bgpfc_wire::open::OpenMessage;
 use bgpfc_wire::role::{LocalRole, Role};
-use bgpfc_wire::types::{AddressFamily, Asn, HoldTime};
+use bgpfc_wire::types::{AddressFamily, Afi, Asn, HoldTime};
 use bgpfc_wire::update::{Confederation, PeerKind};
 
 use crate::timers::{Jitter, Timer};
@@ -1022,27 +1022,23 @@ impl Fsm {
         // we may send it one. It says nothing about whether the family is
         // used; the Multiprotocol capability alone decides that (RFC 4760
         // §8), hence the checks against the families.
-        let v4 = AddressFamily::IPV4_UNICAST;
-        let extended_next_hop_receive =
-            if receive_families.contains(&v4) && ipv4_unicast_via_ipv6(ours) {
-                vec![v4]
-            } else {
-                Vec::new()
-            };
+        let via_ipv6 = |caps: &[Capability], f: &AddressFamily| {
+            next_hop_encodings(caps).any(|t| t == NextHopEncoding::via_ipv6(*f))
+        };
+        let extended_next_hop_receive: Vec<AddressFamily> = (receive_families.iter())
+            .filter(|f| f.afi == Afi::Ipv4 && via_ipv6(ours, f))
+            .copied()
+            .collect();
         // RFC 8950 §4: "A BGP speaker MUST only advertise the IPv4 ... NLRI
         // with an IPv6 next hop to a BGP peer if the BGP speaker has first
         // ascertained via the BGP Capability Advertisement that the BGP
         // peer supports the Extended Next Hop Encoding capability". Only
         // where we advertised it too, so that the configuration turns the
         // extension on or off as a whole.
-        let extended_next_hop_send = if families.contains(&v4)
-            && ipv4_unicast_via_ipv6(ours)
-            && ipv4_unicast_via_ipv6(&open.capabilities)
-        {
-            vec![v4]
-        } else {
-            Vec::new()
-        };
+        let extended_next_hop_send = (extended_next_hop_receive.iter())
+            .filter(|f| families.contains(f) && via_ipv6(&open.capabilities, f))
+            .copied()
+            .collect();
         let (add_path_receive, add_path_send) =
             negotiate_add_path(ours, &open.capabilities, &families);
         // RFC 5291 §6: in each direction, where the one side has filters and
@@ -1430,12 +1426,6 @@ fn damped_cease(n: &NotificationMessage) -> bool {
         ]
         .iter()
         .any(|s| *s as u8 == n.subcode)
-}
-
-/// Whether `caps` include the RFC 8950 §4 triple `<1, 1, 2>`: IPv4 unicast
-/// NLRI with an IPv6 next hop, in any Extended Next Hop Encoding instance.
-fn ipv4_unicast_via_ipv6(caps: &[Capability]) -> bool {
-    next_hop_encodings(caps).any(|t| t == NextHopEncoding::IPV4_UNICAST_VIA_IPV6)
 }
 
 /// The families a speaker advertised with the Multiprotocol capability

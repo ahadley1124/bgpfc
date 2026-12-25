@@ -13,8 +13,10 @@ use bgpfc_fib::hops::{Hop, Hops, Weighted};
 use bgpfc_fib::netlink::HEADER_LEN;
 use bgpfc_fib::reconcile::{Merge, Op, Routes, Table, apply, plan};
 use bgpfc_fib::route::{RT_TABLE_MAIN, RTPROT_BGP, RouteMsg};
+use bgpfc_wire::encap::{Encap, Stack};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Afi;
+use bgpfc_wire::vpn::Label;
 use proptest::prelude::*;
 
 /// A gateway for an IPv4 route: IPv4, or IPv6 under RFC 8950 §3, so that a
@@ -34,6 +36,7 @@ fn hop() -> impl Strategy<Value = Hop> {
             gateway,
             oif,
             onlink,
+            encap: Encap::None,
         }
     })
 }
@@ -64,6 +67,19 @@ fn table() -> impl Strategy<Value = Table> {
     )
 }
 
+/// What packets are put into; no labels at all are nothing.
+fn encap() -> impl Strategy<Value = Encap> {
+    let labels = proptest::collection::vec(16u32..=0xf_ffff, 1..=6);
+    prop_oneof![
+        Just(Encap::None),
+        labels.prop_map(|all| {
+            let all: Vec<Label> = all.into_iter().filter_map(Label::new).collect();
+            Encap::Mpls(Stack::new(&all).unwrap())
+        }),
+        any::<u128>().prop_map(|sid| Encap::Srv6(Ipv6Addr::from(sid))),
+    ]
+}
+
 proptest! {
     #[test]
     fn plan_then_apply_reaches_desired(desired in table(), installed in table()) {
@@ -90,10 +106,11 @@ proptest! {
         ],
         oif in proptest::option::of(any::<u32>()),
         onlink in any::<bool>(),
+        encap in encap(),
         table in prop_oneof![Just(RT_TABLE_MAIN), 1u32..=u32::MAX],
     ) {
         let dst = Prefix::new(IpAddr::V4(Ipv4Addr::from(addr)), len).unwrap();
-        let r = RouteMsg::through(dst, &Hop { gateway: gw, oif, onlink }.into(), table, RTPROT_BGP);
+        let r = RouteMsg::through(dst, &Hop { gateway: gw, oif, onlink, encap }.into(), table, RTPROT_BGP);
         let m = r.encode_set(7);
         prop_assert_eq!(RouteMsg::decode(&m[HEADER_LEN..]).unwrap(), Some(r));
     }

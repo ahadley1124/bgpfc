@@ -325,6 +325,7 @@ where
                 oif: Some(h.interface),
                 // An unnumbered link, whose other end no route leads to.
                 onlink: !on_link(h.interface, gateway),
+                encap: bgpfc_wire::encap::Encap::None,
             },
             weight: 1,
         })

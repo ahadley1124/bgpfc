@@ -15,6 +15,7 @@ use bgpfc_wire::types::AddressFamily;
 
 use crate::Held;
 use crate::attr_set::AttrSet;
+use crate::nexthop::Target;
 
 /// A peer's slot in the RIB's peer table. A route names its peer by slot;
 /// a slot is reused only after every route naming it has been removed.
@@ -184,11 +185,11 @@ impl Route {
 
     /// The next hop the route is used with, the key of the next-hop index:
     /// that of its attributes after import policy, the global address for
-    /// IPv6.
+    /// IPv6, with its label or SID.
     ///
     /// Time: O(1).
-    pub(crate) fn next_hop(&self) -> IpAddr {
-        self.attrs.next_hop_addr()
+    pub(crate) fn next_hop(&self) -> Target {
+        self.attrs.target()
     }
 }
 
@@ -419,14 +420,14 @@ impl Destination {
     /// Whether a route here, but the one at `except`, has next hop `addr`.
     ///
     /// Time: O(k), k the routes to the destination.
-    pub(crate) fn has_next_hop(&self, addr: IpAddr, except: Option<usize>) -> bool {
-        let tag = Hint::tag(addr);
+    pub(crate) fn has_next_hop(&self, to: Target, except: Option<usize>) -> bool {
+        let tag = Hint::tag(to.addr);
         slots!(self, s => s
         .iter()
         .enumerate()
         .any(|(i, r)| {
             let r = r.route();
-            Some(i) != except && r.hint.may_use(tag) && r.next_hop() == addr
+            Some(i) != except && r.hint.may_use(tag) && r.next_hop() == to
         }))
     }
 

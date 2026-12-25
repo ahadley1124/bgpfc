@@ -21,6 +21,7 @@ use bgpfc_wire::types::{AddressFamily, Afi, Asn, RouterId};
 use bgpfc_wire::update::PeerKind;
 
 use crate::attr_set::AttrSet;
+use crate::edge::Edge;
 use crate::flows::FlowValidation;
 use crate::limits::{Counted, PrefixLimit};
 use crate::reflection::Reflector;
@@ -149,6 +150,8 @@ pub struct SessionOptions {
     pub flow_validation: FlowValidation,
     /// Who said that long-lived stale routes may be exchanged.
     pub long_lived: LongLived,
+    /// Whether the routes go to and come from the neighbor as those of a VPN.
+    pub edge: Edge,
 }
 
 /// Whether a neighbor is in our segment routing domain, "a set of ASes that

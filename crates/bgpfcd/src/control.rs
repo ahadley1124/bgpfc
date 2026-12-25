@@ -43,6 +43,7 @@ use bgpfc_rib::nexthop::{Hop, KERNELS, Resolution};
 use bgpfc_rib::{AspaState, Counted, Forward, Held, LocalSource, RouteStatus};
 use bgpfc_rpki::{RouteOrigin, RovState, Startup, Vrp, VrpSet};
 use bgpfc_sidecar::SidecarState;
+use bgpfc_wire::encap::Encap;
 use bgpfc_wire::flow;
 use bgpfc_wire::link_state;
 use bgpfc_wire::mp::NextHop;
@@ -2785,9 +2786,13 @@ fn render_next_hops(r: &NextHopsReport) -> Reply {
             .or_else(|| hop.and_then(|h| h.oif).map(|i| i.to_string()));
         let dash = |s: Option<String>| s.unwrap_or_else(|| "-".to_owned());
         let onlink = hop.is_some_and(|h| h.onlink);
+        let mut wanted = gateway_text(n.to.addr, false);
+        if !n.to.encap.is_nothing() {
+            wanted = format!("{wanted} {}", n.to.encap);
+        }
         lines.push(format!(
             "{:<39} {:<10} {:<39} {:<15} {:<43} {:>8}",
-            gateway_text(n.addr, false),
+            wanted,
             match n.resolution {
                 Resolution::Resolved { .. } => "resolved",
                 Resolution::Unresolved => "unresolved",
@@ -2801,7 +2806,7 @@ fn render_next_hops(r: &NextHopsReport) -> Reply {
             n.routes
         ));
         j.begin_object()
-            .field_display("next_hop", gateway_text(n.addr, false))
+            .field_display("next_hop", gateway_text(n.to.addr, false))
             .field_bool("resolved", hop.is_some())
             .field_opt("gateway", hop.map(|h| gateway_text(h.gateway, false)))
             .field_opt_num("oif", hop.and_then(|h| h.oif))
@@ -2811,6 +2816,10 @@ fn render_next_hops(r: &NextHopsReport) -> Reply {
             .field_num("routes", num(n.routes));
         if n.resolution == Resolution::Ours {
             j.field_bool("ours", true);
+        }
+        // Only where packets are put into something, all of it.
+        if let Some(encap) = hop.map(|h| h.encap).filter(|e| !e.is_nothing()) {
+            j.field_display("encap", encap);
         }
         // Only where the gateway is on the interface's link though no
         // route covers it, as `stale` in `show fib`.
@@ -2980,7 +2989,12 @@ fn flow_actions(r: &RouteReport) -> Vec<String> {
 /// for.
 fn labels(r: &RouteReport) -> Vec<String> {
     let Some((family, key)) = &r.name else {
-        return Vec::new();
+        // To an IP prefix, by the label or SID it came with.
+        let encap = r.attrs.target().encap;
+        return (encap != Encap::None)
+            .then(|| encap.to_string())
+            .into_iter()
+            .collect();
     };
     let codec = Codec::of(*family);
     let nlri = Nlri {
@@ -3063,12 +3077,24 @@ fn reflection_text(r: &bgpfc_rib::Reflection) -> String {
     text
 }
 
-/// The `gateway`, `oif` and, if set, `onlink` fields of a hop.
+/// ` label 17/100` or ` sid 2001:db8::1` for packets that are put into something.
+fn encap_text(encap: Encap) -> String {
+    if encap.is_nothing() {
+        String::new()
+    } else {
+        format!(" {encap}")
+    }
+}
+
+/// The `gateway`, `oif` and, if set, `onlink` and `encap` fields of a hop.
 fn hop_json(j: &mut Json, hop: &bgpfc_fib::Hop) {
     j.field_display("gateway", gateway_text(hop.gateway, false))
         .field_opt_num("oif", hop.oif);
     if hop.onlink {
         j.field_bool("onlink", true);
+    }
+    if !hop.encap.is_nothing() {
+        j.field_display("encap", hop.encap);
     }
 }
 
@@ -3403,8 +3429,9 @@ impl<'a> Listing<'a> {
                             String::new()
                         };
                         out.line(&format!(
-                            "{prefix:<44} via {:<40} oif {oif:<10} {state}{weight}",
-                            gateway_text(w.hop.gateway, w.hop.onlink)
+                            "{prefix:<44} via {:<40} oif {oif:<10} {state}{weight}{}",
+                            gateway_text(w.hop.gateway, w.hop.onlink),
+                            encap_text(w.hop.encap)
                         ))
                         .map_err(io)?;
                     }
@@ -3661,6 +3688,7 @@ mod tests {
             gateway: gateway.parse().unwrap(),
             oif,
             onlink: false,
+            encap: bgpfc_wire::encap::Encap::None,
         };
         (prefix.parse().unwrap(), hop.into())
     }
@@ -4480,6 +4508,7 @@ mod tests {
                 gateway: "192.168.77.1".parse().unwrap(),
                 oif: Some(3),
                 onlink: true,
+                encap: bgpfc_wire::encap::Encap::None,
             };
             ("198.51.100.0/24".parse().unwrap(), Hops::One(hop))
         };
@@ -4547,6 +4576,7 @@ mod tests {
                 gateway: IpAddr::from([10, 0, 0, last]),
                 oif: Some(2),
                 onlink: last == 9,
+                encap: bgpfc_wire::encap::Encap::None,
             },
             weight,
         };
@@ -4820,13 +4850,14 @@ mod tests {
         let report = NextHopsReport {
             next_hops: vec![
                 NextHopReport {
-                    addr: "10.255.7.30".parse().unwrap(),
+                    to: "10.255.7.30".parse::<std::net::IpAddr>().unwrap().into(),
                     resolution: Resolution::Resolved {
                         cost: 0,
                         hop: Hop {
                             gateway: "10.99.7.1".parse().unwrap(),
                             oif: Some(3),
                             onlink: false,
+                            encap: bgpfc_wire::encap::Encap::None,
                         },
                         through: Some("10.255.7.30/32".parse().unwrap()),
                     },
@@ -4834,13 +4865,14 @@ mod tests {
                     routes: 1,
                 },
                 NextHopReport {
-                    addr: "10.99.7.1".parse().unwrap(),
+                    to: "10.99.7.1".parse::<std::net::IpAddr>().unwrap().into(),
                     resolution: Resolution::Resolved {
                         cost: 0,
                         hop: Hop {
                             gateway: "10.99.7.1".parse().unwrap(),
                             oif: Some(5),
                             onlink: false,
+                            encap: bgpfc_wire::encap::Encap::None,
                         },
                         through: Some("10.99.7.0/24".parse().unwrap()),
                     },
@@ -4848,7 +4880,7 @@ mod tests {
                     routes: 2,
                 },
                 NextHopReport {
-                    addr: "198.51.100.9".parse().unwrap(),
+                    to: "198.51.100.9".parse::<std::net::IpAddr>().unwrap().into(),
                     resolution: Resolution::Unresolved,
                     interface: None,
                     routes: 3,
@@ -4912,13 +4944,14 @@ mod tests {
         use bgpfc_rib::nexthop::{Hop, NextHopReport};
         let report = NextHopsReport {
             next_hops: vec![NextHopReport {
-                addr: "10.255.0.30".parse().unwrap(),
+                to: "10.255.0.30".parse::<std::net::IpAddr>().unwrap().into(),
                 resolution: Resolution::Resolved {
                     cost: 0,
                     hop: Hop {
                         gateway: "192.168.77.1".parse().unwrap(),
                         oif: Some(3),
                         onlink: true,
+                        encap: bgpfc_wire::encap::Encap::None,
                     },
                     through: Some("10.255.0.30/32".parse().unwrap()),
                 },
@@ -4951,7 +4984,7 @@ mod tests {
         use bgpfc_rib::nexthop::NextHopReport;
         let r = render_next_hops(&NextHopsReport {
             next_hops: vec![NextHopReport {
-                addr: "10.0.7.7".parse().unwrap(),
+                to: "10.0.7.7".parse::<std::net::IpAddr>().unwrap().into(),
                 resolution: Resolution::Ours,
                 interface: None,
                 routes: 2,

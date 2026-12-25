@@ -148,25 +148,29 @@ fn take(m: &Message<'_>, seq: Option<u32>, found: &mut Interfaces) -> Result<boo
     Ok(false)
 }
 
-/// The table of the VRF called `name`, or `None` if there is no such interface or it is not
+/// The index and the table of the VRF called `name`, or `None` if there is no such interface or it is not
 /// a VRF.
 ///
 /// # Errors
 /// The socket's, or a malformed reply.
-pub fn vrf_table(name: &str) -> Result<Option<u32>, FibError> {
+pub fn vrf(name: &str) -> Result<Option<(u32, u32)>, FibError> {
     let socket = NetlinkSocket::open()?;
     socket.send(&kernel::encode_link_dump(1))?;
-    let (mut buf, mut table) = (vec![0; BUF], None);
+    let (mut buf, mut found) = (vec![0; BUF], None);
     loop {
         let n = socket.recv(&mut buf)?;
         for m in netlink::parse(&buf[..n])? {
             match m.header.ty {
-                netlink::NLMSG_DONE => return Ok(table),
+                netlink::NLMSG_DONE => return Ok(found),
                 netlink::NLMSG_ERROR => {
                     return Err(FibError::Kernel(-netlink::parse_error(m.payload)?));
                 }
-                RTM_NEWLINK if kernel::decode_link(m.payload)?.is_some_and(|l| l.name == name) => {
-                    table = kernel::decode_vrf_table(m.payload)?;
+                RTM_NEWLINK => {
+                    if let Some(link) = kernel::decode_link(m.payload)?
+                        && link.name == name
+                    {
+                        found = kernel::decode_vrf_table(m.payload)?.map(|t| (link.index, t));
+                    }
                 }
                 _ => {}
             }

@@ -24,7 +24,7 @@ GTP-U sessions to SRv6 segments.
 | BIRD 3.4 | no | no Prefix-SID attribute (type 40) and no SRv6 in docs or code |
 | FRR 10.9-dev | yes | `bgpd` + `zebra` SRv6 locators; L3VPN and global IPv4/IPv6 over SRv6 with SID allocation and data plane; no MUP |
 | GoBGP 4.11 | partial | Prefix-SID SRv6 TLVs encoded/decoded; MUP SAFI (`ipv4-mup`, `ipv6-mup`) originated from CLI/gRPC; no SID allocation, no data plane |
-| bgpfc | not planned | `docs/bgp-rfcs.md` marks RFC 9252 `no` |
+| bgpfc | partial | IPv4 and IPv6 VPNs (`vrf NAME { sid ...; }`, End.DT46), transposed SIDs taken; no services for the default VRF, no MUP |
 
 ## BIRD
 

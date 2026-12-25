@@ -4,7 +4,7 @@
 //! point at (neighbors, policies, terms, prefix lists); everything else is
 //! plain data so that reload diffing can compare values.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::num::{NonZeroU8, NonZeroU32};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -17,6 +17,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::role::LocalRole;
 use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, RouterId};
 use bgpfc_wire::update::PeerKind;
+use bgpfc_wire::vpn::{self, Label, RouteDistinguisher, RouteTarget};
 
 use crate::community::{CommunityKind, CommunityPattern};
 use crate::error::{ConfigError, Pos};
@@ -509,6 +510,32 @@ impl std::fmt::Display for BmpView {
 pub struct Vrf {
     /// The name of its interface.
     pub name: String,
+    /// Its block: what it has in the VPN that it is part of.
+    pub vpn: Option<VrfVpn>,
+}
+
+/// The block of `vrf`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VrfVpn {
+    /// `rd`: the Route Distinguisher of its routes (RFC 4364 §4.2).
+    pub rd: RouteDistinguisher,
+    /// `import-target`: which routes it takes (RFC 4364 §4.3.1).
+    pub import: Vec<RouteTarget>,
+    /// `export-target`: what its routes have.
+    pub export: Vec<RouteTarget>,
+    /// `label` or `sid`.
+    pub service: VpnService,
+    /// `next-hop`: our address in the VPN; `None` for that of the session.
+    pub next_hop: Option<IpAddr>,
+}
+
+/// What the routers of the VPN put packets for the VRF into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VpnService {
+    /// This label.
+    Label(Label),
+    /// An IPv6 header to this SID (RFC 9252).
+    Sid(Ipv6Addr),
 }
 
 /// The `statistics-interval` of a station that has none, in seconds.
@@ -1532,6 +1559,12 @@ impl Neighbor {
         self.range.unwrap_or(Prefix::host(self.addr))
     }
 
+    /// Whether it is sent routes of a VPN, `ipv4-vpn` or `ipv6-vpn`.
+    #[must_use]
+    pub fn is_in_vpn(&self) -> bool {
+        (self.families.iter()).any(|f| f.safi.to_u8() == vpn::VPN)
+    }
+
     /// What a message calls the block it comes from.
     pub(crate) fn label(&self) -> String {
         label(self.addr, self.range)
@@ -1600,8 +1633,8 @@ pub struct Neighbor {
     pub advertisement_interval: Option<Duration>,
     /// `extended-next-hop`: the families listed in the Extended Next Hop
     /// Encoding capability with an IPv6 next hop (RFC 8950 §4).
-    /// `extended-next-hop yes` gives IPv4 unicast, the one family RFC 8950
-    /// covers that bgpfc speaks; empty by default.
+    /// `extended-next-hop yes` gives those of the neighbor's that RFC 8950
+    /// covers; empty by default.
     pub extended_next_hop: Vec<AddressFamily>,
     /// `restart-limit`: how many automatic restarts in a row after damped
     /// failures before the peer stays Idle until a manual start

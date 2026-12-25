@@ -284,12 +284,22 @@ pub struct NextHopEncoding {
 
 impl NextHopEncoding {
     /// `<1, 1, 2>`: IPv4 unicast NLRI with an IPv6 next hop (RFC 8950
-    /// §6.1), the one triple this implementation advertises.
+    /// §6.1).
     pub const IPV4_UNICAST_VIA_IPV6: NextHopEncoding = NextHopEncoding {
         nlri_afi: Afi::Ipv4,
         nlri_safi: 1,
         next_hop_afi: Afi::Ipv6,
     };
+
+    /// NLRI of `family` with an IPv6 next hop.
+    #[must_use]
+    pub fn via_ipv6(family: AddressFamily) -> NextHopEncoding {
+        NextHopEncoding {
+            nlri_afi: family.afi,
+            nlri_safi: family.safi.to_u8().into(),
+            next_hop_afi: Afi::Ipv6,
+        }
+    }
 
     /// Octets per triple on the wire (RFC 8950 §4).
     const WIRE_LEN: usize = 6;

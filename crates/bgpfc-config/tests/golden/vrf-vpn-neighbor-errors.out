@@ -1,0 +1,12 @@
+vrf-vpn-neighbor-errors.conf:3:1: with a `sid`, the `next-hop` is an IPv6 address
+  vrf red {
+  ^
+vrf-vpn-neighbor-errors.conf:10:1: neighbor 127.0.0.1 has families of a VPN and others, which are of the VRF: they need a neighbor each
+  neighbor 127.0.0.1 {
+  ^
+vrf-vpn-neighbor-errors.conf:10:1: neighbor 127.0.0.1 is in the VPN, where bgpfcd connects and does not listen
+  neighbor 127.0.0.1 {
+  ^
+vrf-vpn-neighbor-errors.conf:10:1: neighbor 127.0.0.1 is in the VPN, where `bfd` is not done
+  neighbor 127.0.0.1 {
+  ^

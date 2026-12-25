@@ -528,6 +528,7 @@ mod tests {
             gateway: gateway.parse().unwrap(),
             oif: None,
             onlink: false,
+            encap: bgpfc_wire::encap::Encap::None,
         }
     }
 

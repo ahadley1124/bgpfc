@@ -385,6 +385,7 @@ mod tests {
             gateway: IpAddr::from([10, 1, 0, 2]),
             oif: Some(2),
             onlink: false,
+            encap: bgpfc_wire::encap::Encap::None,
         };
         let mut part = RouteMsg::through(
             "192.0.2.0/24".parse().unwrap(),
@@ -461,6 +462,7 @@ mod tests {
             gateway: Some(IpAddr::from([10, 1, 0, 2])),
             oif: 2,
             flags: 0,
+            labels: bgpfc_wire::encap::Stack::default(),
         }];
         Route {
             dst: dst.parse().unwrap(),
@@ -694,6 +696,7 @@ mod root_tests {
                     gateway: Some(IpAddr::from([10, 1, 0, 2])),
                     oif,
                     onlink: false,
+                    labels: bgpfc_wire::encap::Stack::default()
                 }
             );
             // Ours only by destination and metric.
@@ -788,6 +791,7 @@ mod root_tests {
                             gateway: IpAddr::from([192, 0, 2, 1]),
                             oif: None,
                             onlink: false,
+                            encap: bgpfc_wire::encap::Encap::None,
                         }
                         .into(),
                     ),
@@ -873,6 +877,7 @@ mod root_tests {
                     gateway: IpAddr::from([10, 1, 0, last]),
                     oif: None,
                     onlink: false,
+                    encap: bgpfc_wire::encap::Encap::None,
                 })
             };
             let set = |fib: &mut Fib, h, previous| {
@@ -933,6 +938,7 @@ mod root_tests {
                     gateway: Some(IpAddr::from([10, 1, 0, gateway])),
                     oif: index_of("sh0"),
                     onlink: false,
+                    labels: bgpfc_wire::encap::Stack::default(),
                 })
             };
             let follow = |copy: &mut Mirror, monitor: &mut Monitor, marker: &str| {
@@ -998,6 +1004,7 @@ mod root_tests {
                 gateway: IpAddr::from([10, 1, 0, 2]),
                 oif: Some(index_of("bh1")),
                 onlink: false,
+                encap: bgpfc_wire::encap::Encap::None,
             });
             for (hop, shown) in [
                 (Some(&discard), "blackhole 203.0.113.0/24"),
@@ -1046,6 +1053,7 @@ mod root_tests {
                                 gateway: IpAddr::from([10, i, 0, 2]),
                                 oif: Some(index_of(&format!("mp{i}"))),
                                 onlink: false,
+                                encap: bgpfc_wire::encap::Encap::None,
                             },
                             weight,
                         })
@@ -1133,6 +1141,7 @@ mod root_tests {
                                 gateway: format!("2001:db8:{i}::2").parse().unwrap(),
                                 oif: Some(index_of(&format!("mp{i}"))),
                                 onlink: false,
+                                encap: bgpfc_wire::encap::Encap::None,
                             },
                             weight,
                         })
@@ -1189,6 +1198,7 @@ mod root_tests {
                 gateway: IpAddr::from([10, 1, 0, 2]),
                 oif: Some(index_of("vf0")),
                 onlink: false,
+                encap: bgpfc_wire::encap::Encap::None,
             });
             let dst: Prefix = "203.0.113.0/24".parse().unwrap();
             let set = fib.set(Change {

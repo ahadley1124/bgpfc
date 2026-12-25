@@ -5,6 +5,8 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
+use bgpfc_wire::encap::Encap;
+
 /// What a route goes through: the immediate next hop, and the interface
 /// it is reached on when known. A BGP next hop on a connected network is
 /// its own gateway; one further away goes through the gateway of the
@@ -25,6 +27,8 @@ pub struct Hop {
     /// next hop says, such as an IGP's route over an unnumbered link: the
     /// kernel refuses such a gateway without it.
     pub onlink: bool,
+    /// What packets are put into (`RTA_ENCAP`).
+    pub encap: Encap,
 }
 
 impl Hop {
@@ -35,6 +39,7 @@ impl Hop {
         gateway: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         oif: None,
         onlink: false,
+        encap: Encap::None,
     };
 
     /// Whether it is [`Hop::DISCARD`].
@@ -56,6 +61,9 @@ impl fmt::Display for Hop {
         }
         if self.onlink {
             f.write_str(" onlink")?;
+        }
+        if !self.encap.is_nothing() {
+            write!(f, " {}", self.encap)?;
         }
         Ok(())
     }
@@ -141,6 +149,7 @@ impl Hops {
             a.weight == b.weight
                 && a.hop.gateway == b.hop.gateway
                 && a.hop.onlink == b.hop.onlink
+                && a.hop.encap == b.hop.encap
                 && a.hop.oif.is_none_or(|oif| Some(oif) == b.hop.oif)
         };
         self.count() == kernel.count() && self.iter().zip(kernel.iter()).all(|(a, b)| same(a, b))
@@ -188,6 +197,7 @@ mod tests {
                 gateway: gateway.parse().unwrap(),
                 oif,
                 onlink: false,
+                encap: Encap::None,
             },
             weight,
         }

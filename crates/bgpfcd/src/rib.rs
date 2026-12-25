@@ -54,7 +54,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bgpfc_fsm::Session;
 use bgpfc_log::Level;
-use bgpfc_rib::nexthop::{KernelChange, KernelUpdate, NextHopsChanged, Resolution};
+use bgpfc_rib::nexthop::{KernelChange, KernelTable, KernelUpdate, NextHopsChanged, Resolution};
 use bgpfc_rib::{
     AspaRejudged, EnhancedRefresh, FibChange, Output, PathLimit, PeerInfo, RefreshIgnored,
     Reimport, Rejudged, Revalidation, Rib, RouteStatus, Sink, StartupChange, Transition,
@@ -327,7 +327,7 @@ fn handle(
         // The changes of earlier messages went to the FIB first: the loop
         // hands them on after each.
         RibMsg::FibMode(mode, reply) => fib_mode(rib, fib, mode, reply),
-        RibMsg::Kernel(update) => kernel(rib, update, now, out),
+        RibMsg::Kernel(table, update) => kernel(rib, table, update, now, out),
         // After the changes of the table it follows, which went first.
         RibMsg::VerifyFib => verify_fib(fib),
     }
@@ -527,11 +527,17 @@ fn verify_fib(fib: &SyncSender<FibMsg>) {
 /// RFC 4271 §9.1.2: the kernel's table, or a change of it, from the
 /// kernel thread. The next hops it may move are resolved again; one line
 /// counts what that did (`Output::NextHops`).
-fn kernel(rib: &mut Rib, update: KernelUpdate, now: Instant, out: &mut impl Sink) {
+fn kernel(
+    rib: &mut Rib,
+    table: KernelTable,
+    update: KernelUpdate,
+    now: Instant,
+    out: &mut impl Sink,
+) {
     if bgpfc_log::enabled(Level::Debug) {
         log_line(Level::Debug, KERNEL_UPDATE, &kernel_update(&update));
     }
-    rib.kernel(update, now, out);
+    rib.kernel_table(table, update, now, out);
 }
 
 /// The message of the line, at debug, for each input from the kernel
@@ -1396,7 +1402,7 @@ fn next_hop_lines(r: &NextHopsChanged, debug: bool) -> Vec<Line> {
         return lines;
     }
     for n in &r.next_hops {
-        let mut fields = vec![("next_hop", n.addr.to_string())];
+        let mut fields = vec![("next_hop", n.to.to_string())];
         match n.resolution {
             Resolution::Ours => fields.push(("state", "ours".to_owned())),
             // Never moves.
@@ -3545,19 +3551,20 @@ mod tests {
     fn next_hop_changes_are_one_line() {
         use bgpfc_rib::nexthop::{Hop, NextHopReport};
         let unresolved = |i: u8| NextHopReport {
-            addr: IpAddr::from([198, 51, 100, i]),
+            to: IpAddr::from([198, 51, 100, i]).into(),
             resolution: Resolution::Unresolved,
             interface: None,
             routes: 3,
         };
         let moved = NextHopReport {
-            addr: ip("10.255.7.30"),
+            to: ip("10.255.7.30").into(),
             resolution: Resolution::Resolved {
                 cost: 0,
                 hop: Hop {
                     gateway: ip("10.99.7.1"),
                     oif: Some(4),
                     onlink: false,
+                    encap: bgpfc_wire::encap::Encap::None,
                 },
                 through: Some("10.255.7.30/32".parse().unwrap()),
             },
@@ -3646,16 +3653,23 @@ mod tests {
                 gateway: None,
                 oif: 2,
                 onlink: false,
+                labels: bgpfc_wire::encap::Stack::default(),
             },
         }
     }
 
     /// A next hop on that network, as it resolves: itself on interface 2.
+    /// What the kernel thread sends of the table of the RIB's routes.
+    fn own(update: KernelUpdate) -> RibMsg {
+        RibMsg::Kernel(KernelTable::Own, update)
+    }
+
     fn connected_hop(next_hop: &str) -> bgpfc_rib::nexthop::Hop {
         bgpfc_rib::nexthop::Hop {
             gateway: ip(next_hop),
             oif: Some(2),
             onlink: false,
+            encap: bgpfc_wire::encap::Encap::None,
         }
     }
 
@@ -3680,7 +3694,7 @@ mod tests {
             kernel_update(&table),
             [("table", "1".to_owned()), ("links", "1".to_owned())]
         );
-        let out = handle(&mut rib, &mut settings, RibMsg::Kernel(table), now);
+        let out = handle(&mut rib, &mut settings, own(table), now);
         assert!(out.is_empty(), "{out:?}");
         handle(
             &mut rib,
@@ -3713,7 +3727,7 @@ mod tests {
                 ("links_gone", "0".to_owned()),
             ]
         );
-        let out = handle(&mut rib, &mut settings, RibMsg::Kernel(gone), now);
+        let out = handle(&mut rib, &mut settings, own(gone), now);
         assert!(
             matches!(&out[0], Output::NextHops(r) if r.unresolved == 1 && r.held == 1),
             "{out:?}"
@@ -3727,7 +3741,7 @@ mod tests {
         );
         assert_eq!(rib.peer_stats(ip("192.0.2.1")).unwrap().held, [(V4, 1)]);
         let back = KernelUpdate::Changes(vec![KernelChange::Route(connected)]);
-        let out = handle(&mut rib, &mut settings, RibMsg::Kernel(back), now);
+        let out = handle(&mut rib, &mut settings, own(back), now);
         assert!(
             matches!(&out[0], Output::NextHops(r) if r.resolved == 1 && r.released == 1),
             "{out:?}"
@@ -3749,7 +3763,7 @@ mod tests {
         assert_eq!(
             report.next_hops,
             [bgpfc_rib::nexthop::NextHopReport {
-                addr: ip("192.0.2.1"),
+                to: ip("192.0.2.1").into(),
                 resolution: Resolution::Resolved {
                     cost: 0,
                     hop: connected_hop("192.0.2.1"),
@@ -3781,11 +3795,12 @@ mod tests {
                     gateway: None,
                     oif: 7,
                     onlink: false,
+                    labels: bgpfc_wire::encap::Stack::default(),
                 },
             }],
             links: vec![(7, "v7".to_owned())],
         };
-        handle(&mut rib, &mut settings, RibMsg::Kernel(table), now);
+        handle(&mut rib, &mut settings, own(table), now);
         handle(
             &mut rib,
             &mut settings,
@@ -3804,6 +3819,7 @@ mod tests {
                 gateway: ip("192.0.2.1"),
                 oif: Some(7),
                 onlink: false,
+                encap: bgpfc_wire::encap::Encap::None,
             }),
         )];
         let (fib, fib_rx) = sync_channel(8);
@@ -3844,6 +3860,7 @@ mod tests {
                     gateway: ip("192.0.2.1"),
                     oif: None,
                     onlink: false,
+                    encap: bgpfc_wire::encap::Encap::None,
                 })),
                 previous: None,
             })
