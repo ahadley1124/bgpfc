@@ -1,8 +1,8 @@
-//! The hash functions that routing protocols authenticate their packets with,
+//! The hash functions that routing protocols authenticate their packets with, and signatures,
 //! written here as shipped crates use std only (AGENTS.md §1.1).
 //!
 //! Implements: RFC 1321 (MD5), RFC 3174 (SHA-1), RFC 6234 (SHA-2), RFC 2104
-//! (HMAC).
+//! (HMAC); and signatures for `BGPsec` ([`p256`]).
 //!
 //! MD5 and SHA-1 are broken as hashes of documents. Protocols that have nothing
 //! else use them still, in ways that the attacks on them do not reach (RFC 6151
@@ -10,6 +10,8 @@
 #![forbid(unsafe_code)]
 
 mod md5;
+mod modular;
+pub mod p256;
 mod sha1;
 mod sha2;
 
