@@ -602,7 +602,7 @@ proptest! {
         let ids: Vec<PathId> = if ids { (0u32..).map(PathId).take(objects.len()).collect() } else { Vec::new() };
         let mut wire = Vec::new();
         codec.encode(&objects, &ids, &mut wire);
-        let (again, read) = codec.decode(&wire, !ids.is_empty()).unwrap();
+        let (again, read) = codec.decode(&wire, !ids.is_empty(), false).unwrap();
         prop_assert_eq!(again.discarded, 0);
         prop_assert_eq!(again.all, objects);
         prop_assert_eq!(read, ids);

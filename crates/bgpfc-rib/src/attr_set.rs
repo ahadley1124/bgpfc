@@ -56,6 +56,7 @@ struct Rare {
     otc: Option<Asn>,
     reflection: Option<Box<Reflection>>,
     aigp: Option<Box<Aigp>>,
+    nlri_rest: Box<[u8]>,
 }
 
 /// What takes a few bits: ORIGIN, which attributes there are, and the marks.
@@ -75,6 +76,7 @@ impl Flags {
     const DISCARD: u16 = 1 << 9;
     const KERNEL: u16 = 1 << 10;
     const NOWHERE: u16 = 1 << 11;
+    const PREFERRED: u16 = 1 << 13;
     /// There is no next hop at all.
     const NO_NEXT_HOP: u16 = 1 << 12;
 
@@ -95,6 +97,7 @@ impl Flags {
             (a.marks.forward == Forward::Kernel, Flags::KERNEL),
             (a.marks.forward == Forward::Nowhere, Flags::NOWHERE),
             (a.next_hop == NextHop::None, Flags::NO_NEXT_HOP),
+            (a.marks.preferred, Flags::PREFERRED),
         ];
         let origin = u16::from(a.origin as u8);
         Flags(
@@ -163,6 +166,7 @@ impl From<PathAttrs> for AttrSet {
             otc: a.otc,
             reflection: a.reflection,
             aigp: a.aigp,
+            nlri_rest: a.nlri_rest,
         };
         AttrSet {
             words: words.into_boxed_slice(),
@@ -200,6 +204,7 @@ impl AttrSet {
             otc: self.otc(),
             reflection: self.reflection().map(|r| Box::new(r.clone())),
             aigp: self.aigp().map(|a| Box::new(a.clone())),
+            nlri_rest: self.nlri_rest().into(),
         }
     }
 
@@ -243,7 +248,13 @@ impl AttrSet {
             med: self.flags.has(Flags::OUR_MED),
             next_hop: self.flags.has(Flags::OUR_NEXT_HOP),
             forward: self.forward(),
+            preferred: self.is_preferred(),
         }
+    }
+
+    /// Whether the route goes before any that is not ([`Marks::preferred`]).
+    pub(crate) fn is_preferred(&self) -> bool {
+        self.flags.has(Flags::PREFERRED)
     }
 
     fn forward(&self) -> Forward {
@@ -393,6 +404,12 @@ impl AttrSet {
         self.rare.as_ref()?.aigp.as_deref()
     }
 
+    /// What the NLRI says besides the destination, such as a label.
+    #[must_use]
+    pub fn nlri_rest(&self) -> &[u8] {
+        self.rare.as_ref().map_or(&[], |r| &r.nlri_rest)
+    }
+
     /// Octets on the heap beyond the set itself, for memory accounting.
     #[must_use]
     pub fn heap_size(&self) -> usize {
@@ -459,6 +476,8 @@ impl Rare {
             w.len(a.as_bytes().len());
             w.put(a.as_bytes());
         }
+        w.len(self.nlri_rest.len());
+        w.put(&self.nlri_rest);
         for u in &self.unknown {
             w.put(&[u.flags, u.code]);
             w.len(u.value.len());

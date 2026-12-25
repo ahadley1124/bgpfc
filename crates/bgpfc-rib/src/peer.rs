@@ -143,10 +143,25 @@ pub struct SessionOptions {
     /// RFC 7311 §3.3, `AIGP_SESSION`: the Accumulated IGP Metric is taken
     /// from the neighbor and sent to it.
     pub aigp: bool,
+    /// Whether it is in our segment routing domain.
+    pub sr_domain: SrDomain,
     /// Whether its flow specifications are checked (RFC 8955 §6).
     pub flow_validation: FlowValidation,
     /// Who said that long-lived stale routes may be exchanged.
     pub long_lived: LongLived,
+}
+
+/// Whether a neighbor is in our segment routing domain, "a set of ASes that
+/// belong to a single administrative entity" (RFC 9012 §11), and so may tell us
+/// how to tunnel traffic, and be told.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SrDomain {
+    /// It is not: neither the Tunnel Encapsulation nor the Prefix-SID attribute
+    /// is taken from it or sent to it, nor any SR Policy.
+    #[default]
+    Outside,
+    /// It is.
+    Inside,
 }
 
 /// Whether we are a route server for the neighbor (RFC 7947).

@@ -120,6 +120,12 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
   only if the traffic is their sender's (RFC 9117); tested with GoBGP, BIRD and
   FRR. With `flowspec { install yes; }` the kernel enforces them, through
   nftables.
+- Labeled unicast and 6PE (RFC 8277, RFC 4798), MPLS VPNs (RFC 4364, RFC 4659),
+  EVPN types 1 to 5 (RFC 7432, RFC 9136) and SR Policy (RFC 9830), for a route
+  reflector: passed on with next hop and label as they came. With Route Target
+  constraints (RFC 4684) a neighbor gets the routes of its own VPNs only. Tunnel
+  Encapsulation and Prefix-SID attributes stay inside the network unless
+  `segment-routing yes` is set for a neighbor. Tested with GoBGP.
 - BGP Link-State (RFC 9552), with `families link-state`: the topology of an IGP
   passed on as it came, reflected, sent to monitoring stations, and shown in
   full over HTTP; tested with GoBGP.

@@ -189,14 +189,6 @@ impl Flows {
         }
     }
 
-    /// What import and export policy are asked about for a route to `object`:
-    /// the destination prefix of a rule, so that `match prefix` says whose
-    /// traffic a neighbor may have filtered, and anything else as it is.
-    pub(crate) fn subject(&self, object: Prefix) -> Prefix {
-        let rule = self.rules.get(&object).filter(|_| object.is_object());
-        rule.and_then(|(prefix, _)| *prefix).unwrap_or(object)
-    }
-
     /// Whether the route to `object` that `from` sent with `attrs` is feasible;
     /// always for what is no rule.
     ///

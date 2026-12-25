@@ -24,7 +24,7 @@ lists of MPLS labels or SRv6 SIDs. Service routes that carry the same colour
 | BIRD 3.4 | no | no SAFI 73, no Tunnel Encapsulation attribute |
 | FRR 10.9-dev | no | no SAFI 73 in `bgpd`; SR-TE policies come from `pathd` (local config or PCEP), and BGP routes are steered by colour |
 | GoBGP 4.11 | partial | `ipv4-srpolicy` / `ipv6-srpolicy` negotiated, encoded and decoded; originated through the Go library / gRPC only; not installed |
-| bgpfc | not planned | `docs/bgp-rfcs.md` marks RFC 9830 `no`; Segment Routing is outside bgpfc |
+| bgpfc | partial | IPv4 and IPv6; checked and passed on within the domain; not installed |
 
 ## BIRD
 
@@ -95,8 +95,9 @@ or act on received policies. Sources: `gobgp docs/sources/lib-srpolicy.md`,
 
 ## bgpfc
 
-`not planned`. `docs/bgp-rfcs.md` marks RFC 9830 (and RFC 9012) `no`.
-bgpfc has no MPLS or SRv6 data plane and negotiates no SAFI 73.
+Partial. `families ipv4-sr-policy ipv6-sr-policy`: policies are checked (RFC 9830 §4.2.1,
+`crates/bgpfc-wire/src/tunnel.rs`) and handed on within the segment routing
+domain (`segment-routing`). None is installed.
 
 ## Differences that matter
 

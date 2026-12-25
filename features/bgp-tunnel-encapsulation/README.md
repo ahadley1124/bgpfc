@@ -25,7 +25,7 @@ and the Color extended community steers routes into SR policies.
 | BIRD 3.4 | no | attribute 23 not in `proto/bgp/bgp.h`; passed on as an unknown optional transitive attribute |
 | FRR 10.9-dev | partial | `bgpd` parses and keeps attribute 23 and its sub-TLVs; Encapsulation ext-community used by EVPN; ENCAP SAFI only inside VNC/RFAPI; no user knob to originate the attribute |
 | GoBGP 4.11 | partial | attribute and sub-TLVs encoded/decoded (incl. Color, SR Policy); `ipv4-encap`/`ipv6-encap` SAFI 7 negotiable; originated through gRPC; encap ext-community from the CLI |
-| bgpfc | not planned | `docs/bgp-rfcs.md` marks RFC 9012 `no` |
+| bgpfc | partial | checked, passed on, and filtered on external sessions by default |
 
 ## BIRD
 
@@ -94,10 +94,9 @@ gobgp global rib -a evpn add multicast 10.0.0.1 etag 0 rd 10.0.0.1:100 rt 65000:
 
 ## bgpfc
 
-`not planned`. `docs/bgp-rfcs.md` marks RFC 9012 `no`. Attribute 23 is not
-decoded: on IPv4/IPv6 unicast routes it is kept as an unrecognised optional
-transitive attribute and passed on with the Partial bit set (COMPLIANCE.md
-"RFC 4271", §5 row). bgpfc negotiates no SAFI 7.
+Partial. The attribute is checked (RFC 9012 §13, `crates/bgpfc-wire/src/tunnel.rs`),
+handed on within the network, and taken from and sent to an external neighbor
+only with `segment-routing yes` (§11). bgpfc builds no tunnels from it.
 
 ## Differences that matter
 

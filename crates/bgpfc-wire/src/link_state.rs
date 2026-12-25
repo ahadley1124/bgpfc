@@ -384,7 +384,7 @@ mod tests {
     }
 
     fn shown(bytes: &[u8]) -> Vec<String> {
-        let (objects, _) = Codec::LinkState.decode(bytes, false).unwrap();
+        let (objects, _) = Codec::LinkState.decode(bytes, false, false).unwrap();
         (objects.all.iter())
             .map(|n| Codec::LinkState.show(&n.key).to_string())
             .collect()
@@ -422,7 +422,7 @@ mod tests {
                 "type-9 0102",
             ]
         );
-        let (objects, _) = Codec::LinkState.decode(&bytes, false).unwrap();
+        let (objects, _) = Codec::LinkState.decode(&bytes, false, false).unwrap();
         assert_eq!(objects.discarded, 0);
         let mut again = Vec::new();
         Codec::LinkState.encode(&objects.all, &[], &mut again);
@@ -451,7 +451,7 @@ mod tests {
             nlri(3, &[tlv(263, &[0, 2, 0, 3]), tlv(263, &[0, 1])]),
         ] {
             let bytes = [bad, good.clone()].concat();
-            let (objects, _) = Codec::LinkState.decode(&bytes, false).unwrap();
+            let (objects, _) = Codec::LinkState.decode(&bytes, false, false).unwrap();
             assert_eq!((objects.all.len(), objects.discarded), (1, 1));
             assert_eq!(*objects.all[0].key, *good);
         }
@@ -464,7 +464,10 @@ mod tests {
             &nlri(1, &[vec![1, 0, 0]]),
             &nlri(1, &[tlv(256, &[2, 0, 0, 9])]),
         ] {
-            assert!(Codec::LinkState.decode(cut, false).is_err(), "{cut:?}");
+            assert!(
+                Codec::LinkState.decode(cut, false, false).is_err(),
+                "{cut:?}"
+            );
         }
     }
 

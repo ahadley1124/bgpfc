@@ -912,6 +912,7 @@ mod tests {
     fn route(peer: u32) -> Route {
         Route {
             attrs: Arc::new(AttrSet::from(PathAttrs {
+                nlri_rest: Box::default(),
                 aigp: None,
                 marks: crate::Marks::default(),
                 origin: Origin::Igp,

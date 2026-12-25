@@ -27,7 +27,7 @@ with labeled unicast.
 | BIRD 3.4 | yes | `vpn4`/`vpn6` channels, `protocol l3vpn` maps VRF tables to VPN tables; MPLS marked experimental |
 | FRR 10.9-dev | yes | `bgpd` `ipv4 vpn`/`ipv6 vpn`, per-VRF `rd vpn export`, `rt vpn`, `label vpn export`; also SRv6 backend |
 | GoBGP 4.11 | partial | `l3vpn-ipv4-unicast`; `[[vrfs]]` with RD/RTs; VPN routes into kernel VRFs only through zebra |
-| bgpfc | out of scope | AGENTS.md §9 ("VPN families"); `docs/bgp-rfcs.md` marks 4364/4659 `later`, 4798 `no` |
+| bgpfc | partial | route reflector for IPv4 and IPv6 VPN routes, RFC 4684 route target constraints; no VRFs |
 
 ## BIRD
 
@@ -149,11 +149,9 @@ gobgp global rib -a vpnv4 add 198.51.100.0/24 label 100 rd 65000:100 rt 65000:10
 
 ## bgpfc
 
-`out of scope`: AGENTS.md §9 lists "VPN families" among the things
-not to build until the maintainer says otherwise; `docs/bgp-rfcs.md` puts RFC
-4364, 4659 and 4684 under `later` and RFC 4798 under `no`. COMPLIANCE.md row
-"8950 §3" (VPN-IPv4 with a VPN-IPv6 next hop) is `n/a` for the same reason:
-a VPN `MP_REACH_NLRI` disables that family for the session (RFC 4760 §7).
+Partial. `families ipv4-vpn ipv6-vpn` makes bgpfc a route reflector for VPN routes, and
+`route-target` sends each neighbor those of its own VPNs only (RFC 4684,
+`crates/bgpfc-rib/src/members.rs`). There are no VRFs.
 
 ## Differences that matter
 

@@ -23,8 +23,9 @@ use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::link_state;
 use bgpfc_wire::mp::{MpReach, NextHop};
 use bgpfc_wire::nhc::Nhc;
-use bgpfc_wire::nlri::Objects;
+use bgpfc_wire::nlri::{Codec, Objects};
 use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::tunnel;
 use bgpfc_wire::types::{AddressFamily, Afi, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PathIds, UpdateMessage};
 
@@ -57,6 +58,12 @@ pub struct Marks {
     /// holds for a reflected route too, where RFC 4456 §10 has the next hop
     /// left alone otherwise.
     pub next_hop: bool,
+    /// The route goes before any other that is not: a Route Target membership
+    /// from a client of ours, for RFC 4684 §3.2, "if the best path ... is a route
+    /// received from a non-client peer, and if there is an alternative path to
+    /// the same destination from a client, the attributes of the client path are
+    /// advertised".
+    pub preferred: bool,
     /// Where the traffic to the route goes.
     pub forward: Forward,
 }
@@ -123,6 +130,10 @@ pub struct PathAttrs {
     /// The Accumulated IGP Metric (RFC 7311), from the sessions that it is
     /// enabled on.
     pub aigp: Option<Box<Aigp>>,
+    /// What the NLRI of the route says besides its destination, as
+    /// [`Nlri::rest`](bgpfc_wire::nlri::Nlri::rest) has it: its label, and of a
+    /// route of EVPN more.
+    pub nlri_rest: Box<[u8]>,
 }
 
 /// Sort `list` and drop repeats; the common case, already so, allocates
@@ -146,28 +157,61 @@ fn sort_unique<T: Ord + Copy>(list: &mut Box<[T]>) {
 /// already turned into treat-as-withdraw. Each part comes with the Path
 /// Identifiers of its prefixes (RFC 7911 §3), as many as the prefixes or
 /// none when its family has no ADD-PATH.
-pub fn announced(
-    update: &DecodedUpdate,
-) -> impl Iterator<Item = (AddressFamily, NextHop, &[Prefix], &[PathId])> {
+pub fn announced(update: &DecodedUpdate) -> impl Iterator<Item = Announced<'_>> {
     let m = &update.message;
     let live = update.treated_as_withdraw.is_none();
     let nlri = m
         .next_hop()
         .filter(|_| live && !m.nlri.is_empty())
-        .map(|n| {
-            (
-                AddressFamily::IPV4_UNICAST,
-                NextHop::Ipv4(n),
-                &m.nlri[..],
-                m.nlri_ids(),
-            )
+        .map(|n| Announced {
+            family: AddressFamily::IPV4_UNICAST,
+            next_hop: NextHop::Ipv4(n),
+            prefixes: &m.nlri,
+            ids: m.nlri_ids(),
+            rest: &[],
         });
-    let mp = m
-        .mp_reach
-        .as_ref()
+    let mp = (m.mp_reach.as_ref())
         .filter(|r| live && !r.nlri.is_empty())
-        .map(|r| (r.family, r.next_hop, &r.nlri[..], m.mp_reach_ids()));
+        .into_iter()
+        .flat_map(move |r| {
+            let mut from = 0;
+            std::iter::from_fn(move || {
+                let nlri = r.nlri.get(from..).filter(|left| !left.is_empty())?;
+                // As many as say the same besides the destination. IP prefixes
+                // have no more to say.
+                let of = r.objects.all.get(from..).unwrap_or_default();
+                let rest = of.first().map_or(&[][..], |n| &n.rest);
+                let n = match of {
+                    [] => nlri.len(),
+                    of => of.iter().take_while(|n| *n.rest == *rest).count(),
+                };
+                let ids = m.mp_reach_ids().get(from..from + n).unwrap_or_default();
+                from += n;
+                Some(Announced {
+                    family: r.family,
+                    next_hop: r.next_hop,
+                    prefixes: &nlri[..n],
+                    ids,
+                    rest,
+                })
+            })
+        });
     nlri.into_iter().chain(mp)
+}
+
+/// Routes of one UPDATE that have the same attributes.
+#[derive(Clone, Copy, Debug)]
+pub struct Announced<'a> {
+    /// Their family.
+    pub family: AddressFamily,
+    /// Their next hop.
+    pub next_hop: NextHop,
+    /// Their destinations.
+    pub prefixes: &'a [Prefix],
+    /// The Path Identifier of each, or none (RFC 7911 §3).
+    pub ids: &'a [PathId],
+    /// What their NLRI say besides the destination, such as a label.
+    pub rest: &'a [u8],
 }
 
 /// `m`, which announces routes and withdraws none, with the Path Identifiers
@@ -209,6 +253,7 @@ impl PathAttrs {
             unknown: Box::default(),
             otc: None,
             aigp: None,
+            nlri_rest: Box::default(),
             reflection: None,
         };
         let mut unknown = Vec::new();
@@ -284,6 +329,58 @@ impl PathAttrs {
         if self.unknown.iter().any(foreign) {
             self.remove_unknown(code::NEXT_HOP_CHARACTERISTICS);
         }
+    }
+
+    /// The value of the attribute `code` that nothing here reads.
+    pub(crate) fn unknown_value(&self, code: u8) -> Option<&[u8]> {
+        let found = self.unknown.iter().find(|u| u.code == code);
+        found.map(|u| &u.value[..])
+    }
+
+    /// Leave out what says how to tunnel traffic: RFC 9012 §11 wants it, and the
+    /// Encapsulation Extended Community, filtered "by default for EBGP
+    /// sessions", both ways, and RFC 8669 §5 the Prefix-SID attribute kept "at
+    /// the administrative boundary of the SR domain".
+    pub(crate) fn leave_sr_domain(&mut self) {
+        self.remove_unknown(tunnel::TUNNEL_ENCAPSULATION);
+        self.remove_unknown(tunnel::PREFIX_SID);
+        if self
+            .ext_communities
+            .iter()
+            .any(|c| tunnel::is_encapsulation(*c))
+        {
+            let mut kept = std::mem::take(&mut self.ext_communities).into_vec();
+            kept.retain(|c| !tunnel::is_encapsulation(*c));
+            self.ext_communities = kept.into();
+        }
+    }
+
+    /// See to the tunnels of a route of `family` that came from within the
+    /// domain; `false` if it is to be treated as withdrawn.
+    pub(crate) fn check_tunnels(&mut self, family: AddressFamily) -> bool {
+        // RFC 8669 §6: ignored, "and not advertise it to other BGP peers".
+        if (self.unknown_value(tunnel::PREFIX_SID)).is_some_and(|v| !tunnel::is_prefix_sid(v)) {
+            self.remove_unknown(tunnel::PREFIX_SID);
+        }
+        let encapsulation = self.unknown_value(tunnel::TUNNEL_ENCAPSULATION);
+        if let Some(Codec::SrPolicy { .. }) = Codec::of(family) {
+            return tunnel::is_sr_policy(encapsulation, &self.communities, &self.ext_communities);
+        }
+        // RFC 9012 §6 lists the families that it is for.
+        let listed = family.is_unicast()
+            || matches!(Codec::of(family), Some(Codec::Labeled { .. } | Codec::Evpn));
+        let Some(value) = encapsulation.filter(|_| listed) else {
+            return true;
+        };
+        let Some(usable) = tunnel::usable(value) else {
+            return false;
+        };
+        for u in &mut self.unknown {
+            if u.code == tunnel::TUNNEL_ENCAPSULATION {
+                usable.clone_into(&mut u.value);
+            }
+        }
+        true
     }
 
     /// Leave out the attribute `code`; whether there was one.

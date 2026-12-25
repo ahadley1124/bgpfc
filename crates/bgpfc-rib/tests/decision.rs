@@ -136,6 +136,7 @@ fn build(i: usize, d: &Drawn) -> Built {
         .map(|a| Asn(*a))
         .collect();
     let attrs = PathAttrs {
+        nlri_rest: Box::default(),
         aigp: None,
         marks: bgpfc_rib::Marks::default(),
         origin: d.origin,

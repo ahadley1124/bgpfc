@@ -3064,6 +3064,7 @@ mod tests {
         let enh = Capability::ExtendedNextHop(vec![NextHopEncoding::IPV4_UNICAST_VIA_IPV6]);
         let mp = Capability::Multiprotocol(v4);
         let attrs = bgpfc_rib::PathAttrs {
+            nlri_rest: Box::default(),
             aigp: None,
             marks: bgpfc_rib::Marks::default(),
             origin: Origin::Igp,

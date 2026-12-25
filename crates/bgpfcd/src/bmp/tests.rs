@@ -110,7 +110,8 @@ impl Mirror {
         for (_, prefix, id) in update.withdrawn_paths() {
             self.routes.remove(&(peer, view.to_string(), prefix, id));
         }
-        for (_, next_hop, prefixes, ids) in bgpfc_rib::attrs::announced(&update) {
+        for part in bgpfc_rib::attrs::announced(&update) {
+            let (next_hop, prefixes, ids) = (part.next_hop, part.prefixes, part.ids);
             let attrs = format!("{next_hop:?} {:?}", update.message.attributes);
             for (i, prefix) in prefixes.iter().enumerate() {
                 let id = ids.get(i).copied().unwrap_or_default();

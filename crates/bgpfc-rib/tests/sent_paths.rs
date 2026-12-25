@@ -293,7 +293,8 @@ fn deliver(out: Vec<Output>, infos: &[PeerInfo], views: &mut [View]) {
                     infos[i].addr
                 );
             }
-            for (_, next_hop, prefixes, ids) in announced(&d) {
+            for part in announced(&d) {
+                let (next_hop, prefixes, ids) = (part.next_hop, part.prefixes, part.ids);
                 for (k, &p) in prefixes.iter().enumerate() {
                     let id = ids.get(k).map_or(0, |i| i.0);
                     views[i].insert((p, id), PathAttrs::from_update(&d.message, next_hop));

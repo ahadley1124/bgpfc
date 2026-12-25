@@ -308,13 +308,62 @@ impl AddressFamily {
         safi: Safi::Unknown(crate::flow::SAFI),
     };
 
+    /// Labeled IPv4 unicast (RFC 8277 §2).
+    pub const IPV4_LABELED: AddressFamily = AddressFamily {
+        afi: Afi::Ipv4,
+        safi: Safi::Unknown(crate::vpn::LABELED),
+    };
+    /// Labeled IPv6 unicast (RFC 8277 §2).
+    pub const IPV6_LABELED: AddressFamily = AddressFamily {
+        afi: Afi::Ipv6,
+        safi: Safi::Unknown(crate::vpn::LABELED),
+    };
+    /// VPN-IPv4 (RFC 4364 §4.3.4).
+    pub const IPV4_VPN: AddressFamily = AddressFamily {
+        afi: Afi::Ipv4,
+        safi: Safi::Unknown(crate::vpn::VPN),
+    };
+    /// VPN-IPv6 (RFC 4659 §3.2).
+    pub const IPV6_VPN: AddressFamily = AddressFamily {
+        afi: Afi::Ipv6,
+        safi: Safi::Unknown(crate::vpn::VPN),
+    };
+    /// Route Target membership (RFC 4684 §4).
+    pub const ROUTE_TARGET: AddressFamily = AddressFamily {
+        afi: Afi::Ipv4,
+        safi: Safi::Unknown(crate::vpn::ROUTE_TARGET),
+    };
+    /// Ethernet VPN (RFC 7432 §7).
+    pub const EVPN: AddressFamily = AddressFamily {
+        afi: Afi::Unknown(crate::evpn::AFI),
+        safi: Safi::Unknown(crate::evpn::SAFI),
+    };
+    /// SR Policy to IPv4 endpoints (RFC 9830 §2.1).
+    pub const IPV4_SR_POLICY: AddressFamily = AddressFamily {
+        afi: Afi::Ipv4,
+        safi: Safi::Unknown(crate::vpn::SR_POLICY),
+    };
+    /// SR Policy to IPv6 endpoints (RFC 9830 §2.1).
+    pub const IPV6_SR_POLICY: AddressFamily = AddressFamily {
+        afi: Afi::Ipv6,
+        safi: Safi::Unknown(crate::vpn::SR_POLICY),
+    };
+
     /// The families there is code for, with their names.
-    pub const KNOWN: [(AddressFamily, &str); 5] = [
+    pub const KNOWN: [(AddressFamily, &str); 13] = [
         (AddressFamily::IPV4_UNICAST, "ipv4-unicast"),
         (AddressFamily::IPV6_UNICAST, "ipv6-unicast"),
         (AddressFamily::LINK_STATE, "link-state"),
         (AddressFamily::IPV4_FLOW, "ipv4-flowspec"),
         (AddressFamily::IPV6_FLOW, "ipv6-flowspec"),
+        (AddressFamily::IPV4_LABELED, "ipv4-labeled"),
+        (AddressFamily::IPV6_LABELED, "ipv6-labeled"),
+        (AddressFamily::IPV4_VPN, "ipv4-vpn"),
+        (AddressFamily::IPV6_VPN, "ipv6-vpn"),
+        (AddressFamily::ROUTE_TARGET, "route-target"),
+        (AddressFamily::EVPN, "evpn"),
+        (AddressFamily::IPV4_SR_POLICY, "ipv4-sr-policy"),
+        (AddressFamily::IPV6_SR_POLICY, "ipv6-sr-policy"),
     ];
 
     /// Whether its routes are to IP prefixes and say where to send packets.
@@ -418,8 +467,8 @@ mod tests {
         assert_eq!(AddressFamily::IPV4_UNICAST.to_string(), "ipv4-unicast");
         let odd = AddressFamily {
             afi: Afi::Unknown(25),
-            safi: Safi::Unknown(70),
+            safi: Safi::Unknown(65),
         };
-        assert_eq!(odd.to_string(), "afi25-safi70");
+        assert_eq!(odd.to_string(), "afi25-safi65");
     }
 }

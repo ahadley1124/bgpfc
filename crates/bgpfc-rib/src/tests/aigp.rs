@@ -37,6 +37,7 @@ fn peer(n: u8, asn: Asn) -> PeerInfo {
 
 fn reflector(client: bool) -> crate::Reflector {
     crate::Reflector {
+        router_id: RouterId::new(1).unwrap(),
         cluster_id: ClusterId(1),
         client,
         client_to_client: true,

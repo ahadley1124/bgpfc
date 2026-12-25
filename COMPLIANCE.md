@@ -1215,6 +1215,78 @@ not taken.
 | 10085 §2.1 | The validation of RFC 8955 for these rules too | MUST | done | rib/flows.rs | |
 | 10085 §2.1.1, §2.2 | The target validated, and packets redirected or copied | MUST / info | n/a (nothing is redirected: such a rule is not enforced) | fib/filter.rs `actions` | fib/filter/tests.rs `what_cannot_be_done_is_refused` |
 
+## RFC 8277 / 4798 / 4364 / 4659 — Labels and VPNs, as a route reflector
+
+bgpfc passes these routes on with the next hop and the label that they came
+with. It gives no labels and forwards no packets by them, so that what is asked
+of a PE or an LSR is `n/a`.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 8277 §2, §2.1 | Without the Multiple Labels Capability on both sides, the encoding of §2.2: one label | MUST | done (the capability is not offered) | wire/vpn.rs | vpn/tests.rs |
+| 8277 §2.1 | What the capability changes: several labels, their number, routes withdrawn for it | MUST | n/a (not offered) | | |
+| 8277 §2.2 | Rsrv and S are ignored on receipt | MUST | done (kept as they came) | wire/vpn.rs `Label` | vpn/tests.rs |
+| 8277 §2.4 | A withdrawal has no label; the Compatibility field 0x800000 when sent, and ignored when received | SHOULD / MUST | done | wire/vpn.rs | vpn/tests.rs; interop `labels_vpns_and_the_rest_are_handed_on_as_they_came` |
+| 8277 §2.5 | Another label for a prefix replaces the first, or stands beside it with another Path Identifier | MUST | done (the label is no part of the destination) | rib/names.rs, `PathAttrs::nlri_rest` | rib tests `a_label_belongs_to_the_route` |
+| 8277 §3.1 | Routes with and without labels, or with several, for one prefix are comparable | MUST | done (within a family) | | |
+| 8277 §3.2.1 | Next hop unchanged: the label unchanged | MUST | done | rib/export.rs `own_next_hop` | rib tests `a_label_belongs_to_the_route` |
+| 8277 §3.2.2 | Next hop changed: a label of our own | MUST | n/a (it is never changed) | | |
+| 4798 §2 | An IPv4 address as an IPv4-mapped IPv6 next hop is taken | MUST | done | wire/mp.rs `is_mapped_host` | seed `ok-labeled-6pe` |
+| 4364 §4.3.1, 4659 §3.2 | AFI 1 and 2, SAFI 128, a Route Distinguisher before the prefix, and before the next hop | MUST | done | wire/vpn.rs, wire/nlri.rs | seeds `ok-vpn-*` |
+| 4659 §3.4 | Announced by the capability | MUST | done | `families ipv6-vpn` | |
+| 4364 §4.3.3 | A route reflector hands on routes of every VPN | | done | | interop, the same |
+
+## RFC 4684 — Constrained route distribution
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 3.2 | What a peer asked for is all of its routes that import policy accepted, not the ones chosen | | done | rib/members.rs `follow_members` | rib tests `a_peer_gets_the_routes_of_its_vpns` |
+| 3.2 i | To a client: ORIGINATOR_ID our router ID, the next hop our address, and its own route as well | | done | rib/export.rs, rib/members.rs `echoes` | rib tests `a_reflector_says_what_its_clients_want` |
+| 3.2 ii | To a non-client: the path of a client where there is one | | done (a client's path is chosen first) | rib/decision.rs `Step::Originated` | the same |
+| 4 | A prefix of 0 bits, or of 32 to 96, SAFI 132 | | done | wire/vpn.rs `target_key` | vpn/tests.rs; seeds `*-route-target*` |
+| 5 | The capability | | done | `families route-target` | interop `labels_vpns_and_the_rest_are_handed_on_as_they_came` |
+| 6 | Routes that a change of membership is about are sent or withdrawn at once | | done | rib/members.rs `follow_members` | rib tests `a_peer_gets_the_routes_of_its_vpns` |
+| 6 | An End-of-RIB marker for the family, graceful restart or not | | done | rib/walk.rs `finish_walk` | |
+| 6 | Waiting for the peer's marker is limited, 60 s by default | MUST | done | rib/members.rs `PATIENCE` | rib tests `a_peer_that_says_nothing_is_waited_for_a_minute` |
+| 8 | Means to filter membership routes | SHOULD | done (policy, `match family route-target`; `maximum-prefix`) | | |
+
+## RFC 7432 / 9136 — EVPN, as a route reflector
+
+bgpfc is no PE: what the RFCs ask of one, of MAC learning, of designated
+forwarders and of encapsulation, is `n/a`.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 7432 §7 | AFI 25 / SAFI 70, by the capability; types 1 to 4 | | done | wire/evpn.rs | evpn/tests.rs; interop `labels_vpns_and_the_rest_are_handed_on_as_they_came` |
+| 7432 §7 | Other route types | | deviates: passed over and not handed on, as nothing says what of them is the destination | wire/evpn.rs | seed `skip-evpn-unknown-type` |
+| 7432 §7.1 to 7.4 | Which fields make the destination, and that the ESI and labels do not | | done | wire/evpn.rs | evpn/tests.rs |
+| 7432 §7.7 | EVPN routes of another AS keep their next hop and labels | | done | rib/export.rs `own_next_hop` | |
+| 9136 §3.1 | The length 34 or 58, the prefix length in bounds | MUST | done | wire/evpn.rs | evpn/tests.rs |
+| 9136 §3.1 | Label 0 without an Overlay Index | MUST | done (treat-as-withdraw) | wire/update.rs `check_prefixes` | seeds `*-evpn-prefix-*` |
+| 9136 §3.2 | An ESI and a gateway at once; no index at all; an invalid MAC address of a router | SHOULD / MUST | done (treat-as-withdraw) | wire/evpn.rs `is_unusable_prefix` | evpn/tests.rs |
+
+## RFC 9830 / 9012 / 8669 — SR Policy, tunnel encapsulation, Prefix-SID
+
+bgpfc hands these on within the segment routing domain. It installs no policy,
+builds no tunnel and originates none of them; what the RFCs ask of who does is
+`n/a`.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 9830 §2.1, §5 | NLRI of 96 or 192 bits by address family; anything else disables the family | MUST | done | wire/nlri.rs `Codec::SrPolicy` | seed `disable-sr-policy-of-64-bits` |
+| 9830 §4.2.1 | A policy needs `NO_ADVERTISE` or a Route Target with an IPv4 address, and a tunnel of type 15 | MUST | done (treat-as-withdraw) | wire/tunnel.rs `is_sr_policy` | tunnel.rs `an_sr_policy_is_for_someone` |
+| 9830 §4.2.2 | What is usable goes to the SR Policy module | | n/a (there is none) | | |
+| 9830 §4.2.3 | `NO_ADVERTISE` policies are not propagated | MUST NOT | done | rib/export.rs `may_advertise` | |
+| 9830 §4.2.3 | None to an external neighbor by default | MUST NOT | done (`segment-routing`) | rib/export.rs | rib tests `tunnels_are_for_our_segment_routing_domain` |
+| 9830 §5 | The contents of sub-TLVs are not judged; errors are logged | MUST NOT / SHOULD | done | wire/tunnel.rs, bgpfcd/rib.rs `bad_tunnels` | |
+| 9012 §3.1, §13 | A tunnel without one well-formed endpoint is removed; none left, or TLVs that do not fit: treat-as-withdraw | MUST | done | wire/tunnel.rs `usable` | tunnel.rs `a_tunnel_needs_one_endpoint` |
+| 9012 §3.1 | An endpoint in a block that is no destination is malformed | MUST | partial (its length is checked, its address is not) | | |
+| 9012 §13 | Unknown tunnels and sub-TLVs stay | MUST | done | wire/tunnel.rs | the same |
+| 9012 §11 | The attribute and the Encapsulation Extended Community filtered both ways, by default on external sessions, per session | MUST / SHOULD | done (`segment-routing`) | rib/attrs.rs `leave_sr_domain` | rib tests `tunnels_are_for_our_segment_routing_domain` |
+| 8669 §5 | The Prefix-SID attribute stays in the domain, and in the AS by default | SHOULD | done | the same | the same |
+| 8669 §5 | Passed on unmodified, unknown TLVs too | SHOULD / MUST | done | | |
+| 8669 §6 | A malformed one is ignored and not passed on | MUST | done | rib/attrs.rs `check_tunnels` | tunnel.rs `a_prefix_sid_is_a_list_of_tlvs` |
+
 ## RFC 9552 — BGP Link-State
 
 bgpfc is a BGP-LS Propagator, and a Consumer that shows the topology. It

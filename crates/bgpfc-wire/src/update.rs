@@ -37,7 +37,6 @@ use crate::attribute::{
 };
 use crate::community::{decode_communities, decode_extended_communities, decode_large_communities};
 use crate::error::{DecodeError, EncodeError, UpdateSubcode};
-use crate::link_state;
 use crate::mp::{MpReach, MpUnreach, NextHop, family_of, is_host_ipv4};
 use crate::nhc::Nhc;
 use crate::nlri::Objects;
@@ -46,6 +45,7 @@ use crate::prefix::{
 };
 use crate::reader::{Reader, WriteBytes as _};
 use crate::types::{AddressFamily, Afi, Asn, ClusterId, PathId};
+use crate::{evpn, link_state};
 
 /// Whether the peer is in the local AS (RFC 4271 §5: it changes which
 /// attributes are expected and which are ignored).
@@ -496,6 +496,7 @@ impl UpdateMessage {
             path_ids: (!ids.is_empty()).then(|| Box::new(ids)),
         };
         check_mandatory(&message, &mut st);
+        check_prefixes(&message, &mut st);
         // RFC 7606 §5.2: an UPDATE that "does contain path attributes other
         // than MP_UNREACH_NLRI and doesn't encode any reachable NLRI" cannot
         // be trusted to have had its NLRI parsed, so any error there that is
@@ -1003,6 +1004,28 @@ fn decode_as4_path(raw: &RawAttribute<'_>, allow_as_set: bool) -> Outcome {
     }
 }
 
+/// RFC 9136 §3.1: "If the received label is zero and the route does not contain
+/// an Overlay Index, it MUST be "treat as withdraw"", and what else §3.2 says so of.
+fn check_prefixes(message: &UpdateMessage, st: &mut State) {
+    let Some(reach) = (message.mp_reach.as_ref()).filter(|r| r.family == AddressFamily::EVPN)
+    else {
+        return;
+    };
+    // The EVPN Router's MAC extended community (RFC 9135 §8.1).
+    let router = message.attributes.iter().find_map(|a| match a {
+        PathAttribute::ExtendedCommunities(all) => all.iter().find_map(|c| match c.0 {
+            [0x06, 0x03, mac @ ..] => Some(mac),
+            _ => None,
+        }),
+        _ => None,
+    });
+    if (reach.objects.all.iter()).any(|n| evpn::is_unusable_prefix(n, router)) {
+        st.withdraw.get_or_insert_with(|| {
+            DecodeError::update(UpdateSubcode::OptionalAttributeError, Vec::new())
+        });
+    }
+}
+
 /// RFC 4271 §6.3: a `NEXT_HOP` that is not a valid IP host address is
 /// syntactically incorrect, an Invalid `NEXT_HOP` Attribute error with the
 /// attribute as data; RFC 7606 §3 e) makes that treat-as-withdraw. RFC 4760
@@ -1021,8 +1044,10 @@ fn invalid_next_hop(
     let valid = match a {
         PathAttribute::NextHop(n) => !nlri_field || is_host_ipv4(*n),
         PathAttribute::MpReach(m) => {
-            m.nlri.is_empty()
+            (m.nlri.is_empty() && m.objects.all.is_empty())
                 || m.next_hop.is_valid()
+                // RFC 4798 §2, an IPv4 address in an IPv6 one.
+                || !m.objects.all.is_empty() && m.next_hop.is_mapped_host()
                 || (next_hops == NextHops::LinkLocal && m.next_hop.link_local().is_some())
         }
         _ => true,

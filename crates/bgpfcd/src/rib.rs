@@ -1039,6 +1039,35 @@ fn log_own_next_hop(peer: IpAddr, family: AddressFamily, next_hop: &NextHop, pre
     );
 }
 
+/// Routes treated as withdrawn for what they say of tunnels. RFC 9830 §5: "An
+/// implementation SHOULD log any errors found".
+fn bad_tunnels(peer: IpAddr, family: AddressFamily, routes: usize) {
+    bgpfc_log::warn!(
+        "rib: malformed tunnels, routes treated as withdrawn",
+        peer = peer,
+        family = family,
+        routes = routes
+    );
+}
+
+/// RFC 9234 §5: a route leak "MUST be considered ineligible"; nothing is sent
+/// to the peer, and the session stays up. One line per UPDATE part.
+fn route_leak(
+    (peer, family): (IpAddr, AddressFamily),
+    otc: bgpfc_wire::types::Asn,
+    routes: usize,
+    first: Prefix,
+) {
+    bgpfc_log::warn!(
+        "rib: route leak, routes ignored",
+        peer = peer,
+        family = family,
+        otc = otc.0,
+        routes = routes,
+        first = first
+    );
+}
+
 /// The same for b), once for a session.
 fn log_off_link(peer: IpAddr, family: AddressFamily, prefix: Prefix, next_hop: IpAddr) {
     bgpfc_log::warn!(
@@ -1085,6 +1114,11 @@ impl Sink for Deliver<'_> {
                 prefix,
                 next_hop,
             } => log_off_link(peer, family, prefix, next_hop),
+            Output::BadTunnels {
+                peer,
+                family,
+                routes,
+            } => bad_tunnels(peer, family, routes),
             Output::InvalidNextHop {
                 peer,
                 family,
@@ -1097,19 +1131,7 @@ impl Sink for Deliver<'_> {
                 otc,
                 routes,
                 first,
-            } => {
-                // RFC 9234 §5: a route leak "MUST be considered
-                // ineligible"; nothing is sent to the peer, and the
-                // session stays up. One line per UPDATE part.
-                bgpfc_log::warn!(
-                    "rib: route leak, routes ignored",
-                    peer = peer,
-                    family = family,
-                    otc = otc.0,
-                    routes = routes,
-                    first = first
-                );
-            }
+            } => route_leak((peer, family), otc, routes, first),
             Output::StaleRemoved {
                 peer,
                 family,

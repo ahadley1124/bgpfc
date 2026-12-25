@@ -309,8 +309,11 @@ impl Feed {
         for (family, batch) in std::mem::take(&mut batches) {
             self.routes((Some(addr), View::PrePolicy), family, &batch, &names);
         }
-        for (family, next_hop, prefixes, ids) in announced(update).filter(|a| taken(a.0)) {
-            let attrs = Arc::new(PathAttrs::from_update(&update.message, next_hop).into());
+        for part in announced(update).filter(|a| taken(a.family)) {
+            let (family, prefixes, ids) = (part.family, part.prefixes, part.ids);
+            let mut attrs = PathAttrs::from_update(&update.message, part.next_hop);
+            attrs.nlri_rest = part.rest.into();
+            let attrs = Arc::new(attrs.into());
             let mut batch = Batch::default();
             for (i, prefix) in prefixes.iter().enumerate() {
                 let id = ids.get(i).copied().unwrap_or_default();

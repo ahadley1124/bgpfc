@@ -225,6 +225,7 @@ Config {
             next_hop_check: On,
             first_as: Enforced,
             flow_validation: On,
+            segment_routing: None,
             route_server_client: Yes,
             damping: None,
             orf_prefix: OrfPrefix {
@@ -298,6 +299,7 @@ Config {
             next_hop_check: On,
             first_as: Enforced,
             flow_validation: On,
+            segment_routing: None,
             route_server_client: No,
             damping: None,
             orf_prefix: OrfPrefix {

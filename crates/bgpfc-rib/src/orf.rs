@@ -22,7 +22,7 @@ use crate::addpath::Sync;
 use crate::export::Batch;
 use crate::store::PeerId;
 use crate::walk::Walk;
-use crate::{Exporting, Rib, Sessions, Sink};
+use crate::{Exporting, Rib, Sessions, Sink, members};
 
 /// How long a peer that has filters is waited for before it is sent its routes
 /// (RFC 5291 §6 names no end): one that says nothing gets them all.
@@ -182,6 +182,12 @@ pub(crate) struct Awaited {
     family: AddressFamily,
 }
 
+impl Awaited {
+    pub(crate) fn is(&self, peer: IpAddr, family: AddressFamily) -> bool {
+        (self.peer, self.family) == (peer, family)
+    }
+}
+
 impl Sessions {
     /// Whether peer `id` wants `prefix`, by its filter or by `by`'s.
     pub(crate) fn wants(
@@ -214,6 +220,13 @@ impl Rib {
         let Some(id) = self.s.up_id(addr) else {
             return;
         };
+        if self.s.peer(id).members.is_some() {
+            self.awaited.push(Awaited {
+                at: now + members::PATIENCE,
+                peer: addr,
+                family: AddressFamily::ROUTE_TARGET,
+            });
+        }
         for (family, _) in self.s.peer(id).wanted.iter() {
             self.awaited.push(Awaited {
                 at: now + PATIENCE,
@@ -232,7 +245,12 @@ impl Rib {
     pub(crate) fn expire_awaited(&mut self, now: Instant, out: &mut impl Sink) {
         while let Some(i) = self.awaited.iter().position(|a| a.at <= now) {
             let a = self.awaited.swap_remove(i);
-            if let Some(id) = self.s.up_id(a.peer) {
+            let Some(id) = self.s.up_id(a.peer) else {
+                continue;
+            };
+            if a.family == AddressFamily::ROUTE_TARGET {
+                self.members_heard(id, now, out);
+            } else {
                 self.heard(id, a.family, now, out);
             }
         }
