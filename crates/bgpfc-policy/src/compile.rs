@@ -102,6 +102,8 @@ fn clause(cfg: &Config, m: &Match) -> Result<Clause, String> {
         Match::Community(c) => Clause::Community(*c),
         Match::ExtCommunity(c) => Clause::ExtCommunity(*c),
         Match::LargeCommunity(c) => Clause::LargeCommunity(*c),
+        Match::PeerCommunity(a) => Clause::PeerCommunity(*a),
+        Match::PeerLargeCommunity(a, b) => Clause::PeerLargeCommunity(*a, *b),
         Match::CommunitySet(kind, name) => {
             Clause::CommunitySet(*kind, community_set(cfg, *kind, name)?)
         }

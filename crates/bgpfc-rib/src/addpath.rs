@@ -80,12 +80,17 @@ struct Chosen {
 /// The paths of a destination that export lets through to a peer. The
 /// first `sent` are the ones it is to have, the best first; the rest are
 /// routes it could have had that the `n` best leave out.
-struct Open {
+pub(crate) struct Open {
     paths: Vec<Chosen>,
     sent: usize,
 }
 
 impl Open {
+    /// The first chosen, if any.
+    pub(crate) fn first(self) -> Option<Exported> {
+        self.paths.into_iter().next().map(|p| p.exported)
+    }
+
     fn chosen(&self) -> &[Chosen] {
         &self.paths[..self.sent]
     }
@@ -206,7 +211,7 @@ impl Sessions {
     /// so on, so that the best path that can be sent is always among them
     /// (RFC 7911 §5); the routes export lets through that they leave out
     /// come after.
-    fn choose_paths(
+    pub(crate) fn choose_paths(
         &self,
         to: PeerId,
         family: AddressFamily,

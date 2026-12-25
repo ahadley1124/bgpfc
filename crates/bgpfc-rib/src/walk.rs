@@ -18,7 +18,7 @@ use bgpfc_wire::types::AddressFamily;
 
 use crate::addpath::Sync;
 use crate::export::Batch;
-use crate::store::{Destination, PeerId};
+use crate::store::PeerId;
 use crate::{Output, Rib, Sessions, Sink, count, refresh};
 
 /// A neighbor's way through the table of a family.
@@ -145,8 +145,7 @@ impl Rib {
                     (self.s).sync_paths(id, family, prefix, Some(dest), Sync::Full, &mut batch);
                     continue;
                 }
-                let by = self.s.exporting();
-                let a = self.s.exported(by, family, prefix, dest.best(), id);
+                let a = self.s.choose(id, family, prefix, Some(dest));
                 announced += isize::from(a.is_some());
                 self.s.compare(id, family, prefix, None, a, &mut batch);
             }
@@ -199,11 +198,8 @@ impl Rib {
         let pacing = self.s.peer_mut(id).pacing.or_default(family);
         for (prefix, h) in pacing.readvertise(now) {
             let Some(has) = h.has else { continue };
-            let best = (self.tables.get(family))
-                .and_then(|t| t.get(prefix))
-                .and_then(Destination::best);
-            let by = self.s.exporting();
-            if self.s.exported(by, family, prefix, best, id).is_none() {
+            let dest = self.tables.get(family).and_then(|t| t.get(prefix));
+            if self.s.choose(id, family, prefix, dest).is_none() {
                 batch.withdraw.push(prefix);
             }
             self.s.cx.interner.release(has);

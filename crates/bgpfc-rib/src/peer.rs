@@ -127,6 +127,10 @@ pub struct SessionOptions {
     /// The first AS of the neighbor's paths need not be its own: it is a
     /// route server (RFC 7947 §2.2.2.2).
     pub any_first_as: bool,
+    /// The neighbor is a client of ours, a route server (RFC 7947): it is sent
+    /// the routes of the others as they are, and another where the best is
+    /// kept from it.
+    pub route_server: RouteServer,
     /// Our link-local address on the network we share with the neighbor,
     /// where we do. The RIB fills it in ([`crate::Rib::peer_up`]).
     pub link_local: Option<Ipv6Addr>,
@@ -135,6 +139,24 @@ pub struct SessionOptions {
     pub aigp: bool,
     /// Who said that long-lived stale routes may be exchanged.
     pub long_lived: LongLived,
+}
+
+/// Whether we are a route server for the neighbor (RFC 7947).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RouteServer {
+    /// We are not.
+    #[default]
+    No,
+    /// The neighbor is a client of ours.
+    ForClient,
+}
+
+impl SessionOptions {
+    /// Whether the neighbor is a client of ours, a route server.
+    #[must_use]
+    pub fn is_client(&self) -> bool {
+        self.route_server == RouteServer::ForClient
+    }
 }
 
 /// Who advertised the Long-Lived Graceful Restart capability on a session
@@ -219,6 +241,12 @@ pub struct EnhancedRefresh {
 }
 
 impl PeerInfo {
+    /// Whether a change of any route to a destination may change what the peer
+    /// is sent of it, not only one of the best.
+    pub(crate) fn by_destination(&self) -> bool {
+        !self.add_path_send.is_empty() || self.options.is_client()
+    }
+
     /// The AS that import puts in front of the path of the peer's routes
     /// (RFC 7705 §3.3).
     pub(crate) fn prepended_inbound(&self) -> Option<Asn> {

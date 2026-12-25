@@ -142,12 +142,17 @@ pub fn end_of_rib(family: AddressFamily, to: &PeerInfo) -> Result<Vec<u8>, Encod
 /// Time: O(a), a the size of the attributes.
 #[must_use]
 pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool {
-    if attrs.has_community(Community::NO_ADVERTISE) || otc::blocks_egress(attrs, to) {
+    let silent = attrs.has_community(Community::NO_ADVERTISE);
+    if (silent && !to.options.is_client()) || otc::blocks_egress(attrs, to) {
         return false;
     }
     // RFC 1997: NO_EXPORT stays inside the "BGP confederation boundary",
     // NO_EXPORT_SUBCONFED inside the Member-AS.
+    //
+    // RFC 7947 §2.2.4: what a client of a route server sends "SHOULD NOT be
+    // modified, processed, or removed": they are for the other clients.
     let stays = match to.kind {
+        _ if to.options.is_client() => false,
         PeerKind::Internal => false,
         PeerKind::Confederation => attrs.has_community(Community::NO_EXPORT_SUBCONFED),
         PeerKind::External => {
@@ -185,8 +190,10 @@ pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool 
 ///
 /// Time: O(1).
 pub(crate) fn keeps_next_hop(family: AddressFamily, forward: Forward, to: &PeerInfo) -> bool {
-    !((to.kind == PeerKind::External || forward != Forward::NextHop)
-        && own_next_hop(family, to).is_some())
+    // RFC 7947 §2.2.1: "the NEXT_HOP attribute MUST be passed unmodified to the
+    // route server clients".
+    let ours = to.kind == PeerKind::External && !to.options.is_client();
+    !((ours || forward != Forward::NextHop) && own_next_hop(family, to).is_some())
 }
 
 /// Our address on the session as the next hop of a route of `family`, if it
@@ -243,6 +250,11 @@ pub fn rewrite(
                 out.as_path
             };
             out.as_path = match to.options.local_as {
+                // RFC 7947 §2.2.2.1: "the route server SHOULD NOT prepend its
+                // own AS number to the AS_PATH segment nor modify the AS_PATH
+                // segment in any other way". A route of our own has no other
+                // AS in it, and an external path has one (RFC 4271 §5.1.2).
+                _ if to.options.is_client() && path.first_asn().is_some() => path,
                 None => path.prepend(us.outside),
                 Some(l) if l.replace => path.prepend(l.asn),
                 Some(l) => path.prepend(us.outside).prepend(l.asn),
@@ -251,12 +263,12 @@ pub fn rewrite(
             // propagated to other neighboring ASes. One export policy set
             // is no received one, and is what the attribute is for: "to
             // discriminate among multiple exit or entry points".
-            out.med = sent_med(attrs);
+            out.med = sent_med(attrs, to);
             // RFC 4271 §5.1.5: LOCAL_PREF is never sent to external peers.
             out.local_pref = None;
             // RFC 4360 §6: non-transitive extended communities stay in
             // the AS.
-            if out.ext_communities.iter().any(|c| !c.is_transitive()) {
+            if !to.options.is_client() && out.ext_communities.iter().any(|c| !c.is_transitive()) {
                 out.ext_communities = out
                     .ext_communities
                     .iter()
@@ -292,9 +304,10 @@ pub fn rewrite(
 }
 
 /// The MED an external peer is sent: the one export policy set, never a
-/// received one (RFC 4271 §5.1.4).
-fn sent_med(attrs: &AttrSet) -> Option<u32> {
-    attrs.med().filter(|_| attrs.marks().med)
+/// received one (RFC 4271 §5.1.4); but for a client of a route server, to which
+/// "this attribute SHOULD be propagated" (RFC 7947 §2.2.3).
+fn sent_med(attrs: &AttrSet, to: &PeerInfo) -> Option<u32> {
+    (attrs.med()).filter(|_| attrs.marks().med || to.options.is_client())
 }
 
 /// `next_hop` with the link-local address that goes with it to `to`. RFC 2545
@@ -372,8 +385,9 @@ pub fn same_rewrite(
         && sent_next_hop(family, a, to) == sent_next_hop(family, b, to);
     kept && match to.kind {
         PeerKind::External => {
-            let transitive = |x: &ExtendedCommunity| x.is_transitive();
-            sent_med(a) == sent_med(b)
+            let all = to.options.is_client();
+            let transitive = |x: &ExtendedCommunity| all || x.is_transitive();
+            sent_med(a, to) == sent_med(b, to)
                 && a.ext_communities()
                     .filter(transitive)
                     .eq(b.ext_communities().filter(transitive))

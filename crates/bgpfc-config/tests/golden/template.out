@@ -271,6 +271,7 @@ Config {
             local_as: None,
             next_hop_check: On,
             first_as: Enforced,
+            route_server_client: No,
             aigp: None,
         },
         Neighbor {
@@ -387,6 +388,7 @@ Config {
             local_as: None,
             next_hop_check: On,
             first_as: Enforced,
+            route_server_client: No,
             aigp: None,
         },
         Neighbor {
@@ -515,6 +517,7 @@ Config {
             local_as: None,
             next_hop_check: On,
             first_as: Enforced,
+            route_server_client: No,
             aigp: None,
         },
         Neighbor {
@@ -596,6 +599,7 @@ Config {
             local_as: None,
             next_hop_check: On,
             first_as: Enforced,
+            route_server_client: No,
             aigp: None,
         },
         Neighbor {
@@ -657,6 +661,7 @@ Config {
             local_as: None,
             next_hop_check: On,
             first_as: Enforced,
+            route_server_client: No,
             aigp: None,
         },
         Neighbor {
@@ -718,6 +723,7 @@ Config {
             local_as: None,
             next_hop_check: On,
             first_as: Enforced,
+            route_server_client: No,
             aigp: None,
         },
     ],

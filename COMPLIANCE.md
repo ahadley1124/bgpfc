@@ -785,12 +785,18 @@ attribute with the routes it passes on.
 | 4.2 | The global AS first, the other only after a Bad Peer AS | SHOULD | done (what the peer took last is tried first after that: NOTE(interop)) | fsm/machine.rs `refused` | the same |
 | 4.2 | UPDATEs are treated as on any internal session | MUST | done | fsm/lib.rs `Config::is_internal` | the same |
 
-## RFC 7947 — Internet exchange route server (as its client)
+## RFC 7947 — Internet exchange route server
 
 | RFC § | Requirement (short) | Level | Status | Code | Test |
 |---|---|---|---|---|---|
+| 2.2 | Optional attributes, recognized or not, transitive or not, are passed on and not updated | SHOULD | partial (an unrecognized non-transitive one is ignored when it comes, RFC 4271 §5; an unrecognized transitive one gets the Partial bit; the AIGP metric needs `aigp yes`) | rib/export.rs `rewrite` | rib tests `a_client_is_sent_the_route_as_it_came` |
+| 2.2.1 | The `NEXT_HOP` goes to clients unmodified | MUST | done (but for `set next-hop self`, and routes of our own) | rib/export.rs `keeps_next_hop` | the same; interop/tests/route_server.rs |
+| 2.2.2.1 | Our AS is not prepended, and the `AS_PATH` not modified in any other way | SHOULD NOT | done | rib/export.rs `rewrite` | the same |
 | 2.2.2.2 | The check of the leftmost AS can be disabled | MUST | done (`enforce-first-as no`, or `role rs-client`) | rib/lib.rs `admit` | rib tests `a_route_server_may_leave_its_as_out`; interop/tests/bird.rs `a_route_server_leaves_its_as_out` |
 | 2.2.2.2 | Per peer | SHOULD | done | bgpfcd/wiring.rs `peer_config` | config golden `first-as-internal.conf`; config/diff.rs `checks_of_the_routes_are_session_parameters` |
+| 2.2.3 | The MED is propagated unmodified | SHOULD | done | rib/export.rs `sent_med` | rib tests `a_client_is_sent_the_route_as_it_came` |
+| 2.2.4 | Communities, transitive or not, are not modified, processed or removed, but by local policy | SHOULD NOT | done (`NO_EXPORT` and `NO_ADVERTISE` go on to clients) | rib/export.rs `permitted`, `rewrite` | the same |
+| 2.3 | No path hidden from a client that policy keeps from the best | info | done (its best path is worked out per client, and what differs from the Loc-RIB kept) | rib/route_server.rs | rib tests `no_path_is_hidden_from_a_client`, rib/tests/sent.rs; interop/tests/route_server.rs |
 
 ## RFC 7999 — BLACKHOLE community
 

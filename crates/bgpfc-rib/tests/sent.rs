@@ -121,7 +121,9 @@ impl Policies for Picky {
         _: RovState,
     ) -> Verdict {
         let (octet, last) = octets(p, peer);
-        match (octet + last + u8::from(self.0)) % 4 {
+        // By the route too, so that one of several may be rejected.
+        let ases = u8::try_from(attrs.as_path().asns().count()).unwrap();
+        match (octet + last + ases + u8::from(self.0)) % 4 {
             0 => Verdict::Reject,
             1 => {
                 let mut a = attrs.unpack();
@@ -249,8 +251,14 @@ proptest! {
     fn what_peers_were_sent_is_what_the_rib_says_they_have(
         steps in proptest::collection::vec(step(), 0..32),
         page in prop_oneof![1usize..4, Just(usize::MAX)],
+        route_server in any::<bool>(),
     ) {
-        let infos = peers();
+        let mut infos = peers();
+        for info in infos.iter_mut().filter(|p| p.kind == PeerKind::External) {
+            if route_server {
+                info.options.route_server = bgpfc_rib::RouteServer::ForClient;
+            }
+        }
         let now = Instant::now();
         let mut rib = Rib::with_policies(LOCAL_AS, Box::new(Picky(false)));
         rib.set_page(page);
@@ -339,6 +347,21 @@ proptest! {
         }
         for (i, info) in infos.iter().enumerate() {
             let expected = has(&rib, info);
+            // RFC 7947 §2.3.1: none hidden from a client.
+            if info.options.is_client() {
+                let policy = Picky(steps.iter().rev().find_map(|s| match s {
+                    Step::Policy(which) => Some(*which),
+                    _ => None,
+                }).unwrap_or(false));
+                for n in 0..4 {
+                    let lets_through = |r: &bgpfc_rib::RouteRef<'_>| {
+                        let v = policy.export(info, V4, prefix(n), r.attrs, RovState::Disabled);
+                        r.peer != info.addr && v != Verdict::Reject
+                    };
+                    let any = rib.candidates(V4, prefix(n)).iter().any(lets_through);
+                    prop_assert_eq!(any, expected.contains_key(&prefix(n)));
+                }
+            }
             // And that is all there is, as a new session is told it at once.
             let mut fresh = Vec::new();
             rib.set_page(usize::MAX);

@@ -156,9 +156,9 @@ term         = "term" name "{" { "match" match ";" } { "set" set ";" } "action" 
 match        = "prefix" prefix-entry
              | "prefix-list" name
              | "as-path" string
-             | "community" community
+             | "community" ( community | u16 ":peer-as" )
              | "ext-community" ext-community
-             | "large-community" large-community
+             | "large-community" ( large-community | u32 ":" u32 ":peer-as" )
              | ( "community-set" | "ext-community-set" | "large-community-set" ) name
              | "origin" ( "igp" | "egp" | "incomplete" )
              | "neighbor" ip
@@ -225,6 +225,7 @@ neighbor-item
                                                         default the global one; see "Local AS" *)
              | "aigp" yes-no ";"                     (* default yes for internal neighbors, no for external ones *)
              | "enforce-first-as" yes-no ";"         (* default yes; external neighbors only *)
+             | "route-server-client" yes-no ";"      (* default no; external neighbors only; see "Route server" *)
              | "next-hop-check" yes-no ";"           (* default yes; external neighbors a hop away *)
              | "maximum-prefix" family u32 { limit-option } ";"
                                                      (* once per family, options once each; default none;
@@ -315,6 +316,12 @@ be taken away just the same. To keep one, name it in the list, or use
 community replace` leaves extended and large communities as they are, and
 `set ext-community replace` and `set large-community replace` the other
 two.
+
+`match community 0:peer-as` and `match large-community 64500:0:peer-as` compare
+the last part with the AS of the neighbor that the route comes from or goes to,
+so that one export policy does for every member of an exchange (see **Route
+server**). A neighbor whose AS does not fit in two octets matches no `community`
+of this kind: it needs the large one.
 
 **Community sets.** `community-set`, `ext-community-set` and
 `large-community-set` name a set of communities of their kind. Each kind has
@@ -1355,6 +1362,44 @@ from which the Member-ASes are taken (§4.1 c)). An `as-path` clause and
 `as-path prepend` in a policy, `redistribute`, `aggregate` and origin validation
 do as well. A route whose path has our `identifier`, or `local-as` among its
 Member-ASes, has been here before and is ignored.
+
+**Route server.** At an internet exchange, a route server spares the members a
+session with each other: it passes the routes of its clients on to one another
+and carries no traffic (RFC 7947). `route-server-client yes;` makes an external
+neighbor a client of ours. It is sent the routes of the others as they came, with
+their NEXT_HOP, AS_PATH, MED and communities (§2.2), `no-export` among them: that
+is for the clients to act on (§2.2.4), not for the route server. Its own routes
+do not come back to it. What export policy sets is sent as set.
+
+A client that the best route is kept from, by export policy or because the route
+is its own, is sent the best of the others, if there is one that export lets
+through: no path is hidden from it (§2.3). This takes no table for each client.
+All of them share one, and only what differs from it is kept (§2.3.2.1).
+
+```
+policy TO-MEMBER {
+  term not-for-you { match community 0:peer-as; action reject; }
+  term not-for-you-large { match large-community 64500:0:peer-as; action reject; }
+  term rest { action accept; }
+}
+template MEMBER {
+  import FROM-MEMBER; export TO-MEMBER;
+  route-server-client yes; role rs;
+  maximum-prefix ipv4-unicast 50000;
+}
+neighbor 192.0.2.11 { template MEMBER; remote-as 64511; }
+```
+
+A member that wants a route kept from AS 64512 gives it the community `0:64512`.
+`role rs` adds the Only to Customer attribute, which RFC 9234 has a route server
+do, and `rpki` drops Invalid routes for every member at once. A path must still
+start with the member's own AS (RFC 7948 §4.5), unless `enforce-first-as no`.
+With `next-hop-check`, on by default, a next hop outside the exchange's network
+is refused; one that is another member's address is not, so an import policy that
+minds next-hop hijacking (§4.8) has to look at it. A route server wants `fib {
+mode dry-run; }`, the default; bgpfcd warns of `mode install`.
+
+A change of `route-server-client` resets the session.
 
 **BGP Roles.** `role customer;` says that our Role on the session is
 Customer: the neighbor is our transit provider (RFC 9234 §4). The names
@@ -2655,7 +2700,8 @@ name or an absolute path (above); timer
 constraints above; `extended-next-hop` only with `ipv4-unicast` in
 `families`; `maximum-prefix` and `add-path` only for a family in
 `families`; a `role` only on an external session, and `role-strict yes`
-only with a `role`; `route-reflector-client yes` only on an internal
+only with a `role`; `route-server-client yes` only on an external session, and
+`route-reflector-client yes` only on an internal
 session; none of these for a neighbor in our confederation, whose
 `identifier` is no Member-AS and no neighbor's `remote-as`; `restart-time` and `stale-time` only with
 `graceful-restart yes`; `refresh-stale-time` not with

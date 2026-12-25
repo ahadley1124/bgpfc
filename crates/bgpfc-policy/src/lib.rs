@@ -66,6 +66,9 @@ enum Clause {
     Community(Community),
     ExtCommunity(ExtendedCommunity),
     LargeCommunity(LargeCommunity),
+    /// With the AS of the peer as the rest.
+    PeerCommunity(u16),
+    PeerLargeCommunity(u32, u32),
     CommunitySet(CommunityKind, usize),
     Origin(Origin),
     Neighbor(IpAddr),
@@ -254,6 +257,17 @@ impl PolicySet {
             Clause::Community(c) => attrs.has_community(*c),
             Clause::ExtCommunity(c) => attrs.ext_communities().any(|a| a == *c),
             Clause::LargeCommunity(c) => attrs.large_communities().any(|a| a == *c),
+            // An AS of more than two octets has none.
+            Clause::PeerCommunity(a) => u16::try_from(route.remote_as.0)
+                .is_ok_and(|asn| attrs.has_community(Community::new(*a, asn))),
+            Clause::PeerLargeCommunity(a, b) => {
+                let wanted = LargeCommunity {
+                    global: *a,
+                    local1: *b,
+                    local2: route.remote_as.0,
+                };
+                attrs.large_communities().any(|c| c == wanted)
+            }
             Clause::CommunitySet(kind, i) => self.community_sets[*i].any_of(*kind, attrs),
             Clause::Origin(o) => attrs.origin() == *o,
             Clause::Neighbor(a) => route.neighbor == *a,

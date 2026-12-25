@@ -107,6 +107,34 @@ fn terms_run_in_order_and_undecided_rejects() {
 }
 
 #[test]
+fn one_policy_reads_what_each_member_is_kept_from() {
+    let s = set("policy P {
+        term large { match large-community 64500:0:peer-as; action reject; }
+        term not { match community 0:peer-as; action reject; }
+        term rest { action accept; }
+    }");
+    let mut a = attrs(&[65_009]);
+    a.communities = vec![Community::new(0, 65_001)].into();
+    a.large_communities = vec![LargeCommunity {
+        global: 64_500,
+        local1: 0,
+        local2: 4_200_000_000,
+    }]
+    .into();
+    let a = a.pack();
+    let to = |asn| {
+        let mut r = route("203.0.113.0/24", &a);
+        r.remote_as = Asn(asn);
+        s.evaluate("P", &r)
+    };
+    assert_eq!(to(65_001), Verdict::Reject);
+    assert_eq!(to(65_002), Verdict::Accept);
+    assert_eq!(to(4_200_000_000), Verdict::Reject);
+    // What is left of it in two octets is another AS.
+    assert_eq!(to(65_001 + (1 << 16)), Verdict::Accept);
+}
+
+#[test]
 fn every_match_clause_kind() {
     let s = set("policy P {
         term a { match as-path \"^65001 .* 7$\"; match community 65001:1; action accept; }
