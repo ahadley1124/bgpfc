@@ -447,6 +447,12 @@ impl Isis {
         }
     }
 
+    /// When the routes are worked out again, if something changed that they depend on.
+    #[must_use]
+    pub fn routes_due(&self) -> Option<Instant> {
+        self.originate_at.max(self.spf.at())
+    }
+
     /// When [`Isis::tick`] has something to do.
     #[must_use]
     pub fn deadline(&self) -> Option<Instant> {

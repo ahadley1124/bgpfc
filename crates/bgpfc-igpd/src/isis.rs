@@ -363,6 +363,10 @@ impl Speaker for Process {
         self.engine.deadline()
     }
 
+    fn routes_due(&self) -> Option<Instant> {
+        self.engine.routes_due()
+    }
+
     fn tick(&mut self, now: Instant, changed: &mut Changed) {
         let mut out = Vec::new();
         self.engine.tick(now, &mut out);
