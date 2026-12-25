@@ -27,7 +27,8 @@
 //!
 //! A change is
 //!
-//! - what the RIB made of one of its inputs: an UPDATE, a session that
+//! - what the RIB made of one of its inputs: an UPDATE, or several that
+//!   came within a millisecond ([`crate::rib`]), a session that
 //!   went down, a change of the VRPs or of `enforcement`, a reload; the
 //!   RIB sends it in batches of [`FIB_BATCH`](crate::rib::FIB_BATCH) at
 //!   most and marks the last ([`FibMsg::Changes`]);

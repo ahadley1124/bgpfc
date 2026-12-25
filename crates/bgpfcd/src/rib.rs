@@ -45,7 +45,7 @@
 //! it. The RIB is given the first table before the thread starts
 //! (`crate::kernel::open`), so that no route is judged without one.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
@@ -113,13 +113,8 @@ fn run(
     fib: &SyncSender<FibMsg>,
     restart: &RestartState,
 ) {
-    let mut out = Deliver {
-        peers,
-        fib,
-        changes: Vec::new(),
-        open: false,
-        selected: Vec::new(),
-    };
+    let mut out = Deliver::new(peers, fib);
+    let mut inbox = Inbox::default();
     let mut transitions = Transitions::default();
     let mut start: Option<Box<Tracker>> = None;
     let mut shrink = Shrink::default();
@@ -128,24 +123,30 @@ fn run(
     #[cfg(feature = "profiling")]
     let mut loads = crate::profiling::Loads::from_env();
     loop {
-        let due = (start.as_ref()).and_then(|s| s.next_deadline(Instant::now()));
-        // A page of a table for each peer that has room for one goes out
-        // between the messages, and without waiting for one.
-        let page = out.next_page(&rib).then(Instant::now);
-        let due = (rib.next_deadline().into_iter())
-            .chain(page)
-            .chain(due)
-            .chain(shrink.next_deadline())
-            .min();
-        #[cfg(not(feature = "profiling"))]
-        let Ok(msg) = next(rx, due) else {
-            return;
-        };
-        #[cfg(feature = "profiling")]
-        let Ok(msg) = loads.recv(rx, &rib, due) else {
-            return;
+        let msg = if let Some(msg) = inbox.take(rx) {
+            Some(msg)
+        } else {
+            let due = (start.as_ref()).and_then(|s| s.next_deadline(Instant::now()));
+            // A page of a table for each peer that has room for one goes out
+            // between the messages, and without waiting for one.
+            let page = out.next_page(&rib).then(Instant::now);
+            let due = (rib.next_deadline().into_iter())
+                .chain(page)
+                .chain(due)
+                .chain(shrink.next_deadline())
+                .min();
+            #[cfg(not(feature = "profiling"))]
+            let Ok(msg) = next(rx, due) else {
+                return;
+            };
+            #[cfg(feature = "profiling")]
+            let Ok(msg) = loads.recv(rx, &rib, due) else {
+                return;
+            };
+            msg
         };
         let now = Instant::now();
+        let update = matches!(msg, Some(RibMsg::Update { .. }));
         #[cfg(feature = "profiling")]
         let seen = msg.as_ref().map(|m| loads.before(m));
         if let Some(msg) = msg {
@@ -185,16 +186,18 @@ fn run(
         for peer in out.with_room(&rib) {
             rib.more(peer, now, &mut feed.tee(&mut out));
         }
-        out.flush();
         feed.after(&mut rib);
         if rib.flows_changed()
             && let Some(bell) = &bell
         {
             bell.ring();
         }
-        selection_done(&rib, &mut out, restart);
-        if let Some(start) = &mut start {
-            start.after(&rib, fib, now);
+        if !(update && inbox.update_waits(rx) && out.may_hold(now)) {
+            out.flush();
+            selection_done(&rib, &mut out, restart);
+            if let Some(start) = &mut start {
+                start.after(&rib, fib, now);
+            }
         }
         if shrink.check(|| rib.routes_held(), now) {
             let begun = Instant::now();
@@ -208,6 +211,36 @@ fn run(
         if let Some(seen) = seen {
             loads.after(seen, &rib);
         }
+    }
+}
+
+/// Messages taken from the channel at once at the most.
+const BURST: usize = 64;
+
+/// Messages taken from the channel and not handled yet. A full channel has
+/// threads waiting for room, and each message taken wakes one of them, which costs
+/// more than an UPDATE takes to handle. One woken while a burst is taken finds
+/// room for as many.
+#[derive(Default)]
+struct Inbox {
+    taken: VecDeque<RibMsg>,
+}
+
+impl Inbox {
+    /// The next message, if there is one now.
+    fn take(&mut self, rx: &Receiver<RibMsg>) -> Option<RibMsg> {
+        if self.taken.is_empty() {
+            self.taken.extend(rx.try_iter().take(BURST));
+        }
+        self.taken.pop_front()
+    }
+
+    /// Whether the next message is there, and an UPDATE.
+    fn update_waits(&mut self, rx: &Receiver<RibMsg>) -> bool {
+        if self.taken.is_empty() {
+            self.taken.extend(rx.try_iter().take(BURST));
+        }
+        matches!(self.taken.front(), Some(RibMsg::Update { .. }))
     }
 }
 
@@ -986,13 +1019,24 @@ pub(crate) fn peer_info(
 /// costs the RIB thread more than the change itself.
 pub(crate) const FIB_BATCH: usize = 256;
 
-/// Hands RIB outputs to the FIB and peer threads as the RIB produces them;
-/// FIB changes go in batches, sent when full and after each input, the
-/// last batch of an input marked as such for the FIB thread's log.
+/// UPDATEs for one peer handed to its thread at once at the most, likewise.
+const PEER_BATCH: usize = 64;
+
+/// How long outputs may wait for those of the next UPDATE, if that is there.
+const HOLD: Duration = Duration::from_millis(1);
+
+/// Hands RIB outputs to the FIB and peer threads in batches, sent when full and
+/// after each input, or after several UPDATEs that were there together: waking a
+/// thread for each costs the RIB thread more than the UPDATE. The last batch of
+/// FIB changes is marked as such for the FIB thread's log.
 struct Deliver<'a> {
     peers: &'a PeerTable,
     fib: &'a SyncSender<FibMsg>,
     changes: Vec<FibChange>,
+    /// UPDATEs for the peers.
+    updates: HashMap<IpAddr, Vec<Vec<u8>>>,
+    /// When the oldest input was handled that has outputs here.
+    since: Option<Instant>,
     /// Whether a batch of this input's changes went out with more to
     /// follow, so that its end must be sent even with no change left.
     open: bool,
@@ -1006,9 +1050,38 @@ struct Deliver<'a> {
 const NO_LABEL: &str =
     "rib: no label left, some routes do not go to neighbors that have them with labels";
 
-impl Deliver<'_> {
-    /// Have what comes with `label` go to `hop`.
-    fn lead(&self, label: Label, hop: Option<bgpfc_rib::nexthop::Hop>) {
+impl<'a> Deliver<'a> {
+    fn new(peers: &'a PeerTable, fib: &'a SyncSender<FibMsg>) -> Deliver<'a> {
+        Deliver {
+            peers,
+            fib,
+            changes: Vec::new(),
+            updates: HashMap::new(),
+            since: None,
+            open: false,
+            selected: Vec::new(),
+        }
+    }
+
+    /// Whether what there is may wait for the next input, `now` being the time of
+    /// this one.
+    fn may_hold(&mut self, now: Instant) -> bool {
+        self.selected.is_empty() && now < *self.since.get_or_insert(now) + HOLD
+    }
+
+    /// `messages` are for `peer`, with those that are there already.
+    fn hold(&mut self, peer: IpAddr, messages: Vec<Vec<u8>>) {
+        let held = self.updates.entry(peer).or_default();
+        held.extend(messages);
+        if held.len() >= PEER_BATCH {
+            send_updates(self.peers, peer, std::mem::take(held));
+        }
+    }
+
+    /// Have what comes with `label` go to `hop`, after the changes of the inputs
+    /// before.
+    fn lead(&mut self, label: Label, hop: Option<bgpfc_rib::nexthop::Hop>) {
+        self.send(true);
         let way = hop.map(|h| Way::Hop(crate::fib::fib_hop(h)));
         let message = FibMsg::Arrival(ArrivalMsg::Lead(Arrival::Label(label), way));
         if self.fib.send(message).is_err() {
@@ -1016,9 +1089,20 @@ impl Deliver<'_> {
         }
     }
 
-    /// At the end of an input: the rest of its changes, as its last batch.
+    /// At the end of an input: the rest of its outputs, its changes as the last
+    /// batch.
     fn flush(&mut self) {
+        self.since = None;
         self.send(false);
+        // One that had nothing since the last time may have gone.
+        self.updates.retain(|peer, messages| {
+            let some = !messages.is_empty();
+            if some {
+                let next = Vec::with_capacity(messages.len());
+                send_updates(self.peers, *peer, std::mem::replace(messages, next));
+            }
+            some
+        });
     }
 
     /// Send the changes held, `more` if the input has more to come.
@@ -1038,7 +1122,7 @@ impl Deliver<'_> {
     }
 
     fn handle(&self, peer: IpAddr) -> Option<crate::peer::PeerHandle> {
-        self.peers.read().ok().and_then(|t| t.get(&peer).cloned())
+        handle_of(self.peers, peer)
     }
 
     /// A peer is over its prefix limit (RFC 4271 §6.7): log it and tell the
@@ -1121,6 +1205,29 @@ fn log_off_link(peer: IpAddr, family: AddressFamily, prefix: Prefix, next_hop: I
     );
 }
 
+fn handle_of(peers: &PeerTable, peer: IpAddr) -> Option<crate::peer::PeerHandle> {
+    peers.read().ok().and_then(|t| t.get(&peer).cloned())
+}
+
+/// Queue `messages` for `peer`'s thread to send.
+fn send_updates(peers: &PeerTable, peer: IpAddr, messages: Vec<Vec<u8>>) {
+    let Some(handle) = handle_of(peers, peer) else {
+        return;
+    };
+    bgpfc_log::debug!("rib: send", peer = peer, messages = messages.len());
+    match handle.send_updates(messages) {
+        Ok(()) => {}
+        Err(SendError::Overrun) => {
+            // AGENTS.md §3: never drop updates silently; the
+            // peer thread resets the session.
+            bgpfc_log::warn!("rib: peer outbox full", peer = peer);
+        }
+        Err(SendError::Gone) => {
+            bgpfc_log::warn!("rib: peer thread gone", peer = peer);
+        }
+    }
+}
+
 impl Sink for Deliver<'_> {
     fn put(&mut self, output: Output) {
         match output {
@@ -1132,9 +1239,7 @@ impl Sink for Deliver<'_> {
             }
             Output::Label { label, hop } => self.lead(label, hop),
             Output::OutOfLabels => bgpfc_log::error!(NO_LABEL),
-            Output::Send { peer, messages } => {
-                self.send_updates(peer, messages);
-            }
+            Output::Send { peer, messages } => self.hold(peer, messages),
             Output::EncodeFailed { peer, error } => {
                 bgpfc_log::error!("rib: cannot encode update", peer = peer, error = error);
             }
@@ -1253,25 +1358,6 @@ impl Deliver<'_> {
     /// Whether there is one.
     fn next_page(&self, rib: &Rib) -> bool {
         (rib.unfinished()).any(|p| self.handle(p).is_some_and(|h| h.has_room()))
-    }
-
-    /// Queue `messages` for `peer`'s thread to send.
-    fn send_updates(&self, peer: IpAddr, messages: Vec<Vec<u8>>) {
-        let Some(handle) = self.handle(peer) else {
-            return;
-        };
-        bgpfc_log::debug!("rib: send", peer = peer, messages = messages.len());
-        match handle.send_updates(messages) {
-            Ok(()) => {}
-            Err(SendError::Overrun) => {
-                // AGENTS.md §3: never drop updates silently; the
-                // peer thread resets the session.
-                bgpfc_log::warn!("rib: peer outbox full", peer = peer);
-            }
-            Err(SendError::Gone) => {
-                bgpfc_log::warn!("rib: peer thread gone", peer = peer);
-            }
-        }
     }
 
     /// RFC 4271 §3 (b), RFC 2918 §4: have `peer`'s thread send a
@@ -1956,13 +2042,7 @@ mod tests {
 
     /// `outputs` through a [`Deliver`], as the thread hands them on.
     fn deliver(outputs: Vec<Output>, peers: &PeerTable, fib: &SyncSender<FibMsg>) {
-        let mut out = Deliver {
-            peers,
-            fib,
-            changes: Vec::new(),
-            open: false,
-            selected: Vec::new(),
-        };
+        let mut out = Deliver::new(peers, fib);
         for o in outputs {
             out.put(o);
         }
@@ -2007,6 +2087,43 @@ mod tests {
             settings: NeighborSettings::default(),
             transport: Box::new(crate::bmp::transport()),
         }
+    }
+
+    /// UPDATEs that are there together share a batch; whatever comes between
+    /// them does not overtake those before it, and one that comes alone waits for
+    /// nothing.
+    #[test]
+    fn updates_share_a_batch_and_nothing_else_overtakes_them() {
+        let (tx, rx) = sync_channel(16);
+        let mut inbox = Inbox::default();
+        let update = |n: &str| routes("10.0.0.1", 65_001, &[n]);
+        let (reply, _answer) = sync_channel(1);
+        tx.send(update("192.0.2.0/24")).unwrap();
+        tx.send(update("198.51.100.0/24")).unwrap();
+        tx.send(RibMsg::Query(RibQuery::Convergence, reply))
+            .unwrap();
+        tx.send(update("203.0.113.0/24")).unwrap();
+        let is_update = |m: Option<RibMsg>| matches!(m, Some(RibMsg::Update { .. }));
+        assert!(is_update(inbox.take(&rx)));
+        assert!(inbox.update_waits(&rx));
+        assert!(is_update(inbox.take(&rx)));
+        assert!(!inbox.update_waits(&rx), "a query is next");
+        assert!(matches!(inbox.take(&rx), Some(RibMsg::Query(..))));
+        assert!(is_update(inbox.take(&rx)));
+        assert!(!inbox.update_waits(&rx), "nothing is next");
+        assert!(inbox.take(&rx).is_none());
+
+        let (fib_tx, _fib_rx) = sync_channel(1);
+        let peers = PeerTable::default();
+        let mut out = Deliver::new(&peers, &fib_tx);
+        let start = Instant::now();
+        assert!(out.may_hold(start));
+        assert!(out.may_hold(start + HOLD / 2));
+        assert!(!out.may_hold(start + HOLD), "no longer than that");
+        out.flush();
+        assert!(out.may_hold(start + HOLD));
+        out.selected.push(V4);
+        assert!(!out.may_hold(start + HOLD));
     }
 
     #[test]
@@ -3330,13 +3447,7 @@ mod tests {
         assert_eq!(rib.deferred().len(), 1);
         let (fib_tx, fib_rx) = sync_channel(16);
         let peers = PeerTable::default();
-        let mut out = Deliver {
-            peers: &peers,
-            fib: &fib_tx,
-            changes: Vec::new(),
-            selected: Vec::new(),
-            open: false,
-        };
+        let mut out = Deliver::new(&peers, &fib_tx);
         let outputs = handle(
             &mut rib,
             &mut settings,
@@ -3941,13 +4052,8 @@ mod tests {
         }
         // The next input starts afresh.
         let (fib_tx, fib_rx) = sync_channel(8);
-        let mut out = Deliver {
-            peers: &PeerTable::default(),
-            fib: &fib_tx,
-            changes: Vec::new(),
-            open: false,
-            selected: Vec::new(),
-        };
+        let peers = PeerTable::default();
+        let mut out = Deliver::new(&peers, &fib_tx);
         for i in 0..FIB_BATCH {
             out.put(change(i));
         }
