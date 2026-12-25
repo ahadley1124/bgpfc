@@ -230,8 +230,12 @@ impl Daemon {
             self.apply_interfaces(now);
         }
         if self.verify_at.is_some_and(|at| at <= now) {
-            self.verify_at = None;
-            let _ = self.fib.send(FibMsg::Verify);
+            // Those that the interface took with it are not to be put back, but replaced.
+            let due = self.speakers().filter_map(Speaker::routes_due).max();
+            self.verify_at = due.map(|at| at.max(now) + VERIFY);
+            if due.is_none() {
+                let _ = self.fib.send(FibMsg::Verify);
+            }
         }
     }
 

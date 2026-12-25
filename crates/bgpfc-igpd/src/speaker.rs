@@ -52,6 +52,8 @@ pub(crate) trait Speaker {
     fn id(&self) -> usize;
     /// When [`Speaker::tick`] has something to do.
     fn deadline(&self) -> Option<Instant>;
+    /// When it has other routes, if something changed that they depend on.
+    fn routes_due(&self) -> Option<Instant>;
     /// Do what is due.
     fn tick(&mut self, now: Instant, changed: &mut Changed);
     /// Take a packet that came in on `interface`.
