@@ -2446,6 +2446,14 @@ impl Rib {
             .is_some_and(|id| self.s.peer(id).disabled.contains(&family))
     }
 
+    /// How many routes the Adj-RIBs-In hold, stale ones included.
+    #[must_use]
+    pub fn routes_held(&self) -> usize {
+        (self.s.peers.iter().flatten())
+            .flat_map(|p| p.adj_in_count.values())
+            .sum()
+    }
+
     /// Route counts for `addr`.
     #[must_use]
     pub fn peer_stats(&self, addr: IpAddr) -> Option<PeerStats> {

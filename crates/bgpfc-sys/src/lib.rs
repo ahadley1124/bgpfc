@@ -34,6 +34,9 @@
 //!
 //! And it tells the TTL and the destination of the UDP datagrams it
 //! receives, and sends some with a TTL and a DS field, for BFD (RFC 5881).
+//!
+//! And it has the C library return freed memory to the system
+//! (`malloc_trim(3)`).
 #![cfg(target_os = "linux")]
 
 #[cfg(feature = "profiling")]
@@ -44,6 +47,7 @@ mod connect;
 mod ffi;
 mod inherit;
 mod listen;
+mod memory;
 mod netlink;
 mod netns;
 mod privilege;
@@ -61,6 +65,7 @@ pub use connect::{TcpConnect, mark_routing_traffic, min_ttl, set_min_ttl, set_tt
 pub use inherit::clear_ambient_capabilities;
 pub use inherit::inherit_only_standard_streams;
 pub use listen::{mark_listener, save_syns, set_listener_ttl, syn_ttl};
+pub use memory::give_back_free_memory;
 pub use netlink::NetlinkSocket;
 pub use netns::{NetNs, NetNsError, NsId, threads};
 pub use privilege::{Identity, drop_to, is_root, lookup_group, lookup_user};

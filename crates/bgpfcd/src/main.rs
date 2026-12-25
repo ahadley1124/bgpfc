@@ -40,6 +40,7 @@ mod reader;
 mod restart;
 mod rib;
 mod rpki;
+mod shrink;
 mod vital;
 mod wiring;
 

@@ -383,6 +383,9 @@ unsafe extern "C" {
     // <sys/prctl.h>, prctl(2): variadic there, so variadic here; callers
     // pass all four `unsigned long` arguments the C wrapper reads.
     pub(crate) fn prctl(option: c_int, ...) -> c_int;
+    // <malloc.h>, malloc_trim(3): glibc only.
+    #[cfg(target_env = "gnu")]
+    pub(crate) fn malloc_trim(pad: usize) -> c_int;
     // <fcntl.h>, fcntl(2): variadic there, so variadic here; F_SETFD
     // reads an `int`.
     pub(crate) fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;

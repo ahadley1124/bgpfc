@@ -231,6 +231,9 @@ runtime and no hand-rolled epoll.
   station takes them, the changes at once. A queue is bounded by octets and
   the RIB thread never waits for one: a full queue ends the station's
   session, never a BGP session, and the next one tells everything anew.
+- **Freed memory** (`shrink.rs`): once the Adj-RIBs-In hold half the routes
+  they did, the RIB thread has the C library return what is free to the system
+  (`malloc_trim(3)`; glibc gives nearly none back by itself).
 - **Convergence** (`convergence.rs`, `lifecycle.rs`): the RIB thread follows
   when the neighbors have sent their routes and the FIB thread has installed
   them, and tells the coordinator once a start, which tells systemd and runs
