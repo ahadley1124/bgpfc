@@ -240,27 +240,32 @@ impl NetlinkSocket {
 
     /// Receive one datagram into `buf`; the number of bytes written.
     /// Blocks until the kernel answers, or, on a subscribed socket, until
-    /// a notification comes.
+    /// a notification comes, whatever signal comes meanwhile.
     ///
     /// # Errors
     /// The `recv` failure: `ENOBUFS` on a subscribed socket that lost
     /// notifications.
     #[allow(unsafe_code, reason = "FFI call with a borrowed buffer")]
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
-        // SAFETY: `buf` is a live, writable slice of the given length that
-        // outlives the call; the kernel writes at most that many bytes.
-        let n = unsafe {
-            ffi::recv(
-                self.fd.as_raw_fd(),
-                buf.as_mut_ptr().cast::<c_void>(),
-                buf.len(),
-                0,
-            )
-        };
-        if n < 0 {
-            return Err(io::Error::last_os_error());
+        loop {
+            // SAFETY: `buf` is a live, writable slice of the given length that
+            // outlives the call; the kernel writes at most that many bytes.
+            let n = unsafe {
+                ffi::recv(
+                    self.fd.as_raw_fd(),
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buf.len(),
+                    0,
+                )
+            };
+            if let Ok(n) = usize::try_from(n) {
+                return Ok(n);
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
         }
-        Ok(usize::try_from(n).unwrap_or(0))
     }
 }
 
