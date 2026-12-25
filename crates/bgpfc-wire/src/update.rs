@@ -425,7 +425,8 @@ impl UpdateMessage {
         }
         // RFC 8205 §4.1: "any UPDATE message containing the BGPsec_PATH attribute MUST NOT
         // contain the AS_PATH attribute".
-        let signed = self.attribute(code::BGPSEC_PATH).is_some();
+        let is_signed = |a: &PathAttribute| matches!(a, PathAttribute::BgpsecPath(_));
+        let signed = self.attributes.iter().any(is_signed);
         let sent = |a: &&PathAttribute| !(signed && matches!(a, PathAttribute::AsPath(_)));
         for attr in self.attributes.iter().filter(sent) {
             let mut buf = Vec::new();
@@ -956,6 +957,11 @@ fn unknown_attribute(raw: &RawAttribute<'_>) -> Result<Outcome, UpdateError> {
     if raw.flags & flags::TRANSITIVE == 0 {
         // RFC 4271 §5: unrecognised non-transitive optional attributes are
         // quietly ignored.
+        return Ok(Outcome::Ignore);
+    }
+    // Known here only where it was negotiated, but nowhere is it transitive (RFC 8205 §3): what
+    // says that it is goes no further, to a neighbor that would have to withdraw the route.
+    if raw.code == code::BGPSEC_PATH {
         return Ok(Outcome::Ignore);
     }
     // RFC 4271 §5: unrecognised transitive optional attributes are kept and
@@ -1945,6 +1951,30 @@ mod tests {
             UpdateSubcode::UnrecognizedWellKnownAttribute as u8
         );
         assert_eq!(e.notification.data, vec![0x40, 99, 1, 7]);
+    }
+
+    /// A fuzzer found that an `AS_PATH` was left out beside an attribute with the code of a
+    /// signed path that was none.
+    #[test]
+    fn a_signed_path_that_was_not_negotiated_goes_no_further() {
+        let mut m = announce();
+        let stray = |flags| PathAttribute::Unknown {
+            flags,
+            code: code::BGPSEC_PATH,
+            value: vec![0, 2],
+        };
+        m.attributes.push(stray(0xe0));
+        let wire = m.encode(&ENC2).unwrap();
+        let mut sent = wire.clone();
+        // The AS_PATH is there all the same, whoever has made such a message.
+        let d = UpdateMessage::decode(&wire, &EBGP2).unwrap();
+        assert_eq!(d.message, announce());
+        assert_eq!(d.treated_as_withdraw, None);
+        // Not transitive, as it is by its specification.
+        let at = sent.windows(2).position(|w| w == [0xe0, code::BGPSEC_PATH]);
+        sent[at.unwrap()] = 0x80;
+        let d = UpdateMessage::decode(&sent, &EBGP2).unwrap();
+        assert_eq!(d.message, announce());
     }
 
     #[test]
