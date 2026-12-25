@@ -4,13 +4,17 @@
 //! large as it ever was. To return it takes some milliseconds of the RIB
 //! thread, so it is done once the table has shrunk to half: a table that
 //! comes and goes costs one call each time it goes, however large, and one
-//! that changes all the time and keeps its size costs none.
+//! that changes all the time and keeps its size costs none. And once more a
+//! little later: what the neighbors were yet to be sent of it goes after it.
 
 use std::time::{Duration, Instant};
 
 /// How long after the last change, at the least, the routes are counted: a
 /// table that is withdrawn is gone by then.
 const SETTLE: Duration = Duration::from_secs(1);
+
+/// How long after memory was returned it is returned once more.
+const AFTERWARDS: Duration = Duration::from_secs(10);
 
 /// The routes, as far as they matter here.
 #[derive(Debug, Default)]
@@ -19,6 +23,8 @@ pub(crate) struct Shrink {
     most: usize,
     /// When to count next, after a change.
     due: Option<Instant>,
+    /// When to return memory once more.
+    again: Option<Instant>,
 }
 
 impl Shrink {
@@ -32,22 +38,23 @@ impl Shrink {
 
     /// When to call [`Shrink::check`] though nothing happens.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        self.due
+        self.due.into_iter().chain(self.again).min()
     }
 
     /// Whether memory is to be returned: once the count is due and `routes`
     /// are at most half of what there were.
     pub(crate) fn check(&mut self, routes: impl FnOnce() -> usize, now: Instant) -> bool {
-        if self.due.is_none_or(|at| now < at) {
-            return false;
+        let again = self.again.take_if(|at| *at <= now).is_some();
+        if self.due.take_if(|at| *at <= now).is_none() {
+            return again;
         }
-        self.due = None;
         let routes = routes();
         self.most = self.most.max(routes);
         if self.most < Shrink::WORTH || routes > self.most / 2 {
-            return false;
+            return again;
         }
         self.most = routes;
+        self.again = Some(now + AFTERWARDS);
         true
     }
 }
@@ -62,13 +69,19 @@ mod tests {
         let mut s = Shrink::default();
         let mut at = 0;
         let mut count = |routes: usize| {
-            at += 2;
+            at += 20;
             let now = t + Duration::from_secs(at);
             s.changed(now);
             assert!(!s.check(|| unreachable!(), now), "too soon");
             let due = s.next_deadline().unwrap();
             let returned = s.check(|| routes, due);
-            assert_eq!(s.next_deadline(), None);
+            // Once more, and that is all.
+            let again = s.next_deadline();
+            assert_eq!(again, returned.then_some(due + AFTERWARDS));
+            if let Some(again) = again {
+                assert!(s.check(|| unreachable!(), again));
+                assert_eq!(s.next_deadline(), None);
+            }
             returned
         };
         let steps = [
