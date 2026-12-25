@@ -1270,17 +1270,13 @@ impl Lowerer {
 
     /// One family name.
     fn family(&mut self, a: &Arg) -> Option<AddressFamily> {
-        match a.value.as_str() {
-            "ipv4-unicast" => Some(AddressFamily::IPV4_UNICAST),
-            "ipv6-unicast" => Some(AddressFamily::IPV6_UNICAST),
-            _ => {
-                self.err(
-                    a.pos,
-                    format!("`{}` is not `ipv4-unicast` or `ipv6-unicast`", a.value),
-                );
-                None
-            }
+        let family = a.value.parse().ok();
+        if family.is_none() {
+            let names = AddressFamily::KNOWN.map(|(_, name)| format!("`{name}`"));
+            let error = format!("`{}` is not one of {}", a.value, names.join(", "));
+            self.err(a.pos, error);
         }
+        family
     }
 }
 

@@ -48,7 +48,9 @@ use bgpfc_wire::orf::{Change, FilterMessage, PrefixEntry, When};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::route_refresh::{ROUTE_REFRESH_LEN, RefreshSubtype, RouteRefreshMessage};
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
-use bgpfc_wire::update::{DecodeContext, NextHops, PeerKind, UpdateMessage};
+use bgpfc_wire::update::{
+    DecodeContext, DecodedUpdate, NextHops, PeerKind, UpdateError, UpdateMessage,
+};
 
 use crate::auth::PeerAuth;
 use crate::bfd::Bfd;
@@ -1817,7 +1819,9 @@ impl Peer {
             confederation: self.cfg.fsm.confederation,
             ..decode_context(self.session.as_ref(), self.cfg.allow_as_set)
         };
-        match UpdateMessage::decode(body, &ctx) {
+        let families = (self.session.as_ref()).map_or(&[][..], |s| &s.receive_families);
+        let decoded = UpdateMessage::decode(body, &ctx);
+        match decoded.and_then(|d| unless_alone(d, families)) {
             Ok(decoded) => {
                 let established = self.fsm.state() == State::Established;
                 self.event(Event::UpdateMsg, now);
@@ -1857,6 +1861,16 @@ impl Peer {
                         bgpfc_log::info!(
                             "accumulated igp metric ignored, as aigp is off",
                             peer = self.cfg.addr
+                        );
+                    }
+                    // RFC 9552 §8.2.2: "SHOULD log a message for any errors
+                    // found during syntax validation".
+                    let passed_over = decoded.message.nlri_discarded();
+                    if passed_over > 0 {
+                        bgpfc_log::warn!(
+                            "malformed nlri passed over",
+                            peer = self.cfg.addr,
+                            routes = passed_over
                         );
                     }
                     for d in &decoded.discarded {
@@ -2176,6 +2190,22 @@ fn decode_context(session: Option<&Session>, allow_as_set: bool) -> DecodeContex
 
 /// The families `m` carries routes of, announced or withdrawn, that are not
 /// among `taken`, the families we advertised (RFC 4760 §8), each once.
+/// `update`, or a session reset where it has the only family of the session
+/// disabled and that is one of those that say so: RFC 9552 §8.2.2, "the router
+/// MUST perform a 'session reset' when the session is only being used for
+/// BGP-LS".
+fn unless_alone(
+    update: DecodedUpdate,
+    families: &[AddressFamily],
+) -> Result<DecodedUpdate, UpdateError> {
+    match (&update.disabled[..], families) {
+        ([lost, ..], [only]) if lost.family == *only && !only.is_unicast() => Err(UpdateError {
+            notification: lost.error.clone(),
+        }),
+        _ => Ok(update),
+    }
+}
+
 fn unadvertised(m: &UpdateMessage, taken: &[AddressFamily]) -> Vec<AddressFamily> {
     let ipv4 =
         (!m.withdrawn.is_empty() || !m.nlri.is_empty()).then_some(AddressFamily::IPV4_UNICAST);
@@ -2254,6 +2284,7 @@ mod tests {
         let mut m = UpdateMessage {
             withdrawn: vec![p("192.0.2.0/24")],
             mp_reach: Some(MpReach {
+                objects: bgpfc_wire::nlri::Objects::default(),
                 family: v6,
                 next_hop: NextHop::Ipv6 {
                     global: "2001:db8::1".parse().unwrap(),
@@ -2262,6 +2293,7 @@ mod tests {
                 nlri: vec![p("2001:db8:1::/48")],
             }),
             mp_unreach: Some(MpUnreach {
+                objects: bgpfc_wire::nlri::Objects::default(),
                 family: v6,
                 withdrawn: vec![p("2001:db8:2::/48")],
             }),
@@ -3077,5 +3109,25 @@ mod tests {
             d.disabled.iter().map(|x| x.family).collect::<Vec<_>>(),
             vec![v4]
         );
+    }
+
+    #[test]
+    fn the_only_family_disabled_ends_the_session_where_its_rfc_says_so() {
+        // RFC 9552 §8.2.2.
+        let (ls, v4) = (AddressFamily::LINK_STATE, AddressFamily::IPV4_UNICAST);
+        let lost = |family| DecodedUpdate {
+            disabled: vec![bgpfc_wire::update::DisabledFamily {
+                family,
+                error: DecodeError::update(
+                    bgpfc_wire::error::UpdateSubcode::OptionalAttributeError,
+                    vec![1],
+                ),
+            }],
+            ..DecodedUpdate::default()
+        };
+        let error = unless_alone(lost(ls), &[ls]).unwrap_err();
+        assert_eq!(error.notification, lost(ls).disabled[0].error);
+        assert!(unless_alone(lost(ls), &[v4, ls]).is_ok());
+        assert!(unless_alone(lost(v4), &[v4]).is_ok());
     }
 }

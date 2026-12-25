@@ -40,7 +40,7 @@ impl Lowerer {
         let prefix: Prefix = self.parse(first, "a prefix (`address/length`)")?;
         let max = match prefix {
             Prefix::V4 { .. } => 32,
-            Prefix::V6 { .. } => 128,
+            Prefix::V6 { .. } | Prefix::Object(_) => 128,
         };
         let mut ge = None;
         let mut le = None;
@@ -307,6 +307,10 @@ impl Lowerer {
                 let a = one(self)?;
                 self.parse(a, "`valid`, `invalid`, `not-found` or `disabled`")
                     .map(Match::Rpki)
+            }
+            "family" => {
+                let a = one(self)?;
+                self.family(a).map(Match::Family)
             }
             _ => {
                 self.err(kind.pos, format!("unknown match clause `{}`", kind.value));

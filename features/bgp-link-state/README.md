@@ -25,7 +25,7 @@ domains; routers rarely use the routes themselves.
 | BIRD 3.4 | no | no BGP-LS family or attribute in docs or `proto/bgp` |
 | FRR 10.9-dev | yes | `bgpd` `address-family link-state`; produces from IS-IS/OSPF via zebra's TED, or from BGP-only fabrics; also consumes |
 | GoBGP 4.11 | partial | `ls` family carried; node/link/prefix/SRv6 SID/SR Policy NLRI originated from CLI/gRPC; no IGP source |
-| bgpfc | not planned | `docs/bgp-rfcs.md` marks RFC 9552, 9085, 9086, 9514 `no` |
+| bgpfc | partial | `families link-state`: takes, reflects and shows the topology; does not produce one. The TLVs of RFC 9085, 9086 and 9514 are passed on and shown as octets |
 
 ## BIRD
 
@@ -92,9 +92,11 @@ gobgp global rib add -a ls node bgp protocol 2 identifier 7 local-asn 65001 loca
 
 ## bgpfc
 
-`not planned`. `docs/bgp-rfcs.md` marks RFC 9552 and the BGP-LS extensions
-`no` ("outside what bgpfc is for"). bgpfc runs no IGP and negotiates no
-BGP-LS family.
+`families link-state` for a neighbor: bgpfcd takes the topology, reflects or
+passes it on octet for octet, sends it to monitoring stations and shows it
+(`show routes link-state`, `GET /v1/routes?family=link-state`). It produces
+none. What it does not know, the segment routing and SRv6 TLVs among it, is
+kept and shown as octets.
 
 ## Differences that matter
 

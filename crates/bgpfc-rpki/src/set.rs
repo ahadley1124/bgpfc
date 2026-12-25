@@ -76,6 +76,7 @@ impl VrpSet {
         let added = match vrp.prefix() {
             Prefix::V4 { addr, len } => insert_in(&mut self.v4, u32::from(addr), len, auth),
             Prefix::V6 { addr, len } => insert_in(&mut self.v6, u128::from(addr), len, auth),
+            Prefix::Object(_) => false,
         };
         if added {
             self.len += 1;
@@ -92,6 +93,7 @@ impl VrpSet {
         let removed = match vrp.prefix() {
             Prefix::V4 { addr, len } => remove_in(&mut self.v4, u32::from(addr), len, auth),
             Prefix::V6 { addr, len } => remove_in(&mut self.v6, u128::from(addr), len, auth),
+            Prefix::Object(_) => false,
         };
         if removed {
             self.len -= 1;
@@ -109,6 +111,7 @@ impl VrpSet {
         match vrp.prefix() {
             Prefix::V4 { addr, len } => auths(&self.v4, u32::from(addr), len).contains(&auth),
             Prefix::V6 { addr, len } => auths(&self.v6, u128::from(addr), len).contains(&auth),
+            Prefix::Object(_) => false,
         }
     }
 
@@ -118,12 +121,14 @@ impl VrpSet {
     }
 
     /// The validation state of a route for `prefix` whose Route Origin
-    /// ASN is `origin` (RFC 6811 §2). Never `Disabled`.
+    /// ASN is `origin` (RFC 6811 §2). `Disabled` for what is no IP prefix alone,
+    /// which no ROA is about.
     #[must_use]
     pub fn validate(&self, prefix: Prefix, origin: RouteOrigin) -> RovState {
         match prefix {
             Prefix::V4 { addr, len } => validate_in(&self.v4, u32::from(addr), len, origin),
             Prefix::V6 { addr, len } => validate_in(&self.v6, u128::from(addr), len, origin),
+            Prefix::Object(_) => RovState::Disabled,
         }
     }
 }

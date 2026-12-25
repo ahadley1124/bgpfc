@@ -182,6 +182,7 @@ fn updates(n: u32, v6: bool, peer_as: u32, origin: u32) -> Vec<DecodedUpdate> {
             .collect();
         if v6 {
             message.mp_reach = Some(MpReach {
+                objects: bgpfc_wire::nlri::Objects::default(),
                 family: AddressFamily::IPV6_UNICAST,
                 next_hop: NextHop::Ipv6 {
                     global: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),

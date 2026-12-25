@@ -20,9 +20,10 @@ use bgpfc_bmp::{Peer, Route, Stat, View, stat};
 use bgpfc_config::ast::BmpView;
 use bgpfc_fsm::Session;
 use bgpfc_rib::attrs::announced;
-use bgpfc_rib::{AttrSet, Batch, Change, Output, PathAttrs, Rib, Sink, Watch};
+use bgpfc_rib::{AttrSet, Batch, Change, Names, Output, PathAttrs, Rib, Sink, Watch};
 use bgpfc_wire::capability::{Capability, NextHopEncoding};
 use bgpfc_wire::header::{MessageType, frame};
+use bgpfc_wire::mp::MpReach;
 use bgpfc_wire::open::OpenMessage;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Afi, Asn, HoldTime, PathId, RouterId};
@@ -280,7 +281,8 @@ impl Feed {
         };
         if update.treated_as_withdraw.is_some() {
             let m = &update.message;
-            let prefixes = m.nlri.len() + m.mp_reach.as_ref().map_or(0, |r| r.nlri.len());
+            let mp = |r: &MpReach| r.nlri.len() + r.objects.all.len();
+            let prefixes = m.nlri.len() + m.mp_reach.as_ref().map_or(0, mp);
             let prefixes = u32::try_from(prefixes).unwrap_or(u32::MAX);
             up.treated.0 = up.treated.0.wrapping_add(1);
             up.treated.1 = up.treated.1.wrapping_add(prefixes);
@@ -291,6 +293,10 @@ impl Feed {
         let Some(info) = rib.peer(addr) else {
             return;
         };
+        // The RIB has yet to number the destinations it does not know.
+        let mut names = Names::default();
+        let numbered = names.read(update);
+        let update = numbered.as_ref().unwrap_or(update);
         let mut batches: BTreeMap<AddressFamily, Batch> = BTreeMap::new();
         let taken = |family| {
             info.receives(family) && !update.disables(family) && !rib.family_disabled(addr, family)
@@ -301,7 +307,7 @@ impl Feed {
             withdraw(batches.entry(family).or_default(), prefix, id);
         }
         for (family, batch) in std::mem::take(&mut batches) {
-            self.routes((Some(addr), View::PrePolicy), family, &batch);
+            self.routes((Some(addr), View::PrePolicy), family, &batch, &names);
         }
         for (family, next_hop, prefixes, ids) in announced(update).filter(|a| taken(a.0)) {
             let attrs = Arc::new(PathAttrs::from_update(&update.message, next_hop).into());
@@ -311,7 +317,7 @@ impl Feed {
                 let id = info.receives_paths(family).then_some(id);
                 announce(&mut batch, &attrs, *prefix, id);
             }
-            self.routes((Some(addr), View::PrePolicy), family, &batch);
+            self.routes((Some(addr), View::PrePolicy), family, &batch, &names);
         }
     }
 
@@ -419,13 +425,13 @@ impl Feed {
             }
         });
         for ((stream, family), batch) in batches {
-            self.routes(stream, family, &batch);
+            self.routes(stream, family, &batch, rib.names());
         }
     }
 
     /// Routes that came or went just now.
-    fn routes(&self, stream: Stream, family: AddressFamily, batch: &Batch) {
-        for update in described(batch, family) {
+    fn routes(&self, stream: Stream, family: AddressFamily, batch: &Batch, names: &Names) {
+        for update in described(batch, family, names) {
             self.update(stream, false, &update);
         }
     }
@@ -602,7 +608,7 @@ impl Feed {
                     announce(&mut batch, attrs, *prefix, *id);
                 }
                 // What it was sent, so with what the session rewrites.
-                let sent = batch.encode(self.us, family, info);
+                let sent = batch.encode(self.us, family, info, rib.names());
                 for m in sent.unwrap_or_else(|e| failed(&e)) {
                     put((Some(*addr), View::AdjRibOut), !info.four_octet_as, &m);
                 }
@@ -624,7 +630,7 @@ impl Feed {
             }
         }
         for (stream, batch) in &batches {
-            for m in described(batch, family) {
+            for m in described(batch, family, rib.names()) {
                 put(*stream, false, &m);
             }
         }
@@ -737,8 +743,8 @@ fn withdraw(batch: &mut Batch, prefix: Prefix, id: Option<PathId>) {
 }
 
 /// The batch in UPDATE messages.
-fn described(batch: &Batch, family: AddressFamily) -> Vec<Vec<u8>> {
-    batch.describe(family).unwrap_or_else(|e| failed(&e))
+fn described(batch: &Batch, family: AddressFamily, names: &Names) -> Vec<Vec<u8>> {
+    batch.describe(family, names).unwrap_or_else(|e| failed(&e))
 }
 
 /// A route the stations are not told of: one with attributes no message has

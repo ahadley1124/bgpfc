@@ -29,15 +29,18 @@ use std::sync::Arc;
 use bgpfc_wire::community::{Community, ExtendedCommunity};
 use bgpfc_wire::error::EncodeError;
 use bgpfc_wire::header::{HEADER_LEN, MessageType, frame};
+use bgpfc_wire::link_state;
 use bgpfc_wire::mp::{MpUnreach, NextHop};
+use bgpfc_wire::nlri::Objects;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
-use bgpfc_wire::types::{AddressFamily, PathId};
+use bgpfc_wire::types::{AddressFamily, Asn, PathId};
 use bgpfc_wire::update::{AddPathFamilies, EncodeContext, PathIds, PeerKind, UpdateMessage};
 
 use crate::attr_set::AttrSet;
 use crate::attrs::{Forward, Marks, PathAttrs, add_paths};
 use crate::decision::DEFAULT_LOCAL_PREF;
+use crate::names::Names;
 use crate::otc;
 use crate::peer::{Ases, PeerInfo};
 use crate::reflection;
@@ -129,6 +132,16 @@ pub fn end_of_rib(family: AddressFamily, to: &PeerInfo) -> Result<Vec<u8>, Encod
     )
 }
 
+/// The Only to Customer attribute that a route goes to `to` with. RFC 9234 §5:
+/// its procedures "are applicable only for the address families AFI 1 (IPv4) and
+/// AFI 2 (IPv6) with SAFI 1 (unicast)".
+fn only_to_customer(us: Ases, attrs: &AttrSet, to: &PeerInfo) -> Option<Asn> {
+    if attrs.marks().forward == Forward::Nowhere {
+        return attrs.otc();
+    }
+    otc::egress(us, attrs.otc(), to)
+}
+
 /// Whether attributes allow a route of `family` to `to` at all: RFC 1997
 /// `NO_ADVERTISE` goes nowhere; `NO_EXPORT` and `NO_EXPORT_SUBCONFED` stay
 /// inside the AS or, of a confederation, the Member-AS. RFC 8950 §4: an IPv6 next hop
@@ -143,7 +156,9 @@ pub fn end_of_rib(family: AddressFamily, to: &PeerInfo) -> Result<Vec<u8>, Encod
 #[must_use]
 pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool {
     let silent = attrs.has_community(Community::NO_ADVERTISE);
-    if (silent && !to.options.is_client()) || otc::blocks_egress(attrs, to) {
+    if (silent && !to.options.is_client())
+        || (attrs.marks().forward != Forward::Nowhere && otc::blocks_egress(attrs, to))
+    {
         return false;
     }
     // RFC 1997: NO_EXPORT stays inside the "BGP confederation boundary",
@@ -164,6 +179,9 @@ pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool 
         return false;
     }
     // One whose traffic we drop has no next hop but us.
+    if attrs.marks().forward == Forward::Nowhere {
+        return true;
+    }
     if attrs.marks().forward != Forward::NextHop && own_next_hop(family, to).is_none() {
         return false;
     }
@@ -193,7 +211,8 @@ pub(crate) fn keeps_next_hop(family: AddressFamily, forward: Forward, to: &PeerI
     // RFC 7947 §2.2.1: "the NEXT_HOP attribute MUST be passed unmodified to the
     // route server clients".
     let ours = to.kind == PeerKind::External && !to.options.is_client();
-    !((ours || forward != Forward::NextHop) && own_next_hop(family, to).is_some())
+    let replaced = ours || !matches!(forward, Forward::NextHop | Forward::Nowhere);
+    !(replaced && own_next_hop(family, to).is_some())
 }
 
 /// Our address on the session as the next hop of a route of `family`, if it
@@ -209,6 +228,9 @@ fn own_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextHop> {
         link_local: None,
     };
     match (family, to.local_addr) {
+        // Of whichever kind the session is (RFC 9552 §5.5 and others).
+        (f, IpAddr::V4(a)) if !f.is_unicast() => Some(NextHop::Ipv4(a)),
+        (f, IpAddr::V6(a)) if !f.is_unicast() => Some(v6(a)),
         (AddressFamily::IPV4_UNICAST, IpAddr::V4(a)) => Some(NextHop::Ipv4(a)),
         (AddressFamily::IPV4_UNICAST, IpAddr::V6(a)) if to.extended_next_hop.contains(&family) => {
             Some(v6(a))
@@ -291,7 +313,7 @@ pub fn rewrite(
     }
     // RFC 9234 §5: the egress procedure adds the attribute, with our AS, to
     // a route sent to a customer, a peer or an RS-Client that has none.
-    out.otc = otc::egress(us, attrs.otc(), to);
+    out.otc = only_to_customer(us, attrs, to);
     // RFC 7311 §3.3: "The AIGP attribute MUST NOT be sent on any BGP session
     // for which AIGP_SESSION is disabled."
     if !to.options.aigp {
@@ -343,7 +365,7 @@ fn with_link_local(next_hop: NextHop, to: &PeerInfo) -> NextHop {
             global,
             link_local: (to.options.link_local).filter(|_| to.local_addr == IpAddr::V6(global)),
         },
-        v4 @ NextHop::Ipv4(_) => v4,
+        other => other,
     }
 }
 
@@ -381,7 +403,7 @@ pub fn same_rewrite(
         && a.large_communities().eq(b.large_communities())
         && a.unknown() == b.unknown()
         && (!to.options.aigp || a.aigp() == b.aigp())
-        && otc::egress(us, a.otc(), to) == otc::egress(us, b.otc(), to)
+        && only_to_customer(us, a, to) == only_to_customer(us, b, to)
         && sent_next_hop(family, a, to) == sent_next_hop(family, b, to);
     kept && match to.kind {
         PeerKind::External => {
@@ -557,6 +579,7 @@ impl Batch {
         us: Ases,
         family: AddressFamily,
         to: &PeerInfo,
+        names: &Names,
     ) -> Result<Vec<Vec<u8>>, EncodeError> {
         #[cfg(feature = "profiling")]
         let _span = bgpfc_prof::Timer::start(&bgpfc_prof::metrics::ADJ_RIB_OUT_BUILD);
@@ -575,6 +598,7 @@ impl Batch {
             family,
             ctx,
             (max, max),
+            names,
             |attrs| rewrite(us, family, attrs, to),
             PathAttrs::to_update,
         )
@@ -589,7 +613,11 @@ impl Batch {
     /// [`EncodeError`] if an attribute set cannot be encoded at all.
     ///
     /// Time: O(n), n the octets sent.
-    pub fn describe(&self, family: AddressFamily) -> Result<Vec<Vec<u8>>, EncodeError> {
+    pub fn describe(
+        &self,
+        family: AddressFamily,
+        names: &Names,
+    ) -> Result<Vec<Vec<u8>>, EncodeError> {
         let with_ids = !(self.withdraw_ids.is_empty() && self.announce_ids.is_empty());
         let ctx = EncodeContext {
             four_octet_as: true,
@@ -601,6 +629,7 @@ impl Batch {
             family,
             ctx,
             (4096, 65_535),
+            names,
             AttrSet::unpack,
             PathAttrs::describe,
         )
@@ -615,6 +644,7 @@ impl Batch {
         family: AddressFamily,
         ctx: EncodeContext,
         max: (usize, usize),
+        names: &Names,
         prepare: impl Fn(&AttrSet) -> PathAttrs,
         build: impl Fn(&PathAttrs, AddressFamily, Vec<Prefix>) -> UpdateMessage,
     ) -> Result<Vec<Vec<u8>>, EncodeError> {
@@ -623,7 +653,7 @@ impl Batch {
         let extra = if with_ids { PATH_ID_OCTETS } else { 0 };
         let (max_body, largest) = (max.0 - HEADER_LEN, max.1 - HEADER_LEN);
         let mut out = Vec::new();
-        for range in chunks(&self.withdraw, max_body - WITHDRAW_OVERHEAD, extra) {
+        for range in chunks(&self.withdraw, max_body - WITHDRAW_OVERHEAD, extra, names) {
             let withdrawn = self.withdraw[range.clone()].to_vec();
             let ids = if with_ids {
                 self.withdraw_ids
@@ -633,7 +663,7 @@ impl Batch {
             } else {
                 Vec::new()
             };
-            let m = match family {
+            let mut m = match family {
                 AddressFamily::IPV4_UNICAST => UpdateMessage {
                     withdrawn,
                     path_ids: with_ids.then(|| {
@@ -645,7 +675,11 @@ impl Batch {
                     ..UpdateMessage::default()
                 },
                 _ => UpdateMessage {
-                    mp_unreach: Some(MpUnreach { family, withdrawn }),
+                    mp_unreach: Some(MpUnreach {
+                        family,
+                        withdrawn,
+                        objects: Objects::default(),
+                    }),
                     path_ids: with_ids.then(|| {
                         Box::new(PathIds {
                             mp_unreach: ids,
@@ -655,26 +689,36 @@ impl Batch {
                     ..UpdateMessage::default()
                 },
             };
+            names.write(&mut m);
             out.push(frame(MessageType::Update, &m.encode(&ctx)?)?);
         }
         for (n, (attrs, prefixes)) in self.announce.iter().enumerate() {
             // Size the attributes once, then fill each message with as
             // many prefixes as fit.
-            let attrs = prepare(attrs);
-            let empty = build(&attrs, family, Vec::new()).encode(&ctx)?;
-            let room = [max_body, largest]
-                .into_iter()
-                .filter_map(|max| max.checked_sub(empty.len() + ANNOUNCE_OVERHEAD))
-                // An IPv6 prefix with a Path Identifier.
-                .find(|room| *room >= PATH_ID_OCTETS + 17)
-                .ok_or(EncodeError::TooLong {
-                    what: "path attributes",
-                    len: empty.len(),
-                    max: largest,
-                })?;
-            for range in chunks(prefixes, room, extra) {
+            let mut attrs = prepare(attrs);
+            let mut empty = build(&attrs, family, Vec::new()).encode(&ctx)?;
+            // An IPv6 prefix with a Path Identifier, or what the family has.
+            let longest = prefixes.iter().map(|p| names.wire_len(*p)).max();
+            let least = PATH_ID_OCTETS + longest.unwrap_or(0).max(17);
+            let room = |empty: &[u8]| {
+                [max_body, largest]
+                    .into_iter()
+                    .filter_map(|max| max.checked_sub(empty.len() + ANNOUNCE_OVERHEAD))
+                    .find(|room| *room >= least)
+            };
+            // RFC 9552 §5.3: a Propagator that finds a message too long "MUST
+            // first discard the BGP-LS Attribute".
+            if room(&empty).is_none() && attrs.remove_unknown(link_state::ATTRIBUTE) {
+                empty = build(&attrs, family, Vec::new()).encode(&ctx)?;
+            }
+            let room = room(&empty).ok_or(EncodeError::TooLong {
+                what: "path attributes",
+                len: empty.len(),
+                max: largest,
+            })?;
+            for range in chunks(prefixes, room, extra, names) {
                 let chunk = prefixes[range.clone()].to_vec();
-                let m = if with_ids {
+                let mut m = if with_ids {
                     let ids = self
                         .announce_ids
                         .get(n)
@@ -684,6 +728,7 @@ impl Batch {
                 } else {
                     build(&attrs, family, chunk)
                 };
+                names.write(&mut m);
                 out.push(frame(MessageType::Update, &m.encode(&ctx)?)?);
             }
         }
@@ -714,12 +759,12 @@ const ANNOUNCE_OVERHEAD: usize = 8;
 /// Split `prefixes` into runs, as index ranges, whose encoded size stays
 /// within `room`, each prefix taking `extra` octets more than it would
 /// plain (a Path Identifier).
-fn chunks(prefixes: &[Prefix], room: usize, extra: usize) -> Vec<Range<usize>> {
+fn chunks(prefixes: &[Prefix], room: usize, extra: usize, names: &Names) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut used = 0;
     for (i, p) in prefixes.iter().enumerate() {
-        let len = extra + 1 + usize::from(p.prefix_len().div_ceil(8));
+        let len = extra + names.wire_len(*p);
         if used + len > room && i > start {
             out.push(start..i);
             start = i;

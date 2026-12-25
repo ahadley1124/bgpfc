@@ -267,7 +267,7 @@ impl Rib {
     /// Work out the hops of every destination of `family` again, and tell
     /// the FIB those that change; how many did.
     pub(crate) fn share_again(&mut self, family: AddressFamily, out: &mut impl Sink) -> usize {
-        let Some(table) = self.tables.get(family) else {
+        let Some(table) = (self.tables.get(family)).filter(|_| family.is_unicast()) else {
             return 0;
         };
         let mut changed = 0;

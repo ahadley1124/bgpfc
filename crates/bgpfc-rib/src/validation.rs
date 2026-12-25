@@ -1156,11 +1156,8 @@ impl Pass<'_> {
         self.verdicts
             .entry((Arc::as_ptr(received).addr(), direction))
             .or_insert_with(|| {
-                let path = received.as_path();
-                (
-                    Arc::clone(received),
-                    verdict_on_path(self.source, mode, info, path),
-                )
+                let verdict = verdict_on_path(self.source, mode, info, received);
+                (Arc::clone(received), verdict)
             })
             .1
     }
@@ -1304,6 +1301,7 @@ fn covered(p: Prefix) -> RangeInclusive<Prefix> {
             ),
             len: 128,
         },
+        Prefix::Object(_) => p,
     };
     p..=last
 }

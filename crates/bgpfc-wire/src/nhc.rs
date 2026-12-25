@@ -92,6 +92,7 @@ impl<'a> Nhc<'a> {
     #[must_use]
     pub fn describes(&self, next_hop: &NextHop, sender: Option<(RouterId, Asn)>) -> bool {
         match next_hop {
+            NextHop::None => false,
             NextHop::Ipv4(a) => *self.next_hop == a.octets(),
             NextHop::Ipv6 { global, .. } => {
                 let same = matches!(self.next_hop.len(), 16 | 32)

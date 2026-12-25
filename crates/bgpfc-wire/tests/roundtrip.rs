@@ -23,6 +23,7 @@ use bgpfc_wire::error::ErrorCode;
 use bgpfc_wire::error::UpdateSubcode;
 use bgpfc_wire::header::{Header, MessageType, frame};
 use bgpfc_wire::mp::{MpReach, MpUnreach, NextHop, is_global_ipv6, is_host_ipv4};
+use bgpfc_wire::nlri::{Codec, Nlri};
 use bgpfc_wire::notification::{NotificationMessage, max_data_len};
 use bgpfc_wire::open::OpenMessage;
 use bgpfc_wire::prefix::{
@@ -255,6 +256,7 @@ fn next_hop(afi: Afi) -> BoxedStrategy<NextHop> {
 /// A next hop of the same form as `nh` that is no host's.
 fn invalid_like(nh: NextHop) -> BoxedStrategy<NextHop> {
     match nh {
+        NextHop::None => Just(NextHop::Ipv4(Ipv4Addr::UNSPECIFIED)).boxed(),
         NextHop::Ipv4(_) => non_host_v4().prop_map(NextHop::Ipv4).boxed(),
         NextHop::Ipv6 { link_local, .. } => non_global_v6()
             .prop_map(move |global| NextHop::Ipv6 { global, link_local })
@@ -269,6 +271,7 @@ fn mp_reach() -> impl Strategy<Value = MpReach> {
             _ => vec(prefix_v6(), 0..=5).boxed(),
         };
         (next_hop(afi), prefixes).prop_map(move |(next_hop, nlri)| MpReach {
+            objects: bgpfc_wire::nlri::Objects::default(),
             family: AddressFamily {
                 afi,
                 safi: Safi::Unicast,
@@ -282,10 +285,12 @@ fn mp_reach() -> impl Strategy<Value = MpReach> {
 fn mp_unreach() -> impl Strategy<Value = MpUnreach> {
     prop_oneof![
         vec(prefix_v4(), 0..=5).prop_map(|withdrawn| MpUnreach {
+            objects: bgpfc_wire::nlri::Objects::default(),
             family: AddressFamily::IPV4_UNICAST,
             withdrawn
         }),
         vec(prefix_v6(), 0..=5).prop_map(|withdrawn| MpUnreach {
+            objects: bgpfc_wire::nlri::Objects::default(),
             family: AddressFamily::IPV6_UNICAST,
             withdrawn
         }),
@@ -320,7 +325,8 @@ fn unknown_code() -> impl Strategy<Value = u8> {
     prop_oneof![
         11u8..=13,
         19u8..=25,
-        27u8..=31,
+        27u8..=28,
+        30u8..=31,
         33u8..=34,
         36u8..=38,
         40u8..=255
@@ -570,6 +576,36 @@ proptest! {
         prop_assert_eq!(Prefix::decode(&mut r, p.afi()).unwrap(), p);
         prop_assert!(r.is_empty());
         prop_assert_eq!(p.to_string().parse::<Prefix>().unwrap(), p);
+    }
+
+    #[test]
+    fn link_state_nlri_round_trip(
+        all in vec((prop_oneof![1u16..=4, 90u16..99], vec(any::<u8>(), 0..=9), vec((258u16..600, vec(any::<u8>(), 0..=9)), 0..=4)), 0..=6),
+        ids in any::<bool>(),
+    ) {
+        let codec = Codec::LinkState;
+        let objects: Vec<Nlri> = all.into_iter().map(|(kind, id, mut tlvs)| {
+            // RFC 9552 §5.1: in order by type, length and value.
+            tlvs.sort_by_key(|(t, v)| (*t, v.len(), v.clone()));
+            let mut body = vec![3];
+            body.extend(id.iter().chain(&[0; 8]).take(8));
+            for (t, v) in tlvs {
+                body.extend(t.to_be_bytes());
+                body.extend(u16::try_from(v.len()).unwrap().to_be_bytes());
+                body.extend(v);
+            }
+            let mut key = kind.to_be_bytes().to_vec();
+            key.extend(u16::try_from(body.len()).unwrap().to_be_bytes());
+            key.extend(body);
+            Nlri { key: key.into(), rest: Box::default() }
+        }).collect();
+        let ids: Vec<PathId> = if ids { (0u32..).map(PathId).take(objects.len()).collect() } else { Vec::new() };
+        let mut wire = Vec::new();
+        codec.encode(&objects, &ids, &mut wire);
+        let (again, read) = codec.decode(&wire, !ids.is_empty()).unwrap();
+        prop_assert_eq!(again.discarded, 0);
+        prop_assert_eq!(again.all, objects);
+        prop_assert_eq!(read, ids);
     }
 
     #[test]

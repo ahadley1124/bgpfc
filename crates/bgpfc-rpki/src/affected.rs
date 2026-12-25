@@ -126,6 +126,7 @@ impl PrefixSet {
         let added = match prefix {
             Prefix::V4 { addr, len } => insert_in(&mut self.v4, u32::from(addr), len),
             Prefix::V6 { addr, len } => insert_in(&mut self.v6, u128::from(addr), len),
+            Prefix::Object(_) => false,
         };
         if added {
             self.len += 1;
@@ -139,6 +140,7 @@ impl PrefixSet {
         match prefix {
             Prefix::V4 { addr, len } => self.v4.get(u32::from(addr), len).is_some(),
             Prefix::V6 { addr, len } => self.v6.get(u128::from(addr), len).is_some(),
+            Prefix::Object(_) => false,
         }
     }
 
@@ -149,6 +151,7 @@ impl PrefixSet {
         match route {
             Prefix::V4 { addr, len } => self.v4.covering(u32::from(addr), len).next().is_some(),
             Prefix::V6 { addr, len } => self.v6.covering(u128::from(addr), len).next().is_some(),
+            Prefix::Object(_) => false,
         }
     }
 

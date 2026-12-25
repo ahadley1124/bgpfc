@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use crate::reader::{Reader, WriteBytes as _};
-use crate::types::{AddressFamily, Afi, PathId};
+use crate::types::{AddressFamily, Afi, PathId, Safi};
 
 /// An IP prefix in canonical form: host bits are zero.
 ///
@@ -32,6 +32,10 @@ pub enum Prefix {
         /// Prefix length, 0..=128.
         len: u8,
     },
+    /// A destination of a family whose are no IP prefixes ([`crate::nlri`]), by
+    /// a number that who keeps them gave it: the RIB keeps routes to these as it
+    /// does those to prefixes. Never on the wire, and within no prefix.
+    Object([u8; 4]),
 }
 
 // The RIB and FIB tables are B-trees keyed by prefix, so every lookup
@@ -48,8 +52,9 @@ impl Ord for Prefix {
             (Prefix::V6 { addr: a, len: l }, Prefix::V6 { addr: b, len: m }) => {
                 u128::from(*a).cmp(&u128::from(*b)).then(l.cmp(m))
             }
-            (Prefix::V4 { .. }, Prefix::V6 { .. }) => Ordering::Less,
-            (Prefix::V6 { .. }, Prefix::V4 { .. }) => Ordering::Greater,
+            (Prefix::Object(a), Prefix::Object(b)) => a.cmp(b),
+            (Prefix::V4 { .. }, _) | (_, Prefix::Object(_)) => Ordering::Less,
+            (_, Prefix::V4 { .. }) | (Prefix::Object(_), _) => Ordering::Greater,
         }
     }
 }
@@ -83,7 +88,15 @@ impl Prefix {
         match self {
             Prefix::V4 { .. } => Afi::Ipv4,
             Prefix::V6 { .. } => Afi::Ipv6,
+            Prefix::Object(_) => Afi::Unknown(0),
         }
+    }
+
+    /// Whether it stands for a destination that is no IP prefix, and so has none
+    /// of an address, a length and prefixes within it.
+    #[must_use]
+    pub const fn is_object(&self) -> bool {
+        matches!(self, Prefix::Object(_))
     }
 
     /// Prefix length in bits.
@@ -91,6 +104,7 @@ impl Prefix {
     pub const fn prefix_len(&self) -> u8 {
         match self {
             Prefix::V4 { len, .. } | Prefix::V6 { len, .. } => *len,
+            Prefix::Object(_) => 0,
         }
     }
 
@@ -100,6 +114,7 @@ impl Prefix {
         match self {
             Prefix::V4 { addr, .. } => IpAddr::V4(*addr),
             Prefix::V6 { addr, .. } => IpAddr::V6(*addr),
+            Prefix::Object(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
         }
     }
 
@@ -115,6 +130,9 @@ impl Prefix {
     /// Whether `other` is this prefix or a more specific one within it.
     #[must_use]
     pub fn contains(&self, other: &Prefix) -> bool {
+        if self.is_object() || other.is_object() {
+            return self == other;
+        }
         self.prefix_len() <= other.prefix_len() && self.covers(other.addr())
     }
 
@@ -124,6 +142,10 @@ impl Prefix {
         match self {
             Prefix::V4 { .. } => AddressFamily::IPV4_UNICAST,
             Prefix::V6 { .. } => AddressFamily::IPV6_UNICAST,
+            Prefix::Object(_) => AddressFamily {
+                afi: Afi::Unknown(0),
+                safi: Safi::Unknown(0),
+            },
         }
     }
 
@@ -152,12 +174,16 @@ impl Prefix {
     /// Append the `<length, prefix>` tuple: one length octet, then the
     /// minimum number of octets holding `len` bits (RFC 4271 §4.3).
     pub fn encode(&self, out: &mut Vec<u8>) {
+        if self.is_object() {
+            return;
+        }
         let len = self.prefix_len();
         out.put_u8(len);
         let octets = prefix_octets(len);
         match self {
             Prefix::V4 { addr, .. } => out.put_bytes(&addr.octets()[..octets]),
             Prefix::V6 { addr, .. } => out.put_bytes(&addr.octets()[..octets]),
+            Prefix::Object(_) => {}
         }
     }
 
@@ -322,6 +348,9 @@ impl std::error::Error for NlriError {}
 
 impl fmt::Display for Prefix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Prefix::Object(n) = self {
+            return write!(f, "object {}", u32::from_be_bytes(*n));
+        }
         write!(f, "{}/{}", self.addr(), self.prefix_len())
     }
 }
@@ -376,7 +405,7 @@ impl Ipv4Key {
                 addr: u32::from(addr),
                 len,
             }),
-            Prefix::V6 { .. } => None,
+            Prefix::V6 { .. } | Prefix::Object(_) => None,
         }
     }
 

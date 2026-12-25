@@ -52,6 +52,7 @@ pub(super) fn withdraw_paths(paths: &[(&str, u32)]) -> DecodedUpdate {
     let mut path_ids = PathIds::default();
     if paths[0].0.contains(':') {
         message.mp_unreach = Some(bgpfc_wire::mp::MpUnreach {
+            objects: bgpfc_wire::nlri::Objects::default(),
             family: V6,
             withdrawn: prefixes,
         });
@@ -1264,21 +1265,27 @@ fn a_batch_without_identifiers_for_a_peer_sent_paths_is_an_error_not_a_panic() {
     let mut batch = Batch::default();
     batch.withdraw.push(dst);
     assert_eq!(
-        batch.encode(Asn(65_000).into(), V4, &to),
+        batch.encode(Asn(65_000).into(), V4, &to, &crate::Names::default()),
         Err(EncodeError::PathIdsMissing(V4))
     );
     let a = Arc::new(attrs(&[65_001], "192.0.2.1").pack());
     let mut batch = Batch::default();
     batch.announce(&a, dst);
     assert_eq!(
-        batch.encode(Asn(65_000).into(), V4, &to),
+        batch.encode(Asn(65_000).into(), V4, &to, &crate::Names::default()),
         Err(EncodeError::PathIdsMissing(V4))
     );
     // With identifiers it encodes.
     let mut batch = Batch::default();
     batch.withdraw_path(dst, PathId(3));
     batch.announce_path(&a, dst, PathId(4));
-    assert_eq!(batch.encode(Asn(65_000).into(), V4, &to).unwrap().len(), 2);
+    assert_eq!(
+        batch
+            .encode(Asn(65_000).into(), V4, &to, &crate::Names::default())
+            .unwrap()
+            .len(),
+        2
+    );
 }
 
 #[test]

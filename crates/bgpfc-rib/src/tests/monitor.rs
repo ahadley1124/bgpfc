@@ -426,7 +426,7 @@ fn a_batch_is_described_as_it_is() {
     plain.withdraw.push(nth(1));
     plain.announce(&native, nth(2));
     plain.announce(&over_v6, nth(3));
-    let messages = plain.describe(v4).unwrap();
+    let messages = plain.describe(v4, &crate::Names::default()).unwrap();
     assert_eq!(messages.len(), 3);
     let updates: Vec<_> = (messages.iter())
         .map(|m| decode(m, AddPathFamilies::NONE))
@@ -448,7 +448,7 @@ fn a_batch_is_described_as_it_is() {
     let mut paths = crate::Batch::default();
     paths.withdraw_path(nth(1), PathId(7));
     paths.announce_path(&native, nth(2), PathId(8));
-    let messages = paths.describe(v4).unwrap();
+    let messages = paths.describe(v4, &crate::Names::default()).unwrap();
     let with_ids = AddPathFamilies::of(&[v4]);
     let gone = decode(&messages[0], with_ids);
     assert_eq!(

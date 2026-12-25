@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 871d9577009f0a5cd1cc705b6d986e38d3a6321fbddb041d93865581e8ba1a16 # shrinks to m = UpdateMessage { withdrawn: [], nlri: [], mp_reach: None, mp_unreach: None, attributes: [Origin(Igp), AsPath([]), NextHop(1.0.0.0)] }, value = [0, 0, 0, 0, 0]
 cc 6a6129daacc02480846f721e4628d1e2b322a55cd095cc48c81bed2b5422a8e2 # shrinks to m = UpdateMessage { withdrawn: [], nlri: [], mp_reach: None, mp_unreach: None, attributes: [Origin(Igp), AsPath([]), NextHop(1.0.0.0), Unknown { flags: 192, code: 26, value: [] }], path_ids: None }
+cc 749bc3b19a25ac7bab7712087a4644f19d7ee33ea6dec2f885957fa033ef18e7 # shrinks to m = UpdateMessage { withdrawn: [], nlri: [], mp_reach: None, mp_unreach: None, attributes: [Origin(Igp), AsPath([]), NextHop(1.0.0.0), Unknown { flags: 192, code: 29, value: [] }], path_ids: None }, bad = 0.0.0.0

@@ -291,10 +291,43 @@ impl AddressFamily {
         afi: Afi::Ipv6,
         safi: Safi::Unicast,
     };
+    /// BGP Link-State (RFC 9552 §5.2).
+    pub const LINK_STATE: AddressFamily = AddressFamily {
+        afi: Afi::Unknown(crate::link_state::AFI),
+        safi: Safi::Unknown(crate::link_state::SAFI),
+    };
+
+    /// The families there is code for, with their names.
+    pub const KNOWN: [(AddressFamily, &str); 3] = [
+        (AddressFamily::IPV4_UNICAST, "ipv4-unicast"),
+        (AddressFamily::IPV6_UNICAST, "ipv6-unicast"),
+        (AddressFamily::LINK_STATE, "link-state"),
+    ];
+
+    /// Whether its routes are to IP prefixes and say where to send packets.
+    #[must_use]
+    pub const fn is_unicast(self) -> bool {
+        matches!(self.afi, Afi::Ipv4 | Afi::Ipv6) && matches!(self.safi, Safi::Unicast)
+    }
+}
+
+impl std::str::FromStr for AddressFamily {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<AddressFamily, ()> {
+        let found = AddressFamily::KNOWN.iter().find(|(_, name)| *name == s);
+        found.map(|(family, _)| *family).ok_or(())
+    }
 }
 
 impl fmt::Display for AddressFamily {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let known = AddressFamily::KNOWN
+            .iter()
+            .find(|(family, _)| family == self);
+        if let Some((_, name)) = known {
+            return f.write_str(name);
+        }
         let afi = match self.afi {
             Afi::Ipv4 => "ipv4".to_owned(),
             Afi::Ipv6 => "ipv6".to_owned(),

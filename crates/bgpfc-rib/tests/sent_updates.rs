@@ -108,6 +108,7 @@ fn update(step: &Step, info: &PeerInfo) -> DecodedUpdate {
             message.withdrawn = routes;
         } else {
             message.mp_unreach = Some(MpUnreach {
+                objects: bgpfc_wire::nlri::Objects::default(),
                 family,
                 withdrawn: routes,
             });
@@ -139,6 +140,7 @@ fn update(step: &Step, info: &PeerInfo) -> DecodedUpdate {
     };
     if family == V6 || (step.v6_next_hop && info.extended_next_hop.contains(&V4)) {
         message.mp_reach = Some(MpReach {
+            objects: bgpfc_wire::nlri::Objects::default(),
             family,
             next_hop: v6_next_hop,
             nlri: routes,

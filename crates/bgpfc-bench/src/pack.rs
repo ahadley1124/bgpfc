@@ -8,6 +8,7 @@ use bgpfc_wire::attribute::PathAttribute;
 use bgpfc_wire::error::EncodeError;
 use bgpfc_wire::header::{MessageType, frame};
 use bgpfc_wire::mp::{MpReach, MpUnreach, NextHop};
+use bgpfc_wire::nlri::Objects;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::{EncodeContext, UpdateMessage};
@@ -235,6 +236,7 @@ fn announcement(family: AddressFamily, set: &AttrSet, nlri: Vec<Prefix>) -> (Upd
                     family,
                     next_hop,
                     nlri,
+                    objects: Objects::default(),
                 }),
                 ..UpdateMessage::default()
             },
@@ -254,6 +256,7 @@ fn withdrawal(family: AddressFamily, prefixes: Vec<Prefix>) -> UpdateMessage {
             mp_unreach: Some(MpUnreach {
                 family,
                 withdrawn: prefixes,
+                objects: Objects::default(),
             }),
             ..UpdateMessage::default()
         }

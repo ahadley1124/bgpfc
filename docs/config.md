@@ -165,7 +165,8 @@ match        = "prefix" prefix-entry
              | "origin" ( "igp" | "egp" | "incomplete" )
              | "neighbor" ip
              | "attribute" u8                               (* a type code; see "Policies" *)
-             | "rpki" rov-state ;
+             | "rpki" rov-state
+             | "family" family ;
 rov-state    = "valid" | "invalid" | "not-found" | "disabled" ;
 set          = "local-pref" u32
              | "med" ( u32 | "none" )
@@ -220,7 +221,7 @@ neighbor-item
              | "connect-retry-time" u32 ";"          (* default 120 *)
              | "send-hold-time" ( u16 | "off" ) ";"  (* default max(480, 2 * hold-time) *)
              | "advertisement-interval" u16 ";"      (* default 30 external, 5 internal; 0 off *)
-             | "families" family { family } ";"      (* default both *)
+             | "families" family { family } ";"      (* default the unicast ones *)
              | "extended-next-hop" yes-no ";"        (* default no *)
              | "restart-limit" ( u32 | "off" ) ";"  (* default 10 *)
              | "local-as" asn [ "no-prepend" ] [ "replace-as" ] ";"
@@ -280,7 +281,7 @@ protocol     = "connected" | "static" | "boot" | "dhcp" | "ra" | "ospf" | "isis"
 limit-option = "warn" ( u8 | "off" )                 (* percent, 1-100; default 80 *)
              | "action" ( "shutdown" | "restart" u32 | "discard" | "log" ) ;
                                                      (* default shutdown; restart: 1-86400 seconds *)
-family       = "ipv4-unicast" | "ipv6-unicast" ;
+family       = "ipv4-unicast" | "ipv6-unicast" | "link-state" ;
 role         = "provider" | "rs" | "rs-client" | "customer" | "peer" ;
 ```
 
@@ -367,6 +368,9 @@ the ORIGIN attribute; `neighbor` compares the peer the route was received
 from (import) or is being sent to (export); `rpki` compares the route's
 origin validation state (RFC 6811 §3: "the ability to match and set the
 validation state of routes"; see **RPKI** below).
+
+`match family NAME` holds for the routes of one address family (see "Address
+families"), for a policy that a neighbor's several families share.
 
 `match attribute CODE` holds when the route carries a path attribute with
 that type code, and `set attribute remove CODE...` leaves such attributes
@@ -899,6 +903,37 @@ neighbor fe80::1%eth0 {
   a fixed address, with `ip -6 addr add fe80::1/64 dev eth0`. In FRR the
   other end is `neighbor fe80::2 interface eth0`, in BIRD `neighbor
   fe80::2%'eth0' as 65000;`.
+
+**Address families.** `families` lists what is exchanged with a neighbor: IPv4
+and IPv6 unicast without it, and any other family only where it is listed. What
+follows is about those that have no routes to forward packets by.
+
+- They are chosen and handed on by the same rules as unicast routes, and all
+  that is set for a neighbor holds for them as well: its policies, limits per
+  family, graceful restart, `add-path`, route reflection. What is about IP
+  prefixes does not: origin validation, ASPA, `role`, `match prefix` and
+  `match prefix-list`, which none of their routes matches.
+- `match family NAME` tells them apart in a policy.
+- Nothing of them goes to the kernel, and their next hop need not resolve.
+
+`link-state` is BGP Link-State (RFC 9552): the nodes, links and prefixes of an
+IGP, for a controller or anyone else who wants to see the topology. bgpfcd
+takes it from the routers that have it, passes it on, and shows it (`show
+routes link-state`, and in full over HTTP). It has no topology of its own to
+announce. Types and TLVs it does not know are kept, passed on and shown as
+octets. The topology says a lot about a network: send it to nobody outside.
+
+```
+policy TOPOLOGY { term t { match family link-state; action accept; } }
+neighbor 192.0.2.10 {                 # a router that exports its IGP
+    remote-as 65000; families ipv4-unicast link-state;
+    route-reflector-client yes; import TOPOLOGY; export NONE;
+}
+neighbor 192.0.2.20 {                 # the controller
+    remote-as 65000; families link-state;
+    route-reflector-client yes; import NONE; export TOPOLOGY;
+}
+```
 
 `extended-next-hop yes` advertises the Extended Next Hop Encoding
 capability of RFC 8950 for IPv4 unicast, which must then be in `families`.
@@ -1506,8 +1541,9 @@ path is a route of its own (RFC 7911 §5): a leak takes the one path the
 neighbor sent it under, by its Path Identifier, and leaves the others to
 the prefix, and each path sent goes through the procedures on its own, so
 a neighbor sent several may be sent some of a prefix's paths and not
-others. The procedures apply to IPv4 unicast and IPv6 unicast, the only
-families bgpfc speaks.
+others. The procedures apply to IPv4 unicast and IPv6 unicast alone
+(RFC 9234 §5).
+
 Roles are for external sessions: a `role` on a neighbor whose `remote-as`
 is our own is an error (RFC 9234 §4).
 

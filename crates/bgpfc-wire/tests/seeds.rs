@@ -34,6 +34,7 @@ fn reaction(body: &[u8], add_path: bool) -> &'static str {
         Ok(d) if !d.disabled.is_empty() => "disable",
         Ok(d) if d.treated_as_withdraw.is_some() => "withdraw",
         Ok(d) if !d.discarded.is_empty() => "discard",
+        Ok(d) if d.message.nlri_discarded() > 0 => "skip",
         Ok(_) => "ok",
     }
 }

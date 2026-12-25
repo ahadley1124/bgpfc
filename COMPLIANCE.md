@@ -1180,6 +1180,39 @@ records does not apply.
 | 6.3 | The BGP Role selects the procedure | RECOMMENDED | done (without a `role` no path is verified) | rpki/aspa.rs `PathDirection::for_local_role` | rpki aspa.rs `the_local_role_gives_the_direction` |
 | 6.4 | For a complex relationship, the downstream procedure avoids false positives | MAY | n/a (the operator's choice of `role customer`; `docs/config.md` says so) | | |
 
+## RFC 9552 — BGP Link-State
+
+bgpfc is a BGP-LS Propagator, and a Consumer that shows the topology. It
+produces none: what §5 asks of a Producer is `n/a`. Link-state of VPNs (SAFI 72)
+is not taken.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 3 | A Consumer cannot send information to a BGP Speaker for origination | MUST NOT | done (there is no way to) | | |
+| 5.1 | Unknown types are kept and propagated in the NLRI and the attribute, and make neither malformed | MUST | done | wire/link_state.rs | link_state.rs tests; interop `a_topology_is_handed_on_as_it_came` |
+| 5.1 | TLVs of an NLRI ascend by type, length and value; an NLRI where they do not is malformed | MUST | done | wire/link_state.rs `in_order` | link_state.rs `what_is_out_of_order_is_passed_over_and_what_is_cut_short_ends_it` |
+| 5.1 | An attribute with unordered TLVs is not malformed | MUST NOT | done | wire/link_state.rs `is_well_formed` | link_state.rs `the_attribute_is_read_by_name` |
+| 5.2 | AFI 16388 / SAFI 71, by Capabilities Advertisement | SHALL / MUST | done | wire/types.rs, `families link-state` | interop `a_topology_is_handed_on_as_it_came` |
+| 5.2 | Unknown NLRI types are opaque, kept and propagated | MUST | done | wire/link_state.rs `read` | seed `ok-link-state-unknown-type` |
+| 5.2.1.4 | Sub-TLVs of a node ascend, each at most once | MUST | done | wire/link_state.rs `read` | seeds `skip-link-state-*` |
+| 5.2, 5.2.1 to 5.2.3, 5.3.1 to 5.3.3, 5.6, 5.9 | What a Producer puts in, and when it withdraws it | MUST / SHOULD | n/a | | |
+| 5.3 | The attribute only with Link-State NLRI | SHOULD | done (left out of other routes) | rib/attrs.rs `PathAttrs::from_update` | rib tests `the_link_state_attribute_is_for_link_state_routes` |
+| 5.3 | Extended messages | RECOMMENDED | done (RFC 8654) | | |
+| 5.3 | A message too long to pass on: the BGP-LS Attribute is discarded first, and the NLRI propagated | MUST | done | rib/export.rs `Batch::encode_with` | rib tests `a_topology_too_large_for_the_neighbor_goes_without_its_attribute` |
+| 5.5 | The next hop an address of the session's family | SHOULD | done (where we set it) | rib/export.rs `own_next_hop` | rib tests `a_route_to_an_object_is_chosen_and_handed_on` |
+| 8.1.5 | Distribution limited to one administrative domain | SHOULD (operators) | done (said in docs/config.md; off unless listed) | | |
+| 8.2.2 | No NLRI or attribute malformed for what its TLVs mean | MUST NOT | done | wire/link_state.rs `read`, `is_well_formed` | seeds `ok-link-state-*` |
+| 8.2.2 | The syntax checks of the NLRI | MUST | done | wire/link_state.rs `read` | seeds `*-link-state-*` |
+| 8.2.2 | A malformed NLRI that can be skipped is discarded alone | MUST | done | wire/nlri.rs `Codec::decode` | seeds `skip-link-state-*` |
+| 8.2.2 | Wrong lengths: AFI/SAFI disable, or a session reset where the session has no other family | SHOULD / MUST | done | bgpfcd/peer.rs `unless_alone` | peer.rs `the_only_family_disabled_ends_the_session_where_its_rfc_says_so`; seeds `disable-link-state-*` |
+| 8.2.2 | A malformed attribute is discarded, and the NLRI kept and propagated | MUST / SHOULD | done | wire/update.rs `link_state_attribute` | seeds `discard-link-state-*` |
+| 8.2.2 | Errors are logged | SHOULD | done | bgpfcd/peer.rs, bgpfcd/malformed.rs | |
+| 8.2.3 | Which neighbors take part, and how many NLRI are stored | SHOULD | done (`families`, `maximum-prefix`) | config/lower.rs | |
+| 8.2.3 | The maximum rate of advertisement | SHOULD | done (`advertisement-interval`) | rib/pacing.rs | |
+| 8.2.3 | Abstracted topologies | SHOULD | partial (policy leaves objects out by neighbor, community and the like, not by what they are) | | |
+| 8.2.3 | The Instance-ID, AS and BGP-LS Identifier are configurable | MUST / SHOULD | n/a (of a Producer) | | |
+| 8.2.6 | The means to limit inbound updates | MUST | done (import policy, `maximum-prefix`) | | |
+
 ## RFC 9234 — BGP roles and the Only to Customer attribute
 
 A neighbor with a `role` (`docs/config.md`, "BGP Roles") sends the BGP
