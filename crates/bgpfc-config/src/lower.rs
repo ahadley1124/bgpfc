@@ -24,6 +24,7 @@
 mod auth;
 mod bfd;
 mod bmp;
+mod dynamic;
 mod mrt;
 mod template;
 
@@ -42,9 +43,9 @@ use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, Ro
 use crate::ast::{
     Action, AddPathSend, Authentication, Bfd, Client, CommunityOp, Config, Control,
     DEFAULT_REFRESH_STALE_TIME, DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME,
-    EnhancedRefresh, Fib, FibMode, GracefulRestart, GracefulShutdown, Http, Match, Multipath,
-    Neighbor, Policy, PrefixEntry, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode,
-    RpkiSidecar, SendHoldTime, SetAction, Term,
+    DynamicNeighbors, EnhancedRefresh, Fib, FibMode, GracefulRestart, GracefulShutdown, Http,
+    Match, Multipath, Neighbor, Policy, PrefixEntry, PrefixList, Rpki, RpkiCache, RpkiKeepalive,
+    RpkiMode, RpkiSidecar, SendHoldTime, SetAction, Term, label,
 };
 use crate::error::{ConfigError, Pos};
 use crate::parser::{Arg, Statement};
@@ -314,6 +315,7 @@ impl Lowerer {
         let mut policies: Vec<Policy> = Vec::new();
         let mut ao_chains = Vec::new();
         let mut neighbors = Vec::new();
+        let mut dynamic: Vec<DynamicNeighbors> = Vec::new();
         let templates = self.templates(statements);
         for s in statements {
             match s.keyword.as_str() {
@@ -359,6 +361,7 @@ impl Lowerer {
                 "tcp-ao" => ao_chains.extend(self.ao_chain(s)),
                 "template" => {} // read above
                 "neighbor" => neighbors.extend(self.neighbor(s, &templates)),
+                "dynamic-neighbors" => dynamic.extend(self.dynamic(s, &templates)),
                 _ => self.unknown(s, "the file"),
             }
         }
@@ -371,7 +374,9 @@ impl Lowerer {
             listen.push(SocketAddr::from(([0u16; 8], 179)));
         }
         if let Some(rpki) = &rpki.value {
-            self.warn_aspa_without_roles(rpki, &neighbors);
+            let roles = (neighbors.iter().chain(dynamic.iter().map(|d| &d.neighbor)))
+                .any(|n: &Neighbor| n.role.is_some());
+            self.warn_aspa_without_roles(rpki, roles);
         }
         Some(Config {
             router_id: router_id.value?,
@@ -391,6 +396,7 @@ impl Lowerer {
             policies,
             ao_chains,
             neighbors,
+            dynamic,
             warnings: std::mem::take(&mut self.warnings),
         })
     }
@@ -657,11 +663,11 @@ impl Lowerer {
     /// Which way a path must run follows from what the neighbor is to us
     /// (draft-ietf-sidrops-aspa-verification-29 §5.4), which only its
     /// `role` says.
-    fn warn_aspa_without_roles(&mut self, rpki: &Rpki, neighbors: &[Neighbor]) {
+    fn warn_aspa_without_roles(&mut self, rpki: &Rpki, roles: bool) {
         if let Some(pos) = self.aspa_pos
             && rpki.mode != RpkiMode::Disabled
             && rpki.aspa.verifies()
-            && neighbors.iter().all(|n| n.role.is_none())
+            && !roles
         {
             self.warnings.push(ConfigError::new(
                 pos,
@@ -1465,14 +1471,28 @@ impl Lowerer {
     fn neighbor(&mut self, s: &Statement, templates: &[Template<'_>]) -> Option<Neighbor> {
         let block = self.block(s, 1)?;
         let addr: IpAddr = self.parse(&s.args[0], "an IP address")?;
-        let template = self.builder_with_template(block, templates);
+        self.neighbor_block(s.pos, block, templates, "`neighbor`", (addr, None))
+    }
+
+    /// The neighbor the statements of `block`, at `pos`, make with those of
+    /// the template it names: the one at `addr`, or, in a
+    /// `dynamic-neighbors` block, what those of `range` are alike in.
+    fn neighbor_block(
+        &mut self,
+        pos: Pos,
+        block: &[Statement],
+        templates: &[Template<'_>],
+        context: &'static str,
+        (addr, range): (IpAddr, Option<Prefix>),
+    ) -> Option<Neighbor> {
+        let template = self.builder_with_template(block, templates, context);
         let found = template.is_some();
-        let mut b = template.unwrap_or_else(|| NeighborBuilder::new("`neighbor`"));
+        let mut b = template.unwrap_or_else(|| NeighborBuilder::new(context));
         for t in block.iter().filter(|t| t.keyword != "template") {
             b.statement(self, t);
         }
         // Without its template a neighbor would seem to lack what that has.
-        found.then(|| b.finish(self, s.pos, addr)).flatten()
+        found.then(|| b.finish(self, pos, addr, range)).flatten()
     }
 
     fn families(&mut self, s: &Statement) -> Option<Vec<AddressFamily>> {
@@ -2378,7 +2398,7 @@ impl NeighborBuilder {
     fn check_options(
         &self,
         l: &mut Lowerer,
-        addr: IpAddr,
+        label: &str,
         (graceful_restart, enhanced_refresh): (bool, bool),
     ) {
         // RFC 9234 §4.2: strict mode is about the Role capability we sent,
@@ -2388,7 +2408,7 @@ impl NeighborBuilder {
         {
             l.err(
                 at,
-                format!("neighbor {addr}: `role-strict yes` needs a `role` (RFC 9234 §4.2)"),
+                format!("{label}: `role-strict yes` needs a `role` (RFC 9234 §4.2)"),
             );
         }
         // `restart-time` and `stale-time` tune what `graceful-restart yes`
@@ -2400,9 +2420,7 @@ impl NeighborBuilder {
         {
             l.err(
                 at,
-                format!(
-                    "neighbor {addr}: `restart-time` and `stale-time` need `graceful-restart yes`"
-                ),
+                format!("{label}: `restart-time` and `stale-time` need `graceful-restart yes`"),
             );
         }
         // `refresh-stale-time` tunes what `enhanced-refresh yes`, the
@@ -2412,14 +2430,19 @@ impl NeighborBuilder {
         {
             l.err(
                 at,
-                format!(
-                    "neighbor {addr}: `refresh-stale-time` needs `enhanced-refresh yes`, the default"
-                ),
+                format!("{label}: `refresh-stale-time` needs `enhanced-refresh yes`, the default"),
             );
         }
     }
 
-    fn finish(mut self, l: &mut Lowerer, pos: Pos, addr: IpAddr) -> Option<Neighbor> {
+    fn finish(
+        mut self,
+        l: &mut Lowerer,
+        pos: Pos,
+        addr: IpAddr,
+        range: Option<Prefix>,
+    ) -> Option<Neighbor> {
+        let label = label(addr, range);
         // By family, so that a statement moved within the block, or to a
         // template, is no change to a reload.
         self.maximum_prefix.sort_unstable_by_key(|(f, _)| *f);
@@ -2431,15 +2454,16 @@ impl NeighborBuilder {
             (self.export.seen, "export"),
         ] {
             if !present {
-                l.err(pos, format!("neighbor {addr} has no `{kw}`"));
+                l.err(pos, format!("{label} has no `{kw}`"));
             }
         }
         let graceful_restart = self.graceful_restart.value.unwrap_or(false);
         let enhanced_refresh = self.enhanced_refresh.value.unwrap_or(true);
-        self.check_options(l, addr, (graceful_restart, enhanced_refresh));
+        self.check_options(l, &label, (graceful_restart, enhanced_refresh));
         Some(Neighbor {
             pos,
             addr,
+            range,
             remote_as: self.remote_as.value?,
             description: self.description.value,
             port: self.port.value.unwrap_or(179),

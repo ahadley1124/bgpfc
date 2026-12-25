@@ -42,8 +42,9 @@ impl Lowerer {
         &mut self,
         own: &[Statement],
         templates: &[Template<'_>],
+        context: &'static str,
     ) -> Option<NeighborBuilder> {
-        let mut b = NeighborBuilder::new("`neighbor`");
+        let mut b = NeighborBuilder::new(context);
         let mut used: Option<Pos> = None;
         let mut found = true;
         for s in own.iter().filter(|s| s.keyword == "template") {

@@ -5,6 +5,7 @@
 use std::net::IpAddr;
 
 use crate::ast::Config;
+use crate::error::Pos;
 
 /// The difference between an old and a new configuration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -81,6 +82,10 @@ pub enum GlobalChange {
     /// A `bmp-station`: the BMP sessions of those that changed start over,
     /// and no BGP session notices.
     Bmp,
+    /// A `dynamic-neighbors` block: who may connect from now on. What it
+    /// changes for the neighbors there are is told of them, as of any other
+    /// ([`Config::adopt_dynamic`]).
+    Dynamic,
     /// The `netns` statement: the network namespace bgpfcd joined at
     /// startup, whose sockets it holds, so the change waits for the next
     /// restart.
@@ -137,6 +142,7 @@ impl ConfigDiff {
             (old.control != new.control, GlobalChange::Control),
             (old.mrt != new.mrt, GlobalChange::Mrt),
             (old.bmp_stations != new.bmp_stations, GlobalChange::Bmp),
+            (dynamic_differs(old, new), GlobalChange::Dynamic),
             (old.netns != new.netns, GlobalChange::Netns),
             (!old.rpki.same_as(&new.rpki), GlobalChange::Rpki),
             (
@@ -252,6 +258,20 @@ impl ConfigDiff {
             && self.bfd_changed.is_empty()
             && self.global.is_empty()
     }
+}
+
+/// Whether the `dynamic-neighbors` blocks say different things, wherever in
+/// the file they are.
+fn dynamic_differs(old: &Config, new: &Config) -> bool {
+    let blocks = |c: &Config| {
+        let mut all = c.dynamic.clone();
+        for d in &mut all {
+            d.neighbor.pos = Pos { line: 0, col: 0 };
+        }
+        all.sort_unstable_by_key(|d| d.prefix);
+        all
+    };
+    blocks(old) != blocks(new)
 }
 
 /// Whether the policy a neighbor names `o` in `old` and `n` in `new`, its
@@ -568,6 +588,51 @@ mod tests {
         let d = ConfigDiff::between(&shared, &cfg(&template.replace("unicast 10", "unicast 11")));
         assert_eq!(d.prefix_limit_changed, vec![addr("192.0.2.3")]);
         assert_eq!(d.reset, Vec::<IpAddr>::new());
+    }
+
+    #[test]
+    fn dynamic_neighbors_follow_their_block() {
+        let with = |block: &str| cfg(&format!("{BASE} {block}"));
+        let block = "dynamic-neighbors 192.0.2.0/24 { remote-as 65000; import IN; export OUT; }";
+        let mut old = with(block);
+        // One with a `neighbor` of its own is none of them.
+        assert_eq!(old.dynamic_for(addr("192.0.2.2")), None);
+        assert_eq!(old.dynamic_for(addr("198.51.100.1")), None);
+        assert_eq!(old.dynamic_for(addr("192.0.2.77")), Some(&old.dynamic[0]));
+        for a in ["192.0.2.77", "192.0.2.78"] {
+            let n = old.dynamic_for(addr(a)).unwrap().at(addr(a));
+            old.neighbors.push(n);
+        }
+        let reload = |text: &str| {
+            let mut new = with(text);
+            new.adopt_dynamic(&old);
+            let diff = ConfigDiff::between(&old, &new);
+            (new, diff)
+        };
+
+        let (_, d) = reload(block);
+        assert!(d.is_empty(), "{d:?}");
+        // Changed, for all of them.
+        let (_, d) = reload(&block.replace("import IN", "hold-time 30; import IN"));
+        assert_eq!(d.reset, vec![addr("192.0.2.77"), addr("192.0.2.78")]);
+        assert_eq!(d.global, vec![GlobalChange::Dynamic]);
+        // Another block, no other session.
+        let (new, d) = reload(&format!(
+            "{block} {}",
+            block.replace("192.0.2.0/24", "192.0.2.77/31")
+        ));
+        assert_eq!((d.reset, d.global), (vec![], vec![GlobalChange::Dynamic]));
+        let range = new.neighbor(addr("192.0.2.77")).unwrap().range;
+        assert_eq!(range, Some("192.0.2.76/31".parse().unwrap()));
+        // Gone with the block.
+        let (_, d) = reload("");
+        assert_eq!(d.removed, vec![addr("192.0.2.77"), addr("192.0.2.78")]);
+        // A neighbor in its own right, which is not only passive.
+        let (_, d) = reload(&format!(
+            "{block} neighbor 192.0.2.77 {{ remote-as 65000; import IN; export OUT; }}"
+        ));
+        assert_eq!(d.reset, vec![addr("192.0.2.77")]);
+        assert_eq!(d.removed, Vec::<IpAddr>::new());
     }
 
     #[test]

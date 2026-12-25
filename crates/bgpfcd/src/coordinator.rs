@@ -1,9 +1,12 @@
 //! Listener threads and the peer table: an accepted connection is handed to
 //! the peer thread for its source address, or closed if no such neighbour
-//! is configured (AGENTS.md §3).
+//! is configured (AGENTS.md §3). One from an address in the range of a
+//! `dynamic-neighbors` block goes to the coordinator, which makes the
+//! neighbor (`dynamic.rs`).
 //!
 //! Implements: RFC 4271 §8.2.1 (listen on port 179; unconfigured peers are
-//! refused since `AcceptConnectionsUnconfiguredPeers` is not supported).
+//! refused, as `AcceptConnectionsUnconfiguredPeers` is supported only for
+//! the ranges of `dynamic-neighbors`).
 //! A connection is given the neighbor's TTL before anything is sent on it,
 //! and refused when the neighbor has a `local-address` and the connection
 //! reached another of ours (`docs/config.md`, "Neighbors"). RFC 5082 §3: a
@@ -15,10 +18,13 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU8;
 use std::sync::Arc;
-use std::sync::mpsc::TrySendError;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread;
 
+use bgpfc_wire::prefix::Prefix;
+
 use crate::auth::{Auths, PeerAuth};
+use crate::control::CoordMsg;
 use crate::messages::PeerInput;
 use crate::peer::PeerHandle;
 
@@ -26,6 +32,31 @@ use crate::peer::PeerHandle;
 /// The peer table is replaced on reload, so readers take a lock; nothing
 /// holds it for longer than a lookup.
 pub(crate) type PeerTable = Arc<std::sync::RwLock<HashMap<IpAddr, PeerHandle>>>;
+
+/// What a listener goes by: who may connect, and who takes the connection.
+#[derive(Clone, Debug)]
+pub(crate) struct Door {
+    /// The neighbors there are.
+    pub(crate) peers: PeerTable,
+    /// The `dynamic-neighbors` ranges, replaced on reload.
+    pub(crate) ranges: Arc<std::sync::RwLock<Vec<Prefix>>>,
+    /// The coordinator, for connections from them.
+    pub(crate) coord: SyncSender<CoordMsg>,
+}
+
+impl Door {
+    /// Take connections from the ranges of `config` from now on.
+    pub(crate) fn follow(&self, config: &bgpfc_config::Config) {
+        if let Ok(mut ranges) = self.ranges.write() {
+            *ranges = config.dynamic.iter().map(|d| d.prefix).collect();
+        }
+    }
+
+    /// Whether the coordinator may make `addr` a neighbor.
+    fn in_range(&self, addr: IpAddr) -> bool {
+        (self.ranges.read()).is_ok_and(|r| r.iter().any(|p| p.covers(addr)))
+    }
+}
 
 /// The coordinator's hold on a listening socket, which a thread of
 /// [`listen`] serves.
@@ -46,18 +77,23 @@ impl Listener {
         }
     }
 
-    /// Take connections from `peer` signed as `new` says from now on, or
+    /// Take connections from the addresses in `peer` signed as `new` says from now on, or
     /// unsigned for `None`; `old` is how it was until now.
     ///
     /// # Errors
     /// The kernel's.
     pub(crate) fn authenticate(
         &self,
-        peer: IpAddr,
+        peer: Prefix,
         old: Option<&PeerAuth>,
         new: Option<&PeerAuth>,
     ) -> std::io::Result<()> {
-        bgpfc_sys::set_listener_auth(&self.0, peer, old.map(|a| &a.keys), new.map(|a| &a.keys))
+        let (addr, old, new) = (peer.addr(), old.map(|a| &a.keys), new.map(|a| &a.keys));
+        if peer == Prefix::host(addr) {
+            bgpfc_sys::set_listener_auth(&self.0, addr, old, new)
+        } else {
+            bgpfc_sys::set_listener_range_auth(&self.0, (addr, peer.prefix_len()), old, new)
+        }
     }
 }
 
@@ -66,11 +102,7 @@ impl Listener {
 /// # Errors
 /// The error of binding or of setting a key, so the daemon can refuse to
 /// start.
-pub(crate) fn listen(
-    addr: SocketAddr,
-    peers: PeerTable,
-    auths: &Auths,
-) -> std::io::Result<Listener> {
+pub(crate) fn listen(addr: SocketAddr, door: Door, auths: &Auths) -> std::io::Result<Listener> {
     let listener = TcpListener::bind(addr)?;
     let handle = Listener(listener.try_clone()?);
     for (peer, auth) in auths {
@@ -79,11 +111,11 @@ pub(crate) fn listen(
     bgpfc_log::info!("listening", address = addr);
     thread::Builder::new()
         .name(format!("listen-{addr}"))
-        .spawn(move || accept_loop(&listener, &peers))?;
+        .spawn(move || accept_loop(&listener, &door))?;
     Ok(handle)
 }
 
-fn accept_loop(listener: &TcpListener, peers: &PeerTable) {
+fn accept_loop(listener: &TcpListener, door: &Door) {
     loop {
         let (stream, from) = match listener.accept() {
             Ok(x) => x,
@@ -93,23 +125,43 @@ fn accept_loop(listener: &TcpListener, peers: &PeerTable) {
             }
         };
         let ip = canonical(from.ip());
-        let peer = peers.read().ok().and_then(|t| t.get(&ip).cloned());
+        let peer = door.peers.read().ok().and_then(|t| t.get(&ip).cloned());
         let Some(peer) = peer else {
+            if door.in_range(ip) {
+                // Dropped when many come at once: they try again.
+                let sent = door.coord.try_send(CoordMsg::Incoming(stream, ip));
+                if sent.is_err() {
+                    bgpfc_log::warn!("coordinator busy, dropping connection", from = from);
+                }
+                continue;
+            }
             bgpfc_log::debug!("connection from unconfigured address", from = from);
             drop(stream);
             continue;
         };
-        bgpfc_log::debug!("incoming connection", peer = ip, from = from);
-        if !admit(&stream, &peer) {
-            drop(stream);
-            continue;
+        hand_over(stream, &peer);
+    }
+}
+
+/// Give `stream`, a connection from `peer`, to its thread, or close it if
+/// it may not go there.
+pub(crate) fn hand_over(stream: TcpStream, peer: &PeerHandle) {
+    bgpfc_log::debug!("incoming connection", peer = peer.addr);
+    if admit(&stream, peer) {
+        pass_on(stream, peer);
+    }
+}
+
+/// Give `stream`, which [`admit`] lets in, to the thread of `peer`.
+pub(crate) fn pass_on(stream: TcpStream, peer: &PeerHandle) {
+    let peer_addr = peer.addr;
+    match peer.tx.try_send(PeerInput::Incoming(stream)) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            bgpfc_log::warn!("peer queue full, dropping connection", peer = peer_addr);
         }
-        match peer.tx.try_send(PeerInput::Incoming(stream)) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                bgpfc_log::warn!("peer queue full, dropping connection", peer = ip);
-            }
-            Err(TrySendError::Disconnected(_)) => bgpfc_log::warn!("peer thread gone", peer = ip),
+        Err(TrySendError::Disconnected(_)) => {
+            bgpfc_log::warn!("peer thread gone", peer = peer_addr);
         }
     }
 }
@@ -124,7 +176,7 @@ fn accept_loop(listener: &TcpListener, peers: &PeerTable) {
 /// before anything is sent, so that the OPEN goes out with it; the SYN-ACK
 /// has gone already, with the listener's TTL. A connection whose TTL
 /// cannot be set is closed rather than left sending with another.
-fn admit(stream: &TcpStream, peer: &PeerHandle) -> bool {
+pub(crate) fn admit(stream: &TcpStream, peer: &PeerHandle) -> bool {
     if let Some(local) = peer.local {
         match stream.local_addr() {
             Ok(to) if canonical(to.ip()) == local => {}
@@ -233,7 +285,12 @@ mod tests {
         let listener = TcpListener::bind(at).unwrap();
         Listener(listener.try_clone().unwrap()).secure_ttl();
         let addr = listener.local_addr().unwrap();
-        thread::spawn(move || accept_loop(&listener, &table));
+        let door = Door {
+            peers: table,
+            ranges: Arc::default(),
+            coord: sync_channel(1).0,
+        };
+        thread::spawn(move || accept_loop(&listener, &door));
         (addr, rx)
     }
 

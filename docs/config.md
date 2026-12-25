@@ -36,7 +36,8 @@ statement repeated where it may appear only once, and any wrong number of
 arguments is an error.
 
 ```ebnf
-config       = { global | prefix-list | policy | tcp-ao | neighbor } ;
+config       = { global | prefix-list | policy | tcp-ao | template | neighbor
+                 | dynamic-neighbors } ;
 
 global       = "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
              | "local-as" asn ";"                (* required; never 0 *)
@@ -170,6 +171,11 @@ ao-item      = "secret-file" path ";"                (* required *)
 template     = "template" name "{" { neighbor-item } "}" ;     (* see "Templates" *)
 neighbor     = "neighbor" ip "{" [ "template" name ";" ] { neighbor-item } "}" ;
                                                      (* template: once, anywhere in the block *)
+dynamic-neighbors
+             = "dynamic-neighbors" prefix "{" [ "template" name ";" ]
+                   { "limit" u32 ";" | neighbor-item } "}" ;
+                                                     (* limit: once, 1-5000, default 100; not port or
+                                                        passive; see "Dynamic neighbors" *)
 neighbor-item
              = "remote-as" asn ";"                   (* required, here or in the template *)
              | "import" name ";"                     (* the same *)
@@ -442,6 +448,57 @@ neighbor (see **Validation**). A reload compares the neighbors as they are
 with their templates, so a changed template acts on those for which it
 changes something, and moving a statement into a template on none.
 `show neighbor` does not name the template.
+
+**Dynamic neighbors.** Where many neighbors are alike, such as the servers
+of a rack, the range their addresses are in can stand for them:
+
+```
+dynamic-neighbors 10.1.0.0/24 {
+    remote-as 65010;
+    import SERVERS-IN;
+    export DEFAULT-ONLY;
+    maximum-prefix ipv4-unicast 16;
+    password-file /etc/bgpfc/rack1.key;
+    limit 40;
+}
+```
+
+An address in the range that connects to bgpfcd is a neighbor from then on,
+as if it had a `neighbor` block that says what this one does, a `template`
+included; `show neighbor` says `dynamic, from 10.1.0.0/24`. bgpfcd never
+connects to such an address, so `passive` and `port` are errors in the
+block, and ignored in its template. All of them have the one `remote-as`.
+Of several ranges an address is in, the longest prefix counts, and a
+`neighbor` block of its own comes before any range.
+
+- **Coming and going.** A dynamic neighbor whose session has ended, or has
+  not come up, is gone after a minute, and later while the routes of its
+  last session are kept for it (`graceful-restart`). It is no more in `show
+  neighbors`, and its next connection makes it anew. One that is Idle, in
+  the pause after a failure or for good at its `restart-limit`, stays, and
+  so does one that was shut down with `bgpfcctl graceful-shutdown`, until
+  that is cancelled.
+- **`limit`** is how many neighbors a range has at a time, 100 if it is not
+  given. Each takes a thread and its share of the memory. Connections from
+  further addresses are closed, and the log says so once a minute at most:
+  `msg="dynamic-neighbors at its limit, closing" from=A range=P limit=N`. A
+  reload with a lower limit ends no session.
+- **Who may connect.** Any host in the range that has the `remote-as`
+  right gets a session, and one that has not can still take a place under
+  the `limit`: for a minute or two at a time, or until `bgpfcctl clear
+  neighbor` once it is at its `restart-limit`. Keep the range narrow, and sign it
+  with `password-file`: the kernel then holds every address in the range to
+  that key, without which no connection is made at all. So a `neighbor` or
+  a narrower `dynamic-neighbors` inside such a range needs a
+  `password-file` as well, its own or the same. `tcp-ao` is not offered for
+  a range. bgpfcd warns of a range of length 0 without a key.
+- **A reload** compares the dynamic neighbors there are with their block as
+  it is then: they are reset, follow a new policy or are left alone as any
+  other neighbor would be, and go when their range does.
+- **After a restart of bgpfcd** the neighbors connect again by themselves.
+  Route selection does not wait for them (`graceful-restart`), as bgpfcd
+  does not know them then: only `neighbor` blocks have the kernel's routes
+  kept at a start.
 
 **Signed sessions.** The kernel signs every segment of a session with a key
 both sides know, and drops what arrives unsigned or signed wrongly, so
@@ -1972,12 +2029,15 @@ caches by address, or use a resolver the namespace reaches.
 
 **Validation.** After parsing, these checks run and every failure is
 reported with the position of the item at fault: every `prefix-list` and
-`policy` reference resolves; no neighbor is defined twice; a neighbor's
+`policy` reference resolves; no neighbor and no `dynamic-neighbors`
+range is defined twice; a neighbor's
 address is one a TCP session can go to, so not unspecified, multicast, the
 IPv4 broadcast address or IPv6 link-local (there is no way yet to name the
-interface it is on); `local-as` and `remote-as` are not 23456, `AS_TRANS`
+interface it is on), and a range is neither multicast nor link-local nor
+a single address; no `tcp-ao` for a range, and a `password-file` for every
+block inside a range that has one; `local-as` and `remote-as` are not 23456, `AS_TRANS`
 (RFC 6793 §9); every neighbor
-has `remote-as`, `import` and `export`; no neighbor's `export` policy has
+and range has `remote-as`, `import` and `export`; no neighbor's `export` policy has
 `set rpki`; the HTTP listen address is a loopback address; `netns` is a
 name or an absolute path (above); timer
 constraints above; `extended-next-hop` only with `ipv4-unicast` in

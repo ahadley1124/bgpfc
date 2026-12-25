@@ -22,7 +22,8 @@ fn config(neighbor: &str) -> Config {
 }
 
 fn settings(neighbor: &str) -> AllSettings {
-    load(&config(neighbor)).unwrap()
+    let config = config(neighbor);
+    super::settings(&config, &load(&config).unwrap())
 }
 
 /// The service, not running, and the handle of its one neighbor.
@@ -126,7 +127,7 @@ fn a_key_is_read_and_a_bad_one_stops_the_load() {
             file.display()
         )))
     };
-    let auth = load_it("secret\n").unwrap()[&ip(THEIRS)]
+    let auth = load_it("secret\n").unwrap()[&bgpfc_wire::prefix::Prefix::host(ip(THEIRS))]
         .clone()
         .unwrap()
         .params

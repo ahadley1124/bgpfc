@@ -43,6 +43,7 @@ use bgpfc_wire::header::{MessageType, frame};
 use bgpfc_wire::keepalive::KEEPALIVE;
 use bgpfc_wire::notification::{NotificationMessage, max_data_len};
 use bgpfc_wire::open::OpenMessage;
+use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::route_refresh::{RefreshSubtype, RouteRefreshMessage};
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::{DecodeContext, PeerKind, UpdateMessage};
@@ -73,6 +74,11 @@ const WRITE_LOOK_UP: Duration = Duration::from_millis(50);
 /// How long a neighbor whose thread panicked stays without a session: a
 /// message that brought the panic about may well come again.
 const PANIC_PAUSE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
+/// How long a dynamic neighbor stays in one state on the way to a session
+/// before it can go. A connection that comes to nothing takes a place for
+/// as long.
+const UNUSED: Duration = Duration::from_secs(60);
 
 /// Inputs a peer thread will queue before its producers block.
 const INPUT_QUEUE: usize = 256;
@@ -138,6 +144,10 @@ pub(crate) struct PeerHandle {
     /// The keys a connection from the neighbor is signed with
     /// ([`PeerConfig::auth`]).
     pub(crate) auth: Option<PeerAuth>,
+    /// The prefix of the `dynamic-neighbors` block it comes from.
+    pub(crate) range: Option<Prefix>,
+    /// See [`PeerHandle::unused_from`].
+    unused: Arc<Mutex<Option<Instant>>>,
     /// TCP-AO keys a reload changed, for the peer thread to give the running
     /// session after its current input: here and not in the queue, which may
     /// be full.
@@ -198,6 +208,8 @@ impl PeerHandle {
             min_ttl: None,
             local: None,
             auth: None,
+            range: None,
+            unused: Arc::default(),
             new_auth: Arc::default(),
             outbox: channel().0,
             state: Arc::default(),
@@ -205,6 +217,25 @@ impl PeerHandle {
             refresh: Arc::default(),
             path_failure: Arc::default(),
         }
+    }
+
+    /// The handle of a neighbor from the `dynamic-neighbors` for `range`.
+    pub(crate) fn in_range(self, range: Option<Prefix>) -> PeerHandle {
+        PeerHandle { range, ..self }
+    }
+
+    /// When a dynamic neighbor that has no session until then can go: `None`
+    /// while it has one, or is kept from having one, by a pause after a
+    /// failure (RFC 4271 §8.1.1, `IdleHoldTimer`) or the restart limit (RFC
+    /// 4486 §4), which must not end with the neighbor's going.
+    pub(crate) fn unused_from(&self) -> Option<Instant> {
+        self.unused.lock().ok().and_then(|at| *at)
+    }
+
+    /// Say that the neighbor can go from `at` on.
+    #[cfg(test)]
+    pub(crate) fn set_unused(&self, at: Instant) {
+        *self.unused.lock().unwrap() = Some(at);
     }
 
     /// BFD says that the path to the neighbor has failed, and why: its
@@ -346,6 +377,11 @@ pub(crate) struct Peer {
     bfd: Option<Bfd>,
     /// The log of the `mrt` block.
     mrt: Option<Arc<crate::mrt::Log>>,
+    /// See [`PeerHandle::unused_from`].
+    unused: Arc<Mutex<Option<Instant>>>,
+    /// How long the RIB keeps the routes of the last session for the next
+    /// one (RFC 4724 §4.2).
+    kept_until: Option<Instant>,
     /// What the next OPEN says of a restart, kept by the FIB and RIB
     /// threads (RFC 4724 §3).
     /// See [`PeerHandle::rekey`].
@@ -385,6 +421,7 @@ pub(crate) fn prepare(
     let refresh = Arc::default();
     let new_auth = Arc::default();
     let path_failure = Arc::default();
+    let unused = Arc::default();
     let handle = PeerHandle {
         addr: cfg.addr,
         tx: tx.clone(),
@@ -392,6 +429,8 @@ pub(crate) fn prepare(
         min_ttl: cfg.min_ttl,
         local: cfg.local,
         auth: cfg.auth.clone(),
+        range: None,
+        unused: Arc::clone(&unused),
         new_auth: Arc::clone(&new_auth),
         outbox: outbox_tx,
         state: Arc::clone(&state),
@@ -421,6 +460,8 @@ pub(crate) fn prepare(
         path_failure,
         bfd: None,
         mrt: None,
+        unused,
+        kept_until: None,
         new_auth,
         restart,
         drain: Drain::Off,
@@ -498,6 +539,7 @@ impl Peer {
         self.connect_waits = false;
         self.write_failed = false;
         self.fsm = Fsm::new(self.cfg.fsm.clone());
+        self.say_unused(now);
         self.state_since = now;
         self.start_at = Some(now + PANIC_PAUSE);
         if self.session.take().is_some() {
@@ -599,6 +641,20 @@ impl Peer {
             // closes the new one.
             close_with_cease(p, CeaseSubcode::ConnectionCollisionResolution);
         }
+        if before != after {
+            self.say_unused(now);
+        }
+    }
+
+    /// Keep [`PeerHandle::unused_from`] up to date with a new state.
+    fn say_unused(&self, now: Instant) {
+        let from = match self.fsm.state() {
+            State::Established | State::Idle => None,
+            _ => Some((now + UNUSED).max(self.kept_until.unwrap_or(now))),
+        };
+        if let Ok(mut unused) = self.unused.lock() {
+            *unused = from;
+        }
     }
 
     /// Execute what the FSM asks for. `why` is why a session ends, if one
@@ -644,6 +700,9 @@ impl Peer {
                 Action::SendNotification(n) => notified |= self.send_notification(&n),
                 Action::SessionUp(session) => self.session_up(session),
                 Action::SessionDown { retain } => {
+                    self.kept_until = retain.as_ref().map(|r| {
+                        Instant::now() + Duration::from_secs(u64::from(r.restart_time.secs()))
+                    });
                     #[cfg(feature = "profiling")]
                     bgpfc_prof::metrics::SESSIONS_DROPPED.inc();
                     bgpfc_log::info!(
@@ -878,6 +937,7 @@ impl Peer {
                 let _ = reply.send(PeerReport {
                     addr: self.cfg.addr,
                     remote_as: self.cfg.fsm.remote_as,
+                    range: None,
                     state: self.fsm.state(),
                     since: now.saturating_duration_since(self.state_since),
                     local_addr: self
@@ -2309,6 +2369,33 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// `docs/config.md`, "Dynamic neighbors": what decides when one goes.
+    #[test]
+    fn a_neighbor_is_unused_while_it_waits_and_not_while_idle() {
+        let (mut peer, _listener) = idle_peer(true);
+        let unused = Arc::clone(&peer.unused);
+        let from = || *unused.lock().unwrap();
+        let now = Instant::now();
+        assert_eq!(from(), None);
+        peer.event(Event::ManualStart, now);
+        assert_eq!(from(), Some(now + UNUSED));
+        // RFC 4271 §8.2.2: the stop leaves it Idle.
+        let stop = || {
+            Event::ManualStop(NotificationMessage::cease(
+                CeaseSubcode::AdministrativeReset,
+            ))
+        };
+        peer.event(stop(), now);
+        assert_eq!(from(), None);
+        // The routes of its last session are kept for longer, or not.
+        for (kept, until) in [(120, 120), (1, 60)] {
+            peer.kept_until = Some(now + Duration::from_secs(kept));
+            peer.event(Event::ManualStart, now);
+            assert_eq!(from(), Some(now + Duration::from_secs(until)));
+            peer.event(stop(), now);
         }
     }
 

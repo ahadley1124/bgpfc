@@ -266,6 +266,7 @@ Config {
                 col: 1,
             },
             addr: 10.0.0.2,
+            range: None,
             remote_as: Asn(
                 65001,
             ),
@@ -357,6 +358,7 @@ Config {
                 col: 1,
             },
             addr: 2001:db8::2,
+            range: None,
             remote_as: Asn(
                 65002,
             ),
@@ -452,6 +454,7 @@ Config {
                 col: 1,
             },
             addr: 2001:db8::3,
+            range: None,
             remote_as: Asn(
                 65003,
             ),
@@ -507,5 +510,6 @@ Config {
             client: No,
         },
     ],
+    dynamic: [],
     warnings: [],
 }

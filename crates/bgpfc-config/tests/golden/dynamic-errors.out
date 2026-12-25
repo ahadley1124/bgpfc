@@ -1,0 +1,36 @@
+dynamic-errors.conf:4:1: `dynamic-neighbors` takes 1 argument before its block, found 0
+  dynamic-neighbors { remote-as 65001; import A; export A; }
+  ^
+dynamic-errors.conf:5:19: `10.0.0.1` is not a prefix (`address/length`)
+  dynamic-neighbors 10.0.0.1 { remote-as 65001; import A; export A; }
+                    ^
+dynamic-errors.conf:6:75: `0` is not a number of neighbors, 1 to 5000
+  dynamic-neighbors 10.0.0.0/8 { remote-as 65001; import A; export A; limit 0; }
+                                                                            ^
+dynamic-errors.conf:7:76: `5001` is not a number of neighbors, 1 to 5000
+  dynamic-neighbors 10.1.0.0/16 { remote-as 65001; import A; export A; limit 5001; limit 5; }
+                                                                             ^
+dynamic-errors.conf:7:82: `limit` is given more than once
+  dynamic-neighbors 10.1.0.0/16 { remote-as 65001; import A; export A; limit 5001; limit 5; }
+                                                                                   ^
+dynamic-errors.conf:8:70: `passive` is for a neighbor we connect to; those of `dynamic-neighbors` connect to us
+  dynamic-neighbors 10.2.0.0/16 { remote-as 65001; import A; export A; passive yes; port 179; }
+                                                                       ^
+dynamic-errors.conf:8:83: `port` is for a neighbor we connect to; those of `dynamic-neighbors` connect to us
+  dynamic-neighbors 10.2.0.0/16 { remote-as 65001; import A; export A; passive yes; port 179; }
+                                                                                    ^
+dynamic-errors.conf:9:1: dynamic-neighbors 10.3.0.0/16 has no `remote-as`
+  dynamic-neighbors 10.3.0.0/16 { import A; stale-time 5; peer 10.3.0.1; }
+  ^
+dynamic-errors.conf:9:1: dynamic-neighbors 10.3.0.0/16 has no `export`
+  dynamic-neighbors 10.3.0.0/16 { import A; stale-time 5; peer 10.3.0.1; }
+  ^
+dynamic-errors.conf:9:43: dynamic-neighbors 10.3.0.0/16: `restart-time` and `stale-time` need `graceful-restart yes`
+  dynamic-neighbors 10.3.0.0/16 { import A; stale-time 5; peer 10.3.0.1; }
+                                            ^
+dynamic-errors.conf:9:57: unknown statement `peer` in `dynamic-neighbors`
+  dynamic-neighbors 10.3.0.0/16 { import A; stale-time 5; peer 10.3.0.1; }
+                                                          ^
+dynamic-errors.conf:10:58: unknown statement `limit` in `neighbor`
+  neighbor 10.4.0.1 { remote-as 65001; import A; export A; limit 5; }
+                                                           ^

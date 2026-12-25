@@ -2297,6 +2297,13 @@ mod tests {
             config: cfg,
             table: crate::coordinator::PeerTable::default(),
             auths: crate::auth::Auths::new(),
+            watched: crate::bfd::Loaded::new(),
+            door: crate::coordinator::Door {
+                peers: Arc::default(),
+                ranges: Arc::default(),
+                coord: sync_channel(1).0,
+            },
+            full_said: None,
             bfd: crate::bfd::Bfd::start(crate::bfd::AllSettings::new(), Arc::default()).unwrap(),
             listeners: Vec::new(),
             drains: crate::drain::Drains::default(),

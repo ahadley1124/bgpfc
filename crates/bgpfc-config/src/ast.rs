@@ -89,6 +89,8 @@ pub struct Config {
     pub ao_chains: Vec<AoChain>,
     /// `neighbor ADDR { ... }` blocks, in file order.
     pub neighbors: Vec<Neighbor>,
+    /// `dynamic-neighbors PREFIX { ... }` blocks, in file order.
+    pub dynamic: Vec<DynamicNeighbors>,
     /// What the file says that is allowed and probably not meant, in the
     /// order of the file (`docs/config.md`, "Validation").
     pub warnings: Vec<ConfigError>,
@@ -118,7 +120,9 @@ impl Config {
     /// neighbor is a `route-reflector-client`: then this is no reflector.
     #[must_use]
     pub fn reflector(&self, n: &Neighbor) -> Option<Reflector> {
-        let any = self.neighbors.iter().any(|n| n.client == Client::Yes);
+        // Those of `dynamic-neighbors` too, whether there is one now or not,
+        // so that the first one changes nothing for the others.
+        let any = self.neighbor_blocks().any(|n| n.client == Client::Yes);
         (any && n.remote_as == self.local_as).then(|| Reflector {
             cluster_id: self.cluster_id.unwrap_or(self.router_id.into()),
             client: n.client == Client::Yes,
@@ -144,6 +148,40 @@ impl Config {
     #[must_use]
     pub fn neighbor(&self, addr: IpAddr) -> Option<&Neighbor> {
         self.neighbors.iter().find(|n| n.addr == addr)
+    }
+
+    /// Every `neighbor`, and what each `dynamic-neighbors` says of those it
+    /// is for ([`DynamicNeighbors::neighbor`]).
+    pub fn neighbor_blocks(&self) -> impl Iterator<Item = &Neighbor> {
+        (self.neighbors.iter()).chain(self.dynamic.iter().map(|d| &d.neighbor))
+    }
+
+    /// The `dynamic-neighbors` block for `addr`: of those whose range it is
+    /// in, the one with the longest prefix. `None` where there is none, for
+    /// an address with a `neighbor` block of its own, and for one no
+    /// session can be with.
+    #[must_use]
+    pub fn dynamic_for(&self, addr: IpAddr) -> Option<&DynamicNeighbors> {
+        if self.neighbor(addr).is_some_and(|n| n.range.is_none())
+            || crate::validate::neighbor_address_problem(addr).is_some()
+        {
+            return None;
+        }
+        (self.dynamic.iter())
+            .filter(|d| d.prefix.covers(addr) && d.neighbor.local_address != Some(addr))
+            .max_by_key(|d| d.prefix.prefix_len())
+    }
+
+    /// Take over the dynamic neighbors of `running`, the configuration this
+    /// one replaces, as this one has them; those it has no block for are
+    /// left out.
+    pub fn adopt_dynamic(&mut self, running: &Config) {
+        for n in running.neighbors.iter().filter(|n| n.range.is_some()) {
+            if let Some(d) = self.dynamic_for(n.addr) {
+                let n = d.at(n.addr);
+                self.neighbors.push(n);
+            }
+        }
     }
 }
 
@@ -1067,6 +1105,58 @@ pub struct EnhancedRefresh {
 /// default, and bgpfcd follows it. BIRD has no setting for it.
 pub const DEFAULT_REFRESH_STALE_TIME: u16 = 360;
 
+/// The `limit` of a `dynamic-neighbors` block that sets none.
+///
+/// NOTE(interop): FRR's `bgp listen limit` is 100 by default too.
+pub const DEFAULT_DYNAMIC_LIMIT: u32 = 100;
+/// The highest `limit` it takes: each neighbor has a thread.
+pub const MAX_DYNAMIC_LIMIT: u32 = 5000;
+
+/// A `dynamic-neighbors` block: any address in `prefix` that connects to us
+/// is a neighbor for as long as it has a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DynamicNeighbors {
+    /// The addresses.
+    pub prefix: Prefix,
+    /// `limit`: how many of them are neighbors at a time.
+    pub limit: u32,
+    /// What each is, but for its address: `addr` is the network's.
+    pub neighbor: Neighbor,
+}
+
+impl Neighbor {
+    /// The addresses its block is for: its own, or the range of a
+    /// `dynamic-neighbors`.
+    #[must_use]
+    pub fn scope(&self) -> Prefix {
+        self.range.unwrap_or(Prefix::host(self.addr))
+    }
+
+    /// What a message calls the block it comes from.
+    pub(crate) fn label(&self) -> String {
+        label(self.addr, self.range)
+    }
+}
+
+impl DynamicNeighbors {
+    /// The neighbor at `addr`.
+    #[must_use]
+    pub fn at(&self, addr: IpAddr) -> Neighbor {
+        Neighbor {
+            addr,
+            ..self.neighbor.clone()
+        }
+    }
+}
+
+/// What a message calls the neighbor block for `addr`, or for `range`.
+pub(crate) fn label(addr: IpAddr, range: Option<Prefix>) -> String {
+    range.map_or_else(
+        || format!("neighbor {addr}"),
+        |range| format!("dynamic-neighbors {range}"),
+    )
+}
+
 /// A `neighbor` block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Neighbor {
@@ -1074,6 +1164,9 @@ pub struct Neighbor {
     pub pos: Pos,
     /// Its address.
     pub addr: IpAddr,
+    /// The prefix of the `dynamic-neighbors` block it comes from; `None`
+    /// for a `neighbor`.
+    pub range: Option<Prefix>,
     /// `remote-as`.
     pub remote_as: Asn,
     /// `description`.

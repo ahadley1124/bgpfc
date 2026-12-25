@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use bgpfc_bfd::{Arrival, Auth, Change, Diag, Key, Output, Params, Path, State, Table};
 use bgpfc_config::Config;
 use bgpfc_sys::UdpReceiver;
+use bgpfc_wire::prefix::Prefix;
 
 use crate::coordinator::PeerTable;
 use crate::wiring::jitter_seed;
@@ -58,14 +59,28 @@ pub(crate) struct Settings {
 /// The `bfd` of every neighbor; `None` for one without.
 pub(crate) type AllSettings = HashMap<IpAddr, Option<Settings>>;
 
+/// The same by the addresses each `neighbor` or `dynamic-neighbors` is for
+/// (`Neighbor::scope`), for the neighbors to come.
+pub(crate) type Loaded = HashMap<Prefix, Option<Settings>>;
+
+/// The settings of the neighbors `config` has now.
+pub(crate) fn settings(config: &Config, loaded: &Loaded) -> AllSettings {
+    (config.neighbors.iter())
+        .filter_map(|n| Some((n.addr, loaded.get(&n.scope())?.clone())))
+        .collect()
+}
+
 /// Read the keys `config` names for BFD.
 ///
 /// # Errors
 /// What is wrong, naming the file. A session that should be authenticated
 /// never runs without.
-pub(crate) fn load(config: &Config) -> Result<AllSettings, String> {
-    let mut out = AllSettings::new();
-    for n in &config.neighbors {
+pub(crate) fn load(config: &Config) -> Result<Loaded, String> {
+    let mut out = Loaded::new();
+    for n in config.neighbor_blocks() {
+        if out.contains_key(&n.scope()) {
+            continue;
+        }
         let settings = match &n.bfd {
             None => None,
             Some(bfd) => {
@@ -99,7 +114,7 @@ pub(crate) fn load(config: &Config) -> Result<AllSettings, String> {
                 })
             }
         };
-        out.insert(n.addr, settings);
+        out.insert(n.scope(), settings);
     }
     Ok(out)
 }

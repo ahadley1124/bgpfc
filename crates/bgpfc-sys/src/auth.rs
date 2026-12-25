@@ -9,7 +9,9 @@
 //! open has it before the SYN ([`TcpConnect::auth`]). One we accept needs it
 //! on the *listener*, before the SYN arrives ([`set_listener_auth`]): the
 //! listener answers for the connection until it is accepted, and the
-//! connection inherits what the listener had then.
+//! connection inherits what the listener had then. A listener can have one
+//! TCP MD5 key for a whole range of addresses; a neighbor in it with a key
+//! of its own keeps to that one.
 //!
 //! [`TcpConnect::auth`]: crate::TcpConnect::auth
 
@@ -191,15 +193,22 @@ impl<'a> Target<'a> {
 
     /// Set the TCP MD5 key, or with `None` take it away.
     fn set_md5(&self, key: Option<&Secret>) -> io::Result<()> {
+        // What every kernel has, where it does.
+        self.md5(key, None)
+    }
+
+    /// The same for a range of addresses, `prefix` long.
+    fn md5(&self, key: Option<&Secret>, prefix: Option<u8>) -> io::Result<()> {
         let sig = ffi::tcp_md5sig {
             tcpm_addr: self.addr,
-            tcpm_flags: 0,
-            tcpm_prefixlen: 0,
+            tcpm_flags: prefix.map_or(0, |_| ffi::TCP_MD5SIG_FLAG_PREFIX),
+            tcpm_prefixlen: prefix.unwrap_or(0),
             tcpm_keylen: key.map_or(0, |k| u16::from(k.len())),
             tcpm_ifindex: 0,
             tcpm_key: key.map_or([0; ffi::TCP_MAXKEYLEN], Secret::padded),
         };
-        match set_struct(self.fd, ffi::TCP_MD5SIG, &sig) {
+        let name = prefix.map_or(ffi::TCP_MD5SIG, |_| ffi::TCP_MD5SIG_EXT);
+        match set_struct(self.fd, name, &sig) {
             // Nothing to take away.
             Err(e) if key.is_none() && e.raw_os_error() == Some(ENOENT) => Ok(()),
             done => done,
@@ -328,6 +337,33 @@ pub fn set_listener_auth(
         Some(TcpAuth::Ao(keys)) => target.add_missing(keys),
         None => Ok(()),
     }
+}
+
+/// The same for every address in the range that `network` and the length
+/// `prefix` make, with a TCP MD5 key in place of `old`, or none. A neighbor
+/// that has a key of its own, by [`set_listener_auth`], goes by that.
+///
+/// # Errors
+/// As for [`set_listener_auth`], and [`io::ErrorKind::InvalidInput`] for
+/// TCP-AO keys: a connection would keep them as the range's, where
+/// [`change_ao_keys`] looks for the neighbor's.
+pub fn set_listener_range_auth(
+    listener: &TcpListener,
+    (network, prefix): (IpAddr, u8),
+    old: Option<&TcpAuth>,
+    new: Option<&TcpAuth>,
+) -> io::Result<()> {
+    let v6 = listener.local_addr()?.is_ipv6();
+    if !v6 && network.is_ipv6() {
+        return Ok(());
+    }
+    let key = match new {
+        Some(TcpAuth::Md5(key)) => Some(key),
+        Some(TcpAuth::Ao(_)) => return Err(io::ErrorKind::InvalidInput.into()),
+        None if old.is_none() => return Ok(()),
+        None => None,
+    };
+    Target::new(listener.as_fd(), v6, network).md5(key, Some(prefix))
 }
 
 /// Make sure that `stream`, a connection a listener took, is signed as
@@ -630,6 +666,46 @@ mod socket_tests {
             connect(to, None).unwrap();
             // Taking away what is not there is no error.
             set_listener_auth(&l, to.ip(), Some(&wrong), None).unwrap();
+        }
+    }
+
+    /// A range's key is for the addresses in it, but for one that has its
+    /// own, and stays with the connections made with it.
+    #[test]
+    fn a_range_has_one_md5_key() {
+        let (all, own) = (md5("all"), md5("own"));
+        if !has(&all) {
+            return;
+        }
+        for (l, to) in listeners() {
+            let host = to.ip();
+            let (range, other) = if host.is_ipv4() {
+                (("127.0.0.0".parse().unwrap(), 8), "10.0.0.0")
+            } else {
+                (("::".parse().unwrap(), 96), "2001:db8::")
+            };
+            let set = |r, old, new| set_listener_range_auth(&l, r, old, new).unwrap();
+            // Not the range it is in.
+            set((other.parse().unwrap(), 8), None, Some(&own));
+            connect(to, None).unwrap();
+            drop(l.accept().unwrap());
+            set(range, None, Some(&all));
+            let mut near = connect(to, Some(&all)).unwrap();
+            let (mut far, _) = l.accept().unwrap();
+            // The neighbor's own from here on, not the range's.
+            set_accepted_auth(&far, &all).unwrap();
+            talk(&mut near, &mut far);
+            times_out(connect(to, None), "no key");
+            set_listener_auth(&l, host, None, Some(&own)).unwrap();
+            connect(to, Some(&own)).unwrap();
+            times_out(connect(to, Some(&all)), "the range's");
+            set_listener_auth(&l, host, Some(&own), None).unwrap();
+            connect(to, Some(&all)).unwrap();
+            set(range, Some(&all), None);
+            connect(to, None).unwrap();
+            talk(&mut near, &mut far);
+            let refused = set_listener_range_auth(&l, range, None, Some(&ao(&[ao_key(1, 1, "x")])));
+            assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::InvalidInput);
         }
     }
 

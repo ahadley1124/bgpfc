@@ -54,7 +54,7 @@ mod udp;
 
 pub use auth::{
     AoAlgorithm, AoKey, AoState, Secret, TcpAuth, ao_state, change_ao_keys, check_auth,
-    set_accepted_auth, set_listener_auth,
+    set_accepted_auth, set_listener_auth, set_listener_range_auth,
 };
 pub use caps::{Capability, Effective, drop_capability};
 pub use connect::{TcpConnect, min_ttl, set_min_ttl, set_ttl, ttl};
