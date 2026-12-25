@@ -26,8 +26,8 @@ DS is Draft Standard. `scripts/new-rfcs.sh` looks for newer ones.
 
 ## Where bgpfc stands
 
-Of the 177 BGP RFCs below, 57 are `done`, 14 `partial`,
-3 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
+Of the 177 BGP RFCs below, 57 are `done`, 15 `partial`,
+2 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
 protocols near the end is not counted.
 
 **Done:** 1997, 2385, 2439, 2545, 2918, 4360, 4456, 4486, 4684, 4760, 4798,
@@ -72,8 +72,10 @@ protocols near the end is not counted.
 - RFC 8955, RFC 8956, RFC 10085: rules are taken, validated, handed on, and
   enforced through nftables but for redirection and samples. The route target of an IPv6 address (RFC 8956 §6.1) and redirection to
   an IPv6 address are not known, nor are rules for VPNs.
-- RFC 8277, RFC 4364, RFC 4659, RFC 7432: what a route reflector does. bgpfc
-  gives no labels, has no VRFs, and is no PE.
+- RFC 4364, RFC 4659: a label for each VRF, and no LDP. RFC 9252: L3 services of
+  VRFs alone.
+- RFC 8277, RFC 7432: what a route reflector does. bgpfc gives no labels but
+  those of VRFs, and no MAC addresses.
 - RFC 9012: the address of a tunnel's endpoint is not looked up in the registry
   of special-purpose addresses (§3.1).
 - RFC 2328, RFC 5340: virtual links, and networks on which not everybody hears
@@ -84,7 +86,7 @@ protocols near the end is not counted.
   what it asks of a tool other than the router, as generating prefix lists from
   a registry, bgpfc has none of.
 
-**Later** (AGENTS.md §9 steps 26 to 31): 8205, 8208, 9252.
+**Later** (AGENTS.md §9 steps 26 to 31): 8205, 8208.
 
 Also used by bgpfc: the Internet-Drafts draft-ietf-sidrops-8210bis-32 and
 draft-ietf-sidrops-aspa-verification-29 (RTR version 2 and ASPA, tracked in
@@ -307,9 +309,9 @@ These come from GROW, SIDR/SIDROPS, L3VPN/BESS, IDR-adjacent work and BCPs. This
 | [5701](https://datatracker.ietf.org/doc/html/rfc5701) | IPv6 Address Specific BGP Extended Community Attribute | PS; updated by 7153, 7606 | `no` | Passed on as an unrecognised optional transitive attribute. |
 | [3107](https://datatracker.ietf.org/doc/html/rfc3107) | Carrying Label Information in BGP-4 | PS; obsoleted by 8277; updated by 6790 | `n/a` |  |
 | [8277](https://datatracker.ietf.org/doc/html/rfc8277) | Using BGP to Bind MPLS Labels to Address Prefixes | PS | `partial` | Passed on with next hop and label as they came; one label. No labels of our own yet (AGENTS.md §9 step 29). |
-| [4364](https://datatracker.ietf.org/doc/html/rfc4364) | BGP/MPLS IP Virtual Private Networks (VPNs) | PS; updated by 4577, 4684, 5462 | `partial` | For a route reflector (`families ipv4-vpn`); no VRFs yet. |
+| [4364](https://datatracker.ietf.org/doc/html/rfc4364) | BGP/MPLS IP Virtual Private Networks (VPNs) | PS; updated by 4577, 4684, 5462 | `partial` | Route reflector (`families ipv4-vpn`) and PE (`vrf`, one bgpfcd each); no LDP. |
 | [6368](https://datatracker.ietf.org/doc/html/rfc6368) | Internal BGP as the Provider/Customer Edge Protocol for BGP/MPLS IP Virtual Private Networks (VPNs) | PS; updated by 7606, 9494 | `no` |  |
-| [4659](https://datatracker.ietf.org/doc/html/rfc4659) | BGP-MPLS IP Virtual Private Network (VPN) Extension for IPv6 VPN | PS | `partial` | For a route reflector (`families ipv6-vpn`); no VRFs yet. |
+| [4659](https://datatracker.ietf.org/doc/html/rfc4659) | BGP-MPLS IP Virtual Private Network (VPN) Extension for IPv6 VPN | PS | `partial` | Route reflector (`families ipv6-vpn`) and PE (`vrf`, one bgpfcd each). |
 | [4684](https://datatracker.ietf.org/doc/html/rfc4684) | Constrained Route Distribution for Border Gateway Protocol/MultiProtocol Label Switching (BGP/MPLS) Internet Protocol (IP) Virtual Private Networks (VPNs) | PS | `done` | `families route-target`. |
 | [7611](https://datatracker.ietf.org/doc/html/rfc7611) | BGP ACCEPT_OWN Community Attribute | PS | `no` |  |
 | [6514](https://datatracker.ietf.org/doc/html/rfc6514) | BGP Encodings and Procedures for Multicast in MPLS/BGP IP VPNs | PS; updated by 13 RFCs | `no` | Multicast VPNs. |
@@ -317,7 +319,7 @@ These come from GROW, SIDR/SIDROPS, L3VPN/BESS, IDR-adjacent work and BCPs. This
 | [10090](https://datatracker.ietf.org/doc/html/rfc10090) | BGP Usage for Software-Defined WAN (SD-WAN) Overlay Networks | Informational | `n/a` |  |
 | [5549](https://datatracker.ietf.org/doc/html/rfc5549) | Advertising IPv4 Network Layer Reachability Information with an IPv6 Next Hop | PS; obsoleted by 8950 | `n/a` |  |
 | [8950](https://datatracker.ietf.org/doc/html/rfc8950) | Advertising IPv4 Network Layer Reachability Information (NLRI) with an IPv6 Next Hop | PS | `done` | `extended-next-hop yes` advertises the capability for IPv4 unicast (§4). VPN-IPv4 with a VPN-IPv6 next hop (§3) is n/a: VPN families are out of scope. |
-| [9252](https://datatracker.ietf.org/doc/html/rfc9252) | BGP Overlay Services Based on Segment Routing over IPv6 (SRv6) | PS; updated by 9819 | `later` | AGENTS.md §9 step 29. |
+| [9252](https://datatracker.ietf.org/doc/html/rfc9252) | BGP Overlay Services Based on Segment Routing over IPv6 (SRv6) | PS; updated by 9819 | `partial` | L3 services of VRFs (`vrf { sid }`); no L2 services, none for the default VRF. |
 
 ## Neighbouring protocols
 

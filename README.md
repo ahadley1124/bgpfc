@@ -127,6 +127,9 @@ client, a small localhost HTTP/JSON API for inspecting the running daemon, and
   only if the traffic is their sender's (RFC 9117); tested with GoBGP, BIRD and
   FRR. With `flowspec { install yes; }` the kernel enforces them, through
   nftables.
+- VRFs (`vrf`), one bgpfcd for each, and VPNs between those of several routers (RFC
+  4364, RFC 4659), over MPLS or SRv6 (RFC 9252), with the kernel forwarding; tested
+  with FRR as the other router.
 - Labeled unicast and 6PE (RFC 8277, RFC 4798), MPLS VPNs (RFC 4364, RFC 4659),
   EVPN types 1 to 5 (RFC 7432, RFC 9136) and SR Policy (RFC 9830), for a route
   reflector: passed on with next hop and label as they came. With Route Target

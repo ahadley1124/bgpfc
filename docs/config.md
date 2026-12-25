@@ -67,7 +67,15 @@ global       = "include" argument ";"            (* repeatable; see "Files" *)
              | "bmp-station" name "{" { bmp-item } "}"   (* repeatable; each name once *)
              | "netns" netns ";"                 (* once; default: the namespace
                                                     bgpfcd is started in *)
-             | "vrf" name ";" ;                  (* once; default: the default VRF *)
+             | "vrf" name ( ";" | "{" { vrf-item } "}" ) ;   (* once; default: the
+                                                                default VRF *)
+
+vrf-item     = "rd" rd ";"                       (* once, required *)
+             | "import-target" rd { rd } ";"     (* repeatable; at least one of *)
+             | "export-target" rd { rd } ";"     (* repeatable; the two *)
+             | "label" u20 ";" | "sid" ipv6 ";"  (* one of them, required *)
+             | "next-hop" ip ";" ;               (* once; default: the address of
+                                                    the session *)
 
 paths        = u8 ;                              (* 1 to 64 *)
 
@@ -309,6 +317,8 @@ Value syntax:
 | `community-pattern` | a `community`, `ext-community` or `large-community`, whichever the set is of, in which `*` (any) or `A-B` (from A to B) may stand for a number; not for the form of an extended community (`as2`), nor `A-B` for its address |
 | `name` | any word |
 | `path` | any word or string |
+| `rd` | a Route Distinguisher or Route Target: `AS:NUMBER`, or `ADDRESS:NUMBER` |
+| `u20` | a label, 16 to 1048575 |
 | `netns` | a name in `/run/netns`: one path component, not empty, without `/`, not `.` or `..`, at most 255 octets (iproute2's rule); or an absolute path, starting with `/` |
 
 ## Semantics
@@ -939,7 +949,7 @@ neighbor 192.0.2.20 {                 # the controller
 ```
 
 **Labels, VPNs and EVPN.** For these bgpfcd is a route reflector, or a router
-between ASes that leaves the next hop alone:
+between ASes that leaves the next hop alone, unless it is that of a VRF (**VPNs**):
 
 | Family | Routes |
 |---|---|
@@ -1039,7 +1049,8 @@ rules are chosen and handed on all the same.
   cost some of the throughput of a busy router.
 
 `extended-next-hop yes` advertises the Extended Next Hop Encoding
-capability of RFC 8950 for IPv4 unicast, which must then be in `families`.
+capability of RFC 8950 for IPv4 unicast, and for `ipv4-labeled` and `ipv4-vpn`,
+as far as they are in `families`, which must have one of them.
 The capability tells the neighbor that we take IPv4 routes with an IPv6
 next hop, so such routes from it are accepted whether or not it advertises
 the capability too. When it does, IPv4 routes sent to it may carry an IPv6
@@ -2901,6 +2912,59 @@ stops with `there is no VRF called NAME`. Its table is read at the start, so `fi
 { table }` cannot be given too; nor can `flowspec { install yes; }`, as the
 kernel's rules are for the traffic of every VRF. With `netns`, it is a VRF of that
 namespace. Binding to an interface takes no capability.
+
+**VPNs.** With a block, the VRF is part of a VPN of the provider that this router
+is one of (RFC 4364, RFC 4659), over MPLS or SRv6 (RFC 9252):
+
+```
+vrf red {
+    rd 65000:1;                      # makes our routes differ from others'
+    import-target 65000:100;         # whose routes we take
+    export-target 65000:100;         # what ours are marked with
+    label 1000;                      # what packets for the VRF come with; or
+    # sid 2001:db8:1:100::;          # the SRv6 SID they are sent to
+    next-hop 192.0.2.1;              # this router, in the provider's network
+}
+neighbor 10.1.0.2 { remote-as 65001; import CUSTOMER; export CUSTOMER; }
+neighbor 127.0.0.1 {                 # in the VPN
+    remote-as 65000; local-address 127.0.0.11;
+    families ipv4-vpn ipv6-vpn route-target; import VPN; export VPN;
+}
+```
+
+- A neighbor with `ipv4-vpn` or `ipv6-vpn` is in the VPN: bgpfcd connects to it
+  from the default VRF, and does not listen there. It has no `passive`, `bfd` or
+  `add-path`, and families of a VPN alone. With `route-target` it is told which
+  routes the VRF takes (RFC 4684), and sends no others.
+- In the VRF there are routes to IP prefixes alone: those of the VPN that have an
+  `import-target` come in, without their route targets, and those of the VRF go
+  out with the `rd`, every `export-target`, the label or SID, and the `next-hop`,
+  whatever their next hop in the VRF is. Policy sees the prefixes. Route targets
+  that a customer puts on a route are taken off. What came from the VPN is not
+  offered there again.
+- The same prefix under several distinguishers is several routes, of which one is
+  chosen, or more with `maximum-paths`. `show routes` has the label or SID, and a
+  Path Identifier for each distinguisher.
+- The next hop of a route of the VPN, or its SID, has to be reachable in the main
+  table: `show nexthops`. If the kernel's route there puts labels on packets, as
+  that of LDP or of an IGP with segment routing does, they go around the VPN's.
+  bgpfcd has no LDP. Whether a path without a label is one of MPLS all the way it
+  cannot see: that is so to a router on the same link, and to one behind another
+  router only if there is a label.
+- The kernel delivers packets with the label, or to the SID, into the VRF, while
+  bgpfcd runs in `install` mode. The label is this VRF's alone on this router.
+  MPLS needs the modules `mpls_router` and `mpls_iptunnel`,
+  `net.mpls.platform_labels` above the label, and `net.mpls.conf.IF.input=1` for
+  the provider's interfaces, and for them only: a customer's must not take
+  packets with labels (RFC 4364 §6). A SID needs `net.vrf.strict_mode=1` and
+  `net.ipv6.conf.IF.seg6_enabled=1`, and other routers a route to it.
+
+Each VRF has a bgpfcd, and each needs an address and a `router-id` of its own
+towards the others. Rather than one session a VRF to every router, have a bgpfcd
+in the default VRF reflect for them, with `route-reflector-client yes; passive
+yes;` for 127.0.0.11, 127.0.0.12 and so on, and the provider's routers or
+reflectors as its other neighbors. Two VRFs of one router do not see each other's
+routes: their next hop is the router itself.
 
 **Files.** `include FILE;`, outside every block, stands for the statements of
 another file. A relative name starts at the directory of the file that has the

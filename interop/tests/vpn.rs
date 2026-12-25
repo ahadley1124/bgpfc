@@ -1,4 +1,5 @@
-//! VRFs (`docs/config.md`, "VRF") with neighbors that share their addresses. Every test is
+//! VRFs (`docs/config.md`, "VRF"): neighbors that share their addresses, and VPNs over MPLS
+//! and `SRv6` with FRR as the other router. Every test is
 //! `#[ignore]`: needs root, `iproute2`, BIRD, FRR and a kernel with VRFs (`docs/lab.md`),
 //! and says so and passes without.
 
@@ -7,7 +8,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use interop::igp::{Bird, kernel_route, sh};
+use interop::igp::{Bird, Frr, kernel_route, reaches, sh};
 use interop::{Daemon, Lab, bgpfcctl, bgpfcd_path, wait_for};
 
 const WAIT: Duration = Duration::from_secs(90);
@@ -64,14 +65,14 @@ fn lab(tag: &str, subnet: u8) -> Option<(Lab, String)> {
     for (link, vrf) in [(&red, "red"), (&blue, "blue")] {
         at(
             &lab.a,
-            &format!("ip addr flush dev {link}; ip link set {link} master {vrf}"),
+            &format!("ip -4 addr flush dev {link}; ip link set {link} master {vrf}"),
         );
         at(&lab.a, &format!("ip addr add 10.1.0.1/24 dev {link}"));
     }
     for (ns, link) in [(&lab.b, lab.b_link()), (&c, blue.replace("a2", "c"))] {
         at(
             ns,
-            &format!("ip addr flush dev {link}; ip addr add 10.1.0.2/24 dev {link}"),
+            &format!("ip -4 addr flush dev {link}; ip addr add 10.1.0.2/24 dev {link}"),
         );
     }
     Some((lab, c))
@@ -134,4 +135,234 @@ fn two_vrfs_with_the_same_addresses() {
         "",
         "the main table"
     );
+}
+
+/// Two routers of a provider: bgpfcd in A, whose VRF `red` has the customer in C (BIRD, AS
+/// 65001, 198.51.100.0/24), and FRR in B, whose VRF `red` has 203.0.113.0/24 on an interface.
+struct Provider {
+    lab: Lab,
+    c: String,
+    _ce: Bird,
+}
+
+impl Provider {
+    /// `None` if the kernel has no VRFs.
+    fn new(tag: &str, subnet: u8) -> Option<Provider> {
+        let (lab, c) = lab(tag, subnet)?;
+        // The link to B is the provider's.
+        let link = lab.a_link();
+        let _ = [
+            sh(
+                &lab,
+                &lab.a,
+                &format!("ip link set {link} nomaster; ip -4 addr flush dev {link}"),
+            ),
+            sh(
+                &lab,
+                &lab.a,
+                "ip link set blue down; ip link del red; ip link del blue",
+            ),
+            sh(
+                &lab,
+                &lab.a,
+                "ip link add red type vrf table 101; ip link set red up",
+            ),
+        ];
+        let customer = lab.a2_link();
+        for command in [
+            format!("ip link set {customer} master red; ip addr add 10.1.0.1/24 dev {customer}"),
+            format!("ip addr add {}/24 dev {link}", lab.a_addr),
+            "ip addr add 10.9.0.1/32 dev lo".to_owned(),
+            format!("ip route add 10.9.0.2/32 via {}", lab.b_addr),
+            "sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1".to_owned(),
+        ] {
+            let _ = sh(&lab, &lab.a, &command);
+        }
+        let link = lab.b_link();
+        for command in [
+            format!(
+                "ip -4 addr flush dev {link}; ip addr add {}/24 dev {link}",
+                lab.b_addr
+            ),
+            "ip addr add 10.9.0.2/32 dev lo".to_owned(),
+            "ip link add red type vrf table 101; ip link set red up".to_owned(),
+            "ip link add customer type dummy; ip link set customer master red up".to_owned(),
+            "ip addr add 203.0.113.1/24 dev customer".to_owned(),
+            "ip addr add 2001:db8:c::1/64 dev customer nodad".to_owned(),
+            "sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1".to_owned(),
+        ] {
+            let _ = sh(&lab, &lab.b, &command);
+        }
+        let _ = sh(&lab, &c, "ip addr add 198.51.100.1/32 dev lo");
+        let ce = Bird::start(
+            &lab,
+            &c,
+            "router id 10.1.0.2; protocol device { } protocol kernel { ipv4 { export filter {
+                 krt_prefsrc = 198.51.100.1; accept; }; }; }
+             protocol static { ipv4; route 198.51.100.0/24 blackhole; }
+             protocol bgp pe { local 10.1.0.2 as 65001; neighbor 10.1.0.1 as 65000;
+                 ipv4 { import all; export where source = RTS_STATIC; }; }",
+        );
+        Some(Provider { lab, c, _ce: ce })
+    }
+
+    fn bgpfcd(&self, vpn: &str, neighbor: &str, local: &str) -> Bgpfcd {
+        let config = format!(
+            "router-id 10.9.0.1; local-as 65000; fib {{ mode install; }}
+             vrf red {{ rd 65000:1; import-target 65000:100; export-target 65000:100; {vpn} }}
+             neighbor 10.1.0.2 {{ remote-as 65001; import ANY; export ANY; }}
+             neighbor {neighbor} {{ remote-as 65000; local-address {local};
+                 families ipv4-vpn ipv6-vpn route-target; import ANY; export ANY; }}"
+        );
+        Bgpfcd::start(&self.lab, "pe", &config)
+    }
+
+    /// FRR's `bgpd`, with `neighbor` in the families of VPNs, and more for all and the VRF.
+    fn frr(&self, neighbor: &str, zebra: &str, all: &str, vrf: &str) -> Frr {
+        let bgpd = format!(
+            "router bgp 65000\n bgp router-id 10.9.0.2\n no bgp default ipv4-unicast\n \
+             neighbor {neighbor} remote-as 65000\n neighbor {neighbor} timers connect 2\n{all} \
+             address-family ipv4 vpn\n  neighbor {neighbor} activate\n exit-address-family\n \
+             address-family ipv6 vpn\n  neighbor {neighbor} activate\n exit-address-family\n!\n\
+             router bgp 65000 vrf red\n bgp router-id 10.9.0.2\n \
+             address-family ipv4 unicast\n  redistribute connected\n{vrf}  \
+             rd vpn export 65000:2\n  rt vpn both 65000:100\n  export vpn\n  import vpn\n \
+             exit-address-family\n \
+             address-family ipv6 unicast\n  redistribute connected\n{vrf}  \
+             rd vpn export 65000:2\n  rt vpn both 65000:100\n  export vpn\n  import vpn\n \
+             exit-address-family\n"
+        );
+        Frr::start(
+            &self.lab,
+            &self.lab.b,
+            &[("zebra", zebra), ("staticd", zebra), ("bgpd", &bgpd)],
+        )
+    }
+
+    /// Wait until each has the other's routes, with `encap` in ours, and the customers reach
+    /// each other.
+    fn works(&self, pe: &Bgpfcd, frr: &Frr, encap: &str) {
+        let lab = &self.lab;
+        let state = || {
+            let mut all = vec![pe.daemon.log_text(), pe.show("show nexthops")];
+            for command in [
+                "show bgp ipv4 vpn",
+                "show bgp vrf red ipv4 unicast 198.51.100.0/24",
+            ] {
+                all.push(frr.vtysh(lab, "bgpd", command));
+            }
+            all.push(frr.vtysh(lab, "zebra", "show ip route vrf red"));
+            for ns in [&lab.a, &lab.b] {
+                let tables = "ip route; ip -6 route; ip -M route; ip route show table 101; \
+                              ip -6 route show table 101";
+                all.push(sh(lab, ns, tables));
+            }
+            all.join("\n")
+        };
+        let ours = |family: &str| sh(lab, &lab.a, &format!("ip {family} route show table 101"));
+        let theirs = || sh(lab, &lab.b, "ip route show table 101");
+        let there =
+            || ours("-4").contains("203.0.113.0/24") && theirs().contains("198.51.100.0/24");
+        assert!(wait_for(WAIT, there), "{}", state());
+        assert!(ours("-4").contains(encap), "{}", state());
+        assert!(
+            wait_for(WAIT, || ours("-6").contains("2001:db8:c::/64")),
+            "{}",
+            state()
+        );
+        let reached = || reaches(lab, &self.c, "203.0.113.1", "198.51.100.1");
+        assert!(wait_for(WAIT, reached), "{}", state());
+    }
+}
+
+/// RFC 4364 with a label for each VRF, over a link of two routers.
+#[test]
+#[ignore = "needs root, network namespaces, BIRD, FRR and a kernel with VRFs and MPLS"]
+fn a_vpn_over_mpls_with_frr() {
+    let Some(p) = Provider::new("vm", 55) else {
+        return;
+    };
+    let lab = &p.lab;
+    let _ = sh(lab, &lab.a, "modprobe -a mpls_router mpls_iptunnel");
+    // As LDP would have it, each reaches the other through a label, which the other takes off.
+    for (ns, link, label, to, via) in [
+        (&lab.a, lab.a_link(), 17, "10.9.0.2", lab.b_addr),
+        (&lab.b, lab.b_link(), 16, "", lab.a_addr),
+    ] {
+        let on = format!(
+            "sysctl -w net.mpls.platform_labels=5000 net.mpls.conf.{link}.input=1 \
+             net.mpls.conf.lo.input=1"
+        );
+        let done = sh(lab, ns, &on);
+        if !done.contains("5000") {
+            println!("skipped: this kernel has no MPLS: {done}");
+            return;
+        }
+        let _ = sh(lab, ns, &format!("ip -M route add {} dev lo", 33 - label));
+        if !to.is_empty() {
+            let route = format!("ip route replace {to}/32 encap mpls {label} via {via}");
+            assert_eq!(sh(lab, ns, &route), "");
+        }
+    }
+    // The VRF's bgpfcd knows only one in the default VRF, which reflects for it, and for those
+    // of other VRFs. It says which routes it wants.
+    let hub = Bgpfcd::start(
+        lab,
+        "hub",
+        "router-id 10.9.0.9; local-as 65000;
+         neighbor 127.0.0.11 { remote-as 65000; route-reflector-client yes; passive yes;
+             families ipv4-vpn ipv6-vpn route-target; import ANY; export ANY; }
+         neighbor 10.9.0.2 { remote-as 65000; local-address 10.9.0.1;
+             families ipv4-vpn ipv6-vpn; import ANY; export ANY; }",
+    );
+    let pe = p.bgpfcd("label 1000; next-hop 10.9.0.1;", "127.0.0.1", "127.0.0.11");
+    assert!(
+        wait_for(WAIT, || hub.is_up("127.0.0.11")),
+        "{}",
+        hub.daemon.log_text()
+    );
+    let to_us = format!("ip route 10.9.0.1/32 {} label 16\n", lab.a_addr);
+    let source = " neighbor 10.9.0.1 update-source 10.9.0.2\n";
+    let frr = p.frr("10.9.0.1", &to_us, source, "  label vpn export 2000\n");
+    p.works(&pe, &frr, "encap mpls  17/2000");
+    let wanted = hub.show("show routes route-target");
+    assert!(wanted.contains("65000:100"), "{wanted}");
+    let routes = pe.show("show routes");
+    assert!(routes.contains("label 2000"), "{routes}");
+}
+
+/// RFC 9252: the same, with a SID for each VRF.
+#[test]
+#[ignore = "needs root, network namespaces, BIRD, FRR and a kernel with VRFs and SRv6"]
+fn a_vpn_over_srv6_with_frr() {
+    let Some(p) = Provider::new("vs", 56) else {
+        return;
+    };
+    let lab = &p.lab;
+    if !lab.add_ipv6() {
+        println!("skipped: this kernel has no IPv6");
+        return;
+    }
+    for (ns, link, n, peer) in [(&lab.a, lab.a_link(), 1, 2), (&lab.b, lab.b_link(), 2, 1)] {
+        for command in [
+            format!("ip addr add 2001:db8:fe::{n}/64 dev {link} nodad"),
+            format!("ip addr add 2001:db8:{n}::1/128 dev lo nodad"),
+            format!("ip -6 route add 2001:db8:{peer}::/48 via 2001:db8:fe::{peer}"),
+            format!(
+                "sysctl -qw net.ipv6.conf.all.seg6_enabled=1 net.ipv6.conf.{link}.seg6_enabled=1 \
+                 net.vrf.strict_mode=1"
+            ),
+        ] {
+            let _ = sh(lab, ns, &command);
+        }
+    }
+    let ours = "sid 2001:db8:1:100::; next-hop 2001:db8:1::1;";
+    let pe = p.bgpfcd(ours, "2001:db8:2::1", "2001:db8:1::1");
+    let zebra = "segment-routing\n srv6\n  locators\n   locator main\n    \
+                 prefix 2001:db8:2:2::/64\n   exit\n  exit\n exit\nexit\n";
+    let all = " neighbor 2001:db8:1::1 update-source 2001:db8:2::1\n \
+               neighbor 2001:db8:1::1 capability extended-nexthop\n \
+               segment-routing srv6\n  locator main\n exit\n";
+    let frr = p.frr("2001:db8:1::1", zebra, all, "  sid vpn export auto\n");
+    p.works(&pe, &frr, "encap seg6 mode encap segs 1 [ 2001:db8:2:2");
 }

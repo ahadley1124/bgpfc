@@ -52,8 +52,10 @@ use std::sync::mpsc::{RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use bgpfc_config::ast::{GracefulShutdown, Neighbor};
+use bgpfc_config::ast::{GracefulShutdown, Neighbor, VpnService};
 use bgpfc_config::diff::{ConfigDiff, GlobalChange};
+use bgpfc_fib::arrivals::{Arrival, Way};
+use bgpfc_fib::route::RT_TABLE_MAIN;
 use bgpfc_wire::error::CeaseSubcode;
 use bgpfc_wire::prefix::Prefix;
 
@@ -149,7 +151,7 @@ fn main() {
             .netns
             .as_deref()
             .map_or_else(|| "-".to_owned(), |p| p.display().to_string()),
-        vrf = place.device().unwrap_or("-"),
+        vrf = config.device().unwrap_or("-"),
         local_as = config.local_as,
         router_id = config.router_id,
         fib_mode = config.fib.mode,
@@ -275,7 +277,8 @@ fn run(
     // routes right away.
     let restart = Arc::new(RestartState::default());
     let (fib_tx, kept) = start_fib(&config, &restart);
-    let (kernel, kernel_table) = open_kernel(&config);
+    place.open_to_vpn(&fib_tx);
+    let kernel = open_kernel(&config);
     let (rib_tx, rib_rx) = sync_channel(RIB_QUEUE);
     let table: PeerTable = Arc::new(RwLock::new(HashMap::new()));
     let mut peers = Vec::new();
@@ -327,7 +330,7 @@ fn run(
     // follows it, before any peer starts; what changed since the table
     // was read waits on its socket.
     let mut rib = wiring::rib(&config, Box::new(engine));
-    rib.kernel(kernel_table, Instant::now(), &mut Vec::new());
+    let kernel = kernel.told(&mut rib);
     defer_selection(&config, &kept, &mut rib, &restart);
     rib::spawn(
         rib,
@@ -340,7 +343,7 @@ fn run(
     );
     before_peers(&config, &rib_tx, &coord_tx, &flows);
     bmp.configure(&config.bmp_stations);
-    kernel::spawn(kernel, rib_tx.clone());
+    kernel.spawn(&rib_tx);
     // After the privilege drop, so that Routinator, with `mode sidecar`,
     // is born with the service user's credentials and no capabilities
     // (m14 design §4.1); its version check may take up to ten seconds,
@@ -455,24 +458,20 @@ fn start_flows(config: &bgpfc_config::Config, rib: &SyncSender<RibMsg>) -> flows
 /// §9.1.2), and the socket that follows it: opened while privileged, for
 /// the larger receive buffer `CAP_NET_ADMIN` allows. Exits if the table
 /// cannot be read, as a failed FIB sync does: without it no route could
-/// be judged.
-fn open_kernel(
-    config: &bgpfc_config::Config,
-) -> (kernel::Tracker, bgpfc_rib::nexthop::KernelUpdate) {
-    let of = bgpfc_fib::kernel::Of {
-        table: config
-            .vrf
-            .as_ref()
-            .map_or(bgpfc_fib::route::RT_TABLE_MAIN, |_| config.fib.table),
+/// be judged. In a VRF that is part of a VPN, the main table too, where the
+/// other routers of the VPN are found.
+fn open_kernel(config: &bgpfc_config::Config) -> kernel::Tables {
+    let of = |table| bgpfc_fib::kernel::Of {
+        table,
         protocol: config.fib.protocol,
     };
-    match kernel::open(of) {
-        Ok(k) => k,
-        Err(e) => {
-            bgpfc_log::error!("cannot read the kernel's routing table", error = e);
-            std::process::exit(1);
-        }
-    }
+    let own = config
+        .vrf
+        .as_ref()
+        .map_or(RT_TABLE_MAIN, |_| config.fib.table);
+    let in_vpn = config.vrf.as_ref().is_some_and(|v| v.vpn.is_some());
+    let opened = kernel::Tables::open(of(own), in_vpn.then_some(of(RT_TABLE_MAIN)));
+    or_exit(opened.map_err(|e| format!("cannot read the kernel's routing table: {e}")))
 }
 
 /// Open the netlink socket, flush the routes of our protocol number that
@@ -1316,7 +1315,7 @@ fn load_checked(opts: &args::Args) -> Result<(bgpfc_config::Config, bgpfc_policy
 /// The VRF that bgpfcd is of, and its table, which are found at the start and which no
 /// reload changes: the sockets are bound to its interface.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Place(Option<(String, u32)>);
+struct Place(Option<(bgpfc_config::ast::Vrf, Way)>);
 
 impl Place {
     /// Where `config` has bgpfcd be.
@@ -1327,37 +1326,41 @@ impl Place {
         let Some(vrf) = &config.vrf else {
             return Ok(Place(None));
         };
-        let table = bgpfc_fib::interfaces::vrf_table(&vrf.name);
-        let table = table.map_err(|e| format!("cannot read the interfaces: {e}"))?;
-        let table = table.ok_or_else(|| format!("there is no VRF called {}", vrf.name))?;
-        Ok(Place(Some((vrf.name.clone(), table))))
-    }
-
-    fn device(&self) -> Option<&str> {
-        self.0.as_ref().map(|(name, _)| name.as_str())
+        let found = bgpfc_fib::interfaces::vrf(&vrf.name);
+        let found = found.map_err(|e| format!("cannot read the interfaces: {e}"))?;
+        let (oif, table) = found.ok_or_else(|| format!("there is no VRF called {}", vrf.name))?;
+        Ok(Place(Some((vrf.clone(), Way::Vrf { oif, table }))))
     }
 
     /// Have `config` go by where bgpfcd is, whatever it says: the note for one that says
     /// something else.
     fn hold(&self, config: &mut bgpfc_config::Config) -> Option<String> {
-        let name = config.device();
-        let same = name == self.device();
-        if let Some((_, table)) = &self.0 {
+        let vrf = self.0.as_ref().map(|(vrf, _)| vrf.clone());
+        if let Some((_, Way::Vrf { table, .. })) = &self.0 {
             config.fib.table = *table;
         }
-        if same {
+        if config.vrf == vrf {
             return None;
         }
-        config.vrf = self
-            .0
-            .as_ref()
-            .map(|(name, _)| bgpfc_config::ast::Vrf { name: name.clone() });
-        let running = self
-            .device()
-            .map_or("the default vrf".to_owned(), |n| format!("vrf {n}"));
+        let name = |v: &bgpfc_config::ast::Vrf| format!("vrf {}", v.name);
+        let running = vrf.as_ref().map_or("the default vrf".to_owned(), name);
+        config.vrf = vrf;
         Some(format!(
             "vrf changed: takes effect at the next restart; bgpfcd stays in {running}"
         ))
+    }
+
+    /// Have what the routers of its VPN put its packets into lead to the VRF.
+    fn open_to_vpn(&self, fib: &SyncSender<FibMsg>) {
+        if let Some((vrf, way)) = &self.0
+            && let Some(vpn) = &vrf.vpn
+        {
+            let arrival = match vpn.service {
+                VpnService::Label(label) => Arrival::Label(label),
+                VpnService::Sid(sid) => Arrival::Sid(sid),
+            };
+            let _ = fib.send(FibMsg::Arrival(arrival, Some(*way)));
+        }
     }
 }
 

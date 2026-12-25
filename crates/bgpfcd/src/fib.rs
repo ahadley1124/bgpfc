@@ -60,6 +60,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bgpfc_fib::arrivals::Arrival;
 use bgpfc_fib::{Applied, Change, Fib, Hop, Hops, Merge, Mode, Op, Weighted};
 use bgpfc_log::Level;
 use bgpfc_wire::prefix::Prefix;
@@ -200,6 +201,7 @@ fn fib_hop(hop: bgpfc_rib::nexthop::Hop) -> Hop {
         gateway: hop.gateway,
         oif: hop.oif,
         onlink: hop.onlink,
+        encap: hop.encap,
     }
 }
 
@@ -301,12 +303,7 @@ fn serve(
                 // No line mixes the modes. The RIB sends a switch between
                 // its inputs, so no change of the RIB is open.
                 fold.flush(now(), out);
-                out(Line {
-                    level: Level::Info,
-                    msg: "fib: mode",
-                    fields: vec![("mode", mode.to_string())],
-                });
-                fib.set_mode(mode);
+                switch(&mut fib, mode, out);
                 merge = None;
                 ops = 0;
             }
@@ -360,7 +357,12 @@ fn serve(
                     installed: fib.installed_after(after, PAGE),
                 });
             }
+            FibMsg::Arrival(arrival, way) => {
+                let done = fib.set_arrival(arrival, way);
+                done.unwrap_or_else(|error| out(not_led(arrival, &error)));
+            }
             FibMsg::Shutdown(done) => {
+                lead(&mut fib, false, out);
                 // What was counted, of a change the RIB may not have
                 // finished, then the cleanup, a change of its own: both
                 // at once, as nothing follows.
@@ -377,6 +379,45 @@ fn serve(
         fold.flush_due(now(), out);
     }
     fold.flush(now(), out);
+}
+
+/// Go on in `mode`.
+fn switch(fib: &mut Fib, mode: Mode, out: &mut impl FnMut(Line)) {
+    out(Line {
+        level: Level::Info,
+        msg: "fib: mode",
+        fields: vec![("mode", mode.to_string())],
+    });
+    fib.set_mode(mode);
+    lead(fib, true, out);
+}
+
+/// Tell the kernel where packets go that come with labels and to SIDs of ours, or that they go
+/// nowhere any more.
+fn lead(fib: &mut Fib, on: bool, out: &mut impl FnMut(Line)) {
+    for (arrival, error) in fib.arrivals(on) {
+        out(not_led(arrival, &error));
+    }
+}
+
+/// The line that says that packets that come with `arrival` go nowhere, with what the kernel
+/// may lack for it.
+fn not_led(arrival: Arrival, error: &bgpfc_fib::FibError) -> Line {
+    let hint = match arrival {
+        Arrival::Label(_) => {
+            "labels need the module mpls_router, and net.mpls.platform_labels above the label"
+        }
+        Arrival::Sid(_) => "an SRv6 SID for a VRF needs net.vrf.strict_mode set to 1",
+    };
+    Line {
+        level: Level::Error,
+        msg: "fib: cannot tell the kernel where packets go that come to us",
+        fields: vec![
+            ("arrival", arrival.to_string()),
+            ("error", error.to_string()),
+            ("hint", hint.to_owned()),
+        ],
+    }
 }
 
 /// What the thread did since its last `fib: changes` line, and when the
@@ -530,6 +571,9 @@ fn op_line(a: &Applied, level: Level, msg: &'static str) -> Line {
             if hop.onlink {
                 fields.push(("onlink", "yes".to_owned()));
             }
+            if !hop.encap.is_nothing() {
+                fields.push(("encap", hop.encap.to_string()));
+            }
         }
         several @ Hops::Several(_) => fields.push(("hops", several.to_string())),
     }
@@ -652,6 +696,7 @@ mod tests {
             gateway: ip(gateway),
             oif: None,
             onlink: false,
+            encap: bgpfc_wire::encap::Encap::None,
         };
         hop.into()
     }
@@ -663,6 +708,7 @@ mod tests {
             gateway: ip("192.0.2.1"),
             oif: Some(2),
             onlink: false,
+            encap: bgpfc_wire::encap::Encap::None,
         };
         hop.into()
     }
@@ -1047,6 +1093,7 @@ mod tests {
                         gateway: ip("192.0.2.1"),
                         oif: None,
                         onlink: false,
+                        encap: bgpfc_wire::encap::Encap::None,
                     }
                     .into(),
                 ),
@@ -1064,6 +1111,7 @@ mod tests {
                 gateway: std::net::IpAddr::from([10, 0, 0, last]),
                 oif: Some(3),
                 onlink: false,
+                encap: bgpfc_wire::encap::Encap::None,
             },
             weight,
         };
@@ -1098,6 +1146,7 @@ mod tests {
                 gateway: ip("fe80::1"),
                 oif,
                 onlink,
+                encap: bgpfc_wire::encap::Encap::None,
             };
             assert_eq!(
                 fib_hops(&rib.into()),
@@ -1105,6 +1154,7 @@ mod tests {
                     gateway: ip("fe80::1"),
                     oif,
                     onlink,
+                    encap: bgpfc_wire::encap::Encap::None,
                 })
             );
         }
@@ -1115,6 +1165,7 @@ mod tests {
                     gateway: ip("192.168.77.1"),
                     oif: Some(3),
                     onlink: true,
+                    encap: bgpfc_wire::encap::Encap::None,
                 }),
             },
             result: Ok(()),

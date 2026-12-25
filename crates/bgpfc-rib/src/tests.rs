@@ -33,6 +33,7 @@ mod aggregate;
 mod aigp;
 mod confederation;
 mod damping;
+mod edge;
 mod egress;
 mod flows;
 mod limits;
@@ -96,6 +97,7 @@ fn gw(gateway: &str) -> Hops {
         gateway: ip(gateway),
         oif: None,
         onlink: false,
+        encap: bgpfc_wire::encap::Encap::None,
     }
     .into()
 }

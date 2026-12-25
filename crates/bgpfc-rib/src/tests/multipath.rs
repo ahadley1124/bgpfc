@@ -316,6 +316,7 @@ fn next_hops_through_one_gateway_add_up() {
             gateway: Some(ip("10.0.0.9")),
             oif: 2,
             onlink: false,
+            labels: bgpfc_wire::encap::Stack::default(),
         },
     };
     let routes = [connected("10.0.0.0/24", 2), far("172.16.0.0/24")];

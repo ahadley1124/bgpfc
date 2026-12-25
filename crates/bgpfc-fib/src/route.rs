@@ -8,6 +8,7 @@
 
 use std::net::IpAddr;
 
+use bgpfc_wire::encap::{Encap, Stack};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Afi;
 
@@ -54,6 +55,26 @@ pub(crate) const RTA_PRIORITY: u16 = 6;
 pub(crate) const RTA_MULTIPATH: u16 = 9;
 pub(crate) const RTA_TABLE: u16 = 15;
 pub(crate) const RTA_VIA: u16 = 18;
+pub(crate) const RTA_ENCAP_TYPE: u16 = 21;
+pub(crate) const RTA_ENCAP: u16 = 22;
+
+// <linux/lwtunnel.h>
+const LWTUNNEL_ENCAP_MPLS: u16 = 1;
+const LWTUNNEL_ENCAP_SEG6: u16 = 5;
+pub(crate) const LWTUNNEL_ENCAP_SEG6_LOCAL: u16 = 7;
+
+/// `MPLS_IPTUNNEL_DST`, `<linux/mpls_iptunnel.h>`: a run of label stack entries.
+const MPLS_IPTUNNEL_DST: u16 = 1;
+
+// <linux/seg6_iptunnel.h>
+/// `struct seg6_iptunnel_encap`: `mode` int, then a `struct ipv6_sr_hdr`.
+const SEG6_IPTUNNEL_SRH: u16 = 1;
+/// A new IPv6 header around the packet (RFC 8986 §5.1).
+const SEG6_IPTUN_MODE_ENCAP: u32 = 1;
+/// `struct ipv6_sr_hdr` (`<linux/seg6.h>`, RFC 8754 §2) of one segment, which is the last:
+/// Next Header, which the kernel sets; Hdr Ext Len, 2; Routing Type, 4; Segments Left, 0; Last
+/// Entry, 0; Flags and Tag, 0. The segment follows.
+const ONE_SEGMENT: [u8; 8] = [0, 2, 4, 0, 0, 0, 0, 0];
 
 // <bits/socket.h>
 pub(crate) const AF_INET: u8 = 2;
@@ -94,6 +115,8 @@ pub struct RouteMsg {
     pub gateway: Option<IpAddr>,
     /// `RTA_OIF`, if present.
     pub oif: Option<u32>,
+    /// `RTA_ENCAP`: what packets are put into, of a route with one next hop.
+    pub encap: Encap,
     /// `RTA_PRIORITY`, if present.
     pub priority: Option<u32>,
     /// `rtm_type`.
@@ -125,6 +148,7 @@ impl RouteMsg {
             protocol,
             gateway: one.map(|h| h.gateway),
             oif: one.and_then(|h| h.oif),
+            encap: one.map(|h| h.encap).unwrap_or_default(),
             priority: Some(METRIC),
             kind: if discard { RTN_BLACKHOLE } else { RTN_UNICAST },
             flags: if one.is_some_and(|h| h.onlink) {
@@ -151,6 +175,7 @@ impl RouteMsg {
             gateway: self.gateway?,
             oif: self.oif,
             onlink: self.onlink(),
+            encap: self.encap,
         }))
     }
 
@@ -190,6 +215,7 @@ impl RouteMsg {
         if let Some(gw) = self.gateway {
             push_gateway(&mut p, self.dst.afi(), gw);
         }
+        push_encap(&mut p, self.encap);
         if let Some(hops) = &self.multipath {
             let mut run = Vec::new();
             for h in hops.iter() {
@@ -314,12 +340,15 @@ impl RouteMsg {
         let mut oif = None;
         let mut priority = None;
         let mut multipath = None;
+        let mut encap = RawEncap::default();
         let mut table = u32::from(table_byte);
         for Attr { ty, value } in attrs {
             match ty {
                 RTA_DST => dst = parse_addr(afi, value),
-                RTA_GATEWAY => gateway = parse_addr(afi, value),
+                RTA_GATEWAY => gateway = parse_gateway(afi, value),
                 RTA_VIA => gateway = decode_via(value),
+                RTA_ENCAP_TYPE => encap.kind = Some(value),
+                RTA_ENCAP => encap.value = Some(value),
                 RTA_OIF => oif = parse_u32(value),
                 RTA_PRIORITY => priority = parse_u32(value),
                 RTA_MULTIPATH => multipath = hops_of(&parse_multipath(afi, value)?),
@@ -347,6 +376,7 @@ impl RouteMsg {
             protocol,
             gateway,
             oif,
+            encap: encap.read(),
             priority,
             kind,
             flags,
@@ -362,7 +392,68 @@ impl RouteMsg {
 fn push_gateway(p: &mut Vec<u8>, afi: Afi, gw: IpAddr) {
     match (afi, gw) {
         (Afi::Ipv4, IpAddr::V6(_)) => netlink::push_attr(p, RTA_VIA, &encode_via(gw)),
+        // The way of an IPv6 packet with a label to an IPv4 neighbor (RFC 4798 §2): `RTA_VIA`
+        // is not for IPv6 routes, and `mpls_xmit` sees the address in the mapped one.
+        (Afi::Ipv6, IpAddr::V4(a)) => {
+            netlink::push_attr(p, RTA_GATEWAY, &a.to_ipv6_mapped().octets());
+        }
         _ => netlink::push_attr(p, RTA_GATEWAY, &addr_bytes(gw)),
+    }
+}
+
+/// The gateway of a route of family `afi`, as [`push_gateway`] writes it.
+fn parse_gateway(afi: Afi, value: &[u8]) -> Option<IpAddr> {
+    let gateway = parse_addr(afi, value)?;
+    Some(gateway.to_canonical())
+}
+
+/// The attributes that have packets put into `encap`, if they are put into anything.
+fn push_encap(p: &mut Vec<u8>, encap: Encap) {
+    if encap.is_nothing() {
+        return;
+    }
+    let mut within = Vec::new();
+    let kind = match encap {
+        Encap::None => return,
+        Encap::Mpls(stack) => {
+            netlink::push_attr(&mut within, MPLS_IPTUNNEL_DST, &stack.octets());
+            LWTUNNEL_ENCAP_MPLS
+        }
+        Encap::Srv6(sid) => {
+            let mode = SEG6_IPTUN_MODE_ENCAP.to_ne_bytes();
+            let value = [&mode[..], &ONE_SEGMENT, &sid.octets()].concat();
+            netlink::push_attr(&mut within, SEG6_IPTUNNEL_SRH, &value);
+            LWTUNNEL_ENCAP_SEG6
+        }
+    };
+    netlink::push_attr(p, RTA_ENCAP_TYPE, &kind.to_ne_bytes());
+    netlink::push_attr(p, RTA_ENCAP, &within);
+}
+
+/// `RTA_ENCAP_TYPE` and `RTA_ENCAP` of a next hop.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct RawEncap<'a> {
+    pub(crate) kind: Option<&'a [u8]>,
+    pub(crate) value: Option<&'a [u8]>,
+}
+
+impl RawEncap<'_> {
+    /// What they say, as [`push_encap`] writes it; nothing for what we never write.
+    pub(crate) fn read(self) -> Encap {
+        let kind = self
+            .kind
+            .and_then(|k| Some(u16::from_ne_bytes(k.try_into().ok()?)));
+        let attrs = netlink::parse_attrs(self.value.unwrap_or_default()).unwrap_or_default();
+        let first = attrs.iter().find(|a| a.ty == 1).map(|a| a.value);
+        match (kind, first) {
+            (Some(LWTUNNEL_ENCAP_MPLS), Some(v)) => Stack::read(v).map_or(Encap::None, Encap::Mpls),
+            (Some(LWTUNNEL_ENCAP_SEG6), Some(v)) => {
+                let sid = (v.get(4..)).and_then(|srh| srh.strip_prefix(&ONE_SEGMENT));
+                let sid = sid.and_then(|s| <[u8; 16]>::try_from(s).ok());
+                sid.map_or(Encap::None, |s| Encap::Srv6(s.into()))
+            }
+            _ => Encap::None,
+        }
     }
 }
 
@@ -370,7 +461,8 @@ fn push_gateway(p: &mut Vec<u8>, afi: Afi, gw: IpAddr) {
 fn push_nexthop(run: &mut Vec<u8>, afi: Afi, h: Weighted) {
     let mut attrs = Vec::new();
     push_gateway(&mut attrs, afi, h.hop.gateway);
-    // invariant: a gateway takes 24 octets at most.
+    push_encap(&mut attrs, h.hop.encap);
+    // invariant: a gateway takes 24 octets at most, and what a packet is put into 44.
     let len = u16::try_from(RTNEXTHOP_LEN + attrs.len()).unwrap();
     run.extend_from_slice(&len.to_ne_bytes());
     run.push(if h.hop.onlink { RTNH_F_ONLINK } else { 0 });
@@ -391,6 +483,8 @@ pub(crate) struct RawNextHop {
     pub(crate) flags: u8,
     /// `rtnh_hops`: the weight less one.
     pub(crate) hops: u8,
+    /// `RTA_ENCAP`.
+    pub(crate) encap: Encap,
 }
 
 /// Every next hop of an `RTA_MULTIPATH` value, a run of `struct
@@ -411,10 +505,13 @@ pub(crate) fn parse_multipath(
             return Err(NetlinkError::BadAttribute { at });
         };
         let mut gateway = None;
+        let mut encap = RawEncap::default();
         for Attr { ty, value } in netlink::parse_attrs(attrs)? {
             match ty {
-                RTA_GATEWAY => gateway = parse_addr(afi, value),
+                RTA_GATEWAY => gateway = parse_gateway(afi, value),
                 RTA_VIA => gateway = decode_via(value),
+                RTA_ENCAP_TYPE => encap.kind = Some(value),
+                RTA_ENCAP => encap.value = Some(value),
                 _ => {}
             }
         }
@@ -423,6 +520,7 @@ pub(crate) fn parse_multipath(
             oif: u32::try_from(i32::from_ne_bytes([i0, i1, i2, i3])).ok(),
             flags,
             hops,
+            encap: encap.read(),
         });
         let next = netlink::align(len);
         nexthops = nexthops.get(next..).unwrap_or_default();
@@ -443,6 +541,7 @@ fn hops_of(nexthops: &[RawNextHop]) -> Option<Hops> {
                     // 0 is no interface.
                     oif: n.oif.filter(|&i| i != 0),
                     onlink: n.flags & RTNH_F_ONLINK != 0,
+                    encap: n.encap,
                 },
                 weight: u16::from(n.hops) + 1,
             })
@@ -453,7 +552,7 @@ fn hops_of(nexthops: &[RawNextHop]) -> Option<Hops> {
 
 /// The value of an `RTA_VIA` attribute: a `struct rtvia` holding `gw`
 /// (`<linux/rtnetlink.h>`).
-fn encode_via(gw: IpAddr) -> Vec<u8> {
+pub(crate) fn encode_via(gw: IpAddr) -> Vec<u8> {
     let family = match gw {
         IpAddr::V4(_) => AF_INET,
         IpAddr::V6(_) => AF_INET6,
@@ -511,11 +610,37 @@ mod tests {
     }
 
     /// A hop through `gateway`, with no interface.
+    /// `ip -6 route add 2001:db8:c::/64 encap mpls 17/2000 via ::ffff:10.0.0.2 dev eth3`: the
+    /// kernel sends it to an IPv4 neighbor (RFC 4798 §2).
+    #[test]
+    fn an_ipv6_route_with_labels_has_an_ipv4_gateway() {
+        let label = |n| bgpfc_wire::vpn::Label::new(n).unwrap();
+        let hop = Hop {
+            oif: Some(3),
+            encap: Encap::Mpls(Stack::new(&[label(17), label(2000)]).unwrap()),
+            ..hop("10.0.0.2")
+        };
+        let dst = "2001:db8:c::/64".parse().unwrap();
+        let route = RouteMsg::through(dst, &hop.into(), RT_TABLE_MAIN, RTPROT_BGP);
+        let m = route.encode_set(1);
+        let mapped = [&[20, 0, 5, 0][..], &[0; 10], &[0xff, 0xff, 10, 0, 0, 2]].concat();
+        let labels = [
+            &[6, 0, 21, 0, 1, 0, 0, 0][..],
+            &[16, 0, 22, 0, 12, 0, 1, 0],
+            &[0, 1, 0x10, 0, 0, 0x7d, 1, 0],
+        ]
+        .concat();
+        let holds = |what: &[u8]| m.windows(what.len()).any(|w| w == what);
+        assert!(holds(&mapped) && holds(&labels), "{m:02x?}");
+        assert_eq!(RouteMsg::decode(&m[16..]).unwrap(), Some(route));
+    }
+
     fn hop(gateway: &str) -> Hop {
         Hop {
             gateway: ip(gateway),
             oif: None,
             onlink: false,
+            encap: Encap::None,
         }
     }
 
@@ -791,6 +916,7 @@ mod tests {
             gateway: ip("10.0.0.9"),
             oif: Some(3),
             onlink: false,
+            encap: Encap::None,
         };
         let r = RouteMsg::through(p("192.0.2.0/24"), &hop.into(), RT_TABLE_MAIN, RTPROT_BGP);
         assert_eq!(r.oif, Some(3));
@@ -894,6 +1020,7 @@ mod tests {
             gateway: ip("192.168.77.1"),
             oif: Some(3),
             onlink: true,
+            encap: Encap::None,
         };
         let r = RouteMsg::through(p("203.0.113.0/24"), &hop.into(), RT_TABLE_MAIN, RTPROT_BGP);
         assert!(r.onlink());

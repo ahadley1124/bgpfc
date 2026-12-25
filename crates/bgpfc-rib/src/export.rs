@@ -22,7 +22,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -40,6 +40,7 @@ use bgpfc_wire::update::{AddPathFamilies, EncodeContext, PathIds, PeerKind, Upda
 use crate::attr_set::AttrSet;
 use crate::attrs::{Forward, Marks, PathAttrs, add_paths};
 use crate::decision::DEFAULT_LOCAL_PREF;
+use crate::edge::{Edge, is_imported};
 use crate::names::Names;
 use crate::peer::{Ases, PeerInfo, SrDomain};
 use crate::reflection;
@@ -126,6 +127,7 @@ pub fn end_of_rib(family: AddressFamily, to: &PeerInfo) -> Result<Vec<u8>, Encod
         extended_next_hop: false,
         add_path: AddPathFamilies::NONE,
     };
+    let family = to.options.edge.outer(family);
     frame(
         MessageType::Update,
         &UpdateMessage::end_of_rib(family).encode(&ctx)?,
@@ -159,6 +161,9 @@ pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool 
     if (silent && !to.options.is_client())
         || (attrs.marks().forward != Forward::Nowhere && otc::blocks_egress(attrs, to))
     {
+        return false;
+    }
+    if to.options.edge == Edge::Vpn && is_imported(attrs.nlri_rest()) {
         return false;
     }
     // RFC 9830 §4.2.3: a node "MUST NOT propagate it to any External BGP (EBGP)
@@ -215,6 +220,9 @@ pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool 
 ///
 /// Time: O(1).
 pub(crate) fn keeps_next_hop(family: AddressFamily, forward: Forward, to: &PeerInfo) -> bool {
+    if to.options.edge == Edge::Vpn {
+        return false;
+    }
     // RFC 7947 §2.2.1: "the NEXT_HOP attribute MUST be passed unmodified to the
     // route server clients".
     let ours = to.kind == PeerKind::External && !to.options.is_client();
@@ -234,6 +242,10 @@ fn own_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextHop> {
         global,
         link_local: None,
     };
+    // `Vrf::export` puts the one there that the others know this router by.
+    if to.options.edge == Edge::Vpn {
+        return Some(NextHop::Ipv4(Ipv4Addr::UNSPECIFIED));
+    }
     // RFC 8955 §4: "the Length of the Next-Hop Network Address MUST be set to
     // 0".
     if let Some(Codec::Flow { .. }) = Codec::of(family) {
@@ -433,7 +445,7 @@ pub fn same_rewrite(
         && a.communities().eq(b.communities())
         && a.large_communities().eq(b.large_communities())
         && a.unknown() == b.unknown()
-        && a.nlri_rest() == b.nlri_rest()
+        && (family.is_unicast() || a.nlri_rest() == b.nlri_rest())
         && (!to.options.aigp || a.aigp() == b.aigp())
         && only_to_customer(us, a, to) == only_to_customer(us, b, to)
         && sent_next_hop(family, a, to) == sent_next_hop(family, b, to);
@@ -618,20 +630,27 @@ impl Batch {
         // RFC 7911 §5: the extended NLRI encoding for a family the peer is
         // sent several paths of, and only then.
         let with_ids = to.path_limit(family).is_some();
+        let edge = to.options.edge;
         let ctx = EncodeContext {
             four_octet_as: to.four_octet_as,
             // RFC 8950 §4; export already keeps such routes from a peer
             // without it, and the encoder refuses them as well.
-            extended_next_hop: to.extended_next_hop.contains(&AddressFamily::IPV4_UNICAST),
+            extended_next_hop: to.extended_next_hop.contains(&edge.outer(family)),
             add_path: add_path(family, with_ids),
         };
         let max = to.max_message_len();
         self.encode_with(
-            family,
+            edge.outer(family),
             ctx,
             (max, max),
             names,
-            |attrs| rewrite(us, family, attrs, to),
+            |attrs| {
+                let mut attrs = rewrite(us, family, attrs, to);
+                if let (Edge::Vpn, Some(vrf)) = (edge, names.vrf()) {
+                    vrf.export(&mut attrs, family.afi, to.local_addr);
+                }
+                attrs
+            },
             PathAttrs::to_update,
         )
     }
@@ -682,7 +701,7 @@ impl Batch {
     ) -> Result<Vec<Vec<u8>>, EncodeError> {
         let with_ids = ctx.add_path.contains(family);
         // RFC 7911 §3: four octets more per prefix.
-        let extra = if with_ids { PATH_ID_OCTETS } else { 0 };
+        let extra = if with_ids { PATH_ID_OCTETS } else { 0 } + names.more_octets(family);
         let (max_body, largest) = (max.0 - HEADER_LEN, max.1 - HEADER_LEN);
         let mut out = Vec::new();
         for range in chunks(
@@ -740,7 +759,7 @@ impl Batch {
                 .iter()
                 .map(|p| names.wire_len(*p, attrs.nlri_rest.len()));
             let longest = longest.max();
-            let least = PATH_ID_OCTETS + longest.unwrap_or(0).max(17);
+            let least = extra.max(PATH_ID_OCTETS) + longest.unwrap_or(0).max(17);
             let room = |empty: &[u8]| {
                 [max_body, largest]
                     .into_iter()

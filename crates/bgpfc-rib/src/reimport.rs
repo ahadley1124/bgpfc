@@ -132,9 +132,10 @@ impl Rib {
             }
             let families = to_ask(self.s.peer_mut(id), &mut report);
             if !families.is_empty() {
+                let edge = self.s.peer(id).info.options.edge;
                 requests.push(Output::RequestRoutes {
                     peer: addr,
-                    families,
+                    families: families.into_iter().map(|f| edge.outer(f)).collect(),
                 });
             }
         }

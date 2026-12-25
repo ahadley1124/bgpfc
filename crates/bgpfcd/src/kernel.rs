@@ -17,9 +17,9 @@
 //! only the RIB thread knows it.
 //!
 //! `main` takes the first table before the RIB thread exists and before
-//! any peer starts ([`open`]), and gives it to the RIB, so that no route
+//! any peer starts ([`Tables::open`]), and gives it to the RIB, so that no route
 //! is ever judged against no table; then it starts the thread on the same
-//! socket ([`spawn`]), where the notifications since that table wait.
+//! socket ([`Tables::spawn`]), where the notifications since that table wait.
 //!
 //! The thread keeps the routes as the kernel holds them
 //! (`bgpfc_fib::mirror::Mirror`), several at a destination and metric
@@ -76,7 +76,7 @@ use bgpfc_fib::kernel::{self, Address, Event, Of};
 use bgpfc_fib::mirror::{Key, Mirror};
 use bgpfc_fib::monitor::{ENOBUFS, Monitor, Snapshot};
 use bgpfc_log::Level;
-use bgpfc_rib::nexthop::{KernelChange, KernelRoute, KernelUpdate, Via};
+use bgpfc_rib::nexthop::{KernelChange, KernelRoute, KernelTable, KernelUpdate, Via};
 use bgpfc_wire::prefix::Prefix;
 
 use crate::messages::RibMsg;
@@ -337,7 +337,7 @@ pub(crate) fn gather(
 ///
 /// # Errors
 /// The socket's, or a dump the kernel refuses.
-pub(crate) fn open(of: Of) -> Result<(Tracker, KernelUpdate), FibError> {
+fn open(of: Of) -> Result<(Tracker, KernelUpdate), FibError> {
     let mut tracker = Tracker {
         monitor: Monitor::open(of)?,
         of,
@@ -351,16 +351,55 @@ pub(crate) fn open(of: Of) -> Result<(Tracker, KernelUpdate), FibError> {
     Ok((tracker, update))
 }
 
-/// Start the thread on `tracker`, handing what changes to the RIB
-/// thread on `rib`; it ends when the RIB thread is gone.
-pub(crate) fn spawn(tracker: Tracker, rib: SyncSender<RibMsg>) {
-    thread::Builder::new()
-        .name("kernel".to_owned())
-        .spawn(move || crate::vital::run("kernel", || run(tracker, &rib)))
-        .expect("spawning the kernel thread");
+/// What was read of the kernel's tables, and the sockets that follow them.
+pub(crate) struct Tables {
+    /// Of each: whose it is, its tracker, and what it had until the RIB is told.
+    all: Vec<(KernelTable, Tracker, Option<KernelUpdate>)>,
 }
 
-fn run(mut t: Tracker, rib: &SyncSender<RibMsg>) {
+impl Tables {
+    /// Read `own`, that of the RIB's routes, and `core`, the main one, for a VRF in a VPN.
+    ///
+    /// # Errors
+    /// As [`open`].
+    pub(crate) fn open(own: Of, core: Option<Of>) -> Result<Tables, FibError> {
+        let mut all = Vec::new();
+        for (table, of) in [(KernelTable::Own, Some(own)), (KernelTable::Core, core)] {
+            if let Some(of) = of {
+                let (tracker, update) = open(of)?;
+                all.push((table, tracker, Some(update)));
+            }
+        }
+        Ok(Tables { all })
+    }
+
+    /// Give `rib`, which has no route yet, what they had.
+    pub(crate) fn told(mut self, rib: &mut bgpfc_rib::Rib) -> Tables {
+        for (table, _, update) in &mut self.all {
+            if let Some(update) = update.take() {
+                rib.kernel_table(*table, update, Instant::now(), &mut Vec::new());
+            }
+        }
+        self
+    }
+
+    /// Start the threads that tell the RIB thread of what changes.
+    pub(crate) fn spawn(self, rib: &SyncSender<RibMsg>) {
+        for (table, tracker, _) in self.all {
+            let rib = rib.clone();
+            let name = match table {
+                KernelTable::Own => "kernel",
+                KernelTable::Core => "kernel-core",
+            };
+            thread::Builder::new()
+                .name(name.to_owned())
+                .spawn(move || crate::vital::run(name, || run(tracker, table, &rib)))
+                .expect("spawning the kernel thread");
+        }
+    }
+}
+
+fn run(mut t: Tracker, table: KernelTable, rib: &SyncSender<RibMsg>) {
     let mut lost = Lost::default();
     loop {
         let update = if let Some(reason) = t.due.start(Instant::now()) {
@@ -399,13 +438,14 @@ fn run(mut t: Tracker, rib: &SyncSender<RibMsg>) {
             bgpfc_log::error!("kernel: route monitor failed", error = e);
             t.reopen()
         });
-        if rib.send(RibMsg::Kernel(update)).is_err() {
+        if rib.send(RibMsg::Kernel(table, update)).is_err() {
             return;
         }
         // Once the RIB has acted on the table, which may change no route
         // even though the kernel lost some of bgpfcd's, as when an
         // interface went down and came back up before the read.
-        if std::mem::take(&mut t.verify_now) && rib.send(RibMsg::VerifyFib).is_err() {
+        let verify = std::mem::take(&mut t.verify_now) && table == KernelTable::Own;
+        if verify && rib.send(RibMsg::VerifyFib).is_err() {
             return;
         }
     }
@@ -493,10 +533,12 @@ pub(crate) fn kernel_route(
                 gateway,
                 oif,
                 onlink,
+                labels,
             } => Via::Unicast {
                 gateway,
                 oif,
                 onlink,
+                labels,
             },
             kernel::Via::Unreachable => Via::Unreachable,
         },
@@ -764,6 +806,7 @@ mod tests {
             gateway: gateway.map(ip),
             oif: 2,
             flags: 0,
+            labels: bgpfc_wire::encap::Stack::default(),
         }];
         Route {
             dst: p(dst),
@@ -792,6 +835,7 @@ mod tests {
                 gateway: gateway.map(ip),
                 oif: 2,
                 onlink: false,
+                labels: bgpfc_wire::encap::Stack::default(),
             },
         }
     }
@@ -813,6 +857,7 @@ mod tests {
             gateway: Some(ip("10.1.0.2")),
             oif: 2,
             onlink: true,
+            labels: bgpfc_wire::encap::Stack::default(),
         };
         assert_eq!(
             kernel_route(p("192.0.2.128/25"), 5, (via, 4)),
@@ -824,6 +869,7 @@ mod tests {
                     gateway: Some(ip("10.1.0.2")),
                     oif: 2,
                     onlink: true,
+                    labels: bgpfc_wire::encap::Stack::default()
                 },
             }
         );

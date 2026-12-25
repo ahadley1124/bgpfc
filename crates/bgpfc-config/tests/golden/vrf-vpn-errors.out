@@ -1,0 +1,12 @@
+vrf-vpn-errors.conf:3:1: a `vrf` with a block needs `import-target` or `export-target`
+  vrf red {
+  ^
+vrf-vpn-errors.conf:4:8: `65000` is not a route distinguisher (AS:N or ADDRESS:N)
+      rd 65000;
+         ^
+vrf-vpn-errors.conf:5:5: `import-target` needs a route target
+      import-target;
+      ^
+vrf-vpn-errors.conf:6:5: `3` is not a label from 16 to 1048575
+      label 3;
+      ^

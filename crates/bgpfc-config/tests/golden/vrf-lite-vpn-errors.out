@@ -1,0 +1,3 @@
+vrf-lite-vpn-errors.conf:5:1: neighbor 127.0.0.1 has families of a VPN, for which `vrf` needs a block
+  neighbor 127.0.0.1 {
+  ^

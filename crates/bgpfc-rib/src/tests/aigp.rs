@@ -16,6 +16,7 @@ fn igp(n: u8, metric: u32) -> KernelRoute {
             gateway: Some(ip("10.0.0.254")),
             oif: 2,
             onlink: false,
+            labels: bgpfc_wire::encap::Stack::default(),
         },
     }
 }

@@ -110,7 +110,7 @@ host without IPv6 or TCP-AO (a test that needs what the kernel lacks says
 root file system. It works without hardware virtualization, more slowly:
 
 ```sh
-sudo apt-get install virtme-ng qemu-system-x86 linux-image-virtual
+sudo apt-get install virtme-ng qemu-system-x86 linux-image-generic   # with VRFs and MPLS
 cargo test -p interop --no-run        # prints the paths of the test binaries
 sudo vng --disable-kvm --disable-microvm --force-9p -r /boot/vmlinuz-VERSION-generic \
   --user root --cpus 4 --memory 4G --rwdir=/tmp --overlay-rwdir=/etc \

@@ -1048,6 +1048,9 @@ fn invalid_next_hop(
                 || m.next_hop.is_valid()
                 // RFC 4798 §2, an IPv4 address in an IPv6 one.
                 || !m.objects.all.is_empty() && m.next_hop.is_mapped_host()
+                // Nothing is sent there: RFC 4684 §3.2 has it be the address of the session,
+                // which may be one between two programs of this host.
+                || m.family == AddressFamily::ROUTE_TARGET && m.next_hop.is_loopback()
                 || (next_hops == NextHops::LinkLocal && m.next_hop.link_local().is_some())
         }
         _ => true,
@@ -1652,6 +1655,32 @@ mod tests {
             let d = UpdateMessage::decode(&wire, &EBGP2).unwrap();
             assert_eq!(d.treated_as_withdraw, None, "{good:?}");
         }
+    }
+
+    #[test]
+    fn memberships_may_come_from_this_host() {
+        let of = |family, key: Box<[u8]>| {
+            let nlri = crate::nlri::Nlri {
+                key,
+                rest: [0, 0, 1].into(),
+            };
+            let mut m = announce();
+            m.nlri.clear();
+            m.attributes.retain(|a| a.code() != code::NEXT_HOP);
+            m.mp_reach = Some(MpReach {
+                family,
+                next_hop: NextHop::Ipv4(Ipv4Addr::LOCALHOST),
+                nlri: Vec::new(),
+                objects: vec![nlri].into(),
+            });
+            let d = UpdateMessage::decode(&m.encode(&ENC4).unwrap(), &EBGP4).unwrap();
+            d.treated_as_withdraw.is_some()
+        };
+        let target = crate::vpn::target_key(65_000, "65000:1".parse().unwrap());
+        assert!(!of(AddressFamily::ROUTE_TARGET, target));
+        let rd = "65000:1".parse().unwrap();
+        let prefix = crate::vpn::labeled_key(Some(rd), p("192.0.2.0/24"));
+        assert!(of(AddressFamily::IPV4_VPN, prefix));
     }
 
     #[test]

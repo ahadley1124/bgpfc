@@ -572,6 +572,7 @@ impl Rib {
         let Some(id) = self.s.up_id(addr) else {
             return;
         };
+        let family = self.s.peer(id).info.options.edge.inner(family);
         if family == AddressFamily::ROUTE_TARGET {
             self.members_heard(id, now, out);
         }

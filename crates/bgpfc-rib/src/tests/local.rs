@@ -35,6 +35,7 @@ fn route(prefix: &str, metric: u32, protocol: u8) -> KernelRoute {
             gateway: Some(ip("10.0.0.9")),
             oif: 2,
             onlink: false,
+            labels: bgpfc_wire::encap::Stack::default(),
         },
         protocol,
     }

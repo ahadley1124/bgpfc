@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use bgpfc_config::ast::{self, LimitAction, LimitOn, MaximumPrefix, Neighbor};
 use bgpfc_fsm::{Config, Damping, SendHoldTime};
+use bgpfc_rib::edge::{Edge, Service, Vrf};
 use bgpfc_rib::nexthop::IgpCost;
 use bgpfc_rib::{Aggregation, Ases, LocalAs, LongLived, Network, Origination, SessionOptions};
 use bgpfc_rib::{
@@ -12,7 +13,6 @@ use bgpfc_rib::{
 };
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, FilterTuple, NextHopEncoding};
 use bgpfc_wire::orf::ADDRESS_PREFIX;
-use bgpfc_wire::types::Afi;
 use bgpfc_wire::update::{Confederation, PeerKind};
 
 use crate::auth::PeerAuth;
@@ -53,11 +53,7 @@ fn capabilities(n: &Neighbor, filters: &Filters) -> Vec<Capability> {
         all.push(Capability::ExtendedNextHop(
             n.extended_next_hop
                 .iter()
-                .map(|f| NextHopEncoding {
-                    nlri_afi: f.afi,
-                    nlri_safi: u16::from(f.safi.to_u8()),
-                    next_hop_afi: Afi::Ipv6,
-                })
+                .map(|f| NextHopEncoding::via_ipv6(*f))
                 .collect(),
         ));
     }
@@ -101,6 +97,11 @@ pub(crate) fn peer_config(
     auth: Option<&PeerAuth>,
 ) -> PeerConfig {
     let (kind, router_id) = (config.kind(n), config.router_id);
+    let edge = if config.vrf.is_some() && n.is_in_vpn() {
+        Edge::Vpn
+    } else {
+        Edge::None
+    };
     // RFC 5065 §4: the Confederation Identifier outside, the Member-AS Number
     // inside.
     let local_as = match kind {
@@ -198,6 +199,7 @@ pub(crate) fn peer_config(
                     // The session tells.
                     theirs: false,
                 },
+                edge,
                 // The RIB finds it out.
                 link_local: None,
                 on_link_next_hops: n.next_hop_check == ast::NextHopCheck::On
@@ -208,7 +210,8 @@ pub(crate) fn peer_config(
         ttl: ttls.sent,
         min_ttl: ttls.least,
         local: n.local_address,
-        device: config.device().map(ToOwned::to_owned),
+        // One in the VPN is not in the VRF.
+        device: (config.device().filter(|_| edge == Edge::None)).map(ToOwned::to_owned),
         filters,
         auth: auth.cloned(),
         single_hop: ttls.single_hop,
@@ -443,6 +446,18 @@ pub(crate) fn rib(config: &bgpfc_config::Config, policies: Box<dyn Policies>) ->
     rib.set_jitter_seed(jitter_seed(&"rib"));
     // RFC 4456 §8: the ORIGINATOR_ID our own routes come back with.
     rib.set_router_id(config.router_id);
+    if let Some(vpn) = config.vrf.as_ref().and_then(|v| v.vpn.as_ref()) {
+        rib.set_vrf(Vrf {
+            rd: vpn.rd,
+            import: vpn.import.clone(),
+            export: vpn.export.clone(),
+            service: match vpn.service {
+                ast::VpnService::Label(label) => Service::Label(label),
+                ast::VpnService::Sid(sid) => Service::Sid(sid),
+            },
+            next_hop: vpn.next_hop,
+        });
+    }
     // With no route held, nothing is judged again: the report that says
     // so is dropped, as the start line already names the mode.
     let mut report = Vec::new();

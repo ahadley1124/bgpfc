@@ -22,6 +22,7 @@
 //! ([`filter`], RFC 8955), through nftables ([`nft`]), in tables of its own.
 #![forbid(unsafe_code)]
 
+pub mod arrivals;
 pub mod filter;
 pub mod hops;
 #[cfg(not(miri))]
@@ -41,6 +42,8 @@ use std::fmt;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Afi;
 
+#[cfg(not(miri))]
+use arrivals::{Arrival, Way};
 pub use hops::{Hop, Hops, Weighted};
 pub use reconcile::{Check, Found, Merge, Op, Routes, Table};
 pub use route::RouteMsg;
@@ -178,6 +181,9 @@ pub struct Fib {
     protocol: u8,
     /// The metric of its routes (`RTA_PRIORITY`).
     metric: u32,
+    /// What is done with packets that come with a label or to a SID of ours.
+    #[cfg(not(miri))]
+    arrivals: arrivals::Arrivals,
     /// Those of the routes that have another.
     metrics: HashMap<Prefix, u32>,
     /// The desired and the installed routes.
@@ -205,6 +211,8 @@ impl Fib {
             table,
             protocol,
             metric: route::METRIC,
+            #[cfg(not(miri))]
+            arrivals: arrivals::Arrivals::default(),
             metrics: HashMap::new(),
             routes: Routes::new(),
             seq: 1,
@@ -438,6 +446,26 @@ impl Fib {
         self.run_into(&ops, out);
         ops.clear();
         self.pending = ops;
+    }
+
+    /// Have packets that come with `arrival` go on `way` from now on, or nowhere.
+    ///
+    /// # Errors
+    /// As [`arrivals::Arrivals::set`].
+    #[cfg(not(miri))]
+    pub fn set_arrival(&mut self, arrival: Arrival, way: Option<Way>) -> Result<(), FibError> {
+        let how = (self.mode, self.protocol);
+        self.arrivals.set(how, arrival, way)
+    }
+
+    /// Tell the kernel of all that [`Fib::set_arrival`] was told, in install mode, or that
+    /// they are no more: what went wrong.
+    #[cfg(not(miri))]
+    pub fn arrivals(&mut self, on: bool) -> Vec<(Arrival, FibError)> {
+        match self.mode {
+            Mode::DryRun => Vec::new(),
+            Mode::Install => self.arrivals.all(self.protocol, on),
+        }
     }
 
     /// Remove every route installed (shutdown).
@@ -723,6 +751,7 @@ mod tests {
             gateway: ip(gateway),
             oif: None,
             onlink: false,
+            encap: bgpfc_wire::encap::Encap::None,
         }
     }
 
@@ -887,6 +916,7 @@ mod tests {
             gateway: ip("fe80::1"),
             oif: Some(2),
             onlink: false,
+            encap: bgpfc_wire::encap::Encap::None,
         };
         fib.reconcile(&mut merge, &[(p("2001:db8::/32"), ll.into())], &mut out);
         fib.reconcile_end(merge, &mut out);

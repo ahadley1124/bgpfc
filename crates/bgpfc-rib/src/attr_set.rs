@@ -16,11 +16,12 @@ use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::as_path::PathRef;
 use bgpfc_wire::attribute::{Aggregator, Origin};
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
+use bgpfc_wire::encap::Encap;
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::types::{Asn, RouterId};
 
 use crate::attrs::{Chunks, Forward, Marks, PathAttrs, UnknownAttribute};
-use crate::nexthop::{Hop, KERNELS};
+use crate::nexthop::{Hop, KERNELS, Target};
 use crate::reflection::Reflection;
 
 /// The path attributes of a route, packed. Equal ones are equal attributes,
@@ -316,6 +317,18 @@ impl AttrSet {
             v6_of(&self.words[..4]).into()
         } else {
             Ipv4Addr::from_bits(self.words[0]).into()
+        }
+    }
+
+    /// The next hop to resolve, with what the route's label or SID has packets put into.
+    #[must_use]
+    pub fn target(&self) -> Target {
+        Target {
+            addr: self.next_hop_addr(),
+            encap: match self.forward() {
+                Forward::NextHop => Encap::read(self.nlri_rest()),
+                _ => Encap::None,
+            },
         }
     }
 

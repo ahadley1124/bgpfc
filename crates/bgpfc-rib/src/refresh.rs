@@ -98,6 +98,7 @@ impl Rib {
             return 0;
         };
         let state = self.s.peer(id);
+        let family = state.info.options.edge.inner(family);
         // RFC 7313 §4: "The following procedures are applicable only if a
         // BGP speaker has received the Enhanced Route Refresh Capability
         // from a peer."
@@ -167,6 +168,7 @@ impl Rib {
         if state.info.enhanced_refresh.is_none() {
             return;
         }
+        let family = state.info.options.edge.inner(family);
         let Some(i) = state.refreshing.iter().position(|r| r.family == family) else {
             // "A BGP speaker MAY ignore any EoRR message received without a
             // prior receipt of an associated BoRR message."

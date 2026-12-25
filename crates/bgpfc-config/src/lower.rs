@@ -34,6 +34,7 @@ mod local;
 mod mrt;
 mod policy;
 mod template;
+mod vrf;
 
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU8;
@@ -43,17 +44,18 @@ use std::time::Duration;
 
 use bgpfc_rpki::{AspaMode, Enforcement, Startup};
 use bgpfc_wire::capability::LongLivedFamily;
+use bgpfc_wire::nlri::Codec;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::role::{LocalRole, Role};
 use bgpfc_wire::scope;
-use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, RouterId};
+use bgpfc_wire::types::{AddressFamily, Afi, Asn, ClusterId, HoldTime, RestartTime, RouterId};
 
 use crate::ast::{
     AddPathSend, Authentication, Bfd, CommunitySet, Confederation, Config, Control,
     DEFAULT_REFRESH_STALE_TIME, DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME,
     Damping, DynamicNeighbors, EnhancedRefresh, Fib, FibMode, GracefulRestart, Http, Multipath,
     Neighbor, OrfPrefix, Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar,
-    SendHoldTime, Vrf, label,
+    SendHoldTime, label,
 };
 use crate::ast::{IgpCost, LimitOn, LocalAs, MaximumPrefix};
 use crate::community::CommunityKind;
@@ -66,8 +68,8 @@ use template::Template;
 /// at least one error.
 pub(crate) fn lower(statements: &[Statement]) -> Result<Config, Vec<ConfigError>> {
     let mut l = Lowerer::new();
-    let cfg = l.file(statements);
-    if let Some(cfg) = &cfg {
+    let mut cfg = l.file(statements);
+    if let Some(cfg) = &mut cfg {
         l.within_vrf(statements, cfg);
     }
     if l.errors.is_empty() {
@@ -75,6 +77,27 @@ pub(crate) fn lower(statements: &[Statement]) -> Result<Config, Vec<ConfigError>
         cfg.ok_or_else(Vec::new)
     } else {
         Err(l.errors)
+    }
+}
+
+/// The families of `all` whose routes may have an IPv6 next hop though they are IPv4's: RFC
+/// 8950 §4 has unicast, labeled unicast and those of VPNs. IPv4 unicast, which validation
+/// then misses, if there is none.
+fn over_ipv6(all: Option<&[AddressFamily]>) -> Vec<AddressFamily> {
+    let has = |f: &&AddressFamily| {
+        let one_prefix = matches!(Codec::of(**f), Some(Codec::Labeled { .. }));
+        f.afi == Afi::Ipv4 && (f.is_unicast() || one_prefix)
+    };
+    let of: Vec<_> = all
+        .unwrap_or_default()
+        .iter()
+        .filter(has)
+        .copied()
+        .collect();
+    if of.is_empty() {
+        vec![AddressFamily::IPV4_UNICAST]
+    } else {
+        of
     }
 }
 
@@ -586,39 +609,6 @@ impl Lowerer {
         crate::netns_path(&a.value)
             .map_err(|e| self.err(a.pos, format!("`netns` {e}")))
             .ok()
-    }
-
-    /// `vrf NAME`. A name of an interface has 15 octets at most, and neither `/` nor white
-    /// space (`dev_valid_name()`, `net/core/dev.c`).
-    fn vrf(&mut self, s: &Statement) -> Option<Vrf> {
-        let a = self.arg(s)?.clone();
-        let strange = |c: char| c == '/' || c == ':' || c.is_whitespace() || c.is_control();
-        if a.value.is_empty() || a.value.len() > 15 || a.value.contains(strange) {
-            self.err(
-                a.pos,
-                format!("`{}` is not the name of an interface", a.value),
-            );
-            return None;
-        }
-        Some(Vrf { name: a.value })
-    }
-
-    /// What a bgpfcd with a `vrf` cannot have: another table than the VRF's, and nftables
-    /// rules, which are for the traffic of every VRF.
-    fn within_vrf(&mut self, all: &[Statement], config: &Config) {
-        if config.vrf.is_none() {
-            return;
-        }
-        let at = |keyword| all.iter().find(|s| s.keyword == keyword).map(|s| s.pos);
-        if config.fib.table != Fib::default().table {
-            let why = "`table` in `fib` cannot be with a `vrf`, whose table is used";
-            self.err(at("fib").unwrap_or(FILE_START), why.to_owned());
-        }
-        if config.flowspec.install {
-            let why = "`flowspec` with `install yes` cannot be with a `vrf`: the kernel's \
-                       rules are for the traffic of all of them";
-            self.err(at("flowspec").unwrap_or(FILE_START), why.to_owned());
-        }
     }
 
     /// `router-id` and `cluster-id`: four octets written as an IPv4
@@ -2363,6 +2353,11 @@ impl NeighborBuilder {
         self.check_options(l, &label, (graceful_restart, enhanced_refresh));
         let restart = graceful_restart.then(|| self.restart_times());
         let refresh = enhanced_refresh.then(|| self.refresh_times());
+        let extended_next_hop = if self.extended_next_hop.value.unwrap_or(false) {
+            over_ipv6(self.families.value.as_deref())
+        } else {
+            Vec::new()
+        };
         Some(Neighbor {
             pos,
             addr,
@@ -2391,13 +2386,7 @@ impl NeighborBuilder {
             allow_as_set: self.allow_as_set.value.unwrap_or(false),
             collision_detect_established: self.collision.value.unwrap_or(false),
             advertisement_interval: self.advertisement_interval.value,
-            // RFC 8950 §4 allows only IPv4 NLRI with an IPv6 next hop, and
-            // of those families bgpfc speaks IPv4 unicast.
-            extended_next_hop: if self.extended_next_hop.value.unwrap_or(false) {
-                vec![AddressFamily::IPV4_UNICAST]
-            } else {
-                Vec::new()
-            },
+            extended_next_hop,
             restart_limit: self
                 .restart_limit
                 .value

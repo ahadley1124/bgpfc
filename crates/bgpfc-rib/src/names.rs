@@ -18,6 +18,9 @@ use bgpfc_wire::nlri::{Codec, Nlri, Objects};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::{DecodedUpdate, UpdateMessage};
+use bgpfc_wire::vpn;
+
+use crate::edge::{Distinguishers, Imported, Vrf};
 
 /// Numbers below which it is not worth looking for unused ones.
 const FEW: usize = 1024;
@@ -31,6 +34,9 @@ pub struct Names {
     free: Vec<u32>,
     /// How many there were after the last look for unused ones.
     kept: usize,
+    /// What the prefixes of the RIB are called outside of the VRF that it is of.
+    vrf: Option<Box<Vrf>>,
+    distinguishers: Distinguishers,
 }
 
 impl Names {
@@ -91,8 +97,12 @@ impl Names {
     pub(crate) fn write(&self, m: &mut UpdateMessage, rest: &[u8]) {
         let named = |numbers: &mut Vec<Prefix>, rest: &[u8]| -> Objects {
             let nlri = |p| {
+                let key = match p {
+                    Prefix::Object(_) => self.key(p)?.1.into(),
+                    _ => vpn::labeled_key(self.vrf().map(|v| v.rd), p),
+                };
                 Some(Nlri {
-                    key: self.key(p)?.1.into(),
+                    key,
                     rest: rest.into(),
                 })
             };
@@ -104,6 +114,34 @@ impl Names {
         }
         if let Some(u) = (m.mp_unreach.as_mut()).filter(|u| Codec::of(u.family).is_some()) {
             u.objects = named(&mut u.withdrawn, &[]);
+        }
+    }
+
+    /// The VRF that the RIB is of, if it is part of a VPN.
+    #[must_use]
+    pub fn vrf(&self) -> Option<&Vrf> {
+        self.vrf.as_deref()
+    }
+
+    /// The VRF that the RIB is of. Before any neighbor comes.
+    pub(crate) fn set_vrf(&mut self, vrf: Vrf) {
+        self.vrf = Some(Box::new(vrf));
+    }
+
+    /// What `update` from a neighbor in the VPN is for the VRF ([`Vrf::import`]).
+    pub(crate) fn import(&mut self, update: &DecodedUpdate) -> Imported {
+        match &self.vrf {
+            Some(vrf) => vrf.import(&mut self.distinguishers, update),
+            None => Imported::default(),
+        }
+    }
+
+    /// What the NLRI of `family` for an IP prefix has more of than the prefix: a label of
+    /// three octets, and the distinguisher.
+    pub(crate) fn more_octets(&self, family: AddressFamily) -> usize {
+        match Codec::of(family) {
+            Some(Codec::Labeled { vpn: true, .. }) if self.vrf.is_some() => 11,
+            _ => 0,
         }
     }
 

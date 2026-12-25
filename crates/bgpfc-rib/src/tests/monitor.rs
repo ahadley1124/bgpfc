@@ -337,6 +337,7 @@ fn act(rib: &mut Rib, op: &Op, peers: &[PeerInfo], t: Instant, mirror: &mut Mirr
                     gateway: None,
                     oif: 2,
                     onlink: false,
+                    labels: bgpfc_wire::encap::Stack::default(),
                 },
             };
             let table = KernelUpdate::Table {

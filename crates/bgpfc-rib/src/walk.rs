@@ -114,6 +114,7 @@ impl Rib {
         let mut batch = Batch::default();
         if at.is_none() {
             if why == (Why::Again { marked: true }) {
+                let family = self.s.peer(id).info.options.edge.outer(family);
                 refresh::mark(addr, RouteRefreshMessage::begin(family), out);
             }
             self.settle_held(id, family, now, &mut batch);
@@ -167,7 +168,8 @@ impl Rib {
         let info = &self.s.peer(id).info;
         match walk.why {
             Why::Again { marked: true } => {
-                refresh::mark(info.addr, RouteRefreshMessage::end(walk.family), out);
+                let family = info.options.edge.outer(walk.family);
+                refresh::mark(info.addr, RouteRefreshMessage::end(family), out);
             }
             // RFC 4724 §4: "once it completes the initial routing update".
             // RFC 4684 §6: for Route Target membership "regardless of whether

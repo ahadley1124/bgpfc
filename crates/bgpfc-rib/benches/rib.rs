@@ -772,6 +772,7 @@ fn unicast(gateway: Option<IpAddr>, oif: u32) -> Via {
         gateway,
         oif,
         onlink: false,
+        labels: bgpfc_wire::encap::Stack::default(),
     }
 }
 

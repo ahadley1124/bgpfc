@@ -18,14 +18,15 @@
 use std::fmt;
 use std::net::IpAddr;
 
+use bgpfc_wire::encap::{Encap, Stack};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Afi;
 
 use crate::netlink::{self, Attr, Message, NetlinkError};
 use crate::route::{
-    self, AF_INET, AF_INET6, RT_TABLE_MAIN, RTA_DST, RTA_GATEWAY, RTA_MULTIPATH, RTA_OIF,
-    RTA_PRIORITY, RTA_TABLE, RTA_VIA, RTM_DELROUTE, RTM_F_CLONED, RTM_NEWROUTE, RTMSG_LEN,
-    RTN_UNICAST, RTNH_F_ONLINK,
+    self, AF_INET, AF_INET6, RT_TABLE_MAIN, RTA_DST, RTA_ENCAP, RTA_ENCAP_TYPE, RTA_GATEWAY,
+    RTA_MULTIPATH, RTA_OIF, RTA_PRIORITY, RTA_TABLE, RTA_VIA, RTM_DELROUTE, RTM_F_CLONED,
+    RTM_NEWROUTE, RTMSG_LEN, RTN_UNICAST, RTNH_F_ONLINK, RawEncap,
 };
 
 /// `RTM_NEWLINK`: an interface appeared or changed.
@@ -111,6 +112,8 @@ pub enum Via {
         /// `RTNH_F_ONLINK`: the gateway is on the link of `oif` though no
         /// route covers it, so a route through it must say so too.
         onlink: bool,
+        /// The labels it puts on packets.
+        labels: Stack,
     },
     /// Dropped (blackhole, unreachable, prohibit, throw), or a route
     /// whose next hops are all dead or held in a nexthop object the
@@ -158,6 +161,9 @@ pub struct NextHop {
     /// `rtnh_flags`, or the low octet of `rtm_flags` for a route with one
     /// next hop: `RTNH_F_DEAD`, `RTNH_F_ONLINK`, `RTNH_F_LINKDOWN`, ...
     pub flags: u8,
+    /// The labels it puts on packets (`RTA_ENCAP`); of anything else that it does with them
+    /// nothing is known here.
+    pub labels: Stack,
 }
 
 /// An interface.
@@ -231,11 +237,17 @@ impl fmt::Display for Via {
                 gateway: Some(g),
                 oif,
                 onlink,
-            } => write!(
-                f,
-                "via {g} oif {oif}{}",
-                if *onlink { " onlink" } else { "" }
-            ),
+                labels,
+            } => {
+                write!(f, "via {g} oif {oif}")?;
+                if *onlink {
+                    f.write_str(" onlink")?;
+                }
+                if !labels.is_empty() {
+                    write!(f, " label {labels}")?;
+                }
+                Ok(())
+            }
             Via::Unicast {
                 gateway: None, oif, ..
             } => write!(f, "oif {oif}"),
@@ -364,6 +376,7 @@ pub fn decode_route(payload: &[u8]) -> Result<Option<Route>, NetlinkError> {
     let mut gateway = None;
     let mut oif = None;
     let mut multipath = None;
+    let mut encap = RawEncap::default();
     for Attr { ty, value } in attrs {
         match ty {
             RTA_DST => dst = route::parse_addr(afi, value),
@@ -371,6 +384,8 @@ pub fn decode_route(payload: &[u8]) -> Result<Option<Route>, NetlinkError> {
             RTA_PRIORITY => metric = route::parse_u32(value).unwrap_or(0),
             RTA_GATEWAY => gateway = route::parse_addr(afi, value),
             RTA_VIA => gateway = route::decode_via(value),
+            RTA_ENCAP_TYPE => encap.kind = Some(value),
+            RTA_ENCAP => encap.value = Some(value),
             RTA_OIF => oif = route::parse_u32(value),
             RTA_MULTIPATH => multipath = Some(value),
             _ => {}
@@ -391,6 +406,7 @@ pub fn decode_route(payload: &[u8]) -> Result<Option<Route>, NetlinkError> {
                 gateway,
                 oif,
                 flags: u8::try_from(flags & 0xff).unwrap_or(0),
+                labels: labels_of(encap.read()),
             })
             .into_iter()
             .collect(),
@@ -425,7 +441,15 @@ pub fn via_of(kind: u8, next_hops: &[NextHop]) -> Via {
             gateway: h.gateway,
             oif: h.oif,
             onlink: h.flags & RTNH_F_ONLINK != 0,
+            labels: h.labels,
         })
+}
+
+fn labels_of(encap: Encap) -> Stack {
+    match encap {
+        Encap::Mpls(labels) => labels,
+        Encap::None | Encap::Srv6(_) => Stack::default(),
+    }
 }
 
 /// Every next hop of an `RTA_MULTIPATH` value, in order; one with an
@@ -439,6 +463,7 @@ fn multipath_hops(afi: Afi, nexthops: &[u8]) -> Result<Vec<NextHop>, NetlinkErro
                 gateway: h.gateway,
                 oif: h.oif?,
                 flags: h.flags,
+                labels: labels_of(h.encap),
             })
         })
         .collect())
@@ -730,11 +755,13 @@ mod tests {
                     gateway: Some(ip("10.1.0.2")),
                     oif: 2,
                     onlink: false,
+                    labels: bgpfc_wire::encap::Stack::default()
                 },
                 next_hops: vec![NextHop {
                     gateway: Some(ip("10.1.0.2")),
                     oif: 2,
                     flags: 0,
+                    labels: bgpfc_wire::encap::Stack::default()
                 }],
             }
         );
@@ -761,6 +788,7 @@ mod tests {
                 gateway: Some(ip("10.1.0.2")),
                 oif: 2,
                 onlink: false,
+                labels: bgpfc_wire::encap::Stack::default()
             }
         );
         // Every next hop, for a removal of one of them to name.
@@ -778,6 +806,7 @@ mod tests {
                     gateway: None,
                     oif: 2,
                     onlink: false,
+                    labels: bgpfc_wire::encap::Stack::default()
                 }
             );
         }
@@ -833,6 +862,7 @@ mod tests {
                 gateway: Some(ip("10.1.0.2")),
                 oif: 2,
                 flags: 0,
+                labels: bgpfc_wire::encap::Stack::default()
             }]
         );
         // A deletion of ours: by destination and metric.
@@ -991,6 +1021,7 @@ mod tests {
                 gateway: Some(ll),
                 oif: 3,
                 onlink: false,
+                labels: bgpfc_wire::encap::Stack::default()
             }
         );
         assert!(relevant(&r, Of::main(186)));
@@ -1012,6 +1043,7 @@ mod tests {
                 gateway: Some(ll),
                 oif: 3,
                 onlink: false,
+                labels: bgpfc_wire::encap::Stack::default()
             }
         );
         // A nexthop object not expanded: nothing to forward through.
@@ -1043,6 +1075,7 @@ mod tests {
                 gateway: None,
                 oif: 3,
                 onlink: false,
+                labels: bgpfc_wire::encap::Stack::default()
             }
         );
         // A single next hop marked dead.
@@ -1083,6 +1116,7 @@ mod tests {
                 gateway: Some(ip("192.168.77.1")),
                 oif: 3,
                 onlink: true,
+                labels: bgpfc_wire::encap::Stack::default()
             }
         );
         assert_eq!(onlink.to_string(), "via 192.168.77.1 oif 3 onlink");
@@ -1111,6 +1145,7 @@ mod tests {
                 gateway: Some(ip("10.1.0.4")),
                 oif: 5,
                 onlink: false,
+                labels: bgpfc_wire::encap::Stack::default()
             }
         );
         let all_dead = [dead.clone(), dead].concat();
@@ -1139,6 +1174,7 @@ mod tests {
                 gateway: Some(ip("10.1.0.4")),
                 oif: 7,
                 onlink: true,
+                labels: bgpfc_wire::encap::Stack::default()
             }
         );
         // A next hop without a gateway: a device next hop.
@@ -1157,6 +1193,7 @@ mod tests {
                 gateway: None,
                 oif: 6,
                 onlink: false,
+                labels: bgpfc_wire::encap::Stack::default()
             }
         );
         // A struct rtnexthop longer than the attribute: an error.

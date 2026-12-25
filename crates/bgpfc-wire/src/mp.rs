@@ -71,6 +71,15 @@ impl NextHop {
         }
     }
 
+    /// Whether it is a loopback address.
+    pub(crate) fn is_loopback(&self) -> bool {
+        match self {
+            NextHop::Ipv4(a) => a.is_loopback(),
+            NextHop::Ipv6 { global, .. } => global.is_loopback(),
+            NextHop::None => false,
+        }
+    }
+
     /// Whether it is the IPv4 address of a host in an IPv6 one (RFC 4291
     /// §2.5.5.2), as RFC 4798 §2 and RFC 4659 §3.2.1.2 have it.
     #[must_use]
