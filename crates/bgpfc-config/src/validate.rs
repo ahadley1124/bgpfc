@@ -33,30 +33,48 @@ use crate::error::{ConfigError, Pos};
 /// show a loop, nor to whom the route may go.
 fn misplaced_actions(cfg: &Config, err: &mut impl FnMut(Pos, String)) {
     for policy in &cfg.policies {
-        let used = |name: fn(&Neighbor) -> &String| {
-            cfg.neighbor_blocks().find(|n| *name(n) == policy.name)
+        let of = |name: fn(&Neighbor) -> &String| {
+            let mut all = cfg.neighbor_blocks();
+            all.find(|n| *name(n) == policy.name).map(Neighbor::label)
         };
-        let (import, export) = (used(|n| &n.import), used(|n| &n.export));
+        let ours =
+            (cfg.own_policies()).find_map(|(what, _, name)| (name == policy.name).then_some(what));
+        let import = of(|n| &n.import).or_else(|| ours.map(|what| format!("`{what}`")));
+        let export = of(|n| &n.export);
         for term in &policy.terms {
             let sets = |wanted: fn(&SetAction) -> bool| term.sets.iter().any(wanted);
-            let state = export.filter(|_| sets(|s| matches!(s, SetAction::Rpki(_))));
-            let private = import.filter(|_| sets(|s| matches!(s, SetAction::RemovePrivate { .. })));
-            let blackhole = export.filter(|_| sets(|s| matches!(s, SetAction::Blackhole)));
-            for (n, does, only, is) in [
-                (blackhole, "drops traffic", "import", "export"),
-                (state, "sets the validation state", "import", "export"),
-                (private, "removes private AS numbers", "export", "import"),
+            for (wanted, does, only, is, user) in [
+                (
+                    sets(|s| matches!(s, SetAction::Blackhole)),
+                    "drops traffic",
+                    "import",
+                    "export",
+                    &export,
+                ),
+                (
+                    sets(|s| matches!(s, SetAction::Rpki(_))),
+                    "sets the validation state",
+                    "import",
+                    "export",
+                    &export,
+                ),
+                (
+                    sets(|s| matches!(s, SetAction::RemovePrivate { .. })),
+                    "removes private AS numbers",
+                    "export",
+                    "import",
+                    &import,
+                ),
             ] {
-                let Some(n) = n else { continue };
+                let Some(user) = user.as_ref().filter(|_| wanted) else {
+                    continue;
+                };
                 err(
                     term.pos,
                     format!(
                         "term `{}` of policy `{}` {does}, which only an {only} policy can do; \
-                         `{}` is the {is} policy of {}",
-                        term.name,
-                        policy.name,
-                        policy.name,
-                        n.label()
+                         `{}` is the {is} policy of {user}",
+                        term.name, policy.name, policy.name,
                     ),
                 );
             }
@@ -99,6 +117,22 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
     }
 
     misplaced_actions(cfg, &mut err);
+    for (what, pos, name) in cfg.own_policies() {
+        if cfg.policy(name).is_none() {
+            err(pos, format!("`{what}` uses undefined policy `{name}`"));
+        }
+    }
+    if let Some(r) = &cfg.redistribute
+        && r.protocols.contains(&cfg.fib.protocol)
+    {
+        err(
+            r.pos,
+            format!(
+                "`redistribute kernel` takes protocol {}, that of the routes bgpfcd installs",
+                cfg.fib.protocol
+            ),
+        );
+    }
 
     let mut chains = HashSet::new();
     for chain in &cfg.ao_chains {

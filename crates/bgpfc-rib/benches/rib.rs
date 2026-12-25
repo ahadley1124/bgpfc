@@ -762,19 +762,27 @@ fn updates_via(n: u32, peer_as: u32, origin: u32, next_hop: Ipv4Addr) -> Vec<Dec
 ///
 /// Only the change measured is timed in the first two; its reverse,
 /// which sets the next iteration up, is not.
-fn nexthops(c: &mut Criterion, routes: u32) {
-    let net = |a: u8, b: u8, c: u8, len: u8| {
-        Prefix::new(IpAddr::V4(Ipv4Addr::new(a, b, c, 0)), len).unwrap()
-    };
-    let unicast = |gateway: Option<IpAddr>, oif: u32| Via::Unicast {
+fn unicast(gateway: Option<IpAddr>, oif: u32) -> Via {
+    Via::Unicast {
         gateway,
         oif,
         onlink: false,
-    };
-    let connected = |prefix: Prefix, oif: u32| KernelRoute {
+    }
+}
+
+/// A route to the network of an interface.
+fn connected(prefix: Prefix, oif: u32) -> KernelRoute {
+    KernelRoute {
+        protocol: 2,
         prefix,
         metric: 0,
         via: unicast(None, oif),
+    }
+}
+
+fn nexthops(c: &mut Criterion, routes: u32) {
+    let net = |a: u8, b: u8, c: u8, len: u8| {
+        Prefix::new(IpAddr::V4(Ipv4Addr::new(a, b, c, 0)), len).unwrap()
     };
     let lan = net(192, 0, 2, 24);
     let other = net(198, 51, 100, 24);
@@ -842,6 +850,7 @@ fn nexthops(c: &mut Criterion, routes: u32) {
         });
     });
     let through = change(vec![KernelChange::Route(KernelRoute {
+        protocol: 4,
         prefix: lan,
         metric: 0,
         via: unicast(Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))), 3),

@@ -75,6 +75,8 @@ pub enum GlobalChange {
     Multipath,
     /// `igp-cost`: route selection runs again, and no session notices.
     IgpCost,
+    /// `originate` or `redistribute`, or a policy one of them names.
+    Own,
     /// The `log` block.
     Log,
     /// The `control` block.
@@ -141,6 +143,7 @@ impl ConfigDiff {
             (old.fib != new.fib, GlobalChange::Fib),
             (old.multipath != new.multipath, GlobalChange::Multipath),
             (old.igp_cost != new.igp_cost, GlobalChange::IgpCost),
+            (own_differs(old, new), GlobalChange::Own),
             (old.log_level != new.log_level, GlobalChange::Log),
             (old.control != new.control, GlobalChange::Control),
             (old.mrt != new.mrt, GlobalChange::Mrt),
@@ -275,6 +278,21 @@ fn dynamic_differs(old: &Config, new: &Config) -> bool {
         all
     };
     blocks(old) != blocks(new)
+}
+
+/// Whether what the two say of our own routes differs, wherever in the file
+/// it stands.
+fn own_differs(old: &Config, new: &Config) -> bool {
+    let networks = |c: &Config| c.originate.clone().map(|o| o.networks);
+    let protocols = |c: &Config| c.redistribute.clone().map(|r| r.protocols);
+    let policies = |c: &Config| -> Vec<_> {
+        c.own_policies()
+            .map(|(what, _, name)| (what, policy_fingerprint(c, name)))
+            .collect()
+    };
+    networks(old) != networks(new)
+        || protocols(old) != protocols(new)
+        || policies(old) != policies(new)
 }
 
 /// Whether the policy a neighbor names `o` in `old` and `n` in `new`, its
@@ -455,6 +473,34 @@ mod tests {
         assert_eq!(d.reset, Vec::<IpAddr>::new());
         let d = ConfigDiff::between(&with("updates /x;"), &with("updates /x rotate 900;"));
         assert_eq!(d.global, vec![]);
+    }
+
+    #[test]
+    fn our_own_routes_change_without_a_reset() {
+        let with = |own: &str| cfg(&format!("{BASE} {own}"));
+        let old = with("originate { policy IN; 192.0.2.0/24; 198.51.100.0/24; }");
+        for (own, changed) in [
+            (
+                "originate { policy IN;\n 198.51.100.0/24; 192.0.2.0/24 { discard no; } }",
+                false,
+            ),
+            ("originate { policy IN; 192.0.2.0/24; }", true),
+            ("originate { 192.0.2.0/24; 198.51.100.0/24; }", true),
+            (
+                "originate { policy OUT; 192.0.2.0/24; 198.51.100.0/24; }",
+                true,
+            ),
+        ] {
+            let diff = ConfigDiff::between(&old, &with(own));
+            let want: &[GlobalChange] = if changed { &[GlobalChange::Own] } else { &[] };
+            assert_eq!(diff.global, want, "{own}");
+            assert_eq!(diff.reset, Vec::<IpAddr>::new());
+        }
+        // A policy that a neighbor uses as well.
+        let text = format!("{BASE} redistribute kernel {{ protocol ospf; policy IN; }}");
+        let diff = ConfigDiff::between(&cfg(&text), &cfg(&text.replace("le 24", "le 25")));
+        assert_eq!(diff.global, [GlobalChange::Own]);
+        assert_eq!(diff.import_changed.len(), 2);
     }
 
     #[test]

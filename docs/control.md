@@ -430,6 +430,11 @@ When import policy sets the state a route is used with (`set rpki`, RFC
 `invalid>valid`, and the JSON has it as `rov_set` (`null` otherwise);
 enforcement, route selection and export policy use the state set.
 
+A route of our own (`docs/config.md`, "Our own routes") has `originated` or
+`redistributed` where others have their neighbor (`via`, and `peer` in the
+JSON), and `-` for the next hop. `blackhole` for a next hop says that the
+traffic to the route is dropped here.
+
 A route the Adj-RIB-In holds for its state stays there, counted as
 received, but is no candidate for route selection, so it is neither
 installed nor advertised (RFC 6811 §2: kept in the Adj-RIB-In, and out

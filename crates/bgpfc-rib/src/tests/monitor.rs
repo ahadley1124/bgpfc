@@ -334,6 +334,7 @@ fn act(rib: &mut Rib, op: &Op, peers: &[PeerInfo], t: Instant, mirror: &mut Mirr
         }
         Op::Kernel(there) => {
             let connected = KernelRoute {
+                protocol: 4,
                 prefix: p("10.0.0.0/24"),
                 metric: 0,
                 via: Via::Unicast {

@@ -32,12 +32,13 @@ fn ospf(costs: &[(&str, u32)], install: bool) -> String {
     // The settings that `docs/config.md` asks for.
     let kernel = if install {
         "protocol kernel { metric 0; ipv4 { import none; export filter {
-            if source = RTS_OSPF then { krt_metric = ospf_metric1; accept; } reject; }; }; }"
+            if source ~ [RTS_OSPF, RTS_OSPF_EXT1, RTS_OSPF_EXT2]
+            then { krt_metric = ospf_metric1; accept; } reject; }; }; }"
     } else {
         ""
     };
     format!(
-        "protocol ospf v2 {{ ipv4 {{ import all; export none; }};
+        "protocol ospf v2 {{ ipv4 {{ import all; export where source = RTS_STATIC; }};
             area 0 {{ {interfaces} interface \"lo\" {{ stub; }}; }}; }}
          {kernel}"
     )
@@ -154,4 +155,98 @@ fn the_nearest_exit_by_ospf() {
     let _ = bgpfcd_config(&lab, &lab.a, &opts(""));
     bgpfcd.reload();
     nearest(1);
+}
+
+/// RFC 4271 §9.4: what OSPF brings and a network of our own go to an
+/// external neighbor, as ours, the first as long as the kernel has it, and
+/// only what policy takes of it. The network's traffic that goes nowhere
+/// else is dropped here.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn igp_routes_and_a_network_of_our_own_are_announced() {
+    let mut lab = Lab::new("ir", 21);
+    let ns_c = lab.add_c();
+    let (to_b, to_c) = (lab.a_link(), lab.a2_link());
+    let bird = |ns: &str, addrs: (Ipv4Addr, Ipv4Addr), statics: &[&str], extra: &str| {
+        let opts = BirdOpts {
+            local_as: 65_002,
+            local: addrs.0,
+            local_port: 179,
+            neighbor: addrs.1,
+            neighbor_port: 179,
+            remote_as: AS,
+            hold_time: 30,
+            passive: true,
+            statics: statics.iter().map(|s| (*s).to_owned()).collect(),
+            channel: String::new(),
+            protocol: String::new(),
+            export: "none".to_owned(),
+        };
+        Bird::start_with(&lab, ns, &opts, extra)
+    };
+    // B has OSPF alone; its BGP session is with nobody.
+    let nobody = Ipv4Addr::from(u32::from(lab.b_addr) + 200);
+    let inside = ["10.80.1.0/24", "10.80.2.0/24", "172.16.0.0/16"];
+    let b = bird(
+        &lab.b,
+        (lab.b_addr, nobody),
+        &inside,
+        &ospf(&[("v*", 10)], false),
+    );
+    let c = bird(&ns_c, (lab.c_addr, lab.a2_addr), &[], "");
+    let igp = igp_daemon(&lab, &[(&to_b, 30), (&to_c, 20)]);
+    let mut opts = BgpfcdOpts::single(AS, lab.a2_addr, NeighborOpts::new(lab.c_addr, 65_002));
+    let socket = lab.dir.join("ctl.sock");
+    opts.extra = format!(
+        "fib {{ mode install; }}
+         control {{ socket {}; }}
+         policy INSIDE {{ term t {{ match prefix 10.0.0.0/8 le 24; action accept; }} }}
+         originate {{ 192.0.2.0/24 {{ discard yes; }} }}
+         redistribute kernel {{ protocol bird; policy INSIDE; }}\n",
+        socket.display()
+    );
+    let bgpfcd = start_bgpfcd(&lab, &lab.a.clone(), &opts);
+    let at_c = || c.birdc(&lab, &["show", "route", "all"]);
+    let has = |all: &str, net: &str| all.contains(&format!("{net} "));
+    let settled = |want: &[&str]| {
+        let ok = wait_for(WAIT, || {
+            let all = at_c();
+            ["10.80.1.0/24", "10.80.2.0/24", "192.0.2.0/24"]
+                .iter()
+                .all(|net| has(&all, net) == want.contains(net))
+        });
+        assert!(
+            ok,
+            "{}\n{}\n{}",
+            at_c(),
+            igp.birdc(&lab, &["show", "route"]),
+            bgpfcd.log_text()
+        );
+    };
+    settled(&["10.80.1.0/24", "10.80.2.0/24", "192.0.2.0/24"]);
+    let all = at_c();
+    assert!(!has(&all, "172.16.0.0/16"), "{all}");
+    assert_eq!(all.matches("BGP.as_path: 65000\n").count(), 3, "{all}");
+    assert_eq!(all.matches("BGP.origin: Incomplete\n").count(), 2, "{all}");
+    let (routes, _) = bgpfcctl(&socket, &["show", "routes", "ipv4"]);
+    assert_eq!(routes.matches(" via redistributed").count(), 2, "{routes}");
+    assert_eq!(routes.matches(" via originated").count(), 1, "{routes}");
+    let kernel = || {
+        let out = lab.exec(&lab.a, "ip").arg("route").output().expect("ip");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let table = kernel();
+    assert!(
+        table.contains("blackhole 192.0.2.0/24 proto bgp"),
+        "{table}"
+    );
+    assert_eq!(table.matches(" proto bgp").count(), 1, "{table}");
+    // B loses one of them.
+    let conf = lab.dir.join(format!("bird-{}.conf", lab.b));
+    let text = fs::read_to_string(&conf).unwrap();
+    let route = "    route 10.80.1.0/24 blackhole;\n";
+    assert!(text.contains(route), "{text}");
+    fs::write(&conf, text.replace(route, "")).unwrap();
+    let _ = b.birdc(&lab, &["configure"]);
+    settled(&["10.80.2.0/24", "192.0.2.0/24"]);
 }

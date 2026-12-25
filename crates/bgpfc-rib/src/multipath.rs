@@ -29,6 +29,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::PeerKind;
 
+use crate::attrs::Forward;
 use crate::attrs::PathAttrs;
 use crate::nexthop::Hop;
 use crate::store::{Destination, Route};
@@ -183,14 +184,16 @@ impl crate::Sessions {
         };
         let limit = self.multipath.limit(self.peer(best.peer).neighbor.kind);
         // One that drops its traffic shares it with none.
-        if limit < 2 || dest.candidates() < 2 || best.attrs.marks.discard {
+        if limit < 2 || dest.candidates() < 2 || best.attrs.marks.forward != Forward::NextHop {
             return dest.iter().take(1).collect();
         }
         let mut next_hops = HashSet::new();
         self.decide()
             .level(&self.nexthops, dest, self.multipath.relax)
             .into_iter()
-            .filter(|(r, _)| !r.attrs.marks.discard && next_hops.insert(r.next_hop()))
+            .filter(|(r, _)| {
+                r.attrs.marks.forward == Forward::NextHop && next_hops.insert(r.next_hop())
+            })
             .take(limit)
             .collect()
     }

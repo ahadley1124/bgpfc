@@ -13,6 +13,8 @@ Config {
         relax: false,
     },
     igp_cost: Off,
+    originate: None,
+    redistribute: None,
     log_level: Debug,
     listen: [
         10.0.0.1:179,

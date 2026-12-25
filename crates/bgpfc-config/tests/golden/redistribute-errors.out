@@ -1,0 +1,9 @@
+redistribute-errors.conf:4:1: `redistribute kernel` has no `policy`
+  redistribute kernel { protocol bgp; }
+  ^
+redistribute-errors.conf:4:32: `bgp` is not a protocol number or one of: connected, boot, static, ra, bird, dhcp, babel, isis, ospf, rip, eigrp
+  redistribute kernel { protocol bgp; }
+                                 ^
+redistribute-errors.conf:5:23: `policy` is given more than once
+  originate { policy P; policy P; }
+                        ^

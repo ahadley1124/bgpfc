@@ -327,6 +327,11 @@ fn run(opts: &args::Args, config: bgpfc_config::Config, engine: bgpfc_policy::En
         Arc::clone(&restart),
         bmp::Feed::new(config.local_as, config.router_id),
     );
+    // Before any peer: what each is sent first has them already.
+    let own = wiring::origination(&config);
+    if own != bgpfc_rib::Origination::default() {
+        let _ = rib_tx.send(RibMsg::SetOrigination(own));
+    }
     bmp.configure(&config.bmp_stations);
     kernel::spawn(kernel, rib_tx.clone());
     // After the privilege drop, so that Routinator, with `mode sidecar`,
@@ -836,6 +841,7 @@ impl Coordinator<'_> {
                 GlobalChange::Dynamic => notes.push("dynamic-neighbors changed".to_owned()),
                 GlobalChange::Multipath => notes.push(wiring::multipath_note(&new)),
                 GlobalChange::IgpCost => notes.push("igp-cost changed".to_owned()),
+                GlobalChange::Own => notes.push("our own routes changed".to_owned()),
                 // So is the startup setting in effect, whatever changed.
                 GlobalChange::RpkiStartup => notes.push(rpki::startup_note(&new.rpki)),
                 GlobalChange::Log => bgpfc_log::init(new.log_level),
@@ -1008,6 +1014,10 @@ impl Coordinator<'_> {
         }
         if diff.global.contains(&GlobalChange::IgpCost) {
             let _ = self.rib_tx.send(RibMsg::SetIgpCost(wiring::igp_cost(new)));
+        }
+        if diff.global.contains(&GlobalChange::Own) {
+            let own = RibMsg::SetOrigination(wiring::origination(new));
+            let _ = self.rib_tx.send(own);
         }
         // RFC 6811 §2: the startup setting of the block now in effect, so
         // that the routes not validated yet are held or used as it says:

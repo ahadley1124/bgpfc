@@ -309,6 +309,7 @@ fn next_hops_through_one_gateway_add_up() {
     let mut rib = Rib::new(LOCAL_AS);
     rib.set_multipath(FOUR, &mut Vec::new());
     let far = |prefix: &str| crate::nexthop::KernelRoute {
+        protocol: 4,
         prefix: p(prefix),
         metric: 20,
         via: crate::nexthop::Via::Unicast {

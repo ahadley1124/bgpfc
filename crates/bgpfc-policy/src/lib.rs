@@ -25,7 +25,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use bgpfc_config::ast::{Action, CommunityOp, Config, Neighbor, SetAction};
 use bgpfc_config::community::CommunityKind;
 use bgpfc_config::error::Pos;
-use bgpfc_rib::{Imported, PathAttrs, PeerInfo, Policies, RovState, Verdict};
+use bgpfc_rib::{Forward, Imported, LocalSource, PathAttrs, PeerInfo, Policies, RovState, Verdict};
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::mp::NextHop;
@@ -287,9 +287,9 @@ fn apply(set: &SetAction, a: &mut PathAttrs, route: &Route<'_>) {
             }
         }
         // RFC 7999 §3.3.
-        SetAction::Blackhole => a.marks.discard = true,
+        SetAction::Blackhole => a.marks.forward = Forward::Discard,
         SetAction::NextHopSelf { all } => {
-            a.marks.discard = false;
+            a.marks.forward = Forward::NextHop;
             // RFC 4456 §10: a reflector leaves the next hop of what it
             // reflects alone, whatever this makes of it, unless told `all`.
             a.marks.next_hop = *all;
@@ -342,6 +342,8 @@ pub struct Engine {
     /// Those of the neighbors of each `dynamic-neighbors` range, the longest
     /// prefix first.
     dynamic: Vec<(Prefix, NeighborPolicies)>,
+    /// Those that the routes of our own go through; `None` accepts them.
+    own: Vec<(LocalSource, usize)>,
     /// Where in `neighbors` the one looked up last is. The RIB asks about
     /// the routes of one UPDATE, one peer, in a row; this spares searching
     /// for its address for each. A wrong guess costs only the search.
@@ -368,8 +370,22 @@ impl Engine {
             .map(|d| (d.prefix, of(&d.neighbor)))
             .collect();
         dynamic.sort_unstable_by_key(|d| std::cmp::Reverse(d.0.prefix_len()));
+        let own = [
+            (
+                LocalSource::Originated,
+                cfg.originate.as_ref().and_then(|o| o.policy.as_ref()),
+            ),
+            (
+                LocalSource::Redistributed,
+                cfg.redistribute.as_ref().map(|r| &r.policy),
+            ),
+        ];
+        let own = (own.into_iter())
+            .filter_map(|(source, name)| Some((source, index(name?)?)))
+            .collect();
         Ok(Engine {
             set,
+            own,
             local_as: cfg.local_as,
             neighbors,
             dynamic,
@@ -396,6 +412,14 @@ impl Engine {
         };
         self.last.store(at, Relaxed);
         self.neighbors.get(at).map(|n| n.1)
+    }
+
+    /// The policy of the routes of our own from `source`; `None` accepts
+    /// them.
+    fn own(&self, source: LocalSource) -> Option<usize> {
+        (self.own.iter())
+            .find(|(s, _)| *s == source)
+            .map(|(_, i)| *i)
     }
 
     fn run(
@@ -441,6 +465,12 @@ impl Policies for Engine {
             extended_next_hop: peer.extended_next_hop.contains(&family),
             rov,
         };
+        if let Some(source) = LocalSource::of(peer.addr) {
+            return match self.own(source) {
+                Some(i) => self.set.run_at(Some(i), &route),
+                None => Verdict::Accept.into(),
+            };
+        }
         self.run(|n| n.0, peer, &route)
     }
 
@@ -470,8 +500,11 @@ impl Policies for Engine {
     /// peer with no policy configured is rejected whatever its routes'
     /// state.
     fn import_reads_rov(&self, peer: &PeerInfo) -> bool {
-        self.policies_of(peer)
-            .is_some_and(|p| self.set.reads_rov_at(p.0))
+        let import = match LocalSource::of(peer.addr) {
+            Some(source) => self.own(source),
+            None => self.policies_of(peer).and_then(|p| p.0),
+        };
+        self.set.reads_rov_at(import)
     }
 }
 

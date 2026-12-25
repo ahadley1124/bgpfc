@@ -1,0 +1,9 @@
+own-routes-validation.conf:4:12: term `all` of policy `P` removes private AS numbers, which only an export policy can do; `P` is the import policy of `redistribute kernel`
+  policy P { term all { set as-path remove-private all; action accept; } }
+             ^
+own-routes-validation.conf:5:1: `originate` uses undefined policy `NONE`
+  originate { policy NONE; 192.0.2.0/24; }
+  ^
+own-routes-validation.conf:6:1: `redistribute kernel` takes protocol 200, that of the routes bgpfcd installs
+  redistribute kernel { protocol 200; policy P; }
+  ^

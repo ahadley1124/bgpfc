@@ -26,6 +26,7 @@ mod bfd;
 mod bmp;
 mod dynamic;
 mod limits;
+mod local;
 mod mrt;
 mod policy;
 mod template;
@@ -373,6 +374,8 @@ impl Lowerer {
         let mut mrt = Once::new("mrt");
         let mut bmp_stations = Vec::new();
         let mut netns = Once::new("netns");
+        let mut originate = Once::new("originate");
+        let mut redistribute = Once::new("redistribute");
         let mut listen = Vec::new();
         let mut named = Named::default();
         let mut ao_chains = Vec::new();
@@ -399,6 +402,8 @@ impl Lowerer {
                 "mrt" => mrt.read(self, s, Self::mrt),
                 "bmp-station" => self.bmp_station(s, &mut bmp_stations),
                 "netns" => netns.read(self, s, Self::netns),
+                "originate" => originate.read(self, s, Self::originate),
+                "redistribute" => redistribute.read(self, s, Self::redistribute),
                 "prefix-list"
                 | "policy"
                 | "community-set"
@@ -431,6 +436,8 @@ impl Lowerer {
             client_to_client: routing.client_to_client.value.unwrap_or(true),
             multipath: routing.multipath(),
             igp_cost: routing.igp_cost.value.unwrap_or_default(),
+            originate: originate.value,
+            redistribute: redistribute.value,
             log_level: log_level.value.unwrap_or(bgpfc_log::Level::Info),
             listen,
             fib: fib.value.unwrap_or_default(),

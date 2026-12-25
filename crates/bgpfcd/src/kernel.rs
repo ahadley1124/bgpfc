@@ -463,7 +463,7 @@ fn table(snapshot: Snapshot) -> (KernelUpdate, Links, Mirror) {
         routes: snapshot
             .mirror
             .routes()
-            .map(|(prefix, metric, via)| kernel_route(prefix, metric, via))
+            .map(|(prefix, metric, used)| kernel_route(prefix, metric, used))
             .collect(),
         links: snapshot
             .links
@@ -477,10 +477,15 @@ fn table(snapshot: Snapshot) -> (KernelUpdate, Links, Mirror) {
 
 /// A kernel route as the RIB takes it (`bgpfc-fib` and `bgpfc-rib` are
 /// siblings, AGENTS.md §2, so their types meet here).
-pub(crate) fn kernel_route(prefix: Prefix, metric: u32, via: kernel::Via) -> KernelRoute {
+pub(crate) fn kernel_route(
+    prefix: Prefix,
+    metric: u32,
+    (via, protocol): (kernel::Via, u8),
+) -> KernelRoute {
     KernelRoute {
         prefix,
         metric,
+        protocol,
         via: match via {
             kernel::Via::Unicast {
                 gateway,
@@ -521,7 +526,7 @@ pub(crate) fn classify(
     let mut reason = None;
     // What the kernel used at each destination and metric the batch
     // touched, before it.
-    let mut before: BTreeMap<Key, Option<kernel::Via>> = BTreeMap::new();
+    let mut before: BTreeMap<Key, Option<(kernel::Via, u8)>> = BTreeMap::new();
     for e in events {
         match &e {
             Event::Route { .. } | Event::RouteGone(_) | Event::Own { .. } => {
@@ -532,7 +537,7 @@ pub(crate) fn classify(
                 if matches!(e, Event::Own { .. }) && !mirror.has(&key) {
                     continue;
                 }
-                before.entry(key).or_insert_with(|| mirror.via(&key));
+                before.entry(key).or_insert_with(|| mirror.used(&key));
                 if mirror.apply(&e).is_err() {
                     reason.get_or_insert(Reason::Unclear);
                 }
@@ -572,9 +577,9 @@ pub(crate) fn classify(
         }
     }
     for ((prefix, metric), was) in before {
-        match mirror.via(&(prefix, metric)) {
+        match mirror.used(&(prefix, metric)) {
             now if now == was => {}
-            Some(via) => changes.push(KernelChange::Route(kernel_route(prefix, metric, via))),
+            Some(used) => changes.push(KernelChange::Route(kernel_route(prefix, metric, used))),
             None => changes.push(KernelChange::Gone { prefix, metric }),
         }
     }
@@ -726,6 +731,7 @@ mod tests {
     /// What the RIB takes of a route through `gateway` on interface 2.
     fn rib_route(dst: &str, metric: u32, gateway: Option<&str>) -> KernelRoute {
         KernelRoute {
+            protocol: 4,
             prefix: p(dst),
             metric,
             via: Via::Unicast {
@@ -755,8 +761,9 @@ mod tests {
             onlink: true,
         };
         assert_eq!(
-            kernel_route(p("192.0.2.128/25"), 5, via),
+            kernel_route(p("192.0.2.128/25"), 5, (via, 4)),
             KernelRoute {
+                protocol: 4,
                 prefix: p("192.0.2.128/25"),
                 metric: 5,
                 via: Via::Unicast {
@@ -767,7 +774,7 @@ mod tests {
             }
         );
         assert_eq!(
-            kernel_route(p("203.0.113.0/24"), 0, kernel::Via::Unreachable).via,
+            kernel_route(p("203.0.113.0/24"), 0, (kernel::Via::Unreachable, 4)).via,
             Via::Unreachable
         );
     }
@@ -984,6 +991,7 @@ mod tests {
         let update = KernelUpdate::Table {
             addresses: Vec::new(),
             routes: vec![KernelRoute {
+                protocol: 4,
                 prefix: p("10.1.0.0/24"),
                 metric: 0,
                 via: Via::Unreachable,

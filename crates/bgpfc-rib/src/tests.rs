@@ -28,6 +28,7 @@ use crate::{Counted, FibChange, Hops, Output, Over, PrefixLimit, Rib};
 mod add_path;
 mod adj_rib_in;
 mod limits;
+mod local;
 mod local_as;
 mod monitor;
 mod multipath;
@@ -480,6 +481,8 @@ fn preferred_by(
     ),
 ) {
     match step {
+        // By the address, which `PeerAddress` sets: see `tests/local.rs`.
+        Step::Originated => {}
         Step::Validation => {
             *rov = if preferred {
                 RovState::Valid
@@ -543,7 +546,7 @@ fn each_step_decides_what_the_earlier_ones_leave_tied() {
     // finds equal: the one the step prefers wins, although every later
     // step prefers the other. With prefer-valid and deprefer-invalid, so
     // that the validation steps apply (RFC 6811 §5).
-    for (k, &step) in ORDER.iter().enumerate() {
+    for (k, &step) in ORDER.iter().enumerate().skip(1) {
         let build = |wins: bool| {
             let mut info = peer("10.0.0.5", 65_001, 5);
             let mut a = attrs(&[65_001], "10.0.0.5");
@@ -653,7 +656,7 @@ fn validation_state_is_ignored_unless_prefer_valid() {
     assert!(
         ORDER
             .iter()
-            .skip(2)
+            .skip(3)
             .all(|s| s.applies(Enforcement::Off.into()))
     );
 }

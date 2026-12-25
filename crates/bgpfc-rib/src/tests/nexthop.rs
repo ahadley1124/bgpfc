@@ -17,10 +17,11 @@ use crate::nexthop::{
     Hop, IgpCost, Kernel, KernelChange, KernelRoute, KernelUpdate, NextHopReport, NextHops,
     NextHopsChanged, Resolution, Via,
 };
-use crate::{Held, Hops, Imported, Multipath, PathLimit, Policies, Verdict};
+use crate::{Forward, Held, Hops, Imported, Multipath, PathLimit, Policies, Verdict};
 
 pub(super) fn connected(prefix: &str, oif: u32) -> KernelRoute {
     KernelRoute {
+        protocol: 4,
         prefix: p(prefix),
         metric: 0,
         via: Via::Unicast {
@@ -33,6 +34,7 @@ pub(super) fn connected(prefix: &str, oif: u32) -> KernelRoute {
 
 fn via(prefix: &str, gateway: &str, oif: u32, metric: u32) -> KernelRoute {
     KernelRoute {
+        protocol: 4,
         prefix: p(prefix),
         metric,
         via: Via::Unicast {
@@ -45,6 +47,7 @@ fn via(prefix: &str, gateway: &str, oif: u32, metric: u32) -> KernelRoute {
 
 fn blackhole(prefix: &str) -> KernelRoute {
     KernelRoute {
+        protocol: 4,
         prefix: p(prefix),
         metric: 0,
         via: Via::Unreachable,
@@ -497,6 +500,7 @@ fn an_onlink_gateway_is_installed_onlink() {
     // itself, as a device route's, is on the link by that route.
     let mut rib = Rib::new(LOCAL_AS);
     let onlink = |prefix: &str, gateway: Option<&str>| KernelRoute {
+        protocol: 4,
         prefix: p(prefix),
         metric: 20,
         via: Via::Unicast {
@@ -590,13 +594,13 @@ fn a_moved_next_hop_changes_the_fib_and_sends_nothing() {
     );
 }
 
-fn vrps(list: &[(&str, u8, u32)]) -> VrpSet {
+pub(super) fn vrps(list: &[(&str, u8, u32)]) -> VrpSet {
     list.iter()
         .map(|&(prefix, max, asn)| Vrp::new(p(prefix), max, Asn(asn)).unwrap())
         .collect()
 }
 
-fn all(set: VrpSet) -> ValidationChange {
+pub(super) fn all(set: VrpSet) -> ValidationChange {
     ValidationChange {
         source: Arc::new(set),
         affected: AffectedPrefixes::All,
@@ -1034,6 +1038,7 @@ fn held_counts_follow_next_hop_holds() {
 fn kernel_route() -> impl Strategy<Value = KernelRoute> {
     (any::<u8>(), 1u8..=12, 0u32..3, prop::option::of(0u32..3)).prop_map(
         |(bits, len, metric, gateway)| KernelRoute {
+            protocol: 4,
             prefix: Prefix::new(IpAddr::from([bits & 0xf0, 0, 0, 0]), len).unwrap(),
             metric,
             via: match gateway {
@@ -1744,7 +1749,9 @@ impl Policies for DropHosts {
         _: RovState,
     ) -> Imported {
         let mut a = attrs.clone();
-        a.marks.discard = prefix.prefix_len() == 32;
+        if prefix.prefix_len() == 32 {
+            a.marks.forward = Forward::Discard;
+        }
         Verdict::Modified(a).into()
     }
 

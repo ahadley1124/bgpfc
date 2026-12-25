@@ -286,6 +286,7 @@ fn handle(
         }
         RibMsg::SetMultipath(multipath) => set_multipath(rib, multipath, out),
         RibMsg::SetIgpCost(source) => rib.set_igp_cost(source, now, out),
+        RibMsg::SetOrigination(config) => rib.set_origination(config, now, out),
         // The changes of earlier messages went to the FIB first: the loop
         // hands them on after each.
         RibMsg::FibMode(mode, reply) => fib_mode(rib, fib, mode, reply),
@@ -940,6 +941,13 @@ impl Sink for Deliver<'_> {
                 restart,
             } => self.prefix_limit_exceeded(peer, (family, limit, restart)),
             Output::PrefixLimit(report) => log_limit(&report),
+            Output::OwnRouteInvalid { source, prefix } => {
+                bgpfc_log::error!(
+                    "rib: a route of our own is RPKI invalid, and others will drop it",
+                    source = source.as_str(),
+                    prefix = prefix
+                );
+            }
             Output::OffLinkNextHop {
                 peer,
                 family,
@@ -1232,6 +1240,8 @@ fn next_hop_lines(r: &NextHopsChanged, debug: bool) -> Vec<Line> {
         let mut fields = vec![("next_hop", n.addr.to_string())];
         match n.resolution {
             Resolution::Ours => fields.push(("state", "ours".to_owned())),
+            // Never moves.
+            Resolution::Kernel => {}
             Resolution::Unresolved => fields.push(("state", "unresolved".to_owned())),
             Resolution::Resolved { hop, through, cost } => {
                 fields.push(("state", "resolved".to_owned()));
@@ -3436,6 +3446,7 @@ mod tests {
     fn connected_on_eth0() -> bgpfc_rib::nexthop::KernelRoute {
         use bgpfc_rib::nexthop::{KernelRoute, Via};
         KernelRoute {
+            protocol: 4,
             prefix: "192.0.2.0/24".parse().unwrap(),
             metric: 0,
             via: Via::Unicast {
@@ -3568,6 +3579,7 @@ mod tests {
         let table = KernelUpdate::Table {
             addresses: Vec::new(),
             routes: vec![KernelRoute {
+                protocol: 4,
                 prefix: "192.0.2.0/24".parse().unwrap(),
                 metric: 0,
                 via: Via::Unicast {

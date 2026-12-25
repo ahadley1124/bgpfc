@@ -7,7 +7,7 @@ use bgpfc_config::ast::{self, LimitAction, LimitOn, MaximumPrefix, Neighbor};
 use bgpfc_fsm::{Config, Damping, SendHoldTime};
 use bgpfc_rib::nexthop::IgpCost;
 use bgpfc_rib::{Counted, Output, Over, PathLimit, Policies, PrefixLimit, Reflector, Rib};
-use bgpfc_rib::{LocalAs, SessionOptions};
+use bgpfc_rib::{LocalAs, Network, Origination, SessionOptions};
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, NextHopEncoding};
 use bgpfc_wire::types::{Afi, Asn};
 
@@ -270,6 +270,25 @@ pub(crate) fn multipath_note(config: &bgpfc_config::Config) -> String {
         m.internal,
         if m.relax { ", multipath-relax" } else { "" }
     )
+}
+
+/// `originate` and `redistribute` as the RIB takes them.
+pub(crate) fn origination(config: &bgpfc_config::Config) -> Origination {
+    let network = |n: &ast::Network| Network {
+        if_route: n.if_route,
+        discard: n.discard,
+        communities: n.communities.clone(),
+        large_communities: n.large_communities.clone(),
+    };
+    Origination {
+        networks: (config.originate.iter())
+            .flat_map(|o| &o.networks)
+            .map(|n| (n.prefix, network(n)))
+            .collect(),
+        protocols: (config.redistribute.iter())
+            .flat_map(|r| r.protocols.iter().copied())
+            .collect(),
+    }
 }
 
 /// `igp-cost` as the RIB takes it.
@@ -791,6 +810,46 @@ mod tests {
             let rib = rib(&cfg, Box::new(AcceptAll));
             assert_eq!(rib.startup(), startup, "{block}");
         }
+    }
+
+    #[test]
+    fn our_own_routes_reach_the_rib_through_their_policies() {
+        use bgpfc_rib::LocalSource;
+        let cfg = bgpfc_config::parse_str(
+            "t",
+            "router-id 192.0.2.1; local-as 65000;
+             policy SOME { term s { match prefix 192.0.2.0/24; action accept; } }
+             originate { 192.0.2.0/24 { discard yes; } 198.51.100.0/24; }
+             redistribute kernel { protocol ospf; policy SOME; }",
+        )
+        .unwrap();
+        let own = origination(&cfg);
+        assert_eq!(own.networks.len(), 2);
+        assert!(own.networks[&"192.0.2.0/24".parse().unwrap()].discard);
+        assert_eq!(own.protocols, [188]);
+        let engine = bgpfc_policy::Engine::new(&cfg).unwrap();
+        let mut rib = rib(&cfg, Box::new(engine));
+        let route = |prefix: &str| {
+            bgpfc_rib::nexthop::KernelChange::Route(bgpfc_rib::nexthop::KernelRoute {
+                prefix: prefix.parse().unwrap(),
+                metric: 20,
+                via: bgpfc_rib::nexthop::Via::Unreachable,
+                protocol: 188,
+            })
+        };
+        let kernel = vec![route("192.0.2.0/24"), route("203.0.113.0/24")];
+        let update = bgpfc_rib::nexthop::KernelUpdate::Changes(kernel);
+        rib.kernel(update, Instant::now(), &mut Vec::new());
+        rib.set_origination(own, Instant::now(), &mut Vec::new());
+        let of = |source: LocalSource| {
+            (rib.loc_rib(AddressFamily::IPV4_UNICAST))
+                .flat_map(|(prefix, _)| rib.routes(AddressFamily::IPV4_UNICAST, prefix))
+                .filter(|r| r.peer == source.addr())
+                .count()
+        };
+        // No policy takes them all; one takes what it says.
+        assert_eq!(of(LocalSource::Originated), 2);
+        assert_eq!(of(LocalSource::Redistributed), 1);
     }
 
     /// RFC 4271 §6.3 b) is for "an EBGP, where the sender and receiver are

@@ -19,6 +19,46 @@ use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, Ro
 use crate::community::{CommunityKind, CommunityPattern};
 use crate::error::{ConfigError, Pos};
 
+/// The `originate` block (RFC 4271 §9.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Originate {
+    /// Where it is.
+    pub pos: Pos,
+    /// The policy the routes go through, as an import policy; none accepts
+    /// them as they are.
+    pub policy: Option<String>,
+    /// The networks, by prefix.
+    pub networks: Vec<Network>,
+}
+
+/// A prefix of `originate`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Network {
+    /// The prefix.
+    pub prefix: Prefix,
+    /// `if-route yes`: only while the kernel has a route to it or to a
+    /// prefix that covers it.
+    pub if_route: bool,
+    /// `discard yes`: with a kernel route that drops what no more specific
+    /// one takes.
+    pub discard: bool,
+    /// `community`.
+    pub communities: Vec<Community>,
+    /// `large-community`.
+    pub large_communities: Vec<LargeCommunity>,
+}
+
+/// The `redistribute kernel` block (RFC 4271 §9.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Redistribute {
+    /// Where it is.
+    pub pos: Pos,
+    /// The `rtm_protocol`s of the routes, sorted.
+    pub protocols: Vec<u8>,
+    /// The policy that says which of them, as an import policy.
+    pub policy: String,
+}
+
 /// `igp-cost kernel-metric|off`: the interior cost to a next hop in route
 /// selection (RFC 4271 §9.1.2.2 e)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,6 +117,10 @@ pub struct Config {
     pub multipath: Multipath,
     /// `igp-cost`: where the interior cost to a next hop comes from.
     pub igp_cost: IgpCost,
+    /// `originate`: the networks we announce of our own.
+    pub originate: Option<Originate>,
+    /// `redistribute kernel`: the kernel's routes we announce.
+    pub redistribute: Option<Redistribute>,
     /// `log { level ...; }`.
     pub log_level: bgpfc_log::Level,
     /// `listen { ... }` blocks; `[::]:179` when none is given.
@@ -138,6 +182,16 @@ impl Config {
     #[must_use]
     pub fn policy(&self, name: &str) -> Option<&Policy> {
         self.policies.iter().find(|p| p.name == name)
+    }
+
+    /// The policies of the routes of our own, with the statement that names
+    /// each.
+    pub fn own_policies(&self) -> impl Iterator<Item = (&'static str, Pos, &str)> {
+        let originate = (self.originate.as_ref())
+            .and_then(|o| Some(("originate", o.pos, o.policy.as_deref()?)));
+        let redistribute =
+            (self.redistribute.as_ref()).map(|r| ("redistribute kernel", r.pos, r.policy.as_str()));
+        originate.into_iter().chain(redistribute)
     }
 
     /// What this router is to `n` as a route reflector (RFC 4456 §6).
