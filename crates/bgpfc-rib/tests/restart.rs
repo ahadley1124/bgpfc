@@ -177,7 +177,7 @@ fn loc_rib(rib: &Rib) -> Table {
         .map(|(p, r)| {
             let path = r
                 .attrs
-                .as_path
+                .as_path()
                 .segments()
                 .flat_map(bgpfc_wire::Segment::asns)
                 .map(|a| a.0)
@@ -192,7 +192,7 @@ fn adj_rib_out(rib: &Rib, to: IpAddr) -> BTreeMap<Prefix, Vec<u32>> {
         .map(|(p, a)| {
             (
                 p,
-                a.as_path
+                a.as_path()
                     .segments()
                     .flat_map(bgpfc_wire::Segment::asns)
                     .map(|a| a.0)

@@ -66,6 +66,7 @@
 
 mod addpath;
 pub mod aggregate;
+pub mod attr_set;
 pub mod attrs;
 pub mod decision;
 pub mod export;
@@ -97,7 +98,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bgpfc_rpki::{NullSource, PathDirection, ValidationSource};
-use bgpfc_wire::as_path::AsPath;
+use bgpfc_wire::as_path::PathRef;
 use bgpfc_wire::community::Community;
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
@@ -107,6 +108,7 @@ use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 
+pub use attr_set::AttrSet;
 pub use attrs::{Forward, Interner, Marks, PathAttrs};
 pub use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RouteOrigin, RovState, Startup};
 pub use decision::{Candidate, Neighbor, Ranking};
@@ -245,7 +247,7 @@ pub trait Policies: Send + std::marker::Sync {
         peer: &PeerInfo,
         family: AddressFamily,
         prefix: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         rov: RovState,
     ) -> Imported;
 
@@ -258,7 +260,7 @@ pub trait Policies: Send + std::marker::Sync {
         peer: &PeerInfo,
         family: AddressFamily,
         prefix: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         rov: RovState,
     ) -> Verdict;
 
@@ -270,7 +272,7 @@ pub trait Policies: Send + std::marker::Sync {
         peer: &PeerInfo,
         family: AddressFamily,
         prefix: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         egress: &Egress<'_>,
     ) -> Verdict {
         self.export(peer, family, prefix, attrs, egress.used)
@@ -309,7 +311,7 @@ pub struct Egress<'a> {
     /// The destination.
     prefix: Prefix,
     /// The path the route was received with.
-    received: &'a AsPath,
+    received: PathRef<'a>,
     /// Our AS, and the one that ends the path of a route of our own on this
     /// session (RFC 7705 §3.3).
     us: (Asn, Asn),
@@ -331,9 +333,9 @@ impl Egress<'_> {
     /// put in front: the state it is used with, unless its origin is another
     /// than that it came with.
     #[must_use]
-    pub fn state(&self, path: &AsPath) -> RovState {
-        let origin = RouteOrigin::from_as_path(path, self.us.1);
-        if origin == RouteOrigin::from_as_path(self.received, self.us.0) {
+    pub fn state(&self, path: PathRef<'_>) -> RovState {
+        let origin = RouteOrigin::from_as_path(&path, self.us.1);
+        if origin == RouteOrigin::from_as_path(&self.received, self.us.0) {
             self.used
         } else {
             self.source.rov(self.prefix, origin)
@@ -351,7 +353,7 @@ impl Policies for AcceptAll {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Imported {
         Verdict::Accept.into()
@@ -362,7 +364,7 @@ impl Policies for AcceptAll {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Verdict::Accept
@@ -590,10 +592,10 @@ pub struct RouteRef<'a> {
     /// The peer it came from.
     pub peer: IpAddr,
     /// Its attributes.
-    pub attrs: &'a Arc<PathAttrs>,
+    pub attrs: &'a Arc<AttrSet>,
     /// Its attributes as its peer sent them; `attrs` where import policy
     /// changed none.
-    pub received: &'a Arc<PathAttrs>,
+    pub received: &'a Arc<AttrSet>,
     /// Its RFC 6811 §2 validation state: what the lookup gave it.
     pub rov: RovState,
     /// The validation state import policy set, if it set one (RFC 6811
@@ -907,7 +909,7 @@ fn verdict_on_path(
     source: &dyn ValidationSource,
     mode: AspaMode,
     from: &PeerInfo,
-    path: &AsPath,
+    path: PathRef<'_>,
 ) -> AspaState {
     match from.role.and_then(PathDirection::for_local_role) {
         Some(direction) if mode.verifies() => source.aspa(path, direction),
@@ -958,7 +960,7 @@ struct Scratch {
     order: Vec<u32>,
     /// Attribute sets of the routes removed or replaced, released from
     /// the interner once nothing else of the UPDATE holds them.
-    released: Vec<Arc<PathAttrs>>,
+    released: Vec<Arc<AttrSet>>,
     /// Routes added minus routes removed, per family.
     delta: FamilyMap<isize>,
     /// Held routes added minus held routes removed, per family.
@@ -1853,7 +1855,7 @@ impl Rib {
             // (RFC 6793 §4.2.3), so that a two-octet peer's route does not
             // seem to come from AS_TRANS. Every route of this part of the
             // UPDATE has the same path, and so the same origin.
-            let origin = RouteOrigin::from_as_path(&attrs.as_path, cx.local_as);
+            let origin = RouteOrigin::from_as_path(&attrs.as_path(), cx.local_as);
             let part = Part {
                 family,
                 peer: id,
@@ -1861,7 +1863,7 @@ impl Rib {
                     &*cx.validation,
                     cx.acting.ranking.aspa,
                     info,
-                    &attrs.as_path,
+                    attrs.as_path(),
                 ),
                 origin,
                 attrs: &attrs,
@@ -2371,7 +2373,7 @@ impl Rib {
         &self,
         addr: IpAddr,
         family: AddressFamily,
-    ) -> std::vec::IntoIter<(Prefix, Arc<PathAttrs>)> {
+    ) -> std::vec::IntoIter<(Prefix, Arc<AttrSet>)> {
         let Some(id) = self.s.up_id(addr) else {
             return Vec::new().into_iter();
         };
@@ -2423,7 +2425,7 @@ impl Rib {
         &self,
         addr: IpAddr,
         family: AddressFamily,
-    ) -> Vec<(Prefix, PathId, Arc<PathAttrs>)> {
+    ) -> Vec<(Prefix, PathId, Arc<AttrSet>)> {
         let Some(id) = self.s.up_id(addr) else {
             return Vec::new();
         };
@@ -2467,7 +2469,7 @@ impl Rib {
                 match (by.policies).export_validated(to, family, prefix, attrs, &egress) {
                     Verdict::Reject => {
                         let route = self.s.route_ref(family, best, dest.id(0));
-                        Some((prefix, route, egress.state(&attrs.as_path)))
+                        Some((prefix, route, egress.state(attrs.as_path())))
                     }
                     Verdict::Accept | Verdict::Modified(_) => None,
                 }
@@ -2847,7 +2849,7 @@ impl Sessions {
         // the metric that is sent.
         let recosted = new.is_some_and(|r| {
             let addr = r.next_hop();
-            r.attrs.aigp.is_some() && self.nexthops.cost(addr) != self.nexthops.cost_before(addr)
+            r.attrs.aigp().is_some() && self.nexthops.cost(addr) != self.nexthops.cost_before(addr)
         });
         if route_changed || state_changed || recosted {
             self.disseminate(family, prefix, old, new, batches);
@@ -2914,7 +2916,7 @@ impl Sessions {
             // with, here too.
             used: best.effective_rov(),
             prefix,
-            received: &best.received().as_path,
+            received: best.received().as_path(),
             // With both ASes in front, ours is the one behind.
             us: (
                 ours,
@@ -2982,15 +2984,16 @@ impl Sessions {
         // RFC 4456 §8: no route is reflected without an ORIGINATOR_ID. One
         // kept from a session before we were a reflector (a stale route,
         // RFC 4724 §4.2) has none yet.
-        if reflected && best.attrs.reflection.is_none() {
+        if reflected && best.attrs.reflection().is_none() {
             return None;
         }
         let egress = self.egress(by, prefix, best, to);
         match (by.policies).export_validated(to, family, prefix, &best.attrs, &egress) {
             Verdict::Reject => None,
-            Verdict::Accept if carries_metric(&best.attrs, to) => {
-                let mut a = (*best.attrs).clone();
+            Verdict::Accept if best.attrs.aigp().is_some() && to.options.aigp => {
+                let mut a = best.attrs.unpack();
                 self.accumulate(by, family, best, &mut a, to);
+                let a = AttrSet::from(a);
                 export::permitted(family, &a, to).then_some(Exported::Changed(a))
             }
             Verdict::Accept => export::permitted(family, &best.attrs, to)
@@ -3000,17 +3003,18 @@ impl Sessions {
                 // modify the procedures", and a set attribute "MUST be
                 // preserved unchanged": whatever a policy made of the
                 // route, the attribute is the route's own.
-                a.otc = best.attrs.otc;
-                a.reflection.clone_from(&best.attrs.reflection);
+                a.otc = best.attrs.otc();
+                a.reflection = best.attrs.reflection().map(|r| Box::new(r.clone()));
                 if reflected {
                     reflection::keep(&best.attrs, &mut a);
                 }
                 if long_lived {
                     a.add_community(Community::LLGR_STALE);
                 }
-                if carries_metric(&a, to) {
+                if a.aigp.is_some() && to.options.aigp {
                     self.accumulate(by, family, best, &mut a, to);
                 }
+                let a = AttrSet::from(a);
                 export::permitted(family, &a, to).then_some(Exported::Changed(a))
             }
         }
@@ -3036,14 +3040,14 @@ impl Sessions {
         let received = best.received();
         let old = best.next_hop();
         let ours = attrs.next_hop_addr() == to.local_addr;
-        if export::keeps_next_hop(family, attrs, to) && !ours {
-            if received.aigp.is_none() {
+        if export::keeps_next_hop(family, attrs.marks.forward, to) && !ours {
+            if received.aigp().is_none() {
                 attrs.aigp = None;
             }
             return;
         }
         // One of our own starts here.
-        if received.marks.forward != Forward::NextHop {
+        if received.marks().forward != Forward::NextHop {
             return;
         }
         let cost = if by.past {
@@ -3327,13 +3331,13 @@ fn count(state: &mut PeerState, family: AddressFamily, delta: isize) {
 /// What export makes of a route for one peer, before the session rewrite.
 enum Exported {
     /// The route's own set: the policy accepted it unchanged.
-    Own(Arc<PathAttrs>),
+    Own(Arc<AttrSet>),
     /// The set the policy changed it to, not interned until it is sent.
-    Changed(PathAttrs),
+    Changed(AttrSet),
 }
 
 impl Exported {
-    fn attrs(&self) -> &PathAttrs {
+    fn attrs(&self) -> &AttrSet {
         match self {
             Exported::Own(a) => a,
             Exported::Changed(a) => a,
@@ -3346,7 +3350,7 @@ impl Exported {
     }
 
     /// As an interned set.
-    fn intern(self, interner: &mut Interner) -> Arc<PathAttrs> {
+    fn intern(self, interner: &mut Interner) -> Arc<AttrSet> {
         match self {
             Exported::Own(a) => a,
             Exported::Changed(a) => interner.intern(a),
@@ -3529,7 +3533,7 @@ struct Part<'a> {
     /// The peer that sent them.
     peer: PeerId,
     /// The attributes as received.
-    attrs: &'a Arc<PathAttrs>,
+    attrs: &'a Arc<AttrSet>,
     /// The Route Origin ASN of their `AS_PATH` (RFC 6811 §2).
     origin: RouteOrigin,
     aspa: AspaState,
@@ -3599,7 +3603,7 @@ enum Refused {
     /// RFC 4271 §9.1.2, §6.3: an AS loop, or the wrong leftmost AS. RFC
     /// 4456 §8: a route a reflector sent back to where it came from. Routine
     /// on a network that works, so not reported.
-    Looped(Arc<PathAttrs>, Option<Loop>),
+    Looped(Arc<AttrSet>, Option<Loop>),
 }
 
 /// What says that a route has been here before.
@@ -3660,7 +3664,7 @@ fn admit(
     info: &PeerInfo,
     message: &UpdateMessage,
     next_hop: NextHop,
-) -> Result<Arc<PathAttrs>, Refused> {
+) -> Result<Arc<AttrSet>, Refused> {
     // RFC 4271 §6.3 a): a next hop that is the receiving speaker's own
     // address is semantically incorrect, and RFC 4760 §3 holds
     // MP_REACH_NLRI next hops to the same rule. "The error SHOULD be
@@ -3694,7 +3698,7 @@ fn admit(
     // import policy can make it usable, and our AS is fixed for the life of
     // the RIB.
     let leftmost_ok = info.kind == PeerKind::Internal
-        || attrs.as_path.first_asn().is_some_and(|asn| {
+        || attrs.first_as().is_some_and(|asn| {
             asn == info.remote_as
                 || info.role == Some(Role::RouteServerClient)
                 || info.options.any_first_as
@@ -3702,7 +3706,7 @@ fn admit(
     // Of the ASes we are in, the one the neighbor knows us by as well
     // (RFC 7705 §3.3): its own path does not come through us.
     let ours = [cx.local_as, info.known_as(cx.local_as)];
-    let by = if ours.iter().any(|asn| attrs.as_path.contains(*asn)) {
+    let by = if ours.iter().any(|asn| attrs.as_path().contains(*asn)) {
         Some(Loop::As)
     } else {
         reflection::looped(cx.router_id, info, &attrs)
@@ -3946,7 +3950,7 @@ enum Judged {
     /// A candidate for Phase 2, with these attributes, used with the
     /// validation state policy set, if it set one.
     Accepted {
-        attrs: Arc<PathAttrs>,
+        attrs: Arc<AttrSet>,
         rov_set: Option<RovState>,
     },
     /// Held in the Adj-RIB-In, and no candidate, for why `by` says;
@@ -3957,7 +3961,7 @@ enum Judged {
     /// that it is a candidate as it is once the next hop will do.
     Unresolved {
         by: Held,
-        attrs: Arc<PathAttrs>,
+        attrs: Arc<AttrSet>,
         rov_set: Option<RovState>,
     },
     /// Rejected whatever the route's validation state: not kept.
@@ -3970,7 +3974,7 @@ impl Judged {
     /// kept.
     fn into_route(
         self,
-        received: &Arc<PathAttrs>,
+        received: &Arc<AttrSet>,
         peer: PeerId,
         verdicts: Verdicts,
     ) -> Option<Route> {
@@ -4057,7 +4061,7 @@ fn judge(
     (interner, nexthops): (&mut Interner, &mut NextHops),
     info: &PeerInfo,
     (family, prefix): (AddressFamily, Prefix),
-    attrs: &Arc<PathAttrs>,
+    attrs: &Arc<AttrSet>,
     (rov, aspa): (RovState, AspaState),
 ) -> Judged {
     // RFC 7705 §3.3: "The router SHOULD append the configured "Local AS" ASN
@@ -4066,9 +4070,9 @@ fn judge(
     // received, which is what validation and the checks of the leftmost AS
     // are about.
     let migrated = info.prepended_inbound().map(|asn| {
-        let mut a = PathAttrs::clone(attrs);
+        let mut a = attrs.unpack();
         a.as_path = a.as_path.prepend(asn);
-        a
+        AttrSet::from(a)
     });
     let seen = migrated.as_ref().unwrap_or(attrs);
     let Imported {
@@ -4080,7 +4084,7 @@ fn judge(
         Verdict::Modified(mut a) => {
             // RFC 9234 §5: the ingress procedure has run, and no policy may
             // undo it or change the attribute (see `exported`).
-            a.otc = attrs.otc;
+            a.otc = attrs.otc();
             // Nor make a stale route a fresh one (RFC 9494 §4.3).
             if info.options.long_lived.stale(attrs) {
                 a.add_community(Community::LLGR_STALE);
@@ -4095,7 +4099,7 @@ fn judge(
             // Nor does it reach the reflection attributes (RFC 4456 §10),
             // and the next hop's mark is export policy's too.
             a.marks.next_hop = false;
-            a.reflection.clone_from(&attrs.reflection);
+            a.reflection = attrs.reflection().map(|r| Box::new(r.clone()));
             interner.intern(a)
         }
         Verdict::Reject => {
@@ -4143,10 +4147,4 @@ fn on_link(next_hop: NextHop, peer: IpAddr) -> NextHop {
         },
         _ => next_hop,
     }
-}
-
-/// Whether a route with `attrs` goes to `to` with an accumulated IGP
-/// metric (RFC 7311 §3.3).
-fn carries_metric(attrs: &PathAttrs, to: &PeerInfo) -> bool {
-    to.options.aigp && attrs.aigp.is_some()
 }

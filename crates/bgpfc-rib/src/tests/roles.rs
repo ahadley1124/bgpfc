@@ -64,7 +64,7 @@ fn leaks(out: &[Output]) -> Vec<(IpAddr, Asn, usize, Prefix)> {
 fn best_otc(rib: &Rib, prefix: &str) -> Vec<Option<Asn>> {
     rib.loc_rib(V4)
         .filter(|(p0, _)| *p0 == p(prefix))
-        .map(|(_, r)| r.attrs.otc)
+        .map(|(_, r)| r.attrs.otc())
         .collect()
 }
 
@@ -431,10 +431,10 @@ impl crate::Policies for TamperWithOtc {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         _: RovState,
     ) -> crate::Imported {
-        let mut a = a.clone();
+        let mut a = a.unpack();
         a.otc = a.otc.map_or(Some(Asn(65_098)), |_| None);
         crate::Verdict::Modified(a).into()
     }
@@ -444,10 +444,10 @@ impl crate::Policies for TamperWithOtc {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         _: RovState,
     ) -> crate::Verdict {
-        let mut a = a.clone();
+        let mut a = a.unpack();
         a.otc = a.otc.map_or(Some(Asn(65_097)), |_| None);
         crate::Verdict::Modified(a)
     }

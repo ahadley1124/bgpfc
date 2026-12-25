@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use bgpfc_rib::attrs::announced;
 use bgpfc_rib::export::rewrite;
-use bgpfc_rib::{Imported, Output, PathAttrs, PeerInfo, Policies, Rib, RovState, Verdict};
+use bgpfc_rib::{AttrSet, Imported, Output, PathAttrs, PeerInfo, Policies, Rib, RovState, Verdict};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
 use bgpfc_wire::community::Community;
@@ -94,7 +94,7 @@ impl Policies for Picky {
         peer: &PeerInfo,
         _: AddressFamily,
         p: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         _: RovState,
     ) -> Imported {
         if !self.0 {
@@ -104,7 +104,7 @@ impl Policies for Picky {
         match (octet + last) % 3 {
             0 => Verdict::Reject.into(),
             1 => {
-                let mut a = attrs.clone();
+                let mut a = attrs.unpack();
                 a.local_pref = Some(100 + u32::from(last) * 50);
                 Verdict::Modified(a).into()
             }
@@ -117,14 +117,14 @@ impl Policies for Picky {
         peer: &PeerInfo,
         _: AddressFamily,
         p: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         _: RovState,
     ) -> Verdict {
         let (octet, last) = octets(p, peer);
         match (octet + last + u8::from(self.0)) % 4 {
             0 => Verdict::Reject,
             1 => {
-                let mut a = attrs.clone();
+                let mut a = attrs.unpack();
                 a.communities = [Community::new(65_000, u16::from(octet))].into();
                 Verdict::Modified(a)
             }

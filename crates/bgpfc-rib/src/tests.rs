@@ -18,6 +18,7 @@ use bgpfc_wire::role::Role;
 use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, RouterId};
 use bgpfc_wire::update::{DecodeContext, DecodedUpdate, PeerKind, UpdateMessage};
 
+use crate::attr_set::AttrSet;
 use crate::attrs::{PathAttrs, announced};
 use crate::decision::{Candidate, Neighbor, ORDER, Step, best};
 use crate::export::{Source, export};
@@ -161,12 +162,13 @@ fn now() -> Instant {
 
 /// Phase 2 over routes given as (peer, attributes), with no enforcement.
 fn best_of(routes: &[(&PeerInfo, PathAttrs)]) -> Option<usize> {
+    let packed: Vec<AttrSet> = routes.iter().map(|r| r.1.pack()).collect();
     best(
         routes.len(),
         |i| Candidate {
             cost: 0,
             from: Neighbor::of(routes[i].0),
-            attrs: &routes[i].1,
+            attrs: &packed[i],
             rov: RovState::Disabled,
             aspa: AspaState::Disabled,
             path_id: 0,
@@ -181,12 +183,13 @@ fn best_under(
     routes: &[(&PeerInfo, PathAttrs, RovState)],
     enforcement: Enforcement,
 ) -> Option<usize> {
+    let packed: Vec<AttrSet> = routes.iter().map(|r| r.1.pack()).collect();
     best(
         routes.len(),
         |i| Candidate {
             cost: 0,
             from: Neighbor::of(routes[i].0),
-            attrs: &routes[i].1,
+            attrs: &packed[i],
             rov: routes[i].2,
             aspa: AspaState::Disabled,
             path_id: 0,
@@ -596,12 +599,13 @@ fn each_step_decides_what_the_earlier_ones_leave_tied() {
         // 7911 §3); any other step prefers a route of another peer.
         assert_eq!(winner.0.addr == loser.0.addr, step == Step::PathId);
         let first_of = |routes: [&Built; 2]| {
+            let packed = routes.map(|r| r.1.pack());
             best(
                 routes.len(),
                 |i| Candidate {
                     cost: routes[i].3.1,
                     from: Neighbor::of(&routes[i].0),
-                    attrs: &routes[i].1,
+                    attrs: &packed[i],
                     rov: routes[i].2.0,
                     aspa: routes[i].2.1,
                     path_id: routes[i].3.0,
@@ -717,7 +721,7 @@ fn export_to_external_peer_prepends_and_rewrites() {
     a.med = Some(5);
     a.local_pref = Some(300);
     let src = Source::of(&from);
-    let e = export(LOCAL_AS, V4, src, &a, &to).unwrap();
+    let e = export(LOCAL_AS, V4, src, &a.pack(), &to).unwrap();
     assert_eq!(
         e.as_path.asns().collect::<Vec<_>>(),
         vec![LOCAL_AS, Asn(65_001), Asn(3)]
@@ -726,11 +730,11 @@ fn export_to_external_peer_prepends_and_rewrites() {
     assert_eq!(e.med, None);
     assert_eq!(e.local_pref, None);
     // Not back to the source peer.
-    assert!(export(LOCAL_AS, V4, src, &a, &from).is_none());
+    assert!(export(LOCAL_AS, V4, src, &a.pack(), &from).is_none());
     // Not for a family the peer did not negotiate.
     let mut v4_only = to.clone();
     v4_only.families = vec![V4];
-    assert!(export(LOCAL_AS, V6, src, &a, &v4_only).is_none());
+    assert!(export(LOCAL_AS, V6, src, &a.pack(), &v4_only).is_none());
 }
 
 #[test]
@@ -740,7 +744,7 @@ fn export_to_internal_peer_keeps_attributes_and_sets_local_pref() {
     let mut a = attrs(&[65_001], "10.0.0.1");
     a.med = Some(5);
     let src = Source::of(&from);
-    let e = export(LOCAL_AS, V4, src, &a, &to).unwrap();
+    let e = export(LOCAL_AS, V4, src, &a.pack(), &to).unwrap();
     assert_eq!(e.as_path, a.as_path);
     assert_eq!(e.next_hop, a.next_hop);
     assert_eq!(e.med, Some(5));
@@ -748,7 +752,7 @@ fn export_to_internal_peer_keeps_attributes_and_sets_local_pref() {
     // Internal to internal: never.
     let ifrom = peer("10.0.0.3", 65_000, 3);
     let isrc = Source::of(&ifrom);
-    assert!(export(LOCAL_AS, V4, isrc, &a, &to).is_none());
+    assert!(export(LOCAL_AS, V4, isrc, &a.pack(), &to).is_none());
 }
 
 #[test]
@@ -763,9 +767,9 @@ fn non_transitive_extended_communities_stay_in_the_as() {
     let local_only = ExtendedCommunity::two_octet_as(2, false, 1, 2);
     a.ext_communities = vec![transitive, local_only].into();
     a.normalise();
-    let e = export(LOCAL_AS, V4, src, &a, &ext).unwrap();
+    let e = export(LOCAL_AS, V4, src, &a.pack(), &ext).unwrap();
     assert_eq!(*e.ext_communities, [transitive]);
-    let i = export(LOCAL_AS, V4, src, &a, &int).unwrap();
+    let i = export(LOCAL_AS, V4, src, &a.pack(), &int).unwrap();
     assert_eq!(i.ext_communities.len(), 2);
 }
 
@@ -778,11 +782,11 @@ fn well_known_communities_limit_export() {
     let mut a = attrs(&[65_001], "10.0.0.1");
     a.communities = vec![Community::NO_EXPORT].into();
     a.normalise();
-    assert!(export(LOCAL_AS, V4, src, &a, &ext).is_none());
-    assert!(export(LOCAL_AS, V4, src, &a, &int).is_some());
+    assert!(export(LOCAL_AS, V4, src, &a.pack(), &ext).is_none());
+    assert!(export(LOCAL_AS, V4, src, &a.pack(), &int).is_some());
     a.communities = vec![Community::NO_ADVERTISE].into();
-    assert!(export(LOCAL_AS, V4, src, &a, &ext).is_none());
-    assert!(export(LOCAL_AS, V4, src, &a, &int).is_none());
+    assert!(export(LOCAL_AS, V4, src, &a.pack(), &ext).is_none());
+    assert!(export(LOCAL_AS, V4, src, &a.pack(), &int).is_none());
 }
 
 #[test]
@@ -791,7 +795,7 @@ fn ipv6_next_hop_self_and_v4_over_v6_session() {
     let to = peer("2001:db8::2", 65_002, 2);
     let src = Source::of(&from);
     let a = attrs(&[65_001], "2001:db8::1");
-    let e = export(LOCAL_AS, V6, src, &a, &to).unwrap();
+    let e = export(LOCAL_AS, V6, src, &a.pack(), &to).unwrap();
     assert_eq!(
         e.next_hop,
         NextHop::Ipv6 {
@@ -801,7 +805,7 @@ fn ipv6_next_hop_self_and_v4_over_v6_session() {
     );
     // IPv4 route over the IPv6 session: next hop left alone.
     let a4 = attrs(&[65_001], "192.0.2.1");
-    let e = export(LOCAL_AS, V4, src, &a4, &to).unwrap();
+    let e = export(LOCAL_AS, V4, src, &a4.pack(), &to).unwrap();
     assert_eq!(e.next_hop, a4.next_hop);
 }
 
@@ -823,16 +827,23 @@ fn link_local_next_hops_are_never_passed_on() {
         peer("2001:db8::5", LOCAL_AS.0, 5),
         peer("10.0.0.6", LOCAL_AS.0, 6),
     ] {
-        let e = export(LOCAL_AS, V6, src, &a, &to).unwrap();
+        let e = export(LOCAL_AS, V6, src, &a.pack(), &to).unwrap();
         assert_eq!(e.next_hop, global, "{}", to.addr);
     }
     // An IPv6 route to an external peer over IPv4 keeps its next hop
     // (RFC 4271 §5.1.3 has no address of ours to put there), without the
     // link-local address.
-    let e = export(LOCAL_AS, V6, src, &a, &peer("10.0.0.4", 65_004, 4)).unwrap();
+    let e = export(LOCAL_AS, V6, src, &a.pack(), &peer("10.0.0.4", 65_004, 4)).unwrap();
     assert_eq!(e.next_hop, global);
     // Over IPv6 it is our own global address.
-    let e = export(LOCAL_AS, V6, src, &a, &peer("2001:db8::3", 65_003, 3)).unwrap();
+    let e = export(
+        LOCAL_AS,
+        V6,
+        src,
+        &a.pack(),
+        &peer("2001:db8::3", 65_003, 3),
+    )
+    .unwrap();
     assert_eq!(
         e.next_hop,
         NextHop::Ipv6 {
@@ -884,18 +895,18 @@ fn rfc8950_export_rules() {
     let mut a = attrs(&[65_001], "2001:db8::1");
     a.next_hop = v6_next_hop("2001:db8::1", "fe80::1");
     // External, over IPv6 with RFC 8950: our IPv6 address (§5).
-    let e = export(LOCAL_AS, V4, src, &a, &ext6_enh).unwrap();
+    let e = export(LOCAL_AS, V4, src, &a.pack(), &ext6_enh).unwrap();
     assert_eq!(e.next_hop, self6);
     // External over IPv4: our IPv4 address (RFC 4271 §5.1.3).
-    let e = export(LOCAL_AS, V4, src, &a, &ext4).unwrap();
+    let e = export(LOCAL_AS, V4, src, &a.pack(), &ext4).unwrap();
     assert_eq!(e.next_hop, NextHop::Ipv4(Ipv4Addr::new(10, 0, 0, 254)));
     // External over IPv6 without RFC 8950: we have no next hop it may
     // take, so the route is not advertised (§4).
-    assert_eq!(export(LOCAL_AS, V4, src, &a, &ext6), None);
+    assert_eq!(export(LOCAL_AS, V4, src, &a.pack(), &ext6), None);
     // Internal: the next hop is passed on with its encoding, and only to
     // a peer that takes it (§5); its link-local address stays behind (RFC
     // 2545 §3).
-    let e = export(LOCAL_AS, V4, src, &a, &int_enh).unwrap();
+    let e = export(LOCAL_AS, V4, src, &a.pack(), &int_enh).unwrap();
     assert_eq!(
         e.next_hop,
         NextHop::Ipv6 {
@@ -903,15 +914,15 @@ fn rfc8950_export_rules() {
             link_local: None
         }
     );
-    assert_eq!(export(LOCAL_AS, V4, src, &a, &int), None);
+    assert_eq!(export(LOCAL_AS, V4, src, &a.pack(), &int), None);
     // An IPv4 next hop: with RFC 8950 on an IPv6 session our own address
     // is the IPv6 one (§5); without it the received one stays.
     let a4 = attrs(&[65_001], "192.0.2.1");
-    let e = export(LOCAL_AS, V4, src, &a4, &ext6_enh).unwrap();
+    let e = export(LOCAL_AS, V4, src, &a4.pack(), &ext6_enh).unwrap();
     assert_eq!(e.next_hop, self6);
-    let e = export(LOCAL_AS, V4, src, &a4, &ext6).unwrap();
+    let e = export(LOCAL_AS, V4, src, &a4.pack(), &ext6).unwrap();
     assert_eq!(e.next_hop, a4.next_hop);
-    let e = export(LOCAL_AS, V4, src, &a4, &int).unwrap();
+    let e = export(LOCAL_AS, V4, src, &a4.pack(), &int).unwrap();
     assert_eq!(e.next_hop, a4.next_hop);
     // IPv6 routes are not affected.
     assert!(ext6.takes_next_hop(V6, &self6));
@@ -1015,7 +1026,7 @@ fn an_update_with_both_ipv4_fields_keeps_each_next_hop() {
     let parts: Vec<_> = announced(&d).collect();
     assert_eq!(parts.len(), 2);
     outputs(|o| rib.update(a.addr, &d, now(), o));
-    let nh = |prefix| rib.candidates(V4, p(prefix))[0].attrs.next_hop;
+    let nh = |prefix| rib.candidates(V4, p(prefix))[0].attrs.next_hop();
     assert_eq!(
         nh("198.51.100.0/24"),
         NextHop::Ipv4(Ipv4Addr::new(192, 0, 2, 1))
@@ -1773,7 +1784,7 @@ fn characteristics_go_no_further_than_their_next_hop() {
     let us = Asn(65_000);
     // An internal peer gets the next hop as it is, an external one ours.
     let internal = peer("10.0.0.3", 65_000, 3);
-    let kept = crate::export::rewrite(us, V4, &a, &internal);
+    let kept = crate::export::rewrite(us, V4, &a.pack(), &internal);
     assert_eq!(codes(&kept), [39, 99]);
     // The attribute is known, so its Partial bit is left as it was.
     let sent = kept.to_update(V4, vec![p("192.0.2.0/24")]);
@@ -1783,10 +1794,16 @@ fn characteristics_go_no_further_than_their_next_hop() {
     };
     assert_eq!((flags(39), flags(99)), (Some(0xc0), Some(0xe0)));
     let external = peer("10.0.0.2", 65_002, 2);
-    assert_eq!(codes(&crate::export::rewrite(us, V4, &a, &external)), [99]);
+    assert_eq!(
+        codes(&crate::export::rewrite(us, V4, &a.pack(), &external)),
+        [99]
+    );
     // Policy that set another next hop towards an internal peer.
     a.next_hop = NextHop::Ipv4(Ipv4Addr::new(10, 0, 0, 254));
-    assert_eq!(codes(&crate::export::rewrite(us, V4, &a, &internal)), [99]);
+    assert_eq!(
+        codes(&crate::export::rewrite(us, V4, &a.pack(), &internal)),
+        [99]
+    );
     // Received with a next hop that someone on the way changed.
     a.drop_foreign_characteristics(Some((RouterId::new(7).unwrap(), Asn(65_001))));
     assert_eq!(codes(&a), [99]);
@@ -1864,7 +1881,7 @@ fn reexport_sends_only_the_difference() {
             _: &PeerInfo,
             _: AddressFamily,
             _: Prefix,
-            _: &PathAttrs,
+            _: &AttrSet,
             _: RovState,
         ) -> Imported {
             Verdict::Accept.into()
@@ -1874,7 +1891,7 @@ fn reexport_sends_only_the_difference() {
             _: &PeerInfo,
             _: AddressFamily,
             p: Prefix,
-            _: &PathAttrs,
+            _: &AttrSet,
             _: RovState,
         ) -> Verdict {
             if p == self::p("192.0.2.0/24") {
@@ -1940,13 +1957,13 @@ enum Med {
 }
 
 impl Med {
-    fn apply(self, a: &PathAttrs) -> crate::Verdict {
+    fn apply(self, a: &AttrSet) -> crate::Verdict {
         let med = match self {
             Med::Keep => return crate::Verdict::Accept,
             Med::Remove => None,
             Med::Set(v) => Some(v),
         };
-        let mut m = a.clone();
+        let mut m = a.unpack();
         m.med = med;
         m.marks.med = med.is_some();
         crate::Verdict::Modified(m)
@@ -1965,7 +1982,7 @@ impl crate::Policies for SetMed {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         _: RovState,
     ) -> crate::Imported {
         self.import.apply(a).into()
@@ -1976,7 +1993,7 @@ impl crate::Policies for SetMed {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         _: RovState,
     ) -> crate::Verdict {
         self.export.apply(a)
@@ -2152,7 +2169,7 @@ impl crate::Policies for RejectOne {
         _: &PeerInfo,
         _: AddressFamily,
         p: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> crate::Imported {
         if p == self.0 {
@@ -2166,7 +2183,7 @@ impl crate::Policies for RejectOne {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> crate::Verdict {
         crate::Verdict::Accept
@@ -2499,7 +2516,7 @@ fn mrai_flapping_route_goes_out_once_per_interval_and_the_latest_wins() {
     let out = outputs(|o| rib.flush(secs(t0, 400), o));
     let last = rib.adj_rib_out(e2.addr, V4).next().map(|(_, a)| a.clone());
     assert_eq!(
-        last.unwrap().as_path.asns().collect::<Vec<_>>(),
+        last.unwrap().as_path().asns().collect::<Vec<_>>(),
         vec![Asn(65_001), Asn(299)]
     );
     assert!(sends(&out, e2.addr).len() <= 1);
@@ -2678,7 +2695,7 @@ fn mrai_route_refresh_and_policy_changes_go_through_the_pacing() {
             _: &PeerInfo,
             _: AddressFamily,
             _: Prefix,
-            _: &PathAttrs,
+            _: &AttrSet,
             _: RovState,
         ) -> Imported {
             Verdict::Accept.into()
@@ -2688,10 +2705,10 @@ fn mrai_route_refresh_and_policy_changes_go_through_the_pacing() {
             _: &PeerInfo,
             _: AddressFamily,
             _: Prefix,
-            a: &PathAttrs,
+            a: &AttrSet,
             _: RovState,
         ) -> Verdict {
-            let mut m = a.clone();
+            let mut m = a.unpack();
             m.communities = vec![Community::new(65_000, 42)].into();
             Verdict::Modified(m)
         }
@@ -3126,7 +3143,7 @@ fn interner_releases_a_set_with_its_last_holder() {
     // Equal attributes in an allocation the interner does not hold leave
     // its entry alone.
     let held = i.intern(attrs(&[2], "10.0.0.1"));
-    let stranger = Arc::new(attrs(&[2], "10.0.0.1"));
+    let stranger = Arc::new(attrs(&[2], "10.0.0.1").pack());
     i.release(Arc::clone(&stranger));
     assert_eq!(i.len(), 1);
     drop(stranger);
@@ -3232,6 +3249,31 @@ fn a_prefix_listed_twice_in_an_update_changes_once() {
 }
 
 #[test]
+fn a_set_holds_every_value_there_is() {
+    // A MED or LOCAL_PREF is any number of 32 bits (RFC 4271 §4.3), and none
+    // is not 0.
+    let mut a = attrs(&[65_001], "10.0.0.1");
+    for value in [None, Some(0), Some(1), Some(u32::MAX - 1), Some(u32::MAX)] {
+        (a.med, a.local_pref) = (value, value);
+        let set = a.pack();
+        assert_eq!((set.med(), set.local_pref()), (value, value));
+        assert_eq!(set.unpack(), a);
+    }
+    for link_local in [None, Some("fe80::1".parse().unwrap())] {
+        a.next_hop = NextHop::Ipv6 {
+            global: "2001:db8::1".parse().unwrap(),
+            link_local,
+        };
+        let set = a.pack();
+        assert_eq!(set.next_hop(), a.next_hop);
+        assert_eq!(set.next_hop_addr(), ip("2001:db8::1"));
+        assert_eq!(set.unpack(), a);
+    }
+    a.as_path = AsPath::empty();
+    assert_eq!(a.pack().unpack(), a);
+}
+
+#[test]
 fn attribute_hash_follows_every_field() {
     use bgpfc_wire::community::{ExtendedCommunity, LargeCommunity};
     use std::hash::BuildHasher;
@@ -3257,7 +3299,7 @@ fn attribute_hash_follows_every_field() {
         value: vec![1, 2],
     }]
     .into();
-    assert_eq!(hasher.hash_one(&base), hasher.hash_one(base.clone()));
+    assert_eq!(hasher.hash_one(base.pack()), hasher.hash_one(base.pack()));
     let changes: Vec<fn(&mut PathAttrs)> = vec![
         |a| a.origin = Origin::Egp,
         |a| a.as_path = AsPath::sequence(&[Asn(65_001), Asn(8)]),
@@ -3288,8 +3330,8 @@ fn attribute_hash_follows_every_field() {
         change(&mut other);
         assert_ne!(other, base, "change {i}");
         assert_ne!(
-            hasher.hash_one(&other),
-            hasher.hash_one(&base),
+            hasher.hash_one(other.pack()),
+            hasher.hash_one(base.pack()),
             "change {i}"
         );
     }

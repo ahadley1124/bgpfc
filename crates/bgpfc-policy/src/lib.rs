@@ -26,7 +26,8 @@ use bgpfc_config::ast::{Action, CommunityOp, Config, Neighbor, SetAction, SetAig
 use bgpfc_config::community::CommunityKind;
 use bgpfc_config::error::Pos;
 use bgpfc_rib::{
-    Egress, Forward, Imported, LocalSource, PathAttrs, PeerInfo, Policies, RovState, Verdict,
+    AttrSet, Egress, Forward, Imported, LocalSource, PathAttrs, PeerInfo, Policies, RovState,
+    Verdict,
 };
 use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::attribute::Origin;
@@ -121,7 +122,7 @@ pub struct Route<'a> {
     /// Its family.
     pub family: AddressFamily,
     /// Its attributes.
-    pub attrs: &'a PathAttrs,
+    pub attrs: &'a AttrSet,
     /// The peer the route came from (import) or goes to (export); what
     /// `match neighbor` compares.
     pub neighbor: IpAddr,
@@ -189,7 +190,8 @@ impl PolicySet {
         let Some(policy) = index.and_then(|i| self.policies.get(i)) else {
             return Verdict::Reject.into();
         };
-        let mut modified: Option<PathAttrs> = None;
+        // As the terms so far leave it, for the clauses of the next.
+        let mut modified: Option<AttrSet> = None;
         let mut rov_set: Option<RovState> = None;
         for term in &policy.terms {
             let attrs = modified.as_ref().unwrap_or(route.attrs);
@@ -203,8 +205,9 @@ impl PolicySet {
             {
                 continue;
             }
+            let mut changed = None;
             if !term.sets.is_empty() {
-                let mut a = modified.take().unwrap_or_else(|| route.attrs.clone());
+                let mut a = attrs.unpack();
                 for s in &term.sets {
                     match s {
                         Set::Action(action) => apply(action, &mut a, route),
@@ -214,44 +217,52 @@ impl PolicySet {
                     }
                 }
                 a.normalise();
-                modified = Some(a);
+                changed = Some(a);
             }
             if term.rov.is_some() {
                 rov_set = term.rov;
             }
             match term.action {
                 Action::Accept => {
+                    let verdict = match (changed, modified) {
+                        (Some(a), _) => Verdict::Modified(a),
+                        (None, Some(a)) => Verdict::Modified(a.unpack()),
+                        (None, None) => Verdict::Accept,
+                    };
                     return Imported {
-                        verdict: modified.map_or(Verdict::Accept, Verdict::Modified),
+                        verdict,
                         rov: rov_set,
                     };
                 }
                 // A rejected route is used with no state.
                 Action::Reject => return Verdict::Reject.into(),
-                Action::Next => {}
+                Action::Next => modified = changed.map(AttrSet::from).or(modified),
             }
         }
         Verdict::Reject.into()
     }
 
-    fn holds(&self, clause: &Clause, route: &Route<'_>, attrs: &PathAttrs, rov: RovState) -> bool {
+    fn holds(&self, clause: &Clause, route: &Route<'_>, attrs: &AttrSet, rov: RovState) -> bool {
         match clause {
             Clause::Prefix(r) => r.matches(route.prefix),
             Clause::PrefixList(i) => self.prefix_lists[*i].matches(route.prefix),
-            Clause::AsPath(re) => re.matches(attrs.as_path.asns(), attrs.as_path.asns().count()),
+            Clause::AsPath(re) => {
+                let path = attrs.as_path();
+                re.matches(path.asns(), path.asns().count())
+            }
             Clause::Community(c) => attrs.has_community(*c),
-            Clause::ExtCommunity(c) => attrs.ext_communities.binary_search(c).is_ok(),
-            Clause::LargeCommunity(c) => attrs.large_communities.binary_search(c).is_ok(),
+            Clause::ExtCommunity(c) => attrs.ext_communities().any(|a| a == *c),
+            Clause::LargeCommunity(c) => attrs.large_communities().any(|a| a == *c),
             Clause::CommunitySet(kind, i) => self.community_sets[*i].any_of(*kind, attrs),
-            Clause::Origin(o) => attrs.origin == *o,
+            Clause::Origin(o) => attrs.origin() == *o,
             Clause::Neighbor(a) => route.neighbor == *a,
-            Clause::Attribute(code) => attrs.unknown.iter().any(|u| u.code == *code),
+            Clause::Attribute(code) => attrs.unknown().iter().any(|u| u.code == *code),
             // RFC 6811 §3; `not-found` holds for `disabled` too (RFC 6811
             // §2: a route not validated SHOULD read as NotFound).
             // RFC 8893 §3: on export, of the route as the terms before have
             // made it.
             Clause::Rpki(wanted) => (route.egress)
-                .map_or(rov, |e| e.state(&attrs.as_path))
+                .map_or(rov, |e| e.state(attrs.as_path()))
                 .satisfies(*wanted),
         }
     }
@@ -275,7 +286,7 @@ fn apply(set: &SetAction, a: &mut PathAttrs, route: &Route<'_>) {
                 SetAigp::None => None,
                 SetAigp::Value(v) => Some(*v),
                 // The MED a kernel route comes with (`redistribute`).
-                SetAigp::KernelMetric => route.attrs.med.map(u64::from),
+                SetAigp::KernelMetric => route.attrs.med().map(u64::from),
             };
             a.aigp = metric.map(|m| Box::new(Aigp::new(m)));
         }
@@ -446,7 +457,7 @@ impl Engine {
         peer: &PeerInfo,
         family: AddressFamily,
         prefix: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         (rov, egress): (RovState, Option<&Egress<'_>>),
     ) -> Verdict {
         let route = Route {
@@ -493,7 +504,7 @@ impl Policies for Engine {
         peer: &PeerInfo,
         family: AddressFamily,
         prefix: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         rov: RovState,
     ) -> Imported {
         let route = Route {
@@ -522,7 +533,7 @@ impl Policies for Engine {
         peer: &PeerInfo,
         family: AddressFamily,
         prefix: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         rov: RovState,
     ) -> Verdict {
         self.exported(peer, family, prefix, attrs, (rov, None))
@@ -533,7 +544,7 @@ impl Policies for Engine {
         peer: &PeerInfo,
         family: AddressFamily,
         prefix: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         egress: &Egress<'_>,
     ) -> Verdict {
         self.exported(peer, family, prefix, attrs, (egress.used, Some(egress)))

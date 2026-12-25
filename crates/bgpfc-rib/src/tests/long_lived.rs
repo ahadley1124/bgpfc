@@ -253,7 +253,7 @@ impl Policies for Strip {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         _: RovState,
     ) -> Imported {
         Strip::stripped(attrs).into()
@@ -264,7 +264,7 @@ impl Policies for Strip {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Strip::stripped(attrs)
@@ -272,8 +272,8 @@ impl Policies for Strip {
 }
 
 impl Strip {
-    fn stripped(attrs: &PathAttrs) -> Verdict {
-        let mut a = attrs.clone();
+    fn stripped(attrs: &AttrSet) -> Verdict {
+        let mut a = attrs.unpack();
         a.communities = Box::default();
         Verdict::Modified(a)
     }

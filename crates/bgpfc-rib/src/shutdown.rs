@@ -22,6 +22,7 @@ use bgpfc_wire::community::Community;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 
+use crate::attr_set::AttrSet;
 use crate::{Egress, Imported, PathAttrs, PeerInfo, PeerKind, Policies, Rib, Sink, Verdict};
 
 /// The operator's policies, and the peers being drained on top of them.
@@ -59,10 +60,10 @@ impl Local {
 
 /// `verdict` on a route with the attributes `attrs`, `mark`ed if it accepts
 /// the route.
-fn marked(verdict: Verdict, attrs: &PathAttrs, mark: impl FnOnce(&mut PathAttrs)) -> Verdict {
+fn marked(verdict: Verdict, attrs: &AttrSet, mark: impl FnOnce(&mut PathAttrs)) -> Verdict {
     let mut attrs = match verdict {
         Verdict::Reject => return Verdict::Reject,
-        Verdict::Accept => attrs.clone(),
+        Verdict::Accept => attrs.unpack(),
         Verdict::Modified(a) => a,
     };
     attrs.normalise();
@@ -77,7 +78,7 @@ impl Policies for Local {
         peer: &PeerInfo,
         family: AddressFamily,
         prefix: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         rov: RovState,
     ) -> Imported {
         let mut imported = self.policies.import(peer, family, prefix, attrs, rov);
@@ -93,7 +94,7 @@ impl Policies for Local {
         peer: &PeerInfo,
         family: AddressFamily,
         prefix: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         rov: RovState,
     ) -> Verdict {
         let verdict = self.policies.export(peer, family, prefix, attrs, rov);
@@ -109,7 +110,7 @@ impl Policies for Local {
         peer: &PeerInfo,
         family: AddressFamily,
         prefix: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         egress: &Egress<'_>,
     ) -> Verdict {
         let verdict = (self.policies).export_validated(peer, family, prefix, attrs, egress);

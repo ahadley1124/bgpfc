@@ -20,7 +20,7 @@ impl Policies for Strict {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Imported {
         Verdict::Accept.into()
@@ -31,7 +31,7 @@ impl Policies for Strict {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         panic!("asked without what validates the route")
@@ -42,12 +42,12 @@ impl Policies for Strict {
         to: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         egress: &Egress<'_>,
     ) -> Verdict {
-        let mut a = attrs.clone();
+        let mut a = attrs.unpack();
         a.as_path = a.as_path.without_private(false, None, to.remote_as);
-        if egress.state(&a.as_path) == RovState::Invalid {
+        if egress.state(a.as_path.by_ref()) == RovState::Invalid {
             Verdict::Reject
         } else {
             Verdict::Modified(a)

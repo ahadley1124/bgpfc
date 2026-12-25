@@ -35,6 +35,7 @@ use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId};
 use bgpfc_wire::update::{AddPathFamilies, EncodeContext, PathIds, PeerKind, UpdateMessage};
 
+use crate::attr_set::AttrSet;
 use crate::attrs::{Forward, Marks, PathAttrs, add_paths};
 use crate::decision::DEFAULT_LOCAL_PREF;
 use crate::otc;
@@ -92,7 +93,7 @@ pub fn export(
     local_as: Asn,
     family: AddressFamily,
     source: Source,
-    attrs: &PathAttrs,
+    attrs: &AttrSet,
     to: &PeerInfo,
 ) -> Option<PathAttrs> {
     if !eligible(family, source, to) || !permitted(family, attrs, to) {
@@ -130,7 +131,7 @@ pub fn end_of_rib(family: AddressFamily, to: &PeerInfo) -> Result<Vec<u8>, Encod
 /// provider, a peer or a route server; no policy can change that, as this
 /// is asked of what policy leaves.
 #[must_use]
-pub fn permitted(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> bool {
+pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool {
     if attrs.has_community(Community::NO_ADVERTISE) || otc::blocks_egress(attrs, to) {
         return false;
     }
@@ -141,11 +142,12 @@ pub fn permitted(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> boo
         return false;
     }
     // One whose traffic we drop has no next hop but us.
-    if attrs.marks.forward != Forward::NextHop && own_next_hop(family, to).is_none() {
+    if attrs.marks().forward != Forward::NextHop && own_next_hop(family, to).is_none() {
         return false;
     }
     // A link-local next hop is of use on its own link alone.
-    if keeps_next_hop(family, attrs, to) && scope::is_scoped(attrs.next_hop_addr()) {
+    if keeps_next_hop(family, attrs.marks().forward, to) && scope::is_scoped(attrs.next_hop_addr())
+    {
         return false;
     }
     // Our own address, when the rewrite puts it there, is one the peer
@@ -153,8 +155,8 @@ pub fn permitted(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> boo
     // advertised to a peer using an address of that peer as `NEXT_HOP`": the
     // RFC says so of the routes a speaker originates, and it is no use to
     // the peer in any other.
-    !keeps_next_hop(family, attrs, to)
-        || (to.takes_next_hop(family, &attrs.next_hop)
+    !keeps_next_hop(family, attrs.marks().forward, to)
+        || (to.takes_next_hop(family, &attrs.next_hop())
             && attrs.next_hop_addr().to_canonical() != to.addr.to_canonical())
 }
 
@@ -163,8 +165,8 @@ pub fn permitted(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> boo
 /// NLRI's family, or an IPv6 one for IPv4 NLRI under RFC 8950. So does an
 /// internal one for a route whose traffic we drop: what a peer sends for it
 /// is to come here.
-pub(crate) fn keeps_next_hop(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> bool {
-    !((to.kind == PeerKind::External || attrs.marks.forward != Forward::NextHop)
+pub(crate) fn keeps_next_hop(family: AddressFamily, forward: Forward, to: &PeerInfo) -> bool {
+    !((to.kind == PeerKind::External || forward != Forward::NextHop)
         && own_next_hop(family, to).is_some())
 }
 
@@ -193,13 +195,8 @@ fn own_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextHop> {
 /// What `attrs` become on the session to `to` (RFC 4271 §5.1): the
 /// attributes an UPDATE to that peer carries. `local_as` is our AS.
 #[must_use]
-pub fn rewrite(
-    local_as: Asn,
-    family: AddressFamily,
-    attrs: &PathAttrs,
-    to: &PeerInfo,
-) -> PathAttrs {
-    let mut out = attrs.clone();
+pub fn rewrite(local_as: Asn, family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> PathAttrs {
+    let mut out = attrs.unpack();
     // The marks have done their work once `sent_med` and `sent_next_hop` have
     // read them: they are no part of what is sent.
     out.marks = Marks::default();
@@ -213,9 +210,9 @@ pub fn rewrite(
             // immediately followed by the "Local AS" value"; with "Replace
             // Old AS" it "MUST append only the configured "Local AS"".
             out.as_path = match to.options.local_as {
-                None => attrs.as_path.prepend(local_as),
-                Some(l) if l.replace => attrs.as_path.prepend(l.asn),
-                Some(l) => attrs.as_path.prepend(local_as).prepend(l.asn),
+                None => out.as_path.prepend(local_as),
+                Some(l) if l.replace => out.as_path.prepend(l.asn),
+                Some(l) => out.as_path.prepend(local_as).prepend(l.asn),
             };
             // RFC 4271 §5.1.4: a MED received from a neighboring AS is not
             // propagated to other neighboring ASes. One export policy set
@@ -239,12 +236,12 @@ pub fn rewrite(
             // RFC 4271 §5.1.2 b), §5.1.3, §5.1.4: AS_PATH, NEXT_HOP and MED
             // are passed on unchanged. §5.1.5: LOCAL_PREF is included,
             // computed as the degree of preference.
-            out.local_pref = Some(attrs.local_pref.unwrap_or(DEFAULT_LOCAL_PREF));
+            out.local_pref = Some(attrs.local_pref().unwrap_or(DEFAULT_LOCAL_PREF));
         }
     }
     // RFC 9234 §5: the egress procedure adds the attribute, with our AS, to
     // a route sent to a customer, a peer or an RS-Client that has none.
-    out.otc = otc::egress(local_as, attrs.otc, to);
+    out.otc = otc::egress(local_as, attrs.otc(), to);
     // RFC 7311 §3.3: "The AIGP attribute MUST NOT be sent on any BGP session
     // for which AIGP_SESSION is disabled."
     if !to.options.aigp {
@@ -258,8 +255,8 @@ pub fn rewrite(
 
 /// The MED an external peer is sent: the one export policy set, never a
 /// received one (RFC 4271 §5.1.4).
-fn sent_med(attrs: &PathAttrs) -> Option<u32> {
-    attrs.med.filter(|_| attrs.marks.med)
+fn sent_med(attrs: &AttrSet) -> Option<u32> {
+    attrs.med().filter(|_| attrs.marks().med)
 }
 
 /// `next_hop` with the link-local address that goes with it to `to`. RFC 2545
@@ -304,9 +301,10 @@ fn with_link_local(next_hop: NextHop, to: &PeerInfo) -> NextHop {
 /// NOTE(interop): for a family the session address does not belong to (IPv4
 /// routes over an IPv6 session), it is left as received, as BIRD does
 /// without RFC 8950.
-fn sent_next_hop(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> NextHop {
-    let own = own_next_hop(family, to).filter(|_| !keeps_next_hop(family, attrs, to));
-    with_link_local(own.unwrap_or(attrs.next_hop), to)
+fn sent_next_hop(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> NextHop {
+    let own =
+        own_next_hop(family, to).filter(|_| !keeps_next_hop(family, attrs.marks().forward, to));
+    with_link_local(own.unwrap_or(attrs.next_hop()), to)
 }
 
 /// Whether [`rewrite`] makes `a` and `b` the same for `to`, worked out
@@ -318,35 +316,34 @@ fn sent_next_hop(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> Nex
 pub fn same_rewrite(
     local_as: Asn,
     family: AddressFamily,
-    a: &PathAttrs,
-    b: &PathAttrs,
+    a: &AttrSet,
+    b: &AttrSet,
     to: &PeerInfo,
 ) -> bool {
-    let kept = a.origin == b.origin
-        && a.as_path == b.as_path
-        && a.atomic_aggregate == b.atomic_aggregate
-        && a.aggregator == b.aggregator
-        && a.communities == b.communities
-        && a.large_communities == b.large_communities
-        && a.unknown == b.unknown
-        && (!to.options.aigp || a.aigp == b.aigp)
-        && otc::egress(local_as, a.otc, to) == otc::egress(local_as, b.otc, to)
+    let kept = a.origin() == b.origin()
+        && a.as_path() == b.as_path()
+        && a.atomic_aggregate() == b.atomic_aggregate()
+        && a.aggregator() == b.aggregator()
+        && a.communities().eq(b.communities())
+        && a.large_communities().eq(b.large_communities())
+        && a.unknown() == b.unknown()
+        && (!to.options.aigp || a.aigp() == b.aigp())
+        && otc::egress(local_as, a.otc(), to) == otc::egress(local_as, b.otc(), to)
         && sent_next_hop(family, a, to) == sent_next_hop(family, b, to);
     kept && match to.kind {
         PeerKind::External => {
-            let transitive = |x: &&ExtendedCommunity| x.is_transitive();
+            let transitive = |x: &ExtendedCommunity| x.is_transitive();
             sent_med(a) == sent_med(b)
-                && a.ext_communities
-                    .iter()
+                && a.ext_communities()
                     .filter(transitive)
-                    .eq(b.ext_communities.iter().filter(transitive))
+                    .eq(b.ext_communities().filter(transitive))
         }
         PeerKind::Internal => {
-            a.med == b.med
-                && (to.reflector.is_none() || a.reflection == b.reflection)
-                && a.ext_communities == b.ext_communities
-                && a.local_pref.unwrap_or(DEFAULT_LOCAL_PREF)
-                    == b.local_pref.unwrap_or(DEFAULT_LOCAL_PREF)
+            a.med() == b.med()
+                && (to.reflector.is_none() || a.reflection() == b.reflection())
+                && a.ext_communities().eq(b.ext_communities())
+                && a.local_pref().unwrap_or(DEFAULT_LOCAL_PREF)
+                    == b.local_pref().unwrap_or(DEFAULT_LOCAL_PREF)
         }
     }
 }
@@ -359,7 +356,7 @@ pub struct Batch {
     pub withdraw: Vec<Prefix>,
     /// Prefixes to announce, per attribute set, in the order the sets
     /// were first announced.
-    announce: Vec<(Arc<PathAttrs>, Vec<Prefix>)>,
+    announce: Vec<(Arc<AttrSet>, Vec<Prefix>)>,
     /// The position of each set in `announce`, by its address. A full
     /// table sent to a new peer has tens of thousands of sets, too many to
     /// search for every prefix. The batch holds every set it indexes, so
@@ -376,7 +373,7 @@ pub struct Batch {
 
 impl Batch {
     /// Record an announcement.
-    pub fn announce(&mut self, attrs: &Arc<PathAttrs>, prefix: Prefix) {
+    pub fn announce(&mut self, attrs: &Arc<AttrSet>, prefix: Prefix) {
         // The prefixes of an UPDATE share a set: try the last one first.
         if let Some((last, prefixes)) = self.announce.last_mut()
             && Arc::ptr_eq(last, attrs)
@@ -395,7 +392,7 @@ impl Batch {
 
     /// Record the announcement of path `id` of `prefix` (RFC 7911 §3).
     /// A batch takes either these or [`Batch::announce`], not both.
-    pub fn announce_path(&mut self, attrs: &Arc<PathAttrs>, prefix: Prefix, id: PathId) {
+    pub fn announce_path(&mut self, attrs: &Arc<AttrSet>, prefix: Prefix, id: PathId) {
         let at = match self.index.entry(Arc::as_ptr(attrs).addr()) {
             Entry::Occupied(e) => *e.get(),
             Entry::Vacant(e) => {
@@ -466,7 +463,7 @@ impl Batch {
     }
 
     /// Empty the batch, giving back the sets it announced.
-    pub fn take_sets(&mut self) -> impl Iterator<Item = Arc<PathAttrs>> + '_ {
+    pub fn take_sets(&mut self) -> impl Iterator<Item = Arc<AttrSet>> + '_ {
         self.withdraw.clear();
         self.withdraw_ids.clear();
         self.announce_ids.clear();
@@ -534,7 +531,7 @@ impl Batch {
             family,
             ctx,
             (4096, 65_535),
-            PathAttrs::clone,
+            AttrSet::unpack,
             PathAttrs::describe,
         )
     }
@@ -548,7 +545,7 @@ impl Batch {
         family: AddressFamily,
         ctx: EncodeContext,
         max: (usize, usize),
-        prepare: impl Fn(&PathAttrs) -> PathAttrs,
+        prepare: impl Fn(&AttrSet) -> PathAttrs,
         build: impl Fn(&PathAttrs, AddressFamily, Vec<Prefix>) -> UpdateMessage,
     ) -> Result<Vec<Vec<u8>>, EncodeError> {
         let with_ids = ctx.add_path.contains(family);

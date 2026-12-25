@@ -62,7 +62,7 @@ use std::time::{Duration, Instant};
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::update::PeerKind;
 
-use crate::attrs::PathAttrs;
+use crate::attr_set::AttrSet;
 
 /// RFC 4271 §10: "The suggested default value for the
 /// `MinRouteAdvertisementIntervalTimer` on EBGP connections is 30 seconds."
@@ -210,7 +210,7 @@ pub(crate) struct Held {
     /// When its interval ends.
     pub(crate) due: Tick,
     /// What the peer has.
-    pub(crate) has: Option<Arc<PathAttrs>>,
+    pub(crate) has: Option<Arc<AttrSet>>,
     /// The peer has paths of the destination (RFC 7911) instead, which the
     /// RIB keeps itself; `has` is then empty.
     pub(crate) paths: bool,
@@ -418,7 +418,7 @@ impl Pacing {
     }
 
     /// Hold `prefix` back until `due`, the peer having `has` meanwhile.
-    pub(crate) fn hold(&mut self, prefix: Prefix, due: Tick, has: Option<Arc<PathAttrs>>) {
+    pub(crate) fn hold(&mut self, prefix: Prefix, due: Tick, has: Option<Arc<AttrSet>>) {
         self.held.insert(
             prefix,
             Held {
@@ -535,7 +535,7 @@ impl Pacing {
         &mut self,
         prefix: Prefix,
         pace: &Pace<'_>,
-    ) -> Option<Arc<PathAttrs>> {
+    ) -> Option<Arc<AttrSet>> {
         let had = self.held.get(&prefix).is_some_and(Held::had);
         let remembered = had && self.withdrew(prefix, pace);
         if remembered {
@@ -733,6 +733,7 @@ fn shrink_set<K: Hash + Eq>(set: &mut HashSet<K>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attrs::PathAttrs;
 
     use bgpfc_wire::as_path::AsPath;
     use bgpfc_wire::attribute::Origin;
@@ -741,8 +742,8 @@ mod tests {
 
     const IV: Duration = Duration::from_secs(30);
 
-    fn route(asn: u32) -> Arc<PathAttrs> {
-        Arc::new(PathAttrs {
+    fn route(asn: u32) -> Arc<AttrSet> {
+        Arc::new(AttrSet::from(PathAttrs {
             aigp: None,
             marks: crate::Marks::default(),
             origin: Origin::Igp,
@@ -758,7 +759,7 @@ mod tests {
             unknown: Box::default(),
             otc: None,
             reflection: None,
-        })
+        }))
     }
 
     /// Exactly `secs` seconds after the epoch.
@@ -792,14 +793,14 @@ mod tests {
     /// What the RIB does with a destination to be advertised at `now`
     /// that is not held: advertise it, or hold it with `had` as what the
     /// peer has meanwhile.
-    fn change(pc: &mut Pacing, prefix: Prefix, had: Option<&Arc<PathAttrs>>, now: Now) -> Offer {
+    fn change(pc: &mut Pacing, prefix: Prefix, had: Option<&Arc<AttrSet>>, now: Now) -> Offer {
         change_with(pc, prefix, had, now, IV)
     }
 
     fn change_with(
         pc: &mut Pacing,
         prefix: Prefix,
-        had: Option<&Arc<PathAttrs>>,
+        had: Option<&Arc<AttrSet>>,
         now: Now,
         interval: Duration,
     ) -> Offer {

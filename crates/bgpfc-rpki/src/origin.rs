@@ -27,7 +27,7 @@ impl RouteOrigin {
     /// from a two-octet peer, the `AS_PATH` merged with `AS4_PATH`
     /// (RFC 6793 §4.2.3), or the origin may be `AS_TRANS`.
     #[must_use]
-    pub fn from_as_path(path: &AsPath, local_as: Asn) -> RouteOrigin {
+    pub fn from_as_path<W: AsRef<[u32]>>(path: &AsPath<W>, local_as: Asn) -> RouteOrigin {
         // RFC 6811 §2: "Route Origin ASN: The origin AS number derived from
         // a Route as follows:
         //   * the rightmost AS in the final segment of the AS_PATH attribute

@@ -234,7 +234,7 @@ fn a_full_queue_loses_records() {
     assert_eq!(entries.try_iter().count(), 1);
 }
 
-fn attrs(peer: u8, med: u32) -> Arc<PathAttrs> {
+fn attrs(peer: u8, med: u32) -> Arc<AttrSet> {
     let next_hop = NextHop::Ipv4(std::net::Ipv4Addr::new(192, 0, 2, peer));
     let update = UpdateMessage {
         attributes: vec![
@@ -243,7 +243,7 @@ fn attrs(peer: u8, med: u32) -> Arc<PathAttrs> {
         ],
         ..UpdateMessage::default()
     };
-    Arc::new(PathAttrs::from_update(&update, next_hop))
+    Arc::new(PathAttrs::from_update(&update, next_hop).pack())
 }
 
 fn peer(host: u8) -> PeerInfo {
@@ -310,7 +310,7 @@ fn serve(asked: Receiver<RibMsg>, rows: Vec<AdjRibsInRow>) -> thread::JoinHandle
 #[test]
 fn a_table_has_every_route_of_every_page() {
     let dir = Dir::new("table");
-    let route = |peer: u8, path_id, received: &Arc<PathAttrs>| AdjRibsInRoute {
+    let route = |peer: u8, path_id, received: &Arc<AttrSet>| AdjRibsInRoute {
         peer: std::net::Ipv4Addr::new(192, 0, 2, peer).into(),
         path_id,
         received: Arc::clone(received),

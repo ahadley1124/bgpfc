@@ -516,7 +516,7 @@ fn held_routes_are_marked_and_removed_with_the_rest() {
             _: &PeerInfo,
             _: AddressFamily,
             _: Prefix,
-            _: &PathAttrs,
+            _: &AttrSet,
             _: RovState,
         ) -> Imported {
             Imported {
@@ -529,7 +529,7 @@ fn held_routes_are_marked_and_removed_with_the_rest() {
             _: &PeerInfo,
             _: AddressFamily,
             _: Prefix,
-            _: &PathAttrs,
+            _: &AttrSet,
             _: RovState,
         ) -> Verdict {
             Verdict::Accept

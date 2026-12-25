@@ -2,7 +2,7 @@
 //! (`docs/config.md`, "Community sets").
 
 use bgpfc_config::community::{CommunityKind, CommunityPattern, Fields};
-use bgpfc_rib::PathAttrs;
+use bgpfc_rib::{AttrSet, PathAttrs};
 
 /// A compiled set of communities: the entries with one first number, most
 /// of them in practice, sorted by it, so that a large set costs a search
@@ -38,11 +38,11 @@ impl CommunitySet {
     }
 
     /// Whether the route has a community of `kind` that is in the set.
-    pub(crate) fn any_of(&self, kind: CommunityKind, attrs: &PathAttrs) -> bool {
+    pub(crate) fn any_of(&self, kind: CommunityKind, attrs: &AttrSet) -> bool {
         match kind {
-            CommunityKind::Standard => attrs.communities.iter().any(|c| self.contains(*c)),
-            CommunityKind::Extended => attrs.ext_communities.iter().any(|c| self.contains(*c)),
-            CommunityKind::Large => attrs.large_communities.iter().any(|c| self.contains(*c)),
+            CommunityKind::Standard => attrs.communities().any(|c| self.contains(c)),
+            CommunityKind::Extended => attrs.ext_communities().any(|c| self.contains(c)),
+            CommunityKind::Large => attrs.large_communities().any(|c| self.contains(c)),
         }
     }
 

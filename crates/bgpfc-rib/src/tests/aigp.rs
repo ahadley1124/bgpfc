@@ -52,7 +52,7 @@ impl Policies for SelfTo8 {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Imported {
         Verdict::Accept.into()
@@ -63,13 +63,13 @@ impl Policies for SelfTo8 {
         to: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         _: RovState,
     ) -> Verdict {
         if to.addr != ip("10.0.0.8") {
             return Verdict::Accept;
         }
-        let mut a = attrs.clone();
+        let mut a = attrs.unpack();
         a.next_hop = NextHop::Ipv4(match to.local_addr {
             IpAddr::V4(a) => a,
             IpAddr::V6(_) => unreachable!(),
@@ -188,5 +188,5 @@ fn the_metric_grows_with_the_next_hop() {
     // From a session that it is off for it is not taken.
     let b = with(1, &[65_006], Some(5));
     outputs(|o| rib.update(outside.addr, &announce(&["198.51.100.0/24"], &b), now(), o));
-    assert_eq!(rib.routes(V4, p("198.51.100.0/24"))[0].attrs.aigp, None);
+    assert_eq!(rib.routes(V4, p("198.51.100.0/24"))[0].attrs.aigp(), None);
 }

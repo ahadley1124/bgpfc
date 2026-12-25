@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use bgpfc_rib::nexthop::{KernelChange, KernelRoute, KernelUpdate, Via};
 use bgpfc_rib::{
-    Enforcement, EnhancedRefresh, Imported, Output, PathAttrs, PathLimit, PeerInfo, PeerRestart,
+    AttrSet, Enforcement, EnhancedRefresh, Imported, Output, PathLimit, PeerInfo, PeerRestart,
     Policies, Restart, Retention, Rib, RovState, Startup, Verdict,
 };
 use bgpfc_rpki::{AffectedPrefixes, ValidationChange, ValidationSource, Vrp, VrpSet};
@@ -119,10 +119,10 @@ impl Policies for Pref {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         _: RovState,
     ) -> Imported {
-        let mut a = a.clone();
+        let mut a = a.unpack();
         a.local_pref = Some(self.0);
         Verdict::Modified(a).into()
     }
@@ -132,7 +132,7 @@ impl Policies for Pref {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Verdict::Accept

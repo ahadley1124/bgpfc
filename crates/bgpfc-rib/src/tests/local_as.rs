@@ -92,7 +92,10 @@ fn med_is_not_compared_across_the_neighbors_of_the_old_as() {
     }
     // The lower router ID decides, not the MED.
     let best = &rib.candidates(V4, p("192.0.2.0/24"))[0];
-    assert_eq!(best.attrs.as_path, AsPath::sequence(&path(&[OLD, 64_496])));
+    assert_eq!(
+        best.attrs.as_path(),
+        AsPath::sequence(&path(&[OLD, 64_496]))
+    );
 }
 
 /// RFC 9234 §5: the attribute names the AS the neighbor has its session

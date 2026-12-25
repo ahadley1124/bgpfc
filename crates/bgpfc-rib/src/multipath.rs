@@ -29,8 +29,8 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::PeerKind;
 
+use crate::attr_set::AttrSet;
 use crate::attrs::Forward;
-use crate::attrs::PathAttrs;
 use crate::nexthop::Hop;
 use crate::store::{Destination, Route};
 use crate::{FibChange, Output, Rib, Sink};
@@ -109,10 +109,9 @@ impl From<Hop> for Hops {
 /// (RFC 10005 §4). A negative value, and one that is no finite number, is
 /// ignored.
 #[must_use]
-pub fn link_bandwidth(attrs: &PathAttrs) -> Option<f32> {
+pub fn link_bandwidth(attrs: &AttrSet) -> Option<f32> {
     attrs
-        .ext_communities
-        .iter()
+        .ext_communities()
         .filter_map(|c| match c.0 {
             // RFC 10005 §2: type 0x00 or 0x40, sub-type 0x04, a 2-octet
             // Global Administrator that means nothing here, and an IEEE
@@ -184,7 +183,7 @@ impl crate::Sessions {
         };
         let limit = self.multipath.limit(self.peer(best.peer).neighbor.kind);
         // One that drops its traffic shares it with none.
-        if limit < 2 || dest.candidates() < 2 || best.attrs.marks.forward != Forward::NextHop {
+        if limit < 2 || dest.candidates() < 2 || best.attrs.marks().forward != Forward::NextHop {
             return dest.iter().take(1).collect();
         }
         let mut next_hops = HashSet::new();
@@ -192,7 +191,7 @@ impl crate::Sessions {
             .level(&self.nexthops, dest, self.multipath.relax)
             .into_iter()
             .filter(|(r, _)| {
-                r.attrs.marks.forward == Forward::NextHop && next_hops.insert(r.next_hop())
+                r.attrs.marks().forward == Forward::NextHop && next_hops.insert(r.next_hop())
             })
             .take(limit)
             .collect()

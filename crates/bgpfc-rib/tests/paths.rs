@@ -227,7 +227,13 @@ fn run(steps: &[Step]) -> Vec<Prefixes> {
             );
             let mut all: Vec<_> = candidates
                 .iter()
-                .map(|c| (c.peer, c.path_id.map(|p| p.0), c.attrs.as_path.hop_count()))
+                .map(|c| {
+                    (
+                        c.peer,
+                        c.path_id.map(|p| p.0),
+                        c.attrs.as_path().hop_count(),
+                    )
+                })
                 .collect();
             all.sort_unstable();
             (all, in_rib.map(|(_, r)| (r.peer, r.path_id.map(|p| p.0))))

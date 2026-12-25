@@ -2569,7 +2569,7 @@ mod tests {
         assert_eq!(asked(&out), vec![]);
         assert_eq!(rib.loc_rib(V4).count(), 1);
         let (_, best) = rib.loc_rib(V4).next().unwrap();
-        assert_eq!(best.attrs.local_pref, Some(200));
+        assert_eq!(best.attrs.local_pref(), Some(200));
 
         // Back: the dropped route only the peer can send again.
         let out = handle(&mut rib, &mut settings, set_policies(&b, &a), now);
@@ -2579,7 +2579,7 @@ mod tests {
         assert_eq!(r.refresh, vec![(ip("192.0.2.1"), V4)]);
         assert_eq!(asked(&out), vec![(ip("192.0.2.1"), vec![V4])]);
         let (_, best) = rib.loc_rib(V4).next().unwrap();
-        assert_eq!(best.attrs.local_pref, None);
+        assert_eq!(best.attrs.local_pref(), None);
 
         // An export change alone: sent again to both, imported again from
         // neither, no ROUTE-REFRESH.

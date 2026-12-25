@@ -169,7 +169,7 @@ fn note(log: &mut Log, out: &[Output], infos: &[PeerInfo], at: Instant) {
 
 fn adj_out(rib: &Rib, addr: IpAddr) -> BTreeMap<Prefix, PathAttrs> {
     rib.adj_rib_out(addr, V4)
-        .map(|(p, a)| (p, (*a).clone()))
+        .map(|(p, a)| (p, a.unpack()))
         .collect()
 }
 

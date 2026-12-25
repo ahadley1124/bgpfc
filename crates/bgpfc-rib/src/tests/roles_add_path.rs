@@ -219,7 +219,7 @@ fn each_path_sent_goes_through_the_egress_procedure() {
     let (_, tx, _) = rib
         .sent_paths(to_customer.addr, V4)
         .into_iter()
-        .find(|(_, _, a)| a.as_path.first_asn() == Some(provider.remote_as))
+        .find(|(_, _, a)| a.as_path().first_asn() == Some(provider.remote_as))
         .unwrap();
     let out = outputs(|o| rib.update(provider.addr, &withdraw(&["192.0.2.0/24"]), now(), o));
     assert_eq!(sent(&out, &to_customer), vec![Sent::Withdraw(tx.0)]);

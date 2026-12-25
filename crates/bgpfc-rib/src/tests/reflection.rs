@@ -257,11 +257,11 @@ impl Policies for Meddling {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         _: RovState,
     ) -> Imported {
         // Import policy reaches the reflection attributes no more.
-        let mut a = a.clone();
+        let mut a = a.unpack();
         a.reflection = None;
         a.marks.next_hop = true;
         Verdict::Modified(a).into()
@@ -272,10 +272,10 @@ impl Policies for Meddling {
         to: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         _: RovState,
     ) -> Verdict {
-        let mut a = a.clone();
+        let mut a = a.unpack();
         let IpAddr::V4(us) = to.local_addr else {
             return Verdict::Reject;
         };
@@ -337,7 +337,7 @@ fn a_client_with_add_path_gets_every_path_of_the_others() {
     let originators: Vec<_> = rib
         .sent_paths(c.addr, V4)
         .iter()
-        .map(|(_, _, a)| a.reflection.as_ref().unwrap().originator)
+        .map(|(_, _, a)| a.reflection().unwrap().originator)
         .collect();
     assert_eq!(originators, [id(1), id(2)]);
 }

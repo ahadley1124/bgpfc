@@ -86,7 +86,7 @@ fn routes_past_a_discarding_limit_are_dropped_and_asked_for_later() {
     let a = attrs(&[65_001, 7], "10.0.0.1");
     let out = outputs(|o| rib.update(e1.addr, &announce(&NETS[..1], &a), now(), o));
     assert_eq!((received(&rib, &e1), reports(&out)), (3, vec![]));
-    assert_eq!(rib.candidates(V4, p(NETS[0]))[0].attrs.as_path, a.as_path);
+    assert_eq!(rib.candidates(V4, p(NETS[0]))[0].attrs.as_path(), a.as_path);
     let out = send(&mut rib, &e1, &NETS[4..5]);
     assert_eq!((received(&rib, &e1), reports(&out)), (3, vec![]));
     assert!(!asked(&out));

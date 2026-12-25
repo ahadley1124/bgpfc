@@ -19,7 +19,7 @@ use bgpfc_wire::role::Role;
 use bgpfc_wire::types::{AddressFamily, Afi, Asn, RouterId};
 use bgpfc_wire::update::PeerKind;
 
-use crate::attrs::PathAttrs;
+use crate::attr_set::AttrSet;
 use crate::limits::{Counted, PrefixLimit};
 use crate::reflection::Reflector;
 use crate::restart::Restart;
@@ -151,7 +151,7 @@ pub struct LongLived {
 impl LongLived {
     /// Whether §4.3 is about a route with `attrs` that came over a session
     /// of these.
-    pub(crate) fn stale(self, attrs: &PathAttrs) -> bool {
+    pub(crate) fn stale(self, attrs: &AttrSet) -> bool {
         self.ours && attrs.has_community(Community::LLGR_STALE)
     }
 }

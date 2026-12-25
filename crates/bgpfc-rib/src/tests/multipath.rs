@@ -239,7 +239,7 @@ fn with_bandwidth(mut a: PathAttrs, values: &[(u8, f32)]) -> PathAttrs {
 #[test]
 fn the_bandwidth_of_a_route_is_the_lowest_valid_one() {
     let of = |values: &[(u8, f32)]| {
-        link_bandwidth(&with_bandwidth(attrs(&[65_001], "10.0.0.1"), values))
+        link_bandwidth(&with_bandwidth(attrs(&[65_001], "10.0.0.1"), values).pack())
     };
     assert_eq!(of(&[]), None);
     // RFC 10005 §3.2: both types, whatever the session.
@@ -255,7 +255,7 @@ fn the_bandwidth_of_a_route_is_the_lowest_valid_one() {
     // Another sub-type: a route target.
     let mut a = attrs(&[65_001], "10.0.0.1");
     a.ext_communities = [ExtendedCommunity([0, 2, 0, 1, 0, 0, 0, 1])].into();
-    assert_eq!(link_bandwidth(&a), None);
+    assert_eq!(link_bandwidth(&a.pack()), None);
 }
 
 #[test]

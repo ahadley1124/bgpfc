@@ -79,10 +79,10 @@ impl Seen {
     /// another.
     pub(crate) fn of(route: &Route, aggregates: Option<PeerId>) -> Option<Seen> {
         (Some(route.peer) != aggregates).then(|| Seen {
-            med: route.attrs.med,
-            origin: route.attrs.origin,
-            atomic: route.attrs.atomic_aggregate,
-            path: route.attrs.as_path.clone(),
+            med: route.attrs.med(),
+            origin: route.attrs.origin(),
+            atomic: route.attrs.atomic_aggregate(),
+            path: route.attrs.as_path().to_owned(),
         })
     }
 

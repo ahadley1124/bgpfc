@@ -33,7 +33,7 @@ fn announced(out: &[Output], to: &PeerInfo) -> Vec<(Prefix, Vec<Community>, Opti
 fn best(rib: &Rib) -> (IpAddr, PathAttrs) {
     rib.loc_rib(V4)
         .find(|(prefix, _)| *prefix == p(NET))
-        .map(|(_, r)| (r.peer, (**r.attrs).clone()))
+        .map(|(_, r)| (r.peer, r.attrs.unpack()))
         .unwrap()
 }
 
@@ -73,8 +73,8 @@ fn draining_a_peer_tags_what_it_is_sent_and_demotes_what_it_sent() {
     assert_eq!(best(&rib).0, other.addr);
     let demoted = rib.routes(V4, p(NET));
     let demoted = demoted.iter().find(|r| r.peer == drained.addr).unwrap();
-    assert_eq!(demoted.attrs.local_pref, Some(0));
-    assert_eq!(*demoted.attrs.communities, TAG);
+    assert_eq!(demoted.attrs.local_pref(), Some(0));
+    assert_eq!(demoted.attrs.communities().collect::<Vec<_>>(), TAG);
     // OTHER goes to the drained peer again, tagged, and now NET does.
     assert_eq!(
         announced(&out, &drained),

@@ -33,6 +33,7 @@ use bgpfc_wire::types::RouterId;
 use bgpfc_wire::update::PeerKind;
 
 use crate::aggregate::Aggregation;
+use crate::attr_set::AttrSet;
 use crate::attrs::{Forward, Marks, PathAttrs};
 use crate::nexthop::{KernelChange, KernelUpdate};
 use crate::pacing::Jitter;
@@ -354,7 +355,7 @@ impl Rib {
             let has = self.own_route(source, prefix);
             let same = match (&has, &want) {
                 (None, None) => true,
-                (Some(has), Some(want)) => ***has == *want,
+                (Some(has), Some(want)) => ***has == AttrSet::from(want.clone()),
                 _ => false,
             };
             let key = (source, prefix);
@@ -392,7 +393,7 @@ impl Rib {
 
     /// The attributes our route to `prefix` from `source` has before import
     /// policy, if there is one.
-    pub(crate) fn own_route(&self, source: LocalSource, prefix: Prefix) -> Option<&Arc<PathAttrs>> {
+    pub(crate) fn own_route(&self, source: LocalSource, prefix: Prefix) -> Option<&Arc<AttrSet>> {
         let id = self.s.id(source.addr())?;
         let dest = self.tables.get(prefix.family())?.get(prefix)?;
         let i = dest.position(id, 0)?;
@@ -446,7 +447,7 @@ impl Rib {
             let attrs = cx.interner.intern(attrs);
             // RFC 8481 §4: validated like any route, with our AS as the
             // origin (RFC 6811 §2, an empty `AS_PATH`).
-            let origin = RouteOrigin::from_as_path(&attrs.as_path, cx.local_as);
+            let origin = RouteOrigin::from_as_path(&attrs.as_path(), cx.local_as);
             if cx.validation.rov(prefix, origin) == RovState::Invalid {
                 scratch
                     .ignored

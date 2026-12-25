@@ -17,7 +17,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, SyncSender};
 
-use bgpfc_wire::as_path::AsPath;
+use bgpfc_wire::as_path::PathRef;
 use bgpfc_wire::prefix::Prefix;
 
 use crate::RpkiError;
@@ -44,7 +44,7 @@ pub trait ValidationSource: Send + Sync {
     /// `direction` (draft-ietf-sidrops-aspa-verification-29 §5; see
     /// [`AspaSet::verify`](crate::AspaSet::verify)). A source without ASPA
     /// records returns [`AspaState::Disabled`].
-    fn aspa(&self, path: &AsPath, direction: PathDirection) -> AspaState {
+    fn aspa(&self, path: PathRef<'_>, direction: PathDirection) -> AspaState {
         let _ = (path, direction);
         AspaState::Disabled
     }
@@ -62,7 +62,7 @@ impl ValidationSource for NullSource {
         RovState::Disabled
     }
 
-    fn aspa(&self, _path: &AsPath, _direction: PathDirection) -> AspaState {
+    fn aspa(&self, _path: PathRef<'_>, _direction: PathDirection) -> AspaState {
         AspaState::Disabled
     }
 }
@@ -167,7 +167,7 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    use bgpfc_wire::as_path::{AsPathSegment, SegmentType};
+    use bgpfc_wire::as_path::{AsPath, AsPathSegment, SegmentType};
     use bgpfc_wire::types::Asn;
 
     use super::*;
@@ -234,7 +234,7 @@ mod tests {
         }
         for path in paths() {
             assert_eq!(
-                source.aspa(&path, PathDirection::Upstream),
+                source.aspa(path.by_ref(), PathDirection::Upstream),
                 AspaState::Disabled
             );
         }
@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(source.rov(p("192.0.2.0/24"), by(64_496)), RovState::Valid);
         for path in paths() {
             assert_eq!(
-                source.aspa(&path, PathDirection::Upstream),
+                source.aspa(path.by_ref(), PathDirection::Upstream),
                 AspaState::Disabled
             );
         }

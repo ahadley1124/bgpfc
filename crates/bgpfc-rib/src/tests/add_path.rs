@@ -109,7 +109,7 @@ fn several_paths_of_a_prefix_are_kept_apart_and_all_take_part_in_the_decision() 
     let best: Vec<_> = rib.loc_rib(V4).collect();
     assert_eq!(best.len(), 1);
     assert_eq!(best[0].1.path_id, Some(PathId(2)));
-    assert_eq!(best[0].1.attrs.as_path.hop_count(), 2);
+    assert_eq!(best[0].1.attrs.as_path().hop_count(), 2);
     // Three routes in the Adj-RIB-In, counted as such (RFC 4271 §6.7 counts
     // the routes held).
     assert_eq!(
@@ -212,7 +212,7 @@ fn a_newer_advertisement_of_a_prefix_and_path_replaces_the_older() {
     let routes = rib.candidates(V4, p("192.0.2.0/24"));
     assert_eq!(routes.len(), 2);
     assert_eq!(routes[0].path_id, Some(PathId(4)));
-    assert_eq!(routes[0].attrs.as_path.hop_count(), 1);
+    assert_eq!(routes[0].attrs.as_path().hop_count(), 1);
     // Announcing the same again changes nothing.
     let out = outputs(|o| {
         rib.update(
@@ -509,10 +509,10 @@ fn import_policy_judges_each_path() {
             _: &PeerInfo,
             _: AddressFamily,
             _: Prefix,
-            a: &PathAttrs,
+            a: &AttrSet,
             _: RovState,
         ) -> Imported {
-            if a.as_path.contains(Asn(65_009)) {
+            if a.as_path().contains(Asn(65_009)) {
                 Verdict::Reject.into()
             } else {
                 Verdict::Accept.into()
@@ -523,7 +523,7 @@ fn import_policy_judges_each_path() {
             _: &PeerInfo,
             _: AddressFamily,
             _: Prefix,
-            _: &PathAttrs,
+            _: &AttrSet,
             _: RovState,
         ) -> Verdict {
             Verdict::Accept
@@ -663,8 +663,8 @@ pub(super) enum Wire {
     Withdraw(Prefix, u32),
 }
 
-fn as_numbers(a: &PathAttrs) -> Vec<u32> {
-    a.as_path
+fn as_numbers(a: &AttrSet) -> Vec<u32> {
+    a.as_path()
         .segments()
         .flat_map(bgpfc_wire::Segment::asns)
         .map(|a| a.0)
@@ -696,7 +696,7 @@ pub(super) fn wire(out: &[Output], to: &PeerInfo) -> Vec<Wire> {
             for (_, next_hop, prefixes, ids) in announced(&d) {
                 let a = PathAttrs::from_update(&d.message, next_hop);
                 for (k, &prefix) in prefixes.iter().enumerate() {
-                    let numbers = as_numbers(&a)[1..].to_vec();
+                    let numbers = as_numbers(&a.pack())[1..].to_vec();
                     v.push(Wire::Announce(prefix, ids[k].0, numbers));
                 }
             }
@@ -915,7 +915,7 @@ fn export_policy_filters_before_n_counts() {
             _: &PeerInfo,
             _: AddressFamily,
             _: Prefix,
-            _: &PathAttrs,
+            _: &AttrSet,
             _: RovState,
         ) -> Imported {
             Verdict::Accept.into()
@@ -925,10 +925,10 @@ fn export_policy_filters_before_n_counts() {
             _: &PeerInfo,
             _: AddressFamily,
             _: Prefix,
-            a: &PathAttrs,
+            a: &AttrSet,
             _: RovState,
         ) -> Verdict {
-            if a.as_path.contains(Asn(65_001)) {
+            if a.as_path().contains(Asn(65_001)) {
                 Verdict::Reject
             } else {
                 Verdict::Accept
@@ -986,7 +986,7 @@ fn a_policy_change_sends_only_the_difference_between_what_was_sent_and_what_is()
             _: &PeerInfo,
             _: AddressFamily,
             _: Prefix,
-            _: &PathAttrs,
+            _: &AttrSet,
             _: RovState,
         ) -> Imported {
             Verdict::Accept.into()
@@ -996,10 +996,10 @@ fn a_policy_change_sends_only_the_difference_between_what_was_sent_and_what_is()
             _: &PeerInfo,
             _: AddressFamily,
             _: Prefix,
-            a: &PathAttrs,
+            a: &AttrSet,
             _: RovState,
         ) -> Verdict {
-            if self.0 && a.as_path.contains(Asn(65_002)) {
+            if self.0 && a.as_path().contains(Asn(65_002)) {
                 Verdict::Reject
             } else {
                 Verdict::Accept
@@ -1266,7 +1266,7 @@ fn a_batch_without_identifiers_for_a_peer_sent_paths_is_an_error_not_a_panic() {
         batch.encode(Asn(65_000), V4, &to),
         Err(EncodeError::PathIdsMissing(V4))
     );
-    let a = Arc::new(attrs(&[65_001], "192.0.2.1"));
+    let a = Arc::new(attrs(&[65_001], "192.0.2.1").pack());
     let mut batch = Batch::default();
     batch.announce(&a, dst);
     assert_eq!(
@@ -1292,10 +1292,10 @@ fn an_import_reload_that_changes_a_path_other_than_the_best_is_sent() {
             _: &PeerInfo,
             _: AddressFamily,
             _: Prefix,
-            a: &PathAttrs,
+            a: &AttrSet,
             _: RovState,
         ) -> Imported {
-            if a.as_path.contains(Asn(self.0)) {
+            if a.as_path().contains(Asn(self.0)) {
                 Verdict::Reject.into()
             } else {
                 Verdict::Accept.into()
@@ -1306,7 +1306,7 @@ fn an_import_reload_that_changes_a_path_other_than_the_best_is_sent() {
             _: &PeerInfo,
             _: AddressFamily,
             _: Prefix,
-            _: &PathAttrs,
+            _: &AttrSet,
             _: RovState,
         ) -> Verdict {
             Verdict::Accept

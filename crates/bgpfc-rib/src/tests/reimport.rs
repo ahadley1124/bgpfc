@@ -36,7 +36,7 @@ impl Policies for Import {
         _: &PeerInfo,
         _: AddressFamily,
         prefix: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         rov: RovState,
     ) -> Imported {
         if self.dropped.contains(&prefix)
@@ -46,7 +46,7 @@ impl Policies for Import {
         }
         match self.pref {
             Some(pref) => {
-                let mut a = a.clone();
+                let mut a = a.unpack();
                 a.local_pref = Some(pref);
                 Verdict::Modified(a).into()
             }
@@ -58,7 +58,7 @@ impl Policies for Import {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Verdict {
         Verdict::Accept
@@ -149,7 +149,7 @@ fn sent(out: &[Output], to: &PeerInfo) -> (Vec<(Prefix, Option<u32>)>, Vec<Prefi
 fn kept(rib: &Rib, prefix: &str) -> Vec<(Option<Held>, Option<u32>)> {
     rib.routes(V4, p(prefix))
         .iter()
-        .map(|r| (r.held, r.attrs.local_pref))
+        .map(|r| (r.held, r.attrs.local_pref()))
         .collect()
 }
 
@@ -278,7 +278,7 @@ fn only_the_routes_of_the_named_peers_are_imported_again() {
     let prefs: Vec<(IpAddr, Option<u32>)> = rib
         .routes(V4, p(A))
         .iter()
-        .map(|r| (r.peer, r.attrs.local_pref))
+        .map(|r| (r.peer, r.attrs.local_pref()))
         .collect();
     assert!(prefs.contains(&(e1.addr, Some(300))), "{prefs:?}");
     assert!(prefs.contains(&(e2.addr, None)), "{prefs:?}");

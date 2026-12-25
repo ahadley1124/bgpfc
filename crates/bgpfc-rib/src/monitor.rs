@@ -14,8 +14,9 @@ use std::sync::Arc;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, PathId};
 
+use crate::attr_set::AttrSet;
 use crate::store::{Destination, PeerId, Route};
-use crate::{Exported, Held, PathAttrs, PeerInfo, Rib, RouteRef, Scratch};
+use crate::{Exported, Held, PeerInfo, Rib, RouteRef, Scratch};
 
 /// Which changes are to be noted ([`Rib::watch`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -42,7 +43,7 @@ pub enum Change<'a> {
         path_id: Option<PathId>,
         /// Its attributes as import policy left them; `None` if there is no
         /// such route after import policy.
-        attrs: Option<&'a Arc<PathAttrs>>,
+        attrs: Option<&'a Arc<AttrSet>>,
         /// The RIB removed it although the peer neither withdrew nor
         /// replaced it: a stale route (RFC 4724 §4.2, RFC 7313 §4), or one
         /// of a disabled family (RFC 4760 §7). It is no longer in the
@@ -56,7 +57,7 @@ pub enum Change<'a> {
         /// The destination.
         prefix: Prefix,
         /// The attributes of the route chosen, if one is.
-        attrs: Option<&'a Arc<PathAttrs>>,
+        attrs: Option<&'a Arc<AttrSet>>,
     },
 }
 
@@ -77,7 +78,7 @@ pub struct Page {
     /// The routes, in prefix order, each with the Path Identifier it was
     /// sent with (RFC 7911 §5) if it has one, and its attributes as the
     /// export policy left them.
-    pub routes: Vec<(Prefix, Option<PathId>, Arc<PathAttrs>)>,
+    pub routes: Vec<(Prefix, Option<PathId>, Arc<AttrSet>)>,
     /// Where the next page goes on; `None` after the last.
     pub next: Option<Prefix>,
 }
@@ -87,7 +88,7 @@ pub struct Page {
 /// that does not resolve is no matter of policy: RFC 4271 §9.1.2 leaves such
 /// a route out of Phase 2, "prior to the application of route selection"
 /// (RFC 7854 §2) it is there.
-fn post_policy(route: &Route) -> Option<&Arc<PathAttrs>> {
+fn post_policy(route: &Route) -> Option<&Arc<AttrSet>> {
     usable(route.held).then_some(&route.attrs)
 }
 
@@ -100,13 +101,13 @@ impl RouteRef<'_> {
     /// operator's enforcement of what validation says, keeps it from being
     /// used.
     #[must_use]
-    pub fn post_policy(&self) -> Option<&Arc<PathAttrs>> {
+    pub fn post_policy(&self) -> Option<&Arc<AttrSet>> {
         usable(self.held).then_some(self.attrs)
     }
 }
 
 /// What `route` looks like after policy, to compare it with later.
-pub(crate) fn look(route: &Route) -> Option<Arc<PathAttrs>> {
+pub(crate) fn look(route: &Route) -> Option<Arc<AttrSet>> {
     post_policy(route).map(Arc::clone)
 }
 

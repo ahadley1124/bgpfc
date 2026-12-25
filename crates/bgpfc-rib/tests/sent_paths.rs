@@ -22,8 +22,8 @@ use bgpfc_rib::attrs::announced;
 use bgpfc_rib::decision::{Candidate, Neighbor, best};
 use bgpfc_rib::export::rewrite;
 use bgpfc_rib::{
-    AspaState, Enforcement, Imported, Output, PathAttrs, PathLimit, PeerInfo, Policies, Rib,
-    RovState, Verdict,
+    AspaState, AttrSet, Enforcement, Imported, Output, PathAttrs, PathLimit, PeerInfo, Policies,
+    Rib, RovState, Verdict,
 };
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
@@ -91,7 +91,7 @@ impl Policies for Picky {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         _: RovState,
     ) -> Imported {
         Verdict::Accept.into()
@@ -102,7 +102,7 @@ impl Policies for Picky {
         peer: &PeerInfo,
         _: AddressFamily,
         p: Prefix,
-        attrs: &PathAttrs,
+        attrs: &AttrSet,
         _: RovState,
     ) -> Verdict {
         let octet = match p.addr() {
@@ -116,7 +116,7 @@ impl Policies for Picky {
         // Some paths of a prefix only: the ones that come through an odd
         // last AS are held back from one switch setting.
         let odd = attrs
-            .as_path
+            .as_path()
             .segments()
             .last()
             .and_then(|s| s.asns().last())
@@ -125,7 +125,7 @@ impl Policies for Picky {
             0 => Verdict::Reject,
             1 if odd && self.0 => Verdict::Reject,
             2 => {
-                let mut a = attrs.clone();
+                let mut a = attrs.unpack();
                 a.communities = [Community::new(65_000, u16::from(octet))].into();
                 Verdict::Modified(a)
             }
@@ -330,7 +330,7 @@ fn expected(
         }
         match policy.export(target, V4, p, c.attrs, c.rov) {
             Verdict::Reject => {}
-            Verdict::Accept => open.push((k, (**c.attrs).clone())),
+            Verdict::Accept => open.push((k, c.attrs.unpack())),
             Verdict::Modified(a) => open.push((k, a)),
         }
     }
@@ -362,7 +362,7 @@ fn expected(
     }
     let chosen = open
         .into_iter()
-        .map(|(_, a)| rewrite(LOCAL_AS, V4, &a, target))
+        .map(|(_, a)| rewrite(LOCAL_AS, V4, &a.pack(), target))
         .collect();
     (chosen, exportable)
 }
@@ -490,7 +490,7 @@ impl World {
         let mut ids = BTreeMap::new();
         for i in TARGETS {
             for (p, id, a) in self.rib.sent_paths(self.infos[usize::from(i)].addr, V4) {
-                ids.insert((p, usize::from(i), who(&a)), id.0);
+                ids.insert((p, usize::from(i), who(&a.unpack())), id.0);
             }
         }
         ids
@@ -507,11 +507,11 @@ impl World {
                     expected(&self.rib, &self.infos, &self.policy, info, prefix(n));
                 for (p, _, a) in self.rib.sent_paths(info.addr, V4) {
                     prop_assert!(
-                        p != prefix(n) || exportable.contains(&who(&a)),
+                        p != prefix(n) || exportable.contains(&who(&a.unpack())),
                         "peer {} prefix {} still has {}",
                         info.addr,
                         n,
-                        who(&a)
+                        who(&a.unpack())
                     );
                 }
             }

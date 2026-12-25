@@ -2676,7 +2676,7 @@ fn peer_text(peer: std::net::IpAddr) -> String {
 /// it outgrows its column then.
 fn route_line(r: &RouteReport) -> String {
     let a = &r.attrs;
-    let path: Vec<String> = a.as_path.asns().map(|x| x.0.to_string()).collect();
+    let path: Vec<String> = a.as_path().asns().map(|x| x.0.to_string()).collect();
     let rov = match r.rov_set {
         Some(set) => format!("{}>{}", r.rov, set),
         None => r.rov.as_str().to_owned(),
@@ -2692,9 +2692,9 @@ fn route_line(r: &RouteReport) -> String {
         },
         r.prefix.to_string(),
         gateway_text(a.next_hop_addr(), false),
-        a.origin.to_string(),
-        a.local_pref.map_or("-".to_owned(), |v| v.to_string()),
-        a.med.map_or("-".to_owned(), |v| v.to_string()),
+        a.origin().to_string(),
+        a.local_pref().map_or("-".to_owned(), |v| v.to_string()),
+        a.med().map_or("-".to_owned(), |v| v.to_string()),
         rov,
         if path.is_empty() {
             "-".to_owned()
@@ -2704,11 +2704,11 @@ fn route_line(r: &RouteReport) -> String {
         peer_text(r.peer),
         r.path_id
             .map_or(String::new(), |id| format!(" id {}", id.0)),
-        a.otc.map_or(String::new(), |asn| format!(" otc {}", asn.0)),
-        (a.aigp.as_ref().and_then(|a| a.metric())).map_or(String::new(), |m| format!(" aigp {m}")),
-        a.reflection
-            .as_ref()
-            .map_or(String::new(), |r| reflection_text(r)),
+        a.otc()
+            .map_or(String::new(), |asn| format!(" otc {}", asn.0)),
+        (a.aigp().and_then(bgpfc_wire::aigp::Aigp::metric))
+            .map_or(String::new(), |m| format!(" aigp {m}")),
+        a.reflection().map_or(String::new(), reflection_text),
         match r.aspa {
             AspaState::Disabled => String::new(),
             verdict => format!(" aspa {verdict}"),
@@ -2754,11 +2754,11 @@ fn route_json(j: &mut Json, r: &RouteReport) {
     j.begin_object()
         .field_display("prefix", r.prefix)
         .field_display("next_hop", gateway_text(a.next_hop_addr(), false))
-        .field_display("origin", a.origin)
-        .field_opt_num("local_pref", a.local_pref)
-        .field_opt_num("med", a.med)
-        .field_opt_num("otc", a.otc.map(|asn| asn.0))
-        .field_opt_num("aigp", a.aigp.as_ref().and_then(|a| a.metric()))
+        .field_display("origin", a.origin())
+        .field_opt_num("local_pref", a.local_pref())
+        .field_opt_num("med", a.med())
+        .field_opt_num("otc", a.otc().map(|asn| asn.0))
+        .field_opt_num("aigp", a.aigp().and_then(bgpfc_wire::aigp::Aigp::metric))
         .field_display("peer", peer_text(r.peer));
     // RFC 7911 §3: the identifier its peer sent it with, for the families
     // the peer sends them for.
@@ -2774,20 +2774,20 @@ fn route_json(j: &mut Json, r: &RouteReport) {
         .field_bool("stale", r.stale)
         .key("as_path")
         .begin_array();
-    for asn in a.as_path.asns() {
+    for asn in a.as_path().asns() {
         j.number(asn.0);
     }
     j.end_array().key("communities").begin_array();
-    for c in &a.communities {
+    for c in a.communities() {
         j.display(c);
     }
     j.end_array().key("large_communities").begin_array();
-    for c in &a.large_communities {
+    for c in a.large_communities() {
         j.display(c);
     }
     // RFC 4456 §8.
     let (originator, clusters) = a
-        .reflection
+        .reflection()
         .as_ref()
         .map_or((None, &[][..]), |r| (r.originator, &r.clusters[..]));
     j.end_array()
@@ -4600,7 +4600,7 @@ mod tests {
         RouteReport {
             prefix: prefix.parse().unwrap(),
             peer: IpAddr::V4(peer),
-            attrs: Arc::new(bgpfc_rib::PathAttrs {
+            attrs: Arc::new(bgpfc_rib::AttrSet::from(bgpfc_rib::PathAttrs {
                 aigp: None,
                 marks: bgpfc_rib::Marks::default(),
                 origin: Origin::Igp,
@@ -4616,7 +4616,7 @@ mod tests {
                 unknown: Box::default(),
                 otc: None,
                 reflection: None,
-            }),
+            })),
             path_id: None,
             best: false,
             multipath: false,
@@ -5075,10 +5075,12 @@ mod tests {
             ),
         ] {
             let mut r = route("192.0.2.0/24", "198.51.100.1", &[64_511], None, None);
-            Arc::make_mut(&mut r.attrs).reflection = Some(Box::new(bgpfc_rib::Reflection {
+            let mut a = r.attrs.unpack();
+            a.reflection = Some(Box::new(bgpfc_rib::Reflection {
                 originator,
                 clusters,
             }));
+            r.attrs = Arc::new(a.pack());
             let text = route_line(&r);
             assert!(text.ends_with(&format!("198.51.100.1{line}")), "{text}");
             let mut j = Json::new();
@@ -5092,7 +5094,9 @@ mod tests {
     fn routes_show_the_only_to_customer_attribute() {
         use bgpfc_wire::types::Asn;
         let mut with = route("192.0.2.0/24", "198.51.100.1", &[64_511], Some(100), None);
-        Arc::make_mut(&mut with.attrs).otc = Some(Asn(64_511));
+        let mut marked = with.attrs.unpack();
+        marked.otc = Some(Asn(64_511));
+        with.attrs = Arc::new(marked.pack());
         let without = route(
             "198.51.100.0/24",
             "198.51.100.1",
@@ -5132,7 +5136,9 @@ mod tests {
         use bgpfc_wire::types::{Asn, PathId};
         let mut r = route("192.0.2.0/24", "198.51.100.1", &[64_511], Some(100), None);
         r.path_id = Some(PathId(7));
-        Arc::make_mut(&mut r.attrs).otc = Some(Asn(64_511));
+        let mut marked = r.attrs.unpack();
+        marked.otc = Some(Asn(64_511));
+        r.attrs = Arc::new(marked.pack());
         assert!(
             route_line(&r).ends_with("64511 via 198.51.100.1 id 7 otc 64511"),
             "{}",

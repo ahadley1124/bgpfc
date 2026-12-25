@@ -249,7 +249,7 @@ fn held(rib: &Rib) -> BTreeMap<(u8, u8), (u8, bool)> {
     for i in 0..6 {
         for c in rib.candidates(V4, prefix(i)) {
             assert_eq!(c.peer, addr(A));
-            let hops = c.attrs.as_path.hop_count();
+            let hops = c.attrs.as_path().hop_count();
             let extra = u8::try_from(hops - 1).unwrap();
             let path = c.path_id.map_or(0, |p| u8::try_from(p.0).unwrap());
             assert!(all.insert((i, path), (extra, c.stale)).is_none());

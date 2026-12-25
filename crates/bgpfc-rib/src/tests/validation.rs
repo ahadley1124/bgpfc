@@ -27,7 +27,7 @@ impl Policies for Record {
         _: &PeerInfo,
         _: AddressFamily,
         p: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         rov: RovState,
     ) -> Imported {
         self.0.lock().unwrap().push(("import", p, rov));
@@ -38,7 +38,7 @@ impl Policies for Record {
         _: &PeerInfo,
         _: AddressFamily,
         p: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         rov: RovState,
     ) -> Verdict {
         self.0.lock().unwrap().push(("export", p, rov));
@@ -239,7 +239,7 @@ impl Policies for RejectInvalidTagValid {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         rov: RovState,
     ) -> Imported {
         if rov == RovState::Invalid {
@@ -253,13 +253,13 @@ impl Policies for RejectInvalidTagValid {
         _: &PeerInfo,
         _: AddressFamily,
         _: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         rov: RovState,
     ) -> Verdict {
         if rov != RovState::Valid {
             return Verdict::Accept;
         }
-        let mut a = a.clone();
+        let mut a = a.unpack();
         a.communities = a
             .communities
             .iter()
@@ -947,7 +947,7 @@ fn a_held_route_no_state_can_admit_any_more_goes_when_validated_again() {
             _: &PeerInfo,
             _: AddressFamily,
             _: Prefix,
-            _: &PathAttrs,
+            _: &AttrSet,
             _: RovState,
         ) -> Imported {
             Verdict::Reject.into()
@@ -957,7 +957,7 @@ fn a_held_route_no_state_can_admit_any_more_goes_when_validated_again() {
             _: &PeerInfo,
             _: AddressFamily,
             _: Prefix,
-            _: &PathAttrs,
+            _: &AttrSet,
             _: RovState,
         ) -> Verdict {
             Verdict::Accept
@@ -1120,7 +1120,7 @@ impl Policies for Override {
         _: &PeerInfo,
         _: AddressFamily,
         p: Prefix,
-        _: &PathAttrs,
+        _: &AttrSet,
         rov: RovState,
     ) -> Imported {
         self.seen.lock().unwrap().push(("import", p, rov));
@@ -1135,7 +1135,7 @@ impl Policies for Override {
         to: &PeerInfo,
         family: AddressFamily,
         p: Prefix,
-        a: &PathAttrs,
+        a: &AttrSet,
         rov: RovState,
     ) -> Verdict {
         self.seen.lock().unwrap().push(("export", p, rov));
