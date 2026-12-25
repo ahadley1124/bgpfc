@@ -29,6 +29,16 @@ pub struct Statement {
 }
 
 impl Statement {
+    /// Move it down by `lines`, with all that is in it.
+    pub(crate) fn shift(&mut self, lines: u32) {
+        let down = |pos: &mut Pos| pos.line = pos.line.saturating_add(lines);
+        down(&mut self.pos);
+        self.args.iter_mut().for_each(|a| down(&mut a.pos));
+        for s in self.block.iter_mut().flatten() {
+            s.shift(lines);
+        }
+    }
+
     /// The argument values as strings, for simple statements.
     #[must_use]
     pub fn arg_strs(&self) -> Vec<&str> {

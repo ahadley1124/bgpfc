@@ -33,12 +33,15 @@ pub mod ast;
 pub mod community;
 pub mod diff;
 pub mod error;
+mod files;
 pub mod lexer;
 mod lower;
 pub mod parser;
 mod validate;
 
 use std::path::{Path, PathBuf};
+
+use files::Files;
 
 pub use ast::{Config, Multipath};
 pub use diff::ConfigDiff;
@@ -74,24 +77,36 @@ pub fn parse_str_with(
     text: &str,
     check: &dyn Fn(&Config) -> Vec<ConfigError>,
 ) -> Result<Config, ConfigErrors> {
-    let (tokens, mut errors) = lexer::lex(text);
-    let (statements, parse_errors) = parser::parse(&tokens);
-    errors.extend(parse_errors);
+    parse_from(file, text, None, check)
+}
+
+/// [`parse_str_with`] for the text of the file at `path`, which may include
+/// others.
+fn parse_from(
+    file: &str,
+    text: &str,
+    path: Option<&Path>,
+    check: &dyn Fn(&Config) -> Vec<ConfigError>,
+) -> Result<Config, ConfigErrors> {
+    let (files, statements, errors) = Files::read(file, text, path);
     if !errors.is_empty() {
-        return Err(ConfigErrors::new(file, text, errors));
+        return Err(ConfigErrors::new(files, errors));
     }
     let mut cfg = match lower::lower(&statements) {
         Ok(cfg) => cfg,
-        Err(errors) => return Err(ConfigErrors::new(file, text, errors)),
+        Err(errors) => return Err(ConfigErrors::new(files, errors)),
     };
     let mut errors = validate::validate(&cfg);
     errors.extend(check(&cfg));
     if errors.is_empty() {
         cfg.warnings.extend(validate::warnings(&cfg));
         cfg.warnings.sort_by_key(|w| w.pos);
+        cfg.warnings = (std::mem::take(&mut cfg.warnings).into_iter())
+            .map(|w| files.of_the_first(w))
+            .collect();
         Ok(cfg)
     } else {
-        Err(ConfigErrors::new(file, text, errors))
+        Err(ConfigErrors::new(files, errors))
     }
 }
 
@@ -115,7 +130,7 @@ pub fn parse_file_with(
 ) -> Result<Config, LoadError> {
     let text =
         std::fs::read_to_string(path).map_err(|e| LoadError::Io(path.display().to_string(), e))?;
-    parse_str_with(&path.display().to_string(), &text, check).map_err(LoadError::Config)
+    parse_from(&path.display().to_string(), &text, Some(path), check).map_err(LoadError::Config)
 }
 
 /// Where iproute2 keeps the network namespaces `ip netns add` names

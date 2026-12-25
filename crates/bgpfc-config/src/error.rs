@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use crate::files::Files;
+
 /// A position in a configuration file: 1-based line and column.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pos {
@@ -38,25 +40,20 @@ impl ConfigError {
     }
 }
 
-/// Every problem found in one file, in source order.
+/// Every problem found in a file and those it includes, in the order of the
+/// source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigErrors {
-    /// File name as given to the parser.
-    pub file: String,
     /// The problems; never empty.
     pub errors: Vec<ConfigError>,
-    /// The source, for snippets.
-    source: String,
+    /// Where they are, and the source for snippets.
+    files: Files,
 }
 
 impl ConfigErrors {
-    pub(crate) fn new(file: &str, source: &str, mut errors: Vec<ConfigError>) -> ConfigErrors {
+    pub(crate) fn new(files: Files, mut errors: Vec<ConfigError>) -> ConfigErrors {
         errors.sort_by_key(|e| e.pos);
-        ConfigErrors {
-            file: file.to_owned(),
-            errors,
-            source: source.to_owned(),
-        }
+        ConfigErrors { errors, files }
     }
 
     /// Number of problems.
@@ -79,12 +76,9 @@ impl ConfigErrors {
                 writeln!(f)?;
             }
             let message = bgpfc_wire::scope::show(&e.message);
-            writeln!(f, "{}:{}: {message}", self.file, e.pos)?;
-            if let Some(line) = self
-                .source
-                .lines()
-                .nth(e.pos.line.saturating_sub(1) as usize)
-            {
+            let place = self.files.locate(e.pos);
+            writeln!(f, "{place}: {message}")?;
+            if let Some(line) = place.line {
                 let line = line.trim_end();
                 writeln!(f, "  {line}")?;
                 let pad = line
@@ -115,8 +109,7 @@ mod tests {
     fn renders_position_line_and_caret() {
         let src = "router-id 192.0.2.1;\nlocal-as zero;\n";
         let errs = ConfigErrors::new(
-            "t.conf",
-            src,
+            Files::read("t.conf", src, None).0,
             vec![
                 ConfigError::new(Pos { line: 2, col: 10 }, "bad AS number"),
                 ConfigError::new(Pos { line: 1, col: 1 }, "first"),
