@@ -10,13 +10,13 @@ route-reflector-errors.conf:4:12: `7` is not an IPv4 address
 route-reflector-errors.conf:5:29: `maybe` is not `yes` or `no`
   client-to-client-reflection maybe;
                               ^
-route-reflector-errors.conf:7:25: only `set next-hop self [all]` is supported
+route-reflector-errors.conf:7:25: only `set next-hop self [all]` and `set next-hop blackhole` are supported
   policy B { term t { set next-hop; set next-hop self some; set next-hop all; action accept; } }
                           ^
-route-reflector-errors.conf:7:48: only `set next-hop self [all]` is supported
+route-reflector-errors.conf:7:48: only `set next-hop self [all]` and `set next-hop blackhole` are supported
   policy B { term t { set next-hop; set next-hop self some; set next-hop all; action accept; } }
                                                  ^
-route-reflector-errors.conf:7:72: only `set next-hop self [all]` is supported
+route-reflector-errors.conf:7:72: only `set next-hop self [all]` and `set next-hop blackhole` are supported
   policy B { term t { set next-hop; set next-hop self some; set next-hop all; action accept; } }
                                                                          ^
 route-reflector-errors.conf:8:59: `route-reflector-client` takes one argument, found 0

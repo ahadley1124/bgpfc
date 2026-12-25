@@ -401,15 +401,19 @@ impl Lowerer {
         args.iter().map(|a| self.parse(a, what)).collect()
     }
 
-    /// `set next-hop self [all]`.
+    /// `set next-hop self [all]` or `set next-hop blackhole`.
     fn next_hop(&mut self, kind: &Arg, rest: &[Arg]) -> Option<SetAction> {
         let words: Vec<_> = rest.iter().map(|a| a.value.as_str()).collect();
         match words[..] {
             ["self"] => Some(SetAction::NextHopSelf { all: false }),
             ["self", "all"] => Some(SetAction::NextHopSelf { all: true }),
+            ["blackhole"] => Some(SetAction::Blackhole),
             _ => {
                 let pos = rest.first().map_or(kind.pos, |a| a.pos);
-                self.err(pos, "only `set next-hop self [all]` is supported");
+                self.err(
+                    pos,
+                    "only `set next-hop self [all]` and `set next-hop blackhole` are supported",
+                );
                 None
             }
         }

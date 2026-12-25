@@ -25,6 +25,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Afi, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PathIds, UpdateMessage};
 
+use crate::nexthop::Hop;
 use crate::reflection::Reflection;
 
 /// An optional transitive attribute this implementation does not know,
@@ -39,6 +40,25 @@ pub struct UnknownAttribute {
     pub value: Vec<u8>,
 }
 
+/// What our own policy says of a route beside its attributes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Marks {
+    /// Export policy set the MED for the session the set is sent on. RFC
+    /// 4271 §5.1.4 bars a *received* MED from other neighboring ASes, not
+    /// one this router's policy chose, so
+    /// [`rewrite`](crate::export::rewrite) sends an external peer a MED only
+    /// with this mark. Import policy never leaves it set.
+    pub med: bool,
+    /// Export policy set the next hop with `set next-hop self all`, which
+    /// holds for a reflected route too, where RFC 4456 §10 has the next hop
+    /// left alone otherwise.
+    pub next_hop: bool,
+    /// Import policy, or a statement of our own, has the traffic to the
+    /// route dropped here (`set next-hop blackhole`, RFC 7999 §3.3). The
+    /// next hop is then as received, and used for nothing.
+    pub discard: bool,
+}
+
 /// The path attributes of one route, in canonical form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathAttrs {
@@ -50,17 +70,9 @@ pub struct PathAttrs {
     pub next_hop: NextHop,
     /// `MULTI_EXIT_DISC`.
     pub med: Option<u32>,
-    /// Whether export policy set `med` for the session the set is sent on.
-    /// RFC 4271 §5.1.4 bars a *received* MED from other neighboring ASes,
-    /// not one this router's policy chose, so [`rewrite`](crate::export::rewrite)
-    /// sends an external peer a MED only with this mark. No part of what is
-    /// received; import policy never leaves it set.
-    pub policy_med: bool,
-    /// Whether export policy set `next_hop` with `set next-hop self all`,
-    /// which holds for a reflected route too, where RFC 4456 §10 has the
-    /// next hop left alone otherwise. A mark like `policy_med`: no part of
-    /// what is received or sent.
-    pub policy_next_hop: bool,
+    /// What our own policy says of the route beside its attributes: no
+    /// part of what is received or sent.
+    pub marks: Marks,
     /// `LOCAL_PREF`; present on routes from internal peers (RFC 4271
     /// §5.1.5) and set by policy otherwise.
     pub local_pref: Option<u32>,
@@ -160,8 +172,7 @@ impl PathAttrs {
             med: None,
             local_pref: None,
             atomic_aggregate: false,
-            policy_med: false,
-            policy_next_hop: false,
+            marks: Marks::default(),
             aggregator: None,
             communities: Box::default(),
             ext_communities: Box::default(),
@@ -241,9 +252,13 @@ impl PathAttrs {
         }
     }
 
-    /// The next hop as an address (the global one for IPv6).
+    /// The next hop to use as an address (the global one for IPv6); that of
+    /// [`Hop::DISCARD`] for a route whose traffic is dropped.
     #[must_use]
     pub fn next_hop_addr(&self) -> IpAddr {
+        if self.marks.discard {
+            return Hop::DISCARD.gateway;
+        }
         match &self.next_hop {
             NextHop::Ipv4(a) => IpAddr::V4(*a),
             NextHop::Ipv6 { global, .. } => IpAddr::V6(*global),

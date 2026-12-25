@@ -482,7 +482,12 @@ fn op_line(a: &Applied, level: Level, msg: &'static str) -> Line {
     let mut fields = vec![("op", op.to_owned()), ("prefix", prefix.to_string())];
     match hop {
         Hops::One(hop) => {
-            fields.push(("gateway", hop.gateway.to_string()));
+            let gateway = if hop.is_discard() {
+                "blackhole".to_owned()
+            } else {
+                hop.gateway.to_string()
+            };
+            fields.push(("gateway", gateway));
             if let Some(oif) = hop.oif {
                 fields.push(("oif", oif.to_string()));
             }

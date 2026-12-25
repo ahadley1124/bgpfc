@@ -71,7 +71,7 @@ protocols near the end is not counted.
   Role is the operator's policy to keep from a provider.
 
 **Later** (AGENTS.md §9 steps 26 to 31): 2439, 4364, 4659, 4684, 4798, 5065,
-5291, 5292, 6996, 7196, 7300, 7311, 7432, 7947, 7999, 8205, 8208,
+5291, 5292, 6996, 7196, 7300, 7311, 7432, 7947, 8205, 8208,
 8277, 8669, 8893, 8955, 8956, 9012, 9117, 9252, 9494, 9552, 9830, 10085,
 10093.
 
@@ -287,7 +287,7 @@ These come from GROW, SIDR/SIDROPS, L3VPN/BESS, IDR-adjacent work and BCPs. This
 | [7908](https://datatracker.ietf.org/doc/html/rfc7908) | Problem Definition and Classification of BGP Route Leaks | Informational | `n/a` | The leaks that roles (RFC 9234) and ASPA stop or find. |
 | [7938](https://datatracker.ietf.org/doc/html/rfc7938) | Use of BGP for Routing in Large-Scale Data Centers | Informational | `n/a` | External sessions with private ASes and `maximum-paths`; nothing beyond them is needed. |
 | [4384](https://datatracker.ietf.org/doc/html/rfc4384) | BGP Communities for Data Collection | BCP 114 | `n/a` |  |
-| [7999](https://datatracker.ietf.org/doc/html/rfc7999) | BLACKHOLE Community | Informational | `later` | AGENTS.md §9 step 27. `65535:666` can be matched and set in policy; a discard route cannot be installed yet. |
+| [7999](https://datatracker.ietf.org/doc/html/rfc7999) | BLACKHOLE Community | Informational | `done` | `set next-hop blackhole` in an import policy installs a discard route (§3.3); nothing is dropped without it (§4). |
 | [3882](https://datatracker.ietf.org/doc/html/rfc3882) | Configuring BGP to Block Denial-of-Service Attacks | Informational | `n/a` | The design RFC 7999 replaced. |
 | [8326](https://datatracker.ietf.org/doc/html/rfc8326) | Graceful BGP Session Shutdown | PS | `done` | Initiator: `bgpfcctl graceful-shutdown` marks and demotes the routes of a session, then closes it, and `graceful-shutdown yes` only marks (§4.2, §4.3). Receiver: policy, `match community graceful-shutdown; set local-pref 0;` (§4.1). |
 | [8327](https://datatracker.ietf.org/doc/html/rfc8327) | Mitigating the Negative Impact of Maintenance through BGP Session Culling | BCP 214 | `n/a` | Operator practice. |

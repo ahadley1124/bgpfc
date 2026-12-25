@@ -160,6 +160,7 @@ set          = "local-pref" u32
              | "as-path" "prepend" asn { asn }
              | "as-path" "remove-private" ( "leading" | "all" ) [ "replace" ]   (* export policies only *)
              | "next-hop" "self" [ "all" ]                  (* all: also on reflected routes *)
+             | "next-hop" "blackhole"                       (* import policies only; see "Blackhole" *)
              | "rpki" ( "valid" | "invalid" | "not-found" ) ;   (* import policies only *)
 op           = "add" | "remove" | "replace" ;
 action       = "accept" | "reject" | "next" ;
@@ -996,6 +997,43 @@ after those that reject routes, since it accepts what it matches (with
 `action next` later terms go on, and may set `local-pref` again). A
 neighbor can use it to steer traffic away from a link at will (RFC 8326
 §6).
+
+**Blackhole.** A neighbor under attack can ask for the traffic to one of its
+hosts to be dropped before it reaches it: it announces the host with the
+`blackhole` community, 65535:666 (RFC 7999). bgpfcd does nothing of the sort
+by itself (§4). `set next-hop blackhole;` in an import policy makes a route
+one whose traffic is dropped, by a kernel route of the type `blackhole`, and
+a neighbor is only to have that for its own addresses, on a session where it
+was agreed (§3.3):
+
+```
+prefix-list customer-65010 { 192.0.2.0/24 le 32; }
+
+policy FROM-65010 {
+    term blackhole {
+        match prefix-list customer-65010;
+        match community blackhole;
+        set community add no-export;
+        set rpki not-found;
+        set next-hop blackhole;
+        action accept;
+    }
+    # ... the usual terms, which reject what is longer than /24
+}
+```
+
+- Put the term before those that reject long prefixes, or it is never
+  reached. `no-export` keeps the route inside the AS (RFC 7999 §3.2).
+- A `/32` is Invalid by the ROA of its network unless that has a `maxLength`
+  of 32, which it should not have (RFC 9319), and `enforcement drop-invalid`
+  then holds the route. `set rpki not-found;` lets it through, and with it
+  the origin validation of these routes: the prefix list is then all that
+  says whose addresses they are.
+- The next hop the route came with is not looked at, and the route is
+  never shared with others by `maximum-paths`. Internal neighbors are sent it
+  with our address as the next hop, so that what they have for the host is
+  dropped here.
+- `bgpfcd` warns of a term that does this and matches no prefix.
 
 **Graceful Restart.** `graceful-restart yes;` makes the neighbor take part
 in Graceful Restart (RFC 4724) with the Graceful Notification of RFC 8538:

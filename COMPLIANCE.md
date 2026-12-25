@@ -746,6 +746,14 @@ attribute with the routes it passes on.
 | 2.2.2.2 | The check of the leftmost AS can be disabled | MUST | done (`enforce-first-as no`, or `role rs-client`) | rib/lib.rs `admit` | rib tests `a_route_server_may_leave_its_as_out`; interop/tests/bird.rs `a_route_server_leaves_its_as_out` |
 | 2.2.2.2 | Per peer | SHOULD | done | bgpfcd/wiring.rs `peer_config` | config golden `first-as-internal.conf`; config/diff.rs `checks_of_the_routes_are_session_parameters` |
 
+## RFC 7999 — BLACKHOLE community
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 3.2 | A receiver adds NO_ADVERTISE, NO_EXPORT or the like, so that the route stays in the AS | SHOULD | done (the operator's policy, `set community add no-export`, as in the example of docs/config.md, "Blackhole") | policy/lib.rs `apply` | interop/tests/blackhole.rs `a_customer_has_the_traffic_to_a_host_dropped` |
+| 3.3 | Honored only for prefixes covered by one the neighbor may advertise, and where the two agreed on it | MUST | done (the operator's policy again: a prefix list, on that neighbor; a term that drops traffic and matches no prefix is warned of) | config/validate.rs `warnings` | config golden `blackhole-warning.conf`; interop as above |
+| 4 | No traffic is dropped without an explicit directive of the operator | SHOULD NOT | done (`set next-hop blackhole`) | rib/attrs.rs `Marks::discard`, fib/route.rs `RouteMsg::through` | interop as above; rib tests `a_blackhole_route_needs_no_next_hop_and_is_sent_with_ours`; fib tests `a_blackhole_route_is_what_iproute2_sends` |
+
 ## RFC 7911 — Advertisement of Multiple Paths (ADD-PATH)
 
 In this section "rib add-path" is `crates/bgpfc-rib/src/tests/add_path.rs`,

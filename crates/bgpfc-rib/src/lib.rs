@@ -103,7 +103,7 @@ use bgpfc_wire::route_refresh::RouteRefreshMessage;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 
-pub use attrs::{Interner, PathAttrs};
+pub use attrs::{Interner, Marks, PathAttrs};
 pub use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RouteOrigin, RovState, Startup};
 pub use decision::{Candidate, Neighbor, Ranking};
 pub use export::{Batch, Source};
@@ -3683,10 +3683,10 @@ fn judge(
             // undo it or change the attribute (see `exported`).
             a.otc = attrs.otc;
             // The mark of a MED export policy set (RFC 4271 §5.1.4).
-            a.policy_med = false;
+            a.marks.med = false;
             // Nor does it reach the reflection attributes (RFC 4456 §10),
             // and the next hop's mark is export policy's too.
-            a.policy_next_hop = false;
+            a.marks.next_hop = false;
             a.reflection.clone_from(&attrs.reflection);
             interner.intern(a)
         }

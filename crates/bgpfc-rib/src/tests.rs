@@ -95,14 +95,13 @@ pub(crate) fn attrs(path: &[u32], next_hop: &str) -> PathAttrs {
         },
     };
     PathAttrs {
+        marks: crate::Marks::default(),
         origin: Origin::Igp,
         as_path: AsPath::sequence(&path.iter().map(|a| Asn(*a)).collect::<Vec<_>>()),
         next_hop,
         med: None,
         local_pref: None,
         atomic_aggregate: false,
-        policy_med: false,
-        policy_next_hop: false,
         aggregator: None,
         communities: Box::default(),
         ext_communities: Box::default(),
@@ -1921,7 +1920,7 @@ impl Med {
         };
         let mut m = a.clone();
         m.med = med;
-        m.policy_med = med.is_some();
+        m.marks.med = med.is_some();
         crate::Verdict::Modified(m)
     }
 }

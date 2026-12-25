@@ -41,7 +41,9 @@ fn misplaced_actions(cfg: &Config, err: &mut impl FnMut(Pos, String)) {
             let sets = |wanted: fn(&SetAction) -> bool| term.sets.iter().any(wanted);
             let state = export.filter(|_| sets(|s| matches!(s, SetAction::Rpki(_))));
             let private = import.filter(|_| sets(|s| matches!(s, SetAction::RemovePrivate { .. })));
+            let blackhole = export.filter(|_| sets(|s| matches!(s, SetAction::Blackhole)));
             for (n, does, only, is) in [
+                (blackhole, "drops traffic", "import", "export"),
                 (state, "sets the validation state", "import", "export"),
                 (private, "removes private AS numbers", "export", "import"),
             ] {
@@ -159,6 +161,24 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<ConfigError> {
                 n.addr
             ),
         ));
+    }
+    // RFC 7999 §3.3: a route is to be honored only when "covered by an equal
+    // or shorter prefix that the neighboring network is authorized to
+    // advertise".
+    for policy in &cfg.policies {
+        for term in &policy.terms {
+            let which = |m: &Match| matches!(m, Match::Prefix(_) | Match::PrefixList(_));
+            if term.sets.contains(&SetAction::Blackhole) && !term.matches.iter().any(which) {
+                warnings.push(ConfigError::new(
+                    term.pos,
+                    format!(
+                        "term `{}` of policy `{}` drops the traffic to whatever prefix a \
+                         neighbor names; add a `match prefix-list` of its own (RFC 7999 §3.3)",
+                        term.name, policy.name
+                    ),
+                ));
+            }
+        }
     }
     for d in &cfg.dynamic {
         if d.prefix.prefix_len() == 0 && d.neighbor.authentication.is_none() {

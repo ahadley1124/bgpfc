@@ -465,15 +465,15 @@ impl Fib {
                 // A batch changes a prefix once at most, so what is
                 // installed is what the operation finds.
                 Op::Set { prefix, hop } if self.routes.installed(prefix).is_some() => {
-                    RouteMsg::unicast(*prefix, hop, self.table, self.protocol)
+                    RouteMsg::through(*prefix, hop, self.table, self.protocol)
                         .encode_set_with(seq, ack)
                 }
                 Op::Set { prefix, hop } => {
-                    RouteMsg::unicast(*prefix, hop, self.table, self.protocol)
+                    RouteMsg::through(*prefix, hop, self.table, self.protocol)
                         .encode_add_with(seq, ack)
                 }
                 Op::Delete { prefix, hop } => {
-                    RouteMsg::unicast(*prefix, hop, self.table, self.protocol)
+                    RouteMsg::through(*prefix, hop, self.table, self.protocol)
                         .encode_delete_with(seq, ack)
                 }
             });
@@ -969,7 +969,7 @@ mod tests {
     #[test]
     fn a_dump_that_ends_with_an_error_fails() {
         let payload = |code: i32| code.to_ne_bytes();
-        let ours = RouteMsg::unicast(p("192.0.2.0/24"), &h("10.0.0.1"), 254, 186);
+        let ours = RouteMsg::through(p("192.0.2.0/24"), &h("10.0.0.1"), 254, 186);
         let mut part = ours.encode_set(5);
         // A part of a dump: NLM_F_MULTI, the type of the routes it lists.
         part[6..8].copy_from_slice(&netlink::NLM_F_MULTI.to_ne_bytes());

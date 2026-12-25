@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use bgpfc_rib::attrs::UnknownAttribute;
 use bgpfc_rib::export::{rewrite, same_rewrite};
-use bgpfc_rib::{PathAttrs, PeerInfo, Reflection, Reflector};
+use bgpfc_rib::{Marks, PathAttrs, PeerInfo, Reflection, Reflector};
 use bgpfc_wire::as_path::{AsPath, AsPathSegment, SegmentType};
 use bgpfc_wire::attribute::{Aggregator, Origin};
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
@@ -83,7 +83,7 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
             0u8..2,
             as_path(),
             next_hop,
-            (proptest::option::of(0u32..2), any::<bool>()),
+            (proptest::option::of(0u32..2), any::<bool>(), any::<bool>()),
         ),
         (
             proptest::option::of(prop_oneof![Just(100u32), Just(200)]),
@@ -112,7 +112,7 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
     )
         .prop_map(
             |(
-                (origin, as_path, next_hop, (med, policy_med)),
+                (origin, as_path, next_hop, (med, policy_med, discard)),
                 (local_pref, atomic, aggregator),
                 (c, e, l, u, otc, reflection),
             )| {
@@ -123,8 +123,11 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
                     med,
                     local_pref,
                     atomic_aggregate: atomic,
-                    policy_med,
-                    policy_next_hop: med.is_some(),
+                    marks: Marks {
+                        med: policy_med,
+                        next_hop: med.is_some(),
+                        discard,
+                    },
                     aggregator,
                     communities: c,
                     ext_communities: e,
@@ -221,9 +224,12 @@ fn mix(a: &PathAttrs, b: &PathAttrs, mask: u16) -> PathAttrs {
     if take(2) {
         m.next_hop = b.next_hop;
     }
+    if take(13) {
+        m.marks.discard = b.marks.discard;
+    }
     if take(3) {
         m.med = b.med;
-        m.policy_med = b.policy_med;
+        m.marks.med = b.marks.med;
     }
     if take(4) {
         m.local_pref = b.local_pref;

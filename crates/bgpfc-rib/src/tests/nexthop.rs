@@ -1729,3 +1729,70 @@ fn the_nearer_exit_wins_and_follows_the_igp() {
     send(&mut rib, &i2, &[dst], &[65_002, 7], "10.0.0.2");
     assert_eq!(exit(&rib), i1.addr);
 }
+
+/// Import policy that drops the traffic to `/32`s and tags them, as the
+/// policy of `docs/config.md` ("Blackhole") does.
+struct DropHosts;
+
+impl Policies for DropHosts {
+    fn import(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        prefix: Prefix,
+        attrs: &PathAttrs,
+        _: RovState,
+    ) -> Imported {
+        let mut a = attrs.clone();
+        a.marks.discard = prefix.prefix_len() == 32;
+        Verdict::Modified(a).into()
+    }
+
+    fn export(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        _: &PathAttrs,
+        _: RovState,
+    ) -> Verdict {
+        Verdict::Accept
+    }
+}
+
+/// RFC 7999 §3.3: the traffic to the route is dropped, whatever its next hop
+/// is or resolves to, and an internal peer sends its own here.
+#[test]
+fn a_blackhole_route_needs_no_next_hop_and_is_sent_with_ours() {
+    let (host, net) = ("192.0.2.66/32", "192.0.2.0/24");
+    let mut rib = Rib::with_policies(LOCAL_AS, Box::new(DropHosts));
+    rib.set_multipath(
+        Multipath {
+            external: 4,
+            internal: 4,
+            relax: true,
+        },
+        &mut Vec::new(),
+    );
+    kernel(&mut rib, table(&[]));
+    let (e1, e2) = two_peers(&mut rib);
+    let inner = peer("10.0.0.3", LOCAL_AS.0, 3);
+    outputs(|o| rib.peer_up(inner.clone(), now(), o));
+    let out = send(&mut rib, &e1, &[host, net], &[65_001], "198.51.100.1");
+    assert_eq!(held(&rib, net), [Some(Held::NextHop)]);
+    assert_eq!(held(&rib, host), [None]);
+    let changes = fib(&out);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].next_hop, Some(Hop::DISCARD.into()));
+    // It shares its traffic with no other route, better or worse.
+    send(&mut rib, &e2, &[host], &[65_002], "10.0.0.2");
+    rib.check_multipath();
+    let sent = sends(&out, inner.addr);
+    let sent = &decode_sent(sent[0], &inner)[0];
+    assert_eq!(sent.next_hop(), Some("10.0.0.254".parse().unwrap()));
+    // No change of the kernel's table moves it.
+    let lan = KernelChange::Route(connected("198.51.100.0/24", 2));
+    let out = change(&mut rib, &[lan]);
+    assert_eq!(report(&out).released, 1);
+    assert_eq!(rib.next_hops()[0].to_string(), "blackhole");
+}
