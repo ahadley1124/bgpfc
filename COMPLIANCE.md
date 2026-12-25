@@ -280,6 +280,29 @@ is `done`.
 | 4 | Send only if the peer advertised the capability; ignore unadvertised families | SHOULD | done (a soft reset, or a reload that changes the import policy of a peer whose routes import policy dropped and the RIB did not keep (RFC 4271 §3 row), sends ROUTE-REFRESH only to peers that advertised it, for negotiated families, those of a reload only for the families in which import policy dropped a route, each then sent again whole; one received for an unadvertised family is ignored) | bgpfcd/peer.rs `request_routes`, `primary_message`, rib/reimport.rs `Rib::reimport` | interop `control_plane_commands`, `control_plane_reload_and_reset`, fsm tests `open_negotiation`, rib/src/tests/reimport.rs `a_peer_that_cannot_be_asked_is_reported_missing`, bgpfcd/rib.rs `a_request_for_routes_reaches_the_wire_for_the_negotiated_families` |
 | 4 | On a ROUTE-REFRESH, re-advertise the Adj-RIB-Out of the family | MUST | done (routes held by RFC 4271 §9.2.1.1 go out as they are now, and every interval restarts; with Enhanced Route Refresh the table is bracketed, RFC 7313 §4) | rib/lib.rs `refresh`, rib/pacing.rs `Pacing::readvertise`, bgpfcd/rib.rs | rib tests `new_peer_receives_the_loc_rib_and_route_refresh_resends_it`, `mrai_route_refresh_and_policy_changes_go_through_the_pacing`, interop `routes_are_relayed_withdrawn_and_refreshed` |
 
+## RFC 5291, RFC 5292 — Outbound route filtering, by prefix
+
+`orf-prefix` turns it on for a neighbor; without it a ROUTE-REFRESH with filters
+is one of a wrong length.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 5291 §4 | ORF entries in a ROUTE-REFRESH: When-to-refresh, then per type a length and entries; Reserved bits zero, ignored on receipt | MUST | done | wire/orf.rs | orf.rs `a_message_is_laid_out_as_in_the_figures` |
+| 5291 §5 | The capability, code 3 | SHOULD | done | wire/capability.rs `FilterTuple`, bgpfcd/wiring.rs `peer_config` | capability.rs `outbound_route_filtering_is_laid_out_as_in_figure_3` |
+| 5291 §6 | Support the ROUTE-REFRESH message | MUST | done | (RFC 2918) | |
+| 5291 §6 | Where both sides agreed on filters for a family, no routes before a ROUTE-REFRESH for it, without filters or with IMMEDIATE | SHOULD NOT | done (for ten seconds) | rib/orf.rs `await_filters`, `heard` | rib tests `a_peer_with_filters_is_heard_before_it_is_sent_routes` |
+| 5291 §6 | Where they did not, normal procedures | MUST | done | the same | rib tests `filters_nobody_agreed_on_are_ignored` |
+| 5291 §6 | Send filters only to a peer that takes them, of types it takes | may only | done | bgpfcd/peer.rs `send_filters` | interop/tests/orf.rs |
+| 5291 §6 | Filters of a type or family not agreed on are ignored | info | done | wire/orf.rs `decode_changes`, rib/orf.rs `Rib::filter` | orf.rs `other_types_are_passed_over_and_what_cannot_be_read_empties_the_filter` |
+| 5291 §6 | An entry with an unrecognized value removes the whole filter; REMOVE of one that is not there is ignored | info | done | rib/orf.rs `Filter` | the same; rib/orf.rs `the_first_match_decides` |
+| 5291 §6 | IMMEDIATE: advertise again all the routes affected | MUST | done (those alone) | rib/orf.rs `refilter` | rib tests `a_filter_acts_when_it_says_and_on_what_it_changes`, rib/tests/sent.rs |
+| 5291 §6 | DEFER: with the next plain or IMMEDIATE ROUTE-REFRESH | info | done | rib/orf.rs, rib/lib.rs `Rib::refresh` | the same |
+| 5291 §6 | Changed filters are sent with IMMEDIATE, or with DEFER and a plain ROUTE-REFRESH | MUST | done | bgpfcd/peer.rs `send_filters` | interop/tests/orf.rs |
+| 5291 §6 | The latter where other policy changes too | MUST | done (a changed import policy asks with a route refresh of its own, `Rib::reimport`) | the same | |
+| 5291 §6 | A route that matches no entry of a filter that has some is not advertised | SHOULD NOT | done | rib/orf.rs `Filter::wants` | rib/orf.rs `the_first_match_decides` |
+| 5292 §2 | 0 <= Length < Minlen <= Maxlen <= the address size, of those specified | MUST | done | wire/orf.rs `PrefixEntry::is_valid`, config/ast.rs `PrefixEntry::filter` | config/diff.rs `a_filter_has_the_lengths_of_the_prefix_list` |
+| 5292 §4 | Matching as in Table 1; the lowest sequence number that matches decides | info | done | wire/orf.rs `PrefixEntry::takes`, rib/orf.rs | orf.rs `lengths_match_as_in_table_1`, rib/orf.rs `the_first_match_decides` |
+
 ## RFC 7313 — Enhanced Route Refresh
 
 A neighbor advertises the capability unless it has `enhanced-refresh no`

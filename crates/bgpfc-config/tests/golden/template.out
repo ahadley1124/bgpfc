@@ -272,6 +272,10 @@ Config {
             next_hop_check: On,
             first_as: Enforced,
             route_server_client: No,
+            orf_prefix: OrfPrefix {
+                send: None,
+                receive: None,
+            },
             aigp: None,
         },
         Neighbor {
@@ -389,6 +393,10 @@ Config {
             next_hop_check: On,
             first_as: Enforced,
             route_server_client: No,
+            orf_prefix: OrfPrefix {
+                send: None,
+                receive: None,
+            },
             aigp: None,
         },
         Neighbor {
@@ -518,6 +526,10 @@ Config {
             next_hop_check: On,
             first_as: Enforced,
             route_server_client: No,
+            orf_prefix: OrfPrefix {
+                send: None,
+                receive: None,
+            },
             aigp: None,
         },
         Neighbor {
@@ -600,6 +612,10 @@ Config {
             next_hop_check: On,
             first_as: Enforced,
             route_server_client: No,
+            orf_prefix: OrfPrefix {
+                send: None,
+                receive: None,
+            },
             aigp: None,
         },
         Neighbor {
@@ -662,6 +678,10 @@ Config {
             next_hop_check: On,
             first_as: Enforced,
             route_server_client: No,
+            orf_prefix: OrfPrefix {
+                send: None,
+                receive: None,
+            },
             aigp: None,
         },
         Neighbor {
@@ -724,6 +744,10 @@ Config {
             next_hop_check: On,
             first_as: Enforced,
             route_server_client: No,
+            orf_prefix: OrfPrefix {
+                send: None,
+                receive: None,
+            },
             aigp: None,
         },
     ],

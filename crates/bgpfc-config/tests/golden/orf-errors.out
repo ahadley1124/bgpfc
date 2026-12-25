@@ -1,0 +1,12 @@
+orf-errors.conf:4:59: expected `orf-prefix send NAME` or `orf-prefix receive [N]`
+  neighbor 192.0.2.2 { remote-as 64511; import A; export A; orf-prefix; orf-prefix receive 0; }
+                                                            ^
+orf-errors.conf:4:90: `orf-prefix receive` takes at least one entry
+  neighbor 192.0.2.2 { remote-as 64511; import A; export A; orf-prefix; orf-prefix receive 0; }
+                                                                                           ^
+orf-errors.conf:5:59: expected `orf-prefix send NAME` or `orf-prefix receive [N]`
+  neighbor 192.0.2.3 { remote-as 64511; import A; export A; orf-prefix send; orf-prefix receive many; }
+                                                            ^
+orf-errors.conf:5:95: `many` is not a number of entries
+  neighbor 192.0.2.3 { remote-as 64511; import A; export A; orf-prefix send; orf-prefix receive many; }
+                                                                                                ^

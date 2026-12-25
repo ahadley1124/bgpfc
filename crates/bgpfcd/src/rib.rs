@@ -59,10 +59,11 @@ use bgpfc_rib::{
     AspaRejudged, EnhancedRefresh, FibChange, Output, PathLimit, PeerInfo, RefreshIgnored,
     Reimport, Rejudged, Revalidation, Rib, RouteStatus, Sink, StartupChange, Transition,
 };
-use bgpfc_rib::{Counted, LimitReport, Over, PrefixLimit};
+use bgpfc_rib::{Cleared, Counted, LimitReport, Over, PrefixLimit};
 use bgpfc_rpki::AffectedPrefixes;
 use bgpfc_wire::capability::Capability;
 use bgpfc_wire::mp::NextHop;
+use bgpfc_wire::orf::FilterMessage;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::PeerKind;
@@ -248,26 +249,13 @@ fn handle(
             log_update(peer, &update);
             rib.update(peer, &update, now, out);
         }
-        RibMsg::RouteRefresh { peer, family } => {
-            bgpfc_log::info!("rib: route refresh", peer = peer, family = family);
-            rib.refresh(peer, family, now, out);
-        }
+        msg @ (RibMsg::RouteRefresh { .. }
+        | RibMsg::Filter { .. }
+        | RibMsg::RefreshBegin { .. }
+        | RibMsg::RefreshEnd { .. }) => route_refresh(rib, msg, now, out),
         RibMsg::EndOfRib { peer, family } => {
             bgpfc_log::info!("rib: end-of-rib", peer = peer, family = family);
             rib.end_of_rib(peer, family, now, out);
-        }
-        RibMsg::RefreshBegin { peer, family } => {
-            let stale = rib.refresh_begin(peer, family, now, out);
-            bgpfc_log::info!(
-                "rib: route refresh begins",
-                peer = peer,
-                family = family,
-                stale_routes = stale
-            );
-        }
-        RibMsg::RefreshEnd { peer, family } => {
-            bgpfc_log::info!("rib: route refresh ends", peer = peer, family = family);
-            rib.refresh_end(peer, family, now, out);
         }
         RibMsg::PeerDown { peer, retain, .. } => {
             peer_down(rib, peer, retain.as_ref(), now, out);
@@ -328,6 +316,31 @@ fn handle(
         RibMsg::Kernel(update) => kernel(rib, update, now, out),
         // After the changes of the table it follows, which went first.
         RibMsg::VerifyFib => verify_fib(fib),
+    }
+}
+
+/// A ROUTE-REFRESH of a peer, of whichever kind (RFC 2918, RFC 5291, RFC 7313).
+fn route_refresh(rib: &mut Rib, msg: RibMsg, now: Instant, out: &mut impl Sink) {
+    match msg {
+        RibMsg::RouteRefresh { peer, family } => {
+            bgpfc_log::info!("rib: route refresh", peer = peer, family = family);
+            rib.refresh(peer, family, now, out);
+        }
+        RibMsg::Filter { peer, message } => filter(rib, peer, &message, now, out),
+        RibMsg::RefreshBegin { peer, family } => {
+            let stale = rib.refresh_begin(peer, family, now, out);
+            bgpfc_log::info!(
+                "rib: route refresh begins",
+                peer = peer,
+                family = family,
+                stale_routes = stale
+            );
+        }
+        RibMsg::RefreshEnd { peer, family } => {
+            bgpfc_log::info!("rib: route refresh ends", peer = peer, family = family);
+            rib.refresh_end(peer, family, now, out);
+        }
+        _ => {}
     }
 }
 
@@ -423,6 +436,12 @@ fn session_up(settings: &RibSettings, up: &SessionUp<'_>) -> PeerInfo {
     info.options.long_lived.theirs =
         bgpfc_wire::capability::long_lived(&session.peer_capabilities).is_some();
     info.enhanced_refresh = enhanced_refresh(session, neighbor.refresh_stale_time);
+    if let Some(most) = neighbor
+        .filter_entries
+        .and_then(|n| usize::try_from(n).ok())
+    {
+        info.filters = session.filters_receive.iter().map(|f| (*f, most)).collect();
+    }
     info.add_path_send = add_path_send(settings, peer, &session.add_path_send);
     if !info.add_path_receive.is_empty() || !info.add_path_send.is_empty() {
         bgpfc_log::info!(
@@ -848,6 +867,32 @@ fn log_limit(r: &LimitReport) {
     );
 }
 
+/// Filters of what `peer` wants (RFC 5291 §6).
+fn filter(rib: &mut Rib, peer: IpAddr, message: &FilterMessage, now: Instant, out: &mut impl Sink) {
+    let Some(done) = rib.filter(peer, message, now, out) else {
+        bgpfc_log::debug!("rib: filters ignored", peer = peer, family = message.family);
+        return;
+    };
+    match done.cleared {
+        None => bgpfc_log::info!(
+            "rib: filters changed",
+            peer = peer,
+            family = message.family,
+            entries = done.entries
+        ),
+        Some(Cleared::Unreadable) => bgpfc_log::warn!(
+            "rib: filters removed, as one could not be read",
+            peer = peer,
+            family = message.family
+        ),
+        Some(Cleared::TooMany) => bgpfc_log::warn!(
+            "rib: filters removed, as they were more than `orf-prefix receive` allows",
+            peer = peer,
+            family = message.family
+        ),
+    }
+}
+
 /// The `advertisement-interval` configured for `peer`, if any.
 fn configured(intervals: &Intervals, peer: IpAddr) -> Option<Duration> {
     intervals.get(&peer).copied().flatten()
@@ -861,6 +906,7 @@ fn advertisement_interval(configured: Option<Duration>, kind: PeerKind) -> Durat
 
 fn peer_info(peer: IpAddr, local_addr: IpAddr, s: &Session, interval: Duration) -> PeerInfo {
     PeerInfo {
+        filters: Vec::new(),
         addr: peer,
         local_addr,
         remote_as: s.peer_as,
@@ -1830,6 +1876,8 @@ mod tests {
 
     fn session(peer_as: u32, kind: PeerKind) -> Session {
         Session {
+            filters_send: Vec::new(),
+            filters_receive: Vec::new(),
             peer_as: Asn(peer_as),
             peer_router_id: RouterId::new(1).unwrap(),
             peer: kind,
@@ -2345,6 +2393,7 @@ mod tests {
         let mut fsm = bgpfc_fsm::Config::new(Asn(65_000), RouterId::new(1).unwrap(), Asn(65_001));
         fsm.capabilities = vec![bgpfc_wire::capability::Capability::Multiprotocol(V4)];
         let cfg = crate::peer::PeerConfig {
+            filters: Vec::new(),
             addr,
             port: listener.local_addr().unwrap().port(),
             fsm,
@@ -2418,6 +2467,7 @@ mod tests {
         let mut fsm = bgpfc_fsm::Config::new(Asn(65_000), RouterId::new(1).unwrap(), Asn(65_001));
         fsm.capabilities = vec![Capability::Multiprotocol(V4), Capability::RouteRefresh];
         let cfg = crate::peer::PeerConfig {
+            filters: Vec::new(),
             addr,
             port: listener.local_addr().unwrap().port(),
             fsm,
@@ -2658,6 +2708,7 @@ mod tests {
         let mut fsm = bgpfc_fsm::Config::new(Asn(65_000), RouterId::new(1).unwrap(), Asn(65_001));
         fsm.capabilities = vec![bgpfc_wire::capability::Capability::Multiprotocol(V4)];
         let cfg = crate::peer::PeerConfig {
+            filters: Vec::new(),
             addr,
             port: listener.local_addr().unwrap().port(),
             fsm,

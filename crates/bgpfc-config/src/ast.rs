@@ -12,6 +12,7 @@ use std::time::Duration;
 use bgpfc_rpki::{AspaMode, Enforcement, RovState, Startup};
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
+use bgpfc_wire::orf;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::role::LocalRole;
 use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, RouterId};
@@ -236,6 +237,31 @@ impl Config {
     #[must_use]
     pub fn outside_as(&self) -> Asn {
         (self.confederation.as_ref()).map_or(self.local_as, |c| c.identifier)
+    }
+
+    /// The filters that `n` is asked to put on what it sends us, by family (RFC
+    /// 5292): those of its families that the prefix list has entries of.
+    #[must_use]
+    pub fn filters(&self, n: &Neighbor) -> Vec<(AddressFamily, Vec<orf::PrefixEntry>)> {
+        let list = n
+            .orf_prefix
+            .send
+            .as_deref()
+            .and_then(|l| self.prefix_list(l));
+        let Some(list) = list else {
+            return Vec::new();
+        };
+        let of = |family: AddressFamily| {
+            let entries = list.entries.iter().filter(|e| e.prefix.family() == family);
+            // Every entry permits, so their order is of no matter.
+            (entries.zip(1..))
+                .map(|(e, i)| e.filter(5 * i))
+                .collect::<Vec<_>>()
+        };
+        (n.families.iter())
+            .map(|f| (*f, of(*f)))
+            .filter(|(_, entries)| !entries.is_empty())
+            .collect()
     }
 
     /// What kind of a neighbor `n` is.
@@ -1083,6 +1109,34 @@ pub struct PrefixEntry {
     pub le: Option<u8>,
 }
 
+impl PrefixEntry {
+    /// The entry as one of a filter for a neighbor, at `sequence` (RFC 5292 §2:
+    /// "0 <= Length < Minlen <= Maxlen").
+    fn filter(&self, sequence: u32) -> orf::PrefixEntry {
+        let len = self.prefix.prefix_len();
+        let most = if self.prefix.addr().is_ipv4() {
+            32
+        } else {
+            128
+        };
+        // From the entry's own length on is a minimum that is unspecified.
+        let min = self.ge.filter(|ge| *ge > len);
+        let max = match (self.ge, self.le) {
+            (_, Some(le)) => Some(le),
+            (Some(_), None) if min.is_none() => Some(most),
+            _ => None,
+        };
+        orf::PrefixEntry {
+            sequence,
+            permit: true,
+            prefix: self.prefix,
+            min: min.unwrap_or(0),
+            // No longer than its own is its own.
+            max: max.filter(|m| *m > len).unwrap_or(0),
+        }
+    }
+}
+
 /// A named list of prefixes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrefixList {
@@ -1592,6 +1646,8 @@ pub struct Neighbor {
     /// `route-server-client yes-no`: we are a route server and the external
     /// neighbor a client of it (RFC 7947). `No` by default.
     pub route_server_client: RouteServerClient,
+    /// `orf-prefix`: the filters exchanged with the neighbor (RFC 5291).
+    pub orf_prefix: OrfPrefix,
     /// `aigp yes-no`: the accumulated IGP metric is exchanged with the
     /// neighbor (RFC 7311 §3.3). `None` takes the default: with an internal
     /// one it is, with an external one not.
@@ -1629,6 +1685,22 @@ impl From<bool> for NextHopCheck {
             NextHopCheck::Off
         }
     }
+}
+
+/// `orf-prefix` of a neighbor (RFC 5292).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OrfPrefix {
+    /// `orf-prefix send NAME`: the neighbor is asked to send only what the
+    /// prefix list has.
+    pub send: Option<String>,
+    /// `orf-prefix receive [N]`: its own list is taken, of up to so many
+    /// entries.
+    pub receive: Option<u32>,
+}
+
+impl OrfPrefix {
+    /// The most entries of a neighbor's list by default.
+    pub const DEFAULT_ENTRIES: u32 = 1000;
 }
 
 /// `route-server-client yes-no` of a neighbor.
@@ -1823,7 +1895,8 @@ impl Neighbor {
     /// `local-address`: the local address of a connection cannot change,
     /// and one rule serves them all. `authentication` is left out, since
     /// the secrets are in files this crate does not read: bgpfcd compares
-    /// what they hold. `bfd` is left out too, as it runs beside the
+    /// what they hold. So is the list of `orf-prefix send`, which can be sent
+    /// again: [`Config::filters`] says what is in it. `bfd` is left out too, as it runs beside the
     /// session. What route reflection makes of the
     /// session is one too, but not the neighbor's alone:
     /// [`Config::reflector`] says it, and
@@ -1850,6 +1923,10 @@ impl Neighbor {
             client: other.client,
             bfd: other.bfd.clone(),
             authentication: other.authentication.clone(),
+            orf_prefix: OrfPrefix {
+                send: other.orf_prefix.send.clone(),
+                receive: self.orf_prefix.receive,
+            },
             ..self.clone()
         };
         same == other

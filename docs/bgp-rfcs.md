@@ -26,14 +26,14 @@ DS is Draft Standard. `scripts/new-rfcs.sh` looks for newer ones.
 
 ## Where bgpfc stands
 
-Of the 177 BGP RFCs below, 47 are `done`, 6 `partial`,
-21 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
+Of the 177 BGP RFCs below, 49 are `done`, 6 `partial`,
+19 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
 protocols near the end is not counted.
 
-**Done:** 1997, 2385, 2545, 2918, 4360, 4456, 4486, 4760, 5065, 5396, 5492,
-5668, 6286, 6608, 6793, 6811, 6996, 7300, 7311, 7606, 7607, 7705, 7854, 7911,
-7947, 7999, 8092, 8212, 8326, 8538, 8642, 8654, 8671, 8893, 8950, 9003, 9069,
-9072, 9319, 9324, 9384, 9494, 9687, 9736, 9774, 10005, 10093.
+**Done:** 1997, 2385, 2545, 2918, 4360, 4456, 4486, 4760, 5065, 5291, 5292,
+5396, 5492, 5668, 6286, 6608, 6793, 6811, 6996, 7300, 7311, 7606, 7607, 7705,
+7854, 7911, 7947, 7999, 8092, 8212, 8326, 8538, 8642, 8654, 8671, 8893, 8950,
+9003, 9069, 9072, 9319, 9324, 9384, 9494, 9687, 9736, 9774, 10005, 10093.
 
 **Partial, with what is left:**
 
@@ -71,9 +71,9 @@ protocols near the end is not counted.
 - RFC 7454: operator practice, which `docs/config.md` covers for the features
   bgpfc has; there is no guide that goes through all of it yet (step 27).
 
-**Later** (AGENTS.md §9 steps 26 to 31): 2439, 4364, 4659, 4684, 4798, 5291,
-5292, 7196, 7432, 8205, 8208, 8277, 8669, 8955, 8956, 9012, 9117, 9252, 9552,
-9830, 10085.
+**Later** (AGENTS.md §9 steps 26 to 31): 2439, 4364, 4659, 4684, 4798, 7196,
+7432, 8205, 8208, 8277, 8669, 8955, 8956, 9012, 9117, 9252, 9552, 9830,
+10085.
 
 Also used by bgpfc: the Internet-Drafts draft-ietf-sidrops-8210bis-32 and
 draft-ietf-sidrops-aspa-verification-29 (RTR version 2 and ASPA, tracked in
@@ -196,8 +196,8 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 | [1965](https://datatracker.ietf.org/doc/html/rfc1965) | Autonomous System Confederations for BGP | Experimental; obsoleted by 3065 | `n/a` |  |
 | [3065](https://datatracker.ietf.org/doc/html/rfc3065) | Autonomous System Confederations for BGP | PS; obsoleted by 5065 | `n/a` |  |
 | [5065](https://datatracker.ietf.org/doc/html/rfc5065) | Autonomous System Confederations for BGP | DS; updated by 9774 | `done` | `confederation`; AGENTS.md §9 step 28. |
-| [5291](https://datatracker.ietf.org/doc/html/rfc5291) | Outbound Route Filtering Capability for BGP-4 | PS | `later` | AGENTS.md §9 step 28. |
-| [5292](https://datatracker.ietf.org/doc/html/rfc5292) | Address-Prefix-Based Outbound Route Filter for BGP-4 | PS | `later` | AGENTS.md §9 step 28. |
+| [5291](https://datatracker.ietf.org/doc/html/rfc5291) | Outbound Route Filtering Capability for BGP-4 | PS | `done` | `orf-prefix`; AGENTS.md §9 step 28. |
+| [5292](https://datatracker.ietf.org/doc/html/rfc5292) | Address-Prefix-Based Outbound Route Filter for BGP-4 | PS | `done` | `orf-prefix`; AGENTS.md §9 step 28. |
 | [10101](https://datatracker.ietf.org/doc/html/rfc10101) | Virtual Private Network (VPN) Prefix Outbound Route Filter (ORF) for BGP-4 | Experimental | `no` | VPN prefixes only. |
 | [7911](https://datatracker.ietf.org/doc/html/rfc7911) | Advertisement of Multiple Paths in BGP | PS | `done` | COMPLIANCE.md "RFC 7911". Path Identifiers need not be stable across a restart: stale paths are replaced by prefix and identifier and the rest go at the End-of-RIB (§5, with graceful restart). |
 | [5004](https://datatracker.ietf.org/doc/html/rfc5004) | Avoid BGP Best Path Transitions from One External to Another | PS | `no` | Would make the Loc-RIB depend on arrival order, against the RIB invariant in AGENTS.md §5. |

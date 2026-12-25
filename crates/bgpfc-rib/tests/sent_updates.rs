@@ -37,6 +37,7 @@ const V6: AddressFamily = AddressFamily::IPV6_UNICAST;
 /// internal IPv4 session, and an external IPv6 session without RFC 8950.
 fn peers() -> Vec<PeerInfo> {
     let peer = |addr: &str, local: &str, asn: u32, id: u32, enh: bool| PeerInfo {
+        filters: Vec::new(),
         addr: addr.parse().unwrap(),
         local_addr: local.parse().unwrap(),
         remote_as: Asn(asn),

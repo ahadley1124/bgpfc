@@ -1024,6 +1024,16 @@ impl Coordinator<'_> {
             notes.push(format!("tcp-ao keys changed for {}", rekeyed.len()));
         }
         self.change_keys(auths, &rekeyed);
+        if let Ok(table) = self.table.read() {
+            for addr in &diff.filters_changed {
+                if let (Some(handle), Some(n)) = (table.get(addr), new.neighbor(*addr)) {
+                    handle.set_filters(new.filters(n));
+                }
+            }
+        }
+        if !diff.filters_changed.is_empty() {
+            notes.push(format!("filters sent to {}", diff.filters_changed.len()));
+        }
         if !diff.bfd_changed.is_empty() {
             notes.push(format!("bfd changed for {}", diff.bfd_changed.len()));
         }

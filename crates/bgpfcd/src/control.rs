@@ -2015,6 +2015,7 @@ fn write_neighbor(
     }
     write_graceful_restart(j, r, restart);
     write_refreshing(j, r, restart);
+    write_filters(j, r, stats);
     j.end_object();
 }
 
@@ -2059,6 +2060,64 @@ fn write_refreshing(j: &mut Json, r: &PeerReport, restart: &RestartReport) {
             .end_object();
     }
     j.end_array();
+}
+
+/// The `filters` member of a neighbor, which it has where there are any (RFC
+/// 5291): the families it is asked for less of, with our entries, and those it
+/// asks us for less of, with its own.
+fn write_filters(
+    j: &mut Json,
+    r: &PeerReport,
+    stats: &[(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)],
+) {
+    let [sent, received] = filters(r, stats);
+    if sent.is_empty() && received.is_empty() {
+        return;
+    }
+    j.key("filters").begin_object();
+    for (which, families) in [("sent", sent), ("received", received)] {
+        j.key(which).begin_array();
+        for family in families {
+            j.begin_object().field_display("family", family.0);
+            if let Some(entries) = family.1 {
+                j.field_num("entries", u64::try_from(entries).unwrap_or(u64::MAX));
+            }
+            j.end_object();
+        }
+        j.end_array();
+    }
+    j.end_object();
+}
+
+/// The families filters go to the neighbor for, and those they come from it
+/// for with how many entries it has.
+fn filters(
+    r: &PeerReport,
+    stats: &[(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)],
+) -> [Vec<(AddressFamily, Option<usize>)>; 2] {
+    let sent = r.session.iter().flat_map(|s| &s.filters_send);
+    let received = (stats.iter())
+        .filter(|(i, _)| i.addr == r.addr)
+        .flat_map(|(_, s)| &s.filters);
+    [
+        sent.map(|f| (*f, None)).collect(),
+        received.map(|(f, n)| (*f, Some(*n))).collect(),
+    ]
+}
+
+/// The lines of `show neighbor` about them.
+fn filter_lines(
+    r: &PeerReport,
+    stats: &[(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)],
+) -> Vec<String> {
+    let [sent, received] = filters(r, stats);
+    let line = |what, (family, entries): (AddressFamily, Option<usize>)| {
+        let entries = entries.map_or(String::new(), |n| format!(", {n} entries"));
+        format!("  outbound route filter {what} for {family}{entries}")
+    };
+    (sent.into_iter().map(|f| line("sent", f)))
+        .chain(received.into_iter().map(|f| line("received", f)))
+        .collect()
 }
 
 /// The lines of `show neighbor` about the route refreshes the neighbor has
@@ -2422,6 +2481,7 @@ fn render_neighbor(
     }
     lines.extend(graceful_restart_lines(r, restart));
     lines.extend(refreshing_lines(r, restart));
+    lines.extend(filter_lines(r, stats));
     let mut j = Json::new();
     write_neighbor(&mut j, r, stats, restart);
     Reply {
@@ -3417,6 +3477,8 @@ mod tests {
     fn neighbor_detail_shows_the_extended_next_hop_families() {
         use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
         let mut session = bgpfc_fsm::Session {
+            filters_send: Vec::new(),
+            filters_receive: Vec::new(),
             peer_as: Asn(65_001),
             peer_router_id: RouterId::new(2).unwrap(),
             peer: bgpfc_wire::update::PeerKind::External,
@@ -3554,6 +3616,7 @@ mod tests {
             s.add_path_send = vec![v4, v6];
         }
         let info = bgpfc_rib::PeerInfo {
+            filters: Vec::new(),
             options: bgpfc_rib::SessionOptions::default(),
             addr,
             local_addr: "192.0.2.1".parse().unwrap(),
@@ -3579,6 +3642,7 @@ mod tests {
             reflector: None,
         };
         let stats = bgpfc_rib::PeerStats {
+            filters: Vec::new(),
             received: vec![(v4, 2), (v6, 0)],
             held: Vec::new(),
             advertised: vec![(v4, 5), (v6, 3)],
@@ -3633,13 +3697,38 @@ mod tests {
         }
     }
 
+    /// A session with AS 65001 that agreed on `families` and nothing else.
+    fn plain_session(families: &[AddressFamily]) -> bgpfc_fsm::Session {
+        bgpfc_fsm::Session {
+            filters_send: Vec::new(),
+            filters_receive: Vec::new(),
+            peer_as: Asn(65_001),
+            peer_router_id: RouterId::new(2).unwrap(),
+            peer: bgpfc_wire::update::PeerKind::External,
+            hold_time: bgpfc_wire::types::HoldTime::new(90).unwrap(),
+            keepalive_time: Duration::from_secs(30),
+            four_octet_as: true,
+            extended_messages: false,
+            route_refresh: bgpfc_fsm::RouteRefresh::Supported,
+            families: families.to_vec(),
+            receive_families: families.to_vec(),
+            extended_next_hop_receive: Vec::new(),
+            extended_next_hop_send: Vec::new(),
+            add_path_receive: Vec::new(),
+            add_path_send: Vec::new(),
+            role: None,
+            restart: None,
+            peer_capabilities: Vec::new(),
+        }
+    }
+
     #[test]
     fn neighbor_detail_counts_routes_per_family_against_the_limit() {
-        use bgpfc_wire::types::HoldTime;
         let addr: IpAddr = "192.0.2.2".parse().unwrap();
         let v4 = AddressFamily::IPV4_UNICAST;
         let v6 = AddressFamily::IPV6_UNICAST;
         let info = bgpfc_rib::PeerInfo {
+            filters: Vec::new(),
             options: bgpfc_rib::SessionOptions::default(),
             addr,
             local_addr: "192.0.2.1".parse().unwrap(),
@@ -3668,8 +3757,8 @@ mod tests {
             received: vec![(v4, 12), (v6, 3)],
             held: vec![(v4, 2), (v6, 0)],
             advertised: vec![(v4, 4), (v6, 0)],
-            input: bgpfc_rib::InputCounters::default(),
             over: vec![(v4, bgpfc_rib::Counted::Sent)],
+            ..bgpfc_rib::PeerStats::default()
         };
         let report = PeerReport {
             local_as: Asn(65_000),
@@ -3684,25 +3773,7 @@ mod tests {
             bfd: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
-            session: Some(bgpfc_fsm::Session {
-                peer_as: Asn(65_001),
-                peer_router_id: RouterId::new(2).unwrap(),
-                peer: bgpfc_wire::update::PeerKind::External,
-                hold_time: HoldTime::new(90).unwrap(),
-                keepalive_time: Duration::from_secs(30),
-                four_octet_as: true,
-                extended_messages: false,
-                route_refresh: bgpfc_fsm::RouteRefresh::Supported,
-                families: vec![v4, v6],
-                receive_families: vec![v4, v6],
-                extended_next_hop_receive: Vec::new(),
-                extended_next_hop_send: Vec::new(),
-                add_path_receive: Vec::new(),
-                add_path_send: Vec::new(),
-                role: None,
-                restart: None,
-                peer_capabilities: Vec::new(),
-            }),
+            session: Some(plain_session(&[v4, v6])),
             updates_in: 7,
             malformed: crate::malformed::MalformedReport::default(),
             updates_out: 1,
@@ -4666,6 +4737,8 @@ mod tests {
             state: bgpfc_fsm::State::Established,
             since: Duration::from_secs(5),
             session: Some(bgpfc_fsm::Session {
+                filters_send: Vec::new(),
+                filters_receive: Vec::new(),
                 peer_as: Asn(65_001),
                 peer_router_id: RouterId::new(2).unwrap(),
                 peer: bgpfc_wire::update::PeerKind::External,
@@ -4812,6 +4885,8 @@ mod tests {
         use bgpfc_wire::role::Role;
         use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
         let session = bgpfc_fsm::Session {
+            filters_send: Vec::new(),
+            filters_receive: Vec::new(),
             peer_as: Asn(65_001),
             peer_router_id: RouterId::new(2).unwrap(),
             peer: bgpfc_wire::update::PeerKind::External,
@@ -4903,6 +4978,8 @@ mod tests {
         let v6 = AddressFamily::IPV6_UNICAST;
         let addr: IpAddr = "192.0.2.2".parse().unwrap();
         let session = bgpfc_fsm::Session {
+            filters_send: Vec::new(),
+            filters_receive: Vec::new(),
             peer_as: Asn(65_001),
             peer_router_id: RouterId::new(2).unwrap(),
             peer: bgpfc_wire::update::PeerKind::External,
@@ -5343,6 +5420,7 @@ mod tests {
         let addr: IpAddr = "192.0.2.2".parse().unwrap();
         let v4 = AddressFamily::IPV4_UNICAST;
         let info = bgpfc_rib::PeerInfo {
+            filters: Vec::new(),
             options: bgpfc_rib::SessionOptions::default(),
             addr,
             local_addr: "192.0.2.1".parse().unwrap(),
@@ -5365,6 +5443,7 @@ mod tests {
             reflector: None,
         };
         let stats = bgpfc_rib::PeerStats {
+            filters: Vec::new(),
             received: vec![(v4, 7)],
             held: vec![(v4, 3)],
             advertised: vec![(v4, 1)],

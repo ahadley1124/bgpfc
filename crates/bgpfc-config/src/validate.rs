@@ -473,6 +473,15 @@ fn family_statements(n: &Neighbor, err: &mut impl FnMut(Pos, String)) {
 
 /// The checks of one neighbor's own statements against each other.
 fn neighbor(n: &Neighbor, cfg: &Config, err: &mut impl FnMut(Pos, String)) {
+    if let Some(name) = &n.orf_prefix.send
+        && cfg.prefix_list(name).is_none()
+    {
+        let what = format!(
+            "{}: `orf-prefix send` uses undefined prefix-list `{name}`",
+            n.label()
+        );
+        err(n.pos, what);
+    }
     if n.range.is_none()
         && let Some(problem) = neighbor_address_problem(n.addr)
     {

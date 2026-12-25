@@ -1,0 +1,3 @@
+orf-validation.conf:4:1: neighbor 192.0.2.2: `orf-prefix send` uses undefined prefix-list `OURS`
+  neighbor 192.0.2.2 { remote-as 64511; import A; export A; orf-prefix send OURS; }
+  ^

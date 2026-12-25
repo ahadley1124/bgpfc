@@ -20,6 +20,7 @@ use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
 use bgpfc_wire::community::Community;
 use bgpfc_wire::header::HEADER_LEN;
+use bgpfc_wire::orf::{self, FilterMessage, PrefixEntry, When};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::{DecodeContext, DecodedUpdate, PeerKind, UpdateMessage};
@@ -31,6 +32,7 @@ const V4: AddressFamily = AddressFamily::IPV4_UNICAST;
 fn peers() -> Vec<PeerInfo> {
     (0..4u8)
         .map(|i| PeerInfo {
+            filters: Vec::new(),
             addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, i + 1)),
             local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 254)),
             remote_as: if i < 2 {
@@ -155,6 +157,14 @@ enum Step {
     Refresh {
         peer: u8,
     },
+    /// A ROUTE-REFRESH with filters (RFC 5291), once for each.
+    Filter {
+        peer: u8,
+        defer: bool,
+        /// Prefix, whether it is wanted, and whether the entry is added; `None`
+        /// removes them all.
+        change: Option<(u8, bool, bool)>,
+    },
     /// The peer has room for another page of the table it is sent.
     More {
         peer: u8,
@@ -170,6 +180,8 @@ fn step() -> impl Strategy<Value = Step> {
         1 => any::<bool>().prop_map(Step::Policy),
         1 => (0u8..4).prop_map(|peer| Step::Refresh { peer }),
         4 => (0u8..4).prop_map(|peer| Step::More { peer }),
+        3 => (0u8..4, any::<bool>(), proptest::option::weighted(0.8, (0u8..4, any::<bool>(), any::<bool>())))
+            .prop_map(|(peer, defer, change)| Step::Filter { peer, defer, change }),
     ]
 }
 
@@ -237,6 +249,29 @@ fn deliver(out: Vec<Output>, infos: &[PeerInfo], views: &mut [BTreeMap<Prefix, P
     }
 }
 
+/// A message with one change of a filter.
+fn filter(defer: bool, change: Option<(u8, bool, bool)>) -> FilterMessage {
+    let changes = change.map_or(vec![orf::Change::RemoveAll], |(n, permit, add)| {
+        let entry = PrefixEntry {
+            sequence: u32::from(n),
+            permit,
+            prefix: prefix(n),
+            min: 0,
+            max: 0,
+        };
+        vec![if add {
+            orf::Change::Add(entry)
+        } else {
+            orf::Change::Remove(entry)
+        }]
+    });
+    FilterMessage {
+        family: V4,
+        when: if defer { When::Defer } else { When::Immediate },
+        changes: Some(changes),
+    }
+}
+
 /// What the RIB says that `info`'s peer has been sent.
 fn has(rib: &Rib, info: &PeerInfo) -> BTreeMap<Prefix, PathAttrs> {
     rib.adj_rib_out(info.addr, V4)
@@ -252,12 +287,16 @@ proptest! {
         steps in proptest::collection::vec(step(), 0..32),
         page in prop_oneof![1usize..4, Just(usize::MAX)],
         route_server in any::<bool>(),
+        filters in any::<bool>(),
     ) {
         let mut infos = peers();
         for info in infos.iter_mut().filter(|p| p.kind == PeerKind::External) {
             if route_server {
                 info.options.route_server = bgpfc_rib::RouteServer::ForClient;
             }
+        }
+        for info in infos.iter_mut().filter(|_| filters) {
+            info.filters = vec![(V4, 3)];
         }
         let now = Instant::now();
         let mut rib = Rib::with_policies(LOCAL_AS, Box::new(Picky(false)));
@@ -308,6 +347,10 @@ proptest! {
                 Step::Refresh { peer } => {
                     rib.refresh(infos[usize::from(*peer)].addr, V4, now, &mut out);
                 }
+                Step::Filter { peer, defer, change } => {
+                    let sent = rib.filter(infos[usize::from(*peer)].addr, &filter(*defer, *change), now, &mut out);
+                    prop_assert_eq!(sent.is_some(), filters);
+                }
                 Step::More { peer } => {
                     rib.more(infos[usize::from(*peer)].addr, now, &mut out);
                 }
@@ -338,6 +381,16 @@ proptest! {
                 prop_assert_eq!(&views[i], &has(&rib, info), "peer {} after {:?}", info.addr, s);
             }
         }
+        // The peers that have said nothing are waited for no longer, and what
+        // was deferred is asked for.
+        let later = now + Duration::from_secs(10);
+        let mut out = Vec::new();
+        rib.flush(later, &mut out);
+        for info in &infos {
+            rib.refresh(info.addr, V4, later, &mut out);
+        }
+        deliver(out, &infos, &mut views);
+        prop_assert_eq!(rib.next_deadline(), None);
         loop {
             let next = rib.unfinished().next();
             let Some(addr) = next else { break };
@@ -348,7 +401,7 @@ proptest! {
         for (i, info) in infos.iter().enumerate() {
             let expected = has(&rib, info);
             // RFC 7947 §2.3.1: none hidden from a client.
-            if info.options.is_client() {
+            if info.options.is_client() && !filters {
                 let policy = Picky(steps.iter().rev().find_map(|s| match s {
                     Step::Policy(which) => Some(*which),
                     _ => None,

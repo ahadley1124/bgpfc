@@ -607,6 +607,7 @@ fn engine_applies_each_neighbors_policies() {
     let engine = Engine::new(&cfg).unwrap();
     assert!(engine.policies().has("IN"));
     let peer = PeerInfo {
+        filters: Vec::new(),
         addr: ip("10.0.0.1"),
         local_addr: ip("10.0.0.254"),
         remote_as: Asn(65_001),
@@ -682,6 +683,7 @@ fn engine_applies_each_neighbors_policies() {
 
 fn peer_at(addr: &str) -> PeerInfo {
     PeerInfo {
+        filters: Vec::new(),
         addr: ip(addr),
         local_addr: ip("10.0.0.254"),
         remote_as: Asn(65_001),
@@ -939,6 +941,7 @@ fn engine_tells_next_hop_self_what_the_session_negotiated() {
     .unwrap();
     let engine = Engine::new(&cfg).unwrap();
     let mut peer = PeerInfo {
+        filters: Vec::new(),
         addr: ip("2001:db8::2"),
         local_addr: ip("2001:db8::1"),
         remote_as: Asn(65_000),
@@ -993,6 +996,7 @@ fn engine_keeps_each_neighbors_policies_apart() {
     .unwrap();
     let engine = Engine::new(&cfg).unwrap();
     let peer = |addr: &str| PeerInfo {
+        filters: Vec::new(),
         addr: ip(addr),
         local_addr: ip("10.0.0.254"),
         remote_as: Asn(65_001),

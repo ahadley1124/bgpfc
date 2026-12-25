@@ -564,6 +564,7 @@ mod tests {
 
     fn info() -> PeerInfo {
         PeerInfo {
+            filters: Vec::new(),
             addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9)),
             local_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 254)),
             remote_as: Asn(65_009),

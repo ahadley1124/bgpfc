@@ -61,9 +61,10 @@ impl Sessions {
     /// Whether peer `id` is to know of `prefix` yet: not while its first walk
     /// of the family is on the way there. O(1).
     pub(crate) fn reached(&self, id: PeerId, family: AddressFamily, prefix: Prefix) -> bool {
-        (self.peer(id).walks.iter())
-            .find(|w| w.family == family && w.why == Why::First)
-            .is_none_or(|w| w.at.is_some_and(|at| prefix <= at))
+        !self.awaits_filter(id, family)
+            && (self.peer(id).walks.iter())
+                .find(|w| w.family == family && w.why == Why::First)
+                .is_none_or(|w| w.at.is_some_and(|at| prefix <= at))
     }
 }
 

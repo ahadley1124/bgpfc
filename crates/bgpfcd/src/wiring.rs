@@ -10,13 +10,14 @@ use bgpfc_rib::{Aggregation, Ases, LocalAs, LongLived, Network, Origination, Ses
 use bgpfc_rib::{
     Counted, Output, Over, PathLimit, Policies, PrefixLimit, Reflector, Rib, RouteServer,
 };
-use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, NextHopEncoding};
+use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, FilterTuple, NextHopEncoding};
+use bgpfc_wire::orf::ADDRESS_PREFIX;
 use bgpfc_wire::types::Afi;
 use bgpfc_wire::update::{Confederation, PeerKind};
 
 use crate::auth::PeerAuth;
 use crate::messages::{AddPathLimits, Intervals, NeighborSettings, PrefixLimits, RibSettings};
-use crate::peer::PeerConfig;
+use crate::peer::{Filters, PeerConfig};
 use crate::rpki;
 
 /// How many destinations a neighbor is sent at once when it is sent a table:
@@ -29,6 +30,60 @@ pub(crate) fn ases(config: &bgpfc_config::Config) -> Ases {
         member: config.local_as,
         outside: config.outside_as(),
     }
+}
+
+/// The capabilities for `n` that do not change while it is configured so; the
+/// FSM adds those of the session. `filters` are ours for it.
+fn capabilities(n: &Neighbor, filters: &Filters) -> Vec<Capability> {
+    // RFC 2918 §4 and RFC 8654 §4: always offered.
+    let mut all: Vec<Capability> = n
+        .families
+        .iter()
+        .map(|f| Capability::Multiprotocol(*f))
+        .chain([Capability::RouteRefresh, Capability::ExtendedMessage])
+        .collect();
+    // RFC 7313 §3.1, §4: a speaker that supports the message subtypes
+    // SHOULD advertise the capability; `enhanced-refresh no` does not.
+    if n.enhanced_refresh.is_some() {
+        all.push(Capability::EnhancedRouteRefresh);
+    }
+    // RFC 8950 §4: one triple per `extended-next-hop` family, each with an
+    // IPv6 next hop, in one capability.
+    if !n.extended_next_hop.is_empty() {
+        all.push(Capability::ExtendedNextHop(
+            n.extended_next_hop
+                .iter()
+                .map(|f| NextHopEncoding {
+                    nlri_afi: f.afi,
+                    nlri_safi: u16::from(f.safi.to_u8()),
+                    next_hop_afi: Afi::Ipv6,
+                })
+                .collect(),
+        ));
+    }
+    // RFC 7911 §4: one capability with a tuple per `add-path` family. The
+    // ability to receive and the ability to send are separate statements,
+    // and a family can have either or both.
+    let paths = add_path_tuples(n);
+    if !paths.is_empty() {
+        all.push(Capability::AddPath(paths));
+    }
+    // RFC 5291 §5: which filters we take, and which we have.
+    let tuples: Vec<FilterTuple> = (n.families.iter())
+        .filter_map(|family| {
+            let send = filters.iter().any(|(f, _)| f == family);
+            let mode = AddPathMode::of(n.orf_prefix.receive.is_some(), send)?;
+            Some(FilterTuple {
+                family: *family,
+                kind: ADDRESS_PREFIX,
+                mode,
+            })
+        })
+        .collect();
+    if !tuples.is_empty() {
+        all.push(Capability::RouteFilters(tuples));
+    }
+    all
 }
 
 /// Whether we are a route server for `n`.
@@ -80,39 +135,9 @@ pub(crate) fn peer_config(
         ast::SendHoldTime::Seconds(s) => SendHoldTime::Fixed(Duration::from_secs(u64::from(s))),
     };
     // RFC 4760 §8: one Multiprotocol capability per configured family;
-    // RFC 2918 §4 and RFC 8654 §4: always offered.
-    fsm.capabilities = n
-        .families
-        .iter()
-        .map(|f| Capability::Multiprotocol(*f))
-        .chain([Capability::RouteRefresh, Capability::ExtendedMessage])
-        .collect();
-    // RFC 7313 §3.1, §4: a speaker that supports the message subtypes
-    // SHOULD advertise the capability; `enhanced-refresh no` does not.
-    if n.enhanced_refresh.is_some() {
-        fsm.capabilities.push(Capability::EnhancedRouteRefresh);
-    }
-    // RFC 8950 §4: one triple per `extended-next-hop` family, each with an
-    // IPv6 next hop, in one capability.
-    if !n.extended_next_hop.is_empty() {
-        fsm.capabilities.push(Capability::ExtendedNextHop(
-            n.extended_next_hop
-                .iter()
-                .map(|f| NextHopEncoding {
-                    nlri_afi: f.afi,
-                    nlri_safi: u16::from(f.safi.to_u8()),
-                    next_hop_afi: Afi::Ipv6,
-                })
-                .collect(),
-        ));
-    }
-    // RFC 7911 §4: one capability with a tuple per `add-path` family. The
-    // ability to receive and the ability to send are separate statements,
-    // and a family can have either or both.
-    let paths = add_path_tuples(n);
-    if !paths.is_empty() {
-        fsm.capabilities.push(Capability::AddPath(paths));
-    }
+    // RFC 5291 §5: which filters we take, and which we have.
+    let filters = config.filters(n);
+    fsm.capabilities = capabilities(n, &filters);
     // RFC 9234 §4.1, §4.2: our BGP Role, advertised and checked by the FSM
     // on an external session.
     fsm.role = n.role;
@@ -134,6 +159,7 @@ pub(crate) fn peer_config(
         allow_as_set: n.allow_as_set,
         settings: NeighborSettings {
             stale_time: n.graceful_restart.map(|gr| gr.stale_time),
+            filter_entries: n.orf_prefix.receive,
             refresh_stale_time: n.enhanced_refresh.map(|e| e.stale_time),
             reflector: config.reflector(n).map(|r| Reflector {
                 cluster_id: r.cluster_id,
@@ -166,6 +192,7 @@ pub(crate) fn peer_config(
         ttl: ttls.sent,
         min_ttl: ttls.least,
         local: n.local_address,
+        filters,
         auth: auth.cloned(),
         single_hop: ttls.single_hop,
     }

@@ -46,6 +46,7 @@ struct Route {
 fn peers() -> Vec<PeerInfo> {
     (0..4u8)
         .map(|i| PeerInfo {
+            filters: Vec::new(),
             addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, i + 1)),
             local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 254)),
             remote_as: match i {

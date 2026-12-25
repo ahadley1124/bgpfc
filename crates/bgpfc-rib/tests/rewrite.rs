@@ -149,6 +149,7 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
 /// Hop Encoding for IPv4, or internal.
 fn peer() -> impl Strategy<Value = PeerInfo> {
     (0u8..4, proptest::option::of(0u8..6), any::<bool>()).prop_map(|(k, role, rr)| PeerInfo {
+        filters: Vec::new(),
         addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
         local_addr: if k == 1 || k == 3 {
             IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0xfe))

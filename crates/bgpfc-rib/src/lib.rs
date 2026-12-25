@@ -75,6 +75,7 @@ pub mod local;
 pub mod monitor;
 pub mod multipath;
 pub mod nexthop;
+mod orf;
 pub mod otc;
 pub mod pacing;
 pub mod peer;
@@ -117,6 +118,7 @@ pub use export::{Batch, Source};
 pub use limits::{Counted, LimitReport, Over, PrefixLimit};
 pub use monitor::{Change, Watch};
 pub use multipath::{Hops, Multipath};
+pub use orf::{Cleared, Filtered};
 pub use peer::{
     Ases, EnhancedRefresh, LocalAs, LongLived, PathLimit, PeerInfo, RouteServer, SessionOptions,
 };
@@ -635,6 +637,8 @@ struct PeerState {
     info: PeerInfo,
     /// The tables it is being sent, one after the other.
     walks: Vec<Walk>,
+    /// What it wants of the families that it may send filters for.
+    wanted: FamilyMap<orf::Wanted>,
     /// What Phase 2 compares about the peer, for every route it sent.
     neighbor: Neighbor,
     /// Families disabled after an incorrect multiprotocol attribute
@@ -746,6 +750,9 @@ pub struct PeerStats {
     pub held: Vec<(AddressFamily, usize)>,
     /// Routes advertised to the peer, per negotiated family.
     pub advertised: Vec<(AddressFamily, usize)>,
+    /// The entries of the peer's filters, for each family that it may send some
+    /// for (RFC 5291).
+    pub filters: Vec<(AddressFamily, usize)>,
     /// What became of its UPDATEs.
     pub input: InputCounters,
     /// The prefix limits the session is over, or was until lately.
@@ -798,6 +805,8 @@ struct Deadline {
 pub struct Rib {
     /// The routes of our own.
     locals: Locals,
+    /// The peers whose filters are waited for.
+    awaited: Vec<orf::Awaited>,
     /// The aggregates among them.
     aggregates: Aggregates,
     /// Adj-RIBs-In and Loc-RIB together: every route per destination,
@@ -1108,6 +1117,7 @@ impl Rib {
     pub fn with_policies(us: impl Into<Ases>, policies: Box<dyn Policies>) -> Rib {
         Rib {
             locals: Locals::default(),
+            awaited: Vec::new(),
             aggregates: Aggregates::default(),
             tables: FamilyMap::default(),
             s: Sessions {
@@ -1234,6 +1244,10 @@ impl Rib {
         } else {
             Vec::new()
         };
+        let mut wanted = FamilyMap::default();
+        for (family, most) in &info.filters {
+            wanted.insert(*family, orf::Wanted::new(*most));
+        }
         let mut state = PeerState {
             neighbor: Neighbor::of(&info),
             info,
@@ -1249,6 +1263,7 @@ impl Rib {
             stale: None,
             refreshing: Vec::new(),
             walks: Vec::new(),
+            wanted,
             awaiting_end_of_rib,
             input: InputCounters::default(),
             limits: Limits::default(),
@@ -1263,6 +1278,7 @@ impl Rib {
         }
         self.s.add(state);
         self.resume_stale(addr, now, out);
+        self.await_filters(addr, now);
         for family in families {
             if !self.s.deferred(family) {
                 self.start_family(addr, family, now, out);
@@ -1417,9 +1433,12 @@ impl Rib {
         let Some(id) = self.s.up_id(addr) else {
             return;
         };
-        if !self.can_advertise(id, family) {
+        // RFC 5291 §6: a request without filters also says that those sent
+        // before are to be used.
+        if self.heard(id, family, now, out) || !self.can_advertise(id, family) {
             return;
         }
+        self.refilter(id, family, now, out);
         // RFC 7313 §4: "Before the speaker starts a route refresh that is
         // either initiated locally, or in response to a "normal route
         // refresh request" from the peer, the speaker MUST send a BoRR
@@ -1433,7 +1452,9 @@ impl Rib {
     /// negotiated, and (RFC 4724 §4.1) route selection is not deferred for
     /// it; the end of the deferral sends it all.
     fn can_advertise(&self, id: PeerId, family: AddressFamily) -> bool {
-        self.s.peer(id).info.speaks(family) && !self.s.deferred(family)
+        self.s.peer(id).info.speaks(family)
+            && !self.s.deferred(family)
+            && !self.s.awaits_filter(id, family)
     }
 
     /// After a change of export policy from `old`: what differs for `id`
@@ -1585,7 +1606,7 @@ impl Rib {
             let sweep = self.s.sweeps.peek().map(|Reverse((at, ..))| *at);
             clock.instant(release.into_iter().chain(sweep).min()?)
         });
-        let ours = self.locals.next_deadline();
+        let ours = (self.locals.next_deadline().into_iter()).chain(self.filter_deadline());
         restart.into_iter().chain(pacing).chain(ours).min()
     }
 
@@ -1598,6 +1619,7 @@ impl Rib {
         // RFC 4724 §4: the time a session has to come back in, the time
         // stale routes are kept and the time route selection is deferred.
         self.expire_restart(now, out);
+        self.expire_awaited(now, out);
         self.flush_locals(now, out);
         if self.s.clock.is_none() {
             return;
@@ -2516,6 +2538,9 @@ impl Rib {
             let n = p.limits.sent(&p.info, *family).unwrap_or(offered);
             stats.advertised.push((*family, n));
         }
+        for (family, wanted) in p.wanted.iter() {
+            stats.filters.push((family, wanted.entries()));
+        }
         stats.input = p.input;
         stats.over = p.limits.over();
         Some(stats)
@@ -2997,6 +3022,7 @@ impl Sessions {
             policies: &*self.cx.policies,
             validation: &*self.cx.validation,
             summaries: &self.summaries,
+            filter: None,
         }
     }
 
@@ -3015,7 +3041,7 @@ impl Sessions {
         to: PeerId,
     ) -> Option<Exported> {
         let best = best?;
-        if !self.reached(to, family, prefix) {
+        if !self.reached(to, family, prefix) || !self.wants(by, to, family, prefix) {
             return None;
         }
         let source = Source::of(&self.peer(best.peer).info);
@@ -3457,6 +3483,8 @@ struct Exporting<'a> {
     policies: &'a dyn Policies,
     validation: &'a dyn ValidationSource,
     summaries: &'a Summaries,
+    /// Its peer's filter, where that is not the one in use.
+    filter: Option<&'a orf::Filter>,
 }
 
 /// What Phase 2 needs of the RIB: the peers the routes name, and the

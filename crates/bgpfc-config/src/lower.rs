@@ -49,7 +49,8 @@ use crate::ast::{
     AddPathSend, Authentication, Bfd, CommunitySet, Confederation, Config, Control,
     DEFAULT_REFRESH_STALE_TIME, DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME,
     DynamicNeighbors, EnhancedRefresh, Fib, FibMode, GracefulRestart, Http, Multipath, Neighbor,
-    Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar, SendHoldTime, label,
+    OrfPrefix, Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar,
+    SendHoldTime, label,
 };
 use crate::ast::{IgpCost, LimitOn, LocalAs, MaximumPrefix};
 use crate::community::CommunityKind;
@@ -1756,6 +1757,8 @@ struct NeighborBuilder {
     next_hop_check: Once<bool>,
     first_as: Once<bool>,
     route_server_client: Once<bool>,
+    orf_send: Once<String>,
+    orf_receive: Once<u32>,
     aigp: Once<bool>,
     local_address: Once<IpAddr>,
     /// `add-path receive FAMILY yes|no`, each family once, whichever way.
@@ -1817,6 +1820,8 @@ impl NeighborBuilder {
             next_hop_check: Once::new("next-hop-check"),
             first_as: Once::new("enforce-first-as"),
             route_server_client: Once::new("route-server-client"),
+            orf_send: Once::new("orf-prefix send"),
+            orf_receive: Once::new("orf-prefix receive"),
             aigp: Once::new("aigp"),
             local_address: Once::new("local-address"),
             add_path_receive: Vec::new(),
@@ -1902,6 +1907,7 @@ impl NeighborBuilder {
             "local-as" => self.local_as.read(l, t, Lowerer::local_as),
             "aigp" => self.aigp.read(l, t, Lowerer::yes_no),
             "enforce-first-as" => self.first_as.read(l, t, Lowerer::yes_no),
+            "orf-prefix" => self.orf_prefix(l, t),
             "route-server-client" => self.route_server_client.read(l, t, Lowerer::yes_no),
             "next-hop-check" => self.next_hop_check.read(l, t, Lowerer::yes_no),
             "ttl-security" => {
@@ -1943,6 +1949,31 @@ impl NeighborBuilder {
             }
         });
         self.restart_limit.set(l, t.pos, v);
+    }
+
+    /// `orf-prefix send NAME` or `orf-prefix receive [N]` (RFC 5292).
+    fn orf_prefix(&mut self, l: &mut Lowerer, t: &Statement) {
+        let args: Vec<&str> = t.args.iter().map(|a| a.value.as_str()).collect();
+        match args[..] {
+            ["send", name] => self.orf_send.set(l, t.pos, Some(name.to_owned())),
+            ["receive"] => {
+                (self.orf_receive).set(l, t.pos, Some(OrfPrefix::DEFAULT_ENTRIES));
+            }
+            ["receive", _] => {
+                let v = l.parse::<u32>(&t.args[1], "a number of entries");
+                if v == Some(0) {
+                    l.err(
+                        t.args[1].pos,
+                        "`orf-prefix receive` takes at least one entry",
+                    );
+                }
+                self.orf_receive.set(l, t.pos, v);
+            }
+            _ => l.err(
+                t.pos,
+                "expected `orf-prefix send NAME` or `orf-prefix receive [N]`",
+            ),
+        }
     }
 
     /// `add-path receive FAMILY yes|no` or `add-path send FAMILY N|all|off`,
@@ -2193,6 +2224,26 @@ impl NeighborBuilder {
         }
     }
 
+    /// What `graceful-restart yes` says, with the times that go with it.
+    fn restart_times(&self) -> GracefulRestart {
+        let stale = Duration::from_secs(u64::from(DEFAULT_STALE_TIME));
+        GracefulRestart {
+            restart_time: self.restart_time.value.unwrap_or(
+                // invariant: the default is below the 12-bit maximum.
+                RestartTime::new(DEFAULT_RESTART_TIME).unwrap_or(RestartTime::MAX),
+            ),
+            stale_time: self.stale_time.value.unwrap_or(stale),
+        }
+    }
+
+    /// The same for `enhanced-refresh yes`.
+    fn refresh_times(&self) -> EnhancedRefresh {
+        let stale = Duration::from_secs(u64::from(DEFAULT_REFRESH_STALE_TIME));
+        EnhancedRefresh {
+            stale_time: self.refresh_stale_time.value.unwrap_or(stale),
+        }
+    }
+
     fn finish(
         mut self,
         l: &mut Lowerer,
@@ -2220,6 +2271,8 @@ impl NeighborBuilder {
         let graceful_restart = self.graceful_restart.value.unwrap_or(false);
         let enhanced_refresh = self.enhanced_refresh.value.unwrap_or(true);
         self.check_options(l, &label, (graceful_restart, enhanced_refresh));
+        let restart = graceful_restart.then(|| self.restart_times());
+        let refresh = enhanced_refresh.then(|| self.refresh_times());
         Some(Neighbor {
             pos,
             addr,
@@ -2276,22 +2329,8 @@ impl NeighborBuilder {
                 .filter_map(|(family, send)| send.map(|send| (family, send)))
                 .collect(),
             long_lived: self.long_lived,
-            graceful_restart: graceful_restart.then(|| GracefulRestart {
-                restart_time: self.restart_time.value.unwrap_or(
-                    // invariant: the default is below the 12-bit maximum.
-                    RestartTime::new(DEFAULT_RESTART_TIME).unwrap_or(RestartTime::MAX),
-                ),
-                stale_time: self
-                    .stale_time
-                    .value
-                    .unwrap_or(Duration::from_secs(u64::from(DEFAULT_STALE_TIME))),
-            }),
-            enhanced_refresh: enhanced_refresh.then(|| EnhancedRefresh {
-                stale_time: self
-                    .refresh_stale_time
-                    .value
-                    .unwrap_or(Duration::from_secs(u64::from(DEFAULT_REFRESH_STALE_TIME))),
-            }),
+            graceful_restart: restart,
+            enhanced_refresh: refresh,
             role: self.role.value.map(|role| LocalRole {
                 role,
                 strict: self.role_strict.value.unwrap_or(false),
@@ -2303,6 +2342,10 @@ impl NeighborBuilder {
             first_as: self.first_as.value.unwrap_or(true).into(),
             route_server_client: self.route_server_client.value.unwrap_or(false).into(),
             aigp: self.aigp.value,
+            orf_prefix: OrfPrefix {
+                send: self.orf_send.value,
+                receive: self.orf_receive.value,
+            },
         })
     }
 }

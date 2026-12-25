@@ -490,6 +490,7 @@ impl Rib {
     /// What stands for the neighbor that `source` is not.
     fn own_info(&self, source: LocalSource) -> PeerInfo {
         PeerInfo {
+            filters: Vec::new(),
             addr: source.addr(),
             local_addr: source.addr(),
             remote_as: self.s.cx.us.member,
