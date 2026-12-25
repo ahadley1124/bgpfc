@@ -344,6 +344,7 @@ fn expected(
                     let c = &candidates[open[j].0];
                     let info = infos.iter().find(|i| i.addr == c.peer).unwrap();
                     Candidate {
+                        cost: 0,
                         from: Neighbor::of(info),
                         attrs: c.attrs,
                         rov: c.effective_rov(),

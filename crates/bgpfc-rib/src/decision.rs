@@ -26,8 +26,9 @@
 //!    route an earlier step removed no longer counts, however low its MED.
 //! 7. [`Step::External`]: §9.1.2.2 d), routes received via EBGP over those
 //!    received via IBGP.
-//! 8. [`Step::InteriorCost`]: §9.1.2.2 e), skipped: there is no IGP to give
-//!    a cost.
+//! 8. [`Step::InteriorCost`]: §9.1.2.2 e), the lowest interior cost to
+//!    `NEXT_HOP`, where the operator says what that is
+//!    ([`IgpCost`](crate::nexthop::IgpCost)); else every cost is 0.
 //! 9. [`Step::RouterId`]: §9.1.2.2 f), the lowest BGP Identifier, that of
 //!    the route's originator where a route reflector says who that is (RFC
 //!    4456 §9).
@@ -126,6 +127,9 @@ pub struct Candidate<'a> {
     /// The Path Identifier the peer sent it with (RFC 7911 §3), zero if the
     /// session has none. Only ever the last tie-break.
     pub path_id: u32,
+    /// The interior cost to its next hop ([`crate::nexthop`]), 0 if none is
+    /// known.
+    pub cost: u32,
 }
 
 /// What the operator has route selection weigh beside the steps of RFC
@@ -241,11 +245,12 @@ pub enum Step {
     /// RFC 4271 §9.1.2.2 d): if any route was received via EBGP, those
     /// received via IBGP go.
     External,
-    /// RFC 4271 §9.1.2.2 e): the lowest interior cost to `NEXT_HOP`. There
-    /// is no IGP, so no cost can be determined and the step is skipped,
-    /// which §9.1.2.2 e) equates with "consider all routes to have equal
-    /// costs". NOTE(interop): BIRD and FRR fall through likewise when no
-    /// IGP metric is known.
+    /// RFC 4271 §9.1.2.2 e): the lowest interior cost to `NEXT_HOP`. Without
+    /// [`IgpCost::KernelMetric`](crate::nexthop::IgpCost) no cost can be
+    /// determined and every one is 0, which §9.1.2.2 e) equates with
+    /// skipping the step: "consider all routes to have equal costs".
+    /// NOTE(interop): BIRD and FRR fall through likewise when no IGP metric
+    /// is known.
     InteriorCost,
     /// RFC 4271 §9.1.2.2 f): the lowest BGP Identifier. RFC 4456 §9: "If a
     /// route carries the `ORIGINATOR_ID` attribute, then in Step f) the
@@ -329,8 +334,7 @@ impl Step {
 
     /// `with` applied to the key this step orders routes by, the greater
     /// preferred: the one place each step's key is written. `None` for
-    /// MED, which does not order routes of different neighboring ASes,
-    /// and for the interior cost, which finds every route alike.
+    /// MED, which does not order routes of different neighboring ASes.
     fn by_key<'a, W: WithKey<'a>>(self, with: W) -> Option<W::Out> {
         Some(match self {
             Step::Validation => with.key(|c| Enforcement::rank(c.rov)),
@@ -343,7 +347,8 @@ impl Step {
             Step::ClusterList => with.key(|c| Reverse(c.cluster_list_length())),
             Step::PeerAddress => with.key(|c| Reverse(c.from.addr)),
             Step::PathId => with.key(|c| Reverse(c.path_id)),
-            Step::Med | Step::InteriorCost => return None,
+            Step::InteriorCost => with.key(|c| Reverse(c.cost)),
+            Step::Med => return None,
         })
     }
 }

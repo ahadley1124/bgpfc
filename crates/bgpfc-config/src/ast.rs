@@ -19,6 +19,17 @@ use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, Ro
 use crate::community::{CommunityKind, CommunityPattern};
 use crate::error::{ConfigError, Pos};
 
+/// `igp-cost kernel-metric|off`: the interior cost to a next hop in route
+/// selection (RFC 4271 §9.1.2.2 e)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IgpCost {
+    /// None: the step is skipped.
+    #[default]
+    Off,
+    /// The metric of the kernel route the next hop resolves through.
+    KernelMetric,
+}
+
 /// `maximum-paths` and `multipath-relax`: how many routes to a destination,
 /// level with the best through RFC 4271 §9.1.2.2 e), the FIB gets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,6 +75,8 @@ pub struct Config {
     pub client_to_client: bool,
     /// `maximum-paths` and `multipath-relax`.
     pub multipath: Multipath,
+    /// `igp-cost`: where the interior cost to a next hop comes from.
+    pub igp_cost: IgpCost,
     /// `log { level ...; }`.
     pub log_level: bgpfc_log::Level,
     /// `listen { ... }` blocks; `[::]:179` when none is given.

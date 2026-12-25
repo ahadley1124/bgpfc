@@ -47,7 +47,7 @@ use crate::ast::{
     EnhancedRefresh, Fib, FibMode, GracefulRestart, Http, Multipath, Neighbor, Policy, PrefixList,
     Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar, SendHoldTime, label,
 };
-use crate::ast::{LimitOn, LocalAs, MaximumPrefix};
+use crate::ast::{IgpCost, LimitOn, LocalAs, MaximumPrefix};
 use crate::community::CommunityKind;
 use crate::error::{ConfigError, Pos};
 use crate::parser::{Arg, Statement};
@@ -126,6 +126,7 @@ struct RoutingBuilder {
     client_to_client: Once<bool>,
     maximum_paths: Once<Multipath>,
     multipath_relax: Once<bool>,
+    igp_cost: Once<IgpCost>,
 }
 
 impl RoutingBuilder {
@@ -135,6 +136,7 @@ impl RoutingBuilder {
             client_to_client: Once::new("client-to-client-reflection"),
             maximum_paths: Once::new("maximum-paths"),
             multipath_relax: Once::new("multipath-relax"),
+            igp_cost: Once::new("igp-cost"),
         }
     }
 
@@ -152,6 +154,7 @@ impl RoutingBuilder {
                 let v = l.maximum_paths(s);
                 self.maximum_paths.set(l, s.pos, v);
             }
+            "igp-cost" => self.igp_cost.read(l, s, Lowerer::igp_cost),
             _ => {
                 let v = l.yes_no(s);
                 self.multipath_relax.set(l, s.pos, v);
@@ -386,6 +389,7 @@ impl Lowerer {
                 "cluster-id"
                 | "client-to-client-reflection"
                 | "maximum-paths"
+                | "igp-cost"
                 | "multipath-relax" => routing.statement(self, s),
                 "log" => log_level.read(self, s, Self::log),
                 "listen" => listen.extend(self.listen(s)),
@@ -426,6 +430,7 @@ impl Lowerer {
             cluster_id: routing.cluster_id.value,
             client_to_client: routing.client_to_client.value.unwrap_or(true),
             multipath: routing.multipath(),
+            igp_cost: routing.igp_cost.value.unwrap_or_default(),
             log_level: log_level.value.unwrap_or(bgpfc_log::Level::Info),
             listen,
             fib: fib.value.unwrap_or_default(),
@@ -442,6 +447,19 @@ impl Lowerer {
             dynamic,
             warnings: std::mem::take(&mut self.warnings),
         })
+    }
+
+    /// `igp-cost kernel-metric|off`.
+    fn igp_cost(&mut self, s: &Statement) -> Option<IgpCost> {
+        let a = self.arg(s)?;
+        match a.value.as_str() {
+            "off" => Some(IgpCost::Off),
+            "kernel-metric" => Some(IgpCost::KernelMetric),
+            other => {
+                self.err(a.pos, format!("`{other}` is not `kernel-metric` or `off`"));
+                None
+            }
+        }
     }
 
     /// `maximum-paths [external N] [internal N]`, at least one of them.

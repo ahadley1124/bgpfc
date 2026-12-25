@@ -14,8 +14,8 @@ use proptest::prelude::*;
 use super::add_path::{Wire, add_path_peer, announce_paths, path_sender, wire, withdraw_paths};
 use super::*;
 use crate::nexthop::{
-    Hop, Kernel, KernelChange, KernelRoute, KernelUpdate, NextHopReport, NextHops, NextHopsChanged,
-    Resolution, Via,
+    Hop, IgpCost, Kernel, KernelChange, KernelRoute, KernelUpdate, NextHopReport, NextHops,
+    NextHopsChanged, Resolution, Via,
 };
 use crate::{Held, Hops, Imported, Multipath, PathLimit, Policies, Verdict};
 
@@ -196,6 +196,7 @@ fn without_a_kernel_table_every_next_hop_resolves_to_itself() {
         vec![NextHopReport {
             addr: ip("203.0.113.99"),
             resolution: Resolution::Resolved {
+                cost: 0,
                 hop: hop("203.0.113.99", None),
                 through: None
             },
@@ -283,6 +284,7 @@ fn a_route_comes_back_when_its_next_hop_resolves() {
         vec![NextHopReport {
             addr: ip("203.0.113.99"),
             resolution: Resolution::Resolved {
+                cost: 0,
                 hop: hop("10.0.0.9", Some(2)),
                 through: Some(p("203.0.113.0/24")),
             },
@@ -366,6 +368,7 @@ fn resolution_takes_the_longest_match_and_the_lowest_metric() {
         "192.0.2.100",
     );
     let resolved = |gateway, oif, through| Resolution::Resolved {
+        cost: 0,
         hop: hop(gateway, Some(oif)),
         through: Some(p(through)),
     };
@@ -580,6 +583,7 @@ fn a_moved_next_hop_changes_the_fib_and_sends_nothing() {
     assert_eq!(
         resolution(&rib, "192.0.2.1"),
         Resolution::Resolved {
+            cost: 0,
             hop: hop("10.0.0.8", Some(3)),
             through: Some(p("192.0.2.0/25")),
         }
@@ -1069,7 +1073,7 @@ proptest! {
                 .iter()
                 .filter(|((p, _), _)| Prefix::new(addr, p.prefix_len()) == Some(*p))
                 .max_by(|((p, m), _), ((q, n), _)| p.prefix_len().cmp(&q.prefix_len()).then(n.cmp(m)))
-                .map(|((p, _), v)| (*p, *v));
+                .map(|((p, m), v)| (*p, *m, *v));
             prop_assert_eq!(k.lookup(addr), want, "{}", addr);
         }
     }
@@ -1106,6 +1110,8 @@ enum Input {
     SelfPolicy(bool),
     /// How many routes the FIB gets.
     Multipath(Multipath),
+    /// Where the interior costs come from.
+    IgpCost(IgpCost),
 }
 
 const NEXT_HOPS: [&str; 5] = [
@@ -1144,6 +1150,14 @@ fn kernel_routes() -> Vec<KernelRoute> {
     ]
 }
 
+fn igp_cost(on: bool) -> IgpCost {
+    if on {
+        IgpCost::KernelMetric
+    } else {
+        IgpCost::Off
+    }
+}
+
 fn input() -> impl Strategy<Value = Input> {
     prop_oneof![
         4 => (0usize..3, 0u8..4, 0usize..NEXT_HOPS.len(), 0usize..3)
@@ -1153,6 +1167,7 @@ fn input() -> impl Strategy<Value = Input> {
         3 => (0usize..8, any::<bool>()).prop_map(|(route, add)| Input::Kernel { route, add }),
         1 => any::<u8>().prop_map(Input::Table),
         1 => any::<bool>().prop_map(Input::SelfPolicy),
+        1 => any::<bool>().prop_map(|on| Input::IgpCost(igp_cost(on))),
         1 => (1u8..4, 1u8..4, any::<bool>()).prop_map(|(external, internal, relax)| {
             Input::Multipath(Multipath { external, internal, relax })
         }),
@@ -1292,6 +1307,7 @@ fn run_inputs(inputs: &[Input], first: Option<KernelUpdate>) -> Ending {
                 rib.reimport(&addrs, t, &mut out);
                 out
             }
+            Input::IgpCost(source) => outputs(|o| rib.set_igp_cost(*source, t, o)),
             Input::Multipath(multipath) => outputs(|o| {
                 rib.set_multipath(*multipath, o);
             }),
@@ -1337,7 +1353,9 @@ proptest! {
             (0usize..3, 0u8..4, 0usize..NEXT_HOPS.len(), 0usize..3), 0..12),
         changes in proptest::collection::vec((0usize..8, any::<bool>()), 0..12),
         order in proptest::collection::vec(any::<bool>(), 24),
+        costs in any::<bool>(),
     ) {
+        let costs = Input::IgpCost(igp_cost(costs));
         let announce: Vec<Input> = announcements
             .iter()
             .map(|&(peer, prefix, nh, len)| Input::Announce { peer, prefix, nh, len })
@@ -1365,6 +1383,11 @@ proptest! {
         // Each starts from an empty table, as bgpfcd gives one before any
         // route comes.
         let empty = || Some(table(&[]));
+        // Told of the costs first, or last.
+        first.insert(0, costs.clone());
+        second.push(costs.clone());
+        mixed.insert(mixed.len() / 2, costs.clone());
+        let announce: Vec<Input> = [costs].into_iter().chain(announce).collect();
         let a = run_inputs(&first, empty());
         let b = run_inputs(&second, empty());
         let c = run_inputs(&mixed, empty());
@@ -1650,4 +1673,59 @@ fn a_route_through_a_neighbor_is_not_sent_to_it() {
     let out = send(&mut rib, &e1, &["192.0.2.0/24"], &[65_001], "10.0.0.2");
     assert_eq!(sends(&out, i2.addr).len(), 0);
     assert_eq!(sends(&out, i3.addr).len(), 1);
+}
+
+/// RFC 4271 §9.1.2.2 e), §9.1.2: of two routes from internal peers the one
+/// with the nearer exit, and the other as soon as the IGP says so, with no
+/// UPDATE.
+#[test]
+fn the_nearer_exit_wins_and_follows_the_igp() {
+    let dst = "203.0.113.0/24";
+    let far = |metric| via("192.0.2.1/32", "10.0.0.8", 2, metric);
+    let near = via("192.0.2.2/32", "10.0.0.9", 2, 20);
+    let mut rib = Rib::new(LOCAL_AS);
+    let lan = connected("10.0.0.0/24", 2);
+    kernel(&mut rib, table(&[lan, far(30), near]));
+    // The lower BGP Identifier has the farther exit.
+    let i1 = peer("10.0.0.1", LOCAL_AS.0, 1);
+    let i2 = peer("10.0.0.2", LOCAL_AS.0, 2);
+    for info in [&i1, &i2] {
+        outputs(|o| rib.peer_up(info.clone(), now(), o));
+    }
+    send(&mut rib, &i1, &[dst], &[65_001], "192.0.2.1");
+    send(&mut rib, &i2, &[dst], &[65_002], "192.0.2.2");
+    let exit = |rib: &Rib| rib.candidates(V4, p(dst))[0].peer;
+    assert_eq!(exit(&rib), i1.addr);
+    let out = outputs(|o| rib.set_igp_cost(IgpCost::KernelMetric, now(), o));
+    assert_eq!((report(&out).recosted, report(&out).best_changed), (2, 1));
+    assert_eq!(fib(&out)[0].next_hop, Some(hops("10.0.0.9", Some(2))));
+    assert_eq!(exit(&rib), i2.addr);
+    // A cost that leaves the order alone moves no route.
+    let metric = |old: u32, new: u32| {
+        [
+            KernelChange::Gone {
+                prefix: far(0).prefix,
+                metric: old,
+            },
+            KernelChange::Route(far(new)),
+        ]
+    };
+    let out = change(&mut rib, &metric(30, 25));
+    assert_eq!((report(&out).recosted, report(&out).best_changed), (1, 0));
+    assert_eq!(fib(&out), []);
+    let out = change(&mut rib, &metric(25, 10));
+    assert_eq!((report(&out).recosted, report(&out).best_changed), (1, 1));
+    assert_eq!(fib(&out)[0].next_hop, Some(hops("10.0.0.8", Some(2))));
+    // Level, the lower identifier has it again; and a directly connected
+    // exit costs nothing.
+    change(&mut rib, &metric(10, 20));
+    assert_eq!(exit(&rib), i1.addr);
+    send(&mut rib, &i2, &[dst], &[65_002], "10.0.0.2");
+    assert_eq!(exit(&rib), i2.addr);
+    outputs(|o| rib.set_igp_cost(IgpCost::Off, now(), o));
+    assert_eq!(exit(&rib), i1.addr);
+    // The steps before e) come first.
+    outputs(|o| rib.set_igp_cost(IgpCost::KernelMetric, now(), o));
+    send(&mut rib, &i2, &[dst], &[65_002, 7], "10.0.0.2");
+    assert_eq!(exit(&rib), i1.addr);
 }

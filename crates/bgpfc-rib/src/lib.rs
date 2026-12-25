@@ -121,6 +121,7 @@ pub use validation::{
 
 use addpath::{Sent, Sync};
 use limits::{Limits, Past};
+use nexthop::IgpCost;
 use nexthop::{Hop, KernelChange, KernelUpdate, NextHopReport, NextHops, NextHopsChanged, Shift};
 use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
 
@@ -2051,19 +2052,36 @@ impl Rib {
             KernelUpdate::Table { .. } => Vec::new(),
         };
         let shifts = self.s.nexthops.update(update);
+        self.next_hops_moved(&shifts, now, out);
+        self.offer_again(&freed, out);
+    }
+
+    /// Take the interior cost to a next hop from `source` (RFC 4271 §9.1.2.2
+    /// e)), and decide again between the routes it tells apart.
+    pub fn set_igp_cost(&mut self, source: IgpCost, now: Instant, out: &mut impl Sink) {
+        let shifts = self.s.nexthops.set_igp_cost(source);
+        self.next_hops_moved(&shifts, now, out);
+    }
+
+    /// Decide again the destinations of the next hops that `shifts` names.
+    ///
+    /// RFC 4271 §9.1.2: "If either the immediate next-hop or the IGP cost to
+    /// the `NEXT_HOP` (where the `NEXT_HOP` is resolved through an IGP route)
+    /// changes, Phase 2 Route Selection MUST be performed again."
+    fn next_hops_moved(&mut self, shifts: &[(IpAddr, Shift)], now: Instant, out: &mut impl Sink) {
         if shifts.is_empty() {
             self.s.nexthops.settle();
-            self.offer_again(&freed, out);
             return;
         }
-        let (v4, v6) = self.s.nexthops.destinations(&shifts);
+        let (v4, v6) = self.s.nexthops.destinations(shifts);
         let mut scratch = std::mem::take(&mut self.scratch);
-        let tally = self.walk_points(&v4, &v6, &shifts, &mut scratch);
+        let tally = self.walk_points(&v4, &v6, shifts, &mut scratch);
         let count = |s: Shift| shifts.iter().filter(|(_, x)| *x == s).count();
         out.put(Output::NextHops(NextHopsChanged {
             resolved: count(Shift::Resolved),
             unresolved: count(Shift::Unresolved),
             moved: count(Shift::Moved),
+            recosted: count(Shift::Recosted),
             next_hops: shifts
                 .iter()
                 .map(|(a, _)| self.s.nexthops.report(*a))
@@ -2074,7 +2092,6 @@ impl Rib {
         }));
         self.finish(&mut scratch, now, out);
         self.scratch = scratch;
-        self.offer_again(&freed, out);
     }
 
     /// Offer the FIB again the best route to each of `freed`, destinations
@@ -2513,7 +2530,7 @@ impl Sessions {
             self.unlink(prefix, dest, &r);
             more.push(r);
         }
-        self.decide().run(dest);
+        self.decide().run(&self.nexthops, dest);
         self.changed(
             family,
             prefix,
@@ -3013,12 +3030,12 @@ struct Decide<'a> {
 
 impl Decide<'_> {
     /// Phase 2: put the best of `dest`'s candidates first.
-    fn run(self, dest: &mut Destination) {
+    fn run(self, hops: &NextHops, dest: &mut Destination) {
         let n = dest.candidates();
         let best = match &*dest {
-            Destination::One(r) => self.pick(std::slice::from_ref(r), n),
-            Destination::Many(v) => self.pick(v, n),
-            Destination::Paths(v) => self.pick(v, n),
+            Destination::One(r) => self.pick(hops, std::slice::from_ref(r), n),
+            Destination::Many(v) => self.pick(hops, v, n),
+            Destination::Paths(v) => self.pick(hops, v, n),
         };
         if let Some(i) = best {
             dest.promote(i);
@@ -3026,16 +3043,16 @@ impl Decide<'_> {
     }
 
     /// The best of the first `n` of `routes`.
-    fn pick<T: Member>(self, routes: &[T], n: usize) -> Option<usize> {
+    fn pick<T: Member>(self, hops: &NextHops, routes: &[T], n: usize) -> Option<usize> {
         decision::best(
             n,
-            |i| self.candidate(routes[i].route(), routes[i].id()),
+            |i| self.candidate(hops, routes[i].route(), routes[i].id()),
             self.ranking,
         )
     }
 
     /// `route`, sent with Path Identifier `path_id`, as Phase 2 sees it.
-    fn candidate(self, route: &Route, path_id: u32) -> Candidate<'_> {
+    fn candidate<'r>(self, hops: &NextHops, route: &'r Route, path_id: u32) -> Candidate<'r> {
         Candidate {
             // invariant: a route's peer slot is occupied (Sessions::peer).
             from: self.peers[route.peer.index()].as_ref().unwrap().neighbor,
@@ -3043,19 +3060,25 @@ impl Decide<'_> {
             rov: route.effective_rov(),
             aspa: route.verdicts.aspa(),
             path_id,
+            cost: hops.cost(route.next_hop()),
         }
     }
 
     /// The candidates of `dest` level with its best, the first of them,
     /// in the order of the tie-breaks ([`decision::level`]); those of the
     /// best's neighboring AS alone unless `relax`.
-    fn level(self, dest: &Destination, relax: bool) -> Vec<(&Route, u32)> {
+    fn level<'r>(
+        self,
+        hops: &NextHops,
+        dest: &'r Destination,
+        relax: bool,
+    ) -> Vec<(&'r Route, u32)> {
         let n = dest.candidates();
         // invariant: `i` is below the count of candidates.
         let at = |i| dest.candidate(i).unwrap();
         let of = |i| {
             let (route, id) = at(i);
-            self.candidate(route, id)
+            self.candidate(hops, route, id)
         };
         let mut level = decision::level(n, of, self.ranking);
         if !relax && let Some(&best) = level.first() {
@@ -3093,7 +3116,7 @@ fn drop_routes(
                     None => break,
                 }
             }
-            decide.run(dest);
+            decide.run(nexthops, dest);
             scratch.dirty.push(Dirty {
                 family,
                 prefix,
@@ -3358,7 +3381,7 @@ fn withdraw_in<K: Ord>(
     scratch.note_removed(family, &removed);
     scratch.released.push(removed.attrs);
     scratch.released.extend(removed.received);
-    decide.run(dest);
+    decide.run(nexthops, dest);
     let new = dest.best().cloned();
     if dest.is_empty() {
         slot.remove();
@@ -3450,7 +3473,7 @@ fn announce_in<K: Ord>(
                 scratch.touch((route.peer, path), (family, prefix), None, Some(&route));
                 dest.push(route, path);
             }
-            decide.run(dest);
+            decide.run(nexthops, dest);
             (old, dest.best().cloned())
         }
     };

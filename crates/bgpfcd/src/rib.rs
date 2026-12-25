@@ -285,6 +285,7 @@ fn handle(
             rib.set_startup(startup, now, out);
         }
         RibMsg::SetMultipath(multipath) => set_multipath(rib, multipath, out),
+        RibMsg::SetIgpCost(source) => rib.set_igp_cost(source, now, out),
         // The changes of earlier messages went to the FIB first: the loop
         // hands them on after each.
         RibMsg::FibMode(mode, reply) => fib_mode(rib, fib, mode, reply),
@@ -1218,6 +1219,12 @@ fn next_hop_lines(r: &NextHopsChanged, debug: bool) -> Vec<Line> {
             ("next_hops", shown.join(",")),
         ],
     }];
+    if r.recosted > 0 {
+        // Only with `igp-cost`.
+        lines[0]
+            .fields
+            .insert(3, ("recosted", r.recosted.to_string()));
+    }
     if !debug {
         return lines;
     }
@@ -1226,7 +1233,7 @@ fn next_hop_lines(r: &NextHopsChanged, debug: bool) -> Vec<Line> {
         match n.resolution {
             Resolution::Ours => fields.push(("state", "ours".to_owned())),
             Resolution::Unresolved => fields.push(("state", "unresolved".to_owned())),
-            Resolution::Resolved { hop, through } => {
+            Resolution::Resolved { hop, through, cost } => {
                 fields.push(("state", "resolved".to_owned()));
                 fields.push(("gateway", hop.gateway.to_string()));
                 if let Some(oif) = hop.oif {
@@ -1237,6 +1244,9 @@ fn next_hop_lines(r: &NextHopsChanged, debug: bool) -> Vec<Line> {
                 }
                 if let Some(through) = through {
                     fields.push(("through", through.to_string()));
+                }
+                if cost > 0 {
+                    fields.push(("cost", cost.to_string()));
                 }
             }
         }
@@ -3340,6 +3350,7 @@ mod tests {
         let moved = NextHopReport {
             addr: ip("10.255.7.30"),
             resolution: Resolution::Resolved {
+                cost: 0,
                 hop: Hop {
                     gateway: ip("10.99.7.1"),
                     oif: Some(4),
@@ -3351,6 +3362,7 @@ mod tests {
             routes: 1,
         };
         let mut r = NextHopsChanged {
+            recosted: 0,
             resolved: 0,
             unresolved: 9,
             moved: 1,
@@ -3377,6 +3389,13 @@ mod tests {
               198.51.100.5 unresolved,198.51.100.6 unresolved,198.51.100.7 unresolved,...\"\n"
             ]
         );
+        r.recosted = 2;
+        let line = &written(&next_hop_lines(&r, false))[0];
+        assert!(
+            line.contains("unresolved=9 moved=1 recosted=2 held=27"),
+            "{line}"
+        );
+        r.recosted = 0;
         let lines = next_hop_lines(&r, true);
         assert_eq!(lines.len(), 11);
         assert_eq!(
@@ -3527,6 +3546,7 @@ mod tests {
             [bgpfc_rib::nexthop::NextHopReport {
                 addr: ip("192.0.2.1"),
                 resolution: Resolution::Resolved {
+                    cost: 0,
                     hop: connected_hop("192.0.2.1"),
                     through: Some(connected.prefix),
                 },

@@ -69,6 +69,21 @@ pub enum Via {
     Unreachable,
 }
 
+/// Where route selection has the interior cost to a next hop from (RFC 4271
+/// §9.1.2.2 e)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IgpCost {
+    /// Nowhere: "If the `NEXT_HOP` hop for a route is reachable, but no cost
+    /// can be determined, then this step should be skipped (equivalently,
+    /// consider all routes to have equal costs)."
+    #[default]
+    Off,
+    /// The metric of the kernel route that resolves it. That is what the
+    /// daemon that installed the route wrote there, which only some have
+    /// be the cost of the path (`docs/config.md`, "Working with an IGP").
+    KernelMetric,
+}
+
 /// What the kernel's table is, or what changed in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KernelUpdate {
@@ -146,6 +161,9 @@ pub enum Resolution {
         /// The kernel route that resolves it; `None` without a kernel
         /// table.
         through: Option<Prefix>,
+        /// The interior cost of reaching it ([`IgpCost`]): 0 on a connected
+        /// network, and wherever none is known.
+        cost: u32,
     },
 }
 
@@ -156,6 +174,15 @@ impl Resolution {
         match self {
             Resolution::Resolved { hop, .. } => Some(*hop),
             Resolution::Unresolved | Resolution::Ours => None,
+        }
+    }
+
+    /// The interior cost, 0 if it does not resolve.
+    #[must_use]
+    pub const fn cost(&self) -> u32 {
+        match self {
+            Resolution::Resolved { cost, .. } => *cost,
+            Resolution::Unresolved | Resolution::Ours => 0,
         }
     }
 
@@ -182,12 +209,12 @@ pub struct NextHopReport {
 impl fmt::Display for NextHopReport {
     /// `ADDR unresolved`, `ADDR is our own address`, or `ADDR via GATEWAY dev NAME` (`dev` with the
     /// index when the name is unknown, nothing without an interface), then
-    /// ` onlink` when the gateway is.
+    /// ` onlink` when the gateway is, and ` cost N` when there is one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.resolution {
             Resolution::Unresolved => write!(f, "{} unresolved", self.addr),
             Resolution::Ours => write!(f, "{} is our own address", self.addr),
-            Resolution::Resolved { hop, .. } => {
+            Resolution::Resolved { hop, cost, .. } => {
                 write!(f, "{} via {}", self.addr, hop.gateway)?;
                 match (&self.interface, hop.oif) {
                     (Some(name), _) => write!(f, " dev {name}")?,
@@ -196,6 +223,9 @@ impl fmt::Display for NextHopReport {
                 }
                 if hop.onlink {
                     f.write_str(" onlink")?;
+                }
+                if cost > 0 {
+                    write!(f, " cost {cost}")?;
                 }
                 Ok(())
             }
@@ -214,6 +244,8 @@ pub struct NextHopsChanged {
     pub unresolved: usize,
     /// Next hops that resolve through another gateway or interface.
     pub moved: usize,
+    /// Next hops reached as before at another cost ([`IgpCost`]).
+    pub recosted: usize,
     /// Each of those next hops, as it is now, in address order: as many
     /// as next hops in use at most, never one per route.
     pub next_hops: Vec<NextHopReport>,
@@ -236,6 +268,8 @@ pub(crate) enum Shift {
     Unresolved,
     /// It resolves through another hop.
     Moved,
+    /// It resolves through the same hop at another cost.
+    Recosted,
 }
 
 /// The kernel routes of one family, by prefix, each prefix's routes in
@@ -284,7 +318,7 @@ impl Family {
 
     /// The longest prefix that covers `addr`, with its lowest-metric
     /// route.
-    fn lookup(&self, addr: IpAddr) -> Option<(Prefix, Via)> {
+    fn lookup(&self, addr: IpAddr) -> Option<(Prefix, u32, Via)> {
         let max = match addr {
             IpAddr::V4(_) => 32,
             IpAddr::V6(_) => 128,
@@ -294,8 +328,8 @@ impl Family {
             .filter(|&len| self.lengths[usize::from(len)] > 0)
             .find_map(|len| {
                 let p = Prefix::new(addr, len)?;
-                let (_, via) = self.routes.get(&p)?.first()?;
-                Some((p, *via))
+                let (metric, via) = self.routes.get(&p)?.first()?;
+                Some((p, *metric, *via))
             })
     }
 
@@ -311,6 +345,8 @@ pub(crate) struct Kernel {
     v6: Family,
     /// The addresses of this host, in canonical form.
     ours: HashSet<IpAddr>,
+    /// Where the costs come from.
+    igp_cost: IgpCost,
 }
 
 impl Kernel {
@@ -340,7 +376,7 @@ impl Kernel {
     /// The route `addr` matches: the longest prefix that covers it (RFC
     /// 4271 §9.1.2.1 1)), and of that prefix's routes the lowest metric,
     /// as the kernel chooses.
-    pub(crate) fn lookup(&self, addr: IpAddr) -> Option<(Prefix, Via)> {
+    pub(crate) fn lookup(&self, addr: IpAddr) -> Option<(Prefix, u32, Via)> {
         match addr {
             IpAddr::V4(_) => self.v4.lookup(addr),
             IpAddr::V6(_) => self.v6.lookup(addr),
@@ -364,6 +400,7 @@ impl Kernel {
         match self.lookup(addr) {
             Some((
                 through,
+                metric,
                 Via::Unicast {
                     gateway,
                     oif,
@@ -376,8 +413,12 @@ impl Kernel {
                     onlink: onlink && gateway.is_some(),
                 },
                 through: Some(through),
+                cost: match (self.igp_cost, gateway) {
+                    (IgpCost::KernelMetric, Some(_)) => metric,
+                    (IgpCost::KernelMetric, None) | (IgpCost::Off, _) => 0,
+                },
             },
-            Some((_, Via::Unreachable)) | None => Resolution::Unresolved,
+            Some((_, _, Via::Unreachable)) | None => Resolution::Unresolved,
         }
     }
 
@@ -540,6 +581,8 @@ impl Tracked {
 pub(crate) struct NextHops {
     /// `None`: no table given, every next hop resolves to itself.
     kernel: Option<Kernel>,
+    /// Where the costs come from, also before there is a table.
+    igp_cost: IgpCost,
     /// Interface names by index, for display.
     names: HashMap<u32, String>,
     /// The next hops, by slot; a free slot is reused.
@@ -588,6 +631,7 @@ impl NextHops {
                     onlink: false,
                 },
                 through: None,
+                cost: 0,
             },
         }
     }
@@ -824,6 +868,7 @@ impl NextHops {
         // resolved again.
         let first = self.kernel.is_none();
         let kernel = self.kernel.get_or_insert_default();
+        kernel.igp_cost = self.igp_cost;
         let mut touched: Option<Vec<Prefix>> = (!first).then(Vec::new);
         match update {
             KernelUpdate::Table {
@@ -831,7 +876,10 @@ impl NextHops {
                 links,
                 addresses,
             } => {
-                *kernel = Kernel::default();
+                *kernel = Kernel {
+                    igp_cost: self.igp_cost,
+                    ..Kernel::default()
+                };
                 kernel.ours = addresses.into_iter().map(|a| a.to_canonical()).collect();
                 for r in routes {
                     kernel.insert(r);
@@ -876,6 +924,39 @@ impl NextHops {
                 }
             }
         }
+        self.resolve_again(touched.as_deref())
+    }
+
+    /// Take the costs from `source` from now on: the next hops whose cost
+    /// that changes, as [`NextHops::update`] gives them.
+    pub(crate) fn set_igp_cost(&mut self, source: IgpCost) -> Vec<(IpAddr, Shift)> {
+        self.igp_cost = source;
+        match &mut self.kernel {
+            Some(kernel) => kernel.igp_cost = source,
+            None => return Vec::new(),
+        }
+        self.resolve_again(None)
+    }
+
+    /// Whether next hops have costs.
+    pub(crate) fn has_costs(&self) -> bool {
+        self.igp_cost != IgpCost::Off
+    }
+
+    /// The interior cost to `addr`.
+    pub(crate) fn cost(&self, addr: IpAddr) -> u32 {
+        if self.igp_cost == IgpCost::Off {
+            return 0;
+        }
+        match self.tracked(addr) {
+            Some(t) => t.resolution.cost(),
+            None => self.resolve(addr).cost(),
+        }
+    }
+
+    /// Resolve the next hops in use again, those `touched` covers or all of
+    /// them: see [`NextHops::update`].
+    fn resolve_again(&mut self, touched: Option<&[Prefix]>) -> Vec<(IpAddr, Shift)> {
         let mut shifts = Vec::new();
         for s in 0..self.slots.len() {
             let Some(t) = &self.slots[s] else {
@@ -885,7 +966,7 @@ impl NextHops {
             // A changed prefix that covers the next hop, or an address that is
             // it, may change what it
             // resolves to; no other can.
-            let affected = touched.as_ref().is_none_or(|prefixes| {
+            let affected = touched.is_none_or(|prefixes| {
                 prefixes
                     .iter()
                     .any(|p| Prefix::new(addr, p.prefix_len()) == Some(*p))
@@ -901,6 +982,7 @@ impl NextHops {
                 (None, Some(_)) => Shift::Resolved,
                 (Some(_), None) => Shift::Unresolved,
                 (Some(a), Some(b)) if a != b => Shift::Moved,
+                (Some(_), Some(_)) if old.cost() != new.cost() => Shift::Recosted,
                 _ => continue,
             };
             self.before.push((addr, old));

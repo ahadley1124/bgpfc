@@ -167,6 +167,12 @@ impl Lab {
         format!("v{}a", self.id)
     }
 
+    /// The interface of A on its link to C ([`Lab::add_c`]).
+    #[must_use]
+    pub fn a2_link(&self) -> String {
+        format!("v{}a2", self.id)
+    }
+
     /// The interface of B on its link to A.
     #[must_use]
     pub fn b_link(&self) -> String {

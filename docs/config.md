@@ -47,6 +47,7 @@ global       = "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
                                                  (* at least one of them, in
                                                     either order; each 1 by default *)
              | "multipath-relax" yes-no ";"      (* default no *)
+             | "igp-cost" ( "kernel-metric" | "off" ) ";"   (* default off *)
              | "log" "{" [ "level" level ";" ] "}"
              | "listen" "{" "address" ip ";" [ "port" u16 ";" ] "}"   (* repeatable *)
              | "fib" "{" { fib-item } "}"
@@ -1865,10 +1866,10 @@ applied in the order specified"; issue #47):
    still under consideration count: a route an earlier step removed takes
    no other out, however low its MULTI_EXIT_DISC.
 6. d): routes from external neighbors over routes from internal ones.
-7. e): the lowest interior cost to the next hop. bgpfcd runs no IGP, and
-   does not take the metric of the kernel route a next hop resolves
-   through for one, so every route ties, as with BIRD and FRR when they
-   know no IGP metric.
+7. e): the lowest interior cost to the next hop, with `igp-cost
+   kernel-metric` (see **Working with an IGP** below). Without it no cost
+   is known and every route ties, as with BIRD and FRR when they know no
+   IGP metric.
 8. f): the lowest BGP Identifier of the neighbor, or the ORIGINATOR_ID of
    a route that a route reflector sent (RFC 4456 §9).
 9. RFC 4456 §9: the shortest CLUSTER_LIST, a route without one counting as
@@ -2031,6 +2032,45 @@ through it. A gateway that kernel route has `onlink`, on the interface's
 link though no route covers it, as an IGP's route over an unnumbered link
 has, goes in `onlink` too: the kernel refuses such a gateway otherwise.
 Dry-run mode resolves the same way and installs nothing.
+
+**Working with an IGP.** An OSPF or IS-IS daemon beside bgpfcd puts its
+routes in the kernel's main table, and that is all bgpfcd needs of it: next
+hops resolve through them. For hot-potato routing, where each router sends
+traffic out of the AS by the exit nearest to it, it also has to know how far
+the exits are. `igp-cost kernel-metric;` takes the metric of the kernel
+route that a next hop resolves through as the interior cost of step 7, and
+0 for a next hop on a connected network. When a cost changes, bgpfcd
+chooses again between the routes of the next hops concerned, with no UPDATE
+from anyone (RFC 4271 §9.1.2). A changed `igp-cost` is applied by a reload
+with no session reset.
+
+It is off by default because a kernel metric is a preference between routes
+to one prefix, and most daemons write a constant there, which makes all
+exits as far:
+
+- BIRD writes its kernel protocol's `metric`, 32 by default. With 0 it
+  writes the attribute `krt_metric`, which a filter can set to the cost:
+
+  ```
+  protocol kernel {
+      metric 0;
+      ipv4 {
+          export filter {
+              if source ~ [ RTS_OSPF, RTS_OSPF_IA ] then krt_metric = ospf_metric1;
+              accept;
+          };
+      };
+  }
+  ```
+
+  BIRD 2.14 has a flaw here: when the cost of a route rises, it adds the
+  route with the new metric and leaves the old one, and the kernel, and so
+  bgpfcd, goes on with the lower. A cost that falls works.
+- FRR's zebra writes 20 for every route, whatever the protocol, so there is
+  no cost to be had from it.
+
+`show nexthops` has the cost of each next hop in its JSON (`cost`), and the
+log lines of next hops that changed have it as well.
 
 A change of the kernel's table decides again only the destinations with a
 route through a next hop whose resolution it changed, however large the

@@ -840,7 +840,7 @@ fn drop_stale(
                     None => break,
                 }
             }
-            decide.run(dest);
+            decide.run(nexthops, dest);
             scratch.dirty.push(crate::Dirty {
                 family,
                 prefix,
