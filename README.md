@@ -402,6 +402,10 @@ the default build contains none of it.
 bgpfc uses its own block-style configuration language, similar to BIRD's and
 OpenBGPD's. [`docs/config.md`](docs/config.md) is the authoritative grammar;
 [`contrib/bgpfc.conf`](contrib/bgpfc.conf) is the example below as a file.
+For a router on the Internet start from one of
+[`contrib/examples/`](contrib/examples) instead, and read
+[`docs/hardening.md`](docs/hardening.md): filters, limits, RPKI and what to
+announce, for a stub, a multihomed network, an exchange and a pair of routers.
 `bgpfcd -c FILE --check` validates a file without starting anything.
 
 ```

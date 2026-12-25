@@ -560,5 +560,13 @@ Config {
         },
     ],
     dynamic: [],
-    warnings: [],
+    warnings: [
+        ConfigError {
+            pos: Pos {
+                line: 82,
+                col: 1,
+            },
+            message: "neighbor 2001:db8::3: import policy `IN` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
+        },
+    ],
 }

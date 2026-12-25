@@ -68,3 +68,21 @@ fn shipped_example_parses() {
     assert!(diff.is_empty(), "{diff:?}");
     assert_eq!(readme_cfg.neighbors.len(), cfg.neighbors.len());
 }
+
+/// The examples of `docs/hardening.md` load, and give no cause to warn.
+#[test]
+fn shipped_examples_load_without_a_warning() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/examples");
+    let mut seen = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        // What the others include is no configuration of its own.
+        if path.ends_with("bogons.conf") {
+            continue;
+        }
+        let cfg = bgpfc_config::parse_file(&path).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(cfg.warnings, [], "{}", path.display());
+        seen += 1;
+    }
+    assert_eq!(seen, 4);
+}

@@ -23,7 +23,8 @@ use bgpfc_wire::scope;
 use bgpfc_wire::types::Asn;
 
 use crate::ast::{
-    Authentication, Config, Match, MaximumPrefix, Neighbor, SendHoldTime, SetAction, SetAigp,
+    Action, Authentication, Config, Match, MaximumPrefix, Neighbor, SendHoldTime, SetAction,
+    SetAigp,
 };
 use crate::error::{ConfigError, Pos};
 
@@ -245,7 +246,53 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<ConfigError> {
             ));
         }
     }
+    unfiltered(cfg, &mut warnings);
     warnings
+}
+
+/// RFC 7454 §6 and RFC 8212: a policy that the file names satisfies the rule
+/// that there is one, and may still let everything through. The usual leaks
+/// are made of these two.
+fn unfiltered(cfg: &Config, warnings: &mut Vec<ConfigError>) {
+    // Whether everything passes: a term for every route accepts, and none
+    // before it turns any away.
+    let open = |name: &str| {
+        cfg.policy(name).is_some_and(|p| {
+            (p.terms.iter())
+                .find(|t| {
+                    t.action == Action::Reject
+                        || (t.action == Action::Accept && t.matches.is_empty())
+                })
+                .is_some_and(|t| t.action == Action::Accept)
+        })
+    };
+    for n in cfg
+        .neighbor_blocks()
+        .filter(|n| n.remote_as != cfg.local_as)
+    {
+        if open(&n.import) && n.maximum_prefix.is_empty() {
+            warnings.push(ConfigError::new(
+                n.pos,
+                format!(
+                    "{}: import policy `{}` accepts every route, and there is no \
+                     `maximum-prefix` (docs/hardening.md)",
+                    n.label(),
+                    n.import
+                ),
+            ));
+        }
+        if open(&n.export) {
+            warnings.push(ConfigError::new(
+                n.pos,
+                format!(
+                    "{}: export policy `{}` announces every route there is \
+                     (docs/hardening.md)",
+                    n.label(),
+                    n.export
+                ),
+            ));
+        }
+    }
 }
 
 /// The statements that only make sense on a session with another AS.
