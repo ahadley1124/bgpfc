@@ -164,6 +164,12 @@ impl Packed {
         Verdicts::of_bits(self.bits & ((1 << Packed::HELD) - 1))
     }
 
+    /// Time: O(1).
+    pub(crate) fn set_verdicts(&mut self, verdicts: Verdicts) {
+        let mask = (1 << Packed::HELD) - 1;
+        self.bits = self.bits & !mask | verdicts.bits() & mask;
+    }
+
     /// Why it is no candidate, if it is none.
     ///
     /// Time: O(1).

@@ -48,8 +48,8 @@ use crate::nexthop::{NextHops, Shift, Target};
 use crate::pool::Packed;
 use crate::store::{Destination, PeerId, Route, Table, Verdicts};
 use crate::{
-    Acting, Decide, Dirty, Held, Judged, Output, PeerInfo, PeerState, Policies, Rib, Scratch, Sink,
-    bgpsec, judge, unused, verdict_on_path,
+    Acting, Decide, Dirty, Held, Judged, LocalSource, Output, PeerInfo, PeerState, Policies, Rib,
+    Scratch, Sink, bgpsec, judge, unused, verdict_on_path,
 };
 
 /// What became of a route a change of validation state moved, once the
@@ -646,6 +646,7 @@ impl Rib {
                 moves: &mut moves,
                 keys: &mut keys,
                 verdicts: &mut verdicts,
+                found: None,
                 relinked: false,
                 paths: self.s.path_senders > 0 || self.s.multipath.enabled(),
             };
@@ -708,6 +709,7 @@ impl Rib {
                 moves: &mut moves,
                 keys: &mut keys,
                 verdicts: &mut verdicts,
+                found: None,
                 relinked: false,
                 paths: self.s.path_senders > 0 || self.s.multipath.enabled(),
             };
@@ -805,6 +807,8 @@ struct Pass<'a> {
     keys: &'a mut Vec<Target>,
     /// The ASPA verdicts the walk has made.
     verdicts: &'a mut PathMemo,
+    /// The origin of a route of the destination, and the state it gives.
+    found: Option<(RouteOrigin, RovState)>,
     /// Whether a route of the destination changed next hop, or went.
     relinked: bool,
     /// Whether some peer is sent several paths of a prefix (RFC 7911 §5):
@@ -870,14 +874,18 @@ impl Pass<'_> {
     /// route, changed.
     fn destination(&mut self, prefix: Prefix, dest: &mut Destination) {
         let old = self.nexthops.best(dest);
+        self.relinked = false;
+        self.found = None;
+        let mut done = Redone::default();
+        let first = self.restate_all(prefix, dest, &mut done);
         self.keys.clear();
         let pool = &self.nexthops.pool;
-        self.keys.extend(dest.iter().map(|(r, _)| pool.next_hop(r)));
-        self.relinked = false;
-        let mut done = Redone::default();
+        if first < dest.len() {
+            self.keys.extend(dest.iter().map(|(r, _)| pool.next_hop(r)));
+        }
         // The routes no state admits any more.
         let mut dropped: Vec<(PeerId, u32)> = Vec::new();
-        for i in 0..dest.len() {
+        for i in first..dest.len() {
             let id = dest.id(i);
             let from = (dest.route(i).peer(), id);
             let watched = self.scratch.touched.is_some();
@@ -920,7 +928,10 @@ impl Pass<'_> {
                 self.tally.sample.push(prefix);
             }
         }
-        if done.changed {
+        // Another state alone changes nothing about the order, unless the routes are
+        // ranked by it.
+        let ranked_by_it = self.acting.ranking.enforcement == Enforcement::PreferValid;
+        if done.changed && (first < dest.len() || ranked_by_it) {
             Decide {
                 peers: self.peers,
                 ranking: self.acting.ranking,
@@ -977,6 +988,73 @@ impl Pass<'_> {
         if dest.is_empty() {
             self.empty.push(prefix);
         }
+    }
+
+    /// [`restate`](Self::restate) the routes of `dest`, one after the other, until one
+    /// takes more. How many are done.
+    fn restate_all(&mut self, prefix: Prefix, dest: &mut Destination, done: &mut Redone) -> usize {
+        if !matches!(self.rejudge, Rejudge::Restated { aspa: false, .. }) {
+            return 0;
+        }
+        for i in 0..dest.len() {
+            let path = dest.id(i);
+            let Some(r) = self.restate(prefix, dest.route_mut(i), path) else {
+                return i;
+            };
+            done.restated |= r.restated;
+            done.changed |= r.changed;
+            done.outcome = done.outcome.max(r.outcome);
+        }
+        dest.len()
+    }
+
+    /// Validate the route in `packed` to `prefix`, sent with Path Identifier `path`,
+    /// again, and give it the state it has now, where nothing else can change: it is
+    /// used and stays so, and import policy does not look at the state. `None`, with
+    /// nothing done, if that is not so.
+    fn restate(&mut self, prefix: Prefix, packed: &mut Packed, path: u32) -> Option<Redone> {
+        if !self.family.is_unicast() || packed.held().is_some() {
+            return None;
+        }
+        let received = self.nexthops.pool.received(packed);
+        let origin = RouteOrigin::from_as_path(&received.as_path(), self.local_as);
+        let rov = match self.found {
+            Some((of, rov)) if of == origin => rov,
+            _ => self.source.rov(prefix, origin),
+        };
+        self.found = Some((origin, rov));
+        let was = packed.verdicts();
+        if rov == was.rov() {
+            self.tally.routes += 1;
+            return Some(Redone::default());
+        }
+        let info = &self.peers.get(packed.peer().index())?.as_ref()?.info;
+        let now = Verdicts::new(rov, was.aspa()).with_set(was.rov_set());
+        let ours = LocalSource::of(info.addr).is_some();
+        if !ours && self.acting.holds(now.used(), now.aspa()).is_some()
+            || self.policies.import_reads_rov(info)
+        {
+            return None;
+        }
+        packed.set_verdicts(now);
+        self.tally.routes += 1;
+        self.tally.moved[slot(was.rov())][slot(rov)] += 1;
+        // As `route` has it.
+        if was.rov() != RovState::Disabled && rov != RovState::Disabled {
+            self.moves.push(Move {
+                peer: packed.peer(),
+                path,
+                addr: info.addr,
+                origin,
+                from: was.rov(),
+                to: rov,
+            });
+        }
+        Some(Redone {
+            restated: true,
+            changed: true,
+            outcome: Outcome::Altered,
+        })
     }
 
     /// List the moves among valid, invalid and not-found of `dest`'s
