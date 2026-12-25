@@ -398,6 +398,12 @@ pub struct Session {
     /// advertised the ability to send multiple paths for the family, and
     /// the peer to receive them.
     pub add_path_send: Vec<AddressFamily>,
+    /// The families in `families` for which the peer may send us Address Prefix
+    /// filters: it advertised that it has them and we that we take them (RFC
+    /// 5291 §6).
+    pub filters_receive: Vec<AddressFamily>,
+    /// Those for which we may send ours.
+    pub filters_send: Vec<AddressFamily>,
     /// Our BGP Role on the session, when one is configured and the session
     /// is external (RFC 9234 §4.2: "the locally configured BGP Role is
     /// used for the procedures described in Section 5", whether or not

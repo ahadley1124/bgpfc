@@ -766,6 +766,12 @@ In a confederation (RFC 5065), a route's Member-ASes come first in the path that
 `show routes` prints, in parentheses, as in `(65002) 64510`. In JSON they are in
 `member_path`, which only a route that has some has, and not in `as_path`.
 
+A neighbor with outbound route filters (RFC 5291) has a line for each family in
+`show neighbor`, `outbound route filter sent for ipv4-unicast` or `outbound route
+filter received for ipv4-unicast, 12 entries`, and in JSON a `filters` member,
+which no other neighbor has: `{"sent":[{"family":"ipv4-unicast"}],
+"received":[{"family":"ipv4-unicast","entries":12}]}`.
+
 A neighbor's `route_reflector` member (`route-reflector client` or
 `route-reflector non-client` in `show neighbor`) is what the neighbor is to
 this router as a reflector, or `null` (no line) for an external neighbor

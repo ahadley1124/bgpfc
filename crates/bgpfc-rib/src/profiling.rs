@@ -182,6 +182,7 @@ mod tests {
 
     fn peer(i: u8, kind: PeerKind) -> PeerInfo {
         PeerInfo {
+            filters: Vec::new(),
             addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)),
             local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 254)),
             remote_as: Asn(if kind == PeerKind::Internal {

@@ -40,6 +40,7 @@ mod long_lived;
 mod monitor;
 mod multipath;
 mod nexthop;
+mod orf;
 mod reflection;
 mod refresh;
 mod reimport;
@@ -129,6 +130,7 @@ pub(crate) fn peer(addr: &str, remote_as: u32, router_id: u32) -> PeerInfo {
         IpAddr::V6(_) => ip("2001:db8::fe"),
     };
     PeerInfo {
+        filters: Vec::new(),
         addr,
         local_addr,
         remote_as: Asn(remote_as),

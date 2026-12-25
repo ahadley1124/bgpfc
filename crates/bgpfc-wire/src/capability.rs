@@ -40,6 +40,9 @@ pub enum Capability {
     /// send multiple paths (RFC 7911 §4). A speaker lists all its families
     /// in one instance; the tuples of several instances add up.
     AddPath(Vec<AddPathTuple>),
+    /// Outbound Route Filtering: per `<AFI, SAFI>`, the types of filters the
+    /// speaker takes from its peer or has for it (RFC 5291 §5).
+    RouteFilters(Vec<FilterTuple>),
     /// Enhanced Route Refresh: the speaker supports the ROUTE-REFRESH
     /// message subtypes and the procedures that go with them (RFC 7313
     /// §3.1).
@@ -61,6 +64,7 @@ impl Capability {
         match self {
             Capability::Multiprotocol(_) => 1,
             Capability::RouteRefresh => 2,
+            Capability::RouteFilters(_) => 3,
             Capability::ExtendedNextHop(_) => 5,
             Capability::ExtendedMessage => 6,
             Capability::Role(_) => 9,
@@ -121,6 +125,7 @@ impl Capability {
                 out.put_u8(4);
                 out.put_u32(asn.0);
             }
+            Capability::RouteFilters(tuples) => FilterTuple::encode(tuples, out)?,
             Capability::AddPath(tuples) => {
                 // RFC 7911 §4: four octets per tuple, AFI (2), SAFI (1),
                 // Send/Receive (1).
@@ -204,6 +209,17 @@ impl Capability {
             }
             // RFC 6793 §3: length 4, the speaker's ASN.
             65 if len == 4 => Capability::FourOctetAs(Asn(v.u32().map_err(|_| malformed())?)),
+            // RFC 5291 §5. One that cannot be read is none.
+            3 => {
+                let raw = v.rest_peek();
+                FilterTuple::decode(&mut v).map_or_else(
+                    || Capability::Unknown {
+                        code,
+                        value: raw.to_vec(),
+                    },
+                    Capability::RouteFilters,
+                )
+            }
             // RFC 7911 §4: whole four-octet tuples.
             // NOTE(interop): an empty value (no tuples) is accepted and means
             // nothing, as with RFC 8950 above; RFC 7911 §4 draws one or more
@@ -362,6 +378,81 @@ pub struct AddPathTuple {
 impl AddPathTuple {
     /// Octets per tuple on the wire (RFC 7911 §4).
     const WIRE_LEN: usize = 4;
+}
+
+/// One type of filter for one family in the Outbound Route Filtering capability
+/// (RFC 5291 §5, Figure 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FilterTuple {
+    /// The `<AFI, SAFI>` it is for.
+    pub family: AddressFamily,
+    /// The ORF-Type.
+    pub kind: u8,
+    /// Whether the speaker takes such filters, has them, or both: the values
+    /// are those of ADD-PATH.
+    pub mode: AddPathMode,
+}
+
+impl FilterTuple {
+    /// Octets of a family on the wire before its types.
+    const HEAD: usize = 5;
+
+    fn encode(tuples: &[FilterTuple], out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        // Each in an entry of its own.
+        let len = tuples.len() * (Self::HEAD + 2);
+        out.put_u8(u8::try_from(len).map_err(|_| EncodeError::TooLong {
+            what: "outbound route filtering capability",
+            len,
+            max: usize::from(u8::MAX),
+        })?);
+        for t in tuples {
+            out.put_u16(t.family.afi.to_u16());
+            out.put_u8(0);
+            out.put_u8(t.family.safi.to_u8());
+            out.put_u8(1);
+            out.put_u8(t.kind);
+            out.put_u8(t.mode.to_u8());
+        }
+        Ok(())
+    }
+
+    /// `None` when it is cut short. A Send/Receive value there is none of is
+    /// passed over with its type.
+    fn decode(v: &mut Reader<'_>) -> Option<Vec<FilterTuple>> {
+        let mut tuples = Vec::new();
+        while !v.is_empty() {
+            let afi = Afi::from_u16(v.u16().ok()?);
+            v.u8().ok()?;
+            let safi = Safi::from_u8(v.u8().ok()?);
+            for _ in 0..v.u8().ok()? {
+                let kind = v.u8().ok()?;
+                if let Some(mode) = AddPathMode::from_u8(v.u8().ok()?) {
+                    tuples.push(FilterTuple {
+                        family: AddressFamily { afi, safi },
+                        kind,
+                        mode,
+                    });
+                }
+            }
+        }
+        Some(tuples)
+    }
+}
+
+/// Whether `capabilities` say that their speaker takes Address Prefix filters
+/// for `family`, and whether that it has them (RFC 5291 §5).
+#[must_use]
+pub fn filter_abilities(capabilities: &[Capability], family: AddressFamily) -> (bool, bool) {
+    (capabilities.iter())
+        .filter_map(|c| match c {
+            Capability::RouteFilters(tuples) => Some(tuples),
+            _ => None,
+        })
+        .flatten()
+        .filter(|t| t.family == family && t.kind == crate::orf::ADDRESS_PREFIX)
+        .fold((false, false), |(receive, send), t| {
+            (receive || t.mode.receives(), send || t.mode.sends())
+        })
 }
 
 /// The Graceful Restart capability (RFC 4724 §3, RFC 8538 §2).
@@ -632,6 +723,32 @@ mod tests {
 
     /// RFC 9494 §3.1: a day for IPv4 unicast with the F bit, 24 bits of ones
     /// for IPv6 without; and ignored where it stands alone (§4.5).
+    #[test]
+    fn outbound_route_filtering_is_laid_out_as_in_figure_3() {
+        let v4 = AddressFamily::IPV4_UNICAST;
+        let tuple = |family, kind, mode| FilterTuple { family, kind, mode };
+        let ours = Capability::RouteFilters(vec![
+            tuple(v4, 64, AddPathMode::Receive),
+            tuple(AddressFamily::IPV6_UNICAST, 64, AddPathMode::Both),
+        ]);
+        let mut out = Vec::new();
+        ours.encode(&mut out).unwrap();
+        assert_eq!(out, [3, 14, 0, 1, 0, 1, 1, 64, 1, 0, 2, 0, 1, 1, 64, 3]);
+        let read = |bytes: &[u8]| {
+            let mut r = Reader::new(bytes);
+            Capability::decode(&mut r).unwrap()
+        };
+        assert_eq!(read(&out), ours);
+        // As FRR has it: several types of a family together, the old one of
+        // before RFC 5292 among them, and a value there is none of.
+        let theirs = read(&[3, 11, 0, 1, 0, 1, 3, 64, 2, 128, 2, 65, 9]);
+        assert_eq!(filter_abilities(&[theirs], v4), (false, true));
+        assert_eq!(filter_abilities(&[ours], v4), (true, false));
+        // Cut short: kept as it is and good for nothing.
+        let cut = read(&[3, 6, 0, 1, 0, 1, 2, 64]);
+        assert!(matches!(cut, Capability::Unknown { code: 3, .. }));
+    }
+
     #[test]
     fn long_lived_graceful_restart() {
         let bytes = [

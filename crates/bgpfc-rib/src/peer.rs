@@ -90,6 +90,9 @@ pub struct PeerInfo {
     /// how many paths of a prefix (RFC 7911 §5). Within `families`. The
     /// routes of any other family go as before, one best path per prefix.
     pub add_path_send: Vec<(AddressFamily, PathLimit)>,
+    /// The families for which the peer may send filters of what it wants (RFC
+    /// 5291), each with the most entries it may have.
+    pub filters: Vec<(AddressFamily, usize)>,
     /// Our BGP Role on the session, when one is configured and the session
     /// external (RFC 9234 §4): the session takes part in the Only to
     /// Customer procedures of §5 (see [`otc`](crate::otc)). `None` for a

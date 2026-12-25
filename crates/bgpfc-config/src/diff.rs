@@ -54,6 +54,9 @@ pub struct ConfigDiff {
     /// multihop: bgpfcd changes the BFD session beside the running BGP one.
     /// Which file a key is in is a change; what is in it, bgpfcd compares.
     pub bfd_changed: Vec<IpAddr>,
+    /// Neighbors in both, not reset, that are to be sent another list with
+    /// `orf-prefix send` (RFC 5291 §6).
+    pub filters_changed: Vec<IpAddr>,
     /// Neighbors in both with only a description change, or none.
     pub unchanged: Vec<IpAddr>,
     /// Which global settings changed.
@@ -138,46 +141,11 @@ impl ConfigDiff {
     /// Compare `old` with `new`.
     #[must_use]
     pub fn between(old: &Config, new: &Config) -> ConfigDiff {
-        let identity_changed = old.router_id != new.router_id
-            || old.local_as != new.local_as
-            || old.confederation != new.confederation;
-        let mut d = ConfigDiff::default();
-        for (changed, what) in [
-            (identity_changed, GlobalChange::Identity),
-            (old.listen != new.listen, GlobalChange::Listen),
-            (old.fib != new.fib, GlobalChange::Fib),
-            (old.multipath != new.multipath, GlobalChange::Multipath),
-            (old.igp_cost != new.igp_cost, GlobalChange::IgpCost),
-            (own_differs(old, new), GlobalChange::Own),
-            (old.log_level != new.log_level, GlobalChange::Log),
-            (old.control != new.control, GlobalChange::Control),
-            (
-                old.convergence != new.convergence,
-                GlobalChange::Convergence,
-            ),
-            (old.mrt != new.mrt, GlobalChange::Mrt),
-            (old.bmp_stations != new.bmp_stations, GlobalChange::Bmp),
-            (dynamic_differs(old, new), GlobalChange::Dynamic),
-            (old.netns != new.netns, GlobalChange::Netns),
-            (!old.rpki.same_as(&new.rpki), GlobalChange::Rpki),
-            (
-                old.rpki.enforcement != new.rpki.enforcement,
-                GlobalChange::RpkiEnforcement,
-            ),
-            (
-                old.rpki.startup != new.rpki.startup,
-                GlobalChange::RpkiStartup,
-            ),
-            (old.rpki.aspa != new.rpki.aspa, GlobalChange::RpkiAspa),
-            (
-                old.rpki.tcp_keepalive != new.rpki.tcp_keepalive,
-                GlobalChange::RpkiKeepalive,
-            ),
-        ] {
-            if changed {
-                d.global.push(what);
-            }
-        }
+        let identity_changed = identity_differs(old, new);
+        let mut d = ConfigDiff {
+            global: global_changes(old, new),
+            ..ConfigDiff::default()
+        };
         for n in &old.neighbors {
             if new.neighbor(n.addr).is_none() {
                 d.removed.push(n.addr);
@@ -193,7 +161,14 @@ impl ConfigDiff {
             // as it comes in. The first client added changes it for every
             // internal neighbor.
             let reflection = old.reflector(o) != new.reflector(n);
-            if identity_changed || reflection || !o.same_session(n) {
+            let filters = (old.filters(o), new.filters(n));
+            // RFC 5291 §5: the capability says for which there are some.
+            let filtered = !filters
+                .0
+                .iter()
+                .map(|(f, _)| f)
+                .eq(filters.1.iter().map(|(f, _)| f));
+            if identity_changed || reflection || filtered || !o.same_session(n) {
                 d.reset.push(n.addr);
                 continue;
             }
@@ -216,6 +191,10 @@ impl ConfigDiff {
             if bfd {
                 d.bfd_changed.push(n.addr);
             }
+            let filters = filters.0 != filters.1;
+            if filters {
+                d.filters_changed.push(n.addr);
+            }
             if policy {
                 d.policy_changed.push(n.addr);
             }
@@ -231,7 +210,7 @@ impl ConfigDiff {
             if limit {
                 d.prefix_limit_changed.push(n.addr);
             }
-            if !policy && !interval && !limit && !paths && !shutdown && !bfd {
+            if !policy && !interval && !limit && !paths && !shutdown && !bfd && !filters {
                 d.unchanged.push(n.addr);
             }
         }
@@ -250,6 +229,7 @@ impl ConfigDiff {
             &mut self.add_path_send_changed,
             &mut self.graceful_shutdown_changed,
             &mut self.bfd_changed,
+            &mut self.filters_changed,
             &mut self.unchanged,
         ] {
             list.retain(|a| *a != addr);
@@ -271,8 +251,55 @@ impl ConfigDiff {
             && self.add_path_send_changed.is_empty()
             && self.graceful_shutdown_changed.is_empty()
             && self.bfd_changed.is_empty()
+            && self.filters_changed.is_empty()
             && self.global.is_empty()
     }
+}
+
+/// Whether we are somebody else to every neighbor.
+fn identity_differs(old: &Config, new: &Config) -> bool {
+    old.router_id != new.router_id
+        || old.local_as != new.local_as
+        || old.confederation != new.confederation
+}
+
+/// What differs outside the neighbor blocks.
+fn global_changes(old: &Config, new: &Config) -> Vec<GlobalChange> {
+    [
+        (identity_differs(old, new), GlobalChange::Identity),
+        (old.listen != new.listen, GlobalChange::Listen),
+        (old.fib != new.fib, GlobalChange::Fib),
+        (old.multipath != new.multipath, GlobalChange::Multipath),
+        (old.igp_cost != new.igp_cost, GlobalChange::IgpCost),
+        (own_differs(old, new), GlobalChange::Own),
+        (old.log_level != new.log_level, GlobalChange::Log),
+        (old.control != new.control, GlobalChange::Control),
+        (
+            old.convergence != new.convergence,
+            GlobalChange::Convergence,
+        ),
+        (old.mrt != new.mrt, GlobalChange::Mrt),
+        (old.bmp_stations != new.bmp_stations, GlobalChange::Bmp),
+        (dynamic_differs(old, new), GlobalChange::Dynamic),
+        (old.netns != new.netns, GlobalChange::Netns),
+        (!old.rpki.same_as(&new.rpki), GlobalChange::Rpki),
+        (
+            old.rpki.enforcement != new.rpki.enforcement,
+            GlobalChange::RpkiEnforcement,
+        ),
+        (
+            old.rpki.startup != new.rpki.startup,
+            GlobalChange::RpkiStartup,
+        ),
+        (old.rpki.aspa != new.rpki.aspa, GlobalChange::RpkiAspa),
+        (
+            old.rpki.tcp_keepalive != new.rpki.tcp_keepalive,
+            GlobalChange::RpkiKeepalive,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(changed, what)| changed.then_some(what))
+    .collect()
 }
 
 /// Whether the `dynamic-neighbors` blocks say different things, wherever in
@@ -648,6 +675,67 @@ mod tests {
         assert_eq!(diff.reset, vec![addr("192.0.2.3")]);
         let on = with("remote-as 65002; next-hop-check yes; enforce-first-as yes;");
         assert!(ConfigDiff::between(&old, &on).is_empty());
+    }
+
+    #[test]
+    fn a_filter_is_sent_again_on_the_running_session() {
+        // RFC 5291 §5: what the capability says is a session parameter; §6: what
+        // a filter says is not.
+        let with = |list: &str, orf: &str| {
+            let text = BASE.replace("remote-as 65002;", &format!("remote-as 65002; {orf}"));
+            cfg(&format!("prefix-list L {{ {list} }} {text}"))
+        };
+        let send = "orf-prefix send L;";
+        let old = with("10.0.0.0/8;", send);
+        let diff = ConfigDiff::between(&old, &with("10.0.0.0/8 le 24;", send));
+        assert_eq!(diff.reset, Vec::<IpAddr>::new());
+        assert_eq!(diff.filters_changed, vec![addr("192.0.2.3")]);
+        assert!(!diff.is_empty());
+        for (list, orf) in [
+            ("10.0.0.0/8;", ""),
+            ("2001:db8::/32;", send),
+            ("10.0.0.0/8;", "orf-prefix send L; orf-prefix receive 7;"),
+        ] {
+            let diff = ConfigDiff::between(&old, &with(list, orf));
+            assert_eq!(diff.reset, vec![addr("192.0.2.3")], "{list} {orf}");
+        }
+    }
+
+    #[test]
+    fn a_filter_has_the_lengths_of_the_prefix_list() {
+        use bgpfc_wire::prefix::Prefix;
+
+        let text = "10.0.0.0/8; 10.0.0.0/8 le 8; 10.0.0.0/8 ge 8; 10.0.0.0/8 ge 9;
+                    10.0.0.0/8 le 24; 10.0.0.0/8 ge 16 le 24; 0.0.0.0/0 le 32; 192.0.2.1/32 ge 32;";
+        let orf = "remote-as 65002; orf-prefix send L;";
+        let text = format!(
+            "prefix-list L {{ {text} }} {}",
+            BASE.replace("remote-as 65002;", orf)
+        );
+        let c = cfg(&text);
+        let filters = c.filters(c.neighbor(addr("192.0.2.3")).unwrap());
+        let entries = &c.prefix_list("L").unwrap().entries;
+        assert_eq!(filters[0].1.len(), entries.len());
+        for (entry, theirs) in entries.iter().zip(&filters[0].1) {
+            // RFC 5292 §2: "0 <= Length < Minlen <= Maxlen".
+            let len = entry.prefix.prefix_len();
+            assert!(theirs.min == 0 || theirs.min > len, "{theirs:?}");
+            assert!(theirs.max == 0 || theirs.max > len.max(theirs.min.saturating_sub(1)));
+            for len in 0..=32 {
+                let p = Prefix::new(addr("192.0.2.1"), len).unwrap();
+                let q = Prefix::new(addr("10.0.0.0"), len).unwrap();
+                for p in [p, q] {
+                    let most = entry.le.unwrap_or(if entry.ge.is_some() {
+                        32
+                    } else {
+                        entry.prefix.prefix_len()
+                    });
+                    let ours = entry.prefix.contains(&p)
+                        && (entry.ge.unwrap_or(0)..=most).contains(&p.prefix_len());
+                    assert_eq!(theirs.matches(&p), ours, "{entry:?} {p}");
+                }
+            }
+        }
     }
 
     #[test]

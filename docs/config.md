@@ -246,6 +246,9 @@ neighbor-item
              | "stale-time" u16 ";"                  (* 1-65535; default 360; needs graceful-restart yes *)
              | "long-lived-graceful-restart" family u32 ";"   (* once per family; 0-16777215 seconds;
                                                         needs graceful-restart yes *)
+             | "orf-prefix" ( "send" name | "receive" [ u32 ] ) ";"
+                                                     (* each once; default neither; `receive`
+                                                        takes 1000 entries; see "Route filters" *)
              | "enhanced-refresh" yes-no ";"         (* default yes *)
              | "refresh-stale-time" u16 ";"          (* 1-65535; default 360; not with enhanced-refresh no *)
              | "graceful-shutdown" yes-no ";"        (* default no; external sessions only *)
@@ -1292,6 +1295,30 @@ with no BoRR before it, and a message of a Message Subtype other than 0, 1
 or 2 (§5). A BoRR or EoRR that is not four octets long is answered with a
 NOTIFICATION, ROUTE-REFRESH Message Error / Invalid Message Length,
 carrying the message, or as much of it as a NOTIFICATION can hold (§5).
+
+**Route filters.** A neighbor that sends a full table to a router that wants a
+few prefixes of it sends most of it in vain. With `orf-prefix send NAME;` bgpfcd
+asks it to send no more than what the prefix list has (RFC 5291, RFC 5292), and
+with `orf-prefix receive;` it does what the neighbor asks for. Both sides have to
+be configured for it, in opposite directions, and a neighbor may do both. FRR has
+`neighbor X capability orf prefix-list send|receive|both`; BIRD has none.
+
+`send` saves work and is no policy: the neighbor "may or may not decide to
+honor" it (RFC 5291 §6), so the import policy stays what decides. A family of
+which the list has no entry is left alone. A reload that changes the list sends
+the new one over the running session; one that adds the first entry of a family,
+or removes the last, resets it, as the capability is per family.
+
+What a neighbor asks for is applied after our export policy, and lasts as long as
+its session. A neighbor that may ask gets no routes until it did, or for ten
+seconds. It may have 1000 entries, or the number behind `receive`; with more, or
+one that cannot be read, its whole list is dropped (§6) and it gets everything
+that export policy lets through, with a line in the log. `bgpfcctl show neighbor`
+has the number of entries.
+
+FRR 8.4 takes no new list on a session with Enhanced Route Refresh until it has
+sent an End-of-RIB marker, as with any route refresh: `enhanced-refresh no;` on
+the neighbor makes it.
 
 **Route reflection.** An internal neighbor with `route-reflector-client
 yes;` is a client of ours, which makes bgpfcd a route reflector (RFC 4456):
@@ -2700,7 +2727,8 @@ name or an absolute path (above); timer
 constraints above; `extended-next-hop` only with `ipv4-unicast` in
 `families`; `maximum-prefix` and `add-path` only for a family in
 `families`; a `role` only on an external session, and `role-strict yes`
-only with a `role`; `route-server-client yes` only on an external session, and
+only with a `role`; the prefix list of `orf-prefix send` is defined;
+`route-server-client yes` only on an external session, and
 `route-reflector-client yes` only on an internal
 session; none of these for a neighbor in our confederation, whose
 `identifier` is no Member-AS and no neighbor's `remote-as`; `restart-time` and `stale-time` only with

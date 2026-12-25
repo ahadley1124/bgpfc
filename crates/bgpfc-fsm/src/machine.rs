@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use bgpfc_wire::capability::{
     Capability, GracefulRestart as GracefulRestartCapability, GracefulRestartFamily,
-    LongLivedFamily, NextHopEncoding, add_path_abilities, graceful_restart, long_lived,
-    next_hop_encodings, roles,
+    LongLivedFamily, NextHopEncoding, add_path_abilities, filter_abilities, graceful_restart,
+    long_lived, next_hop_encodings, roles,
 };
 use bgpfc_wire::error::{CeaseSubcode, DecodeError, ErrorCode, FsmSubcode, OpenSubcode};
 use bgpfc_wire::header::MessageType;
@@ -1045,6 +1045,15 @@ impl Fsm {
         };
         let (add_path_receive, add_path_send) =
             negotiate_add_path(ours, &open.capabilities, &families);
+        // RFC 5291 §6: in each direction, where the one side has filters and
+        // the other takes them.
+        let one_way = |from: &[Capability], to: &[Capability]| -> Vec<AddressFamily> {
+            let agreed =
+                |f: &&AddressFamily| filter_abilities(from, **f).1 && filter_abilities(to, **f).0;
+            families.iter().filter(agreed).copied().collect()
+        };
+        let filters_receive = one_way(&open.capabilities, ours);
+        let filters_send = one_way(ours, &open.capabilities);
         let restart = self.negotiate_restart(&open.capabilities, &receive_families);
         if families.is_empty() {
             // RFC 5492 §5: Unsupported Capability, Data = the capabilities
@@ -1082,6 +1091,8 @@ impl Fsm {
             extended_next_hop_send,
             add_path_receive,
             add_path_send,
+            filters_receive,
+            filters_send,
             role,
             restart,
             peer_capabilities: open.capabilities.clone(),

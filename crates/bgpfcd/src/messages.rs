@@ -525,6 +525,8 @@ pub(crate) struct NeighborSettings {
     /// `refresh-stale-time`, with `enhanced-refresh yes` (RFC 7313 §4): the
     /// RIB bounds the wait for an `EoRR` with it.
     pub(crate) refresh_stale_time: Option<Duration>,
+    /// How many entries its filters may have, if they are taken (RFC 5291).
+    pub(crate) filter_entries: Option<u32>,
     /// What we are to the neighbor as a route reflector (RFC 4456 §6);
     /// `None` if we are none, or the neighbor is external.
     pub(crate) reflector: Option<Reflector>,
@@ -688,6 +690,13 @@ pub(crate) enum RibMsg {
     /// channel as the peers, so a busy RIB slows the kernel thread, whose
     /// socket may then overflow and is read again whole.
     Kernel(bgpfc_rib::nexthop::KernelUpdate),
+    /// A ROUTE-REFRESH of `peer` with filters of what it wants (RFC 5291).
+    Filter {
+        /// The peer.
+        peer: IpAddr,
+        /// What it says.
+        message: bgpfc_wire::orf::FilterMessage,
+    },
     /// A peer that is being sent a table has room for more of it: a wake-up
     /// ([`PeerHandle::has_room`](crate::peer::PeerHandle::has_room)).
     Room,

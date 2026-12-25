@@ -40,12 +40,13 @@ use bgpfc_fsm::{Action, Event, Fsm, Session, State};
 use bgpfc_log::Level;
 use bgpfc_wire::attribute::PathAttribute;
 use bgpfc_wire::error::{CeaseSubcode, DecodeError, ErrorCode, OpenSubcode};
-use bgpfc_wire::header::{MessageType, frame};
+use bgpfc_wire::header::{MAX_EXTENDED_MESSAGE_LEN, MAX_MESSAGE_LEN, MessageType, frame};
 use bgpfc_wire::keepalive::KEEPALIVE;
 use bgpfc_wire::notification::{NotificationMessage, max_data_len};
 use bgpfc_wire::open::OpenMessage;
+use bgpfc_wire::orf::{Change, FilterMessage, PrefixEntry, When};
 use bgpfc_wire::prefix::Prefix;
-use bgpfc_wire::route_refresh::{RefreshSubtype, RouteRefreshMessage};
+use bgpfc_wire::route_refresh::{ROUTE_REFRESH_LEN, RefreshSubtype, RouteRefreshMessage};
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::{DecodeContext, NextHops, PeerKind, UpdateMessage};
 
@@ -102,6 +103,9 @@ const OUTBOX_BYTES: usize = 32 << 20;
 /// left for what changes meanwhile.
 const ROOM_BELOW: usize = 1 << 20;
 
+/// Address Prefix filters by family (RFC 5292).
+pub(crate) type Filters = Vec<(AddressFamily, Vec<PrefixEntry>)>;
+
 /// What the daemon knows about one neighbour.
 #[derive(Clone, Debug)]
 pub(crate) struct PeerConfig {
@@ -128,6 +132,8 @@ pub(crate) struct PeerConfig {
     /// cannot be reached may simply be more than one hop away, which the
     /// log then says.
     pub(crate) single_hop: bool,
+    /// The filters it is asked to put on what it sends (RFC 5291).
+    pub(crate) filters: Filters,
     /// The settings the RIB needs of it.
     pub(crate) settings: NeighborSettings,
 }
@@ -159,6 +165,8 @@ pub(crate) struct PeerHandle {
     /// session after its current input: here and not in the queue, which may
     /// be full.
     new_auth: Arc<Mutex<Option<PeerAuth>>>,
+    /// Filters to send from now on ([`PeerHandle::set_filters`]), likewise.
+    new_filters: Arc<Mutex<Option<Filters>>>,
     /// UPDATEs for the peer, from the RIB thread: see [`Outbox`].
     outbox: Sender<Vec<Vec<u8>>>,
     /// Shared with the peer thread.
@@ -221,6 +229,7 @@ impl PeerHandle {
             range: None,
             unused: Arc::default(),
             new_auth: Arc::default(),
+            new_filters: Arc::default(),
             outbox: channel().0,
             state: Arc::default(),
             prefix_limit: Arc::default(),
@@ -274,6 +283,15 @@ impl PeerHandle {
             *new = Some(auth);
         }
         // A wake-up; a thread whose queue is full is awake.
+        let _ = self.tx.try_send(PeerInput::Updates);
+    }
+
+    /// Ask the peer for the routes of these filters from now on, on the running
+    /// session (RFC 5291 §6).
+    pub(crate) fn set_filters(&self, filters: Filters) {
+        if let Ok(mut new) = self.new_filters.lock() {
+            *new = Some(filters);
+        }
         let _ = self.tx.try_send(PeerInput::Updates);
     }
 
@@ -408,6 +426,7 @@ pub(crate) struct Peer {
     /// What the next OPEN says of a restart, kept by the FIB and RIB
     /// threads (RFC 4724 §3).
     /// See [`PeerHandle::rekey`].
+    new_filters: Arc<Mutex<Option<Filters>>>,
     new_auth: Arc<Mutex<Option<PeerAuth>>>,
     restart: Arc<RestartState>,
     /// Where the neighbor's graceful shutdown stands (RFC 8326).
@@ -445,6 +464,7 @@ pub(crate) fn prepare(
     let prefix_limit = Arc::new(Mutex::new(None));
     let refresh = Arc::default();
     let new_auth = Arc::default();
+    let new_filters = Arc::default();
     let path_failure = Arc::default();
     let unused = Arc::default();
     let handle = PeerHandle {
@@ -457,6 +477,7 @@ pub(crate) fn prepare(
         range: None,
         unused: Arc::clone(&unused),
         new_auth: Arc::clone(&new_auth),
+        new_filters: Arc::clone(&new_filters),
         outbox: outbox_tx,
         state: Arc::clone(&state),
         prefix_limit: Arc::clone(&prefix_limit),
@@ -488,6 +509,7 @@ pub(crate) fn prepare(
         unused,
         kept_until: None,
         new_auth,
+        new_filters,
         restart,
         drain: Drain::Off,
         start_at: None,
@@ -800,6 +822,8 @@ impl Peer {
             settings: self.cfg.settings,
             transport: Box::new(transport),
         });
+        // The lifetime of a filter is that of the session (RFC 5291 §6).
+        self.send_filters(&Vec::new(), Instant::now());
         // RFC 5882 §10.2: BGP starts the BFD session, "after"
         // which it knows both addresses.
         if let Some(bfd) = &self.bfd {
@@ -1050,6 +1074,11 @@ impl Peer {
         if let Some(auth) = auth {
             self.rekey(auth);
         }
+        let filters = self.new_filters.lock().ok().and_then(|mut f| f.take());
+        if let Some(filters) = filters {
+            let old = std::mem::replace(&mut self.cfg.filters, filters);
+            self.send_filters(&old, now);
+        }
         // Before what waits to be written, and after it for a failure that
         // cut that short.
         self.check_path(now);
@@ -1134,6 +1163,48 @@ impl Peer {
         self.event(Event::AutomaticStop(cease), now);
         if let Some(after) = restart {
             self.fsm.restart_after(after, now);
+        }
+    }
+
+    /// Tell the peer which routes we want of the families that it takes filters
+    /// for (RFC 5291 §6), where it was told `old` before.
+    ///
+    /// NOTE(interop): the old ones go with a message of their own, all together.
+    /// FRR 8.4 takes a removal at the start of a message for one of everything,
+    /// reads no further, and takes one behind that for an addition.
+    fn send_filters(&mut self, old: &Filters, now: Instant) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let max = usize::from(if session.extended_messages {
+            MAX_EXTENDED_MESSAGE_LEN
+        } else {
+            MAX_MESSAGE_LEN
+        });
+        let mut frames = Vec::new();
+        for (family, entries) in &self.cfg.filters {
+            let before = old.iter().find(|(f, _)| f == family).map(|(_, e)| e);
+            if !session.filters_send.contains(family) || before == Some(entries) {
+                continue;
+            }
+            if before.is_some() {
+                let all = [Change::RemoveAll];
+                frames.extend(FilterMessage::frames(*family, When::Defer, &all, max));
+            }
+            let new: Vec<Change> = entries.iter().copied().map(Change::Add).collect();
+            frames.extend(FilterMessage::frames(*family, When::Immediate, &new, max));
+            bgpfc_log::info!(
+                "filters sent",
+                peer = self.cfg.addr,
+                family = family,
+                entries = entries.len()
+            );
+        }
+        for f in &frames {
+            self.write_raw(f);
+        }
+        if !frames.is_empty() {
+            self.fsm.message_sent(now);
         }
     }
 
@@ -1633,6 +1704,24 @@ impl Peer {
         }
     }
 
+    /// Whether `body` is a ROUTE-REFRESH with filters, from a peer that may send
+    /// some (RFC 5291 §4: told by its length); then they go to the RIB. From any
+    /// other it is one of a wrong length.
+    fn take_filters(&mut self, body: &[u8], now: Instant) -> bool {
+        let may = (self.session.as_ref()).is_some_and(|s| !s.filters_receive.is_empty());
+        // RFC 7313 §3.2: a request is what filters come with.
+        if !may || body.len() <= ROUTE_REFRESH_LEN || body[2] != 0 {
+            return false;
+        }
+        let Some(message) = FilterMessage::decode(body) else {
+            return false;
+        };
+        self.event(Event::RouteRefreshMsg, now);
+        let peer = self.cfg.addr;
+        self.rib_send(RibMsg::Filter { peer, message });
+        true
+    }
+
     /// A ROUTE-REFRESH. The RFC 7313 §3.2 Message Subtype is read only on a
     /// session that negotiated Enhanced Route Refresh; on any other the
     /// octet is the Reserved one of RFC 2918 §3, which the receiver ignores,
@@ -1652,6 +1741,9 @@ impl Peer {
             .as_ref()
             .filter(|_| enhanced)
             .map(|s| max_data_len(s.extended_messages));
+        if established && self.take_filters(body, now) {
+            return;
+        }
         let message = match RouteRefreshMessage::decode(body, echo) {
             Ok(m) => m,
             // RFC 7313 §5, or RFC 4271 §6.1 where it does not apply.
@@ -2391,6 +2483,7 @@ mod tests {
             });
         }
         let cfg = PeerConfig {
+            filters: Vec::new(),
             addr: "127.0.0.1".parse().unwrap(),
             port: listener.local_addr().unwrap().port(),
             fsm,
@@ -2585,6 +2678,7 @@ mod tests {
         let mut fsm = bgpfc_fsm::Config::new(Asn(65_000), RouterId::new(1).unwrap(), Asn(65_001));
         fsm.capabilities = ours.to_vec();
         let cfg = PeerConfig {
+            filters: Vec::new(),
             addr: "127.0.0.1".parse().unwrap(),
             port: listener.local_addr().unwrap().port(),
             fsm,
@@ -2788,6 +2882,36 @@ mod tests {
             assert!(sent(&[0, 2, subtype, 1]).is_empty());
         }
         assert_eq!(peer.fsm.state(), State::Established);
+    }
+
+    #[test]
+    fn filters_are_taken_where_both_sides_agreed_on_them() {
+        use bgpfc_wire::capability::{AddPathMode, FilterTuple};
+
+        // RFC 5291 §5, §6: ours say that we take them, theirs that they have
+        // some, and the length of the message that there are.
+        let with = |mode| {
+            let mut caps = refresh_caps(true);
+            caps.push(Capability::RouteFilters(vec![FilterTuple {
+                family: AddressFamily::IPV4_UNICAST,
+                kind: bgpfc_wire::orf::ADDRESS_PREFIX,
+                mode,
+            }]));
+            caps
+        };
+        let body = [0, 1, 0, 1, 1, 64, 0, 1, 0x80];
+        let receive = with(AddPathMode::Receive);
+        let (mut peer, rib, _theirs) = established(&receive, &with(AddPathMode::Send));
+        peer.primary_message(Ok(Inbound::RouteRefresh(body.to_vec())), Instant::now());
+        assert!(matches!(
+            rib.try_iter().collect::<Vec<_>>()[..],
+            [RibMsg::Filter { ref message, .. }]
+                if message.changes == Some(vec![Change::RemoveAll])
+        ));
+        // From any other peer it is a message of a wrong length.
+        let (mut peer, _rib, _theirs) = established(&receive, &receive);
+        peer.primary_message(Ok(Inbound::RouteRefresh(body.to_vec())), Instant::now());
+        assert_ne!(peer.fsm.state(), State::Established);
     }
 
     #[test]
