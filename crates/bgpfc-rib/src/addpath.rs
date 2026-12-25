@@ -221,8 +221,13 @@ impl Sessions {
         };
         let mut paths = Vec::with_capacity(dest.candidates());
         for route in 0..dest.candidates() {
-            if let Some(exported) = self.exported(None, family, prefix, Some(dest.route(route)), to)
-            {
+            if let Some(exported) = self.exported(
+                self.exporting(),
+                family,
+                prefix,
+                Some(dest.route(route)),
+                to,
+            ) {
                 paths.push(Chosen {
                     route,
                     src: dest.route(route).peer,

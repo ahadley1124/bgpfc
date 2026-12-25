@@ -4,7 +4,7 @@
 
 use std::net::IpAddr;
 
-use crate::ast::Config;
+use crate::ast::{Aggregate, Config};
 use crate::error::Pos;
 
 /// The difference between an old and a new configuration.
@@ -75,7 +75,8 @@ pub enum GlobalChange {
     Multipath,
     /// `igp-cost`: route selection runs again, and no session notices.
     IgpCost,
-    /// `originate` or `redistribute`, or a policy one of them names.
+    /// `originate`, `redistribute` or `aggregate`, or a policy or prefix
+    /// list one of them names.
     Own,
     /// The `log` block.
     Log,
@@ -290,7 +291,24 @@ fn own_differs(old: &Config, new: &Config) -> bool {
             .map(|(what, _, name)| (what, policy_fingerprint(c, name)))
             .collect()
     };
-    networks(old) != networks(new)
+    let aggregates = |c: &Config| -> Vec<_> {
+        let entries = |a: &Aggregate| {
+            let list = a.contributors.as_ref().and_then(|l| c.prefix_list(l));
+            list.map(|l| l.entries.clone())
+        };
+        let mut all: Vec<_> = (c.aggregates.iter())
+            .map(|a| {
+                let mut same = a.clone();
+                same.pos = Pos { line: 0, col: 0 };
+                same.contributors = None;
+                (entries(a), same)
+            })
+            .collect();
+        all.sort_unstable_by_key(|(_, a)| a.prefix);
+        all
+    };
+    aggregates(old) != aggregates(new)
+        || networks(old) != networks(new)
         || protocols(old) != protocols(new)
         || policies(old) != policies(new)
 }
@@ -496,6 +514,9 @@ mod tests {
             assert_eq!(diff.global, want, "{own}");
             assert_eq!(diff.reset, Vec::<IpAddr>::new());
         }
+        let text = format!("{BASE} aggregate 10.0.0.0/8 {{ contributors P; }}");
+        let diff = ConfigDiff::between(&cfg(&text), &cfg(&text.replace("le 24", "le 25")));
+        assert_eq!(diff.global, [GlobalChange::Own]);
         // A policy that a neighbor uses as well.
         let text = format!("{BASE} redistribute kernel {{ protocol ospf; policy IN; }}");
         let diff = ConfigDiff::between(&cfg(&text), &cfg(&text.replace("le 24", "le 25")));

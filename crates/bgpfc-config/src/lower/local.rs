@@ -4,7 +4,7 @@
 use bgpfc_wire::prefix::Prefix;
 
 use super::{Lowerer, Once};
-use crate::ast::{Network, Originate, Redistribute};
+use crate::ast::{Aggregate, Network, Originate, Redistribute};
 use crate::parser::{Arg, Statement};
 
 /// The names of the kernel's route protocols (`rtm_protocol`,
@@ -95,6 +95,63 @@ impl Lowerer {
             communities: communities.value.unwrap_or_default(),
             large_communities: large_communities.value.unwrap_or_default(),
         })
+    }
+
+    /// `aggregate PREFIX [{ ... }]`.
+    pub(super) fn aggregate(&mut self, s: &Statement, all: &mut Vec<Aggregate>) {
+        let [prefix] = &s.args[..] else {
+            self.err(
+                s.pos,
+                "`aggregate` takes a prefix, and options in a block after it",
+            );
+            return;
+        };
+        let Some(prefix) = self.parse::<Prefix>(prefix, "a prefix") else {
+            return;
+        };
+        let mut contributors = Once::new("contributors");
+        let mut origin_as = Once::new("origin-as");
+        let mut summary_only = Once::new("summary-only");
+        let mut communities = Once::new("community");
+        let mut large_communities = Once::new("large-community");
+        for o in s.block.iter().flatten() {
+            match o.keyword.as_str() {
+                "contributors" => {
+                    let v = self.arg(o).map(|a| a.value.clone());
+                    contributors.set(self, o.pos, v);
+                }
+                "origin-as" => {
+                    let v = self.arg(o).and_then(|a| self.speaker_asn(a));
+                    origin_as.set(self, o.pos, v);
+                }
+                "summary-only" => summary_only.read(self, o, Self::yes_no),
+                "community" => {
+                    let v = self.each(o, "a community (`asn:value`)");
+                    communities.set(self, o.pos, v);
+                }
+                "large-community" => {
+                    let v = self.each(o, "a large community (`a:b:c`)");
+                    large_communities.set(self, o.pos, v);
+                }
+                _ => self.unknown(o, "`aggregate`"),
+            }
+        }
+        let longest = if prefix.addr().is_ipv4() { 32 } else { 128 };
+        if prefix.prefix_len() == longest {
+            self.err(s.pos, format!("nothing is more specific than {prefix}"));
+        } else if all.iter().any(|a| a.prefix == prefix) {
+            self.err(s.pos, format!("aggregate {prefix} is defined twice"));
+        } else {
+            all.push(Aggregate {
+                pos: s.pos,
+                prefix,
+                contributors: contributors.value,
+                origin_as: origin_as.value,
+                summary_only: summary_only.value.unwrap_or(false),
+                communities: communities.value.unwrap_or_default(),
+                large_communities: large_communities.value.unwrap_or_default(),
+            });
+        }
     }
 
     /// Every argument of `s`, one at least.

@@ -122,6 +122,14 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
             err(pos, format!("`{what}` uses undefined policy `{name}`"));
         }
     }
+    for a in &cfg.aggregates {
+        if let Some(list) = &a.contributors
+            && cfg.prefix_list(list).is_none()
+        {
+            let what = format!("aggregate {} uses undefined prefix-list `{list}`", a.prefix);
+            err(a.pos, what);
+        }
+    }
     if let Some(r) = &cfg.redistribute
         && r.protocols.contains(&cfg.fib.protocol)
     {

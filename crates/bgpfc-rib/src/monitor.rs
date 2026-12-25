@@ -303,7 +303,10 @@ impl Rib {
             // at once, so none is missed by going through the table.
             let has = match pacing.and_then(|p| p.held(prefix)) {
                 Some(held) => held.has.as_ref().map(Arc::clone),
-                None => match self.s.exported(None, family, prefix, dest.best(), id) {
+                None => match self
+                    .s
+                    .exported(self.s.exporting(), family, prefix, dest.best(), id)
+                {
                     Some(Exported::Own(a)) => Some(a),
                     Some(Exported::Changed(a)) => Some(Arc::new(a)),
                     None => None,

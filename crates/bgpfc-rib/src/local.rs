@@ -32,6 +32,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::RouterId;
 use bgpfc_wire::update::PeerKind;
 
+use crate::aggregate::Aggregation;
 use crate::attrs::{Forward, Marks, PathAttrs};
 use crate::nexthop::{KernelChange, KernelUpdate};
 use crate::pacing::Jitter;
@@ -48,11 +49,17 @@ pub enum LocalSource {
     Originated,
     /// The kernel's table, by `redistribute`.
     Redistributed,
+    /// An `aggregate` ([`crate::aggregate`]).
+    Aggregated,
 }
 
 impl LocalSource {
     /// All of them.
-    pub const ALL: [LocalSource; 2] = [LocalSource::Originated, LocalSource::Redistributed];
+    pub const ALL: [LocalSource; 3] = [
+        LocalSource::Originated,
+        LocalSource::Redistributed,
+        LocalSource::Aggregated,
+    ];
 
     /// The address that stands for it where a route names its neighbor: one
     /// of "this network", which no host has (RFC 1122 §3.2.1.3).
@@ -61,6 +68,7 @@ impl LocalSource {
         IpAddr::V4(match self {
             LocalSource::Originated => Ipv4Addr::new(0, 0, 0, 1),
             LocalSource::Redistributed => Ipv4Addr::new(0, 0, 0, 2),
+            LocalSource::Aggregated => Ipv4Addr::new(0, 0, 0, 3),
         })
     }
 
@@ -76,6 +84,7 @@ impl LocalSource {
         match self {
             LocalSource::Originated => "originated",
             LocalSource::Redistributed => "redistributed",
+            LocalSource::Aggregated => "aggregated",
         }
     }
 }
@@ -102,6 +111,8 @@ pub struct Origination {
     pub networks: BTreeMap<Prefix, Network>,
     /// The `rtm_protocol`s of the kernel routes to redistribute.
     pub protocols: Vec<u8>,
+    /// The prefixes to aggregate.
+    pub aggregates: BTreeMap<Prefix, Aggregation>,
 }
 
 /// A prefix announced or changed less than an interval ago.
@@ -148,7 +159,7 @@ fn global(prefix: Prefix) -> bool {
 /// The attributes a route of our own starts with (RFC 4271 §5.1.2: "When a
 /// BGP speaker originates a route", its `AS_PATH` is empty, and each
 /// neighbor is sent the one §5.1.2 asks for).
-fn attributes(prefix: Prefix, origin: Origin, forward: Forward) -> PathAttrs {
+pub(crate) fn attributes(prefix: Prefix, origin: Origin, forward: Forward) -> PathAttrs {
     PathAttrs {
         origin,
         as_path: AsPath::empty(),
@@ -198,6 +209,8 @@ impl Rib {
             self.due(LocalSource::Redistributed, routes, true, now),
         ];
         self.apply_own(changes.concat(), now, out);
+        let aggregates = self.locals.config.aggregates.clone();
+        self.set_aggregates(&aggregates, now, out);
     }
 
     /// The prefixes that are redistributed, or may be.
@@ -270,10 +283,16 @@ impl Rib {
     pub(crate) fn flush_locals(&mut self, now: Instant, out: &mut impl Sink) {
         let mut changes = Vec::new();
         for source in LocalSource::ALL {
-            let due: Vec<Prefix> = (self.locals.recent.iter())
+            let due = (self.locals.recent.iter())
                 .filter(|((s, _), r)| *s == source && r.pending && r.until <= now)
-                .map(|((_, p), _)| *p)
-                .collect();
+                .map(|((_, p), _)| *p);
+            if source == LocalSource::Aggregated {
+                let due = due.collect();
+                self.apply_own(std::mem::take(&mut changes), now, out);
+                self.settle(due, now, out);
+                continue;
+            }
+            let due = due.collect();
             changes.extend(self.due(source, due, false, now));
         }
         self.apply_own(changes, now, out);
@@ -299,6 +318,7 @@ impl Rib {
                 attrs.normalise();
                 Some(attrs)
             }
+            LocalSource::Aggregated => self.aggregated(prefix),
             LocalSource::Redistributed => {
                 let (metric, protocol) = self.s.nexthops.kernel_route(prefix)?;
                 if !self.locals.config.protocols.contains(&protocol) || !global(prefix) {
@@ -319,7 +339,7 @@ impl Rib {
     /// What brings our routes to `prefixes` from `source` up to date and may
     /// go out by `now`; with `judge`, those that stay as they are as well, to
     /// go through import policy again.
-    fn due(
+    pub(crate) fn due(
         &mut self,
         source: LocalSource,
         prefixes: Vec<Prefix>,
@@ -371,7 +391,7 @@ impl Rib {
 
     /// The attributes our route to `prefix` from `source` has before import
     /// policy, if there is one.
-    fn own_route(&self, source: LocalSource, prefix: Prefix) -> Option<&Arc<PathAttrs>> {
+    pub(crate) fn own_route(&self, source: LocalSource, prefix: Prefix) -> Option<&Arc<PathAttrs>> {
         let id = self.s.id(source.addr())?;
         let dest = self.tables.get(prefix.family())?.get(prefix)?;
         let i = dest.position(id, 0)?;
@@ -381,7 +401,7 @@ impl Rib {
     /// Put our routes in the Adj-RIBs-In, or take them out, and tell
     /// everyone, once for each prefix however many of our routes to it
     /// change.
-    fn apply_own(&mut self, changes: Vec<OwnChange>, now: Instant, out: &mut impl Sink) {
+    pub(crate) fn apply_own(&mut self, changes: Vec<OwnChange>, now: Instant, out: &mut impl Sink) {
         if changes.is_empty() {
             return;
         }
