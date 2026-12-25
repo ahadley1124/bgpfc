@@ -7,6 +7,9 @@
 //! lowest TTL the kernel takes a segment with (`IP_MINTTL`,
 //! `IPV6_MINHOPCOUNT`), the receiving side of GTSM (RFC 5082 §3).
 //!
+//! And every connection is marked as routing traffic (`IP_TOS`,
+//! `IPV6_TCLASS`), from the SYN on (RFC 4271 Appendix E).
+//!
 //! The connect is non-blocking and waited for with `poll(2)`, as std's own
 //! `connect_timeout` does (`connect(2)`, "EINPROGRESS"), so that the wait
 //! has a deadline; a signal that interrupts the wait (`EINTR`) does not end
@@ -49,7 +52,8 @@ pub struct TcpConnect {
 impl TcpConnect {
     /// Connect to `to`, waiting at most `timeout`.
     ///
-    /// The socket is created close-on-exec and non-blocking, the TTL set,
+    /// The socket is created close-on-exec and non-blocking, the TTL and
+    /// the DSCP of routing traffic ([`mark_routing_traffic`]) set,
     /// the local address bound, and the connect started; its outcome is
     /// waited for with `poll(2)` and read from `SO_ERROR`. The stream
     /// returned blocks, as one from [`TcpStream::connect`] does.
@@ -85,6 +89,7 @@ impl TcpConnect {
         if let Some(min) = self.min_ttl {
             set_min_ttl_on(fd.as_fd(), to.ip(), min)?;
         }
+        mark_on(fd.as_fd(), matches!(target, RawAddr::V6(_)))?;
         if let Some(local) = self.local {
             bind(fd.as_fd(), &RawAddr::of(SocketAddr::new(local, 0)))?;
         }
@@ -161,6 +166,30 @@ pub fn min_ttl(stream: &TcpStream) -> io::Result<u8> {
             format!("the kernel reports a least ttl of {value}"),
         )
     })
+}
+
+/// RFC 4271 Appendix E: "bits 0-2 of the DSCP field set to 110 (binary)",
+/// which with the other three clear is CS6, the class selector of routing
+/// traffic (RFC 2474 §4.2.2.2). The DSCP is the upper six bits of the octet.
+const CS6_OCTET: c_int = 0b1100_0000;
+
+/// Send every later segment of `stream` with DSCP CS6: `IP_TOS`, and on an
+/// IPv6 socket `IPV6_TCLASS` as well, since an IPv4-mapped peer is sent the
+/// IPv4 one. An accepted connection has it from a listener that
+/// [`mark_listener`](crate::mark_listener) marked.
+///
+/// # Errors
+/// The `getsockname(2)` or `setsockopt(2)` failure.
+pub fn mark_routing_traffic(stream: &TcpStream) -> io::Result<()> {
+    mark_on(stream.as_fd(), stream.local_addr()?.is_ipv6())
+}
+
+/// [`mark_routing_traffic`] on the socket `fd`, `AF_INET6` if `v6`.
+pub(crate) fn mark_on(fd: BorrowedFd<'_>, v6: bool) -> io::Result<()> {
+    if v6 {
+        set_int(fd, ffi::IPPROTO_IPV6, ffi::IPV6_TCLASS, CS6_OCTET)?;
+    }
+    set_int(fd, ffi::IPPROTO_IP, ffi::IP_TOS, CS6_OCTET)
 }
 
 /// Which options carry the TTL of a socket whose own address is `local`.
@@ -699,6 +728,33 @@ mod socket_tests {
             .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{e}");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// RFC 4271 Appendix E: the DSCP is CS6 on a connection made and on one
+    /// a marked listener took, which had it for the SYN-ACK.
+    #[test]
+    fn both_ends_are_marked_as_routing_traffic() {
+        for host in hosts() {
+            let dscp = |s: &TcpStream| {
+                let (level, name) = if host.is_ipv4() {
+                    (ffi::IPPROTO_IP, ffi::IP_TOS)
+                } else {
+                    (ffi::IPPROTO_IPV6, ffi::IPV6_TCLASS)
+                };
+                get_int(s.as_fd(), level, name).unwrap() >> 2
+            };
+            let listener = TcpListener::bind((host, 0)).unwrap();
+            crate::mark_listener(&listener).unwrap();
+            let near = TcpConnect::default()
+                .connect(listener.local_addr().unwrap(), TIMEOUT)
+                .unwrap();
+            let (far, _) = listener.accept().unwrap();
+            assert_eq!((dscp(&near), dscp(&far)), (48, 48), "{host}");
+            let plain = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            assert_eq!(dscp(&plain), 0, "{host}");
+            mark_routing_traffic(&plain).unwrap();
+            assert_eq!(dscp(&plain), 48, "{host}");
+        }
     }
 
     #[test]

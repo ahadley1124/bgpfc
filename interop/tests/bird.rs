@@ -78,10 +78,45 @@ fn assert_established(lab: &Lab, bird: &Bird, bgpfcd: &interop::Daemon) {
     );
 }
 
+/// `tcpdump` in A, writing what BGP says to `bgp.pcap` from here on.
+fn capture(lab: &Lab) -> interop::Daemon {
+    let mut cmd = lab.exec(&lab.a, "tcpdump");
+    cmd.args(["-i", "any", "--immediate-mode", "-U", "-w"])
+        .arg(lab.dir.join("bgp.pcap"))
+        .args(["tcp", "port", "179"]);
+    let tcpdump = interop::Daemon::start(cmd, lab.dir.join("bgp.log"));
+    let ok = wait_for(Duration::from_secs(10), || {
+        tcpdump.log_text().contains("listening on")
+    });
+    assert!(ok, "{}", tcpdump.log_text());
+    tcpdump
+}
+
+/// RFC 4271 Appendix E: every segment from A in `bgp.pcap` has DSCP CS6
+/// (a TOS octet of 0xc0), its `first` one, a KEEPALIVE and the rest.
+fn assert_marked(lab: &Lab, mut tcpdump: interop::Daemon, first: &str) {
+    tcpdump.terminate(Duration::from_secs(5));
+    let out = std::process::Command::new("tcpdump")
+        .args(["-nvr"])
+        .arg(lab.dir.join("bgp.pcap"))
+        .args(["src", "host", &lab.a_addr.to_string()])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    // One line for the IP header, which names the TOS octet unless it is 0.
+    let headers = text.lines().filter(|l| l.contains(" IP (")).count();
+    assert!(headers > 3, "{text}");
+    assert_eq!(text.matches("(tos 0xc0, ").count(), headers, "{text}");
+    let flags = text.lines().find(|l| l.contains("Flags ["));
+    assert!(flags.is_some_and(|l| l.contains(first)), "{text}");
+    assert!(text.contains("Keepalive Message"), "{text}");
+}
+
 #[test]
-#[ignore = "needs root, bird and iproute2"]
+#[ignore = "needs root, bird, tcpdump and iproute2"]
 fn session_with_bird_bgpfcd_connects() {
     let lab = Lab::new("c", 1);
+    let tcpdump = capture(&lab);
     // BIRD passive: only bgpfcd's outgoing connection can succeed.
     let bird = Bird::start(
         &lab,
@@ -106,12 +141,14 @@ fn session_with_bird_bgpfcd_connects() {
     let status = bird.peer_status(&lab);
     assert!(status.contains("Neighbor AS:      65000"), "{status}");
     assert!(status.contains("ipv4"), "{status}");
+    assert_marked(&lab, tcpdump, "Flags [S],");
 }
 
 #[test]
-#[ignore = "needs root, bird and iproute2"]
+#[ignore = "needs root, bird, tcpdump and iproute2"]
 fn session_with_bird_bird_connects() {
     let lab = Lab::new("p", 2);
+    let tcpdump = capture(&lab);
     // bgpfcd passive: BIRD must connect to us.
     let bgpfcd = start_bgpfcd(&lab, &lab.a.clone(), &bgpfcd_opts(&lab, true));
     let bird = Bird::start(
@@ -125,6 +162,7 @@ fn session_with_bird_bird_connects() {
     // connection (event 17) carries it to OpenSent.
     assert!(log.contains("from=Idle to=Active event=1"), "{log}");
     assert!(log.contains("from=Active to=OpenSent event=17"), "{log}");
+    assert_marked(&lab, tcpdump, "Flags [S.],");
 }
 
 #[test]

@@ -108,7 +108,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup show active-toolchain
-      - run: sudo apt-get update -q && sudo apt-get install -y -q bird2 frr gobgpd stayrtr bgpdump pmacct iproute2 curl openssl rsync
+      - run: sudo apt-get update -q && sudo apt-get install -y -q bird2 frr gobgpd stayrtr bgpdump pmacct tcpdump iproute2 curl openssl rsync
       # interop/tests/routinator.rs runs the real Routinator, from NLnet
       # Labs' own packages (Routinator's documentation, "Installation"):
       # their key, their repository for this Ubuntu release, and the 0.15

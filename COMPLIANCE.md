@@ -190,6 +190,8 @@ is `done`.
 | 9.2.1.1 | Routes selected several times while the timer runs: the last one is advertised when it expires | MUST | done (once, as the route is then; nothing if it was withdrawn meanwhile; route selection and the FIB are not delayed) | rib/pacing.rs `Pacing::wake`, rib/lib.rs `Sessions::release`, `Rib::flush` | pacing.rs `first_advertisement_goes_out_at_once_then_changes_wait`, rib tests `mrai_flapping_route_goes_out_once_per_interval_and_the_latest_wins`, crates/bgpfc-rib/tests/pacing.rs `pacing_only_delays_announcements` |
 | 9.2.2 | Withdrawn and feasible routes may share an UPDATE; a withdrawn route may be omitted when the same UPDATE announces its replacement | MAY | done (withdrawals and announcements go in separate UPDATEs; a replacement announcement implicitly withdraws) | rib/export.rs `Batch::encode` | rib tests `announce_withdraw_and_fib_changes` |
 | 9.3 | Loc-RIB routes are installed in the forwarding table | MUST | done (rtnetlink, our protocol number, one table; dry-run by default) | fib/lib.rs `Fib`, bgpfcd/fib.rs | fib/route.rs `requests_match_iproute2_captures`, interop `fib_install_and_clean_shutdown` |
+| App. E | Each message is transmitted with the PUSH flag set | SHOULD | done (Nagle's algorithm is off, so Linux sends each write at once and sets PUSH on its last segment) | bgpfcd/peer.rs `new_conn_untracked` | |
+| App. E | The connection is opened with bits 0-2 of the DSCP set to 110 | SHOULD | done (CS6 on every segment, the SYN and the SYN-ACK included) | sys/connect.rs `mark_routing_traffic`, sys/listen.rs `mark_listener` | sys/connect.rs `both_ends_are_marked_as_routing_traffic`, interop `session_with_bird_bgpfcd_connects`, `session_with_bird_bird_connects` |
 
 ## RFC 5492 — Capabilities Advertisement
 

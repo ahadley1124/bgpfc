@@ -1251,7 +1251,10 @@ impl Peer {
         let id = self.next_conn;
         self.next_conn += 1;
         let _ = stream.set_write_timeout(Some(WRITE_LOOK_UP));
+        // RFC 4271 Appendix E: each message pushed, none held back to fill a
+        // segment, and marked as routing traffic whoever connected.
         let _ = stream.set_nodelay(true);
+        let _ = bgpfc_sys::mark_routing_traffic(&stream);
         let local = stream.local_addr().ok();
         Conn {
             id,

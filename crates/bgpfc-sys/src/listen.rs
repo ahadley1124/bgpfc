@@ -1,7 +1,8 @@
 //! What std's [`TcpListener`] cannot say about the connections it takes: the
-//! TTL its SYN-ACKs leave with, and the TTL a connection's SYN came with.
+//! TTL and the DSCP its SYN-ACKs leave with, and the TTL a connection's SYN
+//! came with.
 //!
-//! Both are for GTSM (RFC 5082 §3) on a listener that serves neighbors with
+//! The TTLs are for GTSM (RFC 5082 §3) on a listener that serves neighbors with
 //! and without it. A neighbor that takes only packets sent with TTL 255
 //! drops a SYN-ACK sent with less, and the SYN-ACK leaves with the
 //! *listener's* TTL, before the connection is accepted. And a lowest TTL set
@@ -15,6 +16,7 @@ use std::net::{TcpListener, TcpStream};
 use std::num::NonZeroU8;
 use std::os::fd::{AsFd, AsRawFd};
 
+use crate::connect::mark_on;
 use crate::ffi;
 use crate::tcp::set_int;
 
@@ -32,6 +34,15 @@ pub fn set_listener_ttl(listener: &TcpListener, ttl: NonZeroU8) -> io::Result<()
         set_int(fd, ffi::IPPROTO_IPV6, ffi::IPV6_UNICAST_HOPS, value)?;
     }
     set_int(fd, ffi::IPPROTO_IP, ffi::IP_TTL, value)
+}
+
+/// Mark what `listener` sends, its SYN-ACKs, and what its connections send
+/// with DSCP CS6 ([`mark_routing_traffic`](crate::mark_routing_traffic)).
+///
+/// # Errors
+/// The `getsockname(2)` or `setsockopt(2)` failure.
+pub fn mark_listener(listener: &TcpListener) -> io::Result<()> {
+    mark_on(listener.as_fd(), listener.local_addr()?.is_ipv6())
 }
 
 /// Keep the SYN of each connection `listener` takes from now on, for
