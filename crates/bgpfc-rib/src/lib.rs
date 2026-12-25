@@ -1053,12 +1053,17 @@ type Untold = (AddressFamily, Prefix, Option<Route>, Option<Route>);
 #[derive(Default)]
 struct Leaving {
     untold: Vec<Untold>,
+    /// How many are told in `batches`.
+    unsent: usize,
     batches: Batches,
 }
 
-/// How many of them are kept: enough to be ahead of the kernel, which takes
-/// longer to change that many routes than telling the peers does.
-const UNTOLD: usize = 1 << 17;
+/// How many of them are kept: few enough that their attributes are still at hand.
+const UNTOLD: usize = 1 << 8;
+
+/// After how many of them the peers are sent what there is for them: the more there
+/// are, the more routes share an UPDATE, and the longer the peers wait for the first.
+const UNSENT: usize = 1 << 17;
 
 /// UPDATEs being built during one input, per peer and family. A short
 /// list: an input reaches a handful of peers.
@@ -1467,7 +1472,8 @@ impl Rib {
         self.s.peer_mut(id).leaving = true;
         let mut leaving = Leaving::default();
         // The FIB first, and the other peers some destinations later: until
-        // it has another route, the traffic is lost. That is the destinations
+        // it has another route, the traffic is lost. The kernel takes longer to
+        // change a route than telling the peers does. That is the destinations
         // the peer was the best for, which say so without a look at their
         // routes.
         for (family, table) in self.tables.iter_mut() {
@@ -1479,13 +1485,13 @@ impl Rib {
                         return true;
                     }
                     if leaving.untold.len() == UNTOLD {
-                        s.tell_all(&mut leaving);
+                        s.tell_all(&mut leaving, out);
                     }
                     s.remove_route((family, prefix), dest, id, &mut leaving, out)
                 },
             );
         }
-        self.s.tell_all(&mut leaving);
+        self.s.tell_all(&mut leaving, out);
         self.s.emit(&mut leaving.batches, out);
         // Then its other routes, of every table: the slot is free for another
         // peer once this returns, so no route may still name it.
@@ -1503,7 +1509,7 @@ impl Rib {
                 },
             );
         }
-        self.s.tell_all(&mut leaving);
+        self.s.tell_all(&mut leaving, out);
         self.s.emit(&mut leaving.batches, out);
         self.s.remove(addr);
         self.settle_next_hops(now, out);
@@ -3102,11 +3108,11 @@ impl Sessions {
         &self.nexthops.pool
     }
 
-    /// The best route of `dest`, to work with.
+    /// The best route of `dest`, for the FIB and the peers ([`AttrPool::used`]).
     ///
     /// Time: O(1).
     fn best(&self, dest: &Destination) -> Option<Route> {
-        dest.best().map(|r| self.pool().open(r))
+        dest.best().map(|r| self.pool().used(r))
     }
 
     /// A route of `family` as the control plane sees it, which has the Path
@@ -3150,7 +3156,7 @@ impl Sessions {
         }
         if only_best {
             for r in some().flat_map(|d| d.iter().take(2)) {
-                seen = seen.wrapping_add(pool.attrs(r.0).med_or_0());
+                seen = seen.wrapping_add(AttrSet::glance(pool.attrs(r.0)));
             }
         }
         std::hint::black_box(seen);
@@ -3215,13 +3221,18 @@ impl Sessions {
     }
 
     /// Phase 3 for what a peer that is gone left `untold`.
-    fn tell_all(&mut self, leaving: &mut Leaving) {
+    fn tell_all(&mut self, leaving: &mut Leaving, out: &mut impl Sink) {
+        leaving.unsent += leaving.untold.len();
         for (family, prefix, old, new) in leaving.untold.drain(..) {
             let best = (old.as_ref(), new.as_ref());
             self.tell(family, prefix, best, None, &mut leaving.batches);
             for r in old.into_iter().chain(new) {
                 self.release_route(r);
             }
+        }
+        if leaving.unsent >= UNSENT {
+            leaving.unsent = 0;
+            self.emit(&mut leaving.batches, out);
         }
     }
 

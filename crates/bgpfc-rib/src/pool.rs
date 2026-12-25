@@ -47,7 +47,8 @@ impl Default for Place {
 struct Entry {
     /// After import policy; `None` while the entry is free.
     attrs: Option<Arc<AttrSet>>,
-    /// The number of the set as the peer sent it, where policy changed it.
+    /// The number of the set as the peer sent it, where policy changed it, with
+    /// [`ALIKE`] if so.
     received: u32,
     /// How many routes have it, and how many entries have it as `received`.
     uses: u32,
@@ -60,6 +61,21 @@ struct Entry {
 }
 
 const _: () = assert!(size_of::<Entry>() == 32);
+
+/// Beside the number of a set received: export asks the same of it as of the one
+/// after policy ([`AttrSet::exports_as`]). No number has the bit.
+const ALIKE: u32 = 1 << 31;
+
+impl Entry {
+    /// The number of the set received, `NONE` without one.
+    fn received(&self) -> u32 {
+        if self.received == NONE {
+            NONE
+        } else {
+            self.received & !ALIKE
+        }
+    }
+}
 
 /// The sets of attributes, each once however many routes have it, and the numbers
 /// that routes in the tables have for them.
@@ -337,17 +353,22 @@ impl<S: BuildHasher> AttrPool<S> {
         while at != NONE && seen < NEAR {
             // invariant: a chain leads through entries.
             let e = &mut self.entries[index(at)];
-            if e.received == received {
+            if e.received() == received {
                 (e.uses, e.hop) = (e.uses + 1, hop);
                 return Packed::new(at, of, hint);
             }
             (at, seen) = (e.next, seen + 1);
         }
         self.entries[index(received)].uses += 1;
+        let alike = if route.received().exports_as(&route.attrs) {
+            ALIKE
+        } else {
+            0
+        };
         let first = &mut self.entries[index(first)];
         let entry = Entry {
             attrs: first.attrs.clone(),
-            received,
+            received: received | alike,
             uses: 1,
             next: if seen < NEAR { first.next } else { NONE },
             hop,
@@ -370,7 +391,7 @@ impl<S: BuildHasher> AttrPool<S> {
         let at = packed.into_number();
         let e = &mut self.entries[at];
         e.uses -= 1;
-        if e.uses == 0 && e.received != NONE {
+        if e.uses == 0 && e.received() != NONE {
             self.unlink(at);
         }
         route
@@ -380,7 +401,7 @@ impl<S: BuildHasher> AttrPool<S> {
     fn unlink(&mut self, at: usize) {
         // invariant: as `Packed::new` has it.
         let own = u32::try_from(at).unwrap();
-        let (next, received) = (self.entries[at].next, self.entries[at].received);
+        let (next, received) = (self.entries[at].next, self.entries[at].received());
         // invariant: the entry of a set stays while others have the set.
         let first = self.entries[at].attrs.as_ref().and_then(|a| self.place(a));
         // One that is not in the chain finds itself nowhere in it.
@@ -483,10 +504,29 @@ impl<S: BuildHasher> AttrPool<S> {
     ///
     /// Time: O(1).
     pub(crate) fn open(&self, packed: &Packed) -> Route {
-        let received = self.entries.get(index(self.entry(packed).received));
+        let received = self.entries.get(index(self.entry(packed).received()));
         Route {
             attrs: Arc::clone(self.attrs(packed)),
             received: received.and_then(|e| e.attrs.clone()),
+            peer: packed.peer,
+            verdicts: packed.verdicts(),
+            held: packed.held(),
+            stale: packed.is_stale(),
+        }
+    }
+
+    /// The route as export and the FIB see it: [`Route::received`] is the set after
+    /// policy where that makes no difference to them.
+    ///
+    /// Time: O(1).
+    pub(crate) fn used(&self, packed: &Packed) -> Route {
+        let e = self.entry(packed);
+        if e.received != NONE && e.received & ALIKE == 0 {
+            return self.open(packed);
+        }
+        Route {
+            attrs: Arc::clone(self.attrs(packed)),
+            received: None,
             peer: packed.peer,
             verdicts: packed.verdicts(),
             held: packed.held(),
@@ -511,7 +551,7 @@ impl<S: BuildHasher> AttrPool<S> {
     ///
     /// Time: O(1).
     pub(crate) fn received(&self, packed: &Packed) -> &Arc<AttrSet> {
-        let received = self.entries.get(index(self.entry(packed).received));
+        let received = self.entries.get(index(self.entry(packed).received()));
         (received.and_then(|e| e.attrs.as_ref())).unwrap_or_else(|| self.attrs(packed))
     }
 
@@ -597,11 +637,12 @@ impl<S: BuildHasher> AttrPool<S> {
         for r in routes {
             *have.entry(r.at()).or_default() += 1;
             assert_eq!(Hint::of(self.attrs(r)).has_med(), r.has_med());
+            assert!(self.used(r).received().exports_as(self.received(r)));
             assert!(self.uses(r, self.next_hop(r), Hint::of(self.attrs(r))));
         }
-        let received = |e: &&Entry| e.received != NONE;
+        let received = |e: &&Entry| e.received() != NONE;
         for e in self.entries.iter().filter(received) {
-            *have.entry(index(e.received)).or_default() += 1;
+            *have.entry(index(e.received())).or_default() += 1;
         }
         let (mut used, mut sets) = (0, 0);
         for (at, e) in self.entries.iter().enumerate() {

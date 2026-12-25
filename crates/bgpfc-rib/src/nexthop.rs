@@ -1164,11 +1164,11 @@ impl NextHops {
         }
     }
 
-    /// The best route of `dest`, to work with.
+    /// The best route of `dest`, for the FIB and the peers ([`AttrPool::used`]).
     ///
     /// Time: O(1).
     pub(crate) fn best(&self, dest: &Destination) -> Option<Route> {
-        dest.best().map(|r| self.pool.open(r))
+        dest.best().map(|r| self.pool.used(r))
     }
 
     /// The hop of `addr` now, if it resolves.
