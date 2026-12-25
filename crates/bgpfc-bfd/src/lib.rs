@@ -17,7 +17,6 @@
 mod auth;
 mod packet;
 mod session;
-mod sha1;
 mod table;
 
 pub use auth::{Auth, Key};
