@@ -113,6 +113,7 @@ fn clause(cfg: &Config, m: &Match) -> Result<Clause, String> {
         Match::Origin(o) => Clause::Origin(*o),
         Match::Neighbor(a) => Clause::Neighbor(*a),
         Match::Attribute(code) => Clause::Attribute(*code),
+        Match::AsPathLength(least, most) => Clause::AsPathLength(*least, *most),
         Match::Rpki(state) => Clause::Rpki(*state),
         Match::Bgpsec(verdict) => Clause::Bgpsec(*verdict),
         Match::Family(family) => Clause::Family(*family),

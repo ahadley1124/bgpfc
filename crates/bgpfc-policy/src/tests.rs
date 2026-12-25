@@ -215,6 +215,22 @@ fn replacing_communities_spares_no_well_known_one() {
 }
 
 #[test]
+fn paths_are_matched_by_what_they_count_for_in_route_selection() {
+    let s = set("policy P {
+        term none { match as-path-length 0; set local-pref 1; action accept; }
+        term short { match as-path-length le 2; set local-pref 2; action accept; }
+        term some { match as-path-length ge 3 le 4; set local-pref 3; action accept; }
+        term long { match as-path-length ge 5; set local-pref 4; action accept; }
+    }");
+    let run = |a: &PathAttrs| match s.evaluate("P", &route("203.0.113.0/24", &a.pack())) {
+        Verdict::Modified(a) => a.local_pref.unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let lengths = [0, 1, 2, 3, 4, 5, 400].map(|n| run(&attrs(&vec![65_001; n])));
+    assert_eq!(lengths, [1, 2, 2, 3, 3, 4, 4]);
+}
+
+#[test]
 fn attributes_that_are_only_passed_on_can_be_matched_and_removed() {
     let s = set("policy P {
         term edge { set attribute remove 23 40; action next; }

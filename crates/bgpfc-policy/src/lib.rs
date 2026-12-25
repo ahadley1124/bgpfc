@@ -75,6 +75,7 @@ enum Clause {
     Origin(Origin),
     Neighbor(IpAddr),
     Attribute(u8),
+    AsPathLength(u16, u16),
     Rpki(RovState),
     Bgpsec(Option<PathVerdict>),
     Family(AddressFamily),
@@ -280,6 +281,8 @@ impl PolicySet {
             Clause::CommunitySet(kind, i) => self.community_sets[*i].any_of(*kind, attrs),
             Clause::Origin(o) => attrs.origin() == *o,
             Clause::Neighbor(a) => route.neighbor == *a,
+            // As route selection counts it (RFC 4271 §9.1.2.2 a)).
+            Clause::AsPathLength(least, most) => (*least..=*most).contains(&attrs.hop_count()),
             Clause::Attribute(code) => attrs.unknown().iter().any(|u| u.code == *code),
             // RFC 6811 §3; `not-found` holds for `disabled` too (RFC 6811
             // §2: a route not validated SHOULD read as NotFound).

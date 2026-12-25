@@ -269,6 +269,7 @@ impl Lowerer {
                 }
                 Some(Match::AsPath(a.value.clone()))
             }
+            "as-path-length" => self.path_length(kind.pos, rest),
             "community" => one(self).and_then(|a| self.match_community(a)),
             "ext-community" => {
                 let a = one(self)?;
@@ -322,6 +323,33 @@ impl Lowerer {
                 None
             }
         }
+    }
+
+    /// `N`, `ge N`, `le N` or `ge N le N`.
+    fn path_length(&mut self, pos: Pos, args: &[Arg]) -> Option<Match> {
+        let words: Vec<_> = args.iter().map(|a| a.value.as_str()).collect();
+        let (least, most) = match words[..] {
+            ["ge" | "le"] => (None, None),
+            [_] => (args.first(), args.first()),
+            ["ge", _] => (args.get(1), None),
+            ["le", _] => (None, args.get(1)),
+            ["ge", _, "le", _] => (args.get(1), args.get(3)),
+            _ => (None, None),
+        };
+        if least.or(most).is_none() {
+            let what = "expected `match as-path-length N`, or `ge N`, `le N` or both";
+            self.err(pos, what.to_owned());
+            return None;
+        }
+        let mut number = |a: Option<&Arg>, without| {
+            a.map_or(Some(without), |a| self.parse(a, "a number of ASes"))
+        };
+        let (least, most) = (number(least, 0)?, number(most, u16::MAX)?);
+        if least > most {
+            self.err(pos, format!("`ge {least}` is greater than `le {most}`"));
+            return None;
+        }
+        Some(Match::AsPathLength(least, most))
     }
 
     /// What `match bgpsec` asks for.

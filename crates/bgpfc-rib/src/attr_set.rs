@@ -416,7 +416,8 @@ impl AttrSet {
 
     /// What the path counts for in route selection:
     /// [`hop_count`](bgpfc_wire::as_path::AsPath::hop_count).
-    pub(crate) fn hop_count(&self) -> u16 {
+    #[must_use]
+    pub fn hop_count(&self) -> u16 {
         self.hops
     }
 

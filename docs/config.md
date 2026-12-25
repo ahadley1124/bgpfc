@@ -174,6 +174,7 @@ term         = "term" name "{" { "match" match ";" } { "set" set ";" } "action" 
 match        = "prefix" prefix-entry
              | "prefix-list" name
              | "as-path" string
+             | "as-path-length" ( u16 | "ge" u16 | "le" u16 | "ge" u16 "le" u16 )
              | "community" ( community | u16 ":peer-as" )
              | "ext-community" ext-community
              | "large-community" ( large-community | u32 ":" u32 ":peer-as" )
@@ -398,6 +399,16 @@ the ORIGIN attribute; `neighbor` compares the peer the route was received
 from (import) or is being sent to (export); `rpki` compares the route's
 origin validation state (RFC 6811 §3: "the ability to match and set the
 validation state of routes"; see **RPKI** below).
+
+`match as-path-length N` holds when the AS_PATH is N ASes long, `ge N` when it
+is as long or longer, `le N` when it is no longer, and `ge N le M` for what is
+between. It is counted as route selection counts it (RFC 4271 §9.1.2.2 a)): an AS
+that is there several times counts as often, an AS_SET as one, and Member-ASes of a
+confederation (RFC 5065 §5.3) not at all. RFC 7454 §9 has operators "discourage excessive prepending":
+
+```
+term too-long { match as-path-length ge 65; action reject; }
+```
 
 `match family NAME` holds for the routes of one address family (see "Address
 families"), for a policy that a neighbor's several families share.
