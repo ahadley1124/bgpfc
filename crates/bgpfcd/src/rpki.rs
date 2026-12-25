@@ -2305,7 +2305,7 @@ mod tests {
                 ranges: Arc::default(),
                 coord: sync_channel(1).0,
             },
-            full_said: None,
+            dynamic: crate::dynamic::Past::default(),
             bfd: crate::bfd::Bfd::start(crate::bfd::AllSettings::new(), None, Arc::default())
                 .unwrap(),
             listeners: Vec::new(),

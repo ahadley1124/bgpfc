@@ -380,7 +380,7 @@ fn run(
         signing,
         bfd,
         door,
-        full_said: None,
+        dynamic: dynamic::Past::default(),
         mrt,
         bmp,
         flows,
@@ -729,8 +729,8 @@ struct Coordinator<'a> {
     bfd: bfd::Bfd,
     /// Who the listeners take connections from.
     door: coordinator::Door,
-    /// When the log last said that a `dynamic-neighbors` is at its limit.
-    full_said: Option<Instant>,
+    /// What there is to remember of dynamic neighbors.
+    dynamic: dynamic::Past,
     /// The keys of signed paths.
     signing: Arc<bgpsec::Signing>,
     /// The `mrt` block at work.

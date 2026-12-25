@@ -39,7 +39,7 @@ fn with_coordinator(
             ranges: Arc::default(),
             coord: sync_channel(1).0,
         },
-        full_said: None,
+        dynamic: Past::default(),
         listeners: Vec::new(),
         mrt: crate::mrt::Mrt::start(config.router_id, rib_tx.clone()).unwrap(),
         bmp: crate::bmp::Bmp::new(rib_tx.clone()),
@@ -117,6 +117,19 @@ fn an_address_in_a_range_becomes_a_neighbor_up_to_the_limit() {
         });
         assert_eq!(limits.collect::<Vec<_>>(), [1, 2]);
     });
+}
+
+#[test]
+fn memory_is_returned_once_many_have_gone() {
+    let t = Instant::now();
+    let mut gone = LetGo::default();
+    gone.add(LetGo::WORTH - 1, t);
+    assert!(!gone.is_waiting() && !gone.check(t + 2 * LOOK));
+    gone.add(1, t + LOOK);
+    assert!(gone.is_waiting());
+    assert!(!gone.check(t + LOOK), "too soon");
+    assert!(gone.check(t + 2 * LOOK));
+    assert!(!gone.is_waiting() && !gone.check(t + 3 * LOOK));
 }
 
 /// `docs/config.md`, "Neighbors": what `local-address` refuses makes no
