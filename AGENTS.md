@@ -550,10 +550,11 @@ record of what they added; step 11 also did the part of step 13 that
 re-evaluates only the prefixes a VRP delta affects (RFC 6811 §4), and step
 12 the part that adds the `rpki` config, external caches or disabled. So
 are the post-14 follow-ups listed after step 14, which came before step 15.
-Steps 16 to 25 are complete. The maintainer put steps 16 to 25 in scope, to
-be built in that order, one PR each; v1.0.0 is released after step 20 and
-v1.1.0 after step 21. After the last one, ask the maintainer what comes
-next.
+Steps 16 to 25 are complete; v1.0.0 is released after step 20 and v1.1.0
+after step 21. The maintainer put steps 26 to 31 in scope on 2026-12-25:
+the open issues of the RFC audit (#169), to be built in about that order,
+one PR an issue or more. The issues say what each needs. After the last
+one, ask the maintainer what comes next.
 
 0. **Skeleton.**
    - Workspace, toolchain pin, lints, and the scripts in `scripts/`.
@@ -742,12 +743,41 @@ decisions after reviewing step 14, and the answers that followed.
       neighbors that connect to us, with one AS a range. No TCP-AO for a
       range, and no kernel routes kept for them over a restart of bgpfcd.
 
-**Out of scope until the maintainer says otherwise:** BGPsec (RFC 8205), the
-protected RTR transports (RFC 8210 §9; see §4), confederations, VPN
-families, and non-Linux platforms. A step of the roadmap that is not built
-yet is out of scope for the PRs before it. Do not add hooks or abstractions "for later"; the `AspaState`
-placeholder in step 11 is the one exception the maintainer asked for. Build
-cleanly, and refactor when a feature actually lands.
+26. **Defects and policy.** Each is small and stands alone.
+    - Marking BGP packets CS6 (#123); the data of a cache that reports a
+      Session ID mismatch (#137); the rest of the RFC 4271 §6.3 next-hop
+      checks (#124).
+    - Policy: attributes matched and removed by code, with Next Hop-Dependent
+      Characteristics and Tunnel Encapsulation kept from where they do not
+      belong (#139, #161); private AS numbers removed (#129); community sets
+      (#132).
+    - Per neighbor: warnings and other actions at a prefix limit (#128),
+      `local-as` (#135), and no first-AS check towards a route server (#147).
+27. **Routes of our own, and an IGP beside us.** The interior cost (#125);
+    originated and redistributed routes (#133), discard routes (#131) and
+    aggregates (#134); origin validation on export (#138); when BGP has
+    converged (#166); link-local next hops and neighbors (#126); AIGP (#149);
+    example configurations and a hardening guide (#136).
+28. **Larger BGP features.** Long-lived graceful restart (#144),
+    confederations (#146), a route server (#147), outbound route filtering
+    (#150), and flap damping (#151). All off by default.
+29. **More address families.** Flowspec (#156), BGP-LS (#157), labeled unicast
+    (#158), L3VPN with VRFs (#159), EVPN (#160), and SRv6 and SR Policy
+    (#161). The first to land agrees on what a family is in `wire`, `rib` and
+    `policy`.
+30. **A native IGP**, as a daemon of its own in this workspace, so that it can
+    fail without taking BGP down: OSPFv2 (#163), OSPFv3 (#164) and IS-IS
+    (#165). §2 gets its crates with the first PR.
+31. **BGPsec (#162)**, off by default. Its cryptography is hand-written like
+    everything else here (§1.1), so the documentation says that it has had no
+    outside review.
+
+**Out of scope until the maintainer says otherwise:** the protected RTR
+transports (RFC 8210 §9; see §4), multicast, and non-Linux platforms. A step
+of the roadmap that is not built yet is out of scope for the PRs before it.
+Do not add hooks or abstractions "for later"; the `AspaState` placeholder in
+step 11 is the one exception the maintainer asked for. Build cleanly, and
+refactor when a feature actually lands.
 
 ## 10. When unsure
 
