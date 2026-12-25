@@ -1,6 +1,6 @@
 //! What std's [`TcpListener`] cannot say about the connections it takes: the
-//! TTL and the DSCP its SYN-ACKs leave with, and the TTL a connection's SYN
-//! came with.
+//! TTL and the DSCP its SYN-ACKs leave with, the TTL a connection's SYN
+//! came with, and the VRF that it listens in.
 //!
 //! The TTLs are for GTSM (RFC 5082 §3) on a listener that serves neighbors with
 //! and without it. A neighbor that takes only packets sent with TTL 255
@@ -10,15 +10,38 @@
 //! late for the SYN, which the kernel keeps for us instead (`TCP_SAVE_SYN`,
 //! `TCP_SAVED_SYN`; `tcp(7)`, Linux 4.2).
 
-use std::ffi::c_void;
+use std::ffi::{c_int, c_void};
 use std::io;
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU8;
 use std::os::fd::{AsFd, AsRawFd};
 
-use crate::connect::mark_on;
+use crate::connect::{RawAddr, bind, bind_to_device, mark_on, stream_socket};
 use crate::ffi;
 use crate::tcp::set_int;
+
+/// Listen on `addr` as [`TcpListener::bind`] does, but in the VRF whose interface is `device`
+/// (`SO_BINDTODEVICE`), whose addresses are apart from those of all others.
+///
+/// # Errors
+/// The `socket(2)`, `setsockopt(2)`, `bind(2)` or `listen(2)` failure: `ENODEV` for an
+/// interface that is not there.
+#[allow(unsafe_code, reason = "FFI call with integer arguments")]
+pub fn listen_in(addr: SocketAddr, device: &str) -> io::Result<TcpListener> {
+    /// Connections that wait to be accepted, as std has it.
+    const BACKLOG: c_int = 128;
+    let raw = RawAddr::of(addr);
+    let fd = stream_socket(raw.family())?;
+    bind_to_device(fd.as_fd(), device)?;
+    set_int(fd.as_fd(), ffi::SOL_SOCKET, ffi::SO_REUSEADDR, 1)?;
+    bind(fd.as_fd(), &raw)?;
+    // SAFETY: `fd` is owned here, so it stays open for the call, which has integers alone
+    // for arguments.
+    if unsafe { ffi::listen(fd.as_raw_fd(), BACKLOG) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(TcpListener::from(fd))
+}
 
 /// Send the SYN-ACKs of `listener`, and what its connections send until
 /// they are given a TTL of their own, with `ttl`: `IP_TTL`, and on an IPv6
@@ -140,6 +163,7 @@ mod socket_tests {
                     ttl: NonZeroU8::new(ttl),
                     min_ttl: None,
                     local: None,
+                    device: None,
                     auth: None,
                 };
                 let near = c.connect(to, Duration::from_secs(5)).unwrap();

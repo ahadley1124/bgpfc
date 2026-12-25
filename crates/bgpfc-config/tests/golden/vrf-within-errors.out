@@ -1,0 +1,6 @@
+vrf-within-errors.conf:4:1: `table` in `fib` cannot be with a `vrf`, whose table is used
+  fib { mode install; table 100; }
+  ^
+vrf-within-errors.conf:5:1: `flowspec` with `install yes` cannot be with a `vrf`: the kernel's rules are for the traffic of all of them
+  flowspec { install yes; }
+  ^

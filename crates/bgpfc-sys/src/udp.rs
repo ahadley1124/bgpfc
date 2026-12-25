@@ -13,7 +13,7 @@ use std::num::NonZeroU8;
 use std::os::fd::{AsFd, AsRawFd};
 use std::time::Duration;
 
-use crate::connect::{RawAddr, bind, datagram_socket, set_ttl_on};
+use crate::connect::{RawAddr, bind, bind_to_device, datagram_socket, set_ttl_on};
 use crate::ffi;
 use crate::tcp::set_int;
 
@@ -40,13 +40,17 @@ pub struct Datagram {
 
 impl UdpReceiver {
     /// Take the datagrams to `addr`; an unspecified IPv6 address takes
-    /// those of IPv6 alone, so that IPv4 can have a socket of its own.
+    /// those of IPv6 alone, so that IPv4 can have a socket of its own. With a
+    /// `device`, that of a VRF, those of the VRF alone.
     ///
     /// # Errors
     /// The `socket(2)`, `setsockopt(2)` or `bind(2)` failure.
-    pub fn bind(addr: SocketAddr) -> io::Result<UdpReceiver> {
+    pub fn bind(addr: SocketAddr, device: Option<&str>) -> io::Result<UdpReceiver> {
         let raw = RawAddr::of(addr);
         let fd = datagram_socket(raw.family())?;
+        if let Some(device) = device {
+            bind_to_device(fd.as_fd(), device)?;
+        }
         let on = |level, name| set_int(fd.as_fd(), level, name, 1);
         if addr.is_ipv6() {
             on(ffi::IPPROTO_IPV6, ffi::IPV6_V6ONLY)?;
@@ -119,13 +123,25 @@ impl UdpReceiver {
 }
 
 /// A socket that sends datagrams from `local`, all with `ttl` as their TTL
-/// or hop limit and `tos` as their DS field, and never blocks.
+/// or hop limit and `tos` as their DS field, and never blocks. With a `device`,
+/// that of a VRF, they are sent there.
 ///
 /// # Errors
 /// The failure of `bind(2)`, [`io::ErrorKind::AddrInUse`] for a port in use,
 /// or of `setsockopt(2)`.
-pub fn udp_sender(local: SocketAddr, ttl: NonZeroU8, tos: u8) -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind(local)?;
+pub fn udp_sender(
+    local: SocketAddr,
+    device: Option<&str>,
+    ttl: NonZeroU8,
+    tos: u8,
+) -> io::Result<UdpSocket> {
+    let raw = RawAddr::of(local);
+    let fd = datagram_socket(raw.family())?;
+    if let Some(device) = device {
+        bind_to_device(fd.as_fd(), device)?;
+    }
+    bind(fd.as_fd(), &raw)?;
+    let socket = UdpSocket::from(fd);
     socket.set_nonblocking(true)?;
     set_ttl_on(socket.as_fd(), local.ip(), ttl)?;
     let (level, name) = if local.is_ipv6() {
@@ -256,7 +272,7 @@ mod socket_tests {
     #[test]
     fn a_datagram_arrives_with_its_ttl_and_both_addresses() {
         for (any, host) in [("0.0.0.0:0", "127.0.0.9"), ("[::]:0", "::1")] {
-            let Ok(receiver) = UdpReceiver::bind(any.parse().unwrap()) else {
+            let Ok(receiver) = UdpReceiver::bind(any.parse().unwrap(), None) else {
                 // No IPv6 here.
                 assert!(any.starts_with('['));
                 continue;
@@ -268,7 +284,7 @@ mod socket_tests {
             let host: IpAddr = host.parse().unwrap();
             for ttl in [255, 7] {
                 let ttl = NonZeroU8::new(ttl).unwrap();
-                let sender = udp_sender(SocketAddr::new(host, 0), ttl, 0xc0).unwrap();
+                let sender = udp_sender(SocketAddr::new(host, 0), None, ttl, 0xc0).unwrap();
                 sender.send_to(b"hello", (host, port)).unwrap();
                 let mut buf = [0; 64];
                 let got = receiver.recv(&mut buf).unwrap();
@@ -277,7 +293,7 @@ mod socket_tests {
                 assert_eq!((got.to, got.ttl), (Some(host), Some(ttl.get())));
             }
             let mut short = [0; 2];
-            let sender = udp_sender(SocketAddr::new(host, 0), NonZeroU8::MIN, 0).unwrap();
+            let sender = udp_sender(SocketAddr::new(host, 0), None, NonZeroU8::MIN, 0).unwrap();
             sender.send_to(b"hello", (host, port)).unwrap();
             assert_eq!(receiver.recv(&mut short).unwrap().len, 2);
             receiver
@@ -290,13 +306,13 @@ mod socket_tests {
 
     #[test]
     fn both_families_have_a_socket_on_one_port() {
-        let v4 = UdpReceiver::bind("0.0.0.0:0".parse().unwrap()).unwrap();
+        let v4 = UdpReceiver::bind("0.0.0.0:0".parse().unwrap(), None).unwrap();
         let port = v4.local_addr().unwrap().port();
-        match UdpReceiver::bind(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port)) {
+        match UdpReceiver::bind(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port), None) {
             Ok(_) => {}
             Err(e) => assert_ne!(e.kind(), io::ErrorKind::AddrInUse, "{e}"),
         }
-        let again = UdpReceiver::bind(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port));
+        let again = UdpReceiver::bind(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port), None);
         assert_eq!(again.unwrap_err().kind(), io::ErrorKind::AddrInUse);
     }
 }

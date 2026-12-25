@@ -108,6 +108,7 @@ Config {
         },
     ],
     netns: None,
+    vrf: None,
     prefix_lists: [],
     community_sets: [],
     policies: [],

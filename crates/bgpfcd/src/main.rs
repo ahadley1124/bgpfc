@@ -95,7 +95,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let (config, engine) = load(&opts);
+    let (mut config, engine) = load(&opts);
     if opts.check {
         // The namespace must open, and be one, where bgpfcd would start;
         // joining it is the start's business, and needs a privilege that
@@ -137,6 +137,8 @@ fn main() {
     if let Some(path) = &config.netns {
         netns::join(path);
     }
+    let place = or_exit(Place::of(&config));
+    place.hold(&mut config);
     #[cfg(feature = "profiling")]
     profiling::init();
     bgpfc_log::info!(
@@ -147,6 +149,7 @@ fn main() {
             .netns
             .as_deref()
             .map_or_else(|| "-".to_owned(), |p| p.display().to_string()),
+        vrf = place.device().unwrap_or("-"),
         local_as = config.local_as,
         router_id = config.router_id,
         fib_mode = config.fib.mode,
@@ -161,7 +164,7 @@ fn main() {
         bgpfc_log::error!("cannot start", error = e);
         std::process::exit(1);
     }
-    run(&opts, config, engine, systemd);
+    run((&opts, place), config, engine, systemd);
 }
 
 /// What `--check` warns of with `mode sidecar` when the owner check of
@@ -245,7 +248,7 @@ fn log_warnings(config: &bgpfc_config::Config) {
 /// Bring everything up in the order privileges require, then run the
 /// coordinator loop.
 fn run(
-    opts: &args::Args,
+    (opts, place): (&args::Args, Place),
     config: bgpfc_config::Config,
     engine: bgpfc_policy::Engine,
     systemd: Systemd,
@@ -256,13 +259,8 @@ fn run(
     // `Sidecar`, "Threads"): no `waitpid(-1)`, no reaper thread, no
     // `SIG_IGN` for SIGCHLD (m14 design §4.4). The self-pipe is
     // close-on-exec, so no child inherits it.
-    let signals = match bgpfc_sys::Signals::install() {
-        Ok(s) => s,
-        Err(e) => {
-            bgpfc_log::error!("cannot install signal handlers", error = e);
-            std::process::exit(1);
-        }
-    };
+    let signals = bgpfc_sys::Signals::install();
+    let signals = or_exit(signals.map_err(|e| format!("cannot install signal handlers: {e}")));
     // Refuses `mode sidecar` as root without `--user` (m14 design §4.2).
     privileges::check(&config, opts.user.as_deref());
 
@@ -352,7 +350,11 @@ fn run(
     let rpki = start_rpki(&config, &rib_tx);
     // Its ports are above 1023: opened after the privilege drop, once a BGP
     // session needs them.
-    let bfd = bfd::Bfd::start(bfd::settings(&config, &watched), Arc::clone(&table));
+    let bfd = bfd::Bfd::start(
+        bfd::settings(&config, &watched),
+        config.device(),
+        Arc::clone(&table),
+    );
     let bfd = or_exit(bfd.map_err(|e| format!("bfd: {e}")));
     for peer in peers {
         peer.watched_by(&bfd).logged_to(mrt.log()).start();
@@ -363,6 +365,7 @@ fn run(
     let mut coord = Coordinator {
         opts,
         joined: Joined(config.netns.clone()),
+        place,
         drains: Drains::new(&config),
         config,
         table,
@@ -456,7 +459,14 @@ fn start_flows(config: &bgpfc_config::Config, rib: &SyncSender<RibMsg>) -> flows
 fn open_kernel(
     config: &bgpfc_config::Config,
 ) -> (kernel::Tracker, bgpfc_rib::nexthop::KernelUpdate) {
-    match kernel::open(config.fib.protocol) {
+    let of = bgpfc_fib::kernel::Of {
+        table: config
+            .vrf
+            .as_ref()
+            .map_or(bgpfc_fib::route::RT_TABLE_MAIN, |_| config.fib.table),
+        protocol: config.fib.protocol,
+    };
+    match kernel::open(of) {
         Ok(k) => k,
         Err(e) => {
             bgpfc_log::error!("cannot read the kernel's routing table", error = e);
@@ -622,7 +632,7 @@ fn open_listeners(
 ) -> Vec<coordinator::Listener> {
     let mut listeners = Vec::new();
     for addr in &config.listen {
-        match coordinator::listen(*addr, door.clone(), auths) {
+        match coordinator::listen(*addr, config.device(), door.clone(), auths) {
             Ok(listener) => listeners.push(listener),
             Err(e) => {
                 bgpfc_log::error!("cannot listen", address = addr, error = e);
@@ -673,6 +683,7 @@ struct Coordinator<'a> {
     /// The network namespace bgpfcd joined at startup, which no reload
     /// changes: `config` follows the file, `netns` included.
     joined: Joined,
+    place: Place,
     config: bgpfc_config::Config,
     table: PeerTable,
     /// The neighbors being drained or shut down.
@@ -964,6 +975,7 @@ impl Coordinator<'_> {
     /// (`docs/config.md`, "Reload"). On any error nothing changes.
     fn reload(&mut self) -> Result<String, String> {
         let (mut new, engine) = load_checked(self.opts)?;
+        let mut notes: Vec<String> = self.place.hold(&mut new).into_iter().collect();
         new.adopt_dynamic(&self.config);
         log_warnings(&new);
         let auths = auth::load(&new)?;
@@ -979,7 +991,6 @@ impl Coordinator<'_> {
         // (issue #72), fails the reload before anything changes, as it
         // fails the start; a running Routinator goes on (m14 design §5.1).
         rpki::preflight(&rpki, &new.rpki)?;
-        let mut notes = Vec::new();
         for g in &diff.global {
             match g {
                 GlobalChange::Identity => {
@@ -993,7 +1004,10 @@ impl Coordinator<'_> {
                 // `netns` is said below, against the namespace bgpfcd is
                 // in rather than the file's last value, which no reload
                 // applied.
-                GlobalChange::Rpki | GlobalChange::RpkiKeepalive | GlobalChange::Netns => {}
+                GlobalChange::Rpki
+                | GlobalChange::RpkiKeepalive
+                | GlobalChange::Netns
+                | GlobalChange::Vrf => {}
                 GlobalChange::Convergence => notes.push("convergence changed".to_owned()),
                 GlobalChange::Flowspec => notes.push("flowspec changed".to_owned()),
                 GlobalChange::Mrt | GlobalChange::Bmp => notes.push(self.observers(*g, &new)),
@@ -1013,9 +1027,7 @@ impl Coordinator<'_> {
                 GlobalChange::Fib => notes.extend(self.fib_changed(&new)),
             }
         }
-        if let Some(note) = self.joined.note(&new) {
-            notes.push(note);
-        }
+        notes.extend(self.joined.note(&new));
         // A changed block, or an unchanged one an earlier reload could not
         // start.
         if !rpki.same_as(&new.rpki) {
@@ -1299,6 +1311,54 @@ fn load_checked(opts: &args::Args) -> Result<(bgpfc_config::Config, bgpfc_policy
         config.netns = Some(path.clone());
     }
     Ok((config, engine))
+}
+
+/// The VRF that bgpfcd is of, and its table, which are found at the start and which no
+/// reload changes: the sockets are bound to its interface.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Place(Option<(String, u32)>);
+
+impl Place {
+    /// Where `config` has bgpfcd be.
+    ///
+    /// # Errors
+    /// There is no such VRF.
+    fn of(config: &bgpfc_config::Config) -> Result<Place, String> {
+        let Some(vrf) = &config.vrf else {
+            return Ok(Place(None));
+        };
+        let table = bgpfc_fib::interfaces::vrf_table(&vrf.name);
+        let table = table.map_err(|e| format!("cannot read the interfaces: {e}"))?;
+        let table = table.ok_or_else(|| format!("there is no VRF called {}", vrf.name))?;
+        Ok(Place(Some((vrf.name.clone(), table))))
+    }
+
+    fn device(&self) -> Option<&str> {
+        self.0.as_ref().map(|(name, _)| name.as_str())
+    }
+
+    /// Have `config` go by where bgpfcd is, whatever it says: the note for one that says
+    /// something else.
+    fn hold(&self, config: &mut bgpfc_config::Config) -> Option<String> {
+        let name = config.device();
+        let same = name == self.device();
+        if let Some((_, table)) = &self.0 {
+            config.fib.table = *table;
+        }
+        if same {
+            return None;
+        }
+        config.vrf = self
+            .0
+            .as_ref()
+            .map(|(name, _)| bgpfc_config::ast::Vrf { name: name.clone() });
+        let running = self
+            .device()
+            .map_or("the default vrf".to_owned(), |n| format!("vrf {n}"));
+        Some(format!(
+            "vrf changed: takes effect at the next restart; bgpfcd stays in {running}"
+        ))
+    }
 }
 
 /// The network namespace bgpfcd joined at startup (`netns` or `--netns`),

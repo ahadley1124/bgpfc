@@ -5,7 +5,7 @@
 //! It owns a netlink socket of its own, subscribed to the route,
 //! interface and address groups (`bgpfc_fib::monitor::Monitor`), waits
 //! on it, and hands the RIB thread what matters as [`RibMsg::Kernel`]:
-//! the routes of the main table that are neither bgpfcd's own nor a
+//! the routes of the main table, or of that of its VRF, that are neither bgpfcd's own nor a
 //! default route (`bgpfc_fib::kernel::relevant`), and interface names for
 //! display. It gathers the notifications that come within [`GATHER`] of
 //! the first and hands their net effect on together, so that a route
@@ -72,7 +72,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bgpfc_fib::FibError;
-use bgpfc_fib::kernel::{self, Address, Event};
+use bgpfc_fib::kernel::{self, Address, Event, Of};
 use bgpfc_fib::mirror::{Key, Mirror};
 use bgpfc_fib::monitor::{ENOBUFS, Monitor, Snapshot};
 use bgpfc_log::Level;
@@ -183,8 +183,8 @@ pub(crate) type Links = HashMap<u32, (String, bool)>;
 #[derive(Debug)]
 pub(crate) struct Tracker {
     monitor: Monitor,
-    /// The protocol number of bgpfcd's own routes, which are never kept.
-    protocol: u8,
+    /// Which table it is, and whose routes in it are bgpfcd's own, never kept.
+    of: Of,
     links: Links,
     /// Its addresses.
     addresses: BTreeSet<Address>,
@@ -337,13 +337,13 @@ pub(crate) fn gather(
 ///
 /// # Errors
 /// The socket's, or a dump the kernel refuses.
-pub(crate) fn open(protocol: u8) -> Result<(Tracker, KernelUpdate), FibError> {
+pub(crate) fn open(of: Of) -> Result<(Tracker, KernelUpdate), FibError> {
     let mut tracker = Tracker {
-        monitor: Monitor::open(protocol)?,
-        protocol,
+        monitor: Monitor::open(of)?,
+        of,
         links: Links::new(),
         addresses: BTreeSet::new(),
-        mirror: Mirror::new(protocol),
+        mirror: Mirror::new(of),
         due: Due::default(),
         verify_now: false,
     };
@@ -435,7 +435,7 @@ impl Tracker {
         loop {
             thread::sleep(pause);
             pause = (pause * 2).min(REOPEN_MAX);
-            match Monitor::open(self.protocol) {
+            match Monitor::open(self.of) {
                 Ok(monitor) => {
                     self.monitor = monitor;
                     // What the old socket missed may have removed routes.
@@ -698,7 +698,7 @@ mod tests {
     /// The link-local address of an interface is the lowest it has.
     #[test]
     fn link_local_addresses_come_and_go() {
-        let (mut links, mut mirror) = (Links::new(), Mirror::default());
+        let (mut links, mut mirror) = (Links::new(), Mirror::new(Of::main(186)));
         let mut addresses = BTreeSet::new();
         let mut step = |e: Event| {
             let (changes, _) = super::classify(vec![e], &mut links, &mut addresses, &mut mirror);
@@ -729,7 +729,7 @@ mod tests {
     /// on none.
     #[test]
     fn addresses_come_and_go_with_the_last_interface() {
-        let (mut links, mut mirror) = (Links::new(), Mirror::new(186));
+        let (mut links, mut mirror) = (Links::new(), Mirror::new(Of::main(186)));
         let mut addresses = BTreeSet::new();
         let mut step = |e: Event| super::classify(vec![e], &mut links, &mut addresses, &mut mirror);
         let (one, two) = (address(2, "10.1.0.1"), address(3, "10.1.0.1"));
@@ -838,7 +838,7 @@ mod tests {
     /// thread knows which are up and keeps the routes as the kernel does.
     #[test]
     fn a_snapshot_is_a_table() {
-        let mut mirror = Mirror::new(RTPROT_BGP);
+        let mut mirror = Mirror::new(Of::main(RTPROT_BGP));
         mirror.listed(&route("10.1.0.0/24", 0, None));
         mirror.listed(&route("192.0.2.0/24", 20, Some("10.1.0.2")));
         mirror.listed(&route("192.0.2.0/24", 20, Some("10.1.0.3")));
@@ -888,7 +888,7 @@ mod tests {
         let mut links = Links::new();
         links.insert(2, ("ar".to_owned(), true));
         links.insert(3, ("br".to_owned(), false));
-        let mut mirror = Mirror::new(RTPROT_BGP);
+        let mut mirror = Mirror::new(Of::main(RTPROT_BGP));
         // A route added and gone in one batch is no change at all; a known
         // interface that stays as it was is nothing either.
         let (changes, reason) = classify(
@@ -994,7 +994,7 @@ mod tests {
     #[test]
     fn routes_at_one_destination_and_metric_follow_the_kernel() {
         let mut links = Links::new();
-        let mut mirror = Mirror::new(RTPROT_BGP);
+        let mut mirror = Mirror::new(Of::main(RTPROT_BGP));
         let first = route("10.255.0.30/32", 20, Some("10.9.0.2"));
         let second = route("10.255.0.30/32", 20, Some("10.9.0.3"));
         let (changes, _) = classify(
@@ -1120,7 +1120,7 @@ mod tests {
             ]))
         };
         let with_route = || {
-            let (mut links, mut mirror) = (Links::new(), Mirror::new(RTPROT_BGP));
+            let (mut links, mut mirror) = (Links::new(), Mirror::new(Of::main(RTPROT_BGP)));
             classify(vec![added(r.clone(), ADD)], &mut links, &mut mirror);
             (links, mirror)
         };
@@ -1289,7 +1289,7 @@ mod tests {
     /// process may, never keeping a route of bgpfcd's protocol.
     #[test]
     fn open_reads_the_real_table() {
-        let (tracker, update) = open(RTPROT_BGP).expect("the kernel's table");
+        let (tracker, update) = open(Of::main(RTPROT_BGP)).expect("the kernel's table");
         let KernelUpdate::Table { links, .. } = &update else {
             panic!("{update:?}");
         };

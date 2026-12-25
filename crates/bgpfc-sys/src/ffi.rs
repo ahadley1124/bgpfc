@@ -66,6 +66,7 @@ pub(crate) const PACKET_OUTGOING: u8 = 4;
 pub(crate) const ETH_P_802_2: u16 = 0x0004;
 
 pub(crate) const SOL_SOCKET: c_int = 1;
+pub(crate) const SO_REUSEADDR: c_int = 2;
 pub(crate) const SO_ERROR: c_int = 4;
 pub(crate) const SO_KEEPALIVE: c_int = 9;
 pub(crate) const SO_RCVBUF: c_int = 8;
@@ -398,6 +399,7 @@ unsafe extern "C" {
     // <sys/socket.h>
     pub(crate) fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
     pub(crate) fn bind(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int;
+    pub(crate) fn listen(fd: c_int, backlog: c_int) -> c_int; // listen(2)
     pub(crate) fn connect(fd: c_int, addr: *const sockaddr, len: socklen_t) -> c_int; // connect(2)
     pub(crate) fn sendto(
         fd: c_int,

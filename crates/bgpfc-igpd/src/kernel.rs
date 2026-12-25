@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bgpfc_fib::FibError;
 use bgpfc_fib::interfaces::{Interfaces, Watch};
-use bgpfc_fib::kernel::Event;
+use bgpfc_fib::kernel::{Event, Of};
 use bgpfc_fib::monitor::Monitor;
 use bgpfc_wire::prefix::Prefix;
 
@@ -58,7 +58,8 @@ pub(crate) fn watch_interfaces(tx: SyncSender<Msg>) -> Result<Interfaces, String
 pub(crate) fn watch_routes(tx: SyncSender<Msg>) -> Result<(), String> {
     // Ours too, as one protocol may tell of what the other has; no route is of
     // `RTPROT_UNSPEC`.
-    let mut monitor = Monitor::open(0).map_err(|e| format!("cannot follow the routes: {e}"))?;
+    let mut monitor =
+        Monitor::open(Of::main(0)).map_err(|e| format!("cannot follow the routes: {e}"))?;
     let follow = move || {
         while let Err(e) = follow_routes(&mut monitor, &tx) {
             bgpfc_log::warn!("reading the kernel's routes again", why = e);

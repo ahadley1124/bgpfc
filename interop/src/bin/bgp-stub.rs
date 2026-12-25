@@ -77,6 +77,7 @@ fn session(args: &Args) -> std::io::Result<()> {
         ttl: Some(NonZeroU8::MIN),
         min_ttl: None,
         local: Some(args.local.into()),
+        device: None,
         auth: None,
     };
     let mut stream = connect.connect((args.peer, 179).into(), Duration::from_secs(3))?;

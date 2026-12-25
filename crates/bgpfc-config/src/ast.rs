@@ -179,6 +179,9 @@ pub struct Config {
     /// as [`netns_path`](crate::netns_path) resolves it; `None` runs it in
     /// the namespace it is started in.
     pub netns: Option<PathBuf>,
+    /// `vrf`: the VRF whose neighbors and routes these are, by the name of its interface;
+    /// `None` for the default one.
+    pub vrf: Option<Vrf>,
     /// `prefix-list NAME { ... }` blocks, in file order.
     pub prefix_lists: Vec<PrefixList>,
     /// `community-set`, `ext-community-set` and `large-community-set` blocks,
@@ -198,6 +201,13 @@ pub struct Config {
 }
 
 impl Config {
+    /// The interface of the VRF that bgpfcd is of, which the neighbors' sockets are bound
+    /// to.
+    #[must_use]
+    pub fn device(&self) -> Option<&str> {
+        self.vrf.as_ref().map(|v| v.name.as_str())
+    }
+
     /// The prefix list called `name`.
     #[must_use]
     pub fn prefix_list(&self, name: &str) -> Option<&PrefixList> {
@@ -492,6 +502,13 @@ impl std::fmt::Display for BmpView {
             BmpView::LocRib => "loc-rib",
         })
     }
+}
+
+/// `vrf NAME`: the VRF that bgpfcd is of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Vrf {
+    /// The name of its interface.
+    pub name: String,
 }
 
 /// The `statistics-interval` of a station that has none, in seconds.

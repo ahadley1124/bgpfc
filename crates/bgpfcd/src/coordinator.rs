@@ -104,8 +104,16 @@ impl Listener {
 /// # Errors
 /// The error of binding or of setting a key, so the daemon can refuse to
 /// start.
-pub(crate) fn listen(addr: SocketAddr, door: Door, auths: &Auths) -> std::io::Result<Listener> {
-    let listener = TcpListener::bind(addr)?;
+pub(crate) fn listen(
+    addr: SocketAddr,
+    device: Option<&str>,
+    door: Door,
+    auths: &Auths,
+) -> std::io::Result<Listener> {
+    let listener = match device {
+        Some(device) => bgpfc_sys::listen_in(addr, device)?,
+        None => TcpListener::bind(addr)?,
+    };
     // RFC 4271 Appendix E: BGP goes out as routing traffic, the SYN-ACKs
     // included. A SHOULD: no reason to refuse to start.
     if let Err(e) = bgpfc_sys::mark_listener(&listener) {
@@ -362,6 +370,7 @@ mod tests {
                 // The SYN-ACK comes with 255.
                 min_ttl: NonZeroU8::new(255),
                 local: None,
+                device: None,
                 auth: None,
             }
             .connect(addr, Duration::from_secs(5))

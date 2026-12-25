@@ -116,6 +116,7 @@ Config {
     netns: Some(
         "/run/netns/blue",
     ),
+    vrf: None,
     prefix_lists: [
         PrefixList {
             pos: Pos {

@@ -44,6 +44,9 @@ pub struct TcpConnect {
     /// Address bound before connecting, with port 0 (the kernel picks the
     /// port); `None` lets the kernel choose the source by route.
     pub local: Option<IpAddr>,
+    /// The VRF that it is made in, by the name of its interface (`SO_BINDTODEVICE`);
+    /// `None` for the default one.
+    pub device: Option<String>,
     /// The key or keys the connection is signed with, the SYN included;
     /// `None` signs nothing.
     pub auth: Option<TcpAuth>,
@@ -83,6 +86,9 @@ impl TcpConnect {
         let deadline = Instant::now().checked_add(timeout);
         let target = RawAddr::of(to);
         let fd = socket(target.family())?;
+        if let Some(device) = &self.device {
+            bind_to_device(fd.as_fd(), device)?;
+        }
         if let Some(ttl) = self.ttl {
             set_ttl_on(fd.as_fd(), to.ip(), ttl)?;
         }
@@ -102,6 +108,13 @@ impl TcpConnect {
         set_blocking(fd.as_fd())?;
         Ok(TcpStream::from(fd))
     }
+}
+
+/// Have the socket send and receive by `device` alone (`SO_BINDTODEVICE`), which for that
+/// of a VRF is all of the VRF's interfaces.
+pub(crate) fn bind_to_device(fd: BorrowedFd<'_>, device: &str) -> io::Result<()> {
+    let (level, name) = (ffi::SOL_SOCKET, ffi::SO_BINDTODEVICE);
+    crate::raw::set_octets(fd, level, name, device.as_bytes())
 }
 
 /// Set the TTL every later segment of `stream` is sent with: `IP_TTL` on
@@ -311,6 +324,11 @@ pub(crate) fn socket(family: c_int) -> io::Result<OwnedFd> {
     open(family, ffi::SOCK_STREAM | ffi::SOCK_NONBLOCK)
 }
 
+/// `socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0)`.
+pub(crate) fn stream_socket(family: c_int) -> io::Result<OwnedFd> {
+    open(family, ffi::SOCK_STREAM)
+}
+
 /// `socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0)`.
 pub(crate) fn datagram_socket(family: c_int) -> io::Result<OwnedFd> {
     open(family, ffi::SOCK_DGRAM)
@@ -514,6 +532,7 @@ mod tests {
             ttl: None,
             min_ttl: None,
             local: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            device: None,
             auth: None,
         };
         let e = mixed.connect(to, Duration::from_secs(1)).unwrap_err();
@@ -558,6 +577,7 @@ mod socket_tests {
                 ttl: Some(ttl7()),
                 min_ttl: None,
                 local: None,
+                device: None,
                 auth: None,
             };
             let mut near = builder
@@ -604,6 +624,7 @@ mod socket_tests {
                 ttl: Some(NonZeroU8::MAX),
                 min_ttl: Some(NonZeroU8::MAX),
                 local: None,
+                device: None,
                 auth: None,
             };
             let e = gtsm.connect(to, Duration::from_millis(300)).unwrap_err();
@@ -659,6 +680,7 @@ mod socket_tests {
             ttl: None,
             min_ttl: None,
             local: Some(local),
+            device: None,
             auth: None,
         };
         let near = builder
@@ -711,6 +733,7 @@ mod socket_tests {
             ttl: Some(ttl7()),
             min_ttl: None,
             local: Some("192.0.2.123".parse().unwrap()),
+            device: None,
             auth: None,
         };
         let e = foreign
@@ -721,6 +744,7 @@ mod socket_tests {
             ttl: None,
             min_ttl: None,
             local: Some("::1".parse().unwrap()),
+            device: None,
             auth: None,
         };
         let e = mixed

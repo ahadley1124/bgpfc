@@ -102,6 +102,8 @@ pub enum GlobalChange {
     /// startup, whose sockets it holds, so the change waits for the next
     /// restart.
     Netns,
+    /// The `vrf` statement, likewise.
+    Vrf,
     /// The `rpki` block's mode, or the RTR client's or the sidecar's
     /// settings, an absent block counting as
     /// [`Rpki::implicit`](crate::ast::Rpki::implicit): the RTR client
@@ -285,6 +287,7 @@ fn global_changes(old: &Config, new: &Config) -> Vec<GlobalChange> {
         (old.bmp_stations != new.bmp_stations, GlobalChange::Bmp),
         (dynamic_differs(old, new), GlobalChange::Dynamic),
         (old.netns != new.netns, GlobalChange::Netns),
+        (old.vrf != new.vrf, GlobalChange::Vrf),
         (!old.rpki.same_as(&new.rpki), GlobalChange::Rpki),
         (
             old.rpki.enforcement != new.rpki.enforcement,
@@ -1211,6 +1214,8 @@ mod tests {
             // No session resets for it.
             assert!(d.reset.is_empty(), "{d:?}");
         }
+        let vrf = cfg(&format!("{BASE} vrf blue;"));
+        assert_eq!(ConfigDiff::between(&a, &vrf).global, [GlobalChange::Vrf]);
     }
 
     #[test]

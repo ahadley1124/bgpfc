@@ -156,12 +156,16 @@ pub(crate) struct Bfd(SyncSender<Msg>);
 
 impl Bfd {
     /// Run the sessions `settings` asks for, once their neighbors have a BGP
-    /// session, and tell the peer threads in `peers` of failures. Needs no
-    /// privilege.
+    /// session, and tell the peer threads in `peers` of failures. The neighbors
+    /// are in the VRF whose interface is `device`, if any. Needs no privilege.
     ///
     /// # Errors
     /// That of starting the thread.
-    pub(crate) fn start(settings: AllSettings, peers: PeerTable) -> io::Result<Bfd> {
+    pub(crate) fn start(
+        settings: AllSettings,
+        device: Option<&str>,
+        peers: PeerTable,
+    ) -> io::Result<Bfd> {
         let (tx, rx) = sync_channel(QUEUE);
         let mut service = Service {
             settings,
@@ -170,6 +174,7 @@ impl Bfd {
             senders: HashMap::new(),
             receivers: HashMap::new(),
             retry_at: None,
+            device: device.map(ToOwned::to_owned),
             peers,
             tx: tx.clone(),
         };
@@ -261,6 +266,8 @@ struct Service {
     receivers: HashMap<Kind, Result<Receiving, String>>,
     /// When to try the missing receivers again.
     retry_at: Option<Instant>,
+    /// The interface of the VRF that the neighbors are in.
+    device: Option<String>,
     peers: PeerTable,
     tx: SyncSender<Msg>,
 }
@@ -388,7 +395,8 @@ impl Service {
             if matches!(old, Some(Ok(_))) {
                 continue;
             }
-            let opened = open_receiver(kind, &self.peers, &self.tx).map_err(|e| e.to_string());
+            let opened = open_receiver(kind, self.device.as_deref(), &self.peers, &self.tx)
+                .map_err(|e| e.to_string());
             if let Err(e) = &opened {
                 self.retry_at = Some(now + RETRY);
                 if !matches!(old, Some(Err(before)) if before == e) {
@@ -417,7 +425,7 @@ impl Service {
         let had = matches!(old, Some(Err(_)));
         let socket = match old {
             Some(Ok(socket)) => Ok(socket),
-            _ => open_sender(path.local).map_err(|e| e.to_string()),
+            _ => open_sender(path.local, self.device.as_deref()).map_err(|e| e.to_string()),
         };
         match &socket {
             Ok(socket) => {
@@ -507,7 +515,7 @@ impl Service {
 /// A socket for the packets of one session, with a source port of its own,
 /// which "SHOULD be unique among all BFD sessions on the system" (RFC 5881
 /// §4).
-fn open_sender(local: IpAddr) -> io::Result<UdpSocket> {
+fn open_sender(local: IpAddr, device: Option<&str>) -> io::Result<UdpSocket> {
     let ports = SOURCE_PORTS.end() - SOURCE_PORTS.start() + 1;
     let first = u16::try_from(jitter_seed(&local) % u64::from(ports)).unwrap_or(0);
     let mut result = Err(io::ErrorKind::AddrInUse.into());
@@ -517,6 +525,7 @@ fn open_sender(local: IpAddr) -> io::Result<UdpSocket> {
         // RFC 5883 does not say, and more is no harm.
         result = bgpfc_sys::udp_sender(
             SocketAddr::new(local, port),
+            device,
             NonZeroU8::MAX,
             NETWORK_CONTROL,
         );
@@ -527,8 +536,13 @@ fn open_sender(local: IpAddr) -> io::Result<UdpSocket> {
     result
 }
 
-fn open_receiver(kind: Kind, peers: &PeerTable, tx: &SyncSender<Msg>) -> io::Result<Receiving> {
-    let socket = UdpReceiver::bind(kind.any())?;
+fn open_receiver(
+    kind: Kind,
+    device: Option<&str>,
+    peers: &PeerTable,
+    tx: &SyncSender<Msg>,
+) -> io::Result<Receiving> {
+    let socket = UdpReceiver::bind(kind.any(), device)?;
     socket.set_read_timeout(Some(LOOK_UP))?;
     let stop = Arc::new(AtomicBool::new(false));
     let receiving = Receiving(Arc::clone(&stop));

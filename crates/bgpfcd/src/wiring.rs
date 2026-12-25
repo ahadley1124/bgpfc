@@ -208,6 +208,7 @@ pub(crate) fn peer_config(
         ttl: ttls.sent,
         min_ttl: ttls.least,
         local: n.local_address,
+        device: config.device().map(ToOwned::to_owned),
         filters,
         auth: auth.cloned(),
         single_hop: ttls.single_hop,
