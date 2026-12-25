@@ -8,6 +8,7 @@
 //! code 64); RFC 6793 §3 (Four-octet AS, code 65); RFC 7911 §4 (ADD-PATH,
 //! code 69); RFC 7313 §3.1 (Enhanced Route Refresh, code 70).
 
+use crate::bgpsec::Support;
 use crate::error::{DecodeError, EncodeError, OpenSubcode};
 use crate::reader::{Reader, WriteBytes as _};
 use crate::role::Role;
@@ -25,6 +26,8 @@ pub enum Capability {
     ExtendedNextHop(Vec<NextHopEncoding>),
     /// Extended Message, 65535-octet messages (RFC 8654 §3).
     ExtendedMessage,
+    /// Signed paths, for one address family and direction (RFC 8205 §2.1).
+    Bgpsec(Support),
     /// BGP Role: the speaker's relationship to the other end of an eBGP
     /// session (RFC 9234 §4.1).
     Role(Role),
@@ -67,6 +70,7 @@ impl Capability {
             Capability::RouteFilters(_) => 3,
             Capability::ExtendedNextHop(_) => 5,
             Capability::ExtendedMessage => 6,
+            Capability::Bgpsec(_) => 7,
             Capability::Role(_) => 9,
             Capability::GracefulRestart(_) => 64,
             Capability::LongLived(_) => 71,
@@ -113,6 +117,10 @@ impl Capability {
                     out.put_u16(t.nlri_safi);
                     out.put_u16(t.next_hop_afi.to_u16());
                 }
+            }
+            Capability::Bgpsec(support) => {
+                out.put_u8(Support::LEN);
+                support.encode(out);
             }
             Capability::Role(role) => {
                 // RFC 9234 §4.1: length 1, the Role Value.
@@ -192,6 +200,10 @@ impl Capability {
             }
             // RFC 8654 §3: length 0.
             6 if len == 0 => Capability::ExtendedMessage,
+            // RFC 8205 §2.1: "the length of the BGPsec capability is 3 octets".
+            7 if len == Support::LEN => {
+                Capability::Bgpsec(Support::decode(&mut v).map_err(|_| malformed())?)
+            }
             // RFC 9234 §4.1: length 1, the Role Value. An unassigned value is
             // kept: RFC 9234 §4.2 has it correspond to no Role, which is a
             // Role Mismatch for the FSM to answer, not a malformed
@@ -255,7 +267,7 @@ impl Capability {
             // RFC 7313 §3.1: "The Capability Length field of this capability
             // is zero."
             70 if len == 0 => Capability::EnhancedRouteRefresh,
-            1 | 2 | 5 | 6 | 9 | 64 | 65 | 69 | 70 => return Err(malformed()),
+            1 | 2 | 5 | 6 | 7 | 9 | 64 | 65 | 69 | 70 => return Err(malformed()),
             // RFC 5492 §5: capabilities not understood MUST be ignored.
             _ => Capability::Unknown {
                 code,

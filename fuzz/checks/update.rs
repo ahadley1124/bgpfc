@@ -2,7 +2,7 @@
 //! message it accepts without treat-as-withdraw must encode and decode back
 //! to itself. The contexts alternate RFC 8950 extended next hop on and off,
 //! and some have RFC 7911 ADD-PATH on for IPv4 unicast, IPv6 unicast or
-//! both.
+//! both. Those with four-octet AS numbers take signed paths (RFC 8205).
 //!
 //! Shared by the fuzz target of this name and by the test that replays
 //! `fuzz/seeds` (AGENTS.md §5).
@@ -17,6 +17,10 @@ use bgpfc_wire::update::{AddPathFamilies, DecodeContext, EncodeContext, PeerKind
 
 const PLAIN: [DecodeContext; 4] = [
     DecodeContext {
+        signed_paths: bgpfc_wire::bgpsec::SignedFamilies {
+            ipv4: true,
+            ipv6: true,
+        },
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
@@ -26,6 +30,7 @@ const PLAIN: [DecodeContext; 4] = [
         add_path: bgpfc_wire::update::AddPathFamilies::NONE,
     },
     DecodeContext {
+        signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: false,
@@ -35,6 +40,10 @@ const PLAIN: [DecodeContext; 4] = [
         add_path: bgpfc_wire::update::AddPathFamilies::NONE,
     },
     DecodeContext {
+        signed_paths: bgpfc_wire::bgpsec::SignedFamilies {
+            ipv4: true,
+            ipv6: true,
+        },
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
@@ -44,6 +53,7 @@ const PLAIN: [DecodeContext; 4] = [
         add_path: bgpfc_wire::update::AddPathFamilies::NONE,
     },
     DecodeContext {
+        signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: false,

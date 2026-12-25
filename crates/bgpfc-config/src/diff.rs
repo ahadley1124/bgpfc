@@ -104,6 +104,8 @@ pub enum GlobalChange {
     Netns,
     /// The `vrf` statement, likewise.
     Vrf,
+    /// The `bgpsec` block: paths are signed with another key from now on.
+    SigningKey,
     /// The `mpls` block, likewise: neighbors have labels of the range.
     Mpls,
     /// The `rpki` block's mode, or the RTR client's or the sidecar's
@@ -174,7 +176,10 @@ impl ConfigDiff {
                 .iter()
                 .map(|(f, _)| f)
                 .eq(filters.1.iter().map(|(f, _)| f));
-            if identity_changed || reflection || filtered || !o.same_session(n) {
+            // RFC 8205 §2.2: whether we are willing to send signed paths is in the OPEN.
+            let signs =
+                n.bgpsec.is_some() && old.signing_key.is_some() != new.signing_key.is_some();
+            if identity_changed || reflection || filtered || signs || !o.same_session(n) {
                 d.reset.push(n.addr);
                 continue;
             }
@@ -291,6 +296,7 @@ fn global_changes(old: &Config, new: &Config) -> Vec<GlobalChange> {
         (old.netns != new.netns, GlobalChange::Netns),
         (old.vrf != new.vrf, GlobalChange::Vrf),
         (old.mpls != new.mpls, GlobalChange::Mpls),
+        (old.signing_key != new.signing_key, GlobalChange::SigningKey),
         (!old.rpki.same_as(&new.rpki), GlobalChange::Rpki),
         (
             old.rpki.enforcement != new.rpki.enforcement,
@@ -408,6 +414,27 @@ mod tests {
 
     fn addr(s: &str) -> IpAddr {
         s.parse().unwrap()
+    }
+
+    /// RFC 8205 §2.2: a session says at its start whether signed paths are sent on it.
+    #[test]
+    fn a_signing_key_that_comes_or_goes_resets_who_is_told_of_it() {
+        let with = |block: &str| {
+            let first = "neighbor 192.0.2.2 { bgpsec yes;";
+            cfg(&format!(
+                "{block} {}",
+                BASE.replace("neighbor 192.0.2.2 {", first)
+            ))
+        };
+        let (none, one) = (with(""), with("bgpsec { key-file \"/a\"; }"));
+        for (old, new) in [(&none, &one), (&one, &none)] {
+            let d = ConfigDiff::between(old, new);
+            assert_eq!(d.reset, [addr("192.0.2.2")]);
+            assert_eq!(d.global, [GlobalChange::SigningKey]);
+        }
+        let other = with("bgpsec { key-file \"/b\"; }");
+        let d = ConfigDiff::between(&one, &other);
+        assert_eq!((d.reset.len(), d.global.len()), (0, 1));
     }
 
     #[test]

@@ -142,6 +142,7 @@ pub(super) fn vrps(list: &[(&str, u8, u32)]) -> VrpSet {
 /// Switch to `set`, every route affected.
 pub(super) fn all(set: VrpSet) -> ValidationChange {
     ValidationChange {
+        keys: false,
         source: Arc::new(set),
         affected: AffectedPrefixes::All,
         aspa: false,
@@ -151,6 +152,7 @@ pub(super) fn all(set: VrpSet) -> ValidationChange {
 /// Go from `old` to `new`, the routes their difference covers affected.
 fn delta(old: &VrpSet, new: VrpSet) -> ValidationChange {
     ValidationChange {
+        keys: false,
         affected: AffectedPrefixes::between(old, &new),
         aspa: false,
         source: Arc::new(new),
@@ -343,6 +345,7 @@ fn states_are_set_on_arrival_from_the_source() {
         })
         .unwrap();
     let ctx = DecodeContext {
+        signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: false,
@@ -411,6 +414,7 @@ fn only_the_affected_routes_are_validated_again_in_place() {
     let out = outputs(|o| {
         rib.validation_changed(
             ValidationChange {
+                keys: false,
                 source: Arc::new(new.clone()),
                 affected: AffectedPrefixes::from_vrps([vrp("198.51.100.0/24", 24, 64_497)]),
                 aspa: false,
@@ -451,6 +455,7 @@ fn only_the_affected_routes_are_validated_again_in_place() {
     let out = outputs(|o| {
         rib.validation_changed(
             ValidationChange {
+                keys: false,
                 source: Arc::new(new),
                 affected: AffectedPrefixes::CoveredBy([p("203.0.0.0/16")].into_iter().collect()),
                 aspa: false,
@@ -471,6 +476,7 @@ fn only_the_affected_routes_are_validated_again_in_place() {
     let out = outputs(|o| {
         rib.validation_changed(
             ValidationChange {
+                keys: false,
                 source: Arc::new(old),
                 affected: AffectedPrefixes::none(),
                 aspa: false,
@@ -825,6 +831,7 @@ fn a_small_delta_against_a_large_table_finds_exactly_its_routes() {
         let out = outputs(|o| {
             rib.validation_changed(
                 ValidationChange {
+                    keys: false,
                     source: Arc::new(set),
                     affected: AffectedPrefixes::CoveredBy(changed.clone()),
                     aspa: false,
@@ -858,6 +865,7 @@ fn a_small_delta_against_a_large_table_finds_exactly_its_routes() {
         let out = outputs(|o| {
             rib.validation_changed(
                 ValidationChange {
+                    keys: false,
                     source: Arc::new(VrpSet::new()),
                     affected: AffectedPrefixes::CoveredBy(changed),
                     aspa: false,

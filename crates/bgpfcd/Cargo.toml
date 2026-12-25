@@ -12,6 +12,7 @@ bgpfc-prof = { workspace = true, optional = true }
 bgpfc-bfd.workspace = true
 bgpfc-config.workspace = true
 bgpfc-control.workspace = true
+bgpfc-crypto.workspace = true
 bgpfc-fib.workspace = true
 bgpfc-fsm.workspace = true
 bgpfc-log.workspace = true

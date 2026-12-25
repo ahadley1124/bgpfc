@@ -175,6 +175,7 @@ dependencies = [
 name = "bgpfc-rpki"
 version = "1.1.0"
 dependencies = [
+ "bgpfc-crypto",
  "bgpfc-wire",
  "criterion",
  "proptest",
@@ -227,6 +228,7 @@ dependencies = [
  "bgpfc-bmp",
  "bgpfc-config",
  "bgpfc-control",
+ "bgpfc-crypto",
  "bgpfc-fib",
  "bgpfc-fsm",
  "bgpfc-log",

@@ -66,6 +66,7 @@ global       = "include" argument ";"            (* repeatable; see "Files" *)
              | "mrt" "{" { mrt-item } "}"        (* once; none: nothing is written *)
              | "bmp-station" name "{" { bmp-item } "}"   (* repeatable; each name once *)
              | "mpls" "{" "labels" u20 u20 ";" "}"          (* once; see "Labels" *)
+             | "bgpsec" "{" "key-file" path ";" "}"         (* once; see "Signed paths" *)
              | "netns" netns ";"                 (* once; default: the namespace
                                                     bgpfcd is started in *)
              | "vrf" name ( ";" | "{" { vrf-item } "}" ) ;   (* once; default: the
@@ -179,6 +180,8 @@ match        = "prefix" prefix-entry
              | "neighbor" ip
              | "attribute" u8                               (* a type code; see "Policies" *)
              | "rpki" rov-state
+             | "bgpsec" ( "valid" | "not-valid" | "unverified" | "unsigned" )
+                                                     (* see "Signed paths" *)
              | "family" family ;
 rov-state    = "valid" | "invalid" | "not-found" | "disabled" ;
 set          = "local-pref" u32
@@ -241,6 +244,9 @@ neighbor-item
                                                      (* another AS of ours that the neighbor knows;
                                                         default the global one; see "Local AS" *)
              | "aigp" yes-no ";"                     (* default yes for internal neighbors, no for external ones *)
+             | "bgpsec" ( yes-no | "required" ) ";"  (* default no; see "Signed paths" *)
+             | "bgpsec-not-valid" ( "accept" | "drop" ) ";"
+                                                     (* default accept; external neighbors with `bgpsec` *)
              | "enforce-first-as" yes-no ";"         (* default yes; external neighbors only *)
              | "flowspec-validation" yes-no ";"      (* default yes; see "Flow specifications" *)
              | "segment-routing" yes-no ";"          (* default: yes for a neighbor of our AS or
@@ -1922,6 +1928,56 @@ cache has sent a full set, which replaces them, or until they expire (RFC
 8210 §10, §6). A cache listed twice, by the same address or the same name
 in any case, and the same port, is an error.
 
+**Signed paths.** With BGPsec (RFC 8205) each AS on the way signs the path it
+passes on, for the AS it passes it to, so that nobody can shorten a path, make one
+up, or send one that was meant for another. It takes a key for each router whose
+public half is in the RPKI (RFC 8209), and every AS on the way has to take part. Few
+do, so it is off by default.
+
+> The cryptography, ECDSA with P-256 and SHA-256 (RFC 8608), is bgpfc's own, as
+> everything in it is. It agrees with OpenSSL and with the examples of the RFCs, and
+> uses no branch or table look-up that depends on the private key, but nobody
+> outside of the project has reviewed it.
+
+```
+bgpsec { key-file "/etc/bgpfc/router.pem"; }
+rpki { mode external; cache 192.0.2.53; }
+neighbor 198.51.100.1 { remote-as 64511; bgpsec yes; import IN; export OUT; }
+```
+
+- `key-file` is the private key, in PEM as `openssl ecparam -name prime256v1 -genkey`
+  writes it. It is read as the files of **Signed sessions** are: before the privilege
+  drop, and at each reload. The log says by which name (`ski`) the key goes, which is
+  what its certificate has to have. A file that cannot be used stops the start or the
+  reload.
+- `bgpsec yes` has us say in the OPEN that we take signed paths and, with a key, that
+  we send them, for `ipv4-unicast` and `ipv6-unicast`. What both sides said is in
+  `show neighbor`. A neighbor without it gets and gives paths as ever, which the log
+  says; with `bgpsec required` there is no session with it.
+- A route of our own, and one from our own AS with an empty path, is signed for an
+  external neighbor. One that came signed goes on with our signature added, and as it
+  was to an internal neighbor. One that came unsigned stays unsigned, and so does a
+  path that policy changed otherwise than by prepending our own AS. Each signed route
+  takes an UPDATE of its own.
+- The public keys come from the RPKI cache (RFC 8210 §5.10); any version of RTR but 0
+  has them. The path of a route from an external neighbor is `valid`, `not-valid`, or
+  `unverified` as long as no cache has said which keys there are. When keys come or
+  go, the paths that they signed are checked again, with no UPDATE. A path from our
+  own AS is not checked, as the router that had it first has done that: it is
+  `unverified`.
+- What comes of it is the operator's to say. `match bgpsec` asks in a policy, where
+  `unsigned` is a route without signatures; `bgpsec-not-valid drop` holds the
+  neighbor's routes that are `not-valid`, until they are not. A route that import
+  policy rejects for its state, and would take with another, is held as well.
+- Checking takes some 0.2 ms for each AS in a path, and signing less than 0.1 ms for
+  each route and neighbor, on the threads of the neighbors. The key of `key-file` can
+  be another after a reload: the routes sent are signed again, on the sessions there
+  are. A `bgpsec` block that comes or goes starts the sessions concerned again.
+- Not with `confederation` or `local-as`, where a path would have more than one AS of
+  ours (RFC 8205 §4.3, RFC 8206). A client of a route server (`route-server-client`)
+  gets our AS in the signed path with a count of 0, and only a neighbor with
+  `enforce-first-as no`, or a `role` of `rs-client`, may send us one.
+
 **When caches disagree.** bgpfcd validates with the VRPs of exactly one
 cache at a time: the most preferred cache it is in sync with (RFC 8210 §4:
 the router "MUST choose the most preferred, by configuration, cache or set
@@ -3077,7 +3133,8 @@ and the number of paths `add-path send` sends; `restart-limit`, `multihop`,
 `enhanced-refresh` and `refresh-stale-time` included, and so are the families `add-path` is on for, since the
 capability is in the OPEN) reset with
 Cease / Other Configuration Change and start again (for the keys in
-`password-file` and `tcp-ao` see **Signed sessions**), and
+`password-file` and `tcp-ao` see **Signed sessions**, and for that of the `bgpsec`
+block **Signed paths**), and
 neighbors whose policies, or the prefix lists those policies use, changed
 are re-evaluated without a reset. A changed `import` policy applies at
 once to the routes the neighbor sent, from those bgpfcd kept (RFC 4271

@@ -26,6 +26,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::ops::Range;
 use std::sync::Arc;
 
+use bgpfc_wire::bgpsec::LONGEST_SIGNATURE;
 use bgpfc_wire::community::{Community, ExtendedCommunity};
 use bgpfc_wire::error::EncodeError;
 use bgpfc_wire::header::{HEADER_LEN, MessageType, frame};
@@ -44,7 +45,7 @@ use crate::edge::{Edge, is_imported, labeled_next_hop};
 use crate::names::Names;
 use crate::peer::{Ases, PeerInfo, SrDomain};
 use crate::reflection;
-use crate::{members, otc};
+use crate::{bgpsec, members, otc};
 
 /// Where a Loc-RIB route came from, for the export rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -353,6 +354,8 @@ pub fn rewrite(
     if !to.options.aigp {
         out.aigp = None;
     }
+    // RFC 8205 §4: the path as it goes, signed where it may be.
+    out.signed = bgpsec::sent(us.outside, family, out.signed.take(), &out.as_path, to);
     out.next_hop = sent_next_hop(family, attrs, to);
     if members::echoes(family, to)
         && let Some(us) = to.reflector
@@ -451,6 +454,9 @@ pub fn same_rewrite(
         && (family.is_unicast() && !to.options.edge.labels(family)
             || a.nlri_rest() == b.nlri_rest())
         && (!to.options.aigp || a.aigp() == b.aigp())
+        // What came of checking the path is not sent (RFC 8205 §4.1).
+        && (!bgpsec::sends(family, to)
+            || a.signed().map(|s| &s.path) == b.signed().map(|s| &s.path))
         && only_to_customer(us, a, to) == only_to_customer(us, b, to)
         && sent_next_hop(family, a, to) == sent_next_hop(family, b, to);
     kept && match to.kind {
@@ -764,23 +770,38 @@ impl Batch {
                 .map(|p| names.wire_len(*p, attrs.nlri_rest.len()));
             let longest = longest.max();
             let least = extra.max(PATH_ID_OCTETS) + longest.unwrap_or(0).max(17);
-            let room = |empty: &[u8]| {
+            let room = |empty: &[u8], signed: bool| {
+                // The signature that is still to be made.
+                let more = if signed { LONGEST_SIGNATURE } else { 0 };
                 [max_body, largest]
                     .into_iter()
-                    .filter_map(|max| max.checked_sub(empty.len() + ANNOUNCE_OVERHEAD))
+                    .filter_map(|max| max.checked_sub(empty.len() + ANNOUNCE_OVERHEAD + more))
                     .find(|room| *room >= least)
             };
             // RFC 9552 §5.3: a Propagator that finds a message too long "MUST
             // first discard the BGP-LS Attribute".
-            if room(&empty).is_none() && attrs.remove_unknown(link_state::ATTRIBUTE) {
+            // RFC 8205 §4.1 has RFC 4271 §9.2 followed; the route without signatures is
+            // better than none.
+            let signed = attrs.signed.is_some();
+            if room(&empty, signed).is_none()
+                && (attrs.remove_unknown(link_state::ATTRIBUTE) || attrs.signed.take().is_some())
+            {
                 empty = build(&attrs, family, Vec::new()).encode(&ctx)?;
             }
-            let room = room(&empty).ok_or(EncodeError::TooLong {
+            let signed = attrs.signed.is_some();
+            let room = room(&empty, signed).ok_or(EncodeError::TooLong {
                 what: "path attributes",
                 len: empty.len(),
                 max: largest,
             })?;
-            for range in chunks(prefixes, room, extra, attrs.nlri_rest.len(), names) {
+            // RFC 8205 §4.1: "A BGPsec UPDATE message MUST advertise a route to only a single
+            // prefix."
+            let ranges = if signed {
+                (0..prefixes.len()).map(|i| i..i + 1).collect()
+            } else {
+                chunks(prefixes, room, extra, attrs.nlri_rest.len(), names)
+            };
+            for range in ranges {
                 let chunk = prefixes[range.clone()].to_vec();
                 let mut m = if with_ids {
                     let ids = self

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use bgpfc_rpki::{AspaMode, Enforcement, RovState, Startup};
 use bgpfc_wire::attribute::Origin;
+use bgpfc_wire::bgpsec::Verdict;
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::orf;
 use bgpfc_wire::prefix::Prefix;
@@ -152,6 +153,8 @@ pub struct Config {
     pub multipath: Multipath,
     /// `mpls { ... }`: the labels that we give.
     pub mpls: Option<Mpls>,
+    /// `bgpsec { key-file PATH; }`: the key that we sign paths with (RFC 8205).
+    pub signing_key: Option<PathBuf>,
     /// `igp-cost`: where the interior cost to a next hop comes from.
     pub igp_cost: IgpCost,
     /// `originate`: the networks we announce of our own.
@@ -1315,6 +1318,9 @@ pub enum Match {
     /// [`RovState::satisfies`](bgpfc_rpki::RovState::satisfies) reads it:
     /// `not-found` holds for a route not validated (`disabled`) too.
     Rpki(RovState),
+    /// `match bgpsec valid|not-valid|unverified|unsigned`: what came of checking
+    /// the signatures of the path (RFC 8205 §5.1); `None` for one without.
+    Bgpsec(Option<Verdict>),
     /// `match family NAME`.
     Family(AddressFamily),
 }
@@ -1748,6 +1754,27 @@ pub struct Neighbor {
     /// neighbor (RFC 7311 §3.3). `None` takes the default: with an internal
     /// one it is, with an external one not.
     pub aigp: Option<bool>,
+    /// `bgpsec`: paths come and go with signatures (RFC 8205). `None` by default.
+    pub bgpsec: Option<Bgpsec>,
+}
+
+/// `bgpsec yes|required` of a neighbor, with `bgpsec-not-valid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bgpsec {
+    /// There is no session without it.
+    pub required: bool,
+    /// `bgpsec-not-valid`.
+    pub not_valid: NotValid,
+}
+
+/// What becomes of a route whose signatures are not valid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotValid {
+    /// Nothing: policy may ask.
+    #[default]
+    Accept,
+    /// It is not used.
+    Drop,
 }
 
 /// `local-as ASN [no-prepend] [replace-as]` of a neighbor (RFC 7705).

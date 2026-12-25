@@ -624,6 +624,7 @@ fn revalidation(c: &mut Criterion, routes: u32, v4: &[DecodedUpdate], v6: &[Deco
     outputs(|o| rib.peer_up(peer(2), now, o));
     feed(&mut rib, peer(1).addr, v4.iter().chain(v6), now, &mut out);
     let on = || ValidationChange {
+        keys: false,
         source: Arc::clone(&valid),
         affected: AffectedPrefixes::All,
         aspa: false,
@@ -648,6 +649,7 @@ fn revalidation(c: &mut Criterion, routes: u32, v4: &[DecodedUpdate], v6: &[Deco
                 flip = !flip;
                 let source = if flip { &invalid } else { &valid };
                 let change = ValidationChange {
+                    keys: false,
                     source: Arc::clone(source),
                     affected: affected.clone(),
                     aspa: false,

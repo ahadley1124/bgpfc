@@ -27,6 +27,7 @@
 pub mod aigp;
 pub mod as_path;
 pub mod attribute;
+pub mod bgpsec;
 pub mod capability;
 pub mod community;
 pub mod encap;

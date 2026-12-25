@@ -93,11 +93,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bgpfc_log::{Field, Level};
-use bgpfc_rpki::{AffectedPrefixes, AspaSet, ValidationChange, ValidationData, Vrp, VrpSet};
+use bgpfc_rpki::{
+    AffectedPrefixes, AspaSet, RouterKey, ValidationChange, ValidationData, Vrp, VrpSet,
+};
 
 use crate::error::{ErrorCode, RtrError};
 use crate::framer::Received;
-use crate::pdu::{AspaChange, ErrorReport, Intervals, Pdu, Timing, Version};
+use crate::pdu::{self, AspaChange, ErrorReport, Intervals, Pdu, Timing, Version};
 use staging::{Finished, Rejected, StagedVrps, Staging};
 
 /// Settings of a [`Session`] that come from the operator rather than from
@@ -300,6 +302,8 @@ pub struct Commit {
     pub affected: AffectedPrefixes,
     /// Whether the ASPA records differ from the previous ones.
     pub aspa: bool,
+    /// Whether the keys of routers do.
+    pub keys: bool,
 }
 
 impl Commit {
@@ -311,6 +315,7 @@ impl Commit {
             source: Arc::new(self.data),
             affected: self.affected,
             aspa: self.aspa,
+            keys: self.keys,
         }
     }
 }
@@ -422,7 +427,7 @@ enum Phase {
     Disconnected,
     Connecting,
     Querying(Query),
-    Receiving(Reply),
+    Receiving(Box<Reply>),
     Idle,
 }
 
@@ -913,11 +918,8 @@ impl Session {
             Pdu::Prefix { announce, vrp, .. } if matches!(self.phase, Phase::Receiving(_)) => {
                 self.on_prefix(*announce, *vrp, received, now, out);
             }
-            // RFC 8210 §5.10: Router Keys serve path validation (RFC 8205),
-            // which is out of scope. They are part of a reply like any
-            // payload PDU, and are accepted and dropped.
-            Pdu::RouterKey(_) if matches!(self.phase, Phase::Receiving(_)) => {
-                self.answer_goes_on(now);
+            Pdu::RouterKey(key) if matches!(self.phase, Phase::Receiving(_)) => {
+                self.on_router_key(key, received, now, out);
             }
             Pdu::Aspa(aspa) if matches!(self.phase, Phase::Receiving(_)) => {
                 self.on_aspa(aspa.change(), received, now, out);
@@ -1236,10 +1238,10 @@ impl Session {
             Query::Reset => Staging::full(version),
         };
         self.connection_session_id = Some(session_id);
-        self.phase = Phase::Receiving(Reply {
+        self.phase = Phase::Receiving(Box::new(Reply {
             session_id,
             staging,
-        });
+        }));
         self.answer_goes_on(now);
     }
 
@@ -1292,6 +1294,26 @@ impl Session {
             .vrps
             .apply(announce, vrp, base, self.config.max_vrps);
         self.after_record(applied, &vrp, received, now, out);
+    }
+
+    fn on_router_key(
+        &mut self,
+        pdu: &pdu::RouterKey,
+        received: &Received<'_>,
+        now: Instant,
+        out: &mut Vec<Action>,
+    ) {
+        let Phase::Receiving(reply) = &mut self.phase else {
+            return;
+        };
+        let key = RouterKey {
+            asn: pdu.asn(),
+            ski: pdu.ski(),
+            spki: pdu.spki().into(),
+        };
+        let (base, max) = (self.committed.as_ref(), self.config.max_vrps);
+        let applied = reply.staging.apply_key(pdu.announce(), &key, base, max);
+        self.after_record(applied, &key, received, now, out);
     }
 
     fn on_aspa(
@@ -1395,7 +1417,7 @@ impl Session {
             self.send_query(now, out);
             return;
         };
-        if finished.aspa || !finished.affected.is_empty() {
+        if finished.aspa || finished.keys || !finished.affected.is_empty() {
             self.commit(finished, out);
         }
         let intervals = timing.intervals();
@@ -1493,6 +1515,7 @@ impl Session {
             data,
             affected,
             aspa,
+            keys,
         } = finished;
         log(
             out,
@@ -1503,6 +1526,7 @@ impl Session {
                 field("affected", AffectedCount(&affected)),
                 field("aspas", AspaCount(data.aspas.as_ref())),
                 field("aspas_changed", aspa),
+                field("router_keys", data.keys.len()),
             ],
         );
         self.committed = Some(data.clone());
@@ -1510,6 +1534,7 @@ impl Session {
             data,
             affected,
             aspa,
+            keys,
         }));
     }
 
@@ -1523,16 +1548,19 @@ impl Session {
             return;
         };
         let had_aspas = old.aspas.as_ref().is_some_and(|set| !set.is_empty());
-        if old.vrps.is_empty() && !had_aspas {
+        let had_keys = !old.keys.is_empty();
+        if old.vrps.is_empty() && !had_aspas && !had_keys {
             return;
         }
         let empty = VrpSet::new();
         let finished = Finished {
             affected: AffectedPrefixes::between(&old.vrps, &empty),
             aspa: had_aspas,
+            keys: had_keys,
             data: ValidationData {
                 vrps: Arc::new(empty),
                 aspas: old.aspas.as_ref().map(|_| Arc::default()),
+                keys: Arc::default(),
             },
         };
         self.commit(finished, out);

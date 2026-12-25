@@ -19,6 +19,7 @@ fn records(list: &[(u32, &[u32])]) -> ValidationData {
         set.insert(Aspa::new(Asn(*customer), providers).unwrap());
     }
     ValidationData {
+        keys: Arc::default(),
         vrps: Arc::default(),
         aspas: Some(Arc::new(set)),
     }
@@ -27,6 +28,7 @@ fn records(list: &[(u32, &[u32])]) -> ValidationData {
 /// `data` in place of data with the same VRPs and other records.
 fn only_records(data: ValidationData) -> ValidationChange {
     ValidationChange {
+        keys: false,
         source: Arc::new(data),
         affected: AffectedPrefixes::none(),
         aspa: true,
@@ -215,6 +217,7 @@ fn a_walk_verifies_each_path_once_however_many_routes_share_it() {
     let roles = [Some(Role::Provider), Some(Role::Customer)];
     let (mut rib, [e1, e2]) = rib(AspaMode::Monitor, roles, records(&[]));
     let change = || ValidationChange {
+        keys: false,
         source: Arc::new(Counting(Arc::clone(&count))),
         affected: AffectedPrefixes::none(),
         aspa: true,

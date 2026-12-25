@@ -1427,7 +1427,7 @@ impl StayRtr {
     pub fn start(lab: &Lab, ns: &str, bind: &str, vrps: &[(&str, u8, u32)]) -> StayRtr {
         let port = bind.rsplit(':').next().unwrap_or(bind);
         let path = lab.dir.join(format!("vrps-{ns}-{port}.json"));
-        StayRtr::write(&path, vrps);
+        StayRtr::write(&path, vrps, &[]);
         let mut cmd = lab.exec(ns, "stayrtr");
         cmd.args([
             "-cache",
@@ -1466,10 +1466,15 @@ impl StayRtr {
 
     /// Serve `vrps` from now on.
     pub fn set_vrps(&self, vrps: &[(&str, u8, u32)]) {
-        StayRtr::write(&self.vrps, vrps);
+        StayRtr::write(&self.vrps, vrps, &[]);
     }
 
-    fn write(path: &Path, vrps: &[(&str, u8, u32)]) {
+    /// Serve the router keys `keys` from now on, by AS, and no VRPs.
+    pub fn set_router_keys(&self, keys: &[(u32, &KeyFile)]) {
+        StayRtr::write(&self.vrps, &[], keys);
+    }
+
+    fn write(path: &Path, vrps: &[(&str, u8, u32)], keys: &[(u32, &KeyFile)]) {
         let roas: Vec<String> = vrps
             .iter()
             .map(|(prefix, max_len, asn)| {
@@ -1478,17 +1483,69 @@ impl StayRtr {
                 )
             })
             .collect();
+        let keys: Vec<String> = keys
+            .iter()
+            .map(|(asn, k)| {
+                format!(
+                    "{{\"asn\":{asn},\"pubkey\":\"{}\",\"ski\":\"{}\",\"ta\":\"test\"}}",
+                    k.public, k.ski
+                )
+            })
+            .collect();
         // Written whole and renamed, so that stayrtr never reads half a file.
         let tmp = path.with_extension("tmp");
         fs::write(
             &tmp,
             format!(
-                "{{\"metadata\":{{\"generated\":0}},\"roas\":[{}]}}",
-                roas.join(",")
+                "{{\"metadata\":{{\"generated\":0}},\"roas\":[{}],\"bgpsec_keys\":[{}]}}",
+                roas.join(","),
+                keys.join(",")
             ),
         )
         .expect("vrps file");
         fs::rename(&tmp, path).expect("vrps file");
+    }
+}
+
+/// A key of a router, which `openssl` made.
+pub struct KeyFile {
+    /// The private key, in PEM.
+    pub path: PathBuf,
+    /// The public one, a `SubjectPublicKeyInfo` in base64.
+    pub public: String,
+    /// Its Subject Key Identifier, in hexadecimal.
+    pub ski: String,
+}
+
+impl KeyFile {
+    /// Make one, in the file `name` of the directory of `lab`.
+    ///
+    /// # Panics
+    /// If `openssl` cannot.
+    #[must_use]
+    pub fn new(lab: &Lab, name: &str) -> KeyFile {
+        let path = lab.dir.join(name);
+        // The identifier is the SHA-1 of the point (RFC 5280 §4.2.1.2 (1)), the last 65 octets.
+        let script = "openssl ecparam -name prime256v1 -genkey -noout -out \"$1\" && chmod 600 \"$1\" && \
+             openssl ec -in \"$1\" -pubout -outform DER 2>/dev/null | base64 -w0 && echo && \
+             openssl ec -in \"$1\" -pubout -outform DER 2>/dev/null | tail -c 65 | sha1sum";
+        let out = Command::new("sh")
+            .args(["-c", script, "sh"])
+            .arg(&path)
+            .output()
+            .expect("openssl");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut words = said.split_whitespace().map(ToOwned::to_owned);
+        KeyFile {
+            path,
+            public: words.next().expect("the key"),
+            ski: words.next().expect("its name"),
+        }
     }
 }
 

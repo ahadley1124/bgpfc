@@ -610,6 +610,7 @@ pub(super) fn vrps(list: &[(&str, u8, u32)]) -> VrpSet {
 
 pub(super) fn all(set: VrpSet) -> ValidationChange {
     ValidationChange {
+        keys: false,
         source: Arc::new(set),
         affected: AffectedPrefixes::All,
         aspa: false,
@@ -1961,6 +1962,7 @@ fn link_local_neighbors_are_told_apart_by_their_link() {
 /// addresses.
 fn decode_link_local(out: &[Output], to: &PeerInfo) -> Vec<NextHop> {
     let ctx = DecodeContext {
+        signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::LinkLocal,
         four_octet_as: true,

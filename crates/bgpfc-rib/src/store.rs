@@ -19,7 +19,7 @@ use crate::nexthop::Target;
 
 /// A peer's slot in the RIB's peer table. A route names its peer by slot;
 /// a slot is reused only after every route naming it has been removed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct PeerId(pub(crate) u32);
 
 impl PeerId {
@@ -913,6 +913,7 @@ mod tests {
     fn route(peer: u32) -> Route {
         Route {
             attrs: Arc::new(AttrSet::from(PathAttrs {
+                signed: None,
                 nlri_rest: Box::default(),
                 aigp: None,
                 marks: crate::Marks::default(),

@@ -131,6 +131,7 @@ fn produce(steps: &[Step], sink: &mut dyn ValidationSink) -> Result<(), RpkiErro
                 };
                 enabled = true;
                 sink.publish(ValidationChange {
+                    keys: false,
                     source: Arc::new(working.clone()),
                     affected,
                     aspa: false,

@@ -134,7 +134,7 @@ impl Files {
     }
 }
 
-fn cannot_read(path: &Path, why: &dyn std::fmt::Display) -> String {
+pub(crate) fn cannot_read(path: &Path, why: &dyn std::fmt::Display) -> String {
     format!("cannot read the key in {}: {why}", path.display())
 }
 
@@ -143,6 +143,12 @@ fn cannot_read(path: &Path, why: &dyn std::fmt::Display) -> String {
 /// # Errors
 /// Why there is none, naming the file.
 pub(crate) fn read_key(path: &Path, hex: bool) -> Result<Vec<u8>, String> {
+    let octets = read_secret(path)?;
+    key_of(&octets, hex).map_err(|e| cannot_read(path, &e))
+}
+
+/// What is in the file, with a warning if others can read it.
+pub(crate) fn read_secret(path: &Path) -> Result<Vec<u8>, String> {
     let octets = fs::read(path).map_err(|e| cannot_read(path, &e))?;
     let mode = fs::metadata(path)
         .map_err(|e| cannot_read(path, &e))?
@@ -155,7 +161,7 @@ pub(crate) fn read_key(path: &Path, hex: bool) -> Result<Vec<u8>, String> {
             mode = format!("{:03o}", mode & 0o777)
         );
     }
-    key_of(&octets, hex).map_err(|e| cannot_read(path, &e))
+    Ok(octets)
 }
 
 /// The key in the file with the content `octets`: its one line, without the

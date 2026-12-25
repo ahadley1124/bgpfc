@@ -23,6 +23,7 @@ use bgpfc_wire::prefix::Prefix;
 use crate::RpkiError;
 use crate::affected::AffectedPrefixes;
 use crate::aspa::PathDirection;
+use crate::keys::RouterKeys;
 use crate::origin::RouteOrigin;
 use crate::set::VrpSet;
 use crate::state::{AspaState, RovState};
@@ -47,6 +48,12 @@ pub trait ValidationSource: Send + Sync {
     fn aspa(&self, path: PathRef<'_>, direction: PathDirection) -> AspaState {
         let _ = (path, direction);
         AspaState::Disabled
+    }
+
+    /// The keys that signatures of paths are checked with (RFC 8205 §5.2); `None` for a source
+    /// that has nothing to say of them.
+    fn router_keys(&self) -> Option<Arc<RouterKeys>> {
+        None
     }
 }
 
@@ -98,6 +105,8 @@ pub struct ValidationChange {
     /// `AS_PATH`, which no index finds the routes by, so then the path of
     /// every route is verified again.
     pub aspa: bool,
+    /// Whether the keys of routers differ from the previous source's.
+    pub keys: bool,
 }
 
 impl ValidationChange {
@@ -108,6 +117,7 @@ impl ValidationChange {
             source: Arc::new(NullSource),
             affected: AffectedPrefixes::All,
             aspa: true,
+            keys: true,
         }
     }
 }
@@ -296,6 +306,7 @@ mod tests {
             };
             sink.publish(ValidationChange::disabled()).unwrap();
             sink.publish(ValidationChange {
+                keys: false,
                 source: Arc::new(VrpSet::new()),
                 affected: AffectedPrefixes::none(),
                 aspa: false,
@@ -318,6 +329,7 @@ mod tests {
         let producer = thread::spawn(move || {
             let set: VrpSet = [vrp("192.0.2.0/24", 24, 64_496)].into_iter().collect();
             sink.publish(ValidationChange {
+                keys: false,
                 source: Arc::new(set),
                 affected: AffectedPrefixes::All,
                 aspa: false,

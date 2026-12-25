@@ -17,6 +17,7 @@ use std::net::Ipv4Addr;
 
 use crate::aigp::Aigp;
 use crate::as_path::AsPath;
+use crate::bgpsec::Signed;
 use crate::community::{
     Community, ExtendedCommunity, LargeCommunity, encode_communities, encode_extended_communities,
     encode_large_communities,
@@ -75,6 +76,8 @@ pub mod code {
     pub const AIGP: u8 = 26;
     /// Large Communities (RFC 8092).
     pub const LARGE_COMMUNITIES: u8 = 32;
+    /// `BGPsec_PATH` (RFC 8205 §3).
+    pub const BGPSEC_PATH: u8 = 33;
     /// Only to Customer, OTC (RFC 9234 §5, §7).
     pub const ONLY_TO_CUSTOMER: u8 = 35;
     /// Next Hop-Dependent Characteristics (RFC 10093 §2.1).
@@ -165,6 +168,9 @@ pub enum PathAttribute {
     Aigp(Aigp),
     /// Large Communities, optional transitive (RFC 8092 §3).
     LargeCommunities(Vec<LargeCommunity>),
+    /// `BGPsec_PATH`, optional non-transitive (RFC 8205 §3). The `AS_PATH` that it
+    /// stands for is beside it, but not on the wire (§4.1).
+    BgpsecPath(Signed),
     /// Only to Customer, optional transitive: the AS that set it (RFC 9234
     /// §5). Four octets.
     OnlyToCustomer(Asn),
@@ -203,6 +209,7 @@ impl PathAttribute {
             PathAttribute::ExtendedCommunities(_) => code::EXTENDED_COMMUNITIES,
             PathAttribute::Aigp(_) => code::AIGP,
             PathAttribute::LargeCommunities(_) => code::LARGE_COMMUNITIES,
+            PathAttribute::BgpsecPath(_) => code::BGPSEC_PATH,
             PathAttribute::OnlyToCustomer(_) => code::ONLY_TO_CUSTOMER,
             PathAttribute::Unknown { code, .. } => *code,
         }
@@ -261,6 +268,7 @@ impl PathAttribute {
             PathAttribute::ExtendedCommunities(cs) => encode_extended_communities(cs, &mut value),
             PathAttribute::Aigp(a) => value.put_bytes(a.as_bytes()),
             PathAttribute::LargeCommunities(cs) => encode_large_communities(cs, &mut value),
+            PathAttribute::BgpsecPath(s) => s.path.encode(&mut value),
             PathAttribute::OnlyToCustomer(asn) => value.put_u32(asn.0),
             PathAttribute::Unknown { value: v, .. } => value.put_bytes(v),
         }
@@ -270,7 +278,7 @@ impl PathAttribute {
 
 /// The Optional and Transitive bits a known attribute type must carry
 /// (RFC 4271 §4.3, §5; RFC 1997; RFC 4760 §3, §4; RFC 4360 §2; RFC 6793 §3;
-/// RFC 8092 §3; RFC 4456 §8; RFC 9234 §5). `None` for codes this implementation does not
+/// RFC 8092 §3; RFC 4456 §8; RFC 9234 §5; RFC 8205 §3). `None` for codes this implementation does not
 /// know.
 #[must_use]
 pub const fn expected_flags(code: u8) -> Option<u8> {
@@ -284,6 +292,7 @@ pub const fn expected_flags(code: u8) -> Option<u8> {
         | code::ORIGINATOR_ID
         | code::CLUSTER_LIST
         | code::AIGP
+        | code::BGPSEC_PATH
         | code::MP_REACH_NLRI
         | code::MP_UNREACH_NLRI => flags::OPTIONAL,
         code::AGGREGATOR

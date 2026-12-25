@@ -21,6 +21,7 @@ use bgpfc_wire::types::{AddressFamily, Afi, Asn, RouterId};
 use bgpfc_wire::update::PeerKind;
 
 use crate::attr_set::AttrSet;
+use crate::bgpsec::PathSigning;
 use crate::edge::Edge;
 use crate::flows::FlowValidation;
 use crate::limits::{Counted, PrefixLimit};
@@ -152,6 +153,8 @@ pub struct SessionOptions {
     pub long_lived: LongLived,
     /// Whether the routes go to and come from the neighbor as those of a VPN.
     pub edge: Edge,
+    /// What it has to do with signed paths (RFC 8205).
+    pub signing: PathSigning,
 }
 
 /// Whether a neighbor is in our segment routing domain, "a set of ASes that

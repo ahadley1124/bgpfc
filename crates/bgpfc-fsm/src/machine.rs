@@ -8,6 +8,7 @@
 
 use std::time::{Duration, Instant};
 
+use bgpfc_wire::bgpsec::{SignedFamilies, Support};
 use bgpfc_wire::capability::{
     Capability, GracefulRestart as GracefulRestartCapability, GracefulRestartFamily,
     LongLivedFamily, NextHopEncoding, add_path_abilities, filter_abilities, graceful_restart,
@@ -24,7 +25,7 @@ use bgpfc_wire::update::{Confederation, PeerKind};
 use crate::timers::{Jitter, Timer};
 use crate::{
     Action, Config, Event, PeerRestart, Restart, RestartAdvert, Retain, RouteRefresh, SendHoldTime,
-    Session, State, TimerKind,
+    Session, SignedPaths, State, TimerKind,
 };
 
 /// NOTIFICATION error code "Send Hold Timer Expired" (RFC 9687 §9).
@@ -619,7 +620,7 @@ impl Fsm {
                 // Reaching Established does not end a run of damped
                 // failures by itself; see `forget_stable_session`.
                 self.established_at = Some(now);
-                actions.push(Action::SessionUp(session));
+                actions.push(Action::SessionUp(Box::new(session)));
             }
             other => {
                 self.fsm_error(
@@ -954,6 +955,26 @@ impl Fsm {
         }
     }
 
+    /// The families whose routes come, and go, with signed paths (RFC 8205 §2.2), or why there is
+    /// no session without them.
+    fn negotiate_signed(
+        &self,
+        open: &OpenMessage,
+        families: &[AddressFamily],
+        four_octet_as: bool,
+    ) -> Result<(SignedFamilies, SignedFamilies), DecodeError> {
+        let (ours, theirs) = (&self.config.capabilities, &open.capabilities);
+        if self.config.signed_paths == SignedPaths::Required
+            && !signed_as_ours(ours, theirs, families, four_octet_as)
+        {
+            return Err(unsupported(ours, |c| matches!(c, Capability::Bgpsec(_))));
+        }
+        let signed = |from: &[Capability], to: &[Capability]| {
+            signed_families(from, to, families, four_octet_as)
+        };
+        Ok((signed(theirs, ours), signed(ours, theirs)))
+    }
+
     /// The §6.2 checks the codec cannot do, and capability negotiation.
     fn accept_open(&self, open: &OpenMessage) -> Result<Session, DecodeError> {
         // RFC 4271 §6.2: an unacceptable AS is Bad Peer AS; here that is any
@@ -1052,19 +1073,12 @@ impl Fsm {
         let filters_send = one_way(ours, &open.capabilities);
         let restart = self.negotiate_restart(&open.capabilities, &receive_families);
         if families.is_empty() {
-            // RFC 5492 §5: Unsupported Capability, Data = the capabilities
-            // we require, encoded as in the OPEN.
-            let mut data = Vec::new();
-            for c in ours
-                .iter()
-                .filter(|c| matches!(c, Capability::Multiprotocol(_)))
-            {
-                // Our own capabilities encoded once already; an encode
-                // error here is impossible for known variants.
-                let _ = c.encode(&mut data);
-            }
-            return Err(DecodeError::open(OpenSubcode::UnsupportedCapability, data));
+            return Err(unsupported(ours, |c| {
+                matches!(c, Capability::Multiprotocol(_))
+            }));
         }
+        let (signed_receive, signed_send) =
+            self.negotiate_signed(open, &families, four_octet_as)?;
         Ok(Session {
             peer_as,
             peer_router_id: open.router_id,
@@ -1089,6 +1103,8 @@ impl Fsm {
             add_path_send,
             filters_receive,
             filters_send,
+            signed_receive,
+            signed_send,
             role,
             restart,
             peer_capabilities: open.capabilities.clone(),
@@ -1402,6 +1418,61 @@ impl Fsm {
             .map_or(self.config.connect_retry_time, |d| d.initial);
         self.damped_failures = 0;
     }
+}
+
+/// RFC 5492 §5: Unsupported Capability, with those of our capabilities that we require, encoded
+/// as in the OPEN.
+fn unsupported(ours: &[Capability], required: impl Fn(&Capability) -> bool) -> DecodeError {
+    let mut data = Vec::new();
+    for c in ours.iter().filter(|c| required(c)) {
+        // Our own capabilities encoded once already; an encode error here is impossible for
+        // known variants.
+        let _ = c.encode(&mut data);
+    }
+    DecodeError::open(OpenSubcode::UnsupportedCapability, data)
+}
+
+/// Whether `all` say that signed paths of `afi` are sent, or taken, in the version that there
+/// is. RFC 8205 §2.1.
+fn says(all: &[Capability], sends: bool, afi: Afi) -> bool {
+    (all.iter()).any(|c| {
+        matches!(c, Capability::Bgpsec(s)
+            if s.version == 0 && s.sends == sends && s.afi == afi)
+    })
+}
+
+/// The families of `families` that signed paths go of, `from` who sends them `to` who takes them.
+/// RFC 8205 §2.2: with four-octet AS numbers on both sides, or not at all.
+fn signed_families(
+    from: &[Capability],
+    to: &[Capability],
+    families: &[AddressFamily],
+    four_octet_as: bool,
+) -> SignedFamilies {
+    let of = |family: AddressFamily| {
+        let agreed = says(from, true, family.afi) && says(to, false, family.afi);
+        four_octet_as && families.contains(&family) && agreed
+    };
+    SignedFamilies {
+        ipv4: of(AddressFamily::IPV4_UNICAST),
+        ipv6: of(AddressFamily::IPV6_UNICAST),
+    }
+}
+
+/// Whether signed paths go each way that `ours` have it, of the families of the session.
+fn signed_as_ours(
+    ours: &[Capability],
+    theirs: &[Capability],
+    families: &[AddressFamily],
+    four_octet_as: bool,
+) -> bool {
+    let answered = |s: &Support| says(theirs, !s.sends, s.afi);
+    let used = |s: &Support| (families.iter()).any(|f| f.is_unicast() && f.afi == s.afi);
+    let mut all = ours.iter().filter_map(|c| match c {
+        Capability::Bgpsec(s) => Some(s),
+        _ => None,
+    });
+    four_octet_as && all.all(|s| !used(s) || answered(s))
 }
 
 /// Whether a received NOTIFICATION is a Cease after which the retry is

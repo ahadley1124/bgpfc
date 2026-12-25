@@ -23,6 +23,7 @@
 
 mod auth;
 mod bfd;
+mod bgpsec;
 mod bmp;
 mod convergence;
 mod dynamic;
@@ -73,6 +74,7 @@ pub(crate) fn lower(statements: &[Statement]) -> Result<Config, Vec<ConfigError>
     if let Some(cfg) = &mut cfg {
         l.within_vrf(statements, cfg);
         l.with_labels(cfg);
+        l.with_signed_paths(cfg);
     }
     if l.errors.is_empty() {
         // invariant: `file` only returns `None` after pushing an error.
@@ -162,11 +164,13 @@ struct RoutingBuilder {
     igp_cost: Once<IgpCost>,
     confederation: Once<Confederation>,
     mpls: Once<Mpls>,
+    bgpsec: Once<PathBuf>,
 }
 
 impl RoutingBuilder {
     /// The statements that are its.
-    const HAS: [&str; 7] = [
+    const HAS: [&str; 8] = [
+        "bgpsec",
         "cluster-id",
         "client-to-client-reflection",
         "maximum-paths",
@@ -185,6 +189,7 @@ impl RoutingBuilder {
             igp_cost: Once::new("igp-cost"),
             confederation: Once::new("confederation"),
             mpls: Once::new("mpls"),
+            bgpsec: Once::new("bgpsec"),
         }
     }
 
@@ -205,6 +210,7 @@ impl RoutingBuilder {
             "igp-cost" => self.igp_cost.read(l, s, Lowerer::igp_cost),
             "confederation" => self.confederation.read(l, s, Lowerer::confederation),
             "mpls" => self.mpls.read(l, s, Lowerer::mpls),
+            "bgpsec" => self.bgpsec.read(l, s, Lowerer::bgpsec),
             _ => {
                 let v = l.yes_no(s);
                 self.multipath_relax.set(l, s.pos, v);
@@ -529,6 +535,7 @@ impl Lowerer {
             client_to_client: routing.client_to_client.value.unwrap_or(true),
             multipath: routing.multipath(),
             mpls: routing.mpls.value,
+            signing_key: routing.bgpsec.value.take(),
             igp_cost: routing.igp_cost.value.unwrap_or_default(),
             originate: originate.value,
             redistribute: redistribute.value,
@@ -1815,6 +1822,7 @@ struct NeighborBuilder {
     orf_send: Once<String>,
     orf_receive: Once<u32>,
     aigp: Once<bool>,
+    bgpsec: bgpsec::Builder,
     local_address: Once<IpAddr>,
     /// `add-path receive FAMILY yes|no`, each family once, whichever way.
     add_path_receive: Vec<(AddressFamily, bool)>,
@@ -1881,6 +1889,7 @@ impl NeighborBuilder {
             orf_send: Once::new("orf-prefix send"),
             orf_receive: Once::new("orf-prefix receive"),
             aigp: Once::new("aigp"),
+            bgpsec: bgpsec::Builder::new(),
             local_address: Once::new("local-address"),
             add_path_receive: Vec::new(),
             add_path_send: Vec::new(),
@@ -1964,6 +1973,7 @@ impl NeighborBuilder {
             "route-reflector-client" => self.client.read(l, t, Lowerer::yes_no),
             "local-as" => self.local_as.read(l, t, Lowerer::local_as),
             "aigp" => self.aigp.read(l, t, Lowerer::yes_no),
+            "bgpsec" | "bgpsec-not-valid" => self.bgpsec.statement(l, t),
             "enforce-first-as" => self.first_as.read(l, t, Lowerer::yes_no),
             "flowspec-validation" => self.flow_validation.read(l, t, Lowerer::yes_no),
             "segment-routing" => self.segment_routing.read(l, t, Lowerer::yes_no),
@@ -2294,6 +2304,12 @@ impl NeighborBuilder {
                 format!("{label}: `restart-time` and `stale-time` need `graceful-restart yes`"),
             );
         }
+        if let Some(at) = self.bgpsec.idle() {
+            l.err(
+                at,
+                format!("{label}: `bgpsec-not-valid` needs `bgpsec yes`"),
+            );
+        }
         // RFC 9494 §3.1: "If the LLGR capability is advertised, the Graceful
         // Restart capability MUST also be advertised".
         if let Some(at) = self.long_lived_at
@@ -2435,6 +2451,7 @@ impl NeighborBuilder {
             segment_routing: self.segment_routing.value,
             route_server_client: self.route_server_client.value.unwrap_or(false).into(),
             aigp: self.aigp.value,
+            bgpsec: self.bgpsec.value(),
             damping: self.damping.value,
             orf_prefix: OrfPrefix {
                 send: self.orf_send.value,

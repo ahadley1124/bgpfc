@@ -641,6 +641,10 @@ pub(crate) enum RibMsg {
     Converge(Box<crate::convergence::Tracker>),
     /// Whom to tell when a flow specification came, went or changed.
     TellFlows(crate::flowspec::Bell),
+    /// Who checks the paths of routes again.
+    CheckWith(crate::bgpsec::Checker),
+    /// The paths of some were.
+    Checked(crate::bgpsec::Checked),
     /// The neighbors there are to wait for, after a reload.
     SetAwaited(Vec<IpAddr>),
     /// What a monitoring station asks for.

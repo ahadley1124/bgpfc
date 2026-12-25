@@ -1,0 +1,15 @@
+bgpsec-validation.conf:5:1: neighbor 192.0.2.2: `bgpsec` is not done in a `confederation` (RFC 8205 §4.3)
+  neighbor 192.0.2.2 { remote-as 64999; bgpsec yes; local-as 64998; import P; export P; }
+  ^
+bgpsec-validation.conf:5:1: neighbor 192.0.2.2: `bgpsec` cannot be with `local-as` (RFC 8206)
+  neighbor 192.0.2.2 { remote-as 64999; bgpsec yes; local-as 64998; import P; export P; }
+  ^
+bgpsec-validation.conf:6:1: neighbor 192.0.2.3: `bgpsec` is not done in a `confederation` (RFC 8205 §4.3)
+  neighbor 192.0.2.3 { remote-as 65000; bgpsec yes; bgpsec-not-valid drop; families ipv4-labeled; import P; export P; }
+  ^
+bgpsec-validation.conf:6:1: neighbor 192.0.2.3: `bgpsec` is for `ipv4-unicast` and `ipv6-unicast`
+  neighbor 192.0.2.3 { remote-as 65000; bgpsec yes; bgpsec-not-valid drop; families ipv4-labeled; import P; export P; }
+  ^
+bgpsec-validation.conf:6:1: neighbor 192.0.2.3: `bgpsec-not-valid` is for external neighbors: a path from our own AS is not checked
+  neighbor 192.0.2.3 { remote-as 65000; bgpsec yes; bgpsec-not-valid drop; families ipv4-labeled; import P; export P; }
+  ^

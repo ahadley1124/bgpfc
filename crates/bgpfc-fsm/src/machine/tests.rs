@@ -2490,3 +2490,67 @@ fn the_notification_of_a_graceful_reset_is_still_sent() {
     );
     assert_eq!(tags(&actions), ["notif 6/4", "down-retain", "drop"]);
 }
+
+/// RFC 8205 §2.2: each direction and address family by itself, where the one says that it sends
+/// and the other that it receives, and never without four-octet AS numbers.
+#[test]
+fn signed_paths_are_negotiated_for_a_family_and_a_direction() {
+    use bgpfc_wire::bgpsec::{SignedFamilies, Support};
+    let says = |version, sends, afi| {
+        Capability::Bgpsec(Support {
+            version,
+            sends,
+            rest: 0,
+            afi,
+        })
+    };
+    let (v4, v6) = (Afi::Ipv4, Afi::Ipv6);
+    let both = [
+        Capability::Multiprotocol(AddressFamily::IPV4_UNICAST),
+        Capability::Multiprotocol(AddressFamily::IPV6_UNICAST),
+    ];
+    let session = |ours: &[Capability], theirs: &[Capability], required| {
+        let mut cfg = config();
+        cfg.capabilities = [&both[..], ours].concat();
+        if required {
+            cfg.signed_paths = crate::SignedPaths::Required;
+        }
+        let (mut f, now) = fsm_at(State::OpenSent, cfg);
+        let open = OpenMessage::new(PEER_AS, hold(30), rid(2), [&both[..], theirs].concat());
+        let actions = tags(&f.handle(Event::BgpOpen(open), now));
+        let agreed = f.session().map(|s| (s.signed_receive, s.signed_send));
+        (agreed, actions)
+    };
+    let (none, ipv4) = (
+        SignedFamilies::NONE,
+        SignedFamilies {
+            ipv4: true,
+            ipv6: false,
+        },
+    );
+    let all = [
+        says(0, false, v4),
+        says(0, true, v4),
+        says(0, false, v6),
+        says(0, true, v6),
+    ];
+    let (agreed, _) = session(&all, &[says(0, true, v4)], false);
+    assert_eq!(agreed, Some((ipv4, none)));
+    let (agreed, _) = session(&all, &[says(0, false, v4)], false);
+    assert_eq!(agreed, Some((none, ipv4)));
+    let (agreed, _) = session(&all, &all, false);
+    let ipv6_too = SignedFamilies { ipv6: true, ..ipv4 };
+    assert_eq!(agreed, Some((ipv6_too, ipv6_too)));
+    // Two that both send only, and another version.
+    for theirs in [says(0, true, v4), says(1, false, v4)] {
+        let (agreed, _) = session(&all[1..2], &[theirs], false);
+        assert_eq!(agreed, Some((none, none)));
+    }
+    // §7.1: "the ability to prevent a BGP session from being established if configured to only
+    // use BGPsec".
+    assert_eq!(session(&all, &all, true).0, Some((ipv6_too, ipv6_too)));
+    let (agreed, actions) = session(&all, &all[..3], true);
+    assert_eq!(agreed, None);
+    // OPEN Message Error, Unsupported Capability (RFC 5492 §5).
+    assert_eq!(actions, ["notif 2/7", "drop"]);
+}

@@ -72,7 +72,7 @@ impl Coordinator<'_> {
         self.config.neighbors.push(neighbor);
         self.neighbors_changed();
         let peer = peer.drained(self.drains.state(from));
-        peer.watched_by(&self.bfd).logged_to(self.mrt.log()).start();
+        peer.equipped(&self.bfd, &self.mrt, &self.signing).start();
         coordinator::pass_on(stream, &handle);
     }
 

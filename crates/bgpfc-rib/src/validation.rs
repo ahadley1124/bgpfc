@@ -48,7 +48,7 @@ use crate::nexthop::{NextHops, Shift, Target};
 use crate::store::{Destination, Hint, PeerId, Route, Table, Verdicts};
 use crate::{
     Acting, Decide, Dirty, Held, Interner, Judged, Output, PeerInfo, PeerState, Policies, Rib,
-    Scratch, Sink, judge, unused, verdict_on_path,
+    Scratch, Sink, bgpsec, judge, unused, verdict_on_path,
 };
 
 /// A table walks its affected destinations in one pass, rather than one
@@ -365,6 +365,7 @@ impl Rib {
             source,
             affected,
             aspa,
+            keys: _,
         } = change;
         self.s.validated_by = Some(std::mem::replace(&mut self.s.cx.validation, source));
         let aspa = aspa && self.aspa().verifies();
@@ -659,8 +660,7 @@ impl Rib {
     }
 
     /// Visit the destinations `v4` and `v6` (sorted, each once) of every
-    /// table with a [`Pass`] that follows `shifts`, the next hops whose
-    /// resolution changed ([`Rejudge::NextHop`]). A table they hold at
+    /// table with a [`Pass`] that judges again what `rejudge` names. A table they hold at
     /// least one in [`DENSE`] destinations of is walked once alongside
     /// them, else each is looked up. The scratch gets the destinations to
     /// run Phase 3 for.
@@ -668,7 +668,7 @@ impl Rib {
         &mut self,
         v4: &[Ipv4Key],
         v6: &[Prefix],
-        shifts: &[(Target, Shift)],
+        rejudge: Rejudge<'_>,
         scratch: &mut Scratch,
     ) -> Tally {
         let mut tally = Tally::default();
@@ -685,7 +685,7 @@ impl Rib {
                 peers: &mut self.s.peers,
                 policies: &*cx.policies,
                 acting: cx.acting,
-                rejudge: Rejudge::NextHop(shifts),
+                rejudge,
                 interner: &mut cx.interner,
                 flows: &cx.flows,
                 names: &cx.names,
@@ -748,6 +748,8 @@ pub(crate) enum Rejudge<'a> {
     /// Every route, with the state it has: the unicast routes that flow
     /// specifications are checked against changed.
     Flows,
+    /// The routes whose signed path these say another verdict of.
+    Signed(&'a bgpsec::Verdicts),
     /// No route is judged again: the routes whose next hop these say now
     /// resolves, or no longer does, move between the candidates and the
     /// routes held for their next hop, and a destination whose best route
@@ -985,6 +987,23 @@ impl Pass<'_> {
         }
     }
 
+    /// The attributes `route` came with, and with the new verdict on its signed path where the
+    /// pass is about those; `None` if it has none for it.
+    fn received(&mut self, prefix: Prefix, route: &Route, path: u32) -> Option<Arc<AttrSet>> {
+        let received = Arc::clone(route.received());
+        let Rejudge::Signed(found) = self.rejudge else {
+            return Some(received);
+        };
+        let (checked, verdict) = found.get(&(route.peer, prefix, path))?;
+        (received.signed()).filter(|s| s.verdict != *verdict && s.path == *checked)?;
+        let mut attrs = received.unpack();
+        if let Some(signed) = &mut attrs.signed {
+            signed.verdict = *verdict;
+        }
+        self.scratch.released.push(received);
+        Some(self.interner.intern(attrs))
+    }
+
     /// Validate `route` to `prefix` again and, if its state changed or
     /// the pass judges it again whatever its state, judge it again;
     /// `dropped` gets its peer and its Path Identifier `path` if no state
@@ -1009,8 +1028,10 @@ impl Pass<'_> {
         {
             return Redone::default();
         }
+        let Some(received) = self.received(prefix, route, path) else {
+            return Redone::default();
+        };
         self.tally.routes += 1;
-        let received = Arc::clone(route.received());
         let Some(Verdict {
             origin,
             rov,

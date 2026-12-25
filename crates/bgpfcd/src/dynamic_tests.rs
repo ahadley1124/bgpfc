@@ -25,6 +25,7 @@ fn with_coordinator(
     let (fib_tx, fib_rx) = sync_channel(1);
     let table = coordinator::PeerTable::default();
     let mut c = Coordinator {
+        signing: Arc::default(),
         opts: &opts,
         joined: crate::Joined(None),
         place: crate::Place(None),

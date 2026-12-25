@@ -1105,7 +1105,7 @@ RPKI repository the test signs and serves itself (AGENTS.md §5).
 | 8210 §5.6, §12 code 7 | An announcement of a VRP already active raises Duplicate Announcement Received | SHOULD | done | rtr/session/staging.rs | rtr session tests `duplicate_announcement_is_code_7` |
 | 8210 §12 code 6 | A withdrawal of a VRP not held raises Withdrawal of Unknown Record (fatal) | MUST | done | rtr/session/staging.rs | rtr session tests `withdrawal_of_an_unknown_record_is_code_6` |
 | 8210 §5.8 | End of Data has the Session ID and protocol version of its Cache Response | MUST | done | rtr/session.rs `on_end_of_data`, `on_pdu` | rtr session tests `end_of_data_with_another_session_id_flushes_the_data`, `a_pdu_of_another_version_after_negotiation_is_code_8` |
-| 8210 §5.10 | Router Keys: duplicates raise code 7; the Subject Public Key is compared too | SHOULD / MUST | n/a (Router Key PDUs are decoded and dropped: BGPsec path validation, RFC 8205, is out of scope) | rtr/session.rs | rtr session tests `router_keys_are_accepted_and_ignored` |
+| 8210 §5.10 | Router Keys: duplicates raise code 7; the Subject Public Key is compared too | SHOULD / MUST | done (kept for signed paths, RFC 8205) | rtr/session/staging.rs `apply_key`, rpki/keys.rs | rtr session tests `router_keys_are_kept_like_other_records`, `a_router_key_twice_or_never_there_is_an_error` |
 | 8210 §5.11 | No Error Report is sent about an Error Report; an erroneous one drops the session | MUST NOT / SHOULD | done | rtr/session.rs `protocol_error`, rtr/error.rs `RtrError::may_report` | rtr session tests `decoding_errors_are_reported_and_drop_the_session`, error.rs `no_error_report_about_an_error_report`, rtr client tests `an_error_report_from_the_cache_drops_the_session_without_a_reply` |
 | 8210 §5.11 | The Erroneous PDU field holds the PDU in error as received, truncated only for an excessive or corrupt length | MAY | done | rtr/session.rs `protocol_error`, rtr/framer.rs `Received`, `next_received`, `erroneous_pdu` | rtr session tests `an_error_report_carries_the_pdu_as_received`, framer.rs `received_pdus_keep_their_octets`, `body_errors_keep_the_whole_pdu`, `oversize_pdus_fail_before_buffering` |
 | 8210 §5.11 | A generic error, unrelated to a PDU, has an empty Erroneous PDU field | MUST | done | rtr/session.rs `internal_error` | rtr session tests `a_reply_beyond_the_maximum_of_vrps_is_refused` |
@@ -1181,6 +1181,52 @@ records does not apply.
 | 6.2 | Not applied to internal sessions | info | done | rib/lib.rs `verdict_on_path` | rib aspa tests `the_role_of_the_session_says_which_way_the_path_must_run` |
 | 6.3 | The BGP Role selects the procedure | RECOMMENDED | done (without a `role` no path is verified) | rpki/aspa.rs `PathDirection::for_local_role` | rpki aspa.rs `the_local_role_gives_the_direction` |
 | 6.4 | For a complex relationship, the downstream procedure avoids false positives | MAY | n/a (the operator's choice of `role customer`; `docs/config.md` says so) | | |
+
+## RFC 8205 / 8608 — BGPsec
+
+Off by default (`docs/config.md`, "Signed paths"). The tests of both RFCs' examples, and of
+RFC 6979 §A.2.5, are those of the crates; no other implementation of the protocol was there to
+test against, but the keys come from OpenSSL and through StayRTR.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 8205 §2.1 | The capability: code 7, 3 octets, version 0, one direction and address family; unassigned bits 0 when sent, ignored when received | MUST | done | wire/bgpsec.rs `Support`, bgpfcd/wiring.rs `signed_paths` | roundtrip.rs `capability_round_trip`, fsm tests `signed_paths_are_negotiated_for_a_family_and_a_direction` |
+| 8205 §2.2 | Not announced without the multiprotocol capability for the same AFI, nor without the one for four-octet AS numbers | MUST NOT | done | bgpfcd/wiring.rs `signed_paths` | fsm tests, as above |
+| 8205 §2.2 | Signed UPDATE messages only of a family and in a direction that both sides said so of | MUST NOT | done | fsm/machine.rs `signed_families`, rib/bgpsec.rs `sends` | fsm tests, as above; rib bgpsec tests `a_signed_path_goes_on_with_us_in_front` |
+| 8205 §2.2 | Traditional UPDATE messages are sent, and taken, in such a session too | MAY | done | rib/bgpsec.rs `sent` | rib bgpsec tests `only_our_own_routes_get_a_path_that_they_had_not` |
+| 8205 §3 | The attribute: code 33, optional non-transitive; one or two `Signature_Block`s of different suites, with a signature for each AS | MUST | done | wire/bgpsec.rs `SecurePath` | bgpsec.rs `the_example_of_rfc_8608_is_read_and_written`, `what_is_malformed_says_why`, proptests in wire/tests/bgpsec.rs |
+| 8205 §3, §4.1 | No `AS_PATH` beside it | MUST NOT | done (inside bgpfc the `AS_PATH` that it stands for is there too) | wire/update.rs `encode`, `apply_signed` | wire/tests/bgpsec.rs `what_must_not_be_is_a_withdrawal` |
+| 8205 §3.1 | The unassigned flags are 0 when sent and ignored when received, but signed | MUST | done | wire/bgpsec.rs `passed_on`, `signed` | signed.rs `the_examples_of_rfc_8608_are_valid` |
+| 8205 §4.1 | One message for each AS that it goes to; one prefix in it, in an `MP_REACH_NLRI` | MUST | done | rib/export.rs `encode_with`, bgpfcd/bgpsec.rs `Signing::sign` | rib bgpsec tests `only_our_own_routes_get_a_path_that_they_had_not` |
+| 8205 §4.1 | The key is that of an RPKI certificate for our AS | MUST | n/a (the operator's: the log says which one is used) | bgpfcd/bgpsec.rs `said` | |
+| 8205 §4.1 | Originate signed routes only with a valid ROA | RECOMMENDED | n/a (the operator's: `match rpki valid` in the export policy) | | |
+| 8205 §4.1 | A route that came with an `AS_PATH` gets no signatures | MUST NOT | done | rib/bgpsec.rs `sent` | rib bgpsec tests `only_our_own_routes_get_a_path_that_they_had_not`, interop bgpsec `a_neighbor_without_it_gets_and_gives_unsigned_paths` |
+| 8205 §4.1 | One of our own AS with an empty path is signed for external neighbors | SHOULD | done | rib/bgpsec.rs `sent` | as above |
+| 8205 §4.1 | One that came signed goes on signed, whatever came of checking it | SHOULD | done (but for a path that policy changed, and for one too long for a message with its signatures, which goes unsigned) | rib/bgpsec.rs `sent`, rib/export.rs `encode_with` | rib bgpsec tests `a_signed_path_goes_on_with_us_in_front`, `prepending_is_counting_and_any_other_change_loses_the_signatures`, `a_path_that_does_not_fit_goes_unsigned` |
+| 8205 §4.1 | A path that would have an `AS_SET` has no signatures | MUST NOT | done (bgpfc makes none) | rib/bgpsec.rs `sent` | |
+| 8205 §4.2 | To an internal neighbor the attribute is not modified | SHALL NOT | done | rib/bgpsec.rs `sent` | rib bgpsec tests `a_signed_path_goes_on_with_us_in_front` |
+| 8205 §4.2 | Our segment in front; prepending is one segment that counts more, not several | MUST / SHOULD NOT | done | rib/bgpsec.rs `sent` | rib bgpsec tests `prepending_is_counting_and_any_other_change_loses_the_signatures` |
+| 8205 §4.2, §7.2 | A route server counts itself 0 times, and is let do so by its clients alone | MUST | done | rib/bgpsec.rs `sent`, wire/bgpsec.rs `check` | rib bgpsec tests `a_client_of_a_route_server_is_sent_it_not_counted`, bgpfcd bgpsec.rs `only_a_route_server_may_leave_itself_out_of_the_count` |
+| 8205 §4.2 | A block of a suite that we do not know is taken out; without one that we do, the route goes unsigned | MUST / MUST NOT | done | wire/bgpsec.rs `passed_on`, bgpfcd/bgpsec.rs `received` | bgpsec.rs `counts_are_repetitions_and_we_go_in_front`, bgpfcd bgpsec.rs `an_unknown_algorithm_leaves_an_unsigned_path` |
+| 8205 §4.2 | The octets of Figure 8, in that order, with 0 for the bits after the prefix | MUST | done (a Path Identifier, RFC 7911, is no part of them) | wire/bgpsec.rs `signed` | bgpsec.rs `the_example_of_rfc_8608_is_read_and_written`, signed.rs `the_examples_of_rfc_8608_are_valid` |
+| 8205 §4.3 | What members of a confederation do | MUST | deviates (`bgpsec` with `confederation` is a configuration error, so no path leaves one signed) | config/lower/bgpsec.rs | config golden `bgpsec-validation.conf` |
+| 8205 §4.4 | The `AS_PATH` that a signed path stands for, after the checks of §5.2; none from an internal neighbor is an empty one | MUST | done | wire/bgpsec.rs `as_path`, wire/update.rs `apply_signed` | wire/tests/bgpsec.rs `the_as_path_has_each_as_as_often_as_it_counts`, `an_internal_neighbor_may_leave_out_the_empty_path` |
+| 8205 §5 | Check the paths of external neighbors | SHOULD | done (those of internal ones are not: §5.1, "need only be performed at the eBGP edge") | bgpfcd/bgpsec.rs `Signing::received` | bgpfcd bgpsec.rs `a_route_is_signed_on_its_way_and_checked_on_arrival`, interop bgpsec `a_path_is_signed_on_the_way_and_judged_by_the_keys_there_are` |
+| 8205 §5 | Whether checking was put off is visible to the operator | SHOULD | done (`unverified`, while no cache has sent keys) | bgpfcd/control.rs | bgpfcd bgpsec.rs `routes_are_checked_again_when_the_keys_change` |
+| 8205 §5 | Check again what a change of the RPKI affects | MUST | done | bgpfcd/bgpsec.rs `Checker`, rib/bgpsec.rs `signed_with`, `verified` | bgpfcd bgpsec.rs `routes_are_checked_again_when_the_keys_change`, rib bgpsec tests `another_verdict_judges_a_route_again` |
+| 8205 §5 | The path of the attribute counts wherever that of the `AS_PATH` would | MUST | done | wire/update.rs `apply_signed` | wire/tests/bgpsec.rs `the_examples_are_read_and_written` |
+| 8205 §5.1 | Local policy says what comes of a verdict, for each session | SHOULD | done (`match bgpsec`, `bgpsec-not-valid`) | policy/lib.rs, rib/bgpsec.rs `rejects` | rib bgpsec tests `another_verdict_judges_a_route_again`, `a_route_that_policy_wants_valid_waits_for_that` |
+| 8205 §5.2 | The checks 1 to 8; what fails one is treated as withdrawn (RFC 7606) | MUST | done (6 is of confederations) | wire/bgpsec.rs `decode`, `check`, wire/update.rs `apply_signed`, rib/peer.rs `Ases::are_in` | bgpsec.rs `what_is_malformed_says_why`, wire/tests/bgpsec.rs `what_must_not_be_is_a_withdrawal`, seeds `withdraw-bgpsec-*` |
+| 8205 §5.2 | The validation algorithm: a key by AS and name, and every signature of a block | MUST | done | rpki/signed.rs `verify` | signed.rs `the_examples_of_rfc_8608_are_valid`, `what_is_signed_is_valid` |
+| 8205 §6.2 | A key's name is its first 20 octets, filled up with 0 | info | done (the names of an RTR cache have 20) | rpki/keys.rs | |
+| 8205 §7.1 | Log that a session has no BGPsec though it was to have it | RECOMMENDED | done | bgpfcd/peer.rs `session_up` | interop bgpsec `a_neighbor_without_it_gets_and_gives_unsigned_paths` |
+| 8205 §7.1 | No session if it is configured to use only BGPsec | MUST | done (`bgpsec required`) | fsm/machine.rs `signed_as_ours` | fsm tests, as above; interop, as above |
+| 8205 §7.7 | Graceful Restart as RFC 4724 has it; stale routes are checked again too | MUST | done | rib/bgpsec.rs `verified` | |
+| 8205 §7.8 | A new secret number for each signature | shall | done (made from the key and the message, RFC 6979) | crypto/p256.rs `SigningKey::sign` | p256.rs `signatures_are_those_of_rfc_6979` |
+| 8608 §2.1 | Suites 0 and 255 make the message malformed; one not known is not supported | MUST / SHOULD | done | wire/bgpsec.rs `decode`, `known` | bgpsec.rs `what_is_malformed_says_why` |
+| 8608 §2.2.1 | ECDSA with P-256 and SHA-256 | MUST | done | crypto/p256.rs | p256.rs `openssl_agrees_on_keys_and_signatures` |
+| 8608 §3.1 | Keys of the curve, the public one uncompressed in a `SubjectPublicKeyInfo` | MUST | done | crypto/p256.rs `PublicKey::from_spki` | p256.rs `what_is_no_key_or_signature_is_refused` |
+| 8608 §4 | Signatures in DER, as RFC 3279 §2.2.3 has it | MUST | done | crypto/p256.rs `signature_parts` | p256.rs `what_is_no_key_or_signature_is_refused` |
 
 ## RFC 8955 / 8956 / 9117 / 10085 — Flow specifications
 

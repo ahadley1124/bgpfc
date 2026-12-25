@@ -413,6 +413,7 @@ fn a_batch_is_described_as_it_is() {
     };
     let over_v6 = Arc::new(attrs.pack());
     let ctx = |add_path| DecodeContext {
+        signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,

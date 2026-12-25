@@ -18,7 +18,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use bgpfc_rpki::{AffectedPrefixes, Aspa, AspaSet, ValidationData, Vrp, VrpSet};
+use bgpfc_rpki::{
+    AffectedPrefixes, Aspa, AspaSet, RouterKey, RouterKeys, ValidationData, Vrp, VrpSet,
+};
 use bgpfc_wire::types::Asn;
 
 use crate::error::ErrorCode;
@@ -31,6 +33,11 @@ pub(super) struct Staging {
     pub(super) vrps: StagedVrps,
     /// Its ASPA PDUs.
     aspas: StagedAspas,
+    /// Its Router Key PDUs: for each key that is there where it was not in the committed data,
+    /// or the other way round, whether it is.
+    keys: HashMap<RouterKey, bool>,
+    /// How many keys there are in the set the reply leads to.
+    key_count: usize,
 }
 
 /// The ASPA records of a reply received so far.
@@ -121,6 +128,8 @@ impl Staging {
         Staging {
             vrps: StagedVrps::Full(VrpSet::new()),
             aspas: StagedAspas::new(version, None),
+            keys: HashMap::new(),
+            key_count: 0,
         }
     }
 
@@ -132,15 +141,49 @@ impl Staging {
                 len: base.map_or(0, |b| b.vrps.len()),
             },
             aspas: StagedAspas::new(version, base.and_then(|b| b.aspas.as_deref())),
+            keys: HashMap::new(),
+            key_count: base.map_or(0, |b| b.keys.len()),
         }
     }
 
     /// A reply to a Serial Query whose base is gone.
-    pub(super) const fn discard() -> Staging {
+    pub(super) fn discard() -> Staging {
         Staging {
             vrps: StagedVrps::Discard,
             aspas: StagedAspas::None,
+            keys: HashMap::new(),
+            key_count: 0,
         }
+    }
+
+    /// Apply one Router Key PDU to `base`, the committed data a Serial reply updates. RFC 8210
+    /// §5.10: "The cache server MUST ensure that it has told the router client to have one and
+    /// only one Router Key PDU for a unique {SKI, ASN, Subject Public Key} at any one point in
+    /// time." `max` bounds the keys of the resulting set.
+    pub(super) fn apply_key(
+        &mut self,
+        announce: bool,
+        key: &RouterKey,
+        base: Option<&ValidationData>,
+        max: usize,
+    ) -> Result<(), Rejected> {
+        let full = matches!(self.vrps, StagedVrps::Full(_));
+        let in_base = !full && base.is_some_and(|b| b.keys.contains(key));
+        let present = self.keys.get(key).copied().unwrap_or(in_base);
+        match (announce, present) {
+            (false, _) if full => return Err(WITHDRAWAL_IN_RESET),
+            (true, true) => return Err(DUPLICATE),
+            (false, false) => return Err(UNKNOWN),
+            (true, false) if self.key_count >= max => return Err(TOO_MANY),
+            (true, false) => self.key_count += 1,
+            (false, true) => self.key_count = self.key_count.saturating_sub(1),
+        }
+        if announce == in_base {
+            self.keys.remove(key);
+        } else {
+            self.keys.insert(key.clone(), announce);
+        }
+        Ok(())
     }
 
     /// Apply one ASPA PDU to `base`, the committed data a Serial reply
@@ -222,10 +265,13 @@ impl Staging {
             StagedAspas::None => None,
             StagedAspas::Changes { records, .. } => Some(finish_aspas(records, old, full)),
         };
+        let old_keys = base.map(|b| Arc::clone(&b.keys)).unwrap_or_default();
+        let keys = finish_keys(self.keys, &old_keys, full);
         Some(Finished {
             // The first set replaces whatever source the RIB had.
             aspa: base.is_none() || aspas.as_ref() != old,
-            data: ValidationData { vrps, aspas },
+            keys: keys != old_keys,
+            data: ValidationData { vrps, aspas, keys },
             affected,
         })
     }
@@ -239,6 +285,36 @@ pub(super) struct Finished {
     pub(super) affected: AffectedPrefixes,
     /// Whether the ASPA records changed.
     pub(super) aspa: bool,
+    /// Whether the keys of routers changed.
+    pub(super) keys: bool,
+}
+
+/// The keys that `changes` lead to from `old`, or by themselves if they are all there is.
+fn finish_keys(
+    changes: HashMap<RouterKey, bool>,
+    old: &Arc<RouterKeys>,
+    full: bool,
+) -> Arc<RouterKeys> {
+    if changes.is_empty() && !full {
+        return Arc::clone(old);
+    }
+    let mut set = if full {
+        RouterKeys::default()
+    } else {
+        RouterKeys::clone(old)
+    };
+    for (key, there) in changes {
+        if there {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    }
+    if set == **old {
+        Arc::clone(old)
+    } else {
+        Arc::new(set)
+    }
 }
 
 /// The set `records` lead to from `old`, which is `old` itself if they
@@ -377,6 +453,7 @@ mod tests {
     /// The VRPs of a reply to a Serial Query that updates `base`.
     fn delta(base: Option<&VrpSet>) -> StagedVrps {
         let base = base.map(|vrps| ValidationData {
+            keys: Arc::default(),
             vrps: Arc::new(vrps.clone()),
             aspas: None,
         });
@@ -530,6 +607,7 @@ mod tests {
 
     fn data(aspas: &[Aspa]) -> ValidationData {
         ValidationData {
+            keys: Arc::default(),
             vrps: Arc::default(),
             aspas: Some(Arc::new(aspas.iter().cloned().collect())),
         }

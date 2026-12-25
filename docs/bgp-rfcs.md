@@ -26,8 +26,8 @@ DS is Draft Standard. `scripts/new-rfcs.sh` looks for newer ones.
 
 ## Where bgpfc stands
 
-Of the 177 BGP RFCs below, 58 are `done`, 14 `partial`,
-2 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
+Of the 177 BGP RFCs below, 58 are `done`, 15 `partial`,
+0 `later`, 32 `no` and 72 `n/a`. The table of neighbouring
 protocols near the end is not counted.
 
 **Done:** 1997, 2385, 2439, 2545, 2918, 4360, 4456, 4486, 4684, 4760, 4798,
@@ -81,11 +81,10 @@ protocols near the end is not counted.
   everybody, are not there. RFC 3101: each route of a not-so-stubby area is
   translated by itself. RFC 1195: IP alone, with the metrics of RFC 5305. RFC 5120:
   topologies 0 and 2. RFC 5838: an IPv4 MTU that is not IPv6's is not told of.
+- RFC 8205: not in a confederation (§4.3), and no change of AS (RFC 8206).
 - RFC 7454: operator practice. [`hardening.md`](hardening.md) goes through it;
   what it asks of a tool other than the router, as generating prefix lists from
   a registry, bgpfc has none of.
-
-**Later** (AGENTS.md §9 steps 26 to 31): 8205, 8208.
 
 Also used by bgpfc: the Internet-Drafts draft-ietf-sidrops-8210bis-32 and
 draft-ietf-sidrops-aspa-verification-29 (RTR version 2 and ASPA, tracked in
@@ -290,10 +289,10 @@ These come from GROW, SIDR/SIDROPS, L3VPN/BESS, IDR-adjacent work and BCPs. This
 | [9319](https://datatracker.ietf.org/doc/html/rfc9319) | The Use of maxLength in the Resource Public Key Infrastructure (RPKI) | BCP 185 | `done` | A route longer than a maxLength is Invalid (§3). |
 | [9324](https://datatracker.ietf.org/doc/html/rfc9324) | Policy Based on the Resource Public Key Infrastructure (RPKI) without Route Refresh | PS | `done` | Routes held for their validation state stay in the Adj-RIB-In and are judged again without a route refresh (§4). |
 | [5123](https://datatracker.ietf.org/doc/html/rfc5123) | Considerations in Validating the Path in BGP | Informational | `n/a` |  |
-| [8205](https://datatracker.ietf.org/doc/html/rfc8205) | BGPsec Protocol Specification | PS; updated by 8206 | `later` | AGENTS.md §9 step 31. |
+| [8205](https://datatracker.ietf.org/doc/html/rfc8205) | BGPsec Protocol Specification | PS; updated by 8206 | `partial` | `bgpsec` per neighbor; not in a confederation (§4.3). |
 | [8206](https://datatracker.ietf.org/doc/html/rfc8206) | BGPsec Considerations for Autonomous System (AS) Migration | PS | `no` |  |
 | [8207](https://datatracker.ietf.org/doc/html/rfc8207) | BGPsec Operational Considerations | BCP 211 | `no` |  |
-| [8208](https://datatracker.ietf.org/doc/html/rfc8208) | BGPsec Algorithms, Key Formats, and Signature Formats | PS; obsoleted by 8608 | `later` | AGENTS.md §9 step 31. |
+| [8208](https://datatracker.ietf.org/doc/html/rfc8208) | BGPsec Algorithms, Key Formats, and Signature Formats | PS; obsoleted by 8608 | `no` | bgpfc has 8608. |
 | [8209](https://datatracker.ietf.org/doc/html/rfc8209) | A Profile for BGPsec Router Certificates, Certificate Revocation Lists, and Certification Requests | PS | `no` |  |
 | [7454](https://datatracker.ietf.org/doc/html/rfc7454) | BGP Operations and Security | BCP 194 | `partial` | Prefix and AS-path filtering are in the policy language, `maximum-prefix` sets per-neighbor limits (RFC 4271 §6.7), and `ttl-security` is GTSM (RFC 5082). `password-file` and `tcp-ao` sign the sessions (§5.1). [`hardening.md`](hardening.md) goes through all of it, and `contrib/examples/` has filters for it. |
 | [7908](https://datatracker.ietf.org/doc/html/rfc7908) | Problem Definition and Classification of BGP Route Leaks | Informational | `n/a` | The leaks that roles (RFC 9234) and ASPA stop or find. |
@@ -339,7 +338,7 @@ What BGP works with, listed so that what is not planned is written down too.
 | [8210](https://datatracker.ietf.org/doc/html/rfc8210) | The Resource Public Key Infrastructure (RPKI) to Router Protocol, Version 1 | PS | `done` | The transport is plain TCP (§9). |
 | [6483](https://datatracker.ietf.org/doc/html/rfc6483) | Validation of Route Origination Using the Resource Certificate Public Key Infrastructure (PKI) and Route Origin Authorizations (ROAs) | Informational | `done` | Its outcomes, as RFC 6811 has them. |
 | [8416](https://datatracker.ietf.org/doc/html/rfc8416) | Simplified Local Internet Number Resource Management with the RPKI (SLURM) | PS | `no` | Routinator can read such files itself. |
-| [8608](https://datatracker.ietf.org/doc/html/rfc8608) | BGPsec Algorithms, Key Formats, and Signature Formats | PS | `later` | AGENTS.md §9 step 31. |
+| [8608](https://datatracker.ietf.org/doc/html/rfc8608) | BGPsec Algorithms, Key Formats, and Signature Formats | PS | `done` | Signatures as RFC 6979 makes them. |
 | [2328](https://datatracker.ietf.org/doc/html/rfc2328) | OSPF Version 2 | Internet Standard; updated by 5709, 6549, 6845, 6860, 7474, 8042, 9355, 9454 | `partial` | The IGP daemon, [`igp.md`](igp.md): no virtual links, no NBMA networks. |
 | [3101](https://datatracker.ietf.org/doc/html/rfc3101) | The OSPF Not-So-Stubby Area (NSSA) Option | PS | `partial` | `nssa`; no ranges of translated routes. |
 | [5709](https://datatracker.ietf.org/doc/html/rfc5709) | OSPFv2 HMAC-SHA Cryptographic Authentication | PS; updated by 7474 | `done` | `key`. |

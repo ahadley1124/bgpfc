@@ -28,6 +28,7 @@
 
 use std::fmt;
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 
 use crate::aigp::Aigp;
 use crate::as_path::AsPath;
@@ -35,6 +36,7 @@ use crate::attribute::{
     Aggregator, Origin, PathAttribute, RawAttribute, code, encode_attribute, expected_flags, flags,
     parse_raw,
 };
+use crate::bgpsec::{SecurePath, SignedFamilies};
 use crate::community::{decode_communities, decode_extended_communities, decode_large_communities};
 use crate::error::{DecodeError, EncodeError, UpdateSubcode};
 use crate::mp::{MpReach, MpUnreach, NextHop, family_of, is_host_ipv4};
@@ -159,6 +161,9 @@ pub struct DecodeContext {
     /// `MP_REACH_NLRI` / `MP_UNREACH_NLRI` use the extended NLRI encoding
     /// (§3); the NLRI of any other family does not.
     pub add_path: AddPathFamilies,
+    /// The families whose routes may have a signed path (RFC 8205 §2.2). An UPDATE
+    /// message with one where there is none has an attribute that is not recognized.
+    pub signed_paths: SignedFamilies,
 }
 
 /// What the encoder needs to know about the session.
@@ -418,7 +423,11 @@ impl UpdateMessage {
             encode_attribute(flags::OPTIONAL, code::MP_UNREACH_NLRI, &value, &mut buf)?;
             encoded.push((0, buf));
         }
-        for attr in &self.attributes {
+        // RFC 8205 §4.1: "any UPDATE message containing the BGPsec_PATH attribute MUST NOT
+        // contain the AS_PATH attribute".
+        let signed = self.attribute(code::BGPSEC_PATH).is_some();
+        let sent = |a: &&PathAttribute| !(signed && matches!(a, PathAttribute::AsPath(_)));
+        for attr in self.attributes.iter().filter(sent) {
             let mut buf = Vec::new();
             attr.encode(ctx.four_octet_as, &mut buf)?;
             encoded.push((attr.code(), buf));
@@ -452,6 +461,16 @@ impl UpdateMessage {
         Ok(out)
     }
 
+    /// Whether the body has an attribute of type `code`, without decoding it.
+    #[must_use]
+    pub fn has_attribute(body: &[u8], code: u8) -> bool {
+        let Ok((_, attributes, _)) = split_fields(body) else {
+            return false;
+        };
+        let mut r = Reader::new(attributes);
+        std::iter::from_fn(|| parse_raw(&mut r).ok()).any(|raw| raw.code == code)
+    }
+
     /// Decode a body (the octets after the header, at least four).
     ///
     /// # Errors
@@ -478,6 +497,7 @@ impl UpdateMessage {
         };
         decode_attributes(attr_bytes, *ctx, !nlri.is_empty(), &mut st)?;
         apply_as4(&mut st, *ctx);
+        apply_signed(&mut st, *ctx, !nlri.is_empty());
         // RFC 4271 §5: any order is accepted; ascending type order is the
         // canonical form, so equal messages compare equal.
         st.attributes.sort_by_key(PathAttribute::code);
@@ -758,7 +778,7 @@ fn decode_one(raw: &RawAttribute<'_>, ctx: DecodeContext) -> Result<Outcome, Upd
     if let Some(outcome) = lenient(raw, ctx.peer) {
         return Ok(outcome);
     }
-    let Some(expected) = expected_flags(raw.code) else {
+    let Some(expected) = expected_flags(raw.code).filter(|_| known_to(raw.code, ctx)) else {
         return unknown_attribute(raw);
     };
     if raw.category_bits() != expected {
@@ -846,6 +866,7 @@ fn decode_one(raw: &RawAttribute<'_>, ctx: DecodeContext) -> Result<Outcome, Upd
             Some(list) => Outcome::Keep(PathAttribute::ClusterList(list)),
             None => length_error(),
         },
+        code::BGPSEC_PATH => signed_path(raw),
         code::MP_REACH_NLRI => match MpReach::decode_with(v, ctx.extended_next_hop, ctx.add_path) {
             Ok((m, ids)) => Outcome::KeepMp(PathAttribute::MpReach(m), ids),
             Err(e) => mp_failure(raw, e.family())?,
@@ -885,10 +906,7 @@ fn decode_one(raw: &RawAttribute<'_>, ctx: DecodeContext) -> Result<Outcome, Upd
             Outcome::Discard(DiscardReason::FromNewSpeaker)
         }
         code::AS4_PATH => decode_as4_path(raw, ctx.allow_as_set),
-        code::AS4_AGGREGATOR => match decode_aggregator(v, true) {
-            Some(a) if a.asn != Asn(0) => Outcome::As4Aggregator(a),
-            _ => discard_malformed(raw),
-        },
+        code::AS4_AGGREGATOR => decode_as4_aggregator(raw),
         // `expected_flags` knows no other codes.
         _ => Outcome::Ignore,
     })
@@ -985,6 +1003,13 @@ fn decode_as_path(raw: &RawAttribute<'_>, ctx: DecodeContext) -> Outcome {
         // RFC 9774 §3: AS_SET is treat-as-withdraw unless configured.
         Ok(p) if p.contains_set() && !ctx.allow_as_set => malformed(),
         Ok(p) => Outcome::Keep(PathAttribute::AsPath(p)),
+    }
+}
+
+fn decode_as4_aggregator(raw: &RawAttribute<'_>) -> Outcome {
+    match decode_aggregator(raw.value, true) {
+        Some(a) if a.asn != Asn(0) => Outcome::As4Aggregator(a),
+        _ => discard_malformed(raw),
     }
 }
 
@@ -1163,6 +1188,54 @@ fn apply_as4(st: &mut State, ctx: DecodeContext) {
             }
         }
     }
+}
+
+/// Whether the attribute is one that this session knows: a signed path is where it was
+/// negotiated.
+fn known_to(code: u8, ctx: DecodeContext) -> bool {
+    code != self::code::BGPSEC_PATH || ctx.signed_paths.any()
+}
+
+/// RFC 8205 §5.2: "`BGPsec` speakers MUST handle any syntactical or protocol errors in the
+/// `BGPsec_PATH` attribute by using the "treat-as-withdraw" approach".
+fn signed_path(raw: &RawAttribute<'_>) -> Outcome {
+    match SecurePath::decode(raw.value) {
+        Ok(path) => Outcome::Keep(PathAttribute::BgpsecPath(path.into())),
+        Err(_) => Outcome::Withdraw(signed_wrong(raw.raw)),
+    }
+}
+
+/// The error for what is wrong with a signed path. There is no code of its own; it stands for
+/// the `AS_PATH`.
+fn signed_wrong(raw: &[u8]) -> DecodeError {
+    DecodeError::update(UpdateSubcode::MalformedAsPath, raw.to_vec())
+}
+
+/// RFC 8205 §4.1: a message with a signed path has no `AS_PATH`, and one prefix, in an
+/// `MP_REACH_NLRI`. §4.4: the `AS_PATH` that the path stands for goes beside it.
+fn apply_signed(st: &mut State, ctx: DecodeContext, nlri: bool) {
+    let has = |a: &PathAttribute| matches!(a, PathAttribute::AsPath(_));
+    let signed = st.attributes.iter().find_map(|a| match a {
+        PathAttribute::BgpsecPath(s) => Some(Arc::clone(&s.path)),
+        _ => None,
+    });
+    let Some(path) = signed else {
+        // §4.4: "when received from a BGPsec-capable iBGP peer, no BGPsec_PATH attribute in a
+        // BGPsec UPDATE message is equivalent to an empty AS_PATH".
+        let internal = ctx.signed_paths.any() && ctx.peer == PeerKind::Internal;
+        if internal && st.mp_reach.is_some() && !st.attributes.iter().any(has) {
+            st.attributes.push(PathAttribute::AsPath(AsPath::empty()));
+        }
+        return;
+    };
+    let one = (st.mp_reach.as_ref())
+        .is_some_and(|m| ctx.signed_paths.contains(m.family) && m.nlri.len() == 1);
+    let as_path = path.as_path();
+    if !one || nlri || st.attributes.iter().any(has) || as_path.contains_as0() {
+        st.withdraw(signed_wrong(&[]));
+        st.attributes.retain(|a| !has(a));
+    }
+    st.attributes.push(PathAttribute::AsPath(as_path));
 }
 
 /// RFC 4271 §5 / §6.3 and RFC 7606 §3 d): a missing well-known mandatory
@@ -1358,6 +1431,7 @@ mod tests {
     }
 
     const EBGP2: DecodeContext = DecodeContext {
+        signed_paths: SignedFamilies::NONE,
         confederation: Confederation::Outside,
         next_hops: crate::update::NextHops::Global,
         four_octet_as: false,

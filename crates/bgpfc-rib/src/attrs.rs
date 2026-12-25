@@ -19,6 +19,7 @@ use std::sync::Arc;
 use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Aggregator, Origin, PathAttribute, code, flags};
+use bgpfc_wire::bgpsec::Signed;
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::link_state;
 use bgpfc_wire::mp::{MpReach, NextHop};
@@ -134,6 +135,9 @@ pub struct PathAttrs {
     /// [`Nlri::rest`](bgpfc_wire::nlri::Nlri::rest) has it: its label, and of a
     /// route of EVPN more.
     pub nlri_rest: Box<[u8]>,
+    /// The path with its signatures (RFC 8205), and what came of checking them.
+    /// [`PathAttrs::as_path`] is what counts of the path.
+    pub signed: Option<Box<Signed>>,
 }
 
 /// Sort `list` and drop repeats; the common case, already so, allocates
@@ -255,6 +259,7 @@ impl PathAttrs {
             aigp: None,
             nlri_rest: Box::default(),
             reflection: None,
+            signed: None,
         };
         let mut unknown = Vec::new();
         let (mut originator, mut clusters) = (None, None);
@@ -273,6 +278,13 @@ impl PathAttrs {
                 PathAttribute::LargeCommunities(c) => attrs.large_communities = c.as_slice().into(),
                 PathAttribute::OnlyToCustomer(a) => attrs.otc = Some(*a),
                 PathAttribute::Aigp(a) => attrs.aigp = Some(Box::new(a.clone())),
+                // Which keys it was checked with is for the caller to know.
+                PathAttribute::BgpsecPath(s) => {
+                    attrs.signed = Some(Box::new(Signed {
+                        keys: 0,
+                        ..s.clone()
+                    }));
+                }
                 PathAttribute::OriginatorId(id) => originator = Some(*id),
                 PathAttribute::ClusterList(list) => clusters = Some(list),
                 // RFC 9552 §5.3: for the routes of its family alone.
@@ -429,21 +441,29 @@ impl PathAttrs {
 
     /// Build the UPDATE announcing `nlri` of `family` with these
     /// attributes. IPv4 unicast uses the RFC 4271 fields; every other
-    /// family goes in `MP_REACH_NLRI` (RFC 4760 §3).
+    /// family goes in `MP_REACH_NLRI` (RFC 4760 §3), and so does a route with a
+    /// signed path (RFC 8205 §4.1).
     #[must_use]
     pub fn to_update(&self, family: AddressFamily, nlri: Vec<Prefix>) -> UpdateMessage {
-        self.update_with(self.to_attributes(), family, nlri)
+        let mut attributes = self.to_attributes();
+        attributes.extend(
+            self.signed
+                .iter()
+                .map(|s| PathAttribute::BgpsecPath((**s).clone())),
+        );
+        self.update_with(attributes, self.signed.is_some(), family, nlri)
     }
 
     /// As [`PathAttrs::to_update`], with the flags the attributes came with:
-    /// not to send the routes on, but to say what they are.
+    /// not to send the routes on, but to say what they are, with an `AS_PATH`.
     pub(crate) fn describe(&self, family: AddressFamily, nlri: Vec<Prefix>) -> UpdateMessage {
-        self.update_with(self.attributes(), family, nlri)
+        self.update_with(self.attributes(), false, family, nlri)
     }
 
     fn update_with(
         &self,
         attributes: Vec<PathAttribute>,
+        signed: bool,
         family: AddressFamily,
         nlri: Vec<Prefix>,
     ) -> UpdateMessage {
@@ -452,7 +472,7 @@ impl PathAttrs {
             ..UpdateMessage::default()
         };
         match (family, &self.next_hop) {
-            (AddressFamily::IPV4_UNICAST, NextHop::Ipv4(n)) => {
+            (AddressFamily::IPV4_UNICAST, NextHop::Ipv4(n)) if !signed => {
                 m.attributes.push(PathAttribute::NextHop(*n));
                 m.nlri = nlri;
             }

@@ -68,6 +68,7 @@ mod addpath;
 pub mod aggregate;
 pub mod attr_set;
 pub mod attrs;
+pub mod bgpsec;
 mod damping;
 pub mod decision;
 pub mod edge;
@@ -230,12 +231,15 @@ pub enum Held {
     /// It is a flow specification that does not pass RFC 8955 §6: the traffic
     /// is not its sender's to filter.
     Flow,
+    /// The signatures of its path are not valid (RFC 8205 §5.1), and the operator
+    /// has such routes of the neighbor left out.
+    Bgpsec,
 }
 
 impl Held {
     /// The name used in logs and control output: `policy`,
-    /// `enforcement`, `startup`, `aspa`, `next-hop`, `off-link`, `damped`
-    /// or `flow-validation`.
+    /// `enforcement`, `startup`, `aspa`, `next-hop`, `off-link`, `damped`,
+    /// `flow-validation` or `bgpsec`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -247,6 +251,7 @@ impl Held {
             Held::OffLink => "off-link",
             Held::Damped => "damped",
             Held::Flow => "flow-validation",
+            Held::Bgpsec => "bgpsec",
         }
     }
 }
@@ -2469,7 +2474,7 @@ impl Rib {
         }
         let (v4, v6) = self.s.nexthops.destinations(shifts);
         let mut scratch = std::mem::take(&mut self.scratch);
-        let tally = self.walk_points(&v4, &v6, shifts, &mut scratch);
+        let tally = self.walk_points(&v4, &v6, validation::Rejudge::NextHop(shifts), &mut scratch);
         let count = |s: Shift| shifts.iter().filter(|(_, x)| *x == s).count();
         out.put(Output::NextHops(NextHopsChanged {
             resolved: count(Shift::Resolved),
@@ -4577,6 +4582,7 @@ fn judge(
             // and the next hop's mark is export policy's too.
             a.marks.next_hop = false;
             a.reflection = attrs.reflection().map(|r| Box::new(r.clone()));
+            a.signed = attrs.signed().map(|s| Box::new(s.clone()));
             interner.intern(a)
         }
         Verdict::Reject => {
@@ -4586,6 +4592,12 @@ fn judge(
                         policies.import(info, family, prefix, seen, s).verdict,
                         Verdict::Reject
                     )
+                });
+            // Nor may one be lost for what is known of its signatures (RFC 8205 §5).
+            let admitted = admitted
+                || bgpsec::with_other_verdicts(seen).any(|a| {
+                    let import = policies.import(info, family, prefix, &a, rov);
+                    !matches!(import.verdict, Verdict::Reject)
                 });
             return if admitted {
                 Judged::Held {
@@ -4631,6 +4643,9 @@ fn unused(
 ) -> Option<Held> {
     if !flows.admits(prefix, info, attrs) {
         return Some(Held::Flow);
+    }
+    if info.options.signing.rejects(attrs) {
+        return Some(Held::Bgpsec);
     }
     damped.then_some(Held::Damped)
 }

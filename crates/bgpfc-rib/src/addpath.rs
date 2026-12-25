@@ -544,6 +544,7 @@ mod tests {
 
     fn attrs(asn: u32) -> Arc<AttrSet> {
         Arc::new(AttrSet::from(PathAttrs {
+            signed: None,
             nlri_rest: Box::default(),
             aigp: None,
             marks: crate::Marks::default(),

@@ -162,6 +162,7 @@ fn global(prefix: Prefix) -> bool {
 /// neighbor is sent the one §5.1.2 asks for).
 pub(crate) fn attributes(prefix: Prefix, origin: Origin, forward: Forward) -> PathAttrs {
     PathAttrs {
+        signed: None,
         aigp: None,
         nlri_rest: Box::default(),
         origin,

@@ -34,6 +34,7 @@ mod timers;
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use bgpfc_wire::bgpsec::SignedFamilies;
 use bgpfc_wire::capability::Capability;
 use bgpfc_wire::error::DecodeError;
 use bgpfc_wire::notification::NotificationMessage;
@@ -207,6 +208,17 @@ impl Event {
     }
 }
 
+/// Whether signed paths (RFC 8205) are needed, where we advertise them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SignedPaths {
+    /// A peer without them is one all the same.
+    #[default]
+    Wanted,
+    /// There is no session with it: "an implementation MUST have the ability to prevent a BGP
+    /// session from being established if configured to only use `BGPsec`" (§7.1).
+    Required,
+}
+
 /// What the caller must do after an event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -225,7 +237,7 @@ pub enum Action {
     SendNotification(NotificationMessage),
     /// The session reached Established with these negotiated parameters;
     /// tell the RIB (`PeerUp`).
-    SessionUp(Session),
+    SessionUp(Box<Session>),
     /// The session left Established; tell the RIB (`PeerDown`). Unless
     /// `retain` says otherwise, delete every route learned from it (RFC
     /// 4271 §8.2.2 "deletes all routes associated with this connection").
@@ -404,6 +416,11 @@ pub struct Session {
     pub filters_receive: Vec<AddressFamily>,
     /// Those for which we may send ours.
     pub filters_send: Vec<AddressFamily>,
+    /// The families whose routes the peer may send us with signed paths: we said that
+    /// we take them, and the peer that it sends them (RFC 8205 §2.2).
+    pub signed_receive: SignedFamilies,
+    /// Those whose routes we may send it with them.
+    pub signed_send: SignedFamilies,
     /// Our BGP Role on the session, when one is configured and the session
     /// is external (RFC 9234 §4.2: "the locally configured BGP Role is
     /// used for the procedures described in Section 5", whether or not
@@ -532,6 +549,9 @@ pub struct Config {
     /// for. Roles are for eBGP sessions (§4); on an internal one it is
     /// neither sent nor checked.
     pub role: Option<LocalRole>,
+    /// Whether there is a session with a peer that does not take and send signed paths as the
+    /// capabilities have us do.
+    pub signed_paths: SignedPaths,
     /// Graceful Restart (RFC 4724 §3, RFC 8538 §2): advertise the
     /// capability, with the Graceful Notification bit, and act as a
     /// Receiving Speaker on a session whose peer advertised it too.
@@ -596,6 +616,7 @@ impl Config {
             send_hold_time: SendHoldTime::Default,
             capabilities: Vec::new(),
             role: None,
+            signed_paths: SignedPaths::Wanted,
             graceful_restart: None,
             long_lived: Vec::new(),
             jitter_seed: 0,

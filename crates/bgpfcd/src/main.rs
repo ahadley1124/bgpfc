@@ -18,6 +18,7 @@
 mod args;
 mod auth;
 mod bfd;
+mod bgpsec;
 mod bmp;
 mod control;
 mod convergence;
@@ -271,6 +272,7 @@ fn run(
     // sessions").
     let auths = or_exit(auth::load(&config));
     let watched = or_exit(bfd::load(&config));
+    let signing = or_exit(bgpsec::Signing::load(&config));
 
     // The netlink socket and the listeners are opened while still
     // privileged (README, "Option B"); the FIB thread flushes stale
@@ -342,7 +344,7 @@ fn run(
         Arc::clone(&restart),
         bmp::Feed::new(wiring::ases(&config), config.router_id),
     );
-    before_peers(&config, &rib_tx, &coord_tx, &flows);
+    before_peers(&config, &rib_tx, &coord_tx, &flows, &signing);
     bmp.configure(&config.bmp_stations);
     kernel.spawn(&rib_tx);
     // After the privilege drop, so that Routinator, with `mode sidecar`,
@@ -361,7 +363,7 @@ fn run(
     );
     let bfd = or_exit(bfd.map_err(|e| format!("bfd: {e}")));
     for peer in peers {
-        peer.watched_by(&bfd).logged_to(mrt.log()).start();
+        peer.equipped(&bfd, &mrt, &signing).start();
     }
     forward_signals(signals, coord_tx.clone());
     systemd.started(&config.convergence);
@@ -375,6 +377,7 @@ fn run(
         table,
         auths,
         watched,
+        signing,
         bfd,
         door,
         full_said: None,
@@ -403,7 +406,7 @@ fn drop_root(opts: &args::Args, fib: &SyncSender<FibMsg>, flows: &flowspec::Flow
 }
 
 /// What the RIB thread is told before any peer starts: our own routes, so
-/// that what each is sent first has them, whom to tell of flow specifications,
+/// that what each is sent first has them, whom to tell of flow specifications, who checks paths,
 /// and to say when the neighbors
 /// there are now have sent theirs.
 fn before_peers(
@@ -411,8 +414,12 @@ fn before_peers(
     rib: &SyncSender<RibMsg>,
     coordinator: &SyncSender<CoordMsg>,
     flows: &flowspec::Flows,
+    signing: &Arc<bgpsec::Signing>,
 ) {
     let _ = rib.send(RibMsg::TellFlows(flows.bell()));
+    let us = config.outside_as();
+    let checker = bgpsec::Checker::start(Arc::clone(signing), us, rib.clone());
+    let _ = rib.send(RibMsg::CheckWith(checker));
     let own = wiring::origination(config);
     if own != bgpfc_rib::Origination::default() {
         let _ = rib.send(RibMsg::SetOrigination(own));
@@ -718,6 +725,8 @@ struct Coordinator<'a> {
     door: coordinator::Door,
     /// When the log last said that a `dynamic-neighbors` is at its limit.
     full_said: Option<Instant>,
+    /// The keys of signed paths.
+    signing: Arc<bgpsec::Signing>,
     /// The `mrt` block at work.
     mrt: mrt::Mrt,
     bmp: bmp::Bmp,
@@ -1000,6 +1009,7 @@ impl Coordinator<'_> {
         log_warnings(&new);
         let auths = auth::load(&new)?;
         let watched = bfd::load(&new)?;
+        let key = bgpsec::read_key(&new)?;
         let mut diff = ConfigDiff::between(&self.config, &new);
         let rekeyed = self.compare_keys(&new, &auths, &mut diff);
         // What the `rpki` block runs now: `mode disabled` if an earlier
@@ -1027,7 +1037,9 @@ impl Coordinator<'_> {
                 GlobalChange::Rpki
                 | GlobalChange::RpkiKeepalive
                 | GlobalChange::Netns
-                | GlobalChange::Vrf => {}
+                | GlobalChange::Vrf
+                // Which key it is counts, and not where it is.
+                | GlobalChange::SigningKey => {}
                 GlobalChange::Convergence => notes.push("convergence changed".to_owned()),
                 GlobalChange::Flowspec => notes.push("flowspec changed".to_owned()),
                 GlobalChange::Mrt | GlobalChange::Bmp => notes.push(self.observers(*g, &new)),
@@ -1080,13 +1092,8 @@ impl Coordinator<'_> {
             notes.push(format!("tcp-ao keys changed for {}", rekeyed.len()));
         }
         self.change_keys(auths, &rekeyed);
-        if let Ok(table) = self.table.read() {
-            for addr in &diff.filters_changed {
-                if let (Some(handle), Some(n)) = (table.get(addr), new.neighbor(*addr)) {
-                    handle.set_filters(new.filters(n));
-                }
-            }
-        }
+        self.sign_with(key, &new, &diff);
+        self.send_filters(&new, &diff.filters_changed);
         if !diff.filters_changed.is_empty() {
             notes.push(format!("filters sent to {}", diff.filters_changed.len()));
         }
@@ -1106,7 +1113,7 @@ impl Coordinator<'_> {
                 let auth = self.auths.get(&n.scope());
                 let peer = prepare_peer(&new, n, auth, &self.rib_tx, &self.table, &self.restart);
                 let peer = peer.drained(self.drains.state(*addr));
-                started.push(peer.watched_by(&self.bfd).logged_to(self.mrt.log()));
+                started.push(peer.equipped(&self.bfd, &self.mrt, &self.signing));
             }
         }
         for p in started {
@@ -1116,6 +1123,17 @@ impl Coordinator<'_> {
         let _ = self.rib_tx.send(RibMsg::SetAwaited(awaited));
         self.config = new;
         Ok(summary(&diff, &notes))
+    }
+
+    /// Give the neighbors in `changed` the filters that `new` has for them.
+    fn send_filters(&self, new: &bgpfc_config::Config, changed: &[IpAddr]) {
+        if let Ok(table) = self.table.read() {
+            for addr in changed {
+                if let (Some(handle), Some(n)) = (table.get(addr), new.neighbor(*addr)) {
+                    handle.set_filters(new.filters(n));
+                }
+            }
+        }
     }
 
     /// Which range each neighbor of `new` is in, for `show neighbor`: a
@@ -1152,6 +1170,24 @@ impl Coordinator<'_> {
             }
         }
         rekeyed
+    }
+
+    /// Sign paths with `key` from now on: those that neighbors have already as well, but for the
+    /// ones whose session ends anyway.
+    fn sign_with(
+        &self,
+        key: Option<Arc<bgpfc_crypto::p256::SigningKey>>,
+        new: &bgpfc_config::Config,
+        diff: &ConfigDiff,
+    ) {
+        if !self.signing.sign_with(key) {
+            return;
+        }
+        for n in (new.neighbors.iter()).filter(|n| n.bgpsec.is_some()) {
+            if !diff.reset.contains(&n.addr) && !diff.added.contains(&n.addr) {
+                let _ = self.rib_tx.send(RibMsg::Resend { peer: n.addr });
+            }
+        }
     }
 
     /// Sign with the keys of `new` from now on: the listeners, before a new

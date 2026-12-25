@@ -124,6 +124,7 @@ fn run(
     let mut start: Option<Box<Tracker>> = None;
     let mut shrink = Shrink::default();
     let mut bell: Option<crate::flowspec::Bell> = None;
+    let mut checker: Option<crate::bgpsec::Checker> = None;
     #[cfg(feature = "profiling")]
     let mut loads = crate::profiling::Loads::from_env();
     loop {
@@ -157,12 +158,18 @@ fn run(
                 RibMsg::Bmp(request) => feed.request(&mut rib, request),
                 RibMsg::Converge(tracker) => start = Some(tracker),
                 RibMsg::TellFlows(b) => bell = Some(b),
+                RibMsg::CheckWith(c) => checker = Some(c),
+                RibMsg::Checked(done) => {
+                    if let Some(c) = &checker {
+                        c.checked(&mut rib, done, now, &mut feed.tee(&mut out));
+                    }
+                }
                 RibMsg::Query(RibQuery::Convergence, reply) => {
                     let report = start.as_ref().map(|s| s.report(now));
                     let _ = reply.send(RibReply::Convergence(report));
                 }
                 msg => handle(
-                    &mut rib,
+                    (&mut rib, checker.as_ref()),
                     &mut settings,
                     &mut transitions,
                     msg,
@@ -227,7 +234,7 @@ pub(crate) fn next(
 /// Apply one message to the RIB, its outputs going to `out`; the routes
 /// a change of the validation source moved are kept in `transitions`.
 fn handle(
-    rib: &mut Rib,
+    (rib, checker): (&mut Rib, Option<&crate::bgpsec::Checker>),
     settings: &mut RibSettings,
     transitions: &mut Transitions,
     msg: RibMsg,
@@ -257,6 +264,9 @@ fn handle(
         RibMsg::Update { peer, update, .. } => {
             log_update(peer, &update);
             rib.update(peer, &update, now, out);
+            if let Some(c) = checker {
+                c.taken(rib, peer, &update);
+            }
         }
         msg @ (RibMsg::RouteRefresh { .. }
         | RibMsg::Filter { .. }
@@ -276,6 +286,8 @@ fn handle(
         RibMsg::Bmp(_)
         | RibMsg::Converge(_)
         | RibMsg::TellFlows(_)
+        | RibMsg::CheckWith(_)
+        | RibMsg::Checked(_)
         | RibMsg::SetAwaited(_)
         | RibMsg::Room => {}
         RibMsg::Query(q, reply) => {
@@ -309,7 +321,7 @@ fn handle(
                 out,
                 when: now,
             };
-            validation_changed(rib, change, now, &mut out);
+            validation_changed((rib, checker), change, now, &mut out);
         }
         RibMsg::SetEnforcement(mode) => {
             bgpfc_log::debug!("rib: rpki enforcement", mode = mode);
@@ -362,7 +374,7 @@ fn route_refresh(rib: &mut Rib, msg: RibMsg, now: Instant, out: &mut impl Sink) 
 
 /// Judge the routes a change of the validation source affects again.
 fn validation_changed(
-    rib: &mut Rib,
+    (rib, checker): (&mut Rib, Option<&crate::bgpsec::Checker>),
     change: bgpfc_rpki::ValidationChange,
     now: Instant,
     out: &mut impl Sink,
@@ -371,6 +383,9 @@ fn validation_changed(
         "rib: validation change",
         affected = describe_affected(&change.affected)
     );
+    if let Some(c) = checker.filter(|_| change.keys) {
+        c.follow(&*change.source, rib);
+    }
     rib.validation_changed(change, now, out);
 }
 
@@ -450,6 +465,7 @@ fn session_up(settings: &RibSettings, up: &SessionUp<'_>) -> PeerInfo {
     info.damping = neighbor.damping;
     info.reflector = neighbor.reflector;
     info.options = neighbor.options;
+    info.options.signing.sends = session.signed_send;
     info.options.long_lived.theirs =
         bgpfc_wire::capability::long_lived(&session.peer_capabilities).is_some();
     info.enhanced_refresh = enhanced_refresh(session, neighbor.refresh_stale_time);
@@ -930,7 +946,12 @@ fn advertisement_interval(configured: Option<Duration>, kind: PeerKind) -> Durat
     configured.unwrap_or_else(|| bgpfc_rib::pacing::default_interval(kind))
 }
 
-fn peer_info(peer: IpAddr, local_addr: IpAddr, s: &Session, interval: Duration) -> PeerInfo {
+pub(crate) fn peer_info(
+    peer: IpAddr,
+    local_addr: IpAddr,
+    s: &Session,
+    interval: Duration,
+) -> PeerInfo {
     PeerInfo {
         damping: None,
         filters: Vec::new(),
@@ -1921,7 +1942,7 @@ mod tests {
     ) -> Vec<Output> {
         let (fib, _) = sync_channel(1);
         let mut out = Vec::new();
-        super::handle(rib, settings, transitions, msg, now, &fib, &mut out);
+        super::handle((rib, None), settings, transitions, msg, now, &fib, &mut out);
         out
     }
 
@@ -1946,6 +1967,8 @@ mod tests {
 
     fn session(peer_as: u32, kind: PeerKind) -> Session {
         Session {
+            signed_send: bgpfc_wire::bgpsec::SignedFamilies::NONE,
+            signed_receive: bgpfc_wire::bgpsec::SignedFamilies::NONE,
             filters_send: Vec::new(),
             filters_receive: Vec::new(),
             peer_as: Asn(peer_as),
@@ -2894,6 +2917,7 @@ mod tests {
     fn all(vrps: &[bgpfc_rpki::Vrp]) -> ValidationChange {
         let set: bgpfc_rpki::VrpSet = vrps.iter().copied().collect();
         ValidationChange {
+            keys: false,
             source: std::sync::Arc::new(set),
             affected: AffectedPrefixes::All,
             aspa: false,
@@ -3438,6 +3462,7 @@ mod tests {
         let out = apply(
             &mut rib,
             ValidationChange {
+                keys: false,
                 source: std::sync::Arc::new(
                     [vrp("198.51.100.0/24", 24, 65_001)]
                         .into_iter()
@@ -3648,7 +3673,7 @@ mod tests {
         let (fib, fib_rx) = sync_channel(4);
         let mut out = Vec::new();
         super::handle(
-            &mut rib,
+            (&mut rib, None),
             &mut settings,
             &mut Transitions::default(),
             RibMsg::VerifyFib,
@@ -4274,6 +4299,7 @@ mod tests {
         assert_eq!(written(&revalidation_lines(r, true)).len(), 1);
         // The VRPs trade places.
         let change = ValidationChange {
+            keys: false,
             source: std::sync::Arc::new(
                 [
                     vrp("198.51.100.0/24", 24, 64_496),
@@ -4526,6 +4552,7 @@ mod tests {
             let mut set = VrpSet::new();
             set.insert(Vrp::new(net, 24, Asn(64_512)).unwrap());
             let change = ValidationChange {
+                keys: false,
                 source: std::sync::Arc::new(set),
                 affected: AffectedPrefixes::All,
                 aspa: false,

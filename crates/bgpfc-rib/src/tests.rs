@@ -31,6 +31,7 @@ mod add_path;
 mod adj_rib_in;
 mod aggregate;
 mod aigp;
+mod bgpsec;
 mod confederation;
 mod damping;
 mod edge;
@@ -112,6 +113,7 @@ pub(crate) fn attrs(path: &[u32], next_hop: &str) -> PathAttrs {
         },
     };
     PathAttrs {
+        signed: None,
         nlri_rest: Box::default(),
         aigp: None,
         marks: crate::Marks::default(),
@@ -244,6 +246,7 @@ fn withdraw(prefixes: &[&str]) -> DecodedUpdate {
 /// Decode what the RIB asked us to send to `to`.
 fn decode_sent(messages: &[Vec<u8>], to: &PeerInfo) -> Vec<UpdateMessage> {
     let ctx = DecodeContext {
+        signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: to.four_octet_as,
@@ -2133,6 +2136,7 @@ fn a_path_with_confederation_segments_enters_no_table() {
         })
         .unwrap();
     let ctx = DecodeContext {
+        signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
