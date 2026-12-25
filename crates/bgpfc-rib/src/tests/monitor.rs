@@ -406,12 +406,12 @@ fn a_batch_is_described_as_it_is() {
         NextHop::Ipv4("192.0.2.1".parse().unwrap()),
     );
     attrs.as_path = AsPath::sequence(&[Asn(4_200_000_000)]);
-    let native = Arc::new(attrs.pack());
+    let native = attrs.pack();
     attrs.next_hop = NextHop::Ipv6 {
         global: "2001:db8::1".parse().unwrap(),
         link_local: None,
     };
-    let over_v6 = Arc::new(attrs.pack());
+    let over_v6 = attrs.pack();
     let ctx = |add_path| DecodeContext {
         signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,

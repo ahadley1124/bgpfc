@@ -21,7 +21,7 @@ use bgpfc_bench::table::Table;
 use bgpfc_rib::attrs::announced;
 use bgpfc_rib::decision::{Candidate, Neighbor, best};
 use bgpfc_rib::pacing::default_interval;
-use bgpfc_rib::{AspaState, Enforcement, Interner, PathAttrs, PeerInfo, Rib, RovState};
+use bgpfc_rib::{AspaState, AttrPool, Enforcement, PathAttrs, PeerInfo, Rib, RovState};
 use bgpfc_wire::header::HEADER_LEN;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
@@ -325,7 +325,7 @@ fn decision(filter: Option<&str>, update: &DecodedUpdate) {
             }),
         );
     }
-    let mut interner = Interner::default();
+    let mut interner = AttrPool::default();
     let held = attrs.clone();
     let _ = interner.intern(held.clone());
     bench(

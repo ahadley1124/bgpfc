@@ -813,7 +813,7 @@ mod tests {
 
     fn route(peer: u16) -> Route {
         Route {
-            attrs: Arc::new(AttrSet::from(PathAttrs {
+            attrs: Arc::from(PathAttrs {
                 signed: None,
                 nlri_rest: Box::default(),
                 aigp: None,
@@ -831,7 +831,7 @@ mod tests {
                 unknown: Box::default(),
                 otc: None,
                 reflection: None,
-            })),
+            }),
             received: None,
             peer: PeerId(peer),
             verdicts: Verdicts::new(RovState::Disabled, AspaState::Disabled),

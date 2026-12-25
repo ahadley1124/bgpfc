@@ -71,7 +71,7 @@ impl Sessions {
         }
         let (was, after) = self.choose_instead(id, (family, prefix), after, dest);
         if let Some(was) = was {
-            self.cx.interner.release(was);
+            self.nexthops.pool.release(was);
         }
         after
     }
@@ -90,7 +90,7 @@ impl Sessions {
             Some(_) => None,
             None => (self.choose_paths(id, family, prefix, dest, PathLimit::Best(1)))
                 .first()
-                .map(|e| e.intern(&mut self.cx.interner)),
+                .map(|e| e.intern(&mut self.nexthops.pool)),
         };
         let kept = &mut self.peer_mut(id).instead;
         let was = match &other {

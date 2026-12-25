@@ -115,7 +115,7 @@ impl<K: Copy + Eq, V> Bucket<K, V> {
 
 /// A hash table.
 #[derive(Debug)]
-struct Buckets<K, V> {
+pub(crate) struct Buckets<K, V> {
     /// With `2^n` of them and some more, the first are those that have been split:
     /// their entries go by one bit more of the hash, those of the others by `n`.
     all: Vec<Bucket<K, V>>,
@@ -166,8 +166,43 @@ impl<K: Key, V> Buckets<K, V> {
         Some(&mut b.values[at])
     }
 
+    /// Time: O(1).
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Of several values with one key the one that `is` it.
+    ///
+    /// Time: O(1).
+    pub(crate) fn find_by(&self, key: K, is: impl Fn(&V) -> bool) -> Option<&V> {
+        if self.all.is_empty() {
+            return None;
+        }
+        let b = &self.all[self.at(key, self.all.len())];
+        let mut there = b.keys.iter().zip(&b.values);
+        there.find(|(k, v)| **k == key && is(v)).map(|(_, v)| v)
+    }
+
+    /// Take that one out.
+    ///
+    /// Time: O(1).
+    pub(crate) fn remove_by(&mut self, key: K, is: impl Fn(&V) -> bool) -> Option<V> {
+        if self.all.is_empty() {
+            return None;
+        }
+        let i = self.at(key, self.all.len());
+        let b = &mut self.all[i];
+        let at = (b.keys.iter().zip(&b.values)).position(|(k, v)| *k == key && is(v))?;
+        let value = b.take(at);
+        self.len -= 1;
+        self.join();
+        Some(value)
+    }
+
     /// Put in one that is not there yet.
-    fn insert_new(&mut self, key: K, value: V) {
+    ///
+    /// Time: O(1).
+    pub(crate) fn insert_new(&mut self, key: K, value: V) {
         if self.len >= self.all.len() * FULL {
             self.split();
         }
@@ -177,16 +212,7 @@ impl<K: Key, V> Buckets<K, V> {
     }
 
     fn remove(&mut self, key: K) -> Option<V> {
-        if self.all.is_empty() {
-            return None;
-        }
-        let i = self.at(key, self.all.len());
-        let b = &mut self.all[i];
-        let at = b.find(key)?;
-        let value = b.take(at);
-        self.len -= 1;
-        self.join();
-        Some(value)
+        self.remove_by(key, |_| true)
     }
 
     /// One bucket more: it takes its share of the one that had its entries.
@@ -220,9 +246,22 @@ impl<K: Key, V> Buckets<K, V> {
                 self.all[i].push(key, value);
             }
         }
-        if self.all.capacity() > 64 && self.all.capacity() / 4 > self.all.len() {
+        if self.all.is_empty() {
+            self.all = Vec::new();
+        } else if self.all.capacity() > 64 && self.all.capacity() / 4 > self.all.len() {
             self.all.shrink_to(self.all.len() * 2);
         }
+    }
+
+    /// Heap octets, but for what the values have.
+    ///
+    /// Time: O(n).
+    #[cfg(any(test, feature = "profiling"))]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let bucket = |b: &Bucket<K, V>| {
+            b.keys.capacity() * size_of::<K>() + b.values.capacity() * size_of::<V>()
+        };
+        self.all.iter().map(bucket).sum::<usize>() + self.all.capacity() * size_of::<Bucket<K, V>>()
     }
 
     /// Keep the entries `keep` says to. The keys of the others.
@@ -532,7 +571,7 @@ impl<K: Key, V> Map<K, V> {
     /// Time: O(1).
     #[cfg(any(test, feature = "profiling"))]
     pub(crate) fn len(&self) -> usize {
-        self.table.len
+        self.table.len()
     }
 
     /// Time: O(1).
@@ -625,17 +664,12 @@ impl<K: Key, V> Map<K, V> {
     /// Time: O(n).
     #[cfg(feature = "profiling")]
     fn heap_bytes(&self) -> usize {
-        let bucket = |b: &Bucket<K, V>| {
-            b.keys.capacity() * size_of::<K>() + b.values.capacity() * size_of::<V>()
-        };
-        let table = self.table.all.iter().map(bucket).sum::<usize>()
-            + self.table.all.capacity() * size_of::<Bucket<K, V>>();
         let sorted = self.keys.0.borrow();
         let blocks: usize = (sorted.blocks.values())
             .map(|b| b.capacity() * size_of::<K>() + size_of::<(K, Vec<K>)>())
             .sum();
         let later = sorted.later.capacity() * size_of::<(K, bool)>();
-        table + blocks + later
+        self.table.heap_bytes() + blocks + later
     }
 }
 

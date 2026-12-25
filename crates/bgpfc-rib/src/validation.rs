@@ -48,8 +48,8 @@ use crate::nexthop::{NextHops, Shift, Target};
 use crate::pool::Packed;
 use crate::store::{Destination, PeerId, Route, Table, Verdicts};
 use crate::{
-    Acting, Decide, Dirty, Held, Interner, Judged, Output, PeerInfo, PeerState, Policies, Rib,
-    Scratch, Sink, bgpsec, judge, unused, verdict_on_path,
+    Acting, Decide, Dirty, Held, Judged, Output, PeerInfo, PeerState, Policies, Rib, Scratch, Sink,
+    bgpsec, judge, unused, verdict_on_path,
 };
 
 /// What became of a route a change of validation state moved, once the
@@ -594,7 +594,6 @@ impl Rib {
                 policies: &*cx.policies,
                 acting: cx.acting,
                 rejudge,
-                interner: &mut cx.interner,
                 flows: &cx.flows,
                 names: &cx.names,
                 nexthops: &mut self.s.nexthops,
@@ -657,7 +656,6 @@ impl Rib {
                 policies: &*cx.policies,
                 acting: cx.acting,
                 rejudge,
-                interner: &mut cx.interner,
                 flows: &cx.flows,
                 names: &cx.names,
                 nexthops: &mut self.s.nexthops,
@@ -747,7 +745,6 @@ struct Pass<'a> {
     /// the state they have, every route, those not validated yet or those
     /// of some peers.
     rejudge: Rejudge<'a>,
-    interner: &'a mut Interner,
     /// The flow specifications, for whether they are to be used.
     flows: &'a Flows,
     names: &'a Names,
@@ -981,7 +978,7 @@ impl Pass<'_> {
             signed.verdict = *verdict;
         }
         self.scratch.released.push(received);
-        Some(self.interner.intern(attrs))
+        Some(self.nexthops.pool.intern(attrs))
     }
 
     /// [`Pass::route`] for a route as the table holds it.
@@ -1083,7 +1080,7 @@ impl Pass<'_> {
         let judged = judge(
             self.policies,
             self.acting,
-            (&mut *self.interner, &mut *self.nexthops),
+            &mut *self.nexthops,
             &peer.info,
             (self.family, self.names.subject(prefix)),
             &received,

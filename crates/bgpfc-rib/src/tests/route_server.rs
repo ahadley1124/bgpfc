@@ -144,5 +144,5 @@ fn no_path_is_hidden_from_a_client() {
     for c in &clients {
         outputs(|o| rib.peer_down(c.addr, now(), o));
     }
-    assert_eq!(rib.s.cx.interner.len(), 0);
+    assert_eq!(rib.s.nexthops.pool.len(), 0);
 }

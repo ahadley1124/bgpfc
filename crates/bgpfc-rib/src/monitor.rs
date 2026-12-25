@@ -315,8 +315,7 @@ impl Rib {
             let has = match pacing.and_then(|p| p.held(prefix)) {
                 Some(held) => held.has.as_ref().map(Arc::clone),
                 None => match self.s.told(id, family, prefix, self.s.best(dest).as_ref()) {
-                    Some(Exported::Own(a)) => Some(a),
-                    Some(Exported::Changed(a)) => Some(Arc::new(a)),
+                    Some(Exported::Own(a) | Exported::Changed(a)) => Some(a),
                     None => None,
                 },
             };

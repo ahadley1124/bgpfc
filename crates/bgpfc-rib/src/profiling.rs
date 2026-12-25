@@ -58,7 +58,7 @@ impl Rib {
     #[must_use]
     pub fn duplication(&self) -> Duplication {
         let mut d = Duplication {
-            interned: self.s.cx.interner.len(),
+            interned: self.s.nexthops.pool.len(),
             pool_bytes: self.s.pool().heap_bytes(),
             ..Duplication::default()
         };
@@ -171,10 +171,9 @@ pub fn type_sizes() -> Vec<(&'static str, usize)> {
         ),
         ("Destination", size_of::<Destination>()),
         ("Packed [Adj-RIB-In route]", size_of::<Packed>()),
-        ("AttrSet", size_of::<AttrSet>()),
         (
-            "Arc<AttrSet> allocation",
-            size_of::<AttrSet>() + 2 * size_of::<usize>(),
+            "Arc<AttrSet> allocation [of 9 words]",
+            size_of::<AttrSet<[u32; 9]>>() + 2 * size_of::<usize>(),
         ),
         ("AsPath", size_of::<AsPath>()),
         ("NextHop", size_of::<NextHop>()),

@@ -45,7 +45,7 @@ impl PathSigning {
 /// `attrs` with each other verdict on its signed path, if it has one.
 ///
 /// Time: O(a), a the size of the attributes.
-pub(crate) fn with_other_verdicts(attrs: &AttrSet) -> impl Iterator<Item = AttrSet> + '_ {
+pub(crate) fn with_other_verdicts(attrs: &AttrSet) -> impl Iterator<Item = Arc<AttrSet>> + '_ {
     let all = [Verdict::Unverified, Verdict::Valid, Verdict::NotValid];
     let now = attrs.signed().map(|s| s.verdict);
     let others = all

@@ -11,8 +11,7 @@
 //! is passed on unchanged); RFC 10093 §2.2, §2.3 (Next Hop-Dependent
 //! Characteristics only with the next hop they are about).
 
-use std::collections::HashMap;
-use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher, RandomState};
+use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -234,7 +233,7 @@ pub(crate) fn add_paths(mut m: UpdateMessage, ids: Vec<PathId>) -> UpdateMessage
 impl PathAttrs {
     /// As the RIB keeps them.
     #[must_use]
-    pub fn pack(&self) -> AttrSet {
+    pub fn pack(&self) -> Arc<AttrSet> {
         self.clone().into()
     }
 
@@ -617,135 +616,5 @@ impl<'a, H: Hasher> Chunks<'a, H> {
             self.state.write(&self.buf[..self.used]);
             self.used = 0;
         }
-    }
-}
-
-/// Shares one allocation between routes with equal attributes.
-///
-/// Sets are kept by their hash, worked out once per call: hashing a whole
-/// set is most of what interning costs, and a table of the sets
-/// themselves hashed each one again to insert it and again every time the
-/// table grew. The hash is keyed (`RandomState`), so a peer cannot choose
-/// sets that collide; two different sets that collide anyway are not
-/// shared, which costs memory, not correctness.
-#[derive(Debug)]
-pub struct Interner<S = RandomState> {
-    sets: HashMap<u64, Arc<AttrSet>, BuildHasherDefault<Prehashed>>,
-    hasher: S,
-    /// Size after the last sweep; a sweep runs when the set doubles.
-    swept_at: usize,
-}
-
-/// The hasher of a table keyed by hashes already worked out: it passes
-/// them through.
-#[derive(Default)]
-struct Prehashed(u64);
-
-impl Hasher for Prehashed {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        // Only u64 keys are hashed here; this keeps any other input usable.
-        for &b in bytes {
-            self.0 = self.0.rotate_left(8) ^ u64::from(b);
-        }
-    }
-
-    fn write_u64(&mut self, v: u64) {
-        self.0 = v;
-    }
-}
-
-impl Default for Interner {
-    fn default() -> Self {
-        Interner::with_hasher(RandomState::new())
-    }
-}
-
-impl<S: BuildHasher> Interner<S> {
-    /// An empty interner hashing with `hasher`.
-    pub fn with_hasher(hasher: S) -> Interner<S> {
-        Interner {
-            sets: HashMap::default(),
-            hasher,
-            swept_at: 0,
-        }
-    }
-
-    /// The shared instance of `attrs`.
-    pub fn intern(&mut self, attrs: impl Into<AttrSet>) -> Arc<AttrSet> {
-        let attrs = attrs.into();
-        let hash = self.hasher.hash_one(&attrs);
-        if let Some(a) = self.sets.get(&hash) {
-            if **a == attrs {
-                return Arc::clone(a);
-            }
-            // A collision: this one is not shared.
-            return Arc::new(attrs);
-        }
-        if self.sets.len() >= 2 * self.swept_at.max(1024) {
-            self.sweep();
-        }
-        let a = Arc::new(attrs);
-        self.sets.insert(hash, Arc::clone(&a));
-        a
-    }
-
-    /// Give back one holder's share of `attrs`, and drop the entry as well
-    /// when that was the last one outside the interner. Removing a route
-    /// through here frees its attribute set with the route, rather than at
-    /// the next sweep; the sweep remains for sets released otherwise.
-    pub fn release(&mut self, attrs: Arc<AttrSet>) {
-        // Two holders: the interner and `attrs`. No other thread can take
-        // a new one from nothing, so the count cannot rise meanwhile.
-        if Arc::strong_count(&attrs) == 2 {
-            let hash = self.hasher.hash_one(&*attrs);
-            // Equal attributes in another allocation are not ours to drop.
-            if self
-                .sets
-                .get(&hash)
-                .is_some_and(|held| Arc::ptr_eq(held, &attrs))
-            {
-                self.sets.remove(&hash);
-            }
-        }
-        drop(attrs);
-        self.shrink();
-    }
-
-    /// Drop entries no route uses any more.
-    pub fn sweep(&mut self) {
-        self.sets.retain(|_, a| Arc::strong_count(a) > 1);
-        self.swept_at = self.sets.len();
-        self.shrink();
-    }
-
-    /// Give back most of the table once it is mostly empty, as after a peer
-    /// with a full table goes: a hash table keeps its capacity otherwise.
-    /// Halving the length each time keeps this O(1) per removal.
-    fn shrink(&mut self) {
-        if self.sets.capacity() > 64 && self.sets.len() < self.sets.capacity() / 4 {
-            self.sets.shrink_to(self.sets.len() * 2);
-        }
-    }
-
-    /// Distinct attribute sets held.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.sets.len()
-    }
-
-    /// Entries the table has room for without growing.
-    #[must_use]
-    pub fn capacity(&self) -> usize {
-        self.sets.capacity()
-    }
-
-    /// Whether nothing is interned.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.sets.is_empty()
     }
 }

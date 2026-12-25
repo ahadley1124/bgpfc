@@ -178,7 +178,7 @@ fn now() -> Instant {
 
 /// Phase 2 over routes given as (peer, attributes), with no enforcement.
 fn best_of(routes: &[(&PeerInfo, PathAttrs)]) -> Option<usize> {
-    let packed: Vec<AttrSet> = routes.iter().map(|r| r.1.pack()).collect();
+    let packed: Vec<Arc<AttrSet>> = routes.iter().map(|r| r.1.pack()).collect();
     best(
         routes.len(),
         |i| Candidate {
@@ -199,7 +199,7 @@ fn best_under(
     routes: &[(&PeerInfo, PathAttrs, RovState)],
     enforcement: Enforcement,
 ) -> Option<usize> {
-    let packed: Vec<AttrSet> = routes.iter().map(|r| r.1.pack()).collect();
+    let packed: Vec<Arc<AttrSet>> = routes.iter().map(|r| r.1.pack()).collect();
     best(
         routes.len(),
         |i| Candidate {
@@ -1844,7 +1844,7 @@ fn only_to_customer_is_part_of_the_attribute_set() {
     let next_hop = announced(&d).next().unwrap().next_hop;
     assert_eq!(PathAttrs::from_update(&d.message, next_hop), a);
     // A route without it, or with another value, is another set.
-    let mut i = crate::attrs::Interner::default();
+    let mut i = crate::pool::AttrPool::default();
     let with = i.intern(a.clone());
     let without = i.intern(attrs(&[65_001], "10.0.0.1"));
     let other = {
@@ -1882,7 +1882,7 @@ fn only_to_customer_is_passed_on_unchanged_without_roles() {
 
 #[test]
 fn interner_shares_and_sweeps() {
-    let mut i = crate::attrs::Interner::default();
+    let mut i = crate::pool::AttrPool::default();
     let a = i.intern(attrs(&[1], "10.0.0.1"));
     let b = i.intern(attrs(&[1], "10.0.0.1"));
     assert!(Arc::ptr_eq(&a, &b));
@@ -3160,7 +3160,7 @@ fn best_route_is_listed_first() {
 
 #[test]
 fn interner_releases_a_set_with_its_last_holder() {
-    let mut i = crate::attrs::Interner::default();
+    let mut i = crate::pool::AttrPool::default();
     let a = i.intern(attrs(&[1], "10.0.0.1"));
     let b = i.intern(attrs(&[1], "10.0.0.1"));
     // Another holder remains: the set stays.
@@ -3171,7 +3171,7 @@ fn interner_releases_a_set_with_its_last_holder() {
     // Equal attributes in an allocation the interner does not hold leave
     // its entry alone.
     let held = i.intern(attrs(&[2], "10.0.0.1"));
-    let stranger = Arc::new(attrs(&[2], "10.0.0.1").pack());
+    let stranger = attrs(&[2], "10.0.0.1").pack();
     i.release(Arc::clone(&stranger));
     assert_eq!(i.len(), 1);
     drop(stranger);
@@ -3367,17 +3367,16 @@ fn attribute_hash_follows_every_field() {
 
 #[test]
 fn interner_gives_its_table_back_when_emptied() {
-    let mut i = crate::attrs::Interner::default();
+    let mut i = crate::pool::AttrPool::default();
     let held: Vec<_> = (0..1000u32)
         .map(|n| i.intern(attrs(&[n + 1], "10.0.0.1")))
         .collect();
-    let full = i.capacity();
-    assert!(full >= 1000);
+    assert_eq!(i.len(), 1000);
     for a in held {
         i.release(a);
     }
     assert_eq!(i.len(), 0);
-    assert!(i.capacity() < full / 4, "{} of {full}", i.capacity());
+    assert_eq!(i.heap_bytes(), 0);
 }
 
 #[test]
@@ -3416,12 +3415,12 @@ fn peers_are_sent_rewritten_sets_without_a_copy_per_peer() {
                 .all(|(_, x)| Arc::ptr_eq(&x, &held))
         );
     }
-    assert_eq!(rib.s.cx.interner.len(), 1);
+    assert_eq!(rib.s.nexthops.pool.len(), 1);
     drop(held);
     // Withdrawn, the set goes with its last route.
     let _ = outputs(|o| rib.update(e1.addr, &withdraw(&prefixes), now(), o));
     assert_eq!(rib.adj_rib_out(e2.addr, V4).len(), 0);
-    assert_eq!(rib.s.cx.interner.len(), 0);
+    assert_eq!(rib.s.nexthops.pool.len(), 0);
 }
 
 #[test]
@@ -3459,9 +3458,9 @@ fn a_change_the_session_rewrite_hides_is_not_sent() {
 }
 
 #[test]
-fn colliding_sets_are_not_shared_and_nothing_is_lost() {
+fn colliding_sets_are_told_apart() {
     use std::hash::{BuildHasherDefault, Hasher};
-    // Every set hashes alike: only the first is kept in the table.
+    // Every set hashes alike.
     #[derive(Default)]
     struct Zero;
     impl Hasher for Zero {
@@ -3470,19 +3469,18 @@ fn colliding_sets_are_not_shared_and_nothing_is_lost() {
         }
         fn write(&mut self, _: &[u8]) {}
     }
-    let mut i = crate::attrs::Interner::with_hasher(BuildHasherDefault::<Zero>::default());
+    let mut i = crate::pool::AttrPool::with_hasher(BuildHasherDefault::<Zero>::default());
     let a1 = i.intern(attrs(&[1], "10.0.0.1"));
     let b1 = i.intern(attrs(&[2], "10.0.0.1"));
     let a2 = i.intern(attrs(&[1], "10.0.0.1"));
     let b2 = i.intern(attrs(&[2], "10.0.0.1"));
-    assert!(Arc::ptr_eq(&a1, &a2));
-    assert!(!Arc::ptr_eq(&b1, &b2), "a colliding set is not shared");
-    assert_eq!(*b1, *b2);
-    assert_eq!(i.len(), 1);
-    // Releasing a set that is not the table's leaves the table's alone.
+    assert!(Arc::ptr_eq(&a1, &a2) && Arc::ptr_eq(&b1, &b2));
+    assert_ne!(*a1, *b1);
+    assert_eq!(i.len(), 2);
     i.release(b1);
     i.release(b2);
     assert_eq!(i.len(), 1);
+    assert!(Arc::ptr_eq(&a1, &i.intern(attrs(&[1], "10.0.0.1"))));
     i.release(a1);
     i.release(a2);
     assert_eq!(i.len(), 0);

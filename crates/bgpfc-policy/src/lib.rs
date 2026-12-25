@@ -19,6 +19,7 @@ pub mod regex;
 use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -199,11 +200,11 @@ impl PolicySet {
             return Verdict::Reject.into();
         };
         // As the terms so far leave it, for the clauses of the next.
-        let mut modified: Option<AttrSet> = None;
+        let mut modified: Option<Arc<AttrSet>> = None;
         let mut rov_set: Option<RovState> = None;
         let mut undamped = false;
         for term in &policy.terms {
-            let attrs = modified.as_ref().unwrap_or(route.attrs);
+            let attrs = modified.as_deref().unwrap_or(route.attrs);
             // A later term sees the state an earlier one set, as it sees
             // the attributes an earlier one set.
             let rov = rov_set.unwrap_or(route.rov);
@@ -247,7 +248,7 @@ impl PolicySet {
                 }
                 // A rejected route is used with no state.
                 Action::Reject => return Verdict::Reject.into(),
-                Action::Next => modified = changed.map(AttrSet::from).or(modified),
+                Action::Next => modified = changed.map(Arc::<AttrSet>::from).or(modified),
             }
         }
         Verdict::Reject.into()

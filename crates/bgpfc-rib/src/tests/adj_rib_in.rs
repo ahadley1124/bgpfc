@@ -165,7 +165,7 @@ fn accepted_routes_are_held_as_received_and_rejected_ones_are_dropped() {
     let held = received(&rib, V4, p("192.0.2.0/24"));
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].0, e1.addr);
-    assert_eq!(*held[0].1, a.pack());
+    assert_eq!(held[0].1, a.pack());
     assert_eq!(held[0].1.local_pref(), None);
     // Policy rejects the other whatever its validation state, so no
     // change of state could bring it back: it is not kept, takes no
@@ -275,10 +275,7 @@ fn a_route_rejected_for_its_validation_state_alone_is_held() {
     });
     assert_eq!(fib(&out).len(), 1);
     assert!(rib.candidates(V4, held).is_empty());
-    assert_eq!(
-        received(&rib, V4, held),
-        vec![(e1.addr, Arc::new(a.pack()))]
-    );
+    assert_eq!(received(&rib, V4, held), vec![(e1.addr, a.pack())]);
     assert_eq!(destinations(&rib, V4), vec![p("192.0.2.0/24"), held]);
     assert_eq!(
         rib.peer_stats(e1.addr).unwrap().received,
