@@ -241,10 +241,15 @@ impl PathAttribute {
     /// [`EncodeError`] if a value exceeds 65535 octets or an `AS_PATH`
     /// segment cannot be encoded.
     pub fn encode(&self, four_octet: bool, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        let mut value = Vec::new();
+        put_attribute(self.flags(), self.code(), out, |value| {
+            self.encode_value(four_octet, value)
+        })
+    }
+
+    fn encode_value(&self, four_octet: bool, value: &mut Vec<u8>) -> Result<(), EncodeError> {
         match self {
             PathAttribute::Origin(o) => value.put_u8(*o as u8),
-            PathAttribute::AsPath(p) => p.encode(four_octet, &mut value)?,
+            PathAttribute::AsPath(p) => p.encode(four_octet, value)?,
             PathAttribute::NextHop(a) => value.put_bytes(&a.octets()),
             PathAttribute::MultiExitDisc(v) | PathAttribute::LocalPref(v) => value.put_u32(*v),
             PathAttribute::AtomicAggregate => {}
@@ -256,23 +261,23 @@ impl PathAttribute {
                 }
                 value.put_bytes(&a.address.octets());
             }
-            PathAttribute::Communities(cs) => encode_communities(cs, &mut value),
+            PathAttribute::Communities(cs) => encode_communities(cs, value),
             PathAttribute::OriginatorId(id) => value.put_u32(id.to_u32()),
             PathAttribute::ClusterList(list) => {
                 for id in list {
                     value.put_u32(id.0);
                 }
             }
-            PathAttribute::MpReach(m) => m.encode(&mut value),
-            PathAttribute::MpUnreach(m) => m.encode(&mut value),
-            PathAttribute::ExtendedCommunities(cs) => encode_extended_communities(cs, &mut value),
+            PathAttribute::MpReach(m) => m.encode(value),
+            PathAttribute::MpUnreach(m) => m.encode(value),
+            PathAttribute::ExtendedCommunities(cs) => encode_extended_communities(cs, value),
             PathAttribute::Aigp(a) => value.put_bytes(a.as_bytes()),
-            PathAttribute::LargeCommunities(cs) => encode_large_communities(cs, &mut value),
-            PathAttribute::BgpsecPath(s) => s.path.encode(&mut value),
+            PathAttribute::LargeCommunities(cs) => encode_large_communities(cs, value),
+            PathAttribute::BgpsecPath(s) => s.path.encode(value),
             PathAttribute::OnlyToCustomer(asn) => value.put_u32(asn.0),
             PathAttribute::Unknown { value: v, .. } => value.put_bytes(v),
         }
-        encode_attribute(self.flags(), self.code(), &value, out)
+        Ok(())
     }
 }
 
@@ -317,23 +322,46 @@ pub fn encode_attribute(
     value: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
-    let flags = flags & !flags::EXTENDED_LENGTH;
-    if let Ok(len) = u8::try_from(value.len()) {
-        out.put_u8(flags);
-        out.put_u8(code);
-        out.put_u8(len);
-    } else {
-        let len = u16::try_from(value.len()).map_err(|_| EncodeError::TooLong {
-            what: "path attribute",
-            len: value.len(),
-            max: usize::from(u16::MAX),
-        })?;
-        out.put_u8(flags | flags::EXTENDED_LENGTH);
-        out.put_u8(code);
-        out.put_u16(len);
+    put_attribute(flags, code, out, |out| {
+        out.put_bytes(value);
+        Ok(())
+    })
+}
+
+/// [`encode_attribute`] with the value that `value` appends, written where it
+/// goes.
+///
+/// # Errors
+/// Those of `value`, and [`EncodeError::TooLong`] for one over 65535 octets.
+pub(crate) fn put_attribute(
+    flags: u8,
+    code: u8,
+    out: &mut Vec<u8>,
+    value: impl FnOnce(&mut Vec<u8>) -> Result<(), EncodeError>,
+) -> Result<(), EncodeError> {
+    let at = out.len();
+    out.put_bytes(&[flags & !flags::EXTENDED_LENGTH, code, 0]);
+    let from = out.len();
+    value(out)?;
+    let len = out.len() - from;
+    if let Ok(len) = u8::try_from(len) {
+        out[from - 1] = len;
+        return Ok(());
     }
-    out.put_bytes(value);
+    let [high, low] = length(len, "path attribute")?.to_be_bytes();
+    out[at] |= flags::EXTENDED_LENGTH;
+    out[from - 1] = low;
+    out.insert(from - 1, high);
     Ok(())
+}
+
+/// `len` for a field of two octets.
+///
+/// # Errors
+/// [`EncodeError::TooLong`] for one over 65535.
+pub(crate) fn length(len: usize, what: &'static str) -> Result<u16, EncodeError> {
+    let max = usize::from(u16::MAX);
+    u16::try_from(len).map_err(|_| EncodeError::TooLong { what, len, max })
 }
 
 /// One attribute as found on the wire, before its value is interpreted.
