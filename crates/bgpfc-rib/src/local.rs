@@ -173,6 +173,7 @@ pub(crate) fn attributes(prefix: Prefix, origin: Origin, forward: Forward) -> Pa
                 global: Ipv6Addr::UNSPECIFIED,
                 link_local: None,
             },
+            Prefix::Object(_) => NextHop::None,
         },
         med: None,
         marks: Marks {

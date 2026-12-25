@@ -18,7 +18,7 @@ Three kinds:
 **`update/`** holds UPDATE messages without the 19-octet header. The name
 starts with what bgpfcd must do with the message on an external session
 with four-octet AS numbers (RFC 7606 §2): `ok`, `discard` (attribute
-discard), `withdraw` (treat-as-withdraw), `disable` (AFI/SAFI disable) or
+discard), `skip` (NLRI discard), `withdraw` (treat-as-withdraw), `disable` (AFI/SAFI disable) or
 `reset` (session reset). With `add-path` in the name, ADD-PATH is on for
 IPv4 and IPv6 unicast.
 

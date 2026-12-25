@@ -83,6 +83,7 @@ const fn address_bits(prefix: Prefix) -> u8 {
     match prefix {
         Prefix::V4 { .. } => 32,
         Prefix::V6 { .. } => 128,
+        Prefix::Object(_) => 0,
     }
 }
 

@@ -655,7 +655,8 @@ impl Pdu {
             Pdu::CacheResponse { .. } => PduType::CacheResponse,
             Pdu::Prefix { vrp, .. } => match vrp.prefix() {
                 Prefix::V4 { .. } => PduType::Ipv4Prefix,
-                Prefix::V6 { .. } => PduType::Ipv6Prefix,
+                // invariant: a VRP is about an IP prefix.
+                Prefix::V6 { .. } | Prefix::Object(_) => PduType::Ipv6Prefix,
             },
             Pdu::EndOfData { .. } => PduType::EndOfData,
             Pdu::CacheReset { .. } => PduType::CacheReset,

@@ -1643,7 +1643,7 @@ fn count(vrps: &VrpSet) -> (usize, usize) {
     vrps.iter()
         .fold((0, 0), |(v4, v6), vrp| match vrp.prefix() {
             Prefix::V4 { .. } => (v4 + 1, v6),
-            Prefix::V6 { .. } => (v4, v6 + 1),
+            Prefix::V6 { .. } | Prefix::Object(_) => (v4, v6 + 1),
         })
 }
 

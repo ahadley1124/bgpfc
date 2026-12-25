@@ -161,6 +161,11 @@ pub struct Damped {
 }
 
 impl Damper {
+    /// The destinations of the routes that flapped lately.
+    pub(crate) fn minded(&self) -> impl Iterator<Item = Prefix> {
+        self.flaps.keys().map(|(_, p, _)| *p)
+    }
+
     pub(crate) fn new(by: Damping) -> Damper {
         Damper {
             by,

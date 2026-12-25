@@ -43,6 +43,8 @@ use bgpfc_rib::nexthop::{Hop, KERNELS, Resolution};
 use bgpfc_rib::{AspaState, Counted, Held, LocalSource, RouteStatus};
 use bgpfc_rpki::{RouteOrigin, RovState, Startup, Vrp, VrpSet};
 use bgpfc_sidecar::SidecarState;
+use bgpfc_wire::link_state;
+use bgpfc_wire::nlri::Codec;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
@@ -211,14 +213,14 @@ impl Command {
                             which = Which::Refused(parse_addr(addr)?);
                         }
                         p => {
+                            if let Ok(named) = p.parse() {
+                                family = named;
+                                continue;
+                            }
                             let parsed: Prefix = p.parse().map_err(|_| {
-                                format!("`{p}` is not ipv4, ipv6, held, refused-to or a prefix")
+                                format!("`{p}` is not a family, held, refused-to or a prefix")
                             })?;
-                            family = if matches!(parsed, Prefix::V6 { .. }) {
-                                AddressFamily::IPV6_UNICAST
-                            } else {
-                                AddressFamily::IPV4_UNICAST
-                            };
+                            family = parsed.family();
                             prefix = Some(parsed);
                         }
                     }
@@ -309,7 +311,7 @@ impl Command {
                 let family = match r.param("family") {
                     None | Some("ipv4") => AddressFamily::IPV4_UNICAST,
                     Some("ipv6") => AddressFamily::IPV6_UNICAST,
-                    Some(f) => return Err((400, format!("unknown family {f}"))),
+                    Some(f) => (f.parse()).map_err(|()| (400, format!("unknown family {f}")))?,
                 };
                 let prefix = r
                     .param("prefix")
@@ -1578,7 +1580,7 @@ fn rib_convergence(ctx: &Ctx) -> Result<Convergence, String> {
 }
 
 /// The routes that flapped lately (RFC 2439).
-fn rib_damped(ctx: &Ctx, peer: Option<IpAddr>) -> Result<Vec<bgpfc_rib::Damped>, String> {
+fn rib_damped(ctx: &Ctx, peer: Option<IpAddr>) -> Result<Vec<(String, bgpfc_rib::Damped)>, String> {
     let (tx, rx) = sync_channel(1);
     ctx.rib
         .send(RibMsg::Query(RibQuery::Damped(peer), tx))
@@ -1599,17 +1601,17 @@ fn clear_damping(ctx: &Ctx, peer: Option<IpAddr>) -> Result<Reply, String> {
         .map_err(|_| "rib did not answer".to_owned())
 }
 
-fn render_damped(all: &[bgpfc_rib::Damped]) -> Reply {
+fn render_damped(all: &[(String, bgpfc_rib::Damped)]) -> Reply {
     let mut lines = vec![format!(
         "{:<44} {:<32} {:>8} {:>10}",
         "prefix", "neighbor", "penalty", "reuse in"
     )];
     let mut j = Json::new();
     j.begin_array();
-    for d in all {
+    for (destination, d) in all {
         let prefix = match d.path_id {
-            0 => d.prefix.to_string(),
-            id => format!("{}#{id}", d.prefix),
+            0 => destination.clone(),
+            id => format!("{destination}#{id}"),
         };
         lines.push(format!(
             "{prefix:<44} {:<32} {:>8} {:>10}",
@@ -1618,7 +1620,7 @@ fn render_damped(all: &[bgpfc_rib::Damped]) -> Reply {
             d.reuse_in.map_or("in use".to_owned(), |s| format!("{s}s"))
         ));
         j.begin_object()
-            .field_display("prefix", d.prefix)
+            .field_str("prefix", destination)
             .field_display("peer", d.peer);
         if d.path_id != 0 {
             j.field_num("path_id", d.path_id);
@@ -2836,7 +2838,7 @@ fn route_line(r: &RouteReport) -> String {
             (false, Some(_)) => "!",
             (false, None) => " ",
         },
-        r.prefix.to_string(),
+        destination(r),
         gateway_text(a.next_hop_addr(), false),
         a.origin().to_string(),
         a.local_pref().map_or("-".to_owned(), |v| v.to_string()),
@@ -2870,7 +2872,74 @@ fn route_line(r: &RouteReport) -> String {
         // until the peer sends it again.
         if r.stale { " stale" } else { "" },
         if r.multipath { " multipath" } else { "" }
-    )
+    ) + &link_state_text(r)
+}
+
+/// Where the route goes: a prefix, or what else its family names.
+fn destination(r: &RouteReport) -> String {
+    let named = r.name.as_ref();
+    match named.and_then(|(family, key)| Some((Codec::of(*family)?, key))) {
+        Some((codec, key)) => codec.show(key).to_string(),
+        None => r.prefix.to_string(),
+    }
+}
+
+/// What the BGP-LS Attribute of the route says (RFC 9552 §5.3).
+fn link_state_fields(a: &bgpfc_rib::AttrSet) -> Vec<link_state::Field> {
+    (a.unknown().iter())
+        .filter(|u| u.code == link_state::ATTRIBUTE)
+        .flat_map(|u| link_state::attribute(&u.value))
+        .collect()
+}
+
+/// The same for a line of text.
+fn link_state_text(r: &RouteReport) -> String {
+    link_state_fields(&r.attrs)
+        .iter()
+        .fold(String::new(), |text, (name, value)| {
+            format!("{text} {name} {value}")
+        })
+}
+
+/// `name` as an array of what `fields` say, each with its name: a node has
+/// several addresses.
+fn fields_json(j: &mut Json, name: &str, fields: &[link_state::Field]) {
+    use link_state::Value;
+    j.key(name).begin_array();
+    for (name, value) in fields {
+        j.begin_object().field_str("name", name).key("value");
+        match value {
+            Value::Number(n) => {
+                j.number(*n);
+            }
+            Value::Numbers(all) => {
+                j.begin_array();
+                for n in all {
+                    j.number(*n);
+                }
+                j.end_array();
+            }
+            Value::Text(t) => {
+                j.string(t);
+            }
+        }
+        j.end_object();
+    }
+    j.end_array();
+}
+
+/// What a Link-State NLRI is about, and what its attribute says of it.
+fn link_state_json(j: &mut Json, o: &link_state::Object, a: &bgpfc_rib::AttrSet) {
+    j.key("link_state")
+        .begin_object()
+        .field_str("type", &o.kind)
+        .field_opt("protocol", o.protocol.as_deref())
+        .field_num("instance", o.instance);
+    fields_json(j, "local_node", &o.local);
+    fields_json(j, "remote_node", &o.remote);
+    fields_json(j, "descriptors", &o.descriptors);
+    fields_json(j, "attributes", &link_state_fields(a));
+    j.end_object();
 }
 
 /// `originator ID` and `clusters ID,ID`, the last cluster first, each only
@@ -2899,7 +2968,7 @@ fn hop_json(j: &mut Json, hop: &bgpfc_fib::Hop) {
 fn route_json(j: &mut Json, r: &RouteReport) {
     let a = &r.attrs;
     j.begin_object()
-        .field_display("prefix", r.prefix)
+        .field_str("prefix", &destination(r))
         .field_display("next_hop", gateway_text(a.next_hop_addr(), false))
         .field_display("origin", a.origin())
         .field_opt_num("local_pref", a.local_pref())
@@ -2941,19 +3010,25 @@ fn route_json(j: &mut Json, r: &RouteReport) {
     for c in a.large_communities() {
         j.display(c);
     }
+    j.end_array();
     // RFC 4456 §8.
     let (originator, clusters) = a
         .reflection()
         .as_ref()
         .map_or((None, &[][..]), |r| (r.originator, &r.clusters[..]));
-    j.end_array()
-        .field_opt("originator_id", originator)
+    j.field_opt("originator_id", originator)
         .key("cluster_list")
         .begin_array();
     for c in clusters {
         j.display(c);
     }
-    j.end_array().end_object();
+    j.end_array();
+    if let Some((AddressFamily::LINK_STATE, key)) = &r.name
+        && let Some(o) = link_state::object(key)
+    {
+        link_state_json(j, &o, a);
+    }
+    j.end_object();
 }
 
 /// A page of the Loc-RIB of `family` after `after`, or every route the
@@ -4767,6 +4842,7 @@ mod tests {
         let peer: std::net::Ipv4Addr = peer.parse().unwrap();
         let path: Vec<Asn> = path.iter().map(|&a| Asn(a)).collect();
         RouteReport {
+            name: None,
             prefix: prefix.parse().unwrap(),
             peer: IpAddr::V4(peer),
             attrs: Arc::new(bgpfc_rib::AttrSet::from(bgpfc_rib::PathAttrs {
@@ -5620,7 +5696,7 @@ mod tests {
         }
         let err = Command::parse(&words("show routes hold")).unwrap_err();
         assert!(
-            err.contains("ipv4, ipv6, held, refused-to or a prefix"),
+            err.contains("a family, held, refused-to or a prefix"),
             "{err}"
         );
         for bad in [

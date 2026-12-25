@@ -335,6 +335,7 @@ impl PeerInfo {
     #[must_use]
     pub fn is_own_address(&self, next_hop: &NextHop) -> bool {
         let addr = match next_hop {
+            NextHop::None => return false,
             NextHop::Ipv4(a) => IpAddr::V4(*a),
             NextHop::Ipv6 { global, .. } => IpAddr::V6(*global),
         };

@@ -26,14 +26,14 @@ DS is Draft Standard. `scripts/new-rfcs.sh` looks for newer ones.
 
 ## Where bgpfc stands
 
-Of the 177 BGP RFCs below, 51 are `done`, 6 `partial`,
-17 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
+Of the 177 BGP RFCs below, 52 are `done`, 6 `partial`,
+16 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
 protocols near the end is not counted.
 
 **Done:** 1997, 2385, 2439, 2545, 2918, 4360, 4456, 4486, 4760, 5065, 5291,
 5292, 5396, 5492, 5668, 6286, 6608, 6793, 6811, 6996, 7196, 7300, 7311, 7606,
 7607, 7705, 7854, 7911, 7947, 7999, 8092, 8212, 8326, 8538, 8642, 8654, 8671,
-8893, 8950, 9003, 9069, 9072, 9319, 9324, 9384, 9494, 9687, 9736, 9774,
+8893, 8950, 9003, 9069, 9072, 9319, 9324, 9384, 9494, 9552, 9687, 9736, 9774,
 10005, 10093.
 
 **Partial, with what is left:**
@@ -74,7 +74,7 @@ protocols near the end is not counted.
   a registry, bgpfc has none of.
 
 **Later** (AGENTS.md §9 steps 26 to 31): 4364, 4659, 4684, 4798, 7432, 8205,
-8208, 8277, 8669, 8955, 8956, 9012, 9117, 9252, 9552, 9830, 10085.
+8208, 8277, 8669, 8955, 8956, 9012, 9117, 9252, 9830, 10085.
 
 Also used by bgpfc: the Internet-Drafts draft-ietf-sidrops-8210bis-32 and
 draft-ietf-sidrops-aspa-verification-29 (RTR version 2 and ASPA, tracked in
@@ -231,7 +231,7 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 |---|---|---|---|---|
 | [7752](https://datatracker.ietf.org/doc/html/rfc7752) | North-Bound Distribution of Link-State and Traffic Engineering (TE) Information Using BGP | PS; obsoleted by 9552; updated by 9029 | `n/a` |  |
 | [9029](https://datatracker.ietf.org/doc/html/rfc9029) | Updates to the Allocation Policy for the Border Gateway Protocol - Link State (BGP-LS) Parameters Registries | PS; obsoleted by 9552 | `n/a` |  |
-| [9552](https://datatracker.ietf.org/doc/html/rfc9552) | Distribution of Link-State and Traffic Engineering Information Using BGP | PS | `later` | AGENTS.md §9 step 29. |
+| [9552](https://datatracker.ietf.org/doc/html/rfc9552) | Distribution of Link-State and Traffic Engineering Information Using BGP | PS | `done` | `families link-state`: passed on and shown, not produced; AGENTS.md §9 step 29. |
 | [8571](https://datatracker.ietf.org/doc/html/rfc8571) | BGP - Link State (BGP-LS) Advertisement of IGP Traffic Engineering Performance Metric Extensions | PS | `no` |  |
 | [8814](https://datatracker.ietf.org/doc/html/rfc8814) | Signaling Maximum SID Depth (MSD) Using the Border Gateway Protocol - Link State | PS | `no` |  |
 | [9085](https://datatracker.ietf.org/doc/html/rfc9085) | Border Gateway Protocol - Link State (BGP-LS) Extensions for Segment Routing | PS; updated by 9356 | `no` |  |

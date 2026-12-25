@@ -672,6 +672,9 @@ fn selection_done(rib: &Rib, out: &mut Deliver<'_>, restart: &RestartState) {
     }
     for family in std::mem::take(&mut out.selected) {
         bgpfc_log::info!("rib: route selection no longer deferred", family = family);
+        if !family.is_unicast() {
+            continue;
+        }
         let (done, _) = sync_channel(1);
         let ok = out
             .fib
@@ -1682,9 +1685,10 @@ fn log_update(peer: IpAddr, update: &bgpfc_wire::update::DecodedUpdate) {
 }
 
 /// `r`, a route to `prefix`, for the control plane.
-fn route_report(prefix: Prefix, r: &bgpfc_rib::RouteRef<'_>, best: bool) -> RouteReport {
+fn route_report(rib: &Rib, prefix: Prefix, r: &bgpfc_rib::RouteRef<'_>, best: bool) -> RouteReport {
     RouteReport {
         prefix,
+        name: rib.names().name(prefix),
         peer: r.peer,
         attrs: std::sync::Arc::clone(r.attrs),
         path_id: r.path_id,
@@ -1702,7 +1706,10 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
     match q {
         // The loop answers it.
         RibQuery::Convergence => RibReply::Convergence(None),
-        RibQuery::Damped(peer) => RibReply::Damped(rib.damped(*peer, Instant::now())),
+        RibQuery::Damped(peer) => {
+            let all = rib.damped(*peer, Instant::now()).into_iter();
+            RibReply::Damped(all.map(|d| (rib.names().show(d.prefix), d)).collect())
+        }
         RibQuery::Transitions => RibReply::Transitions(transitions.report()),
         RibQuery::NextHops => RibReply::NextHops(NextHopsReport {
             next_hops: rib.next_hops(),
@@ -1726,7 +1733,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
                 .iter()
                 .enumerate()
                 .filter(|(_, r)| *which != Which::Held || r.held.is_some())
-                .map(|(i, r)| route_report(*prefix, r, i == 0 && r.held.is_none()))
+                .map(|(i, r)| route_report(rib, *prefix, r, i == 0 && r.held.is_none()))
                 .collect(),
         ),
         RibQuery::Routes {
@@ -1737,7 +1744,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
         } => RibReply::Routes(
             rib.loc_rib_after(*family, *after)
                 .take(PAGE)
-                .map(|(prefix, b)| route_report(prefix, &b, true))
+                .map(|(prefix, b)| route_report(rib, prefix, &b, true))
                 .collect(),
         ),
         RibQuery::Routes {
@@ -1753,7 +1760,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
                 if page.len() >= PAGE && page.last().is_some_and(|l| l.prefix != prefix) {
                     break;
                 }
-                page.push(route_report(prefix, &r, false));
+                page.push(route_report(rib, prefix, &r, false));
             }
             RibReply::Routes(page)
         }
@@ -1766,7 +1773,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
             rib.refused_after(*addr, *family, *after)
                 .take(PAGE)
                 .map(|(prefix, r, leaves)| {
-                    let mut report = route_report(prefix, &r, true);
+                    let mut report = route_report(rib, prefix, &r, true);
                     report.rov_set = Some(leaves).filter(|s| *s != report.rov);
                     report
                 })

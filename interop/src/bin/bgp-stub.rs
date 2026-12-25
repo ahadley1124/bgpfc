@@ -6,7 +6,7 @@
 //! bgp-stub LOCAL PEER ROUTER-ID AS PEER-IS-OLD
 //! ```
 //!
-//! It connects from the address `LOCAL` to port 179 of `PEER`, again and
+//! It takes every address family that bgpfc knows. It connects from the address `LOCAL` to port 179 of `PEER`, again and
 //! again until a session comes up, as a speaker in `AS` with `ROUTER-ID`.
 //! With `old` for the last argument it is an OLD BGP speaker, one without
 //! the four-octet AS number capability (RFC 6793 §3), and with `new` it has
@@ -84,11 +84,10 @@ fn session(args: &Args) -> std::io::Result<()> {
         Asn(args.asn),
         HoldTime::new(90).expect("a valid hold time"),
         args.router_id,
-        vec![
-            Capability::Multiprotocol(AddressFamily::IPV4_UNICAST),
-            Capability::Multiprotocol(AddressFamily::IPV6_UNICAST),
-            Capability::RouteRefresh,
-        ],
+        (AddressFamily::KNOWN.iter())
+            .map(|(family, _)| Capability::Multiprotocol(*family))
+            .chain([Capability::RouteRefresh])
+            .collect(),
     );
     if args.old {
         open.capabilities

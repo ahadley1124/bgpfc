@@ -7,6 +7,9 @@
 //! Shared by the fuzz target of this name and by the test that replays
 //! `fuzz/seeds` (AGENTS.md §5).
 
+use bgpfc_wire::attribute::PathAttribute;
+use bgpfc_wire::link_state;
+use bgpfc_wire::nlri::Codec;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::{AddPathFamilies, DecodeContext, EncodeContext, PeerKind, UpdateMessage};
 
@@ -78,7 +81,27 @@ pub(crate) fn check(data: &[u8]) {
             assert!(!d.message.has_reachable());
             assert_eq!(d.withdrawals().count() + d.announcements().count(), 0);
         }
-        if d.treated_as_withdraw.is_some() || !d.discarded.is_empty() {
+        let message = &d.message;
+        let reach = message.mp_reach.iter().map(|r| (r.family, &r.objects));
+        let unreach = message.mp_unreach.iter().map(|u| (u.family, &u.objects));
+        for (family, objects) in reach.chain(unreach) {
+            for nlri in &objects.all {
+                let codec = Codec::of(family).expect("a family with a codec");
+                let mut wire = Vec::new();
+                codec.write(nlri, &mut wire);
+                assert_eq!(wire.len(), codec.wire_len(nlri));
+                assert_ne!(codec.show(&nlri.key).to_string(), "");
+            }
+        }
+        for a in &message.attributes {
+            if let PathAttribute::Unknown { value, .. } = a {
+                let _ = link_state::attribute(value);
+            }
+        }
+        if d.treated_as_withdraw.is_some()
+            || !d.discarded.is_empty()
+            || message.nlri_discarded() > 0
+        {
             continue;
         }
         let enc = EncodeContext {

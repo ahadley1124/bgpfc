@@ -1246,16 +1246,32 @@ impl GoBgp {
     /// If the config cannot be written or `gobgpd` cannot be spawned.
     #[must_use]
     pub fn start(lab: &Lab, ns: &str, opts: &OtherOpts) -> GoBgp {
+        GoBgp::start_with(lab, ns, opts, &["ipv4-unicast"])
+    }
+
+    /// The same, with these address families, as `GoBGP` calls them.
+    ///
+    /// # Panics
+    /// As [`GoBgp::start`].
+    #[must_use]
+    pub fn start_with(lab: &Lab, ns: &str, opts: &OtherOpts, families: &[&str]) -> GoBgp {
         let cfg = lab.dir.join(format!("gobgpd-{ns}.toml"));
+        let families: Vec<String> = (families.iter())
+            .map(|name| {
+                format!(
+                    "  [[neighbors.afi-safis]]\n    [neighbors.afi-safis.config]\n\
+                     \x20     afi-safi-name = \"{name}\"\n"
+                )
+            })
+            .collect();
+        let families = families.concat();
         fs::write(
             &cfg,
             format!(
                 "[global.config]\n  as = {local_as}\n  router-id = \"{local}\"\n\
                  \x20 local-address-list = [\"{local}\"]\n\n\
                  [[neighbors]]\n  [neighbors.config]\n    neighbor-address = \"{neighbor}\"\n\
-                 \x20   peer-as = {remote_as}\n  [neighbors.timers.config]\n    hold-time = 30\n\
-                 \x20 [[neighbors.afi-safis]]\n    [neighbors.afi-safis.config]\n\
-                 \x20     afi-safi-name = \"ipv4-unicast\"\n",
+                 \x20   peer-as = {remote_as}\n  [neighbors.timers.config]\n    hold-time = 30\n{families}",
                 local_as = opts.local_as,
                 local = opts.local,
                 neighbor = opts.neighbor,

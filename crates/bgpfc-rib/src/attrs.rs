@@ -20,8 +20,10 @@ use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Aggregator, Origin, PathAttribute, code, flags};
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
+use bgpfc_wire::link_state;
 use bgpfc_wire::mp::{MpReach, NextHop};
 use bgpfc_wire::nhc::Nhc;
+use bgpfc_wire::nlri::Objects;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Afi, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PathIds, UpdateMessage};
@@ -72,6 +74,9 @@ pub enum Forward {
     /// Where the kernel's own routes send it: a route of our own
     /// ([`crate::local`]), which has no next hop and is not installed.
     Kernel,
+    /// Nowhere: a route of a family that is not for forwarding. Its next hop, if
+    /// it has one, only says who had the route first, and need not resolve.
+    Nowhere,
 }
 
 /// The path attributes of one route, in canonical form.
@@ -225,6 +230,11 @@ impl PathAttrs {
                 PathAttribute::Aigp(a) => attrs.aigp = Some(Box::new(a.clone())),
                 PathAttribute::OriginatorId(id) => originator = Some(*id),
                 PathAttribute::ClusterList(list) => clusters = Some(list),
+                // RFC 9552 §5.3: for the routes of its family alone.
+                PathAttribute::Unknown { code, .. }
+                    if *code == link_state::ATTRIBUTE
+                        && (m.mp_reach.as_ref())
+                            .is_none_or(|r| r.family != AddressFamily::LINK_STATE) => {}
                 PathAttribute::Unknown { flags, code, value } => {
                     unknown.push(UnknownAttribute {
                         flags: *flags,
@@ -272,10 +282,19 @@ impl PathAttrs {
                 && !Nhc::decode(&u.value).is_some_and(|n| n.describes(&self.next_hop, sender))
         };
         if self.unknown.iter().any(foreign) {
+            self.remove_unknown(code::NEXT_HOP_CHARACTERISTICS);
+        }
+    }
+
+    /// Leave out the attribute `code`; whether there was one.
+    pub(crate) fn remove_unknown(&mut self, code: u8) -> bool {
+        let has = self.unknown.iter().any(|u| u.code == code);
+        if has {
             let mut kept = std::mem::take(&mut self.unknown).into_vec();
-            kept.retain(|u| u.code != code::NEXT_HOP_CHARACTERISTICS);
+            kept.retain(|u| u.code != code);
             self.unknown = kept.into_boxed_slice();
         }
+        has
     }
 
     /// The next hop to use as an address (the global one for IPv6). That of
@@ -286,9 +305,10 @@ impl PathAttrs {
         match self.marks.forward {
             Forward::NextHop => {}
             Forward::Discard => return Hop::DISCARD.gateway,
-            Forward::Kernel => return KERNELS,
+            Forward::Kernel | Forward::Nowhere => return KERNELS,
         }
         match &self.next_hop {
+            NextHop::None => KERNELS,
             NextHop::Ipv4(a) => IpAddr::V4(*a),
             NextHop::Ipv6 { global, .. } => IpAddr::V6(*global),
         }
@@ -344,6 +364,7 @@ impl PathAttrs {
                     family,
                     next_hop: self.next_hop,
                     nlri,
+                    objects: Objects::default(),
                 });
             }
         }
@@ -358,6 +379,7 @@ impl PathAttrs {
         for a in &mut out {
             if let PathAttribute::Unknown { flags, code, .. } = a
                 && *code != code::NEXT_HOP_CHARACTERISTICS
+                && *flags & flags::TRANSITIVE != 0
             {
                 // RFC 4271 §5: an unrecognised optional transitive
                 // attribute is passed on with the Partial bit set.
@@ -429,6 +451,7 @@ impl PathAttrs {
         match self.next_hop {
             NextHop::Ipv4(_) => Afi::Ipv4,
             NextHop::Ipv6 { .. } => Afi::Ipv6,
+            NextHop::None => Afi::Unknown(0),
         }
     }
 }

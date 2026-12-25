@@ -1239,6 +1239,8 @@ pub enum Match {
     /// [`RovState::satisfies`](bgpfc_rpki::RovState::satisfies) reads it:
     /// `not-found` holds for a route not validated (`disabled`) too.
     Rpki(RovState),
+    /// `match family NAME`.
+    Family(AddressFamily),
 }
 
 /// How a `set ... community` action changes the set.

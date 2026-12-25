@@ -74,10 +74,13 @@ impl Flags {
     const OUR_NEXT_HOP: u16 = 1 << 8;
     const DISCARD: u16 = 1 << 9;
     const KERNEL: u16 = 1 << 10;
+    const NOWHERE: u16 = 1 << 11;
+    /// There is no next hop at all.
+    const NO_NEXT_HOP: u16 = 1 << 12;
 
     fn of(a: &PathAttrs) -> Flags {
         let (v6, link_local) = match a.next_hop {
-            NextHop::Ipv4(_) => (false, false),
+            NextHop::Ipv4(_) | NextHop::None => (false, false),
             NextHop::Ipv6 { link_local, .. } => (true, link_local.is_some()),
         };
         let bits = [
@@ -90,6 +93,8 @@ impl Flags {
             (a.marks.next_hop, Flags::OUR_NEXT_HOP),
             (a.marks.forward == Forward::Discard, Flags::DISCARD),
             (a.marks.forward == Forward::Kernel, Flags::KERNEL),
+            (a.marks.forward == Forward::Nowhere, Flags::NOWHERE),
+            (a.next_hop == NextHop::None, Flags::NO_NEXT_HOP),
         ];
         let origin = u16::from(a.origin as u8);
         Flags(
@@ -141,6 +146,7 @@ impl From<PathAttrs> for AttrSet {
             + 3 * a.large_communities.len();
         let mut words = Vec::with_capacity(n);
         match a.next_hop {
+            NextHop::None => {}
             NextHop::Ipv4(h) => words.push(h.to_bits()),
             NextHop::Ipv6 { global, link_local } => {
                 words.extend(words_of(global));
@@ -245,6 +251,8 @@ impl AttrSet {
             Forward::Discard
         } else if self.flags.has(Flags::KERNEL) {
             Forward::Kernel
+        } else if self.flags.has(Flags::NOWHERE) {
+            Forward::Nowhere
         } else {
             Forward::NextHop
         }
@@ -253,6 +261,7 @@ impl AttrSet {
     /// How many words the next hop takes.
     fn next_hop_words(&self) -> usize {
         match (self.flags.has(Flags::V6), self.flags.has(Flags::LINK_LOCAL)) {
+            _ if self.flags.has(Flags::NO_NEXT_HOP) => 0,
             (false, _) => 1,
             (true, false) => 4,
             (true, true) => 8,
@@ -269,8 +278,8 @@ impl AttrSet {
     /// `NEXT_HOP`, or the `MP_REACH_NLRI` next hop.
     #[must_use]
     pub fn next_hop(&self) -> NextHop {
-        // invariant: one word at least.
         match &self.words[..self.next_hop_words()] {
+            [] => NextHop::None,
             [v4] => NextHop::Ipv4(Ipv4Addr::from_bits(*v4)),
             v6 => {
                 let (global, link_local) = v6.split_at(4);
@@ -287,10 +296,12 @@ impl AttrSet {
     pub fn next_hop_addr(&self) -> IpAddr {
         match self.forward() {
             Forward::Discard => return Hop::DISCARD.gateway,
-            Forward::Kernel => return KERNELS,
+            Forward::Kernel | Forward::Nowhere => return KERNELS,
             Forward::NextHop => {}
         }
-        if self.flags.has(Flags::V6) {
+        if self.flags.has(Flags::NO_NEXT_HOP) {
+            KERNELS
+        } else if self.flags.has(Flags::V6) {
             v6_of(&self.words[..4]).into()
         } else {
             Ipv4Addr::from_bits(self.words[0]).into()

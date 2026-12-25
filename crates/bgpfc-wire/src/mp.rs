@@ -12,6 +12,7 @@
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use crate::nlri::{Codec, Objects};
 use crate::prefix::{
     NlriError, Prefix, decode_prefixes, decode_prefixes_with_ids, encode_prefixes,
     encode_prefixes_with_ids,
@@ -35,6 +36,8 @@ pub enum NextHop {
         /// with the next hop and the receiver (RFC 2545 §3).
         link_local: Option<Ipv6Addr>,
     },
+    /// None: the routes of some families lead nowhere (RFC 8955 §4).
+    None,
 }
 
 impl NextHop {
@@ -42,6 +45,7 @@ impl NextHop {
     #[must_use]
     pub const fn wire_len(&self) -> u8 {
         match self {
+            NextHop::None => 0,
             NextHop::Ipv4(_) => 4,
             NextHop::Ipv6 {
                 link_local: None, ..
@@ -63,6 +67,16 @@ impl NextHop {
         match self {
             NextHop::Ipv4(a) => is_host_ipv4(*a),
             NextHop::Ipv6 { global, .. } => is_global_ipv6(*global),
+            NextHop::None => true,
+        }
+    }
+
+    /// The address or addresses of `len` octets, whatever the family.
+    pub(crate) fn by_length(r: &mut Reader<'_>, len: u8) -> Option<NextHop> {
+        match len {
+            0 => Some(NextHop::None),
+            4 => NextHop::decode(r, Afi::Ipv4, len, false),
+            _ => NextHop::decode(r, Afi::Ipv6, len, false),
         }
     }
 
@@ -82,6 +96,7 @@ impl NextHop {
     /// Append the address or addresses, [`NextHop::wire_len`] octets.
     pub fn encode(&self, out: &mut Vec<u8>) {
         match self {
+            NextHop::None => {}
             NextHop::Ipv4(a) => out.put_bytes(&a.octets()),
             NextHop::Ipv6 { global, link_local } => {
                 out.put_bytes(&scope::raw_v6(*global).octets());
@@ -150,6 +165,7 @@ pub const fn is_global_ipv6(a: Ipv6Addr) -> bool {
 impl fmt::Display for NextHop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            NextHop::None => f.write_str("-"),
             NextHop::Ipv4(a) => a.fmt(f),
             NextHop::Ipv6 {
                 global,
@@ -173,6 +189,9 @@ pub struct MpReach {
     pub next_hop: NextHop,
     /// Advertised prefixes.
     pub nlri: Vec<Prefix>,
+    /// The NLRI of a family whose destinations are no IP prefixes; `nlri` is
+    /// empty then.
+    pub objects: Objects,
 }
 
 /// `MP_UNREACH_NLRI` (type 15): withdrawn routes of one family
@@ -183,6 +202,9 @@ pub struct MpUnreach {
     pub family: AddressFamily,
     /// Withdrawn prefixes.
     pub withdrawn: Vec<Prefix>,
+    /// The withdrawn routes of a family whose destinations are no IP
+    /// prefixes.
+    pub objects: Objects,
 }
 
 /// Minimum `MP_REACH_NLRI` length (RFC 7606 §5.3).
@@ -202,7 +224,7 @@ pub fn family_of(value: &[u8]) -> Option<AddressFamily> {
 }
 
 fn supported(family: AddressFamily) -> bool {
-    matches!(family.afi, Afi::Ipv4 | Afi::Ipv6) && family.safi == Safi::Unicast
+    family.is_unicast() || Codec::of(family).is_some()
 }
 
 impl MpReach {
@@ -245,18 +267,35 @@ impl MpReach {
             return Err(MpError::UnsupportedFamily(family));
         }
         let nh_len = r.u8().unwrap_or_default();
-        let next_hop = NextHop::decode(&mut r, afi, nh_len, extended_next_hop).ok_or(
-            MpError::BadNextHopLength {
-                family,
-                len: nh_len,
-            },
-        )?;
+        let codec = Codec::of(family);
+        let next_hop = match codec {
+            Some(codec) => codec.next_hop(&mut r, nh_len),
+            None => NextHop::decode(&mut r, afi, nh_len, extended_next_hop),
+        }
+        .ok_or(MpError::BadNextHopLength {
+            family,
+            len: nh_len,
+        })?;
         // RFC 4760 §3: Reserved, SHOULD be ignored. Its absence means the
         // next hop overran the attribute.
         let _reserved = r.u8().map_err(|_| MpError::BadNextHopLength {
             family,
             len: nh_len,
         })?;
+        if let Some(codec) = codec {
+            let (objects, ids) =
+                (codec.decode(r.rest(), add_path.contains(family))).map_err(MpError::Nlri)?;
+            let nlri = Vec::new();
+            return Ok((
+                MpReach {
+                    family,
+                    next_hop,
+                    nlri,
+                    objects,
+                },
+                ids,
+            ));
+        }
         let (nlri, ids) = if add_path.contains(family) {
             decode_prefixes_with_ids(r.rest(), afi).map_err(MpError::Nlri)?
         } else {
@@ -270,6 +309,7 @@ impl MpReach {
                 family,
                 next_hop,
                 nlri,
+                objects: Objects::default(),
             },
             ids,
         ))
@@ -290,7 +330,9 @@ impl MpReach {
         out.put_u8(self.next_hop.wire_len());
         self.next_hop.encode(out);
         out.put_u8(0);
-        if ids.is_empty() {
+        if let Some(codec) = Codec::of(self.family) {
+            codec.encode(&self.objects.all, ids, out);
+        } else if ids.is_empty() {
             encode_prefixes(&self.nlri, out);
         } else {
             encode_prefixes_with_ids(&self.nlri, ids, out);
@@ -332,6 +374,19 @@ impl MpUnreach {
         if !supported(family) {
             return Err(MpError::UnsupportedFamily(family));
         }
+        if let Some(codec) = Codec::of(family) {
+            let (objects, ids) =
+                (codec.decode(r.rest(), add_path.contains(family))).map_err(MpError::Nlri)?;
+            let withdrawn = Vec::new();
+            return Ok((
+                MpUnreach {
+                    family,
+                    withdrawn,
+                    objects,
+                },
+                ids,
+            ));
+        }
         let (withdrawn, ids) = if add_path.contains(family) {
             decode_prefixes_with_ids(r.rest(), afi).map_err(MpError::Nlri)?
         } else {
@@ -340,7 +395,14 @@ impl MpUnreach {
                 Vec::new(),
             )
         };
-        Ok((MpUnreach { family, withdrawn }, ids))
+        Ok((
+            MpUnreach {
+                family,
+                withdrawn,
+                objects: Objects::default(),
+            },
+            ids,
+        ))
     }
 
     /// Append the attribute value: AFI, SAFI, withdrawn routes
@@ -355,7 +417,9 @@ impl MpUnreach {
     pub fn encode_with(&self, ids: &[PathId], out: &mut Vec<u8>) {
         out.put_u16(self.family.afi.to_u16());
         out.put_u8(self.family.safi.to_u8());
-        if ids.is_empty() {
+        if let Some(codec) = Codec::of(self.family) {
+            codec.encode(&self.objects.all, ids, out);
+        } else if ids.is_empty() {
             encode_prefixes(&self.withdrawn, out);
         } else {
             encode_prefixes_with_ids(&self.withdrawn, ids, out);
@@ -427,6 +491,7 @@ mod tests {
     fn ipv6_unicast_reach_round_trips() {
         // RFC 2545 §3: global next hop then link-local, length 32.
         let m = MpReach {
+            objects: Objects::default(),
             family: AddressFamily::IPV6_UNICAST,
             next_hop: NextHop::Ipv6 {
                 global: "2001:db8::1".parse().unwrap(),
@@ -526,6 +591,7 @@ mod tests {
     #[test]
     fn ipv4_nlri_with_ipv4_or_ipv6_next_hop() {
         let v4 = MpReach {
+            objects: Objects::default(),
             family: AddressFamily::IPV4_UNICAST,
             next_hop: NextHop::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
             nlri: vec![p("10.0.0.0/8")],
@@ -565,6 +631,7 @@ mod tests {
         wire.extend_from_slice(&link_local.octets());
         wire.extend_from_slice(&[0, 24, 192, 0, 2]);
         let m = MpReach {
+            objects: Objects::default(),
             family: AddressFamily::IPV4_UNICAST,
             next_hop: NextHop::Ipv6 {
                 global,
@@ -658,6 +725,7 @@ mod tests {
     #[test]
     fn unreach_round_trip_and_errors() {
         let m = MpUnreach {
+            objects: Objects::default(),
             family: AddressFamily::IPV6_UNICAST,
             withdrawn: vec![p("2001:db8::/32")],
         };

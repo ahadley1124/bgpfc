@@ -202,7 +202,7 @@ fn one_moved(r: Revalidation, peer: IpAddr, route: RouteStatus) -> Revalidation 
     let prefix = r.sample[0];
     let family = match prefix {
         Prefix::V4 { .. } => V4,
-        Prefix::V6 { .. } => V6,
+        Prefix::V6 { .. } | Prefix::Object(_) => V6,
     };
     Revalidation {
         transitions: vec![crate::Transition {

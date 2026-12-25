@@ -115,6 +115,9 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
 - BGP Roles and the Only to Customer attribute (RFC 9234, `role` per neighbor),
   with the Role Mismatch NOTIFICATION and an optional strict mode; interop
   tests against BIRD 2.14.
+- BGP Link-State (RFC 9552), with `families link-state`: the topology of an IGP
+  passed on as it came, reflected, sent to monitoring stations, and shown in
+  full over HTTP; tested with GoBGP.
 - Enhanced Route Refresh (RFC 7313), advertised unless a neighbor has
   `enhanced-refresh no;` and used on sessions where both sides advertised it
   and the peer advertised Route Refresh as well:
@@ -717,8 +720,8 @@ start rpki` naming both versions.
 ```sh
 bgpfcctl show neighbors
 bgpfcctl show neighbor 198.51.100.1
-bgpfcctl show routes [ipv4|ipv6] [prefix] [held]
-bgpfcctl show routes [ipv4|ipv6] refused-to NEIGHBOR
+bgpfcctl show routes [FAMILY] [prefix] [held]
+bgpfcctl show routes [FAMILY] refused-to NEIGHBOR
 bgpfcctl show convergence
 bgpfcctl show fib
 bgpfcctl show nexthops

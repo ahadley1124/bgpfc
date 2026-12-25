@@ -23,7 +23,7 @@ impl PrefixRule {
         let own = e.prefix.prefix_len();
         let max = match e.prefix {
             Prefix::V4 { .. } => 32,
-            Prefix::V6 { .. } => 128,
+            Prefix::V6 { .. } | Prefix::Object(_) => 128,
         };
         let (min_len, max_len) = match (e.ge, e.le) {
             (None, None) => (own, own),

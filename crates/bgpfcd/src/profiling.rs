@@ -489,6 +489,7 @@ mod tests {
         );
         let v6 = UpdateMessage {
             mp_unreach: Some(MpUnreach {
+                objects: bgpfc_wire::nlri::Objects::default(),
                 family: AddressFamily::IPV6_UNICAST,
                 withdrawn: Vec::new(),
             }),
@@ -502,6 +503,7 @@ mod tests {
         assert_eq!(end_of_rib(&decoded(withdraw)), None);
         let v6_withdraw = UpdateMessage {
             mp_unreach: Some(MpUnreach {
+                objects: bgpfc_wire::nlri::Objects::default(),
                 family: AddressFamily::IPV6_UNICAST,
                 withdrawn: vec!["2001:db8::/32".parse().unwrap()],
             }),

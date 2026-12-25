@@ -40,6 +40,7 @@ mod local_as;
 mod long_lived;
 mod monitor;
 mod multipath;
+mod names;
 mod nexthop;
 mod orf;
 mod reflection;
@@ -219,6 +220,7 @@ fn withdraw(prefixes: &[&str]) -> DecodedUpdate {
     let mut message = UpdateMessage::default();
     if prefixes[0].contains(':') {
         message.mp_unreach = Some(bgpfc_wire::mp::MpUnreach {
+            objects: bgpfc_wire::nlri::Objects::default(),
             family: V6,
             withdrawn: prefixes.iter().map(|s| p(s)).collect(),
         });
@@ -1026,6 +1028,7 @@ fn an_update_with_both_ipv4_fields_keeps_each_next_hop() {
     outputs(|o| rib.peer_up(a.clone(), now(), o));
     let mut d = announce(&["198.51.100.0/24"], &attrs(&[65_001], "192.0.2.1"));
     d.message.mp_reach = Some(bgpfc_wire::mp::MpReach {
+        objects: bgpfc_wire::nlri::Objects::default(),
         family: V4,
         next_hop: v6_next_hop("2001:db8::1", "fe80::1"),
         nlri: vec![p("203.0.113.0/24")],
@@ -1282,6 +1285,7 @@ fn own_address_next_hops_per_part_family_and_limit() {
     let own = attrs(&[65_001], "10.0.0.254");
     let mut d = announce(&["203.0.113.0/24"], &own);
     d.message.mp_reach = Some(bgpfc_wire::mp::MpReach {
+        objects: bgpfc_wire::nlri::Objects::default(),
         family: V6,
         next_hop: NextHop::Ipv6 {
             global: "::ffff:10.0.0.254".parse().unwrap(),
@@ -1690,6 +1694,7 @@ fn each_update_carries_one_kind_of_route_with_mp_attributes_first() {
     message.withdrawn = vec![p("192.0.2.0/24")];
     message.mp_reach = v6.to_update(V6, vec![p("2001:db8:2::/48")]).mp_reach;
     message.mp_unreach = Some(bgpfc_wire::mp::MpUnreach {
+        objects: bgpfc_wire::nlri::Objects::default(),
         family: V6,
         withdrawn: vec![p("2001:db8:1::/48")],
     });

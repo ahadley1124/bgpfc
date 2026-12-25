@@ -1,0 +1,182 @@
+//! The destinations that are no IP prefixes: each gets a number, by which the
+//! RIB keeps routes to it as it keeps those to a prefix ([`Prefix::Object`]).
+//!
+//! So one RIB serves every family, and what it does with a route, from the
+//! Adj-RIB-In to a graceful restart, is written once. A family differs in how
+//! its NLRI is read ([`bgpfc_wire::nlri`]) and in what its routes are for: those
+//! to an IP prefix say where to send packets, and the rest are to be handed on,
+//! to neighbors and to whoever uses them here ([`Forward::Nowhere`]).
+//!
+//! A number is for as long as there are routes to its destination.
+//!
+//! [`Forward::Nowhere`]: crate::Forward::Nowhere
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use bgpfc_wire::nlri::{Codec, Nlri, Objects};
+use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::types::AddressFamily;
+use bgpfc_wire::update::{DecodedUpdate, UpdateMessage};
+
+/// Numbers below which it is not worth looking for unused ones.
+const FEW: usize = 1024;
+
+/// The numbered destinations.
+#[derive(Debug, Default)]
+pub struct Names {
+    /// By number; a free number has none.
+    all: Vec<Option<(AddressFamily, Arc<[u8]>)>>,
+    index: HashMap<(AddressFamily, Arc<[u8]>), u32>,
+    free: Vec<u32>,
+    /// How many there were after the last look for unused ones.
+    kept: usize,
+}
+
+impl Names {
+    /// The destination that `nlri` of `family` is to.
+    fn number(&mut self, family: AddressFamily, nlri: &Nlri) -> Prefix {
+        let key: Arc<[u8]> = Arc::from(&*nlri.key);
+        let id = if let Some(id) = self.index.get(&(family, Arc::clone(&key))) {
+            *id
+        } else {
+            let id = self.free.pop().unwrap_or_else(|| {
+                self.all.push(None);
+                // invariant: fewer than 2^32 destinations fit in memory.
+                u32::try_from(self.all.len() - 1).unwrap()
+            });
+            self.all[at(id)] = Some((family, Arc::clone(&key)));
+            self.index.insert((family, key), id);
+            id
+        };
+        Prefix::Object(id.to_be_bytes())
+    }
+
+    /// The number that the destination `key` of `family` has.
+    #[must_use]
+    pub fn find(&self, family: AddressFamily, key: &[u8]) -> Option<Prefix> {
+        let id = self.index.get(&(family, Arc::from(key)))?;
+        Some(Prefix::Object(id.to_be_bytes()))
+    }
+
+    fn all_of(&mut self, family: AddressFamily, objects: &Objects) -> Vec<Prefix> {
+        let all = objects.all.iter();
+        all.map(|n| self.number(family, n)).collect()
+    }
+
+    /// `update` with the numbers of its destinations in place of their names,
+    /// if it has any.
+    pub fn read(&mut self, update: &DecodedUpdate) -> Option<DecodedUpdate> {
+        let m = &update.message;
+        let any = m
+            .mp_reach
+            .as_ref()
+            .is_some_and(|r| !r.objects.all.is_empty())
+            || (m.mp_unreach.as_ref()).is_some_and(|u| !u.objects.all.is_empty());
+        if !any {
+            return None;
+        }
+        let mut update = update.clone();
+        if let Some(r) = &mut update.message.mp_reach {
+            r.nlri.extend(self.all_of(r.family, &r.objects));
+        }
+        if let Some(u) = &mut update.message.mp_unreach {
+            u.withdrawn.extend(self.all_of(u.family, &u.objects));
+        }
+        Some(update)
+    }
+
+    fn nlri(&self, p: Prefix) -> Option<Nlri> {
+        Some(Nlri {
+            key: self.key(p)?.1.into(),
+            rest: Box::default(),
+        })
+    }
+
+    /// The reverse of [`Names::read`], for an UPDATE about to be sent.
+    pub(crate) fn write(&self, m: &mut UpdateMessage) {
+        let named = |numbers: &mut Vec<Prefix>| -> Objects {
+            let all: Vec<Nlri> = numbers.drain(..).filter_map(|p| self.nlri(p)).collect();
+            all.into()
+        };
+        if let Some(r) = (m.mp_reach.as_mut()).filter(|r| Codec::of(r.family).is_some()) {
+            r.objects = named(&mut r.nlri);
+        }
+        if let Some(u) = (m.mp_unreach.as_mut()).filter(|u| Codec::of(u.family).is_some()) {
+            u.objects = named(&mut u.withdrawn);
+        }
+    }
+
+    /// The family and the octets that name the destination `p`, if it is a
+    /// numbered one.
+    ///
+    /// Time: O(1).
+    #[must_use]
+    pub fn key(&self, p: Prefix) -> Option<(AddressFamily, &[u8])> {
+        let Prefix::Object(id) = p else { return None };
+        let (family, key) = self.all.get(at(u32::from_be_bytes(id)))?.as_ref()?;
+        Some((*family, key))
+    }
+
+    /// The same, to keep.
+    #[must_use]
+    pub fn name(&self, p: Prefix) -> Option<(AddressFamily, Arc<[u8]>)> {
+        let Prefix::Object(id) = p else { return None };
+        self.all.get(at(u32::from_be_bytes(id)))?.clone()
+    }
+
+    /// `p` for people: the prefix, or what a numbered one is.
+    #[must_use]
+    pub fn show(&self, p: Prefix) -> String {
+        match self.key(p).and_then(|(f, key)| Some((Codec::of(f)?, key))) {
+            Some((codec, key)) => codec.show(key).to_string(),
+            None => p.to_string(),
+        }
+    }
+
+    /// Octets of `p` in an UPDATE.
+    pub(crate) fn wire_len(&self, p: Prefix) -> usize {
+        match self.key(p) {
+            // Labels and the like are counted by who knows them.
+            Some((_, key)) => key.len(),
+            None => 1 + usize::from(p.prefix_len().div_ceil(8)),
+        }
+    }
+
+    /// Whether it is time to look for numbers that no route has any more: there
+    /// are twice as many as were left the last time.
+    pub(crate) fn is_untidy(&self) -> bool {
+        self.index.len() >= 2 * self.kept.max(FEW)
+    }
+
+    /// Free the numbers of the destinations that `used` does not know.
+    pub(crate) fn sweep(&mut self, used: impl Fn(AddressFamily, Prefix) -> bool) {
+        for (id, slot) in (0u32..).zip(&mut self.all) {
+            let Some((family, _)) = slot else { continue };
+            if !used(*family, Prefix::Object(id.to_be_bytes())) {
+                // invariant: checked above.
+                self.index.remove(&slot.take().unwrap());
+                self.free.push(id);
+            }
+        }
+        self.kept = self.index.len();
+        self.index.shrink_to(2 * self.kept);
+    }
+
+    /// How many destinations have a number.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    /// Whether none has.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+}
+
+fn at(id: u32) -> usize {
+    // invariant: handed out as the length of a Vec.
+    usize::try_from(id).unwrap()
+}

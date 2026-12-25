@@ -74,6 +74,7 @@ enum Clause {
     Neighbor(IpAddr),
     Attribute(u8),
     Rpki(RovState),
+    Family(AddressFamily),
 }
 
 /// A `set` action on the attributes, with any set it names looked up.
@@ -284,6 +285,7 @@ impl PolicySet {
             Clause::Rpki(wanted) => (route.egress)
                 .map_or(rov, |e| e.state(attrs.as_path()))
                 .satisfies(*wanted),
+            Clause::Family(family) => route.family == *family,
         }
     }
 }

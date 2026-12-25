@@ -75,6 +75,7 @@ pub mod limits;
 pub mod local;
 pub mod monitor;
 pub mod multipath;
+mod names;
 pub mod nexthop;
 mod orf;
 pub mod otc;
@@ -120,6 +121,7 @@ pub use export::{Batch, Source};
 pub use limits::{Counted, LimitReport, Over, PrefixLimit};
 pub use monitor::{Change, Watch};
 pub use multipath::{Hops, Multipath};
+pub use names::Names;
 pub use orf::{Cleared, Filtered};
 pub use peer::{
     Ases, EnhancedRefresh, LocalAs, LongLived, PathLimit, PeerInfo, RouteServer, SessionOptions,
@@ -709,6 +711,22 @@ struct PeerState {
 }
 
 impl PeerState {
+    /// The destinations that are no IP prefixes of which something is remembered
+    /// for the peer, though there may be no route to them any more: what it has
+    /// yet to be told, or how its own routes flapped.
+    fn minded(&self) -> impl Iterator<Item = Prefix> {
+        let held = self.pacing.iter().flat_map(|(_, x)| x.all_held());
+        let sent = self.sent.iter().flat_map(|(_, s)| s.iter());
+        let instead = self.instead.iter().flat_map(|(_, i)| i.iter());
+        let rejected = self.limits.rejected.iter().flat_map(|(_, r)| r);
+        (held.map(|(p, _)| p))
+            .chain(sent.map(|(p, _)| p))
+            .chain(instead.map(|(p, _)| p))
+            .chain(rejected.map(|(p, _)| *p))
+            .chain(self.damper.iter().flat_map(|d| d.minded()))
+            .filter(Prefix::is_object)
+    }
+
     /// Routes of `family` in the Adj-RIB-In.
     fn received(&self, family: AddressFamily) -> usize {
         self.adj_in_count.get(family).copied().unwrap_or(0)
@@ -899,6 +917,8 @@ struct Context {
     router_id: Option<RouterId>,
     policies: Arc<Local>,
     interner: Interner,
+    /// The destinations that are no IP prefixes.
+    names: Names,
     /// Where validation states come from (issue #56): [`NullSource`],
     /// every route `Disabled`, until [`Rib::validation_changed`] says
     /// otherwise.
@@ -944,10 +964,12 @@ fn verdict_on_path(
     source: &dyn ValidationSource,
     mode: AspaMode,
     from: &PeerInfo,
-    path: PathRef<'_>,
+    attrs: &AttrSet,
 ) -> AspaState {
+    // §5: for routes to IPv4 and IPv6 prefixes.
+    let verifies = mode.verifies() && attrs.marks().forward != Forward::Nowhere;
     match from.role.and_then(PathDirection::for_local_role) {
-        Some(direction) if mode.verifies() => source.aspa(path, direction),
+        Some(direction) if verifies => source.aspa(attrs.as_path(), direction),
         _ => AspaState::Disabled,
     }
 }
@@ -1145,6 +1167,7 @@ impl Rib {
                     router_id: None,
                     policies: Arc::new(Local::new(policies)),
                     interner: Interner::default(),
+                    names: Names::default(),
                     validation: Arc::new(NullSource),
                     // RFC 8481 §5: "Absent specific operator
                     // configuration, policy MUST NOT be applied"; the
@@ -1726,6 +1749,8 @@ impl Rib {
         let Some(id) = self.s.up_id(addr) else {
             return;
         };
+        let numbered = self.numbered(update);
+        let update = numbered.as_ref().unwrap_or(update);
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.damps = self.s.peer(id).damper.is_some();
         if let Some(limit) = self.apply(id, update, &mut scratch) {
@@ -1759,6 +1784,25 @@ impl Rib {
         scratch.flaps.clear();
         scratch.damps = false;
         self.scratch = scratch;
+    }
+
+    /// `update` with its destinations numbered, if they are no IP prefixes.
+    fn numbered(&mut self, update: &DecodedUpdate) -> Option<DecodedUpdate> {
+        let Rib { tables, s, .. } = self;
+        if s.cx.names.is_untidy() {
+            let peers = s.peers.iter().flatten();
+            let minded: HashSet<Prefix> = peers.flat_map(PeerState::minded).collect();
+            s.cx.names.sweep(|family, p| {
+                minded.contains(&p) || tables.get(family).is_some_and(|t| t.get(p).is_some())
+            });
+        }
+        s.cx.names.read(update)
+    }
+
+    /// The destinations that are no IP prefixes, to say what one is.
+    #[must_use]
+    pub fn names(&self) -> &Names {
+        &self.s.cx.names
     }
 
     /// Apply an UPDATE's family disables, withdrawals, then
@@ -1860,7 +1904,7 @@ impl Rib {
             }
             let paths = (prefixes, path_ids);
             let next_hop = on_link(next_hop, info.addr);
-            let attrs = match admit(cx, info, &update.message, next_hop) {
+            let attrs = match admit(cx, info, &update.message, (family, next_hop)) {
                 Ok(attrs) => attrs,
                 // Not kept in the Adj-RIB-In, and what the peer sent before
                 // for the prefixes goes too: the new announcement replaced
@@ -1886,12 +1930,7 @@ impl Rib {
             let part = Part {
                 family,
                 peer: id,
-                aspa: verdict_on_path(
-                    &*cx.validation,
-                    cx.acting.ranking.aspa,
-                    info,
-                    attrs.as_path(),
-                ),
+                aspa: verdict_on_path(&*cx.validation, cx.acting.ranking.aspa, info, &attrs),
                 origin,
                 attrs: &attrs,
                 damper: state.damper.as_deref(),
@@ -2299,10 +2338,7 @@ impl Rib {
     /// RIB's routes alone.
     fn offer_again(&mut self, freed: &[Prefix], out: &mut impl Sink) {
         for &prefix in freed {
-            let family = match prefix {
-                Prefix::V4 { .. } => AddressFamily::IPV4_UNICAST,
-                Prefix::V6 { .. } => AddressFamily::IPV6_UNICAST,
-            };
+            let family = prefix.family();
             // RFC 4724 §4.1: nothing for the FIB while route selection is
             // deferred; its end offers every route.
             if self.s.deferred(family) {
@@ -2904,7 +2940,7 @@ impl Sessions {
         // reports against that.
         let mut next_hop = None;
         let mut previous = None;
-        if self.multipath.enabled() {
+        if self.multipath.enabled() && family.is_unicast() {
             (previous, next_hop) = self.note_hops(prefix, dest);
         }
         let next_hop =
@@ -2921,7 +2957,7 @@ impl Sessions {
                 previous,
             }));
         }
-        if route_changed && self.summaries.cover(prefix) {
+        if route_changed && family.is_unicast() && self.summaries.cover(prefix) {
             let own = self.id(LocalSource::Aggregated.addr());
             let seen = |r: Option<&Route>| r.and_then(|r| Seen::of(r, own));
             self.moved.push((prefix, seen(old), seen(new)));
@@ -3405,7 +3441,7 @@ impl Sessions {
         if !batch.is_empty() {
             self.queue_sweep(id, family);
         }
-        Sessions::encode(self.cx.us, &self.peer(id).info, family, &batch, out);
+        Sessions::encode(&self.cx, &self.peer(id).info, family, &batch, out);
         for a in batch.take_sets() {
             self.cx.interner.release(a);
         }
@@ -3422,7 +3458,7 @@ impl Sessions {
             if !batch.is_empty() {
                 self.queue_sweep(*id, *family);
             }
-            Sessions::encode(self.cx.us, &self.peer(*id).info, *family, batch, out);
+            Sessions::encode(&self.cx, &self.peer(*id).info, *family, batch, out);
             // The sets a policy changed are held by nothing else.
             for a in batch.take_sets() {
                 self.cx.interner.release(a);
@@ -3431,11 +3467,17 @@ impl Sessions {
         batches.0.clear();
     }
 
-    fn encode(us: Ases, to: &PeerInfo, family: AddressFamily, batch: &Batch, out: &mut impl Sink) {
+    fn encode(
+        cx: &Context,
+        to: &PeerInfo,
+        family: AddressFamily,
+        batch: &Batch,
+        out: &mut impl Sink,
+    ) {
         if batch.is_empty() {
             return;
         }
-        out.put(match batch.encode(us, family, to) {
+        out.put(match batch.encode(cx.us, family, to, &cx.names) {
             // Every route was past the limit.
             Ok(messages) if messages.is_empty() => return,
             Ok(messages) => Output::Send {
@@ -3821,7 +3863,7 @@ fn admit(
     cx: &mut Context,
     info: &PeerInfo,
     message: &UpdateMessage,
-    next_hop: NextHop,
+    (family, next_hop): (AddressFamily, NextHop),
 ) -> Result<Arc<AttrSet>, Refused> {
     // RFC 4271 §6.3 a): a next hop that is the receiving speaker's own
     // address is semantically incorrect, and RFC 4760 §3 holds
@@ -3832,10 +3874,14 @@ fn admit(
         return Err(Refused::OwnNextHop(next_hop));
     }
     let mut built = PathAttrs::from_update(message, next_hop);
-    // RFC 9234 §5 ingress, once for this part of the UPDATE. A leak is not
-    // kept, as for the checks below: no import policy may make it eligible
-    // ("The operator MUST NOT have the ability to modify the procedures").
-    otc::receive(info, &mut built).map_err(Refused::Leak)?;
+    if family.is_unicast() {
+        // RFC 9234 §5 ingress, once for this part of the UPDATE. A leak is not
+        // kept, as for the checks below: no import policy may make it eligible
+        // ("The operator MUST NOT have the ability to modify the procedures").
+        otc::receive(info, &mut built).map_err(Refused::Leak)?;
+    } else {
+        built.marks.forward = Forward::Nowhere;
+    }
     reflection::receive(info, &mut built);
     // RFC 7311 §3.3: on a session for which it is disabled, "quietly
     // ignored and not passed along".
@@ -4263,7 +4309,9 @@ fn judge(
             let ours = LocalSource::of(info.addr).is_some();
             // One of a route of our own is ours whoever set it.
             a.marks.med = ours && a.med.is_some();
-            if ours && a.marks.forward == Forward::NextHop {
+            if !family.is_unicast() {
+                a.marks.forward = Forward::Nowhere;
+            } else if ours && a.marks.forward == Forward::NextHop {
                 a.marks.forward = Forward::Kernel;
             }
             // Nor does it reach the reflection attributes (RFC 4456 §10),
@@ -4294,7 +4342,8 @@ fn judge(
     // Our own routes are not held for what validation says of them: that
     // is ours to mend, and nobody else's prefix (RFC 6811 §2).
     let ours = LocalSource::of(info.addr).is_some();
-    let Some(by) = acting.holds(used, aspa).filter(|_| !ours) else {
+    let judged = family.is_unicast() && !ours;
+    let Some(by) = acting.holds(used, aspa).filter(|_| judged) else {
         // Before the next hop is asked for: it is judged again when it is
         // released.
         if damped && !undamped {

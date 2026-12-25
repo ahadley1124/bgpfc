@@ -319,12 +319,17 @@ pub(crate) enum RibQuery {
     Restart,
 }
 
+/// What names a destination that is no IP prefix.
+pub(crate) type Name = (bgpfc_wire::types::AddressFamily, std::sync::Arc<[u8]>);
+
 /// One route in a reply: of the Loc-RIB, a candidate, or a route held
 /// for its validation state.
 #[derive(Clone, Debug)]
 pub(crate) struct RouteReport {
     /// The destination.
     pub(crate) prefix: bgpfc_wire::prefix::Prefix,
+    /// Its family and the octets that name it, if it is no IP prefix.
+    pub(crate) name: Option<Name>,
     /// The peer it came from.
     pub(crate) peer: IpAddr,
     /// Its attributes.
@@ -387,7 +392,7 @@ pub(crate) enum RibReply {
     /// Answer to [`RibQuery::Restart`].
     Restart(RestartReport),
     /// Answer to [`RibQuery::Damped`].
-    Damped(Vec<bgpfc_rib::Damped>),
+    Damped(Vec<(String, bgpfc_rib::Damped)>),
     /// Answer to [`RibQuery::Convergence`]; `None` before bgpfcd follows it.
     Convergence(Option<crate::convergence::Report>),
 }

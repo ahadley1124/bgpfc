@@ -37,8 +37,10 @@ use crate::attribute::{
 };
 use crate::community::{decode_communities, decode_extended_communities, decode_large_communities};
 use crate::error::{DecodeError, EncodeError, UpdateSubcode};
+use crate::link_state;
 use crate::mp::{MpReach, MpUnreach, NextHop, family_of, is_host_ipv4};
 use crate::nhc::Nhc;
+use crate::nlri::Objects;
 use crate::prefix::{
     Prefix, decode_prefixes, decode_prefixes_with_ids, encode_prefixes, encode_prefixes_with_ids,
 };
@@ -312,6 +314,7 @@ impl UpdateMessage {
             mp_unreach: Some(MpUnreach {
                 family,
                 withdrawn: Vec::new(),
+                objects: Objects::default(),
             }),
             ..UpdateMessage::default()
         }
@@ -339,9 +342,17 @@ impl UpdateMessage {
         }
         match &self.mp_unreach {
             None => Some(AddressFamily::IPV4_UNICAST),
-            Some(u) if u.withdrawn.is_empty() => Some(u.family),
+            Some(u) if u.withdrawn.is_empty() && u.objects == Objects::default() => Some(u.family),
             Some(_) => None,
         }
+    }
+
+    /// How many NLRI were passed over, as they could not be used while those
+    /// after them could.
+    #[must_use]
+    pub fn nlri_discarded(&self) -> usize {
+        self.mp_reach.as_ref().map_or(0, |r| r.objects.discarded)
+            + self.mp_unreach.as_ref().map_or(0, |u| u.objects.discarded)
     }
 
     /// Whether the message announces anything (RFC 4271 §5: only then are
@@ -1025,6 +1036,7 @@ fn lenient(raw: &RawAttribute<'_>, peer: PeerKind) -> Option<Outcome> {
     match raw.code {
         code::NEXT_HOP_CHARACTERISTICS => Some(next_hop_characteristics(raw, peer)),
         code::AIGP => Some(accumulated_metric(raw)),
+        link_state::ATTRIBUTE => Some(link_state_attribute(raw)),
         _ => None,
     }
 }
@@ -1037,6 +1049,21 @@ fn accumulated_metric(raw: &RawAttribute<'_>) -> Outcome {
         Some(a) if raw.category_bits() == flags::OPTIONAL => Outcome::Keep(PathAttribute::Aigp(a)),
         _ => discard_malformed(raw),
     }
+}
+
+/// RFC 9552 §5.3: optional and non-transitive, and kept as octets: who passes
+/// it on "should not perform semantic validation" (§8.2.2). One whose lengths do
+/// not add up is discarded. It means nothing on routes of another family, and
+/// the RIB leaves it out there.
+fn link_state_attribute(raw: &RawAttribute<'_>) -> Outcome {
+    if raw.category_bits() != flags::OPTIONAL || !link_state::is_well_formed(raw.value) {
+        return discard_malformed(raw);
+    }
+    Outcome::Keep(PathAttribute::Unknown {
+        flags: flags::OPTIONAL,
+        code: raw.code,
+        value: raw.value.to_vec(),
+    })
 }
 
 fn discard_malformed(raw: &RawAttribute<'_>) -> Outcome {
@@ -1406,6 +1433,7 @@ mod tests {
         // NOTE(interop): an empty MP_UNREACH_NLRI for IPv4 unicast counts.
         let m = UpdateMessage {
             mp_unreach: Some(MpUnreach {
+                objects: Objects::default(),
                 family: v4,
                 withdrawn: vec![],
             }),
@@ -1425,6 +1453,7 @@ mod tests {
         assert_eq!(
             withdraw(UpdateMessage {
                 mp_unreach: Some(MpUnreach {
+                    objects: Objects::default(),
                     family: v6,
                     withdrawn: vec![p("2001:db8::/32")],
                 }),
@@ -1607,6 +1636,7 @@ mod tests {
         // link-local one.
         let reach = |family, next_hop| UpdateMessage {
             mp_reach: Some(MpReach {
+                objects: Objects::default(),
                 family,
                 next_hop,
                 nlri: vec![match family {
@@ -1682,6 +1712,7 @@ mod tests {
         // be ignored, so whatever it holds withdraws nothing.
         let mut m = UpdateMessage {
             mp_reach: Some(MpReach {
+                objects: Objects::default(),
                 family: AddressFamily::IPV6_UNICAST,
                 next_hop: NextHop::Ipv6 {
                     global: "2001:db8::1".parse().unwrap(),
@@ -1832,6 +1863,7 @@ mod tests {
         assert_eq!(d.discarded[0].reason, DiscardReason::Duplicate);
         let m = UpdateMessage {
             mp_unreach: Some(MpUnreach {
+                objects: Objects::default(),
                 family: AddressFamily::IPV6_UNICAST,
                 withdrawn: vec![p("2001:db8::/32")],
             }),
@@ -1863,6 +1895,7 @@ mod tests {
         // NEXT_HOP is not required when only MP_REACH carries routes (RFC 4760 §3).
         let m = UpdateMessage {
             mp_reach: Some(MpReach {
+                objects: Objects::default(),
                 family: AddressFamily::IPV6_UNICAST,
                 next_hop: NextHop::Ipv6 {
                     global: "2001:db8::1".parse().unwrap(),
@@ -2524,6 +2557,7 @@ mod tests {
     fn mp_unreach_withdrawals_and_treat_as_withdraw_cover_mp_reach() {
         let m = UpdateMessage {
             mp_reach: Some(MpReach {
+                objects: Objects::default(),
                 family: AddressFamily::IPV6_UNICAST,
                 next_hop: NextHop::Ipv6 {
                     global: "2001:db8::1".parse().unwrap(),
@@ -2532,6 +2566,7 @@ mod tests {
                 nlri: vec![p("2001:db8:1::/48")],
             }),
             mp_unreach: Some(MpUnreach {
+                objects: Objects::default(),
                 family: AddressFamily::IPV6_UNICAST,
                 withdrawn: vec![p("2001:db8:2::/48")],
             }),
@@ -2573,6 +2608,7 @@ mod tests {
         let global: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
         let m = UpdateMessage {
             mp_reach: Some(MpReach {
+                objects: Objects::default(),
                 family: AddressFamily::IPV4_UNICAST,
                 next_hop: NextHop::Ipv6 {
                     global,
@@ -2764,6 +2800,7 @@ mod tests {
         // <IPv4, unicast> tuple of RFC 7911 §4 is what governs them.
         let m = UpdateMessage {
             mp_reach: Some(MpReach {
+                objects: Objects::default(),
                 family: V4,
                 next_hop: NextHop::Ipv4(Ipv4Addr::new(192, 0, 2, 1)),
                 nlri: vec![p("10.0.0.0/8")],

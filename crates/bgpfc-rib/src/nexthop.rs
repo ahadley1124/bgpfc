@@ -404,7 +404,8 @@ impl Kernel {
     fn family(&mut self, prefix: Prefix) -> &mut Family {
         match prefix {
             Prefix::V4 { .. } => &mut self.v4,
-            Prefix::V6 { .. } => &mut self.v6,
+            // The kernel has routes to IP prefixes alone.
+            Prefix::V6 { .. } | Prefix::Object(_) => &mut self.v6,
         }
     }
 
@@ -1284,6 +1285,7 @@ impl NextHops {
         let family = match prefix {
             Prefix::V4 { .. } => &kernel.v4,
             Prefix::V6 { .. } => &kernel.v6,
+            Prefix::Object(_) => return None,
         };
         let route = family.routes.get(&prefix)?.first()?;
         Some((route.metric, route.protocol))
