@@ -252,7 +252,9 @@ runtime and no hand-rolled epoll.
   its child (`bgpfc-sidecar`, `Sidecar`, "Threads").
 - **Backpressure**: use bounded `mpsc::sync_channel` between peer threads and
   the RIB thread. A slow peer must not be able to grow memory without bound.
-  Outbound queues per peer are bounded too. When a peer falls too far behind,
+  Outbound queues per peer are bounded too. A whole table goes to a
+  peer in pages, the next one when it has room (`bgpfc-rib`, `walk.rs`), so
+  that a slow one is not behind before it has begun. When a peer falls too far behind,
   reset its session and log it. Never drop updates silently.
 
 **Time.** Use `std::time::Instant` for timers and `SystemTime` for log

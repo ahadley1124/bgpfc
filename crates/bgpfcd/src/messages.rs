@@ -688,6 +688,9 @@ pub(crate) enum RibMsg {
     /// channel as the peers, so a busy RIB slows the kernel thread, whose
     /// socket may then overflow and is read again whole.
     Kernel(bgpfc_rib::nexthop::KernelUpdate),
+    /// A peer that is being sent a table has room for more of it: a wake-up
+    /// ([`PeerHandle::has_room`](crate::peer::PeerHandle::has_room)).
+    Room,
     /// Have the FIB check that the kernel still holds the routes it
     /// installed (`FibMsg::Verify`), after the RIB's changes so far: the
     /// kernel thread asks once it has read the whole table again after

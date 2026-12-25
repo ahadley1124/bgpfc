@@ -97,6 +97,11 @@ const NOTIFICATION_LINGER: Duration = Duration::from_secs(3);
 /// can produce faster than a slow peer reads.
 const OUTBOX_BYTES: usize = 32 << 20;
 
+/// How little of that a peer has waiting when it is sent the next page of a
+/// table, so that there is always something to write and most of the room is
+/// left for what changes meanwhile.
+const ROOM_BELOW: usize = 1 << 20;
+
 /// What the daemon knows about one neighbour.
 #[derive(Clone, Debug)]
 pub(crate) struct PeerConfig {
@@ -187,6 +192,9 @@ struct Outbox {
     /// session rather than leave the peer with a partial view (AGENTS.md
     /// §3, backpressure).
     overrun: AtomicBool,
+    /// The RIB thread waits for room: the peer thread says when there is
+    /// ([`RibMsg::Room`]).
+    awaited: AtomicBool,
 }
 
 /// Why UPDATEs were not queued.
@@ -267,6 +275,19 @@ impl PeerHandle {
         }
         // A wake-up; a thread whose queue is full is awake.
         let _ = self.tx.try_send(PeerInput::Updates);
+    }
+
+    /// Whether the peer has room for the next page of a table. If not, the RIB
+    /// thread is told when it has.
+    pub(crate) fn has_room(&self) -> bool {
+        let room = || self.state.queued.load(Ordering::SeqCst) < ROOM_BELOW;
+        if room() {
+            return true;
+        }
+        self.state.awaited.store(true, Ordering::SeqCst);
+        // It may have written the last of it meanwhile, and seen nobody
+        // waiting.
+        room() && self.state.awaited.swap(false, Ordering::SeqCst)
     }
 
     /// Queue UPDATEs for the peer thread to write, in order. Never blocks
@@ -1441,9 +1462,12 @@ impl Peer {
                 self.fsm.message_sent(now);
             }
             let octets: usize = messages.iter().map(Vec::len).sum();
-            self.outbox_state
-                .queued
-                .fetch_sub(octets, Ordering::Relaxed);
+            let before = self.outbox_state.queued.fetch_sub(octets, Ordering::SeqCst);
+            if before - octets < ROOM_BELOW
+                && self.outbox_state.awaited.swap(false, Ordering::SeqCst)
+            {
+                self.rib_send(RibMsg::Room);
+            }
         }
     }
 

@@ -407,10 +407,11 @@ struct World {
 }
 
 impl World {
-    fn new(interval: Duration, limits: [PathLimit; 2]) -> World {
+    fn new(interval: Duration, limits: [PathLimit; 2], page: usize) -> World {
         let infos = peers(interval, limits);
         let now = Instant::now();
         let mut rib = Rib::with_policies(LOCAL_AS, Box::new(Picky(false)));
+        rib.set_page(page);
         let mut views: Vec<View> = vec![BTreeMap::new(); infos.len()];
         for (i, info) in infos.iter().enumerate() {
             let mut out = Vec::new();
@@ -481,6 +482,11 @@ impl World {
             }
         }
         self.rib.flush(now, &mut out);
+        // One of the peers that are being sent a table has room for more.
+        let next = self.rib.unfinished().last();
+        if let Some(addr) = next {
+            self.rib.more(addr, now, &mut out);
+        }
         deliver(out, &self.infos, &mut self.views);
         fresh
     }
@@ -526,8 +532,9 @@ fn run(
     limits: [PathLimit; 2],
     interval: Duration,
     pause: &[u64],
+    page: usize,
 ) -> Result<(), TestCaseError> {
-    let mut w = World::new(interval, limits);
+    let mut w = World::new(interval, limits, page);
     let mut before = BTreeMap::new();
     for (n, s) in steps.iter().enumerate() {
         w.now += Duration::from_secs(pause.get(n).copied().unwrap_or(0));
@@ -544,12 +551,23 @@ fn run(
         before = after;
         // What the peer has been sent is what it received, always.
         check_views(&w.rib, &w.infos, &w.views)?;
+        if w.rib.unfinished().next().is_some() {
+            continue;
+        }
         if interval.is_zero() {
             same_as_expected(&w.rib, &w.infos, &w.policy)?;
         } else {
             w.nothing_wrong()?;
         }
     }
+    loop {
+        let next = w.rib.unfinished().next();
+        let Some(addr) = next else { break };
+        let mut out = Vec::new();
+        w.rib.more(addr, w.now, &mut out);
+        deliver(out, &w.infos, &mut w.views);
+    }
+    check_views(&w.rib, &w.infos, &w.views)?;
     if !interval.is_zero() {
         // Let every interval end: then it is what it would have been.
         w.now += Duration::from_secs(3_600);
@@ -588,16 +606,18 @@ proptest! {
     fn what_a_peer_sent_paths_has_is_what_the_rib_says_and_what_policy_and_n_allow(
         steps in proptest::collection::vec(step(), 0..30),
         limits in [limit(), limit()],
+        page in prop_oneof![1usize..3, Just(usize::MAX)],
     ) {
-        run(&steps, limits, Duration::ZERO, &[])?;
+        run(&steps, limits, Duration::ZERO, &[], page)?;
     }
 
     #[test]
     fn pacing_delays_announcements_of_paths_never_withdrawals(
         steps in proptest::collection::vec(step(), 0..30),
         limits in [limit(), limit()],
+        page in prop_oneof![1usize..3, Just(usize::MAX)],
         pause in proptest::collection::vec(0u64..4, 30),
     ) {
-        run(&steps, limits, Duration::from_secs(5), &pause)?;
+        run(&steps, limits, Duration::from_secs(5), &pause, page)?;
     }
 }

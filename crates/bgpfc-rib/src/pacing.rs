@@ -283,6 +283,11 @@ impl Pacing {
         self.peak = self.peak.max(routes);
     }
 
+    /// More of a table goes out `now`, which stands for when all of it did.
+    pub(crate) fn sent_now(&mut self, now: Now) {
+        self.bulk = Some(now.ceil);
+    }
+
     /// Whether `prefix` is held back, and what the peer has meanwhile.
     pub(crate) fn held(&self, prefix: Prefix) -> Option<&Held> {
         if self.held.is_empty() {

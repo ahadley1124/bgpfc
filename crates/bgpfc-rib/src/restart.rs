@@ -37,6 +37,7 @@ use crate::attr_set::AttrSet;
 use crate::multipath::Discard;
 use crate::nexthop::NextHops;
 use crate::store::{PeerId, Route, Table};
+use crate::walk::Walk;
 use crate::{
     Decide, Destination, Output, PeerState, Rib, Scratch, Sink, drop_routes, merge_all, shrink_heap,
 };
@@ -797,18 +798,7 @@ impl Rib {
         // The initial update is no route refresh, and RFC 7313 §4 has no
         // `BoRR` before it.
         if self.can_advertise(id, family) {
-            self.advertise(id, family, now, out);
-        }
-        let info = &self.s.peer(id).info;
-        if info.restart.is_none() || !info.speaks(family) {
-            return;
-        }
-        match crate::export::end_of_rib(family, info) {
-            Ok(message) => out.put(Output::Send {
-                peer: addr,
-                messages: vec![message],
-            }),
-            Err(error) => out.put(Output::EncodeFailed { peer: addr, error }),
+            self.send_table(id, Walk::first(family), now, out);
         }
     }
 
