@@ -17,7 +17,7 @@ use bgpfc_wire::header::MessageType;
 use bgpfc_wire::notification::NotificationMessage;
 use bgpfc_wire::open::OpenMessage;
 use bgpfc_wire::role::{LocalRole, Role};
-use bgpfc_wire::types::{AddressFamily, HoldTime};
+use bgpfc_wire::types::{AddressFamily, Asn, HoldTime};
 use bgpfc_wire::update::PeerKind;
 
 use crate::timers::{Jitter, Timer};
@@ -58,6 +58,9 @@ pub struct Fsm {
     session: Option<Session>,
     /// What the next OPEN says of a restart (RFC 4724 §3).
     restart_advert: RestartAdvert,
+    /// The AS our next OPEN names: ours, or `Config::alias` once the peer
+    /// refused ours (RFC 7705 §4.2).
+    open_as: Asn,
 }
 
 /// How an Established session ended, as far as the Graceful Restart
@@ -86,6 +89,7 @@ impl Fsm {
         let idle_hold_time = config
             .damping
             .map_or(config.connect_retry_time, |d| d.initial);
+        let open_as = config.local_as;
         Fsm {
             jitter: Jitter::new(config.jitter_seed),
             idle_hold_time,
@@ -105,6 +109,7 @@ impl Fsm {
             passive_once: false,
             session: None,
             restart_advert: RestartAdvert::default(),
+            open_as,
         }
     }
 
@@ -235,6 +240,10 @@ impl Fsm {
     /// Apply one event (RFC 4271 §8.2.2; RFC 9687 §4.3).
     pub fn handle(&mut self, event: Event, now: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
+        // Its OPEN may have come first, and so this in OpenConfirm.
+        if let (State::OpenSent | State::OpenConfirm, Event::NotifMsg(n)) = (self.state, &event) {
+            self.refused(n);
+        }
         match self.state {
             State::Idle => self.in_idle(&event, now, &mut actions),
             State::Connect => self.in_connect(event, now, &mut actions),
@@ -847,11 +856,37 @@ impl Fsm {
             capabilities.push(Capability::Role(local.role));
         }
         OpenMessage::new(
-            self.config.local_as,
+            self.local_as(),
             self.config.hold_time,
             self.config.router_id,
             capabilities,
         )
+    }
+
+    /// The AS our next OPEN names, or the last one did: ours, or the alias
+    /// once the peer refused ours.
+    #[must_use]
+    pub fn local_as(&self) -> Asn {
+        self.open_as
+    }
+
+    /// RFC 7705 §4.2: "the speaker SHOULD send BGP OPEN using the globally
+    /// configured ASN first, and only send a BGP OPEN using the locally
+    /// configured ASN as a fallback if the remote neighbor responds with the
+    /// BGP error "Bad Peer AS"."
+    ///
+    /// NOTE(interop): the AS the peer took stays the one tried first until
+    /// the peer refuses it, so that a session that fails does not cost
+    /// another failure before it is back.
+    fn refused(&mut self, notification: &NotificationMessage) {
+        if notification.code == ErrorCode::Open
+            && notification.subcode == OpenSubcode::BadPeerAs as u8
+        {
+            let other = self.config.alias.filter(|alias| *alias != self.open_as);
+            self.open_as = other
+                .filter(|_| self.config.is_internal())
+                .unwrap_or(self.config.local_as);
+        }
     }
 
     /// The configured BGP Role if the session is external. RFC 9234 §4
@@ -859,16 +894,14 @@ impl Fsm {
     /// OPEN passed the Bad Peer AS check, so this is the same before and
     /// after it.
     fn ebgp_role(&self) -> Option<LocalRole> {
-        self.config
-            .role
-            .filter(|_| self.config.remote_as != self.config.local_as)
+        self.config.role.filter(|_| !self.config.is_internal())
     }
 
     /// RFC 9234 §4.2: the Role the session runs with, or the Role Mismatch
     /// to answer. The role is the locally configured one (`None` where none
     /// is, or on an internal session), whatever the peer sent.
     fn negotiate_role(&self, open: &OpenMessage) -> Result<Option<Role>, DecodeError> {
-        if self.config.remote_as == self.config.local_as {
+        if self.config.is_internal() {
             return Ok(None);
         }
         let mismatch = || DecodeError::open(OpenSubcode::RoleMismatch, Vec::new());
@@ -908,14 +941,14 @@ impl Fsm {
         // RFC 4271 §6.2: an unacceptable AS is Bad Peer AS; here that is any
         // AS but the configured one.
         let peer_as = open.asn();
-        if peer_as != self.config.remote_as {
+        if !self.config.accepts(peer_as) {
             return Err(DecodeError::open(OpenSubcode::BadPeerAs, Vec::new()));
         }
         // RFC 6286 §2.2: "if it is the same as the BGP Identifier of the
         // local BGP speaker and the message is from an internal peer, then
         // the Error Subcode is set to "Bad BGP Identifier"". Between ASes
         // the identifiers may be equal (§2.1).
-        if peer_as == self.config.local_as && open.router_id == self.config.router_id {
+        if self.config.is_internal() && open.router_id == self.config.router_id {
             return Err(DecodeError::open(OpenSubcode::BadBgpIdentifier, Vec::new()));
         }
         // RFC 4271 §4.2: the Hold Timer is the smaller of the two.
@@ -1013,7 +1046,7 @@ impl Fsm {
             peer_as,
             peer_router_id: open.router_id,
             // RFC 4271 §8.2.2: same AS means an internal connection.
-            peer: if peer_as == self.config.local_as {
+            peer: if self.config.is_internal() {
                 PeerKind::Internal
             } else {
                 PeerKind::External

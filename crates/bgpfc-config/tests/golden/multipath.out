@@ -150,6 +150,7 @@ Config {
             role: None,
             graceful_shutdown: Off,
             client: No,
+            local_as: None,
         },
     ],
     dynamic: [],

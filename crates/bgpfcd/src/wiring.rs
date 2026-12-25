@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use bgpfc_config::ast::{self, LimitAction, LimitOn, MaximumPrefix, Neighbor};
 use bgpfc_fsm::{Config, Damping, SendHoldTime};
 use bgpfc_rib::{Counted, Output, Over, PathLimit, Policies, PrefixLimit, Reflector, Rib};
+use bgpfc_rib::{LocalAs, SessionOptions};
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, NextHopEncoding};
 use bgpfc_wire::types::{Afi, Asn};
 
@@ -21,7 +22,14 @@ pub(crate) fn peer_config(
     auth: Option<&PeerAuth>,
 ) -> PeerConfig {
     let (local_as, router_id) = (config.local_as, config.router_id);
-    let mut fsm = Config::new(local_as, router_id, n.remote_as);
+    // RFC 7705: an external neighbor knows us by `local-as`, and an internal
+    // one may (§3.3, §4.2).
+    let external = n.remote_as != local_as;
+    let mut fsm = match n.local_as {
+        Some(l) if external => Config::new(l.asn, router_id, n.remote_as),
+        _ => Config::new(local_as, router_id, n.remote_as),
+    };
+    fsm.alias = n.local_as.filter(|_| !external).map(|l| l.asn);
     fsm.hold_time = n.hold_time;
     fsm.keepalive_time = n.keepalive_time;
     fsm.connect_retry_time = n.connect_retry_time;
@@ -97,6 +105,13 @@ pub(crate) fn peer_config(
                 client: r.client,
                 client_to_client: r.client_to_client,
             }),
+            options: SessionOptions {
+                local_as: n.local_as.filter(|_| external).map(|l| LocalAs {
+                    asn: l.asn,
+                    prepend_inbound: !l.no_prepend,
+                    replace: l.replace,
+                }),
+            },
         },
         ttl: ttls.sent,
         min_ttl: ttls.least,
@@ -760,6 +775,39 @@ mod tests {
             let rib = rib(&cfg, Box::new(AcceptAll));
             assert_eq!(rib.startup(), startup, "{block}");
         }
+    }
+
+    #[test]
+    fn local_as_reaches_the_open_and_the_rib() {
+        let cfg = bgpfc_config::parse_str(
+            "t",
+            "router-id 192.0.2.1; local-as 65000;
+             policy A { term t { action accept; } }
+             template T { import A; export A; local-as 64510 no-prepend; }
+             neighbor 192.0.2.2 { template T; remote-as 65001; }
+             neighbor 192.0.2.3 { template T; remote-as 65001; local-as 64510 replace-as; }
+             neighbor 192.0.2.4 { import A; export A; remote-as 65000; local-as 64510; }",
+        )
+        .unwrap();
+        let of = |i: usize| peer_config(&cfg, &cfg.neighbors[i], None);
+        let known = |prepend_inbound, replace| {
+            Some(LocalAs {
+                asn: Asn(64_510),
+                prepend_inbound,
+                replace,
+            })
+        };
+        for (i, options) in [(0, known(false, false)), (1, known(true, true))] {
+            let p = of(i);
+            assert_eq!((p.fsm.local_as, p.fsm.alias), (Asn(64_510), None));
+            assert_eq!(p.settings.options.local_as, options);
+        }
+        // RFC 7705 §4.2: an internal one has our AS, and the other to fall
+        // back to; its routes are like any.
+        let p = of(2);
+        assert_eq!(p.fsm.local_as, Asn(65_000));
+        assert_eq!(p.fsm.alias, Some(Asn(64_510)));
+        assert_eq!(p.settings.options.local_as, None);
     }
 
     #[test]

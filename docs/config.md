@@ -200,6 +200,9 @@ neighbor-item
              | "families" family { family } ";"      (* default both *)
              | "extended-next-hop" yes-no ";"        (* default no *)
              | "restart-limit" ( u32 | "off" ) ";"  (* default 10 *)
+             | "local-as" asn [ "no-prepend" ] [ "replace-as" ] ";"
+                                                     (* another AS of ours that the neighbor knows;
+                                                        default the global one; see "Local AS" *)
              | "maximum-prefix" family u32 { limit-option } ";"
                                                      (* once per family, options once each; default none;
                                                         see "Prefix limits" *)
@@ -802,6 +805,40 @@ IPv6 next hop is malformed, and IPv4 unicast is disabled for the session
 (RFC 7606 §7.11); IPv4 routes sent over an IPv6 session keep the next hop
 they were received with. In the FIB, an IPv4 route via an IPv6 next hop is
 installed with `RTA_VIA`.
+
+**Local AS.** Two networks that become one move their routers into one AS,
+while their neighbors still have sessions with the other (RFC 7705).
+`local-as 64510;` in the block of an external neighbor keeps such a session
+as it was: the OPEN names 64510, not the global `local-as`. With the global
+one 64500 and the neighbor 64496, the paths are:
+
+| Statement | here and to internal neighbors | to the neighbor |
+|---|---|---|
+| `local-as 64510;` | `64510 64496` | `64510 64500 ...` |
+| `local-as 64510 no-prepend;` | `64496` | `64510 64500 ...` |
+| `local-as 64510 replace-as;` | `64510 64496` | `64510 ...` |
+| `local-as 64510 no-prepend replace-as;` | `64496` | `64510 ...` |
+
+The last makes no path longer than before the move, and is what one usually
+wants. With `no-prepend`, routers that are still in the old AS cannot tell
+that a route went through it, so filter between them and the others (RFC
+7705 §3.1). The old AS is put in front of a path before the import policy
+sees it, and validation and `show` of what was received go by the path as
+received. A path of this neighbor with either AS in it is a loop. The Only to
+Customer attribute (RFC 9234) that bgpfcd adds names the AS the neighbor
+knows.
+
+In the block of an internal neighbor, one whose `remote-as` is the global
+`local-as`, `local-as 64510;` is the AS the neighbor may not have left yet
+(RFC 7705 §4): bgpfcd takes an OPEN with either, sends its own with the
+global one first and, if the neighbor refuses that as Bad Peer AS, with 64510
+the next time. What the neighbor took last is tried first after that. The
+session is internal like any other, and the statement goes once every router
+has moved. It takes no options there.
+
+A `local-as` that is the global one or the neighbor's `remote-as` is an
+error, and a changed one resets the session. `show neighbor` has the AS in
+use.
 
 **Prefix limits.** `maximum-prefix ipv4-unicast 1000;` ends the session once
 the neighbor has more than 1000 IPv4 unicast routes in the RIB (RFC 4271

@@ -966,6 +966,70 @@ fn an_internal_peer_with_our_identifier_is_refused() {
     assert_eq!(f.state(), State::OpenConfirm);
 }
 
+/// RFC 7705 §4.2: an internal peer may name either AS, and is sent the
+/// other one after it refused the first.
+#[test]
+fn an_internal_session_across_two_ases() {
+    let old = Asn(64_510);
+    let mut cfg = config();
+    cfg.remote_as = cfg.local_as;
+    cfg.alias = Some(old);
+    let ours = cfg.local_as;
+    let caps = || vec![Capability::Multiprotocol(AddressFamily::IPV4_UNICAST)];
+    let open = |asn| Event::BgpOpen(OpenMessage::new(asn, hold(90), rid(9), caps()));
+    let sent = |actions: &[Action]| {
+        actions.iter().find_map(|a| match a {
+            Action::SendOpen(o) => Some(o.asn()),
+            _ => None,
+        })
+    };
+    for theirs in [ours, old] {
+        let (mut f, now) = fsm_at(State::OpenSent, cfg.clone());
+        f.handle(open(theirs), now);
+        f.handle(Event::KeepAliveMsg, now);
+        let session = f.session().unwrap();
+        assert_eq!(
+            (session.peer, session.peer_as),
+            (PeerKind::Internal, theirs)
+        );
+    }
+    let (mut f, now) = fsm_at(State::OpenSent, cfg.clone());
+    let a = f.handle(open(Asn(65_009)), now);
+    assert_eq!(tags(&a), ["notif 2/2", "drop"]);
+    // Refused, before or after the peer's OPEN: the other AS next time, and
+    // back again.
+    let refusal = || {
+        let error = DecodeError::open(OpenSubcode::BadPeerAs, Vec::new());
+        Event::NotifMsg(NotificationMessage::from_decode_error(error))
+    };
+    let mut f = Fsm::new(cfg);
+    let mut now = t0();
+    f.handle(Event::AutomaticStart, now);
+    for (asn, after_open) in [(ours, true), (old, false), (ours, false)] {
+        assert_eq!(f.local_as(), asn);
+        let a = f.handle(Event::TcpCrAcked, now);
+        assert_eq!(sent(&a), Some(asn));
+        if after_open {
+            f.handle(open(old), now);
+        }
+        f.handle(refusal(), now);
+        now = f.timer(TimerKind::IdleHold).deadline().unwrap();
+        f.handle(Event::IdleHoldTimerExpires, now);
+    }
+    // Another refusal says nothing of the AS.
+    f.handle(Event::TcpCrAcked, now);
+    let other = NotificationMessage::cease(CeaseSubcode::ConnectionRejected);
+    f.handle(Event::NotifMsg(other), now);
+    assert_eq!(f.local_as(), old);
+    // Nor does an external session have a second one.
+    let mut external = config();
+    external.alias = Some(old);
+    let (mut f, now) = fsm_at(State::OpenSent, external);
+    f.handle(refusal(), now);
+    assert_eq!(f.local_as(), ours);
+    assert!(!f.config().accepts(old));
+}
+
 /// An OPEN from the peer with the given Role capabilities (RFC 9234 §4.1)
 /// next to its IPv4 unicast family.
 fn open_with_roles(values: &[u8]) -> OpenMessage {

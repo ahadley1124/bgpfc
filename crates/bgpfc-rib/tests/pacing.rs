@@ -72,6 +72,7 @@ fn peers(paced: bool) -> Vec<PeerInfo> {
                 restart: None,
                 enhanced_refresh: None,
                 reflector: None,
+                options: bgpfc_rib::SessionOptions::default(),
             }
         })
         .collect()

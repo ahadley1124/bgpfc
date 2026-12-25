@@ -1395,6 +1395,22 @@ pub struct Neighbor {
     /// 4456 §6), which makes us a route reflector. Validation allows it
     /// only on an internal session. [`Client::No`] by default.
     pub client: Client,
+    /// `local-as`: another AS of ours that the neighbor knows (RFC 7705).
+    /// `None` by default: it knows the global one.
+    pub local_as: Option<LocalAs>,
+}
+
+/// `local-as ASN [no-prepend] [replace-as]` of a neighbor (RFC 7705).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalAs {
+    /// The AS.
+    pub asn: Asn,
+    /// `no-prepend`: the paths of the neighbor's routes are left as they
+    /// are ("No Prepend Inbound", §3.3).
+    pub no_prepend: bool,
+    /// `replace-as`: the neighbor sees this AS and not the global one
+    /// ("Replace Old AS", §3.3).
+    pub replace: bool,
 }
 
 /// `route-reflector-client yes-no` of a neighbor.
@@ -1544,37 +1560,29 @@ impl Neighbor {
     /// [`ConfigDiff`](crate::ConfigDiff) compares it.
     #[must_use]
     pub fn same_session(&self, other: &Neighbor) -> bool {
-        self.addr == other.addr
-            && self.remote_as == other.remote_as
-            && self.port == other.port
-            && self.hold_time == other.hold_time
-            && self.keepalive_time == other.keepalive_time
-            && self.connect_retry_time == other.connect_retry_time
-            && self.send_hold_time == other.send_hold_time
-            && self.families == other.families
-            && self.passive == other.passive
-            && self.allow_as_set == other.allow_as_set
-            && self.collision_detect_established == other.collision_detect_established
-            && self.extended_next_hop == other.extended_next_hop
-            && self.restart_limit == other.restart_limit
-            && self.multihop == other.multihop
-            && self.ttl_security == other.ttl_security
-            && self.local_address == other.local_address
-            && self.add_path_receive == other.add_path_receive
-            // RFC 4724 §3: the capability is in the OPEN with the Restart
-            // Time, and the stale time is read when a session comes up.
-            && self.graceful_restart == other.graceful_restart
-            // RFC 7313 §3.1: the capability is in the OPEN, and the stale
-            // time is read when a session comes up.
-            && self.enhanced_refresh == other.enhanced_refresh
-            && self
-                .add_path_send
-                .iter()
-                .map(|(family, _)| family)
-                .eq(other.add_path_send.iter().map(|(family, _)| family))
-            // RFC 9234 §4.1: the Role is in the OPEN, and the OTC
-            // procedures of §5 follow it for routes already held.
-            && self.role == other.role
+        let families = |n: &Neighbor| n.add_path_send.iter().map(|(f, _)| *f).collect::<Vec<_>>();
+        if families(self) != families(other) {
+            return false;
+        }
+        // What is not named here is a session parameter, so that a new
+        // statement resets the session until it is known not to have to.
+        let other = other.clone();
+        let same = Neighbor {
+            pos: other.pos,
+            range: other.range,
+            description: other.description.clone(),
+            import: other.import.clone(),
+            export: other.export.clone(),
+            advertisement_interval: other.advertisement_interval,
+            maximum_prefix: other.maximum_prefix.clone(),
+            add_path_send: other.add_path_send.clone(),
+            graceful_shutdown: other.graceful_shutdown,
+            client: other.client,
+            bfd: other.bfd.clone(),
+            authentication: other.authentication.clone(),
+            ..self.clone()
+        };
+        same == other
     }
 }
 

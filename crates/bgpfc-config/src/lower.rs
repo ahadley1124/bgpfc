@@ -48,7 +48,7 @@ use crate::ast::{
     Multipath, Neighbor, Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar,
     SendHoldTime, label,
 };
-use crate::ast::{LimitOn, MaximumPrefix};
+use crate::ast::{LimitOn, LocalAs, MaximumPrefix};
 use crate::community::CommunityKind;
 use crate::error::{ConfigError, Pos};
 use crate::parser::{Arg, Statement};
@@ -249,6 +249,37 @@ impl Lowerer {
             return None;
         }
         Some(Asn(n))
+    }
+
+    /// `local-as ASN [no-prepend] [replace-as]` of a neighbor (RFC 7705
+    /// §3.3).
+    fn local_as(&mut self, t: &Statement) -> Option<LocalAs> {
+        let ([asn, options @ ..], None) = (&t.args[..], &t.block) else {
+            self.err(
+                t.pos,
+                "`local-as` takes an AS number, `no-prepend` and `replace-as`",
+            );
+            return None;
+        };
+        let asn = self.speaker_asn(asn);
+        let mut found = LocalAs {
+            asn: asn?,
+            no_prepend: false,
+            replace: false,
+        };
+        for o in options {
+            let option = match o.value.as_str() {
+                "no-prepend" => &mut found.no_prepend,
+                "replace-as" => &mut found.replace,
+                other => {
+                    let message = format!("`{other}` is not `no-prepend` or `replace-as`");
+                    self.err(o.pos, message);
+                    return None;
+                }
+            };
+            *option = true;
+        }
+        Some(found)
     }
 
     /// The AS of a speaker, ours or a neighbor's. RFC 6793 §9 reserves
@@ -1640,6 +1671,7 @@ struct NeighborBuilder {
     ttl_security: Once<NonZeroU8>,
     graceful_shutdown: Once<bool>,
     client: Once<bool>,
+    local_as: Once<LocalAs>,
     local_address: Once<IpAddr>,
     /// `add-path receive FAMILY yes|no`, each family once, whichever way.
     add_path_receive: Vec<(AddressFamily, bool)>,
@@ -1694,6 +1726,7 @@ impl NeighborBuilder {
             ttl_security: Once::new("ttl-security"),
             graceful_shutdown: Once::new("graceful-shutdown"),
             client: Once::new("route-reflector-client"),
+            local_as: Once::new("local-as"),
             local_address: Once::new("local-address"),
             add_path_receive: Vec::new(),
             add_path_send: Vec::new(),
@@ -1773,6 +1806,7 @@ impl NeighborBuilder {
             }
             "graceful-shutdown" => self.graceful_shutdown.read(l, t, Lowerer::yes_no),
             "route-reflector-client" => self.client.read(l, t, Lowerer::yes_no),
+            "local-as" => self.local_as.read(l, t, Lowerer::local_as),
             "ttl-security" => {
                 // RFC 5082 §3: directly connected unless said otherwise.
                 // 255 hops would take any TTL, so no security.
@@ -2135,6 +2169,7 @@ impl NeighborBuilder {
             } else {
                 Client::No
             },
+            local_as: self.local_as.value,
         })
     }
 }

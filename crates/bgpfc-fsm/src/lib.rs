@@ -481,6 +481,10 @@ pub enum SendHoldTime {
 pub struct Config {
     /// Our ASN; also what makes a session internal or external.
     pub local_as: Asn,
+    /// The other AS an internal peer may know us by, or be in, while an AS
+    /// is moved into another ("Internal BGP AS Migration", RFC 7705 §4.2);
+    /// `None` on an external session.
+    pub alias: Option<Asn>,
     /// Our BGP Identifier.
     pub router_id: RouterId,
     /// The peer's expected ASN (RFC 4271 §6.2 Bad Peer AS otherwise).
@@ -531,12 +535,28 @@ pub struct Config {
 }
 
 impl Config {
+    /// Whether a peer in `peer_as` is an acceptable one (RFC 4271 §6.2):
+    /// the configured AS, or, on an internal session with an alias, "either
+    /// the globally configured ASN or a locally configured ASN" (RFC 7705
+    /// §4.2).
+    pub(crate) fn accepts(&self, peer_as: Asn) -> bool {
+        peer_as == self.remote_as || (self.is_internal() && self.alias == Some(peer_as))
+    }
+
+    /// Whether the session is internal. RFC 7705 §4.2: "the BGP speaker MUST
+    /// treat UPDATEs sent and received to this peer as if this was a
+    /// natively configured iBGP session", whichever AS its OPEN named.
+    pub(crate) fn is_internal(&self) -> bool {
+        self.remote_as == self.local_as
+    }
+
     /// A configuration with the RFC 4271 §10 suggested values, damping on,
     /// the RFC 9687 default `SendHoldTime`, and no jitter.
     #[must_use]
     pub fn new(local_as: Asn, router_id: RouterId, remote_as: Asn) -> Config {
         Config {
             local_as,
+            alias: None,
             router_id,
             remote_as,
             // invariant: 90 is a valid Hold Time (RFC 4271 §4.2).

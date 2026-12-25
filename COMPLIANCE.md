@@ -722,6 +722,23 @@ attribute with the routes it passes on.
 | 7300 §5 | A warning for one configured as the local AS | MAY | done | config/lower.rs `speaker_asn` | config golden `warnings` |
 | 7300 §5 | Tools that filter private ASNs include the last ones | MAY | done | wire/as_path.rs `without_private` | as_path.rs `private_asns_are_taken_out` |
 
+## RFC 7705 — AS migration
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 3.3 | Configurable per neighbor or group of neighbors | MUST | done (`local-as` of a `neighbor` or a `template`) | config/lower.rs `Lowerer::local_as` | config golden `local-as-errors.conf`, `local-as-conflicts.conf`; bgpfcd/wiring.rs `local_as_reaches_the_open_and_the_rib` |
+| 3.3 | "Local AS": the OPEN names that AS and not the global one | SHOULD | done | bgpfcd/wiring.rs `peer_config`; fsm/machine.rs `build_open` | interop/tests/frr.rs `frr_keeps_its_session_with_the_old_as` |
+| 3.3 | Try the global AS as well, and leave the AS_PATH alone if it is taken | MAY | todo (not offered for external sessions) | | |
+| 3.3 | Inbound: that AS goes in front of the AS_PATH before the route is installed or sent to an internal peer | SHOULD | done (before import policy; the Adj-RIB-In keeps the path as received) | rib/lib.rs `judge` | rib/src/tests/local_as.rs |
+| 3.3 | Outbound: the global AS, then that AS, go in front of the AS_PATH | SHOULD | done | rib/export.rs `rewrite` | rib/src/tests/local_as.rs; interop as above |
+| 3.3 | "No Prepend Inbound": the AS_PATH is left alone inbound, and the global AS is still added towards other external peers | MUST | done (`no-prepend`) | rib/peer.rs `prepended_inbound` | rib/src/tests/local_as.rs `the_paths_of_the_four_combinations` |
+| 3.3 | "Replace Old AS": outbound only that AS is added | MUST | done (`replace-as`) | rib/export.rs `rewrite` | the same |
+| 4.2 | Internal sessions: configurable per neighbor or group | MUST | done (`local-as` of an internal neighbor) | bgpfcd/wiring.rs `peer_config` | bgpfcd/wiring.rs `local_as_reaches_the_open_and_the_rib` |
+| 4.2 | Accept an OPEN with either AS | MUST | done | fsm/lib.rs `Config::accepts` | fsm tests `an_internal_session_across_two_ases` |
+| 4.2 | Send an OPEN with either AS | MUST | done | fsm/machine.rs `Fsm::local_as` | the same; interop/tests/frr.rs `an_internal_session_with_frr_in_the_old_as` |
+| 4.2 | The global AS first, the other only after a Bad Peer AS | SHOULD | done (what the peer took last is tried first after that: NOTE(interop)) | fsm/machine.rs `refused` | the same |
+| 4.2 | UPDATEs are treated as on any internal session | MUST | done | fsm/lib.rs `Config::is_internal` | the same |
+
 ## RFC 7911 — Advertisement of Multiple Paths (ADD-PATH)
 
 In this section "rib add-path" is `crates/bgpfc-rib/src/tests/add_path.rs`,

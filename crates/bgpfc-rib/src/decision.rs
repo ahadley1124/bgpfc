@@ -93,6 +93,8 @@ pub struct Neighbor {
     pub router_id: u32,
     /// The peer's AS.
     pub remote_as: Asn,
+    /// Our own AS that import puts in front of its paths (RFC 7705 §3.3).
+    pub prepended: Option<Asn>,
 }
 
 impl Neighbor {
@@ -104,6 +106,7 @@ impl Neighbor {
             kind: info.kind,
             router_id: info.router_id.to_u32(),
             remote_as: info.remote_as,
+            prepended: info.prepended_inbound(),
         }
     }
 }
@@ -181,12 +184,14 @@ impl Candidate<'_> {
 
     /// The neighboring AS the route came through, for MED comparison
     /// (RFC 4271 §9.1.2.2 c): the leftmost AS in `AS_PATH`, else the
-    /// peer's own AS (a route the peer originated).
+    /// peer's own AS (a route the peer originated). An AS of ours that
+    /// import put there is none (RFC 7705 §3.3).
     #[must_use]
     pub fn neighbor_as(&self) -> Asn {
         self.attrs
             .as_path
-            .first_asn()
+            .asns()
+            .find(|asn| Some(*asn) != self.from.prepended)
             .unwrap_or(self.from.remote_as)
     }
 }

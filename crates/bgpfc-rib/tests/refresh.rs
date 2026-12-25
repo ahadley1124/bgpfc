@@ -38,6 +38,7 @@ fn prefix(i: u8) -> Prefix {
 
 fn info(last: u8, paths: bool, refresh: bool) -> PeerInfo {
     PeerInfo {
+        options: bgpfc_rib::SessionOptions::default(),
         addr: addr(last),
         local_addr: addr(254),
         remote_as: Asn(65_000 + u32::from(last)),
