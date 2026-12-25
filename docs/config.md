@@ -162,6 +162,7 @@ match        = "prefix" prefix-entry
 rov-state    = "valid" | "invalid" | "not-found" | "disabled" ;
 set          = "local-pref" u32
              | "med" ( u32 | "none" )
+             | "aigp" ( u64 | "kernel-metric" | "none" )
              | "community" op community { community }
              | "ext-community" op ext-community { ext-community }
              | "large-community" op large-community { large-community }
@@ -217,6 +218,7 @@ neighbor-item
              | "local-as" asn [ "no-prepend" ] [ "replace-as" ] ";"
                                                      (* another AS of ours that the neighbor knows;
                                                         default the global one; see "Local AS" *)
+             | "aigp" yes-no ";"                     (* default yes for internal neighbors, no for external ones *)
              | "enforce-first-as" yes-no ";"         (* default yes; external neighbors only *)
              | "next-hop-check" yes-no ";"           (* default yes; external neighbors a hop away *)
              | "maximum-prefix" family u32 { limit-option } ";"
@@ -2223,6 +2225,30 @@ started under another name. bgpfcd takes no part in that for the routes it
 installs, but an IGP that takes routes out of BGP on one router and brings
 them here on another can. Let the policy of `redistribute` name the prefixes
 that belong inside, not all but those that do not.
+
+**Accumulated IGP metric.** Where one organisation runs several ASes, or
+several IGP domains, a BGP route can carry what it has cost so far (AIGP, RFC
+7311), so that the nearest exit is found across all of them as one IGP would
+find it:
+
+```
+igp-cost kernel-metric;
+redistribute kernel { protocol ospf; policy FROM-OSPF; }
+policy FROM-OSPF { term all { set aigp kernel-metric; action accept; } }
+neighbor 192.0.2.1 { remote-as 65010; aigp yes; import IN; export OUT; }
+```
+
+- A route gets the attribute from a policy alone: `set aigp kernel-metric` in
+  that of `redistribute kernel`, or `set aigp N` anywhere. RFC 7311 §3.4.1
+  allows it on routes to places inside these networks only, never on those of
+  customers or the Internet, or changes of the IGP reach everybody.
+- Each router that makes itself the next hop adds its cost to the old one:
+  that of `igp-cost`, and 1 where there is none. A change of the cost is sent.
+- In route selection the routes that have it come before those that have not,
+  and of them the lowest sum of the metric and the cost to the next hop wins,
+  before the length of the AS_PATH.
+- It is taken from and sent to internal neighbors, and external ones with
+  `aigp yes`. From any other it is ignored, which the log says once a session.
 
 **Aggregates.** `aggregate 192.0.2.0/23;` announces that prefix while the
 Loc-RIB has a more specific route within it, a contributor (RFC 4271

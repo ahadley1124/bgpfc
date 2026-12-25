@@ -127,6 +127,9 @@ pub struct SessionOptions {
     /// Our link-local address on the network we share with the neighbor,
     /// where we do. The RIB fills it in ([`crate::Rib::peer_up`]).
     pub link_local: Option<Ipv6Addr>,
+    /// RFC 7311 §3.3, `AIGP_SESSION`: the Accumulated IGP Metric is taken
+    /// from the neighbor and sent to it.
+    pub aigp: bool,
 }
 
 /// The AS an external neighbor still knows us by while we move from one AS

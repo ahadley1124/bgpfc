@@ -1160,6 +1160,17 @@ pub enum CommunityOp {
     Replace,
 }
 
+/// What `set aigp` makes of the accumulated IGP metric (RFC 7311 §3.4.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetAigp {
+    /// `none`: the attribute goes.
+    None,
+    /// `kernel-metric`: the metric of the kernel's route that is announced.
+    KernelMetric,
+    /// A number.
+    Value(u64),
+}
+
 /// A `set` action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetAction {
@@ -1168,6 +1179,8 @@ pub enum SetAction {
     /// `set med N`, or `None` for `set med none`, which removes the attribute
     /// (RFC 4271 §5.1.4).
     Med(Option<u32>),
+    /// `set aigp`.
+    Aigp(SetAigp),
     /// `set community add|remove|replace C...`.
     Community(CommunityOp, Vec<Community>),
     /// `set ext-community add|remove|replace C...`.
@@ -1533,6 +1546,10 @@ pub struct Neighbor {
     /// neighbor's routes starts with its AS (RFC 4271 §6.3), unless it is a
     /// route server by its `role`.
     pub first_as: FirstAs,
+    /// `aigp yes-no`: the accumulated IGP metric is exchanged with the
+    /// neighbor (RFC 7311 §3.3). `None` takes the default: with an internal
+    /// one it is, with an external one not.
+    pub aigp: Option<bool>,
 }
 
 /// `local-as ASN [no-prepend] [replace-as]` of a neighbor (RFC 7705).

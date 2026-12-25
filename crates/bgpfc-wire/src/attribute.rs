@@ -15,6 +15,7 @@
 use std::fmt;
 use std::net::Ipv4Addr;
 
+use crate::aigp::Aigp;
 use crate::as_path::AsPath;
 use crate::community::{
     Community, ExtendedCommunity, LargeCommunity, encode_communities, encode_extended_communities,
@@ -70,6 +71,8 @@ pub mod code {
     pub const AS4_PATH: u8 = 17;
     /// `AS4_AGGREGATOR` (RFC 6793).
     pub const AS4_AGGREGATOR: u8 = 18;
+    /// Accumulated IGP Metric, AIGP (RFC 7311 §3).
+    pub const AIGP: u8 = 26;
     /// Large Communities (RFC 8092).
     pub const LARGE_COMMUNITIES: u8 = 32;
     /// Only to Customer, OTC (RFC 9234 §5, §7).
@@ -158,6 +161,8 @@ pub enum PathAttribute {
     MpUnreach(MpUnreach),
     /// Extended Communities, optional transitive (RFC 4360 §2).
     ExtendedCommunities(Vec<ExtendedCommunity>),
+    /// Accumulated IGP Metric, optional non-transitive (RFC 7311 §3).
+    Aigp(Aigp),
     /// Large Communities, optional transitive (RFC 8092 §3).
     LargeCommunities(Vec<LargeCommunity>),
     /// Only to Customer, optional transitive: the AS that set it (RFC 9234
@@ -196,6 +201,7 @@ impl PathAttribute {
             PathAttribute::MpReach(_) => code::MP_REACH_NLRI,
             PathAttribute::MpUnreach(_) => code::MP_UNREACH_NLRI,
             PathAttribute::ExtendedCommunities(_) => code::EXTENDED_COMMUNITIES,
+            PathAttribute::Aigp(_) => code::AIGP,
             PathAttribute::LargeCommunities(_) => code::LARGE_COMMUNITIES,
             PathAttribute::OnlyToCustomer(_) => code::ONLY_TO_CUSTOMER,
             PathAttribute::Unknown { code, .. } => *code,
@@ -253,6 +259,7 @@ impl PathAttribute {
             PathAttribute::MpReach(m) => m.encode(&mut value),
             PathAttribute::MpUnreach(m) => m.encode(&mut value),
             PathAttribute::ExtendedCommunities(cs) => encode_extended_communities(cs, &mut value),
+            PathAttribute::Aigp(a) => value.put_bytes(a.as_bytes()),
             PathAttribute::LargeCommunities(cs) => encode_large_communities(cs, &mut value),
             PathAttribute::OnlyToCustomer(asn) => value.put_u32(asn.0),
             PathAttribute::Unknown { value: v, .. } => value.put_bytes(v),
@@ -276,6 +283,7 @@ pub const fn expected_flags(code: u8) -> Option<u8> {
         code::MULTI_EXIT_DISC
         | code::ORIGINATOR_ID
         | code::CLUSTER_LIST
+        | code::AIGP
         | code::MP_REACH_NLRI
         | code::MP_UNREACH_NLRI => flags::OPTIONAL,
         code::AGGREGATOR

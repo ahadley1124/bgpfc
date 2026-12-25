@@ -2817,7 +2817,13 @@ impl Sessions {
         if route_changed && let Some(chosen) = &mut self.chosen {
             chosen.push((family, prefix));
         }
-        if route_changed || state_changed {
+        // RFC 7311 §3.4.3: a change of the distance to the next hop is one of
+        // the metric that is sent.
+        let recosted = new.is_some_and(|r| {
+            let addr = r.next_hop();
+            r.attrs.aigp.is_some() && self.nexthops.cost(addr) != self.nexthops.cost_before(addr)
+        });
+        if route_changed || state_changed || recosted {
             self.disseminate(family, prefix, old, new, batches);
         }
         // RFC 7911 §5: a peer sent several paths hears of a change to any
@@ -2857,6 +2863,7 @@ impl Sessions {
                 continue;
             }
             let before = Exporting {
+                past: true,
                 validation: (self.validated_by.as_deref()).unwrap_or(&*self.cx.validation),
                 ..self.exporting()
             };
@@ -2905,6 +2912,7 @@ impl Sessions {
     /// What decides on exports now.
     fn exporting(&self) -> Exporting<'_> {
         Exporting {
+            past: false,
             policies: &*self.cx.policies,
             validation: &*self.cx.validation,
             summaries: &self.summaries,
@@ -2947,6 +2955,11 @@ impl Sessions {
         let egress = self.egress(by, prefix, best, to);
         match (by.policies).export_validated(to, family, prefix, &best.attrs, &egress) {
             Verdict::Reject => None,
+            Verdict::Accept if carries_metric(&best.attrs, to) => {
+                let mut a = (*best.attrs).clone();
+                self.accumulate(by, family, best, &mut a, to);
+                export::permitted(family, &a, to).then_some(Exported::Changed(a))
+            }
             Verdict::Accept => export::permitted(family, &best.attrs, to)
                 .then(|| Exported::Own(Arc::clone(&best.attrs))),
             Verdict::Modified(mut a) => {
@@ -2959,8 +2972,51 @@ impl Sessions {
                 if reflected {
                     reflection::keep(&best.attrs, &mut a);
                 }
+                if carries_metric(&a, to) {
+                    self.accumulate(by, family, best, &mut a, to);
+                }
                 export::permitted(family, &a, to).then_some(Exported::Changed(a))
             }
+        }
+    }
+
+    /// Bring the accumulated IGP metric of `attrs`, made of the route `best`
+    /// for `to`, up to here.
+    ///
+    /// RFC 7311 §3.4.3: "If R1 does not change the next hop of the route, then
+    /// R1 MUST NOT change the AIGP attribute value of the route." If it does,
+    /// it adds the distance to the old one, "a non-zero amount": the interior
+    /// cost, and 1 where none is known, as on a link with no IGP. §3.4.1: "A
+    /// BGP speaker R MUST NOT add the AIGP attribute to any route for which R
+    /// does not set itself as the next hop", which a policy may ask for.
+    fn accumulate(
+        &self,
+        by: Exporting<'_>,
+        family: AddressFamily,
+        best: &Route,
+        attrs: &mut PathAttrs,
+        to: &PeerInfo,
+    ) {
+        let received = best.received();
+        let old = best.next_hop();
+        let ours = attrs.next_hop_addr() == to.local_addr;
+        if export::keeps_next_hop(family, attrs, to) && !ours {
+            if received.aigp.is_none() {
+                attrs.aigp = None;
+            }
+            return;
+        }
+        // One of our own starts here.
+        if received.marks.forward != Forward::NextHop {
+            return;
+        }
+        let cost = if by.past {
+            self.nexthops.cost_before(old)
+        } else {
+            self.nexthops.cost(old)
+        };
+        if let Some(a) = &mut attrs.aigp {
+            **a = a.plus(u64::from(cost.max(1)));
         }
     }
 
@@ -3273,6 +3329,9 @@ fn shrink_heap<T: Ord>(heap: &mut BinaryHeap<T>) {
 /// What decides whether a peer gets a route, beside the route.
 #[derive(Clone, Copy)]
 struct Exporting<'a> {
+    /// With the costs that the input being handled replaced, for what a peer
+    /// has from before it.
+    past: bool,
     policies: &'a dyn Policies,
     validation: &'a dyn ValidationSource,
     summaries: &'a Summaries,
@@ -3545,6 +3604,11 @@ fn admit(
     // ("The operator MUST NOT have the ability to modify the procedures").
     otc::receive(info, &mut built).map_err(Refused::Leak)?;
     reflection::receive(info, &mut built);
+    // RFC 7311 §3.3: on a session for which it is disabled, "quietly
+    // ignored and not passed along".
+    if !info.options.aigp {
+        built.aigp = None;
+    }
     built.drop_foreign_characteristics(Some((info.router_id, info.remote_as)));
     let attrs = cx.interner.intern(built);
     // RFC 4271 §9.1.2: a route whose AS_PATH contains our AS is an AS loop
@@ -3998,4 +4062,10 @@ fn on_link(next_hop: NextHop, peer: IpAddr) -> NextHop {
         },
         _ => next_hop,
     }
+}
+
+/// Whether a route with `attrs` goes to `to` with an accumulated IGP
+/// metric (RFC 7311 §3.3).
+fn carries_metric(attrs: &PathAttrs, to: &PeerInfo) -> bool {
+    to.options.aigp && attrs.aigp.is_some()
 }

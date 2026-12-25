@@ -1,0 +1,12 @@
+aigp-syntax.conf:3:31: `18446744073709551615` is not a metric, `kernel-metric` or `none`
+  policy IN { term a { set aigp 18446744073709551615; set aigp x; set aigp; action accept; } }
+                                ^
+aigp-syntax.conf:3:62: `x` is not a metric, `kernel-metric` or `none`
+  policy IN { term a { set aigp 18446744073709551615; set aigp x; set aigp; action accept; } }
+                                                               ^
+aigp-syntax.conf:3:69: `set aigp` takes one value, found 0
+  policy IN { term a { set aigp 18446744073709551615; set aigp x; set aigp; action accept; } }
+                                                                      ^
+aigp-syntax.conf:4:44: `maybe` is not `yes` or `no`
+  neighbor 192.0.2.2 { remote-as 65001; aigp maybe; import IN; export IN; }
+                                             ^

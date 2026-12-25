@@ -121,6 +121,7 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
                 (c, e, l, u, otc, reflection),
             )| {
                 PathAttrs {
+                    aigp: None,
                     origin: Origin::from_u8(origin).unwrap(),
                     as_path,
                     next_hop,

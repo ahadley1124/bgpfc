@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 use bgpfc_bmp::Down;
 use bgpfc_fsm::{Action, Event, Fsm, Session, State};
 use bgpfc_log::Level;
+use bgpfc_wire::attribute::PathAttribute;
 use bgpfc_wire::error::{CeaseSubcode, DecodeError, ErrorCode, OpenSubcode};
 use bgpfc_wire::header::{MessageType, frame};
 use bgpfc_wire::keepalive::KEEPALIVE;
@@ -399,6 +400,8 @@ pub(crate) struct Peer {
     /// connect, or a socket error a connection closed with before the
     /// session came up on it. Cleared when a session comes up.
     last_error: Option<(String, Instant)>,
+    /// The log has said that the session brings a metric it is not to.
+    aigp_said: bool,
     updates_in: u64,
     updates_out: u64,
     /// The malformed ones among `updates_in` (RFC 7606 §6).
@@ -469,6 +472,7 @@ pub(crate) fn prepare(
         start_at: None,
         state_since: Instant::now(),
         last_error: None,
+        aigp_said: false,
         updates_in: 0,
         updates_out: 0,
         malformed: Malformed::default(),
@@ -754,6 +758,7 @@ impl Peer {
             c.up = true;
         }
         self.last_error = None;
+        self.aigp_said = false;
         self.session = Some(session.clone());
         let conn = self.conn.as_ref();
         let local_addr = conn.and_then(|c| c.local).unwrap_or(self.cfg.addr);
@@ -1720,6 +1725,19 @@ impl Peer {
                             "ignoring routes of a family we did not advertise",
                             peer = self.cfg.addr,
                             family = family
+                        );
+                    }
+                    // RFC 7311 §3.3: "the fact that the attribute was
+                    // received SHOULD be logged (in a rate-limited manner)".
+                    let aigp = |a: &PathAttribute| matches!(a, PathAttribute::Aigp(_));
+                    if !self.aigp_said
+                        && !self.cfg.settings.options.aigp
+                        && decoded.message.attributes.iter().any(aigp)
+                    {
+                        self.aigp_said = true;
+                        bgpfc_log::info!(
+                            "accumulated igp metric ignored, as aigp is off",
+                            peer = self.cfg.addr
                         );
                     }
                     for d in &decoded.discarded {
@@ -2861,6 +2879,7 @@ mod tests {
         let enh = Capability::ExtendedNextHop(vec![NextHopEncoding::IPV4_UNICAST_VIA_IPV6]);
         let mp = Capability::Multiprotocol(v4);
         let attrs = bgpfc_rib::PathAttrs {
+            aigp: None,
             marks: bgpfc_rib::Marks::default(),
             origin: Origin::Igp,
             as_path: AsPath::sequence(&[Asn(65_001)]),

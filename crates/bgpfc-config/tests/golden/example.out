@@ -254,6 +254,7 @@ Config {
             local_as: None,
             next_hop_check: On,
             first_as: Enforced,
+            aigp: None,
         },
     ],
     dynamic: [],

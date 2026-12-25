@@ -743,6 +743,7 @@ mod tests {
 
     fn route(asn: u32) -> Arc<PathAttrs> {
         Arc::new(PathAttrs {
+            aigp: None,
             marks: crate::Marks::default(),
             origin: Origin::Igp,
             as_path: AsPath::sequence(&[Asn(asn)]),

@@ -916,6 +916,14 @@ impl NextHops {
         }
     }
 
+    /// [`NextHops::cost`] as it was before the input being handled.
+    pub(crate) fn cost_before(&self, addr: IpAddr) -> u32 {
+        match self.before.iter().find(|(a, _)| *a == addr) {
+            Some((_, r)) => r.cost(),
+            None => self.cost(addr),
+        }
+    }
+
     /// The end of an input: forget the resolutions it replaced, and the
     /// next hops no route uses any more.
     pub(crate) fn settle(&mut self) {

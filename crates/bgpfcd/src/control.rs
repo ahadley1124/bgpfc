@@ -2661,7 +2661,7 @@ fn route_line(r: &RouteReport) -> String {
     // `Prefix` and `Origin` write themselves without the padding a width
     // asks for, so they are padded as strings.
     format!(
-        "{}{:<43} {:<40} {:<8} {:>5} {:>7} {:<9} {} via {}{}{}{}{}{}{}{}",
+        "{}{:<43} {:<40} {:<8} {:>5} {:>7} {:<9} {} via {}{}{}{}{}{}{}{}{}",
         match (r.best, r.held) {
             (true, _) => "*",
             (false, Some(_)) => "!",
@@ -2682,6 +2682,7 @@ fn route_line(r: &RouteReport) -> String {
         r.path_id
             .map_or(String::new(), |id| format!(" id {}", id.0)),
         a.otc.map_or(String::new(), |asn| format!(" otc {}", asn.0)),
+        (a.aigp.as_ref().and_then(|a| a.metric())).map_or(String::new(), |m| format!(" aigp {m}")),
         a.reflection
             .as_ref()
             .map_or(String::new(), |r| reflection_text(r)),
@@ -2734,6 +2735,7 @@ fn route_json(j: &mut Json, r: &RouteReport) {
         .field_opt_num("local_pref", a.local_pref)
         .field_opt_num("med", a.med)
         .field_opt_num("otc", a.otc.map(|asn| asn.0))
+        .field_opt_num("aigp", a.aigp.as_ref().and_then(|a| a.metric()))
         .field_display("peer", peer_text(r.peer));
     // RFC 7911 §3: the identifier its peer sent it with, for the families
     // the peer sends them for.
@@ -4576,6 +4578,7 @@ mod tests {
             prefix: prefix.parse().unwrap(),
             peer: IpAddr::V4(peer),
             attrs: Arc::new(bgpfc_rib::PathAttrs {
+                aigp: None,
                 marks: bgpfc_rib::Marks::default(),
                 origin: Origin::Igp,
                 as_path: AsPath::sequence(&path),
@@ -5082,12 +5085,14 @@ mod tests {
             r.lines[2]
         );
         assert!(
-            r.json.contains(r#""med":null,"otc":64511,"peer""#),
+            r.json
+                .contains(r#""med":null,"otc":64511,"aigp":null,"peer""#),
             "{}",
             r.json
         );
         assert!(
-            r.json.contains(r#""med":null,"otc":null,"peer""#),
+            r.json
+                .contains(r#""med":null,"otc":null,"aigp":null,"peer""#),
             "{}",
             r.json
         );
@@ -5110,7 +5115,7 @@ mod tests {
         route_json(&mut j, &r);
         let json = j.finish();
         assert!(
-            json.contains(r#""otc":64511,"peer":"198.51.100.1","path_id":7,"best""#),
+            json.contains(r#""otc":64511,"aigp":null,"peer":"198.51.100.1","path_id":7,"best""#),
             "{json}"
         );
     }
@@ -5159,11 +5164,11 @@ mod tests {
             r.json,
             concat!(
                 r#"[{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","#,
-                r#""local_pref":100,"med":null,"otc":null,"peer":"198.51.100.1","best":true,"multipath":false,"#,
+                r#""local_pref":100,"med":null,"otc":null,"aigp":null,"peer":"198.51.100.1","best":true,"multipath":false,"#,
                 r#""rov":"valid","rov_set":null,"aspa":"disabled","held":null,"stale":false,"as_path":[64511,64496],"#,
                 r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","#,
-                r#""local_pref":null,"med":50,"otc":null,"peer":"198.51.100.2","best":false,"multipath":false,"#,
+                r#""local_pref":null,"med":50,"otc":null,"aigp":null,"peer":"198.51.100.2","best":false,"multipath":false,"#,
                 r#""rov":"invalid","rov_set":null,"aspa":"disabled","held":null,"stale":true,"as_path":[64497],"#,
                 r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]}]"#
             )
@@ -5225,15 +5230,15 @@ mod tests {
             r.json,
             concat!(
                 r#"[{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","#,
-                r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.1","best":true,"multipath":false,"#,
+                r#""local_pref":null,"med":null,"otc":null,"aigp":null,"peer":"198.51.100.1","best":true,"multipath":false,"#,
                 r#""rov":"invalid","rov_set":"valid","aspa":"disabled","held":null,"stale":false,"as_path":[64496],"#,
                 r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","#,
-                r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.2","best":false,"multipath":false,"#,
+                r#""local_pref":null,"med":null,"otc":null,"aigp":null,"peer":"198.51.100.2","best":false,"multipath":false,"#,
                 r#""rov":"invalid","rov_set":null,"aspa":"disabled","held":"enforcement","stale":false,"as_path":[64497],"#,
                 r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.3","origin":"igp","#,
-                r#""local_pref":null,"med":null,"otc":null,"peer":"198.51.100.3","best":false,"multipath":false,"#,
+                r#""local_pref":null,"med":null,"otc":null,"aigp":null,"peer":"198.51.100.3","best":false,"multipath":false,"#,
                 r#""rov":"not-found","rov_set":null,"aspa":"disabled","held":"policy","stale":false,"as_path":[64498],"#,
                 r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]}]"#
             )

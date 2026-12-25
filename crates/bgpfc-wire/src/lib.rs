@@ -24,6 +24,7 @@
 //! read for that and never affects a result.
 #![forbid(unsafe_code)]
 
+pub mod aigp;
 pub mod as_path;
 pub mod attribute;
 pub mod capability;

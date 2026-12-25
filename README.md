@@ -148,6 +148,8 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
   the kept routes are for. Tested against BIRD 2.14 and FRR 8.4 in both
   directions; the IPv6 variant that installs routes runs where the kernel has
   IPv6.
+- The accumulated IGP metric (AIGP, RFC 7311), for one organisation's network of
+  several ASes or IGP domains
 - Sessions between link-local addresses (`neighbor fe80::1%eth0`), for links
   without addresses of their own, with IPv4 routes over them (RFC 8950)
 - Restarts without loss beside an IGP (RFC 3277, RFC 6987): the `convergence`

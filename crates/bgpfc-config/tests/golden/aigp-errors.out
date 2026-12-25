@@ -1,0 +1,3 @@
+aigp-errors.conf:3:13: term `a` of policy `IN` takes the metric of a kernel route, which only an `redistribute` policy can do; `IN` is the import or export policy of neighbor 192.0.2.2
+  policy IN { term a { set aigp kernel-metric; action accept; } }
+              ^

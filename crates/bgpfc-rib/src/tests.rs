@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::decision::Ranking;
 use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RovState};
+use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
 use bgpfc_wire::community::Community;
@@ -28,6 +29,7 @@ use crate::{Counted, FibChange, Hops, Output, Over, PrefixLimit, Rib};
 mod add_path;
 mod adj_rib_in;
 mod aggregate;
+mod aigp;
 mod egress;
 mod limits;
 mod local;
@@ -98,6 +100,7 @@ pub(crate) fn attrs(path: &[u32], next_hop: &str) -> PathAttrs {
         },
     };
     PathAttrs {
+        aigp: None,
         marks: crate::Marks::default(),
         origin: Origin::Igp,
         as_path: AsPath::sequence(&path.iter().map(|a| Asn(*a)).collect::<Vec<_>>()),
@@ -501,6 +504,10 @@ fn preferred_by(
             };
         }
         Step::DegreeOfPreference => a.local_pref = Some(if preferred { 200 } else { 100 }),
+        // Alone it is a preference too: a route without one comes after.
+        Step::AccumulatedMetric => {
+            a.aigp = Some(Box::new(Aigp::new(if preferred { 5 } else { 90 })));
+        }
         Step::AsPathLength => {
             let path: &[u32] = if preferred {
                 &[65_001]
@@ -566,6 +573,11 @@ fn each_step_decides_what_the_earlier_ones_leave_tied() {
                     preferred,
                     (&mut info, &mut a, &mut verdicts, &mut others),
                 );
+            }
+            // The metric counts with the interior cost, which is not equal
+            // yet: tied are routes without one.
+            if ORDER[..k].contains(&Step::AccumulatedMetric) {
+                a.aigp = None;
             }
             (info, a, verdicts, others)
         };
@@ -3253,6 +3265,7 @@ fn attribute_hash_follows_every_field() {
         |a| a.ext_communities = Box::default(),
         |a| a.large_communities[0].local2 = 4,
         |a| a.unknown[0].value.push(3),
+        |a| a.aigp = Some(Box::new(Aigp::new(7))),
         |a| {
             a.next_hop = NextHop::Ipv6 {
                 global: "2001:db8::1".parse().unwrap(),
