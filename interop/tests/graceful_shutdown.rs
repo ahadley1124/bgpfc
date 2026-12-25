@@ -231,6 +231,12 @@ fn a_session_is_drained_closed_and_brought_back() {
 #[ignore = "needs root, bird, frr and iproute2"]
 fn the_file_drains_a_session_without_closing_it() {
     let mut s = Scenario::start("gt");
+    // Two, or more if connections of both sides met while they came up (RFC 4271 §6.8).
+    let sessions = |s: &Scenario| {
+        let log = s.bgpfcd.log_text();
+        log.matches("msg=\"session established\"").count()
+    };
+    let before = sessions(&s);
     s.configure_frr("graceful-shutdown yes;");
     let marked = wait_for(SOON, || {
         s.frr_has(FROM_BIRD, "graceful-shutdown") && s.bird_has(FROM_FRR, "(65535,0)")
@@ -247,10 +253,5 @@ fn the_file_drains_a_session_without_closing_it() {
             && !s.bird_has(FROM_FRR, "(65535,0)")
     });
     assert!(unmarked, "{}", s.bgpfcd.log_text());
-    let log = s.bgpfcd.log_text();
-    assert_eq!(
-        log.matches("msg=\"session established\"").count(),
-        2,
-        "{log}"
-    );
+    assert_eq!(sessions(&s), before, "{}", s.bgpfcd.log_text());
 }
