@@ -94,6 +94,8 @@ crates/
                         Pure: no sockets, no clock.
   bgpfc-rtr/            RFC 8210 RTR, and version 2: PDU codec (pure, Miri-tested), session
                         machine with injected time, and the client thread.
+  bgpfc-igp/            what OSPF and IS-IS share: the checksum of ISO 8473, the
+                        back-off of RFC 8405, next hops. Pure.
   bgpfc-ospf/           RFC 2328 and RFC 5340: OSPF for IPv4 and IPv6, with the
                         database, the sessions and the routes. Pure: no sockets,
                         injected time.
@@ -137,7 +139,7 @@ Route origin validation adds `rpki → wire`, `rtr → {rpki, wire, log}`,
 configuration reads validation states and enforcement modes as `bgpfc-rpki`
 spells them; `bgpfcd` may depend on all three. BFD adds `bgpfcd → bfd → crypto`,
 both without `wire`, the IGP
-`igpd → {ospf, config, control, fib, policy, sys, log}` and `ospf → {crypto, wire}`, MRT files `{bgpfcd, bench} → mrt → wire`, and BMP
+`igpd → {ospf, config, control, fib, policy, sys, log}` and `ospf → {crypto, igp, wire}`, MRT files `{bgpfcd, bench} → mrt → wire`, and BMP
 `bgpfcd → bmp → wire`.
 `wire`, `fsm`, `policy`, `config`, `rpki`, `rtr`, `bfd`, `mrt`, and `bmp` must not
 depend on `sys`. Keep protocol logic pure so it can be tested without sockets or time.
@@ -510,7 +512,7 @@ cargo test --workspace --features profiling
 scripts/check-deps.sh                                   # std-only enforcement
 cargo +nightly miri test -p bgpfc-wire -p bgpfc-sys -p bgpfc-fib \
   -p bgpfc-rpki -p bgpfc-rtr -p bgpfc-bfd -p bgpfc-mrt -p bgpfc-bmp \
-  -p bgpfc-crypto -p bgpfc-ospf \
+  -p bgpfc-crypto -p bgpfc-igp -p bgpfc-ospf \
   --features bgpfc-sys/profiling   # via scripts/miri.sh
 ```
 

@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::net::Ipv4Addr;
 
+use bgpfc_igp::checksum;
 use bgpfc_wire::reader::Reader;
 
 use crate::{Malformed, Version};
@@ -285,7 +286,7 @@ impl Lsa {
         header.checksum = 0;
         header.write(version, &mut out);
         out.extend_from_slice(body);
-        let checksum = checksum(&out[2..], 14);
+        let checksum = checksum::of(&out[2..], 14);
         out[16..18].copy_from_slice(&checksum.to_be_bytes());
         Lsa(out.into())
     }
@@ -325,41 +326,11 @@ impl Lsa {
     /// Whether the checksum is right (§12.1.7), which leaves out the age.
     #[must_use]
     pub fn is_intact(&self) -> bool {
-        let (a, b) = sums(&self.0[2..]);
-        (a, b) == (0, 0) && self.0[16..18] != [0, 0]
+        checksum::is_right(&self.0[2..], 14)
     }
 
     /// Set its age, for a copy that is sent.
     pub(crate) fn set_age(&mut self, age: u16) {
         self.0[..2].copy_from_slice(&age.min(MAX_AGE).to_be_bytes());
     }
-}
-
-/// The two sums of the checksum of ISO 8473, modulo 255.
-fn sums(octets: &[u8]) -> (u32, u32) {
-    let (mut a, mut b) = (0u32, 0u32);
-    // So many can be added before the second sum could overflow.
-    for part in octets.chunks(4096) {
-        for octet in part {
-            a += u32::from(*octet);
-            b += a;
-        }
-        a %= 255;
-        b %= 255;
-    }
-    (a, b)
-}
-
-/// The checksum of `octets`, with two octets of zero at `at` for it (§12.1.7,
-/// RFC 1008 §7). IS-IS has the same.
-#[must_use]
-pub fn checksum(octets: &[u8], at: usize) -> u16 {
-    let (a, b) = sums(octets);
-    let after = u32::try_from((octets.len() - at - 1) % 255).unwrap_or(0);
-    let x = (after * a + 255 - b) % 255;
-    let x = if x == 0 { 255 } else { x };
-    let y = (510 - a - x) % 255;
-    let y = if y == 0 { 255 } else { y };
-    let octet = |n: u32| u8::try_from(n).unwrap_or(0);
-    u16::from_be_bytes([octet(x), octet(y)])
 }

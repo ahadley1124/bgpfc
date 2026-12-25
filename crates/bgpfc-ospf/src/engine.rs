@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
+use bgpfc_igp::Schedule;
 use bgpfc_wire::prefix::Prefix;
 
 use crate::config::{Config, External, InterfaceConfig, Kind};
@@ -21,7 +22,6 @@ use crate::lsa::{LsType, LsaKey, MAX_AGE, Scope};
 use crate::neighbor::{Neighbor, State};
 use crate::origin::{Basis, Numbers};
 use crate::packet::{Body, Frame, Header, Hello, Options, encode};
-use crate::schedule::Schedule;
 use crate::spf::Results;
 use crate::table::{Path, Table};
 use crate::{Version, auth};
@@ -495,7 +495,7 @@ impl Ospf {
             self.originate(now);
         }
         if self.spf.at().is_some_and(|at| at <= now) {
-            self.spf.done(now);
+            self.spf.done();
             self.compute(now, out);
             // What border routers say follows from the routes.
             self.originate(now);

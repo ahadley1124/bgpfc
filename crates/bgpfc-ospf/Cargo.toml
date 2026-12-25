@@ -9,6 +9,7 @@ description = "OSPF for IPv4 and IPv6 (RFC 2328, RFC 5340): packets, link state 
 
 [dependencies]
 bgpfc-crypto.workspace = true
+bgpfc-igp.workspace = true
 bgpfc-wire.workspace = true
 
 # AGENTS.md §1.2: verification only; never a normal dependency.

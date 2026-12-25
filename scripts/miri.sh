@@ -8,4 +8,4 @@ cd "$(dirname "$0")/.."
 
 export MIRIFLAGS="${MIRIFLAGS:--Zmiri-strict-provenance}"
 exec cargo +nightly miri test -p bgpfc-wire -p bgpfc-sys -p bgpfc-fib \
-  -p bgpfc-rpki -p bgpfc-rtr -p bgpfc-bfd -p bgpfc-mrt -p bgpfc-bmp -p bgpfc-crypto -p bgpfc-ospf --features bgpfc-sys/profiling "$@"
+  -p bgpfc-rpki -p bgpfc-rtr -p bgpfc-bfd -p bgpfc-mrt -p bgpfc-bmp -p bgpfc-crypto -p bgpfc-igp -p bgpfc-ospf --features bgpfc-sys/profiling "$@"
