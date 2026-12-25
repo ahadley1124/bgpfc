@@ -22,6 +22,7 @@ dependencies = [
 name = "bgpfc-config"
 version = "1.1.0"
 dependencies = [
+ "bgpfc-isis",
  "bgpfc-log",
  "bgpfc-rpki",
  "bgpfc-wire",
@@ -38,6 +39,8 @@ dependencies = [
  "arbitrary",
  "bgpfc-bfd",
  "bgpfc-config",
+ "bgpfc-igp",
+ "bgpfc-isis",
  "bgpfc-ospf",
  "bgpfc-policy",
  "bgpfc-rpki",
@@ -49,6 +52,18 @@ dependencies = [
 [[package]]
 name = "bgpfc-igp"
 version = "1.1.0"
+dependencies = [
+ "bgpfc-crypto",
+]
+
+[[package]]
+name = "bgpfc-isis"
+version = "1.1.0"
+dependencies = [
+ "bgpfc-crypto",
+ "bgpfc-igp",
+ "bgpfc-wire",
+]
 
 [[package]]
 name = "bgpfc-log"
