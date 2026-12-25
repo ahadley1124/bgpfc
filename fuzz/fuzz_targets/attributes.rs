@@ -15,6 +15,18 @@ use bgpfc_wire::types::{AddressFamily, Afi};
 use bgpfc_wire::update::AddPathFamilies;
 use libfuzzer_sys::fuzz_target;
 
+/// What was read, but for how much of it was passed over, which is not written again.
+fn reach(mut m: MpReach) -> MpReach {
+    m.objects.discarded = 0;
+    m
+}
+
+/// The same of what is withdrawn.
+fn unreach(mut m: MpUnreach) -> MpUnreach {
+    m.objects.discarded = 0;
+    m
+}
+
 fuzz_target!(|data: &[u8]| {
     for four in [false, true] {
         if let Ok(p) = AsPath::decode(data, four) {
@@ -47,25 +59,25 @@ fuzz_target!(|data: &[u8]| {
         if let Ok(m) = MpReach::decode(data, extended_next_hop) {
             let mut again = Vec::new();
             m.encode(&mut again);
-            assert_eq!(MpReach::decode(&again, extended_next_hop).unwrap(), m);
+            assert_eq!(MpReach::decode(&again, extended_next_hop).unwrap(), reach(m));
         }
     }
     if let Ok(m) = MpUnreach::decode(data) {
         let mut again = Vec::new();
         m.encode(&mut again);
-        assert_eq!(MpUnreach::decode(&again).unwrap(), m);
+        assert_eq!(MpUnreach::decode(&again).unwrap(), unreach(m));
     }
     // ... and with ADD-PATH negotiated for the family the attribute names.
     let add_path = AddPathFamilies::of(&[AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST]);
     if let Ok((m, ids)) = MpReach::decode_with(data, true, add_path) {
         let mut again = Vec::new();
         m.encode_with(&ids, &mut again);
-        assert_eq!(MpReach::decode_with(&again, true, add_path).unwrap(), (m, ids));
+        assert_eq!(MpReach::decode_with(&again, true, add_path).unwrap(), (reach(m), ids));
     }
     if let Ok((m, ids)) = MpUnreach::decode_with(data, add_path) {
         let mut again = Vec::new();
         m.encode_with(&ids, &mut again);
-        assert_eq!(MpUnreach::decode_with(&again, add_path).unwrap(), (m, ids));
+        assert_eq!(MpUnreach::decode_with(&again, add_path).unwrap(), (unreach(m), ids));
     }
     // RFC 10093: what is kept of the characteristics is kept as it is by
     // the next speaker.
