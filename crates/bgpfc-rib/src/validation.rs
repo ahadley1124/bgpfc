@@ -42,7 +42,7 @@ use bgpfc_wire::types::{AddressFamily, Afi, Asn};
 
 use crate::export::Batch;
 use crate::nexthop::{NextHops, Shift};
-use crate::store::{Destination, PeerId, Route, Table, Verdicts};
+use crate::store::{Destination, Hint, PeerId, Route, Table, Verdicts};
 use crate::{
     Acting, Decide, Dirty, Held, Interner, Judged, Output, PathAttrs, PeerInfo, PeerState,
     Policies, Rib, Scratch, Sink, judge, verdict_on_path,
@@ -1003,7 +1003,8 @@ impl Pass<'_> {
         };
         let from = route.verdicts.rov();
         let restated = moved || aspa != route.verdicts.aspa();
-        route.verdicts = Verdicts::new(rov, aspa);
+        let set = route.verdicts.rov_set();
+        route.verdicts = Verdicts::new(rov, aspa).with_set(set);
         // Always found: the Adj-RIBs-In hold routes only of peers with a
         // slot, as a peer's routes go with it. A peer whose session ended
         // with its routes kept as stale keeps its slot and the session's
@@ -1033,7 +1034,7 @@ impl Pass<'_> {
             });
         }
         let was_held = route.held.is_some();
-        let was = (route.rov_set, route.held);
+        let was = (set, route.held);
         let judged = judge(
             self.policies,
             self.acting,
@@ -1065,6 +1066,7 @@ impl Pass<'_> {
         if !gone && was_held != is_held {
             recount_held(peer, self.family, is_held, self.tally);
         }
+        route.hint = Hint::of(&attrs);
         let replaced = std::mem::replace(&mut route.attrs, attrs);
         let unchanged = Arc::ptr_eq(&replaced, &route.attrs);
         self.relink(replaced.next_hop_addr(), route.next_hop(), gone);
@@ -1074,7 +1076,7 @@ impl Pass<'_> {
         }
         self.scratch.released.push(replaced);
         route.received = (!Arc::ptr_eq(&route.attrs, &received)).then(|| Arc::clone(&received));
-        route.rov_set = rov_set;
+        route.verdicts = route.verdicts.with_set(rov_set);
         route.held = held;
         Redone {
             restated,
