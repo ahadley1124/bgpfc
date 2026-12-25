@@ -10,6 +10,7 @@ use std::sync::Mutex;
 
 use bgpfc_rpki::{AffectedPrefixes, Enforcement, ValidationChange, Vrp, VrpSet};
 use proptest::prelude::*;
+use std::net::Ipv6Addr;
 
 use super::add_path::{Wire, add_path_peer, announce_paths, path_sender, wire, withdraw_paths};
 use super::*;
@@ -57,6 +58,7 @@ fn blackhole(prefix: &str) -> KernelRoute {
 /// A whole table, with interfaces 2 (`eth0`) and 3 (`eth1`).
 pub(super) fn table(routes: &[KernelRoute]) -> KernelUpdate {
     KernelUpdate::Table {
+        link_locals: Vec::new(),
         addresses: Vec::new(),
         routes: routes.to_vec(),
         links: vec![(2, "eth0".to_owned()), (3, "eth1".to_owned())],
@@ -1802,4 +1804,67 @@ fn a_blackhole_route_needs_no_next_hop_and_is_sent_with_ours() {
     let out = change(&mut rib, &[lan]);
     assert_eq!(report(&out).released, 1);
     assert_eq!(rib.next_hops()[0].to_string(), "blackhole");
+}
+
+/// RFC 2545 §3: our link-local address goes with our own next hop to a peer
+/// on the network that both are on, and to no other; and a change of it to
+/// those that have the old one.
+#[test]
+fn our_link_local_address_goes_to_peers_on_the_link() {
+    let near = PeerInfo {
+        advertisement_interval: Duration::ZERO,
+        ..peer("2001:db8::2", 65_002, 2)
+    };
+    let far = PeerInfo {
+        advertisement_interval: Duration::ZERO,
+        ..peer("2001:db8:9::3", 65_003, 3)
+    };
+    let from = peer("2001:db8::1", 65_001, 1);
+    let ours: Vec<Ipv6Addr> = ["fe80::a", "fe80::b", "fe80::c"]
+        .map(|a| a.parse().unwrap())
+        .into();
+    let mut update = table(&[
+        connected("2001:db8::/64", 2),
+        via("2001:db8:9::/64", "2001:db8::7", 2, 0),
+    ]);
+    if let KernelUpdate::Table { link_locals, .. } = &mut update {
+        *link_locals = vec![(2, ours[0]), (3, ours[1])];
+    }
+    let mut rib = Rib::new(LOCAL_AS);
+    kernel(&mut rib, update);
+    for p in [&from, &near, &far] {
+        outputs(|o| rib.peer_up(p.clone(), now(), o));
+    }
+    let next_hops = |out: &[Output], to: &PeerInfo| -> Vec<NextHop> {
+        (decode_sent(
+            &sends(out, to.addr)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect::<Vec<_>>(),
+            to,
+        )
+        .iter())
+        .filter_map(|m| m.mp_reach.as_ref().map(|r| r.next_hop))
+        .collect()
+    };
+    let sent = |link_local: Option<Ipv6Addr>| {
+        let IpAddr::V6(global) = near.local_addr else {
+            unreachable!()
+        };
+        vec![NextHop::Ipv6 { global, link_local }]
+    };
+    let mut a = attrs(&[65_001], "2001:db8::1");
+    a.next_hop = v6_next_hop("2001:db8::1", "fe80::1");
+    let out = outputs(|o| rib.update(from.addr, &announce(&["2001:db8:1::/48"], &a), now(), o));
+    assert_eq!(next_hops(&out, &near), sent(Some(ours[0])));
+    assert_eq!(next_hops(&out, &far), sent(None));
+    // Of the other interface: nothing to anybody.
+    let out = change(&mut rib, &[KernelChange::LinkLocal(3, None)]);
+    assert_eq!(out, []);
+    let out = change(&mut rib, &[KernelChange::LinkLocal(2, Some(ours[2]))]);
+    assert_eq!(next_hops(&out, &near), sent(Some(ours[2])));
+    assert_eq!(next_hops(&out, &far), []);
+    let out = change(&mut rib, &[KernelChange::LinkLocal(2, None)]);
+    assert_eq!(next_hops(&out, &near), sent(None));
 }

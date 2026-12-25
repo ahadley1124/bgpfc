@@ -386,7 +386,9 @@ fn frr_sees_the_shutdown_at_once() {
 /// FRR in B and BIRD in C, each with an IPv6 session to bgpfcd and one IPv6
 /// route to give it.
 fn ipv6_frr_and_bird(lab: &Lab, ns_c: &str) -> (Frr, Bird) {
-    let frr = Frr::start_with(
+    // With zebra: without the interfaces it knows from it, FRR refuses a
+    // next hop with a link-local address.
+    let frr = Frr::start_with_bfd(
         lab,
         &lab.b,
         &OtherOpts {
@@ -397,9 +399,9 @@ fn ipv6_frr_and_bird(lab: &Lab, ns_c: &str) -> (Frr, Bird) {
             networks: Vec::new(),
         },
         " neighbor 2001:db8:9::1 remote-as 65000\n\
-         \x20neighbor 2001:db8:9::1 disable-connected-check\n",
-        " exit-address-family\n address-family ipv6 unicast\n\
-         \x20 network 2001:db8:f::/48\n  neighbor 2001:db8:9::1 activate\n",
+         \x20address-family ipv6 unicast\n\
+         \x20 network 2001:db8:f::/48\n  neighbor 2001:db8:9::1 activate\n\
+         \x20exit-address-family\n",
     );
     let bird = Bird::start_with(
         lab,
@@ -509,12 +511,13 @@ fn ipv6_routes_reach_frr_and_bird() {
         at_bird(),
         bgpfcd.log_text()
     );
-    // Our own address on each link is the next hop.
-    assert!(
-        at_bird().contains("BGP.next_hop: 2001:db8:8::1"),
-        "{}",
-        at_bird()
-    );
+    // Our own addresses on each link are the next hop: the link-local one
+    // too, as we share the link (RFC 2545 §3).
+    let route = || frr.vtysh(&lab, "show bgp ipv6 unicast 2001:db8:b::/48");
+    let both = wait_for(SOON, || {
+        at_bird().contains("BGP.next_hop: 2001:db8:8::1 fe80::") && route().contains("(fe80::")
+    });
+    assert!(both, "{}\n{}", at_bird(), route());
     // A withdrawal goes the same way.
     let _ = bird.birdc(&lab, &["disable", "static2"]);
     let gone = wait_for(SOON, || !at_frr().contains("2001:db8:b::/48"));

@@ -92,7 +92,7 @@ mod validation;
 use std::cmp::Reverse;
 use std::collections::btree_map::Entry as Slot;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1173,9 +1173,10 @@ impl Rib {
     /// peer's earlier session go on as stale where it says it preserved
     /// forwarding state, and are deleted where it does not (RFC 4724
     /// §4.2).
-    pub fn peer_up(&mut self, info: PeerInfo, now: Instant, out: &mut impl Sink) {
+    pub fn peer_up(&mut self, mut info: PeerInfo, now: Instant, out: &mut impl Sink) {
         let addr = info.addr;
         let families = info.families.clone();
+        info.options.link_local = self.s.link_local(&info);
         // RFC 7313 §4: a peer that advertised Graceful Restart sends the
         // End-of-RIB of every family it exchanges (RFC 4724 §2), and a
         // `BoRR` for a family waits for it.
@@ -2174,6 +2175,27 @@ impl Rib {
         self.next_hops_moved(&shifts, now, out);
         self.follow_kernel(followed, now, out);
         self.offer_again(&freed, out);
+        self.follow_link_locals(now, out);
+    }
+
+    /// Send again what went out with another link-local address, or without
+    /// one, than ours is now on the network shared with a peer.
+    fn follow_link_locals(&mut self, now: Instant, out: &mut impl Sink) {
+        let changed: Vec<IpAddr> = (self.peers())
+            .filter(|p| p.local_addr.is_ipv6() && self.s.link_local(p) != p.options.link_local)
+            .map(|p| p.addr)
+            .collect();
+        for addr in changed {
+            let Some(id) = self.s.up_id(addr) else {
+                continue;
+            };
+            let link_local = self.s.link_local(&self.s.peer(id).info);
+            let info = &mut self.s.peer_mut(id).info;
+            info.options.link_local = link_local;
+            for family in info.families.clone() {
+                self.refresh(addr, family, now, out);
+            }
+        }
     }
 
     /// Take the interior cost to a next hop from `source` (RFC 4271 §9.1.2.2
@@ -2867,6 +2889,15 @@ impl Sessions {
             ),
             source: by.validation,
         }
+    }
+
+    /// Our link-local address to give `to` with our own next hop. RFC 2545
+    /// §3: "if and only if the BGP speaker shares a common subnet with the
+    /// entity identified by the global IPv6 address carried in the Network
+    /// Address of Next Hop field and the peer the route is being advertised
+    /// to". The entity is this router.
+    fn link_local(&self, to: &PeerInfo) -> Option<Ipv6Addr> {
+        self.nexthops.link_local(to.local_addr, to.addr)
     }
 
     /// What decides on exports now.

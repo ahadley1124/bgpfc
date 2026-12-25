@@ -851,9 +851,9 @@ the capability too. When it does, IPv4 routes sent to it may carry an IPv6
 next hop as well: on a session over IPv6 the IPv4 routes sent to an
 external neighbor, or through `set next-hop self`, carry our IPv6 address
 on the session (RFC 8950 §5), and a route whose IPv6 next hop is passed on
-unchanged, as to an internal neighbor, keeps it (its global address: no
-link-local address is ever sent, as bgpfc cannot tell whether it shares a
-subnet with the next hop and the neighbor, RFC 2545 §3). A neighbor that
+unchanged, as to an internal neighbor, keeps it (its global address alone).
+Our own next hop goes with our link-local address as well to a neighbor on
+a network that we are on too (RFC 2545 §3). A neighbor that
 did not advertise the capability is never sent an IPv4 route with an IPv6
 next hop (RFC 8950 §4). Without `extended-next-hop yes`, which is the
 default, the extension is used neither way: an IPv4 route received with an

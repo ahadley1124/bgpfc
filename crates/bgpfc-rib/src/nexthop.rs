@@ -98,6 +98,8 @@ pub enum KernelUpdate {
         links: Vec<(u32, String)>,
         /// The addresses of this host.
         addresses: Vec<IpAddr>,
+        /// The link-local address of each interface, by index, that has one.
+        link_locals: Vec<(u32, Ipv6Addr)>,
     },
     /// Changes, in the order the kernel made them.
     Changes(Vec<KernelChange>),
@@ -128,6 +130,8 @@ pub enum KernelChange {
     Address(IpAddr),
     /// One it no longer has on any interface.
     AddressGone(IpAddr),
+    /// The link-local address of an interface, or that it has none now.
+    LinkLocal(u32, Option<Ipv6Addr>),
 }
 
 /// What a FIB route goes through: the immediate next hop and the
@@ -374,6 +378,8 @@ pub(crate) struct Kernel {
     v6: Family,
     /// The addresses of this host, in canonical form.
     ours: HashSet<IpAddr>,
+    /// The link-local address of each interface.
+    link_locals: HashMap<u32, Ipv6Addr>,
     /// Where the costs come from.
     igp_cost: IgpCost,
 }
@@ -447,6 +453,21 @@ impl Kernel {
                 },
             },
             Some((_, _, Via::Unreachable)) | None => Resolution::Unresolved,
+        }
+    }
+
+    /// Our link-local address on the network that `ours` and `peer` share, if
+    /// they share one.
+    pub(crate) fn link_local(&self, ours: IpAddr, peer: IpAddr) -> Option<Ipv6Addr> {
+        match self.lookup(peer)? {
+            (
+                net,
+                _,
+                Via::Unicast {
+                    gateway: None, oif, ..
+                },
+            ) if net.covers(ours) => self.link_locals.get(&oif).copied(),
+            _ => None,
         }
     }
 
@@ -918,11 +939,13 @@ impl NextHops {
                 routes,
                 links,
                 addresses,
+                link_locals,
             } => {
                 *kernel = Kernel {
                     igp_cost: self.igp_cost,
                     ..Kernel::default()
                 };
+                kernel.link_locals = link_locals.into_iter().collect();
                 kernel.ours = addresses.into_iter().map(|a| a.to_canonical()).collect();
                 for r in routes {
                     kernel.insert(r);
@@ -951,6 +974,12 @@ impl NextHops {
                         KernelChange::LinkGone(index) => {
                             self.names.remove(&index);
                         }
+                        KernelChange::LinkLocal(index, addr) => {
+                            match addr {
+                                Some(addr) => kernel.link_locals.insert(index, addr),
+                                None => kernel.link_locals.remove(&index),
+                            };
+                        }
                         KernelChange::Address(a) => {
                             kernel.ours.insert(a.to_canonical());
                             if let Some(t) = &mut touched {
@@ -968,6 +997,11 @@ impl NextHops {
             }
         }
         self.resolve_again(touched.as_deref())
+    }
+
+    /// [`Kernel::link_local`]; none without a kernel table.
+    pub(crate) fn link_local(&self, ours: IpAddr, peer: IpAddr) -> Option<Ipv6Addr> {
+        self.kernel.as_ref()?.link_local(ours, peer)
     }
 
     /// Take the costs from `source` from now on: the next hops whose cost

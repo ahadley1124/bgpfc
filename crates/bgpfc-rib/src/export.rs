@@ -240,17 +240,6 @@ pub fn rewrite(
     // RFC 9234 §5: the egress procedure adds the attribute, with our AS, to
     // a route sent to a customer, a peer or an RS-Client that has none.
     out.otc = otc::egress(local_as, attrs.otc, to);
-    // RFC 2545 §3: "The link-local address shall be included in the Next
-    // Hop field if and only if the BGP speaker shares a common subnet with
-    // the entity identified by the global IPv6 address ... and the peer the
-    // route is being advertised to." bgpfc tracks no interfaces and cannot
-    // tell, so no link-local address goes out: a next hop passed on, to an
-    // internal peer or in an IPv6 route over an IPv4 session, keeps its
-    // global address only, which §3 itself allows towards an internal peer
-    // ("may modify the Network Address of Next Hop field by removing the
-    // link-local IPv6 address"). It stays IPv6, so RFC 8950 §5 still holds.
-    // NOTE(interop): FRR likewise passes a received link-local address on
-    // only when configured to (`nexthop-local unchanged`).
     out.next_hop = sent_next_hop(family, attrs, to);
     // Whether this changed the next hop or export policy did.
     out.drop_foreign_characteristics(None);
@@ -263,12 +252,22 @@ fn sent_med(attrs: &PathAttrs) -> Option<u32> {
     attrs.med.filter(|_| attrs.marks.med)
 }
 
-/// `next_hop` without its link-local address, if any (RFC 2545 §3).
-fn global_only(next_hop: NextHop) -> NextHop {
+/// `next_hop` with the link-local address that goes with it to `to`. RFC 2545
+/// §3: "The link-local address shall be included in the Next Hop field if and
+/// only if the BGP speaker shares a common subnet with the entity identified
+/// by the global IPv6 address ... and the peer the route is being advertised
+/// to." Where that entity is us, the kernel's table says whether we do
+/// ([`crate::SessionOptions::link_local`]). Where it is another, which an
+/// internal peer or one on an IPv4 session is told of, the global address goes
+/// alone, as §3 allows towards an internal peer ("may modify the Network
+/// Address of Next Hop field by removing the link-local IPv6 address").
+/// NOTE(interop): FRR likewise passes a received link-local address on only
+/// when configured to (`nexthop-local unchanged`).
+fn with_link_local(next_hop: NextHop, to: &PeerInfo) -> NextHop {
     match next_hop {
         NextHop::Ipv6 { global, .. } => NextHop::Ipv6 {
             global,
-            link_local: None,
+            link_local: (to.options.link_local).filter(|_| to.local_addr == IpAddr::V6(global)),
         },
         v4 @ NextHop::Ipv4(_) => v4,
     }
@@ -281,7 +280,7 @@ fn global_only(next_hop: NextHop) -> NextHop {
 /// without RFC 8950.
 fn sent_next_hop(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> NextHop {
     let own = own_next_hop(family, to).filter(|_| !keeps_next_hop(family, attrs, to));
-    global_only(own.unwrap_or(attrs.next_hop))
+    with_link_local(own.unwrap_or(attrs.next_hop), to)
 }
 
 /// Whether [`rewrite`] makes `a` and `b` the same for `to`, worked out

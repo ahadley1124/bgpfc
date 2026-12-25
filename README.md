@@ -25,9 +25,7 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
 > neighbor reads a Hard Reset as one (§4.5). The sixth
 > applies only under `enforcement prefer-valid`: the validation state ranks
 > routes before LOCAL_PREF, and that rank is not passed on to internal
-> neighbors (§9.1.1). RFC 2545 has one partial row: bgpfc cannot tell when
-> it shares a subnet with the next hop and the peer, so it never sends the
-> link-local next hop §3 asks for there. RFC
+> neighbors (§9.1.1). RFC
 > 8481, which clarifies RFC 6811, has one deliberate deviation: turning
 > validation on with `mode external` or `mode sidecar` also holds Invalid
 > routes back unless `enforcement` says otherwise, the project's chosen default

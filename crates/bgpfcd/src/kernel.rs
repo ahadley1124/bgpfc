@@ -66,6 +66,7 @@
 //! one a minute, which counts those since the line before.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -471,6 +472,7 @@ fn table(snapshot: Snapshot) -> (KernelUpdate, Links, Mirror) {
             .map(|l| (l.index, l.name))
             .collect(),
         addresses: snapshot.addresses.iter().map(|a| a.addr).collect(),
+        link_locals: link_locals(&snapshot.addresses).into_iter().collect(),
     };
     (update, links, snapshot.mirror)
 }
@@ -527,6 +529,7 @@ pub(crate) fn classify(
     // What the kernel used at each destination and metric the batch
     // touched, before it.
     let mut before: BTreeMap<Key, Option<(kernel::Via, u8)>> = BTreeMap::new();
+    let had = link_locals(addresses);
     for e in events {
         match &e {
             Event::Route { .. } | Event::RouteGone(_) | Event::Own { .. } => {
@@ -583,7 +586,28 @@ pub(crate) fn classify(
             None => changes.push(KernelChange::Gone { prefix, metric }),
         }
     }
+    let has = link_locals(addresses);
+    if has != had {
+        let new = has.iter().filter(|(i, a)| had.get(i) != Some(a));
+        changes.extend(new.map(|(i, a)| KernelChange::LinkLocal(*i, Some(*a))));
+        let gone = had.keys().filter(|i| !has.contains_key(i));
+        changes.extend(gone.map(|i| KernelChange::LinkLocal(*i, None)));
+    }
     (changes, reason)
+}
+
+/// The link-local address of each interface that has one: the lowest where
+/// there are several, so that it is always the same.
+fn link_locals(addresses: &BTreeSet<Address>) -> BTreeMap<u32, Ipv6Addr> {
+    let mut all = BTreeMap::new();
+    for a in addresses {
+        if let IpAddr::V6(v6) = a.addr
+            && v6.is_unicast_link_local()
+        {
+            all.entry(a.index).or_insert(v6);
+        }
+    }
+    all
 }
 
 /// The line of a table read for `reason`, `complete` or not: at info at
@@ -668,6 +692,36 @@ mod tests {
         Address {
             index,
             addr: ip(addr),
+        }
+    }
+
+    /// The link-local address of an interface is the lowest it has.
+    #[test]
+    fn link_local_addresses_come_and_go() {
+        let (mut links, mut mirror) = (Links::new(), Mirror::default());
+        let mut addresses = BTreeSet::new();
+        let mut step = |e: Event| {
+            let (changes, _) = super::classify(vec![e], &mut links, &mut addresses, &mut mirror);
+            let of_links = |c: &KernelChange| matches!(c, KernelChange::LinkLocal(..));
+            changes.into_iter().filter(of_links).collect::<Vec<_>>()
+        };
+        let is = |a: Option<&str>| vec![KernelChange::LinkLocal(2, a.map(|a| a.parse().unwrap()))];
+        for (come, addr, then) in [
+            (true, "2001:db8::1", vec![]),
+            (true, "fe80::5", is(Some("fe80::5"))),
+            (true, "fe80::9", vec![]),
+            (true, "fe80::3", is(Some("fe80::3"))),
+            (false, "fe80::3", is(Some("fe80::5"))),
+            (false, "fe80::9", vec![]),
+            (false, "fe80::5", is(None)),
+        ] {
+            let a = address(2, addr);
+            let e = if come {
+                Event::Address(a)
+            } else {
+                Event::AddressGone(a)
+            };
+            assert_eq!(step(e), then, "{addr}");
         }
     }
 
@@ -809,6 +863,7 @@ mod tests {
         assert_eq!(
             update,
             KernelUpdate::Table {
+                link_locals: Vec::new(),
                 addresses: vec![ip("10.1.0.1")],
                 routes: vec![
                     rib_route("10.1.0.0/24", 0, None),
@@ -989,6 +1044,7 @@ mod tests {
     #[test]
     fn table_reads_are_logged_with_their_reason() {
         let update = KernelUpdate::Table {
+            link_locals: Vec::new(),
             addresses: Vec::new(),
             routes: vec![KernelRoute {
                 protocol: 4,
