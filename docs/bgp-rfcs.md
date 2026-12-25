@@ -26,14 +26,14 @@ DS is Draft Standard. `scripts/new-rfcs.sh` looks for newer ones.
 
 ## Where bgpfc stands
 
-Of the 177 BGP RFCs below, 36 are `done`, 7 `partial`,
-31 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
+Of the 177 BGP RFCs below, 42 are `done`, 7 `partial`,
+25 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
 protocols near the end is not counted.
 
 **Done:** 1997, 2385, 2918, 4360, 4456, 4486, 4760, 5396, 5492, 5668, 6286,
-6608, 6793, 6811, 7606, 7607, 7854, 7911, 8092, 8212, 8326, 8538, 8642,
-8654, 8671, 8950, 9003, 9069, 9072, 9319, 9324, 9384, 9687, 9736, 9774,
-10005.
+6608, 6793, 6811, 6996, 7300, 7606, 7607, 7705, 7854, 7911, 7999, 8092, 8212,
+8326, 8538, 8642, 8654, 8671, 8893, 8950, 9003, 9069, 9072, 9319, 9324, 9384,
+9687, 9736, 9774, 10005, 10093.
 
 **Partial, with what is left:**
 
@@ -70,10 +70,12 @@ protocols near the end is not counted.
   that through the attribute, so a route learned over a session with no
   Role is the operator's policy to keep from a provider.
 
+- RFC 7454: operator practice, which `docs/config.md` covers for the features
+  bgpfc has; there is no guide that goes through all of it yet (step 27).
+
 **Later** (AGENTS.md §9 steps 26 to 31): 2439, 4364, 4659, 4684, 4798, 5065,
-5291, 5292, 6996, 7196, 7300, 7311, 7432, 7947, 8205, 8208,
-8277, 8669, 8893, 8955, 8956, 9012, 9117, 9252, 9494, 9552, 9830, 10085,
-10093.
+5291, 5292, 7196, 7311, 7432, 7947, 8205, 8208, 8277, 8669, 8955, 8956, 9012,
+9117, 9252, 9494, 9552, 9830, 10085.
 
 Also used by bgpfc: the Internet-Drafts draft-ietf-sidrops-8210bis-32 and
 draft-ietf-sidrops-aspa-verification-29 (RTR version 2 and ASPA, tracked in
