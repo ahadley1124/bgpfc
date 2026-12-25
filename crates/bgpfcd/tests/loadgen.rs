@@ -96,7 +96,10 @@ fn start_daemon(dir: &Path, port: u16, more: &str) -> (Child, Receiver<String>) 
     let stderr = daemon.stderr.take().unwrap();
     thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if line.contains("msg=\"profile\"") && tx.send(line).is_err() {
+            if !line.contains("msg=\"profile\"") {
+                // Why there are no reports, if there are none.
+                eprintln!("bgpfcd: {line}");
+            } else if tx.send(line).is_err() {
                 return;
             }
         }
