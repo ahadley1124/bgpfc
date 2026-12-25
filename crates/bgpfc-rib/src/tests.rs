@@ -34,6 +34,7 @@ mod egress;
 mod limits;
 mod local;
 mod local_as;
+mod long_lived;
 mod monitor;
 mod multipath;
 mod nexthop;
@@ -487,6 +488,12 @@ fn preferred_by(
     ),
 ) {
     match step {
+        Step::LongLivedStale => {
+            info.options.long_lived.ours = true;
+            if !preferred {
+                a.add_community(Community::LLGR_STALE);
+            }
+        }
         // By the address, which `PeerAddress` sets: see `tests/local.rs`.
         Step::Originated => {}
         Step::Validation => {
@@ -556,7 +563,10 @@ fn each_step_decides_what_the_earlier_ones_leave_tied() {
     // finds equal: the one the step prefers wins, although every later
     // step prefers the other. With prefer-valid and deprefer-invalid, so
     // that the validation steps apply (RFC 6811 §5).
-    for (k, &step) in ORDER.iter().enumerate().skip(1) {
+    for (k, &step) in ORDER.iter().enumerate() {
+        if step == Step::Originated {
+            continue;
+        }
         let build = |wins: bool| {
             let mut info = peer("10.0.0.5", 65_001, 5);
             let mut a = attrs(&[65_001], "10.0.0.5");
@@ -671,7 +681,7 @@ fn validation_state_is_ignored_unless_prefer_valid() {
     assert!(
         ORDER
             .iter()
-            .skip(3)
+            .skip(4)
             .all(|s| s.applies(Enforcement::Off.into()))
     );
 }

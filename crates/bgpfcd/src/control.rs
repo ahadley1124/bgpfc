@@ -2128,8 +2128,15 @@ fn write_graceful_restart(j: &mut Json, r: &PeerReport, restart: &RestartReport)
                     s.peer.restart_in.map(|d| d.as_secs()),
                 )
                 .field_opt_num("stale_timer_seconds", s.peer.stale_in.map(|d| d.as_secs()))
-                .key("awaiting_end_of_rib")
+                .key("long_lived")
                 .begin_array();
+            for (family, left) in &s.peer.long_lived {
+                j.begin_object()
+                    .field_display("family", family)
+                    .field_num("seconds", left.as_secs())
+                    .end_object();
+            }
+            j.end_array().key("awaiting_end_of_rib").begin_array();
             for family in &s.peer.pending {
                 j.display(family);
             }
@@ -2181,6 +2188,19 @@ fn graceful_restart_lines(r: &PeerReport, restart: &RestartReport) -> Vec<String
             family_list(p.families.iter().filter(|(_, f)| *f).map(|(f, _)| *f)),
             family_list(p.families.iter().filter(|(_, f)| !*f).map(|(f, _)| *f)),
         ));
+        if p.takes_long_lived {
+            let times: Vec<String> = (p.long_lived.iter())
+                .map(|(family, _, secs)| format!("{family} {secs}s"))
+                .collect();
+            lines.push(format!(
+                "  graceful-restart long-lived {}",
+                if times.is_empty() {
+                    "none".to_owned()
+                } else {
+                    times.join(", ")
+                }
+            ));
+        }
     }
     if let Some(s) = restart.stale.iter().find(|s| s.peer.addr == r.addr) {
         let routes: Vec<String> = s
@@ -2207,6 +2227,9 @@ fn graceful_restart_lines(r: &PeerReport, restart: &RestartReport) -> Vec<String
         }
         if let Some(left) = s.peer.stale_in {
             parts.push(format!("stale timer {}s", left.as_secs()));
+        }
+        for (family, left) in &s.peer.long_lived {
+            parts.push(format!("{family} long-lived for {}s", left.as_secs()));
         }
         lines.push(format!("  {}", parts.join("; ")));
     }
@@ -4870,6 +4893,8 @@ mod tests {
             role: None,
             restart: Some(Box::new(bgpfc_fsm::Restart {
                 peer: Some(bgpfc_fsm::PeerRestart {
+                    long_lived: Vec::new(),
+                    takes_long_lived: false,
                     restart_time: RestartTime::new(90).unwrap(),
                     restarting: false,
                     notification: true,
@@ -4906,6 +4931,7 @@ mod tests {
             deferred: Vec::new(),
             stale: vec![StaleReport {
                 peer: bgpfc_rib::StalePeer {
+                    long_lived: vec![(AddressFamily::IPV4_UNICAST, Duration::from_secs(86_390))],
                     addr,
                     down: false,
                     pending: vec![v4],
@@ -4922,7 +4948,7 @@ mod tests {
         for line in [
             "  graceful-restart restart-time 120s, advertised with the Graceful Notification bit",
             "  graceful-restart neighbor restart-time 90s notification yes restarting no forwarding ipv4-unicast without ipv6-unicast",
-            "  stale routes ipv4-unicast=12; awaiting end-of-rib ipv4-unicast; stale timer 340s",
+            "  stale routes ipv4-unicast=12; awaiting end-of-rib ipv4-unicast; stale timer 340s; ipv4-unicast long-lived for 86390s",
         ] {
             assert!(r.lines.contains(&line.to_owned()), "{line}\n{:?}", r.lines);
         }
@@ -4932,7 +4958,7 @@ mod tests {
                 r#""restarting":false,"notification":true,"families":[{"family":"ipv4-unicast","#,
                 r#""forwarding":true},{"family":"ipv6-unicast","forwarding":false}]},"#,
                 r#""stale":{"session_down":false,"restart_timer_seconds":null,"#,
-                r#""stale_timer_seconds":340,"awaiting_end_of_rib":["ipv4-unicast"],"#,
+                r#""stale_timer_seconds":340,"long_lived":[{"family":"ipv4-unicast","seconds":86390}],"awaiting_end_of_rib":["ipv4-unicast"],"#,
                 r#""routes":[{"family":"ipv4-unicast","routes":12}]}}"#
             )),
             "{}",
@@ -4978,6 +5004,7 @@ mod tests {
             deferred: Vec::new(),
             stale: vec![StaleReport {
                 peer: bgpfc_rib::StalePeer {
+                    long_lived: Vec::new(),
                     addr,
                     down: true,
                     pending: vec![v4, v6],

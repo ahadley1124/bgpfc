@@ -258,6 +258,7 @@ Config {
                     stale_time: 360s,
                 },
             ),
+            long_lived: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 100s,
@@ -373,6 +374,7 @@ Config {
                     stale_time: 360s,
                 },
             ),
+            long_lived: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 100s,
@@ -500,6 +502,7 @@ Config {
                     stale_time: 360s,
                 },
             ),
+            long_lived: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 100s,
@@ -584,6 +587,7 @@ Config {
             add_path_receive: [],
             add_path_send: [],
             graceful_restart: None,
+            long_lived: [],
             enhanced_refresh: None,
             role: None,
             graceful_shutdown: Off,
@@ -640,6 +644,7 @@ Config {
             add_path_receive: [],
             add_path_send: [],
             graceful_restart: None,
+            long_lived: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -700,6 +705,7 @@ Config {
             add_path_receive: [],
             add_path_send: [],
             graceful_restart: None,
+            long_lived: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,

@@ -26,14 +26,14 @@ DS is Draft Standard. `scripts/new-rfcs.sh` looks for newer ones.
 
 ## Where bgpfc stands
 
-Of the 177 BGP RFCs below, 44 are `done`, 6 `partial`,
-24 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
+Of the 177 BGP RFCs below, 45 are `done`, 6 `partial`,
+23 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
 protocols near the end is not counted.
 
 **Done:** 1997, 2385, 2545, 2918, 4360, 4456, 4486, 4760, 5396, 5492, 5668,
 6286, 6608, 6793, 6811, 6996, 7300, 7311, 7606, 7607, 7705, 7854, 7911, 7999,
 8092, 8212, 8326, 8538, 8642, 8654, 8671, 8893, 8950, 9003, 9069, 9072, 9319,
-9324, 9384, 9687, 9736, 9774, 10005, 10093.
+9324, 9384, 9494, 9687, 9736, 9774, 10005, 10093.
 
 **Partial, with what is left:**
 
@@ -73,7 +73,7 @@ protocols near the end is not counted.
 
 **Later** (AGENTS.md §9 steps 26 to 31): 2439, 4364, 4659, 4684, 4798, 5065,
 5291, 5292, 7196, 7432, 7947, 8205, 8208, 8277, 8669, 8955, 8956, 9012, 9117,
-9252, 9494, 9552, 9830, 10085.
+9252, 9552, 9830, 10085.
 
 Also used by bgpfc: the Internet-Drafts draft-ietf-sidrops-8210bis-32 and
 draft-ietf-sidrops-aspa-verification-29 (RTR version 2 and ASPA, tracked in
@@ -209,7 +209,7 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 | [7196](https://datatracker.ietf.org/doc/html/rfc7196) | Making Route Flap Damping Usable | PS | `later` | AGENTS.md §9 step 28. |
 | [4724](https://datatracker.ietf.org/doc/html/rfc4724) | Graceful Restart Mechanism for BGP | PS; updated by 8538 | `partial` | Per neighbor with `graceful-restart yes` (AGENTS.md §9 step 16): the Receiving Speaker procedures (§4.2) and, in install mode with routes of our protocol number left in the kernel, the Restarting Speaker's (§4.1). Open in [COMPLIANCE.md](../COMPLIANCE.md): the Restart State bit after a restart that kept no forwarding state (§4.1, MUST, partial); the default Restart Time (§4) and the End-of-RIB marker for neighbors without the option (§2) deviate (SHOULD). |
 | [8538](https://datatracker.ietf.org/doc/html/rfc8538) | Notification Message Support for BGP Graceful Restart | PS | `done` | The N bit, graceful NOTIFICATIONs, the Hard Reset (Cease subcode 9) sent by `bgpfcctl clear neighbor ADDR hard-reset` and as RFC 8538 §5.1 suggests, and the stale timer (`stale-time`). Open SHOULD: the Forwarding State bit is clear in dry-run mode, where nothing is installed (§4). |
-| [9494](https://datatracker.ietf.org/doc/html/rfc9494) | Long-Lived Graceful Restart for BGP | PS | `later` | AGENTS.md §9 step 28. |
+| [9494](https://datatracker.ietf.org/doc/html/rfc9494) | Long-Lived Graceful Restart for BGP | PS | `done` | `long-lived-graceful-restart` per neighbor and family. Not the partial deployment of §4.6 nor the VPN procedures of §4.7, both optional. |
 | [3345](https://datatracker.ietf.org/doc/html/rfc3345) | Border Gateway Protocol (BGP) Persistent Route Oscillation Condition | Informational | `n/a` |  |
 | [7964](https://datatracker.ietf.org/doc/html/rfc7964) | Solutions for BGP Persistent Route Oscillation | PS | `no` | The fixes rely on ADD-PATH or route reflection. |
 

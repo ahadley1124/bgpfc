@@ -15,7 +15,8 @@ use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::as_path::{AsPath, AsPathSegment, Segment, SegmentType};
 use bgpfc_wire::attribute::{Aggregator, Origin, PathAttribute, code};
 use bgpfc_wire::capability::{
-    AddPathMode, AddPathTuple, Capability, GracefulRestart, GracefulRestartFamily, NextHopEncoding,
+    AddPathMode, AddPathTuple, Capability, GracefulRestart, GracefulRestartFamily, LongLivedFamily,
+    NextHopEncoding,
 };
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::error::ErrorCode;
@@ -155,10 +156,19 @@ fn capability() -> impl Strategy<Value = Capability> {
         // RFC 7911 §4: at most 63 four-octet tuples fit the length octet.
         vec(add_path_tuple(), 0..=63).prop_map(Capability::AddPath),
         graceful_restart().prop_map(Capability::GracefulRestart),
+        // RFC 9494 §3.1: at most 36 seven-octet tuples fit the length octet.
+        vec((address_family(), any::<bool>(), 0..1u32 << 24), 0..=36).prop_map(|tuples| {
+            let tuple = |(family, forwarding, stale_time)| LongLivedFamily {
+                family,
+                forwarding,
+                stale_time,
+            };
+            Capability::LongLived(tuples.into_iter().map(tuple).collect())
+        }),
         (
             any::<u8>().prop_filter("known code", |c| !matches!(
                 c,
-                1 | 2 | 5 | 6 | 9 | 64 | 65 | 69 | 70
+                1 | 2 | 5 | 6 | 9 | 64 | 65 | 69 | 70 | 71
             )),
             vec(any::<u8>(), 0..=255)
         )

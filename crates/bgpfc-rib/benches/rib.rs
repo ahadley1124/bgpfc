@@ -317,6 +317,7 @@ fn gr_peer(i: u8) -> PeerInfo {
     PeerInfo {
         restart: Some(Restart {
             peer: Some(PeerRestart {
+                long_lived: Vec::new(),
                 restarting: false,
                 families: vec![
                     (AddressFamily::IPV4_UNICAST, true),
@@ -338,6 +339,7 @@ fn restart(c: &mut Criterion, routes: u32, v4: &[DecodedUpdate], v6: &[DecodedUp
     let mut group = c.benchmark_group("restart");
     group.sample_size(10);
     let retention = Retention {
+        long_lived: Vec::new(),
         families: vec![AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST],
         restart_time: Duration::from_secs(120),
         notification: false,

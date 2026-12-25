@@ -61,3 +61,18 @@ graceful-restart-errors.conf:23:59: neighbor 192.0.2.3: `restart-time` and `stal
 graceful-restart-errors.conf:24:59: neighbor 192.0.2.4: `restart-time` and `stale-time` need `graceful-restart yes`
   neighbor 192.0.2.4 { remote-as 65001; import A; export A; stale-time 360; graceful-restart no; }
                                                             ^
+graceful-restart-errors.conf:25:59: neighbor 192.0.2.5: `long-lived-graceful-restart` needs `graceful-restart yes`
+  neighbor 192.0.2.5 { remote-as 65001; import A; export A; long-lived-graceful-restart ipv4-unicast 60; }
+                                                            ^
+graceful-restart-errors.conf:28:5: a long-lived stale time is at most 16777215, what 24 bits hold (RFC 9494 §3.1)
+      long-lived-graceful-restart ipv4-unicast 16777216;
+      ^
+graceful-restart-errors.conf:30:5: `long-lived-graceful-restart` is given more than once for ipv4-unicast
+      long-lived-graceful-restart ipv4-unicast 5;
+      ^
+graceful-restart-errors.conf:32:33: `ipv5-unicast` is not `ipv4-unicast` or `ipv6-unicast`
+      long-lived-graceful-restart ipv5-unicast 60;
+                                  ^
+graceful-restart-errors.conf:33:5: `long-lived-graceful-restart` takes 2 arguments, found 1
+      long-lived-graceful-restart 60;
+      ^

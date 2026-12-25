@@ -204,6 +204,7 @@ Config {
             add_path_receive: [],
             add_path_send: [],
             graceful_restart: None,
+            long_lived: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -264,6 +265,7 @@ Config {
             add_path_receive: [],
             add_path_send: [],
             graceful_restart: None,
+            long_lived: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -324,6 +326,7 @@ Config {
             add_path_receive: [],
             add_path_send: [],
             graceful_restart: None,
+            long_lived: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -384,6 +387,7 @@ Config {
             add_path_receive: [],
             add_path_send: [],
             graceful_restart: None,
+            long_lived: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,

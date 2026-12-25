@@ -120,6 +120,7 @@ fn addr(i: usize) -> IpAddr {
 fn build(i: usize, d: &Drawn) -> Built {
     let neighbor = NEIGHBORS[d.neighbor];
     let from = Neighbor {
+        long_lived: bgpfc_rib::LongLived::default(),
         prepended: None,
         addr: addr(i),
         kind: if d.internal {

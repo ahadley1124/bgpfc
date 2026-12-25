@@ -294,6 +294,15 @@ impl PathAttrs {
         self.communities.binary_search(&c).is_ok()
     }
 
+    /// Give the route the community `c`, unless it has it.
+    pub fn add_community(&mut self, c: Community) {
+        if let Err(at) = self.communities.binary_search(&c) {
+            let mut communities = std::mem::take(&mut self.communities).into_vec();
+            communities.insert(at, c);
+            self.communities = communities.into();
+        }
+    }
+
     /// Build the UPDATE announcing `nlri` of `family` with these
     /// attributes. IPv4 unicast uses the RFC 4271 fields; every other
     /// family goes in `MP_REACH_NLRI` (RFC 4760 §3).

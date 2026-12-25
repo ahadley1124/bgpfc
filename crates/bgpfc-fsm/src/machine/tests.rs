@@ -3,7 +3,9 @@
 
 use std::time::{Duration, Instant};
 
-use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, NextHopEncoding};
+use bgpfc_wire::capability::{
+    AddPathMode, AddPathTuple, Capability, LongLivedFamily, NextHopEncoding, long_lived,
+};
 use bgpfc_wire::error::{CeaseSubcode, DecodeError, HeaderSubcode, OpenSubcode, UpdateSubcode};
 use bgpfc_wire::notification::NotificationMessage;
 use bgpfc_wire::open::OpenMessage;
@@ -2179,6 +2181,8 @@ fn the_session_remembers_the_peers_capability() {
     assert_eq!(
         s.peer_restart(),
         Some(&PeerRestart {
+            long_lived: Vec::new(),
+            takes_long_lived: false,
             restart_time: restart_time(90),
             restarting: false,
             notification: true,
@@ -2355,6 +2359,7 @@ fn the_families_kept_are_those_of_the_peers_capability_that_we_take() {
     assert_eq!(
         session_end(&actions),
         Some(&Some(Retain {
+            long_lived: Vec::new(),
             families: vec![v4(), v6()],
             restart_time: restart_time(300),
             notification: false,
@@ -2363,6 +2368,52 @@ fn the_families_kept_are_those_of_the_peers_capability_that_we_take() {
     // The retained session's end is no failure to damp, as before.
     assert_eq!(f.damped_failures(), 0);
     assert_eq!(f.state(), State::Idle);
+}
+
+#[test]
+fn long_lived_times_are_the_lower_of_both() {
+    // RFC 9494 §3.1, §4.2, §4.5.
+    let long = |family, forwarding, stale_time| LongLivedFamily {
+        family,
+        forwarding,
+        stale_time,
+    };
+    let mut cfg = gr_config();
+    cfg.long_lived = vec![(v4(), 3600), (v6(), 60)];
+    let (mut f, now) = fsm_at(State::Connect, cfg.clone());
+    f.set_restart_advert(RestartAdvert {
+        restarting: true,
+        forwarding: vec![v6()],
+    });
+    let a = f.handle(Event::TcpCrAcked, now);
+    let Action::SendOpen(open) = &a[0] else {
+        panic!("{a:?}");
+    };
+    assert_eq!(
+        long_lived(&open.capabilities),
+        Some(&[long(v4(), false, 3600), long(v6(), true, 60)][..])
+    );
+
+    let kept = |theirs: Vec<Capability>| {
+        let (mut f, now) = established_with(cfg.clone(), theirs);
+        let actions = f.handle(Event::TcpConnectionFails, now);
+        session_end(&actions).unwrap().clone().map(|r| r.long_lived)
+    };
+    let gr = |families| peer_gr(false, false, 0, families);
+    let theirs =
+        |v4_time| Capability::LongLived(vec![long(v4(), true, v4_time), long(v6(), false, 3600)]);
+    // Also where the graceful restart capability lists no family.
+    let listed = [(v4(), true)];
+    for families in [&listed[..], &[]] {
+        assert_eq!(
+            kept(vec![gr(families), theirs(100)]),
+            Some(vec![(v4(), 100), (v6(), 60)])
+        );
+        assert_eq!(kept(vec![gr(families), theirs(0)]), Some(vec![(v6(), 60)]));
+    }
+    // Alone it is no capability, and an empty one keeps nothing.
+    assert_eq!(kept(vec![theirs(100)]), None);
+    assert_eq!(kept(vec![gr(&[]), Capability::LongLived(Vec::new())]), None);
 }
 
 #[test]

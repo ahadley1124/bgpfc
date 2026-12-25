@@ -706,7 +706,9 @@ impl Peer {
                 Action::SessionUp(session) => self.session_up(session),
                 Action::SessionDown { retain } => {
                     self.kept_until = retain.as_ref().map(|r| {
-                        Instant::now() + Duration::from_secs(u64::from(r.restart_time.secs()))
+                        let long = r.long_lived.iter().map(|(_, secs)| *secs).max();
+                        let secs = u64::from(r.restart_time.secs());
+                        Instant::now() + Duration::from_secs(secs + u64::from(long.unwrap_or(0)))
                     });
                     #[cfg(feature = "profiling")]
                     bgpfc_prof::metrics::SESSIONS_DROPPED.inc();

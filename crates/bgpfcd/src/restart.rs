@@ -142,6 +142,7 @@ pub(crate) fn rib_restart(session: &Session, stale_time: Option<Duration>) -> Op
         peer: r.peer.as_ref().map(|p| PeerRestart {
             restarting: p.restarting,
             families: p.families.clone(),
+            long_lived: p.long_lived.iter().map(|l| (l.0, l.1)).collect(),
         }),
         stale_time: stale_time.unwrap_or_else(|| {
             Duration::from_secs(u64::from(bgpfc_config::ast::DEFAULT_STALE_TIME))
@@ -154,6 +155,9 @@ pub(crate) fn retention(r: &Retain) -> Retention {
     Retention {
         families: r.families.clone(),
         restart_time: Duration::from_secs(u64::from(r.restart_time.secs())),
+        long_lived: (r.long_lived.iter())
+            .map(|(f, secs)| (*f, Duration::from_secs(u64::from(*secs))))
+            .collect(),
         notification: r.notification,
     }
 }
@@ -252,6 +256,7 @@ mod tests {
     #[test]
     fn a_retention_carries_the_peers_restart_time_in_seconds() {
         let r = Retain {
+            long_lived: Vec::new(),
             families: vec![V4],
             restart_time: bgpfc_wire::types::RestartTime::new(120).unwrap(),
             notification: true,
@@ -259,6 +264,7 @@ mod tests {
         assert_eq!(
             retention(&r),
             Retention {
+                long_lived: Vec::new(),
                 families: vec![V4],
                 restart_time: Duration::from_secs(120),
                 notification: true,

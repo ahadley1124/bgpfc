@@ -1514,6 +1514,11 @@ pub struct Neighbor {
     /// session ends the way RFC 4724 §4.2 and RFC 8538 §4 describe. `None`,
     /// the default, advertises nothing and keeps RFC 4271's rules.
     pub graceful_restart: Option<GracefulRestart>,
+    /// `long-lived-graceful-restart`: the families whose routes may be kept
+    /// beyond the Restart Time, each with the Long-Lived Stale Time in seconds
+    /// that we advertise, which is also the most we keep the neighbor's for
+    /// (RFC 9494 §4.2). By family.
+    pub long_lived: Vec<(AddressFamily, u32)>,
     /// `enhanced-refresh`, with `refresh-stale-time`: the Enhanced Route
     /// Refresh capability is advertised, and where the neighbor advertised
     /// it too a route refresh is bracketed by `BoRR` and `EoRR` and the routes

@@ -413,6 +413,8 @@ fn session_up(settings: &RibSettings, up: &SessionUp<'_>) -> PeerInfo {
     info.restart = restart::rib_restart(session, neighbor.stale_time);
     info.reflector = neighbor.reflector;
     info.options = neighbor.options;
+    info.options.long_lived.theirs =
+        bgpfc_wire::capability::long_lived(&session.peer_capabilities).is_some();
     info.enhanced_refresh = enhanced_refresh(session, neighbor.refresh_stale_time);
     info.add_path_send = add_path_send(settings, peer, &session.add_path_send);
     if !info.add_path_receive.is_empty() || !info.add_path_send.is_empty() {
@@ -441,6 +443,35 @@ fn enhanced_refresh(session: &Session, stale_time: Option<Duration>) -> Option<E
             .iter()
             .any(|c| matches!(c, Capability::GracefulRestart(_))),
     })
+}
+
+/// RFC 4724 §4.2: the routes of a restarted neighbor that were kept and are now
+/// deleted. The FIB changes and the UPDATEs for other peers have come out with
+/// it.
+fn stale_removed(
+    peer: IpAddr,
+    family: Option<AddressFamily>,
+    routes: usize,
+    why: bgpfc_rib::StaleEnd,
+) {
+    bgpfc_log::info!(
+        "rib: stale routes removed",
+        peer = peer,
+        family = family.map_or_else(|| "all".to_owned(), |f| f.to_string()),
+        routes = routes,
+        why = why
+    );
+}
+
+/// RFC 9494 §4.2: a neighbor's Restart Time is over, and its routes stay.
+fn long_lived(peer: IpAddr, family: AddressFamily, routes: usize, time: Duration) {
+    bgpfc_log::info!(
+        "rib: stale routes kept beyond the restart time",
+        peer = peer,
+        family = family,
+        routes = routes,
+        seconds = time.as_secs()
+    );
 }
 
 /// The kernel thread's request that the FIB check the routes it
@@ -1012,18 +1043,13 @@ impl Sink for Deliver<'_> {
                 family,
                 routes,
                 why,
-            } => {
-                // RFC 4724 §4.2: the routes of a restarted neighbor that
-                // were kept and are now deleted. The FIB changes and the
-                // UPDATEs for other peers have come out with it.
-                bgpfc_log::info!(
-                    "rib: stale routes removed",
-                    peer = peer,
-                    family = family.map_or_else(|| "all".to_owned(), |f| f.to_string()),
-                    routes = routes,
-                    why = why
-                );
-            }
+            } => stale_removed(peer, family, routes, why),
+            Output::LongLived {
+                peer,
+                family,
+                routes,
+                time,
+            } => long_lived(peer, family, routes, time),
             Output::RefreshIgnored { peer, family, why } => refresh_ignored(peer, family, why),
             Output::SelectionDone { family } => self.selected.push(family),
             Output::Revalidated(r) => {
@@ -2756,6 +2782,8 @@ mod tests {
         let mut s = session(peer_as, PeerKind::External);
         s.restart = Some(Box::new(bgpfc_fsm::Restart {
             peer: Some(bgpfc_fsm::PeerRestart {
+                long_lived: Vec::new(),
+                takes_long_lived: false,
                 restart_time: bgpfc_wire::types::RestartTime::new(120).unwrap(),
                 restarting,
                 notification: false,
@@ -2776,6 +2804,7 @@ mod tests {
 
     fn retain() -> bgpfc_fsm::Retain {
         bgpfc_fsm::Retain {
+            long_lived: Vec::new(),
             families: vec![V4],
             restart_time: bgpfc_wire::types::RestartTime::new(120).unwrap(),
             notification: false,

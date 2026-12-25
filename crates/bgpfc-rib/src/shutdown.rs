@@ -65,12 +65,8 @@ fn marked(verdict: Verdict, attrs: &PathAttrs, mark: impl FnOnce(&mut PathAttrs)
         Verdict::Accept => attrs.clone(),
         Verdict::Modified(a) => a,
     };
-    if !attrs.has_community(Community::GRACEFUL_SHUTDOWN) {
-        let mut communities = std::mem::take(&mut attrs.communities).into_vec();
-        communities.push(Community::GRACEFUL_SHUTDOWN);
-        attrs.communities = communities.into();
-        attrs.normalise();
-    }
+    attrs.normalise();
+    attrs.add_community(Community::GRACEFUL_SHUTDOWN);
     mark(&mut attrs);
     Verdict::Modified(attrs)
 }

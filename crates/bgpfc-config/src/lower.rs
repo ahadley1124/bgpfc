@@ -39,6 +39,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use bgpfc_rpki::{AspaMode, Enforcement, Startup};
+use bgpfc_wire::capability::LongLivedFamily;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::role::{LocalRole, Role};
 use bgpfc_wire::scope;
@@ -1733,6 +1734,8 @@ struct NeighborBuilder {
     /// `role` to be strict about.
     role_strict_at: Option<Pos>,
     graceful_restart: Once<bool>,
+    long_lived: Vec<(AddressFamily, u32)>,
+    long_lived_at: Option<Pos>,
     restart_time: Once<RestartTime>,
     stale_time: Once<Duration>,
     /// Where `restart-time` and `stale-time` stand, for the error when
@@ -1787,6 +1790,8 @@ impl NeighborBuilder {
             role_strict: Once::new("role-strict"),
             role_strict_at: None,
             graceful_restart: Once::new("graceful-restart"),
+            long_lived: Vec::new(),
+            long_lived_at: None,
             restart_time: Once::new("restart-time"),
             stale_time: Once::new("stale-time"),
             restart_options_at: None,
@@ -1877,6 +1882,7 @@ impl NeighborBuilder {
             "bfd" => self.bfd(l, t),
             "add-path" => self.add_path(l, t),
             "graceful-restart" | "restart-time" | "stale-time" => self.graceful_restart(l, t),
+            "long-lived-graceful-restart" => self.long_lived(l, t),
             "enhanced-refresh" | "refresh-stale-time" => self.enhanced_refresh(l, t),
             "role" => self.role(l, t),
             "role-strict" => {
@@ -1987,6 +1993,33 @@ impl NeighborBuilder {
                 let v = l.yes_no(t);
                 self.graceful_restart.set(l, t.pos, v);
             }
+        }
+    }
+
+    /// `long-lived-graceful-restart FAMILY N`: the Long-Lived Stale Time to
+    /// advertise, 24 bits, and the most to keep the family's routes for (RFC
+    /// 9494 §3.1, §4.2). §5: "affirmative configuration per AFI/SAFI".
+    fn long_lived(&mut self, l: &mut Lowerer, t: &Statement) {
+        let Some([family, time]) = l.args(t, 2) else {
+            return;
+        };
+        let time = l.parse::<u32>(time, "a number of seconds (0-16777215)");
+        let (Some(family), Some(time)) = (l.family(family), time) else {
+            return;
+        };
+        if time > LongLivedFamily::MAX_STALE_TIME {
+            l.err(
+                t.pos,
+                "a long-lived stale time is at most 16777215, what 24 bits hold (RFC 9494 §3.1)",
+            );
+        } else if self.long_lived.iter().any(|(f, _)| *f == family) {
+            l.err(
+                t.pos,
+                format!("`long-lived-graceful-restart` is given more than once for {family}"),
+            );
+        } else {
+            self.long_lived_at.get_or_insert(t.pos);
+            self.long_lived.push((family, time));
         }
     }
 
@@ -2102,6 +2135,16 @@ impl NeighborBuilder {
                 format!("{label}: `restart-time` and `stale-time` need `graceful-restart yes`"),
             );
         }
+        // RFC 9494 §3.1: "If the LLGR capability is advertised, the Graceful
+        // Restart capability MUST also be advertised".
+        if let Some(at) = self.long_lived_at
+            && !graceful_restart
+        {
+            l.err(
+                at,
+                format!("{label}: `long-lived-graceful-restart` needs `graceful-restart yes`"),
+            );
+        }
         // `refresh-stale-time` tunes what `enhanced-refresh yes`, the
         // default, has on: with `no` stated it would silently do nothing.
         if let Some(at) = self.refresh_options_at
@@ -2128,6 +2171,7 @@ impl NeighborBuilder {
             .sort_unstable_by_key(|m| (m.on, m.family));
         self.add_path_receive.sort_unstable_by_key(|(f, _)| *f);
         self.add_path_send.sort_unstable_by_key(|(f, _)| *f);
+        self.long_lived.sort_unstable_by_key(|(f, _)| *f);
         for (present, kw) in [
             (self.remote_as.seen, "remote-as"),
             (self.import.seen, "import"),
@@ -2195,6 +2239,7 @@ impl NeighborBuilder {
                 .into_iter()
                 .filter_map(|(family, send)| send.map(|send| (family, send)))
                 .collect(),
+            long_lived: self.long_lived,
             graceful_restart: graceful_restart.then(|| GracefulRestart {
                 restart_time: self.restart_time.value.unwrap_or(
                     // invariant: the default is below the 12-bit maximum.

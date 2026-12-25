@@ -257,6 +257,9 @@ pub struct Retain {
     /// The Restart Time the peer advertised: the time the session has to
     /// come back in, else the stale routes are deleted (RFC 4724 §4.2).
     pub restart_time: RestartTime,
+    /// The families whose routes may be kept beyond that, each for so many
+    /// seconds more (RFC 9494 §4.2).
+    pub long_lived: Vec<(AddressFamily, u32)>,
     /// The Graceful Notification bit was exchanged (RFC 8538 §2): routes
     /// still stale from an earlier session are kept too, instead of being
     /// deleted "to deal with possible consecutive restarts" (RFC 8538
@@ -290,6 +293,15 @@ pub struct PeerRestart {
     /// Forwarding State bit (RFC 4724 §3). Empty when the peer cannot
     /// preserve forwarding state, though it sends End-of-RIB.
     pub families: Vec<(AddressFamily, bool)>,
+    /// The Long-Lived Graceful Restart capability came with it, whatever it
+    /// lists: the peer takes routes with the `LLGR_STALE` community (RFC 9494
+    /// §4.3).
+    pub takes_long_lived: bool,
+    /// The families of that capability that ours has too, each with its F bit
+    /// and the seconds its routes may be kept after the Restart Time: the
+    /// peer's Long-Lived Stale Time, or ours where that is less, which "MAY be
+    /// reduced by local configuration" (RFC 9494 §4.2).
+    pub long_lived: Vec<(AddressFamily, bool, u32)>,
 }
 
 /// What the next OPEN says of a restart (RFC 4724 §3): not part of the
@@ -521,6 +533,10 @@ pub struct Config {
     /// The capability is built from this and [`Fsm::set_restart_advert`];
     /// it does not belong in `capabilities` as well.
     pub graceful_restart: Option<GracefulRestart>,
+    /// The families whose routes may be kept beyond the Restart Time, with the
+    /// Long-Lived Stale Time to advertise (RFC 9494 §3.1). Of no use without
+    /// `graceful_restart`.
+    pub long_lived: Vec<(AddressFamily, u32)>,
     /// Seed for timer jitter (RFC 4271 §10); zero disables jitter, which
     /// tests rely on.
     pub jitter_seed: u64,
@@ -570,6 +586,7 @@ impl Config {
             capabilities: Vec::new(),
             role: None,
             graceful_restart: None,
+            long_lived: Vec::new(),
             jitter_seed: 0,
             passive: false,
             send_notification_without_open: false,

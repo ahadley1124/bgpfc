@@ -98,6 +98,7 @@ use std::time::{Duration, Instant};
 
 use bgpfc_rpki::{NullSource, PathDirection, ValidationSource};
 use bgpfc_wire::as_path::AsPath;
+use bgpfc_wire::community::Community;
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::role::Role;
@@ -113,7 +114,7 @@ pub use export::{Batch, Source};
 pub use limits::{Counted, LimitReport, Over, PrefixLimit};
 pub use monitor::{Change, Watch};
 pub use multipath::{Hops, Multipath};
-pub use peer::{EnhancedRefresh, LocalAs, PathLimit, PeerInfo, SessionOptions};
+pub use peer::{EnhancedRefresh, LocalAs, LongLived, PathLimit, PeerInfo, SessionOptions};
 pub use reflection::{Reflection, Reflector};
 pub use refresh::{RefreshIgnored, RefreshReport};
 pub use reimport::Reimport;
@@ -532,6 +533,19 @@ pub enum Output {
         routes: usize,
         /// Why.
         why: StaleEnd,
+    },
+    /// The Restart Time of a peer whose session is down is over, and its
+    /// routes of the family are kept beyond it (RFC 9494 §4.2): the caller
+    /// logs it.
+    LongLived {
+        /// The peer.
+        peer: IpAddr,
+        /// The family.
+        family: AddressFamily,
+        /// How many routes.
+        routes: usize,
+        /// How long they may stay.
+        time: Duration,
     },
     /// A message of a route refresh from the peer was ignored (RFC 7313
     /// §4): the caller logs it, as the RFC asks.
@@ -2945,6 +2959,13 @@ impl Sessions {
         if by.summaries.hide(prefix, aggregate, to) {
             return None;
         }
+        // RFC 9494 §4.3: "The route SHOULD NOT be advertised to any neighbor
+        // from which the Long-Lived Graceful Restart Capability has not been
+        // received", and to one "The LLGR_STALE community MUST NOT be removed".
+        let long_lived = (self.peer(best.peer).info.options.long_lived).stale(&best.attrs);
+        if long_lived && !to.options.long_lived.theirs {
+            return None;
+        }
         let reflected = reflection::reflected(source, to);
         // RFC 4456 §8: no route is reflected without an ORIGINATOR_ID. One
         // kept from a session before we were a reflector (a stale route,
@@ -2971,6 +2992,9 @@ impl Sessions {
                 a.reflection.clone_from(&best.attrs.reflection);
                 if reflected {
                     reflection::keep(&best.attrs, &mut a);
+                }
+                if long_lived {
+                    a.add_community(Community::LLGR_STALE);
                 }
                 if carries_metric(&a, to) {
                     self.accumulate(by, family, best, &mut a, to);
@@ -4004,6 +4028,10 @@ fn judge(
             // RFC 9234 §5: the ingress procedure has run, and no policy may
             // undo it or change the attribute (see `exported`).
             a.otc = attrs.otc;
+            // Nor make a stale route a fresh one (RFC 9494 §4.3).
+            if info.options.long_lived.stale(attrs) {
+                a.add_community(Community::LLGR_STALE);
+            }
             // The mark of a MED export policy set (RFC 4271 §5.1.4).
             let ours = LocalSource::of(info.addr).is_some();
             // One of a route of our own is ours whoever set it.

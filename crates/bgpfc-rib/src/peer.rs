@@ -13,11 +13,13 @@
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
+use bgpfc_wire::community::Community;
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::role::Role;
 use bgpfc_wire::types::{AddressFamily, Afi, Asn, RouterId};
 use bgpfc_wire::update::PeerKind;
 
+use crate::attrs::PathAttrs;
 use crate::limits::{Counted, PrefixLimit};
 use crate::reflection::Reflector;
 use crate::restart::Restart;
@@ -130,6 +132,28 @@ pub struct SessionOptions {
     /// RFC 7311 §3.3, `AIGP_SESSION`: the Accumulated IGP Metric is taken
     /// from the neighbor and sent to it.
     pub aigp: bool,
+    /// Who said that long-lived stale routes may be exchanged.
+    pub long_lived: LongLived,
+}
+
+/// Who advertised the Long-Lived Graceful Restart capability on a session
+/// (RFC 9494 §3.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LongLived {
+    /// We did: its routes with the `LLGR_STALE` community are the least
+    /// preferred, go only where the capability came from, and keep the
+    /// community (§4.3).
+    pub ours: bool,
+    /// The neighbor did: it may be sent such routes (§4.3).
+    pub theirs: bool,
+}
+
+impl LongLived {
+    /// Whether §4.3 is about a route with `attrs` that came over a session
+    /// of these.
+    pub(crate) fn stale(self, attrs: &PathAttrs) -> bool {
+        self.ours && attrs.has_community(Community::LLGR_STALE)
+    }
 }
 
 /// The AS an external neighbor still knows us by while we move from one AS
