@@ -85,7 +85,7 @@ fn overridden(own: &[Statement], t: &Statement) -> bool {
 fn same(a: &Statement, b: &Statement) -> bool {
     // How many of the first arguments say what the statement is about.
     let subject = match a.keyword.as_str() {
-        "maximum-prefix" => 1,
+        "maximum-prefix" | "maximum-prefix-received" | "maximum-prefix-out" => 1,
         "add-path" => 2,
         _ => 0,
     };
@@ -112,7 +112,9 @@ fn turns_off(own: &Statement, t: &Statement) -> bool {
     match (own.keyword.as_str(), t.keyword.as_str()) {
         ("graceful-restart", "restart-time" | "stale-time")
         | ("enhanced-refresh", "refresh-stale-time") => off,
-        ("families", "maximum-prefix") => t.args.first().is_some_and(|f| !has(&f.value)),
+        ("families", "maximum-prefix" | "maximum-prefix-received" | "maximum-prefix-out") => {
+            t.args.first().is_some_and(|f| !has(&f.value))
+        }
         ("families", "add-path") => t.args.get(1).is_some_and(|f| !has(&f.value)),
         ("families", "extended-next-hop") => !has("ipv4-unicast"),
         _ => false,

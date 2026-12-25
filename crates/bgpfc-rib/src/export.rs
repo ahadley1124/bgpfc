@@ -20,8 +20,8 @@
 //! Characteristics only with the next hop they are about); RFC 4724 §2 (the
 //! End-of-RIB marker).
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::ops::Range;
 use std::sync::Arc;
@@ -369,6 +369,53 @@ impl Batch {
     pub fn withdraw_path(&mut self, prefix: Prefix, id: PathId) {
         self.withdraw.push(prefix);
         self.withdraw_ids.push(id);
+    }
+
+    /// Leave out of the batch what the peer may not be sent: with those in
+    /// `sent`, by prefix and Path Identifier, it has at most `max` routes.
+    /// What it has is withdrawn and replaced all the same, and a withdrawal
+    /// makes room, as it goes out first. A route it was not sent needs no
+    /// withdrawal, unless `renewed`: then it may have routes that `sent` does
+    /// not tell of, and those left out are withdrawn. Whether any was.
+    pub(crate) fn hold_to(
+        &mut self,
+        sent: &mut HashSet<(Prefix, u32)>,
+        max: usize,
+        renewed: bool,
+    ) -> bool {
+        let id_at = |ids: &[PathId], k: usize| ids.get(k).map_or(0, |i| i.0);
+        let (withdraw, ids) = (
+            std::mem::take(&mut self.withdraw),
+            std::mem::take(&mut self.withdraw_ids),
+        );
+        for (k, prefix) in withdraw.into_iter().enumerate() {
+            if sent.remove(&(prefix, id_at(&ids, k))) || renewed {
+                self.withdraw.push(prefix);
+                self.withdraw_ids.extend(ids.get(k));
+            }
+        }
+        let mut held_back = false;
+        for (n, (_, prefixes)) in self.announce.iter_mut().enumerate() {
+            let ids = self.announce_ids.get_mut(n).map(std::mem::take);
+            let ids = ids.unwrap_or_default();
+            for (k, prefix) in std::mem::take(prefixes).into_iter().enumerate() {
+                let route = (prefix, id_at(&ids, k));
+                if sent.contains(&route) || sent.len() < max {
+                    sent.insert(route);
+                    prefixes.push(prefix);
+                    if let Some(id) = ids.get(k) {
+                        self.announce_ids[n].push(*id);
+                    }
+                    continue;
+                }
+                held_back = true;
+                if renewed {
+                    self.withdraw.push(prefix);
+                    self.withdraw_ids.extend(ids.get(k));
+                }
+            }
+        }
+        held_back
     }
 
     /// Empty the batch, giving back the sets it announced.

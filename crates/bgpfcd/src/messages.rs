@@ -15,7 +15,7 @@ use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime};
 
 use bgpfc_fsm::Session;
-use bgpfc_rib::Reflector;
+use bgpfc_rib::{PrefixLimit, Reflector};
 use bgpfc_wire::error::{CeaseSubcode, DecodeError};
 use bgpfc_wire::notification::NotificationMessage;
 use bgpfc_wire::open::OpenMessage;
@@ -121,12 +121,7 @@ pub(crate) enum PeerInput {
     /// `maximum-prefix` allows and dropped them (RFC 4271 §6.7): end the
     /// session with Cease / Maximum Number of Prefixes Reached (RFC 4486
     /// §4).
-    PrefixLimit {
-        /// The family over its limit.
-        family: AddressFamily,
-        /// The limit.
-        limit: u32,
-    },
+    PrefixLimit(PrefixLimitHit),
     /// Panic, to test what becomes of the session.
     #[cfg(test)]
     Panic,
@@ -468,8 +463,12 @@ pub(crate) struct SidecarReport {
 /// §9.2.1.1); `None` takes the RFC 4271 §10 default for the session type.
 pub(crate) type Intervals = HashMap<IpAddr, Option<Duration>>;
 
+/// The family and number of a prefix limit the neighbor went past, and how
+/// long its session is to stay down, if configured.
+pub(crate) type PrefixLimitHit = (AddressFamily, u32, Option<Duration>);
+
 /// Each neighbor's `maximum-prefix` limits per family (RFC 4271 §6.7).
-pub(crate) type PrefixLimits = HashMap<IpAddr, Vec<(AddressFamily, u32)>>;
+pub(crate) type PrefixLimits = HashMap<IpAddr, Vec<PrefixLimit>>;
 
 /// Each neighbor's `add-path send` limits per family (RFC 7911 §5).
 pub(crate) type AddPathLimits = HashMap<IpAddr, Vec<(AddressFamily, bgpfc_rib::PathLimit)>>;

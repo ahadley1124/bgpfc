@@ -25,6 +25,7 @@ mod auth;
 mod bfd;
 mod bmp;
 mod dynamic;
+mod limits;
 mod mrt;
 mod policy;
 mod template;
@@ -47,6 +48,7 @@ use crate::ast::{
     Multipath, Neighbor, Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar,
     SendHoldTime, label,
 };
+use crate::ast::{LimitOn, MaximumPrefix};
 use crate::community::CommunityKind;
 use crate::error::{ConfigError, Pos};
 use crate::parser::{Arg, Statement};
@@ -1633,7 +1635,7 @@ struct NeighborBuilder {
     advertisement_interval: Once<Duration>,
     extended_next_hop: Once<bool>,
     restart_limit: Once<Option<u32>>,
-    maximum_prefix: Vec<(AddressFamily, u32)>,
+    maximum_prefix: Vec<MaximumPrefix>,
     multihop: Once<NonZeroU8>,
     ttl_security: Once<NonZeroU8>,
     graceful_shutdown: Once<bool>,
@@ -1731,22 +1733,13 @@ impl NeighborBuilder {
                 let v = hold_time(l, t);
                 self.hold_time.set(l, t.pos, v);
             }
-            "keepalive-time" => {
-                let v = l.secs(t);
-                self.keepalive_time.set(l, t.pos, v);
-            }
-            "connect-retry-time" => {
-                let v = l.secs(t);
-                self.connect_retry_time.set(l, t.pos, v);
-            }
+            "keepalive-time" => self.keepalive_time.read(l, t, Lowerer::secs),
+            "connect-retry-time" => self.connect_retry_time.read(l, t, Lowerer::secs),
             "send-hold-time" => {
                 let v = send_hold_time(l, t);
                 self.send_hold_time.set(l, t.pos, v);
             }
-            "families" => {
-                let v = l.families(t);
-                self.families.set(l, t.pos, v);
-            }
+            "families" => self.families.read(l, t, Lowerer::families),
             "import" => {
                 let v = l.arg(t).map(|a| a.value.clone());
                 self.import.set(l, t.pos, v);
@@ -1755,18 +1748,9 @@ impl NeighborBuilder {
                 let v = l.arg(t).map(|a| a.value.clone());
                 self.export.set(l, t.pos, v);
             }
-            "passive" => {
-                let v = l.yes_no(t);
-                self.passive.set(l, t.pos, v);
-            }
-            "allow-as-set" => {
-                let v = l.yes_no(t);
-                self.allow_as_set.set(l, t.pos, v);
-            }
-            "collision-detect-established" => {
-                let v = l.yes_no(t);
-                self.collision.set(l, t.pos, v);
-            }
+            "passive" => self.passive.read(l, t, Lowerer::yes_no),
+            "allow-as-set" => self.allow_as_set.read(l, t, Lowerer::yes_no),
+            "collision-detect-established" => self.collision.read(l, t, Lowerer::yes_no),
             "advertisement-interval" => {
                 // RFC 4271 §10: "MAY allow the other timers to be
                 // configurable"; zero turns the RFC 4271 §9.2.1.1 pacing
@@ -1776,26 +1760,19 @@ impl NeighborBuilder {
                     .map(|s| Duration::from_secs(u64::from(s)));
                 self.advertisement_interval.set(l, t.pos, v);
             }
-            "extended-next-hop" => {
-                let v = l.yes_no(t);
-                self.extended_next_hop.set(l, t.pos, v);
-            }
+            "extended-next-hop" => self.extended_next_hop.read(l, t, Lowerer::yes_no),
             "restart-limit" => self.restart_limit(l, t),
-            "maximum-prefix" => self.maximum_prefix(l, t),
+            "maximum-prefix" => self.maximum_prefix(l, t, LimitOn::Accepted),
+            "maximum-prefix-received" => self.maximum_prefix(l, t, LimitOn::Received),
+            "maximum-prefix-out" => self.maximum_prefix(l, t, LimitOn::Sent),
             "multihop" => {
                 // The bare keyword is the most a TTL can be; 0 would never
                 // leave the host.
                 let v = hops(l, t, NonZeroU8::MAX, NonZeroU8::MAX);
                 self.multihop.set(l, t.pos, v);
             }
-            "graceful-shutdown" => {
-                let v = l.yes_no(t);
-                self.graceful_shutdown.set(l, t.pos, v);
-            }
-            "route-reflector-client" => {
-                let v = l.yes_no(t);
-                self.client.set(l, t.pos, v);
-            }
+            "graceful-shutdown" => self.graceful_shutdown.read(l, t, Lowerer::yes_no),
+            "route-reflector-client" => self.client.read(l, t, Lowerer::yes_no),
             "ttl-security" => {
                 // RFC 5082 §3: directly connected unless said otherwise.
                 // 255 hops would take any TTL, so no security.
@@ -2003,31 +1980,6 @@ impl NeighborBuilder {
         self.role.set(l, t.pos, v);
     }
 
-    /// `maximum-prefix FAMILY N`, at most once per family (RFC 4271 §6.7).
-    fn maximum_prefix(&mut self, l: &mut Lowerer, t: &Statement) {
-        let Some([family, limit]) = l.args(t, 2) else {
-            return;
-        };
-        let family = l.family(family);
-        let limit = l.parse::<u32>(limit, "a number of prefixes (1-4294967295)");
-        let (Some(family), Some(limit)) = (family, limit) else {
-            return;
-        };
-        if limit == 0 {
-            l.err(
-                t.pos,
-                "maximum-prefix must be at least 1; an import policy rejects routes",
-            );
-        } else if self.maximum_prefix.iter().any(|(f, _)| *f == family) {
-            l.err(
-                t.pos,
-                format!("`maximum-prefix` is given more than once for {family}"),
-            );
-        } else {
-            self.maximum_prefix.push((family, limit));
-        }
-    }
-
     /// The options that tune a statement which is off: `role-strict yes`
     /// without a `role`, `restart-time` and `stale-time` without
     /// `graceful-restart yes`, `refresh-stale-time` with `enhanced-refresh
@@ -2082,7 +2034,8 @@ impl NeighborBuilder {
         let label = label(addr, range);
         // By family, so that a statement moved within the block, or to a
         // template, is no change to a reload.
-        self.maximum_prefix.sort_unstable_by_key(|(f, _)| *f);
+        self.maximum_prefix
+            .sort_unstable_by_key(|m| (m.on, m.family));
         self.add_path_receive.sort_unstable_by_key(|(f, _)| *f);
         self.add_path_send.sort_unstable_by_key(|(f, _)| *f);
         for (present, kw) in [

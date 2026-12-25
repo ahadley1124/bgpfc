@@ -1120,6 +1120,66 @@ pub enum AddPathSend {
     All,
 }
 
+/// Which routes a `maximum-prefix` statement counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LimitOn {
+    /// `maximum-prefix`: those import policy accepted.
+    Accepted,
+    /// `maximum-prefix-received`: those and the ones it rejected.
+    Received,
+    /// `maximum-prefix-out`: those the neighbor is sent.
+    Sent,
+}
+
+impl LimitOn {
+    /// The statement.
+    #[must_use]
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            LimitOn::Accepted => "maximum-prefix",
+            LimitOn::Received => "maximum-prefix-received",
+            LimitOn::Sent => "maximum-prefix-out",
+        }
+    }
+}
+
+/// `action` of a `maximum-prefix`: what happens once there are more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitAction {
+    /// `shutdown`: the session ends with Cease / Maximum Number of Prefixes
+    /// Reached (RFC 4271 §6.7 (b), RFC 4486 §4) and restarts as after any
+    /// other failure. The default, and what `maximum-prefix-received` does.
+    Shutdown,
+    /// `restart SECONDS`: the same, but it restarts after that time.
+    Restart(Duration),
+    /// `discard`: further routes are not kept (RFC 4271 §6.7 (a)); not sent,
+    /// for `maximum-prefix-out`, which does nothing else.
+    Discard,
+    /// `log`: nothing but a line in the log.
+    Log,
+}
+
+/// The share of a `maximum-prefix`, in percent, at which it is worth a
+/// warning, when the file does not say.
+pub const DEFAULT_LIMIT_WARNING: u8 = 80;
+
+/// `maximum-prefix FAMILY N [warn PERCENT] [action ACTION]`, or one of the
+/// other two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaximumPrefix {
+    /// Which routes it counts.
+    pub on: LimitOn,
+    /// Of which family.
+    pub family: AddressFamily,
+    /// How many there may be.
+    pub max: u32,
+    /// `warn PERCENT`: the share of `max` at which to warn; `None` for `warn
+    /// off`.
+    pub warn: Option<u8>,
+    /// What happens past `max`.
+    pub action: LimitAction,
+}
+
 /// `graceful-restart yes` and what goes with it (RFC 4724, RFC 8538).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GracefulRestart {
@@ -1273,11 +1333,10 @@ pub struct Neighbor {
     /// (RFC 4486 §4); `None` for `off`, no bound.
     /// [`DEFAULT_RESTART_LIMIT`] when not given.
     pub restart_limit: Option<u32>,
-    /// `maximum-prefix FAMILY N`: the upper bound on the routes of the
-    /// family accepted from the neighbor (RFC 4271 §6.7), in file order;
-    /// exceeding it ends the session with Cease / Maximum Number of
-    /// Prefixes Reached (RFC 4486 §4). Empty by default: no limit.
-    pub maximum_prefix: Vec<(AddressFamily, u32)>,
+    /// `maximum-prefix`, `maximum-prefix-received` and `maximum-prefix-out`:
+    /// upper bounds on the routes from and to the neighbor (RFC 4271 §6.7),
+    /// by what they count and family. Empty by default: no limit.
+    pub maximum_prefix: Vec<MaximumPrefix>,
     /// `multihop`: the TTL (IPv4) or hop limit (IPv6) of every segment
     /// sent to the neighbor, as written, 255 for the bare keyword. `None`
     /// sends an external neighbor TTL 1, so that it must be directly

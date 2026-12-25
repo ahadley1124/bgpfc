@@ -133,6 +133,8 @@ impl Rib {
         {
             table.for_each_mut(|dest| marked += dest.set_stale(id, true));
         }
+        // Those not kept come again too, if they are still there.
+        self.s.peer_mut(id).limits.rejected.remove(family);
         // A refresh begun again marks again, and its time starts over.
         self.s.cancel_refresh_timers(id, Some(family));
         let expires = (marked > 0).then(|| now + stale_time);

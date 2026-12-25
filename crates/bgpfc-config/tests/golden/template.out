@@ -178,20 +178,30 @@ Config {
                 10,
             ),
             maximum_prefix: [
-                (
-                    AddressFamily {
+                MaximumPrefix {
+                    on: Accepted,
+                    family: AddressFamily {
                         afi: Ipv4,
                         safi: Unicast,
                     },
-                    1000000,
-                ),
-                (
-                    AddressFamily {
+                    max: 1000000,
+                    warn: Some(
+                        80,
+                    ),
+                    action: Shutdown,
+                },
+                MaximumPrefix {
+                    on: Accepted,
+                    family: AddressFamily {
                         afi: Ipv6,
                         safi: Unicast,
                     },
-                    300000,
-                ),
+                    max: 300000,
+                    warn: Some(
+                        80,
+                    ),
+                    action: Shutdown,
+                },
             ],
             multihop: Some(
                 3,
@@ -291,20 +301,30 @@ Config {
                 10,
             ),
             maximum_prefix: [
-                (
-                    AddressFamily {
+                MaximumPrefix {
+                    on: Accepted,
+                    family: AddressFamily {
                         afi: Ipv4,
                         safi: Unicast,
                     },
-                    10,
-                ),
-                (
-                    AddressFamily {
+                    max: 10,
+                    warn: Some(
+                        80,
+                    ),
+                    action: Shutdown,
+                },
+                MaximumPrefix {
+                    on: Accepted,
+                    family: AddressFamily {
                         afi: Ipv6,
                         safi: Unicast,
                     },
-                    300000,
-                ),
+                    max: 300000,
+                    warn: Some(
+                        80,
+                    ),
+                    action: Shutdown,
+                },
             ],
             multihop: Some(
                 3,
@@ -392,20 +412,30 @@ Config {
                 10,
             ),
             maximum_prefix: [
-                (
-                    AddressFamily {
+                MaximumPrefix {
+                    on: Accepted,
+                    family: AddressFamily {
                         afi: Ipv4,
                         safi: Unicast,
                     },
-                    1000000,
-                ),
-                (
-                    AddressFamily {
+                    max: 1000000,
+                    warn: Some(
+                        80,
+                    ),
+                    action: Shutdown,
+                },
+                MaximumPrefix {
+                    on: Accepted,
+                    family: AddressFamily {
                         afi: Ipv6,
                         safi: Unicast,
                     },
-                    300000,
-                ),
+                    max: 300000,
+                    warn: Some(
+                        80,
+                    ),
+                    action: Shutdown,
+                },
             ],
             multihop: None,
             ttl_security: Some(
@@ -496,13 +526,18 @@ Config {
                 10,
             ),
             maximum_prefix: [
-                (
-                    AddressFamily {
+                MaximumPrefix {
+                    on: Accepted,
+                    family: AddressFamily {
                         afi: Ipv6,
                         safi: Unicast,
                     },
-                    300000,
-                ),
+                    max: 300000,
+                    warn: Some(
+                        80,
+                    ),
+                    action: Shutdown,
+                },
             ],
             multihop: Some(
                 3,

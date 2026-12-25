@@ -52,6 +52,7 @@ use crate::auth::PeerAuth;
 use crate::bfd::Bfd;
 use crate::drain::Drain;
 use crate::malformed::Malformed;
+use crate::messages::PrefixLimitHit;
 use crate::messages::{
     ConnId, Inbound, Initiator, NeighborSettings, PeerInput, PeerReport, RibMsg,
 };
@@ -161,7 +162,7 @@ pub(crate) struct PeerHandle {
     /// thread, busy with what fills it, ends the session after its
     /// current input (RFC 4271 §6.7), with the right Cease rather than
     /// the overrun's.
-    pub(crate) prefix_limit: Arc<Mutex<Option<(AddressFamily, u32)>>>,
+    pub(crate) prefix_limit: Arc<Mutex<Option<PrefixLimitHit>>>,
     /// Families the RIB thread asks the peer for again, when
     /// [`PeerInput::RequestRoutes`] did not fit in the full queue: the
     /// peer thread sends their ROUTE-REFRESH after its current input (RFC
@@ -369,7 +370,7 @@ pub(crate) struct Peer {
     write_failed: bool,
     outbox: Receiver<Vec<Vec<u8>>>,
     outbox_state: Arc<Outbox>,
-    prefix_limit: Arc<Mutex<Option<(AddressFamily, u32)>>>,
+    prefix_limit: Arc<Mutex<Option<PrefixLimitHit>>>,
     refresh: Arc<Mutex<Vec<AddressFamily>>>,
     /// See [`PeerHandle::path_failed`].
     path_failure: Arc<Mutex<Option<String>>>,
@@ -969,7 +970,7 @@ impl Peer {
                     reflector: self.cfg.settings.reflector,
                 });
             }
-            PeerInput::PrefixLimit { family, limit } => self.prefix_limit(family, limit, now),
+            PeerInput::PrefixLimit(hit) => self.prefix_limit(hit, now),
             #[cfg(test)]
             PeerInput::Panic => panic!("a test"),
         }
@@ -1032,8 +1033,8 @@ impl Peer {
             self.request_routes(Some(&families), now);
         }
         let pending = self.prefix_limit.lock().ok().and_then(|mut p| p.take());
-        if let Some((family, limit)) = pending {
-            self.prefix_limit(family, limit, now);
+        if let Some(hit) = pending {
+            self.prefix_limit(hit, now);
         }
         self.write_outbox(now);
         self.check_path(now);
@@ -1084,7 +1085,7 @@ impl Peer {
     /// The RIB dropped this peer's routes for exceeding its `maximum-prefix`
     /// for `family`: end the session (RFC 4271 §6.7 (b)). Only while
     /// Established; otherwise the session it was about has ended already.
-    fn prefix_limit(&mut self, family: AddressFamily, limit: u32, now: Instant) {
+    fn prefix_limit(&mut self, (family, limit, restart): PrefixLimitHit, now: Instant) {
         if self.fsm.state() != State::Established {
             return;
         }
@@ -1102,6 +1103,9 @@ impl Peer {
         let cease =
             self.hard_if_suggested(NotificationMessage::max_prefixes_reached(family, limit));
         self.event(Event::AutomaticStop(cease), now);
+        if let Some(after) = restart {
+            self.fsm.restart_after(after, now);
+        }
     }
 
     /// RFC 2918 §4: ask for every negotiated family again, or for those

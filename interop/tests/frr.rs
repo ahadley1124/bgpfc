@@ -126,6 +126,129 @@ fn frr_session_prefixes_both_ways_withdraw_and_refresh() {
     assert!(ok, "{}", frr.vtysh(&lab, "show bgp ipv4 unicast"));
 }
 
+/// RFC 4271 §6.7 (a) and what bgpfcd adds to it: a limit that discards what
+/// FRR sends past it and asks for that again once there is room, and a limit
+/// on what FRR is sent, below FRR's own `maximum-prefix`, which would end
+/// the session. A reload raises both.
+#[test]
+#[ignore = "needs root, frr, bird and iproute2"]
+fn prefix_limits_that_leave_the_session_up() {
+    let mut lab = Lab::new("fl", 14);
+    let ns_c = lab.add_c();
+    let frr = Frr::start(
+        &lab,
+        &lab.b.clone(),
+        &OtherOpts {
+            local_as: FRR_AS,
+            local: lab.b_addr,
+            neighbor: lab.a_addr,
+            remote_as: BGPFC_AS,
+            networks: (1..=4).map(|n| format!("10.60.{n}.0/24")).collect(),
+        },
+    );
+    let _ = frr.vtysh(
+        &lab,
+        &format!(
+            "configure terminal\nrouter bgp {FRR_AS}\naddress-family ipv4 unicast\n\
+             neighbor {} maximum-prefix 3",
+            lab.a_addr
+        ),
+    );
+    let bird = Bird::start(
+        &lab,
+        &ns_c,
+        &BirdOpts {
+            local_as: BIRD_AS,
+            local: lab.c_addr,
+            local_port: 179,
+            neighbor: lab.a2_addr,
+            neighbor_port: 179,
+            remote_as: BGPFC_AS,
+            hold_time: 30,
+            passive: true,
+            statics: (1..=5).map(|n| format!("10.70.{n}.0/24")).collect(),
+            channel: String::new(),
+            protocol: String::new(),
+            export: String::new(),
+        },
+    );
+    let opts = |accepted: u32, sent: u32| {
+        let mut to_frr = NeighborOpts::new(lab.b_addr, FRR_AS);
+        // NOTE(interop): FRR 8.4 answers no refresh on a session with
+        // Enhanced Route Refresh before it has sent its End-of-RIB, which it
+        // sends only with graceful restart (`interop/tests/route_refresh.rs`).
+        to_frr.extra = format!(
+            "maximum-prefix ipv4-unicast {accepted} action discard; \
+             maximum-prefix-out ipv4-unicast {sent}; advertisement-interval 0; \
+             enhanced-refresh no;"
+        );
+        BgpfcdOpts {
+            local_as: BGPFC_AS,
+            router_id: lab.a_addr,
+            listen: vec![lab.a_addr.into(), lab.a2_addr.into()],
+            neighbors: vec![to_frr, NeighborOpts::new(lab.c_addr, BIRD_AS)],
+            extra: String::new(),
+            args: Vec::new(),
+            from_host: false,
+        }
+    };
+    let bgpfcd = start_bgpfcd(&lab, &lab.a.clone(), &opts(2, 2));
+    let count = |text: &str, net: &str| {
+        let has = |n: &u32| text.contains(&format!("{net}.{n}.0/24"));
+        (1..=9).filter(has).count()
+    };
+    let at_frr = || count(&frr.vtysh(&lab, "show bgp ipv4 unicast"), "10.70");
+    let at_bird = || count(&bird.birdc(&lab, &["show", "route"]), "10.60");
+    let settled = |frr_has: usize, bird_has: usize| {
+        let ok = wait_for(ESTABLISH, || (at_frr(), at_bird()) == (frr_has, bird_has));
+        assert!(
+            ok,
+            "FRR has {} and BIRD {}, not {frr_has} and {bird_has}:\n{}",
+            at_frr(),
+            at_bird(),
+            bgpfcd.log_text()
+        );
+    };
+    settled(2, 2);
+    let log = bgpfcd.log_text();
+    for line in [
+        "rib: prefix limit reached, discarding further routes",
+        "rib: limit on routes sent reached, sending no more",
+    ] {
+        assert_eq!(log.matches(line).count(), 1, "{line}:\n{log}");
+    }
+    // FRR takes one of its routes back: there is room, and bgpfcd asks for
+    // the ones it did not keep.
+    let taken = take_one_back(&lab, &frr, &bird);
+    let ok = wait_for(ESTABLISH, || {
+        let routes = bird.birdc(&lab, &["show", "route"]);
+        !routes.contains(taken.as_str()) && count(&routes, "10.60") == 2
+    });
+    assert!(ok, "{}", bgpfcd.log_text());
+    // Raised: everything FRR has, and as many of BIRD's as FRR takes.
+    let _ = interop::bgpfcd_config(&lab, &lab.a, &opts(9, 3));
+    bgpfcd.reload();
+    settled(3, 3);
+    let log = bgpfcd.log_text();
+    assert_eq!(log.matches("session established").count(), 2, "{log}");
+}
+
+/// Have FRR withdraw the first of its routes that BIRD has: which it is.
+fn take_one_back(lab: &Lab, frr: &Frr, bird: &Bird) -> String {
+    let routes = bird.birdc(lab, &["show", "route"]);
+    let taken = (1..=4)
+        .map(|n| format!("10.60.{n}.0/24"))
+        .find(|net| routes.contains(net.as_str()))
+        .unwrap();
+    let _ = frr.vtysh(
+        lab,
+        &format!(
+            "configure terminal\nrouter bgp {FRR_AS}\naddress-family ipv4 unicast\nno network {taken}"
+        ),
+    );
+    taken
+}
+
 /// The AS of the BIRD in C that sends several paths in the ADD-PATH tests.
 const BIRD_C_AS: u32 = 65_002;
 /// FRR's AS in the ADD-PATH tests.
