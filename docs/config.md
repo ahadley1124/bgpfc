@@ -233,6 +233,8 @@ neighbor-item
              | "aigp" yes-no ";"                     (* default yes for internal neighbors, no for external ones *)
              | "enforce-first-as" yes-no ";"         (* default yes; external neighbors only *)
              | "flowspec-validation" yes-no ";"      (* default yes; see "Flow specifications" *)
+             | "segment-routing" yes-no ";"          (* default: yes for a neighbor of our AS or
+                                                        confederation; see "Segment routing" *)
              | "route-server-client" yes-no ";"      (* default no; external neighbors only; see "Route server" *)
              | "next-hop-check" yes-no ";"           (* default yes; external neighbors a hop away *)
              | "maximum-prefix" family u32 { limit-option } ";"
@@ -286,7 +288,9 @@ limit-option = "warn" ( u8 | "off" )                 (* percent, 1-100; default 
              | "action" ( "shutdown" | "restart" u32 | "discard" | "log" ) ;
                                                      (* default shutdown; restart: 1-86400 seconds *)
 family       = "ipv4-unicast" | "ipv6-unicast" | "link-state"
-             | "ipv4-flowspec" | "ipv6-flowspec" ;
+             | "ipv4-flowspec" | "ipv6-flowspec"
+             | "ipv4-labeled" | "ipv6-labeled" | "ipv4-vpn" | "ipv6-vpn"
+             | "route-target" | "evpn" | "ipv4-sr-policy" | "ipv6-sr-policy" ;
 role         = "provider" | "rs" | "rs-client" | "customer" | "peer" ;
 ```
 
@@ -381,18 +385,9 @@ families"), for a policy that a neighbor's several families share.
 that type code, and `set attribute remove CODE...` leaves such attributes
 out. Both are for attributes bgpfcd has no use for itself and only passes
 on, as RFC 4271 §5 asks for one that is optional and transitive; naming one
-it uses, such as 8 (COMMUNITIES), is an error. Some of these are meant to
-stay inside a network: the Tunnel Encapsulation attribute (23), which RFC
-9012 §11 wants filtered on every external session in both directions, and
-the Prefix-SID attribute (40), which RFC 8669 §5 says not to send outside the
-AS. A term that takes both off, to put first in the import and export
-policies of external neighbors:
-
-```
-term scope { set attribute remove 23 40; action next; }
-```
-
-It also serves for an attribute that some router on the way cannot take.
+it uses, such as 8 (COMMUNITIES), is an error. The Tunnel Encapsulation
+attribute (23) and the Prefix-SID attribute (40) need none: they stay inside the
+network (see "Segment routing"). It serves for an attribute that some router on the way cannot take.
 The Next Hop-Dependent Characteristics attribute (39, RFC 10093) needs no
 term: it names the next hop it is about, and bgpfcd drops it where the
 route's next hop is another, on routes received and on routes sent.
@@ -916,9 +911,10 @@ follows is about those that have no routes to forward packets by.
 - They are chosen and handed on by the same rules as unicast routes, and all
   that is set for a neighbor holds for them as well: its policies, limits per
   family, graceful restart, `add-path`, route reflection. What is about IP
-  prefixes does not: origin validation, ASPA, `role`, `match prefix` and
-  `match prefix-list`, which none of their routes matches but flow
-  specifications.
+  prefixes does not: origin validation, ASPA and `role`. `match prefix` and
+  `match prefix-list` hold for a route with an IP prefix in it: a flow
+  specification with a destination, and routes with labels, of VPNs and of EVPN
+  type 5 (and the addresses of type 2).
 - `match family NAME` tells them apart in a policy.
 - Nothing of them goes to the kernel, and their next hop need not resolve.
 
@@ -940,6 +936,48 @@ neighbor 192.0.2.20 {                 # the controller
     route-reflector-client yes; import NONE; export TOPOLOGY;
 }
 ```
+
+**Labels, VPNs and EVPN.** For these bgpfcd is a route reflector, or a router
+between ASes that leaves the next hop alone:
+
+| Family | Routes |
+|---|---|
+| `ipv4-labeled`, `ipv6-labeled` | prefixes with MPLS labels (RFC 8277), 6PE among them (RFC 4798) |
+| `ipv4-vpn`, `ipv6-vpn` | prefixes of MPLS VPNs (RFC 4364, RFC 4659) |
+| `evpn` | Ethernet VPNs, types 1 to 5 (RFC 7432, RFC 9136); other types are passed over |
+| `route-target` | which VPNs a neighbor has (RFC 4684) |
+
+- A route keeps the next hop and the label that it came with, also towards
+  external neighbors: a label means something only to the router that gave it.
+  Policy can set no other next hop.
+- One label a prefix, as the Multiple Labels Capability is not offered.
+- With `route-target`, routes of the VPN families and `evpn` go to a neighbor
+  only if it has asked for one of their route targets, or for all, with a prefix
+  of length 0. It is waited for until its End-of-RIB marker, a minute at the
+  most. A neighbor that has not the family gets them all.
+
+```
+policy VPN { term t { action accept; } }
+template pe {
+    remote-as 65000; route-reflector-client yes;
+    families ipv4-vpn ipv6-vpn evpn route-target;
+    import VPN; export VPN;
+}
+neighbor 192.0.2.1 { template pe; }
+neighbor 192.0.2.2 { template pe; }
+```
+
+**Segment routing.** `ipv4-sr-policy` and `ipv6-sr-policy` carry SR Policies
+(RFC 9830) from a controller to the routers that they are for. bgpfcd checks
+that a policy says whom it is for, by a route target with an address or the
+community `no-advertise`, and passes it on. It uses none itself.
+
+`segment-routing` says whether a neighbor is in the same domain, "a set of ASes
+that belong to a single administrative entity" (RFC 9012 §11). Those of our AS
+and confederation are, unless it says `no`. Others are not, unless it says
+`yes`: then neither the Tunnel Encapsulation attribute (23), the Encapsulation
+extended community nor the Prefix-SID attribute (40) is taken from the neighbor
+or sent to it, and no SR Policy is sent.
 
 **Flow specifications.** `ipv4-flowspec` and `ipv6-flowspec` (RFC 8955, RFC 8956)
 are rules for traffic: which packets, by addresses, protocol, ports and more,

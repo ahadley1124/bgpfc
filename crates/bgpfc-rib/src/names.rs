@@ -86,24 +86,24 @@ impl Names {
         Some(update)
     }
 
-    fn nlri(&self, p: Prefix) -> Option<Nlri> {
-        Some(Nlri {
-            key: self.key(p)?.1.into(),
-            rest: Box::default(),
-        })
-    }
-
     /// The reverse of [`Names::read`], for an UPDATE about to be sent.
-    pub(crate) fn write(&self, m: &mut UpdateMessage) {
-        let named = |numbers: &mut Vec<Prefix>| -> Objects {
-            let all: Vec<Nlri> = numbers.drain(..).filter_map(|p| self.nlri(p)).collect();
+    /// `rest` is what the NLRI of routes say besides their destinations.
+    pub(crate) fn write(&self, m: &mut UpdateMessage, rest: &[u8]) {
+        let named = |numbers: &mut Vec<Prefix>, rest: &[u8]| -> Objects {
+            let nlri = |p| {
+                Some(Nlri {
+                    key: self.key(p)?.1.into(),
+                    rest: rest.into(),
+                })
+            };
+            let all: Vec<Nlri> = numbers.drain(..).filter_map(nlri).collect();
             all.into()
         };
         if let Some(r) = (m.mp_reach.as_mut()).filter(|r| Codec::of(r.family).is_some()) {
-            r.objects = named(&mut r.nlri);
+            r.objects = named(&mut r.nlri, rest);
         }
         if let Some(u) = (m.mp_unreach.as_mut()).filter(|u| Codec::of(u.family).is_some()) {
-            u.objects = named(&mut u.withdrawn);
+            u.objects = named(&mut u.withdrawn, &[]);
         }
     }
 
@@ -134,11 +134,23 @@ impl Names {
         }
     }
 
-    /// Octets of `p` in an UPDATE.
-    pub(crate) fn wire_len(&self, p: Prefix) -> usize {
+    /// What import and export policy are asked about for a route to `p`: the IP
+    /// prefix in the name of a numbered destination, if it has one, so that
+    /// `match prefix` holds for a flow specification by its destination, and for a
+    /// route of a VPN.
+    #[must_use]
+    pub fn subject(&self, p: Prefix) -> Prefix {
+        let named = self.key(p).and_then(|(f, key)| Codec::of(f)?.prefix(key));
+        named.unwrap_or(p)
+    }
+
+    /// Octets of `p` in an UPDATE at the most, with `rest` for what its NLRI says
+    /// besides.
+    pub(crate) fn wire_len(&self, p: Prefix, rest: usize) -> usize {
         match self.key(p) {
-            // Labels and the like are counted by who knows them.
-            Some((_, key)) => key.len(),
+            Some((family, key)) => {
+                Codec::of(family).map_or(key.len(), |codec| codec.wire_len(key, rest))
+            }
             None => 1 + usize::from(p.prefix_len().div_ceil(8)),
         }
     }

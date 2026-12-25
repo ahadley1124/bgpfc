@@ -7,7 +7,7 @@ add-path-errors.conf:9:5: `add-path receive` is given more than once for ipv4-un
 add-path-errors.conf:10:5: `add-path` takes 3 arguments, found 2
       add-path receive ipv4;
       ^
-add-path-errors.conf:11:22: `ipv4` is not one of `ipv4-unicast`, `ipv6-unicast`, `link-state`, `ipv4-flowspec`, `ipv6-flowspec`
+add-path-errors.conf:11:22: `ipv4` is not one of `ipv4-unicast`, `ipv6-unicast`, `link-state`, `ipv4-flowspec`, `ipv6-flowspec`, `ipv4-labeled`, `ipv6-labeled`, `ipv4-vpn`, `ipv6-vpn`, `route-target`, `evpn`, `ipv4-sr-policy`, `ipv6-sr-policy`
       add-path receive ipv4 yes;
                        ^
 add-path-errors.conf:12:32: `add-path send` must send at least one path; use `off` to send one per prefix

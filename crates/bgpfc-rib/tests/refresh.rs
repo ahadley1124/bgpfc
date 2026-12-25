@@ -71,6 +71,7 @@ fn attrs(extra: u8) -> PathAttrs {
     let mut path = vec![Asn(65_000 + u32::from(A))];
     path.extend((0..extra).map(|i| Asn(64_000 + u32::from(i))));
     PathAttrs {
+        nlri_rest: Box::default(),
         aigp: None,
         marks: bgpfc_rib::Marks::default(),
         origin: Origin::Igp,

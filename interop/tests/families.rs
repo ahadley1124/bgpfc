@@ -46,7 +46,7 @@ impl Through {
             n.advertisement_interval = Some(0);
             // Nothing listens where a stub is: it connects.
             n.passive = asn != GOBGP_AS;
-            n.extra = format!("families {};", family.0);
+            n.extra = format!("families {}; segment-routing yes;", family.0);
             n
         };
         let neighbors = vec![
@@ -226,6 +226,157 @@ fn a_topology_is_handed_on_as_it_came() {
     assert_eq!(t.show("link-state").matches("ospfv2").count(), 4);
     assert!(!t.from.is_closed());
     assert!(t.gobgp.neighbors(&t.lab).contains("Establ"));
+}
+
+/// A family, and a route of it.
+struct Case {
+    /// Its name to bgpfcd, in the configuration of `GoBGP` and to its command,
+    /// which cannot list all of them.
+    names: [&'static str; 3],
+    family: [u8; 3],
+    next_hop: &'static [u8],
+    nlri: Vec<u8>,
+    /// What bgpfcd shows of the route, and what `GoBGP` does.
+    shown: &'static str,
+    seen: &'static str,
+}
+
+fn cases() -> Vec<Case> {
+    // Label 100 with the bottom-of-stack bit, and a Route Distinguisher.
+    const LABEL: [u8; 3] = [0x00, 0x06, 0x41];
+    const RD: [u8; 8] = [0, 0, 0xfd, 0xe8, 0, 0, 0, 1];
+    let mac = [
+        &[2, 33][..],
+        &RD,
+        &[0; 14],
+        &[48, 2, 0, 0, 0, 0, 0x0a],
+        &[0],
+        &[0, 0, 100],
+    ]
+    .concat();
+    let prefix = [
+        &[5, 34][..],
+        &RD,
+        &[0; 14],
+        &[24, 198, 51, 100, 0],
+        &[0; 4],
+        &[0, 0, 100],
+    ]
+    .concat();
+    let own_hop: &[u8] = &[192, 0, 2, 9];
+    let vpn_hop: &[u8] = &[0, 0, 0, 0, 0, 0, 0, 0, 192, 0, 2, 9];
+    vec![
+        Case {
+            names: ["ipv4-labeled", "ipv4-labelled-unicast", "ipv4-mpls"],
+            family: [0, 1, 4],
+            next_hop: own_hop,
+            nlri: [&[48][..], &LABEL, &[198, 51, 100]].concat(),
+            shown: "198.51.100.0/24 192.0.2.9",
+            seen: "198.51.100.0/24",
+        },
+        Case {
+            names: ["ipv4-vpn", "l3vpn-ipv4-unicast", "vpnv4"],
+            family: [0, 1, 128],
+            next_hop: vpn_hop,
+            nlri: [&[112][..], &LABEL, &RD, &[198, 51, 100]].concat(),
+            shown: "65000:1:198.51.100.0/24 192.0.2.9",
+            seen: "65000:1:198.51.100.0/24",
+        },
+        Case {
+            names: ["evpn", "l2vpn-evpn", "evpn"],
+            family: [0, 25, 70],
+            next_hop: own_hop,
+            nlri: mac,
+            shown: "65000:1 mac 02:00:00:00:00:0a 192.0.2.9",
+            seen: "02:00:00:00:00:0a",
+        },
+        Case {
+            names: ["evpn", "l2vpn-evpn", "evpn"],
+            family: [0, 25, 70],
+            next_hop: own_hop,
+            nlri: prefix,
+            shown: "65000:1 prefix 198.51.100.0/24 192.0.2.9",
+            seen: "198.51.100.0/24",
+        },
+        Case {
+            names: ["route-target", "rtc", "rtc"],
+            family: [0, 1, 132],
+            next_hop: own_hop,
+            nlri: vec![96, 0, 0, 0xfd, 0xe8, 0, 2, 0xfd, 0xe8, 0, 0, 0, 100],
+            shown: "origin-as 65000 target 65000:100",
+            seen: "65000:100",
+        },
+        Case {
+            names: ["ipv4-sr-policy", "ipv4-srpolicy", ""],
+            family: [0, 1, 73],
+            next_hop: own_hop,
+            nlri: vec![96, 0, 0, 0, 1, 0, 0, 0, 100, 192, 0, 2, 9],
+            shown: "color 100 endpoint 192.0.2.9 distinguisher 1",
+            seen: "192.0.2.9",
+        },
+    ]
+}
+
+#[test]
+#[ignore = "needs root, gobgpd and iproute2"]
+fn labels_vpns_and_the_rest_are_handed_on_as_they_came() {
+    let target = attribute(0xc0, 16, &[0, 2, 0xfd, 0xe8, 0, 0, 0, 100]);
+    // Preference 200 and a binding SID (RFC 9830 §2.4), for 192.0.2.1.
+    let policy = [
+        &[0, 15, 0, 15][..],
+        &[12, 6, 0, 0, 0, 0, 0, 200],
+        &[13, 5, 0, 0, 0, 0, 0],
+    ]
+    .concat();
+    let headend = attribute(0xc0, 16, &[1, 2, 192, 0, 2, 1, 0, 0]);
+    for case in cases() {
+        let Case {
+            names: [ours, theirs, command],
+            family,
+            next_hop,
+            nlri,
+            shown,
+            seen,
+        } = case;
+        let mut t = Through::start(("fa", 39), (ours, theirs));
+        let mut more = vec![target.clone()];
+        if family[2] == 73 {
+            more = vec![headend.clone(), attribute(0xc0, 23, &policy)];
+        }
+        t.announce(family, next_hop, &nlri, &more);
+        t.arrives(&nlri);
+        // Labels go with the next hop that gave them (RFC 8277 §3.2.1).
+        let labeled = !matches!(family[2], 73 | 132);
+        let kept = [
+            &family[..],
+            &[u8::try_from(next_hop.len()).expect("few")],
+            next_hop,
+        ];
+        if labeled {
+            t.arrives(&kept.concat());
+        }
+        let has = |text: &str| {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            text.contains(shown)
+        };
+        assert!(has(&t.show(ours)), "{ours}:\n{}", t.show(ours));
+        // Its command cannot list SR Policy.
+        let listed = |t: &Through, on: bool| {
+            let now = || command.is_empty() || t.seen(command).contains(seen) == on;
+            assert!(wait_for(SOON, now), "{ours}: gobgp:\n{}", t.seen(command));
+            assert!(t.gobgp.neighbors(&t.lab).contains("Establ"));
+        };
+        listed(&t, true);
+        // Withdrawn with another label, which means nothing (§2.4).
+        let mut gone = nlri.clone();
+        if let ([_, a, b, c, ..], 4 | 128) = (&mut gone[..], family[2]) {
+            (*a, *b, *c) = (0, 0, 0);
+        }
+        t.withdraw(family, &gone);
+        let left = wait_for(SOON, || !has(&t.show(ours)));
+        assert!(left && !t.from.is_closed(), "{ours}:\n{}", t.show(ours));
+        listed(&t, false);
+    }
 }
 
 /// `GoBGP` with 192.0.2.0/24, BIRD with 203.0.113.0/24 and FRR, each with flow

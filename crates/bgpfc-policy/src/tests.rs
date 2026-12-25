@@ -23,6 +23,7 @@ fn ip(s: &str) -> IpAddr {
 
 fn attrs(path: &[u32]) -> PathAttrs {
     PathAttrs {
+        nlri_rest: Box::default(),
         aigp: None,
         marks: bgpfc_rib::Marks::default(),
         origin: Origin::Igp,

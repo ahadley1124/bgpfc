@@ -90,7 +90,8 @@ pub(crate) fn check(data: &[u8]) {
                 let codec = Codec::of(family).expect("a family with a codec");
                 let mut wire = Vec::new();
                 codec.write(nlri, &mut wire);
-                assert_eq!(wire.len(), codec.wire_len(nlri));
+                assert!(wire.len() <= codec.wire_len(&nlri.key, nlri.rest.len()));
+                let _ = (codec.prefix(&nlri.key), codec.details(nlri));
                 assert_ne!(codec.show(&nlri.key).to_string(), "");
             }
         }

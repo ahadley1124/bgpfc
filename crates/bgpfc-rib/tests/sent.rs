@@ -244,7 +244,8 @@ fn deliver(out: Vec<Output>, infos: &[PeerInfo], views: &mut [BTreeMap<Prefix, P
             for (_, p) in d.withdrawals() {
                 views[i].remove(&p);
             }
-            for (_, next_hop, prefixes, _) in announced(&d) {
+            for part in announced(&d) {
+                let (next_hop, prefixes) = (part.next_hop, part.prefixes);
                 for &p in prefixes {
                     views[i].insert(p, PathAttrs::from_update(&d.message, next_hop));
                 }

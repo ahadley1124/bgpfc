@@ -40,15 +40,17 @@ use bgpfc_control::json::Json;
 use bgpfc_control::proto;
 use bgpfc_fib::{Hops, Mode};
 use bgpfc_rib::nexthop::{Hop, KERNELS, Resolution};
-use bgpfc_rib::{AspaState, Counted, Held, LocalSource, RouteStatus};
+use bgpfc_rib::{AspaState, Counted, Forward, Held, LocalSource, RouteStatus};
 use bgpfc_rpki::{RouteOrigin, RovState, Startup, Vrp, VrpSet};
 use bgpfc_sidecar::SidecarState;
 use bgpfc_wire::flow;
 use bgpfc_wire::link_state;
-use bgpfc_wire::nlri::Codec;
+use bgpfc_wire::mp::NextHop;
+use bgpfc_wire::nlri::{Codec, Nlri};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
+use bgpfc_wire::vpn::RouteTarget;
 
 use crate::auth::AuthReport;
 use crate::bfd::BfdReport;
@@ -2896,7 +2898,7 @@ fn route_line(r: &RouteReport) -> String {
             (false, None) => " ",
         },
         destination(r),
-        gateway_text(a.next_hop_addr(), false),
+        next_hop_text(a),
         a.origin().to_string(),
         a.local_pref().map_or("-".to_owned(), |v| v.to_string()),
         a.med().map_or("-".to_owned(), |v| v.to_string()),
@@ -2933,6 +2935,16 @@ fn route_line(r: &RouteReport) -> String {
     ) + &purpose(r)
 }
 
+/// The next hop of a route: where its traffic goes, or for one that no traffic
+/// goes by, what it came with.
+fn next_hop_text(a: &bgpfc_rib::AttrSet) -> String {
+    match (a.marks().forward, a.next_hop()) {
+        (Forward::Nowhere, NextHop::Ipv4(addr)) => addr.to_string(),
+        (Forward::Nowhere, NextHop::Ipv6 { global, .. }) => global.to_string(),
+        _ => gateway_text(a.next_hop_addr(), false),
+    }
+}
+
 /// Where the route goes: a prefix, or what else its family names.
 fn destination(r: &RouteReport) -> String {
     let named = r.name.as_ref();
@@ -2964,11 +2976,34 @@ fn flow_actions(r: &RouteReport) -> Vec<String> {
         .collect()
 }
 
+/// What the NLRI of a route says besides its destination, and which VPNs it is
+/// for.
+fn labels(r: &RouteReport) -> Vec<String> {
+    let Some((family, key)) = &r.name else {
+        return Vec::new();
+    };
+    let codec = Codec::of(*family);
+    let nlri = Nlri {
+        key: key[..].into(),
+        rest: r.attrs.nlri_rest().into(),
+    };
+    let rest = codec.map(|c| c.details(&nlri));
+    let targets = r.attrs.ext_communities().filter_map(RouteTarget::of);
+    let vpn = matches!(
+        codec,
+        Some(Codec::Labeled { vpn: true, .. } | Codec::Evpn | Codec::SrPolicy { .. })
+    );
+    (rest.into_iter().filter(|t| !t.is_empty()))
+        .chain(targets.filter(|_| vpn).map(|t| format!("target {t}")))
+        .collect()
+}
+
 /// What a route is for, for a line of text.
 fn purpose(r: &RouteReport) -> String {
     let fields = link_state_fields(&r.attrs);
     let fields = fields.iter().map(|(name, value)| format!("{name} {value}"));
     fields
+        .chain(labels(r))
         .chain(flow_actions(r))
         .fold(String::new(), |text, each| format!("{text} {each}"))
 }
@@ -3041,7 +3076,7 @@ fn route_json(j: &mut Json, r: &RouteReport) {
     let a = &r.attrs;
     j.begin_object()
         .field_str("prefix", &destination(r))
-        .field_display("next_hop", gateway_text(a.next_hop_addr(), false))
+        .field_str("next_hop", &next_hop_text(a))
         .field_display("origin", a.origin())
         .field_opt_num("local_pref", a.local_pref())
         .field_opt_num("med", a.med())
@@ -3078,6 +3113,10 @@ fn route_json(j: &mut Json, r: &RouteReport) {
     for c in a.communities() {
         j.display(c);
     }
+    j.end_array().key("ext_communities").begin_array();
+    for c in a.ext_communities() {
+        j.display(c);
+    }
     j.end_array().key("large_communities").begin_array();
     for c in a.large_communities() {
         j.display(c);
@@ -3099,6 +3138,9 @@ fn route_json(j: &mut Json, r: &RouteReport) {
         && let Some(o) = link_state::object(key)
     {
         link_state_json(j, &o, a);
+    }
+    if !a.nlri_rest().is_empty() {
+        j.field_str("label", labels(r).first().map_or("", String::as_str));
     }
     if let Some(Codec::Flow { .. }) = r.name.as_ref().and_then(|(f, _)| Codec::of(*f)) {
         j.key("actions").begin_array();
@@ -4980,6 +5022,7 @@ mod tests {
             prefix: prefix.parse().unwrap(),
             peer: IpAddr::V4(peer),
             attrs: Arc::new(bgpfc_rib::AttrSet::from(bgpfc_rib::PathAttrs {
+                nlri_rest: Box::default(),
                 aigp: None,
                 marks: bgpfc_rib::Marks::default(),
                 origin: Origin::Igp,
@@ -5584,11 +5627,11 @@ mod tests {
                 r#"[{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","#,
                 r#""local_pref":100,"med":null,"otc":null,"aigp":null,"peer":"198.51.100.1","best":true,"multipath":false,"#,
                 r#""rov":"valid","rov_set":null,"aspa":"disabled","held":null,"stale":false,"as_path":[64511,64496],"#,
-                r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]},"#,
+                r#""communities":["64511:100"],"ext_communities":[],"large_communities":[],"originator_id":null,"cluster_list":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","#,
                 r#""local_pref":null,"med":50,"otc":null,"aigp":null,"peer":"198.51.100.2","best":false,"multipath":false,"#,
                 r#""rov":"invalid","rov_set":null,"aspa":"disabled","held":null,"stale":true,"as_path":[64497],"#,
-                r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]}]"#
+                r#""communities":["64511:100"],"ext_communities":[],"large_communities":[],"originator_id":null,"cluster_list":[]}]"#
             )
         );
         // Every state, by its name, both ways.
@@ -5650,15 +5693,15 @@ mod tests {
                 r#"[{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","#,
                 r#""local_pref":null,"med":null,"otc":null,"aigp":null,"peer":"198.51.100.1","best":true,"multipath":false,"#,
                 r#""rov":"invalid","rov_set":"valid","aspa":"disabled","held":null,"stale":false,"as_path":[64496],"#,
-                r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]},"#,
+                r#""communities":["64511:100"],"ext_communities":[],"large_communities":[],"originator_id":null,"cluster_list":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","#,
                 r#""local_pref":null,"med":null,"otc":null,"aigp":null,"peer":"198.51.100.2","best":false,"multipath":false,"#,
                 r#""rov":"invalid","rov_set":null,"aspa":"disabled","held":"enforcement","stale":false,"as_path":[64497],"#,
-                r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]},"#,
+                r#""communities":["64511:100"],"ext_communities":[],"large_communities":[],"originator_id":null,"cluster_list":[]},"#,
                 r#"{"prefix":"192.0.2.0/24","next_hop":"198.51.100.3","origin":"igp","#,
                 r#""local_pref":null,"med":null,"otc":null,"aigp":null,"peer":"198.51.100.3","best":false,"multipath":false,"#,
                 r#""rov":"not-found","rov_set":null,"aspa":"disabled","held":"policy","stale":false,"as_path":[64498],"#,
-                r#""communities":["64511:100"],"large_communities":[],"originator_id":null,"cluster_list":[]}]"#
+                r#""communities":["64511:100"],"ext_communities":[],"large_communities":[],"originator_id":null,"cluster_list":[]}]"#
             )
         );
         // RFC 4724 §4.2 and RFC 6811 §5 together: a stale route can be held

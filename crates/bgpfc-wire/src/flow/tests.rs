@@ -17,7 +17,7 @@ fn bytes(hex: &str) -> Vec<u8> {
 /// The rule of an NLRI, which encodes to the same octets.
 fn rule(codec: Codec, hex: &str) -> Box<[u8]> {
     let wire = bytes(hex);
-    let (objects, _) = codec.decode(&wire, false).unwrap();
+    let (objects, _) = codec.decode(&wire, false, false).unwrap();
     let mut again = Vec::new();
     codec.encode(&objects.all, &[], &mut again);
     assert_eq!(again, wire);
@@ -82,7 +82,7 @@ fn bits_that_mean_nothing_are_cleared() {
     // §4.2.2.12, RFC 4271 §4.3: the fragment bits not defined, and what
     // follows a prefix.
     let (objects, _) = V4
-        .decode(&bytes("0b 01 14 c0 00 0f 03 c9 06 0c cc f5"), false)
+        .decode(&bytes("0b 01 14 c0 00 0f 03 c9 06 0c cc f5"), false, false)
         .unwrap();
     assert_eq!(
         *objects.all[0].key,
@@ -99,14 +99,14 @@ fn a_length_of_240_takes_two_octets() {
     }
     let mut wire = vec![0xef];
     wire.extend(&rule);
-    assert_eq!(V4.decode(&wire, false).unwrap().0.all.len(), 1);
+    assert_eq!(V4.decode(&wire, false, false).unwrap().0.all.len(), 1);
     rule.splice(0..0, [PROTOCOL, 0x81, 6]);
     let len = rule.len();
     assert_eq!(len, 242);
     let mut wire = vec![0xf0, 0xf2];
     wire.extend(&rule);
-    let (objects, _) = V4.decode(&wire, false).unwrap();
-    assert_eq!(V4.wire_len(&objects.all[0]), 244);
+    let (objects, _) = V4.decode(&wire, false, false).unwrap();
+    assert_eq!(V4.wire_len(&objects.all[0].key, 0), 244);
     let mut again = Vec::new();
     V4.encode(&objects.all, &[], &mut again);
     assert_eq!(again, wire);
@@ -140,7 +140,7 @@ fn malformed_rules() {
             "14 01 81 00 20 01 0d b8 00 00 00 00 00 00 00 00 00 00 00 00 00",
         ),
     ] {
-        assert!(codec.decode(&bytes(hex), false).is_err(), "{hex}");
+        assert!(codec.decode(&bytes(hex), false, false).is_err(), "{hex}");
     }
 }
 

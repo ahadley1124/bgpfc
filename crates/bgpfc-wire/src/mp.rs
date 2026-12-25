@@ -71,6 +71,19 @@ impl NextHop {
         }
     }
 
+    /// Whether it is the IPv4 address of a host in an IPv6 one (RFC 4291
+    /// §2.5.5.2), as RFC 4798 §2 and RFC 4659 §3.2.1.2 have it.
+    #[must_use]
+    pub const fn is_mapped_host(&self) -> bool {
+        match self {
+            NextHop::Ipv6 { global, .. } => match global.to_ipv4_mapped() {
+                Some(a) => is_host_ipv4(a),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
     /// The address or addresses of `len` octets, whatever the family.
     pub(crate) fn by_length(r: &mut Reader<'_>, len: u8) -> Option<NextHop> {
         match len {
@@ -283,8 +296,8 @@ impl MpReach {
             len: nh_len,
         })?;
         if let Some(codec) = codec {
-            let (objects, ids) =
-                (codec.decode(r.rest(), add_path.contains(family))).map_err(MpError::Nlri)?;
+            let (objects, ids) = (codec.decode(r.rest(), add_path.contains(family), false))
+                .map_err(MpError::Nlri)?;
             let nlri = Vec::new();
             return Ok((
                 MpReach {
@@ -327,12 +340,16 @@ impl MpReach {
     pub fn encode_with(&self, ids: &[PathId], out: &mut Vec<u8>) {
         out.put_u16(self.family.afi.to_u16());
         out.put_u8(self.family.safi.to_u8());
+        if let Some(codec) = Codec::of(self.family) {
+            codec.write_next_hop(&self.next_hop, out);
+            out.put_u8(0);
+            codec.encode(&self.objects.all, ids, out);
+            return;
+        }
         out.put_u8(self.next_hop.wire_len());
         self.next_hop.encode(out);
         out.put_u8(0);
-        if let Some(codec) = Codec::of(self.family) {
-            codec.encode(&self.objects.all, ids, out);
-        } else if ids.is_empty() {
+        if ids.is_empty() {
             encode_prefixes(&self.nlri, out);
         } else {
             encode_prefixes_with_ids(&self.nlri, ids, out);
@@ -376,7 +393,7 @@ impl MpUnreach {
         }
         if let Some(codec) = Codec::of(family) {
             let (objects, ids) =
-                (codec.decode(r.rest(), add_path.contains(family))).map_err(MpError::Nlri)?;
+                (codec.decode(r.rest(), add_path.contains(family), true)).map_err(MpError::Nlri)?;
             let withdrawn = Vec::new();
             return Ok((
                 MpUnreach {
@@ -682,10 +699,10 @@ mod tests {
         );
         let vpn = AddressFamily {
             afi: Afi::Ipv4,
-            safi: Safi::Unknown(128),
+            safi: Safi::Unknown(129),
         };
         assert_eq!(
-            MpReach::decode(&[0, 1, 128, 4, 1, 2, 3, 4, 0], false),
+            MpReach::decode(&[0, 1, 129, 4, 1, 2, 3, 4, 0], false),
             Err(MpError::UnsupportedFamily(vpn))
         );
         // RFC 7606 §7.11: next hop length inconsistent with the family.

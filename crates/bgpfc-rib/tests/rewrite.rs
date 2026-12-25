@@ -121,6 +121,7 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
                 (c, e, l, u, otc, reflection),
             )| {
                 PathAttrs {
+                    nlri_rest: Box::default(),
                     aigp: None,
                     origin: Origin::from_u8(origin).unwrap(),
                     as_path,
@@ -129,6 +130,7 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
                     local_pref,
                     atomic_aggregate: atomic,
                     marks: Marks {
+                        preferred: false,
                         med: policy_med,
                         next_hop: med.is_some(),
                         forward,
@@ -185,6 +187,7 @@ fn peer() -> impl Strategy<Value = PeerInfo> {
         restart: None,
         enhanced_refresh: None,
         reflector: (k == 2 && rr).then_some(Reflector {
+            router_id: RouterId::new(1).unwrap(),
             cluster_id: ClusterId(7),
             client: true,
             client_to_client: true,

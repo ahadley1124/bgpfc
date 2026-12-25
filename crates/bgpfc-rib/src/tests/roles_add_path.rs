@@ -84,7 +84,8 @@ fn sent(out: &[Output], to: &PeerInfo) -> Vec<Sent> {
             for (_, _, id) in d.withdrawn_paths() {
                 v.push(Sent::Withdraw(id.0));
             }
-            for (_, next_hop, prefixes, ids) in announced(&d) {
+            for a in announced(&d) {
+                let (next_hop, prefixes, ids) = (a.next_hop, a.prefixes, a.ids);
                 let a = PathAttrs::from_update(&d.message, next_hop);
                 // invariant: the session rewrite prepends our AS to a
                 // path the neighbor's AS starts.

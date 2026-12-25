@@ -30,6 +30,7 @@ pub mod attribute;
 pub mod capability;
 pub mod community;
 pub mod error;
+pub mod evpn;
 pub mod flow;
 pub mod header;
 pub mod keepalive;
@@ -45,8 +46,10 @@ pub mod reader;
 pub mod role;
 pub mod route_refresh;
 pub mod scope;
+pub mod tunnel;
 pub mod types;
 pub mod update;
+pub mod vpn;
 
 pub use as_path::{AsPath, AsPathSegment, Segment, SegmentType};
 pub use attribute::{Aggregator, Origin, PathAttribute};

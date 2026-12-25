@@ -23,6 +23,7 @@ fn of_reflector(n: u32, kind: Kind) -> PeerInfo {
     let mut info = peer(&format!("10.0.0.{n}"), remote_as, n);
     if kind != Kind::External {
         info.reflector = Some(Reflector {
+            router_id: RouterId::new(1).unwrap(),
             cluster_id: CLUSTER,
             client: kind == Kind::Client,
             client_to_client: true,
@@ -71,7 +72,7 @@ fn sent(out: &[Output], to: &PeerInfo) -> Option<PathAttrs> {
         message: updates.into_iter().next()?,
         ..DecodedUpdate::default()
     };
-    let (_, next_hop, ..) = announced(&d).next()?;
+    let next_hop = announced(&d).next()?.next_hop;
     Some(PathAttrs::from_update(&d.message, next_hop))
 }
 

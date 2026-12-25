@@ -41,9 +41,9 @@ use crate::attr_set::AttrSet;
 use crate::attrs::{Forward, Marks, PathAttrs, add_paths};
 use crate::decision::DEFAULT_LOCAL_PREF;
 use crate::names::Names;
-use crate::otc;
-use crate::peer::{Ases, PeerInfo};
+use crate::peer::{Ases, PeerInfo, SrDomain};
 use crate::reflection;
+use crate::{members, otc};
 
 /// Where a Loc-RIB route came from, for the export rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +84,7 @@ pub fn eligible(family: AddressFamily, source: Source, to: &PeerInfo) -> bool {
     // the peer it came from (the receiver's AS-loop check drops it), but
     // BIRD and FRR do not, and neither do we.
     if source.peer == to.addr {
-        return false;
+        return members::echoes(family, to);
     }
     // RFC 4271 §9.2: a route learned from an internal peer is not
     // redistributed to other internal peers, unless RFC 4456 §6 has us
@@ -161,6 +161,13 @@ pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool 
     {
         return false;
     }
+    // RFC 9830 §4.2.3: a node "MUST NOT propagate it to any External BGP (EBGP)
+    // neighbor", unless the operator says that it is in the domain.
+    if to.options.sr_domain == SrDomain::Outside
+        && matches!(Codec::of(family), Some(Codec::SrPolicy { .. }))
+    {
+        return false;
+    }
     // RFC 1997: NO_EXPORT stays inside the "BGP confederation boundary",
     // NO_EXPORT_SUBCONFED inside the Member-AS.
     //
@@ -231,6 +238,13 @@ fn own_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextHop> {
     // 0".
     if let Some(Codec::Flow { .. }) = Codec::of(family) {
         return Some(NextHop::None);
+    }
+    // RFC 8277 §3.2.1: where the next hop is left alone the label "MUST also be
+    // left unchanged", and we have no label of our own to give with our address.
+    // NOTE(interop): external neighbors get the next hop as it is too, as FRR's
+    // and BIRD's do with `next-hop-unchanged` and `next hop keep`.
+    if let Some(Codec::Labeled { .. } | Codec::Evpn) = Codec::of(family) {
+        return None;
     }
     match (family, to.local_addr) {
         // Of whichever kind the session is (RFC 9552 §5.5 and others).
@@ -325,6 +339,18 @@ pub fn rewrite(
         out.aigp = None;
     }
     out.next_hop = sent_next_hop(family, attrs, to);
+    if members::echoes(family, to)
+        && let Some(us) = to.reflector
+    {
+        // RFC 4684 §3.2: "the Originator attribute shall be set to the
+        // router-id of the advertiser, and the Next-hop attribute shall be set
+        // of the local address for that session".
+        out.reflection.get_or_insert_default().originator = Some(us.router_id);
+        out.next_hop = own_next_hop(family, to).unwrap_or(out.next_hop);
+    }
+    if to.options.sr_domain == SrDomain::Outside {
+        out.leave_sr_domain();
+    }
     // Whether this changed the next hop or export policy did.
     out.drop_foreign_characteristics(None);
     out
@@ -407,6 +433,7 @@ pub fn same_rewrite(
         && a.communities().eq(b.communities())
         && a.large_communities().eq(b.large_communities())
         && a.unknown() == b.unknown()
+        && a.nlri_rest() == b.nlri_rest()
         && (!to.options.aigp || a.aigp() == b.aigp())
         && only_to_customer(us, a, to) == only_to_customer(us, b, to)
         && sent_next_hop(family, a, to) == sent_next_hop(family, b, to);
@@ -658,7 +685,13 @@ impl Batch {
         let extra = if with_ids { PATH_ID_OCTETS } else { 0 };
         let (max_body, largest) = (max.0 - HEADER_LEN, max.1 - HEADER_LEN);
         let mut out = Vec::new();
-        for range in chunks(&self.withdraw, max_body - WITHDRAW_OVERHEAD, extra, names) {
+        for range in chunks(
+            &self.withdraw,
+            max_body - WITHDRAW_OVERHEAD,
+            extra,
+            0,
+            names,
+        ) {
             let withdrawn = self.withdraw[range.clone()].to_vec();
             let ids = if with_ids {
                 self.withdraw_ids
@@ -694,7 +727,7 @@ impl Batch {
                     ..UpdateMessage::default()
                 },
             };
-            names.write(&mut m);
+            names.write(&mut m, &[]);
             out.push(frame(MessageType::Update, &m.encode(&ctx)?)?);
         }
         for (n, (attrs, prefixes)) in self.announce.iter().enumerate() {
@@ -703,7 +736,10 @@ impl Batch {
             let mut attrs = prepare(attrs);
             let mut empty = build(&attrs, family, Vec::new()).encode(&ctx)?;
             // An IPv6 prefix with a Path Identifier, or what the family has.
-            let longest = prefixes.iter().map(|p| names.wire_len(*p)).max();
+            let longest = prefixes
+                .iter()
+                .map(|p| names.wire_len(*p, attrs.nlri_rest.len()));
+            let longest = longest.max();
             let least = PATH_ID_OCTETS + longest.unwrap_or(0).max(17);
             let room = |empty: &[u8]| {
                 [max_body, largest]
@@ -721,7 +757,7 @@ impl Batch {
                 len: empty.len(),
                 max: largest,
             })?;
-            for range in chunks(prefixes, room, extra, names) {
+            for range in chunks(prefixes, room, extra, attrs.nlri_rest.len(), names) {
                 let chunk = prefixes[range.clone()].to_vec();
                 let mut m = if with_ids {
                     let ids = self
@@ -733,7 +769,7 @@ impl Batch {
                 } else {
                     build(&attrs, family, chunk)
                 };
-                names.write(&mut m);
+                names.write(&mut m, &attrs.nlri_rest);
                 out.push(frame(MessageType::Update, &m.encode(&ctx)?)?);
             }
         }
@@ -763,13 +799,20 @@ const ANNOUNCE_OVERHEAD: usize = 8;
 
 /// Split `prefixes` into runs, as index ranges, whose encoded size stays
 /// within `room`, each prefix taking `extra` octets more than it would
-/// plain (a Path Identifier).
-fn chunks(prefixes: &[Prefix], room: usize, extra: usize, names: &Names) -> Vec<Range<usize>> {
+/// plain (a Path Identifier), and `rest` for what is said of it beside the
+/// destination.
+fn chunks(
+    prefixes: &[Prefix],
+    room: usize,
+    extra: usize,
+    rest: usize,
+    names: &Names,
+) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut used = 0;
     for (i, p) in prefixes.iter().enumerate() {
-        let len = extra + names.wire_len(*p);
+        let len = extra + names.wire_len(*p, rest);
         if used + len > room && i > start {
             out.push(start..i);
             start = i;

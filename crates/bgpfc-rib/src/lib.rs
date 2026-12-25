@@ -74,6 +74,7 @@ pub mod export;
 mod flows;
 pub mod limits;
 pub mod local;
+mod members;
 pub mod monitor;
 pub mod multipath;
 mod names;
@@ -128,6 +129,7 @@ pub use names::Names;
 pub use orf::{Cleared, Filtered};
 pub use peer::{
     Ases, EnhancedRefresh, LocalAs, LongLived, PathLimit, PeerInfo, RouteServer, SessionOptions,
+    SrDomain,
 };
 pub use reflection::{Reflection, Reflector};
 pub use refresh::{RefreshIgnored, RefreshReport};
@@ -454,6 +456,17 @@ pub enum Output {
     /// The routes of a session reached one of its prefix limits, or the
     /// warning level of one, and the session goes on. The caller logs it.
     PrefixLimit(LimitReport),
+    /// Routes treated as withdrawn: their Tunnel Encapsulation attribute is
+    /// malformed (RFC 9012 §13), or they are SR Policies without what one needs
+    /// (RFC 9830 §4.2.1).
+    BadTunnels {
+        /// The peer that sent them.
+        peer: IpAddr,
+        /// Their family.
+        family: AddressFamily,
+        /// How many there are.
+        routes: usize,
+    },
     /// Routes ignored because their next hop is semantically incorrect
     /// (RFC 4271 §6.3): our own address on the session. The caller logs
     /// them; no NOTIFICATION is sent and the session stays up.
@@ -661,6 +674,8 @@ struct PeerState {
     walks: Vec<Walk>,
     /// What it wants of the families that it may send filters for.
     wanted: FamilyMap<orf::Wanted>,
+    /// Which VPNs it has, if it says so (RFC 4684).
+    members: Option<Box<members::Members>>,
     /// What its routes did, with route flap damping.
     damper: Option<Box<damping::Damper>>,
     /// What Phase 2 compares about the peer, for every route it sent.
@@ -1298,6 +1313,8 @@ impl Rib {
             Vec::new()
         };
         let damper = info.damping.map(|by| Box::new(damping::Damper::new(by)));
+        let members = (info.speaks(AddressFamily::ROUTE_TARGET))
+            .then(|| Box::new(members::Members::awaited()));
         let mut wanted = FamilyMap::default();
         for (family, most) in &info.filters {
             wanted.insert(*family, orf::Wanted::new(*most));
@@ -1318,6 +1335,7 @@ impl Rib {
             refreshing: Vec::new(),
             walks: Vec::new(),
             wanted,
+            members,
             damper,
             awaiting_end_of_rib,
             input: InputCounters::default(),
@@ -1511,6 +1529,7 @@ impl Rib {
         self.s.peer(id).info.speaks(family)
             && !self.s.deferred(family)
             && !self.s.awaits_filter(id, family)
+            && !self.s.awaits_members(id, family)
     }
 
     /// After a change of export policy from `old`: what differs for `id`
@@ -1792,6 +1811,9 @@ impl Rib {
             self.finish(&mut scratch, now, out);
             self.s.check_limits(id, &scratch.discarded, out);
             scratch.discarded.clear();
+            if concerns(update, AddressFamily::ROUTE_TARGET) {
+                self.follow_members(id, now, out);
+            }
         }
         scratch.flaps.clear();
         scratch.damps = false;
@@ -1912,13 +1934,13 @@ impl Rib {
         let info = &state.info;
         let unused = |family| state.ignores(family);
         let mut exceeded = None;
-        'parts: for (family, next_hop, prefixes, path_ids) in attrs::announced(update) {
+        'parts: for part in attrs::announced(update) {
+            let (family, prefixes, path_ids) = (part.family, part.prefixes, part.ids);
             if unused(family) {
                 continue;
             }
             let paths = (prefixes, path_ids);
-            let next_hop = on_link(next_hop, info.addr);
-            let attrs = match admit(cx, info, &update.message, (family, next_hop)) {
+            let attrs = match admit(cx, info, &update.message, part) {
                 Ok(attrs) => attrs,
                 // Not kept in the Adj-RIB-In, and what the peer sent before
                 // for the prefixes goes too: the new announcement replaced
@@ -2069,6 +2091,7 @@ impl Rib {
             }
         }
         self.s.emit(&mut scratch.batches, out);
+        let memberships = (scratch.dirty.iter()).any(|d| d.family == AddressFamily::ROUTE_TARGET);
         scratch.dirty.clear();
         for a in scratch.released.drain(..) {
             self.s.cx.interner.release(a);
@@ -2078,6 +2101,9 @@ impl Rib {
         self.send_held_back(now, out);
         self.aggregate(now, out);
         self.follow_unicast(now, out);
+        if memberships {
+            self.follow_all_members(now, out);
+        }
     }
 
     /// The Loc-RIB of `family`, best routes in prefix order.
@@ -2552,7 +2578,7 @@ impl Rib {
                 match (by.policies).export_validated(
                     to,
                     family,
-                    self.s.cx.flows.subject(prefix),
+                    self.s.cx.names.subject(prefix),
                     attrs,
                     &egress,
                 ) {
@@ -2676,6 +2702,14 @@ impl Sessions {
     fn up_id(&self, addr: IpAddr) -> Option<PeerId> {
         let id = self.id(addr)?;
         (!self.peer(id).leaving).then_some(id)
+    }
+
+    /// The peers that are up.
+    fn up_ids(&self) -> Vec<PeerId> {
+        let up = self.by_addr.values().copied();
+        let mut all: Vec<PeerId> = up.filter(|id| !self.peer(*id).leaving).collect();
+        all.sort_unstable();
+        all
     }
 
     fn peer(&self, id: PeerId) -> &PeerState {
@@ -3059,7 +3093,8 @@ impl Sessions {
             // A peer is never sent its own routes (export::eligible): from
             // it before and after, there is nothing to do. With one peer
             // up, that is every route.
-            if old.is_none_or(|r| r.peer == id) && new.is_none_or(|r| r.peer == id) {
+            let theirs = old.is_none_or(|r| r.peer == id) && new.is_none_or(|r| r.peer == id);
+            if theirs && !members::echoes(family, &self.peer(id).info) {
                 continue;
             }
             let before = Exporting {
@@ -3117,6 +3152,7 @@ impl Sessions {
             validation: &*self.cx.validation,
             summaries: &self.summaries,
             filter: None,
+            members: None,
         }
     }
 
@@ -3135,7 +3171,10 @@ impl Sessions {
         to: PeerId,
     ) -> Option<Exported> {
         let best = best?;
-        if !self.reached(to, family, prefix) || !self.wants(by, to, family, prefix) {
+        if !self.reached(to, family, prefix)
+            || !self.wants(by, to, family, prefix)
+            || !self.has_member(by, to, family, &best.attrs)
+        {
             return None;
         }
         let source = Source::of(&self.peer(best.peer).info);
@@ -3167,7 +3206,7 @@ impl Sessions {
         match (by.policies).export_validated(
             to,
             family,
-            self.cx.flows.subject(prefix),
+            self.cx.names.subject(prefix),
             &best.attrs,
             &egress,
         ) {
@@ -3591,6 +3630,8 @@ struct Exporting<'a> {
     summaries: &'a Summaries,
     /// Its peer's filter, where that is not the one in use.
     filter: Option<&'a orf::Filter>,
+    /// What the peer said of its VPNs, likewise.
+    members: Option<&'a members::Members>,
 }
 
 /// What Phase 2 needs of the RIB: the peers the routes name, and the
@@ -3800,7 +3841,7 @@ fn receive(
         cx.acting,
         (&mut cx.interner, &mut *nexthops),
         info,
-        (family, cx.flows.subject(prefix)),
+        (family, cx.names.subject(prefix)),
         part.attrs,
         (rov, part.aspa, unused),
     );
@@ -3835,6 +3876,9 @@ fn receive(
 enum Refused {
     /// RFC 4271 §6.3 a): their next hop is our own address.
     OwnNextHop(NextHop),
+    /// What they say of tunnels is malformed, or an SR Policy lacks what it
+    /// needs (RFC 9012 §13, RFC 9830 §5): treated as withdrawn.
+    Tunnels,
     /// RFC 9234 §5: they are route leaks, with this AS in the Only to
     /// Customer attribute.
     Leak(Asn),
@@ -3879,6 +3923,11 @@ impl Refused {
                 routes: prefixes.len(),
                 first,
             }),
+            (Refused::Tunnels, _) => scratch.ignored.push(Output::BadTunnels {
+                peer: from.addr,
+                family,
+                routes: prefixes.len(),
+            }),
             (Refused::Leak(_), None) => {}
             (Refused::Looped(attrs, by), _) => {
                 scratch.released.push(attrs);
@@ -3901,8 +3950,10 @@ fn admit(
     cx: &mut Context,
     info: &PeerInfo,
     message: &UpdateMessage,
-    (family, next_hop): (AddressFamily, NextHop),
+    part: attrs::Announced<'_>,
 ) -> Result<Arc<AttrSet>, Refused> {
+    let family = part.family;
+    let next_hop = on_link(part.next_hop, info.addr);
     // RFC 4271 §6.3 a): a next hop that is the receiving speaker's own
     // address is semantically incorrect, and RFC 4760 §3 holds
     // MP_REACH_NLRI next hops to the same rule. "The error SHOULD be
@@ -3919,6 +3970,8 @@ fn admit(
         otc::receive(info, &mut built).map_err(Refused::Leak)?;
     } else {
         built.marks.forward = Forward::Nowhere;
+        built.nlri_rest = part.rest.into();
+        built.marks.preferred = members::echoes(family, info);
     }
     reflection::receive(info, &mut built);
     // RFC 7311 §3.3: on a session for which it is disabled, "quietly
@@ -3927,6 +3980,12 @@ fn admit(
         built.aigp = None;
     }
     built.drop_foreign_characteristics(Some((info.router_id, info.remote_as)));
+    if info.options.sr_domain == SrDomain::Outside {
+        built.leave_sr_domain();
+    }
+    if !built.check_tunnels(family) {
+        return Err(Refused::Tunnels);
+    }
     let attrs = cx.interner.intern(built);
     // RFC 4271 §9.1.2: a route whose AS_PATH contains our AS is an AS loop
     // and is excluded from Phase 2. RFC 4271 §6.3 and RFC 7606 §7.2: on an
@@ -4412,6 +4471,13 @@ fn unused(
         return Some(Held::Flow);
     }
     damped.then_some(Held::Damped)
+}
+
+/// Whether `update` announces or withdraws routes of `family`.
+fn concerns(update: &DecodedUpdate, family: AddressFamily) -> bool {
+    let m = &update.message;
+    m.mp_reach.as_ref().is_some_and(|r| r.family == family)
+        || m.mp_unreach.as_ref().is_some_and(|u| u.family == family)
 }
 
 /// The next hop of a route from `peer`: on a session between link-local

@@ -43,6 +43,7 @@ use bgpfc_wire::types::{AddressFamily, Asn};
 use crate::attr_set::AttrSet;
 use crate::export::Batch;
 use crate::flows::Flows;
+use crate::names::Names;
 use crate::nexthop::{NextHops, Shift};
 use crate::store::{Destination, Hint, PeerId, Route, Table, Verdicts};
 use crate::{
@@ -605,6 +606,7 @@ impl Rib {
                 rejudge,
                 interner: &mut cx.interner,
                 flows: &cx.flows,
+                names: &cx.names,
                 nexthops: &mut self.s.nexthops,
                 tally: &mut tally,
                 scratch: &mut *scratch,
@@ -686,6 +688,7 @@ impl Rib {
                 rejudge: Rejudge::NextHop(shifts),
                 interner: &mut cx.interner,
                 flows: &cx.flows,
+                names: &cx.names,
                 nexthops: &mut self.s.nexthops,
                 tally: &mut tally,
                 scratch: &mut *scratch,
@@ -770,6 +773,7 @@ struct Pass<'a> {
     interner: &'a mut Interner,
     /// The flow specifications, for whether they are to be used.
     flows: &'a Flows,
+    names: &'a Names,
     /// The next-hop index, kept up to date as routes change next hop.
     nexthops: &'a mut NextHops,
     tally: &'a mut Tally,
@@ -1058,7 +1062,7 @@ impl Pass<'_> {
             self.acting,
             (&mut *self.interner, &mut *self.nexthops),
             &peer.info,
-            (self.family, self.flows.subject(prefix)),
+            (self.family, self.names.subject(prefix)),
             &received,
             (rov, aspa, unused),
         );

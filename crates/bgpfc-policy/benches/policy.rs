@@ -29,6 +29,7 @@ policy IN {
 
 fn attrs() -> PathAttrs {
     PathAttrs {
+        nlri_rest: Box::default(),
         aigp: None,
         marks: bgpfc_rib::Marks::default(),
         origin: Origin::Igp,

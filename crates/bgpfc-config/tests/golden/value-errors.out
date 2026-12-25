@@ -142,7 +142,7 @@ value-errors.conf:37:5: maximum-prefix must be at least 1; a policy rejects rout
 value-errors.conf:38:5: `maximum-prefix` takes a family and a number of prefixes
       maximum-prefix ipv4-unicast;
       ^
-value-errors.conf:39:20: `ipv4` is not one of `ipv4-unicast`, `ipv6-unicast`, `link-state`, `ipv4-flowspec`, `ipv6-flowspec`
+value-errors.conf:39:20: `ipv4` is not one of `ipv4-unicast`, `ipv6-unicast`, `link-state`, `ipv4-flowspec`, `ipv6-flowspec`, `ipv4-labeled`, `ipv6-labeled`, `ipv4-vpn`, `ipv6-vpn`, `route-target`, `evpn`, `ipv4-sr-policy`, `ipv6-sr-policy`
       maximum-prefix ipv4 10;
                      ^
 value-errors.conf:41:5: `maximum-prefix` is given more than once for ipv6-unicast

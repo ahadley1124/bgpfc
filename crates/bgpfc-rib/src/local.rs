@@ -163,6 +163,7 @@ fn global(prefix: Prefix) -> bool {
 pub(crate) fn attributes(prefix: Prefix, origin: Origin, forward: Forward) -> PathAttrs {
     PathAttrs {
         aigp: None,
+        nlri_rest: Box::default(),
         origin,
         as_path: AsPath::empty(),
         // None, as others write it: FRR and BIRD in what they dump and send

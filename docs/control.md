@@ -145,11 +145,11 @@ Example objects:
 
 [{"prefix":"192.0.2.0/24","next_hop":"198.51.100.1","origin":"igp","local_pref":100,"med":null,
   "otc":64511,"aigp":null,"peer":"198.51.100.1","path_id":7,"best":true,"multipath":false,"rov":"valid","rov_set":null,"aspa":"unknown","held":null,
-  "stale":false,"as_path":[64511],"communities":[],"large_communities":[],
+  "stale":false,"as_path":[64511],"communities":[],"ext_communities":[],"large_communities":[],
   "originator_id":null,"cluster_list":[]},
  {"prefix":"192.0.2.0/24","next_hop":"198.51.100.2","origin":"igp","local_pref":null,"med":null,
   "otc":null,"aigp":null,"peer":"198.51.100.2","best":false,"multipath":false,"rov":"invalid","rov_set":null,"aspa":"disabled","held":"enforcement",
-  "stale":false,"as_path":[64497],"communities":[],"large_communities":[],
+  "stale":false,"as_path":[64497],"communities":[],"ext_communities":[],"large_communities":[],
   "originator_id":"198.51.100.9","cluster_list":["198.51.100.2"]}]
 
 {"mode":"install","routes":[{"prefix":"192.0.2.0/24","gateway":"198.51.100.1","oif":3,"installed":true},
@@ -844,6 +844,27 @@ mode install
 dst 192.0.2.0/24 proto 17 dport 53 discard; 8120 packets, 9744000 octets
 dst 192.0.2.7/32 redirect 198.51.100.1; not enforced: no way to redirect 198.51.100.1
 ```
+
+## Labels, VPNs and EVPN
+
+A route of these families is shown by what makes it one destination: a prefix
+(`198.51.100.0/24`), one of a VPN after its Route Distinguisher
+(`65000:1:198.51.100.0/24`), a route target membership (`origin-as 65000 target
+65000:100`), an SR Policy (`color 100 endpoint 192.0.2.9 distinguisher 1`), or
+for EVPN the Route Distinguisher, the kind and what it is about:
+
+```
+*65000:1 ad esi 00:01:02:03:04:05:06:07:08:09 tag 0
+*65000:1 mac 02:00:00:00:00:0a ip 192.0.2.7 192.0.2.9 IGP - - disabled - via 192.0.2.1 label 6 vni 100 target 65000:100
+*65000:1 multicast 192.0.2.9
+*65000:1 segment 00:01:02:03:04:05:06:07:08:09 192.0.2.9
+*65000:1 prefix 198.51.100.0/24
+```
+
+What else a route says ends its line: `label N`, for EVPN with the same 24 bits
+as a VNI, `esi`, `gateway`, and the route targets as `target T`. JSON has the
+first of these in `label`, and every extended community of a route, of any
+family, in `ext_communities`.
 
 ## Link-state
 

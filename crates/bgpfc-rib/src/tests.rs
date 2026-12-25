@@ -39,6 +39,7 @@ mod limits;
 mod local;
 mod local_as;
 mod long_lived;
+mod members;
 mod monitor;
 mod multipath;
 mod names;
@@ -108,6 +109,7 @@ pub(crate) fn attrs(path: &[u32], next_hop: &str) -> PathAttrs {
         },
     };
     PathAttrs {
+        nlri_rest: Box::default(),
         aigp: None,
         marks: crate::Marks::default(),
         origin: Origin::Igp,
@@ -1759,7 +1761,7 @@ fn attributes_round_trip_through_an_update() {
     let d = announce(&["192.0.2.0/24"], &a);
     let parts: Vec<_> = announced(&d).collect();
     assert_eq!(parts.len(), 1);
-    let (family, next_hop, prefixes, _) = parts[0];
+    let (family, next_hop, prefixes) = (parts[0].family, parts[0].next_hop, parts[0].prefixes);
     assert_eq!((family, prefixes), (V4, &[p("192.0.2.0/24")][..]));
     let back = PathAttrs::from_update(&d.message, next_hop);
     assert_eq!(
@@ -1832,7 +1834,7 @@ fn only_to_customer_is_part_of_the_attribute_set() {
         d.message.attribute(35),
         Some(&PathAttribute::OnlyToCustomer(Asn(65_001)))
     );
-    let (_, next_hop, _, _) = announced(&d).next().unwrap();
+    let next_hop = announced(&d).next().unwrap().next_hop;
     assert_eq!(PathAttrs::from_update(&d.message, next_hop), a);
     // A route without it, or with another value, is another set.
     let mut i = crate::attrs::Interner::default();

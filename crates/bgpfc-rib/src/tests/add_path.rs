@@ -695,7 +695,8 @@ pub(super) fn wire(out: &[Output], to: &PeerInfo) -> Vec<Wire> {
             for (_, prefix, id) in d.withdrawn_paths() {
                 v.push(Wire::Withdraw(prefix, id.0));
             }
-            for (_, next_hop, prefixes, ids) in announced(&d) {
+            for part in announced(&d) {
+                let (next_hop, prefixes, ids) = (part.next_hop, part.prefixes, part.ids);
                 let a = PathAttrs::from_update(&d.message, next_hop);
                 for (k, &prefix) in prefixes.iter().enumerate() {
                     let numbers = as_numbers(&a.pack())[1..].to_vec();

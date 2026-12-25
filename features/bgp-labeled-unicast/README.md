@@ -22,7 +22,7 @@ rewrites the next hop allocates its own label and installs a label swap.
 | BIRD 3.4 | yes | `ipv4 mpls` / `ipv6 mpls` channels plus an `mpls` channel for local labels; MPLS subsystem marked experimental |
 | FRR 10.9-dev | yes | `bgpd` `address-family ipv4 labeled-unicast` (and `ipv6`); labels from zebra's label manager |
 | GoBGP 4.11 | partial | `ipv4-labelled-unicast` negotiated and carried; labels set by the operator; no forwarding entries |
-| bgpfc | not planned | not in AGENTS.md; `docs/bgp-rfcs.md` marks RFC 8277 `no` (MPLS) |
+| bgpfc | partial | IPv4 and IPv6, 6PE; passed on with next hop and label unchanged; no labels of its own |
 
 ## BIRD
 
@@ -111,13 +111,9 @@ gobgp global rib -a ipv4-mpls add 10.255.0.1/32 100 nexthop 10.0.0.1
 
 ## bgpfc
 
-`not planned`. AGENTS.md §4 limits v1 to IPv4 and IPv6 unicast, and
-`docs/bgp-rfcs.md` marks RFC 8277 `no` ("MPLS"). bgpfc has no MPLS data
-plane, and it never advertises SAFI 4. An `MP_REACH_NLRI` for SAFI 4 is a
-family bgpfc cannot parse: it is treated as an incorrect MP attribute, which
-disables that family for the session and keeps the session up (RFC 4760 §7;
-COMPLIANCE.md "RFC 4760" and row "8950 §3" for the VPN case;
-`crates/bgpfc-wire/src/mp.rs`, `supported`).
+Partial. `families ipv4-labeled ipv6-labeled` takes and hands on routes with one label
+(`crates/bgpfc-wire/src/vpn.rs`), next hop and label as they came (RFC 8277
+§3.2.1). bgpfc gives no labels of its own and installs none of these routes.
 
 ## Differences that matter
 

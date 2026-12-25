@@ -436,7 +436,8 @@ fn a_batch_is_described_as_it_is() {
         .iter()
         .zip([(&native, nth(2)), (&over_v6, nth(3))])
     {
-        let (_, next_hop, prefixes, ids) = crate::attrs::announced(update).next().unwrap();
+        let part = crate::attrs::announced(update).next().unwrap();
+        let (next_hop, prefixes, ids) = (part.next_hop, part.prefixes, part.ids);
         assert_eq!(
             (next_hop, prefixes, ids.len()),
             (set.next_hop(), &[prefix][..], 0)

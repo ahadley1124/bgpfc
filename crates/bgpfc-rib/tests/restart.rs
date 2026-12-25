@@ -98,6 +98,7 @@ fn announce(last: u8, prefixes: &BTreeMap<u8, u8>) -> Vec<DecodedUpdate> {
             let mut path = vec![Asn(65_000 + u32::from(last))];
             path.extend((0..extra).map(|i| Asn(64_000 + u32::from(i))));
             let attrs = PathAttrs {
+                nlri_rest: Box::default(),
                 aigp: None,
                 marks: bgpfc_rib::Marks::default(),
                 origin: Origin::Igp,

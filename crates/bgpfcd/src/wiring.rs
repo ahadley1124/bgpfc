@@ -168,6 +168,7 @@ pub(crate) fn peer_config(
             }),
             refresh_stale_time: n.enhanced_refresh.map(|e| e.stale_time),
             reflector: config.reflector(n).map(|r| Reflector {
+                router_id: config.router_id,
                 cluster_id: r.cluster_id,
                 client: r.client,
                 client_to_client: r.client_to_client,
@@ -187,6 +188,11 @@ pub(crate) fn peer_config(
                 },
                 route_server: route_server(n),
                 aigp: n.aigp.unwrap_or(!external),
+                sr_domain: if n.segment_routing.unwrap_or(!external) {
+                    bgpfc_rib::SrDomain::Inside
+                } else {
+                    bgpfc_rib::SrDomain::Outside
+                },
                 long_lived: LongLived {
                     ours: !n.long_lived.is_empty(),
                     // The session tells.
@@ -507,6 +513,7 @@ mod tests {
         };
         let us = |cluster_id: u32, client: bool, client_to_client: bool| {
             Some(Reflector {
+                router_id: bgpfc_wire::types::RouterId::new(0xc000_0201).unwrap(),
                 cluster_id: bgpfc_wire::types::ClusterId(cluster_id),
                 client,
                 client_to_client,
@@ -1059,7 +1066,14 @@ mod tests {
             assert_eq!(p.ttl, ttl);
             assert_eq!(p.settings.options.aigp, aigp);
             assert_eq!(p.settings.options.on_link_next_hops, i == 2);
+            // RFC 9012 §11: the administrative domain, where nothing else says so.
+            let inside = p.settings.options.sr_domain == bgpfc_rib::SrDomain::Inside;
+            assert_eq!(inside, i != 2);
         }
+        let mut neighbor = cfg.neighbors[2].clone();
+        neighbor.segment_routing = Some(true);
+        let options = peer_config(&cfg, &neighbor, None).settings.options;
+        assert_eq!(options.sr_domain, bgpfc_rib::SrDomain::Inside);
     }
 
     #[test]

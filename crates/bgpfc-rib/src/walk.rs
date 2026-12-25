@@ -170,7 +170,9 @@ impl Rib {
                 refresh::mark(info.addr, RouteRefreshMessage::end(walk.family), out);
             }
             // RFC 4724 §4: "once it completes the initial routing update".
-            Why::First if info.restart.is_some() => {
+            // RFC 4684 §6: for Route Target membership "regardless of whether
+            // graceful-restart is enabled".
+            Why::First if info.restart.is_some() || walk.family == AddressFamily::ROUTE_TARGET => {
                 out.put(match crate::export::end_of_rib(walk.family, info) {
                     Ok(message) => Output::Send {
                         peer: info.addr,

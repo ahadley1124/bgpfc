@@ -40,6 +40,8 @@ pub struct Reflection {
 pub struct Reflector {
     /// Our `CLUSTER_ID` (RFC 4456 §7).
     pub cluster_id: ClusterId,
+    /// Our BGP Identifier.
+    pub router_id: RouterId,
     /// The peer is a client of ours; a non-client otherwise.
     pub client: bool,
     /// Routes of one client go to the others (RFC 4456 §6). Off where the

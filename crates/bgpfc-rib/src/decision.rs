@@ -256,6 +256,9 @@ pub enum Step {
     /// NOTE(interop): the highest there is, before every other step, as
     /// FRR's weight and BIRD's preference of static routes have it, so that
     /// nobody else's announcement takes the traffic to a network of ours.
+    ///
+    /// And the Route Target memberships of our clients over those of others
+    /// (RFC 4684 §3.2, [`Marks::preferred`](crate::Marks::preferred)).
     Originated,
     /// With `enforcement prefer-valid` only ([`Step::applies`]): the
     /// highest [`Enforcement::rank`] of the state the route is used with,
@@ -393,7 +396,12 @@ impl Step {
     fn by_key<'a, W: WithKey<'a>>(self, with: W) -> Option<W::Out> {
         Some(match self {
             Step::LongLivedStale => with.key(|c| !c.from.long_lived.stale(c.attrs)),
-            Step::Originated => with.key(|c| LocalSource::of(c.from.addr).is_some()),
+            Step::Originated => with.key(|c| {
+                (
+                    LocalSource::of(c.from.addr).is_some(),
+                    c.attrs.is_preferred(),
+                )
+            }),
             Step::Validation => with.key(|c| Enforcement::rank(c.rov)),
             Step::PathVerification => with.key(|c| c.aspa != AspaState::Invalid),
             Step::DegreeOfPreference => with.key(Candidate::degree_of_preference),

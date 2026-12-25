@@ -749,6 +749,7 @@ mod tests {
 
     fn route(asn: u32) -> Arc<AttrSet> {
         Arc::new(AttrSet::from(PathAttrs {
+            nlri_rest: Box::default(),
             aigp: None,
             marks: crate::Marks::default(),
             origin: Origin::Igp,

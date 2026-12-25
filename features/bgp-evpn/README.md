@@ -26,7 +26,7 @@ each route.
 | BIRD 3.4 | partial | `evpn` BGP channel; `protocol evpn` + `protocol bridge` for VXLAN; types 2 and 3 used, 1 and 4 decoded only; "preliminary release" |
 | FRR 10.9-dev | yes | `bgpd` + `zebra`, `address-family l2vpn evpn`; types 1-5, IRB, multihoming, VXLAN data plane |
 | GoBGP 4.11 | partial | `l2vpn-evpn` carried; types 1-5 originated from CLI/gRPC; no data plane; docs call it "very experimental" |
-| bgpfc | out of scope | AGENTS.md §9 ("VPN families"); `docs/bgp-rfcs.md` marks RFC 7432 `later` |
+| bgpfc | partial | route reflector for types 1 to 5, with route target constraints; no VXLAN or bridging |
 
 ## BIRD
 
@@ -137,10 +137,10 @@ gobgp global rib -a evpn add prefix 10.1.0.0/24 etag 0 label 5000 rd 10.0.0.1:20
 
 ## bgpfc
 
-`out of scope`. AGENTS.md §9 lists "VPN families"; `docs/bgp-rfcs.md` marks
-RFC 7432 `later`. bgpfc negotiates no L2VPN family, and an EVPN
-`MP_REACH_NLRI` would be an unparsable family, disabled for the session
-(RFC 4760 §7, `crates/bgpfc-wire/src/mp.rs`).
+Partial. `families evpn` makes bgpfc a route reflector for EVPN types 1 to 5
+(`crates/bgpfc-wire/src/evpn.rs`), with RFC 4684 route target constraints. Other
+types are passed over. It is no VTEP: nothing goes to the bridge or a VXLAN
+device.
 
 ## Differences that matter
 

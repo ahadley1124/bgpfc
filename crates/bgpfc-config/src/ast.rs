@@ -1672,6 +1672,9 @@ pub struct Neighbor {
     /// `flowspec-validation yes`, the default: the neighbor's flow
     /// specifications are for traffic it would get (RFC 8955 §6).
     pub flow_validation: FlowValidation,
+    /// `segment-routing yes-no`: the neighbor is in our segment routing domain.
+    /// `None` by default: an internal one is, and one of our confederation.
+    pub segment_routing: Option<bool>,
     /// `route-server-client yes-no`: we are a route server and the external
     /// neighbor a client of it (RFC 7947). `No` by default.
     pub route_server_client: RouteServerClient,

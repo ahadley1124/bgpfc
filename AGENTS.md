@@ -273,6 +273,11 @@ IP prefixes and for the destinations of other families alike:
 - The RIB numbers those destinations (`bgpfc-rib`, `names.rs`), and keeps
   routes to them by that number, `Prefix::Object`. Numbers are the RIB's own:
   no message or listing has one.
+- What an NLRI says besides the destination, a label or an EVPN gateway, belongs
+  to the route: `PathAttrs::nlri_rest`, handed on as it came with the next hop
+  it came with.
+- Routes of VPNs go only to the peers that asked for one of their route targets
+  (RFC 4684, `bgpfc-rib`, `members.rs`).
 - A route that is not to forward packets by is `Forward::Nowhere`: its next hop
   need not resolve, and what is about IP prefixes alone (origin validation,
   ASPA, the Only to Customer attribute) passes it by.

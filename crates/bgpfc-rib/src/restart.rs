@@ -572,6 +572,9 @@ impl Rib {
         let Some(id) = self.s.up_id(addr) else {
             return;
         };
+        if family == AddressFamily::ROUTE_TARGET {
+            self.members_heard(id, now, out);
+        }
         // RFC 7313 §4: from now on a BoRR for the family is taken.
         self.s
             .peer_mut(id)

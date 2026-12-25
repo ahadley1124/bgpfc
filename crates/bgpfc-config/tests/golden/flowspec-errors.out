@@ -10,6 +10,6 @@ flowspec-errors.conf:2:44: unknown statement `rules` in `flowspec`
 flowspec-errors.conf:3:1: `flowspec` is given more than once
   flowspec { }
   ^
-flowspec-errors.conf:4:34: `ipv4-flow` is not one of `ipv4-unicast`, `ipv6-unicast`, `link-state`, `ipv4-flowspec`, `ipv6-flowspec`
+flowspec-errors.conf:4:34: `ipv4-flow` is not one of `ipv4-unicast`, `ipv6-unicast`, `link-state`, `ipv4-flowspec`, `ipv6-flowspec`, `ipv4-labeled`, `ipv6-labeled`, `ipv4-vpn`, `ipv6-vpn`, `route-target`, `evpn`, `ipv4-sr-policy`, `ipv6-sr-policy`
   policy P { term t { match family ipv4-flow; action accept; } }
                                    ^
