@@ -1,0 +1,3 @@
+first-as-internal.conf:4:1: neighbor 192.0.2.2: `enforce-first-as` is for external sessions, but remote-as 65000 is our own AS
+  neighbor 192.0.2.2 { remote-as 65000; import A; export A; enforce-first-as no; }
+  ^

@@ -1096,9 +1096,17 @@ fn announce_withdraw_and_fib_changes() {
 /// clients take the path as it is, unless it is empty or has their own AS.
 #[test]
 fn a_route_server_may_leave_its_as_out() {
+    let mut by_role = peer("10.0.0.1", 65_001, 1);
+    by_role.role = Some(Role::RouteServerClient);
+    route_server_paths(&by_role);
+    // RFC 7947 §2.2.2.2: or because the check is off for it.
+    let mut by_option = peer("10.0.0.1", 65_001, 1);
+    by_option.options.any_first_as = true;
+    route_server_paths(&by_option);
+}
+
+fn route_server_paths(rs: &PeerInfo) {
     let mut rib = Rib::new(LOCAL_AS);
-    let mut rs = peer("10.0.0.1", 65_001, 1);
-    rs.role = Some(Role::RouteServerClient);
     outputs(|o| rib.peer_up(rs.clone(), now(), o));
     let mut send = |path: &[u32]| {
         let update = announce(&["192.0.2.0/24"], &attrs(path, "10.0.0.1"));

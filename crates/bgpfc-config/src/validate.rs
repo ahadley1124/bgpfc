@@ -193,6 +193,17 @@ fn external_only(n: &Neighbor, local_as: Asn, err: &mut impl FnMut(Pos, String))
             ),
         );
     }
+    // RFC 4271 §6.3 has the check for external peers alone.
+    if n.first_as == crate::ast::FirstAs::Any && n.remote_as == local_as {
+        err(
+            n.pos,
+            format!(
+                "{}: `enforce-first-as` is for external sessions, but remote-as {} is our own AS",
+                n.label(),
+                n.remote_as.0
+            ),
+        );
+    }
     // RFC 8326 §4 is a "Procedure for EBGP Graceful Shutdown".
     if n.graceful_shutdown == crate::ast::GracefulShutdown::On && n.remote_as == local_as {
         err(

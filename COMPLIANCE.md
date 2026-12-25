@@ -127,7 +127,7 @@ is `done`.
 | 6.3 | Semantically correct `NEXT_HOP`, b): on a one-hop EBGP session, the sender's address or one on a subnet shared with the receiver | MUST | done (one that resolves only through a gateway is held; any subnet of ours will do, as in the text and in BIRD (NOTE(interop)); `next-hop-check no` turns it off per neighbor) | rib/nexthop.rs `NextHops::holds`, bgpfcd/wiring.rs `peer_config` | rib tests `a_neighbor_a_hop_away_sends_no_next_hop_behind_a_router`, `the_index_is_exactly_the_routes_next_hops`; bgpfcd/wiring.rs `next_hops_are_checked_for_external_neighbors_a_hop_away`; interop/tests/multihop.rs `next_hops_a_hop_away` |
 | 6.3 | Invalid `NEXT_HOP`: semantic errors logged and route ignored, no NOTIFICATION | SHOULD | done (for what the a) row checks: the routes stay out of the Adj-RIB-In, so one the peer sent before for the prefix goes too; the RIB reports them and the daemon logs a warning naming the peer, family, next hop and prefixes; the session stays up) | rib/lib.rs `Rib::update`, `Output::InvalidNextHop`; bgpfcd/rib.rs `deliver` | rib tests `a_next_hop_that_is_our_own_address_is_ignored`, `own_address_next_hops_per_part_family_and_limit`, bgpfcd/rib.rs `routes_via_our_own_session_address_are_ignored_and_logged` |
 | 6.3 | Malformed `AS_PATH` | MUST | done (treat-as-withdraw per RFC 7606) | wire/update.rs `decode_as_path` | update.rs `as_path_rules` |
-| 6.3 | Leftmost AS equals the external peer's AS | MAY | done (treat-as-withdraw per RFC 7606 §7.2; not from a route server, `role rs-client`, which leaves its AS out, RFC 7947 §2.2.2.1) | rib/lib.rs `Rib::update` | rib tests `leftmost_as_must_be_the_external_peer`, `a_route_server_may_leave_its_as_out` |
+| 6.3 | Leftmost AS equals the external peer's AS | MAY | done (treat-as-withdraw per RFC 7606 §7.2; not from a route server, `role rs-client` or `enforce-first-as no`, which leaves its AS out, RFC 7947 §2.2.2.1) | rib/lib.rs `Rib::update` | rib tests `leftmost_as_must_be_the_external_peer`, `a_route_server_may_leave_its_as_out` |
 | 6.3 | Optional Attribute Error, Data = the attribute | MUST | done | wire/update.rs `discard_malformed`, `mp_failure` | update.rs `mp_attribute_errors_disable_the_family` |
 | 6.3 | Duplicate attribute → Malformed Attribute List | MUST | done (as revised by RFC 7606 §3 g) | wire/update.rs `decode_attributes` | update.rs `duplicates_discard_or_reset` |
 | 6.3 | Invalid Network Field for syntactically bad NLRI | MUST | done | wire/update.rs `decode` | update.rs `bad_nlri_syntax_resets_the_session` |
@@ -738,6 +738,13 @@ attribute with the routes it passes on.
 | 4.2 | Send an OPEN with either AS | MUST | done | fsm/machine.rs `Fsm::local_as` | the same; interop/tests/frr.rs `an_internal_session_with_frr_in_the_old_as` |
 | 4.2 | The global AS first, the other only after a Bad Peer AS | SHOULD | done (what the peer took last is tried first after that: NOTE(interop)) | fsm/machine.rs `refused` | the same |
 | 4.2 | UPDATEs are treated as on any internal session | MUST | done | fsm/lib.rs `Config::is_internal` | the same |
+
+## RFC 7947 — Internet exchange route server (as its client)
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 2.2.2.2 | The check of the leftmost AS can be disabled | MUST | done (`enforce-first-as no`, or `role rs-client`) | rib/lib.rs `admit` | rib tests `a_route_server_may_leave_its_as_out`; interop/tests/bird.rs `a_route_server_leaves_its_as_out` |
+| 2.2.2.2 | Per peer | SHOULD | done | bgpfcd/wiring.rs `peer_config` | config golden `first-as-internal.conf`; config/diff.rs `checks_of_the_routes_are_session_parameters` |
 
 ## RFC 7911 — Advertisement of Multiple Paths (ADD-PATH)
 

@@ -1402,6 +1402,10 @@ pub struct Neighbor {
     /// sends no next hop but itself and what is on a network of ours (RFC
     /// 4271 §6.3 b)).
     pub next_hop_check: NextHopCheck,
+    /// `enforce-first-as yes`, the default: the `AS_PATH` of an external
+    /// neighbor's routes starts with its AS (RFC 4271 §6.3), unless it is a
+    /// route server by its `role`.
+    pub first_as: FirstAs,
 }
 
 /// `local-as ASN [no-prepend] [replace-as]` of a neighbor (RFC 7705).
@@ -1434,6 +1438,22 @@ impl From<bool> for NextHopCheck {
         } else {
             NextHopCheck::Off
         }
+    }
+}
+
+/// `enforce-first-as yes-no` of a neighbor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FirstAs {
+    /// Any AS will do, as from a route server (RFC 7947 §2.2.2.2).
+    Any,
+    /// It is the neighbor's.
+    #[default]
+    Enforced,
+}
+
+impl From<bool> for FirstAs {
+    fn from(on: bool) -> FirstAs {
+        if on { FirstAs::Enforced } else { FirstAs::Any }
     }
 }
 
