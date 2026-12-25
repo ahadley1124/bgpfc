@@ -1,0 +1,3 @@
+route-server-validation.conf:4:1: neighbor 192.0.2.2: a `route-server-client` is an external neighbor, but remote-as 64500 is our own AS (RFC 7947 §1)
+  neighbor 192.0.2.2 { remote-as 64500; import P; export P; route-server-client yes; }
+  ^

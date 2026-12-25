@@ -46,6 +46,7 @@ mod reimport;
 mod restart;
 mod roles;
 mod roles_add_path;
+mod route_server;
 mod rov_restart;
 mod shutdown;
 mod validation;

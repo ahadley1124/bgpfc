@@ -23,8 +23,8 @@ use bgpfc_wire::scope;
 use bgpfc_wire::update::PeerKind;
 
 use crate::ast::{
-    Action, Authentication, Config, Match, MaximumPrefix, Neighbor, SendHoldTime, SetAction,
-    SetAigp,
+    Action, Authentication, Config, FibMode, Match, MaximumPrefix, Neighbor, SendHoldTime,
+    SetAction, SetAigp,
 };
 use crate::error::{ConfigError, Pos};
 
@@ -282,7 +282,19 @@ fn unfiltered(cfg: &Config, warnings: &mut Vec<ConfigError>) {
                 ),
             ));
         }
-        if open(&n.export) {
+        // Which is what a route server is for.
+        let client = n.route_server_client == crate::ast::RouteServerClient::Yes;
+        if client && cfg.fib.mode == FibMode::Install {
+            warnings.push(ConfigError::new(
+                n.pos,
+                format!(
+                    "{}: a route server forwards no traffic (RFC 7947 §2.2.1), but `fib` \
+                     has `mode install`",
+                    n.label()
+                ),
+            ));
+        }
+        if open(&n.export) && !client {
             warnings.push(ConfigError::new(
                 n.pos,
                 format!(
@@ -351,6 +363,17 @@ fn external_only(n: &Neighbor, kind: PeerKind, err: &mut impl FnMut(Pos, String)
             n.pos,
             format!(
                 "{}: `enforce-first-as` is for external sessions, but remote-as {} is {what}",
+                n.label(),
+                n.remote_as.0
+            ),
+        );
+    }
+    if n.route_server_client == crate::ast::RouteServerClient::Yes {
+        err(
+            n.pos,
+            format!(
+                "{}: a `route-server-client` is an external neighbor, but remote-as {} is {what} \
+                 (RFC 7947 §1)",
                 n.label(),
                 n.remote_as.0
             ),

@@ -449,7 +449,13 @@ impl Rib {
                     };
                     let before = self.s.exported(before, family, prefix, dest.best(), id);
                     let after = (self.s).exported(now, family, prefix, dest.best(), id);
-                    self.s.offer(id, family, prefix, before, after, &mut batch);
+                    (self.s).offer(
+                        id,
+                        (family, prefix),
+                        (before, after),
+                        Some(dest),
+                        &mut batch,
+                    );
                 };
                 match ranges {
                     None => table.iter().for_each(|(p, d)| again(p, d)),

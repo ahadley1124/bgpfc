@@ -25,6 +25,11 @@ fn example(kind: CommunityKind) -> &'static str {
     }
 }
 
+/// Ends a community to match whose last part is the AS of the neighbor that the
+/// route comes from or goes to: what the members of an exchange tell its route
+/// server with, one policy for all of them (RFC 7948 §4.6.1).
+const PEER_AS: &str = ":peer-as";
+
 impl Lowerer {
     /// `PREFIX [ge N] [le N]` from `args`.
     fn prefix_entry(&mut self, pos: Pos, args: &[Arg]) -> Option<PrefixEntry> {
@@ -202,6 +207,31 @@ impl Lowerer {
         })
     }
 
+    /// `match community C`, or `N:peer-as`.
+    fn match_community(&mut self, a: &Arg) -> Option<Match> {
+        let Some(first) = a.value.strip_suffix(PEER_AS) else {
+            return (self.parse(a, "a community (`asn:value`)")).map(Match::Community);
+        };
+        let first = first.parse().ok();
+        if first.is_none() {
+            self.err(a.pos, format!("`{}` is not `asn:peer-as`", a.value));
+        }
+        first.map(Match::PeerCommunity)
+    }
+
+    /// `match large-community C`, or `A:B:peer-as`.
+    fn match_large_community(&mut self, a: &Arg) -> Option<Match> {
+        let Some(rest) = a.value.strip_suffix(PEER_AS) else {
+            return (self.parse(a, "a large community (`a:b:c`)")).map(Match::LargeCommunity);
+        };
+        let parts =
+            (rest.split_once(':')).and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+        if parts.is_none() {
+            self.err(a.pos, format!("`{}` is not `a:b:peer-as`", a.value));
+        }
+        parts.map(|(a, b)| Match::PeerLargeCommunity(a, b))
+    }
+
     fn match_clause(&mut self, s: &Statement) -> Option<Match> {
         if s.block.is_some() {
             self.err(s.pos, "`match` does not take a block");
@@ -238,21 +268,13 @@ impl Lowerer {
                 }
                 Some(Match::AsPath(a.value.clone()))
             }
-            "community" => {
-                let a = one(self)?;
-                self.parse(a, "a community (`asn:value`)")
-                    .map(Match::Community)
-            }
+            "community" => one(self).and_then(|a| self.match_community(a)),
             "ext-community" => {
                 let a = one(self)?;
                 self.parse(a, "an extended community")
                     .map(Match::ExtCommunity)
             }
-            "large-community" => {
-                let a = one(self)?;
-                self.parse(a, "a large community (`a:b:c`)")
-                    .map(Match::LargeCommunity)
-            }
+            "large-community" => one(self).and_then(|a| self.match_large_community(a)),
             "community-set" | "ext-community-set" | "large-community-set" => {
                 let kind = CommunityKind::of(&kind.value)?;
                 one(self).map(|a| Match::CommunitySet(kind, a.value.clone()))

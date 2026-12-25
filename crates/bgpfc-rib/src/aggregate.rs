@@ -469,7 +469,7 @@ impl Rib {
             };
             let before = self.s.exported(before, family, p, dest.best(), id);
             let after = (self.s).exported(self.s.exporting(), family, p, dest.best(), id);
-            self.s.offer(id, family, p, before, after, &mut batch);
+            (self.s).offer(id, (family, p), (before, after), Some(dest), &mut batch);
         }
         self.s.send(id, family, batch, out);
     }

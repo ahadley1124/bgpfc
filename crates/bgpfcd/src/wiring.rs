@@ -7,7 +7,9 @@ use bgpfc_config::ast::{self, LimitAction, LimitOn, MaximumPrefix, Neighbor};
 use bgpfc_fsm::{Config, Damping, SendHoldTime};
 use bgpfc_rib::nexthop::IgpCost;
 use bgpfc_rib::{Aggregation, Ases, LocalAs, LongLived, Network, Origination, SessionOptions};
-use bgpfc_rib::{Counted, Output, Over, PathLimit, Policies, PrefixLimit, Reflector, Rib};
+use bgpfc_rib::{
+    Counted, Output, Over, PathLimit, Policies, PrefixLimit, Reflector, Rib, RouteServer,
+};
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, NextHopEncoding};
 use bgpfc_wire::types::Afi;
 use bgpfc_wire::update::{Confederation, PeerKind};
@@ -26,6 +28,14 @@ pub(crate) fn ases(config: &bgpfc_config::Config) -> Ases {
     Ases {
         member: config.local_as,
         outside: config.outside_as(),
+    }
+}
+
+/// Whether we are a route server for `n`.
+fn route_server(n: &Neighbor) -> RouteServer {
+    match n.route_server_client {
+        ast::RouteServerClient::Yes => RouteServer::ForClient,
+        ast::RouteServerClient::No => RouteServer::No,
     }
 }
 
@@ -139,6 +149,7 @@ pub(crate) fn peer_config(
                 // One IP hop away, whether TTL 1 or `ttl-security 1` holds it
                 // to that.
                 any_first_as: n.first_as == ast::FirstAs::Any,
+                route_server: route_server(n),
                 aigp: n.aigp.unwrap_or(!external),
                 long_lived: LongLived {
                     ours: !n.long_lived.is_empty(),

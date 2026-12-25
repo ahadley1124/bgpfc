@@ -1755,6 +1755,7 @@ struct NeighborBuilder {
     local_as: Once<LocalAs>,
     next_hop_check: Once<bool>,
     first_as: Once<bool>,
+    route_server_client: Once<bool>,
     aigp: Once<bool>,
     local_address: Once<IpAddr>,
     /// `add-path receive FAMILY yes|no`, each family once, whichever way.
@@ -1815,6 +1816,7 @@ impl NeighborBuilder {
             local_as: Once::new("local-as"),
             next_hop_check: Once::new("next-hop-check"),
             first_as: Once::new("enforce-first-as"),
+            route_server_client: Once::new("route-server-client"),
             aigp: Once::new("aigp"),
             local_address: Once::new("local-address"),
             add_path_receive: Vec::new(),
@@ -1900,6 +1902,7 @@ impl NeighborBuilder {
             "local-as" => self.local_as.read(l, t, Lowerer::local_as),
             "aigp" => self.aigp.read(l, t, Lowerer::yes_no),
             "enforce-first-as" => self.first_as.read(l, t, Lowerer::yes_no),
+            "route-server-client" => self.route_server_client.read(l, t, Lowerer::yes_no),
             "next-hop-check" => self.next_hop_check.read(l, t, Lowerer::yes_no),
             "ttl-security" => {
                 // RFC 5082 §3: directly connected unless said otherwise.
@@ -2298,6 +2301,7 @@ impl NeighborBuilder {
             local_as: self.local_as.value,
             next_hop_check: self.next_hop_check.value.unwrap_or(true).into(),
             first_as: self.first_as.value.unwrap_or(true).into(),
+            route_server_client: self.route_server_client.value.unwrap_or(false).into(),
             aigp: self.aigp.value,
         })
     }

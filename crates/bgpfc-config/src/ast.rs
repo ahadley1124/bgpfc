@@ -1165,6 +1165,12 @@ pub enum Match {
     ExtCommunity(ExtendedCommunity),
     /// `match large-community C`.
     LargeCommunity(LargeCommunity),
+    /// `match community N:peer-as`: the first half, with the neighbor's AS as
+    /// the other.
+    PeerCommunity(u16),
+    /// `match large-community A:B:peer-as`: the first two parts, with the
+    /// neighbor's AS as the third.
+    PeerLargeCommunity(u32, u32),
     /// `match community-set NAME`, or of another kind: any member of the set.
     CommunitySet(CommunityKind, String),
     /// `match origin igp|egp|incomplete`.
@@ -1583,6 +1589,9 @@ pub struct Neighbor {
     /// neighbor's routes starts with its AS (RFC 4271 §6.3), unless it is a
     /// route server by its `role`.
     pub first_as: FirstAs,
+    /// `route-server-client yes-no`: we are a route server and the external
+    /// neighbor a client of it (RFC 7947). `No` by default.
+    pub route_server_client: RouteServerClient,
     /// `aigp yes-no`: the accumulated IGP metric is exchanged with the
     /// neighbor (RFC 7311 §3.3). `None` takes the default: with an internal
     /// one it is, with an external one not.
@@ -1618,6 +1627,26 @@ impl From<bool> for NextHopCheck {
             NextHopCheck::On
         } else {
             NextHopCheck::Off
+        }
+    }
+}
+
+/// `route-server-client yes-no` of a neighbor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RouteServerClient {
+    /// It is not.
+    #[default]
+    No,
+    /// It is sent the routes of the others as they are.
+    Yes,
+}
+
+impl From<bool> for RouteServerClient {
+    fn from(yes: bool) -> RouteServerClient {
+        if yes {
+            RouteServerClient::Yes
+        } else {
+            RouteServerClient::No
         }
     }
 }

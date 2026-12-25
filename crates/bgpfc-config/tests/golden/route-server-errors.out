@@ -1,0 +1,15 @@
+route-server-errors.conf:4:28: `peer-as:0` is not a community (`asn:value`)
+    term a { match community peer-as:0; action reject; }
+                             ^
+route-server-errors.conf:5:28: `70000:peer-as` is not `asn:peer-as`
+    term b { match community 70000:peer-as; action reject; }
+                             ^
+route-server-errors.conf:6:34: `64500:peer-as` is not `a:b:peer-as`
+    term c { match large-community 64500:peer-as; action reject; }
+                                   ^
+route-server-errors.conf:7:32: `rt:peer-as` is not an extended community
+    term d { match ext-community rt:peer-as; action reject; }
+                                 ^
+route-server-errors.conf:9:79: `maybe` is not `yes` or `no`
+  neighbor 192.0.2.2 { remote-as 64511; import P; export P; route-server-client maybe; }
+                                                                                ^

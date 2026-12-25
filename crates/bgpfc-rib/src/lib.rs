@@ -84,6 +84,7 @@ pub mod reflection;
 mod refresh;
 mod reimport;
 mod restart;
+mod route_server;
 mod shutdown;
 mod store;
 #[cfg(test)]
@@ -116,7 +117,9 @@ pub use export::{Batch, Source};
 pub use limits::{Counted, LimitReport, Over, PrefixLimit};
 pub use monitor::{Change, Watch};
 pub use multipath::{Hops, Multipath};
-pub use peer::{Ases, EnhancedRefresh, LocalAs, LongLived, PathLimit, PeerInfo, SessionOptions};
+pub use peer::{
+    Ases, EnhancedRefresh, LocalAs, LongLived, PathLimit, PeerInfo, RouteServer, SessionOptions,
+};
 pub use reflection::{Reflection, Reflector};
 pub use refresh::{RefreshIgnored, RefreshReport};
 pub use reimport::Reimport;
@@ -663,6 +666,9 @@ struct PeerState {
     /// What the peer has been sent of each prefix, for the families it is
     /// sent several paths of (RFC 7911 §5); empty for any other.
     sent: FamilyMap<Sent>,
+    /// For a client of a route server, what it has where that is not the best
+    /// route.
+    instead: FamilyMap<route_server::Instead>,
     /// The session is going down: its routes are being removed, and it is
     /// sent nothing more. Stays set for a session that is down while its
     /// routes are kept as stale (RFC 4724 §4.2).
@@ -1238,6 +1244,7 @@ impl Rib {
             pacing: FamilyMap::default(),
             filtered: Vec::new(),
             sent: FamilyMap::default(),
+            instead: FamilyMap::default(),
             leaving: false,
             stale: None,
             refreshing: Vec::new(),
@@ -1461,7 +1468,13 @@ impl Rib {
                 let after = self
                     .s
                     .exported(self.s.exporting(), family, prefix, dest.best(), id);
-                self.s.offer(id, family, prefix, before, after, &mut batch);
+                self.s.offer(
+                    id,
+                    (family, prefix),
+                    (before, after),
+                    Some(dest),
+                    &mut batch,
+                );
             }
         }
         self.s.send(id, family, batch, out);
@@ -1630,14 +1643,8 @@ impl Rib {
                         .sync_paths(id, family, d.prefix, dest, Sync::Release, &mut batch);
                     continue;
                 }
-                let best = self
-                    .tables
-                    .get(family)
-                    .and_then(|t| t.get(d.prefix))
-                    .and_then(Destination::best);
-                let after = self
-                    .s
-                    .exported(self.s.exporting(), family, d.prefix, best, id);
+                let dest = self.tables.get(family).and_then(|t| t.get(d.prefix));
+                let after = self.s.choose(id, family, d.prefix, dest);
                 self.s
                     .release(id, family, d.prefix, held, after, &mut batch);
             }
@@ -2368,10 +2375,7 @@ impl Rib {
                 if pacing.and_then(|p| p.held(prefix)).is_some() {
                     continue;
                 }
-                match self
-                    .s
-                    .exported(self.s.exporting(), family, prefix, dest.best(), id)
-                {
+                match self.s.told(id, family, prefix, dest.best()) {
                     Some(Exported::Own(a)) => out.push((prefix, a)),
                     Some(Exported::Changed(a)) => out.push((prefix, Arc::new(a))),
                     None => {}
@@ -2594,7 +2598,7 @@ impl Sessions {
             self.by_addr.insert(state.info.addr, id);
             id
         };
-        self.path_senders += usize::from(!state.info.add_path_send.is_empty());
+        self.path_senders += usize::from(state.info.by_destination());
         self.peers[id.index()] = Some(state);
     }
 
@@ -2616,8 +2620,14 @@ impl Sessions {
     fn release_session(&mut self, state: &mut PeerState, id: PeerId) {
         // Taken, like the rest: a peer whose routes were kept as stale comes
         // here once more when those go (RFC 4724 §4.2).
-        let paths = std::mem::take(&mut state.info.add_path_send);
-        self.path_senders -= usize::from(!paths.is_empty());
+        self.path_senders -= usize::from(state.info.by_destination());
+        state.info.add_path_send = Vec::new();
+        state.info.options.route_server = RouteServer::No;
+        for instead in std::mem::take(&mut state.instead).into_values() {
+            for (_, a) in instead.into_entries() {
+                self.cx.interner.release(a);
+            }
+        }
         // The attribute sets of the paths it was sent.
         for sent in std::mem::take(&mut state.sent).into_values() {
             for (_, paths) in sent.into_entries() {
@@ -2894,6 +2904,7 @@ impl Sessions {
         // of them, not only to the best.
         if self.path_senders > 0 {
             self.sync_senders(family, prefix, dest, batches);
+            self.serve_clients(family, prefix, (old, new), dest, batches);
         }
     }
 
@@ -2915,7 +2926,13 @@ impl Sessions {
             };
             // A peer sent several paths is brought up to date with the
             // destination as a whole (`sync_senders`).
-            if to.leaving || !to.info.speaks(family) || to.info.path_limit(family).is_some() {
+            // Nor is a client of a route server told of the best alone
+            // (`serve_clients`).
+            if to.leaving
+                || !to.info.speaks(family)
+                || to.info.path_limit(family).is_some()
+                || to.info.options.is_client()
+            {
                 continue;
             }
             // invariant: fewer than 2^32 peers.
@@ -2934,7 +2951,7 @@ impl Sessions {
             let before = self.exported(before, family, prefix, old, id);
             let after = self.exported(self.exporting(), family, prefix, new, id);
             let batch = batches.get(id, family);
-            self.offer(id, family, prefix, before, after, batch);
+            self.offer(id, (family, prefix), (before, after), None, batch);
         }
     }
 
@@ -3102,13 +3119,36 @@ impl Sessions {
     /// What export makes of `prefix`'s best route for peer `id` going
     /// from `before` to `after`: tell the peer, at once or when its
     /// interval ends (RFC 4271 §9.2.1.1), and count what it has.
+    ///
+    /// A client of a route server that is kept from the best route is offered
+    /// another of `dest` instead.
     fn offer(
+        &mut self,
+        id: PeerId,
+        (family, prefix): (AddressFamily, Prefix),
+        (before, after): (Option<Exported>, Option<Exported>),
+        dest: Option<&Destination>,
+        batch: &mut Batch,
+    ) {
+        if !self.serves(id) {
+            self.offer_only(id, family, prefix, (before, after), batch);
+            return;
+        }
+        let (was, after) = self.choose_instead(id, (family, prefix), after, dest);
+        let before = was.clone().map(Exported::Own).or(before);
+        self.offer_only(id, family, prefix, (before, after), batch);
+        if let Some(was) = was {
+            self.cx.interner.release(was);
+        }
+    }
+
+    /// [`offer`](Self::offer) of the best route alone.
+    fn offer_only(
         &mut self,
         id: PeerId,
         family: AddressFamily,
         prefix: Prefix,
-        before: Option<Exported>,
-        after: Option<Exported>,
+        (before, after): (Option<Exported>, Option<Exported>),
         batch: &mut Batch,
     ) {
         let interval = self.peer(id).info.advertisement_interval;
