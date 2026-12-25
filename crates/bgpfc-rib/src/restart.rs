@@ -396,6 +396,7 @@ impl Rib {
             if retention.families.contains(&family) || long.iter().any(|l| l.family == family) {
                 let mut routes = 0;
                 table.for_each_mut(|dest| routes += dest.set_stale(id, true));
+                self.s.peer_mut(id).adj_in_stale.insert(family, routes);
                 if routes > 0 {
                     pending.push(family);
                 }
@@ -673,49 +674,26 @@ impl Rib {
     /// The peers whose routes are kept as stale, at `now`.
     #[must_use]
     pub fn stale_peers(&self, now: Instant) -> Vec<StalePeer> {
-        let left = |t: Option<Instant>| t.map(|t| t.saturating_duration_since(now));
-        self.s
-            .peers
-            .iter()
-            .flatten()
-            .filter_map(|p| {
-                let s = p.stale.as_ref()?;
-                // In the order of the families, whatever order the tables
-                // were made in.
-                let mut pending = s.pending.clone();
-                pending.sort();
-                Some(StalePeer {
-                    addr: p.info.addr,
-                    down: p.leaving,
-                    pending,
-                    restart_in: left(s.back_by),
-                    stale_in: left(s.expires),
-                    long_lived: (s.long.iter())
-                        .filter(|l| s.pending.contains(&l.family))
-                        .filter_map(|l| Some((l.family, left(l.until)?)))
-                        .collect(),
-                })
-            })
-            .collect()
+        let peers = self.s.peers.iter().flatten();
+        peers.filter_map(|p| stale_peer(p, now)).collect()
     }
 
-    /// How many routes of each family `addr` has that are stale. Walks the
-    /// tables: for a report on a peer that is known to have some.
+    /// Whether `addr` is one of them, and what of it.
+    #[must_use]
+    pub fn stale_peer(&self, addr: IpAddr, now: Instant) -> Option<StalePeer> {
+        stale_peer(self.s.peer(self.s.id(addr)?), now)
+    }
+
+    /// How many routes of each family `addr` has that are stale. They are
+    /// counted as they come and go: no table is looked at.
     #[must_use]
     pub fn stale_routes(&self, addr: IpAddr) -> Vec<(AddressFamily, usize)> {
         let Some(id) = self.s.id(addr) else {
             return Vec::new();
         };
-        let mut counts: Vec<_> = self
-            .tables
-            .iter()
-            .map(|(family, table)| {
-                let n = table
-                    .after(None)
-                    .filter(|(_, d)| d.position_stale(id).is_some())
-                    .count();
-                (family, n)
-            })
+        let stale = self.s.peer(id).adj_in_stale.iter();
+        let mut counts: Vec<_> = stale
+            .map(|(family, n)| (family, *n))
             .filter(|(_, n)| *n > 0)
             .collect();
         counts.sort();
@@ -1098,7 +1076,11 @@ impl Rib {
             let (decide, nexthops) = self.s.split();
             drop_stale(decide, nexthops, table, family, (id, which), &mut scratch);
         }
-        let routes = scratch.delta.get(family).map_or(0, |d| d.unsigned_abs());
+        let routes = scratch
+            .counts
+            .all
+            .get(family)
+            .map_or(0, |d| d.unsigned_abs());
         scratch.count_into(self.s.peer_mut(id));
         merge_all(&mut scratch.dirty, &mut scratch.order);
         let peer = self.s.peer(id).info.addr;
@@ -1114,6 +1096,26 @@ impl Rib {
         self.scratch = scratch;
         routes
     }
+}
+
+/// What there is to say at `now` of the stale routes of `p`, if it has some.
+fn stale_peer(p: &PeerState, now: Instant) -> Option<StalePeer> {
+    let left = |t: Option<Instant>| t.map(|t| t.saturating_duration_since(now));
+    let s = p.stale.as_ref()?;
+    // In the order of the families, whatever order the tables were made in.
+    let mut pending = s.pending.clone();
+    pending.sort();
+    Some(StalePeer {
+        addr: p.info.addr,
+        down: p.leaving,
+        pending,
+        restart_in: left(s.back_by),
+        stale_in: left(s.expires),
+        long_lived: (s.long.iter())
+            .filter(|l| s.pending.contains(&l.family))
+            .filter_map(|l| Some((l.family, left(l.until)?)))
+            .collect(),
+    })
 }
 
 /// Remove every stale route `id` sent from `table`, a table of `family`,

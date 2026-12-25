@@ -521,8 +521,8 @@ fn reply(ctx: &Ctx, cmd: &Command) -> Result<Reply, String> {
     match cmd {
         Command::ShowNeighbors => {
             let reports = peer_reports(ctx, None)?;
-            let stats = rib_peers(ctx)?;
-            let restart = rib_restart(ctx)?;
+            let stats = rib_peers(ctx, None)?;
+            let restart = rib_restart(ctx, None)?;
             Ok(render_neighbors(&reports, &stats, &restart))
         }
         Command::ShowNeighbor(addr) => {
@@ -535,8 +535,8 @@ fn reply(ctx: &Ctx, cmd: &Command) -> Result<Reply, String> {
                 };
                 return Err(why);
             };
-            let stats = rib_peers(ctx)?;
-            let restart = rib_restart(ctx)?;
+            let stats = rib_peers(ctx, Some(*addr))?;
+            let restart = rib_restart(ctx, Some(*addr))?;
             Ok(render_neighbor(report, &stats, &restart))
         }
         // One destination and every route the Adj-RIBs-In hold for it.
@@ -650,7 +650,7 @@ fn status(ctx: &Ctx) -> Result<Reply, String> {
             neighbors: reports.all.len() + reports.silent.len(),
             established,
             fib_mode,
-            restart: rib_restart(ctx).ok(),
+            restart: rib_restart(ctx, None).ok(),
             convergence: rib_convergence(ctx).ok(),
             // Over CoordMsg::Rpki, as `show rpki` asks: the control threads
             // read no shared state (AGENTS.md §3).
@@ -1532,10 +1532,10 @@ fn peer_reports(ctx: &Ctx, only: Option<IpAddr>) -> Result<Reports, String> {
             .peers
             .read()
             .map_err(|_| "peer table poisoned".to_owned())?;
-        (table.values())
-            .filter(|h| only.is_none_or(|a| h.addr == a))
-            .cloned()
-            .collect()
+        match only {
+            Some(addr) => table.get(&addr).cloned().into_iter().collect(),
+            None => table.values().cloned().collect(),
+        }
     };
     handles.sort_by_key(|h| h.addr);
     let ask = |h: crate::peer::PeerHandle| {
@@ -1559,10 +1559,14 @@ fn peer_reports(ctx: &Ctx, only: Option<IpAddr>) -> Result<Reports, String> {
     Ok(reports)
 }
 
-fn rib_peers(ctx: &Ctx) -> Result<Vec<(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)>, String> {
+/// The neighbors that the RIB has, or `only` one, with their counts.
+fn rib_peers(
+    ctx: &Ctx,
+    only: Option<IpAddr>,
+) -> Result<Vec<(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)>, String> {
     let (tx, rx) = sync_channel(1);
     ctx.rib
-        .send(RibMsg::Query(RibQuery::Peers, tx))
+        .send(RibMsg::Query(RibQuery::Peers(only), tx))
         .map_err(|_| "rib thread gone".to_owned())?;
     match rx.recv_timeout(QUERY_TIMEOUT) {
         Ok(RibReply::Peers(p)) => Ok(p),
@@ -1717,10 +1721,10 @@ fn write_convergence(j: &mut Json, c: &Convergence) {
     j.end_array().end_object();
 }
 
-fn rib_restart(ctx: &Ctx) -> Result<RestartReport, String> {
+fn rib_restart(ctx: &Ctx, only: Option<IpAddr>) -> Result<RestartReport, String> {
     let (tx, rx) = sync_channel(1);
     ctx.rib
-        .send(RibMsg::Query(RibQuery::Restart, tx))
+        .send(RibMsg::Query(RibQuery::Restart(only), tx))
         .map_err(|_| "rib thread gone".to_owned())?;
     match rx.recv_timeout(QUERY_TIMEOUT) {
         Ok(RibReply::Restart(r)) => Ok(r),

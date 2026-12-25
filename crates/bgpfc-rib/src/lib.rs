@@ -741,6 +741,8 @@ struct PeerState {
     /// [`PeerStats::held`] reports. Kept as routes come, go and change
     /// places, so that the control plane never walks the table for it.
     adj_in_held: FamilyMap<usize>,
+    /// How many of them are stale ones ([`Rib::stale_routes`]), kept likewise.
+    adj_in_stale: FamilyMap<usize>,
     /// The RFC 4271 §9.2.1.1 pacing state per family.
     pacing: FamilyMap<Pacing>,
     /// Families in which import policy dropped a route this session (see
@@ -1107,10 +1109,8 @@ struct Scratch {
     /// Attribute sets of the routes removed or replaced, released from
     /// the interner once nothing else of the UPDATE holds them.
     released: Vec<Arc<AttrSet>>,
-    /// Routes added minus routes removed, per family.
-    delta: FamilyMap<isize>,
-    /// Held routes added minus held routes removed, per family.
-    held_delta: FamilyMap<isize>,
+    /// What the input comes to for the counts of the peer it is of.
+    counts: Counts,
     /// Families in which import policy dropped a route of the UPDATE,
     /// for the peer's [`PeerState::filtered`].
     filtered: Vec<AddressFamily>,
@@ -1130,20 +1130,41 @@ struct Scratch {
     off_link: Option<(AddressFamily, Prefix, IpAddr)>,
 }
 
+/// What an input changes of how many routes a peer has, per family.
+#[derive(Debug, Default)]
+struct Counts {
+    /// Routes added minus routes removed.
+    all: FamilyMap<isize>,
+    /// Held routes added minus held routes removed.
+    held: FamilyMap<isize>,
+    /// Minus the stale routes removed or replaced: a peer sends none.
+    stale: FamilyMap<isize>,
+}
+
+impl Counts {
+    /// Each of them, in the order they are declared.
+    fn parts(&mut self) -> [&mut FamilyMap<isize>; 3] {
+        [&mut self.all, &mut self.held, &mut self.stale]
+    }
+}
+
 impl Scratch {
     /// Count `route`, added to the Adj-RIB-In of `family`.
     fn note_added(&mut self, family: AddressFamily, route: &Route) {
-        *self.delta.or_default(family) += 1;
+        *self.counts.all.or_default(family) += 1;
         if route.held.is_some() {
-            *self.held_delta.or_default(family) += 1;
+            *self.counts.held.or_default(family) += 1;
         }
     }
 
     /// Count `route`, removed from the Adj-RIB-In of `family`.
     fn note_removed(&mut self, family: AddressFamily, route: &Route) {
-        *self.delta.or_default(family) -= 1;
+        *self.counts.all.or_default(family) -= 1;
         if route.held.is_some() {
-            *self.held_delta.or_default(family) -= 1;
+            *self.counts.held.or_default(family) -= 1;
+        }
+        if route.stale {
+            *self.counts.stale.or_default(family) -= 1;
         }
     }
 
@@ -1172,21 +1193,31 @@ impl Scratch {
                 state.filtered.push(family);
             }
         }
-        for (family, d) in self.delta.iter_mut() {
-            let n = state.adj_in_count.or_default(family);
-            *n = n.saturating_add_signed(*d);
-            *d = 0;
-        }
-        for (family, d) in self.held_delta.iter_mut() {
-            let n = state.adj_in_held.or_default(family);
-            *n = n.saturating_add_signed(*d);
-            *d = 0;
+        let of_peer = [
+            &mut state.adj_in_count,
+            &mut state.adj_in_held,
+            &mut state.adj_in_stale,
+        ];
+        for (all, changes) in of_peer.into_iter().zip(self.counts.parts()) {
+            for (family, d) in changes.iter_mut() {
+                let n = all.or_default(family);
+                *n = n.saturating_add_signed(std::mem::take(d));
+            }
         }
         if state.input.off_link > 0 {
             // Reported before.
             self.off_link = None;
         }
         state.input.add(&std::mem::take(&mut self.input));
+    }
+
+    /// Add what was counted to `to`, and count from nothing again.
+    fn move_counts(&mut self, to: &mut Counts) {
+        for (to, from) in to.parts().into_iter().zip(self.counts.parts()) {
+            for (family, d) in from.iter_mut() {
+                *to.or_default(family) += std::mem::take(d);
+            }
+        }
     }
 
     /// Entries a buffer keeps room for between inputs: more than the
@@ -1375,6 +1406,7 @@ impl Rib {
             advertised: FamilyMap::default(),
             adj_in_count: FamilyMap::default(),
             adj_in_held: FamilyMap::default(),
+            adj_in_stale: FamilyMap::default(),
             pacing: FamilyMap::default(),
             filtered: Vec::new(),
             sent: FamilyMap::default(),
@@ -1396,6 +1428,7 @@ impl Rib {
         if let Some(old) = retained {
             state.adj_in_count = old.adj_in_count;
             state.adj_in_held = old.adj_in_held;
+            state.adj_in_stale = old.adj_in_stale;
             state.stale = old.stale;
         }
         self.s.add(state);
@@ -1516,13 +1549,7 @@ impl Rib {
         }
         // The peer goes with its counts: what the removals added up to
         // must not carry over to the next UPDATE's peer.
-        for (_, d) in scratch
-            .delta
-            .iter_mut()
-            .chain(scratch.held_delta.iter_mut())
-        {
-            *d = 0;
-        }
+        scratch.counts = Counts::default();
         let edge = self.s.peer(id).info.options.edge;
         out.put(Output::PrefixLimitExceeded {
             peer: addr,
@@ -2085,7 +2112,7 @@ impl Rib {
                     (prefix, path),
                     scratch,
                 );
-                let mut count = state.received_with(family, &scratch.delta);
+                let mut count = state.received_with(family, &scratch.counts.all);
                 match limits::past(limit, count) {
                     Past::Nothing => {}
                     Past::End(limit) => exceeded = Some(limit),
@@ -2136,14 +2163,16 @@ impl Rib {
         state.disabled.push(family);
         state.adj_in_count.insert(family, 0);
         state.adj_in_held.insert(family, 0);
+        state.adj_in_stale.insert(family, 0);
         state.limits.rejected.remove(family);
         if let Some(table) = self.tables.get_mut(family) {
             let (decide, nexthops) = self.s.split();
             drop_routes(decide, nexthops, table, family, id, scratch);
         }
         // The counts are zero now, whatever the removals added up to.
-        scratch.delta.insert(family, 0);
-        scratch.held_delta.insert(family, 0);
+        for n in scratch.counts.parts() {
+            n.insert(family, 0);
+        }
         // RFC 7313 §4: a refresh of the family begun earlier has no stale
         // routes left to remove, so the time allowed for its `EoRR` has
         // nothing to wait for. The refresh itself stays begun: its `EoRR`
@@ -2599,6 +2628,34 @@ impl Rib {
         }
     }
 
+    /// Check what is counted of the routes of each peer against a scan of the
+    /// tables: how many there are, how many are held and how many stale.
+    #[cfg(test)]
+    pub(crate) fn check_counts(&self) {
+        let mut want: HashMap<(IpAddr, AddressFamily), [usize; 3]> = HashMap::new();
+        for (family, table) in self.tables.iter() {
+            for (r, _) in table.iter().flat_map(|(_, d)| d.iter()) {
+                let of = self.s.peer(r.peer()).info.addr;
+                let n = want.entry((of, family)).or_default();
+                n[0] += 1;
+                n[1] += usize::from(r.is_held());
+                n[2] += usize::from(r.is_stale());
+            }
+        }
+        let mut have: HashMap<(IpAddr, AddressFamily), [usize; 3]> = HashMap::new();
+        for p in self.s.peers.iter().flatten() {
+            for (i, counts) in [&p.adj_in_count, &p.adj_in_held, &p.adj_in_stale]
+                .into_iter()
+                .enumerate()
+            {
+                for (family, n) in counts.iter().filter(|(_, n)| **n > 0) {
+                    have.entry((p.info.addr, family)).or_default()[i] += n;
+                }
+            }
+        }
+        assert_eq!(have, want);
+    }
+
     /// Check the next-hop index against a scan of the tables: every next
     /// hop a route uses is tracked with exactly its routes and
     /// destinations, nothing else is, each resolves as the kernel's copy
@@ -2612,6 +2669,7 @@ impl Rib {
                 .flat_map(|(_, t)| t.iter())
                 .flat_map(|(_, d)| d.iter().map(|(r, _)| r)),
         );
+        self.check_counts();
         for (_, table) in self.tables.iter() {
             for (prefix, dest) in table.iter() {
                 for (r, _) in dest.iter() {

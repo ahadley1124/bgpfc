@@ -291,7 +291,7 @@ pub(crate) enum Which {
 #[derive(Clone, Debug)]
 pub(crate) enum RibQuery {
     /// Per-peer route counts and session facts.
-    Peers,
+    Peers(Option<IpAddr>),
     /// Loc-RIB routes of a family, a page after `after`; or one prefix
     /// with every route the Adj-RIBs-In hold for it.
     Routes {
@@ -332,8 +332,8 @@ pub(crate) enum RibQuery {
     NextHops,
     /// Graceful Restart: the families whose route selection waits for
     /// End-of-RIB markers, and the peers whose routes are kept as stale
-    /// ones (RFC 4724 §4.1, §4.2).
-    Restart,
+    /// ones (RFC 4724 §4.1, §4.2), or of those `Some` one alone.
+    Restart(Option<IpAddr>),
 }
 
 /// What names a destination that is no IP prefix.
