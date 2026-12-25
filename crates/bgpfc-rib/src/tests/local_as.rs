@@ -8,12 +8,12 @@ const OLD: u32 = 64_510;
 
 fn known_by(mut info: PeerInfo, prepend_inbound: bool, replace: bool) -> PeerInfo {
     info.options = SessionOptions {
-        on_link_next_hops: false,
         local_as: Some(LocalAs {
             asn: Asn(OLD),
             prepend_inbound,
             replace,
         }),
+        ..SessionOptions::default()
     };
     info.advertisement_interval = Duration::ZERO;
     info

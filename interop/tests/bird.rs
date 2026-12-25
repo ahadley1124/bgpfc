@@ -1348,3 +1348,48 @@ fn add_path_with_bird_in_both_directions() {
     t.reload_send("1", "2");
     t.wait_for_paths_b(&["65000 65002", "65000 65002 64999"]);
 }
+
+/// RFC 7947 §2.2.2.1, §2.2.2.2: BIRD as a route server leaves its AS out of
+/// the path, which bgpfcd takes from it once told that it may.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn a_route_server_leaves_its_as_out() {
+    let lab = Lab::new("rs", 18);
+    let bird = Bird::start(
+        &lab,
+        &lab.b.clone(),
+        &BirdOpts {
+            local_as: 65_001,
+            local: lab.b_addr,
+            local_port: 179,
+            neighbor: lab.a_addr,
+            neighbor_port: 179,
+            remote_as: 65_000,
+            hold_time: 30,
+            passive: true,
+            statics: vec!["192.0.2.0/24".to_owned()],
+            channel: String::new(),
+            protocol: "rs client; error wait time 1, 2;".to_owned(),
+            export: "filter { bgp_path.prepend(65009); accept; }".to_owned(),
+        },
+    );
+    let socket = lab.dir.join("ctl.sock");
+    let opts = |extra: &str| {
+        let mut to_b = NeighborOpts::new(lab.b_addr, 65_001);
+        to_b.extra = format!("connect-retry-time 5; {extra}");
+        let mut opts = BgpfcdOpts::single(65_000, lab.a_addr, to_b);
+        opts.extra = format!("control {{ socket {}; }}\n", socket.display());
+        opts
+    };
+    let bgpfcd = start_bgpfcd(&lab, &lab.a.clone(), &opts(""));
+    let wait = Duration::from_secs(40);
+    let ok = wait_for(wait, || bgpfcd.log_text().contains("rib: end-of-rib"));
+    assert!(ok, "{}\n{}", bird.peer_status(&lab), bgpfcd.log_text());
+    let routes = || interop::bgpfcctl(&socket, &["show", "routes", "ipv4"]).0;
+    assert!(!routes().contains("192.0.2.0/24"), "{}", routes());
+    let _ = interop::bgpfcd_config(&lab, &lab.a, &opts("enforce-first-as no;"));
+    bgpfcd.reload();
+    let ok = wait_for(wait, || routes().contains("192.0.2.0/24"));
+    assert!(ok, "{}\n{}", routes(), bgpfcd.log_text());
+    assert!(routes().contains(" 65009 "), "{}", routes());
+}

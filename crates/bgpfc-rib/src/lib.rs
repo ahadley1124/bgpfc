@@ -3270,16 +3270,19 @@ fn admit(
     // and is excluded from Phase 2. RFC 4271 §6.3 and RFC 7606 §7.2: on an
     // external session the leftmost AS must be the peer's, else the route
     // is treated as withdrawn. Not from a route server, which leaves its own
-    // AS out (RFC 7947 §2.2.2.1, §2.2.2.2); draft-ietf-sidrops-aspa-verification-29
+    // AS out (RFC 7947 §2.2.2.1): the check "MUST allow this check to be
+    // disabled and SHOULD allow the check to be disabled on a per-peer
+    // basis" (§2.2.2.2); draft-ietf-sidrops-aspa-verification-29
     // §5.1 calls that the "standard exception". The path must still name an
     // AS (RFC 4271 §5.1.2). Neither kind is kept in the Adj-RIB-In: no
     // import policy can make it usable, and our AS is fixed for the life of
     // the RIB.
     let leftmost_ok = info.kind == PeerKind::Internal
-        || attrs
-            .as_path
-            .first_asn()
-            .is_some_and(|asn| asn == info.remote_as || info.role == Some(Role::RouteServerClient));
+        || attrs.as_path.first_asn().is_some_and(|asn| {
+            asn == info.remote_as
+                || info.role == Some(Role::RouteServerClient)
+                || info.options.any_first_as
+        });
     // Of the ASes we are in, the one the neighbor knows us by as well
     // (RFC 7705 §3.3): its own path does not come through us.
     let ours = [cx.local_as, info.known_as(cx.local_as)];

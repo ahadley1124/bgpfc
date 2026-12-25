@@ -121,6 +121,9 @@ pub struct SessionOptions {
     /// The neighbor is one IP hop away, and the next hops of its routes are
     /// held to that (RFC 4271 §6.3 b)).
     pub on_link_next_hops: bool,
+    /// The first AS of the neighbor's paths need not be its own: it is a
+    /// route server (RFC 7947 §2.2.2.2).
+    pub any_first_as: bool,
 }
 
 /// The AS an external neighbor still knows us by while we move from one AS

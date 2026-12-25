@@ -156,6 +156,7 @@ Config {
             client: No,
             local_as: None,
             next_hop_check: On,
+            first_as: Enforced,
         },
     ],
     dynamic: [
@@ -221,6 +222,7 @@ Config {
                 client: No,
                 local_as: None,
                 next_hop_check: On,
+                first_as: Enforced,
             },
         },
         DynamicNeighbors {
@@ -287,6 +289,7 @@ Config {
                 client: No,
                 local_as: None,
                 next_hop_check: On,
+                first_as: Enforced,
             },
         },
         DynamicNeighbors {
@@ -355,6 +358,7 @@ Config {
                 client: Yes,
                 local_as: None,
                 next_hop_check: On,
+                first_as: Enforced,
             },
         },
         DynamicNeighbors {
@@ -421,6 +425,7 @@ Config {
                 client: No,
                 local_as: None,
                 next_hop_check: On,
+                first_as: Enforced,
             },
         },
         DynamicNeighbors {
@@ -485,6 +490,7 @@ Config {
                 client: No,
                 local_as: None,
                 next_hop_check: On,
+                first_as: Enforced,
             },
         },
     ],

@@ -152,6 +152,7 @@ Config {
             client: No,
             local_as: None,
             next_hop_check: On,
+            first_as: Enforced,
         },
         Neighbor {
             pos: Pos {
@@ -210,6 +211,7 @@ Config {
             client: No,
             local_as: None,
             next_hop_check: On,
+            first_as: Enforced,
         },
         Neighbor {
             pos: Pos {
@@ -264,6 +266,7 @@ Config {
             client: No,
             local_as: None,
             next_hop_check: On,
+            first_as: Enforced,
         },
         Neighbor {
             pos: Pos {
@@ -322,6 +325,7 @@ Config {
             client: No,
             local_as: None,
             next_hop_check: On,
+            first_as: Enforced,
         },
         Neighbor {
             pos: Pos {
@@ -380,6 +384,7 @@ Config {
             client: No,
             local_as: None,
             next_hop_check: On,
+            first_as: Enforced,
         },
         Neighbor {
             pos: Pos {
@@ -438,6 +443,7 @@ Config {
             client: No,
             local_as: None,
             next_hop_check: On,
+            first_as: Enforced,
         },
     ],
     dynamic: [],

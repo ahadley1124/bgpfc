@@ -535,13 +535,16 @@ mod tests {
     }
 
     #[test]
-    fn next_hop_check_is_a_session_parameter() {
+    fn checks_of_the_routes_are_session_parameters() {
         let old = cfg(BASE);
         let with = |text: &str| cfg(&BASE.replace("remote-as 65002;", text));
         let off = with("remote-as 65002; next-hop-check no;");
         let diff = ConfigDiff::between(&old, &off);
         assert_eq!(diff.reset, vec![addr("192.0.2.3")]);
-        let on = with("remote-as 65002; next-hop-check yes;");
+        let any = with("remote-as 65002; enforce-first-as no;");
+        let diff = ConfigDiff::between(&old, &any);
+        assert_eq!(diff.reset, vec![addr("192.0.2.3")]);
+        let on = with("remote-as 65002; next-hop-check yes; enforce-first-as yes;");
         assert!(ConfigDiff::between(&old, &on).is_empty());
     }
 
