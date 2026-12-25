@@ -1,0 +1,304 @@
+//! Networks of one area: every router finds the ways that the links say there are.
+
+use std::time::Duration;
+
+use bgpfc_crypto::Hash;
+use proptest::prelude::*;
+
+use super::net::{ALL, Link, Net, plain};
+use super::rid;
+use crate::auth::{Auth, Key};
+use crate::config::BACKBONE;
+use crate::interface::InterfaceState::{Backup, Designated, Other};
+use crate::neighbor::State;
+use crate::{Event, Kind, Version};
+
+const SECOND: Duration = Duration::from_secs(1);
+
+fn link(kind: Kind, ends: &[(usize, u16)]) -> Link {
+    Link {
+        kind,
+        area: BACKBONE,
+        ends: ends.to_vec(),
+        up: true,
+    }
+}
+
+/// Every pair of `routers` on `links`, all in the backbone.
+fn build(net: &mut Net, routers: usize, links: &[Link]) {
+    for r in 1..=routers {
+        net.add_router(r, &plain());
+    }
+    for (l, link) in links.iter().enumerate() {
+        net.connect(l + 1, link.clone());
+    }
+}
+
+#[test]
+fn two_routers_on_a_link_of_two() {
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        build(
+            &mut net,
+            2,
+            &[link(Kind::PointToPoint, &[(1, 10), (2, 20)])],
+        );
+        net.run(SECOND);
+        assert_eq!(net.state(1, 1, 2), Some(State::Full), "{version:?}");
+        net.check().unwrap();
+        let mut net = Net::new(version, afi);
+        build(
+            &mut net,
+            2,
+            &[link(Kind::PointToPoint, &[(1, 10), (2, 20)])],
+        );
+        net.run(SECOND / 100);
+        assert_eq!(net.state(1, 1, 2), Some(State::Full));
+    }
+}
+
+#[test]
+fn a_network_of_several_has_a_designated_router() {
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        let lan = link(Kind::Broadcast, &[(1, 10), (2, 10), (3, 10), (4, 10)]);
+        build(&mut net, 4, &[lan]);
+        net.run(60 * SECOND);
+        net.check().unwrap();
+        // §9.4: the highest Router IDs, as the priorities are the same.
+        let states: Vec<_> = (net.routers.values())
+            .map(|o| o.interfaces().next().unwrap().state)
+            .collect();
+        assert_eq!(states, [Other, Other, Backup, Designated]);
+        // §10.4: the others hear each other and no more.
+        assert_eq!(net.state(1, 1, 2), Some(State::TwoWay));
+        assert_eq!(net.state(1, 1, 3), Some(State::Full));
+        assert!(net.same_databases());
+        // The Designated Router goes silent: the Backup takes over, and the
+        // network goes on.
+        net.routers.remove(&4);
+        net.links.get_mut(&1).unwrap().ends.retain(|(r, _)| *r != 4);
+        net.run(60 * SECOND);
+        net.check().unwrap();
+        let state = |r: usize| net.routers[&r].interfaces().next().unwrap().state;
+        assert_eq!((state(2), state(3)), (Backup, Designated));
+        // One that comes back does not take over (§9.4, step 4's hysteresis).
+        net.add_router(4, &plain());
+        net.links.get_mut(&1).unwrap().ends.push((4, 10));
+        let config = net.interface(4, 1, BACKBONE, Kind::Broadcast, 10);
+        net.with(4, |o, now, out| o.interface_up(config, now, out));
+        net.run(60 * SECOND);
+        net.check().unwrap();
+        let state = |r: usize| net.routers[&r].interfaces().next().unwrap().state;
+        assert_eq!((state(3), state(4)), (Designated, Other));
+    }
+}
+
+#[test]
+fn a_link_that_dies_without_a_word_is_noticed() {
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        let links = [
+            link(Kind::PointToPoint, &[(1, 1), (2, 1)]),
+            link(Kind::PointToPoint, &[(2, 5), (3, 5)]),
+            link(Kind::PointToPoint, &[(1, 5), (3, 5)]),
+        ];
+        build(&mut net, 3, &links);
+        net.run(20 * SECOND);
+        net.check().unwrap();
+        net.cut(1, true);
+        net.run(45 * SECOND);
+        assert_eq!(net.state(1, 1, 2), None);
+        // Its network is still there on both sides.
+        let routes = &net.told[&3];
+        assert_eq!(routes[&super::net::network(afi, 1)].hops.len(), 2);
+        net.bring_up(1);
+        net.run(20 * SECOND);
+        net.check().unwrap();
+    }
+}
+
+#[test]
+fn a_router_that_starts_again_catches_up() {
+    // §13.4: what it said before it went is out there with higher numbers.
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        let links = [
+            link(Kind::PointToPoint, &[(1, 1), (2, 1)]),
+            link(Kind::PointToPoint, &[(2, 1), (3, 1)]),
+        ];
+        build(&mut net, 3, &links);
+        for round in 0..3 {
+            net.run(30 * SECOND);
+            net.check()
+                .unwrap_or_else(|e| panic!("{version:?} round {round}: {e}"));
+            assert!(net.same_databases());
+            net.routers.remove(&2);
+            net.add_router(2, &plain());
+            for (l, link) in net.links.clone() {
+                for (_, cost) in link.ends.iter().filter(|(r, _)| *r == 2) {
+                    let config = net.interface(2, l, BACKBONE, link.kind, *cost);
+                    net.with(2, |o, now, out| o.interface_up(config, now, out));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn keys_keep_others_out() {
+    let key = |id, hash, secret: &str| Key {
+        id,
+        hash,
+        secret: secret.as_bytes().to_vec(),
+    };
+    for (version, afi) in ALL {
+        let mut all = vec![
+            Auth::Keys(vec![key(1, Hash::Sha1, "one")]),
+            Auth::Keys(vec![key(
+                2,
+                Hash::Sha256,
+                "a longer secret than a digest is, by far",
+            )]),
+            Auth::Keys(vec![
+                key(3, Hash::Sha512, "three"),
+                key(1, Hash::Sha1, "one"),
+            ]),
+        ];
+        if version == Version::V2 {
+            all.push(Auth::Keys(vec![key(1, Hash::Md5, "sixteen octets..")]));
+            all.push(Auth::Password(*b"password"));
+        }
+        for auth in all {
+            let mut net = Net::new(version, afi);
+            net.auth = auth.clone();
+            build(
+                &mut net,
+                2,
+                &[link(Kind::PointToPoint, &[(1, 10), (2, 20)])],
+            );
+            net.run(20 * SECOND);
+            net.check()
+                .unwrap_or_else(|e| panic!("{version:?} {auth:?}: {e}"));
+            // One without the key is not heard, and is told so.
+            net.auth = Auth::Keys(vec![key(1, Hash::Sha1, "two")]);
+            let config = net.interface(2, 1, BACKBONE, Kind::PointToPoint, 20);
+            net.with(2, |o, now, out| o.interface_up(config, now, out));
+            net.run(50 * SECOND);
+            assert_eq!(net.state(1, 1, 2), None);
+            let dropped = |(r, e): &(usize, Event)| *r == 1 && matches!(e, Event::Dropped { .. });
+            assert!(net.events.iter().any(dropped));
+        }
+    }
+}
+
+#[test]
+fn a_stub_router_is_gone_around() {
+    // RFC 6987 §2.
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        let links = [
+            link(Kind::PointToPoint, &[(1, 1), (2, 1)]),
+            link(Kind::PointToPoint, &[(2, 1), (3, 1)]),
+            link(Kind::PointToPoint, &[(1, 100), (3, 100)]),
+        ];
+        build(&mut net, 3, &links);
+        net.run(10 * SECOND);
+        let to_3 = super::net::loopback(afi, 3);
+        assert_eq!(net.told[&1][&to_3].cost, 2);
+        let mut config = net.config(2, &plain());
+        config.stub_router = true;
+        net.with(2, |o, now, out| o.reconfigure(config, now, out));
+        net.run(20 * SECOND);
+        assert_eq!(net.told[&1][&to_3].cost, 100);
+        // It can still be reached itself.
+        assert_eq!(net.told[&1][&super::net::loopback(afi, 2)].cost, 1);
+        assert_eq!(net.told[&2][&to_3].cost, 65_535);
+    }
+}
+
+#[test]
+fn an_lsa_is_told_anew_and_an_old_one_goes() {
+    let mut net = Net::new(Version::V2, bgpfc_wire::types::Afi::Ipv4);
+    build(
+        &mut net,
+        2,
+        &[link(Kind::PointToPoint, &[(1, 10), (2, 20)])],
+    );
+    net.run(3 * 3600 * SECOND);
+    net.check().unwrap();
+    let ospf = &net.routers[&1];
+    let theirs = |(_, h, _): &(crate::At, crate::lsa::LsaHeader, &[u8])| h.key.router == rid(2);
+    let header = ospf.database(net.now).find(theirs).unwrap().1;
+    // §12.4, event 1: every half an hour.
+    assert!(
+        header.sequence >= crate::lsa::FIRST_SEQUENCE + 5,
+        "{header:?}"
+    );
+    assert!(header.age <= 1810);
+    // Nobody refreshes those of a router that is gone, so they age out.
+    net.cut(1, false);
+    net.routers.remove(&2);
+    net.run(3700 * SECOND);
+    let left = net.routers[&1].database(net.now).filter(theirs).count();
+    assert_eq!(left, 0);
+}
+
+/// A network: how many routers, the links with their costs, and what then happens
+/// to which of them.
+fn networks() -> impl Strategy<Value = (usize, Vec<Link>, Vec<(usize, bool)>)> {
+    (3usize..7).prop_flat_map(|n| {
+        let one = (
+            any::<bool>(),
+            prop::collection::btree_map(1..=n, 1u16..6, 2..=n.min(4)),
+        );
+        let link = one.prop_map(|(broadcast, ends)| {
+            let mut ends: Vec<_> = ends.into_iter().collect();
+            let kind = if broadcast {
+                Kind::Broadcast
+            } else {
+                ends.truncate(2);
+                Kind::PointToPoint
+            };
+            link(kind, &ends)
+        });
+        let links = prop::collection::vec(link, 2..9);
+        let changes = prop::collection::vec((0usize..9, any::<bool>()), 0..4);
+        (Just(n), links, changes)
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: if cfg!(miri) { 1 } else { 64 }, failure_persistence: None, ..ProptestConfig::default() })]
+
+    /// Whatever the network, every router has the shortest ways; and again after
+    /// links went and came back, and with packets lost all the while.
+    #[test]
+    fn routes_are_the_shortest_ways(
+        (routers, links, changes) in networks(),
+        which in 0usize..3,
+        loss in prop::option::of(8u64..30),
+    ) {
+        let (version, afi) = ALL[which];
+        let mut net = Net::new(version, afi);
+        net.loss = loss;
+        build(&mut net, routers, &links);
+        let settle = if loss.is_some() { 200 } else { 70 } * SECOND;
+        net.run(settle);
+        for (l, up) in changes {
+            let l = l % links.len() + 1;
+            if up {
+                net.bring_up(l);
+            } else {
+                net.cut(l, false);
+            }
+            net.run(3 * SECOND);
+        }
+        // The last packets are not lost, or one may be on its way still.
+        net.loss = None;
+        net.run(settle);
+        if let Err(e) = net.check() {
+            prop_assert!(false, "{version:?} {afi:?}: {e}");
+        }
+    }
+}

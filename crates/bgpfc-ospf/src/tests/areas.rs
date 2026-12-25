@@ -1,0 +1,298 @@
+//! Several areas, and routes from outside.
+
+use std::net::Ipv4Addr;
+use std::time::Duration;
+
+use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::types::Afi;
+
+use super::net::{ALL, Link, Net, loopback, network};
+use super::{p, rid};
+use crate::config::BACKBONE;
+use crate::{AreaConfig, AreaKind, External, Kind, PathKind, Range, Stub};
+
+const SECOND: Duration = Duration::from_secs(1);
+const ONE: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 1);
+
+fn point_to_point(area: Ipv4Addr, a: usize, b: usize, cost: u16) -> Link {
+    Link {
+        kind: Kind::PointToPoint,
+        area,
+        ends: vec![(a, cost), (b, cost)],
+        up: true,
+    }
+}
+
+/// 1 and 2 in area 1, 2 and 3 in the backbone, all at a cost of 10; with a second
+/// border router, 4, at a cost of 15 on both sides.
+fn build(net: &mut Net, one: &AreaConfig) {
+    let backbone = || (BACKBONE, AreaConfig::default());
+    let inside = || (ONE, one.clone());
+    net.add_router(1, &[inside()]);
+    net.add_router(2, &[backbone(), inside()]);
+    net.add_router(3, &[backbone()]);
+    net.add_router(4, &[backbone(), inside()]);
+    net.connect(1, point_to_point(ONE, 1, 2, 10));
+    net.connect(2, point_to_point(BACKBONE, 2, 3, 10));
+    net.connect(3, point_to_point(ONE, 1, 4, 15));
+    net.connect(4, point_to_point(BACKBONE, 4, 3, 15));
+    net.run(30 * SECOND);
+}
+
+fn route(net: &Net, router: usize, prefix: Prefix) -> Option<(PathKind, u32, usize)> {
+    let path = net.told[&router].get(&prefix)?;
+    Some((path.kind, path.cost, path.hops.len()))
+}
+
+fn of(kind: AreaKind) -> AreaConfig {
+    AreaConfig {
+        kind,
+        ranges: Vec::new(),
+    }
+}
+
+fn everything(afi: Afi) -> Prefix {
+    p(if afi == Afi::Ipv4 {
+        "0.0.0.0/0"
+    } else {
+        "::/0"
+    })
+}
+
+fn outside(afi: Afi) -> Prefix {
+    let v4 = "203.0.113.0/24";
+    p(if afi == Afi::Ipv4 {
+        v4
+    } else {
+        "2001:db8:aaaa::/48"
+    })
+}
+
+const EXTERNAL: External = External {
+    type_2: true,
+    metric: 7,
+    tag: 42,
+};
+
+#[test]
+fn areas_reach_each_other_by_their_border_routers() {
+    use PathKind::{InterArea, IntraArea};
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        build(&mut net, &AreaConfig::default());
+        let to = |r| loopback(afi, r);
+        assert_eq!(
+            route(&net, 1, to(3)),
+            Some((InterArea, 20, 1)),
+            "{version:?}"
+        );
+        assert_eq!(route(&net, 3, to(1)), Some((InterArea, 20, 1)));
+        assert_eq!(route(&net, 1, to(4)), Some((InterArea, 15, 1)));
+        assert_eq!(route(&net, 3, to(4)), Some((IntraArea, 15, 1)));
+        // Area 1 does not see the links of the backbone, and the other way around.
+        assert!(net.routers[&1].areas.keys().eq(&[ONE]));
+        // The border router with the better way goes.
+        net.cut(2, false);
+        net.run(20 * SECOND);
+        assert_eq!(route(&net, 1, to(3)), Some((InterArea, 30, 1)));
+        // §16.2: 2 has only the backbone to believe in, and is cut off from it.
+        assert_eq!(route(&net, 2, to(3)), None);
+    }
+}
+
+#[test]
+fn a_range_goes_out_as_one() {
+    for (version, afi) in ALL {
+        let range = p(if afi == Afi::Ipv4 {
+            "172.16.0.0/16"
+        } else {
+            "2001:db8::/36"
+        });
+        for advertise in [true, false] {
+            let mut net = Net::new(version, afi);
+            let area = AreaConfig {
+                kind: AreaKind::Normal,
+                ranges: vec![Range {
+                    prefix: range,
+                    advertise,
+                }],
+            };
+            build(&mut net, &area);
+            // §12.4.3: at the largest cost of what is in it: link 3 by way of 2 is
+            // 10 + 15, and by way of 4 15, with link 1 at 25.
+            let expected = advertise.then_some((PathKind::InterArea, 35, 1));
+            assert_eq!(route(&net, 3, range), expected, "{version:?}");
+            assert_eq!(route(&net, 3, network(afi, 1)), None);
+            // What is in no range goes by itself.
+            assert_eq!(route(&net, 3, loopback(afi, 1)).map(|r| r.1), Some(20));
+        }
+    }
+}
+
+#[test]
+fn what_is_outside_is_known_everywhere() {
+    use PathKind::{External1, External2};
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        build(&mut net, &AreaConfig::default());
+        net.with(3, |o, now, out| {
+            o.set_external(outside(afi), Some(EXTERNAL), now);
+            o.settle(now, out);
+        });
+        net.run(20 * SECOND);
+        // §2.3: a metric of type 2 is above any cost inside.
+        assert_eq!(route(&net, 1, outside(afi)), Some((External2, 20, 1)));
+        let path = &net.told[&1][&outside(afi)];
+        assert_eq!((path.external, path.tag, path.router), (7, 42, rid(3)));
+        // Another router has it at the same metric, and is nearer; and then with one
+        // of type 1, which is always better.
+        net.with(4, |o, now, out| {
+            o.set_external(outside(afi), Some(EXTERNAL), now);
+            o.settle(now, out);
+        });
+        net.run(20 * SECOND);
+        assert_eq!(route(&net, 1, outside(afi)), Some((External2, 15, 1)));
+        let first = External {
+            type_2: false,
+            metric: 100,
+            tag: 0,
+        };
+        net.with(3, |o, now, out| {
+            o.set_external(outside(afi), Some(first), now);
+            o.settle(now, out);
+        });
+        net.run(20 * SECOND);
+        assert_eq!(route(&net, 1, outside(afi)), Some((External1, 120, 1)));
+        for r in [3, 4] {
+            net.with(r, |o, now, out| {
+                o.set_external(outside(afi), None, now);
+                o.settle(now, out);
+            });
+        }
+        net.run(20 * SECOND);
+        assert_eq!(route(&net, 1, outside(afi)), None);
+        // Nothing is left of them (§14.1).
+        assert!(net.routers.values().all(|o| o.external.0.is_empty()));
+    }
+}
+
+#[test]
+fn prefixes_with_one_address_have_numbers_of_their_own() {
+    // RFC 2328 §E.
+    let (version, afi) = ALL[0];
+    let mut net = Net::new(version, afi);
+    build(&mut net, &AreaConfig::default());
+    let all = [
+        "10.8.0.0/16",
+        "10.8.0.0/8",
+        "10.8.0.0/24",
+        "10.8.0.0/32",
+        "10.8.0.0/13",
+    ];
+    let all: Vec<Prefix> = all
+        .into_iter()
+        .map(p)
+        .filter(|p| p.addr().to_string() == "10.8.0.0")
+        .collect();
+    assert_eq!(all.len(), 4);
+    let all_there = |net: &Net, all: &[Prefix]| {
+        for prefix in all {
+            assert!(route(net, 1, *prefix).is_some(), "{prefix}");
+        }
+        assert_eq!(net.routers[&1].external.0.len(), all.len());
+    };
+    for n in 0..all.len() {
+        net.with(3, |o, now, out| {
+            o.set_external(all[n], Some(EXTERNAL), now);
+            o.settle(now, out);
+        });
+        net.run(20 * SECOND);
+        all_there(&net, &all[..=n]);
+    }
+    for n in 0..all.len() {
+        net.with(3, |o, now, out| {
+            o.set_external(all[n], None, now);
+            o.settle(now, out);
+        });
+        net.run(20 * SECOND);
+        all_there(&net, &all[n + 1..]);
+    }
+}
+
+#[test]
+fn a_stub_area_has_a_default_route() {
+    // §3.6, §12.4.3.1.
+    for (version, afi) in ALL {
+        for summaries in [true, false] {
+            let mut net = Net::new(version, afi);
+            let stub = Stub {
+                summaries,
+                default_cost: 5,
+            };
+            build(&mut net, &of(AreaKind::Stub(stub)));
+            net.with(3, |o, now, out| {
+                o.set_external(outside(afi), Some(EXTERNAL), now);
+                o.settle(now, out);
+            });
+            net.run(20 * SECOND);
+            assert_eq!(route(&net, 1, outside(afi)), None);
+            assert!(net.routers[&1].external.0.is_empty());
+            let default = route(&net, 1, everything(afi));
+            assert_eq!(default, Some((PathKind::InterArea, 15, 1)));
+            let to_3 = route(&net, 1, loopback(afi, 3));
+            assert_eq!(to_3.is_some(), summaries, "{version:?}");
+            assert_eq!(route(&net, 3, loopback(afi, 1)).map(|r| r.1), Some(20));
+        }
+    }
+}
+
+#[test]
+fn a_not_so_stubby_area_has_an_outside_of_its_own() {
+    // RFC 3101.
+    for (version, afi) in ALL {
+        for summaries in [true, false] {
+            let mut net = Net::new(version, afi);
+            let stub = Stub {
+                summaries,
+                default_cost: 5,
+            };
+            build(&mut net, &of(AreaKind::Nssa(stub)));
+            net.with(1, |o, now, out| {
+                o.set_external(outside(afi), Some(EXTERNAL), now);
+                o.settle(now, out);
+            });
+            net.run(20 * SECOND);
+            // §3.2: told on by the border router with the higher Router ID, with the
+            // address of 1 to go to, so that traffic takes the better way.
+            let path = &net.told[&3][&outside(afi)];
+            assert_eq!(
+                (path.kind, path.cost, path.router),
+                (PathKind::External2, 20, rid(4))
+            );
+            assert_eq!((path.external, path.tag), (7, 42));
+            assert_eq!(net.routers[&3].external.0.len(), 1, "{version:?}");
+            // §2.7: the default route into the area is an external one, or of the
+            // area where nothing else goes in.
+            let kind = route(&net, 1, everything(afi)).map(|r| r.0);
+            let expected = if summaries {
+                PathKind::External2
+            } else {
+                PathKind::InterArea
+            };
+            assert_eq!(kind, Some(expected));
+            // Which the border routers do not take from each other (§2.5 step 3).
+            assert_eq!(route(&net, 2, everything(afi)), None);
+            // The translator goes, and the other takes over (§3.1).
+            net.cut(3, false);
+            net.cut(4, false);
+            net.run(20 * SECOND);
+            assert_eq!(net.told[&3][&outside(afi)].router, rid(2));
+            net.with(1, |o, now, out| {
+                o.set_external(outside(afi), None, now);
+                o.settle(now, out);
+            });
+            net.run(20 * SECOND);
+            assert_eq!(route(&net, 3, outside(afi)), None);
+        }
+    }
+}

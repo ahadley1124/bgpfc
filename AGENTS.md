@@ -94,6 +94,9 @@ crates/
                         Pure: no sockets, no clock.
   bgpfc-rtr/            RFC 8210 RTR, and version 2: PDU codec (pure, Miri-tested), session
                         machine with injected time, and the client thread.
+  bgpfc-ospf/           RFC 2328 and RFC 5340: OSPF for IPv4 and IPv6, with the
+                        database, the sessions and the routes. Pure: no sockets,
+                        injected time.
   bgpfc-crypto/         MD5, SHA-1, SHA-2 and HMAC, for the authentication of
                         protocols that carry their own. Pure.
   bgpfc-bfd/            RFC 5880 to 5883: packets, SHA1 authentication, the session
@@ -131,7 +134,7 @@ Route origin validation adds `rpki → wire`, `rtr → {rpki, wire, log}`,
 `sidecar → {sys, log}`, `rib → rpki`, and `config → rpki`, so that the
 configuration reads validation states and enforcement modes as `bgpfc-rpki`
 spells them; `bgpfcd` may depend on all three. BFD adds `bgpfcd → bfd → crypto`,
-both without `wire`, MRT files `{bgpfcd, bench} → mrt → wire`, and BMP
+both without `wire`, the IGP `ospf → {crypto, wire}`, MRT files `{bgpfcd, bench} → mrt → wire`, and BMP
 `bgpfcd → bmp → wire`.
 `wire`, `fsm`, `policy`, `config`, `rpki`, `rtr`, `bfd`, `mrt`, and `bmp` must not
 depend on `sys`. Keep protocol logic pure so it can be tested without sockets or time.
@@ -470,6 +473,7 @@ Ship `contrib/bgpfcd.service` with the ambient-capabilities setup.
 | `bgpfc-rpki` | Validation vectors from RFC 6811 §2 (the Route Origin ASN for each kind of final segment; Covered and Matched), the RFC 6483 §2 outcome table and §4 AS 0 ROAs, and the RFC 9319 §3 maxLength examples, covering NotFound, Valid, and Invalid by origin AS and by prefix length in both families. VRP bounds from RFC 8210 §5.1, §5.6 and §5.7. Proptests that check validation against the RFC 6811 §2.1 pseudo-code run over a plain list, VRP insert and remove against a set model, and that validating again only the routes `AffectedPrefixes` names, a merged backlog of changes included, gives the states validating every route gives. For ASPA: the provider list rules, the authorization function, both procedures of draft-ietf-sidrops-aspa-verification-29 on paths worked out by hand, and a proptest against the definition of its §5.2. Miri, since the RTR decoder fills its VRP set. No fuzz target: the crate decodes no bytes. |
 | `bgpfc-rtr` | Unit tests with PDU byte vectors laid out as in the figures of RFC 8210 §5 and RFC 6810 §5, and from a capture of a real version 0 session. `proptest` round-trips of the codec, and framer properties: the same PDUs, and the same error, however the stream is cut. Fuzz targets for the PDU decoder and framer and for the client session. Miri. Version 2: the ASPA PDU, its own size limit, which errors flush the data, and the fallback to version 1. Table-driven session tests with injected time: every PDU type and every transport and timer event in every state, then the RFC 8210 §8 sequences, the §7 version fallback, the §6 timers and stale data. A proptest of the session against a simulated cache that updates, restarts, goes away and runs out of data: every commit is a whole set the cache held, and the session ends in sync with it. Client tests against an in-process cache served from a std `TcpListener`. |
 | `bgpfc-bfd` | Packets laid out as in the figures of RFC 5880 §4, every discard of §6.8.6, SHA-1 on the RFC 3174 vectors, and what the key did not sign refused. Session tests with injected time: every state against every state of the neighbor, the timers and the Poll Sequences of §6.8.3. Proptests of two sessions against each other: Up while the path works, Down once it does not, and recovery from loss. A fuzz target for packets and sessions, whose seeds `cargo test` replays. Miri. |
+| `bgpfc-ospf` | Packets and LSAs as in the figures of RFC 2328 §A and RFC 5340 §A, under Miri, and what of a packet is refused. Simulated networks with a clock of their own, in both versions and with IPv4 in version 3: elections, links cut with and without a word, routers that start again, keys, areas, ranges, stub and not-so-stubby areas, and a proptest of random networks, with packets lost, whose routes are compared with the shortest ways worked out from the links. A fuzz target for packets and the engine, whose seeds `cargo test` replays. |
 | `bgpfc-crypto` | The vectors of the RFCs, and every length about the edges of a block against digests of another implementation. Miri. |
 | `bgpfc-sidecar` | Supervisor state-machine tests with injected time (start, exit, restart backoff, shutdown). Process tests against stub executables that exit, hang, or ignore `SIGTERM`, never against a real Routinator. Its log lines: the level each names, and the validation runs they report. |
 | `bgpfc-mrt` | Records laid out as in the figures of RFC 6396 §4 and RFC 8050 §4, read back by the reader, and a proptest that no record makes the reader panic. What bgpfcd writes, its files and their failures are tested in `bgpfcd`, and by `bgpdump` in `interop/`. |
@@ -494,7 +498,7 @@ cargo test --workspace --features profiling
 scripts/check-deps.sh                                   # std-only enforcement
 cargo +nightly miri test -p bgpfc-wire -p bgpfc-sys -p bgpfc-fib \
   -p bgpfc-rpki -p bgpfc-rtr -p bgpfc-bfd -p bgpfc-mrt -p bgpfc-bmp \
-  -p bgpfc-crypto \
+  -p bgpfc-crypto -p bgpfc-ospf \
   --features bgpfc-sys/profiling   # via scripts/miri.sh
 ```
 
