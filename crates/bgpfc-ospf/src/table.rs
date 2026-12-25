@@ -2,22 +2,13 @@
 //!
 //! Implements: RFC 2328 §11.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr};
 
+pub use bgpfc_igp::Hop;
+use bgpfc_igp::Shared;
 use bgpfc_wire::prefix::Prefix;
-
-/// Where a route goes: out of an interface, and to a router on it unless the
-/// destination is there itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Hop {
-    /// The interface.
-    pub interface: u32,
-    /// The router.
-    pub gateway: Option<IpAddr>,
-}
 
 /// What kind of path a route is, the best first (§11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -77,39 +68,6 @@ pub(crate) struct Route {
 
 // What a route is by, its sequence number and age are in the database.
 const _: () = assert!(size_of::<Route>() == 24);
-
-/// Things that many have, by number.
-#[derive(Debug)]
-pub(crate) struct Shared<T> {
-    all: Vec<T>,
-    numbers: HashMap<T, u32>,
-}
-
-impl<T> Default for Shared<T> {
-    fn default() -> Self {
-        Shared {
-            all: Vec::new(),
-            numbers: HashMap::new(),
-        }
-    }
-}
-
-impl<T: Clone + Eq + Hash> Shared<T> {
-    pub(crate) fn number(&mut self, value: T) -> u32 {
-        if let Some(n) = self.numbers.get(&value) {
-            return *n;
-        }
-        let n = u32::try_from(self.all.len()).unwrap_or(u32::MAX);
-        self.all.push(value.clone());
-        self.numbers.insert(value, n);
-        n
-    }
-
-    pub(crate) fn get(&self, number: u32) -> &T {
-        // invariant: numbers come from `number` alone.
-        &self.all[usize::try_from(number).unwrap_or(usize::MAX)]
-    }
-}
 
 /// The routes.
 #[derive(Debug, Default)]

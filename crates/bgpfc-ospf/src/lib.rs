@@ -26,7 +26,6 @@ pub mod lsa;
 pub mod neighbor;
 mod origin;
 pub mod packet;
-mod schedule;
 mod spf;
 pub mod table;
 

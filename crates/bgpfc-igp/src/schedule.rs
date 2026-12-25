@@ -15,7 +15,7 @@ const HOLD_DOWN: Duration = Duration::from_secs(10);
 
 /// When the next calculation is due.
 #[derive(Debug, Default)]
-pub(crate) struct Schedule {
+pub struct Schedule {
     at: Option<Instant>,
     /// The first change of the present unrest, and the last one.
     first: Option<Instant>,
@@ -24,7 +24,7 @@ pub(crate) struct Schedule {
 
 impl Schedule {
     /// Something changed.
-    pub(crate) fn request(&mut self, now: Instant) {
+    pub fn request(&mut self, now: Instant) {
         if self.last.is_none_or(|last| now >= last + HOLD_DOWN) {
             // QUIET.
             self.first = None;
@@ -39,11 +39,14 @@ impl Schedule {
         self.at.get_or_insert(now + delay);
     }
 
-    pub(crate) fn at(&self) -> Option<Instant> {
+    /// When it is due.
+    #[must_use]
+    pub fn at(&self) -> Option<Instant> {
         self.at
     }
 
-    pub(crate) fn done(&mut self, _now: Instant) {
+    /// It was done.
+    pub fn done(&mut self) {
         self.at = None;
     }
 }
