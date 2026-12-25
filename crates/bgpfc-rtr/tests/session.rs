@@ -96,6 +96,7 @@ struct Cache {
 impl Cache {
     fn new(version: Version) -> Cache {
         let empty = ValidationData {
+            keys: Arc::default(),
             vrps: Arc::default(),
             aspas: (version == Version::V2).then(Arc::default),
         };

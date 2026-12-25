@@ -2292,6 +2292,7 @@ mod tests {
         let opts = crate::args::parse(&["-c".to_owned(), "unused.conf".to_owned()]).unwrap();
         let cfg_id = cfg.router_id;
         let mut coordinator = crate::Coordinator {
+            signing: Arc::default(),
             opts: &opts,
             joined: crate::Joined(None),
             place: crate::Place(None),

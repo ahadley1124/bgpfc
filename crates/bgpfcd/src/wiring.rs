@@ -4,6 +4,7 @@ use std::num::NonZeroU8;
 use std::time::{Duration, Instant};
 
 use bgpfc_config::ast::{self, LimitAction, LimitOn, MaximumPrefix, Neighbor};
+use bgpfc_fsm::SignedPaths;
 use bgpfc_fsm::{Config, Damping, SendHoldTime};
 use bgpfc_rib::edge::{Edge, Service, Vrf};
 use bgpfc_rib::nexthop::IgpCost;
@@ -11,6 +12,7 @@ use bgpfc_rib::{Aggregation, Ases, LocalAs, LongLived, Network, Origination, Ses
 use bgpfc_rib::{
     Counted, Output, Over, PathLimit, Policies, PrefixLimit, Reflector, Rib, RouteServer,
 };
+use bgpfc_wire::bgpsec::Support;
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, FilterTuple, NextHopEncoding};
 use bgpfc_wire::orf::ADDRESS_PREFIX;
 use bgpfc_wire::types::AddressFamily;
@@ -33,9 +35,49 @@ pub(crate) fn ases(config: &bgpfc_config::Config) -> Ases {
     }
 }
 
+/// Whether there is a session with `n` without signed paths.
+fn signed_paths_needed(n: &Neighbor) -> SignedPaths {
+    match n.bgpsec {
+        Some(b) if b.required => SignedPaths::Required,
+        _ => SignedPaths::Wanted,
+    }
+}
+
+/// What becomes of the routes of `n` for their signatures. The session tells where there are any.
+fn path_signing(n: &Neighbor) -> bgpfc_rib::bgpsec::PathSigning {
+    bgpfc_rib::bgpsec::PathSigning {
+        drops: n.bgpsec.is_some_and(|b| b.not_valid == ast::NotValid::Drop),
+        ..Default::default()
+    }
+}
+
+/// What we say of signed paths to `n` (RFC 8205 §2.2): that we take them, and that we send them,
+/// which takes a key towards an external neighbor. Only of a family that there is on the session:
+/// "a BGP speaker MUST NOT advertise the capability of `BGPsec` support for a particular AFI unless
+/// it has also advertised the multiprotocol extension capability for the same AFI".
+fn signed_paths<'a>(
+    config: &bgpfc_config::Config,
+    n: &'a Neighbor,
+) -> impl Iterator<Item = Support> + 'a {
+    let signs = config.signing_key.is_some() || config.kind(n) == PeerKind::Internal;
+    let families = n
+        .families
+        .iter()
+        .filter(|f| n.bgpsec.is_some() && f.is_unicast());
+    families.flat_map(move |f| {
+        let one = |sends| Support {
+            version: 0,
+            sends,
+            rest: 0,
+            afi: f.afi,
+        };
+        std::iter::once(one(false)).chain(signs.then(|| one(true)))
+    })
+}
+
 /// The capabilities for `n` that do not change while it is configured so; the
 /// FSM adds those of the session. `filters` are ours for it.
-fn capabilities(n: &Neighbor, filters: &Filters) -> Vec<Capability> {
+fn capabilities(config: &bgpfc_config::Config, n: &Neighbor, filters: &Filters) -> Vec<Capability> {
     // RFC 2918 §4 and RFC 8654 §4: always offered.
     let mut all: Vec<Capability> = n
         .families
@@ -48,6 +90,7 @@ fn capabilities(n: &Neighbor, filters: &Filters) -> Vec<Capability> {
     if n.enhanced_refresh.is_some() {
         all.push(Capability::EnhancedRouteRefresh);
     }
+    all.extend(signed_paths(config, n).map(Capability::Bgpsec));
     // RFC 8950 §4: one triple per `extended-next-hop` family, each with an
     // IPv6 next hop, in one capability.
     if !n.extended_next_hop.is_empty() {
@@ -148,7 +191,8 @@ pub(crate) fn peer_config(
     // RFC 4760 §8: one Multiprotocol capability per configured family;
     // RFC 5291 §5: which filters we take, and which we have.
     let filters = config.filters(n);
-    fsm.capabilities = capabilities(n, &filters);
+    fsm.capabilities = capabilities(config, n, &filters);
+    fsm.signed_paths = signed_paths_needed(n);
     // RFC 9234 §4.1, §4.2: our BGP Role, advertised and checked by the FSM
     // on an external session.
     fsm.role = n.role;
@@ -210,6 +254,7 @@ pub(crate) fn peer_config(
                     theirs: false,
                 },
                 edge,
+                signing: path_signing(n),
                 // The RIB finds it out.
                 link_local: None,
                 on_link_next_hops: n.next_hop_check == ast::NextHopCheck::On
@@ -513,7 +558,7 @@ pub(crate) fn jitter_seed(salt: &impl std::hash::Hash) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use bgpfc_wire::types::Asn;
+    use bgpfc_wire::types::{Afi, Asn};
 
     use super::*;
     use bgpfc_wire::types::AddressFamily;
@@ -732,6 +777,45 @@ mod tests {
                 .contains(&Capability::EnhancedRouteRefresh)
         );
         assert_eq!(off.settings.refresh_stale_time, None);
+    }
+
+    /// RFC 8205 §2.2: to receive always, to send with a key, or within our own AS.
+    #[test]
+    fn signed_paths_are_offered_as_far_as_there_is_a_key() {
+        let offers = |block: &str| {
+            let text = format!(
+                "router-id 192.0.2.1; local-as 65000; {block}
+                 policy A {{ term a {{ action accept; }} }}
+                 neighbor 192.0.2.2 {{ remote-as 65001; bgpsec required; bgpsec-not-valid drop;
+                                       families ipv4-unicast; import A; export A; }}
+                 neighbor 192.0.2.3 {{ remote-as 65000; bgpsec yes; import A; export A; }}
+                 neighbor 192.0.2.4 {{ remote-as 65001; import A; export A; }}"
+            );
+            let cfg = bgpfc_config::parse_str("t", &text).unwrap();
+            let of = |n: &Neighbor| {
+                let p = peer_config(&cfg, n, None);
+                let all = p.fsm.capabilities.iter().filter_map(|c| match c {
+                    Capability::Bgpsec(s) => Some((s.afi, s.sends)),
+                    _ => None,
+                });
+                (
+                    all.collect::<Vec<_>>(),
+                    p.fsm.signed_paths,
+                    p.settings.options.signing.drops,
+                )
+            };
+            cfg.neighbors.iter().map(of).collect::<Vec<_>>()
+        };
+        let (v4, v6) = (Afi::Ipv4, Afi::Ipv6);
+        let inside = vec![(v4, false), (v4, true), (v6, false), (v6, true)];
+        let [outside, internal, none] = &offers("")[..] else {
+            panic!("three neighbors")
+        };
+        assert_eq!(*outside, (vec![(v4, false)], SignedPaths::Required, true));
+        assert_eq!(*internal, (inside, SignedPaths::Wanted, false));
+        assert_eq!(*none, (vec![], SignedPaths::Wanted, false));
+        let with_key = &offers("bgpsec { key-file \"/k\"; }")[0];
+        assert_eq!(with_key.0, [(v4, false), (v4, true)]);
     }
 
     #[test]

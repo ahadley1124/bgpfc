@@ -165,7 +165,7 @@ Example objects:
  "sidecar":null,"caches":[{"host":"127.0.0.1","port":3323,
  "preference":0,"in_use":true,"current":true}],"running":true,"state":"idle","connected":true,"version":1,"session_id":4242,
  "serial":17,"synced_seconds_ago":12,"expires_in_seconds":7188,
- "vrps":{"ipv4":512340,"ipv6":121877,"from":{"host":"127.0.0.1","port":3323}},"aspas":null,
+ "vrps":{"ipv4":512340,"ipv6":121877,"from":{"host":"127.0.0.1","port":3323}},"aspas":null,"router_keys":0,
  "failures":0,"last_error":null,"last_error_seconds_ago":null}
 
 {"mode":"sidecar","enforcement":"drop-invalid","startup":"accept","aspa":"monitor","validation":"active","waiting_seconds":null,
@@ -176,7 +176,7 @@ Example objects:
  "caches":[{"host":"127.0.0.1","port":41234,"preference":0,"in_use":true,"current":true}],
  "running":true,"state":"connecting","connected":false,"version":1,"session_id":4242,
  "serial":17,"synced_seconds_ago":1250,"expires_in_seconds":5950,
- "vrps":{"ipv4":512340,"ipv6":121877,"from":{"host":"127.0.0.1","port":41234}},"aspas":1420,
+ "vrps":{"ipv4":512340,"ipv6":121877,"from":{"host":"127.0.0.1","port":41234}},"aspas":1420,"router_keys":0,
  "failures":3,"last_error":"rtr cache connection failed cache=127.0.0.1:41234 error=\"Connection refused (os error 111)\" serving_vrps=634217 expires_in=5954s retry_in=19s",
  "last_error_seconds_ago":4}
 
@@ -495,6 +495,20 @@ are different things: `AS64496: providers AS64500 AS64511`; `AS64496: no
 ASPA`, which denies nothing (`"providers":null`); and `AS64496: no ASPA
 records in use` (`"records":false`), as with `aspa off` or a cache without
 RTR version 2.
+
+### Signed paths
+
+A route that came with signatures (`docs/config.md`, "Signed paths") ends in `bgpsec
+VERDICT`: `valid`, `not-valid` or `unverified`; in JSON it has the member `bgpsec`,
+which other routes have not. One that `bgpsec-not-valid drop` holds has `held` before
+it (`"held":"bgpsec"`):
+
+```
+!192.0.2.0/24                                198.51.100.1                             igp          -       - not-found 64511 64500 via 198.51.100.1 held bgpsec not-valid
+```
+
+`show neighbor` has a line `bgpsec receive FAMILIES send FAMILIES` where both sides
+said so in the OPEN, and `show rpki` one `router-keys N` where the cache has any.
 
 ### Changes of state
 
@@ -946,6 +960,7 @@ failures 0
 | `synced_seconds_ago` | `last sync` | since the cache's last End of Data |
 | `vrps` | `vrps` | the VRPs in use, per family, and `from` (`from`) the cache they came from, `host` and `port`: the one `in_use` marks, or after a reload maybe a cache the list no longer has; `null` once VRPs held from a cache bgpfcd moved away from expired. `vrps` is `null` (`none yet`) before any cache sent data, when every route is `disabled` |
 | `aspas` | `aspas` | how many ASPA records are in use, one an AS. `null` while there is no data, with `aspa off`, and when the cache speaks no RTR version that carries them; in the last case the text says `aspas none: ...` |
+| `router_keys` | `router-keys` | how many keys of routers are in use, with which signed paths are checked; the line is there if there is one. `null` without a client |
 | `expires_in_seconds` | `expire in` | until those VRPs expire unless a cache refreshes them (RFC 8210 §6); then every route becomes `not-found` |
 | `failures` | `failures` | failed attempts, connections lost before the cache was in sync, and No Data Available answers in a row; 0 again once a cache brings bgpfcd in sync |
 | `last_error`, `last_error_seconds_ago` | `last error` | the last warning or error the client logged, with its fields as the log line has them, and how long ago; the text line escapes any control character (`\n`, `\u{001b}`), so that what a cache wrote stays on its line |

@@ -65,6 +65,7 @@ fn sent(from: u8, a: &PathAttrs, to: u8) -> Option<PathAttrs> {
     let messages: Vec<Vec<u8>> = (sends(&out, to.addr).into_iter().flatten().cloned()).collect();
     // `decode_sent` is for peers outside.
     let ctx = DecodeContext {
+        signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
         peer: to.kind,

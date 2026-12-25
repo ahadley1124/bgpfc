@@ -10,6 +10,7 @@ use bgpfc_wire::as_path::PathRef;
 use bgpfc_wire::prefix::Prefix;
 
 use crate::aspa::{AspaSet, PathDirection};
+use crate::keys::RouterKeys;
 use crate::origin::RouteOrigin;
 use crate::set::VrpSet;
 use crate::source::ValidationSource;
@@ -24,6 +25,8 @@ pub struct ValidationData {
     /// verification is off or the cache does not send any (before RTR
     /// version 2), which is another thing than a cache that has none.
     pub aspas: Option<Arc<AspaSet>>,
+    /// The keys of routers, for signatures of paths. Version 0 of RTR has none.
+    pub keys: Arc<RouterKeys>,
 }
 
 impl ValidationSource for ValidationData {
@@ -35,6 +38,10 @@ impl ValidationSource for ValidationData {
         self.aspas
             .as_ref()
             .map_or(AspaState::Disabled, |set| set.verify(&path, direction))
+    }
+
+    fn router_keys(&self) -> Option<Arc<RouterKeys>> {
+        Some(Arc::clone(&self.keys))
     }
 }
 

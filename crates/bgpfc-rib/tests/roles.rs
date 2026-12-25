@@ -216,6 +216,7 @@ fn deliver(out: Vec<Output>, infos: &[PeerInfo], views: &mut [BTreeMap<Prefix, P
         };
         let i = infos.iter().position(|p| p.addr == peer).unwrap();
         let ctx = DecodeContext {
+            signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
             confederation: bgpfc_wire::update::Confederation::Outside,
             next_hops: bgpfc_wire::update::NextHops::Global,
             four_octet_as: true,

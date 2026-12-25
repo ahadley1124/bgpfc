@@ -122,7 +122,7 @@ use std::time::{Duration, Instant};
 
 use bgpfc_log::{Field, Level};
 use bgpfc_rpki::{
-    AffectedPrefixes, AspaSet, ValidationChange, ValidationData, ValidationSink, VrpSet,
+    AffectedPrefixes, AspaSet, RouterKeys, ValidationChange, ValidationData, ValidationSink, VrpSet,
 };
 use bgpfc_wire::prefix::Prefix;
 
@@ -383,6 +383,8 @@ pub struct Status {
     /// The ASPA records published with [`Status::vrps`]. `None` if they
     /// came in a session of a version without them.
     pub aspas: Option<Arc<AspaSet>>,
+    /// The keys of routers published with [`Status::vrps`].
+    pub keys: Arc<RouterKeys>,
     /// The cache [`Status::vrps`] came from: [`Status::cache`] once its
     /// session has published, and until then the cache the client moved
     /// away from, or the one an earlier client had the data from (RFC
@@ -446,6 +448,7 @@ impl Status {
             data: ValidationData {
                 vrps: Arc::clone(vrps),
                 aspas: self.aspas.clone(),
+                keys: Arc::clone(&self.keys),
             },
             expires_at: self.expires_at,
             source: self.source.clone(),
@@ -915,6 +918,7 @@ impl<S: ValidationSink> Worker<S> {
             expires_at: None,
             vrps: None,
             aspas: None,
+            keys: Arc::default(),
             source: None,
             vrps_ipv4: 0,
             vrps_ipv6: 0,
@@ -1495,6 +1499,7 @@ impl<S: ValidationSink> Worker<S> {
         if let (Some(old), true) = (&self.published, self.fresh_session) {
             change.affected = AffectedPrefixes::between(&old.vrps, &change.data.vrps);
             change.aspa = old.aspas != change.data.aspas;
+            change.keys = old.keys != change.data.keys;
         }
         self.fresh_session = false;
         self.held_expires = None;
@@ -1523,10 +1528,12 @@ impl<S: ValidationSink> Worker<S> {
         let data = ValidationData {
             vrps: Arc::default(),
             aspas: old.aspas.as_ref().map(|_| Arc::default()),
+            keys: Arc::default(),
         };
         let change = Commit {
             affected: AffectedPrefixes::between(&old.vrps, &data.vrps),
             aspa: old.aspas != data.aspas,
+            keys: old.keys != data.keys,
             data,
         };
         // No cache's data is in use now.
@@ -1606,6 +1613,9 @@ impl<S: ValidationSink> Worker<S> {
             expires_at: self.expires_at(),
             vrps: self.published.as_ref().map(|data| Arc::clone(&data.vrps)),
             aspas: self.published.as_ref().and_then(|data| data.aspas.clone()),
+            keys: (self.published.as_ref())
+                .map(|data| Arc::clone(&data.keys))
+                .unwrap_or_default(),
             source: self.source.clone(),
             vrps_ipv4: self.counts.0,
             vrps_ipv6: self.counts.1,

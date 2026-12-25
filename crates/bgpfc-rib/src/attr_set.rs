@@ -15,6 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::as_path::PathRef;
 use bgpfc_wire::attribute::{Aggregator, Origin};
+use bgpfc_wire::bgpsec::Signed;
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::encap::Encap;
 use bgpfc_wire::mp::NextHop;
@@ -58,6 +59,7 @@ struct Rare {
     reflection: Option<Box<Reflection>>,
     aigp: Option<Box<Aigp>>,
     nlri_rest: Box<[u8]>,
+    signed: Option<Box<Signed>>,
 }
 
 /// What takes a few bits: ORIGIN, which attributes there are, and the marks.
@@ -168,6 +170,7 @@ impl From<PathAttrs> for AttrSet {
             reflection: a.reflection,
             aigp: a.aigp,
             nlri_rest: a.nlri_rest,
+            signed: a.signed,
         };
         AttrSet {
             words: words.into_boxed_slice(),
@@ -206,6 +209,7 @@ impl AttrSet {
             reflection: self.reflection().map(|r| Box::new(r.clone())),
             aigp: self.aigp().map(|a| Box::new(a.clone())),
             nlri_rest: self.nlri_rest().into(),
+            signed: self.signed().map(|s| Box::new(s.clone())),
         }
     }
 
@@ -423,6 +427,12 @@ impl AttrSet {
         self.rare.as_ref().map_or(&[], |r| &r.nlri_rest)
     }
 
+    /// The signed path that the route came with.
+    #[must_use]
+    pub fn signed(&self) -> Option<&Signed> {
+        self.rare.as_ref()?.signed.as_deref()
+    }
+
     /// Octets on the heap beyond the set itself, for memory accounting.
     #[must_use]
     pub fn heap_size(&self) -> usize {
@@ -432,6 +442,7 @@ impl AttrSet {
                     + (r.unknown.iter())
                         .map(|u| size_of::<UnknownAttribute>() + u.value.len())
                         .sum::<usize>()
+                    + (r.signed.as_ref()).map_or(0, |s| s.path.encoded_len())
             })
     }
 }
@@ -488,6 +499,14 @@ impl Rare {
         if let Some(a) = &self.aigp {
             w.len(a.as_bytes().len());
             w.put(a.as_bytes());
+        }
+        if let Some(s) = &self.signed {
+            // The signatures alone tell one from another.
+            let blocks = s.path.blocks.iter().flat_map(|b| &b.signatures);
+            for signature in blocks {
+                w.put(&signature.octets);
+            }
+            w.put(&[s.verdict as u8]);
         }
         w.len(self.nlri_rest.len());
         w.put(&self.nlri_rest);

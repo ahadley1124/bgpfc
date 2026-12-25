@@ -114,6 +114,7 @@ fn clause(cfg: &Config, m: &Match) -> Result<Clause, String> {
         Match::Neighbor(a) => Clause::Neighbor(*a),
         Match::Attribute(code) => Clause::Attribute(*code),
         Match::Rpki(state) => Clause::Rpki(*state),
+        Match::Bgpsec(verdict) => Clause::Bgpsec(*verdict),
         Match::Family(family) => Clause::Family(*family),
     })
 }

@@ -150,6 +150,7 @@ fn note(log: &mut Log, out: &[Output], infos: &[PeerInfo], at: Instant) {
         };
         let info = infos.iter().find(|i| i.addr == *peer).unwrap();
         let ctx = DecodeContext {
+            signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
             confederation: bgpfc_wire::update::Confederation::Outside,
             next_hops: bgpfc_wire::update::NextHops::Global,
             four_octet_as: info.four_octet_as,

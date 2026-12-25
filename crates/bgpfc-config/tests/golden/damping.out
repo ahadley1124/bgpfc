@@ -14,6 +14,7 @@ Config {
         relax: false,
     },
     mpls: None,
+    signing_key: None,
     igp_cost: Off,
     originate: None,
     redistribute: None,
@@ -239,6 +240,7 @@ Config {
                 receive: None,
             },
             aigp: None,
+            bgpsec: None,
         },
         Neighbor {
             pos: Pos {
@@ -315,6 +317,7 @@ Config {
                 receive: None,
             },
             aigp: None,
+            bgpsec: None,
         },
         Neighbor {
             pos: Pos {
@@ -384,6 +387,7 @@ Config {
                 receive: None,
             },
             aigp: None,
+            bgpsec: None,
         },
     ],
     dynamic: [],

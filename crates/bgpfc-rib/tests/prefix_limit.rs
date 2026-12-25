@@ -247,6 +247,7 @@ fn the_prefix_limit_counts_held_routes_and_never_moves_with_enforcement() {
     outputs(|o| rib.set_enforcement(Enforcement::DropInvalid, now, o));
     outputs(|o| rib.peer_up(peer.clone(), now, o));
     let change = |vrps: Vec<Vrp>| ValidationChange {
+        keys: false,
         source: Arc::new(vrps.into_iter().collect::<VrpSet>()),
         affected: AffectedPrefixes::All,
         aspa: false,

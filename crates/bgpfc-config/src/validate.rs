@@ -254,8 +254,24 @@ pub(crate) fn warnings(cfg: &Config) -> Vec<ConfigError> {
             ));
         }
     }
+    unverified(cfg, &mut warnings);
     unfiltered(cfg, &mut warnings);
     warnings
+}
+
+/// RFC 8205 §5.1: the keys to check paths with come from a cache.
+fn unverified(cfg: &Config, warnings: &mut Vec<ConfigError>) {
+    let checked = |n: &&Neighbor| n.bgpsec.is_some() && cfg.kind(n) == PeerKind::External;
+    if cfg.rpki.mode != crate::ast::RpkiMode::Disabled {
+        return;
+    }
+    for n in cfg.neighbor_blocks().filter(checked) {
+        let text = format!(
+            "{}: `bgpsec` without `rpki`: there are no keys to check signatures with",
+            n.label()
+        );
+        warnings.push(ConfigError::new(n.pos, text));
+    }
 }
 
 /// RFC 7454 §6 and RFC 8212: a policy that the file names satisfies the rule

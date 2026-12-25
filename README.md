@@ -369,10 +369,19 @@ Traffic is shared equally, or by the Link Bandwidth extended communities
 advertised as ever. Tested against BIRD and FRR
 (`interop/tests/multipath.rs`).
 
+### BGPsec
+
+With `bgpsec yes;` for a neighbor, paths come and go with a signature of each AS (RFC
+8205, RFC 8608), with a private key of one's own and the public ones from the RPKI cache
+over RTR. Policy can ask for `valid` and `not-valid`, and routes are judged again when
+keys come or go. Off by default: see "Signed paths" in [`docs/config.md`](docs/config.md),
+also for what is not reviewed. Tested with the examples of the RFCs, with keys of OpenSSL
+that StayRTR serves, and through three bgpfcd (`interop/tests/bgpsec.rs`); BIRD, FRR and
+GoBGP do not have it.
+
 ### Later
 
-[`AGENTS.md`](AGENTS.md) §9 steps 29 and 31, with an issue for each part: VPNs
-and labels in the kernel, and BGPsec. [`docs/bgp-rfcs.md`](docs/bgp-rfcs.md) lists every BGP RFC
+[`docs/bgp-rfcs.md`](docs/bgp-rfcs.md) lists every BGP RFC
 and where bgpfc stands with it.
 
 The full reference list is in [`RESOURCES.md`](RESOURCES.md).
@@ -393,12 +402,13 @@ crates/
   bgpfc-sys      the ONLY crate with `unsafe`: hand-written extern "C" decls
   bgpfc-log      leveled stderr logger
   bgpfc-control  Unix-socket protocol, HTTP/1.1 server, JSON writer
-  bgpfc-rpki     VRP and ASPA sets, RFC 6811 origin validation, path verification (no I/O)
+  bgpfc-rpki     VRP and ASPA sets, RFC 6811 origin validation, path verification,
+                 signed paths (no I/O)
   bgpfc-rtr      RTR (RFC 8210/6810, version 2): PDU codec, session machine, client thread
   bgpfc-sidecar  Routinator as a supervised child process (restart back-off, stop)
   bgpfc-prof     profiling counters and histograms (only with --features profiling)
   bgpfc-bench    load generator, benchmark harness, micro-benchmarks (dev tooling)
-  bgpfc-crypto   MD5, SHA-1 and SHA-2, and HMAC with them
+  bgpfc-crypto   MD5, SHA-1 and SHA-2, HMAC with them, and ECDSA with P-256
   bgpfc-igp      what OSPF and IS-IS share: checksum, back-off, next hops
   bgpfc-ospf     OSPF versions 2 and 3: packets, database, routes (no I/O, time injected)
   bgpfc-isis     IS-IS: PDUs, database, routes (no I/O, time injected)

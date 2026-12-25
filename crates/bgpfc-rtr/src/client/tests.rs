@@ -948,6 +948,7 @@ mod net {
         let cache = TestCache::new();
         let held = Held {
             data: ValidationData {
+                keys: Arc::default(),
                 vrps: Arc::new(set(&[a(), b()])),
                 aspas: None,
             },
@@ -981,6 +982,7 @@ mod net {
         let gone = TestCache::new().entry(0);
         let held = Held {
             data: ValidationData {
+                keys: Arc::default(),
                 vrps: Arc::new(set(&[a(), b()])),
                 aspas: None,
             },

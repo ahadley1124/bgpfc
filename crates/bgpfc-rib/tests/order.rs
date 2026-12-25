@@ -369,6 +369,7 @@ fn data() -> impl Strategy<Value = ValidationData> {
         proptest::option::weighted(0.9, proptest::collection::vec(aspa(), 0..5)),
     )
         .prop_map(|(vrps, aspas)| ValidationData {
+            keys: Arc::default(),
             vrps: Arc::new(vrps.into_iter().collect()),
             aspas: aspas.map(|list| {
                 let mut set = AspaSet::default();
@@ -488,6 +489,7 @@ fn interleaved(
         outputs(|o| {
             rib.validation_changed(
                 ValidationChange {
+                    keys: false,
                     source: Arc::new(sources[k].clone()),
                     affected,
                     aspa,
@@ -539,6 +541,7 @@ fn source_first_under(
         outputs(|o| {
             rib.validation_changed(
                 ValidationChange {
+                    keys: false,
                     source: Arc::new(source.clone()),
                     affected: AffectedPrefixes::All,
                     aspa: true,
@@ -645,6 +648,7 @@ fn reimported(
     let mut rib = Rib::with_policies(LOCAL_AS, Box::new(PerPeer(before)));
     set_acting(&mut rib, mode, now);
     let source = ValidationChange {
+        keys: false,
         source: Arc::new(source.clone()),
         affected: AffectedPrefixes::All,
         aspa: true,

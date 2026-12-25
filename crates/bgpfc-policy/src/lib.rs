@@ -31,6 +31,7 @@ use bgpfc_rib::{
 };
 use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::attribute::Origin;
+use bgpfc_wire::bgpsec::Verdict as PathVerdict;
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
@@ -74,6 +75,7 @@ enum Clause {
     Neighbor(IpAddr),
     Attribute(u8),
     Rpki(RovState),
+    Bgpsec(Option<PathVerdict>),
     Family(AddressFamily),
 }
 
@@ -285,6 +287,9 @@ impl PolicySet {
             Clause::Rpki(wanted) => (route.egress)
                 .map_or(rov, |e| e.state(attrs.as_path()))
                 .satisfies(*wanted),
+            // RFC 8205 §5.1: "the handling of the validation states, is a matter of local
+            // policy".
+            Clause::Bgpsec(wanted) => attrs.signed().map(|s| s.verdict) == *wanted,
             Clause::Family(family) => route.family == *family,
         }
     }

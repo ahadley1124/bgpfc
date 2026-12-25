@@ -39,6 +39,8 @@ use bgpfc_bmp::Down;
 use bgpfc_fsm::{Action, Event, Fsm, Session, State};
 use bgpfc_log::Level;
 use bgpfc_wire::attribute::PathAttribute;
+use bgpfc_wire::bgpsec::SignedFamilies;
+use bgpfc_wire::capability::Capability;
 use bgpfc_wire::error::{CeaseSubcode, DecodeError, ErrorCode, OpenSubcode};
 use bgpfc_wire::header::{MAX_EXTENDED_MESSAGE_LEN, MAX_MESSAGE_LEN, MessageType, frame};
 use bgpfc_wire::keepalive::KEEPALIVE;
@@ -46,6 +48,7 @@ use bgpfc_wire::notification::{NotificationMessage, max_data_len};
 use bgpfc_wire::open::OpenMessage;
 use bgpfc_wire::orf::{Change, FilterMessage, PrefixEntry, When};
 use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::role::Role;
 use bgpfc_wire::route_refresh::{ROUTE_REFRESH_LEN, RefreshSubtype, RouteRefreshMessage};
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::{
@@ -54,6 +57,7 @@ use bgpfc_wire::update::{
 
 use crate::auth::PeerAuth;
 use crate::bfd::Bfd;
+use crate::bgpsec::Signing;
 use crate::drain::Drain;
 use crate::malformed::Malformed;
 use crate::messages::PrefixLimitHit;
@@ -422,6 +426,8 @@ pub(crate) struct Peer {
     bfd: Option<Bfd>,
     /// The log of the `mrt` block.
     mrt: Option<Arc<crate::mrt::Log>>,
+    /// The keys of signed paths.
+    signing: Option<Arc<Signing>>,
     /// See [`PeerHandle::unused_from`].
     unused: Arc<Mutex<Option<Instant>>>,
     /// How long the RIB keeps the routes of the last session for the next
@@ -510,6 +516,7 @@ pub(crate) fn prepare(
         path_failure,
         bfd: None,
         mrt: None,
+        signing: None,
         unused,
         kept_until: None,
         new_auth,
@@ -537,15 +544,17 @@ impl Peer {
         self
     }
 
-    /// The peer, telling `bfd` of its sessions.
-    pub(crate) fn watched_by(mut self, bfd: &Bfd) -> Peer {
+    /// The peer, telling `bfd` of its sessions, putting what it receives into the log of `mrt`,
+    /// and checking and signing paths with the keys of `signing`.
+    pub(crate) fn equipped(
+        mut self,
+        bfd: &Bfd,
+        mrt: &crate::mrt::Mrt,
+        signing: &Arc<Signing>,
+    ) -> Peer {
         self.bfd = Some(bfd.clone());
-        self
-    }
-
-    /// The peer, putting what it receives into `log`.
-    pub(crate) fn logged_to(mut self, log: Arc<crate::mrt::Log>) -> Peer {
-        self.mrt = Some(log);
+        self.mrt = Some(mrt.log());
+        self.signing = Some(Arc::clone(signing));
         self
     }
 
@@ -750,7 +759,7 @@ impl Peer {
                 }
                 Action::SendKeepalive => self.write_raw(&KEEPALIVE),
                 Action::SendNotification(n) => notified |= self.send_notification(&n),
-                Action::SessionUp(session) => self.session_up(session),
+                Action::SessionUp(session) => self.session_up(*session),
                 Action::SessionDown { retain } => {
                     self.kept_until = retain.as_ref().map(|r| {
                         let long = r.long_lived.iter().map(|(_, secs)| *secs).max();
@@ -801,6 +810,16 @@ impl Peer {
             hold = session.hold_time,
             families = session.families.len()
         );
+        // RFC 8205 §7.1: "It is RECOMMENDED that an implementation log the failure to
+        // properly negotiate a BGPsec session."
+        let ours = &self.cfg.fsm.capabilities;
+        let wanted = ours.iter().any(|c| matches!(c, Capability::Bgpsec(_)));
+        if wanted && !session.signed_receive.any() && !session.signed_send.any() {
+            bgpfc_log::warn!(
+                "the neighbor has no bgpsec: paths are unsigned",
+                peer = self.cfg.addr
+            );
+        }
         if let Some(c) = &mut self.conn {
             c.extended
                 .store(session.extended_messages, Ordering::Relaxed);
@@ -1532,7 +1551,8 @@ impl Peer {
                 #[cfg(feature = "profiling")]
                 bgpfc_prof::metrics::UPDATES_SENT.add(messages.len());
                 for m in &messages {
-                    self.write_raw(m);
+                    let signed = self.signed(m);
+                    self.write_raw(signed.as_deref().unwrap_or(m));
                 }
                 self.updates_out += 1;
                 self.fsm.message_sent(now);
@@ -1545,6 +1565,13 @@ impl Peer {
                 self.rib_send(RibMsg::Room);
             }
         }
+    }
+
+    /// The message with the signature that its path is to have, if it is to.
+    fn signed(&self, message: &[u8]) -> Option<Vec<u8>> {
+        let session = self.session.as_ref();
+        let session = session.filter(|s| s.signed_send.any() && s.peer == PeerKind::External)?;
+        self.signing.as_ref()?.sign(message, session)
     }
 
     fn write_message(&mut self, kind: MessageType, body: &[u8]) {
@@ -1808,6 +1835,15 @@ impl Peer {
         }
     }
 
+    /// See to the signatures of the path of a route received.
+    fn check_signatures(&self, decoded: &mut DecodedUpdate) {
+        if let (Some(signing), Some(s)) = (&self.signing, &self.session) {
+            let transparent =
+                self.cfg.settings.options.any_first_as || s.role == Some(Role::RouteServerClient);
+            signing.received(decoded, s, self.fsm.local_as(), transparent);
+        }
+    }
+
     fn update(&mut self, body: &[u8], now: Instant) {
         #[cfg(feature = "profiling")]
         let started = bgpfc_prof::now();
@@ -1825,7 +1861,8 @@ impl Peer {
         let families = (self.session.as_ref()).map_or(&[][..], |s| &s.receive_families);
         let decoded = UpdateMessage::decode(body, &ctx);
         match decoded.and_then(|d| unless_alone(d, families)) {
-            Ok(decoded) => {
+            Ok(mut decoded) => {
+                self.check_signatures(&mut decoded);
                 let established = self.fsm.state() == State::Established;
                 self.event(Event::UpdateMsg, now);
                 if established {
@@ -2178,6 +2215,8 @@ fn decode_context(session: Option<&Session>, allow_as_set: bool) -> DecodeContex
             // RFC 7911 §5: the peer sends Path Identifiers for the
             // families we advertised Receive for and it advertised Send.
             add_path: bgpfc_wire::update::AddPathFamilies::of(&s.add_path_receive),
+            // RFC 8205 §2.2.
+            signed_paths: s.signed_receive,
         },
         None => DecodeContext {
             next_hops: bgpfc_wire::update::NextHops::Global,
@@ -2187,6 +2226,7 @@ fn decode_context(session: Option<&Session>, allow_as_set: bool) -> DecodeContex
             allow_as_set,
             extended_next_hop: false,
             add_path: bgpfc_wire::update::AddPathFamilies::NONE,
+            signed_paths: SignedFamilies::NONE,
         },
     }
 }
@@ -3069,6 +3109,7 @@ mod tests {
         let enh = Capability::ExtendedNextHop(vec![NextHopEncoding::IPV4_UNICAST_VIA_IPV6]);
         let mp = Capability::Multiprotocol(v4);
         let attrs = bgpfc_rib::PathAttrs {
+            signed: None,
             nlri_rest: Box::default(),
             aigp: None,
             marks: bgpfc_rib::Marks::default(),

@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 use bgpfc_rpki::RovState;
 use bgpfc_wire::attribute::{Origin, expected_flags};
+use bgpfc_wire::bgpsec::Verdict;
 use bgpfc_wire::prefix::Prefix;
 
 use super::{Lowerer, Once};
@@ -308,6 +309,10 @@ impl Lowerer {
                 self.parse(a, "`valid`, `invalid`, `not-found` or `disabled`")
                     .map(Match::Rpki)
             }
+            "bgpsec" => {
+                let a = one(self)?;
+                self.path_verdict(a)
+            }
             "family" => {
                 let a = one(self)?;
                 self.family(a).map(Match::Family)
@@ -317,6 +322,22 @@ impl Lowerer {
                 None
             }
         }
+    }
+
+    /// What `match bgpsec` asks for.
+    fn path_verdict(&mut self, a: &Arg) -> Option<Match> {
+        let verdict = match a.value.as_str() {
+            "valid" => Some(Verdict::Valid),
+            "not-valid" => Some(Verdict::NotValid),
+            "unverified" => Some(Verdict::Unverified),
+            "unsigned" => None,
+            _ => {
+                let all = "`valid`, `not-valid`, `unverified` or `unsigned`";
+                self.err(a.pos, format!("expected {all}, found `{}`", a.value));
+                return None;
+            }
+        };
+        Some(Match::Bgpsec(verdict))
     }
 
     fn community_op(&mut self, a: &Arg) -> Option<CommunityOp> {

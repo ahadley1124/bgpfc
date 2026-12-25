@@ -87,6 +87,8 @@ impl Router {
 
     fn up(&self, n: u8, change: impl FnOnce(&mut Session)) {
         let mut session = Session {
+            signed_send: bgpfc_wire::bgpsec::SignedFamilies::NONE,
+            signed_receive: bgpfc_wire::bgpsec::SignedFamilies::NONE,
             filters_send: Vec::new(),
             filters_receive: Vec::new(),
             peer_as: Asn(65_000 + u32::from(n)),

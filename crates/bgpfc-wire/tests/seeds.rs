@@ -16,10 +16,14 @@ use bgpfc_wire::update::{AddPathFamilies, DecodeContext, PeerKind, UpdateMessage
 mod checks;
 
 /// What RFC 7606 §2 makes of `body` on an external session with four-octet
-/// AS numbers and no ADD-PATH, or with it for IPv4 and IPv6 unicast.
+/// AS numbers and signed paths, and no ADD-PATH, or with it for IPv4 and IPv6 unicast.
 fn reaction(body: &[u8], add_path: bool) -> &'static str {
     let families = [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST];
     let ctx = DecodeContext {
+        signed_paths: bgpfc_wire::bgpsec::SignedFamilies {
+            ipv4: true,
+            ipv6: true,
+        },
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,

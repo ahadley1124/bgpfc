@@ -43,6 +43,7 @@ use bgpfc_rib::nexthop::{Hop, KERNELS, Resolution};
 use bgpfc_rib::{AspaState, Counted, Forward, Held, LocalSource, RouteStatus};
 use bgpfc_rpki::{RouteOrigin, RovState, Startup, Vrp, VrpSet};
 use bgpfc_sidecar::SidecarState;
+use bgpfc_wire::bgpsec::SignedFamilies;
 use bgpfc_wire::encap::Encap;
 use bgpfc_wire::flow;
 use bgpfc_wire::link_state;
@@ -1179,6 +1180,9 @@ fn rpki_lines(r: &RpkiReport, now: Instant) -> Vec<String> {
                 .to_owned(),
         );
     }
+    if !s.keys.is_empty() {
+        lines.push(format!("router-keys {}", s.keys.len()));
+    }
     lines.push(format!("failures {}", s.failures));
     if let (Some(e), Some(at)) = (&s.last_error, s.last_error_at) {
         lines.push(format!(
@@ -1297,6 +1301,7 @@ fn write_rpki(j: &mut Json, r: &RpkiReport, now: Instant) {
             "expires_in_seconds",
             "vrps",
             "aspas",
+            "router_keys",
         ] {
             j.key(key).null();
         }
@@ -1338,19 +1343,16 @@ fn write_rpki(j: &mut Json, r: &RpkiReport, now: Instant) {
     } else {
         j.null();
     }
-    j.field_opt_num(
-        "aspas",
-        s.aspas
-            .as_ref()
-            .map(|a| u64::try_from(a.len()).unwrap_or(u64::MAX)),
-    )
-    .field_num("failures", s.failures)
-    .field_opt("last_error", s.last_error.as_deref())
-    .field_opt_num(
-        "last_error_seconds_ago",
-        s.last_error_at.map(|at| seconds_between(at, now)),
-    )
-    .end_object();
+    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    j.field_opt_num("aspas", s.aspas.as_ref().map(|a| count(a.len())))
+        .field_num("router_keys", count(s.keys.len()))
+        .field_num("failures", s.failures)
+        .field_opt("last_error", s.last_error.as_deref())
+        .field_opt_num(
+            "last_error_seconds_ago",
+            s.last_error_at.map(|at| seconds_between(at, now)),
+        )
+        .end_object();
 }
 
 /// Ask the RIB thread for the routes whose state changed last.
@@ -2375,6 +2377,18 @@ fn graceful_restart_lines(r: &PeerReport, restart: &RestartReport) -> Vec<String
     lines
 }
 
+/// The families of signed paths, or `none`.
+fn signed_text(families: SignedFamilies) -> String {
+    let all = [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST];
+    let all = all.into_iter().filter(|f| families.contains(*f));
+    let all: Vec<String> = all.map(|f| f.to_string()).collect();
+    if all.is_empty() {
+        "none".to_owned()
+    } else {
+        all.join(",")
+    }
+}
+
 /// The `role` member of a session: our BGP Role and the one the neighbor
 /// sent (RFC 9234 §4.1), `null` without a Role of ours.
 fn write_role(j: &mut Json, s: &bgpfc_fsm::Session) {
@@ -2491,6 +2505,14 @@ fn session_lines(
             "  add-path receive {} send {}",
             list(receive),
             list(send)
+        ));
+    }
+    if s.signed_receive.any() || s.signed_send.any() {
+        // RFC 8205 §2.2.
+        lines.push(format!(
+            "  bgpsec receive {} send {}",
+            signed_text(s.signed_receive),
+            signed_text(s.signed_send)
         ));
     }
     lines.push(format!(
@@ -2940,13 +2962,16 @@ fn route_line(r: &RouteReport) -> String {
             Some(Held::OffLink) => " next hop not on a shared network".to_owned(),
             Some(Held::Damped) => " damped".to_owned(),
             Some(Held::Flow) => " not the neighbor's traffic".to_owned(),
+            // What came of checking it is said below.
+            Some(Held::Bgpsec) => " held".to_owned(),
             Some(by) => format!(" held by {by}"),
         },
         // RFC 4724 §4.2: its peer's session ended, and the route is kept
         // until the peer sends it again.
         if r.stale { " stale" } else { "" },
         if r.multipath { " multipath" } else { "" }
-    ) + &purpose(r)
+    ) + &(a.signed()).map_or(String::new(), |s| format!(" bgpsec {}", s.verdict))
+        + &purpose(r)
 }
 
 /// The next hop of a route: where its traffic goes, or for one that no traffic
@@ -3118,6 +3143,9 @@ fn route_json(j: &mut Json, r: &RouteReport) {
     // the peer sends them for.
     if let Some(id) = r.path_id {
         j.field_num("path_id", id.0);
+    }
+    if let Some(s) = a.signed() {
+        j.field_display("bgpsec", s.verdict);
     }
     j.field_bool("best", r.best)
         .field_bool("multipath", r.multipath)
@@ -3775,6 +3803,8 @@ mod tests {
     fn neighbor_detail_shows_the_extended_next_hop_families() {
         use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
         let mut session = bgpfc_fsm::Session {
+            signed_send: bgpfc_wire::bgpsec::SignedFamilies::NONE,
+            signed_receive: bgpfc_wire::bgpsec::SignedFamilies::NONE,
             filters_send: Vec::new(),
             filters_receive: Vec::new(),
             peer_as: Asn(65_001),
@@ -3999,6 +4029,8 @@ mod tests {
     /// A session with AS 65001 that agreed on `families` and nothing else.
     fn plain_session(families: &[AddressFamily]) -> bgpfc_fsm::Session {
         bgpfc_fsm::Session {
+            signed_send: bgpfc_wire::bgpsec::SignedFamilies::NONE,
+            signed_receive: bgpfc_wire::bgpsec::SignedFamilies::NONE,
             filters_send: Vec::new(),
             filters_receive: Vec::new(),
             peer_as: Asn(65_001),
@@ -5065,6 +5097,7 @@ mod tests {
             prefix: prefix.parse().unwrap(),
             peer: IpAddr::V4(peer),
             attrs: Arc::new(bgpfc_rib::AttrSet::from(bgpfc_rib::PathAttrs {
+                signed: None,
                 nlri_rest: Box::default(),
                 aigp: None,
                 marks: bgpfc_rib::Marks::default(),
@@ -5104,6 +5137,8 @@ mod tests {
             state: bgpfc_fsm::State::Established,
             since: Duration::from_secs(5),
             session: Some(bgpfc_fsm::Session {
+                signed_send: bgpfc_wire::bgpsec::SignedFamilies::NONE,
+                signed_receive: bgpfc_wire::bgpsec::SignedFamilies::NONE,
                 filters_send: Vec::new(),
                 filters_receive: Vec::new(),
                 peer_as: Asn(65_001),
@@ -5252,6 +5287,8 @@ mod tests {
         use bgpfc_wire::role::Role;
         use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
         let session = bgpfc_fsm::Session {
+            signed_send: bgpfc_wire::bgpsec::SignedFamilies::NONE,
+            signed_receive: bgpfc_wire::bgpsec::SignedFamilies::NONE,
             filters_send: Vec::new(),
             filters_receive: Vec::new(),
             peer_as: Asn(65_001),
@@ -5345,6 +5382,8 @@ mod tests {
         let v6 = AddressFamily::IPV6_UNICAST;
         let addr: IpAddr = "192.0.2.2".parse().unwrap();
         let session = bgpfc_fsm::Session {
+            signed_send: bgpfc_wire::bgpsec::SignedFamilies::NONE,
+            signed_receive: bgpfc_wire::bgpsec::SignedFamilies::NONE,
             filters_send: Vec::new(),
             filters_receive: Vec::new(),
             peer_as: Asn(65_001),
@@ -6175,6 +6214,7 @@ mod tests {
                  cache rtr.example.net preference 10; }",
             ),
             status: Some(Status {
+                keys: Arc::default(),
                 cache: Cache {
                     preference: 10,
                     ..Cache::new("rtr.example.net")
@@ -6242,7 +6282,7 @@ mod tests {
                 r#""running":true,"state":"idle","connected":true,"version":1,"#,
                 r#""session_id":4242,"serial":17,"synced_seconds_ago":12,"#,
                 r#""expires_in_seconds":7188,"#,
-                r#""vrps":{"ipv4":2,"ipv6":1,"from":{"host":"rtr.example.net","port":323}},"aspas":null,"#,
+                r#""vrps":{"ipv4":2,"ipv6":1,"from":{"host":"rtr.example.net","port":323}},"aspas":null,"router_keys":0,"#,
                 r#""failures":0,"#,
                 r#""last_error":"rtr cache connection timed out cache=127.0.0.1:3323","#,
                 r#""last_error_seconds_ago":30}"#
@@ -6280,7 +6320,7 @@ mod tests {
         );
         assert!(
             r.json.contains(
-                r#""session_id":null,"serial":null,"synced_seconds_ago":null,"expires_in_seconds":null,"vrps":null,"aspas":null,"failures":3,"last_error":null"#
+                r#""session_id":null,"serial":null,"synced_seconds_ago":null,"expires_in_seconds":null,"vrps":null,"aspas":null,"router_keys":0,"failures":3,"last_error":null"#
             ),
             "{}",
             r.json
@@ -6321,7 +6361,7 @@ mod tests {
                 r#""preference":0,"in_use":false,"current":false}],"#,
                 r#""running":false,"state":null,"#,
                 r#""connected":false,"version":null,"session_id":null,"serial":null,"#,
-                r#""synced_seconds_ago":null,"expires_in_seconds":null,"vrps":null,"aspas":null,"#,
+                r#""synced_seconds_ago":null,"expires_in_seconds":null,"vrps":null,"aspas":null,"router_keys":null,"#,
                 r#""failures":0,"last_error":null,"last_error_seconds_ago":null}"#
             )
         );
@@ -6575,7 +6615,7 @@ mod tests {
                 r#""running":true,"state":"idle","connected":true,"version":1,"#,
                 r#""session_id":4242,"serial":17,"synced_seconds_ago":12,"#,
                 r#""expires_in_seconds":7188,"#,
-                r#""vrps":{"ipv4":2,"ipv6":1,"from":{"host":"127.0.0.1","port":41234}},"aspas":null,"#,
+                r#""vrps":{"ipv4":2,"ipv6":1,"from":{"host":"127.0.0.1","port":41234}},"aspas":null,"router_keys":0,"#,
                 r#""failures":0,"last_error":null,"last_error_seconds_ago":null}"#
             )
         );
@@ -6874,7 +6914,7 @@ mod tests {
                 r#""waiting_seconds":null,"sidecar":null,"caches":[],"#,
                 r#""running":false,"state":null,"#,
                 r#""connected":false,"version":null,"session_id":null,"serial":null,"#,
-                r#""synced_seconds_ago":null,"expires_in_seconds":null,"vrps":null,"aspas":null,"#,
+                r#""synced_seconds_ago":null,"expires_in_seconds":null,"vrps":null,"aspas":null,"router_keys":null,"#,
                 r#""failures":0,"last_error":null,"last_error_seconds_ago":null}"#
             )
         );
@@ -6914,7 +6954,7 @@ mod tests {
             render_rpki(&waiting, now),
         ];
         let expected = members(&r.json);
-        assert_eq!(expected.len(), 21, "{expected:?}");
+        assert_eq!(expected.len(), 22, "{expected:?}");
         for shape in shapes {
             assert_eq!(members(&shape.json), expected, "{}", shape.json);
         }

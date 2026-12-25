@@ -677,6 +677,7 @@ fn as_numbers(a: &AttrSet) -> Vec<u32> {
 /// AS, which the session rewrite prepends.
 pub(super) fn wire(out: &[Output], to: &PeerInfo) -> Vec<Wire> {
     let ctx = DecodeContext {
+        signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,

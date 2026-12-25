@@ -14,6 +14,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::as_path::{AsPath, AsPathSegment, Segment, SegmentType};
 use bgpfc_wire::attribute::{Aggregator, Origin, PathAttribute, code};
+use bgpfc_wire::bgpsec::Support;
 use bgpfc_wire::capability::{
     AddPathMode, AddPathTuple, Capability, GracefulRestart, GracefulRestartFamily, LongLivedFamily,
     NextHopEncoding,
@@ -166,10 +167,18 @@ fn capability() -> impl Strategy<Value = Capability> {
             };
             Capability::LongLived(tuples.into_iter().map(tuple).collect())
         }),
+        (0u8..16, any::<bool>(), 0u8..8, any::<u16>()).prop_map(|(version, sends, rest, afi)| {
+            Capability::Bgpsec(Support {
+                version,
+                sends,
+                rest,
+                afi: Afi::from_u16(afi),
+            })
+        }),
         (
             any::<u8>().prop_filter("known code", |c| !matches!(
                 c,
-                1 | 2 | 5 | 6 | 9 | 64 | 65 | 69 | 70 | 71
+                1 | 2 | 5 | 6 | 7 | 9 | 64 | 65 | 69 | 70 | 71
             )),
             vec(any::<u8>(), 0..=255)
         )
@@ -327,7 +336,7 @@ fn unknown_code() -> impl Strategy<Value = u8> {
         19u8..=25,
         27u8..=28,
         30u8..=31,
-        33u8..=34,
+        Just(34u8),
         36u8..=38,
         40u8..=255
     ]
@@ -504,6 +513,7 @@ fn with_path_ids(mut m: UpdateMessage, on: AddPathFamilies, pool: &[u32]) -> Upd
 /// The round trips negotiate RFC 8950 so that IPv4 NLRI may carry an IPv6
 /// next hop; `ipv6_next_hop_for_ipv4_only_when_negotiated` covers the rest.
 const IBGP4: DecodeContext = DecodeContext {
+    signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
     confederation: bgpfc_wire::update::Confederation::Outside,
     next_hops: bgpfc_wire::update::NextHops::Global,
     four_octet_as: true,
@@ -799,6 +809,7 @@ proptest! {
             .encode(&EncodeContext { four_octet_as: true, extended_next_hop, add_path: paths })
             .unwrap();
         let d = UpdateMessage::decode(&wire, &DecodeContext {
+        signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
 confederation: bgpfc_wire::update::Confederation::Outside,
 next_hops: bgpfc_wire::update::NextHops::Global,
             four_octet_as: true,

@@ -2055,14 +2055,81 @@ fn expiry_while_a_serial_query_is_out_reloads() {
 // ---------------------------------------------------------- odds and ends
 
 #[test]
-fn router_keys_are_accepted_and_ignored() {
-    // RFC 8210 §5.10; RFC 8205 is out of scope.
+fn router_keys_are_kept_like_other_records() {
+    let key = |announce, asn, key: u8| {
+        Pdu::RouterKey(RouterKey::new(V1, announce, [3; 20], Asn(asn), vec![key; 91]).unwrap())
+    };
+    let keys = |actions: &[Action]| {
+        let commit = commits(actions)[0];
+        let all = commit.data.keys.iter().map(|k| (k.asn.0, k.spki[0]));
+        (commit.keys, all.collect::<Vec<_>>())
+    };
     let mut h = receiving_reset();
-    let actions = h.pdus(&[router_key(), announce(V1, a()), router_key(), eod(SID, 1)]);
+    let actions = h.pdus(&[
+        router_key(),
+        announce(V1, a()),
+        key(true, 7, 1),
+        eod(SID, 5),
+    ]);
     assert_eq!(tags(&actions), ["commit 1 all"]);
-    let mut h = receiving_serial();
-    let actions = h.pdus(&[router_key(), eod(SID, 6)]);
+    assert_eq!(keys(&actions), (true, vec![(7, 1), (64_496, 0x30)]));
+    // An update of keys alone is one of the data too; no origin is affected.
+    let mut update = |pdus: &[Pdu], serial| {
+        let query = h.pdus(&[Pdu::SerialNotify {
+            version: V1,
+            session_id: SID,
+            serial,
+        }]);
+        assert_eq!(tags(&query).len(), 1, "{query:?}");
+        h.pdu(response(V1, SID));
+        let mut out = h.pdus(pdus);
+        out.extend(h.pdu(eod(SID, serial)));
+        out
+    };
+    // RFC 8210 §5.10: "a unique {SKI, ASN, Subject Public Key}": two keys may have one name.
+    let actions = update(&[key(true, 7, 2), key(false, 64_496, 0x30)], 6);
+    assert_eq!(tags(&actions), ["commit 1 ~0"]);
+    assert_eq!(keys(&actions), (true, vec![(7, 1), (7, 2)]));
+    // One that came and went.
+    let actions = update(&[key(true, 7, 3), key(false, 7, 3)], 7);
     assert_eq!(tags(&actions), NONE);
+}
+
+/// RFC 8210 §5.10 and §12, codes 6 and 7; and the bound on what a cache may send.
+#[test]
+fn a_router_key_twice_or_never_there_is_an_error() {
+    let gone = RouterKey::new(V1, false, [3; 20], Asn(64_496), vec![0x30; 91]).unwrap();
+    for (pdus, code) in [
+        (
+            vec![router_key(), router_key()],
+            ErrorCode::DuplicateAnnouncementReceived,
+        ),
+        (vec![Pdu::RouterKey(gone.clone())], ErrorCode::CorruptData),
+    ] {
+        let mut h = receiving_reset();
+        let sent = tags(&h.pdus(&pdus));
+        assert_eq!(
+            sent[0],
+            format!("report v1 code {}", code.to_u16()),
+            "{sent:?}"
+        );
+    }
+    let mut h = receiving_serial();
+    let sent = tags(&h.pdu(Pdu::RouterKey(gone)));
+    let unknown = ErrorCode::WithdrawalOfUnknownRecord.to_u16();
+    assert_eq!(sent[0], format!("report v1 code {unknown}"));
+    let mut h = H::with(Config {
+        max_vrps: 1,
+        ..Config::default()
+    });
+    h.wait(0);
+    h.step(Event::Connected);
+    h.pdu(response(V1, SID));
+    h.pdu(router_key());
+    let more = RouterKey::new(V1, true, [4; 20], Asn(1), vec![0x30; 91]).unwrap();
+    let sent = tags(&h.pdu(Pdu::RouterKey(more)));
+    let internal = ErrorCode::InternalError.to_u16();
+    assert_eq!(sent[0], format!("report v1 code {internal}"));
 }
 
 #[test]

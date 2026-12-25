@@ -5,9 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "RPKI route origin validation (RFC 6811): VRP sets and validation sources"
+description = "RPKI validation: route origins, provider lists and signed paths"
 
 [dependencies]
+bgpfc-crypto.workspace = true
 bgpfc-wire.workspace = true
 
 # AGENTS.md §1.2: verification only; never a normal dependency.
