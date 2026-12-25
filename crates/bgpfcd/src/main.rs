@@ -25,6 +25,7 @@ mod coordinator;
 mod drain;
 mod dynamic;
 mod fib;
+mod flowspec;
 mod kernel;
 mod lifecycle;
 mod malformed;
@@ -295,6 +296,7 @@ fn run(
     // Its files are opened once it is configured, after the privilege drop.
     let mrt = start_mrt(&config, &rib_tx);
     let bmp = bmp::Bmp::new(rib_tx.clone());
+    let flows = start_flows(&config, &rib_tx);
     start_control(
         &config,
         control::Ctx {
@@ -304,13 +306,14 @@ fn run(
             coord: coord_tx.clone(),
             mrt: mrt.clone(),
             bmp: bmp.clone(),
+            flows: flows.clone(),
             local_as: config.local_as,
             router_id: config.router_id,
             writes: config.control.http.as_ref().is_some_and(|h| h.writes),
             token: read_token(&config),
         },
     );
-    drop_root(opts, &fib_tx);
+    drop_root(opts, &fib_tx, &flows);
     mrt.configure(&config.mrt);
 
     // No validation source yet (issue #56): every route is `disabled`
@@ -337,7 +340,7 @@ fn run(
         Arc::clone(&restart),
         bmp::Feed::new(wiring::ases(&config), config.router_id),
     );
-    before_peers(&config, &rib_tx, &coord_tx);
+    before_peers(&config, &rib_tx, &coord_tx, &flows);
     bmp.configure(&config.bmp_stations);
     kernel::spawn(kernel, rib_tx.clone());
     // After the privilege drop, so that Routinator, with `mode sidecar`,
@@ -349,13 +352,8 @@ fn run(
     let rpki = start_rpki(&config, &rib_tx);
     // Its ports are above 1023: opened after the privilege drop, once a BGP
     // session needs them.
-    let bfd = match bfd::Bfd::start(bfd::settings(&config, &watched), Arc::clone(&table)) {
-        Ok(b) => b,
-        Err(e) => {
-            bgpfc_log::error!("cannot start bfd", error = e);
-            std::process::exit(1);
-        }
-    };
+    let bfd = bfd::Bfd::start(bfd::settings(&config, &watched), Arc::clone(&table));
+    let bfd = or_exit(bfd.map_err(|e| format!("bfd: {e}")));
     for peer in peers {
         peer.watched_by(&bfd).logged_to(mrt.log()).start();
     }
@@ -375,6 +373,7 @@ fn run(
         full_said: None,
         mrt,
         bmp,
+        flows,
         listeners,
         rib_tx,
         fib_tx,
@@ -388,20 +387,25 @@ fn run(
 }
 
 /// Stop being root, if `--user` says who to be instead.
-fn drop_root(opts: &args::Args, fib: &SyncSender<FibMsg>) {
+fn drop_root(opts: &args::Args, fib: &SyncSender<FibMsg>, flows: &flowspec::Flows) {
     if let Some(user) = &opts.user {
-        fib::keep_net_admin_over(fib, || privileges::drop(user, opts.group.as_deref()));
+        fib::keep_net_admin_over(fib, flows, || {
+            privileges::drop(user, opts.group.as_deref());
+        });
     }
 }
 
 /// What the RIB thread is told before any peer starts: our own routes, so
-/// that what each is sent first has them, and to say when the neighbors
+/// that what each is sent first has them, whom to tell of flow specifications,
+/// and to say when the neighbors
 /// there are now have sent theirs.
 fn before_peers(
     config: &bgpfc_config::Config,
     rib: &SyncSender<RibMsg>,
     coordinator: &SyncSender<CoordMsg>,
+    flows: &flowspec::Flows,
 ) {
+    let _ = rib.send(RibMsg::TellFlows(flows.bell()));
     let own = wiring::origination(config);
     if own != bgpfc_rib::Origination::default() {
         let _ = rib.send(RibMsg::SetOrigination(own));
@@ -432,6 +436,16 @@ fn start_mrt(config: &bgpfc_config::Config, rib: &SyncSender<RibMsg>) -> mrt::Mr
             std::process::exit(1);
         }
     }
+}
+
+/// The flowspec thread, with what an earlier run left in the kernel taken out
+/// if rules are to be enforced. Exits if it cannot start.
+fn start_flows(config: &bgpfc_config::Config, rib: &SyncSender<RibMsg>) -> flowspec::Flows {
+    let started = flowspec::Flows::start(rib.clone()).map_err(|e| e.to_string());
+    or_exit(started.and_then(|flows| {
+        flows.configure(flowspec::settings(config))?;
+        Ok(flows)
+    }))
 }
 
 /// The kernel's routing table, which next hops resolve against (RFC 4271
@@ -676,6 +690,8 @@ struct Coordinator<'a> {
     /// The `mrt` block at work.
     mrt: mrt::Mrt,
     bmp: bmp::Bmp,
+    /// The flowspec thread.
+    flows: flowspec::Flows,
     /// The BGP listeners, opened at startup and kept as they are.
     listeners: Vec<coordinator::Listener>,
     rib_tx: SyncSender<RibMsg>,
@@ -922,6 +938,13 @@ impl Coordinator<'_> {
         }
     }
 
+    /// Have the flowspec thread go by `new`; why it cannot, if so.
+    fn enforce_flows(&self, new: &bgpfc_config::Config) -> Option<String> {
+        let failed = self.flows.configure(flowspec::settings(new)).err()?;
+        bgpfc_log::error!("flow specifications are not enforced", error = failed);
+        Some(failed)
+    }
+
     /// Apply a changed `fib` block: the mode at once, and what to say of the
     /// rest.
     fn fib_changed(&self, new: &bgpfc_config::Config) -> Option<String> {
@@ -972,6 +995,7 @@ impl Coordinator<'_> {
                 // applied.
                 GlobalChange::Rpki | GlobalChange::RpkiKeepalive | GlobalChange::Netns => {}
                 GlobalChange::Convergence => notes.push("convergence changed".to_owned()),
+                GlobalChange::Flowspec => notes.push("flowspec changed".to_owned()),
                 GlobalChange::Mrt | GlobalChange::Bmp => notes.push(self.observers(*g, &new)),
                 // Sent to the RIB thread below, after the policies.
                 GlobalChange::RpkiEnforcement => {
@@ -1041,6 +1065,8 @@ impl Coordinator<'_> {
         self.bfd.configure(bfd::settings(&new, &watched));
         self.watched = watched;
         self.door.follow(&new);
+        // A new neighbor's session is let through before it starts.
+        notes.extend(self.enforce_flows(&new));
         self.follow_ranges(&new);
         let mut started = Vec::new();
         for addr in diff.added.iter().chain(&diff.reset) {
@@ -1235,6 +1261,7 @@ impl Coordinator<'_> {
         self.bfd.stop();
         self.mrt.stop();
         self.bmp.stop();
+        self.flows.stop();
         let (done_tx, done_rx) = sync_channel(1);
         if self.fib_tx.send(FibMsg::Shutdown(done_tx)).is_ok() {
             let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));

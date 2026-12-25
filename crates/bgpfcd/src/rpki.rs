@@ -2309,6 +2309,7 @@ mod tests {
             drains: crate::drain::Drains::default(),
             mrt: crate::mrt::Mrt::start(cfg_id, rib_tx.clone()).unwrap(),
             bmp: crate::bmp::Bmp::new(rib_tx.clone()),
+            flows: crate::flowspec::Flows::start(rib_tx.clone()).unwrap(),
             rib_tx,
             fib_tx,
             rpki,

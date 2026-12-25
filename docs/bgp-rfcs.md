@@ -69,8 +69,8 @@ protocols near the end is not counted.
   that through the attribute, so a route learned over a session with no
   Role is the operator's policy to keep from a provider.
 
-- RFC 8955, RFC 8956, RFC 10085: rules are taken, validated, handed on and
-  shown. The route target of an IPv6 address (RFC 8956 §6.1) and redirection to
+- RFC 8955, RFC 8956, RFC 10085: rules are taken, validated, handed on, and
+  enforced through nftables but for redirection and samples. The route target of an IPv6 address (RFC 8956 §6.1) and redirection to
   an IPv6 address are not known, nor are rules for VPNs.
 - RFC 7454: operator practice. [`hardening.md`](hardening.md) goes through it;
   what it asks of a tool other than the router, as generating prefix lists from

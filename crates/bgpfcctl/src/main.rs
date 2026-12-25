@@ -32,6 +32,7 @@ commands:
   show rpki validate PREFIX ASN
   show rpki aspa ASN
   show mrt
+  show flowspec
   show bmp
   clear neighbor ADDR [MESSAGE]
   clear neighbor ADDR soft

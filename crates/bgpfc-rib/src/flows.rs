@@ -82,6 +82,8 @@ pub(crate) struct Flows {
     /// The unicast prefixes whose best route changed since the rules were last
     /// looked at.
     moved: BTreeSet<Prefix>,
+    /// Whether another rule was chosen since [`Rib::flows_changed`] was asked.
+    pub(crate) chosen: bool,
 }
 
 /// The unicast routes, to look up.
@@ -135,6 +137,11 @@ impl Flows {
         if !self.covers.is_empty() {
             self.moved.insert(prefix);
         }
+    }
+
+    /// Whether `object` is a rule.
+    pub(crate) fn knows(&self, object: Prefix) -> bool {
+        self.rules.contains_key(&object)
     }
 
     /// Get to know the rule `object` of `family`, if it is one.
@@ -266,6 +273,12 @@ impl Flows {
 }
 
 impl Rib {
+    /// Whether the best route to some flow specification changed since the last
+    /// time this was asked.
+    pub fn flows_changed(&mut self) -> bool {
+        std::mem::take(&mut self.s.cx.flows.chosen)
+    }
+
     /// Judge the flow specifications again that changes of the unicast routes
     /// matter to: "a revalidation of the Flow Specification NLRI MUST be
     /// performed whenever unicast routes change" (RFC 8955 §6).

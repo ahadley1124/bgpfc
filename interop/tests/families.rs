@@ -422,3 +422,91 @@ fn flow_rules_go_from_one_to_the_others_if_the_traffic_is_the_senders() {
     t.rule("del");
     t.settle(false);
 }
+
+/// `nft list ruleset` in the namespace of bgpfcd.
+fn ruleset(lab: &Lab) -> String {
+    let mut nft = lab.exec(&lab.a, "nft");
+    let out = nft.args(["list", "ruleset"]).output().expect("nft");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Whether bgpfcd's `to` answers `GoBGP`'s host: that nothing listens there.
+fn answers(lab: &Lab, to: Ipv4Addr) -> bool {
+    let mut connect = lab.exec(&lab.b, "timeout");
+    connect.args(["1", "bash", "-c", &format!("echo > /dev/tcp/{to}/9")]);
+    let said = connect.output().expect("bash").stderr;
+    String::from_utf8_lossy(&said).contains("refused")
+}
+
+#[test]
+#[ignore = "needs root, gobgpd, nft and iproute2"]
+fn the_kernel_filters_what_the_rules_say() {
+    let lab = Lab::new("fe", 38);
+    let elsewhere = lab.add_a_addr(9);
+    let opts = OtherOpts {
+        local_as: GOBGP_AS,
+        local: lab.b_addr,
+        neighbor: lab.a_addr,
+        remote_as: BGPFC_AS,
+        networks: Vec::new(),
+    };
+    let gobgp = GoBgp::start_with(&lab, &lab.b, &opts, &["ipv4-unicast", "ipv4-flowspec"]);
+    let mut neighbor = NeighborOpts::new(lab.b_addr, GOBGP_AS);
+    "families ipv4-unicast ipv4-flowspec; flowspec-validation no;".clone_into(&mut neighbor.extra);
+    let socket = lab.dir.join("ctl.sock");
+    let mut bgpfcd = start_bgpfcd(
+        &lab,
+        &lab.a,
+        &BgpfcdOpts {
+            extra: format!(
+                "control {{ socket {}; }} flowspec {{ install yes; }}",
+                socket.display()
+            ),
+            // Rules change after the end of root as well.
+            args: vec!["--user".to_owned(), "nobody".to_owned()],
+            ..BgpfcdOpts::single(BGPFC_AS, lab.a_addr, neighbor)
+        },
+    );
+    let up = wait_for(Duration::from_secs(40), || {
+        gobgp.neighbors(&lab).contains("Establ")
+    });
+    assert!(up, "{}", bgpfcd.log_text());
+    assert!(answers(&lab, elsewhere));
+    let rule = |what, matching: &[&str], then: &[&str]| {
+        let mut all = vec!["global", "rib", what, "-a", "ipv4-flowspec", "match"];
+        all.extend(matching);
+        all.push("then");
+        all.extend(then);
+        assert_eq!(gobgp.gobgp(&lab, &all), "");
+    };
+    let (other, ours) = (format!("{elsewhere}/32"), format!("{}/32", lab.a_addr));
+    let tcp = ["destination", &other, "protocol", "tcp"];
+    let session = ["destination", &ours, "protocol", "tcp"];
+    let show = || bgpfcctl(&socket, &["show", "flowspec"]).0;
+    // All TCP to bgpfcd: its session is let through nevertheless.
+    rule("add", &session, &["discard"]);
+    rule("add", &tcp, &["discard"]);
+    let shut = wait_for(SOON, || !answers(&lab, elsewhere));
+    assert!(shut, "{}\n{}\n{}", show(), ruleset(&lab), bgpfcd.log_text());
+    assert!(!answers(&lab, lab.a_addr));
+    let shown = show();
+    let line = format!("dst {other} proto 6 discard; ");
+    let counted = shown.lines().find(|l| l.starts_with(&line));
+    assert!(
+        counted.is_some_and(|l| !l.contains("; 0 packets")),
+        "{shown}"
+    );
+    // Its withdrawal comes over that session.
+    rule("del", &tcp, &["discard"]);
+    let open = wait_for(SOON, || answers(&lab, elsewhere));
+    assert!(open, "{}\n{}", show(), ruleset(&lab));
+    assert!(show().contains(&format!("dst {ours} proto 6 discard; ")));
+    // Only so much, which one packet a second is within.
+    rule("add", &tcp, &["rate-limit", "10000"]);
+    let limited = wait_for(SOON, || {
+        ruleset(&lab).contains("limit rate over 10000 bytes/second")
+    });
+    assert!(limited && answers(&lab, elsewhere), "{}", ruleset(&lab));
+    assert!(bgpfcd.terminate(SOON));
+    assert_eq!(ruleset(&lab), "");
+}

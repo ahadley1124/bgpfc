@@ -155,17 +155,22 @@ pub(crate) fn start(
     Ok((tx, kept))
 }
 
-/// Run `drop`, which ends root, with the FIB thread keeping `CAP_NET_ADMIN`,
-/// and it alone, over it. Linux asks for the capability of whoever sends a
+/// Run `drop`, which ends root, with the FIB thread, and the flowspec
+/// thread if it enforces anything, keeping `CAP_NET_ADMIN`, and they alone, over it. Linux asks for the capability of whoever sends a
 /// request that changes routes, not only of whoever opened the socket
 /// (`netlink_net_capable`, `net/netlink/af_netlink.c`), and capabilities belong
 /// to a thread: the others, and what they start, are left with none.
-pub(crate) fn keep_net_admin_over(fib: &SyncSender<FibMsg>, drop: impl FnOnce()) {
+pub(crate) fn keep_net_admin_over(
+    fib: &SyncSender<FibMsg>,
+    flows: &crate::flowspec::Flows,
+    drop: impl FnOnce(),
+) {
     let ask = |step| {
         let (tx, rx) = sync_channel(1);
         if fib.send(FibMsg::RootEnds(step, tx)).is_ok() {
             let _ = rx.recv();
         }
+        flows.root_ends(step);
     };
     ask(RootEnds::Soon);
     drop();
@@ -174,13 +179,13 @@ pub(crate) fn keep_net_admin_over(fib: &SyncSender<FibMsg>, drop: impl FnOnce())
 
 /// The thread's part in [`keep_net_admin_over`]. If a step fails bgpfcd goes
 /// on, and each route it then cannot install is logged as well.
-fn root_ends(step: RootEnds, reply: &SyncSender<()>) {
+pub(crate) fn root_ends(step: RootEnds, reply: &SyncSender<()>) {
     let done = match step {
         RootEnds::Soon => bgpfc_sys::keep_capabilities(),
         RootEnds::Now => bgpfc_sys::keep_only(bgpfc_sys::Capability::NetAdmin),
     };
     if let Err(e) = done {
-        bgpfc_log::error!("fib: cannot keep CAP_NET_ADMIN without root", error = e);
+        bgpfc_log::error!("cannot keep CAP_NET_ADMIN without root", error = e);
     }
     let _ = reply.send(());
 }

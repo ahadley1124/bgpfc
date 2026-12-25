@@ -1,0 +1,15 @@
+flowspec-errors.conf:2:20: `maybe` is not `yes` or `no`
+  flowspec { install maybe; maximum-rules 0; rules 3; }
+                     ^
+flowspec-errors.conf:2:41: `0` is not a number from 1 to 10000
+  flowspec { install maybe; maximum-rules 0; rules 3; }
+                                          ^
+flowspec-errors.conf:2:44: unknown statement `rules` in `flowspec`
+  flowspec { install maybe; maximum-rules 0; rules 3; }
+                                             ^
+flowspec-errors.conf:3:1: `flowspec` is given more than once
+  flowspec { }
+  ^
+flowspec-errors.conf:4:34: `ipv4-flow` is not one of `ipv4-unicast`, `ipv6-unicast`, `link-state`, `ipv4-flowspec`, `ipv6-flowspec`
+  policy P { term t { match family ipv4-flow; action accept; } }
+                                   ^

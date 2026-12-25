@@ -169,6 +169,8 @@ pub struct Config {
     pub rpki: Rpki,
     /// `convergence { ... }`: what is done around the start and the stop.
     pub convergence: Convergence,
+    /// `flowspec { ... }`: what is done with flow specifications.
+    pub flowspec: Flowspec,
     /// `mrt { ... }`; nothing is written without one.
     pub mrt: Mrt,
     /// `bmp-station NAME { ... }` blocks, in file order.
@@ -374,6 +376,25 @@ impl std::fmt::Display for FibMode {
             FibMode::DryRun => "dry-run",
             FibMode::Install => "install",
         })
+    }
+}
+
+/// The `flowspec` block: whether the kernel filters traffic as the flow
+/// specifications of neighbors say (RFC 8955).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Flowspec {
+    /// `install yes`: they are enforced, not only chosen and handed on.
+    pub install: bool,
+    /// `maximum-rules`: how many at most.
+    pub maximum_rules: u32,
+}
+
+impl Default for Flowspec {
+    fn default() -> Flowspec {
+        Flowspec {
+            install: false,
+            maximum_rules: 1000,
+        }
     }
 }
 

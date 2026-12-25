@@ -89,6 +89,8 @@ pub enum GlobalChange {
     Mrt,
     /// The `convergence` block; its `startup-wait` counts at a start only.
     Convergence,
+    /// The `flowspec` block: rules are enforced, or no longer, at once.
+    Flowspec,
     /// A `bmp-station`: the BMP sessions of those that changed start over,
     /// and no BGP session notices.
     Bmp,
@@ -278,6 +280,7 @@ fn global_changes(old: &Config, new: &Config) -> Vec<GlobalChange> {
             old.convergence != new.convergence,
             GlobalChange::Convergence,
         ),
+        (old.flowspec != new.flowspec, GlobalChange::Flowspec),
         (old.mrt != new.mrt, GlobalChange::Mrt),
         (old.bmp_stations != new.bmp_stations, GlobalChange::Bmp),
         (dynamic_differs(old, new), GlobalChange::Dynamic),

@@ -17,14 +17,19 @@
 //! notifications, decoded and filtered; `monitor`: the subscribed socket,
 //! a snapshot and the changes after it), for the RIB to resolve next hops
 //! against (RFC 4271 §9.1.2, §9.1.2.1).
+//!
+//! And it has the kernel filter traffic as flow specifications say
+//! ([`filter`], RFC 8955), through nftables ([`nft`]), in tables of its own.
 #![forbid(unsafe_code)]
 
+pub mod filter;
 pub mod hops;
 pub mod kernel;
 pub mod mirror;
 #[cfg(not(miri))]
 pub mod monitor;
 pub mod netlink;
+pub mod nft;
 pub mod reconcile;
 pub mod route;
 
