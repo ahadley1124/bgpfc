@@ -69,8 +69,9 @@ protocols near the end is not counted.
   that through the attribute, so a route learned over a session with no
   Role is the operator's policy to keep from a provider.
 
-- RFC 7454: operator practice, which `docs/config.md` covers for the features
-  bgpfc has; there is no guide that goes through all of it yet (step 27).
+- RFC 7454: operator practice. [`hardening.md`](hardening.md) goes through it;
+  what it asks of a tool other than the router, as generating prefix lists from
+  a registry, bgpfc has none of.
 
 **Later** (AGENTS.md §9 steps 26 to 31): 4364, 4659, 4684, 4798, 7432, 8205,
 8208, 8277, 8669, 8955, 8956, 9012, 9117, 9252, 9552, 9830, 10085.
@@ -283,7 +284,7 @@ These come from GROW, SIDR/SIDROPS, L3VPN/BESS, IDR-adjacent work and BCPs. This
 | [8207](https://datatracker.ietf.org/doc/html/rfc8207) | BGPsec Operational Considerations | BCP 211 | `no` |  |
 | [8208](https://datatracker.ietf.org/doc/html/rfc8208) | BGPsec Algorithms, Key Formats, and Signature Formats | PS; obsoleted by 8608 | `later` | AGENTS.md §9 step 31. |
 | [8209](https://datatracker.ietf.org/doc/html/rfc8209) | A Profile for BGPsec Router Certificates, Certificate Revocation Lists, and Certification Requests | PS | `no` |  |
-| [7454](https://datatracker.ietf.org/doc/html/rfc7454) | BGP Operations and Security | BCP 194 | `partial` | Prefix and AS-path filtering are in the policy language, `maximum-prefix` sets per-neighbor limits (RFC 4271 §6.7), and `ttl-security` is GTSM (RFC 5082). `password-file` and `tcp-ao` sign the sessions (§5.1). |
+| [7454](https://datatracker.ietf.org/doc/html/rfc7454) | BGP Operations and Security | BCP 194 | `partial` | Prefix and AS-path filtering are in the policy language, `maximum-prefix` sets per-neighbor limits (RFC 4271 §6.7), and `ttl-security` is GTSM (RFC 5082). `password-file` and `tcp-ao` sign the sessions (§5.1). [`hardening.md`](hardening.md) goes through all of it, and `contrib/examples/` has filters for it. |
 | [7908](https://datatracker.ietf.org/doc/html/rfc7908) | Problem Definition and Classification of BGP Route Leaks | Informational | `n/a` | The leaks that roles (RFC 9234) and ASPA stop or find. |
 | [7938](https://datatracker.ietf.org/doc/html/rfc7938) | Use of BGP for Routing in Large-Scale Data Centers | Informational | `n/a` | External sessions with private ASes and `maximum-paths`; nothing beyond them is needed. |
 | [4384](https://datatracker.ietf.org/doc/html/rfc4384) | BGP Communities for Data Collection | BCP 114 | `n/a` |  |
