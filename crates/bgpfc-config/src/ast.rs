@@ -1569,6 +1569,9 @@ pub const DEFAULT_REFRESH_STALE_TIME: u16 = 360;
 pub const DEFAULT_DYNAMIC_LIMIT: u32 = 100;
 /// The highest `limit` it takes: each neighbor has a thread.
 pub const MAX_DYNAMIC_LIMIT: u32 = 5000;
+/// The most neighbors there may be, those of every `dynamic-neighbors` block at
+/// its limit included: a route in the RIB names its neighbor with 16 bits.
+pub const MAX_NEIGHBORS: usize = 60_000;
 
 /// A `dynamic-neighbors` block: any address in `prefix` that connects to us
 /// is a neighbor for as long as it has a session.

@@ -681,7 +681,8 @@ Of several ranges an address is in, the longest prefix counts, and a
   given. Each takes a thread and its share of the memory. Connections from
   further addresses are closed, and the log says so once a minute at most:
   `msg="dynamic-neighbors at its limit, closing" from=A range=P limit=N`. A
-  reload with a lower limit ends no session.
+  reload with a lower limit ends no session. All ranges at their limits and
+  the `neighbor` blocks may come to 60000 neighbors.
 - **Who may connect.** Any host in the range that has the `remote-as`
   right gets a session, and one that has not can still take a place under
   the `limit`: for a minute or two at a time, or until `bgpfcctl clear

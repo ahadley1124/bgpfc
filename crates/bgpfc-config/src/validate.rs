@@ -23,8 +23,8 @@ use bgpfc_wire::scope;
 use bgpfc_wire::update::PeerKind;
 
 use crate::ast::{
-    Action, Authentication, Config, FibMode, Match, MaximumPrefix, Neighbor, SendHoldTime,
-    SetAction, SetAigp,
+    Action, Authentication, Config, FibMode, MAX_NEIGHBORS, Match, MaximumPrefix, Neighbor,
+    SendHoldTime, SetAction, SetAigp,
 };
 use crate::error::{ConfigError, Pos};
 
@@ -195,6 +195,10 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
             }
         }
         neighbor(n, cfg, &mut err);
+    }
+    if let Some(n) = cfg.neighbors.get(MAX_NEIGHBORS) {
+        let text = format!("too many neighbors: {MAX_NEIGHBORS} are the most");
+        err(n.pos, text);
     }
     dynamic(cfg, &mut err);
 
@@ -654,7 +658,14 @@ fn neighbor(n: &Neighbor, cfg: &Config, err: &mut impl FnMut(Pos, String)) {
 /// The checks of the `dynamic-neighbors` blocks against each other and the
 /// neighbors.
 fn dynamic(cfg: &Config, err: &mut impl FnMut(Pos, String)) {
+    let mut most = cfg.neighbors.len();
     for (i, d) in cfg.dynamic.iter().enumerate() {
+        let before = most;
+        most = most.saturating_add(usize::try_from(d.limit).unwrap_or(usize::MAX));
+        if before <= MAX_NEIGHBORS && most > MAX_NEIGHBORS {
+            let text = format!("up to {most} neighbors with these; {MAX_NEIGHBORS} are the most");
+            err(d.neighbor.pos, text);
+        }
         let (pos, range) = (d.neighbor.pos, d.prefix);
         let mut problem = |what: &str| err(pos, format!("dynamic-neighbors {range} {what}"));
         if cfg.dynamic[..i].iter().any(|e| e.prefix == range) {
