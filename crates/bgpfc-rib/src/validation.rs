@@ -564,12 +564,54 @@ impl Rib {
         self.scratch = scratch;
     }
 
+    /// [`walk`](Self::walk) `most` destinations after `done`, or fewer at the end of a
+    /// table. What it returns with the tally is `done` for the next time, `None` when
+    /// there is no more.
+    pub(crate) fn walk_page(
+        &mut self,
+        done: Option<(AddressFamily, Prefix)>,
+        most: usize,
+        rejudge: Rejudge<'_>,
+        scratch: &mut Scratch,
+    ) -> (Tally, Option<(AddressFamily, Prefix)>) {
+        if done.is_none() && most == usize::MAX {
+            return (self.walk(None, rejudge, scratch), None);
+        }
+        let mut families: Vec<AddressFamily> = self.tables.iter().map(|(f, _)| f).collect();
+        families.sort_unstable();
+        families.retain(|f| done.is_none_or(|(family, _)| *f >= family));
+        for family in families {
+            let from = done.filter(|(f, _)| *f == family).map(|(_, prefix)| prefix);
+            // invariant: a family of the tables.
+            let table = self.tables.get(family).unwrap();
+            let mut page = table.after(from).take(most).map(|(prefix, _)| prefix);
+            let Some(first) = page.next() else {
+                continue;
+            };
+            let last = page.last().unwrap_or(first);
+            let tally = self.walk_in(Some(family), Some(&[first..=last]), rejudge, scratch);
+            return (tally, Some((family, last)));
+        }
+        (Tally::default(), None)
+    }
+
     /// Visit the destinations of every table that `ranges` (from
     /// [`covered_ranges`]) cover, or all of them for `None`, with a
     /// [`Pass`] that judges again the routes `rejudge` names. The scratch
     /// gets the destinations to run Phase 3 for.
     pub(crate) fn walk(
         &mut self,
+        ranges: Option<&[RangeInclusive<Prefix>]>,
+        rejudge: Rejudge<'_>,
+        scratch: &mut Scratch,
+    ) -> Tally {
+        self.walk_in(None, ranges, rejudge, scratch)
+    }
+
+    /// [`walk`](Self::walk) in the table of one family alone, if `only` names one.
+    fn walk_in(
+        &mut self,
+        only: Option<AddressFamily>,
         ranges: Option<&[RangeInclusive<Prefix>]>,
         rejudge: Rejudge<'_>,
         scratch: &mut Scratch,
@@ -584,6 +626,7 @@ impl Rib {
         // the sample and the transitions.
         let mut tables: Vec<(AddressFamily, &mut Table)> = self.tables.iter_mut().collect();
         tables.sort_by_key(|(family, _)| *family);
+        tables.retain(|(family, _)| only.is_none_or(|f| f == *family));
         for (family, table) in tables {
             let cx = &mut self.s.cx;
             let mut pass = Pass {

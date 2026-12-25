@@ -19,6 +19,7 @@
 use std::net::IpAddr;
 use std::time::Instant;
 
+use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 
 use crate::validation::{Rejudge, best_changed};
@@ -113,8 +114,10 @@ impl Rib {
         out: &mut impl Sink,
     ) {
         let mut selected = vec![false; self.s.peers.len()];
-        let mut report = Reimport::default();
-        let mut requests = Vec::new();
+        // One that is on the way begins again, for its peers too.
+        let before = self.again.take().unwrap_or_default();
+        selected.resize(selected.len().max(before.selected.len()), false);
+        let (mut report, mut requests) = (Reimport::default(), Vec::new());
         for &addr in peers {
             let Some(id) = self.s.id(addr) else {
                 continue;
@@ -139,24 +142,94 @@ impl Rib {
                 });
             }
         }
+        for (all, some) in selected.iter_mut().zip(&before.selected) {
+            *all |= some;
+        }
+        let more = |all: &mut Vec<IpAddr>, addr| {
+            if !all.contains(&addr) {
+                all.push(addr);
+            }
+        };
+        (before.report.peers.into_iter()).for_each(|addr| more(&mut report.peers, addr));
         if report.peers.is_empty() {
             return;
         }
+        report.refresh.extend(before.report.refresh);
+        requests.extend(before.requests);
+        self.again = Some(Again {
+            selected,
+            done: None,
+            report,
+            requests,
+        });
+        self.import_more(now, out);
+    }
+
+    /// Whether routes are still to be imported again ([`Rib::import_more`]).
+    #[must_use]
+    pub fn is_importing(&self) -> bool {
+        self.again.is_some()
+    }
+
+    /// Go on importing routes again after a change of import policy. That is all done
+    /// at once, unless [`Rib::set_page`] has set a page: then it goes on by some
+    /// destinations each time, so that other inputs are handled meanwhile. What they
+    /// bring meets the new policy.
+    ///
+    /// Time: O(r), r the routes to the destinations of a page.
+    pub fn import_more(&mut self, now: Instant, out: &mut impl Sink) {
+        let Some(mut again) = self.again.take() else {
+            return;
+        };
+        // Peers may have come since.
+        let slots = self.s.peers.len().max(again.selected.len());
+        again.selected.resize(slots, false);
+        let most = if self.s.page == usize::MAX {
+            usize::MAX
+        } else {
+            self.s.page.min(PAGE)
+        };
         let mut scratch = std::mem::take(&mut self.scratch);
-        let tally = self.walk(None, Rejudge::Import(&selected), &mut scratch);
-        report.routes = tally.routes;
-        report.changed = tally.changed;
-        report.held = tally.held;
-        report.released = tally.released;
-        report.dropped = tally.dropped;
-        report.best_changed = best_changed(&scratch.dirty);
-        out.put(Output::Reimported(report));
+        let rejudge = Rejudge::Import(&again.selected);
+        let (tally, done) = self.walk_page(again.done, most, rejudge, &mut scratch);
+        let report = &mut again.report;
+        report.routes += tally.routes;
+        report.changed += tally.changed;
+        report.held += tally.held;
+        report.released += tally.released;
+        report.dropped += tally.dropped;
+        report.best_changed += best_changed(&scratch.dirty);
+        again.done = done;
+        if done.is_none() {
+            out.put(Output::Reimported(std::mem::take(report)));
+        }
         self.finish(&mut scratch, now, out);
         self.scratch = scratch;
-        for r in requests {
+        if done.is_some() {
+            self.again = Some(again);
+            return;
+        }
+        for r in again.requests {
             out.put(r);
         }
     }
+}
+
+/// Destinations that are gone through at once, where not all are: a few
+/// milliseconds with the routes of many peers to each.
+const PAGE: usize = 256;
+
+/// Routes that are being imported again.
+#[derive(Default)]
+pub(crate) struct Again {
+    /// By slot, the peers whose routes they are.
+    selected: Vec<bool>,
+    /// The last destination that is done, if there are more after it.
+    done: Option<(AddressFamily, Prefix)>,
+    /// So far.
+    report: Reimport,
+    /// To put out in the end.
+    requests: Vec<Output>,
 }
 
 /// The families of `state`'s peer to ask for again, before its routes
