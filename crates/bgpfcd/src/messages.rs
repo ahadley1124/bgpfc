@@ -56,6 +56,37 @@ pub(crate) enum Inbound {
     RouteRefresh(Vec<u8>),
 }
 
+/// Bodies of messages, one after the other.
+#[derive(Debug, Default)]
+pub(crate) struct Bodies {
+    octets: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl Bodies {
+    /// Whether there is none.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// Add `body`.
+    pub(crate) fn push(&mut self, body: &[u8]) {
+        self.octets.extend_from_slice(body);
+        self.ends.push(self.octets.len());
+    }
+
+    /// Each of them.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        let mut from = 0;
+        self.ends.iter().map(move |to| {
+            // invariant: the ends are in order, within the octets.
+            let body = &self.octets[from..*to];
+            from = *to;
+            body
+        })
+    }
+}
+
 /// Everything that can wake a peer thread.
 #[derive(Debug)]
 pub(crate) enum PeerInput {
@@ -75,6 +106,14 @@ pub(crate) enum PeerInput {
         conn: ConnId,
         /// What was read.
         message: Result<Inbound, DecodeError>,
+    },
+    /// UPDATEs, as many as were there, from the reader of connection `conn`: for the
+    /// peer thread to decode, as [`Inbound::Update`].
+    UpdatesReceived {
+        /// Which connection.
+        conn: ConnId,
+        /// What was read.
+        bodies: Bodies,
     },
     /// The reader of connection `conn` hit EOF or an I/O error.
     Closed {
@@ -595,6 +634,9 @@ pub(crate) enum RibMsg {
         #[cfg(feature = "profiling")]
         started: Option<Instant>,
     },
+    /// Several messages, each a [`RibMsg::Update`]: what a thread has at once, so that
+    /// it wakes the RIB thread once.
+    Updates(Vec<RibMsg>),
     /// The peer asked for its Adj-RIB-Out of a family again (RFC 2918 §4).
     RouteRefresh {
         /// Peer address.
