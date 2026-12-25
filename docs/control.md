@@ -54,6 +54,36 @@ failure, 2 on a usage error.
 | `fib mode dry-run\|install` | switch the FIB mode at runtime; switching to install performs a full reconcile |
 | `stats` | profiling builds only (`docs/PROFILING.md`): the report line of counters, histograms and memory. Not served over HTTP. |
 
+### What a command costs
+
+The words of a command are matched against a fixed list, and what it asks for is
+looked up in hash tables. A question about one thing takes as long with a
+thousand routes as with millions:
+
+| Command | Work |
+|---|---|
+| `show routes PREFIX`, with `held` too | O(1): one lookup, and the routes that the neighbors have to that prefix |
+| `show neighbor ADDR` | O(1): that neighbor's thread and what the RIB counts of it |
+| `show rpki validate PREFIX ASN` | O(1): a lookup for each length up to the prefix's, at most 33 or 129, however many VRPs there are |
+| `show rpki aspa ASN`, `show rpki`, `show convergence`, `show mrt`, `show bmp` | O(1) |
+| `clear neighbor ADDR`, `fib mode dry-run` | O(1) for the command; what follows of it, such as routes that go, is O(those routes) |
+
+A listing cannot be O(1), as it has a line for each thing it lists:
+
+| Command | Work |
+|---|---|
+| `show routes [FAMILY]`, with `held` or `refused-to`, `show fib`, `dump mrt FILE` | O(n), n the routes of the family, 4096 at a time so that the RIB goes on in between; where a page begins is found in O(log n) |
+| `show neighbors`, `show status`, `graceful-shutdown` | O(p), p the neighbors, whatever routes they have |
+| `show nexthops` | O(h), h the next hops in use |
+| `show damping`, `clear damping`, with `ADDR` too | O(f), f the routes that flapped lately, and sorting them |
+| `show flowspec` | O(r), r the flow specifications |
+| `show rpki transitions` | O(t), t the changes kept, a fixed number at the most |
+| `reload` | O(c), c the configuration, and O(n) for the routes that a changed policy is about |
+| `fib mode install` | O(n): the whole table goes to the kernel |
+
+A command waits its turn behind what the RIB thread has to do when it comes, so
+that it may take longer while a full table is loaded.
+
 ### Wire format
 
 ```
