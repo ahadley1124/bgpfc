@@ -470,6 +470,7 @@ fn match_rpki_sees_each_state_and_not_found_holds_for_disabled() {
             Imported {
                 verdict: Verdict::Modified(m),
                 rov: None,
+                undamped: false,
             } => m.med,
             other => panic!("{rov}: {other:?}"),
         }
@@ -557,6 +558,7 @@ fn set_rpki_is_seen_by_later_terms_and_returned() {
     assert_eq!(
         s.run("Q", &r),
         Imported {
+            undamped: false,
             verdict: Verdict::Accept,
             rov: Some(RovState::NotFound)
         }
@@ -576,6 +578,7 @@ fn a_term_that_only_sets_the_state_keeps_the_attributes() {
     assert_eq!(
         s.run("P", &r),
         Imported {
+            undamped: false,
             verdict: Verdict::Accept,
             rov: Some(RovState::Valid)
         }
@@ -607,6 +610,7 @@ fn engine_applies_each_neighbors_policies() {
     let engine = Engine::new(&cfg).unwrap();
     assert!(engine.policies().has("IN"));
     let peer = PeerInfo {
+        damping: None,
         filters: Vec::new(),
         addr: ip("10.0.0.1"),
         local_addr: ip("10.0.0.254"),
@@ -683,6 +687,7 @@ fn engine_applies_each_neighbors_policies() {
 
 fn peer_at(addr: &str) -> PeerInfo {
     PeerInfo {
+        damping: None,
         filters: Vec::new(),
         addr: ip(addr),
         local_addr: ip("10.0.0.254"),
@@ -762,6 +767,7 @@ fn engine_import_matches_the_looked_up_state_and_returns_the_set_one() {
             RovState::Invalid
         ),
         Imported {
+            undamped: false,
             verdict: Verdict::Accept,
             rov: Some(RovState::Valid)
         }
@@ -941,6 +947,7 @@ fn engine_tells_next_hop_self_what_the_session_negotiated() {
     .unwrap();
     let engine = Engine::new(&cfg).unwrap();
     let mut peer = PeerInfo {
+        damping: None,
         filters: Vec::new(),
         addr: ip("2001:db8::2"),
         local_addr: ip("2001:db8::1"),
@@ -996,6 +1003,7 @@ fn engine_keeps_each_neighbors_policies_apart() {
     .unwrap();
     let engine = Engine::new(&cfg).unwrap();
     let peer = |addr: &str| PeerInfo {
+        damping: None,
         filters: Vec::new(),
         addr: ip(addr),
         local_addr: ip("10.0.0.254"),

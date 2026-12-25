@@ -1,0 +1,15 @@
+damping-errors.conf:3:33: expected `set damping off`
+  policy A { term t { set damping on; action accept; } }
+                                  ^
+damping-errors.conf:4:67: `maybe` is not `yes` or `no`
+  neighbor 192.0.2.2 { remote-as 64511; import A; export A; damping maybe; }
+                                                                    ^
+damping-errors.conf:5:78: `many` is not a number
+  neighbor 192.0.2.3 { remote-as 64511; import A; export A; damping { suppress many; reuse 1; reuse 2; penalty 5; } }
+                                                                               ^
+damping-errors.conf:5:93: `reuse` given twice
+  neighbor 192.0.2.3 { remote-as 64511; import A; export A; damping { suppress many; reuse 1; reuse 2; penalty 5; } }
+                                                                                              ^
+damping-errors.conf:5:102: unknown statement `penalty` in `damping`
+  neighbor 192.0.2.3 { remote-as 64511; import A; export A; damping { suppress many; reuse 1; reuse 2; penalty 5; } }
+                                                                                                       ^

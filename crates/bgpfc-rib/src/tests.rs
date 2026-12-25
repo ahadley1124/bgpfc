@@ -32,6 +32,7 @@ mod adj_rib_in;
 mod aggregate;
 mod aigp;
 mod confederation;
+mod damping;
 mod egress;
 mod limits;
 mod local;
@@ -130,6 +131,7 @@ pub(crate) fn peer(addr: &str, remote_as: u32, router_id: u32) -> PeerInfo {
         IpAddr::V6(_) => ip("2001:db8::fe"),
     };
     PeerInfo {
+        damping: None,
         filters: Vec::new(),
         addr,
         local_addr,

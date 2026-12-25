@@ -90,6 +90,8 @@ pub struct PeerInfo {
     /// how many paths of a prefix (RFC 7911 §5). Within `families`. The
     /// routes of any other family go as before, one best path per prefix.
     pub add_path_send: Vec<(AddressFamily, PathLimit)>,
+    /// The routes of the peer are damped when they flap (RFC 2439).
+    pub damping: Option<crate::Damping>,
     /// The families for which the peer may send filters of what it wants (RFC
     /// 5291), each with the most entries it may have.
     pub filters: Vec<(AddressFamily, usize)>,

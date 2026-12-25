@@ -48,8 +48,8 @@ use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, Ro
 use crate::ast::{
     AddPathSend, Authentication, Bfd, CommunitySet, Confederation, Config, Control,
     DEFAULT_REFRESH_STALE_TIME, DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME,
-    DynamicNeighbors, EnhancedRefresh, Fib, FibMode, GracefulRestart, Http, Multipath, Neighbor,
-    OrfPrefix, Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar,
+    Damping, DynamicNeighbors, EnhancedRefresh, Fib, FibMode, GracefulRestart, Http, Multipath,
+    Neighbor, OrfPrefix, Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar,
     SendHoldTime, label,
 };
 use crate::ast::{IgpCost, LimitOn, LocalAs, MaximumPrefix};
@@ -1757,6 +1757,7 @@ struct NeighborBuilder {
     next_hop_check: Once<bool>,
     first_as: Once<bool>,
     route_server_client: Once<bool>,
+    damping: Once<Damping>,
     orf_send: Once<String>,
     orf_receive: Once<u32>,
     aigp: Once<bool>,
@@ -1820,6 +1821,7 @@ impl NeighborBuilder {
             next_hop_check: Once::new("next-hop-check"),
             first_as: Once::new("enforce-first-as"),
             route_server_client: Once::new("route-server-client"),
+            damping: Once::new("damping"),
             orf_send: Once::new("orf-prefix send"),
             orf_receive: Once::new("orf-prefix receive"),
             aigp: Once::new("aigp"),
@@ -1907,6 +1909,7 @@ impl NeighborBuilder {
             "local-as" => self.local_as.read(l, t, Lowerer::local_as),
             "aigp" => self.aigp.read(l, t, Lowerer::yes_no),
             "enforce-first-as" => self.first_as.read(l, t, Lowerer::yes_no),
+            "damping" => self.damping(l, t),
             "orf-prefix" => self.orf_prefix(l, t),
             "route-server-client" => self.route_server_client.read(l, t, Lowerer::yes_no),
             "next-hop-check" => self.next_hop_check.read(l, t, Lowerer::yes_no),
@@ -1949,6 +1952,37 @@ impl NeighborBuilder {
             }
         });
         self.restart_limit.set(l, t.pos, v);
+    }
+
+    /// `damping yes|no` or `damping { ... }` of a neighbor (RFC 2439 §4.2).
+    fn damping(&mut self, l: &mut Lowerer, t: &Statement) {
+        if t.block.is_none() {
+            let on = l.yes_no(t).unwrap_or(false);
+            self.damping.set(l, t.pos, on.then(Damping::default));
+            return;
+        }
+        let mut d = Damping::default();
+        let mut seen = Vec::new();
+        for s in l.block(t, 0).unwrap_or_default() {
+            let field = match s.keyword.as_str() {
+                "suppress" => &mut d.suppress,
+                "reuse" => &mut d.reuse,
+                "half-life" => &mut d.half_life,
+                "max-suppress" => &mut d.max_suppress,
+                _ => {
+                    l.unknown(s, "`damping`");
+                    continue;
+                }
+            };
+            if seen.contains(&s.keyword) {
+                l.err(s.pos, format!("`{}` given twice", s.keyword));
+            }
+            seen.push(s.keyword.clone());
+            if let Some(v) = l.parse_arg::<u32>(s, "a number") {
+                *field = v;
+            }
+        }
+        self.damping.set(l, t.pos, Some(d));
     }
 
     /// `orf-prefix send NAME` or `orf-prefix receive [N]` (RFC 5292).
@@ -2342,6 +2376,7 @@ impl NeighborBuilder {
             first_as: self.first_as.value.unwrap_or(true).into(),
             route_server_client: self.route_server_client.value.unwrap_or(false).into(),
             aigp: self.aigp.value,
+            damping: self.damping.value,
             orf_prefix: OrfPrefix {
                 send: self.orf_send.value,
                 receive: self.orf_receive.value,

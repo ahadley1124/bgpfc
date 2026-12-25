@@ -1,0 +1,18 @@
+damping-validation.conf:4:12: term `t` of policy `E` exempts routes from damping, which only an import policy can do; `E` is the export policy of neighbor 192.0.2.3
+  policy E { term t { set damping off; action accept; } }
+             ^
+damping-validation.conf:5:1: neighbor 192.0.2.2: `damping` is for external sessions, but remote-as 65000 is our own AS
+  neighbor 192.0.2.2 { remote-as 65000; import A; export A; damping yes; }
+  ^
+damping-validation.conf:6:1: neighbor 192.0.2.3: `reuse` of `damping` must be above 0 and below `suppress`
+  neighbor 192.0.2.3 { remote-as 64511; import A; export E; damping { reuse 6000; } }
+  ^
+damping-validation.conf:7:1: neighbor 192.0.2.4: `suppress 12001` of `damping` is never reached: with `max-suppress 3600` no penalty goes past 12000
+  neighbor 192.0.2.4 { remote-as 64511; import A; export A; damping { suppress 12001; } }
+  ^
+damping-validation.conf:8:1: neighbor 192.0.2.5: `half-life` of `damping` must be from 1 to 86400 seconds
+  neighbor 192.0.2.5 { remote-as 64511; import A; export A; damping { half-life 0; } }
+  ^
+damping-validation.conf:9:1: neighbor 192.0.2.6: `max-suppress` of `damping` must be from `half-life` to 86400 seconds
+  neighbor 192.0.2.6 { remote-as 64511; import A; export A; damping { max-suppress 60; } }
+  ^

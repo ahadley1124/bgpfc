@@ -1042,6 +1042,8 @@ impl Pass<'_> {
         }
         let was_held = route.held.is_some();
         let was = (set, route.held);
+        let damped =
+            (peer.damper.as_ref()).is_some_and(|d| d.suppresses(self.family, prefix, path));
         let judged = judge(
             self.policies,
             self.acting,
@@ -1049,7 +1051,7 @@ impl Pass<'_> {
             &peer.info,
             (self.family, prefix),
             &received,
-            (rov, aspa),
+            (rov, aspa, damped),
         );
         let (attrs, rov_set, held, gone) = match judged {
             Judged::Accepted { attrs, rov_set } => (attrs, rov_set, None, false),

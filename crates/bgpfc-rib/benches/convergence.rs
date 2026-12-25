@@ -21,6 +21,7 @@ const PER_PATH: u32 = 6;
 
 fn peer(i: u8) -> PeerInfo {
     PeerInfo {
+        damping: None,
         filters: Vec::new(),
         addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)),
         local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 254)),

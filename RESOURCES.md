@@ -60,6 +60,8 @@ wider list of BGP RFCs, with how far bgpfc implements each.
 - [RFC 4724 - Graceful Restart Mechanism for BGP](https://datatracker.ietf.org/doc/html/rfc4724)
 - [RFC 9494 - Long-Lived Graceful Restart for BGP](https://datatracker.ietf.org/doc/html/rfc9494)
 - [RFC 7313 - Enhanced Route Refresh Capability for BGP-4](https://datatracker.ietf.org/doc/html/rfc7313)
+- [RFC 2439 - BGP Route Flap Damping](https://datatracker.ietf.org/doc/html/rfc2439)
+- [RFC 7196 - Making Route Flap Damping Usable](https://datatracker.ietf.org/doc/html/rfc7196)
 - [RFC 5291 - Outbound Route Filtering Capability for BGP-4](https://datatracker.ietf.org/doc/html/rfc5291)
 - [RFC 5292 - Address-Prefix-Based Outbound Route Filter for BGP-4](https://datatracker.ietf.org/doc/html/rfc5292)
 - [RFC 7911 - Advertisement of Multiple Paths in BGP](https://datatracker.ietf.org/doc/html/rfc7911)

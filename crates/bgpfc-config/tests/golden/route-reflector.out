@@ -218,6 +218,7 @@ Config {
             next_hop_check: On,
             first_as: Enforced,
             route_server_client: No,
+            damping: None,
             orf_prefix: OrfPrefix {
                 send: None,
                 receive: None,
@@ -284,6 +285,7 @@ Config {
             next_hop_check: On,
             first_as: Enforced,
             route_server_client: No,
+            damping: None,
             orf_prefix: OrfPrefix {
                 send: None,
                 receive: None,
@@ -350,6 +352,7 @@ Config {
             next_hop_check: On,
             first_as: Enforced,
             route_server_client: No,
+            damping: None,
             orf_prefix: OrfPrefix {
                 send: None,
                 receive: None,
@@ -416,6 +419,7 @@ Config {
             next_hop_check: On,
             first_as: Enforced,
             route_server_client: No,
+            damping: None,
             orf_prefix: OrfPrefix {
                 send: None,
                 receive: None,

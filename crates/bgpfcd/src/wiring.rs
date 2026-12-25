@@ -160,6 +160,12 @@ pub(crate) fn peer_config(
         settings: NeighborSettings {
             stale_time: n.graceful_restart.map(|gr| gr.stale_time),
             filter_entries: n.orf_prefix.receive,
+            damping: n.damping.map(|d| bgpfc_rib::Damping {
+                suppress: d.suppress,
+                reuse: d.reuse,
+                half_life: d.half_life,
+                max_suppress: d.max_suppress,
+            }),
             refresh_stale_time: n.enhanced_refresh.map(|e| e.stale_time),
             reflector: config.reflector(n).map(|r| Reflector {
                 cluster_id: r.cluster_id,

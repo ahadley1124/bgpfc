@@ -291,6 +291,8 @@ pub(crate) enum RibQuery {
     },
     /// Whether BGP has converged since the start.
     Convergence,
+    /// The routes that flapped lately, of a neighbor or of all.
+    Damped(Option<IpAddr>),
     /// The peers with routes in the Adj-RIBs-In.
     Sources,
     /// The Adj-RIBs-In of a family, the destinations after `after`: a page.
@@ -384,6 +386,8 @@ pub(crate) enum RibReply {
     NextHops(NextHopsReport),
     /// Answer to [`RibQuery::Restart`].
     Restart(RestartReport),
+    /// Answer to [`RibQuery::Damped`].
+    Damped(Vec<bgpfc_rib::Damped>),
     /// Answer to [`RibQuery::Convergence`]; `None` before bgpfcd follows it.
     Convergence(Option<crate::convergence::Report>),
 }
@@ -527,6 +531,8 @@ pub(crate) struct NeighborSettings {
     pub(crate) refresh_stale_time: Option<Duration>,
     /// How many entries its filters may have, if they are taken (RFC 5291).
     pub(crate) filter_entries: Option<u32>,
+    /// How its routes are damped (RFC 2439).
+    pub(crate) damping: Option<bgpfc_rib::Damping>,
     /// What we are to the neighbor as a route reflector (RFC 4456 §6);
     /// `None` if we are none, or the neighbor is external.
     pub(crate) reflector: Option<Reflector>,
@@ -690,6 +696,9 @@ pub(crate) enum RibMsg {
     /// channel as the peers, so a busy RIB slows the kernel thread, whose
     /// socket may then overflow and is read again whole.
     Kernel(bgpfc_rib::nexthop::KernelUpdate),
+    /// Forget what the routes of a neighbor, or of all, did, and use those that
+    /// damping holds: how many there were.
+    ClearDamping(Option<IpAddr>, SyncSender<usize>),
     /// A ROUTE-REFRESH of `peer` with filters of what it wants (RFC 5291).
     Filter {
         /// The peer.

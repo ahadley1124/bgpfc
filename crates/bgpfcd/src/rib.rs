@@ -253,6 +253,9 @@ fn handle(
         | RibMsg::Filter { .. }
         | RibMsg::RefreshBegin { .. }
         | RibMsg::RefreshEnd { .. }) => route_refresh(rib, msg, now, out),
+        RibMsg::ClearDamping(peer, reply) => {
+            let _ = reply.send(rib.clear_damping(peer, now, out));
+        }
         RibMsg::EndOfRib { peer, family } => {
             bgpfc_log::info!("rib: end-of-rib", peer = peer, family = family);
             rib.end_of_rib(peer, family, now, out);
@@ -431,6 +434,7 @@ fn session_up(settings: &RibSettings, up: &SessionUp<'_>) -> PeerInfo {
     let mut info = peer_info(peer, local_addr, session, interval);
     info.prefix_limits = limits;
     info.restart = restart::rib_restart(session, neighbor.stale_time);
+    info.damping = neighbor.damping;
     info.reflector = neighbor.reflector;
     info.options = neighbor.options;
     info.options.long_lived.theirs =
@@ -906,6 +910,7 @@ fn advertisement_interval(configured: Option<Duration>, kind: PeerKind) -> Durat
 
 fn peer_info(peer: IpAddr, local_addr: IpAddr, s: &Session, interval: Duration) -> PeerInfo {
     PeerInfo {
+        damping: None,
         filters: Vec::new(),
         addr: peer,
         local_addr,
@@ -1697,6 +1702,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
     match q {
         // The loop answers it.
         RibQuery::Convergence => RibReply::Convergence(None),
+        RibQuery::Damped(peer) => RibReply::Damped(rib.damped(*peer, Instant::now())),
         RibQuery::Transitions => RibReply::Transitions(transitions.report()),
         RibQuery::NextHops => RibReply::NextHops(NextHopsReport {
             next_hops: rib.next_hops(),

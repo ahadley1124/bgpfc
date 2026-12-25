@@ -68,6 +68,7 @@ mod addpath;
 pub mod aggregate;
 pub mod attr_set;
 pub mod attrs;
+mod damping;
 pub mod decision;
 pub mod export;
 pub mod limits;
@@ -113,6 +114,7 @@ use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 pub use attr_set::AttrSet;
 pub use attrs::{Forward, Interner, Marks, PathAttrs};
 pub use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RouteOrigin, RovState, Startup};
+pub use damping::{Damped, Damping};
 pub use decision::{Candidate, Neighbor, Ranking};
 pub use export::{Batch, Source};
 pub use limits::{Counted, LimitReport, Over, PrefixLimit};
@@ -166,6 +168,8 @@ pub struct Imported {
     /// which it keeps as its own (RFC 6811 §2: "The validation state of
     /// the Route MUST be set to reflect the result of the lookup").
     pub rov: Option<RovState>,
+    /// Policy has the route used however it flaps ([`Damping`]).
+    pub undamped: bool,
 }
 
 /// Why the Adj-RIB-In holds a route that is no candidate for the decision
@@ -207,11 +211,14 @@ pub enum Held {
     /// hop but itself and what is on a network of ours (RFC 4271 §6.3 b),
     /// [`SessionOptions::on_link_next_hops`]).
     OffLink,
+    /// Import policy and the validation rules admit it, but it has flapped too
+    /// much to be used before it has been at rest for a while (RFC 2439).
+    Damped,
 }
 
 impl Held {
     /// The name used in logs and control output: `policy`,
-    /// `enforcement`, `startup`, `aspa`, `next-hop` or `off-link`.
+    /// `enforcement`, `startup`, `aspa`, `next-hop`, `off-link` or `damped`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -221,6 +228,7 @@ impl Held {
             Held::Aspa => "aspa",
             Held::NextHop => "next-hop",
             Held::OffLink => "off-link",
+            Held::Damped => "damped",
         }
     }
 }
@@ -234,7 +242,11 @@ impl std::fmt::Display for Held {
 impl From<Verdict> for Imported {
     /// A verdict that sets no validation state.
     fn from(verdict: Verdict) -> Imported {
-        Imported { verdict, rov: None }
+        Imported {
+            verdict,
+            rov: None,
+            undamped: false,
+        }
     }
 }
 
@@ -639,6 +651,8 @@ struct PeerState {
     walks: Vec<Walk>,
     /// What it wants of the families that it may send filters for.
     wanted: FamilyMap<orf::Wanted>,
+    /// What its routes did, with route flap damping.
+    damper: Option<Box<damping::Damper>>,
     /// What Phase 2 compares about the peer, for every route it sent.
     neighbor: Neighbor,
     /// Families disabled after an incorrect multiprotocol attribute
@@ -989,6 +1003,11 @@ struct Dirty {
 #[derive(Default)]
 struct Scratch {
     dirty: Vec<Dirty>,
+    /// What became of the routes of the peer whose UPDATE it is, if they are
+    /// damped ([`Damping`]).
+    flaps: Vec<((AddressFamily, Prefix, u32), damping::Event)>,
+    /// Whether they are.
+    damps: bool,
     /// How many of `dirty` the UPDATE's withdrawals made; the rest come
     /// from its announcements.
     withdrawn: usize,
@@ -1244,6 +1263,7 @@ impl Rib {
         } else {
             Vec::new()
         };
+        let damper = info.damping.map(|by| Box::new(damping::Damper::new(by)));
         let mut wanted = FamilyMap::default();
         for (family, most) in &info.filters {
             wanted.insert(*family, orf::Wanted::new(*most));
@@ -1264,6 +1284,7 @@ impl Rib {
             refreshing: Vec::new(),
             walks: Vec::new(),
             wanted,
+            damper,
             awaiting_end_of_rib,
             input: InputCounters::default(),
             limits: Limits::default(),
@@ -1606,7 +1627,9 @@ impl Rib {
             let sweep = self.s.sweeps.peek().map(|Reverse((at, ..))| *at);
             clock.instant(release.into_iter().chain(sweep).min()?)
         });
-        let ours = (self.locals.next_deadline().into_iter()).chain(self.filter_deadline());
+        let ours = (self.locals.next_deadline().into_iter())
+            .chain(self.filter_deadline())
+            .chain(self.damping_deadline());
         restart.into_iter().chain(pacing).chain(ours).min()
     }
 
@@ -1620,6 +1643,9 @@ impl Rib {
         // stale routes are kept and the time route selection is deferred.
         self.expire_restart(now, out);
         self.expire_awaited(now, out);
+        if self.damping_deadline().is_some_and(|at| at <= now) {
+            self.release_damped(now, out);
+        }
         self.flush_locals(now, out);
         if self.s.clock.is_none() {
             return;
@@ -1701,6 +1727,7 @@ impl Rib {
             return;
         };
         let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.damps = self.s.peer(id).damper.is_some();
         if let Some(limit) = self.apply(id, update, &mut scratch) {
             self.prefix_limit_exceeded(id, limit, &mut scratch, now, out);
         } else {
@@ -1715,7 +1742,9 @@ impl Rib {
                     next_hop,
                 });
             }
-            if update.message.path_ids.is_some() || !scratch.discarded.is_empty() {
+            // One that flapped too much changes once more, to a held one.
+            let suppressed = scratch.damps && self.note_flaps(id, now, &mut scratch);
+            if update.message.path_ids.is_some() || !scratch.discarded.is_empty() || suppressed {
                 // RFC 7911 §3: several paths of one prefix may be in one
                 // UPDATE, and so a destination may change more than twice; as
                 // it may when a route past a limit goes as it has come.
@@ -1727,6 +1756,8 @@ impl Rib {
             self.s.check_limits(id, &scratch.discarded, out);
             scratch.discarded.clear();
         }
+        scratch.flaps.clear();
+        scratch.damps = false;
         self.scratch = scratch;
     }
 
@@ -1863,6 +1894,7 @@ impl Rib {
                 ),
                 origin,
                 attrs: &attrs,
+                damper: state.damper.as_deref(),
             };
             let limit = info.limit(Counted::Accepted, family);
             let all = info.limit(Counted::Received, family);
@@ -3660,6 +3692,8 @@ struct Part<'a> {
     /// The Route Origin ASN of their `AS_PATH` (RFC 6811 §2).
     origin: RouteOrigin,
     aspa: AspaState,
+    /// What the peer's routes did, if they are damped.
+    damper: Option<&'a damping::Damper>,
 }
 
 /// Put the route to `prefix` with Path Identifier `path` (zero where the
@@ -3680,6 +3714,7 @@ fn receive(
     let _span = bgpfc_prof::Timer::start(&bgpfc_prof::metrics::RIB_INSERT);
     let family = part.family;
     let rov = cx.validation.rov(prefix, part.origin);
+    let damped = (part.damper).is_some_and(|d| d.suppresses(family, prefix, path));
     let judged = judge(
         &*cx.policies,
         cx.acting,
@@ -3687,7 +3722,7 @@ fn receive(
         info,
         (family, prefix),
         part.attrs,
-        (rov, part.aspa),
+        (rov, part.aspa, damped),
     );
     if let Some(route) = judged.into_route(part.attrs, part.peer, Verdicts::new(rov, part.aspa)) {
         if route.held == Some(Held::OffLink) {
@@ -3897,6 +3932,10 @@ fn withdraw_in<K: Ord>(
     };
     let old = dest.best().cloned();
     let removed = dest.remove(i);
+    if scratch.damps {
+        let key = (family, prefix, path);
+        scratch.flaps.push((key, damping::Event::Withdrawn));
+    }
     scratch.touch((id, path), (family, prefix), Some(&removed), None);
     let key = removed.next_hop();
     nexthops.unlink(key, prefix, !dest.has_next_hop(key, None));
@@ -3978,6 +4017,10 @@ fn announce_in<K: Ord>(
                     return;
                 }
                 scratch.note_added(family, &route);
+                if scratch.damps && !Arc::ptr_eq(r.received(), route.received()) {
+                    let key = (family, prefix, path);
+                    scratch.flaps.push((key, damping::Event::Changed));
+                }
                 let (key, was) = (route.next_hop(), r.next_hop());
                 if key != was {
                     // The other routes decide whether the destination
@@ -4082,8 +4125,9 @@ enum Judged {
     /// used with the validation state policy set, if it set one.
     Held { by: Held, rov_set: Option<RovState> },
     /// Admitted as for `Accepted`, but held for its next hop, `by`
-    /// [`Held::NextHop`] or [`Held::OffLink`]: it keeps these attributes, so
-    /// that it is a candidate as it is once the next hop will do.
+    /// [`Held::NextHop`] or [`Held::OffLink`], or because it flaps
+    /// ([`Held::Damped`]): it keeps these attributes, so that it is a candidate
+    /// as it is once that has changed.
     Unresolved {
         by: Held,
         attrs: Arc<AttrSet>,
@@ -4187,7 +4231,7 @@ fn judge(
     info: &PeerInfo,
     (family, prefix): (AddressFamily, Prefix),
     attrs: &Arc<AttrSet>,
-    (rov, aspa): (RovState, AspaState),
+    (rov, aspa, damped): (RovState, AspaState, bool),
 ) -> Judged {
     // RFC 7705 §3.3: "The router SHOULD append the configured "Local AS" ASN
     // in the AS_PATH attribute before installing the route or advertising
@@ -4203,6 +4247,7 @@ fn judge(
     let Imported {
         verdict,
         rov: rov_set,
+        undamped,
     } = policies.import(info, family, prefix, seen, rov);
     let attrs = match verdict {
         Verdict::Accept => migrated.map_or_else(|| Arc::clone(attrs), |a| interner.intern(a)),
@@ -4250,6 +4295,15 @@ fn judge(
     // is ours to mend, and nobody else's prefix (RFC 6811 §2).
     let ours = LocalSource::of(info.addr).is_some();
     let Some(by) = acting.holds(used, aspa).filter(|_| !ours) else {
+        // Before the next hop is asked for: it is judged again when it is
+        // released.
+        if damped && !undamped {
+            return Judged::Unresolved {
+                by: Held::Damped,
+                attrs,
+                rov_set,
+            };
+        }
         return match nexthops.holds(attrs.next_hop_addr(), info) {
             None => Judged::Accepted { attrs, rov_set },
             Some(by) => Judged::Unresolved { by, attrs, rov_set },

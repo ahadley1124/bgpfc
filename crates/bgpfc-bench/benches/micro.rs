@@ -84,6 +84,7 @@ const CTX: DecodeContext = DecodeContext {
 
 fn peer() -> PeerInfo {
     PeerInfo {
+        damping: None,
         filters: Vec::new(),
         addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 254)),

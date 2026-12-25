@@ -96,6 +96,8 @@ struct Term {
     /// The state the term's last `set rpki` sets, which needs no copy of
     /// the attributes.
     rov: Option<RovState>,
+    /// `set damping off`, likewise.
+    undamped: bool,
     action: Action,
 }
 
@@ -196,6 +198,7 @@ impl PolicySet {
         // As the terms so far leave it, for the clauses of the next.
         let mut modified: Option<AttrSet> = None;
         let mut rov_set: Option<RovState> = None;
+        let mut undamped = false;
         for term in &policy.terms {
             let attrs = modified.as_ref().unwrap_or(route.attrs);
             // A later term sees the state an earlier one set, as it sees
@@ -225,6 +228,7 @@ impl PolicySet {
             if term.rov.is_some() {
                 rov_set = term.rov;
             }
+            undamped |= term.undamped;
             match term.action {
                 Action::Accept => {
                     let verdict = match (changed, modified) {
@@ -235,6 +239,7 @@ impl PolicySet {
                     return Imported {
                         verdict,
                         rov: rov_set,
+                        undamped,
                     };
                 }
                 // A rejected route is used with no state.
@@ -287,7 +292,7 @@ fn apply(set: &SetAction, a: &mut PathAttrs, route: &Route<'_>) {
     match set {
         // invariant: `PolicySet::compile` keeps the state in a term's `rov`,
         // as it sets no attribute, and makes a `Set::Filter` of the other.
-        SetAction::Rpki(_) | SetAction::FilterCommunities { .. } => {}
+        SetAction::Rpki(_) | SetAction::Undamped | SetAction::FilterCommunities { .. } => {}
         SetAction::LocalPref(v) => a.local_pref = Some(*v),
         SetAction::Med(v) => {
             a.med = *v;

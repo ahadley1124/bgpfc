@@ -458,6 +458,7 @@ impl Rib {
                 peer: id,
                 origin,
                 aspa: AspaState::Disabled,
+                damper: None,
                 attrs: &attrs,
             };
             // invariant: `id` is that of a peer.
@@ -490,6 +491,7 @@ impl Rib {
     /// What stands for the neighbor that `source` is not.
     fn own_info(&self, source: LocalSource) -> PeerInfo {
         PeerInfo {
+            damping: None,
             filters: Vec::new(),
             addr: source.addr(),
             local_addr: source.addr(),

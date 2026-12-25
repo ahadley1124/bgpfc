@@ -142,6 +142,8 @@ pub(crate) enum Command {
     ShowStatus,
     /// Whether BGP has converged since the start.
     ShowConvergence,
+    ShowDamping(Option<IpAddr>),
+    ClearDamping(Option<IpAddr>),
     ShowRpki,
     /// The latest routes whose RFC 6811 state changed (issue #59).
     ShowRpkiTransitions,
@@ -180,6 +182,7 @@ impl Command {
         matches!(
             self,
             Command::ClearNeighbor { .. }
+                | Command::ClearDamping(_)
                 | Command::DumpMrt(_)
                 | Command::GracefulShutdown(_)
                 | Command::Reload
@@ -233,6 +236,10 @@ impl Command {
             ["show", "nexthops"] => Ok(Command::ShowNextHops),
             ["show", "status"] => Ok(Command::ShowStatus),
             ["show", "convergence"] => Ok(Command::ShowConvergence),
+            ["show", "damping"] => Ok(Command::ShowDamping(None)),
+            ["show", "damping", a] => Ok(Command::ShowDamping(Some(parse_addr(a)?))),
+            ["clear", "damping"] => Ok(Command::ClearDamping(None)),
+            ["clear", "damping", a] => Ok(Command::ClearDamping(Some(parse_addr(a)?))),
             ["show", "rpki"] => Ok(Command::ShowRpki),
             ["show", "rpki", "transitions"] => Ok(Command::ShowRpkiTransitions),
             ["show", "rpki", "validate", p, a] => Ok(Command::ValidateRpki {
@@ -292,6 +299,8 @@ impl Command {
         match (method, segments.as_slice()) {
             ("GET", ["v1", "status"]) => Ok(Command::ShowStatus),
             ("GET", ["v1", "convergence"]) => Ok(Command::ShowConvergence),
+            ("GET", ["v1", "damping"]) => Ok(Command::ShowDamping(None)),
+            ("POST", ["v1", "damping", "clear"]) => Ok(Command::ClearDamping(None)),
             ("GET", ["v1", "neighbors"]) => Ok(Command::ShowNeighbors),
             ("GET", ["v1", "neighbors", a]) => parse_addr(a)
                 .map(Command::ShowNeighbor)
@@ -527,6 +536,8 @@ fn reply(ctx: &Ctx, cmd: &Command) -> Result<Reply, String> {
         Command::ShowNextHops => Ok(render_next_hops(&rib_next_hops(ctx)?)),
         Command::ShowStatus => status(ctx),
         Command::ShowConvergence => rib_convergence(ctx).map(|r| render_convergence(&r)),
+        Command::ShowDamping(peer) => rib_damped(ctx, *peer).map(|d| render_damped(&d)),
+        Command::ClearDamping(peer) => clear_damping(ctx, *peer),
         Command::ShowRpki => Ok(render_rpki(&rpki_report(ctx)?, Instant::now())),
         Command::ShowRpkiTransitions => {
             Ok(render_transitions(&rib_transitions(ctx)?, Instant::now()))
@@ -1563,6 +1574,63 @@ fn rib_convergence(ctx: &Ctx) -> Result<Convergence, String> {
         Ok(RibReply::Convergence(Some(r))) => Ok(r),
         Ok(_) => Err("bgpfcd is starting".to_owned()),
         Err(_) => Err("rib did not answer".to_owned()),
+    }
+}
+
+/// The routes that flapped lately (RFC 2439).
+fn rib_damped(ctx: &Ctx, peer: Option<IpAddr>) -> Result<Vec<bgpfc_rib::Damped>, String> {
+    let (tx, rx) = sync_channel(1);
+    ctx.rib
+        .send(RibMsg::Query(RibQuery::Damped(peer), tx))
+        .map_err(|_| "rib thread gone".to_owned())?;
+    match rx.recv_timeout(QUERY_TIMEOUT) {
+        Ok(RibReply::Damped(all)) => Ok(all),
+        _ => Err("rib did not answer".to_owned()),
+    }
+}
+
+fn clear_damping(ctx: &Ctx, peer: Option<IpAddr>) -> Result<Reply, String> {
+    let (tx, rx) = sync_channel(1);
+    ctx.rib
+        .send(RibMsg::ClearDamping(peer, tx))
+        .map_err(|_| "rib thread gone".to_owned())?;
+    rx.recv_timeout(QUERY_TIMEOUT)
+        .map(|n| ok_reply(&format!("{n} routes in use again")))
+        .map_err(|_| "rib did not answer".to_owned())
+}
+
+fn render_damped(all: &[bgpfc_rib::Damped]) -> Reply {
+    let mut lines = vec![format!(
+        "{:<44} {:<32} {:>8} {:>10}",
+        "prefix", "neighbor", "penalty", "reuse in"
+    )];
+    let mut j = Json::new();
+    j.begin_array();
+    for d in all {
+        let prefix = match d.path_id {
+            0 => d.prefix.to_string(),
+            id => format!("{}#{id}", d.prefix),
+        };
+        lines.push(format!(
+            "{prefix:<44} {:<32} {:>8} {:>10}",
+            d.peer.to_string(),
+            d.penalty,
+            d.reuse_in.map_or("in use".to_owned(), |s| format!("{s}s"))
+        ));
+        j.begin_object()
+            .field_display("prefix", d.prefix)
+            .field_display("peer", d.peer);
+        if d.path_id != 0 {
+            j.field_num("path_id", d.path_id);
+        }
+        j.field_num("penalty", d.penalty)
+            .field_opt_num("reuse_in_seconds", d.reuse_in)
+            .end_object();
+    }
+    j.end_array();
+    Reply {
+        lines,
+        json: j.finish(),
     }
 }
 
@@ -2795,6 +2863,7 @@ fn route_line(r: &RouteReport) -> String {
             None => String::new(),
             Some(Held::NextHop) => " next hop unresolvable".to_owned(),
             Some(Held::OffLink) => " next hop not on a shared network".to_owned(),
+            Some(Held::Damped) => " damped".to_owned(),
             Some(by) => format!(" held by {by}"),
         },
         // RFC 4724 §4.2: its peer's session ended, and the route is kept
@@ -3616,6 +3685,7 @@ mod tests {
             s.add_path_send = vec![v4, v6];
         }
         let info = bgpfc_rib::PeerInfo {
+            damping: None,
             filters: Vec::new(),
             options: bgpfc_rib::SessionOptions::default(),
             addr,
@@ -3728,6 +3798,7 @@ mod tests {
         let v4 = AddressFamily::IPV4_UNICAST;
         let v6 = AddressFamily::IPV6_UNICAST;
         let info = bgpfc_rib::PeerInfo {
+            damping: None,
             filters: Vec::new(),
             options: bgpfc_rib::SessionOptions::default(),
             addr,
@@ -5420,6 +5491,7 @@ mod tests {
         let addr: IpAddr = "192.0.2.2".parse().unwrap();
         let v4 = AddressFamily::IPV4_UNICAST;
         let info = bgpfc_rib::PeerInfo {
+            damping: None,
             filters: Vec::new(),
             options: bgpfc_rib::SessionOptions::default(),
             addr,

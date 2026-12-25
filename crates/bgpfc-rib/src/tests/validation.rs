@@ -1124,6 +1124,7 @@ impl Policies for Override {
     ) -> Imported {
         self.seen.lock().unwrap().push(("import", p, rov));
         Imported {
+            undamped: false,
             verdict: Verdict::Accept,
             rov: (rov == self.when).then_some(self.to),
         }

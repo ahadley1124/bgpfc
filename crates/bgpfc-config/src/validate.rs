@@ -64,6 +64,13 @@ fn misplaced_actions(cfg: &Config, err: &mut impl FnMut(Pos, String)) {
                     &export,
                 ),
                 (
+                    sets(|s| matches!(s, SetAction::Undamped)),
+                    "exempts routes from damping",
+                    "import",
+                    "export",
+                    &export,
+                ),
+                (
                     sets(|s| matches!(s, SetAction::RemovePrivate { .. })),
                     "removes private AS numbers",
                     "export",
@@ -282,6 +289,19 @@ fn unfiltered(cfg: &Config, warnings: &mut Vec<ConfigError>) {
                 ),
             ));
         }
+        // RFC 7196 §6: "SHOULD configure the Suppress Threshold to no less than
+        // 6,000".
+        if let Some(d) = n.damping.filter(|d| d.suppress < 6000) {
+            warnings.push(ConfigError::new(
+                n.pos,
+                format!(
+                    "{}: `suppress {}` of `damping` takes routes that are only busy for ones \
+                     that flap; use 6000 or more (RFC 7196 §6)",
+                    n.label(),
+                    d.suppress
+                ),
+            ));
+        }
         // Which is what a route server is for.
         let client = n.route_server_client == crate::ast::RouteServerClient::Yes;
         if client && cfg.fib.mode == FibMode::Install {
@@ -363,6 +383,17 @@ fn external_only(n: &Neighbor, kind: PeerKind, err: &mut impl FnMut(Pos, String)
             n.pos,
             format!(
                 "{}: `enforce-first-as` is for external sessions, but remote-as {} is {what}",
+                n.label(),
+                n.remote_as.0
+            ),
+        );
+    }
+    // RFC 2439 §4.2, RFC 7196: for the routes other networks send.
+    if n.damping.is_some() {
+        err(
+            n.pos,
+            format!(
+                "{}: `damping` is for external sessions, but remote-as {} is {what}",
                 n.label(),
                 n.remote_as.0
             ),
@@ -472,7 +503,32 @@ fn family_statements(n: &Neighbor, err: &mut impl FnMut(Pos, String)) {
 }
 
 /// The checks of one neighbor's own statements against each other.
+/// RFC 2439 §4.2 on what the parameters have to be to each other.
+fn damping(n: &Neighbor, err: &mut impl FnMut(Pos, String)) {
+    let Some(d) = &n.damping else { return };
+    let mut wrong = |text: &str| err(n.pos, format!("{}: {text}", n.label()));
+    if d.reuse == 0 || d.reuse >= d.suppress {
+        wrong("`reuse` of `damping` must be above 0 and below `suppress`");
+    }
+    if d.half_life == 0 || d.half_life > 86_400 {
+        wrong("`half-life` of `damping` must be from 1 to 86400 seconds");
+    } else if d.max_suppress < d.half_life || d.max_suppress > 86_400 {
+        wrong("`max-suppress` of `damping` must be from `half-life` to 86400 seconds");
+    } else if d.reuse > 0 && d.suppress > d.highest() {
+        // No route would ever get there.
+        let text = format!(
+            "`suppress {}` of `damping` is never reached: with `max-suppress {}` no penalty \
+             goes past {}",
+            d.suppress,
+            d.max_suppress,
+            d.highest()
+        );
+        wrong(&text);
+    }
+}
+
 fn neighbor(n: &Neighbor, cfg: &Config, err: &mut impl FnMut(Pos, String)) {
+    damping(n, err);
     if let Some(name) = &n.orf_prefix.send
         && cfg.prefix_list(name).is_none()
     {

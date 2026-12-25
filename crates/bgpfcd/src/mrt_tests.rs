@@ -248,6 +248,7 @@ fn attrs(peer: u8, med: u32) -> Arc<AttrSet> {
 
 fn peer(host: u8) -> PeerInfo {
     PeerInfo {
+        damping: None,
         filters: Vec::new(),
         addr: std::net::Ipv4Addr::new(192, 0, 2, host).into(),
         local_addr: "192.0.2.1".parse().unwrap(),

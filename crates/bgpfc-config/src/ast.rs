@@ -1317,6 +1317,9 @@ pub enum SetAction {
     /// validation rejects a policy that sets it and is some neighbor's
     /// export policy.
     Rpki(RovState),
+    /// `set damping off`: the route is used however it flaps. Only in import
+    /// policies.
+    Undamped,
 }
 
 /// How a term ends.
@@ -1646,6 +1649,9 @@ pub struct Neighbor {
     /// `route-server-client yes-no`: we are a route server and the external
     /// neighbor a client of it (RFC 7947). `No` by default.
     pub route_server_client: RouteServerClient,
+    /// `damping`: its routes are damped when they flap (RFC 2439). `None` by
+    /// default.
+    pub damping: Option<Damping>,
     /// `orf-prefix`: the filters exchanged with the neighbor (RFC 5291).
     pub orf_prefix: OrfPrefix,
     /// `aigp yes-no`: the accumulated IGP metric is exchanged with the
@@ -1683,6 +1689,48 @@ impl From<bool> for NextHopCheck {
             NextHopCheck::On
         } else {
             NextHopCheck::Off
+        }
+    }
+}
+
+/// `damping { ... }` of a neighbor (RFC 2439 §4.2), with the parameters of RFC
+/// 7196 §6 by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Damping {
+    /// `suppress N`: the penalty from which on a route is not used.
+    pub suppress: u32,
+    /// `reuse N`: the penalty below which it is used again.
+    pub reuse: u32,
+    /// `half-life SECONDS`.
+    pub half_life: u32,
+    /// `max-suppress SECONDS`: the longest that a route at rest is not used.
+    pub max_suppress: u32,
+}
+
+impl Damping {
+    /// About the highest penalty there can be: `reuse` doubled for each
+    /// `half-life` in `max-suppress` (RFC 2439 §4.2), and no more than the
+    /// 50,000 of RFC 7196 §6.
+    #[must_use]
+    pub fn highest(&self) -> u32 {
+        let (whole, rest) = (
+            self.max_suppress / self.half_life.max(1),
+            self.max_suppress % self.half_life.max(1),
+        );
+        let doubled = u64::from(self.reuse) << whole.min(32);
+        // Between two powers of two in a straight line, which is no less.
+        let more = doubled * u64::from(rest) / u64::from(self.half_life.max(1));
+        u32::try_from((doubled + more).min(50_000)).unwrap_or(50_000)
+    }
+}
+
+impl Default for Damping {
+    fn default() -> Damping {
+        Damping {
+            suppress: 6000,
+            reuse: 750,
+            half_life: 900,
+            max_suppress: 3600,
         }
     }
 }

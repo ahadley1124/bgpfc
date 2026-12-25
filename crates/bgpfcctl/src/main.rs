@@ -26,6 +26,7 @@ commands:
   show nexthops
   show status
   show convergence
+  show damping [ADDR]
   show rpki
   show rpki transitions
   show rpki validate PREFIX ASN
@@ -35,6 +36,7 @@ commands:
   clear neighbor ADDR [MESSAGE]
   clear neighbor ADDR soft
   clear neighbor ADDR hard-reset [MESSAGE]
+  clear damping [ADDR]
   graceful-shutdown ADDR|all [wait SECONDS] [message TEXT]
   graceful-shutdown ADDR|all cancel
   dump mrt FILE
