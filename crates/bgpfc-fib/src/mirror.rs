@@ -55,6 +55,8 @@ struct Entry {
     next_hops: Vec<NextHop>,
     /// Where it sends what it matches.
     via: Via,
+    /// Who installed it (`rtm_protocol`).
+    protocol: u8,
 }
 
 impl Entry {
@@ -63,6 +65,7 @@ impl Entry {
             kind: route.kind,
             next_hops: route.next_hops.clone(),
             via: route.via,
+            protocol: route.protocol,
         }
     }
 
@@ -309,22 +312,24 @@ impl Mirror {
     /// only dead next hops. `None` when there is no route at `key`.
     #[must_use]
     pub fn via(&self, key: &Key) -> Option<Via> {
+        self.used(key).map(|(via, _)| via)
+    }
+
+    /// [`Mirror::via`], and the protocol of the route that says so.
+    #[must_use]
+    pub fn used(&self, key: &Key) -> Option<(Via, u8)> {
         let slot = self.keys.get(key)?;
-        slot.routes.first()?;
-        Some(
-            slot.routes
-                .iter()
-                .find(|r| r.decides())
-                .map_or(Via::Unreachable, |r| r.via),
-        )
+        let first = slot.routes.first()?;
+        let decides = slot.routes.iter().find(|r| r.decides());
+        Some(decides.map_or((Via::Unreachable, first.protocol), |r| (r.via, r.protocol)))
     }
 
     /// Every key with a route, and where the kernel sends what matches
-    /// it ([`Mirror::via`]), by destination, then metric.
-    pub fn routes(&self) -> impl Iterator<Item = (Prefix, u32, Via)> + '_ {
+    /// it ([`Mirror::used`]), by destination, then metric.
+    pub fn routes(&self) -> impl Iterator<Item = (Prefix, u32, (Via, u8))> + '_ {
         self.keys
             .keys()
-            .filter_map(|k| self.via(k).map(|via| (k.0, k.1, via)))
+            .filter_map(|k| self.used(k).map(|used| (k.0, k.1, used)))
     }
 
     /// Routes held: every one at every key.
@@ -573,7 +578,7 @@ mod tests {
         assert_eq!(copy.via(&at), Some(via("10.1.0.4", 5)));
         assert_eq!(
             copy.routes().collect::<Vec<_>>(),
-            vec![(p("198.18.0.0/24"), 0, via("10.1.0.4", 5))]
+            vec![(p("198.18.0.0/24"), 0, (via("10.1.0.4", 5), 4))]
         );
     }
 }

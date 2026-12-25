@@ -1,0 +1,3 @@
+redistribute-bgp.conf:3:32: 186 is that of the routes of BGP daemons, which would come back as our own
+  redistribute kernel { protocol 186; policy P; }
+                                 ^

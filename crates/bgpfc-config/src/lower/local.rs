@@ -1,0 +1,175 @@
+//! `originate` and `redistribute`: the routes of our own (RFC 4271 §9.4;
+//! `docs/config.md`, "Our own routes").
+
+use bgpfc_wire::prefix::Prefix;
+
+use super::{Lowerer, Once};
+use crate::ast::{Network, Originate, Redistribute};
+use crate::parser::{Arg, Statement};
+
+/// The names of the kernel's route protocols (`rtm_protocol`,
+/// `<linux/rtnetlink.h>` and, from 186 on, those that FRR writes): who
+/// installed a route. `static` and `ospf` are what several write.
+const PROTOCOLS: [(&str, &[u8]); 11] = [
+    // RTPROT_KERNEL: the networks of the interfaces' addresses.
+    ("connected", &[2]),
+    // RTPROT_BOOT: `ip route add` without `proto`.
+    ("boot", &[3]),
+    // RTPROT_STATIC, and zebra's own number for static routes.
+    ("static", &[4, 196]),
+    ("ra", &[9]),
+    ("bird", &[12]),
+    ("dhcp", &[16]),
+    ("babel", &[42]),
+    ("isis", &[187]),
+    ("ospf", &[188]),
+    ("rip", &[189]),
+    ("eigrp", &[192]),
+];
+
+/// `RTPROT_BGP`: the routes of BGP daemons, bgpfcd's own among them.
+const RTPROT_BGP: u8 = 186;
+
+impl Lowerer {
+    /// `originate { [policy NAME;] PREFIX [{ ... }] ... }`.
+    pub(super) fn originate(&mut self, s: &Statement) -> Option<Originate> {
+        let block = self.block(s, 0)?;
+        let mut policy = Once::new("policy");
+        let mut networks: Vec<Network> = Vec::new();
+        for t in block {
+            if t.keyword == "policy" {
+                let v = self.arg(t).map(|a| a.value.clone());
+                policy.set(self, t.pos, v);
+                continue;
+            }
+            let Some(n) = self.network(t) else { continue };
+            if networks.iter().any(|other| other.prefix == n.prefix) {
+                self.err(t.pos, format!("{} is originated twice", n.prefix));
+            } else {
+                networks.push(n);
+            }
+        }
+        networks.sort_unstable_by_key(|n| n.prefix);
+        Some(Originate {
+            pos: s.pos,
+            policy: policy.value,
+            networks,
+        })
+    }
+
+    /// One prefix of `originate`, the keyword of its statement.
+    fn network(&mut self, t: &Statement) -> Option<Network> {
+        let name = Arg {
+            pos: t.pos,
+            value: t.keyword.clone(),
+            quoted: false,
+        };
+        let prefix = self.parse::<Prefix>(&name, "a prefix or `policy`")?;
+        if let Some(extra) = t.args.first() {
+            self.err(extra.pos, "options of a prefix go in a block after it");
+            return None;
+        }
+        let mut if_route = Once::new("if-route");
+        let mut discard = Once::new("discard");
+        let mut communities = Once::new("community");
+        let mut large_communities = Once::new("large-community");
+        for o in t.block.iter().flatten() {
+            match o.keyword.as_str() {
+                "if-route" => if_route.read(self, o, Self::yes_no),
+                "discard" => discard.read(self, o, Self::yes_no),
+                "community" => {
+                    let v = self.each(o, "a community (`asn:value`)");
+                    communities.set(self, o.pos, v);
+                }
+                "large-community" => {
+                    let v = self.each(o, "a large community (`a:b:c`)");
+                    large_communities.set(self, o.pos, v);
+                }
+                _ => self.unknown(o, "an originated prefix"),
+            }
+        }
+        Some(Network {
+            prefix,
+            if_route: if_route.value.unwrap_or(false),
+            discard: discard.value.unwrap_or(false),
+            communities: communities.value.unwrap_or_default(),
+            large_communities: large_communities.value.unwrap_or_default(),
+        })
+    }
+
+    /// Every argument of `s`, one at least.
+    fn each<T: std::str::FromStr>(&mut self, s: &Statement, what: &str) -> Option<Vec<T>> {
+        if s.args.is_empty() || s.block.is_some() {
+            self.err(s.pos, format!("`{}` takes one value or more", s.keyword));
+            return None;
+        }
+        s.args.iter().map(|a| self.parse(a, what)).collect()
+    }
+
+    /// `redistribute kernel { protocol NAME...; policy NAME; }`.
+    pub(super) fn redistribute(&mut self, s: &Statement) -> Option<Redistribute> {
+        let block = self.block(s, 1)?;
+        if s.args[0].value != "kernel" {
+            let what = &s.args[0].value;
+            self.err(
+                s.args[0].pos,
+                format!("`{what}` is not `kernel`, the only thing there is to redistribute"),
+            );
+            return None;
+        }
+        let mut policy = Once::new("policy");
+        let mut protocols = Once::new("protocol");
+        for t in block {
+            match t.keyword.as_str() {
+                "policy" => {
+                    let v = self.arg(t).map(|a| a.value.clone());
+                    policy.set(self, t.pos, v);
+                }
+                "protocol" => {
+                    let v = self.protocols(t);
+                    protocols.set(self, t.pos, v);
+                }
+                _ => self.unknown(t, "`redistribute`"),
+            }
+        }
+        for (seen, name) in [(policy.seen, "policy"), (protocols.seen, "protocol")] {
+            if !seen {
+                self.err(s.pos, format!("`redistribute kernel` has no `{name}`"));
+            }
+        }
+        Some(Redistribute {
+            pos: s.pos,
+            protocols: protocols.value?,
+            policy: policy.value?,
+        })
+    }
+
+    /// The numbers of the protocols `t` names, sorted, each once.
+    fn protocols(&mut self, t: &Statement) -> Option<Vec<u8>> {
+        if t.args.is_empty() || t.block.is_some() {
+            self.err(t.pos, "`protocol` takes one name or more");
+            return None;
+        }
+        let mut numbers = Vec::new();
+        for a in &t.args {
+            if let Some((_, known)) = PROTOCOLS.iter().find(|(name, _)| *name == a.value) {
+                numbers.extend_from_slice(known);
+                continue;
+            }
+            let names: Vec<_> = PROTOCOLS.iter().map(|(name, _)| *name).collect();
+            let what = format!("a protocol number or one of: {}", names.join(", "));
+            let number = self.parse::<u8>(a, &what)?;
+            if number == RTPROT_BGP {
+                self.err(
+                    a.pos,
+                    "186 is that of the routes of BGP daemons, which would come back as our own",
+                );
+                return None;
+            }
+            numbers.push(number);
+        }
+        numbers.sort_unstable();
+        numbers.dedup();
+        Some(numbers)
+    }
+}

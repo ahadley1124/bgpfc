@@ -67,6 +67,8 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
   (`maximum-prefix-out`); and damped automatic restarts with
   an upper bound (`restart-limit`, RFC 4486 §4) after which a failing neighbor
   waits for `bgpfcctl clear neighbor`.
+- Routes of its own: networks to originate, and the kernel's static,
+  connected or IGP routes by policy (`originate`, `redistribute kernel`).
 - The RFC 4271 decision process over interned attribute sets, per-neighbor
   import/export policy with prefix lists, an AS-path regex engine and community
   matching, and update generation packed to the negotiated message size and

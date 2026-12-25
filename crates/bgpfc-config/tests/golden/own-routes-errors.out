@@ -1,0 +1,18 @@
+own-routes-errors.conf:6:5: 192.0.2.0/24 is originated twice
+      192.0.2.0/24 { discard yes; }
+      ^
+own-routes-errors.conf:7:5: 192.0.2.0/24 is originated twice
+      192.0.2.1/24;
+      ^
+own-routes-errors.conf:8:21: options of a prefix go in a block after it
+      198.51.100.0/24 discard;
+                      ^
+own-routes-errors.conf:9:22: `community` takes one value or more
+      203.0.113.0/24 { community; blackhole yes; }
+                       ^
+own-routes-errors.conf:9:33: unknown statement `blackhole` in an originated prefix
+      203.0.113.0/24 { community; blackhole yes; }
+                                  ^
+own-routes-errors.conf:11:14: `ospf` is not `kernel`, the only thing there is to redistribute
+  redistribute ospf { }
+               ^

@@ -191,6 +191,10 @@ impl Rib {
                 let Some(state) = self.s.peers.get(t.peer.index()).and_then(Option::as_ref) else {
                     continue;
                 };
+                // Not learned from anyone: it shows in the Loc-RIB alone.
+                if crate::LocalSource::of(state.info.addr).is_some() {
+                    continue;
+                }
                 let route = self
                     .tables
                     .get(t.family)

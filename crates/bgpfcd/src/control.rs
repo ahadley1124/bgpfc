@@ -39,8 +39,8 @@ use bgpfc_control::http;
 use bgpfc_control::json::Json;
 use bgpfc_control::proto;
 use bgpfc_fib::{Hops, Mode};
-use bgpfc_rib::nexthop::{Hop, Resolution};
-use bgpfc_rib::{AspaState, Counted, Held, RouteStatus};
+use bgpfc_rib::nexthop::{Hop, KERNELS, Resolution};
+use bgpfc_rib::{AspaState, Counted, Held, LocalSource, RouteStatus};
 use bgpfc_rpki::{RouteOrigin, RovState, Startup, Vrp, VrpSet};
 use bgpfc_sidecar::SidecarState;
 use bgpfc_wire::prefix::Prefix;
@@ -1342,7 +1342,7 @@ fn render_transitions(r: &TransitionsReport, now: Instant) -> Reply {
             .field_num("seconds_ago", seconds_between(e.when, now))
             .field_display("family", t.family)
             .field_display("prefix", t.prefix)
-            .field_display("peer", t.peer)
+            .field_display("peer", peer_text(t.peer))
             .field_opt_num(
                 "origin",
                 match t.origin {
@@ -2301,6 +2301,9 @@ fn render_neighbor(
 /// A gateway as the listings write it: ` onlink` after one on the
 /// interface's link that no route covers (`RTNH_F_ONLINK`).
 fn gateway_text(gateway: std::net::IpAddr, onlink: bool) -> String {
+    if gateway == KERNELS {
+        return "-".to_owned();
+    }
     if gateway == Hop::DISCARD.gateway {
         "blackhole".to_owned()
     } else if onlink {
@@ -2452,7 +2455,7 @@ fn render_next_hops(r: &NextHopsReport) -> Reply {
         let hop = n.resolution.hop();
         let through = match n.resolution {
             Resolution::Resolved { through, .. } => through,
-            Resolution::Unresolved | Resolution::Ours => None,
+            Resolution::Unresolved | Resolution::Ours | Resolution::Kernel => None,
         };
         // The interface's name, else its index, as the kernel numbers it.
         let interface = n
@@ -2468,6 +2471,8 @@ fn render_next_hops(r: &NextHopsReport) -> Reply {
                 Resolution::Resolved { .. } => "resolved",
                 Resolution::Unresolved => "unresolved",
                 Resolution::Ours => "ours",
+                // Never listed.
+                Resolution::Kernel => "-",
             },
             dash(hop.map(|h| gateway_text(h.gateway, h.onlink))),
             dash(interface),
@@ -2522,6 +2527,11 @@ fn render_routes(routes: &[RouteReport]) -> Reply {
     }
 }
 
+/// The neighbor `peer`, or for a route of our own what it comes from.
+fn peer_text(peer: std::net::IpAddr) -> String {
+    LocalSource::of(peer).map_or_else(|| peer.to_string(), |s| s.as_str().to_owned())
+}
+
 /// One route of `show routes`: `*` marks the best, `!` a held route. A
 /// Path Identifier the neighbor sent (RFC 7911 §3) follows the peer, then
 /// the AS of the Only to Customer attribute (RFC 9234 §5), then what route
@@ -2559,7 +2569,7 @@ fn route_line(r: &RouteReport) -> String {
         } else {
             path.join(" ")
         },
-        r.peer,
+        peer_text(r.peer),
         r.path_id
             .map_or(String::new(), |id| format!(" id {}", id.0)),
         a.otc.map_or(String::new(), |asn| format!(" otc {}", asn.0)),
@@ -2615,7 +2625,7 @@ fn route_json(j: &mut Json, r: &RouteReport) {
         .field_opt_num("local_pref", a.local_pref)
         .field_opt_num("med", a.med)
         .field_opt_num("otc", a.otc.map(|asn| asn.0))
-        .field_display("peer", r.peer);
+        .field_display("peer", peer_text(r.peer));
     // RFC 7911 §3: the identifier its peer sent it with, for the families
     // the peer sends them for.
     if let Some(id) = r.path_id {

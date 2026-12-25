@@ -1,0 +1,500 @@
+//! Routes of our own (RFC 4271 §9.4): networks the operator has us
+//! originate, and routes of the kernel's table redistributed into BGP. "A
+//! BGP speaker that originates BGP routes assigns the degree of preference
+//! (e.g., according to local configuration) to these routes by passing them
+//! through the Decision Process".
+//!
+//! Each source of them ([`LocalSource`]) has a place in the Adj-RIBs-In as a
+//! neighbor has, with an address no neighbor can have, so that import
+//! policy, validation (RFC 8481 §4: "all routes in BGP coming from any
+//! source") and route selection see them as they see any route. They differ
+//! where they must: they win over any learned route
+//! ([`Step::Originated`](crate::decision::Step)), are never held for their
+//! validation state, have no next hop to resolve, and need no install, as
+//! the kernel has them already or they are only announced.
+//!
+//! RFC 4271 §9.2.1.2: a prefix that was announced anew is announced anew
+//! again only after `MinASOriginationInterval`, so that a flapping route of
+//! ours does not flap everywhere. A withdrawal goes at once, as with the
+//! advertisement interval ([`crate::pacing`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use bgpfc_rpki::{AspaState, RouteOrigin, RovState};
+use bgpfc_wire::as_path::AsPath;
+use bgpfc_wire::attribute::Origin;
+use bgpfc_wire::community::{Community, LargeCommunity};
+use bgpfc_wire::mp::NextHop;
+use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::types::RouterId;
+use bgpfc_wire::update::PeerKind;
+
+use crate::attrs::{Forward, Marks, PathAttrs};
+use crate::nexthop::{KernelChange, KernelUpdate};
+use crate::pacing::Jitter;
+use crate::peer::{PeerInfo, SessionOptions};
+use crate::{Decide, Output, Part, Rib, Sink, merge_all, receive, withdraw};
+
+/// `MinASOriginationInterval`, RFC 4271 §10: "The suggested default value".
+pub const ORIGINATION_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Where a route of our own comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LocalSource {
+    /// An `originate` statement.
+    Originated,
+    /// The kernel's table, by `redistribute`.
+    Redistributed,
+}
+
+impl LocalSource {
+    /// All of them.
+    pub const ALL: [LocalSource; 2] = [LocalSource::Originated, LocalSource::Redistributed];
+
+    /// The address that stands for it where a route names its neighbor: one
+    /// of "this network", which no host has (RFC 1122 §3.2.1.3).
+    #[must_use]
+    pub const fn addr(self) -> IpAddr {
+        IpAddr::V4(match self {
+            LocalSource::Originated => Ipv4Addr::new(0, 0, 0, 1),
+            LocalSource::Redistributed => Ipv4Addr::new(0, 0, 0, 2),
+        })
+    }
+
+    /// The source `addr` stands for, if any.
+    #[must_use]
+    pub fn of(addr: IpAddr) -> Option<LocalSource> {
+        LocalSource::ALL.into_iter().find(|s| s.addr() == addr)
+    }
+
+    /// The name used in logs and control output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            LocalSource::Originated => "originated",
+            LocalSource::Redistributed => "redistributed",
+        }
+    }
+}
+
+/// A network we originate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Network {
+    /// Only while the kernel has a route to it, or to a network that covers
+    /// it; else always.
+    pub if_route: bool,
+    /// The traffic to it that no more specific route takes is dropped here,
+    /// as RFC 4632 §5.1 asks of whoever announces an aggregate.
+    pub discard: bool,
+    /// Its COMMUNITIES.
+    pub communities: Vec<Community>,
+    /// Its `LARGE_COMMUNITY`.
+    pub large_communities: Vec<LargeCommunity>,
+}
+
+/// What we announce of our own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Origination {
+    /// The networks to originate.
+    pub networks: BTreeMap<Prefix, Network>,
+    /// The `rtm_protocol`s of the kernel routes to redistribute.
+    pub protocols: Vec<u8>,
+}
+
+/// A prefix announced or changed less than an interval ago.
+#[derive(Clone, Copy, Debug)]
+struct Recent {
+    /// When it may change again.
+    until: Instant,
+    /// It is to be looked at then: it changed meanwhile.
+    pending: bool,
+}
+
+/// Our own routes, as they are to be.
+#[derive(Debug, Default)]
+pub(crate) struct Locals {
+    config: Origination,
+    recent: BTreeMap<(LocalSource, Prefix), Recent>,
+    jitter: Jitter,
+}
+
+impl Locals {
+    pub(crate) fn set_jitter_seed(&mut self, seed: u64) {
+        self.jitter = Jitter::new(seed);
+    }
+
+    /// When a prefix that had to wait may be announced.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        (self.recent.values())
+            .filter(|r| r.pending)
+            .map(|r| r.until)
+            .min()
+    }
+}
+
+/// Whether a kernel route to `prefix` is one to tell others of: not one that
+/// has a meaning on its own link or host alone (RFC 4291 §2.5.6, §2.7, §2.5.3;
+/// RFC 1122 §3.2.1.3).
+fn global(prefix: Prefix) -> bool {
+    match prefix.addr() {
+        IpAddr::V4(a) => !(a.is_loopback() || a.is_multicast() || a.octets()[0] == 0),
+        IpAddr::V6(a) => !(a.is_unicast_link_local() || a.is_multicast() || a.is_loopback()),
+    }
+}
+
+/// The attributes a route of our own starts with (RFC 4271 §5.1.2: "When a
+/// BGP speaker originates a route", its `AS_PATH` is empty, and each
+/// neighbor is sent the one §5.1.2 asks for).
+fn attributes(prefix: Prefix, origin: Origin, forward: Forward) -> PathAttrs {
+    PathAttrs {
+        origin,
+        as_path: AsPath::empty(),
+        // None, as others write it: FRR and BIRD in what they dump and send
+        // to monitoring stations.
+        next_hop: match prefix {
+            Prefix::V4 { .. } => NextHop::Ipv4(Ipv4Addr::UNSPECIFIED),
+            Prefix::V6 { .. } => NextHop::Ipv6 {
+                global: Ipv6Addr::UNSPECIFIED,
+                link_local: None,
+            },
+        },
+        med: None,
+        marks: Marks {
+            forward,
+            ..Marks::default()
+        },
+        local_pref: None,
+        atomic_aggregate: false,
+        aggregator: None,
+        communities: Box::default(),
+        ext_communities: Box::default(),
+        large_communities: Box::default(),
+        otc: None,
+        reflection: None,
+        unknown: Box::default(),
+    }
+}
+
+/// A route of our own to announce, or to withdraw.
+type OwnChange = (LocalSource, Prefix, Option<PathAttrs>);
+
+impl Rib {
+    /// Announce what `config` says of our own from now on.
+    ///
+    /// To be called after a change of policy as well: each of our routes is
+    /// judged again.
+    pub fn set_origination(&mut self, config: Origination, now: Instant, out: &mut impl Sink) {
+        let old = std::mem::replace(&mut self.locals.config, config);
+        let networks = old.networks.into_keys();
+        let networks = networks.chain(self.locals.config.networks.keys().copied());
+        let networks: BTreeSet<Prefix> = networks.collect();
+        let networks = networks.into_iter().collect();
+        let routes = self.redistributable();
+        let changes = [
+            self.due(LocalSource::Originated, networks, true, now),
+            self.due(LocalSource::Redistributed, routes, true, now),
+        ];
+        self.apply_own(changes.concat(), now, out);
+    }
+
+    /// The prefixes that are redistributed, or may be.
+    fn redistributable(&self) -> Vec<Prefix> {
+        let mut prefixes = self.redistributed();
+        if !self.locals.config.protocols.is_empty() {
+            prefixes.extend(self.s.nexthops.kernel_prefixes());
+        }
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        prefixes
+    }
+
+    /// The prefixes that are redistributed now.
+    fn redistributed(&self) -> Vec<Prefix> {
+        let Some(id) = self.s.id(LocalSource::Redistributed.addr()) else {
+            return Vec::new();
+        };
+        (self.tables.iter())
+            .flat_map(|(_, table)| table.iter())
+            .filter(|(_, dest)| dest.position_of_peer(id).is_some())
+            .map(|(prefix, _)| prefix)
+            .collect()
+    }
+
+    /// The prefixes that `update` may have us announce or withdraw, to be
+    /// asked before it is applied and handed to [`Rib::follow_kernel`] after
+    /// it; `None` for all of them.
+    pub(crate) fn followed(update: &KernelUpdate) -> Option<Vec<Prefix>> {
+        match update {
+            KernelUpdate::Table { .. } => None,
+            KernelUpdate::Changes(changes) => Some(
+                (changes.iter())
+                    .filter_map(|c| match c {
+                        KernelChange::Route(r) => Some(r.prefix),
+                        KernelChange::Gone { prefix, .. } => Some(*prefix),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Announce and withdraw what a change of the kernel's routes to
+    /// `prefixes`, or of its whole table, asks for.
+    pub(crate) fn follow_kernel(
+        &mut self,
+        prefixes: Option<Vec<Prefix>>,
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
+        let config = &self.locals.config;
+        let networks: Vec<Prefix> = (config.networks.iter())
+            .filter(|(_, n)| n.if_route)
+            .map(|(p, _)| *p)
+            .filter(|p| {
+                let covered = |by: &Prefix| by.contains(p);
+                prefixes.as_ref().is_none_or(|c| c.iter().any(covered))
+            })
+            .collect();
+        let mut changes = self.due(LocalSource::Originated, networks, false, now);
+        if !self.locals.config.protocols.is_empty() {
+            let prefixes = prefixes.unwrap_or_else(|| self.redistributable());
+            changes.extend(self.due(LocalSource::Redistributed, prefixes, false, now));
+        }
+        self.apply_own(changes, now, out);
+    }
+
+    /// Announce what had to wait and may go out by `now`.
+    pub(crate) fn flush_locals(&mut self, now: Instant, out: &mut impl Sink) {
+        let mut changes = Vec::new();
+        for source in LocalSource::ALL {
+            let due: Vec<Prefix> = (self.locals.recent.iter())
+                .filter(|((s, _), r)| *s == source && r.pending && r.until <= now)
+                .map(|((_, p), _)| *p)
+                .collect();
+            changes.extend(self.due(source, due, false, now));
+        }
+        self.apply_own(changes, now, out);
+    }
+
+    /// What we announce of `prefix` from `source` as things stand.
+    fn wanted(&self, source: LocalSource, prefix: Prefix) -> Option<PathAttrs> {
+        match source {
+            LocalSource::Originated => {
+                let n = self.locals.config.networks.get(&prefix)?;
+                if n.if_route && !self.s.nexthops.kernel_covers(prefix) {
+                    return None;
+                }
+                let forward = if n.discard {
+                    Forward::Discard
+                } else {
+                    Forward::Kernel
+                };
+                // RFC 4271 §5.1.1: interior to the originating AS.
+                let mut attrs = attributes(prefix, Origin::Igp, forward);
+                attrs.communities = n.communities.clone().into();
+                attrs.large_communities = n.large_communities.clone().into();
+                attrs.normalise();
+                Some(attrs)
+            }
+            LocalSource::Redistributed => {
+                let (metric, protocol) = self.s.nexthops.kernel_route(prefix)?;
+                if !self.locals.config.protocols.contains(&protocol) || !global(prefix) {
+                    return None;
+                }
+                // RFC 4271 §5.1.1: "learned by some other means".
+                let mut attrs = attributes(prefix, Origin::Incomplete, Forward::Kernel);
+                // NOTE(interop): the metric is the MED, as FRR has it. It
+                // is ours, so RFC 4271 §5.1.4 does not keep it from other
+                // ASes; policy may drop it.
+                attrs.med = Some(metric);
+                attrs.marks.med = true;
+                Some(attrs)
+            }
+        }
+    }
+
+    /// What brings our routes to `prefixes` from `source` up to date and may
+    /// go out by `now`; with `judge`, those that stay as they are as well, to
+    /// go through import policy again.
+    fn due(
+        &mut self,
+        source: LocalSource,
+        prefixes: Vec<Prefix>,
+        judge: bool,
+        now: Instant,
+    ) -> Vec<OwnChange> {
+        self.locals.recent.retain(|_, r| r.pending || r.until > now);
+        let mut changes = Vec::new();
+        for prefix in prefixes {
+            let want = self.wanted(source, prefix);
+            let has = self.own_route(source, prefix);
+            let same = match (&has, &want) {
+                (None, None) => true,
+                (Some(has), Some(want)) => ***has == *want,
+                _ => false,
+            };
+            let key = (source, prefix);
+            if same {
+                self.locals
+                    .recent
+                    .entry(key)
+                    .and_modify(|r| r.pending = false);
+                if !(judge && want.is_some()) {
+                    continue;
+                }
+            } else if want.is_some() {
+                if let Some(recent) = self.locals.recent.get_mut(&key)
+                    && recent.until > now
+                {
+                    recent.pending = true;
+                    continue;
+                }
+                let interval = self.locals.jitter.apply(ORIGINATION_INTERVAL);
+                let recent = Recent {
+                    until: now + interval,
+                    pending: false,
+                };
+                self.locals.recent.insert(key, recent);
+            } else {
+                self.locals
+                    .recent
+                    .entry(key)
+                    .and_modify(|r| r.pending = false);
+            }
+            changes.push((source, prefix, want));
+        }
+        changes
+    }
+
+    /// The attributes our route to `prefix` from `source` has before import
+    /// policy, if there is one.
+    fn own_route(&self, source: LocalSource, prefix: Prefix) -> Option<&Arc<PathAttrs>> {
+        let id = self.s.id(source.addr())?;
+        let dest = self.tables.get(prefix.family())?.get(prefix)?;
+        let i = dest.position(id, 0)?;
+        Some(dest.route(i).received())
+    }
+
+    /// Put our routes in the Adj-RIBs-In, or take them out, and tell
+    /// everyone, once for each prefix however many of our routes to it
+    /// change.
+    fn apply_own(&mut self, changes: Vec<OwnChange>, now: Instant, out: &mut impl Sink) {
+        if changes.is_empty() {
+            return;
+        }
+        for (source, ..) in &changes {
+            if self.s.id(source.addr()).is_none() {
+                let info = self.own_info(*source);
+                self.peer_up(info, now, out);
+            }
+        }
+        // invariant: added above, and never taken down.
+        let ids = LocalSource::ALL.map(|s| (s, self.s.id(s.addr())));
+        let of = |source| {
+            (ids.iter().find(|(s, _)| *s == source))
+                .and_then(|(_, id)| *id)
+                .unwrap()
+        };
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let cx = &mut self.s.cx;
+        let decide = Decide {
+            peers: &self.s.peers,
+            ranking: cx.acting.ranking,
+        };
+        let nexthops = &mut self.s.nexthops;
+        for (source, prefix, want) in changes {
+            let id = of(source);
+            let family = prefix.family();
+            let Some(attrs) = want else {
+                if let Some(table) = self.tables.get_mut(family) {
+                    withdraw(
+                        decide,
+                        nexthops,
+                        table,
+                        family,
+                        prefix,
+                        (id, 0),
+                        &mut scratch,
+                    );
+                }
+                continue;
+            };
+            let attrs = cx.interner.intern(attrs);
+            // RFC 8481 §4: validated like any route, with our AS as the
+            // origin (RFC 6811 §2, an empty `AS_PATH`).
+            let origin = RouteOrigin::from_as_path(&attrs.as_path, cx.local_as);
+            if cx.validation.rov(prefix, origin) == RovState::Invalid {
+                scratch
+                    .ignored
+                    .push(Output::OwnRouteInvalid { source, prefix });
+            }
+            let part = Part {
+                family,
+                peer: id,
+                origin,
+                aspa: AspaState::Disabled,
+                attrs: &attrs,
+            };
+            // invariant: `id` is that of a peer.
+            let info = &self.s.peers[id.index()].as_ref().unwrap().info;
+            let target = (prefix, 0);
+            receive(
+                cx,
+                (decide, &mut *nexthops),
+                &mut self.tables,
+                info,
+                &part,
+                target,
+                &mut scratch,
+            );
+            scratch.released.push(attrs);
+        }
+        // The counts of the two are nobody's to see, so they need not be told
+        // apart.
+        if let Some(id) = ids.into_iter().find_map(|(_, id)| id) {
+            scratch.count_into(self.s.peer_mut(id));
+        }
+        for o in scratch.ignored.drain(..) {
+            out.put(o);
+        }
+        merge_all(&mut scratch.dirty, &mut scratch.order);
+        self.finish(&mut scratch, now, out);
+        self.scratch = scratch;
+    }
+
+    /// What stands for the neighbor that `source` is not.
+    fn own_info(&self, source: LocalSource) -> PeerInfo {
+        PeerInfo {
+            addr: source.addr(),
+            local_addr: source.addr(),
+            remote_as: self.s.cx.local_as,
+            // The lowest identifier there is (RFC 6286 §2.1), where nobody
+            // told ours.
+            router_id: (self.s.cx.router_id)
+                .or_else(|| RouterId::new(1))
+                .expect("1 is an identifier"),
+            // Not learned from an internal peer, so every peer may have
+            // them (RFC 4271 §9.2).
+            kind: PeerKind::External,
+            // Nothing is sent to it.
+            families: Vec::new(),
+            receive_families: Vec::new(),
+            four_octet_as: true,
+            extended_messages: false,
+            route_refresh: false,
+            extended_next_hop: Vec::new(),
+            advertisement_interval: Duration::ZERO,
+            prefix_limits: Vec::new(),
+            add_path_receive: Vec::new(),
+            add_path_send: Vec::new(),
+            role: None,
+            restart: None,
+            enhanced_refresh: None,
+            reflector: None,
+            options: SessionOptions::default(),
+        }
+    }
+}

@@ -69,6 +69,7 @@ pub mod attrs;
 pub mod decision;
 pub mod export;
 pub mod limits;
+pub mod local;
 pub mod monitor;
 pub mod multipath;
 pub mod nexthop;
@@ -103,7 +104,7 @@ use bgpfc_wire::route_refresh::RouteRefreshMessage;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 
-pub use attrs::{Interner, Marks, PathAttrs};
+pub use attrs::{Forward, Interner, Marks, PathAttrs};
 pub use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RouteOrigin, RovState, Startup};
 pub use decision::{Candidate, Neighbor, Ranking};
 pub use export::{Batch, Source};
@@ -121,6 +122,8 @@ pub use validation::{
 
 use addpath::{Sent, Sync};
 use limits::{Limits, Past};
+use local::Locals;
+pub use local::{LocalSource, Network, Origination};
 use nexthop::IgpCost;
 use nexthop::{Hop, KernelChange, KernelUpdate, NextHopReport, NextHops, NextHopsChanged, Shift};
 use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
@@ -374,6 +377,14 @@ pub enum Output {
         prefix: Prefix,
         /// Its next hop.
         next_hop: IpAddr,
+    },
+    /// A route of our own is RPKI Invalid: announced all the same, and
+    /// dropped by whoever validates. The caller logs it.
+    OwnRouteInvalid {
+        /// Where it comes from.
+        source: LocalSource,
+        /// The route.
+        prefix: Prefix,
     },
     /// Routes ignored because they are route leaks by RFC 9234 §5: they
     /// came with the Only to Customer attribute from a customer or an
@@ -688,6 +699,8 @@ struct Deadline {
 
 /// All RIB state.
 pub struct Rib {
+    /// The routes of our own.
+    locals: Locals,
     /// Adj-RIBs-In and Loc-RIB together: every route per destination,
     /// the best first.
     tables: FamilyMap<Table>,
@@ -969,6 +982,7 @@ impl Rib {
     #[must_use]
     pub fn with_policies(local_as: Asn, policies: Box<dyn Policies>) -> Rib {
         Rib {
+            locals: Locals::default(),
             tables: FamilyMap::default(),
             s: Sessions {
                 cx: Context {
@@ -1012,6 +1026,7 @@ impl Rib {
     /// the default, applies none.
     pub fn set_jitter_seed(&mut self, seed: u64) {
         self.s.jitter = Jitter::new(seed);
+        self.locals.set_jitter_seed(seed);
     }
 
     /// Our BGP Identifier. A route with it as its `ORIGINATOR_ID` is one
@@ -1474,7 +1489,8 @@ impl Rib {
             let sweep = self.s.sweeps.peek().map(|Reverse((at, ..))| *at);
             clock.instant(release.into_iter().chain(sweep).min()?)
         });
-        restart.into_iter().chain(pacing).min()
+        let ours = self.locals.next_deadline();
+        restart.into_iter().chain(pacing).chain(ours).min()
     }
 
     /// Send what the interval held back and may go out by `now`: for each
@@ -1486,6 +1502,7 @@ impl Rib {
         // RFC 4724 §4: the time a session has to come back in, the time
         // stale routes are kept and the time route selection is deferred.
         self.expire_restart(now, out);
+        self.flush_locals(now, out);
         if self.s.clock.is_none() {
             return;
         }
@@ -2051,8 +2068,10 @@ impl Rib {
                 .collect(),
             KernelUpdate::Table { .. } => Vec::new(),
         };
+        let followed = Rib::followed(&update);
         let shifts = self.s.nexthops.update(update);
         self.next_hops_moved(&shifts, now, out);
+        self.follow_kernel(followed, now, out);
         self.offer_again(&freed, out);
     }
 
@@ -2177,6 +2196,10 @@ impl Rib {
                         Some(k) => uses.1.insert(k),
                         None => uses.2.insert(prefix),
                     };
+                    if key == nexthop::KERNELS {
+                        assert_eq!(r.held, None, "{prefix}");
+                        continue;
+                    }
                     let info = &self.s.peer(r.peer).info;
                     let hop = self.s.nexthops.resolution(key).hop();
                     let resolved = hop.is_some();
@@ -2320,12 +2343,13 @@ impl Rib {
             .peers
             .iter()
             .flatten()
-            .filter(|p| !p.leaving)
+            .filter(|p| !p.leaving && LocalSource::of(p.info.addr).is_none())
             .map(|p| &p.info)
     }
 
-    /// The peers with routes in the Adj-RIBs-In: those up, and those whose
-    /// routes are kept as stale (RFC 4724 §4.2).
+    /// The peers with routes in the Adj-RIBs-In: those up, those whose
+    /// routes are kept as stale (RFC 4724 §4.2), and what stands for one for
+    /// the routes of our own ([`LocalSource`]).
     pub fn sources(&self) -> impl Iterator<Item = &PeerInfo> {
         self.s
             .peers
@@ -2606,7 +2630,9 @@ impl Sessions {
             next_hop.or_else(|| new.and_then(|r| self.nexthops.hop(r.next_hop()).map(Hops::One)));
         let previous = previous
             .or_else(|| old.and_then(|r| self.nexthops.hop_before(r.next_hop()).map(Hops::One)));
-        if route_changed || next_hop != previous {
+        // A route of our own that the kernel has is not installed.
+        let hops = next_hop.is_some() || previous.is_some();
+        if hops && (route_changed || next_hop != previous) {
             out.put(Output::Fib(FibChange {
                 family,
                 prefix,
@@ -3683,7 +3709,12 @@ fn judge(
             // undo it or change the attribute (see `exported`).
             a.otc = attrs.otc;
             // The mark of a MED export policy set (RFC 4271 §5.1.4).
-            a.marks.med = false;
+            let ours = LocalSource::of(info.addr).is_some();
+            // One of a route of our own is ours whoever set it.
+            a.marks.med = ours && a.med.is_some();
+            if ours && a.marks.forward == Forward::NextHop {
+                a.marks.forward = Forward::Kernel;
+            }
             // Nor does it reach the reflection attributes (RFC 4456 §10),
             // and the next hop's mark is export policy's too.
             a.marks.next_hop = false;
@@ -3709,7 +3740,10 @@ fn judge(
         }
     };
     let used = rov_set.unwrap_or(rov);
-    let Some(by) = acting.holds(used, aspa) else {
+    // Our own routes are not held for what validation says of them: that
+    // is ours to mend, and nobody else's prefix (RFC 6811 §2).
+    let ours = LocalSource::of(info.addr).is_some();
+    let Some(by) = acting.holds(used, aspa).filter(|_| !ours) else {
         return match nexthops.holds(attrs.next_hop_addr(), info) {
             None => Judged::Accepted { attrs, rov_set },
             Some(by) => Judged::Unresolved { by, attrs, rov_set },

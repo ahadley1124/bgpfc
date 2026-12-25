@@ -48,6 +48,8 @@ global       = "router-id" ipv4 ";"              (* required; not 0.0.0.0 *)
                                                     either order; each 1 by default *)
              | "multipath-relax" yes-no ";"      (* default no *)
              | "igp-cost" ( "kernel-metric" | "off" ) ";"   (* default off *)
+             | "originate" "{" { "policy" name ";" | prefix network } "}"   (* see "Our own routes" *)
+             | "redistribute" "kernel" "{" "protocol" protocol { protocol } ";" "policy" name ";" "}"
              | "log" "{" [ "level" level ";" ] "}"
              | "listen" "{" "address" ip ";" [ "port" u16 ";" ] "}"   (* repeatable *)
              | "fib" "{" { fib-item } "}"
@@ -233,6 +235,14 @@ neighbor-item
              | "passive" yes-no ";"                  (* default no *)
              | "allow-as-set" yes-no ";"             (* default no *)
              | "collision-detect-established" yes-no ";" ;   (* default no *)
+network      = ";" | "{" { network-item } "}" ;
+network-item = "if-route" yes-no ";"                 (* default no *)
+             | "discard" yes-no ";"                  (* default no *)
+             | "community" community { community } ";"
+             | "large-community" large-community { large-community } ";" ;
+protocol     = "connected" | "static" | "boot" | "dhcp" | "ra" | "ospf" | "isis" | "rip"
+             | "eigrp" | "babel" | "bird" | u8 ;     (* rtm_protocol; not 186, nor fib's *)
+
 limit-option = "warn" ( u8 | "off" )                 (* percent, 1-100; default 80 *)
              | "action" ( "shutdown" | "restart" u32 | "discard" | "log" ) ;
                                                      (* default shutdown; restart: 1-86400 seconds *)
@@ -1892,6 +1902,9 @@ below), bgpfcd uses one, chosen by removing routes from consideration in
 this order until one is left (RFC 4271 §9.1.2.2: "The criteria MUST be
 applied in the order specified"; issue #47):
 
+A route of our own (see **Our own routes** below) wins over any other. Among
+the rest:
+
 1. Under `enforcement prefer-valid` only, the validation state the route is
    used with: Valid, then `not-found` and `disabled`, then Invalid (RFC
    6811 §5).
@@ -2070,6 +2083,72 @@ through it. A gateway that kernel route has `onlink`, on the interface's
 link though no route covers it, as an IGP's route over an unnumbered link
 has, goes in `onlink` too: the kernel refuses such a gateway otherwise.
 Dry-run mode resolves the same way and installs nothing.
+
+**Our own routes.** bgpfcd passes on what it learned, and announces routes of
+its own where it is told to (RFC 4271 §9.4):
+
+```
+originate {
+    192.0.2.0/24 { discard yes; }
+    2001:db8::/32 { community 65000:100; }
+    198.51.100.0/24 { if-route yes; }
+}
+
+policy FROM-OSPF {
+    term sites { match prefix 10.0.0.0/8 le 24; action accept; }
+}
+redistribute kernel { protocol ospf static; policy FROM-OSPF; }
+```
+
+`originate` announces each network, always, or with `if-route yes` while the
+kernel's main table has a route to it or to a network that covers it (a
+default route does not count). `discard yes` also installs a kernel route
+that drops what no more specific route takes, as whoever announces a network
+has to somewhere (RFC 4632 §5.1): without it, traffic to the parts not in use
+goes back out by a default route, and comes in again. `policy` names a policy
+the networks go through like the routes of a neighbor through its `import`;
+without one they are taken as they are.
+
+`redistribute kernel` announces the routes that others put in the kernel's
+main table, by who put them there, the `proto` that `ip route` shows. A
+policy is required, since what an IGP has is seldom all for others. Of
+several routes to one prefix it is the one the kernel uses, with the lowest
+metric, that counts. Never announced are the default route, link-local,
+loopback and multicast prefixes, and the routes of BGP daemons (186) and of
+bgpfcd itself, which would come back as our own. Some hints on names:
+
+- `connected` is `proto kernel`, the networks of the interfaces' addresses.
+  `boot` is `ip route add` without a `proto`.
+- FRR has a number for each protocol: `ospf`, `isis`, `static` and so on.
+- BIRD puts everything in as `bird`, BGP routes among it if its kernel
+  protocol exports them: have it export the IGP's alone, or do without
+  `bird`.
+
+These routes have the ORIGIN IGP (`originate`) or INCOMPLETE, and an empty
+AS_PATH, to which our AS is added towards external neighbors; an export
+policy can tell them by `match as-path "^$"`. The next hop is our address on
+each session, so a neighbor gets those of a family only where the session has
+an address of it. A redistributed route has the metric as its MED, also for
+external neighbors, unless the policy says otherwise (`set med none;`).
+
+They win over any route a neighbor announces for the same prefix, before
+every step of **Route selection**, and are not installed, since the kernel
+knows better, but for `discard`. They are validated with our AS as the origin
+(RFC 8481 §4), but `enforcement` and `startup hold` do not hold them: one that
+is Invalid is announced, and logged as an error, for others will drop it. A
+policy with `match rpki invalid` keeps it back.
+
+A prefix that comes and goes is announced again at the earliest 15 s after
+the last time (RFC 4271 §9.2.1.2, with the jitter of §10); a withdrawal goes
+at once. A reload applies changes of both statements, and of their policies,
+with no session reset. `show routes` says `via originated` and `via
+redistributed`.
+
+When two IGPs and BGP feed each other, a route can come back to where it
+started under another name. bgpfcd takes no part in that for the routes it
+installs, but an IGP that takes routes out of BGP on one router and brings
+them here on another can. Let the policy of `redistribute` name the prefixes
+that belong inside, not all but those that do not.
 
 **Working with an IGP.** An OSPF or IS-IS daemon beside bgpfcd puts its
 routes in the kernel's main table, and that is all bgpfcd needs of it: next

@@ -34,7 +34,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId};
 use bgpfc_wire::update::{AddPathFamilies, EncodeContext, PathIds, PeerKind, UpdateMessage};
 
-use crate::attrs::{Marks, PathAttrs, add_paths};
+use crate::attrs::{Forward, Marks, PathAttrs, add_paths};
 use crate::decision::DEFAULT_LOCAL_PREF;
 use crate::otc;
 use crate::peer::PeerInfo;
@@ -140,7 +140,7 @@ pub fn permitted(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> boo
         return false;
     }
     // One whose traffic we drop has no next hop but us.
-    if attrs.marks.discard && own_next_hop(family, to).is_none() {
+    if attrs.marks.forward != Forward::NextHop && own_next_hop(family, to).is_none() {
         return false;
     }
     // Our own address, when the rewrite puts it there, is one the peer
@@ -159,7 +159,8 @@ pub fn permitted(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> boo
 /// internal one for a route whose traffic we drop: what a peer sends for it
 /// is to come here.
 fn keeps_next_hop(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> bool {
-    !((to.kind == PeerKind::External || attrs.marks.discard) && own_next_hop(family, to).is_some())
+    !((to.kind == PeerKind::External || attrs.marks.forward != Forward::NextHop)
+        && own_next_hop(family, to).is_some())
 }
 
 /// Our address on the session as the next hop of a route of `family`, if it

@@ -25,7 +25,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Afi, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PathIds, UpdateMessage};
 
-use crate::nexthop::Hop;
+use crate::nexthop::{Hop, KERNELS};
 use crate::reflection::Reflection;
 
 /// An optional transitive attribute this implementation does not know,
@@ -53,10 +53,23 @@ pub struct Marks {
     /// holds for a reflected route too, where RFC 4456 §10 has the next hop
     /// left alone otherwise.
     pub next_hop: bool,
-    /// Import policy, or a statement of our own, has the traffic to the
-    /// route dropped here (`set next-hop blackhole`, RFC 7999 §3.3). The
-    /// next hop is then as received, and used for nothing.
-    pub discard: bool,
+    /// Where the traffic to the route goes.
+    pub forward: Forward,
+}
+
+/// Where the traffic to a route goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Forward {
+    /// To its next hop.
+    #[default]
+    NextHop,
+    /// Nowhere: import policy, or a statement of our own, has it dropped
+    /// here (`set next-hop blackhole`, RFC 7999 §3.3). The next hop is then
+    /// as received, and used for nothing.
+    Discard,
+    /// Where the kernel's own routes send it: a route of our own
+    /// ([`crate::local`]), which has no next hop and is not installed.
+    Kernel,
 }
 
 /// The path attributes of one route, in canonical form.
@@ -252,12 +265,15 @@ impl PathAttrs {
         }
     }
 
-    /// The next hop to use as an address (the global one for IPv6); that of
-    /// [`Hop::DISCARD`] for a route whose traffic is dropped.
+    /// The next hop to use as an address (the global one for IPv6). That of
+    /// [`Hop::DISCARD`] stands for a route whose traffic is dropped, and
+    /// [`KERNELS`] for one that the kernel has a route for.
     #[must_use]
     pub fn next_hop_addr(&self) -> IpAddr {
-        if self.marks.discard {
-            return Hop::DISCARD.gateway;
+        match self.marks.forward {
+            Forward::NextHop => {}
+            Forward::Discard => return Hop::DISCARD.gateway,
+            Forward::Kernel => return KERNELS,
         }
         match &self.next_hop {
             NextHop::Ipv4(a) => IpAddr::V4(*a),

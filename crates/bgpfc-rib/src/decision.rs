@@ -11,31 +11,32 @@
 //! specified." Each step keeps, of the routes still under consideration,
 //! those it prefers:
 //!
-//! 1. [`Step::Validation`], under `enforcement prefer-valid` only: the
+//! 1. [`Step::Originated`]: a route of our own over any learned one.
+//! 2. [`Step::Validation`], under `enforcement prefer-valid` only: the
 //!    validation state the route is used with, Valid over `NotFound` (and
 //!    `disabled`) over Invalid.
-//! 2. [`Step::PathVerification`], under `aspa deprefer-invalid` only: the
+//! 3. [`Step::PathVerification`], under `aspa deprefer-invalid` only: the
 //!    ASPA verdict, any other over Invalid.
-//! 3. [`Step::DegreeOfPreference`]: the highest degree of preference
+//! 4. [`Step::DegreeOfPreference`]: the highest degree of preference
 //!    (§9.1.1, §9.1.2), `LOCAL_PREF` or 100. Phase 2 breaks ties among
 //!    the routes that share it, so it comes first.
-//! 4. [`Step::AsPathLength`]: §9.1.2.2 a), the shortest `AS_PATH`.
-//! 5. [`Step::Origin`]: §9.1.2.2 b), the lowest ORIGIN.
-//! 6. [`Step::Med`]: §9.1.2.2 c), the lowest `MULTI_EXIT_DISC` of each
+//! 5. [`Step::AsPathLength`]: §9.1.2.2 a), the shortest `AS_PATH`.
+//! 6. [`Step::Origin`]: §9.1.2.2 b), the lowest ORIGIN.
+//! 7. [`Step::Med`]: §9.1.2.2 c), the lowest `MULTI_EXIT_DISC` of each
 //!    neighboring AS, among the routes still under consideration only: a
 //!    route an earlier step removed no longer counts, however low its MED.
-//! 7. [`Step::External`]: §9.1.2.2 d), routes received via EBGP over those
+//! 8. [`Step::External`]: §9.1.2.2 d), routes received via EBGP over those
 //!    received via IBGP.
-//! 8. [`Step::InteriorCost`]: §9.1.2.2 e), the lowest interior cost to
+//! 9. [`Step::InteriorCost`]: §9.1.2.2 e), the lowest interior cost to
 //!    `NEXT_HOP`, where the operator says what that is
 //!    ([`IgpCost`](crate::nexthop::IgpCost)); else every cost is 0.
-//! 9. [`Step::RouterId`]: §9.1.2.2 f), the lowest BGP Identifier, that of
-//!    the route's originator where a route reflector says who that is (RFC
-//!    4456 §9).
-//! 10. [`Step::ClusterList`]: RFC 4456 §9, the shortest `CLUSTER_LIST`.
-//! 11. [`Step::PeerAddress`]: §9.1.2.2 g), the lowest peer address.
+//! 10. [`Step::RouterId`]: §9.1.2.2 f), the lowest BGP Identifier, that of
+//!     the route's originator where a route reflector says who that is (RFC
+//!     4456 §9).
+//! 11. [`Step::ClusterList`]: RFC 4456 §9, the shortest `CLUSTER_LIST`.
+//! 12. [`Step::PeerAddress`]: §9.1.2.2 g), the lowest peer address.
 //!
-//! Steps 3 to 11 are the RFCs' own, in their order, applied as written, so
+//! Steps 4 to 12 are the RFCs' own, in their order, applied as written, so
 //! that bgpfcd chooses as every BGP speaker of the AS that follows the
 //! RFC does (§9.1.2.2: "all the BGP speakers within an autonomous system
 //! ... follow the same route selection algorithm").
@@ -79,6 +80,7 @@ use bgpfc_wire::types::{Asn, RouterId};
 use bgpfc_wire::update::PeerKind;
 
 use crate::attrs::PathAttrs;
+use crate::local::LocalSource;
 use crate::peer::PeerInfo;
 
 /// What Phase 2 compares about the peer a route was learned from. It is
@@ -214,6 +216,15 @@ pub fn path_length(attrs: &PathAttrs) -> usize {
 /// §9.1.2.2: "selects routes to be removed from consideration").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
+    /// The routes of our own ([`crate::local`]) over any learned one. RFC
+    /// 4271 §9.4: "A BGP speaker that originates BGP routes assigns the
+    /// degree of preference (e.g., according to local configuration) to these
+    /// routes".
+    ///
+    /// NOTE(interop): the highest there is, before every other step, as
+    /// FRR's weight and BIRD's preference of static routes have it, so that
+    /// nobody else's announcement takes the traffic to a network of ours.
+    Originated,
     /// With `enforcement prefer-valid` only ([`Step::applies`]): the
     /// highest [`Enforcement::rank`] of the state the route is used with,
     /// Valid over `NotFound` over Invalid, `disabled` ranking as
@@ -275,7 +286,8 @@ pub enum Step {
 /// The steps of route selection, in the order they apply. RFC 4271
 /// §9.1.2.2: "The criteria MUST be applied in the order specified."
 /// RFC 4456 §9 puts [`Step::ClusterList`] between two of them.
-pub const ORDER: [Step; 12] = [
+pub const ORDER: [Step; 13] = [
+    Step::Originated,
     Step::Validation,
     Step::PathVerification,
     Step::DegreeOfPreference,
@@ -292,7 +304,7 @@ pub const ORDER: [Step; 12] = [
 
 /// How many of [`ORDER`] are preferences, through the interior cost; the
 /// others break ties.
-const PREFERENCES: usize = 8;
+const PREFERENCES: usize = 9;
 
 impl Step {
     /// Whether this step takes part in route selection under
@@ -337,6 +349,7 @@ impl Step {
     /// MED, which does not order routes of different neighboring ASes.
     fn by_key<'a, W: WithKey<'a>>(self, with: W) -> Option<W::Out> {
         Some(match self {
+            Step::Originated => with.key(|c| LocalSource::of(c.from.addr).is_some()),
             Step::Validation => with.key(|c| Enforcement::rank(c.rov)),
             Step::PathVerification => with.key(|c| c.aspa != AspaState::Invalid),
             Step::DegreeOfPreference => with.key(Candidate::degree_of_preference),

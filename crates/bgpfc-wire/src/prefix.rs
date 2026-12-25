@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use crate::reader::{Reader, WriteBytes as _};
-use crate::types::{Afi, PathId};
+use crate::types::{AddressFamily, Afi, PathId};
 
 /// An IP prefix in canonical form: host bits are zero.
 ///
@@ -109,6 +109,21 @@ impl Prefix {
         match addr {
             IpAddr::V4(addr) => Prefix::V4 { addr, len: 32 },
             IpAddr::V6(addr) => Prefix::V6 { addr, len: 128 },
+        }
+    }
+
+    /// Whether `other` is this prefix or a more specific one within it.
+    #[must_use]
+    pub fn contains(&self, other: &Prefix) -> bool {
+        self.prefix_len() <= other.prefix_len() && self.covers(other.addr())
+    }
+
+    /// The unicast family of its routes.
+    #[must_use]
+    pub const fn family(&self) -> AddressFamily {
+        match self {
+            Prefix::V4 { .. } => AddressFamily::IPV4_UNICAST,
+            Prefix::V6 { .. } => AddressFamily::IPV6_UNICAST,
         }
     }
 

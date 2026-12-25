@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 
@@ -47,6 +47,8 @@ pub struct KernelRoute {
     pub metric: u32,
     /// Where it sends what it matches.
     pub via: Via,
+    /// Who installed it (`rtm_protocol`).
+    pub protocol: u8,
 }
 
 /// Where a kernel route sends what it matches.
@@ -144,6 +146,10 @@ pub struct Hop {
     pub onlink: bool,
 }
 
+/// What stands for the next hop of a route that the kernel has a route for
+/// already, and we install none ([`Resolution::Kernel`]).
+pub const KERNELS: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+
 impl Hop {
     /// Nowhere: what goes to the destination is dropped (RFC 7999 §3.3). The
     /// unspecified address is no host's, so it is the gateway of no other
@@ -171,6 +177,8 @@ pub enum Resolution {
     /// the IP address of the receiving speaker", and §5.1.3, "A BGP speaker
     /// SHALL NOT install a route with itself as the next hop."
     Ours,
+    /// There is none to resolve: a route of our own ([`crate::local`]).
+    Kernel,
     /// Reachable through `hop`.
     Resolved {
         /// What the FIB installs its routes through.
@@ -190,7 +198,7 @@ impl Resolution {
     pub const fn hop(&self) -> Option<Hop> {
         match self {
             Resolution::Resolved { hop, .. } => Some(*hop),
-            Resolution::Unresolved | Resolution::Ours => None,
+            Resolution::Unresolved | Resolution::Ours | Resolution::Kernel => None,
         }
     }
 
@@ -199,7 +207,7 @@ impl Resolution {
     pub const fn cost(&self) -> u32 {
         match self {
             Resolution::Resolved { cost, .. } => *cost,
-            Resolution::Unresolved | Resolution::Ours => 0,
+            Resolution::Unresolved | Resolution::Ours | Resolution::Kernel => 0,
         }
     }
 
@@ -234,6 +242,7 @@ impl fmt::Display for NextHopReport {
         match self.resolution {
             Resolution::Unresolved => write!(f, "{} unresolved", self.addr),
             Resolution::Ours => write!(f, "{} is our own address", self.addr),
+            Resolution::Kernel => f.write_str("none"),
             Resolution::Resolved { hop, cost, .. } => {
                 write!(f, "{} via {}", self.addr, hop.gateway)?;
                 match (&self.interface, hop.oif) {
@@ -296,7 +305,7 @@ pub(crate) enum Shift {
 /// metric order.
 #[derive(Debug)]
 struct Family {
-    routes: BTreeMap<Prefix, Vec<(u32, Via)>>,
+    routes: BTreeMap<Prefix, Vec<KernelRoute>>,
     /// Routes per prefix length, so that a lookup tries only the lengths
     /// there are: a main table has a handful.
     lengths: [u32; 129],
@@ -312,13 +321,13 @@ impl Default for Family {
 }
 
 impl Family {
-    fn insert(&mut self, prefix: Prefix, metric: u32, via: Via) {
-        let routes = self.routes.entry(prefix).or_default();
-        match routes.binary_search_by_key(&metric, |(m, _)| *m) {
-            Ok(i) => routes[i].1 = via,
+    fn insert(&mut self, route: KernelRoute) {
+        let routes = self.routes.entry(route.prefix).or_default();
+        match routes.binary_search_by_key(&route.metric, |r| r.metric) {
+            Ok(i) => routes[i] = route,
             Err(i) => {
-                routes.insert(i, (metric, via));
-                self.lengths[usize::from(prefix.prefix_len())] += 1;
+                routes.insert(i, route);
+                self.lengths[usize::from(route.prefix.prefix_len())] += 1;
             }
         }
     }
@@ -327,7 +336,7 @@ impl Family {
         let Some(routes) = self.routes.get_mut(&prefix) else {
             return;
         };
-        if let Ok(i) = routes.binary_search_by_key(&metric, |(m, _)| *m) {
+        if let Ok(i) = routes.binary_search_by_key(&metric, |r| r.metric) {
             routes.remove(i);
             self.lengths[usize::from(prefix.prefix_len())] -= 1;
             if routes.is_empty() {
@@ -348,8 +357,8 @@ impl Family {
             .filter(|&len| self.lengths[usize::from(len)] > 0)
             .find_map(|len| {
                 let p = Prefix::new(addr, len)?;
-                let (metric, via) = self.routes.get(&p)?.first()?;
-                Some((p, *metric, *via))
+                let route = self.routes.get(&p)?.first()?;
+                Some((p, route.metric, route.via))
             })
     }
 
@@ -383,8 +392,7 @@ impl Kernel {
     /// filter let through.
     pub(crate) fn insert(&mut self, route: KernelRoute) {
         if route.prefix.prefix_len() > 0 {
-            self.family(route.prefix)
-                .insert(route.prefix, route.metric, route.via);
+            self.family(route.prefix).insert(route);
         }
     }
 
@@ -642,6 +650,9 @@ impl NextHops {
     /// What `addr` resolves to against the copy, or to itself without
     /// one.
     fn resolve(&self, addr: IpAddr) -> Resolution {
+        if addr == KERNELS {
+            return Resolution::Kernel;
+        }
         if addr == Hop::DISCARD.gateway {
             // Whatever the kernel has: there is nothing to reach.
             return Resolution::Resolved {
@@ -759,7 +770,11 @@ impl NextHops {
     /// BIRD, not only the one the session is on.
     pub(crate) fn holds(&mut self, addr: IpAddr, info: &PeerInfo) -> Option<Held> {
         let s = self.slot(addr);
-        let Some(hop) = self.get_mut(s).resolution.hop() else {
+        let resolution = self.get_mut(s).resolution;
+        if resolution == Resolution::Kernel {
+            return None;
+        }
+        let Some(hop) = resolution.hop() else {
             return Some(Held::NextHop);
         };
         let on_link = hop.gateway == addr || addr.to_canonical() == info.addr.to_canonical();
@@ -1071,8 +1086,35 @@ impl NextHops {
     /// Every next hop in use, in address order.
     pub(crate) fn reports(&self) -> Vec<NextHopReport> {
         let mut addrs: Vec<IpAddr> = self.index.keys().copied().collect();
+        addrs.retain(|a| *a != KERNELS);
         addrs.sort_unstable();
         addrs.into_iter().map(|a| self.report(a)).collect()
+    }
+
+    /// Every prefix the kernel has a route to.
+    pub(crate) fn kernel_prefixes(&self) -> impl Iterator<Item = Prefix> {
+        (self.kernel.iter()).flat_map(|k| k.v4.routes.keys().chain(k.v6.routes.keys()).copied())
+    }
+
+    /// The metric of the route the kernel uses to `prefix` itself, and who
+    /// installed it.
+    pub(crate) fn kernel_route(&self, prefix: Prefix) -> Option<(u32, u8)> {
+        let kernel = self.kernel.as_ref()?;
+        let family = match prefix {
+            Prefix::V4 { .. } => &kernel.v4,
+            Prefix::V6 { .. } => &kernel.v6,
+        };
+        let route = family.routes.get(&prefix)?.first()?;
+        Some((route.metric, route.protocol))
+    }
+
+    /// Whether the kernel has a route to `prefix` or to a prefix that covers
+    /// it. (Not a default route: the copy has none.)
+    pub(crate) fn kernel_covers(&self, prefix: Prefix) -> bool {
+        (0..=prefix.prefix_len()).any(|len| {
+            let covering = Prefix::new(prefix.addr(), len);
+            covering.is_some_and(|p| self.kernel_route(p).is_some())
+        })
     }
 
     /// Routes in the copy of the kernel's table; `None` without one.
