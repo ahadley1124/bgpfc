@@ -140,8 +140,13 @@ pub fn permitted(family: AddressFamily, attrs: &PathAttrs, to: &PeerInfo) -> boo
         return false;
     }
     // Our own address, when the rewrite puts it there, is one the peer
-    // takes (see `rewrite`).
-    !keeps_next_hop(family, to) || to.takes_next_hop(family, &attrs.next_hop)
+    // takes (see `rewrite`). RFC 4271 §5.1.3: a route "SHALL NOT be
+    // advertised to a peer using an address of that peer as `NEXT_HOP`": the
+    // RFC says so of the routes a speaker originates, and it is no use to
+    // the peer in any other.
+    !keeps_next_hop(family, to)
+        || (to.takes_next_hop(family, &attrs.next_hop)
+            && attrs.next_hop_addr().to_canonical() != to.addr.to_canonical())
 }
 
 /// Whether the session rewrite leaves the `NEXT_HOP` as received: an

@@ -42,11 +42,10 @@ use bgpfc_wire::role::{LocalRole, Role};
 use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime, RouterId};
 
 use crate::ast::{
-    AddPathSend, Authentication, Bfd, Client, CommunitySet, Config, Control,
-    DEFAULT_REFRESH_STALE_TIME, DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME,
-    DynamicNeighbors, EnhancedRefresh, Fib, FibMode, GracefulRestart, GracefulShutdown, Http,
-    Multipath, Neighbor, Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar,
-    SendHoldTime, label,
+    AddPathSend, Authentication, Bfd, CommunitySet, Config, Control, DEFAULT_REFRESH_STALE_TIME,
+    DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME, DynamicNeighbors,
+    EnhancedRefresh, Fib, FibMode, GracefulRestart, Http, Multipath, Neighbor, Policy, PrefixList,
+    Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar, SendHoldTime, label,
 };
 use crate::ast::{LimitOn, LocalAs, MaximumPrefix};
 use crate::community::CommunityKind;
@@ -1672,6 +1671,7 @@ struct NeighborBuilder {
     graceful_shutdown: Once<bool>,
     client: Once<bool>,
     local_as: Once<LocalAs>,
+    next_hop_check: Once<bool>,
     local_address: Once<IpAddr>,
     /// `add-path receive FAMILY yes|no`, each family once, whichever way.
     add_path_receive: Vec<(AddressFamily, bool)>,
@@ -1727,6 +1727,7 @@ impl NeighborBuilder {
             graceful_shutdown: Once::new("graceful-shutdown"),
             client: Once::new("route-reflector-client"),
             local_as: Once::new("local-as"),
+            next_hop_check: Once::new("next-hop-check"),
             local_address: Once::new("local-address"),
             add_path_receive: Vec::new(),
             add_path_send: Vec::new(),
@@ -1807,6 +1808,7 @@ impl NeighborBuilder {
             "graceful-shutdown" => self.graceful_shutdown.read(l, t, Lowerer::yes_no),
             "route-reflector-client" => self.client.read(l, t, Lowerer::yes_no),
             "local-as" => self.local_as.read(l, t, Lowerer::local_as),
+            "next-hop-check" => self.next_hop_check.read(l, t, Lowerer::yes_no),
             "ttl-security" => {
                 // RFC 5082 §3: directly connected unless said otherwise.
                 // 255 hops would take any TTL, so no security.
@@ -2159,17 +2161,10 @@ impl NeighborBuilder {
                 role,
                 strict: self.role_strict.value.unwrap_or(false),
             }),
-            graceful_shutdown: if self.graceful_shutdown.value.unwrap_or(false) {
-                GracefulShutdown::On
-            } else {
-                GracefulShutdown::Off
-            },
-            client: if self.client.value.unwrap_or(false) {
-                Client::Yes
-            } else {
-                Client::No
-            },
+            graceful_shutdown: self.graceful_shutdown.value.unwrap_or(false).into(),
+            client: self.client.value.unwrap_or(false).into(),
             local_as: self.local_as.value,
+            next_hop_check: self.next_hop_check.value.unwrap_or(true).into(),
         })
     }
 }

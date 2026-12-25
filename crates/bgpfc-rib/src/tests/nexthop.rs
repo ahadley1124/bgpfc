@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use super::add_path::{Wire, add_path_peer, announce_paths, path_sender, wire, withdraw_paths};
 use super::*;
 use crate::nexthop::{
-    Hop, Kernel, KernelChange, KernelRoute, KernelUpdate, NextHopReport, NextHopsChanged,
+    Hop, Kernel, KernelChange, KernelRoute, KernelUpdate, NextHopReport, NextHops, NextHopsChanged,
     Resolution, Via,
 };
 use crate::{Held, Hops, Imported, Multipath, PathLimit, Policies, Verdict};
@@ -54,9 +54,19 @@ fn blackhole(prefix: &str) -> KernelRoute {
 /// A whole table, with interfaces 2 (`eth0`) and 3 (`eth1`).
 pub(super) fn table(routes: &[KernelRoute]) -> KernelUpdate {
     KernelUpdate::Table {
+        addresses: Vec::new(),
         routes: routes.to_vec(),
         links: vec![(2, "eth0".to_owned()), (3, "eth1".to_owned())],
     }
+}
+
+/// [`table`] on a host with the addresses `ours`.
+fn table_with(routes: &[KernelRoute], ours: &[IpAddr]) -> KernelUpdate {
+    let mut update = table(routes);
+    if let KernelUpdate::Table { addresses, .. } = &mut update {
+        addresses.extend_from_slice(ours);
+    }
+    update
 }
 
 fn hop(gateway: &str, oif: Option<u32>) -> Hop {
@@ -1082,12 +1092,14 @@ enum Input {
     },
     /// Peer `peer` goes down and comes back up.
     Bounce(usize),
-    /// The kernel route `route` of [`KERNEL`] is added, or removed.
+    /// The kernel route `route` of [`kernel_routes`] is added, or removed;
+    /// past them, the address of [`OURS`].
     Kernel {
         route: usize,
         add: bool,
     },
-    /// The whole table read again: the routes of [`KERNEL`] set in `mask`.
+    /// The whole table read again: the routes, then the addresses, set in
+    /// the mask.
     Table(u8),
     /// Import policy sets the next hop to the session's local address, or
     /// leaves it, from now on.
@@ -1103,6 +1115,23 @@ const NEXT_HOPS: [&str; 5] = [
     "198.51.100.1",
     "203.0.113.1",
 ];
+
+/// Next hops that may become addresses of this host.
+const OURS: [&str; 2] = ["10.0.0.7", "192.0.2.1"];
+
+/// The routes and addresses `has` says there are, by index.
+fn kernel_state(has: impl Fn(usize) -> bool) -> KernelUpdate {
+    let routes = kernel_routes();
+    let ours: Vec<IpAddr> = (0..OURS.len())
+        .filter(|i| has(routes.len() + i))
+        .map(|i| ip(OURS[i]))
+        .collect();
+    let routes: Vec<_> = (0..routes.len())
+        .filter(|i| has(*i))
+        .map(|i| routes[i])
+        .collect();
+    table_with(&routes, &ours)
+}
 
 fn kernel_routes() -> Vec<KernelRoute> {
     vec![
@@ -1121,7 +1150,7 @@ fn input() -> impl Strategy<Value = Input> {
             .prop_map(|(peer, prefix, nh, len)| Input::Announce { peer, prefix, nh, len }),
         2 => (0usize..3, 0u8..4).prop_map(|(peer, prefix)| Input::Withdraw { peer, prefix }),
         1 => (0usize..3).prop_map(Input::Bounce),
-        3 => (0usize..6, any::<bool>()).prop_map(|(route, add)| Input::Kernel { route, add }),
+        3 => (0usize..8, any::<bool>()).prop_map(|(route, add)| Input::Kernel { route, add }),
         1 => any::<u8>().prop_map(Input::Table),
         1 => any::<bool>().prop_map(Input::SelfPolicy),
         1 => (1u8..4, 1u8..4, any::<bool>()).prop_map(|(external, internal, relax)| {
@@ -1163,9 +1192,12 @@ impl Policies for MaybeSelf {
 }
 
 fn index_peers() -> Vec<PeerInfo> {
+    // The second is a hop away and held to it (RFC 4271 §6.3 b)).
+    let mut near = peer("10.0.0.2", 65_002, 2);
+    near.options.on_link_next_hops = true;
     vec![
         peer("10.0.0.1", 65_001, 1),
-        peer("10.0.0.2", 65_002, 2),
+        near,
         peer("10.0.0.3", 65_000, 3),
     ]
 }
@@ -1184,7 +1216,7 @@ type Ending = (
 /// What a RIB holds after `inputs`: every route with its peer, next hop
 /// and why it is held, and the FIB's routes; checking the index after
 /// every input, and that the FIB changes chain.
-fn run_inputs(inputs: &[Input], first: Option<&[KernelRoute]>) -> Ending {
+fn run_inputs(inputs: &[Input], first: Option<KernelUpdate>) -> Ending {
     let infos = index_peers();
     let t = Instant::now();
     let mut rib = Rib::with_policies(LOCAL_AS, Box::new(MaybeSelf(false)));
@@ -1200,8 +1232,8 @@ fn run_inputs(inputs: &[Input], first: Option<&[KernelRoute]>) -> Ending {
             }
         }
     };
-    if let Some(routes) = first {
-        follow(outputs(|o| rib.kernel(table(routes), t, o)));
+    if let Some(table) = first {
+        follow(outputs(|o| rib.kernel(table, t, o)));
     }
     for info in &infos {
         follow(outputs(|o| rib.peer_up(info.clone(), t, o)));
@@ -1238,23 +1270,20 @@ fn run_inputs(inputs: &[Input], first: Option<&[KernelRoute]>) -> Ending {
                 out
             }
             Input::Kernel { route, add } => {
-                let r = routes[*route];
-                let c = if *add {
-                    KernelChange::Route(r)
-                } else {
-                    KernelChange::Gone {
+                let c = match routes.get(*route) {
+                    Some(r) if *add => KernelChange::Route(*r),
+                    Some(r) => KernelChange::Gone {
                         prefix: r.prefix,
                         metric: r.metric,
-                    }
+                    },
+                    None if *add => KernelChange::Address(ip(OURS[route - routes.len()])),
+                    None => KernelChange::AddressGone(ip(OURS[route - routes.len()])),
                 };
                 outputs(|o| rib.kernel(KernelUpdate::Changes(vec![c]), t, o))
             }
             Input::Table(mask) => {
-                let set: Vec<KernelRoute> = (0..routes.len())
-                    .filter(|i| mask & (1 << i) != 0)
-                    .map(|i| routes[i])
-                    .collect();
-                outputs(|o| rib.kernel(table(&set), t, o))
+                let table = kernel_state(|i| mask & (1 << i) != 0);
+                outputs(|o| rib.kernel(table, t, o))
             }
             Input::SelfPolicy(on) => {
                 let mut out = Vec::new();
@@ -1294,11 +1323,8 @@ proptest! {
         inputs in proptest::collection::vec(input(), 0..40),
         start in proptest::option::of(any::<u8>()),
     ) {
-        let routes = kernel_routes();
-        let first: Option<Vec<KernelRoute>> = start.map(|mask| {
-            (0..routes.len()).filter(|i| mask & (1 << i) != 0).map(|i| routes[i]).collect()
-        });
-        run_inputs(&inputs, first.as_deref());
+        let first = start.map(|mask| kernel_state(|i| mask & (1 << i) != 0));
+        run_inputs(&inputs, first);
     }
 
     /// The Loc-RIB, held reasons and FIB routes are a function of the
@@ -1309,7 +1335,7 @@ proptest! {
     fn the_loc_rib_is_a_function_of_the_kernel_table(
         announcements in proptest::collection::vec(
             (0usize..3, 0u8..4, 0usize..NEXT_HOPS.len(), 0usize..3), 0..12),
-        changes in proptest::collection::vec((0usize..6, any::<bool>()), 0..12),
+        changes in proptest::collection::vec((0usize..8, any::<bool>()), 0..12),
         order in proptest::collection::vec(any::<bool>(), 24),
     ) {
         let announce: Vec<Input> = announcements
@@ -1338,17 +1364,26 @@ proptest! {
         }
         // Each starts from an empty table, as bgpfcd gives one before any
         // route comes.
-        let empty: &[KernelRoute] = &[];
-        let a = run_inputs(&first, Some(empty));
-        let b = run_inputs(&second, Some(empty));
-        let c = run_inputs(&mixed, Some(empty));
+        let empty = || Some(table(&[]));
+        let a = run_inputs(&first, empty());
+        let b = run_inputs(&second, empty());
+        let c = run_inputs(&mixed, empty());
         // The final table, given whole before the routes.
         let routes = kernel_routes();
         // Routes with one prefix and metric replace each other: the last
         // added stands, as in the kernel.
         let mut last: BTreeMap<(Prefix, u32), KernelRoute> = BTreeMap::new();
+        let mut ours = std::collections::BTreeSet::new();
         for &(route, add) in &changes {
-            let r = routes[route];
+            let Some(&r) = routes.get(route) else {
+                let addr = ip(OURS[route - routes.len()]);
+                if add {
+                    ours.insert(addr);
+                } else {
+                    ours.remove(&addr);
+                }
+                continue;
+            };
             if add {
                 last.insert((r.prefix, r.metric), r);
             } else {
@@ -1356,7 +1391,8 @@ proptest! {
             }
         }
         let final_table: Vec<KernelRoute> = last.into_values().collect();
-        let d = run_inputs(&announce, Some(&final_table));
+        let ours: Vec<IpAddr> = ours.into_iter().collect();
+        let d = run_inputs(&announce, Some(table_with(&final_table, &ours)));
         prop_assert_eq!(&a, &c);
         prop_assert_eq!(&a, &d);
         prop_assert_eq!(&a, &b);
@@ -1493,4 +1529,125 @@ fn a_peer_sent_several_paths_loses_one_whose_next_hop_goes() {
     assert_eq!(wire(&out, &to), vec![Wire::Withdraw(dst, 2)]);
     let out = change(&mut rib, &[KernelChange::Route(other)]);
     assert_eq!(wire(&out, &to), vec![Wire::Announce(dst, 2, long.to_vec())]);
+}
+
+/// How `peer`'s route to `prefix` is held, if it is there.
+fn held(rib: &Rib, prefix: &str) -> Vec<Option<Held>> {
+    rib.routes(V4, p(prefix)).iter().map(|r| r.held).collect()
+}
+
+/// RFC 4271 §6.3 a), for the addresses beside the one of the session: the
+/// route waits, and is used once the address is another host's.
+#[test]
+fn a_next_hop_that_is_any_address_of_ours_is_held() {
+    let dst = "203.0.113.0/24";
+    let lan = connected("10.0.0.0/16", 2);
+    let mut rib = Rib::new(LOCAL_AS);
+    kernel(&mut rib, table_with(&[lan], &[ip("10.0.7.7")]));
+    let (e1, e2) = two_peers(&mut rib);
+    let out = send(&mut rib, &e1, &[dst], &[65_001], "10.0.7.7");
+    assert_eq!(held(&rib, dst), [Some(Held::NextHop)]);
+    assert_eq!((fib(&out).len(), sends(&out, e2.addr).len()), (0, 0));
+    let shown = rib.next_hops();
+    assert_eq!(shown[0].to_string(), "10.0.7.7 is our own address");
+    let out = change(&mut rib, &[KernelChange::AddressGone(ip("10.0.7.7"))]);
+    assert_eq!((report(&out).resolved, report(&out).released), (1, 1));
+    assert_eq!(fib(&out)[0].next_hop, Some(hops("10.0.7.7", Some(2))));
+    assert_eq!(held(&rib, dst), [None]);
+    // It comes to us, as in a failover.
+    let out = change(&mut rib, &[KernelChange::Address(ip("10.0.7.7"))]);
+    assert_eq!((report(&out).unresolved, report(&out).held), (1, 1));
+    assert_eq!(fib(&out)[0].next_hop, None);
+    // Another address moves nothing.
+    assert_eq!(
+        change(&mut rib, &[KernelChange::Address(ip("10.0.7.8"))]),
+        []
+    );
+    // An IPv4-mapped IPv6 next hop is the IPv4 address (RFC 4291
+    // §2.5.5.2).
+    let v6 = Prefix::new(ip("::ffff:10.0.7.7"), 128).unwrap();
+    let mut k = NextHops::default();
+    k.update(table_with(&[lan], &[ip("10.0.7.7")]));
+    assert_eq!(k.report(v6.addr()).resolution, Resolution::Ours);
+}
+
+/// RFC 4271 §6.3 b): from a neighbor a hop away, its own address or one on a
+/// network of ours; whatever resolves from the others.
+#[test]
+fn a_neighbor_a_hop_away_sends_no_next_hop_behind_a_router() {
+    let lan = connected("10.0.0.0/24", 2);
+    let other_lan = connected("10.9.0.0/24", 3);
+    let far = via("192.0.2.0/24", "10.0.0.9", 2, 20);
+    let mut rib = Rib::new(LOCAL_AS);
+    kernel(&mut rib, table(&[lan, other_lan, far]));
+    let mut near = peer("10.0.0.1", 65_001, 1);
+    near.options.on_link_next_hops = true;
+    let anywhere = peer("10.0.0.2", 65_002, 2);
+    for info in [&near, &anywhere] {
+        outputs(|o| rib.peer_up(info.clone(), now(), o));
+    }
+    let bad = |out: &[Output]| {
+        (out.iter())
+            .filter(|o| matches!(o, Output::OffLinkNextHop { .. }))
+            .count()
+    };
+    for (i, (next_hop, why)) in [
+        // Its own; a third party's on the shared network, as at an
+        // exchange; one on another network of ours; one behind a router.
+        ("10.0.0.1", None),
+        ("10.0.0.5", None),
+        ("10.9.0.5", None),
+        ("192.0.2.1", Some(Held::OffLink)),
+        ("198.51.100.1", Some(Held::NextHop)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dst = format!("100.64.{i}.0/24");
+        let out = send(&mut rib, &near, &[&dst], &[65_001], next_hop);
+        assert_eq!(held(&rib, &dst), [why], "{next_hop}");
+        assert_eq!(bad(&out), usize::from(why == Some(Held::OffLink)));
+    }
+    // The first alone is reported, and all of them are counted.
+    let out = send(&mut rib, &near, &["100.64.8.0/24"], &[65_001], "192.0.2.2");
+    assert_eq!(bad(&out), 0);
+    assert_eq!(rib.peer_stats(near.addr).unwrap().input.off_link, 2);
+    let out = send(
+        &mut rib,
+        &anywhere,
+        &["100.64.9.0/24"],
+        &[65_002],
+        "192.0.2.1",
+    );
+    assert_eq!((held(&rib, "100.64.9.0/24"), bad(&out)), (vec![None], 0));
+    // The network becomes one of ours, and stops being one: the other
+    // neighbor's route goes by the new hop, and stays in use.
+    let on_link = connected("192.0.2.0/25", 3);
+    let out = change(&mut rib, &[KernelChange::Route(on_link)]);
+    assert_eq!((report(&out).released, report(&out).moved), (2, 2));
+    assert_eq!(held(&rib, "100.64.3.0/24"), [None]);
+    let gone = KernelChange::Gone {
+        prefix: on_link.prefix,
+        metric: 0,
+    };
+    let out = change(&mut rib, &[gone]);
+    assert_eq!((report(&out).held, report(&out).moved), (2, 2));
+    assert_eq!(held(&rib, "100.64.3.0/24"), [Some(Held::OffLink)]);
+    assert_eq!(held(&rib, "100.64.9.0/24"), [None]);
+}
+
+/// RFC 4271 §5.1.3: an internal neighbor is not told of a route through
+/// itself.
+#[test]
+fn a_route_through_a_neighbor_is_not_sent_to_it() {
+    let mut rib = Rib::new(LOCAL_AS);
+    let e1 = peer("10.0.0.1", 65_001, 1);
+    let i2 = peer("10.0.0.2", LOCAL_AS.0, 2);
+    let i3 = peer("10.0.0.3", LOCAL_AS.0, 3);
+    for info in [&e1, &i2, &i3] {
+        outputs(|o| rib.peer_up(info.clone(), now(), o));
+    }
+    let out = send(&mut rib, &e1, &["192.0.2.0/24"], &[65_001], "10.0.0.2");
+    assert_eq!(sends(&out, i2.addr).len(), 0);
+    assert_eq!(sends(&out, i3.addr).len(), 1);
 }

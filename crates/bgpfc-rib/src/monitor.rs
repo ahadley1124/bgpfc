@@ -92,7 +92,7 @@ fn post_policy(route: &Route) -> Option<&Arc<PathAttrs>> {
 }
 
 fn usable(held: Option<Held>) -> bool {
-    matches!(held, None | Some(Held::NextHop))
+    matches!(held, None | Some(Held::NextHop | Held::OffLink))
 }
 
 impl RouteRef<'_> {

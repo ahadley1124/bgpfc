@@ -240,6 +240,7 @@ Config {
             graceful_shutdown: Off,
             client: No,
             local_as: None,
+            next_hop_check: On,
         },
     ],
     dynamic: [],

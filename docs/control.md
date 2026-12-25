@@ -440,8 +440,8 @@ enforcement` (the `enforcement` rules out the state it is used with),
 `held by startup` (`startup hold`: it is `disabled`, waiting for the first
 full set to give it a state) or `held by policy` (the import policy
 rejects it in its state and would accept it in another); the JSON has
-`held` (`enforcement`, `startup`, `policy` or `null`, and `next-hop` for
-a route held for its next hop, see [Next hops](#next-hops)). A held route keeps the attributes its neighbor sent, and is shown
+`held` (`enforcement`, `startup`, `policy` or `null`, and `next-hop` or
+`off-link` for a route held for its next hop, see [Next hops](#next-hops)). A held route keeps the attributes its neighbor sent, and is shown
 with them: the import policy runs on them again when the route is used
 again, so what the policy sets, such as a `set local-pref`, shows only
 then. `show routes held` lists every held route of a family, and `show
@@ -646,7 +646,10 @@ but is no candidate for route selection, so it is neither installed nor
 advertised; it is used again, with no UPDATE from its neighbor, once its
 next hop resolves. `show routes PREFIX` lists it after the candidates,
 marked `!`, followed by `next hop unresolvable`, and its JSON has
-`"held":"next-hop"`. A route held for its validation state shows that
+`"held":"next-hop"`. An address of this host has the state `ours` (`"ours":true` in the
+JSON) and holds its routes the same way. A route of a neighbor a hop away whose next hop is
+behind a router (`docs/config.md`, "Next hops") is marked `next hop not on a
+shared network`, `"held":"off-link"`, though the next hop resolves. A route held for its validation state shows that
 reason, whatever its next hop: the RPKI rules come first. In the JSON,
 `gateway`, `oif`, `interface` and `through` are `null` where the text
 has `-`; `kernel_routes` counts the routes the copy below holds.

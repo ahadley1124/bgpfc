@@ -10,7 +10,7 @@
 //! route the kernel itself would use. A route whose next hop does not
 //! resolve stays in the Adj-RIB-In but is no candidate (RFC 4271 §9.1.2:
 //! it "MUST be excluded from the Phase 2 decision function";
-//! [`Held::NextHop`](crate::Held::NextHop)), and becomes one again, with
+//! [`Held::NextHop`]), and becomes one again, with
 //! no UPDATE, when it resolves.
 //!
 //! A resolved next hop gives the hop the FIB installs a route through:
@@ -27,12 +27,14 @@
 //! `NullSource` is, every next hop resolves to itself with no interface:
 //! every route is a candidate, as before resolution existed.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 
+use crate::Held;
+use crate::peer::PeerInfo;
 use crate::store::Destination;
 
 /// A route of the kernel's main table a next hop may resolve through.
@@ -77,6 +79,8 @@ pub enum KernelUpdate {
         routes: Vec<KernelRoute>,
         /// The interfaces, index and name, for display.
         links: Vec<(u32, String)>,
+        /// The addresses of this host.
+        addresses: Vec<IpAddr>,
     },
     /// Changes, in the order the kernel made them.
     Changes(Vec<KernelChange>),
@@ -103,6 +107,10 @@ pub enum KernelChange {
     },
     /// An interface gone.
     LinkGone(u32),
+    /// An address this host has now.
+    Address(IpAddr),
+    /// One it no longer has on any interface.
+    AddressGone(IpAddr),
 }
 
 /// What a FIB route goes through: the immediate next hop and the
@@ -127,6 +135,10 @@ pub enum Resolution {
     /// No kernel route covers it, or the one that does forwards nothing:
     /// the routes that use it are no candidates (RFC 4271 §9.1.2).
     Unresolved,
+    /// It is an address of this host: RFC 4271 §6.3 a), "It MUST NOT be
+    /// the IP address of the receiving speaker", and §5.1.3, "A BGP speaker
+    /// SHALL NOT install a route with itself as the next hop."
+    Ours,
     /// Reachable through `hop`.
     Resolved {
         /// What the FIB installs its routes through.
@@ -143,7 +155,7 @@ impl Resolution {
     pub const fn hop(&self) -> Option<Hop> {
         match self {
             Resolution::Resolved { hop, .. } => Some(*hop),
-            Resolution::Unresolved => None,
+            Resolution::Unresolved | Resolution::Ours => None,
         }
     }
 
@@ -168,12 +180,13 @@ pub struct NextHopReport {
 }
 
 impl fmt::Display for NextHopReport {
-    /// `ADDR unresolved`, or `ADDR via GATEWAY dev NAME` (`dev` with the
+    /// `ADDR unresolved`, `ADDR is our own address`, or `ADDR via GATEWAY dev NAME` (`dev` with the
     /// index when the name is unknown, nothing without an interface), then
     /// ` onlink` when the gateway is.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.resolution {
             Resolution::Unresolved => write!(f, "{} unresolved", self.addr),
+            Resolution::Ours => write!(f, "{} is our own address", self.addr),
             Resolution::Resolved { hop, .. } => {
                 write!(f, "{} via {}", self.addr, hop.gateway)?;
                 match (&self.interface, hop.oif) {
@@ -296,6 +309,8 @@ impl Family {
 pub(crate) struct Kernel {
     v4: Family,
     v6: Family,
+    /// The addresses of this host, in canonical form.
+    ours: HashSet<IpAddr>,
 }
 
 impl Kernel {
@@ -332,7 +347,9 @@ impl Kernel {
         }
     }
 
-    /// What `addr` resolves to: unresolved when no route covers it or the
+    /// What `addr` resolves to: nothing when it is an address of ours or
+    /// (an IPv4-mapped IPv6 one holding one included); unresolved when no
+    /// route covers it or the
     /// one that does forwards nothing; else through the route's gateway,
     /// the immediate next hop, or `addr` itself for a connected or device
     /// route, on the route's interface. An IPv6 route's link-local
@@ -341,6 +358,9 @@ impl Kernel {
     /// kernel needs of a gateway no route covers. The next hop itself, on
     /// a connected or device route, is covered by that route.
     pub(crate) fn resolve(&self, addr: IpAddr) -> Resolution {
+        if self.ours.contains(&addr.to_canonical()) {
+            return Resolution::Ours;
+        }
         match self.lookup(addr) {
             Some((
                 through,
@@ -539,6 +559,17 @@ pub(crate) struct NextHops {
     before: Vec<(IpAddr, Resolution)>,
 }
 
+/// `addr` as the prefixes that cover it alone, as it is and as the
+/// IPv4-mapped IPv6 address (RFC 4291 §2.5.5.2).
+fn hosts(addr: IpAddr) -> impl Iterator<Item = Prefix> {
+    let mapped = match addr {
+        IpAddr::V4(a) => Prefix::new(IpAddr::V6(a.to_ipv6_mapped()), 128),
+        IpAddr::V6(_) => Prefix::new(addr.to_canonical(), 32),
+    };
+    let own = Prefix::new(addr, if addr.is_ipv4() { 32 } else { 128 });
+    own.into_iter().chain(mapped)
+}
+
 fn at(slot: u32) -> usize {
     // invariant: slots are Vec indices.
     usize::try_from(slot).unwrap()
@@ -611,13 +642,6 @@ impl NextHops {
         self.slots[at(slot)].as_mut().unwrap()
     }
 
-    /// Whether `addr` resolves, tracking it from now on: the decision
-    /// never waits for a next hop it has not seen.
-    pub(crate) fn resolved(&mut self, addr: IpAddr) -> bool {
-        let s = self.slot(addr);
-        self.get_mut(s).resolution.is_resolved()
-    }
-
     /// A route with next hop `addr` came to `prefix`, `first` there with
     /// it: then the destination becomes one of the next hop's.
     pub(crate) fn link(&mut self, addr: IpAddr, prefix: Prefix, first: bool) {
@@ -646,6 +670,28 @@ impl NextHops {
         if t.routes == 0 {
             self.zeroed.push(s);
         }
+    }
+
+    /// Why a route from the peer `info` with next hop `addr` is held, if it
+    /// is: the next hop does not resolve, or the peer is one IP hop away and
+    /// it is neither the peer's address nor on a network we are on.
+    ///
+    /// RFC 4271 §6.3 b): "In the case of an EBGP, where the sender and
+    /// receiver are one IP hop away from each other, either the IP address in
+    /// the `NEXT_HOP` MUST be the sender's IP address that is used to
+    /// establish the BGP connection, or the interface associated with the
+    /// `NEXT_HOP` IP address MUST share a common subnet with the receiving BGP
+    /// speaker." An address on such a subnet resolves through no gateway.
+    ///
+    /// NOTE(interop): any subnet of ours will do, as in the text and in
+    /// BIRD, not only the one the session is on.
+    pub(crate) fn holds(&mut self, addr: IpAddr, info: &PeerInfo) -> Option<Held> {
+        let s = self.slot(addr);
+        let Some(hop) = self.get_mut(s).resolution.hop() else {
+            return Some(Held::NextHop);
+        };
+        let on_link = hop.gateway == addr || addr.to_canonical() == info.addr.to_canonical();
+        (info.options.on_link_next_hops && !on_link).then_some(Held::OffLink)
     }
 
     /// One route more, or fewer, with next hop `addr`.
@@ -780,8 +826,13 @@ impl NextHops {
         let kernel = self.kernel.get_or_insert_default();
         let mut touched: Option<Vec<Prefix>> = (!first).then(Vec::new);
         match update {
-            KernelUpdate::Table { routes, links } => {
+            KernelUpdate::Table {
+                routes,
+                links,
+                addresses,
+            } => {
                 *kernel = Kernel::default();
+                kernel.ours = addresses.into_iter().map(|a| a.to_canonical()).collect();
                 for r in routes {
                     kernel.insert(r);
                 }
@@ -809,6 +860,18 @@ impl NextHops {
                         KernelChange::LinkGone(index) => {
                             self.names.remove(&index);
                         }
+                        KernelChange::Address(a) => {
+                            kernel.ours.insert(a.to_canonical());
+                            if let Some(t) = &mut touched {
+                                t.extend(hosts(a));
+                            }
+                        }
+                        KernelChange::AddressGone(a) => {
+                            kernel.ours.remove(&a.to_canonical());
+                            if let Some(t) = &mut touched {
+                                t.extend(hosts(a));
+                            }
+                        }
                     }
                 }
             }
@@ -819,7 +882,8 @@ impl NextHops {
                 continue;
             };
             let addr = t.addr;
-            // A changed prefix that covers the next hop may change what it
+            // A changed prefix that covers the next hop, or an address that is
+            // it, may change what it
             // resolves to; no other can.
             let affected = touched.as_ref().is_none_or(|prefixes| {
                 prefixes

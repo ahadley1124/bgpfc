@@ -25,14 +25,14 @@
 //! later on, and are dropped: after an overflow, those left from before it
 //! would otherwise be applied over newer dump entries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use bgpfc_sys::NetlinkSocket;
 use bgpfc_wire::types::Afi;
 
 use crate::FibError;
-use crate::kernel::{self, Event, Link};
+use crate::kernel::{self, Address, Event, Link};
 use crate::mirror::{Mirror, Unclear};
 use crate::netlink;
 use crate::route::{RTM_NEWROUTE, RouteMsg};
@@ -58,6 +58,8 @@ pub struct Snapshot {
     pub mirror: Mirror,
     /// The interfaces, by index.
     pub links: Vec<Link>,
+    /// The addresses of the interfaces.
+    pub addresses: BTreeSet<Address>,
     /// Whether it is the whole table: `false` when every try lost
     /// notifications or met a change it cannot follow, so that a route
     /// may have changed in the kernel since the dump read it, with
@@ -84,6 +86,7 @@ struct Dumps {
     afi: Option<Afi>,
     mirror: Mirror,
     links: BTreeMap<u32, Link>,
+    addresses: BTreeSet<Address>,
     /// Notifications that came during the dumps, in order.
     events: Vec<Event>,
     /// Whether a reply of the snapshot's first dump came yet: the
@@ -110,7 +113,7 @@ impl Monitor {
         })
     }
 
-    /// What the kernel has: its interfaces, then the routes of each family
+    /// What the kernel has: its interfaces and their addresses, then the routes of each family
     /// that [`kernel::relevant`] keeps, dumped one at a time, with the
     /// notifications that came meanwhile applied after them. When
     /// notifications were lost, or an interface went down or away, or an
@@ -131,6 +134,9 @@ impl Monitor {
             };
             let links = self.next_seq();
             self.dump(&kernel::encode_link_dump(links), links, &mut d)?;
+            let addresses = self.next_seq();
+            let request = kernel::encode_address_dump(addresses);
+            self.dump(&request, addresses, &mut d)?;
             for afi in [Afi::Ipv4, Afi::Ipv6] {
                 let seq = self.next_seq();
                 d.afi = Some(afi);
@@ -145,6 +151,7 @@ impl Monitor {
                 return Ok(Snapshot {
                     mirror: d.mirror,
                     links: d.links.into_values().collect(),
+                    addresses: d.addresses,
                     complete: !again,
                 });
             }
@@ -257,6 +264,9 @@ impl Dumps {
                         self.links.insert(l.index, l);
                     }
                 }
+                kernel::RTM_NEWADDR => {
+                    self.addresses.extend(kernel::decode_address(m.payload)?);
+                }
                 _ => {}
             }
         } else if self.started
@@ -278,8 +288,8 @@ fn is_reply(m: &netlink::Message<'_>) -> bool {
 }
 
 /// Whether a notification of the dumps asks for another snapshot: an
-/// interface that was up going down, one going away, or an address going,
-/// which IPv4 removes routes for without notifications of their own.
+/// interface that was up going down, one going away, or an IPv4 address
+/// going, which IPv4 removes routes for without notifications of their own.
 fn disturbed(d: &Dumps) -> bool {
     let mut up: BTreeMap<u32, bool> = d.links.iter().map(|(i, l)| (*i, l.up)).collect();
     d.events.iter().any(|e| match e {
@@ -287,8 +297,9 @@ fn disturbed(d: &Dumps) -> bool {
             let was = up.insert(l.index, l.up).unwrap_or(true);
             was && !l.up
         }
-        Event::LinkGone(_) | Event::AddressGone(_) => true,
-        Event::Route { .. } | Event::RouteGone(_) | Event::Own { .. } => false,
+        Event::LinkGone(_) => true,
+        Event::AddressGone(a) => a.addr.is_ipv4(),
+        Event::Route { .. } | Event::RouteGone(_) | Event::Own { .. } | Event::Address(_) => false,
     })
 }
 
@@ -306,8 +317,14 @@ fn apply(d: &mut Dumps, e: &Event) -> Result<(), Unclear> {
         }
         Event::LinkGone(index) => {
             d.links.remove(index);
+            d.addresses.retain(|a| a.index != *index);
         }
-        Event::AddressGone(_) => {}
+        Event::Address(a) => {
+            d.addresses.insert(*a);
+        }
+        Event::AddressGone(a) => {
+            d.addresses.remove(a);
+        }
     }
     Ok(())
 }
@@ -461,6 +478,11 @@ mod tests {
         };
         d.mirror.listed(&route("192.0.2.0/24", 5));
         d.links.insert(2, link(2, true));
+        let address = |addr: &str| Address {
+            index: 2,
+            addr: addr.parse().unwrap(),
+        };
+        let (v4, v6) = (address("10.1.0.1"), address("2001:db8::1"));
         let dst = route("198.51.100.0/24", 0).dst;
         let add = |r: Route| Event::Route {
             route: r,
@@ -472,6 +494,9 @@ mod tests {
             add(route("198.51.100.0/24", 0)),
             Event::RouteGone(route("192.0.2.0/24", 5)),
             Event::Link(link(3, true)),
+            Event::Address(v4),
+            Event::Address(v6),
+            Event::AddressGone(v6),
         ];
         assert!(!disturbed(&d));
         for e in std::mem::take(&mut d.events) {
@@ -480,12 +505,13 @@ mod tests {
         let keys: Vec<_> = d.mirror.routes().map(|(p, m, _)| (p, m)).collect();
         assert_eq!(keys, [(dst, 0)]);
         assert_eq!(d.links.len(), 2);
+        assert_eq!(d.addresses, [v4].into());
         // A removal of a route the dumps did not list cannot be placed.
         assert!(apply(&mut d, &Event::RouteGone(route("192.0.2.0/24", 5))).is_err());
         for trigger in [
             Event::Link(link(2, false)),
             Event::LinkGone(2),
-            Event::AddressGone(2),
+            Event::AddressGone(v4),
         ] {
             d.events = vec![trigger.clone()];
             assert!(disturbed(&d), "{trigger:?}");

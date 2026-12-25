@@ -535,6 +535,17 @@ mod tests {
     }
 
     #[test]
+    fn next_hop_check_is_a_session_parameter() {
+        let old = cfg(BASE);
+        let with = |text: &str| cfg(&BASE.replace("remote-as 65002;", text));
+        let off = with("remote-as 65002; next-hop-check no;");
+        let diff = ConfigDiff::between(&old, &off);
+        assert_eq!(diff.reset, vec![addr("192.0.2.3")]);
+        let on = with("remote-as 65002; next-hop-check yes;");
+        assert!(ConfigDiff::between(&old, &on).is_empty());
+    }
+
+    #[test]
     fn a_role_or_strict_mode_is_a_session_parameter() {
         // RFC 9234 §4.1, §4.2: the Role is in the OPEN and strict mode
         // decides whether the OPEN is acceptable, and the Only to Customer

@@ -111,6 +111,11 @@ pub(crate) fn peer_config(
                     prepend_inbound: !l.no_prepend,
                     replace: l.replace,
                 }),
+                // One IP hop away, whether TTL 1 or `ttl-security 1` holds it
+                // to that.
+                on_link_next_hops: n.next_hop_check == ast::NextHopCheck::On
+                    && external
+                    && (ttls.single_hop || n.ttl_security == Some(NonZeroU8::MIN)),
             },
         },
         ttl: ttls.sent,
@@ -774,6 +779,35 @@ mod tests {
             let cfg = with(block);
             let rib = rib(&cfg, Box::new(AcceptAll));
             assert_eq!(rib.startup(), startup, "{block}");
+        }
+    }
+
+    /// RFC 4271 §6.3 b) is for "an EBGP, where the sender and receiver are
+    /// one IP hop away from each other".
+    #[test]
+    fn next_hops_are_checked_for_external_neighbors_a_hop_away() {
+        for (statements, checked) in [
+            ("remote-as 65001;", true),
+            ("remote-as 65001; next-hop-check no;", false),
+            ("remote-as 65001; multihop 2;", false),
+            ("remote-as 65001; ttl-security 1;", true),
+            ("remote-as 65001; ttl-security 2;", false),
+            ("remote-as 65000;", false),
+        ] {
+            let cfg = bgpfc_config::parse_str(
+                "t",
+                &format!(
+                    "router-id 192.0.2.1; local-as 65000;
+                     policy A {{ term t {{ action accept; }} }}
+                     neighbor 192.0.2.2 {{ {statements} import A; export A; }}"
+                ),
+            )
+            .unwrap();
+            let p = peer_config(&cfg, &cfg.neighbors[0], None);
+            assert_eq!(
+                p.settings.options.on_link_next_hops, checked,
+                "{statements}"
+            );
         }
     }
 
