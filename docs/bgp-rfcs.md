@@ -324,7 +324,7 @@ What BGP works with, listed so that what is not planned is written down too.
 | [6396](https://datatracker.ietf.org/doc/html/rfc6396) | Multi-Threaded Routing Toolkit (MRT) Routing Information Export Format | PS | `done` | `mrt`: updates and `TABLE_DUMP_V2`. |
 | [8050](https://datatracker.ietf.org/doc/html/rfc8050) | Multi-Threaded Routing Toolkit (MRT) Routing Information Export Format with BGP Additional Path Extensions | PS | `done` |  |
 | [6810](https://datatracker.ietf.org/doc/html/rfc6810) | The Resource Public Key Infrastructure (RPKI) to Router Protocol | PS; updated by 8210 | `done` | The version the RTR client falls back to. |
-| [8210](https://datatracker.ietf.org/doc/html/rfc8210) | The Resource Public Key Infrastructure (RPKI) to Router Protocol, Version 1 | PS | `partial` | A mismatch of the Session ID that the cache finds does not flush its data yet (§5.1). |
+| [8210](https://datatracker.ietf.org/doc/html/rfc8210) | The Resource Public Key Infrastructure (RPKI) to Router Protocol, Version 1 | PS | `done` | The transport is plain TCP (§9). |
 | [6483](https://datatracker.ietf.org/doc/html/rfc6483) | Validation of Route Origination Using the Resource Certificate Public Key Infrastructure (PKI) and Route Origin Authorizations (ROAs) | Informational | `done` | Its outcomes, as RFC 6811 has them. |
 | [8416](https://datatracker.ietf.org/doc/html/rfc8416) | Simplified Local Internet Number Resource Management with the RPKI (SLURM) | PS | `no` | Routinator can read such files itself. |
 | [8608](https://datatracker.ietf.org/doc/html/rfc8608) | BGPsec Algorithms, Key Formats, and Signature Formats | PS | `later` | AGENTS.md §9 step 31. |

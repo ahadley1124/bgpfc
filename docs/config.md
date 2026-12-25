@@ -1286,6 +1286,9 @@ its Error Report but closes the connection at the same time, so the report
 is sometimes lost; bgpfcd then sees only the close and, like BIRD, keeps its
 VRPs and asks again until the report gets through, the VRPs expire, or
 another cache answers. List a second cache to have bgpfcd move on to it.
+An Error Report about the Session ID also drops the cache's VRPs, as RFC
+8210 §5.1 asks whichever side finds the mismatch, so routes are `not-found`
+until the new load, a connection later, is in. A Cache Reset drops nothing.
 
 `version 1`, the default, offers RTR version 1 (RFC 8210) and falls back to
 version 0 (RFC 6810) for a cache that answers in version 0 (RFC 8210 §7);
