@@ -37,6 +37,8 @@ impl Label {
     /// "Implicit NULL" (RFC 3032 §2.1): the one who gets it takes off the label
     /// and pushes none.
     pub const IMPLICIT_NULL: Label = Label(3);
+    /// "IPv6 Explicit NULL" (RFC 3032 §2.1): an IPv6 packet is under it.
+    pub const IPV6_EXPLICIT_NULL: Label = Label(2);
     /// The first that is not reserved.
     pub const FIRST: Label = Label(16);
     /// The last there is.

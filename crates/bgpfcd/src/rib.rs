@@ -52,6 +52,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use bgpfc_fib::arrivals::{Arrival, Way};
 use bgpfc_fsm::Session;
 use bgpfc_log::Level;
 use bgpfc_rib::nexthop::{KernelChange, KernelTable, KernelUpdate, NextHopsChanged, Resolution};
@@ -67,14 +68,15 @@ use bgpfc_wire::orf::FilterMessage;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::PeerKind;
+use bgpfc_wire::vpn::Label;
 
 use crate::bmp::Feed;
 use crate::convergence::Tracker;
 use crate::coordinator::PeerTable;
 use crate::messages::{
-    AdjRibsInRoute, FibMsg, Intervals, NeighborSettings, NextHopsReport, PAGE, PeerInput, Recorded,
-    RefreshingReport, RestartReport, RibMsg, RibQuery, RibReply, RibSettings, RouteReport,
-    StaleReport, TransitionsReport,
+    AdjRibsInRoute, ArrivalMsg, FibMsg, Intervals, NeighborSettings, NextHopsReport, PAGE,
+    PeerInput, Recorded, RefreshingReport, RestartReport, RibMsg, RibQuery, RibReply, RibSettings,
+    RouteReport, StaleReport, TransitionsReport,
 };
 use crate::messages::{PrefixLimitHit, Which};
 use crate::peer::SendError;
@@ -979,7 +981,20 @@ struct Deliver<'a> {
     selected: Vec<AddressFamily>,
 }
 
+/// The message of the line for [`Output::OutOfLabels`].
+const NO_LABEL: &str =
+    "rib: no label left, some routes do not go to neighbors that have them with labels";
+
 impl Deliver<'_> {
+    /// Have what comes with `label` go to `hop`.
+    fn lead(&self, label: Label, hop: Option<bgpfc_rib::nexthop::Hop>) {
+        let way = hop.map(|h| Way::Hop(crate::fib::fib_hop(h)));
+        let message = FibMsg::Arrival(ArrivalMsg::Lead(Arrival::Label(label), way));
+        if self.fib.send(message).is_err() {
+            bgpfc_log::error!("fib thread gone");
+        }
+    }
+
     /// At the end of an input: the rest of its changes, as its last batch.
     fn flush(&mut self) {
         self.send(false);
@@ -1094,6 +1109,8 @@ impl Sink for Deliver<'_> {
                     self.send(true);
                 }
             }
+            Output::Label { label, hop } => self.lead(label, hop),
+            Output::OutOfLabels => bgpfc_log::error!(NO_LABEL),
             Output::Send { peer, messages } => {
                 self.send_updates(peer, messages);
             }
@@ -3555,6 +3572,7 @@ mod tests {
             resolution: Resolution::Unresolved,
             interface: None,
             routes: 3,
+            label: None,
         };
         let moved = NextHopReport {
             to: ip("10.255.7.30").into(),
@@ -3570,6 +3588,7 @@ mod tests {
             },
             interface: Some("v12b".to_owned()),
             routes: 1,
+            label: None,
         };
         let mut r = NextHopsChanged {
             recosted: 0,
@@ -3771,6 +3790,7 @@ mod tests {
                 },
                 interface: Some("eth0".to_owned()),
                 routes: 1,
+                label: None,
             }]
         );
     }

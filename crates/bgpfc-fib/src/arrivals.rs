@@ -8,6 +8,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::Ipv6Addr;
+#[cfg(not(miri))]
+use std::ops::RangeInclusive;
 
 use bgpfc_wire::encap::{Encap, Stack};
 use bgpfc_wire::vpn::Label;
@@ -213,6 +215,21 @@ impl Arrivals {
         all.into_iter().filter_map(one).collect()
     }
 
+    /// Remove the routes that carry `protocol` for labels of `range` that are none of these.
+    ///
+    /// # Errors
+    /// The kernel's and the socket's.
+    #[cfg(not(miri))]
+    pub fn forget(&mut self, protocol: u8, range: &RangeInclusive<Label>) -> Result<(), FibError> {
+        for label in listed(protocol)? {
+            let arrival = Arrival::Label(label);
+            if range.contains(&label) && !self.all.contains_key(&arrival) {
+                self.tell(protocol, arrival, None)?;
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(not(miri))]
     fn tell(&mut self, protocol: u8, arrival: Arrival, way: Option<Way>) -> Result<(), FibError> {
         let socket = bgpfc_sys::NetlinkSocket::open()?;
@@ -236,6 +253,43 @@ impl Arrivals {
             code => Err(FibError::Kernel(code)),
         }
     }
+}
+
+/// The labels that the kernel has routes for with `protocol`.
+#[cfg(not(miri))]
+fn listed(protocol: u8) -> Result<Vec<Label>, FibError> {
+    let socket = bgpfc_sys::NetlinkSocket::open()?;
+    let mut request = vec![0; RTMSG_LEN];
+    request[0] = AF_MPLS;
+    let flags = netlink::NLM_F_REQUEST | netlink::NLM_F_DUMP;
+    socket.send(&netlink::encode(route::RTM_GETROUTE, flags, 1, &request))?;
+    let (mut out, mut buf) = (Vec::new(), vec![0; 1 << 16]);
+    loop {
+        let n = socket.recv(&mut buf)?;
+        for m in netlink::parse(&buf[..n])? {
+            match m.header.ty {
+                netlink::NLMSG_DONE => return Ok(out),
+                netlink::NLMSG_ERROR => {
+                    return Err(FibError::Kernel(-netlink::parse_error(m.payload)?));
+                }
+                RTM_NEWROUTE => out.extend(label_of(m.payload, protocol)?),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The label of the route in the payload of an `RTM_NEWROUTE`, if it is of `protocol`.
+fn label_of(payload: &[u8], protocol: u8) -> Result<Option<Label>, netlink::NetlinkError> {
+    let Some((head, rest)) = payload.split_first_chunk::<RTMSG_LEN>() else {
+        return Err(netlink::NetlinkError::ShortRoute);
+    };
+    if (head[0], head[1], head[5]) != (AF_MPLS, LABEL_BITS, protocol) {
+        return Ok(None);
+    }
+    let attrs = netlink::parse_attrs(rest)?;
+    let dst = attrs.iter().find(|a| a.ty == RTA_DST);
+    Ok(dst.and_then(|a| Stack::read(a.value)?.iter().next()))
 }
 
 /// Send `message` with the number `seq`, and wait for what the kernel says to it: 0, or an
@@ -299,6 +353,8 @@ mod tests {
             attributes(&here),
             hex("0800 0100 00064100 0800 0400 01000000")
         );
+        assert_eq!(label_of(&here[16..], 186).unwrap(), Label::new(100));
+        assert_eq!(label_of(&here[16..], 188).unwrap(), None);
         let gone = delete(1, 186, label(100));
         assert_eq!(attributes(&gone), hex("0800 0100 00064100"));
     }

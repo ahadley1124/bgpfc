@@ -2790,8 +2790,9 @@ fn render_next_hops(r: &NextHopsReport) -> Reply {
         if !n.to.encap.is_nothing() {
             wanted = format!("{wanted} {}", n.to.encap);
         }
+        let label = (n.label).map_or_else(String::new, |l| format!("  our label {l}"));
         lines.push(format!(
-            "{:<39} {:<10} {:<39} {:<15} {:<43} {:>8}",
+            "{:<39} {:<10} {:<39} {:<15} {:<43} {:>8}{label}",
             wanted,
             match n.resolution {
                 Resolution::Resolved { .. } => "resolved",
@@ -2820,6 +2821,10 @@ fn render_next_hops(r: &NextHopsReport) -> Reply {
         // Only where packets are put into something, all of it.
         if let Some(encap) = hop.map(|h| h.encap).filter(|e| !e.is_nothing()) {
             j.field_display("encap", encap);
+        }
+        // Only with `mpls`.
+        if let Some(label) = n.label {
+            j.field_num("our_label", u64::from(label.to_u32()));
         }
         // Only where the gateway is on the interface's link though no
         // route covers it, as `stale` in `show fib`.
@@ -4863,6 +4868,7 @@ mod tests {
                     },
                     interface: Some("v12b".to_owned()),
                     routes: 1,
+                    label: None,
                 },
                 NextHopReport {
                     to: "10.99.7.1".parse::<std::net::IpAddr>().unwrap().into(),
@@ -4878,12 +4884,14 @@ mod tests {
                     },
                     interface: None,
                     routes: 2,
+                    label: None,
                 },
                 NextHopReport {
                     to: "198.51.100.9".parse::<std::net::IpAddr>().unwrap().into(),
                     resolution: Resolution::Unresolved,
                     interface: None,
                     routes: 3,
+                    label: None,
                 },
             ],
             kernel_routes: Some(12),
@@ -4957,6 +4965,7 @@ mod tests {
                 },
                 interface: Some("v12b".to_owned()),
                 routes: 4,
+                label: None,
             }],
             kernel_routes: Some(1),
         };
@@ -4988,6 +4997,7 @@ mod tests {
                 resolution: Resolution::Ours,
                 interface: None,
                 routes: 2,
+                label: None,
             }],
             kernel_routes: Some(1),
         });

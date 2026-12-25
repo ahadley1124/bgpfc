@@ -1,0 +1,9 @@
+mpls-errors.conf:3:15: `3` is not a label from 16 to 1048575
+  mpls { labels 3 16; }
+                ^
+mpls-errors.conf:4:1: `mpls` needs `labels`
+  mpls { }
+  ^
+mpls-errors.conf:4:1: `mpls` is given more than once
+  mpls { }
+  ^

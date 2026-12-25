@@ -22,7 +22,7 @@ rewrites the next hop allocates its own label and installs a label swap.
 | BIRD 3.4 | yes | `ipv4 mpls` / `ipv6 mpls` channels plus an `mpls` channel for local labels; MPLS subsystem marked experimental |
 | FRR 10.9-dev | yes | `bgpd` `address-family ipv4 labeled-unicast` (and `ipv6`); labels from zebra's label manager |
 | GoBGP 4.11 | partial | `ipv4-labelled-unicast` negotiated and carried; labels set by the operator; no forwarding entries |
-| bgpfc | partial | IPv4 and IPv6, 6PE; passed on with next hop and label unchanged; no labels of its own |
+| bgpfc | yes | IPv4 and IPv6, 6PE; labels of its own from `mpls { labels A B; }`, one a next hop, swapped by the kernel; without it passed on unchanged; one label a prefix |
 
 ## BIRD
 

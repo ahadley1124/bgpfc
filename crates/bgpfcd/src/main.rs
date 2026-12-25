@@ -63,7 +63,7 @@ use crate::control::CoordMsg;
 use crate::coordinator::PeerTable;
 use crate::drain::{Drain, Drains};
 use crate::lifecycle::{Stage, Stopping, Systemd};
-use crate::messages::{FibMsg, PeerInput, RibMsg};
+use crate::messages::{ArrivalMsg, FibMsg, PeerInput, RibMsg};
 use crate::restart::RestartState;
 
 /// docs/PROFILING.md: a profiling build counts every allocation.
@@ -278,6 +278,7 @@ fn run(
     let restart = Arc::new(RestartState::default());
     let (fib_tx, kept) = start_fib(&config, &restart);
     place.open_to_vpn(&fib_tx);
+    prepare_labels(&config, &fib_tx);
     let kernel = open_kernel(&config);
     let (rib_tx, rib_rx) = sync_channel(RIB_QUEUE);
     let table: PeerTable = Arc::new(RwLock::new(HashMap::new()));
@@ -452,6 +453,26 @@ fn start_flows(config: &bgpfc_config::Config, rib: &SyncSender<RibMsg>) -> flows
         flows.configure(flowspec::settings(config))?;
         Ok(flows)
     }))
+}
+
+/// Have the labels of the `mpls` block to ourselves, and say what the kernel lacks for them.
+fn prepare_labels(config: &bgpfc_config::Config, fib: &SyncSender<FibMsg>) {
+    let Some(mpls) = config.mpls else {
+        return;
+    };
+    let _ = fib.send(FibMsg::Arrival(ArrivalMsg::Forget(mpls.first..=mpls.last)));
+    // `Documentation/networking/mpls-sysctl.rst`: "Number of entries in the platform label
+    // table".
+    let entries = std::fs::read_to_string("/proc/sys/net/mpls/platform_labels");
+    let entries: u32 = (entries.ok()).map_or(0, |n| n.trim().parse().unwrap_or(0));
+    if entries <= mpls.last.to_u32() {
+        bgpfc_log::warn!(
+            "the kernel does not take all of our labels: it needs the module mpls_router, and \
+             net.mpls.platform_labels above the last one",
+            platform_labels = entries,
+            last = mpls.last
+        );
+    }
 }
 
 /// The kernel's routing table, which next hops resolve against (RFC 4271
@@ -995,7 +1016,7 @@ impl Coordinator<'_> {
                 GlobalChange::Identity => {
                     return Err("router-id or local-as changed: restart the daemon".to_owned());
                 }
-                GlobalChange::Listen | GlobalChange::Control => {
+                GlobalChange::Listen | GlobalChange::Control | GlobalChange::Mpls => {
                     notes.push(format!("{g:?} changed: takes effect at the next restart"));
                 }
                 // Applied below: the block from the one in effect, then the
@@ -1359,7 +1380,7 @@ impl Place {
                 VpnService::Label(label) => Arrival::Label(label),
                 VpnService::Sid(sid) => Arrival::Sid(sid),
             };
-            let _ = fib.send(FibMsg::Arrival(arrival, Some(*way)));
+            let _ = fib.send(FibMsg::Arrival(ArrivalMsg::Lead(arrival, Some(*way))));
         }
     }
 }

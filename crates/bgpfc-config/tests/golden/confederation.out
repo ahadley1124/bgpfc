@@ -27,6 +27,7 @@ Config {
         internal: 1,
         relax: false,
     },
+    mpls: None,
     igp_cost: Off,
     originate: None,
     redistribute: None,

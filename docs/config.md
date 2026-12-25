@@ -65,6 +65,7 @@ global       = "include" argument ";"            (* repeatable; see "Files" *)
              | "convergence" "{" { convergence-item } "}"   (* once; see "Convergence" *)
              | "mrt" "{" { mrt-item } "}"        (* once; none: nothing is written *)
              | "bmp-station" name "{" { bmp-item } "}"   (* repeatable; each name once *)
+             | "mpls" "{" "labels" u20 u20 ";" "}"          (* once; see "Labels" *)
              | "netns" netns ";"                 (* once; default: the namespace
                                                     bgpfcd is started in *)
              | "vrf" name ( ";" | "{" { vrf-item } "}" ) ;   (* once; default: the
@@ -949,7 +950,8 @@ neighbor 192.0.2.20 {                 # the controller
 ```
 
 **Labels, VPNs and EVPN.** For these bgpfcd is a route reflector, or a router
-between ASes that leaves the next hop alone, unless it is that of a VRF (**VPNs**):
+between ASes that leaves the next hop alone, unless it is that of a VRF (**VPNs**) or has labels of its own
+(**Labels**):
 
 | Family | Routes |
 |---|---|
@@ -977,6 +979,42 @@ template pe {
 neighbor 192.0.2.1 { template pe; }
 neighbor 192.0.2.2 { template pe; }
 ```
+
+**Labels.** With `mpls { labels 16000 23999; }` bgpfcd uses the routes that come
+with labels, and gives labels of its own from that range (RFC 8277 §3.2.2):
+
+```
+mpls { labels 16000 23999; }
+neighbor 192.0.2.2 {
+    remote-as 65001; families ipv4-labeled ipv6-labeled;
+    import PEER; export PEER;
+}
+```
+
+- Routes of `ipv4-labeled` and `ipv6-labeled` are then routes to IPv4 and IPv6
+  prefixes like those that come without a label: one table, chosen among by the
+  same rules, with labels or without, and installed in the kernel with the label
+  (`encap mpls`). A neighbor has `ipv4-unicast` or `ipv4-labeled`, not both, and
+  likewise for IPv6; and no `add-path` for the labeled one. Other daemons keep the
+  two apart, or prefer one: do not count on what others choose.
+- A route goes on with the label that it came with where its next hop is left
+  alone, as to internal neighbors. Where bgpfcd is the next hop, as to external
+  ones or with `set next-hop self`, it has a label of ours; so has one that came
+  without a label, for which bgpfcd is always the next hop. The kernel puts the
+  label that belongs there in place of ours, or takes ours off.
+- One label is for one next hop with one label of its: as many are used as there
+  are such pairs. A label that is no longer used leads nowhere, and is given again
+  after two minutes at the earliest. With none left, a route that would need one
+  does not go to such neighbors, and the log says so.
+- Our own routes go with implicit null, no label at all. IPv6 routes go over IPv4
+  sessions too (6PE, RFC 4798), with our IPv4 address in the next hop, and those
+  of our own with explicit null.
+- The range is this bgpfcd's alone on this router: at its start it removes what an
+  earlier run left there. MPLS needs what it needs for **VPNs**; the log has a
+  warning if `net.mpls.platform_labels` is too low. A change of the range waits
+  for the next restart.
+
+Without the block bgpfcd only passes such routes on, as said above.
 
 **Segment routing.** `ipv4-sr-policy` and `ipv6-sr-policy` carry SR Policies
 (RFC 9830) from a controller to the routers that they are for. bgpfcd checks
@@ -2889,7 +2927,7 @@ than the one it was told.
 a mount namespace of its own, in which `/sys` shows the namespace's
 interfaces, and the files of `/etc/netns/NAME/`, typically `resolv.conf`
 and `hosts`, stand in for those of `/etc`. bgpfcd does neither. It reads
-nothing under `/sys` and no setting under `/proc/sys/net`, and the
+nothing under `/sys`, and under `/proc/sys/net` only `mpls/platform_labels`, and the
 socket tables it reads, `/proc/net/tcp` and `/proc/net/tcp6` for the
 sidecar's port, are the namespace's. What differs is name resolution:
 the host names of `rpki` caches, and Routinator's repository hosts, are
@@ -3067,7 +3105,7 @@ neighbors (see **Route reflection**). A changed `maximum-paths` or
 `multipath-relax` resets none: the kernel gets the routes it changes.
 
 A changed `netns`, added or removed, takes effect at the next restart,
-as a changed `listen` or `control` block, `fib { table }` or `fib {
+as a changed `listen`, `control` or `mpls` block, `fib { table }` or `fib {
 protocol }` does: the reload applies everything else and its summary
 says `netns changed: takes effect at the next restart; bgpfcd stays in
 PATH`, PATH being the namespace bgpfcd joined at startup, or `the

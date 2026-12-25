@@ -13,6 +13,7 @@ use bgpfc_rib::{
 };
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, FilterTuple, NextHopEncoding};
 use bgpfc_wire::orf::ADDRESS_PREFIX;
+use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::{Confederation, PeerKind};
 
 use crate::auth::PeerAuth;
@@ -82,6 +83,19 @@ fn capabilities(n: &Neighbor, filters: &Filters) -> Vec<Capability> {
     all
 }
 
+/// How the routes to IP prefixes go to and come from `n`.
+fn edge(config: &bgpfc_config::Config, n: &Neighbor) -> Edge {
+    let v4 = n.families.contains(&AddressFamily::IPV4_LABELED);
+    let v6 = n.families.contains(&AddressFamily::IPV6_LABELED);
+    if config.vrf.is_some() && n.is_in_vpn() {
+        Edge::Vpn
+    } else if config.mpls.is_some() && (v4 || v6) {
+        Edge::Labeled { v4, v6 }
+    } else {
+        Edge::None
+    }
+}
+
 /// Whether we are a route server for `n`.
 fn route_server(n: &Neighbor) -> RouteServer {
     match n.route_server_client {
@@ -97,11 +111,7 @@ pub(crate) fn peer_config(
     auth: Option<&PeerAuth>,
 ) -> PeerConfig {
     let (kind, router_id) = (config.kind(n), config.router_id);
-    let edge = if config.vrf.is_some() && n.is_in_vpn() {
-        Edge::Vpn
-    } else {
-        Edge::None
-    };
+    let edge = edge(config, n);
     // RFC 5065 §4: the Confederation Identifier outside, the Member-AS Number
     // inside.
     let local_as = match kind {
@@ -211,7 +221,7 @@ pub(crate) fn peer_config(
         min_ttl: ttls.least,
         local: n.local_address,
         // One in the VPN is not in the VRF.
-        device: (config.device().filter(|_| edge == Edge::None)).map(ToOwned::to_owned),
+        device: (config.device().filter(|_| edge != Edge::Vpn)).map(ToOwned::to_owned),
         filters,
         auth: auth.cloned(),
         single_hop: ttls.single_hop,
@@ -446,6 +456,9 @@ pub(crate) fn rib(config: &bgpfc_config::Config, policies: Box<dyn Policies>) ->
     rib.set_jitter_seed(jitter_seed(&"rib"));
     // RFC 4456 §8: the ORIGINATOR_ID our own routes come back with.
     rib.set_router_id(config.router_id);
+    if let Some(mpls) = config.mpls {
+        rib.set_labels(mpls.first..=mpls.last);
+    }
     if let Some(vpn) = config.vrf.as_ref().and_then(|v| v.vpn.as_ref()) {
         rib.set_vrf(Vrf {
             rd: vpn.rd,

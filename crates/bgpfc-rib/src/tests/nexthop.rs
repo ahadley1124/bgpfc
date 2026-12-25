@@ -210,6 +210,7 @@ fn without_a_kernel_table_every_next_hop_resolves_to_itself() {
             },
             interface: None,
             routes: 1,
+            label: None,
         }]
     );
     assert_eq!(rib.kernel_routes(), None);
@@ -298,6 +299,7 @@ fn a_route_comes_back_when_its_next_hop_resolves() {
             },
             interface: Some("eth0".to_owned()),
             routes: 1,
+            label: None,
         }]
     );
     assert_eq!(

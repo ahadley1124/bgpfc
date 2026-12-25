@@ -1,0 +1,12 @@
+mpls-neighbor-errors.conf:1:1: `mpls` cannot be with a `vrf`, which has one label
+  router-id 192.0.2.1;
+  ^
+mpls-neighbor-errors.conf:4:19: the last label is before the first
+  mpls { labels 200 100; }
+                    ^
+mpls-neighbor-errors.conf:6:1: neighbor 192.0.2.2 has both ipv4-labeled and ipv4-unicast: with `mpls` they are the same routes
+  neighbor 192.0.2.2 {
+  ^
+mpls-neighbor-errors.conf:6:1: neighbor 192.0.2.2: `add-path` is not done for ipv4-labeled
+  neighbor 192.0.2.2 {
+  ^
