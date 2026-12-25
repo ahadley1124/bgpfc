@@ -335,7 +335,12 @@ advertised as ever. Tested against BIRD and FRR
 
 ### Later
 
-Origin validation on export (RFC 8893), and TCP-MD5/TCP-AO.
+[`AGENTS.md`](AGENTS.md) §9 steps 26 to 31, with an issue for each part:
+originating and aggregating routes, blackhole routes, the interior cost in
+route selection, origin validation on export, confederations, a route
+server, Flowspec, VPN and other address families, an OSPF and IS-IS daemon,
+and BGPsec. [`docs/bgp-rfcs.md`](docs/bgp-rfcs.md) lists every BGP RFC and
+where bgpfc stands with it.
 
 The full reference list is in [`RESOURCES.md`](RESOURCES.md).
 

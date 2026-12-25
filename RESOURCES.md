@@ -41,18 +41,21 @@ wider list of BGP RFCs, with how far bgpfc implements each.
 - [RFC 8326 - Graceful BGP Session Shutdown](https://datatracker.ietf.org/doc/html/rfc8326)
 - [RFC 8642 - Policy Behavior for Well-Known BGP Communities](https://datatracker.ietf.org/doc/html/rfc8642)
 
-## Later: routing security
+## Since v1: routing security
 
 - [RFC 9234 - Route Leak Prevention and Detection Using Roles in UPDATE and OPEN Messages](https://datatracker.ietf.org/doc/html/rfc9234)
 - [RFC 6811 - BGP Prefix Origin Validation](https://datatracker.ietf.org/doc/html/rfc6811)
 - [RFC 8481 - Clarifications to BGP Origin Validation Based on RPKI](https://datatracker.ietf.org/doc/html/rfc8481)
 - [RFC 8893 - Resource Public Key Infrastructure (RPKI) Origin Validation for BGP Export](https://datatracker.ietf.org/doc/html/rfc8893)
+- [RFC 9319 - The Use of maxLength in the Resource Public Key Infrastructure (RPKI)](https://datatracker.ietf.org/doc/html/rfc9319)
+- [RFC 9324 - Policy Based on the Resource Public Key Infrastructure (RPKI) without Route Refresh](https://datatracker.ietf.org/doc/html/rfc9324)
+- [RFC 10102 - Guidance to Avoid Carrying Resource Public Key Infrastructure (RPKI) Validation States in BGP Path Attributes](https://datatracker.ietf.org/doc/html/rfc10102)
 - [draft-ietf-sidrops-aspa-verification-29 - BGP AS_PATH Verification Based on ASPA Objects](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-aspa-verification-29)
 - [draft-ietf-sidrops-8210bis-32 - The RPKI to Router Protocol, Version 2](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-8210bis-32)
 - [draft-ietf-sidrops-aspa-profile-24 - A Profile for ASPA](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-aspa-profile-24)
 - [RFC 8210 - The Resource Public Key Infrastructure (RPKI) to Router Protocol, Version 1](https://datatracker.ietf.org/doc/html/rfc8210)
 
-## Later: features
+## Since v1 and later: features
 
 - [RFC 4724 - Graceful Restart Mechanism for BGP](https://datatracker.ietf.org/doc/html/rfc4724)
 - [RFC 9494 - Long-Lived Graceful Restart for BGP](https://datatracker.ietf.org/doc/html/rfc9494)
@@ -62,9 +65,40 @@ wider list of BGP RFCs, with how far bgpfc implements each.
 - [RFC 5065 - Autonomous System Confederations for BGP](https://datatracker.ietf.org/doc/html/rfc5065)
 - [RFC 7705 - Autonomous System Migration Mechanisms and Their Effects on the BGP AS_PATH Attribute](https://datatracker.ietf.org/doc/html/rfc7705)
 - [RFC 7947 - Internet Exchange BGP Route Server](https://datatracker.ietf.org/doc/html/rfc7947)
+- [RFC 10093 - BGP Next Hop-Dependent Characteristics Attribute](https://datatracker.ietf.org/doc/html/rfc10093)
 - [RFC 4364 - BGP/MPLS IP Virtual Private Networks (VPNs)](https://datatracker.ietf.org/doc/html/rfc4364)
 
-## Later: RPKI infrastructure (background for an RTR client)
+## Sessions: authentication and failure detection
+
+- [RFC 2385 - Protection of BGP Sessions via the TCP MD5 Signature Option](https://datatracker.ietf.org/doc/html/rfc2385)
+- [RFC 5925 - The TCP Authentication Option](https://datatracker.ietf.org/doc/html/rfc5925)
+- [RFC 5926 - Cryptographic Algorithms for the TCP Authentication Option (TCP-AO)](https://datatracker.ietf.org/doc/html/rfc5926)
+- [RFC 5880 - Bidirectional Forwarding Detection (BFD)](https://datatracker.ietf.org/doc/html/rfc5880)
+- [RFC 5881 - Bidirectional Forwarding Detection (BFD) for IPv4 and IPv6 (Single Hop)](https://datatracker.ietf.org/doc/html/rfc5881)
+- [RFC 5882 - Generic Application of Bidirectional Forwarding Detection (BFD)](https://datatracker.ietf.org/doc/html/rfc5882)
+- [RFC 5883 - Bidirectional Forwarding Detection (BFD) for Multihop Paths](https://datatracker.ietf.org/doc/html/rfc5883)
+
+## Later: IGPs (AGENTS.md §9 step 30)
+
+- [RFC 2328 - OSPF Version 2](https://datatracker.ietf.org/doc/html/rfc2328)
+- [RFC 3101 - The OSPF Not-So-Stubby Area (NSSA) Option](https://datatracker.ietf.org/doc/html/rfc3101)
+- [RFC 3623 - Graceful OSPF Restart](https://datatracker.ietf.org/doc/html/rfc3623)
+- [RFC 5709 - OSPFv2 HMAC-SHA Cryptographic Authentication](https://datatracker.ietf.org/doc/html/rfc5709)
+- [RFC 7474 - Security Extension for OSPFv2 When Using Manual Key Management](https://datatracker.ietf.org/doc/html/rfc7474)
+- [RFC 5340 - OSPF for IPv6](https://datatracker.ietf.org/doc/html/rfc5340)
+- [RFC 5838 - Support of Address Families in OSPFv3](https://datatracker.ietf.org/doc/html/rfc5838)
+- [RFC 7166 - Supporting Authentication Trailer for OSPFv3](https://datatracker.ietf.org/doc/html/rfc7166)
+- [RFC 1195 - Use of OSI IS-IS for routing in TCP/IP and dual environments](https://datatracker.ietf.org/doc/html/rfc1195)
+- [RFC 5301 - Dynamic Hostname Exchange Mechanism for IS-IS](https://datatracker.ietf.org/doc/html/rfc5301)
+- [RFC 5302 - Domain-Wide Prefix Distribution with Two-Level IS-IS](https://datatracker.ietf.org/doc/html/rfc5302)
+- [RFC 5303 - Three-Way Handshake for IS-IS Point-to-Point Adjacencies](https://datatracker.ietf.org/doc/html/rfc5303)
+- [RFC 5305 - IS-IS Extensions for Traffic Engineering](https://datatracker.ietf.org/doc/html/rfc5305)
+- [RFC 5308 - Routing IPv6 with IS-IS](https://datatracker.ietf.org/doc/html/rfc5308)
+- [RFC 5310 - IS-IS Generic Cryptographic Authentication](https://datatracker.ietf.org/doc/html/rfc5310)
+- [RFC 6987 - OSPF Stub Router Advertisement](https://datatracker.ietf.org/doc/html/rfc6987)
+- [RFC 3277 - Intermediate System to Intermediate System (IS-IS) Transient Blackhole Avoidance](https://datatracker.ietf.org/doc/html/rfc3277)
+
+## RPKI infrastructure (background for an RTR client)
 
 - [RFC 6480 - An Infrastructure to Support Secure Internet Routing](https://datatracker.ietf.org/doc/html/rfc6480)
 - [RFC 6481 - A Profile for Resource Certificate Repository Structure](https://datatracker.ietf.org/doc/html/rfc6481)
