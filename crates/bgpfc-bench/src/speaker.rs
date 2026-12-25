@@ -246,6 +246,14 @@ impl Session {
     /// If the NOTIFICATION cannot be written; the connection is closed
     /// anyway.
     pub fn close(mut self) -> io::Result<()> {
+        self.cease()
+    }
+
+    /// The same, for a session that another one takes the place of.
+    ///
+    /// # Errors
+    /// As [`Session::close`].
+    pub fn cease(&mut self) -> io::Result<()> {
         let n = NotificationMessage::cease(CeaseSubcode::AdministrativeShutdown);
         let result = n
             .encode(self.negotiated.extended)
@@ -254,6 +262,11 @@ impl Session {
             .and_then(|bytes| self.write(&bytes));
         self.stop();
         result
+    }
+
+    /// Close the connection without a NOTIFICATION.
+    pub fn abort(&mut self) {
+        self.stop();
     }
 
     fn stop(&mut self) {

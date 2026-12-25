@@ -12,7 +12,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::{EncodeContext, UpdateMessage};
 
-use crate::table::{AttrSet, Table, family_of};
+use crate::table::{AttrSet, Route, Table, family_of};
 
 /// Why messages could not be built.
 #[derive(Debug)]
@@ -152,20 +152,28 @@ impl Packer {
     /// # Errors
     /// [`PackError`] from [`Packer::announce`].
     pub fn table(&self, table: &Table) -> Result<Vec<Vec<u8>>, PackError> {
-        let mut order: Vec<usize> = (0..table.routes.len()).collect();
+        self.routes(&table.sets, &table.routes)
+    }
+
+    /// The same of `routes`, whose attribute sets are among `sets`.
+    ///
+    /// # Errors
+    /// [`PackError`] from [`Packer::announce`].
+    pub fn routes(&self, sets: &[AttrSet], routes: &[Route]) -> Result<Vec<Vec<u8>>, PackError> {
+        let mut order: Vec<usize> = (0..routes.len()).collect();
         order.sort_by_key(|&i| {
-            let r = &table.routes[i];
+            let r = &routes[i];
             (r.set, family_of(&r.prefix))
         });
         let mut out = Vec::new();
         let mut group: Vec<Prefix> = Vec::new();
         let mut key = None;
         for i in order {
-            let r = table.routes[i];
+            let r = routes[i];
             let k = (r.set, family_of(&r.prefix));
             if key != Some(k) {
                 if let Some((set, family)) = key {
-                    self.announce(family, &table.sets[set as usize], &group, &mut out)?;
+                    self.announce(family, &sets[set as usize], &group, &mut out)?;
                 }
                 group.clear();
                 key = Some(k);
@@ -173,7 +181,7 @@ impl Packer {
             group.push(r.prefix);
         }
         if let Some((set, family)) = key {
-            self.announce(family, &table.sets[set as usize], &group, &mut out)?;
+            self.announce(family, &sets[set as usize], &group, &mut out)?;
         }
         Ok(out)
     }

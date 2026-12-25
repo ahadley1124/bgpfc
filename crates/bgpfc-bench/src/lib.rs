@@ -27,5 +27,6 @@ pub mod rng;
 pub mod scenario;
 pub mod speaker;
 pub mod stats;
+mod swing;
 pub mod synth;
 pub mod table;

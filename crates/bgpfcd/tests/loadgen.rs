@@ -130,6 +130,7 @@ fn plan(port: u16) -> Plan {
         },
         source: Source::Synthetic {
             prefixes: PREFIXES,
+            prefixes6: 0,
             attr_sets: 500,
             seed: 7,
             next_hops: vec![connected_next_hop()],
