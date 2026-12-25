@@ -1,7 +1,8 @@
 //! Address families whose destinations are no IP prefixes, through bgpfcd:
 //! from a speaker that says what the test tells it to (`bgp-stub`) to `GoBGP`,
 //! which reads them, and to another stub, which gets the octets that the first
-//! one sent. Every test is `#[ignore]`: needs root, `iproute2` and `gobgpd`.
+//! one sent; and flow specifications between `GoBGP`, BIRD and FRR. Every test is
+//! `#[ignore]`: needs root, `iproute2`, `gobgpd`, and the last one BIRD and FRR.
 
 use std::net::Ipv4Addr;
 use std::slice::from_ref;
@@ -9,7 +10,8 @@ use std::time::Duration;
 
 use interop::bgp::{ORIGIN_IGP, Stub, StubOpts, as_path, attribute, hex};
 use interop::{
-    BgpfcdOpts, Daemon, GoBgp, Lab, NeighborOpts, OtherOpts, bgpfcctl, start_bgpfcd, wait_for,
+    BgpfcdOpts, Bird, BirdOpts, Daemon, Frr, GoBgp, Lab, NeighborOpts, OtherOpts, bgpfcctl,
+    start_bgpfcd, wait_for,
 };
 
 const BGPFC_AS: u32 = 65_000;
@@ -224,4 +226,199 @@ fn a_topology_is_handed_on_as_it_came() {
     assert_eq!(t.show("link-state").matches("ospfv2").count(), 4);
     assert!(!t.from.is_closed());
     assert!(t.gobgp.neighbors(&t.lab).contains("Establ"));
+}
+
+/// `GoBGP` with 192.0.2.0/24, BIRD with 203.0.113.0/24 and FRR, each with flow
+/// specifications, around bgpfcd.
+struct Rules {
+    gobgp: GoBgp,
+    bird: Bird,
+    frr: Frr,
+    bgpfcd: Daemon,
+    lab: Lab,
+}
+
+impl Rules {
+    const BIRD_AS: u32 = 65_002;
+    const FRR_AS: u32 = 65_004;
+
+    fn start() -> Rules {
+        let mut lab = Lab::new("fs", 37);
+        let ns_c = lab.add_c();
+        let frr_addr = lab.add_b_addr(21);
+        let other = |local_as, local, networks| OtherOpts {
+            local_as,
+            local,
+            neighbor: lab.a_addr,
+            remote_as: BGPFC_AS,
+            networks,
+        };
+        let gobgp = GoBgp::start_with(
+            &lab,
+            &lab.b,
+            &other(GOBGP_AS, lab.b_addr, vec!["192.0.2.0/24".to_owned()]),
+            &["ipv4-unicast", "ipv4-flowspec"],
+        );
+        let family = format!(
+            " exit-address-family\n address-family ipv4 flowspec\n  neighbor {} activate\n",
+            lab.a_addr
+        );
+        let opts = other(Rules::FRR_AS, frr_addr, Vec::new());
+        let frr = Frr::start_with(&lab, &lab.b, &opts, "", &family);
+        let bird = Rules::bird(&lab, &ns_c);
+        let neighbor = |addr: Ipv4Addr, asn| {
+            let mut n = NeighborOpts::new(addr, asn);
+            n.advertisement_interval = Some(0);
+            "families ipv4-unicast ipv4-flowspec;".clone_into(&mut n.extra);
+            n
+        };
+        let socket = lab.dir.join("ctl.sock");
+        let bgpfcd = start_bgpfcd(
+            &lab,
+            &lab.a,
+            &BgpfcdOpts {
+                local_as: BGPFC_AS,
+                router_id: lab.a_addr,
+                listen: vec![lab.a_addr.into(), lab.a2_addr.into()],
+                neighbors: vec![
+                    neighbor(lab.b_addr, GOBGP_AS),
+                    neighbor(frr_addr, Rules::FRR_AS),
+                    neighbor(lab.c_addr, Rules::BIRD_AS),
+                ],
+                extra: format!("control {{ socket {}; }}", socket.display()),
+                args: Vec::new(),
+                from_host: false,
+            },
+        );
+        Rules {
+            gobgp,
+            bird,
+            frr,
+            bgpfcd,
+            lab,
+        }
+    }
+
+    /// BIRD has a rule for its own prefix, and one for `GoBGP`'s, which is not
+    /// its to make.
+    fn bird(lab: &Lab, ns: &str) -> Bird {
+        let rules = "flow4 table rules;\n\
+            protocol static {\n    flow4 { table rules; };\n\
+            \x20   route flow4 { dst 203.0.113.0/24; proto = 6; dport 80..90; } {\n\
+            \x20       bgp_ext_community.add((generic, 0x80060000, 0x49742400)); };\n\
+            \x20   route flow4 { dst 192.0.2.0/25; proto = 1; } {\n\
+            \x20       bgp_ext_community.add((generic, 0x80060000, 0x0)); };\n}\n";
+        Bird::start_with(
+            lab,
+            ns,
+            &BirdOpts {
+                local_as: Rules::BIRD_AS,
+                local: lab.c_addr,
+                local_port: 179,
+                neighbor: lab.a2_addr,
+                neighbor_port: 179,
+                remote_as: BGPFC_AS,
+                hold_time: 30,
+                passive: true,
+                statics: vec!["203.0.113.0/24".to_owned()],
+                channel: String::new(),
+                protocol: "flow4 { table rules; import all; export all; };".to_owned(),
+                export: String::new(),
+            },
+            rules,
+        )
+    }
+
+    /// `add` or `del` `GoBGP`'s rule for its own prefix.
+    fn rule(&self, what: &str) {
+        let rule = [
+            "global",
+            "rib",
+            what,
+            "-a",
+            "ipv4-flowspec",
+            "match",
+            "destination",
+            "192.0.2.0/24",
+            "protocol",
+            "udp",
+            "destination-port",
+            ">=137&<=139 ==8080",
+            "fragment",
+            "=is-fragment",
+            "then",
+            "discard",
+        ];
+        let said = self.gobgp.gobgp(&self.lab, &rule);
+        assert_eq!(said, "");
+    }
+
+    /// `add` or `del` `GoBGP`'s prefix.
+    fn prefix(&self, what: &str) {
+        let command = ["global", "rib", what, "192.0.2.0/24"];
+        let _ = self.gobgp.gobgp(&self.lab, &command);
+    }
+
+    fn show(&self, more: &[&str]) -> String {
+        let command = [&["show", "routes", "ipv4-flowspec"][..], more].concat();
+        bgpfcctl(&self.lab.dir.join("ctl.sock"), &command).0
+    }
+
+    /// Wait until BIRD's rule for its own prefix is everywhere, and `GoBGP`'s
+    /// is with the others, or not.
+    fn settle(&self, on: bool) {
+        let lab = &self.lab;
+        let theirs = || {
+            (
+                self.bird
+                    .birdc(lab, &["show", "route", "table", "rules", "all"]),
+                self.frr.vtysh(lab, "show bgp ipv4 flowspec detail"),
+                self.gobgp
+                    .gobgp(lab, &["global", "rib", "-a", "ipv4-flowspec"]),
+            )
+        };
+        let settled = wait_for(Duration::from_secs(40), || {
+            let (bird, frr, gobgp) = theirs();
+            let has = |text: &str| text.contains("8080") && text.contains("139");
+            gobgp.contains("203.0.113.0/24")
+                && frr.contains("203.0.113.0/24")
+                && has(&bird) == on
+                && has(&frr) == on
+        });
+        assert!(
+            settled,
+            "{on}:\n{}\n{:#?}\n{}",
+            self.show(&[]),
+            theirs(),
+            self.bgpfcd.log_text()
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs root, gobgpd, bird, bgpd and iproute2"]
+fn flow_rules_go_from_one_to_the_others_if_the_traffic_is_the_senders() {
+    let t = Rules::start();
+    t.rule("add");
+    t.settle(true);
+    let shown = t.show(&[]);
+    let ours = "*dst 192.0.2.0/24 proto 17 dport >=137&<=139,8080 fragment =is-fragment ";
+    assert!(
+        shown.contains(ours) && shown.contains(" discard"),
+        "{shown}"
+    );
+    assert!(shown.contains("rate 1000000"), "{shown}");
+    let held = t.show(&["held"]);
+    assert!(
+        held.contains("!dst 192.0.2.0/25 proto 1 ") && held.contains("not the neighbor's traffic"),
+        "{held}"
+    );
+    // The traffic is no longer GoBGP's, and so its rule goes, though it has not
+    // taken it back.
+    t.prefix("del");
+    t.settle(false);
+    t.prefix("add");
+    t.settle(true);
+    t.rule("del");
+    t.settle(false);
 }

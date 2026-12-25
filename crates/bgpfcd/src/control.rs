@@ -43,6 +43,7 @@ use bgpfc_rib::nexthop::{Hop, KERNELS, Resolution};
 use bgpfc_rib::{AspaState, Counted, Held, LocalSource, RouteStatus};
 use bgpfc_rpki::{RouteOrigin, RovState, Startup, Vrp, VrpSet};
 use bgpfc_sidecar::SidecarState;
+use bgpfc_wire::flow;
 use bgpfc_wire::link_state;
 use bgpfc_wire::nlri::Codec;
 use bgpfc_wire::prefix::Prefix;
@@ -2866,13 +2867,14 @@ fn route_line(r: &RouteReport) -> String {
             Some(Held::NextHop) => " next hop unresolvable".to_owned(),
             Some(Held::OffLink) => " next hop not on a shared network".to_owned(),
             Some(Held::Damped) => " damped".to_owned(),
+            Some(Held::Flow) => " not the neighbor's traffic".to_owned(),
             Some(by) => format!(" held by {by}"),
         },
         // RFC 4724 §4.2: its peer's session ended, and the route is kept
         // until the peer sends it again.
         if r.stale { " stale" } else { "" },
         if r.multipath { " multipath" } else { "" }
-    ) + &link_state_text(r)
+    ) + &purpose(r)
 }
 
 /// Where the route goes: a prefix, or what else its family names.
@@ -2892,13 +2894,27 @@ fn link_state_fields(a: &bgpfc_rib::AttrSet) -> Vec<link_state::Field> {
         .collect()
 }
 
-/// The same for a line of text.
-fn link_state_text(r: &RouteReport) -> String {
-    link_state_fields(&r.attrs)
-        .iter()
-        .fold(String::new(), |text, (name, value)| {
-            format!("{text} {name} {value}")
-        })
+/// What is done with the packets that a flow specification is about (RFC 8955
+/// §7); nothing for any other route.
+fn flow_actions(r: &RouteReport) -> Vec<String> {
+    let family = r.name.as_ref().map(|(family, _)| *family);
+    if !matches!(family.and_then(Codec::of), Some(Codec::Flow { .. })) {
+        return Vec::new();
+    }
+    let communities = r.attrs.ext_communities();
+    communities
+        .filter_map(flow::Action::of)
+        .map(|a| a.to_string())
+        .collect()
+}
+
+/// What a route is for, for a line of text.
+fn purpose(r: &RouteReport) -> String {
+    let fields = link_state_fields(&r.attrs);
+    let fields = fields.iter().map(|(name, value)| format!("{name} {value}"));
+    fields
+        .chain(flow_actions(r))
+        .fold(String::new(), |text, each| format!("{text} {each}"))
 }
 
 /// `name` as an array of what `fields` say, each with its name: a node has
@@ -3027,6 +3043,13 @@ fn route_json(j: &mut Json, r: &RouteReport) {
         && let Some(o) = link_state::object(key)
     {
         link_state_json(j, &o, a);
+    }
+    if let Some(Codec::Flow { .. }) = r.name.as_ref().and_then(|(f, _)| Codec::of(*f)) {
+        j.key("actions").begin_array();
+        for action in flow_actions(r) {
+            j.string(&action);
+        }
+        j.end_array();
     }
     j.end_object();
 }

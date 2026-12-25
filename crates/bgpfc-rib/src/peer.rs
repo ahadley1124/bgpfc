@@ -21,6 +21,7 @@ use bgpfc_wire::types::{AddressFamily, Afi, Asn, RouterId};
 use bgpfc_wire::update::PeerKind;
 
 use crate::attr_set::AttrSet;
+use crate::flows::FlowValidation;
 use crate::limits::{Counted, PrefixLimit};
 use crate::reflection::Reflector;
 use crate::restart::Restart;
@@ -142,6 +143,8 @@ pub struct SessionOptions {
     /// RFC 7311 §3.3, `AIGP_SESSION`: the Accumulated IGP Metric is taken
     /// from the neighbor and sent to it.
     pub aigp: bool,
+    /// Whether its flow specifications are checked (RFC 8955 §6).
+    pub flow_validation: FlowValidation,
     /// Who said that long-lived stale routes may be exchanged.
     pub long_lived: LongLived,
 }

@@ -8,11 +8,11 @@
 
 use std::fmt;
 
-use crate::link_state;
 use crate::mp::NextHop;
 use crate::prefix::NlriError;
 use crate::reader::{Reader, WriteBytes as _};
 use crate::types::{AddressFamily, PathId};
+use crate::{flow, link_state};
 
 /// The NLRI of one route.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -45,6 +45,11 @@ impl From<Vec<Nlri>> for Objects {
 pub enum Codec {
     /// BGP Link-State (RFC 9552).
     LinkState,
+    /// Flow specifications (RFC 8955, RFC 8956).
+    Flow {
+        /// For IPv6 packets.
+        v6: bool,
+    },
 }
 
 impl Codec {
@@ -54,6 +59,7 @@ impl Codec {
     pub const fn of(family: AddressFamily) -> Option<Codec> {
         match (family.afi.to_u16(), family.safi.to_u8()) {
             (link_state::AFI, link_state::SAFI) => Some(Codec::LinkState),
+            (afi @ (1 | 2), flow::SAFI) => Some(Codec::Flow { v6: afi == 2 }),
             _ => None,
         }
     }
@@ -64,6 +70,8 @@ impl Codec {
         match self {
             // RFC 9552 §5.5: "4 octets or 16 octets", as RFC 2545 has it.
             Codec::LinkState => matches!(len, 4 | 16 | 32),
+            // RFC 8955 §4: it "MUST be ignored".
+            Codec::Flow { .. } => true,
         }
     }
 
@@ -72,12 +80,17 @@ impl Codec {
         if !self.takes_next_hop(len) {
             return None;
         }
+        if let Codec::Flow { .. } = self {
+            r.take(len.into()).ok()?;
+            return Some(NextHop::None);
+        }
         NextHop::by_length(r, len)
     }
 
     fn read(self, r: &mut Reader<'_>) -> Result<Option<Nlri>, NlriError> {
         match self {
             Codec::LinkState => link_state::read(r),
+            Codec::Flow { v6 } => flow::read(r, v6).map(Some),
         }
     }
 
@@ -85,6 +98,7 @@ impl Codec {
     pub fn write(self, nlri: &Nlri, out: &mut Vec<u8>) {
         match self {
             Codec::LinkState => out.put_bytes(&nlri.key),
+            Codec::Flow { .. } => flow::write(&nlri.key, out),
         }
     }
 
@@ -93,6 +107,7 @@ impl Codec {
     pub fn wire_len(self, nlri: &Nlri) -> usize {
         match self {
             Codec::LinkState => nlri.key.len(),
+            Codec::Flow { .. } => flow::wire_len(&nlri.key),
         }
     }
 
@@ -148,6 +163,7 @@ impl fmt::Display for Shown<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.codec {
             Codec::LinkState => link_state::show(self.key, f),
+            Codec::Flow { v6 } => flow::show(self.key, v6, f),
         }
     }
 }

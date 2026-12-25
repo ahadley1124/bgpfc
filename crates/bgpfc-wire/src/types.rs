@@ -297,11 +297,24 @@ impl AddressFamily {
         safi: Safi::Unknown(crate::link_state::SAFI),
     };
 
+    /// Flow specifications for IPv4 (RFC 8955 §4).
+    pub const IPV4_FLOW: AddressFamily = AddressFamily {
+        afi: Afi::Ipv4,
+        safi: Safi::Unknown(crate::flow::SAFI),
+    };
+    /// Flow specifications for IPv6 (RFC 8956).
+    pub const IPV6_FLOW: AddressFamily = AddressFamily {
+        afi: Afi::Ipv6,
+        safi: Safi::Unknown(crate::flow::SAFI),
+    };
+
     /// The families there is code for, with their names.
-    pub const KNOWN: [(AddressFamily, &str); 3] = [
+    pub const KNOWN: [(AddressFamily, &str); 5] = [
         (AddressFamily::IPV4_UNICAST, "ipv4-unicast"),
         (AddressFamily::IPV6_UNICAST, "ipv6-unicast"),
         (AddressFamily::LINK_STATE, "link-state"),
+        (AddressFamily::IPV4_FLOW, "ipv4-flowspec"),
+        (AddressFamily::IPV6_FLOW, "ipv6-flowspec"),
     ];
 
     /// Whether its routes are to IP prefixes and say where to send packets.

@@ -71,6 +71,7 @@ pub mod attrs;
 mod damping;
 pub mod decision;
 pub mod export;
+mod flows;
 pub mod limits;
 pub mod local;
 pub mod monitor;
@@ -112,12 +113,14 @@ use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 
+use crate::flows::{Flows, Unicast};
 pub use attr_set::AttrSet;
 pub use attrs::{Forward, Interner, Marks, PathAttrs};
 pub use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RouteOrigin, RovState, Startup};
 pub use damping::{Damped, Damping};
 pub use decision::{Candidate, Neighbor, Ranking};
 pub use export::{Batch, Source};
+pub use flows::FlowValidation;
 pub use limits::{Counted, LimitReport, Over, PrefixLimit};
 pub use monitor::{Change, Watch};
 pub use multipath::{Hops, Multipath};
@@ -216,11 +219,15 @@ pub enum Held {
     /// Import policy and the validation rules admit it, but it has flapped too
     /// much to be used before it has been at rest for a while (RFC 2439).
     Damped,
+    /// It is a flow specification that does not pass RFC 8955 §6: the traffic
+    /// is not its sender's to filter.
+    Flow,
 }
 
 impl Held {
     /// The name used in logs and control output: `policy`,
-    /// `enforcement`, `startup`, `aspa`, `next-hop`, `off-link` or `damped`.
+    /// `enforcement`, `startup`, `aspa`, `next-hop`, `off-link`, `damped`
+    /// or `flow-validation`.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -231,6 +238,7 @@ impl Held {
             Held::NextHop => "next-hop",
             Held::OffLink => "off-link",
             Held::Damped => "damped",
+            Held::Flow => "flow-validation",
         }
     }
 }
@@ -919,6 +927,8 @@ struct Context {
     interner: Interner,
     /// The destinations that are no IP prefixes.
     names: Names,
+    /// What is to be known of the flow specifications among them.
+    flows: Flows,
     /// Where validation states come from (issue #56): [`NullSource`],
     /// every route `Disabled`, until [`Rib::validation_changed`] says
     /// otherwise.
@@ -1168,6 +1178,7 @@ impl Rib {
                     policies: Arc::new(Local::new(policies)),
                     interner: Interner::default(),
                     names: Names::default(),
+                    flows: Flows::default(),
                     validation: Arc::new(NullSource),
                     // RFC 8481 §5: "Absent specific operator
                     // configuration, policy MUST NOT be applied"; the
@@ -1382,6 +1393,7 @@ impl Rib {
         self.s.remove(addr);
         self.s.nexthops.settle();
         self.aggregate(now, out);
+        self.follow_unicast(now, out);
         self.forget_waiting(addr, now, out);
     }
 
@@ -1795,6 +1807,8 @@ impl Rib {
             s.cx.names.sweep(|family, p| {
                 minded.contains(&p) || tables.get(family).is_some_and(|t| t.get(p).is_some())
             });
+            let names = &s.cx.names;
+            s.cx.flows.sweep(|p| names.key(p).is_some());
         }
         s.cx.names.read(update)
     }
@@ -2063,6 +2077,7 @@ impl Rib {
         self.s.nexthops.settle();
         self.send_held_back(now, out);
         self.aggregate(now, out);
+        self.follow_unicast(now, out);
     }
 
     /// The Loc-RIB of `family`, best routes in prefix order.
@@ -2534,7 +2549,13 @@ impl Rib {
                 let by = self.s.exporting();
                 let egress = self.s.egress(by, prefix, best, to);
                 let attrs = &best.attrs;
-                match (by.policies).export_validated(to, family, prefix, attrs, &egress) {
+                match (by.policies).export_validated(
+                    to,
+                    family,
+                    self.s.cx.flows.subject(prefix),
+                    attrs,
+                    &egress,
+                ) {
                     Verdict::Reject => {
                         let route = self.s.route_ref(family, best, dest.id(0));
                         Some((prefix, route, egress.state(attrs.as_path())))
@@ -2957,6 +2978,9 @@ impl Sessions {
                 previous,
             }));
         }
+        if route_changed && family.is_unicast() {
+            self.cx.flows.note(prefix);
+        }
         if route_changed && family.is_unicast() && self.summaries.cover(prefix) {
             let own = self.id(LocalSource::Aggregated.addr());
             let seen = |r: Option<&Route>| r.and_then(|r| Seen::of(r, own));
@@ -3138,7 +3162,13 @@ impl Sessions {
             return None;
         }
         let egress = self.egress(by, prefix, best, to);
-        match (by.policies).export_validated(to, family, prefix, &best.attrs, &egress) {
+        match (by.policies).export_validated(
+            to,
+            family,
+            self.cx.flows.subject(prefix),
+            &best.attrs,
+            &egress,
+        ) {
             Verdict::Reject => None,
             Verdict::Accept if best.attrs.aigp().is_some() && to.options.aigp => {
                 let mut a = best.attrs.unpack();
@@ -3757,14 +3787,20 @@ fn receive(
     let family = part.family;
     let rov = cx.validation.rov(prefix, part.origin);
     let damped = (part.damper).is_some_and(|d| d.suppresses(family, prefix, path));
+    let unicast = Unicast {
+        tables,
+        peers: decide.peers,
+    };
+    cx.flows.learn(unicast, &cx.names, family, prefix);
+    let unused = unused(&cx.flows, prefix, info, part.attrs, damped);
     let judged = judge(
         &*cx.policies,
         cx.acting,
         (&mut cx.interner, &mut *nexthops),
         info,
-        (family, prefix),
+        (family, cx.flows.subject(prefix)),
         part.attrs,
-        (rov, part.aspa, damped),
+        (rov, part.aspa, unused),
     );
     if let Some(route) = judged.into_route(part.attrs, part.peer, Verdicts::new(rov, part.aspa)) {
         if route.held == Some(Held::OffLink) {
@@ -4277,7 +4313,7 @@ fn judge(
     info: &PeerInfo,
     (family, prefix): (AddressFamily, Prefix),
     attrs: &Arc<AttrSet>,
-    (rov, aspa, damped): (RovState, AspaState, bool),
+    (rov, aspa, unused): (RovState, AspaState, Option<Held>),
 ) -> Judged {
     // RFC 7705 §3.3: "The router SHOULD append the configured "Local AS" ASN
     // in the AS_PATH attribute before installing the route or advertising
@@ -4346,12 +4382,8 @@ fn judge(
     let Some(by) = acting.holds(used, aspa).filter(|_| judged) else {
         // Before the next hop is asked for: it is judged again when it is
         // released.
-        if damped && !undamped {
-            return Judged::Unresolved {
-                by: Held::Damped,
-                attrs,
-                rov_set,
-            };
+        if let Some(by) = unused.filter(|by| *by != Held::Damped || !undamped) {
+            return Judged::Unresolved { by, attrs, rov_set };
         }
         return match nexthops.holds(attrs.next_hop_addr(), info) {
             None => Judged::Accepted { attrs, rov_set },
@@ -4362,6 +4394,22 @@ fn judge(
     // goes back to the interner.
     interner.release(attrs);
     Judged::Held { by, rov_set }
+}
+
+/// Why the route to `prefix` that `info` sent with `attrs` is not to be used
+/// though policy takes it: it has flapped too much, or it is a flow
+/// specification for what is another's traffic.
+fn unused(
+    flows: &Flows,
+    prefix: Prefix,
+    info: &PeerInfo,
+    attrs: &AttrSet,
+    damped: bool,
+) -> Option<Held> {
+    if !flows.admits(prefix, info, attrs) {
+        return Some(Held::Flow);
+    }
+    damped.then_some(Held::Damped)
 }
 
 /// The next hop of a route from `peer`: on a session between link-local

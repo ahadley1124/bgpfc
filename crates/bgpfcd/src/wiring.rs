@@ -181,6 +181,10 @@ pub(crate) fn peer_config(
                 // One IP hop away, whether TTL 1 or `ttl-security 1` holds it
                 // to that.
                 any_first_as: n.first_as == ast::FirstAs::Any,
+                flow_validation: match n.flow_validation {
+                    ast::FlowValidation::On => bgpfc_rib::FlowValidation::On,
+                    ast::FlowValidation::Off => bgpfc_rib::FlowValidation::Off,
+                },
                 route_server: route_server(n),
                 aigp: n.aigp.unwrap_or(!external),
                 long_lived: LongLived {

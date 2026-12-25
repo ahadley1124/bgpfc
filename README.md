@@ -115,6 +115,10 @@ client, and a small localhost HTTP/JSON API for inspecting the running daemon.
 - BGP Roles and the Only to Customer attribute (RFC 9234, `role` per neighbor),
   with the Role Mismatch NOTIFICATION and an optional strict mode; interop
   tests against BIRD 2.14.
+- Flow specifications (RFC 8955, RFC 8956), with `families ipv4-flowspec` or
+  `ipv6-flowspec`: rules that say which traffic to filter, used and handed on
+  only if the traffic is their sender's (RFC 9117); tested with GoBGP, BIRD and
+  FRR.
 - BGP Link-State (RFC 9552), with `families link-state`: the topology of an IGP
   passed on as it came, reflected, sent to monitoring stations, and shown in
   full over HTTP; tested with GoBGP.

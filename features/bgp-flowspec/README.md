@@ -27,7 +27,7 @@ inject filters for it.
 | BIRD 3.4 | partial | `flow4`/`flow6` channels and static rules; RFC 8955 §6 + RFC 9117 validation; carries only, no installation |
 | FRR 10.9-dev | partial | `bgpd` receive side only; installs into Linux via zebra (ipset/iptables/ip rule); no validation; no VPN flowspec |
 | GoBGP 4.11 | partial | IPv4/IPv6, VPN and L2VPN flowspec; originate from CLI/gRPC; carries only, no validation found |
-| bgpfc | not planned | `docs/bgp-rfcs.md` marks RFC 8955, 8956, 9117 `no` |
+| bgpfc | partial | IPv4 and IPv6; RFC 8955 §6 + RFC 9117 validation, on by default; carries only; no VPN flowspec |
 
 ## BIRD
 
@@ -127,9 +127,12 @@ gobgp global rib -a ipv4-flowspec add match destination 10.0.0.0/24 then rate-li
 
 ## bgpfc
 
-`not planned`. `docs/bgp-rfcs.md` marks RFC 8955, 8956 and 9117 `no`
-("outside what bgpfc is for ... Flowspec"). bgpfc does not negotiate SAFI
-133, and its FIB thread writes only routes (`crates/bgpfc-fib`).
+`families ipv4-flowspec ipv6-flowspec` for a neighbor. Rules are validated
+against the unicast routes, again whenever those change, unless
+`flowspec-validation no` is set; `match prefix` in a policy is about their
+destination prefix, and `maximum-prefix` limits their number. They are handed
+on, reflected, sent to monitoring stations and shown (`show routes
+ipv4-flowspec`).
 
 ## Differences that matter
 

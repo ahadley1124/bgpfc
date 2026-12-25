@@ -70,7 +70,7 @@ graceful-restart-errors.conf:28:5: a long-lived stale time is at most 16777215, 
 graceful-restart-errors.conf:30:5: `long-lived-graceful-restart` is given more than once for ipv4-unicast
       long-lived-graceful-restart ipv4-unicast 5;
       ^
-graceful-restart-errors.conf:32:33: `ipv5-unicast` is not one of `ipv4-unicast`, `ipv6-unicast`, `link-state`
+graceful-restart-errors.conf:32:33: `ipv5-unicast` is not one of `ipv4-unicast`, `ipv6-unicast`, `link-state`, `ipv4-flowspec`, `ipv6-flowspec`
       long-lived-graceful-restart ipv5-unicast 60;
                                   ^
 graceful-restart-errors.conf:33:5: `long-lived-graceful-restart` takes 2 arguments, found 1

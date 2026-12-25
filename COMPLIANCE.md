@@ -1180,6 +1180,34 @@ records does not apply.
 | 6.3 | The BGP Role selects the procedure | RECOMMENDED | done (without a `role` no path is verified) | rpki/aspa.rs `PathDirection::for_local_role` | rpki aspa.rs `the_local_role_gives_the_direction` |
 | 6.4 | For a complex relationship, the downstream procedure avoids false positives | MAY | n/a (the operator's choice of `role customer`; `docs/config.md` says so) | | |
 
+## RFC 8955 / 8956 / 9117 / 10085 — Flow specifications
+
+SAFI 133 for IPv4 and IPv6: taken, validated, handed on and shown. Rules for
+VPNs (SAFI 134) are not taken.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 8955 §4 | The length of the next hop is 0 when sent, and the next hop ignored | MUST | done | rib/export.rs `own_next_hop`, wire/nlri.rs `Codec::next_hop` | wire/flow/tests.rs `a_next_hop_is_ignored_and_none_is_sent`; rib tests `a_rule_is_used_from_whom_the_traffic_goes_to` |
+| 8955 §4 | (1, 133) by Capabilities Advertisement | MUST | done | wire/types.rs, `families ipv4-flowspec` | interop `flow_rules_go_from_one_to_the_others_if_the_traffic_is_the_senders` |
+| 8955 §4.1 | A length below 240 in one octet, others in two | info | done | wire/flow.rs `read`, `write` | flow/tests.rs `a_length_of_240_takes_two_octets` |
+| 8955 §4.2 | Components in strict order, each once; anything else, unknown types included, is malformed | MUST | done (AFI/SAFI disable, RFC 7606 §3 j) | wire/flow.rs `components` | flow/tests.rs `malformed_rules`; seeds `disable-flow-*` |
+| 8955 §4.2 | Rules that match no packet are not propagated | SHOULD NOT | done (where a protocol rules out ports, flags or ICMP) | wire/flow.rs `can_match`, rib/flows.rs | flow/tests.rs `rules_that_nothing_matches`; rib tests `a_rule_without_a_destination_needs_the_operators_word` |
+| 8955 §4.2.1 | The AND of a first operator and reserved bits are ignored when read and 0 when sent | MUST | done | wire/flow.rs `terms`, `canonical` | flow/tests.rs `bits_that_mean_nothing_are_cleared` |
+| 8955 §4.2.2.9, .11, .12 | TCP flags of 1 or 2 octets, DSCP and fragment of 1 | MUST | done | wire/flow.rs `Field::most` | flow/tests.rs `malformed_rules` |
+| 8955 §4.2.2 | The lengths of the other values | SHOULD | done (longer ones are taken; none is made here) | wire/flow.rs `Field::most` | |
+| 8955 §5.1; 8956 §4 | The order of rules | info | done | wire/flow.rs `precedence` | flow/tests.rs `the_order_of_rules` (against Appendix A) |
+| 8955 §6; 8956 §5 | Validated by default: a destination prefix (without an offset), the originator of the best-match route, no more specific route of another AS | MUST | done | rib/flows.rs `Flows::admits` | rib tests `a_rule_is_used_from_whom_the_traffic_goes_to`, `rules_are_judged_as_the_unicast_routes_are_now` |
+| 8955 §6 | Rule a relaxed by configuration | MAY | done (`flowspec-validation no`, which leaves out all of them) | rib/flows.rs | rib tests `a_rule_without_a_destination_needs_the_operators_word` |
+| 8955 §6 | Validated again whenever unicast routes change | MUST | done | rib/flows.rs `Rib::follow_unicast` | rib tests `rules_are_judged_as_the_unicast_routes_are_now` |
+| 9117 §4.1 | b.2: an empty `AS_PATH`, or one of an `AS_CONFED_SEQUENCE` alone, on by default | SHOULD | done | rib/flows.rs `Flows::admits` | rib tests `a_controller_within_the_as_may_filter_anything` |
+| 9117 §4.1 | b.2 disabled, or other paths permitted, by configuration | MAY | not done | | |
+| 9117 §4.2 | The leftmost AS of a rule from an external neighbor is that of the best-match route | MUST | done | rib/flows.rs `Flows::admits` | rib tests `rules_are_judged_as_the_unicast_routes_are_now` |
+| 8955 §7 | The actions, and negative rates treated as zero | MUST | done (read and shown; RFC 8956 §6.1, an IPv6 route target, is not known) | wire/flow.rs `Action::of` | flow/tests.rs `actions_are_read_from_communities` |
+| 8955 §10 | Errors as in RFC 7606 and RFC 4760 | info | done | wire/update.rs `mp_failure` | seeds `disable-flow-*` |
+| 8956 §3.1 | Offset below length below 129, or both 0; padding 0 when sent and ignored when read | MUST | done | wire/flow.rs `pattern`, `canonical` | flow/tests.rs `the_examples_of_rfc_8956`, `malformed_rules` |
+| 10085 §2 | Redirection to an IPv4 address, or a copy, by the C bit | info | done (read and shown; to an IPv6 address not) | wire/flow.rs `Action::ToAddress` | flow/tests.rs `actions_are_read_from_communities` |
+| 10085 §2.1 | The validation of RFC 8955 for these rules too | MUST | done | rib/flows.rs | |
+
 ## RFC 9552 — BGP Link-State
 
 bgpfc is a BGP-LS Propagator, and a Consumer that shows the topology. It

@@ -1648,6 +1648,9 @@ pub struct Neighbor {
     /// neighbor's routes starts with its AS (RFC 4271 §6.3), unless it is a
     /// route server by its `role`.
     pub first_as: FirstAs,
+    /// `flowspec-validation yes`, the default: the neighbor's flow
+    /// specifications are for traffic it would get (RFC 8955 §6).
+    pub flow_validation: FlowValidation,
     /// `route-server-client yes-no`: we are a route server and the external
     /// neighbor a client of it (RFC 7947). `No` by default.
     pub route_server_client: RouteServerClient,
@@ -1786,6 +1789,26 @@ pub enum FirstAs {
 impl From<bool> for FirstAs {
     fn from(on: bool) -> FirstAs {
         if on { FirstAs::Enforced } else { FirstAs::Any }
+    }
+}
+
+/// `flowspec-validation yes-no` of a neighbor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FlowValidation {
+    /// Used as they come.
+    Off,
+    /// Checked against the unicast routes.
+    #[default]
+    On,
+}
+
+impl From<bool> for FlowValidation {
+    fn from(on: bool) -> FlowValidation {
+        if on {
+            FlowValidation::On
+        } else {
+            FlowValidation::Off
+        }
     }
 }
 
