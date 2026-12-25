@@ -10,8 +10,9 @@ map.
 The list covers the 116 RFCs the IETF datatracker files under the
 Inter-Domain Routing (IDR) working group, plus BGP RFCs from other
 working groups. Titles, status, and the obsoleted-by and updated-by
-relations were checked against the RFC Editor's metadata on 2026-10-25.
-PS is Proposed Standard and DS is Draft Standard.
+relations were checked against the RFC Editor's metadata on 2026-10-25, and those
+published since then were added on 2026-12-25. PS is Proposed Standard and
+DS is Draft Standard. `scripts/new-rfcs.sh` looks for newer ones.
 
 ## Reading the bgpfc column
 
@@ -19,16 +20,20 @@ PS is Proposed Standard and DS is Draft Standard.
 |---|---|
 | `done` | Implemented. For an RFC in COMPLIANCE.md, every MUST row is `done`; open SHOULD and MAY rows are named in the notes. |
 | `partial` | Some of it is implemented; the notes say what is missing. |
-| `later` | Named as later work in README.md, AGENTS.md §9 or RESOURCES.md. Out of scope until the maintainer says otherwise. |
-| `no` | Not planned: outside what bgpfc is for (MPLS, VPN signalling, Flowspec, BGP-LS, Segment Routing, ...). |
+| `later` | On the roadmap (AGENTS.md §9, steps 26 to 31), not built yet; the notes name the step. |
+| `no` | Not planned. |
 | `n/a` | Nothing to implement: obsoleted, historic, informational, an IANA procedure or operator practice. |
 
 ## Where bgpfc stands
 
-Of the 154 RFCs below, 33 are `done`, 7 `partial`,
-11 `later`, 41 `no` and 62 `n/a`.
+Of the 177 BGP RFCs below, 36 are `done`, 7 `partial`,
+31 `later`, 31 `no` and 72 `n/a`. The table of neighbouring
+protocols near the end is not counted.
 
-**Done:** 1997, 2918, 4360, 4456, 4486, 4760, 5396, 5492, 5668, 6286, 6608, 6793, 6811, 7606, 7607, 7911, 8092, 8212, 8326, 8538, 8654, 8950, 9003, 9072, 9687, 9774.
+**Done:** 1997, 2385, 2918, 4360, 4456, 4486, 4760, 5396, 5492, 5668, 6286,
+6608, 6793, 6811, 7606, 7607, 7854, 7911, 8092, 8212, 8326, 8538, 8642,
+8654, 8671, 8950, 9003, 9069, 9072, 9319, 9324, 9384, 9687, 9736, 9774,
+10005.
 
 **Partial, with what is left:**
 
@@ -65,15 +70,15 @@ Of the 154 RFCs below, 33 are `done`, 7 `partial`,
   that through the attribute, so a route learned over a session with no
   Role is the operator's policy to keep from a provider.
 
-**Later** (needs the maintainer's go-ahead): 4364, 4659, 4684, 5065, 6514, 7432, 7705, 7947, 8097, 8893, 9494, 10005.
+**Later** (AGENTS.md §9 steps 26 to 31): 2439, 4364, 4659, 4684, 4798, 5065,
+5291, 5292, 6996, 7196, 7300, 7311, 7432, 7705, 7947, 7999, 8205, 8208,
+8277, 8669, 8893, 8955, 8956, 9012, 9117, 9252, 9494, 9552, 9830, 10085,
+10093.
 
-Not in the list but used by bgpfc: RFC 8210 and RFC 6810 (RTR, which
-`bgpfc-rtr` speaks to fetch VRPs), the Internet-Drafts
-draft-ietf-sidrops-8210bis-32 and draft-ietf-sidrops-aspa-verification-29
-(RTR version 2 and ASPA, tracked in COMPLIANCE.md), RFC 6483 and RFC 9319 (tracked in
-COMPLIANCE.md beside RFC 6811), RFC 6396 and RFC 8050 (MRT files, tracked in COMPLIANCE.md),
-and for the control plane RFC 8259 (JSON), RFC 9112 (HTTP/1.1) and
-RFC 6750 (bearer tokens).
+Also used by bgpfc: the Internet-Drafts draft-ietf-sidrops-8210bis-32 and
+draft-ietf-sidrops-aspa-verification-29 (RTR version 2 and ASPA, tracked in
+COMPLIANCE.md), and for the control plane RFC 8259 (JSON), RFC 9112
+(HTTP/1.1) and RFC 6750 (bearer tokens).
 
 ## Core protocol and history
 
@@ -87,6 +92,8 @@ RFC 4271 is the current BGP-4 specification; a revision (rfc4271bis) is a workin
 | [1654](https://datatracker.ietf.org/doc/html/rfc1654) | A Border Gateway Protocol 4 (BGP-4) | PS; obsoleted by 1771 | `n/a` |  |
 | [1771](https://datatracker.ietf.org/doc/html/rfc1771) | A Border Gateway Protocol 4 (BGP-4) | DS; obsoleted by 4271 | `n/a` |  |
 | [4271](https://datatracker.ietf.org/doc/html/rfc4271) | A Border Gateway Protocol 4 (BGP-4) | DS; updated by 4724, 6286, 6608, 6793, 7606, 7607, 7705, 8212, 8654, 9072, 9687, 9774 | `partial` | Open in [COMPLIANCE.md](../COMPLIANCE.md): a received `NEXT_HOP` is checked against our own address on the session, not every address of the host (§6.3 a, MUST, partial). Next hops resolve in the kernel's main table (§9.1.2, §9.1.2.1, done in milestone 15), but the one-hop EBGP shared-subnet check is not made (§6.3 b, deviates). Deviates by choice: a NOTIFICATION in OpenSent goes to Idle as in BIRD and FRR (§8.2.2); the MinRouteAdvertisementInterval paces announcements but never holds back a withdrawal (§9.2.1.1, issue #66). |
+| [4264](https://datatracker.ietf.org/doc/html/rfc4264) | BGP Wedgies | Informational | `n/a` | Policy interactions between networks; nothing a speaker can do alone. |
+| [4451](https://datatracker.ietf.org/doc/html/rfc4451) | BGP MULTI_EXIT_DISC (MED) Considerations | Informational | `n/a` | Advice on MED: `set med none` removes one (§3), and a received one is not passed on to other ASes. |
 | [1164](https://datatracker.ietf.org/doc/html/rfc1164) | Application of the Border Gateway Protocol in the Internet | Historic; obsoleted by 1268 | `n/a` |  |
 | [1268](https://datatracker.ietf.org/doc/html/rfc1268) | Application of the Border Gateway Protocol in the Internet | Historic; obsoleted by 1655 | `n/a` |  |
 | [1655](https://datatracker.ietf.org/doc/html/rfc1655) | Application of the Border Gateway Protocol in the Internet | PS; obsoleted by 1772 | `n/a` |  |
@@ -132,7 +139,7 @@ RFC 4271 is the current BGP-4 specification; a revision (rfc4271bis) is a workin
 | [4893](https://datatracker.ietf.org/doc/html/rfc4893) | BGP Support for Four-octet AS Number Space | PS; obsoleted by 6793 | `n/a` |  |
 | [6793](https://datatracker.ietf.org/doc/html/rfc6793) | BGP Support for Four-Octet Autonomous System (AS) Number Space | PS | `done` |  |
 | [7607](https://datatracker.ietf.org/doc/html/rfc7607) | Codification of AS 0 Processing | PS | `done` |  |
-| [7705](https://datatracker.ietf.org/doc/html/rfc7705) | Autonomous System Migration Mechanisms and Their Effects on the BGP AS_PATH Attribute | PS | `later` | RESOURCES.md, "Later: features". There is no per-neighbor `local-as`. |
+| [7705](https://datatracker.ietf.org/doc/html/rfc7705) | Autonomous System Migration Mechanisms and Their Effects on the BGP AS_PATH Attribute | PS | `later` | AGENTS.md §9 step 26. There is no per-neighbor `local-as`. |
 | [6472](https://datatracker.ietf.org/doc/html/rfc6472) | Recommendation for Not Using AS_SET and AS_CONFED_SET in BGP | BCP 172; obsoleted by 9774 | `n/a` |  |
 | [9774](https://datatracker.ietf.org/doc/html/rfc9774) | Deprecation of AS_SET and AS_CONFED_SET in BGP | PS | `done` | `allow-as-set yes` per neighbor accepts `AS_SET` against §3. |
 | [6938](https://datatracker.ietf.org/doc/html/rfc6938) | Deprecation of BGP Path Attributes: DPA, ADVERTISER, and RCID_PATH / CLUSTER_ID | PS | `n/a` | IANA only. Received ones are unrecognised optional attributes (RFC 4271 §5). |
@@ -146,18 +153,24 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 | RFC | Title | IETF status | bgpfc | Notes |
 |---|---|---|---|---|
 | [1997](https://datatracker.ietf.org/doc/html/rfc1997) | BGP Communities Attribute | PS; updated by 7606, 8642 | `done` | `set community replace` also drops well-known communities, which [`docs/config.md`](config.md) documents as RFC 8642 §6 asks. |
+| [8642](https://datatracker.ietf.org/doc/html/rfc8642) | Policy Behavior for Well-Known BGP Communities | PS | `done` | `replace` removes every community, the well-known ones too, which [`docs/config.md`](config.md) documents (§6). |
+| [3765](https://datatracker.ietf.org/doc/html/rfc3765) | NOPEER Community for Border Gateway Protocol (BGP) Route Scope Control | Informational | `n/a` | `65535:65284` can be matched and set in policy. |
 | [1998](https://datatracker.ietf.org/doc/html/rfc1998) | An Application of the BGP Community Attribute in Multi-home Routing | Informational | `n/a` | Expressible as import policy (`match community`, `set local-pref`). |
 | [4360](https://datatracker.ietf.org/doc/html/rfc4360) | BGP Extended Communities Attribute | PS; updated by 7153, 7606 | `done` |  |
 | [7153](https://datatracker.ietf.org/doc/html/rfc7153) | IANA Registries for BGP Extended Communities | PS; updated by 9184 | `n/a` | Registries. Policy has typed forms for the two-octet AS, IPv4 and four-octet AS types; any other value is written in hex. |
 | [9184](https://datatracker.ietf.org/doc/html/rfc9184) | BGP Extended Community Registries Update | PS | `n/a` |  |
 | [8092](https://datatracker.ietf.org/doc/html/rfc8092) | BGP Large Communities Attribute | PS | `done` |  |
+| [8195](https://datatracker.ietf.org/doc/html/rfc8195) | Use of BGP Large Communities | Informational | `n/a` | How to structure large communities; expressible in policy. |
 | [10005](https://datatracker.ietf.org/doc/html/rfc10005) | BGP Link Bandwidth Extended Community | PS | `done` | Weights for `maximum-paths`; set by policy as any extended community. |
-| [7311](https://datatracker.ietf.org/doc/html/rfc7311) | The Accumulated IGP Metric Attribute for BGP | PS | `no` |  |
+| [10093](https://datatracker.ietf.org/doc/html/rfc10093) | BGP Next Hop-Dependent Characteristics Attribute | PS | `later` | AGENTS.md §9 step 26. Passed on as an unrecognised optional transitive attribute until then, also where the next hop changes. |
+| [5543](https://datatracker.ietf.org/doc/html/rfc5543) | BGP Traffic Engineering Attribute | PS; updated by 7606 | `no` | Dropped, as an unrecognised optional non-transitive attribute. |
+| [7311](https://datatracker.ietf.org/doc/html/rfc7311) | The Accumulated IGP Metric Attribute for BGP | PS | `later` | AGENTS.md §9 step 27. |
 | [1930](https://datatracker.ietf.org/doc/html/rfc1930) | Guidelines for creation, selection, and registration of an Autonomous System (AS) | BCP 6; updated by 6996, 7300 | `n/a` |  |
-| [6996](https://datatracker.ietf.org/doc/html/rfc6996) | Autonomous System (AS) Reservation for Private Use | BCP 6 | `n/a` |  |
-| [7300](https://datatracker.ietf.org/doc/html/rfc7300) | Reservation of Last Autonomous System (AS) Numbers | BCP 6 | `n/a` | bgpfcd warns of 65535 and 4294967295 in `local-as` and `remote-as` (§5). |
+| [6996](https://datatracker.ietf.org/doc/html/rfc6996) | Autonomous System (AS) Reservation for Private Use | BCP 6 | `later` | AGENTS.md §9 step 26. Removing private ASNs on export (§4). |
+| [7300](https://datatracker.ietf.org/doc/html/rfc7300) | Reservation of Last Autonomous System (AS) Numbers | BCP 6 | `later` | AGENTS.md §9 step 26. bgpfcd warns of 65535 and 4294967295 in `local-as` and `remote-as` (§5). |
 | [5396](https://datatracker.ietf.org/doc/html/rfc5396) | Textual Representation of Autonomous System (AS) Numbers | PS | `done` | asplain in the configuration ([`docs/config.md`](config.md)) and in all output. |
 | [5398](https://datatracker.ietf.org/doc/html/rfc5398) | Autonomous System (AS) Number Reservation for Documentation Use | Informational | `n/a` |  |
+| [6382](https://datatracker.ietf.org/doc/html/rfc6382) | Unique Origin Autonomous System Numbers (ASNs) per Node for Globally Anycasted Services | BCP 169 | `n/a` | Operator practice. |
 | [2270](https://datatracker.ietf.org/doc/html/rfc2270) | Using a Dedicated AS for Sites Homed to a Single Provider | Informational | `n/a` |  |
 | [2519](https://datatracker.ietf.org/doc/html/rfc2519) | A Framework for Inter-Domain Route Aggregation | Informational | `n/a` | No aggregation in v1. |
 
@@ -169,8 +182,8 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 | [2858](https://datatracker.ietf.org/doc/html/rfc2858) | Multiprotocol Extensions for BGP-4 | PS; obsoleted by 4760 | `n/a` |  |
 | [4760](https://datatracker.ietf.org/doc/html/rfc4760) | Multiprotocol Extensions for BGP-4 | DS; updated by 7606 | `done` |  |
 | [2545](https://datatracker.ietf.org/doc/html/rfc2545) | Use of BGP-4 Multiprotocol Extensions for IPv6 Inter-Domain Routing | PS | `partial` | bgpfc tracks no interfaces, so it never sends a link-local next hop where it shares a subnet with the next hop and the peer (§3, MUST, partial). |
-| [4798](https://datatracker.ietf.org/doc/html/rfc4798) | Connecting IPv6 Islands over IPv4 MPLS Using IPv6 Provider Edge Routers (6PE) | PS | `no` | MPLS. |
-| [9012](https://datatracker.ietf.org/doc/html/rfc9012) | The BGP Tunnel Encapsulation Attribute | PS; updated by 9830 | `no` |  |
+| [4798](https://datatracker.ietf.org/doc/html/rfc4798) | Connecting IPv6 Islands over IPv4 MPLS Using IPv6 Provider Edge Routers (6PE) | PS | `later` | AGENTS.md §9 step 29. |
+| [9012](https://datatracker.ietf.org/doc/html/rfc9012) | The BGP Tunnel Encapsulation Attribute | PS; updated by 9830 | `later` | AGENTS.md §9 step 29. |
 
 ## Scaling and convergence
 
@@ -182,19 +195,21 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 | [9107](https://datatracker.ietf.org/doc/html/rfc9107) | BGP Optimal Route Reflection (BGP ORR) | PS | `no` | Builds on route reflection. |
 | [1965](https://datatracker.ietf.org/doc/html/rfc1965) | Autonomous System Confederations for BGP | Experimental; obsoleted by 3065 | `n/a` |  |
 | [3065](https://datatracker.ietf.org/doc/html/rfc3065) | Autonomous System Confederations for BGP | PS; obsoleted by 5065 | `n/a` |  |
-| [5065](https://datatracker.ietf.org/doc/html/rfc5065) | Autonomous System Confederations for BGP | DS; updated by 9774 | `later` | AGENTS.md §9. An `AS_PATH` with confederation segments is malformed from any neighbor (§5), as bgpfc is in no confederation. |
-| [5291](https://datatracker.ietf.org/doc/html/rfc5291) | Outbound Route Filtering Capability for BGP-4 | PS | `no` |  |
-| [5292](https://datatracker.ietf.org/doc/html/rfc5292) | Address-Prefix-Based Outbound Route Filter for BGP-4 | PS | `no` |  |
+| [5065](https://datatracker.ietf.org/doc/html/rfc5065) | Autonomous System Confederations for BGP | DS; updated by 9774 | `later` | AGENTS.md §9 step 28. An `AS_PATH` with confederation segments is malformed from any neighbor (§5), as bgpfc is in no confederation. |
+| [5291](https://datatracker.ietf.org/doc/html/rfc5291) | Outbound Route Filtering Capability for BGP-4 | PS | `later` | AGENTS.md §9 step 28. |
+| [5292](https://datatracker.ietf.org/doc/html/rfc5292) | Address-Prefix-Based Outbound Route Filter for BGP-4 | PS | `later` | AGENTS.md §9 step 28. |
+| [10101](https://datatracker.ietf.org/doc/html/rfc10101) | Virtual Private Network (VPN) Prefix Outbound Route Filter (ORF) for BGP-4 | Experimental | `no` | VPN prefixes only. |
 | [7911](https://datatracker.ietf.org/doc/html/rfc7911) | Advertisement of Multiple Paths in BGP | PS | `done` | COMPLIANCE.md "RFC 7911". Path Identifiers need not be stable across a restart: stale paths are replaced by prefix and identifier and the rest go at the End-of-RIB (§5, with graceful restart). |
 | [5004](https://datatracker.ietf.org/doc/html/rfc5004) | Avoid BGP Best Path Transitions from One External to Another | PS | `no` | Would make the Loc-RIB depend on arrival order, against the RIB invariant in AGENTS.md §5. |
-| [7947](https://datatracker.ietf.org/doc/html/rfc7947) | Internet Exchange BGP Route Server | PS | `later` | RESOURCES.md, "Later: features". As the client of a route server, `role rs-client`, bgpfc takes paths without the server's AS (§2.2.2.1). |
+| [7947](https://datatracker.ietf.org/doc/html/rfc7947) | Internet Exchange BGP Route Server | PS | `later` | AGENTS.md §9 step 28. As the client of a route server, `role rs-client`, bgpfc takes paths without the server's AS (§2.2.2.1). |
+| [7948](https://datatracker.ietf.org/doc/html/rfc7948) | Internet Exchange BGP Route Server Operations | Informational | `n/a` | Operational advice for exchanges. |
 | [1863](https://datatracker.ietf.org/doc/html/rfc1863) | A BGP/IDRP Route Server alternative to a full mesh routing | Historic; obsoleted by 4223 | `n/a` |  |
 | [4223](https://datatracker.ietf.org/doc/html/rfc4223) | Reclassification of RFC 1863 to Historic | Informational | `n/a` |  |
-| [2439](https://datatracker.ietf.org/doc/html/rfc2439) | BGP Route Flap Damping | PS | `no` |  |
-| [7196](https://datatracker.ietf.org/doc/html/rfc7196) | Making Route Flap Damping Usable | PS | `no` |  |
+| [2439](https://datatracker.ietf.org/doc/html/rfc2439) | BGP Route Flap Damping | PS | `later` | AGENTS.md §9 step 28. |
+| [7196](https://datatracker.ietf.org/doc/html/rfc7196) | Making Route Flap Damping Usable | PS | `later` | AGENTS.md §9 step 28. |
 | [4724](https://datatracker.ietf.org/doc/html/rfc4724) | Graceful Restart Mechanism for BGP | PS; updated by 8538 | `partial` | Per neighbor with `graceful-restart yes` (AGENTS.md §9 step 16): the Receiving Speaker procedures (§4.2) and, in install mode with routes of our protocol number left in the kernel, the Restarting Speaker's (§4.1). Open in [COMPLIANCE.md](../COMPLIANCE.md): the Restart State bit after a restart that kept no forwarding state (§4.1, MUST, partial); the default Restart Time (§4) and the End-of-RIB marker for neighbors without the option (§2) deviate (SHOULD). |
 | [8538](https://datatracker.ietf.org/doc/html/rfc8538) | Notification Message Support for BGP Graceful Restart | PS | `done` | The N bit, graceful NOTIFICATIONs, the Hard Reset (Cease subcode 9) sent by `bgpfcctl clear neighbor ADDR hard-reset` and as RFC 8538 §5.1 suggests, and the stale timer (`stale-time`). Open SHOULD: the Forwarding State bit is clear in dry-run mode, where nothing is installed (§4). |
-| [9494](https://datatracker.ietf.org/doc/html/rfc9494) | Long-Lived Graceful Restart for BGP | PS | `later` | RESOURCES.md, "Later: features". |
+| [9494](https://datatracker.ietf.org/doc/html/rfc9494) | Long-Lived Graceful Restart for BGP | PS | `later` | AGENTS.md §9 step 28. |
 | [3345](https://datatracker.ietf.org/doc/html/rfc3345) | Border Gateway Protocol (BGP) Persistent Route Oscillation Condition | Informational | `n/a` |  |
 | [7964](https://datatracker.ietf.org/doc/html/rfc7964) | Solutions for BGP Persistent Route Oscillation | PS | `no` | The fixes rely on ADD-PATH or route reflection. |
 
@@ -204,9 +219,10 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 |---|---|---|---|---|
 | [5575](https://datatracker.ietf.org/doc/html/rfc5575) | Dissemination of Flow Specification Rules | PS; obsoleted by 8955; updated by 7674 | `n/a` |  |
 | [7674](https://datatracker.ietf.org/doc/html/rfc7674) | Clarification of the Flowspec Redirect Extended Community | PS; obsoleted by 8955 | `n/a` |  |
-| [8955](https://datatracker.ietf.org/doc/html/rfc8955) | Dissemination of Flow Specification Rules | PS; updated by 8956, 9117, 9184 | `no` |  |
-| [8956](https://datatracker.ietf.org/doc/html/rfc8956) | Dissemination of Flow Specification Rules for IPv6 | PS | `no` |  |
-| [9117](https://datatracker.ietf.org/doc/html/rfc9117) | Revised Validation Procedure for BGP Flow Specifications | PS | `no` |  |
+| [8955](https://datatracker.ietf.org/doc/html/rfc8955) | Dissemination of Flow Specification Rules | PS; updated by 8956, 9117, 9184 | `later` | AGENTS.md §9 step 29. |
+| [8956](https://datatracker.ietf.org/doc/html/rfc8956) | Dissemination of Flow Specification Rules for IPv6 | PS | `later` | AGENTS.md §9 step 29. |
+| [9117](https://datatracker.ietf.org/doc/html/rfc9117) | Revised Validation Procedure for BGP Flow Specifications | PS | `later` | AGENTS.md §9 step 29. |
+| [10085](https://datatracker.ietf.org/doc/html/rfc10085) | BGP Flow Specification Redirect-to-IP Action | PS | `later` | AGENTS.md §9 step 29. |
 
 ## BGP-LS
 
@@ -214,7 +230,7 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 |---|---|---|---|---|
 | [7752](https://datatracker.ietf.org/doc/html/rfc7752) | North-Bound Distribution of Link-State and Traffic Engineering (TE) Information Using BGP | PS; obsoleted by 9552; updated by 9029 | `n/a` |  |
 | [9029](https://datatracker.ietf.org/doc/html/rfc9029) | Updates to the Allocation Policy for the Border Gateway Protocol - Link State (BGP-LS) Parameters Registries | PS; obsoleted by 9552 | `n/a` |  |
-| [9552](https://datatracker.ietf.org/doc/html/rfc9552) | Distribution of Link-State and Traffic Engineering Information Using BGP | PS | `no` |  |
+| [9552](https://datatracker.ietf.org/doc/html/rfc9552) | Distribution of Link-State and Traffic Engineering Information Using BGP | PS | `later` | AGENTS.md §9 step 29. |
 | [8571](https://datatracker.ietf.org/doc/html/rfc8571) | BGP - Link State (BGP-LS) Advertisement of IGP Traffic Engineering Performance Metric Extensions | PS | `no` |  |
 | [8814](https://datatracker.ietf.org/doc/html/rfc8814) | Signaling Maximum SID Depth (MSD) Using the Border Gateway Protocol - Link State | PS | `no` |  |
 | [9085](https://datatracker.ietf.org/doc/html/rfc9085) | Border Gateway Protocol - Link State (BGP-LS) Extensions for Segment Routing | PS; updated by 9356 | `no` |  |
@@ -225,13 +241,14 @@ RFC 4360 is being replaced by rfc4360-bis, which is in the RFC Editor queue.
 | [9351](https://datatracker.ietf.org/doc/html/rfc9351) | Border Gateway Protocol - Link State (BGP-LS) Extensions for Flexible Algorithm Advertisement | PS | `no` |  |
 | [9514](https://datatracker.ietf.org/doc/html/rfc9514) | Border Gateway Protocol - Link State (BGP-LS) Extensions for Segment Routing over IPv6 (SRv6) | PS | `no` |  |
 | [9857](https://datatracker.ietf.org/doc/html/rfc9857) | Advertisement of Segment Routing Policies Using BGP - Link State | PS | `no` |  |
+| [9815](https://datatracker.ietf.org/doc/html/rfc9815) | BGP Link State (BGP-LS) Shortest Path First (SPF) Routing | PS | `no` |  |
 
 ## Segment Routing, color and transport planes
 
 | RFC | Title | IETF status | bgpfc | Notes |
 |---|---|---|---|---|
-| [8669](https://datatracker.ietf.org/doc/html/rfc8669) | Segment Routing Prefix Segment Identifier Extensions for BGP | PS | `no` |  |
-| [9830](https://datatracker.ietf.org/doc/html/rfc9830) | Advertising Segment Routing Policies in BGP | PS | `no` |  |
+| [8669](https://datatracker.ietf.org/doc/html/rfc8669) | Segment Routing Prefix Segment Identifier Extensions for BGP | PS | `later` | AGENTS.md §9 step 29. |
+| [9830](https://datatracker.ietf.org/doc/html/rfc9830) | Advertising Segment Routing Policies in BGP | PS | `later` | AGENTS.md §9 step 29. |
 | [9831](https://datatracker.ietf.org/doc/html/rfc9831) | Segment Type Extensions for BGP Segment Routing (SR) Policy | Experimental | `no` |  |
 | [9723](https://datatracker.ietf.org/doc/html/rfc9723) | BGP Colored Prefix Routing (CPR) for Services Based on Segment Routing over IPv6 (SRv6) | Informational | `no` |  |
 | [9832](https://datatracker.ietf.org/doc/html/rfc9832) | BGP Classful Transport Planes | Experimental | `no` |  |
@@ -253,32 +270,86 @@ These come from GROW, SIDR/SIDROPS, L3VPN/BESS, IDR-adjacent work and BCPs. This
 | [9972](https://datatracker.ietf.org/doc/html/rfc9972) | Advanced BGP Monitoring Protocol (BMP) Statistics Types | PS | `no` |  |
 | [6397](https://datatracker.ietf.org/doc/html/rfc6397) | Multi-Threaded Routing Toolkit (MRT) Border Gateway Protocol (BGP) Routing Information Export Format with Geo-Location Extensions | PS | `no` | `bgpfc-bench` reads RFC 6396 `TABLE_DUMP_V2` dumps for benchmarks; the daemon writes RFC 6396 files without geo-location. |
 | [6811](https://datatracker.ietf.org/doc/html/rfc6811) | BGP Prefix Origin Validation | PS; updated by 8481, 8893 | `done` | Every route is validated on arrival and again when the VRPs change (§2, §4), against VRPs fetched over RTR (RFC 8210); policy matches and sets the state (§3); `enforcement drop-invalid` (the default), `prefer-valid` or `off` acts on it, and `startup hold` holds every route until the first full set, only where configured (§2). A route not validated reads `disabled` rather than NotFound (§2 SHOULD, deviates, issue #52). |
-| [8097](https://datatracker.ietf.org/doc/html/rfc8097) | BGP Prefix Origin Validation State Extended Community | PS | `later` | RPKI. Matchable today as a hex extended community. |
+| [8097](https://datatracker.ietf.org/doc/html/rfc8097) | BGP Prefix Origin Validation State Extended Community | PS | `no` | RFC 10102 §6 forbids signalling the state over EBGP between networks; within one AS it can be matched and set as a hex extended community. |
 | [8481](https://datatracker.ietf.org/doc/html/rfc8481) | Clarifications to BGP Origin Validation Based on Resource Public Key Infrastructure (RPKI) | PS; updated by 9324 | `partial` | Every route is validated whatever its source (§4). §5 (MUST) deviates: `mode external` drops Invalid routes unless `enforcement` says otherwise (issue #61). |
-| [8893](https://datatracker.ietf.org/doc/html/rfc8893) | Resource Public Key Infrastructure (RPKI) Origin Validation for BGP Export | PS | `later` | RPKI, AGENTS.md §9. |
-| [8205](https://datatracker.ietf.org/doc/html/rfc8205) | BGPsec Protocol Specification | PS; updated by 8206 | `no` |  |
+| [8893](https://datatracker.ietf.org/doc/html/rfc8893) | Resource Public Key Infrastructure (RPKI) Origin Validation for BGP Export | PS | `later` | AGENTS.md §9 step 27. |
+| [10102](https://datatracker.ietf.org/doc/html/rfc10102) | Guidance to Avoid Carrying Resource Public Key Infrastructure (RPKI) Validation States in BGP Path Attributes | BCP | `n/a` | Operator practice: no validation state in communities over EBGP (§6). bgpfc adds none by itself. |
+| [7115](https://datatracker.ietf.org/doc/html/rfc7115) | Origin Validation Operation Based on the Resource Public Key Infrastructure (RPKI) | BCP 185 | `n/a` | Operator practice. |
+| [9319](https://datatracker.ietf.org/doc/html/rfc9319) | The Use of maxLength in the Resource Public Key Infrastructure (RPKI) | BCP 185 | `done` | A route longer than a maxLength is Invalid (§3). |
+| [9324](https://datatracker.ietf.org/doc/html/rfc9324) | Policy Based on the Resource Public Key Infrastructure (RPKI) without Route Refresh | PS | `done` | Routes held for their validation state stay in the Adj-RIB-In and are judged again without a route refresh (§4). |
+| [5123](https://datatracker.ietf.org/doc/html/rfc5123) | Considerations in Validating the Path in BGP | Informational | `n/a` |  |
+| [8205](https://datatracker.ietf.org/doc/html/rfc8205) | BGPsec Protocol Specification | PS; updated by 8206 | `later` | AGENTS.md §9 step 31. |
 | [8206](https://datatracker.ietf.org/doc/html/rfc8206) | BGPsec Considerations for Autonomous System (AS) Migration | PS | `no` |  |
 | [8207](https://datatracker.ietf.org/doc/html/rfc8207) | BGPsec Operational Considerations | BCP 211 | `no` |  |
-| [8208](https://datatracker.ietf.org/doc/html/rfc8208) | BGPsec Algorithms, Key Formats, and Signature Formats | PS; obsoleted by 8608 | `no` |  |
+| [8208](https://datatracker.ietf.org/doc/html/rfc8208) | BGPsec Algorithms, Key Formats, and Signature Formats | PS; obsoleted by 8608 | `later` | AGENTS.md §9 step 31. |
 | [8209](https://datatracker.ietf.org/doc/html/rfc8209) | A Profile for BGPsec Router Certificates, Certificate Revocation Lists, and Certification Requests | PS | `no` |  |
 | [7454](https://datatracker.ietf.org/doc/html/rfc7454) | BGP Operations and Security | BCP 194 | `partial` | Prefix and AS-path filtering are in the policy language, `maximum-prefix` sets per-neighbor limits (RFC 4271 §6.7), and `ttl-security` is GTSM (RFC 5082). `password-file` and `tcp-ao` sign the sessions (§5.1). |
+| [7908](https://datatracker.ietf.org/doc/html/rfc7908) | Problem Definition and Classification of BGP Route Leaks | Informational | `n/a` | The leaks that roles (RFC 9234) and ASPA stop or find. |
+| [7938](https://datatracker.ietf.org/doc/html/rfc7938) | Use of BGP for Routing in Large-Scale Data Centers | Informational | `n/a` | External sessions with private ASes and `maximum-paths`; nothing beyond them is needed. |
 | [4384](https://datatracker.ietf.org/doc/html/rfc4384) | BGP Communities for Data Collection | BCP 114 | `n/a` |  |
-| [7999](https://datatracker.ietf.org/doc/html/rfc7999) | BLACKHOLE Community | Informational | `n/a` | Operator practice; `65535:666` can be matched and set in policy. |
+| [7999](https://datatracker.ietf.org/doc/html/rfc7999) | BLACKHOLE Community | Informational | `later` | AGENTS.md §9 step 27. `65535:666` can be matched and set in policy; a discard route cannot be installed yet. |
+| [3882](https://datatracker.ietf.org/doc/html/rfc3882) | Configuring BGP to Block Denial-of-Service Attacks | Informational | `n/a` | The design RFC 7999 replaced. |
 | [8326](https://datatracker.ietf.org/doc/html/rfc8326) | Graceful BGP Session Shutdown | PS | `done` | Initiator: `bgpfcctl graceful-shutdown` marks and demotes the routes of a session, then closes it, and `graceful-shutdown yes` only marks (§4.2, §4.3). Receiver: policy, `match community graceful-shutdown; set local-pref 0;` (§4.1). |
 | [8327](https://datatracker.ietf.org/doc/html/rfc8327) | Mitigating the Negative Impact of Maintenance through BGP Session Culling | BCP 214 | `n/a` | Operator practice. |
 | [8212](https://datatracker.ietf.org/doc/html/rfc8212) | Default External BGP (EBGP) Route Propagation Behavior without Policies | PS | `done` | By design: every neighbor must name an import and an export policy, and a policy that decides nothing rejects. |
 | [5668](https://datatracker.ietf.org/doc/html/rfc5668) | 4-Octet AS Specific BGP Extended Community | PS | `done` | `as4:` extended communities in policy and output. |
 | [5701](https://datatracker.ietf.org/doc/html/rfc5701) | IPv6 Address Specific BGP Extended Community Attribute | PS; updated by 7153, 7606 | `no` | Passed on as an unrecognised optional transitive attribute. |
 | [3107](https://datatracker.ietf.org/doc/html/rfc3107) | Carrying Label Information in BGP-4 | PS; obsoleted by 8277; updated by 6790 | `n/a` |  |
-| [8277](https://datatracker.ietf.org/doc/html/rfc8277) | Using BGP to Bind MPLS Labels to Address Prefixes | PS | `no` | MPLS. |
-| [4364](https://datatracker.ietf.org/doc/html/rfc4364) | BGP/MPLS IP Virtual Private Networks (VPNs) | PS; updated by 4577, 4684, 5462 | `later` | VPN families, AGENTS.md §9. |
-| [4659](https://datatracker.ietf.org/doc/html/rfc4659) | BGP-MPLS IP Virtual Private Network (VPN) Extension for IPv6 VPN | PS | `later` | VPN families, AGENTS.md §9. |
-| [4684](https://datatracker.ietf.org/doc/html/rfc4684) | Constrained Route Distribution for Border Gateway Protocol/MultiProtocol Label Switching (BGP/MPLS) Internet Protocol (IP) Virtual Private Networks (VPNs) | PS | `later` | VPN families, AGENTS.md §9. |
-| [6514](https://datatracker.ietf.org/doc/html/rfc6514) | BGP Encodings and Procedures for Multicast in MPLS/BGP IP VPNs | PS; updated by 13 RFCs | `later` | VPN families, AGENTS.md §9. |
-| [7432](https://datatracker.ietf.org/doc/html/rfc7432) | BGP MPLS-Based Ethernet VPN | PS; updated by 8584, 9161, 9572, 9573, 9746 | `later` | VPN families, AGENTS.md §9. |
+| [8277](https://datatracker.ietf.org/doc/html/rfc8277) | Using BGP to Bind MPLS Labels to Address Prefixes | PS | `later` | AGENTS.md §9 step 29. |
+| [4364](https://datatracker.ietf.org/doc/html/rfc4364) | BGP/MPLS IP Virtual Private Networks (VPNs) | PS; updated by 4577, 4684, 5462 | `later` | AGENTS.md §9 step 29. |
+| [6368](https://datatracker.ietf.org/doc/html/rfc6368) | Internal BGP as the Provider/Customer Edge Protocol for BGP/MPLS IP Virtual Private Networks (VPNs) | PS; updated by 7606, 9494 | `no` |  |
+| [4659](https://datatracker.ietf.org/doc/html/rfc4659) | BGP-MPLS IP Virtual Private Network (VPN) Extension for IPv6 VPN | PS | `later` | AGENTS.md §9 step 29. |
+| [4684](https://datatracker.ietf.org/doc/html/rfc4684) | Constrained Route Distribution for Border Gateway Protocol/MultiProtocol Label Switching (BGP/MPLS) Internet Protocol (IP) Virtual Private Networks (VPNs) | PS | `later` | AGENTS.md §9 step 29. |
+| [7611](https://datatracker.ietf.org/doc/html/rfc7611) | BGP ACCEPT_OWN Community Attribute | PS | `no` |  |
+| [6514](https://datatracker.ietf.org/doc/html/rfc6514) | BGP Encodings and Procedures for Multicast in MPLS/BGP IP VPNs | PS; updated by 13 RFCs | `no` | Multicast VPNs. |
+| [7432](https://datatracker.ietf.org/doc/html/rfc7432) | BGP MPLS-Based Ethernet VPN | PS; updated by 8584, 9161, 9572, 9573, 9746 | `later` | AGENTS.md §9 step 29. |
+| [10090](https://datatracker.ietf.org/doc/html/rfc10090) | BGP Usage for Software-Defined WAN (SD-WAN) Overlay Networks | Informational | `n/a` |  |
 | [5549](https://datatracker.ietf.org/doc/html/rfc5549) | Advertising IPv4 Network Layer Reachability Information with an IPv6 Next Hop | PS; obsoleted by 8950 | `n/a` |  |
 | [8950](https://datatracker.ietf.org/doc/html/rfc8950) | Advertising IPv4 Network Layer Reachability Information (NLRI) with an IPv6 Next Hop | PS | `done` | `extended-next-hop yes` advertises the capability for IPv4 unicast (§4). VPN-IPv4 with a VPN-IPv6 next hop (§3) is n/a: VPN families are out of scope. |
-| [9252](https://datatracker.ietf.org/doc/html/rfc9252) | BGP Overlay Services Based on Segment Routing over IPv6 (SRv6) | PS; updated by 9819 | `no` |  |
+| [9252](https://datatracker.ietf.org/doc/html/rfc9252) | BGP Overlay Services Based on Segment Routing over IPv6 (SRv6) | PS; updated by 9819 | `later` | AGENTS.md §9 step 29. |
+
+## Neighbouring protocols
+
+What BGP works with, listed so that what is not planned is written down too.
+
+| RFC | Title | IETF status | bgpfc | Notes |
+|---|---|---|---|---|
+| [5082](https://datatracker.ietf.org/doc/html/rfc5082) | The Generalized TTL Security Mechanism (GTSM) | PS | `partial` | GTSM: `ttl-security`. Two MUST rows are partial in [COMPLIANCE.md](../COMPLIANCE.md), for what the kernel sends and drops by itself. |
+| [5925](https://datatracker.ietf.org/doc/html/rfc5925) | The TCP Authentication Option | PS | `partial` | `tcp-ao`, on a kernel that has it, which does not report the KeyIDs of each connection (§7.1). |
+| [5926](https://datatracker.ietf.org/doc/html/rfc5926) | Cryptographic Algorithms for the TCP Authentication Option (TCP-AO) | PS | `done` | The kernel's. |
+| [5880](https://datatracker.ietf.org/doc/html/rfc5880) | Bidirectional Forwarding Detection (BFD) | PS; updated by 7419, 7880, 8562, 9747 | `partial` | `bfd` per neighbor. No Demand mode and no Echo function; three MUST rows are open in [COMPLIANCE.md](../COMPLIANCE.md) (§6.7.4, §7). |
+| [5881](https://datatracker.ietf.org/doc/html/rfc5881) | Bidirectional Forwarding Detection (BFD) for IPv4 and IPv6 (Single Hop) | PS | `partial` | A first packet must come from a configured neighbor's address (§5). |
+| [5882](https://datatracker.ietf.org/doc/html/rfc5882) | Generic Application of Bidirectional Forwarding Detection (BFD) | PS | `done` |  |
+| [5883](https://datatracker.ietf.org/doc/html/rfc5883) | Bidirectional Forwarding Detection (BFD) for Multihop Paths | PS | `done` |  |
+| [6396](https://datatracker.ietf.org/doc/html/rfc6396) | Multi-Threaded Routing Toolkit (MRT) Routing Information Export Format | PS | `done` | `mrt`: updates and `TABLE_DUMP_V2`. |
+| [8050](https://datatracker.ietf.org/doc/html/rfc8050) | Multi-Threaded Routing Toolkit (MRT) Routing Information Export Format with BGP Additional Path Extensions | PS | `done` |  |
+| [6810](https://datatracker.ietf.org/doc/html/rfc6810) | The Resource Public Key Infrastructure (RPKI) to Router Protocol | PS; updated by 8210 | `done` | The version the RTR client falls back to. |
+| [8210](https://datatracker.ietf.org/doc/html/rfc8210) | The Resource Public Key Infrastructure (RPKI) to Router Protocol, Version 1 | PS | `partial` | A mismatch of the Session ID that the cache finds does not flush its data yet (§5.1). |
+| [6483](https://datatracker.ietf.org/doc/html/rfc6483) | Validation of Route Origination Using the Resource Certificate Public Key Infrastructure (PKI) and Route Origin Authorizations (ROAs) | Informational | `done` | Its outcomes, as RFC 6811 has them. |
+| [8416](https://datatracker.ietf.org/doc/html/rfc8416) | Simplified Local Internet Number Resource Management with the RPKI (SLURM) | PS | `no` | Routinator can read such files itself. |
+| [8608](https://datatracker.ietf.org/doc/html/rfc8608) | BGPsec Algorithms, Key Formats, and Signature Formats | PS | `later` | AGENTS.md §9 step 31. |
+| [2328](https://datatracker.ietf.org/doc/html/rfc2328) | OSPF Version 2 | Internet Standard; updated by 5709, 6549, 6845, 6860, 7474, 8042, 9355, 9454 | `later` | AGENTS.md §9 step 30. |
+| [3101](https://datatracker.ietf.org/doc/html/rfc3101) | The OSPF Not-So-Stubby Area (NSSA) Option | PS | `later` | AGENTS.md §9 step 30. |
+| [5709](https://datatracker.ietf.org/doc/html/rfc5709) | OSPFv2 HMAC-SHA Cryptographic Authentication | PS; updated by 7474 | `later` | AGENTS.md §9 step 30. |
+| [7474](https://datatracker.ietf.org/doc/html/rfc7474) | Security Extension for OSPFv2 When Using Manual Key Management | PS | `later` | AGENTS.md §9 step 30. |
+| [3623](https://datatracker.ietf.org/doc/html/rfc3623) | Graceful OSPF Restart | PS | `later` | AGENTS.md §9 step 30. |
+| [6987](https://datatracker.ietf.org/doc/html/rfc6987) | OSPF Stub Router Advertisement | Informational; updated by 8770, 10041 | `later` | AGENTS.md §9 step 27. |
+| [5340](https://datatracker.ietf.org/doc/html/rfc5340) | OSPF for IPv6 | PS; updated by 6845, 6860, 7503, 8362, 9454 | `later` | AGENTS.md §9 step 30. |
+| [5838](https://datatracker.ietf.org/doc/html/rfc5838) | Support of Address Families in OSPFv3 | PS; updated by 6969, 7949, 8362, 9454 | `later` | AGENTS.md §9 step 30. |
+| [7166](https://datatracker.ietf.org/doc/html/rfc7166) | Supporting Authentication Trailer for OSPFv3 | PS | `later` | AGENTS.md §9 step 30. |
+| [1195](https://datatracker.ietf.org/doc/html/rfc1195) | Use of OSI IS-IS for routing in TCP/IP and dual environments | PS; updated by 1349, 5302, 5304 | `later` | AGENTS.md §9 step 30. |
+| [5305](https://datatracker.ietf.org/doc/html/rfc5305) | IS-IS Extensions for Traffic Engineering | PS; updated by 5307, 8918 | `later` | AGENTS.md §9 step 30. |
+| [5308](https://datatracker.ietf.org/doc/html/rfc5308) | Routing IPv6 with IS-IS | PS; updated by 7775 | `later` | AGENTS.md §9 step 30. |
+| [5303](https://datatracker.ietf.org/doc/html/rfc5303) | Three-Way Handshake for IS-IS Point-to-Point Adjacencies | PS | `later` | AGENTS.md §9 step 30. |
+| [5302](https://datatracker.ietf.org/doc/html/rfc5302) | Domain-Wide Prefix Distribution with Two-Level IS-IS | PS | `later` | AGENTS.md §9 step 30. |
+| [5310](https://datatracker.ietf.org/doc/html/rfc5310) | IS-IS Generic Cryptographic Authentication | PS; updated by 6232, 6233 | `later` | AGENTS.md §9 step 30. |
+| [5301](https://datatracker.ietf.org/doc/html/rfc5301) | Dynamic Hostname Exchange Mechanism for IS-IS | PS; updated by 6232 | `later` | AGENTS.md §9 step 30. |
+| [5120](https://datatracker.ietf.org/doc/html/rfc5120) | M-ISIS: Multi Topology (MT) Routing in Intermediate System to Intermediate Systems (IS-ISs) | PS | `no` | One topology for IPv4 and IPv6. |
+| [3277](https://datatracker.ietf.org/doc/html/rfc3277) | Intermediate System to Intermediate System (IS-IS) Transient Blackhole Avoidance | Informational | `later` | AGENTS.md §9 step 27. |
+| [2827](https://datatracker.ietf.org/doc/html/rfc2827) | Network Ingress Filtering: Defeating Denial of Service Attacks which employ IP Source Address Spoofing | BCP; updated by 3704 | `n/a` | Source address validation is the packet filter's. |
+| [3704](https://datatracker.ietf.org/doc/html/rfc3704) | Ingress Filtering for Multihomed Networks | BCP; updated by 8704 | `n/a` |  |
+| [8704](https://datatracker.ietf.org/doc/html/rfc8704) | Enhanced Feasible-Path Unicast Reverse Path Forwarding | BCP | `n/a` |  |
+| [5635](https://datatracker.ietf.org/doc/html/rfc5635) | Remote Triggered Black Hole Filtering with Unicast Reverse Path Forwarding (uRPF) | Informational | `n/a` |  |
 
 ## Still in the pipeline
 
@@ -287,14 +358,11 @@ Drafts expected to become RFCs, as of the IDR documents page on 2026-10-25.
 | Draft | Title | Stage |
 |---|---|---|
 | [draft-ietf-idr-rfc4360-bis](https://datatracker.ietf.org/doc/draft-ietf-idr-rfc4360-bis/) | BGP Extended Communities Attribute | RFC Editor queue; replaces RFC 4360 |
-| [draft-ietf-idr-nhc](https://datatracker.ietf.org/doc/draft-ietf-idr-nhc/) | BGP Next Hop Dependent Characteristics Attribute | RFC Editor queue |
-| [draft-ietf-idr-flowspec-redirect-ip](https://datatracker.ietf.org/doc/draft-ietf-idr-flowspec-redirect-ip/) | BGP Flow-Spec Redirect-to-IP Action | RFC Editor queue |
 | [draft-ietf-idr-bgpls-inter-as-topology-ext](https://datatracker.ietf.org/doc/draft-ietf-idr-bgpls-inter-as-topology-ext/) | BGP-LS Extensions for Inter-AS Topology Retrieval | RFC Editor queue |
 | [draft-ietf-idr-bgp-ls-sr-epe-over-l2bundle](https://datatracker.ietf.org/doc/draft-ietf-idr-bgp-ls-sr-epe-over-l2bundle/) | Segment Routing BGP Egress Peer Engineering over Layer 2 Bundle Members | RFC Editor queue |
 | [draft-ietf-idr-bgpls-sr-vtn-mt](https://datatracker.ietf.org/doc/draft-ietf-idr-bgpls-sr-vtn-mt/) | BGP-LS with Multi-Topology for SR-based Network Resource Partitions | RFC Editor queue (Informational) |
 | [draft-ietf-idr-sr-policy-nrp](https://datatracker.ietf.org/doc/draft-ietf-idr-sr-policy-nrp/) | BGP SR Policy Extensions for Network Resource Partition | RFC Editor queue |
 | [draft-ietf-idr-sr-policy-seglist-id](https://datatracker.ietf.org/doc/draft-ietf-idr-sr-policy-seglist-id/) | BGP SR Policy Extensions for Segment List Identifier | RFC Editor queue |
-| [draft-ietf-idr-vpn-prefix-orf](https://datatracker.ietf.org/doc/draft-ietf-idr-vpn-prefix-orf/) | VPN Prefix Outbound Route Filter (VPN Prefix ORF) for BGP-4 | RFC Editor queue (Experimental) |
 | [draft-ietf-idr-rt-derived-community](https://datatracker.ietf.org/doc/draft-ietf-idr-rt-derived-community/) | Extended Communities Derived from Route Targets | IETF last call, ends 28 Oct 2026 |
 | [draft-ietf-idr-ts-flowspec-srv6-policy](https://datatracker.ietf.org/doc/draft-ietf-idr-ts-flowspec-srv6-policy/) | Traffic Steering using BGP FlowSpec with SR Policy | IETF last call, ends 28 Oct 2026 |
 | [draft-ietf-idr-bgp4-rfc4271bis](https://datatracker.ietf.org/doc/draft-ietf-idr-bgp4-rfc4271bis/) | A Border Gateway Protocol 4 (BGP-4) | Working group draft, revision 03 |
