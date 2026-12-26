@@ -307,17 +307,21 @@ fn a_refresh_of_one_family_leaves_the_other_alone() {
 }
 
 #[test]
-fn a_borr_for_a_family_with_no_routes_marks_nothing_and_waits_for_nothing() {
+fn a_borr_for_a_family_with_no_routes_marks_nothing_and_ends_in_time() {
     let mut l = lab(&["192.0.2.0/24"]);
     let out = outputs(|o| assert_eq!(l.rib.refresh_begin(l.a.addr, V6, l.t0, o), 0));
     assert!(out.is_empty(), "{out:?}");
-    // No timer for nothing; the refresh is still begun, so its EoRR is not
-    // one without a BoRR.
-    assert_eq!(l.rib.next_deadline(), None);
+    // The refresh is begun all the same, so its EoRR is not one without a BoRR.
     assert_eq!(l.rib.refreshes(l.t0).len(), 1);
     let out = outputs(|o| l.rib.refresh_end(l.a.addr, V6, l.t0, o));
     assert!(out.is_empty(), "{out:?}");
     assert_eq!(l.rib.refreshes(l.t0).len(), 0);
+    assert_eq!(l.rib.next_deadline(), None);
+    // Or none comes: other parts of the table may have routes that go then.
+    outputs(|o| assert_eq!(l.rib.refresh_begin(l.a.addr, V6, l.t0, o), 0));
+    let out = outputs(|o| l.rib.flush(l.t0 + STALE, o));
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(l.rib.refreshes(l.t0 + STALE).len(), 0);
 }
 
 #[test]

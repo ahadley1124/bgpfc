@@ -57,10 +57,11 @@ impl std::fmt::Display for RefreshIgnored {
 pub(crate) struct Refreshing {
     pub(crate) family: AddressFamily,
     /// When the routes it left stale go whether or not its `EoRR` came; the
-    /// wake-up for it is in the RIB's timers. `None` when the `BoRR` found
-    /// no route of the peer to mark: nothing waits for the `EoRR` then, but
-    /// the refresh is still one that was begun.
+    /// wake-up for it is in the RIB's timers. Also where there was none to mark, as
+    /// others that have a part of the table may have some. `None` once they are gone.
     pub(crate) expires: Option<Instant>,
+    /// Whether it left any stale.
+    pub(crate) marked: bool,
 }
 
 /// A route refresh a peer has begun and not ended, for the control plane.
@@ -138,16 +139,18 @@ impl Rib {
         self.s.peer_mut(id).limits.rejected.remove(family);
         // A refresh begun again marks again, and its time starts over.
         self.s.cancel_refresh_timers(id, Some(family));
-        let expires = (marked > 0).then(|| now + stale_time);
+        let at = now + stale_time;
         let state = self.s.peer_mut(id);
         state.adj_in_stale.insert(family, marked);
         match state.refreshing.iter_mut().find(|r| r.family == family) {
-            Some(r) => r.expires = expires,
-            None => state.refreshing.push(Refreshing { family, expires }),
+            Some(r) => (r.expires, r.marked) = (Some(at), marked > 0),
+            None => state.refreshing.push(Refreshing {
+                family,
+                expires: Some(at),
+                marked: marked > 0,
+            }),
         }
-        if let Some(at) = expires {
-            self.s.queue_refresh_timer(at, id, family);
-        }
+        self.s.queue_refresh_timer(at, id, family);
         marked
     }
 
@@ -181,8 +184,8 @@ impl Rib {
             return;
         };
         let done = state.refreshing.swap_remove(i);
-        if done.expires.is_some() {
-            self.s.cancel_refresh_timers(id, Some(family));
+        self.s.cancel_refresh_timers(id, Some(family));
+        if done.marked && done.expires.is_some() {
             self.drop_stale_family(id, family, StaleEnd::EndOfRefresh, now, out);
         }
     }
@@ -212,8 +215,9 @@ impl Rib {
         };
         // Past the bound the refresh is over: an `EoRR` that comes later is
         // one without a `BoRR`.
-        state.refreshing.swap_remove(i);
-        self.drop_stale_family(id, family, StaleEnd::RefreshTimer, now, out);
+        if state.refreshing.swap_remove(i).marked {
+            self.drop_stale_family(id, family, StaleEnd::RefreshTimer, now, out);
+        }
     }
 
     /// The route refreshes peers have begun and not ended, at `now`, by
