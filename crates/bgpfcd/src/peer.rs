@@ -465,6 +465,7 @@ impl PeerHandle {
 struct Conn {
     id: ConnId,
     stream: TcpStream,
+    /// Whether its reader takes messages of more than 4096 octets.
     extended: Arc<AtomicBool>,
     initiator: Initiator,
     /// Our address on it.
@@ -836,21 +837,30 @@ impl Peer {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
-            let now = Instant::now();
-            self.expire_linger(now);
-            // Every timer expiry either stops or restarts its timer, so a
-            // handful of rounds drains them; the bound guards a bug.
-            for _ in 0..8 {
-                let Some(kind) = self.fsm.expired(now) else {
-                    break;
-                };
-                self.event(kind.event(), now);
+            if !self.expire() {
+                return;
             }
+            let now = Instant::now();
             let again = self.conn.as_ref().and_then(|c| Some(c.unsent.again?.0));
             if again.is_some_and(|at| at <= now) {
                 self.flags(now);
             }
         }
+    }
+
+    /// Do what the timers that have expired ask for. `false` when the thread is to end.
+    fn expire(&mut self) -> bool {
+        self.expire_linger(Instant::now());
+        // Every timer expiry either stops or restarts its timer, so a
+        // handful of rounds drains them; the bound guards a bug.
+        for _ in 0..8 {
+            let now = Instant::now();
+            let Some(kind) = self.fsm.expired(now) else {
+                break;
+            };
+            self.event(kind.event(), now);
+        }
+        true
     }
 
     /// Leave how the neighbor does for [`PeerHandle::brief`], if that has changed.
@@ -1001,6 +1011,14 @@ impl Peer {
                                 (&mut self.conn, frame(MessageType::Open, &body))
                             {
                                 c.sent_open = m;
+                                // RFC 8654 §4: "An implementation that advertises the BGP
+                                // Extended Message Capability MUST be capable of receiving a
+                                // message with a length up to and including 65,535 octets",
+                                // whatever the neighbor advertised, and from now on: its first
+                                // UPDATE may be right behind the KEEPALIVE that brings the
+                                // session up.
+                                let ours = open.has(&Capability::ExtendedMessage);
+                                c.extended.store(ours, Ordering::Relaxed);
                             }
                             self.write_message(MessageType::Open, &body);
                         }
@@ -1080,8 +1098,6 @@ impl Peer {
             );
         }
         if let Some(c) = &mut self.conn {
-            c.extended
-                .store(session.extended_messages, Ordering::Relaxed);
             c.up = true;
         }
         self.last_error = None;

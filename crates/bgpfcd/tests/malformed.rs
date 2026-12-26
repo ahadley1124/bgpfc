@@ -106,11 +106,11 @@ fn open() -> Vec<u8> {
     frame(MessageType::Open, &open.encode().unwrap()).unwrap()
 }
 
-/// Wait for the daemon to connect and bring the session up.
-fn establish(listener: &TcpListener, d: &Daemon) -> TcpStream {
+/// Wait for the daemon to connect.
+fn accept(listener: &TcpListener, d: &Daemon) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + TIMEOUT;
-    let mut stream = loop {
+    let stream = loop {
         match listener.accept() {
             Ok((s, _)) => break s,
             Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
@@ -119,6 +119,12 @@ fn establish(listener: &TcpListener, d: &Daemon) -> TcpStream {
     };
     stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream
+}
+
+/// Wait for the daemon to connect and bring the session up.
+fn establish(listener: &TcpListener, d: &Daemon) -> TcpStream {
+    let mut stream = accept(listener, d);
     stream.write_all(&open()).unwrap();
     stream.write_all(&KEEPALIVE).unwrap();
     // Its OPEN has come, so the socket works both ways.
@@ -200,4 +206,40 @@ fn a_second_open_ends_the_session() {
     let last = frame(MessageType::Notification, &[5, 3, 1]).unwrap();
     assert!(all.ends_with(&last), "{all:?}\n{}", d.log());
     d.neighbor(|a| !a.contains("Established"));
+}
+
+/// RFC 8654 §4: "An implementation that advertises the BGP Extended Message Capability MUST be
+/// capable of receiving a message with a length up to and including 65,535 octets." So also when
+/// it comes with the KEEPALIVE that brings the session up, before anyone has seen to that.
+#[test]
+fn a_long_update_right_behind_the_first_keepalive_is_taken() {
+    for _ in 0..20 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let d = Daemon::start(listener.local_addr().unwrap().port());
+        let mut stream = accept(&listener, &d);
+        let open = OpenMessage::new(
+            Asn(65_001),
+            HoldTime::new(90).unwrap(),
+            RouterId::new(0xc000_0202).unwrap(),
+            vec![
+                Capability::Multiprotocol(AddressFamily::IPV4_UNICAST),
+                Capability::ExtendedMessage,
+            ],
+        );
+        // IGP, along AS 65001, through 192.0.2.9, to 2000 networks.
+        let mut body = vec![
+            0, 0, 0, 20, 0x40, 1, 1, 0, 0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xe9, 0x40, 3, 4, 192, 0, 2,
+            9,
+        ];
+        body.extend((0..2000u16).flat_map(|n| {
+            let [high, low] = n.to_be_bytes();
+            [24, 20 + high, low, 7]
+        }));
+        let mut all = frame(MessageType::Open, &open.encode().unwrap()).unwrap();
+        all.extend(KEEPALIVE);
+        all.extend(frame(MessageType::Update, &body).unwrap());
+        stream.write_all(&all).unwrap();
+        let shown = d.neighbor(|a| a.contains("routes received 2000"));
+        assert!(shown.contains("Established"), "{shown}");
+    }
 }
