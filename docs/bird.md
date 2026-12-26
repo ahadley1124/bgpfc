@@ -40,9 +40,9 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `log` to `stderr`, `syslog` or a file, with a limit and classes | yes, in the form that bgpfcd's log has. Not `udp`, nor `fixed` |
 | `hostname`, `cli`, `graceful restart wait`, `timeformat` | yes; `timeformat log` changes nothing, as bgpfcd's log has a form of its own |
 | `threads`, `debug`, `watchdog`, the options of tables | nothing that they would change |
-| `ipv4 table`, `ipv6 table`, `roa4 table`, ... | one of each kind. `master4`, `master6` or others, but not two |
+| `ipv4 table`, `ipv6 table`, `roa4 table`, ... | as many as there are for IPv4 and IPv6 (see "Tables"), and one of each other kind |
 | `protocol bgp` | yes: see below |
-| `protocol static` | `via` a router or an interface, `recursive`, `blackhole`, `unreachable`, `prohibit`, with attributes in braces, and several next hops with `weight`. Not two routes to one prefix, nor ROAs |
+| `protocol static` | `via` a router or an interface, `recursive`, `blackhole`, `unreachable`, `prohibit`, with attributes in braces, and several next hops with `weight`. Not two routes to one prefix in one protocol |
 | `protocol kernel` | `export`, `metric`, `kernel table`, `learn`, `persist`, `merge paths`; of its attributes `krt_prefsrc`, and `krt_metric` with `metric 0`, as in BIRD |
 | `protocol direct`, `protocol device` | yes, with patterns of interfaces |
 | `protocol rpki` | over TCP, with `roa4`, `roa6` and `aspa` tables. Of several caches the first that answers is asked, not all |
@@ -50,7 +50,8 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `protocol bfd` | `interface` and `neighbor` options that hold for the neighbors of BGP |
 | `protocol mrt`, `protocol bmp` | yes |
 | `protocol ospf` | both versions: see below |
-| `protocol pipe`, `l3vpn`, `evpn`, `aggregator`, `rip`, `babel`, `radv`, `mpls` | no |
+| `protocol pipe` | yes: see "Tables" |
+| `protocol l3vpn`, `evpn`, `aggregator`, `rip`, `babel`, `radv`, `mpls` | no |
 
 Routes to the kernel have the protocol number and the metric that BIRD gives them (12 and
 32), so that whichever of the two is started finds what the other left.
@@ -61,6 +62,24 @@ and `aigp originate` for a channel, `strict bind` together with `free bind`, and
 limits of restart and stale times. `path metric`, `med metric` and `igp metric` have to be the
 same for all neighbors, as have `rr cluster id` and the confederation. The first
 connection does not wait for the `connect delay time`; every other does.
+
+**Tables.** A file may have many tables for IPv4 and for IPv6, with neighbors, static routes and a
+`kernel` protocol for each, and `pipe` protocols between them, which hand on every route of a
+table that their filters let through, as the route of the protocol that it is from. Each table
+beside the first of its kind has threads of its own and holds its routes itself, so that a full
+table that goes on to another takes its memory twice. These are refused:
+
+- two ways from one table to another through pipes, which BIRD calls a collision of routes when it
+  comes to one;
+- two tables whose routes go to one table of the kernel's, for which BIRD logs an error;
+- `import limit` and `export limit` of a `pipe`, and `action block` for a neighbor whose routes go
+  on through one;
+- `ospf` and `learn` for another table than the first, `mrt` for any but the first ones, and `bmp`
+  if neighbors have others.
+
+A reload may add tables and pipes, take them away and change their filters: sessions go on, and
+the routes come from the table before the pipe, with nobody asked for them again. A neighbor that
+gets another table starts its session anew, as in BIRD.
 
 **Filters.** The language is whole: variables, functions, `case`, `for`, sets, path masks, all
 types and their methods, custom attributes. The outcomes of its expressions and those of
@@ -76,8 +95,8 @@ is no `aspa_check()`: `local role` has bgpfcd verify paths by itself.
 again should it end: it has to lie beside bgpfcd or on the `PATH`. With `-u` it is that user as
 well, and keeps the right to raw sockets alone; bgpfcd cannot start it a second time then, and
 has to be started again itself. `bfd` is that of bgpfcd, with what `protocol bfd` has for the
-interface. Its routes are in the one table
-with all others, go through the filters and to the kernel, and lead to the next hops of BGP, whose
+interface. Its routes are in the first table
+of their kind with all others, go through the filters and to the kernel, and lead to the next hops of BGP, whose
 cost they are. Of the options these are refused: `virtual link`, `type nonbroadcast` and
 `pointomultipoint`, `external` ranges, `translator`, `default nssa`, `default cost2`, `hidden` and
 `summary` for a `stubnet`, `ttl security`, `ptp netmask`, `ptp address`, `real broadcast`,
@@ -108,6 +127,7 @@ numbers. What differs:
 - The communities of a route are in order, where BIRD has them as they came and were added.
 - `Internal route handling values` are BIRD's numbers for its routes, of which there are none here: they
   are 0.
-- `Route change stats` have `---` for what bgpfcd does not count.
+- `Route change stats` have `---` for what bgpfcd does not count, and those of a `pipe` the routes
+  that are there now.
 - `show memory` says what the process has, all together, and `show status` that it is bgpfc
   that answers for BIRD 3.4.1.

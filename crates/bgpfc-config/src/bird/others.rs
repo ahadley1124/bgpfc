@@ -136,8 +136,26 @@ pub(super) struct Bmp {
 }
 
 /// `pipe`.
-#[derive(Clone, Debug, Default)]
-pub(super) struct Pipe {}
+#[derive(Clone, Debug)]
+pub(super) struct Pipe {
+    /// `table` and `peer table`.
+    pub(super) table: Option<Arc<str>>,
+    pub(super) peer: Option<Arc<str>>,
+    /// What goes from the second to the first, and the other way.
+    pub(super) import: Through,
+    pub(super) export: Through,
+}
+
+impl Default for Pipe {
+    fn default() -> Pipe {
+        Pipe {
+            table: None,
+            peer: None,
+            import: Through::All,
+            export: Through::All,
+        }
+    }
+}
 
 impl Reader<'_, '_> {
     pub(super) fn static_option(
@@ -599,9 +617,63 @@ impl Reader<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn pipe_option(&mut self, _: &mut Pipe) -> Read<()> {
-        Err(self
-            .p
-            .wrong("bgpfc has one table for each kind of routes, which a `pipe` has no use for"))
+    /// The two tables of a pipe, if they are known.
+    fn pipe_ends(&self, p: &Pipe) -> Read<()> {
+        let (Some(table), Some(peer)) = (&p.table, &p.peer) else {
+            return Ok(());
+        };
+        let kind = |name: &str| self.p.symbols.get(name);
+        Err(self.p.wrong(if table == peer {
+            "Primary table and peer table must be different"
+        } else if kind(table) != kind(peer) {
+            "Primary table and peer table must have the same type"
+        } else {
+            return Ok(());
+        }))
+    }
+
+    /// Also of a template, as BIRD has it.
+    pub(super) fn pipe_is_whole(&self, p: &Pipe) -> Read<()> {
+        let what = match (&p.table, &p.peer) {
+            (None, _) => "Primary",
+            (_, None) => "Secondary",
+            _ => return self.pipe_ends(p),
+        };
+        Err(self.p.wrong(format!("{what} routing table not specified")))
+    }
+
+    pub(super) fn pipe_option(&mut self, p: &mut Pipe) -> Read<()> {
+        if self.phrase("peer table")? {
+            p.peer = Some(self.table_name(0)?);
+            self.pipe_ends(p)?;
+        } else if self.phrase("table")? {
+            p.table = Some(self.table_name(0)?);
+        } else if self.phrase("max generation")? {
+            // Of a route through more pipes than there may be tables.
+            self.bounded(1, 254)?;
+        } else if self.phrase("preference")? {
+            self.p.number()?;
+        } else if self.phrase("receive limit")? {
+            return Err(self
+                .p
+                .wrong("Pipe protocol does not support receive limits"));
+        } else {
+            let limited = self.phrase("import limit")? || self.phrase("export limit")?;
+            if limited {
+                return match self.limit()? {
+                    None => Ok(()),
+                    Some(_) => Err(self.p.wrong("bgpfc has no limits for a `pipe`")),
+                };
+            }
+            let side = if self.phrase("import")? {
+                &mut p.import
+            } else if self.phrase("export")? {
+                &mut p.export
+            } else {
+                return Err(self.p.words.unexpected("an option of a pipe")?);
+            };
+            *side = self.expect_through()?;
+        }
+        Ok(())
     }
 }

@@ -2451,6 +2451,7 @@ mod tests {
             bmp: crate::bmp::Bmp::new(rib_tx.clone()),
             flows: crate::flowspec::Flows::start(rib_tx.clone()).unwrap(),
             igpd: crate::igpd::Igpd::new(rib_tx.clone(), None).unwrap(),
+            planes: crate::planes::Planes::default(),
             rib_tx,
             fib_tx,
             rpki,

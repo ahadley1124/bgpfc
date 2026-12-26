@@ -373,6 +373,15 @@ impl Tables {
         Ok(Tables { all })
     }
 
+    /// Tell `rib`, which has no route yet, what they had.
+    pub(crate) fn tell(&self, rib: &mut bgpfc_rib::Rib) {
+        for (table, _, update) in &self.all {
+            if let Some(update) = update {
+                rib.kernel_table(*table, update.clone(), Instant::now(), &mut Vec::new());
+            }
+        }
+    }
+
     /// Give `rib`, which has no route yet, what they had.
     pub(crate) fn told(mut self, rib: &mut bgpfc_rib::Rib) -> Tables {
         for (table, _, update) in &mut self.all {

@@ -67,6 +67,24 @@ pub struct Settings {
     pub bfd: Vec<(Vec<Interface>, Bfd)>,
     /// The ROAs of the `static` protocols, by their names.
     pub roas: Vec<(Arc<str>, Vec<Vrp>)>,
+    /// The tables beside the main one of each kind, by name, each with a configuration of its
+    /// own: of the protocols that have it or are led to it by a `pipe`, and of what goes from it
+    /// to the kernel. The sessions of neighbors are those of the main configuration.
+    pub planes: Vec<(Arc<str>, Config)>,
+    /// With several tables of a kind, what of each neighbor concerns the ones that this is for.
+    /// Empty with one of each kind, which are for everything.
+    pub here: Vec<Here>,
+}
+
+/// What of a neighbor concerns a table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Here {
+    /// The neighbor: its address, or the range that it is one of.
+    pub neighbor: Prefix,
+    /// The families whose channel has this table.
+    pub own: Vec<AddressFamily>,
+    /// Those whose routes come here from another table through a `pipe`.
+    pub through: Vec<AddressFamily>,
 }
 
 /// `timeformat base`, `protocol` and `route`, where the file has them.
@@ -100,6 +118,17 @@ pub enum TimeFormat {
 }
 
 impl Settings {
+    /// Whether the protocol `name` has the table `table`, or a `pipe` is at one of its ends.
+    #[must_use]
+    pub fn has_table(&self, name: &str, table: &str) -> bool {
+        let Some(p) = self.protocols.iter().find(|p| *p.name == *name) else {
+            // One of a range has the main ones, as far as is known here.
+            return !self.planes.iter().any(|(t, _)| **t == *table);
+        };
+        let mut ends = p.pipe.iter().flat_map(|p| [&p.table, &p.peer]);
+        p.channels.iter().any(|c| *c.table == *table) || ends.any(|t| **t == *table)
+    }
+
     /// The protocols in the order that commands list them in: BIRD puts them after the one
     /// before in the file, if that is there already, and starts some kinds before others.
     #[must_use]
@@ -249,6 +278,21 @@ pub struct Protocol {
     /// Its channels: each with the table, and what `show protocols all` has for its import
     /// and its export filter.
     pub channels: Vec<ShownChannel>,
+    /// What a `pipe` is between.
+    pub pipe: Option<ShownPipe>,
+}
+
+/// A `pipe` as commands show it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownPipe {
+    /// `table`.
+    pub table: Arc<str>,
+    /// `peer table`.
+    pub peer: Arc<str>,
+    /// What routes from the second to the first go through, as in [`ShownChannel::import`].
+    pub import: Arc<str>,
+    /// And from the first to the second.
+    pub export: Arc<str>,
 }
 
 /// A channel as commands show it.
@@ -402,8 +446,13 @@ pub(crate) fn parse(
     let errors = match done {
         Ok((read, symbols)) => match lower::lower(&read, symbols, &pos) {
             Ok(mut config) => {
-                let mut errors = crate::validate::validate(&config);
-                errors.extend(check(&config));
+                let mut errors = Vec::new();
+                let planes = config.bird.iter().flat_map(|b| &b.planes);
+                for c in std::iter::once(&config).chain(planes.map(|p| &p.1)) {
+                    let more = crate::validate::validate(c).into_iter().chain(check(c));
+                    let new: Vec<_> = more.filter(|e| !errors.contains(e)).collect();
+                    errors.extend(new);
+                }
                 if errors.is_empty() {
                     config.warnings.sort_by_key(|w| w.pos);
                     return Ok(config);

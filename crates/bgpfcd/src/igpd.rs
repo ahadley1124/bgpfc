@@ -62,7 +62,7 @@ struct Run {
 pub(crate) type User = Option<(String, Option<String>)>;
 
 /// What the RIB thread is told.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum IgpMsg {
     /// The OSPF protocols, each with its name and its place among all protocols, and where
     /// what they are to tell their neighbors goes; sent after a change of the policies.

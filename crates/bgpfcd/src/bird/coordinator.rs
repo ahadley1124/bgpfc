@@ -29,6 +29,8 @@ pub(crate) struct View {
     pub(crate) messages: Vec<(IpAddr, String)>,
     /// Whether bgpfcd is about to stop.
     pub(crate) stopping: bool,
+    /// The tables beside the main ones, in the order of their planes.
+    pub(crate) planes: Arc<[Arc<str>]>,
 }
 
 /// What the coordinator said last of what runs, until that may be another: nearly every command
@@ -236,6 +238,7 @@ impl Coordinator<'_> {
             undo_at: self.history.undo_at,
             messages: self.drains.messages(),
             stopping: self.stopping.is_some(),
+            planes: self.planes.tables(),
         }
     }
 
@@ -309,6 +312,7 @@ mod tests {
             undo_at: None,
             messages: Vec::new(),
             stopping: false,
+            planes: Arc::default(),
         };
         for change in [History::may_change, |h: &mut History| h.config_differs()] {
             latest.set(Some(view.clone()));

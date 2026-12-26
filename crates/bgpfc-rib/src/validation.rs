@@ -467,6 +467,12 @@ impl Rib {
         }
     }
 
+    /// What routes are validated by.
+    #[must_use]
+    pub fn validation_source(&self) -> Arc<dyn ValidationSource> {
+        Arc::clone(&self.s.cx.validation)
+    }
+
     /// Use `enforcement` from now on (RFC 6811 §5: "rejecting all
     /// "invalid" routes", or preferring by state, as the operator
     /// configured): judge every route held in an Adj-RIB-In again under

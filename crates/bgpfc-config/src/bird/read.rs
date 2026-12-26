@@ -174,6 +174,11 @@ pub(super) struct Channel {
     pub(super) export_limit: Option<Limit>,
     pub(super) keep_filtered: bool,
     pub(super) rpki_reload: bool,
+    /// It has another table than the one that this is for: whether its routes come here through
+    /// a `pipe`.
+    pub(super) elsewhere: Option<bool>,
+    /// Through how many.
+    pub(super) pipes: usize,
     /// What a channel of BGP has besides.
     pub(super) bgp: super::bgp::OfChannel,
 }
@@ -829,6 +834,9 @@ impl<'p, 'a> Reader<'p, 'a> {
             }
             self.option(&mut made)?;
         }
+        if let Kind::Pipe(p) = &made.kind {
+            self.pipe_is_whole(p)?;
+        }
         if matches!(&made.kind, Kind::Ospf(o) if o.is_empty()) && !is_template {
             return Err(self.p.wrong("No configured areas in OSPF"));
         }
@@ -970,14 +978,14 @@ impl<'p, 'a> Reader<'p, 'a> {
         }))
     }
 
-    fn expect_through(&mut self) -> Read<Through> {
+    pub(super) fn expect_through(&mut self) -> Read<Through> {
         match self.through()? {
             Some(t) => Ok(t),
             None => Err(self.p.words.unexpected("FILTER or WHERE or ALL or NONE")?),
         }
     }
 
-    fn limit(&mut self) -> Read<Option<Limit>> {
+    pub(super) fn limit(&mut self) -> Read<Option<Limit>> {
         if self.phrase("off")? {
             return Ok(None);
         }
@@ -1061,6 +1069,8 @@ impl Channel {
             export_limit: None,
             keep_filtered: false,
             rpki_reload: true,
+            elsewhere: None,
+            pipes: 0,
             bgp: super::bgp::OfChannel::default(),
         }
     }

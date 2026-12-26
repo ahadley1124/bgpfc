@@ -1,6 +1,7 @@
 //! The tables of `show route`, by the names that a file in BIRD's language gives them, and what
 //! those with the ROAs have in them.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use bgpfc_birdc::command::{Destination, ShowRoute, Stats, Tables};
@@ -10,6 +11,7 @@ use bgpfc_config::bird::{Settings, net_word};
 use bgpfc_rpki::Vrp;
 use bgpfc_wire::types::AddressFamily;
 
+use super::coordinator::View;
 use super::protocols::channel;
 use super::route::Counts;
 use super::{Failed, Session};
@@ -31,6 +33,8 @@ pub(super) enum Holds {
 pub(super) struct Listed {
     pub(super) name: String,
     pub(super) holds: Holds,
+    /// The plane that it is, or 0 for a main one.
+    pub(super) plane: usize,
     /// Which routes could be there, by the word for them.
     kind: &'static str,
     /// Whether it is shown without being asked for.
@@ -45,19 +49,26 @@ pub(super) fn name_of(config: &Config, family: AddressFamily) -> String {
     used.unwrap_or(assumed)
 }
 
-/// The one table that channels of `kind` are to.
+/// The one table that channels of `kind` are to, or the main one of several: the first in the
+/// file, after the ones that are always there.
 fn used<'a>(settings: &'a Settings, kind: &str) -> Option<&'a str> {
     let of_kind = |name: &str| {
         let is_it = |t: &&(Arc<str>, u8)| *t.0 == *name;
         let table = settings.tables.iter().find(is_it);
         table.is_some_and(|t| net_word(t.1) == kind)
     };
-    let mut channels = settings.protocols.iter().flat_map(|p| &p.channels);
-    channels.find(|c| of_kind(&c.table)).map(|c| &*c.table)
+    let channels = settings.protocols.iter().flat_map(|p| &p.channels);
+    let pipes = settings.protocols.iter().filter_map(|p| p.pipe.as_ref());
+    let used: HashSet<&str> = (channels.map(|c| &*c.table))
+        .chain(pipes.flat_map(|p| [&*p.table, &*p.peer]))
+        .collect();
+    let mut all = settings.tables.iter().map(|t| &*t.0);
+    all.find(|t| used.contains(t) && of_kind(t))
 }
 
 /// All tables: those that the file declares, and then those that are always there.
-fn all(config: &Config) -> Vec<Listed> {
+fn all(v: &View) -> Vec<Listed> {
+    let config = &*v.config;
     let family_of = |kind: &str| {
         let mut known = AddressFamily::KNOWN.iter();
         known.find(|(f, _)| channel(*f).0 == kind).map(|(f, _)| *f)
@@ -70,6 +81,7 @@ fn all(config: &Config) -> Vec<Listed> {
         let one = |f: AddressFamily| Listed {
             name: channel(f).1,
             holds: Holds::Routes(f),
+            plane: 0,
             kind: "",
             is_usual: f.is_unicast(),
         };
@@ -81,7 +93,8 @@ fn all(config: &Config) -> Vec<Listed> {
     listed.sort_by_key(|t| always(&t.0));
     for (name, kind) in listed {
         let kind = net_word(*kind);
-        let is_used = used(settings, kind) == Some(&**name);
+        let plane = v.plane_of(name);
+        let is_used = plane > 0 || used(settings, kind) == Some(&**name);
         let holds = match (kind, family_of(kind)) {
             _ if !is_used => Holds::Nothing,
             ("roa4" | "roa6", _) => Holds::Roas(kind == "roa6"),
@@ -92,6 +105,7 @@ fn all(config: &Config) -> Vec<Listed> {
         found.push(Listed {
             name: name.to_string(),
             holds,
+            plane,
             kind,
             is_usual: always(name) || !has_usual,
         });
@@ -100,14 +114,16 @@ fn all(config: &Config) -> Vec<Listed> {
 }
 
 /// The tables that `r` asks for.
-pub(super) fn asked(r: &ShowRoute, config: &Config) -> Result<Vec<Listed>, Failed> {
-    let all = all(config);
+pub(super) fn asked(r: &ShowRoute, v: &View) -> Result<Vec<Listed>, Failed> {
+    let all = all(v);
     let of = (r.exports.as_ref().map(|e| &e.1)).or(r.channel_table.as_ref().map(|t| &t.1));
     let mut tables: Vec<Listed> = if let Some(kind) = of.and_then(|c| c.name.as_ref()) {
         let is = |t: &Listed| matches!(t.holds, Holds::Routes(f) if channel(f).0 == *kind);
         all.into_iter().filter(is).collect()
     } else {
         match &r.tables {
+            // Those of the protocol, among which the caller chooses.
+            Tables::Usual if of.is_some() && v.config.bird.is_some() => all,
             Tables::Usual => {
                 let mut usual: Vec<Listed> = all.into_iter().filter(|t| t.is_usual).collect();
                 // By kind, as BIRD numbers them.

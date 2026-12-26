@@ -676,6 +676,7 @@ Config {
                     disabled: false,
                     description: None,
                     channels: [],
+                    pipe: None,
                 },
                 Protocol {
                     name: "roas",
@@ -691,6 +692,7 @@ Config {
                             export: "REJECT",
                         },
                     ],
+                    pipe: None,
                 },
                 Protocol {
                     name: "static1",
@@ -706,6 +708,7 @@ Config {
                             export: "REJECT",
                         },
                     ],
+                    pipe: None,
                 },
                 Protocol {
                     name: "static2",
@@ -721,6 +724,7 @@ Config {
                             export: "REJECT",
                         },
                     ],
+                    pipe: None,
                 },
                 Protocol {
                     name: "one",
@@ -736,6 +740,7 @@ Config {
                             export: "(unnamed)",
                         },
                     ],
+                    pipe: None,
                 },
             ],
             tables: [
@@ -844,6 +849,8 @@ Config {
                     ],
                 ),
             ],
+            planes: [],
+            here: [],
         },
     ),
     warnings: [

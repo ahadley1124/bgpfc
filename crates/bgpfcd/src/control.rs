@@ -119,6 +119,10 @@ pub(crate) struct Ctx {
     pub(crate) igpd: crate::igpd::Igpd,
     /// What runs, for BIRD's commands.
     pub(crate) latest: crate::bird::coordinator::Latest,
+    /// The FIB threads of the planes.
+    pub(crate) fibs: crate::planes::Fibs,
+    /// Which table's routes are asked for: 0 for the main ones, or the number of a plane.
+    pub(crate) plane: usize,
     pub(crate) local_as: Asn,
     pub(crate) router_id: RouterId,
     /// `writes yes;` for the HTTP API.
@@ -1545,7 +1549,11 @@ pub(crate) struct Later<T> {
 impl<T> Later<T> {
     fn ask(ctx: &Ctx, query: RibQuery, take: fn(RibReply) -> Option<T>) -> Later<T> {
         let (tx, rx) = sync_channel(1);
-        let sent = ctx.rib.send(RibMsg::Query(query, tx));
+        let mut msg = RibMsg::Query(query, tx);
+        if ctx.plane > 0 {
+            msg = RibMsg::Plane(ctx.plane, Box::new(msg));
+        }
+        let sent = ctx.rib.send(msg);
         Later {
             from: sent.ok().map(|()| rx),
             take,
@@ -7564,6 +7572,8 @@ mod tests {
             igpd: crate::igpd::Igpd::new(rib2.clone(), None).unwrap(),
             flows: crate::flowspec::Flows::start(rib2).unwrap(),
             latest: crate::bird::coordinator::Latest::default(),
+            fibs: Arc::default(),
+            plane: 0,
             local_as: Asn(65_000),
             router_id: RouterId::new(0xC000_0201).unwrap(),
             writes: false,

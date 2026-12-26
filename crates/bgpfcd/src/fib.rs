@@ -67,7 +67,7 @@ use bgpfc_log::Level;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Afi};
 
-use crate::messages::{ArrivalMsg, FibMsg, FibReport, PAGE, RootEnds};
+use crate::messages::{ArrivalMsg, FibMsg, FibReport, PAGE, RibMsg, RootEnds};
 use crate::restart::RestartState;
 use crate::rib::{Line, listed, log_line};
 
@@ -163,14 +163,16 @@ pub(crate) fn start(
 /// (`netlink_net_capable`, `net/netlink/af_netlink.c`), and capabilities belong
 /// to a thread: the others, and what they start, are left with none.
 pub(crate) fn keep_net_admin_over(
-    fib: &SyncSender<FibMsg>,
+    fibs: &[&SyncSender<FibMsg>],
     flows: &crate::flowspec::Flows,
     drop: impl FnOnce(),
 ) {
     let ask = |step| {
-        let (tx, rx) = sync_channel(1);
-        if fib.send(FibMsg::RootEnds(step, tx)).is_ok() {
-            let _ = rx.recv();
+        for fib in fibs {
+            let (tx, rx) = sync_channel(1);
+            if fib.send(FibMsg::RootEnds(step, tx)).is_ok() {
+                let _ = rx.recv();
+            }
         }
         flows.root_ends(step);
     };
@@ -310,6 +312,15 @@ fn serve(
                 merge = None;
                 ops = 0;
             }
+            FibMsg::Leave(done) => {
+                fold.flush(now(), out);
+                fold.add(&fib.clear(), debug(), now(), out);
+                fold.end_change();
+                fold.flush(now(), out);
+                fib.set_mode(Mode::DryRun);
+                let _ = done.send(());
+            }
+            FibMsg::Move { table, metric } => move_to(&mut fib, table, metric, out),
             FibMsg::ReconcileFamily(family) => {
                 if let Some(m) = merge.take() {
                     fib.reconcile_end(m, &mut applied);
@@ -340,11 +351,7 @@ fn serve(
                 match fib.verify(&mut applied) {
                     Ok(found) if !found.is_empty() => out(lost_line(&found)),
                     Ok(_) => {}
-                    Err(e) => out(Line {
-                        level: Level::Error,
-                        msg: "fib: cannot check the kernel's routes",
-                        fields: vec![("error", e.to_string())],
-                    }),
+                    Err(e) => out(cannot("fib: cannot check the kernel's routes", &e)),
                 }
                 // A change of its own, as the startup flush is.
                 fold.add(&applied, debug(), now(), out);
@@ -355,12 +362,7 @@ fn serve(
                 let _ = reply.send(fib.mode());
             }
             FibMsg::Query { after, reply } => {
-                let count = |afi| fib.installed_count(afi);
-                let _ = reply.send(FibReport {
-                    mode: fib.mode(),
-                    installed: fib.installed_after(after, PAGE),
-                    counts: (count(Afi::Ipv4), count(Afi::Ipv6)),
-                });
+                let _ = reply.send(report(&fib, after));
             }
             FibMsg::Arrival(m) => arrive(&mut fib, m, out),
             FibMsg::Shutdown(done) => {
@@ -381,6 +383,36 @@ fn serve(
         fold.flush_due(now(), out);
     }
     fold.flush(now(), out);
+}
+
+fn report(fib: &Fib, after: Option<Prefix>) -> FibReport {
+    let count = |afi| fib.installed_count(afi);
+    FibReport {
+        mode: fib.mode(),
+        installed: fib.installed_after(after, PAGE),
+        counts: (count(Afi::Ipv4), count(Afi::Ipv6)),
+    }
+}
+
+fn cannot(msg: &'static str, e: &bgpfc_fib::FibError) -> Line {
+    Line {
+        level: Level::Error,
+        msg,
+        fields: vec![("error", e.to_string())],
+    }
+}
+
+/// What has the routes where `config` has them.
+pub(crate) fn move_to_place(config: &bgpfc_config::Config) -> RibMsg {
+    let (table, metric) = (config.fib.table, config.fib.metric);
+    RibMsg::ToFib(Box::new(FibMsg::Move { table, metric }))
+}
+
+/// Go by another table of the kernel's.
+fn move_to(fib: &mut Fib, table: u32, metric: u32, out: &mut impl FnMut(Line)) {
+    if let Err(e) = fib.move_to(table, metric) {
+        out(cannot("fib: cannot read the kernel's routes", &e));
+    }
 }
 
 /// Go on in `mode`.
