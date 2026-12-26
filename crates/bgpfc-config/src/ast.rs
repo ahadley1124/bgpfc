@@ -1579,6 +1579,9 @@ pub enum Also {
     AnyCost,
     /// `med metric on`: MEDs count between any two neighbors.
     AllMeds,
+    /// `deterministic med on`. Route selection always is as that says (RFC 4271 §9.1.2.2 c), and
+    /// commands of BIRD's tell which routes it set aside.
+    DeterministicMed,
     /// `import keep filtered`.
     KeepFiltered,
     /// `enable route refresh off`.

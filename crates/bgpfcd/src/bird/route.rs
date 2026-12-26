@@ -46,6 +46,30 @@ fn preference(r: &RouteReport) -> u32 {
     })
 }
 
+/// What the comparison of its routes among those of one neighboring AS takes from a neighbor.
+struct Grouped {
+    internal: bool,
+    local_as: Asn,
+    /// `path metric off` and `igp metric off`.
+    any_length: bool,
+    any_cost: bool,
+}
+
+fn grouped(c: &config::Config) -> HashMap<IpAddr, Grouped> {
+    let its = |n: &&config::Neighbor| n.also.contains(&config::Also::DeterministicMed);
+    let of = |n: &config::Neighbor| {
+        let local_as = n.local_as.map_or(c.local_as, |l| l.asn);
+        let g = Grouped {
+            internal: n.remote_as == local_as,
+            local_as,
+            any_length: n.also.contains(&config::Also::AnyLength),
+            any_cost: n.also.contains(&config::Also::AnyCost),
+        };
+        (n.addr, g)
+    };
+    c.neighbors.iter().filter(its).map(of).collect()
+}
+
 /// Where packets for a next hop go.
 struct Way {
     gateway: Option<IpAddr>,
@@ -117,6 +141,8 @@ struct Shown<'a> {
     started: String,
     /// The BGP Identifiers of the neighbors.
     ids: HashMap<IpAddr, RouterId>,
+    /// The neighbors with `deterministic med on`.
+    grouped: HashMap<IpAddr, Grouped>,
     ways: HashMap<Target, Way>,
     recursive: Recursive,
     /// What a filter may validate with.
@@ -268,12 +294,47 @@ impl Shown<'_> {
         bird::shows(filter, &route, &|from, extra| self.name(from, extra), &more)
     }
 
-    /// The lines of a route, `first` being the first of its network that is shown. `line` is
+    /// Whether `r`, one of `routes` to a network, is not among the best of those of one
+    /// preference from its neighboring AS, which with `deterministic med on` are compared first.
+    ///
+    /// Time: O(n), n the routes to the network.
+    fn sets_aside(&self, r: &RouteReport, routes: &[RouteReport]) -> bool {
+        let Some(its) = self.grouped.get(&r.peer) else {
+            return false;
+        };
+        let from = |r: &RouteReport, g: &Grouped| {
+            let first = r.attrs.as_path().first_asn();
+            (preference(r), first.unwrap_or(g.local_as))
+        };
+        let rank = |r: &RouteReport, g: &Grouped| {
+            let a = &*r.attrs;
+            let cost = self.ways.get(&r.used.target()).map_or(0, |w| w.cost);
+            (
+                r.stale,
+                std::cmp::Reverse(a.local_pref().unwrap_or(100)),
+                if g.any_length { 0 } else { a.hop_count() },
+                a.origin(),
+                a.med().unwrap_or(0),
+                g.internal,
+                if g.any_cost { 0 } else { cost },
+            )
+        };
+        let group = routes.iter().filter(|o| o.held.is_none());
+        let group = group.filter_map(|o| Some((o, self.grouped.get(&o.peer)?)));
+        let best = group
+            .filter(|(o, g)| from(o, g) == from(r, its))
+            .map(|(o, g)| rank(o, g))
+            .min();
+        r.held.is_none() && best.is_some_and(|b| b < rank(r, its))
+    }
+
+    /// The lines of a route, `first` being the first of its network that is shown, `set_aside` as
+    /// [`sets_aside`](Self::sets_aside) has it. `line` is
     /// there to put them together in: a listing has millions.
     fn write(
         &self,
         r: &RouteReport,
-        first: bool,
+        (first, set_aside): (bool, bool),
         line: &mut String,
         out: &mut dyn Out,
     ) -> io::Result<()> {
@@ -311,6 +372,9 @@ impl Shown<'_> {
         if ospf.is_none() {
             line.push_str(" (");
             text::number(line, preference(r));
+        }
+        if set_aside {
+            line.push('-');
         }
         if let Some(ospf) = &ospf {
             line.push_str(ospf);
@@ -636,6 +700,7 @@ impl Session<'_> {
         shown.table_of = [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST]
             .map(|f| tables::name_of(&v.config, f));
         shown.own = written.map(|p| Arc::clone(&p.name)).collect();
+        shown.grouped = own.map_or_else(HashMap::new, |_| grouped(&v.config));
         let several = tables.len();
         let mut plane = 0;
         let mut total = Counts::default();
@@ -811,6 +876,7 @@ impl Session<'_> {
             since: since.collect(),
             started,
             ids: ids.collect(),
+            grouped: HashMap::new(),
             ways: ways_of(ways),
             recursive: Recursive::default(),
             records,
@@ -1188,7 +1254,8 @@ impl Table<'_, '_> {
             self.counts.shown += 1;
             if asked.stats != Stats::CountOnly {
                 self.head.write(out)?;
-                self.shown.write(r, first, &mut self.line, out)?;
+                let aside = self.shown.sets_aside(r, routes);
+                self.shown.write(r, (first, aside), &mut self.line, out)?;
             }
             first = false;
         }
