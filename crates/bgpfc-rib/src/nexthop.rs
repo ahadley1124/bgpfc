@@ -246,6 +246,9 @@ pub struct Hop {
     pub encap: Encap,
     /// The address that packets of our own go out with, if policy says one.
     pub source: Option<IpAddr>,
+    /// The metric of the route (`RTA_PRIORITY`), if policy says one: the same for all of
+    /// its hops.
+    pub metric: Option<u32>,
 }
 
 /// What stands for the next hop of a route that the kernel has a route for
@@ -262,6 +265,7 @@ impl Hop {
         onlink: false,
         encap: Encap::None,
         source: None,
+        metric: None,
     };
 
     /// The same, and who sent a packet is told that the destination is unreachable (`RTN_UNREACHABLE`).
@@ -287,6 +291,7 @@ impl Hop {
             onlink: false,
             encap: Encap::None,
             source: None,
+            metric: None,
         }
     }
 
@@ -772,6 +777,7 @@ impl Kernel {
                         },
                     },
                     source: None,
+                    metric: None,
                 },
                 through: Some(through),
                 cost,
@@ -1049,6 +1055,7 @@ impl NextHops {
                         onlink: false,
                         encap: Encap::None,
                         source: None,
+                        metric: None,
                     },
                     through: None,
                     cost: 0,
@@ -1064,6 +1071,7 @@ impl NextHops {
                     onlink: false,
                     encap: Encap::None,
                     source: None,
+                    metric: None,
                 },
                 through: None,
                 cost: 0,

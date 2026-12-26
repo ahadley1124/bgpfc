@@ -463,8 +463,13 @@ pub enum ForKernel {
     AsItIs,
     /// Nothing.
     Nothing,
-    /// The route, with this address for what this host sends by it itself.
-    From(IpAddr),
+    /// The route, changed.
+    With {
+        /// The address for what this host sends by it itself, if any.
+        source: Option<IpAddr>,
+        /// Its metric, if it is not that of all others.
+        metric: Option<u32>,
+    },
 }
 
 /// The validation state of a route as it leaves. RFC 8893 §3: "When applied
@@ -3808,7 +3813,7 @@ impl Sessions {
         match (self.cx.policies).for_kernel(from, family, prefix, &route.attrs, rov) {
             ForKernel::AsItIs => Some(hops),
             ForKernel::Nothing => None,
-            ForKernel::From(source) => Some(hops.with_source(source)),
+            ForKernel::With { source, metric } => Some(hops.with(source, metric)),
         }
     }
 

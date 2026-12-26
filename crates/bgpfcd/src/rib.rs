@@ -3926,6 +3926,7 @@ mod tests {
                     onlink: false,
                     encap: bgpfc_wire::encap::Encap::None,
                     source: None,
+                    metric: None,
                 },
                 through: Some("10.255.7.30/32".parse().unwrap()),
             },
@@ -4034,6 +4035,7 @@ mod tests {
             onlink: false,
             encap: bgpfc_wire::encap::Encap::None,
             source: None,
+            metric: None,
         }
     }
 
@@ -4188,6 +4190,7 @@ mod tests {
                 onlink: false,
                 encap: bgpfc_wire::encap::Encap::None,
                 source: None,
+                metric: None,
             }),
         )];
         let (fib, fib_rx) = sync_channel(8);
@@ -4231,6 +4234,7 @@ mod tests {
                     onlink: false,
                     encap: bgpfc_wire::encap::Encap::None,
                     source: None,
+                    metric: None,
                 })),
                 previous: None,
             })

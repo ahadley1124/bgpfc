@@ -26,7 +26,7 @@ impl PolicySet {
                 .map(|s| CommunitySet::new(&s.entries))
                 .collect(),
             protocols: Names::new(cfg),
-            kernel: Kernel::new(cfg.bird.as_deref()),
+            kernel: Kernel::new(cfg.bird.as_deref(), cfg.fib.metric),
             ..PolicySet::default()
         };
         for f in cfg.bird.iter().flat_map(|b| &b.filterings) {

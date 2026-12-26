@@ -32,6 +32,9 @@ pub struct Hop {
     /// The address that packets of our own go out with (`RTA_PREFSRC`). A route with
     /// several hops has that of its first.
     pub source: Option<IpAddr>,
+    /// The metric of the route (`RTA_PRIORITY`), if policy says one: the same for all of
+    /// its hops.
+    pub metric: Option<u32>,
 }
 
 impl Hop {
@@ -44,6 +47,7 @@ impl Hop {
         onlink: false,
         encap: Encap::None,
         source: None,
+        metric: None,
     };
 
     /// The same, and who sent a packet is told that the destination is unreachable
@@ -96,6 +100,9 @@ impl fmt::Display for Hop {
         }
         if let Some(source) = self.source {
             write!(f, " src {source}")?;
+        }
+        if let Some(metric) = self.metric {
+            write!(f, " metric {metric}")?;
         }
         Ok(())
     }
@@ -183,6 +190,7 @@ impl Hops {
                 && a.hop.onlink == b.hop.onlink
                 && a.hop.encap == b.hop.encap
                 && a.hop.source == b.hop.source
+                && a.hop.metric == b.hop.metric
                 && a.hop.oif.is_none_or(|oif| Some(oif) == b.hop.oif)
         };
         self.count() == kernel.count() && self.iter().zip(kernel.iter()).all(|(a, b)| same(a, b))
@@ -201,6 +209,27 @@ impl Hops {
                 Hops::Several(hops.iter().map(with).collect())
             }
         }
+    }
+
+    /// The same hops, of a route with `metric`.
+    #[must_use]
+    pub fn with_metric(self, metric: Option<u32>) -> Hops {
+        match self {
+            Hops::One(hop) => Hops::One(Hop { metric, ..hop }),
+            Hops::Several(hops) => {
+                let with = |w: &Weighted| Weighted {
+                    hop: Hop { metric, ..w.hop },
+                    weight: w.weight,
+                };
+                Hops::Several(hops.iter().map(with).collect())
+            }
+        }
+    }
+
+    /// The metric of the route, if it has one of its own.
+    #[must_use]
+    pub fn metric(&self) -> Option<u32> {
+        self.iter().next().and_then(|w| w.hop.metric)
     }
 
     /// How many hops, one at least.
@@ -247,6 +276,7 @@ mod tests {
                 onlink: false,
                 encap: Encap::None,
                 source: None,
+                metric: None,
             },
             weight,
         }

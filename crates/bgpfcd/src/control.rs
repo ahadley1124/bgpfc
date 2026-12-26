@@ -3961,6 +3961,7 @@ mod tests {
             onlink: false,
             encap: bgpfc_wire::encap::Encap::None,
             source: None,
+            metric: None,
         };
         (prefix.parse().unwrap(), hop.into())
     }
@@ -4786,6 +4787,7 @@ mod tests {
                 onlink: true,
                 encap: bgpfc_wire::encap::Encap::None,
                 source: None,
+                metric: None,
             };
             ("198.51.100.0/24".parse().unwrap(), Hops::One(hop))
         };
@@ -4855,6 +4857,7 @@ mod tests {
                 onlink: last == 9,
                 encap: bgpfc_wire::encap::Encap::None,
                 source: None,
+                metric: None,
             },
             weight,
         };
@@ -5137,6 +5140,7 @@ mod tests {
                             onlink: false,
                             encap: bgpfc_wire::encap::Encap::None,
                             source: None,
+                            metric: None,
                         },
                         through: Some("10.255.7.30/32".parse().unwrap()),
                     },
@@ -5154,6 +5158,7 @@ mod tests {
                             onlink: false,
                             encap: bgpfc_wire::encap::Encap::None,
                             source: None,
+                            metric: None,
                         },
                         through: Some("10.99.7.0/24".parse().unwrap()),
                     },
@@ -5236,6 +5241,7 @@ mod tests {
                         onlink: true,
                         encap: bgpfc_wire::encap::Encap::None,
                         source: None,
+                        metric: None,
                     },
                     through: Some("10.255.0.30/32".parse().unwrap()),
                 },

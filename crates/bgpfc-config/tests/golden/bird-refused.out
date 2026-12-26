@@ -4,7 +4,7 @@ bird-refused.conf:12:25: bgpfcd has no `onlink` for static routes
 bird-refused.conf:13:34: bgpfcd tells filters nothing of `gw` (the filter bad, line 7)
   template bgp T { local as 65000; ipv4 { import filter bad; export all; }; }
                                    ^
-bird-refused.conf:13:34: bgpfcd gives the kernel's routes no `krt_mtu`: `krt_prefsrc` alone (the filter bad, line 8)
+bird-refused.conf:13:34: bgpfcd gives the kernel's routes no `krt_mtu`: `krt_prefsrc` and `krt_metric` alone (the filter bad, line 8)
   template bgp T { local as 65000; ipv4 { import filter bad; export all; }; }
                                    ^
 bird-refused.conf:13:34: bgpfcd checks a route's own origin alone: `roa_check(TABLE, net, bgp_path.last)` (the filter bad, line 9)

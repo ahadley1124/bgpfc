@@ -109,11 +109,13 @@ impl From<Hop> for Hops {
 }
 
 impl Hops {
-    /// The same, with `source` for the address that packets of our own go out with.
+    /// The same, with `source` for the address that packets of our own go out with, of a
+    /// route with `metric`.
     #[must_use]
-    pub(crate) fn with_source(self, source: IpAddr) -> Hops {
+    pub(crate) fn with(self, source: Option<IpAddr>, metric: Option<u32>) -> Hops {
         let with = |hop: Hop| Hop {
-            source: Some(source),
+            source,
+            metric,
             ..hop
         };
         match self {

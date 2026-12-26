@@ -204,6 +204,7 @@ pub(crate) fn fib_hop(hop: bgpfc_rib::nexthop::Hop) -> Hop {
         onlink: hop.onlink,
         encap: hop.encap,
         source: hop.source,
+        metric: hop.metric,
     }
 }
 
@@ -710,6 +711,7 @@ mod tests {
             onlink: false,
             encap: bgpfc_wire::encap::Encap::None,
             source: None,
+            metric: None,
         };
         hop.into()
     }
@@ -723,6 +725,7 @@ mod tests {
             onlink: false,
             encap: bgpfc_wire::encap::Encap::None,
             source: None,
+            metric: None,
         };
         hop.into()
     }
@@ -1109,6 +1112,7 @@ mod tests {
                         onlink: false,
                         encap: bgpfc_wire::encap::Encap::None,
                         source: None,
+                        metric: None,
                     }
                     .into(),
                 ),
@@ -1128,6 +1132,7 @@ mod tests {
                 onlink: false,
                 encap: bgpfc_wire::encap::Encap::None,
                 source: None,
+                metric: None,
             },
             weight,
         };
@@ -1164,6 +1169,7 @@ mod tests {
                 onlink,
                 encap: bgpfc_wire::encap::Encap::None,
                 source: None,
+                metric: None,
             };
             assert_eq!(
                 fib_hops(&rib.into()),
@@ -1173,6 +1179,7 @@ mod tests {
                     onlink,
                     encap: bgpfc_wire::encap::Encap::None,
                     source: None,
+                    metric: None,
                 })
             );
         }
@@ -1185,6 +1192,7 @@ mod tests {
                     onlink: true,
                     encap: bgpfc_wire::encap::Encap::None,
                     source: None,
+                    metric: None,
                 }),
             },
             result: Ok(()),

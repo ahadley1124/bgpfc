@@ -387,6 +387,7 @@ mod tests {
             onlink: false,
             encap: bgpfc_wire::encap::Encap::None,
             source: None,
+            metric: None,
         };
         let mut part = RouteMsg::through(
             "192.0.2.0/24".parse().unwrap(),
@@ -795,6 +796,7 @@ mod root_tests {
                             onlink: false,
                             encap: bgpfc_wire::encap::Encap::None,
                             source: None,
+                            metric: None,
                         }
                         .into(),
                     ),
@@ -882,6 +884,7 @@ mod root_tests {
                     onlink: false,
                     encap: bgpfc_wire::encap::Encap::None,
                     source: None,
+                    metric: None,
                 })
             };
             let set = |fib: &mut Fib, h, previous| {
@@ -1010,6 +1013,7 @@ mod root_tests {
                 onlink: false,
                 encap: bgpfc_wire::encap::Encap::None,
                 source: None,
+                metric: None,
             });
             for (hop, shown) in [
                 (Some(&discard), "blackhole 203.0.113.0/24"),
@@ -1060,6 +1064,7 @@ mod root_tests {
                                 onlink: false,
                                 encap: bgpfc_wire::encap::Encap::None,
                                 source: None,
+                                metric: None,
                             },
                             weight,
                         })
@@ -1149,6 +1154,7 @@ mod root_tests {
                                 onlink: false,
                                 encap: bgpfc_wire::encap::Encap::None,
                                 source: None,
+                                metric: None,
                             },
                             weight,
                         })
@@ -1207,6 +1213,7 @@ mod root_tests {
                 onlink: false,
                 encap: bgpfc_wire::encap::Encap::None,
                 source: None,
+                metric: None,
             });
             let dst: Prefix = "203.0.113.0/24".parse().unwrap();
             let set = fib.set(Change {
