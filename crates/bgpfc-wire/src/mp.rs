@@ -163,14 +163,16 @@ impl NextHop {
 /// a `NEXT_HOP`. Not host addresses: `0.0.0.0/8`, which RFC 1122 §3.2.1.3
 /// (a) and (b) allow only as a source while a host learns its address;
 /// `127.0.0.0/8`, which §3.2.1.3 (g) keeps inside a host; `224.0.0.0/4`,
-/// which identifies host groups (RFC 1112 §4); and `240.0.0.0/4`, reserved
-/// (RFC 1112 §4), which holds the limited broadcast address
-/// `255.255.255.255` (RFC 1122 §3.2.1.3 (c)). A directed broadcast address
-/// cannot be told apart without the subnet's mask.
+/// which identifies host groups (RFC 1112 §4); and `255.255.255.255`, the
+/// limited broadcast address (RFC 1122 §3.2.1.3 (c)). A directed broadcast
+/// address cannot be told apart without the subnet's mask.
+///
+/// NOTE(interop): RFC 1112 §4 has the rest of `240.0.0.0/4` "reserved for future addressing
+/// modes". Linux gives such addresses to hosts, and BIRD takes them for next hops.
 #[must_use]
 pub const fn is_host_ipv4(a: Ipv4Addr) -> bool {
     let [first, ..] = a.octets();
-    !(first == 0 || first == 127 || first >= 224)
+    !(first == 0 || first == 127 || a.is_multicast() || a.is_broadcast())
 }
 
 /// Whether `a` can be the global address RFC 2545 §3 puts first in an IPv6
@@ -563,7 +565,7 @@ mod tests {
             ("223.255.255.255", true),
             ("224.0.0.0", false),
             ("239.255.255.255", false),
-            ("240.0.0.1", false),
+            ("240.0.0.1", true),
             ("255.255.255.255", false),
         ] {
             let a: Ipv4Addr = a.parse().unwrap();

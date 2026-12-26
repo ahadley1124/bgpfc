@@ -583,11 +583,13 @@ impl UpdateMessage {
         // not attribute discard resets the session. An MP_REACH_NLRI encodes
         // reachable NLRI even when it was too broken to decode.
         let reachable = message.has_reachable() || st.reach;
+        // NOTE(interop): one of a family that we do not know is no error, and nothing is lost
+        // with it. BIRD passes it over.
+        let is_known = |d: &&DisabledFamily| Codec::of(d.family).is_some() || d.family.is_unicast();
         if !reachable
             && st.other_attributes
-            && let Some(notification) = st
-                .disabled
-                .first()
+            && let Some(notification) = (st.disabled.iter())
+                .find(is_known)
                 .map(|d| d.error.clone())
                 .or_else(|| st.withdraw.clone())
         {
@@ -1092,8 +1094,48 @@ fn next_hop_characteristics(raw: &RawAttribute<'_>, peer: PeerKind) -> Outcome {
         })
 }
 
+/// The `PMSI_TUNNEL` attribute (RFC 6514 §5), which goes with routes of EVPN (RFC 7432 §11.2):
+/// Flags, Tunnel Type, MPLS Label (three octets) and Tunnel Identifier. We pass it on, and use it
+/// for nothing.
+///
+/// §5: "a router that receives a BGP Update that contains the PMSI Tunnel attribute with its
+/// Partial bit set determines that the attribute is malformed, the router SHOULD treat this
+/// Update as though all the routes contained in this Update had been withdrawn"; without the bit
+/// RFC 7606 §7.8 and others have the same.
+/// NOTE(interop): as BIRD, of the types we know no tunnel, whose identifier is empty, and ingress
+/// replication, whose is an address. Any other goes on as an attribute that is not recognized.
+fn pmsi_tunnel(raw: &RawAttribute<'_>) -> Outcome {
+    let kept = raw.flags & (flags::OPTIONAL | flags::TRANSITIVE | flags::PARTIAL);
+    let (is_well_formed, unknown) = match raw.value {
+        [_, 0, _, _, _, id @ ..] => (id.is_empty(), 0),
+        [_, 6, _, _, _, id @ ..] => (matches!(id.len(), 4 | 16), 0),
+        [_, _, _, _, _, ..] => (true, flags::PARTIAL),
+        _ => (false, 0),
+    };
+    if raw.category_bits() != flags::OPTIONAL | flags::TRANSITIVE {
+        return Outcome::Withdraw(DecodeError::update(
+            UpdateSubcode::AttributeFlagsError,
+            raw.raw.to_vec(),
+        ));
+    }
+    if !is_well_formed {
+        return Outcome::Withdraw(DecodeError::update(
+            UpdateSubcode::AttributeLengthError,
+            raw.raw.to_vec(),
+        ));
+    }
+    Outcome::Keep(PathAttribute::Unknown {
+        flags: kept | unknown,
+        code: raw.code,
+        value: raw.value.to_vec(),
+    })
+}
+
 /// RFC 4271 §5 and §6.3 for a type code this implementation does not know.
 fn unknown_attribute(raw: &RawAttribute<'_>) -> Result<Outcome, UpdateError> {
+    if raw.code == code::PMSI_TUNNEL {
+        return Ok(pmsi_tunnel(raw));
+    }
     if raw.flags & flags::OPTIONAL == 0 {
         // RFC 4271 §6.3: an unrecognised well-known attribute resets;
         // RFC 7606 leaves this case unchanged.
@@ -1914,7 +1956,6 @@ mod tests {
             [127, 0, 0, 1],
             [224, 0, 0, 5],
             [239, 1, 1, 1],
-            [240, 0, 0, 1],
             [255, 255, 255, 255],
         ] {
             let mut wire = ANNOUNCE.to_vec();
@@ -2792,6 +2833,62 @@ mod tests {
                 reason: DiscardReason::Duplicate
             }]
         );
+    }
+
+    /// RFC 6514 §5, as far as it goes for who only passes the attribute on.
+    #[test]
+    fn a_pmsi_tunnel_is_passed_on_if_it_can_be_read() {
+        let of = |flags: u8, value: &[u8]| {
+            let mut attr = vec![flags, code::PMSI_TUNNEL, u8::try_from(value.len()).unwrap()];
+            attr.extend_from_slice(value);
+            let d = UpdateMessage::decode(&announce_with(&attr), &EBGP4).unwrap();
+            let kept = d.message.attributes.iter().find_map(|a| match a {
+                PathAttribute::Unknown {
+                    flags, code: 22, ..
+                } => Some(*flags),
+                _ => None,
+            });
+            (d.treated_as_withdraw.map(|e| e.subcode), kept)
+        };
+        let length = Some(UpdateSubcode::AttributeLengthError as u8);
+        for (flags, value, expected) in [
+            (
+                0xc0,
+                &[0, 6, 0, 0, 16, 192, 0, 2, 1][..],
+                (None, Some(0xc0)),
+            ),
+            (0xe0, &[0, 6, 0, 0, 16, 192, 0, 2, 1], (None, Some(0xe0))),
+            (0xc0, &[0, 0, 0, 0, 16], (None, Some(0xc0))),
+            // A type that we do not know: as an attribute that is not recognized.
+            (0xc0, &[0, 3, 0, 0, 16, 1], (None, Some(0xe0))),
+            (0xc0, &[0, 6, 0, 0, 16, 192, 0], (length, None)),
+            (0xc0, &[0, 0, 0, 0, 16, 1], (length, None)),
+            (0xc0, &[0, 6], (length, None)),
+            (
+                0x80,
+                &[0, 0, 0, 0, 16],
+                (Some(UpdateSubcode::AttributeFlagsError as u8), None),
+            ),
+        ] {
+            assert_eq!(of(flags, value), expected, "{flags:x} {value:?}");
+        }
+    }
+
+    /// A family that nobody here has is no error of an UPDATE, whatever else is in it.
+    #[test]
+    fn a_family_that_is_not_known_is_passed_over() {
+        let with = |family: [u8; 3]| {
+            let mut value = family.to_vec();
+            value.extend([129, 0]);
+            let mut wire = vec![0, 0, 0, 0, 0x40, 1, 1, 0, 0x80, 15, 5];
+            wire.extend(value);
+            wire[3] = u8::try_from(wire.len() - 4).unwrap();
+            UpdateMessage::decode(&wire, &EBGP4)
+        };
+        let d = with([0, 77, 9]).unwrap();
+        assert_eq!(d.treated_as_withdraw, None);
+        // One that is known, and cannot be read: RFC 7606 §5.2.
+        assert!(with([0, 2, 1]).is_err());
     }
 
     /// RFC 4760 §7: "the speaker MAY terminate the BGP session".
