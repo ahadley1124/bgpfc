@@ -389,6 +389,8 @@ impl Rib {
         }
         let ways = prefixes.iter().map(|p| {
             let route = self.locals.found(*p).map(|(_, l)| l);
+            // One that policy leaves out leads nowhere either.
+            let route = route.filter(|_| self.is_learned(*p));
             let first = route.and_then(|l| Some((l.ways.first()?, l.cost)));
             let hop = |(gateway, oif)| self.s.nexthops.learned_hop(gateway, oif);
             // A network of ours that is a route by itself is the nearer one, and costs nothing.
@@ -399,6 +401,19 @@ impl Rib {
         self.next_hops_moved(&shifts, now, out);
         let changes = self.due(LocalSource::Learned, prefixes, judge, now);
         self.apply_own(changes, now, out);
+    }
+
+    /// Whether import policy lets in what another protocol has found for `prefix`.
+    ///
+    /// Time: O(log n), n of them, and what policy takes.
+    fn is_learned(&self, prefix: Prefix) -> bool {
+        let Some(attrs) = self.learned(prefix) else {
+            return false;
+        };
+        let (info, attrs) = (self.own_info(LocalSource::Learned), attrs.pack());
+        let policies = &self.s.cx.policies;
+        let found = policies.import(&info, prefix.family(), prefix, &attrs, RovState::Disabled);
+        !matches!(found.verdict, crate::Verdict::Reject)
     }
 
     /// The route to `prefix` that another protocol has found.

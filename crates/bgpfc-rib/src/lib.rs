@@ -3349,7 +3349,9 @@ impl Rib {
                 let attrs = &best.attrs;
                 // RFC 9234 §5: nor is there anything for policy to say of these.
                 let marked = attrs.forward() != Forward::Nowhere && otc::blocks_egress(attrs, to);
-                if marked || by.stays(source, attrs, to) {
+                let from = &self.s.peer(best.peer).info;
+                let stale = from.options.long_lived.stale(attrs) && !to.takes_stale();
+                if marked || stale || by.stays(source, attrs, to) {
                     return None;
                 }
                 let names = self.s.cx.names.subject(prefix);
@@ -4223,13 +4225,10 @@ impl Sessions {
         if by.summaries.hide(prefix, aggregate, to) {
             return Next::Nothing;
         }
-        // RFC 9494 §4.3: "The route SHOULD NOT be advertised to any neighbor
-        // from which the Long-Lived Graceful Restart Capability has not been
-        // received", and to one "The LLGR_STALE community MUST NOT be removed".
+        // RFC 9494 §4.3, and to who may have it "The LLGR_STALE community MUST NOT be
+        // removed".
         let long_lived = (self.peer(best.peer).info.options.long_lived).stale(&best.attrs);
-        // NOTE(interop): BIRD does not look where communities are not to be interpreted.
-        let is_passed = to.options.passes.communities == peer::Communities::Passed;
-        if long_lived && !to.options.long_lived.theirs && !is_passed {
+        if long_lived && !to.takes_stale() {
             return Next::Nothing;
         }
         let reflected = reflection::reflected(source, to);
