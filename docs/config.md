@@ -2625,7 +2625,8 @@ each, and the gateway gets the share of both (see **Next hops**). The
 paths one neighbor sends with ADD-PATH may share like those of different
 neighbors.
 
-*Internal routes need care.* bgpfcd knows no interior cost (step e)), so it
+*Internal routes need care.* bgpfcd knows no interior cost (step e)) behind a
+router without `igp-cost kernel-metric`, so it
 takes border routers at different distances for level. Where the others in
 the AS choose by distance, two routers can then send the same traffic to
 each other. Use `internal` above 1 only where the paths are as far, as in a

@@ -2099,7 +2099,8 @@ fn next_hop_lines(r: &NextHopsChanged, debug: bool) -> Vec<Line> {
                 if let Some(through) = through {
                     fields.push(("through", through.to_string()));
                 }
-                if cost > 0 {
+                // One that nobody says is no news.
+                if cost > 0 && cost != bgpfc_rib::nexthop::UNKNOWN_COST {
                     fields.push(("cost", cost.to_string()));
                 }
             }

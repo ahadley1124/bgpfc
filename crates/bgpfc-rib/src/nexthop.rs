@@ -429,7 +429,7 @@ impl fmt::Display for NextHopReport {
     /// `blackhole`, `ADDR unresolved`, `ADDR is our own address`, or `ADDR via GATEWAY dev NAME` (`dev` with the
     /// index when the name is unknown, nothing without an interface), then
     /// ` onlink` when the gateway is, all that packets are put into when labels of the way there
-    /// are part of it, and ` cost N` when there is one.
+    /// are part of it, and ` cost N` when somebody says one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(name) = Hop::drops(self.to.addr) {
             return f.write_str(name);
@@ -451,7 +451,7 @@ impl fmt::Display for NextHopReport {
                 if hop.encap != self.to.encap && !hop.encap.is_nothing() {
                     write!(f, " {}", hop.encap)?;
                 }
-                if cost > 0 {
+                if cost > 0 && cost != UNKNOWN_COST {
                     write!(f, " cost {cost}")?;
                 }
                 Ok(())
