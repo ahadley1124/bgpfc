@@ -486,6 +486,7 @@ fn prefix_limit(m: &MaximumPrefix) -> PrefixLimit {
         counted: match m.on {
             LimitOn::Accepted => Counted::Accepted,
             LimitOn::Received => Counted::Received,
+            LimitOn::Kept => Counted::Kept,
             LimitOn::Sent => Counted::Sent,
         },
         max: m.max,

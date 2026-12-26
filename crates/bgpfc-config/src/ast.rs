@@ -1612,6 +1612,9 @@ pub enum LimitOn {
     Accepted,
     /// `maximum-prefix-received`: those and the ones it rejected.
     Received,
+    /// BIRD's `receive limit`: those that are kept, the rejected ones among them with `import
+    /// keep filtered` alone.
+    Kept,
     /// `maximum-prefix-out`: those the neighbor is sent.
     Sent,
 }
@@ -1623,6 +1626,7 @@ impl LimitOn {
         match self {
             LimitOn::Accepted => "maximum-prefix",
             LimitOn::Received => "maximum-prefix-received",
+            LimitOn::Kept => "receive limit",
             LimitOn::Sent => "maximum-prefix-out",
         }
     }

@@ -1019,6 +1019,7 @@ fn describe_limits(limits: &[PrefixLimit]) -> String {
         let counted = match l.counted {
             Counted::Accepted => "",
             Counted::Received => "received ",
+            Counted::Kept => "kept ",
             Counted::Sent => "sent ",
         };
         format!("{counted}{}={}", l.family, l.max)
