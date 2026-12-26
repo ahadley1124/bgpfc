@@ -212,6 +212,9 @@ numbers. What differs:
 - `show route table all` has no line for the tables `NAME!aux` that BIRD keeps beside those with ROAs.
 - `show route export table` has what a neighbor is sent without `export table on` too.
 - `mrtdump` is refused: `mrt` in a file of bgpfcd's own has every UPDATE written.
+- A route has its new time in `show route`, with `route-times`, when something of it changed. BIRD
+  3.4.1 gives it one as well the first time that the neighbor sends it again as it was, and never
+  after that; BIRD 2.20.1 does not.
 - A filter that puts more than about 20,000 ASes or communities together in one value fails, and
   the route is rejected: no message has room for as many. BIRD goes on with a route it cannot send.
 - A list of communities that a filter has left empty is not among the attributes of `show route all`,
