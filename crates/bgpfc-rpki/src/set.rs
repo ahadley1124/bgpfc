@@ -120,6 +120,17 @@ impl VrpSet {
         family_vrps(&self.v4).chain(family_vrps(&self.v6))
     }
 
+    /// The VRPs that cover `prefix` (RFC 6811 §2), shortest prefix first: a
+    /// lookup for each prefix length in use, however many VRPs there are.
+    #[must_use]
+    pub fn covering(&self, prefix: Prefix) -> Vec<Vrp> {
+        match prefix {
+            Prefix::V4 { addr, len } => covering_in(&self.v4, u32::from(addr), len),
+            Prefix::V6 { addr, len } => covering_in(&self.v6, u128::from(addr), len),
+            Prefix::Object(_) => Vec::new(),
+        }
+    }
+
     /// The validation state of a route for `prefix` whose Route Origin
     /// ASN is `origin` (RFC 6811 §2). `Disabled` for what is no IP prefix alone,
     /// which no ROA is about.
@@ -171,6 +182,16 @@ fn family_vrps<K: Bits>(family: &Family<K>) -> impl Iterator<Item = Vrp> + '_ {
             .iter()
             .map(move |a| Vrp::from_parts(key.prefix(len), a.max_len, a.asn))
     })
+}
+
+fn covering_in<K: Bits>(family: &Family<K>, key: K, len: u8) -> Vec<Vrp> {
+    let mut covering = Vec::new();
+    for l in 0..=len {
+        let network = key.masked(l);
+        let vrps = auths(family, network, l).iter();
+        covering.extend(vrps.map(|a| Vrp::from_parts(network.prefix(l), a.max_len, a.asn)));
+    }
+    covering
 }
 
 fn validate_in<K: Bits>(family: &Family<K>, key: K, len: u8, origin: RouteOrigin) -> RovState {

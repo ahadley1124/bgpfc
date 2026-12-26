@@ -1436,13 +1436,6 @@ fn render_transitions(r: &TransitionsReport, now: Instant) -> Reply {
     }
 }
 
-/// Whether `vrp` Covers `route`: it is the route's prefix or less specific
-/// (RFC 6811 §2).
-fn covers(vrp: Prefix, route: Prefix) -> bool {
-    vrp.prefix_len() <= route.prefix_len()
-        && Prefix::new(route.addr(), vrp.prefix_len()) == Some(vrp)
-}
-
 /// `show rpki validate`: the RFC 6811 §2 state of a route to `prefix`
 /// from `origin` against the VRPs the RIB validates with, and the VRPs
 /// that Cover it, marked where they Match.
@@ -1452,8 +1445,7 @@ fn render_validation(r: &RpkiReport, prefix: Prefix, origin: Asn) -> Reply {
     let rov = vrps.map_or(RovState::Disabled, |v| v.validate(prefix, route));
     let mut covering: Vec<(Vrp, bool)> = vrps
         .into_iter()
-        .flat_map(VrpSet::iter)
-        .filter(|vrp| covers(vrp.prefix(), prefix))
+        .flat_map(|v| v.covering(prefix))
         .map(|vrp| {
             // Matched as VrpSet::validate has it, one VRP at a time.
             let one: VrpSet = [vrp].into_iter().collect();
