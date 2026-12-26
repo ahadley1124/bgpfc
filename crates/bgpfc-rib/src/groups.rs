@@ -213,8 +213,11 @@ impl Sessions {
                     .any(|r| g.is_through(&r.attrs))
             });
             let told = any.map(|any| {
-                let before = self.exported(self.exporting_before(), family, prefix, old, any);
-                let after = self.exported(self.exporting(), family, prefix, new, any);
+                if batches.made.len() <= n {
+                    batches.made.resize_with(n + 1, Default::default);
+                }
+                let made = &mut batches.made[n];
+                let (before, after) = self.exported_both(made, (family, prefix), (old, new), any);
                 (any, before, after)
             });
             let told = told.filter(|(_, before, after)| {

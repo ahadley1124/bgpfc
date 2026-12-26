@@ -89,6 +89,37 @@ impl Policies for Local {
         imported
     }
 
+    fn import_next(
+        &self,
+        route: (&PeerInfo, AddressFamily, Prefix),
+        attrs: &AttrSet,
+        rov: RovState,
+        last: &mut Option<usize>,
+    ) -> (Option<Verdict>, Option<RovState>, bool) {
+        let (peer, family, prefix) = route;
+        if self.drains(peer) {
+            *last = None;
+            let i = self.import(peer, family, prefix, attrs, rov);
+            return (Some(i.verdict), i.rov, i.undamped);
+        }
+        self.policies.import_next(route, attrs, rov, last)
+    }
+
+    fn export_next(
+        &self,
+        route: (&PeerInfo, AddressFamily, Prefix),
+        attrs: &AttrSet,
+        egress: &Egress<'_>,
+        last: &mut Option<usize>,
+    ) -> Option<Verdict> {
+        let (peer, family, prefix) = route;
+        if self.drains(peer) {
+            *last = None;
+            return Some(self.export_validated(peer, family, prefix, attrs, egress));
+        }
+        self.policies.export_next(route, attrs, egress, last)
+    }
+
     fn export(
         &self,
         peer: &PeerInfo,
