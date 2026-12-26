@@ -6,7 +6,6 @@
 mod neighbor;
 mod planes;
 
-use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -490,11 +489,10 @@ impl<'f> Lower<'f> {
 
     /// Those of `static`, and those that `direct` and `learn` take from the kernel.
     fn own_routes(&mut self) {
-        // With what puts one before another to the same prefix: a higher preference, and then
-        // that it came through fewer pipes, as BIRD keeps the route that it had first.
-        let mut networks: Vec<((Reverse<u32>, usize), Network)> = Vec::new();
+        // With the pipes that they came through: of those with one preference, BIRD keeps the
+        // route that it had first.
+        let mut networks: Vec<(usize, Network)> = Vec::new();
         let mut channels: Vec<ChannelFilter> = Vec::new();
-        let mut settings: Vec<Statement> = Vec::new();
         let mut pos = Pos { line: 1, col: 1 };
         for p in self.protocols() {
             let Kind::Static(s) = &p.kind else { continue };
@@ -509,7 +507,7 @@ impl<'f> Lower<'f> {
                 continue;
             }
             pos = (self.pos)(&p.at);
-            let own = c.preference.unwrap_or(preference(&p.kind));
+            let mut settings: Vec<Statement> = Vec::new();
             for r in &s.routes {
                 if let Net::Roa(..) | Net::Aspa(_) = r.net {
                     let text = format!("Route {} incompatible with channel type", r.net);
@@ -530,27 +528,25 @@ impl<'f> Lower<'f> {
                     self.check(&r.at, Some(&Through::Filter(Arc::clone(f))), false);
                     settings.push(only_for(network.prefix, &p.name, f));
                 }
-                networks.push(((Reverse(own), c.pipes), network));
+                networks.push((c.pipes, network));
             }
             let Some(family) = family(&c.name) else {
                 self.wrong(&c.at, "bgpfcd has static routes to IP prefixes alone");
                 continue;
             };
             self.check(&c.at, c.import.as_ref(), false);
-            let import = c.import.clone().unwrap_or(Through::All);
+            let mut import = c.import.clone().unwrap_or(Through::All);
+            if !settings.is_empty() {
+                let (body, slots) = body_of(&import);
+                settings.extend(body);
+                import = Through::Filter(made(settings, slots));
+            }
+            let own = c.preference.unwrap_or(preference(&p.kind));
             into(&mut channels, family, (&p.name, import, own));
         }
         if networks.is_empty() {
             self.taken_routes();
             return;
-        }
-        if !settings.is_empty() {
-            for c in &mut channels {
-                let mut body = settings.clone();
-                let more = body_of(&c.through);
-                body.extend(more.0);
-                c.through = Through::Filter(made(body, more.1));
-            }
         }
         let policy = self.filtering("static", channels);
         networks.sort_by_key(|(first, _)| *first);
