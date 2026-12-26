@@ -38,7 +38,6 @@ fn files_are_told_apart_by_what_stands_in_them() {
 #[test]
 fn what_cannot_be_done_is_refused_and_says_why() {
     for (options, channel, why) in [
-        ("prefer older on;", "", "compares router IDs"),
         ("enable as4 off;", "", "AS numbers of four octets"),
         ("capabilities off;", "", "advertises its capabilities"),
         ("default bgp_med 7;", "", "a MED that is missing for 0"),

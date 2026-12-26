@@ -260,6 +260,7 @@ neighbor-item
              | "bgpsec-not-valid" ( "accept" | "drop" ) ";"
                                                      (* default accept; external neighbors with `bgpsec` *)
              | "enforce-first-as" yes-no ";"         (* default yes; external neighbors only *)
+             | "prefer-older" yes-no ";"             (* default no; see "Route selection" *)
              | "flowspec-validation" yes-no ";"      (* default yes; see "Flow specifications" *)
              | "segment-routing" yes-no ";"          (* default: yes for a neighbor of our AS or
                                                         confederation; see "Segment routing" *)
@@ -2532,7 +2533,10 @@ the rest:
    is known and every route ties, as with BIRD and FRR when they know no
    IGP metric.
 8. f): the lowest BGP Identifier of the neighbor, or the ORIGINATOR_ID of
-   a route that a route reflector sent (RFC 4456 §9).
+   a route that a route reflector sent (RFC 4456 §9). With `prefer-older yes;`
+   for either of two external neighbors, a route that is used stays instead of
+   giving way to one that only this step prefers (RFC 5004): fewer changes for
+   others to follow, while which route is used depends on what came first.
 9. RFC 4456 §9: the shortest CLUSTER_LIST, a route without one counting as
    0.
 10. g): the lowest neighbor address.

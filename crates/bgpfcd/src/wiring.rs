@@ -12,7 +12,7 @@ use bgpfc_fsm::{Config, Damping, SendHoldTime};
 use bgpfc_rib::edge::{Edge, Service, Vrf};
 use bgpfc_rib::local::Way;
 use bgpfc_rib::nexthop::{Hop, IgpCost};
-use bgpfc_rib::peer::{Communities, Compares, Link, Passes, Rejected};
+use bgpfc_rib::peer::{AmongEquals, Communities, Compares, Link, Passes, Rejected};
 use bgpfc_rib::services::Services;
 use bgpfc_rib::{
     Aggregation, Ases, LocalAs, LongLived, Network, Origination, OwnMarks, SessionOptions,
@@ -375,6 +375,11 @@ fn session_options(
             any_cost: n.also.contains(&Also::AnyCost)
                 || (config.bird.is_some() && n.next_hop_check == ast::NextHopCheck::On),
             all_meds: n.also.contains(&Also::AllMeds),
+            among_equals: if n.also.contains(&Also::PreferOlder) {
+                AmongEquals::Older
+            } else {
+                AmongEquals::Lowest
+            },
         },
         rejected: if n.also.contains(&Also::KeepFiltered) {
             Rejected::Held

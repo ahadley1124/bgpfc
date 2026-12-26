@@ -90,7 +90,7 @@ use crate::attr_set::AttrSet;
 use crate::extra::Extra;
 use crate::local::LocalSource;
 use crate::nexthop::UNKNOWN_COST;
-use crate::peer::{Compares, PeerInfo, is_long_lived_stale};
+use crate::peer::{AmongEquals, Compares, PeerInfo, is_long_lived_stale};
 
 /// What Phase 2 compares about the peer a route was learned from. It is
 /// fixed for the life of a session, so the RIB keeps one per peer rather
@@ -568,6 +568,24 @@ pub(crate) fn beats(a: &Candidate<'_>, b: &Candidate<'_>, ranking: Ranking) -> b
         .map(|s| s.compare(a, b))
         .find(|o| o.is_ne());
     decided == Some(Ordering::Greater)
+}
+
+/// Whether `used`, the best route until now, stays it though `other` [`beats`] it: the operator
+/// prefers the older of two external routes that nothing tells apart before the BGP Identifiers.
+///
+/// Implements: RFC 5004 §3, where "both routes are received from external peers" and step f) would
+/// have to decide. Not between two of one Identifier.
+///
+/// Time: O(1).
+pub(crate) fn stays(used: &Candidate<'_>, other: &Candidate<'_>, ranking: Ranking) -> bool {
+    let is_older = |c: &Candidate<'_>| c.from.compares.among_equals == AmongEquals::Older;
+    (is_older(used) || is_older(other))
+        && used.from.kind == PeerKind::External
+        && other.from.kind == PeerKind::External
+        && used.originator() != other.originator()
+        && (ORDER[..PREFERENCES].iter())
+            .filter(|s| s.applies(ranking))
+            .all(|s| s.compare(used, other).is_eq())
 }
 
 /// [`best`] of `n` candidates that all have the same MED, in one pass, or

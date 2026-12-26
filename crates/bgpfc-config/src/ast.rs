@@ -1583,6 +1583,9 @@ pub enum Also {
     AnyLength,
     /// `igp metric off`: nor how far away the next hops are.
     AnyCost,
+    /// `prefer older`: of two external routes that nothing else tells apart, the one that is used
+    /// already stays (RFC 5004).
+    PreferOlder,
     /// `med metric on`: MEDs count between any two neighbors.
     AllMeds,
     /// `deterministic med on`. Route selection always is as that says (RFC 4271 §9.1.2.2 c), and

@@ -1895,6 +1895,7 @@ struct NeighborBuilder {
     local_as: Once<LocalAs>,
     next_hop_check: Once<bool>,
     first_as: Once<bool>,
+    prefer_older: Once<bool>,
     flow_validation: Once<bool>,
     segment_routing: Once<bool>,
     route_server_client: Once<bool>,
@@ -1963,6 +1964,7 @@ impl NeighborBuilder {
             local_as: Once::new("local-as"),
             next_hop_check: Once::new("next-hop-check"),
             first_as: Once::new("enforce-first-as"),
+            prefer_older: Once::new("prefer-older"),
             flow_validation: Once::new("flowspec-validation"),
             segment_routing: Once::new("segment-routing"),
             route_server_client: Once::new("route-server-client"),
@@ -2065,6 +2067,7 @@ impl NeighborBuilder {
             "aigp" => self.aigp.read(l, t, Lowerer::yes_no),
             "bgpsec" | "bgpsec-not-valid" => self.bgpsec.statement(l, t),
             "enforce-first-as" => self.first_as.read(l, t, Lowerer::yes_no),
+            "prefer-older" => self.prefer_older.read(l, t, Lowerer::yes_no),
             "flowspec-validation" => self.flow_validation.read(l, t, Lowerer::yes_no),
             "segment-routing" => self.segment_routing.read(l, t, Lowerer::yes_no),
             "damping" => self.damping(l, t),
@@ -2477,7 +2480,8 @@ impl NeighborBuilder {
         let graceful_restart = restarts == Restarts::Yes;
         let enhanced_refresh = self.enhanced_refresh.value.unwrap_or(true);
         self.check_options(l, &label, (graceful_restart, enhanced_refresh));
-        let (restart, also) = self.restart_times(restarts);
+        let (restart, mut also) = self.restart_times(restarts);
+        also.extend((self.prefer_older.value == Some(true)).then_some(Also::PreferOlder));
         let refresh = enhanced_refresh.then(|| self.refresh_times());
         let extended_next_hop = if self.extended_next_hop.value.unwrap_or(false) {
             over_ipv6(self.families.value.as_deref())
