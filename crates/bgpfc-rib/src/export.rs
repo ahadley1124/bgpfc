@@ -111,7 +111,7 @@ pub fn export(
     attrs: &AttrSet,
     to: &PeerInfo,
 ) -> Option<PathAttrs> {
-    if !eligible(family, source, to) || !permitted(family, attrs, to) {
+    if !eligible(family, source, to) || stays(attrs, to) || !permitted(family, attrs, to) {
         return None;
     }
     Some(rewrite(us, family, attrs, to))
@@ -149,9 +149,35 @@ fn only_to_customer(us: Ases, attrs: &AttrSet, to: &PeerInfo) -> Option<Asn> {
     otc::egress(us, attrs.otc(), to)
 }
 
-/// Whether attributes allow a route of `family` to `to` at all: RFC 1997
-/// `NO_ADVERTISE` goes nowhere; `NO_EXPORT` and `NO_EXPORT_SUBCONFED` stay
-/// inside the AS or, of a confederation, the Member-AS. RFC 8950 §4: an IPv6 next hop
+/// Whether the communities of a route keep it from `to`. RFC 1997: "All routes received
+/// carrying a communities attribute containing" `NO_ADVERTISE` go nowhere; those with
+/// `NO_EXPORT` and `NO_EXPORT_SUBCONFED` stay inside the AS or, of a confederation, the
+/// Member-AS.
+///
+/// NOTE(interop): this is asked of a route as we have it, before export policy, as BIRD and
+/// FRR do: what that adds is for the neighbor to act on, and what that removes was heeded.
+///
+/// Time: O(c), c the communities.
+#[must_use]
+pub fn stays(attrs: &AttrSet, to: &PeerInfo) -> bool {
+    // RFC 7947 §2.2.4: what a client of a route server sends "SHOULD NOT be
+    // modified, processed, or removed": they are for the other clients.
+    if to.options.is_client() {
+        return false;
+    }
+    let has = |c| attrs.has_community(c);
+    // RFC 1997: NO_EXPORT stays inside the "BGP confederation boundary",
+    // NO_EXPORT_SUBCONFED inside the Member-AS.
+    has(Community::NO_ADVERTISE)
+        || match to.kind {
+            PeerKind::Internal => false,
+            PeerKind::Confederation => has(Community::NO_EXPORT_SUBCONFED),
+            PeerKind::External => has(Community::NO_EXPORT) || has(Community::NO_EXPORT_SUBCONFED),
+        }
+}
+
+/// Whether the attributes that policy leaves allow a route of `family` to `to` at all, but
+/// for its communities ([`stays`]). RFC 8950 §4: an IPv6 next hop
 /// for IPv4 NLRI goes only to a peer that advertised the capability for
 /// the family, and §5: a next hop passed on unchanged keeps its encoding,
 /// so a peer that cannot take it does not get the route at all. RFC 9234
@@ -162,10 +188,7 @@ fn only_to_customer(us: Ases, attrs: &AttrSet, to: &PeerInfo) -> Option<Asn> {
 /// Time: O(a), a the size of the attributes.
 #[must_use]
 pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool {
-    let silent = attrs.has_community(Community::NO_ADVERTISE);
-    if (silent && !to.options.is_client())
-        || (attrs.marks().forward != Forward::Nowhere && otc::blocks_egress(attrs, to))
-    {
+    if attrs.marks().forward != Forward::Nowhere && otc::blocks_egress(attrs, to) {
         return false;
     }
     if to.options.edge == Edge::Vpn && is_imported(attrs.nlri_rest()) {
@@ -176,23 +199,6 @@ pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool 
     if to.options.sr_domain == SrDomain::Outside
         && matches!(Codec::of(family), Some(Codec::SrPolicy { .. }))
     {
-        return false;
-    }
-    // RFC 1997: NO_EXPORT stays inside the "BGP confederation boundary",
-    // NO_EXPORT_SUBCONFED inside the Member-AS.
-    //
-    // RFC 7947 §2.2.4: what a client of a route server sends "SHOULD NOT be
-    // modified, processed, or removed": they are for the other clients.
-    let stays = match to.kind {
-        _ if to.options.is_client() => false,
-        PeerKind::Internal => false,
-        PeerKind::Confederation => attrs.has_community(Community::NO_EXPORT_SUBCONFED),
-        PeerKind::External => {
-            attrs.has_community(Community::NO_EXPORT)
-                || attrs.has_community(Community::NO_EXPORT_SUBCONFED)
-        }
-    };
-    if stays {
         return false;
     }
     // One whose traffic we drop has no next hop but us.

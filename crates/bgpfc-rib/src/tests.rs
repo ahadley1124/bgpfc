@@ -25,7 +25,9 @@ use crate::export::{Source, export};
 use crate::nexthop::Hop;
 use crate::peer::PeerInfo;
 use crate::reflection::{Reflection, Reflector};
-use crate::{Counted, FibChange, Hops, Output, Over, PrefixLimit, Rib};
+use crate::{
+    Counted, FibChange, Hops, Imported, Output, Over, Policies, PrefixLimit, Rib, Verdict,
+};
 
 mod add_path;
 mod adj_rib_in;
@@ -807,6 +809,59 @@ fn well_known_communities_limit_export() {
     a.communities = vec![Community::NO_ADVERTISE].into();
     assert!(export(LOCAL_AS, V4, src, &a.pack(), &ext).is_none());
     assert!(export(LOCAL_AS, V4, src, &a.pack(), &int).is_none());
+}
+
+/// What export policy adds is for the neighbor to act on; what the route has from before is for
+/// us, whatever policy makes of it. NOTE(interop): BIRD and FRR do the same.
+#[test]
+fn communities_of_export_policy_do_not_keep_a_route_back() {
+    struct Swap;
+    impl Policies for Swap {
+        fn import(
+            &self,
+            _: &PeerInfo,
+            _: AddressFamily,
+            _: Prefix,
+            _: &AttrSet,
+            _: RovState,
+        ) -> Imported {
+            Verdict::Accept.into()
+        }
+
+        fn export(
+            &self,
+            _: &PeerInfo,
+            _: AddressFamily,
+            _: Prefix,
+            attrs: &AttrSet,
+            _: RovState,
+        ) -> Verdict {
+            let mut a = attrs.unpack();
+            a.communities = if a.has_community(Community::NO_EXPORT) {
+                Box::default()
+            } else {
+                [Community::NO_EXPORT].into()
+            };
+            Verdict::Modified(a)
+        }
+    }
+    let mut rib = Rib::with_policies(LOCAL_AS, Box::new(Swap));
+    let (from, to) = (peer("10.0.0.1", 65_001, 1), peer("10.0.0.2", 65_002, 2));
+    for info in [&from, &to] {
+        outputs(|o| rib.peer_up(info.clone(), now(), o));
+    }
+    let plain = attrs(&[65_001], "10.0.0.1");
+    let mut stays = plain.clone();
+    stays.communities = [Community::NO_EXPORT].into();
+    let mut sent = |prefix: &str, a: PathAttrs| {
+        let out = outputs(|o| rib.update(from.addr, &announce(&[prefix], &a), now(), o));
+        sends(&out, to.addr)
+            .into_iter()
+            .flat_map(|m| decode_sent(m, &to))
+            .count()
+    };
+    assert_eq!(sent("192.0.2.0/25", plain), 1);
+    assert_eq!(sent("192.0.2.128/25", stays), 0);
 }
 
 #[test]
