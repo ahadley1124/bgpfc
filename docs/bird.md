@@ -118,7 +118,9 @@ BIRD sends an empty path, which many routers refuse from a neighbor of another A
 **Next hops** resolve in the kernel's routing table, in which bgpfcd sees all routes but its
 own, and through the static routes of the file. In BIRD they resolve in a table of its own, in
 which the kernel's routes are only with `learn`, and routes of BGP as well. (A static route with
-several next hops is not always used by BIRD 3.4.1, depending on their order; here it is.) A route of BGP whose
+several next hops is not always used by BIRD 3.4.1, depending on their order; here it is. Nor does
+`merge paths` put a route to an interface alone together with others here: BIRD tries, the kernel
+refuses it, and the network is left without a route.) A route of BGP whose
 next hop leads nowhere is not used here (RFC 4271 §9.1.2), and `show route filtered` has it. BIRD
 uses one if there is no other, tells its neighbors of it, and has the kernel answer that the
 network is unreachable.
