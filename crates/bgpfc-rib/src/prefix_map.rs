@@ -40,9 +40,16 @@ fn fold(a: u64, b: u64) -> u64 {
     u64::try_from(low ^ product >> 64).unwrap_or_default()
 }
 
+/// What follows the product with a seed. Of prefixes that come one after the other the
+/// products are as far apart as the seed has it, which for one in fifty leaves some buckets with
+/// twice their share: this product, with the golden ratio, takes the order out of them.
+fn finish(hash: u64) -> u64 {
+    fold(hash, 0x9e37_79b9_7f4a_7c15)
+}
+
 impl Key for Ipv4Key {
     fn mix(self, [a, b]: [u64; 2]) -> u64 {
-        fold(self.to_bits() ^ a, b)
+        finish(fold(self.to_bits() ^ a, b))
     }
 }
 
@@ -58,7 +65,7 @@ impl Key for Prefix {
             }
             Prefix::Object(n) => (0, u64::from(u32::from_be_bytes(n)), 0x200),
         };
-        fold(fold(high ^ a, b ^ rest) ^ low, b)
+        finish(fold(fold(high ^ a, b ^ rest) ^ low, b))
     }
 }
 
@@ -1019,31 +1026,42 @@ mod tests {
         assert_eq!(left, [5, 6]);
     }
 
-    /// Prefixes that differ in anything hash to numbers that do.
+    /// Prefixes that differ in anything hash to numbers that do, and with any seeds those that
+    /// follow each other go to all buckets alike.
     #[test]
     fn hashes_spread() {
-        let seeds = Buckets::<Prefix, ()>::default().seeds;
-        let mut all = std::collections::HashSet::new();
-        let mut low = [0u32; 64];
-        let mut n = 0;
-        for i in 0..5000u32 {
-            let v6 = std::net::Ipv6Addr::from(0x2001_0db8_u128 << 96 | u128::from(i) << 80);
-            for p in [
-                Prefix::Object(i.to_be_bytes()),
-                Prefix::new(Ipv4Addr::from_bits(i).into(), 32).unwrap(),
-                Prefix::new(v6.into(), 48).unwrap(),
-                Prefix::new(v6.into(), 64).unwrap(),
-                Prefix::new((v6.to_bits() | u128::from(i)).to_ipv6().into(), 128).unwrap(),
-            ] {
-                let hash = p.mix(seeds);
-                all.insert(hash);
-                low[usize::try_from(hash % 64).unwrap()] += 1;
-                n += 1;
+        let mut state = 1u64;
+        let mut next = || {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            state ^ state >> 32
+        };
+        for _ in 0..60 {
+            let seeds = [next(), next() | 1];
+            let mut all = std::collections::HashSet::new();
+            let mut low = [0u32; 64];
+            let mut n = 0;
+            for i in 0..5000u32 {
+                let v6 = std::net::Ipv6Addr::from(0x2001_0db8_u128 << 96 | u128::from(i) << 80);
+                for p in [
+                    Prefix::Object(i.to_be_bytes()),
+                    Prefix::new(Ipv4Addr::from_bits(i).into(), 32).unwrap(),
+                    Prefix::new(v6.into(), 48).unwrap(),
+                    Prefix::new(v6.into(), 64).unwrap(),
+                    Prefix::new((v6.to_bits() | u128::from(i)).to_ipv6().into(), 128).unwrap(),
+                ] {
+                    let hash = p.mix(seeds);
+                    all.insert(hash);
+                    low[usize::try_from(hash % 64).unwrap()] += 1;
+                    n += 1;
+                }
             }
+            assert_eq!(all.len(), n);
+            // Expected are 390 of each.
+            assert!(
+                low.iter().all(|c| (280..505).contains(c)),
+                "{seeds:?} {low:?}"
+            );
         }
-        assert_eq!(all.len(), n);
-        // Expected are 390 of each.
-        assert!(low.iter().all(|c| (280..500).contains(c)), "{low:?}");
     }
 
     trait ToIpv6 {
