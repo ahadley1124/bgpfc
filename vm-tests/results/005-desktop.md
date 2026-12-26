@@ -380,3 +380,4 @@ test
     again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
     again by itself: aspas_are_shown_and_asked_for FAIL
 1d6eb02 miri-fib PASS 141s  
+1d6eb02 miri-rest PASS 588s  
