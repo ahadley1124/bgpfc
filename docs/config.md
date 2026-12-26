@@ -1661,13 +1661,15 @@ A reflected route carries two attributes that keep it from looping (§8):
 ORIGINATOR_ID, the BGP Identifier of the router that brought it into the
 AS, and CLUSTER_LIST, the clusters it was reflected through, to which
 bgpfcd adds its own. That is `cluster-id`, by default the `router-id`. Two
-reflectors of the same clients may share one: each then ignores what the
-other reflected, which saves memory, but one that loses its session to a
-client loses the client's routes too, since it takes them from no other
-(§7). With a `cluster-id` each, the default, they keep each other's paths
-as a backup. bgpfcd, a reflector or not, ignores a route with its own
-`router-id` as the ORIGINATOR_ID, and a reflector one with its cluster in
-the CLUSTER_LIST. Neither is logged, as a network that works has them.
+reflectors of the same clients may share one: each then keeps what the
+other reflected from its clients, which have it already, so one that loses
+its session to a client can still send packets there itself, but the other
+clients no longer hear of its routes from it (§7). With a `cluster-id` each,
+the default, the paths of the other are a backup for the clients too. bgpfcd,
+a reflector or not, ignores a route with its own
+`router-id` as the ORIGINATOR_ID, and a reflector one from a client with its
+cluster in the CLUSTER_LIST; from another reflector it is used, as BIRD does
+(RFC 4456 §8 would have it ignored too). Neither is logged, as a network that works has them.
 
 `client-to-client-reflection no;` keeps the routes of clients from other
 clients, for clients that are fully meshed. It and `cluster-id` do nothing

@@ -284,10 +284,11 @@ fn second_reflector(lab: &Lab, cluster: Ipv4Addr) -> (String, String, String) {
 
 #[test]
 #[ignore = "needs root, bird, frr and iproute2"]
-fn two_reflectors_of_one_cluster_ignore_each_others_routes() {
+fn two_reflectors_of_one_cluster_use_each_others_routes() {
     // RFC 4456 §7: "all RRs in the same cluster can be configured with a
     // 4-byte CLUSTER_ID so that an RR can discard routes from other RRs in
-    // the same cluster."
+    // the same cluster." NOTE(interop): FRR does; we use them, as BIRD does, and
+    // keep them from the clients.
     let cluster = Ipv4Addr::new(192, 0, 2, 200);
     let s = Setup::start(
         "rrsame",
@@ -312,16 +313,22 @@ fn two_reflectors_of_one_cluster_ignore_each_others_routes() {
             )
             .contains("203.0.113.0")
     });
-    s.wait("BIRD's own route", || {
-        s.ctl(&["show", "routes"]).contains(FROM_C)
+    s.wait("both paths", || {
+        s.ctl(&["show", "routes", FROM_C]).matches(" via ").count() == 2
     });
-    std::thread::sleep(Duration::from_secs(2));
+    // BIRD's own is the best, as it has no CLUSTER_LIST (§9).
     let routes = s.ctl(&["show", "routes", FROM_C]);
+    let line = |via: Ipv4Addr| {
+        routes
+            .lines()
+            .find(|l| l.contains(&format!(" via {via} ")))
+            .unwrap_or_else(|| panic!("{routes}"))
+    };
+    assert!(line(c).starts_with('*'), "{routes}");
     assert!(
-        routes.contains(&format!("via {c} originator {c}")),
+        line(b).ends_with(&format!("originator {c} clusters {cluster}")),
         "{routes}"
     );
-    assert!(!routes.contains(&format!("via {b}")), "{routes}");
 }
 
 #[test]
