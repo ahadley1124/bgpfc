@@ -1002,6 +1002,12 @@ Config {
                     },
                 ],
             ),
+            hostname: None,
+            times: Times {
+                base: None,
+                protocol: None,
+                route: None,
+            },
         },
     ),
     warnings: [],

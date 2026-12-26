@@ -257,6 +257,8 @@ impl<'f> Lower<'f> {
         let first = file.sockets.first();
         let path = first.map_or(SOCKET, |s| &*s.0);
         self.config.control.bird_socket = Some(path.into());
+        self.bird.hostname.clone_from(&self.file.hostname);
+        self.bird.times = self.file.times.clone();
         self.bird.restricted = first.is_some_and(|s| s.1);
         if let Some((at, _)) = &file.mrtdump {
             let used = file.mrtdump_all || self.protocols().any(|p| p.mrtdump == Some(true));

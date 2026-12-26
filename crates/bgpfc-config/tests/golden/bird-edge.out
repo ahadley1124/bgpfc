@@ -3379,16 +3379,20 @@ Config {
             igp_import: None,
             restricted: false,
             router_id_from: None,
+            hostname: None,
+            times: Times {
+                base: None,
+                protocol: Some(
+                    Iso {
+                        long: true,
+                        digits: 0,
+                    },
+                ),
+                route: None,
+            },
         },
     ),
     warnings: [
-        ConfigError {
-            pos: Pos {
-                line: 6,
-                col: 25,
-            },
-            message: "times are as BIRD has them without `timeformat`; the command `timeformat` changes them for a session",
-        },
         ConfigError {
             pos: Pos {
                 line: 12,

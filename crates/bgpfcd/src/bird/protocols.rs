@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bgpfc_birdc::command::{Direction, Protocols, TimeFormat};
+use bgpfc_birdc::command::{Direction, Protocols};
 use bgpfc_birdc::reply::code;
 use bgpfc_config::Config;
 use bgpfc_config::ast::{
@@ -214,7 +214,7 @@ impl Session<'_> {
             code::PROTOCOLS,
             &row("Name", "Proto", "Table", "State", "Since", "Info"),
         )?;
-        let started = self.time(v.started, &TimeFormat::SHORT);
+        let started = self.time(v.started, self.usual.protocol.as_ref());
         // The threads are asked for the details alone.
         let mut reports: HashMap<IpAddr, PeerReport> = HashMap::new();
         let mut stats: HashMap<IpAddr, PeerStats> = HashMap::new();
@@ -261,7 +261,10 @@ impl Session<'_> {
             };
             let block = blocks.get(&addr);
             let (up, info) = state_of(&brief, block.is_some_and(|n| n.passive));
-            let since = self.ago(now.saturating_duration_since(brief.since));
+            let since = self.ago(
+                now.saturating_duration_since(brief.since),
+                self.usual.protocol.as_ref(),
+            );
             let text = row(&name, "BGP", "---", up, &since, &info);
             out.line(code::PROTOCOL, &text)?;
             if !verbose {
