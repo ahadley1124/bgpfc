@@ -21,16 +21,17 @@
 //! Restart capability, its stale routes and the timers that end them, the
 //! families whose route selection is deferred).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, BufWriter, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU8;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -66,6 +67,7 @@ use crate::messages::{
     RibQuery, RibReply, RouteReport, RpkiReport, SidecarReport, TransitionsReport, Which,
 };
 use crate::mrt::Mrt;
+use crate::text;
 
 /// How long a request may take to arrive or a reply to be written.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -522,12 +524,13 @@ pub(crate) fn execute<'a>(ctx: &'a Ctx, cmd: &Command) -> Result<Answer<'a>, Str
 fn reply(ctx: &Ctx, cmd: &Command) -> Result<Reply, String> {
     match cmd {
         Command::ShowNeighbors => {
+            let (stats, restart) = (rib_peers(ctx, None), rib_restart(ctx, None));
             let reports = peer_reports(ctx, None)?;
-            let stats = rib_peers(ctx, None)?;
-            let restart = rib_restart(ctx, None)?;
+            let (stats, restart) = (stats.get()?, restart.get()?);
             Ok(render_neighbors(&reports, &stats, &restart))
         }
         Command::ShowNeighbor(addr) => {
+            let (stats, restart) = (rib_peers(ctx, Some(*addr)), rib_restart(ctx, Some(*addr)));
             let reports = peer_reports(ctx, Some(*addr))?;
             let Some(report) = reports.all.first() else {
                 let why = if reports.silent.is_empty() {
@@ -537,9 +540,7 @@ fn reply(ctx: &Ctx, cmd: &Command) -> Result<Reply, String> {
                 };
                 return Err(why);
             };
-            let stats = rib_peers(ctx, Some(*addr))?;
-            let restart = rib_restart(ctx, Some(*addr))?;
-            Ok(render_neighbor(report, &stats, &restart))
+            Ok(render_neighbor(report, &stats.get()?, &restart.get()?))
         }
         // One destination and every route the Adj-RIBs-In hold for it.
         // Without one, execute answers with a listing.
@@ -547,20 +548,21 @@ fn reply(ctx: &Ctx, cmd: &Command) -> Result<Reply, String> {
             family,
             prefix,
             which,
-        } => Ok(render_routes(&rib_routes(
-            ctx, *family, *prefix, None, *which,
-        )?)),
+        } => Ok(render_routes(
+            &rib_routes(ctx, *family, *prefix, None, *which).get()?,
+        )),
         // invariant: execute answers it with a listing.
         Command::ShowFib => unreachable!("show fib is a listing"),
-        Command::ShowNextHops => Ok(render_next_hops(&rib_next_hops(ctx)?)),
+        Command::ShowNextHops => Ok(render_next_hops(&rib_next_hops(ctx).get()?)),
         Command::ShowStatus => status(ctx),
-        Command::ShowConvergence => rib_convergence(ctx).map(|r| render_convergence(&r)),
-        Command::ShowDamping(peer) => rib_damped(ctx, *peer).map(|d| render_damped(&d)),
+        Command::ShowConvergence => rib_convergence(ctx).get().map(|r| render_convergence(&r)),
+        Command::ShowDamping(peer) => rib_damped(ctx, *peer).get().map(|d| render_damped(&d)),
         Command::ClearDamping(peer) => clear_damping(ctx, *peer),
         Command::ShowRpki => Ok(render_rpki(&rpki_report(ctx)?, Instant::now())),
-        Command::ShowRpkiTransitions => {
-            Ok(render_transitions(&rib_transitions(ctx)?, Instant::now()))
-        }
+        Command::ShowRpkiTransitions => Ok(render_transitions(
+            &rib_transitions(ctx).get()?,
+            Instant::now(),
+        )),
         Command::ValidateRpki { prefix, origin } => {
             Ok(render_validation(&rpki_report(ctx)?, *prefix, *origin))
         }
@@ -635,28 +637,27 @@ struct StatusReport {
 }
 
 fn status(ctx: &Ctx) -> Result<Reply, String> {
-    let reports = peer_reports(ctx, None)?;
-    let established = (reports.all.iter())
-        .filter(|r| r.state == bgpfc_fsm::State::Established)
+    // All are asked before the first answer is waited for.
+    let (tx, fib_mode) = sync_channel(1);
+    let fib = ctx.fib.send(FibMsg::Mode(tx));
+    let (restart, convergence) = (rib_restart(ctx, None), rib_convergence(ctx));
+    // Over CoordMsg::Rpki, as `show rpki` asks: the control threads
+    // read no shared state (AGENTS.md §3).
+    let rpki = ask_rpki(ctx);
+    let neighbors = briefs(ctx)?;
+    let established = (neighbors.iter())
+        .filter(|(_, b)| b.state == bgpfc_fsm::State::Established)
         .count();
-    let (tx, rx) = sync_channel(1);
-    let fib_mode = ctx
-        .fib
-        .send(FibMsg::Mode(tx))
-        .ok()
-        .and_then(|()| rx.recv_timeout(QUERY_TIMEOUT).ok());
     Ok(render_status(
         &StatusReport {
             local_as: ctx.local_as,
             router_id: ctx.router_id,
-            neighbors: reports.all.len() + reports.silent.len(),
+            neighbors: neighbors.len(),
             established,
-            fib_mode,
-            restart: rib_restart(ctx, None).ok(),
-            convergence: rib_convergence(ctx).ok(),
-            // Over CoordMsg::Rpki, as `show rpki` asks: the control threads
-            // read no shared state (AGENTS.md §3).
-            rpki: rpki_report(ctx).ok(),
+            fib_mode: (fib.ok()).and_then(|()| fib_mode.recv_timeout(QUERY_TIMEOUT).ok()),
+            restart: restart.get().ok(),
+            convergence: convergence.get().ok(),
+            rpki: rpki.and_then(|rx| rpki_answer(&rx)).ok(),
         },
         Instant::now(),
     ))
@@ -935,15 +936,21 @@ fn ok_reply(message: &str) -> Reply {
 /// full queue is answered at once instead, as a coordinator that did not
 /// answer is.
 pub(crate) fn rpki_report(ctx: &Ctx) -> Result<RpkiReport, String> {
+    rpki_answer(&ask_rpki(ctx)?)
+}
+
+fn ask_rpki(ctx: &Ctx) -> Result<Receiver<RpkiReport>, String> {
     let (tx, rx) = sync_channel(1);
-    ctx.coord
-        .try_send(CoordMsg::Rpki(tx))
-        .map_err(|e| match e {
-            TrySendError::Full(_) => "coordinator busy".to_owned(),
-            TrySendError::Disconnected(_) => "coordinator gone".to_owned(),
-        })?;
-    rx.recv_timeout(QUERY_TIMEOUT)
-        .map_err(|_| "coordinator did not answer".to_owned())
+    let sent = ctx.coord.try_send(CoordMsg::Rpki(tx));
+    sent.map(|()| rx).map_err(|e| match e {
+        TrySendError::Full(_) => "coordinator busy".to_owned(),
+        TrySendError::Disconnected(_) => "coordinator gone".to_owned(),
+    })
+}
+
+fn rpki_answer(from: &Receiver<RpkiReport>) -> Result<RpkiReport, String> {
+    let answer = from.recv_timeout(QUERY_TIMEOUT);
+    answer.map_err(|_| "coordinator did not answer".to_owned())
 }
 
 /// Whole seconds from `earlier` to `later`; 0 if `later` is not later.
@@ -1362,16 +1369,11 @@ fn write_rpki(j: &mut Json, r: &RpkiReport, now: Instant) {
 }
 
 /// Ask the RIB thread for the routes whose state changed last.
-fn rib_transitions(ctx: &Ctx) -> Result<TransitionsReport, String> {
-    let (tx, rx) = sync_channel(1);
-    ctx.rib
-        .send(RibMsg::Query(RibQuery::Transitions, tx))
-        .map_err(|_| "rib thread gone".to_owned())?;
-    match rx.recv_timeout(QUERY_TIMEOUT) {
-        Ok(RibReply::Transitions(r)) => Ok(r),
-        Ok(_) => Err("unexpected reply".to_owned()),
-        Err(_) => Err("rib did not answer".to_owned()),
-    }
+fn rib_transitions(ctx: &Ctx) -> Later<TransitionsReport> {
+    Later::ask(ctx, RibQuery::Transitions, |r| match r {
+        RibReply::Transitions(r) => Some(r),
+        _ => None,
+    })
 }
 
 /// `show rpki transitions` (issue #59: "An operator needs to see that a
@@ -1526,6 +1528,78 @@ pub(crate) struct Reports {
     pub(crate) silent: Vec<IpAddr>,
 }
 
+/// An answer of the RIB thread that is on its way. What needs several asks for all of them
+/// before it waits for one: the thread then answers them in a row, and is woken once.
+pub(crate) struct Later<T> {
+    /// `None` without a RIB thread.
+    from: Option<Receiver<RibReply>>,
+    take: fn(RibReply) -> Option<T>,
+}
+
+impl<T> Later<T> {
+    fn ask(ctx: &Ctx, query: RibQuery, take: fn(RibReply) -> Option<T>) -> Later<T> {
+        let (tx, rx) = sync_channel(1);
+        let sent = ctx.rib.send(RibMsg::Query(query, tx));
+        Later {
+            from: sent.ok().map(|()| rx),
+            take,
+        }
+    }
+
+    /// Wait for it.
+    ///
+    /// # Errors
+    /// It does not come, or bgpfcd is still starting.
+    pub(crate) fn get(self) -> Result<T, String> {
+        let from = self.from.ok_or("rib thread gone")?;
+        let reply = from.recv_timeout(QUERY_TIMEOUT);
+        let reply = reply.map_err(|_| "rib did not answer".to_owned())?;
+        (self.take)(reply).ok_or_else(|| "bgpfcd is starting".to_owned())
+    }
+}
+
+/// How each neighbor does, in the order of their addresses, without asking their threads.
+pub(crate) fn briefs(ctx: &Ctx) -> Result<Vec<(IpAddr, crate::peer::Brief)>, String> {
+    let table = ctx.peers.read();
+    let table = table.map_err(|_| "peer table poisoned".to_owned())?;
+    let mut all: Vec<_> = table.values().map(|h| (h.addr, h.brief())).collect();
+    all.sort_by_key(|(addr, _)| *addr);
+    Ok(all)
+}
+
+/// `show neighbors` in lines.
+fn neighbor_lines(ctx: &Ctx, now: Instant) -> Result<Vec<String>, String> {
+    let stats = rib_peers(ctx, None).get()?;
+    let mut lines = vec![neighbor_line(
+        ["neighbor", "as", "state", "since", "received"],
+        "advertised",
+    )];
+    let stats: HashMap<IpAddr, Counts> = (stats.iter())
+        .map(|(info, stats)| (info.addr, sums(stats)))
+        .collect();
+    for (addr, b) in briefs(ctx)? {
+        let c = stats.get(&addr).copied().unwrap_or_default();
+        let since = now.saturating_duration_since(b.since).as_secs();
+        let of = [
+            addr.to_string(),
+            b.remote_as.0.to_string(),
+            b.state.to_string(),
+            format!("{since}s"),
+            c.received.to_string(),
+        ];
+        lines.push(neighbor_line(
+            of.each_ref().map(String::as_str),
+            &c.advertised.to_string(),
+        ));
+    }
+    Ok(lines)
+}
+
+/// A line of it.
+fn neighbor_line([addr, asn, state, since, received]: [&str; 5], advertised: &str) -> String {
+    format!("{addr:<40} {asn:>10} {state:<12} {since:>9} {received:>9} {advertised:>9}")
+}
+
 /// Ask every peer thread (or one) for its state: all at once, so that one that is busy keeps
 /// nobody waiting for longer than [`QUERY_TIMEOUT`].
 pub(crate) fn peer_reports(ctx: &Ctx, only: Option<IpAddr>) -> Result<Reports, String> {
@@ -1565,16 +1639,11 @@ pub(crate) fn peer_reports(ctx: &Ctx, only: Option<IpAddr>) -> Result<Reports, S
 pub(crate) fn rib_peers(
     ctx: &Ctx,
     only: Option<IpAddr>,
-) -> Result<Vec<(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)>, String> {
-    let (tx, rx) = sync_channel(1);
-    ctx.rib
-        .send(RibMsg::Query(RibQuery::Peers(only), tx))
-        .map_err(|_| "rib thread gone".to_owned())?;
-    match rx.recv_timeout(QUERY_TIMEOUT) {
-        Ok(RibReply::Peers(p)) => Ok(p),
-        Ok(_) => Err("unexpected reply".to_owned()),
-        Err(_) => Err("rib did not answer".to_owned()),
-    }
+) -> Later<Vec<(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)>> {
+    Later::ask(ctx, RibQuery::Peers(only), |r| match r {
+        RibReply::Peers(p) => Some(p),
+        _ => None,
+    })
 }
 
 /// A neighbor's routes, in all or in one family: received (what the RFC
@@ -1595,28 +1664,20 @@ fn num(n: usize) -> u64 {
 
 /// Graceful Restart as the RIB has it: the deferred families and the
 /// peers with stale routes.
-fn rib_convergence(ctx: &Ctx) -> Result<Convergence, String> {
-    let (tx, rx) = sync_channel(1);
-    ctx.rib
-        .send(RibMsg::Query(RibQuery::Convergence, tx))
-        .map_err(|_| "rib thread gone".to_owned())?;
-    match rx.recv_timeout(QUERY_TIMEOUT) {
-        Ok(RibReply::Convergence(Some(r))) => Ok(r),
-        Ok(_) => Err("bgpfcd is starting".to_owned()),
-        Err(_) => Err("rib did not answer".to_owned()),
-    }
+fn rib_convergence(ctx: &Ctx) -> Later<Convergence> {
+    // `None` while bgpfcd is starting.
+    Later::ask(ctx, RibQuery::Convergence, |r| match r {
+        RibReply::Convergence(r) => r,
+        _ => None,
+    })
 }
 
 /// The routes that flapped lately (RFC 2439).
-fn rib_damped(ctx: &Ctx, peer: Option<IpAddr>) -> Result<Vec<(String, bgpfc_rib::Damped)>, String> {
-    let (tx, rx) = sync_channel(1);
-    ctx.rib
-        .send(RibMsg::Query(RibQuery::Damped(peer), tx))
-        .map_err(|_| "rib thread gone".to_owned())?;
-    match rx.recv_timeout(QUERY_TIMEOUT) {
-        Ok(RibReply::Damped(all)) => Ok(all),
-        _ => Err("rib did not answer".to_owned()),
-    }
+fn rib_damped(ctx: &Ctx, peer: Option<IpAddr>) -> Later<Vec<(String, bgpfc_rib::Damped)>> {
+    Later::ask(ctx, RibQuery::Damped(peer), |r| match r {
+        RibReply::Damped(all) => Some(all),
+        _ => None,
+    })
 }
 
 fn clear_damping(ctx: &Ctx, peer: Option<IpAddr>) -> Result<Reply, String> {
@@ -1723,28 +1784,26 @@ fn write_convergence(j: &mut Json, c: &Convergence) {
     j.end_array().end_object();
 }
 
-pub(crate) fn rib_restart(ctx: &Ctx, only: Option<IpAddr>) -> Result<RestartReport, String> {
-    let (tx, rx) = sync_channel(1);
-    ctx.rib
-        .send(RibMsg::Query(RibQuery::Restart(only), tx))
-        .map_err(|_| "rib thread gone".to_owned())?;
-    match rx.recv_timeout(QUERY_TIMEOUT) {
-        Ok(RibReply::Restart(r)) => Ok(r),
-        Ok(_) => Err("unexpected reply".to_owned()),
-        Err(_) => Err("rib did not answer".to_owned()),
-    }
+pub(crate) fn rib_restart(ctx: &Ctx, only: Option<IpAddr>) -> Later<RestartReport> {
+    Later::ask(ctx, RibQuery::Restart(only), |r| match r {
+        RibReply::Restart(r) => Some(r),
+        _ => None,
+    })
 }
 
 fn counts(stats: &[(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)], addr: IpAddr) -> Counts {
+    let its = stats.iter().find(|(i, _)| i.addr == addr);
+    its.map_or(Counts::default(), |(_, s)| sums(s))
+}
+
+/// The counts of one neighbor in all families together.
+fn sums(s: &bgpfc_rib::PeerStats) -> Counts {
     let sum = |v: &[(AddressFamily, usize)]| v.iter().map(|(_, n)| n).sum();
-    stats
-        .iter()
-        .find(|(i, _)| i.addr == addr)
-        .map_or(Counts::default(), |(_, s)| Counts {
-            received: sum(&s.received),
-            held: sum(&s.held),
-            advertised: sum(&s.advertised),
-        })
+    Counts {
+        received: sum(&s.received),
+        held: sum(&s.held),
+        advertised: sum(&s.advertised),
+    }
 }
 
 /// The limits on the routes of one family of a neighbor.
@@ -2433,36 +2492,22 @@ fn render_neighbors(
     stats: &[(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)],
     restart: &RestartReport,
 ) -> Reply {
-    let mut lines = vec![format!(
-        "{:<40} {:>10} {:<12} {:>9} {:>9} {:>9}",
-        "neighbor", "as", "state", "since", "received", "advertised"
-    )];
     let mut j = Json::new();
     j.begin_array();
     for addr in &reports.silent {
-        lines.push(format!("{addr:<40} {:>10} busy", "-"));
         j.begin_object()
             .field_display("address", addr)
             .field_str("state", "busy")
             .end_object();
     }
+    let by_address: HashMap<IpAddr, _> = stats.iter().map(|s| (s.0.addr, s)).collect();
     for r in &reports.all {
-        let c = counts(stats, r.addr);
-        lines.push(format!(
-            "{:<40} {:>10} {:<12} {:>8}s {:>9} {:>9}",
-            r.addr,
-            r.remote_as.0,
-            // `State` writes itself without the padding a width asks for.
-            r.state.to_string(),
-            r.since.as_secs(),
-            c.received,
-            c.advertised
-        ));
-        write_neighbor(&mut j, r, stats, restart);
+        let its = by_address.get(&r.addr).copied();
+        write_neighbor(&mut j, r, its.map_or(&[], std::slice::from_ref), restart);
     }
     j.end_array();
     Reply {
-        lines,
+        lines: Vec::new(),
         json: j.finish(),
     }
 }
@@ -2938,63 +2983,113 @@ fn member_path(a: &bgpfc_rib::AttrSet) -> Option<String> {
 /// the one import policy set (RFC 6811 §3), which the route is used with;
 /// it outgrows its column then.
 fn route_line(r: &RouteReport) -> String {
-    let a = &r.attrs;
-    let path: Vec<String> = member_path(a)
-        .into_iter()
-        .chain(a.as_path().outside_asns().map(|x| x.0.to_string()))
-        .collect();
-    let rov = match r.rov_set {
-        Some(set) => format!("{}>{}", r.rov, set),
-        None => r.rov.as_str().to_owned(),
+    let mut line = String::new();
+    write_route(&mut line, r);
+    line
+}
+
+/// Write the line of `r` to `out`. A listing has a million of them: what most routes have is
+/// written without a string of its own.
+fn write_route(out: &mut String, r: &RouteReport) {
+    let a = &*r.attrs;
+    out.push_str(match (r.best, r.held) {
+        (true, _) => "*",
+        (false, Some(_)) => "!",
+        (false, None) => " ",
+    });
+    let column = |out: &mut String, width: usize, write: &dyn Fn(&mut String)| {
+        let from = out.len();
+        write(out);
+        text::left(out, from, width);
+        out.push(' ');
     };
-    // `Prefix` and `Origin` write themselves without the padding a width
-    // asks for, so they are padded as strings.
-    format!(
-        "{}{:<43} {:<40} {:<8} {:>5} {:>7} {:<9} {} via {}{}{}{}{}{}{}{}{}",
-        match (r.best, r.held) {
-            (true, _) => "*",
-            (false, Some(_)) => "!",
-            (false, None) => " ",
-        },
-        destination(r),
-        next_hop_text(a),
-        a.origin().to_string(),
-        a.local_pref().map_or("-".to_owned(), |v| v.to_string()),
-        a.med().map_or("-".to_owned(), |v| v.to_string()),
-        rov,
-        if path.is_empty() {
-            "-".to_owned()
-        } else {
-            path.join(" ")
-        },
-        peer_text(r.peer),
-        r.path_id
-            .map_or(String::new(), |id| format!(" id {}", id.0)),
-        a.otc()
-            .map_or(String::new(), |asn| format!(" otc {}", asn.0)),
-        (a.aigp().and_then(bgpfc_wire::aigp::Aigp::metric))
-            .map_or(String::new(), |m| format!(" aigp {m}")),
-        a.reflection().map_or(String::new(), reflection_text),
-        match r.aspa {
-            AspaState::Disabled => String::new(),
-            verdict => format!(" aspa {verdict}"),
-        },
-        match r.held {
-            None => String::new(),
-            Some(Held::NextHop) => " next hop unresolvable".to_owned(),
-            Some(Held::OffLink) => " next hop not on a shared network".to_owned(),
-            Some(Held::Damped) => " damped".to_owned(),
-            Some(Held::Flow) => " not the neighbor's traffic".to_owned(),
-            // What came of checking it is said below.
-            Some(Held::Bgpsec) => " held".to_owned(),
-            Some(by) => format!(" held by {by}"),
-        },
-        // RFC 4724 §4.2: its peer's session ended, and the route is kept
-        // until the peer sends it again.
-        if r.stale { " stale" } else { "" },
-        if r.multipath { " multipath" } else { "" }
-    ) + &(a.signed()).map_or(String::new(), |s| format!(" bgpsec {}", s.verdict))
-        + &purpose(r)
+    column(out, 43, &|out| write_destination(out, r));
+    column(out, 40, &|out| match a.marks().forward {
+        Forward::NextHop => text::address(out, a.next_hop_addr()),
+        _ => out.push_str(&next_hop_text(a)),
+    });
+    column(out, 8, &|out| out.push_str(a.origin().as_str()));
+    text::right(out, a.local_pref(), 5);
+    out.push(' ');
+    text::right(out, a.med(), 7);
+    out.push(' ');
+    column(out, 9, &|out| {
+        out.push_str(r.rov.as_str());
+        if let Some(set) = r.rov_set {
+            out.push('>');
+            out.push_str(set.as_str());
+        }
+    });
+    write_path(out, a);
+    out.push_str(" via ");
+    match LocalSource::of(r.peer) {
+        Some(own) => out.push_str(own.as_str()),
+        None => text::address(out, r.peer),
+    }
+    for (name, n) in [
+        (" id ", r.path_id.map(|id| id.0)),
+        (" otc ", a.otc().map(|asn| asn.0)),
+    ] {
+        if let Some(n) = n {
+            out.push_str(name);
+            text::number(out, n);
+        }
+    }
+    write_extras(out, r);
+}
+
+fn write_path(out: &mut String, a: &bgpfc_rib::AttrSet) {
+    let from = out.len();
+    if let Some(members) = member_path(a) {
+        out.push_str(&members);
+    }
+    for asn in a.as_path().outside_asns() {
+        if out.len() > from {
+            out.push(' ');
+        }
+        text::number(out, asn.0);
+    }
+    if out.len() == from {
+        out.push('-');
+    }
+}
+
+/// What few routes have.
+fn write_extras(out: &mut String, r: &RouteReport) {
+    let a = &*r.attrs;
+    if let Some(m) = a.aigp().and_then(bgpfc_wire::aigp::Aigp::metric) {
+        let _ = write!(out, " aigp {m}");
+    }
+    if let Some(reflection) = a.reflection() {
+        out.push_str(&reflection_text(reflection));
+    }
+    if r.aspa != AspaState::Disabled {
+        let _ = write!(out, " aspa {}", r.aspa);
+    }
+    match r.held {
+        None => {}
+        Some(Held::NextHop) => out.push_str(" next hop unresolvable"),
+        Some(Held::OffLink) => out.push_str(" next hop not on a shared network"),
+        Some(Held::Damped) => out.push_str(" damped"),
+        Some(Held::Flow) => out.push_str(" not the neighbor's traffic"),
+        // What came of checking it is said below.
+        Some(Held::Bgpsec) => out.push_str(" held"),
+        Some(by) => {
+            let _ = write!(out, " held by {by}");
+        }
+    }
+    // RFC 4724 §4.2: its peer's session ended, and the route is kept
+    // until the peer sends it again.
+    if r.stale {
+        out.push_str(" stale");
+    }
+    if r.multipath {
+        out.push_str(" multipath");
+    }
+    if let Some(s) = a.signed() {
+        let _ = write!(out, " bgpsec {}", s.verdict);
+    }
+    out.push_str(&purpose(r));
 }
 
 /// The next hop of a route: where its traffic goes, or for one that no traffic
@@ -3009,10 +3104,17 @@ fn next_hop_text(a: &bgpfc_rib::AttrSet) -> String {
 
 /// Where the route goes: a prefix, or what else its family names.
 pub(crate) fn destination(r: &RouteReport) -> String {
+    let mut text = String::new();
+    write_destination(&mut text, r);
+    text
+}
+
+/// Write [`destination`] to `out`.
+pub(crate) fn write_destination(out: &mut String, r: &RouteReport) {
     let named = r.name.as_ref();
     match named.and_then(|(family, key)| Some((Codec::of(*family)?, key))) {
-        Some((codec, key)) => codec.show(key).to_string(),
-        None => r.prefix.to_string(),
+        Some((codec, key)) => out.push_str(&codec.show(key).to_string()),
+        None => text::prefix(out, r.prefix),
     }
 }
 
@@ -3243,131 +3345,121 @@ pub(crate) fn rib_routes(
     prefix: Option<Prefix>,
     after: Option<Prefix>,
     which: Which,
-) -> Result<Vec<RouteReport>, String> {
-    let (tx, rx) = sync_channel(1);
-    ctx.rib
-        .send(RibMsg::Query(
-            RibQuery::Routes {
-                family,
-                prefix,
-                after,
-                which,
-            },
-            tx,
-        ))
-        .map_err(|_| "rib thread gone".to_owned())?;
-    match rx.recv_timeout(QUERY_TIMEOUT) {
-        Ok(RibReply::Routes(routes)) => Ok(routes),
-        Ok(_) => Err("unexpected reply".to_owned()),
-        Err(_) => Err("rib did not answer".to_owned()),
-    }
+) -> Later<Vec<RouteReport>> {
+    let q = RibQuery::Routes {
+        family,
+        prefix,
+        after,
+        which,
+    };
+    Later::ask(ctx, q, |r| match r {
+        RibReply::Routes(routes) => Some(routes),
+        _ => None,
+    })
 }
 
 /// How many routes of `family` there are.
-pub(crate) fn rib_totals(ctx: &Ctx, family: AddressFamily) -> Result<bgpfc_rib::Totals, String> {
-    let (tx, rx) = sync_channel(1);
-    ctx.rib
-        .send(RibMsg::Query(RibQuery::Totals(family), tx))
-        .map_err(|_| "rib thread gone".to_owned())?;
-    match rx.recv_timeout(QUERY_TIMEOUT) {
-        Ok(RibReply::Totals(totals)) => Ok(totals),
-        Ok(_) => Err("unexpected reply".to_owned()),
-        Err(_) => Err("rib did not answer".to_owned()),
-    }
+pub(crate) fn rib_totals(ctx: &Ctx, family: AddressFamily) -> Later<bgpfc_rib::Totals> {
+    Later::ask(ctx, RibQuery::Totals(family), |r| match r {
+        RibReply::Totals(t) => Some(t),
+        _ => None,
+    })
 }
 
 /// The next hops the RIB's routes use.
-pub(crate) fn rib_next_hops(ctx: &Ctx) -> Result<NextHopsReport, String> {
-    let (tx, rx) = sync_channel(1);
-    ctx.rib
-        .send(RibMsg::Query(RibQuery::NextHops, tx))
-        .map_err(|_| "rib thread gone".to_owned())?;
-    match rx.recv_timeout(QUERY_TIMEOUT) {
-        Ok(RibReply::NextHops(report)) => Ok(report),
-        Ok(_) => Err("unexpected reply".to_owned()),
-        Err(_) => Err("rib did not answer".to_owned()),
-    }
+pub(crate) fn rib_next_hops(ctx: &Ctx) -> Later<NextHopsReport> {
+    Later::ask(ctx, RibQuery::NextHops, |r| match r {
+        RibReply::NextHops(r) => Some(r),
+        _ => None,
+    })
 }
 
 /// A page of the routes the RIB wants in the FIB.
-fn rib_fib_routes(ctx: &Ctx, after: Option<Prefix>) -> Result<Vec<(Prefix, Hops)>, String> {
-    let (tx, rx) = sync_channel(1);
-    ctx.rib
-        .send(RibMsg::Query(RibQuery::FibRoutes { after }, tx))
-        .map_err(|_| "rib thread gone".to_owned())?;
-    match rx.recv_timeout(QUERY_TIMEOUT) {
-        Ok(RibReply::FibRoutes(routes)) => Ok(routes),
-        Ok(_) => Err("unexpected reply".to_owned()),
-        Err(_) => Err("rib did not answer".to_owned()),
-    }
+fn rib_fib_routes(ctx: &Ctx, after: Option<Prefix>) -> Later<Vec<(Prefix, Hops)>> {
+    Later::ask(ctx, RibQuery::FibRoutes { after }, |r| match r {
+        RibReply::FibRoutes(r) => Some(r),
+        _ => None,
+    })
 }
 
 /// The FIB's mode and a page of its installed routes.
 fn fib_report(ctx: &Ctx, after: Option<Prefix>) -> Result<FibReport, String> {
-    let (tx, rx) = sync_channel(1);
-    ctx.fib
-        .send(FibMsg::Query { after, reply: tx })
-        .map_err(|_| "fib thread gone".to_owned())?;
-    rx.recv_timeout(QUERY_TIMEOUT)
-        .map_err(|_| "fib did not answer".to_owned())
+    fib_answer(&ask_fib(ctx, after)?)
 }
 
-/// Gets the page of a listing after an item (from the start for `None`).
-type Fetch<'a, T> = dyn FnMut(Option<Prefix>) -> Result<Vec<T>, String> + 'a;
+fn ask_fib(ctx: &Ctx, after: Option<Prefix>) -> Result<Receiver<FibReport>, String> {
+    let (tx, rx) = sync_channel(1);
+    let sent = ctx.fib.send(FibMsg::Query { after, reply: tx });
+    sent.map(|()| rx).map_err(|_| "fib thread gone".to_owned())
+}
+
+fn fib_answer(from: &Receiver<FibReport>) -> Result<FibReport, String> {
+    let answer = from.recv_timeout(QUERY_TIMEOUT);
+    answer.map_err(|_| "fib did not answer".to_owned())
+}
+
+/// Waits for a page that was asked for.
+type Coming<'a, T> = Box<dyn FnOnce() -> Result<Vec<T>, String> + 'a>;
+/// Asks for the page of a listing after an item (from the start for `None`).
+type Ask<'a, T> = dyn FnMut(Option<Prefix>) -> Coming<'a, T> + 'a;
 
 /// A listing's items, fetched a page ([`PAGE`]) at a time, in prefix
-/// order: each page continues after the last item of the one before.
+/// order: each page continues after the last item of the one before, and is asked for as that
+/// comes, to be there once it is written.
 /// Pages are taken at different times, so a listing is not a snapshot.
 pub(crate) struct Pages<'a, T> {
-    fetch: Box<Fetch<'a, T>>,
+    ask: Box<Ask<'a, T>>,
     key: fn(&T) -> Prefix,
     page: VecDeque<T>,
-    /// The page held is the last.
-    last: bool,
-    /// The key of the last item taken.
-    taken: Option<Prefix>,
+    /// The next one, if there is more.
+    next: Option<Coming<'a, T>>,
 }
 
-impl<'a, T> Pages<'a, T> {
+impl<'a, T: 'a> Pages<'a, T> {
     fn starting(
         first: Vec<T>,
-        fetch: impl FnMut(Option<Prefix>) -> Result<Vec<T>, String> + 'a,
+        ask: impl FnMut(Option<Prefix>) -> Coming<'a, T> + 'a,
         key: fn(&T) -> Prefix,
     ) -> Pages<'a, T> {
-        Pages {
-            last: first.len() < PAGE,
-            page: first.into(),
-            fetch: Box::new(fetch),
+        let mut pages = Pages {
+            ask: Box::new(ask),
             key,
-            taken: None,
-        }
+            page: VecDeque::new(),
+            next: None,
+        };
+        pages.hold(first);
+        pages
     }
 
     fn open(
-        mut fetch: impl FnMut(Option<Prefix>) -> Result<Vec<T>, String> + 'a,
+        mut ask: impl FnMut(Option<Prefix>) -> Coming<'a, T> + 'a,
         key: fn(&T) -> Prefix,
     ) -> Result<Pages<'a, T>, String> {
-        let first = fetch(None)?;
-        Ok(Pages::starting(first, fetch, key))
+        let first = ask(None)()?;
+        Ok(Pages::starting(first, ask, key))
+    }
+
+    /// Go on with `page`, and ask for the one after it.
+    fn hold(&mut self, page: Vec<T>) {
+        let last = page.last().filter(|_| page.len() >= PAGE);
+        self.next = last.map(|l| (self.ask)(Some((self.key)(l))));
+        self.page = page.into();
     }
 
     /// The next item, left in place.
     fn peek(&mut self) -> Result<Option<&T>, String> {
-        if self.page.is_empty() && !self.last {
-            let page = (self.fetch)(self.taken)?;
-            self.last = page.len() < PAGE;
-            self.page = page.into();
+        if self.page.is_empty()
+            && let Some(next) = self.next.take()
+        {
+            let page = next()?;
+            self.hold(page);
         }
         Ok(self.page.front())
     }
 
     fn take(&mut self) -> Result<Option<T>, String> {
         self.peek()?;
-        let item = self.page.pop_front();
-        if let Some(i) = &item {
-            self.taken = Some((self.key)(i));
-        }
-        Ok(item)
+        Ok(self.page.pop_front())
     }
 }
 
@@ -3400,7 +3492,10 @@ struct FibRow {
 impl<'a> Listing<'a> {
     fn routes(ctx: &'a Ctx, family: AddressFamily, which: Which) -> Result<Listing<'a>, String> {
         let pages = Pages::open(
-            move |after| rib_routes(ctx, family, None, after, which),
+            move |after| {
+                let page = rib_routes(ctx, family, None, after, which);
+                Box::new(move || page.get())
+            },
             |r: &RouteReport| r.prefix,
         )?;
         Ok(Listing::Routes(pages))
@@ -3412,10 +3507,19 @@ impl<'a> Listing<'a> {
         let first = fib_report(ctx, None)?;
         let installed = Pages::starting(
             first.installed,
-            move |after| fib_report(ctx, after).map(|r| r.installed),
+            move |after| {
+                let page = ask_fib(ctx, after);
+                Box::new(move || Ok(fib_answer(&page?)?.installed))
+            },
             |r: &(Prefix, Hops)| r.0,
         );
-        let desired = Pages::open(move |after| rib_fib_routes(ctx, after), |r| r.0)?;
+        let desired = Pages::open(
+            move |after| {
+                let page = rib_fib_routes(ctx, after);
+                Box::new(move || page.get())
+            },
+            |r: &(Prefix, Hops)| r.0,
+        )?;
         Ok(Listing::Fib {
             mode: first.mode,
             desired,
@@ -3469,8 +3573,11 @@ impl<'a> Listing<'a> {
         match self {
             Listing::Routes(mut pages) => {
                 out.line(ROUTES_HEADER).map_err(io)?;
+                let mut line = String::new();
                 while let Some(r) = pages.take()? {
-                    out.line(&scope::show(&route_line(&r))).map_err(io)?;
+                    line.clear();
+                    write_route(&mut line, &r);
+                    out.line(&scope::show(&line)).map_err(io)?;
                 }
             }
             Listing::Fib {
@@ -3579,18 +3686,82 @@ pub(crate) fn serve_unix(path: &Path, ctx: Ctx) -> std::io::Result<()> {
     }
     let listener = UnixListener::bind(path)?;
     bgpfc_log::info!("control socket", path = path.display());
-    thread::Builder::new()
-        .name("control-unix".to_owned())
-        .spawn(move || {
-            for conn in listener.incoming() {
-                let Ok(stream) = conn else { continue };
-                let ctx = ctx.clone();
-                let _ = thread::Builder::new()
-                    .name("control-conn".to_owned())
-                    .spawn(move || unix_connection(&stream, &ctx));
+    Clerks::start("control-unix", listener, move |stream| {
+        unix_connection(stream, &ctx);
+    })
+}
+
+/// The threads that answer the clients of a Unix socket. Each waits for one itself, and
+/// answers it: a thread that is there already does so in half the time of one that has to be
+/// made and woken first. As one takes a client, another is made if none waits any more, so
+/// that no client waits for another's answer; and it ends afterwards if enough wait.
+pub(crate) struct Clerks<F> {
+    name: &'static str,
+    listener: UnixListener,
+    answer: F,
+    waiting: AtomicUsize,
+}
+
+/// How many of them wait when there is nothing to do.
+const WAITING_CLERKS: usize = 2;
+
+impl<F: Fn(&UnixStream) + Send + Sync + 'static> Clerks<F> {
+    /// Have the clients of `listener` answered by `answer`.
+    ///
+    /// # Errors
+    /// There is no thread to be had.
+    pub(crate) fn start(
+        name: &'static str,
+        listener: UnixListener,
+        answer: F,
+    ) -> std::io::Result<()> {
+        let clerks = Arc::new(Clerks {
+            name,
+            listener,
+            answer,
+            waiting: AtomicUsize::new(0),
+        });
+        for _ in 0..WAITING_CLERKS {
+            clerks.one_more()?;
+        }
+        Ok(())
+    }
+
+    fn one_more(self: &Arc<Self>) -> std::io::Result<()> {
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        let this = Arc::clone(self);
+        let made = thread::Builder::new()
+            .name(self.name.to_owned())
+            .spawn(move || this.serve());
+        if made.is_err() {
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+        }
+        made.map(drop)
+    }
+
+    fn serve(self: &Arc<Self>) {
+        loop {
+            // It fails as long as there are no more file descriptors.
+            let Ok((stream, _)) = self.listener.accept() else {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            if self.waiting.fetch_sub(1, Ordering::AcqRel) == 1 {
+                // Without another one, clients wait until this one is done.
+                let _ = self.one_more();
             }
-        })?;
-    Ok(())
+            // A bug that ends an answer is not to end the socket.
+            let answered = catch_unwind(AssertUnwindSafe(|| (self.answer)(&stream)));
+            if answered.is_err() {
+                bgpfc_log::error!("bug: answering a command panicked", socket = self.name);
+            }
+            drop(stream);
+            if self.waiting.fetch_add(1, Ordering::AcqRel) >= WAITING_CLERKS {
+                self.waiting.fetch_sub(1, Ordering::AcqRel);
+                return;
+            }
+        }
+    }
 }
 
 fn unix_connection(stream: &UnixStream, ctx: &Ctx) {
@@ -3609,7 +3780,14 @@ fn unix_connection(stream: &UnixStream, ctx: &Ctx) {
     let answer = proto::Request::parse(line.trim_end_matches(['\r', '\n']))
         .map_err(|e| e.to_string())
         .and_then(|req| Command::parse(&req.words))
-        .and_then(|c| execute(ctx, &c));
+        .and_then(|c| match c {
+            // The JSON has far more of each, for which its thread is asked.
+            Command::ShowNeighbors => Ok(Answer::Reply(Reply {
+                lines: neighbor_lines(ctx, Instant::now())?,
+                json: String::new(),
+            })),
+            c => execute(ctx, &c),
+        });
     let _ = match answer {
         Ok(Answer::Reply(reply)) => {
             let lines = reply.lines.iter().map(|l| scope::show(l).into_owned());
@@ -3769,9 +3947,13 @@ mod tests {
     /// A wanted route is installed when the FIB has it through the hop
     /// wanted, gateway and interface; pending otherwise. One the FIB has
     /// and the RIB does not want is stale.
+    /// No page after the first.
+    fn no_more<T>(_: Option<Prefix>) -> Coming<'static, T> {
+        Box::new(|| Ok(Vec::new()))
+    }
+
     #[test]
     fn fib_rows_merge_wanted_and_installed_in_prefix_order() {
-        let none = |_| Ok(Vec::new());
         let mut desired = Pages::starting(
             vec![
                 fib_route_on("10.0.0.0/8", "192.0.2.1", Some(2)),
@@ -3779,7 +3961,7 @@ mod tests {
                 fib_route_on("10.3.0.0/16", "192.0.2.1", Some(3)),
                 fib_route("2001:db8::/32", "fe80::1"),
             ],
-            none,
+            no_more,
             |r| r.0,
         );
         let mut installed = Pages::starting(
@@ -3791,7 +3973,7 @@ mod tests {
                 // came back through it.
                 fib_route_on("10.3.0.0/16", "192.0.2.1", Some(2)),
             ],
-            none,
+            no_more,
             |r| r.0,
         );
         let mut rows = Vec::new();
@@ -3825,7 +4007,8 @@ mod tests {
             |after| {
                 fetches.push(after);
                 let from = after.map_or(0, |a| all.iter().position(|r| r.0 == a).unwrap() + 1);
-                Ok(all[from..].iter().take(PAGE).copied().collect())
+                let page: Vec<_> = all[from..].iter().take(PAGE).copied().collect();
+                Box::new(|| Ok(page))
             },
             |r| r.0,
         )
@@ -4507,42 +4690,14 @@ mod tests {
 
     #[test]
     fn neighbors_and_fib_render_in_columns() {
-        let report = PeerReport {
-            timers: [None; 3],
-            send_hold_time: None,
-            opens: None,
-            local_as: Asn(65_000),
-            addr: "192.0.2.2".parse().unwrap(),
-            remote_as: Asn(65_001),
-            state: bgpfc_fsm::State::Idle,
-            since: Duration::from_secs(5),
-            local_addr: None,
-            ttl: None,
-            min_ttl: None,
-            auth: None,
-            bfd: None,
-            drain: crate::drain::Drain::Off,
-            last_error: None,
-            session: None,
-            updates_in: 0,
-            malformed: crate::malformed::MalformedReport::default(),
-            updates_out: 0,
-            admin_down: false,
-            restart_limit_reached: false,
-            restart_time: None,
-            reflector: None,
-            range: None,
-        };
-        let r = render_neighbors(&only(&report), &[], &RestartReport::default());
         assert_eq!(
-            r.lines[1],
+            neighbor_line(["192.0.2.2", "65001", "Idle", "5s", "7"], "1"),
             format!(
                 "{:<40} {:>10} {:<12} {:>8}s {:>9} {:>9}",
-                "192.0.2.2", "65001", "Idle", "5", "0", "0"
+                "192.0.2.2", "65001", "Idle", "5", "7", "1"
             )
         );
         let gw = "198.51.100.1";
-        let none = |_| Ok(Vec::new());
         let listing = Listing::Fib {
             mode: Mode::Install,
             desired: Pages::starting(
@@ -4550,7 +4705,7 @@ mod tests {
                     fib_route("192.0.2.0/24", gw),
                     fib_route("198.51.100.0/24", gw),
                 ],
-                none,
+                no_more,
                 |r| r.0,
             ),
             installed: Pages::starting(
@@ -4558,7 +4713,7 @@ mod tests {
                     fib_route("192.0.2.0/24", gw),
                     fib_route("203.0.113.0/24", gw),
                 ],
-                none,
+                no_more,
                 |r| r.0,
             ),
         };
@@ -4591,7 +4746,6 @@ mod tests {
     /// on its interface's link that no route covers.
     #[test]
     fn fib_rows_show_the_interface() {
-        let none = |_| Ok(Vec::new());
         let onlink = || {
             let hop = Hop {
                 gateway: "192.168.77.1".parse().unwrap(),
@@ -4605,7 +4759,7 @@ mod tests {
             mode: Mode::Install,
             desired: Pages::starting(
                 vec![fib_route_on("192.0.2.0/24", "10.99.7.1", Some(4)), onlink()],
-                none,
+                no_more,
                 |r| r.0,
             ),
             installed: Pages::starting(
@@ -4614,7 +4768,7 @@ mod tests {
                     onlink(),
                     fib_route("203.0.113.0/24", "10.99.7.1"),
                 ],
-                none,
+                no_more,
                 |r| r.0,
             ),
         };
@@ -4677,10 +4831,10 @@ mod tests {
             mode: Mode::Install,
             desired: Pages::starting(
                 through(vec![weighted(9, 3), weighted(1, 1)]),
-                |_| Ok(Vec::new()),
+                no_more,
                 |r| r.0,
             ),
-            installed: Pages::starting(through(installed), |_| Ok(Vec::new()), |r| r.0),
+            installed: Pages::starting(through(installed), no_more, |r| r.0),
         };
         for (installed, state) in [
             (vec![weighted(1, 1), weighted(9, 3)], "installed"),
@@ -5194,8 +5348,6 @@ mod tests {
             silent: vec![addr],
         };
         let r = render_neighbors(&reports, &[], &RestartReport::default());
-        let fields: Vec<_> = r.lines[1].split_whitespace().collect();
-        assert_eq!(fields, ["192.0.2.9", "-", "busy"]);
         assert_eq!(r.json, r#"[{"address":"192.0.2.9","state":"busy"}]"#);
     }
 
@@ -5891,11 +6043,7 @@ mod tests {
         let mut held = route("2001:db8::/32", "198.51.100.2", &[64_497], None, None);
         held.rov = RovState::Invalid;
         held.held = Some(Held::Enforcement);
-        let listing = Listing::Routes(Pages::starting(
-            vec![held.clone()],
-            |_| Ok(Vec::new()),
-            |r| r.prefix,
-        ));
+        let listing = Listing::Routes(Pages::starting(vec![held.clone()], no_more, |r| r.prefix));
         let mut text = Vec::new();
         let mut lines = proto::Lines::begin(&mut text).unwrap();
         listing.write_lines(&mut lines).unwrap();
@@ -5971,13 +6119,6 @@ mod tests {
         };
         let all = [(info, stats)];
         let r = render_neighbors(&only(&report), &all, &RestartReport::default());
-        assert_eq!(
-            r.lines[1],
-            format!(
-                "{:<40} {:>10} {:<12} {:>8}s {:>9} {:>9}",
-                "192.0.2.2", "65001", "Established", "5", "7", "1"
-            )
-        );
         assert!(
             r.json.contains(concat!(
                 r#""received":7,"held":3,"advertised":1,"prefixes":["#,

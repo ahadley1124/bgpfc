@@ -133,7 +133,9 @@ impl<W: Write> Reply<W> {
     pub fn line(&mut self, code: u16, text: &str) -> io::Result<()> {
         for part in text.split('\n') {
             if self.last == Some(code) {
-                writeln!(self.out, " {part}")?;
+                self.out.write_all(b" ")?;
+                self.out.write_all(part.as_bytes())?;
+                self.out.write_all(b"\n")?;
             } else {
                 writeln!(self.out, "{code:04}-{part}")?;
             }

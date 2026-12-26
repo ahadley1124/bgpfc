@@ -251,7 +251,11 @@ runtime and no hand-rolled epoll.
 - **Control thread(s)**: the Unix-socket server and the HTTP server. They
   query the RIB and coordinator through request/response channels, for
   example `(Query, mpsc::Sender<Reply>)`. They never read shared state
-  directly.
+  directly, but for the `Brief` that each peer thread leaves in its handle
+  whenever its session changes, so that a list of thousands of neighbors wakes
+  none of their threads. What is asked of several threads is asked of all before the
+  first answer is waited for. On a Unix socket a few threads wait for clients and
+  answer them themselves (`control::Clerks`).
 - **MRT threads** (`mrt.rs`): one writes the updates, which the peer
   threads encode and queue, bounded by octets: a full queue loses records,
   counted and logged, and holds no session up. The other asks the RIB
