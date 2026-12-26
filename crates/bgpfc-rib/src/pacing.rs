@@ -597,13 +597,19 @@ impl Pacing {
         wake
     }
 
-    /// The peer is sent the whole Adj-RIB-Out now: the initial one (RFC
+    /// `prefix` is held back no longer, for the peer is told of it now whatever it has.
+    pub(crate) fn take_held(&mut self, prefix: Prefix) -> Option<Held> {
+        if self.held.is_empty() {
+            return None;
+        }
+        self.held.remove(&prefix)
+    }
+
+    /// The peer is sent the whole Adj-RIB-Out from now on: the initial one (RFC
     /// 4271 §9.2) or a route refresh (RFC 2918 §4), which re-advertises
-    /// held destinations as they are now and restarts every interval.
-    /// Returns the destinations that were held, for the caller to
-    /// withdraw those the peer has that are no longer exported. Wake-ups
-    /// already queued stay, and find nothing to do.
-    pub(crate) fn readvertise(&mut self, now: Now) -> Vec<(Prefix, Held)> {
+    /// held destinations as they are when it gets there ([`Self::take_held`]) and restarts
+    /// every interval. Wake-ups already queued stay, and find nothing to do then.
+    pub(crate) fn readvertise(&mut self, now: Now) {
         self.bulk = Some(now.ceil);
         // Every advertisement logged is at or before this one, which
         // stands for them all.
@@ -612,7 +618,6 @@ impl Pacing {
         self.open_v6 = HashSet::new();
         self.seconds = VecDeque::new();
         self.logged = 0;
-        self.held.drain().collect()
     }
 
     /// The peer's interval changed to `pace.interval`: move every held
@@ -1120,11 +1125,11 @@ mod tests {
         change(&mut pc, d, None, at(0));
         change(&mut pc, e, None, at(0));
         assert_eq!(change(&mut pc, d, Some(&a), at(5)), Offer::Hold(Tick(30)));
-        // A refresh at 10 hands back what was held, for the caller to
-        // settle, and stands for every advertisement before it.
-        let held = pc.readvertise(at(10));
-        assert_eq!(held.len(), 1);
-        assert_eq!(held[0].0, d);
+        // A refresh at 10 stands for every advertisement before it, and what
+        // is held is told of as it gets there.
+        pc.readvertise(at(10));
+        assert!(pc.take_held(d).is_some());
+        assert!(pc.take_held(e).is_none());
         assert_eq!((pc.held_count(), pc.logged), (0, 0));
         // The interval runs from the refresh, for both.
         assert_eq!(change(&mut pc, d, Some(&a), at(20)), Offer::Hold(Tick(40)));

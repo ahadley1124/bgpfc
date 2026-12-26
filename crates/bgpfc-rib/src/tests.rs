@@ -3121,6 +3121,37 @@ fn mrai_route_refresh_and_policy_changes_go_through_the_pacing() {
     );
 }
 
+/// A route that is held back while a table is sent again in pages is told of as it is when the
+/// table gets there, and what it changes to after that is compared with this.
+#[test]
+fn mrai_what_a_table_sent_in_pages_says_is_what_the_peer_has() {
+    let t0 = Instant::now();
+    let mut rib = Rib::new(LOCAL_AS);
+    let e1 = peer("10.0.0.1", 65_001, 1);
+    let e2 = paced("10.0.0.2", 65_002, 2, EBGP_IV);
+    outputs(|o| rib.peer_up(e1.clone(), t0, o));
+    outputs(|o| rib.peer_up(e2.clone(), t0, o));
+    let (first, second) = ("192.0.2.0/24", "198.51.100.0/24");
+    let tell = |rib: &mut Rib, net: &str, path: &[u32], at: u64| {
+        let u = announce(&[net], &attrs(path, "10.0.0.1"));
+        outputs(|o| rib.update(e1.addr, &u, secs(t0, at), o))
+    };
+    tell(&mut rib, first, &[65_001], 0);
+    tell(&mut rib, second, &[65_001], 0);
+    // The page with the first, and then the second changes, which is held back.
+    rib.set_page(1);
+    outputs(|o| rib.refresh(e2.addr, V4, secs(t0, 100), o));
+    let out = tell(&mut rib, second, &[65_001, 5], 101);
+    assert_eq!(sent_for(&out, &e2, p(second)).len(), 0);
+    let out = outputs(|o| rib.more(e2.addr, secs(t0, 102), o));
+    assert_eq!(sent_for(&out, &e2, p(second)).len(), 1);
+    // It is again as it was: the peer has the other, and hears of it.
+    tell(&mut rib, second, &[65_001], 103);
+    let out = outputs(|o| rib.flush(secs(t0, 200), o));
+    assert_eq!(sent_for(&out, &e2, p(second)).len(), 1);
+    assert_eq!(rib.peer_stats(e2.addr).unwrap().advertised[0], (V4, 2));
+}
+
 #[test]
 fn mrai_new_interval_applies_to_held_destinations() {
     let t0 = Instant::now();

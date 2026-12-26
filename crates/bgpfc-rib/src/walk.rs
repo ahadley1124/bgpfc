@@ -244,7 +244,7 @@ impl Rib {
                 let family = self.s.peer(id).info.options.edge.outer(family);
                 refresh::mark(addr, RouteRefreshMessage::begin(family), out);
             }
-            self.settle_held(id, family, now, &mut batch);
+            (self.s.peer_mut(id).pacing.or_default(family)).readvertise(now);
         } else {
             self.s.peer_mut(id).pacing.or_default(family).sent_now(now);
         }
@@ -293,6 +293,20 @@ impl Rib {
                 }
                 let a = self.s.choose(id, family, prefix, Some(dest));
                 announced += isize::from(a.is_some());
+                // What pacing holds back is overtaken here, and the peer has what this says.
+                let pacing = self.s.peer_mut(id).pacing.get_mut(family);
+                if let Some(held) = pacing.and_then(|p| p.take_held(prefix)) {
+                    let more = isize::from(a.is_some()) - isize::from(held.had());
+                    if a.is_none() && held.had() {
+                        batch.withdraw.push(prefix);
+                    }
+                    if !matches!(why, Why::First) {
+                        count(self.s.peer_mut(id), family, more);
+                    }
+                    if let Some(has) = held.has {
+                        self.s.nexthops.pool.release(has);
+                    }
+                }
                 self.s.compare(id, family, prefix, None, a, &mut batch);
             }
         }
@@ -332,27 +346,6 @@ impl Rib {
                 });
             }
             Why::First | Why::Again { .. } | Why::Changed(_) => {}
-        }
-    }
-
-    /// What pacing holds back for `id` is overtaken by the walk that begins
-    /// `now`, which carries the routes there are: but for what is no longer
-    /// exported, which goes.
-    fn settle_held(
-        &mut self,
-        id: PeerId,
-        family: AddressFamily,
-        now: crate::pacing::Now,
-        batch: &mut Batch,
-    ) {
-        let pacing = self.s.peer_mut(id).pacing.or_default(family);
-        for (prefix, h) in pacing.readvertise(now) {
-            let Some(has) = h.has else { continue };
-            let dest = self.tables.get(family).and_then(|t| t.get(prefix));
-            if self.s.choose(id, family, prefix, dest).is_none() {
-                batch.withdraw.push(prefix);
-            }
-            self.s.nexthops.pool.release(has);
         }
     }
 }
