@@ -12,11 +12,8 @@ Two things for the desktop, whose results so far were read at 23:00 UTC:
   `chmod o+x /home/bench /home/bench/checks`, or a clone outside of the home directory, is the remedy.
   Nothing is wrong with the commits.
 
-**So that nothing is done twice, from 23:10 UTC on:** the cloud machine takes the desktop's share from the
-front, lowest number first, and writes a PASS into the file above. **The desktop takes its share from the
-back: number 58 first, then 56, 55, 53 and so on downwards**, until the two meet, and then number 61 on of
-request 006. The Miri runs stay with the desktop, lowest number first: they are what the cloud machine
-does not do, and `811de5a`, `ddf6441` and `9082cb2` are next.
+**Who does what is in request 006 now, for the numbers of this one too**: the desktop does Miri alone, and
+leaves the quick checks to the other two for now.
 
 Branch **`checks`** (tip `def1e06`), on top of `main` at `bacbad4`: 83 commits, in the order in
 which they must be merged. Nothing here is merged by whoever checks it.

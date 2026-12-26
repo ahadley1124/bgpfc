@@ -11,8 +11,22 @@ Numbers 1 to 59 of request 005 stay as they are, on branch `checks`, with the re
   any after it.
 - 87 to 89 are new.
 
-The checks, the script and what to write down are those of 005, and so is the split: by the numbers
-here. Miri in `rest` has `-p bgpfc-rip` from number 79 on, and `-p bgpfc-radv` from where
+**Who does what, from 23:25 UTC on.** The long runs of Miri are now what `main` waits for, so:
+
+- **Desktop: Miri alone, until no word of the column is left**, lowest number first and as many side by
+  side as it has threads: first what is left of 005 (`ddf6441` rtr; `9082cb2` rtr, rest, fib), then the
+  table below. Each run wants one core, and commits can be done at once in clones or worktrees of their
+  own with a `CARGO_TARGET_DIR` each. After that the quick checks from number 88 downwards.
+- **VM: the quick checks of the multiples of three, from the highest down**: 87, 84, 81 and so on, after
+  those of 005. What has a PASS in a file of results already is not to be run again.
+- **Cloud machine: the quick checks from the lowest number up**, whatever has no result yet.
+
+The column "Miri" was worked out anew at 23:20: a word is there where something changed that the run
+builds or reads, which is the crates it tests, what they depend on, their seeds and checks in `fuzz/`,
+their part of `Cargo.lock` and the settings of the workspace. 81, 82 and 86 have none any more, and 73, 79
+and 83 have fewer.
+
+The checks, the script and what to write down are those of 005. Miri in `rest` has `-p bgpfc-rip` from number 79 on, and `-p bgpfc-radv` from where
 `crates/bgpfc-radv` is there.
 
 The checks that are run once only are wanted twice, as `main` is tested after each: on **number 86**,
@@ -40,20 +54,20 @@ is run again on the cloud machine, with a network for each run, so go on with th
 | 70 | `be3656e` | wire rtr rest fib |  | fix(wire): take an AIGP metric of the greatest value there is |
 | 71 | `1e1dccc` | fib |  | feat(rib): resolve next hops through a default route, as BIRD does |
 | 72 | `59aa3fa` | wire rtr rest fib |  | fix(bgpfcd): end the session on prefixes that cannot be read, as BIRD |
-| 73 | `cf82152` | wire rtr rest fib bfd |  | fix(wire): pass over what BIRD passes over, and know PMSI_TUNNEL |
+| 73 | `cf82152` | wire rtr rest fib |  | fix(wire): pass over what BIRD passes over, and know PMSI_TUNNEL |
 | 74 | `db5dda0` | - |  | fix(rib): say no cost of a next hop where nobody knows one |
 | 75 | `11b5a4b` | - |  | docs(rib): claim no more of link-local next hops than is tested |
 | 76 | `abd0adc` | - |  | docs(bird): say when a route has a new time |
 | 77 | `2f410cf` | - |  | perf(rib): keep the time of a route beside it |
 | 78 | `9c57a0e` | - |  | feat(config): keep when routes last changed for BIRD's files |
-| 79 | `633ecf2` | wire rtr rest fib bfd |  | feat(rip): add RIP and RIPng as a protocol engine |
+| 79 | `633ecf2` | rest |  | feat(rip): add RIP and RIPng as a protocol engine |
 | 80 | `9a977da` | rest fib |  | feat(sys): add UDP sockets on one interface |
-| 81 | `919ae3a` | wire rtr rest fib bfd |  | feat(igpd): run RIP and RIPng from BIRD's files |
-| 82 | `55cb61f` | wire rtr rest fib bfd |  | test(interop): compare RIP of bgpfcd and BIRD |
-| 83 | `f283403` | wire rtr rest fib bfd |  | feat(igpd): send router advertisements from BIRD's files |
+| 81 | `919ae3a` | - |  | feat(igpd): run RIP and RIPng from BIRD's files |
+| 82 | `55cb61f` | - |  | test(interop): compare RIP of bgpfcd and BIRD |
+| 83 | `f283403` | rest fib |  | feat(igpd): send router advertisements from BIRD's files |
 | 84 | `185ae81` | - |  | fix(bgpfcd): wait longer for the greeting of bgpfc-igpd |
 | 85 | `cd9da04` | - |  | fix(rib): reach a network of ours directly, not through an IGP |
-| 86 | `216eb68` | wire rtr rest fib bfd |  | test(interop): compare router advertisements with BIRD |
+| 86 | `216eb68` | - |  | test(interop): compare router advertisements with BIRD |
 | 87 | `6c4caf5` | - |  | fix(rib): leave nobody with a route of before a table sent again |
 | 88 | `7eef1e4` | - |  | feat: send a neighbor that reads slowly the latest of each route |
 | 89 | `d877d07` | - |  | fix(bgpfcd): start bgpfc-igpd at once after it was told to end |
