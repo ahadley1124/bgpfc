@@ -279,6 +279,65 @@ impl Strip {
     }
 }
 
+/// Policy as a file of BIRD's has it, that prefers the routes of one neighbor.
+struct Prefers;
+
+impl Policies for Prefers {
+    fn import(
+        &self,
+        peer: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        attrs: &AttrSet,
+        _: RovState,
+    ) -> Imported {
+        let mut a = attrs.unpack();
+        let preference = Some(if peer.remote_as.0 == 65_001 { 170 } else { 100 });
+        a.extra.get_or_insert_default().preference = preference;
+        Verdict::Modified(a.into()).into()
+    }
+
+    fn export(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        _: &AttrSet,
+        _: RovState,
+    ) -> Verdict {
+        Verdict::Accept
+    }
+
+    fn as_in_bird(&self) -> bool {
+        true
+    }
+}
+
+/// BIRD compares routes of one preference alone, stale ones among them, and does not look for
+/// the community towards a neighbor whose communities are not to be interpreted.
+#[test]
+fn a_preference_counts_before_a_stale_route_does() {
+    let t0 = now();
+    let mut rib = Rib::with_policies(LOCAL_AS, Box::new(Prefers));
+    let mut plain = gr(3, false, false);
+    let mut passed = gr(4, false, false);
+    plain.options.long_lived.ours = true;
+    passed.options.long_lived.ours = true;
+    passed.options.passes.communities = crate::peer::Communities::Passed;
+    let (a, b) = (gr(1, true, true), gr(2, true, true));
+    for info in [&a, &b, &plain, &passed] {
+        outputs(|o| rib.peer_up(info.clone(), t0, o));
+    }
+    outputs(|o| rib.update(b.addr, &announce(&[NET], &route(2, 0)), t0, o));
+    let mut stale = route(1, 0);
+    stale.add_community(Community::LLGR_STALE);
+    let out = outputs(|o| rib.update(a.addr, &announce(&[NET], &stale), t0, o));
+    assert_eq!(best(&rib, NET), Some(a.addr));
+    assert_eq!(last(&out, &plain), Told::Withdrawn);
+    let marked = Told::Announced(vec![Community::LLGR_STALE]);
+    assert_eq!(last(&out, &passed), marked);
+}
+
 #[test]
 fn a_route_that_is_stale_elsewhere_is_stale_here() {
     // §4.3: "upon receiving a route from that neighbor with the LLGR_STALE

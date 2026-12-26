@@ -4227,7 +4227,9 @@ impl Sessions {
         // from which the Long-Lived Graceful Restart Capability has not been
         // received", and to one "The LLGR_STALE community MUST NOT be removed".
         let long_lived = (self.peer(best.peer).info.options.long_lived).stale(&best.attrs);
-        if long_lived && !to.options.long_lived.theirs {
+        // NOTE(interop): BIRD does not look where communities are not to be interpreted.
+        let is_passed = to.options.passes.communities == peer::Communities::Passed;
+        if long_lived && !to.options.long_lived.theirs && !is_passed {
             return Next::Nothing;
         }
         let reflected = reflection::reflected(source, to);
@@ -4283,7 +4285,7 @@ impl Sessions {
                 if reflected && !by.policies.as_in_bird() {
                     reflection::keep(&best.attrs, &mut a);
                 }
-                if long_lived {
+                if long_lived && !by.policies.as_in_bird() {
                     a.add_community(Community::LLGR_STALE);
                 }
                 if a.aigp.is_some() && to.options.aigp {
@@ -5639,8 +5641,9 @@ fn judge(
             // RFC 9234 §5: the ingress procedure has run, and no policy may
             // undo it or change the attribute (see `exported`).
             a.otc = attrs.otc();
-            // Nor make a stale route a fresh one (RFC 9494 §4.3).
-            if info.options.long_lived.stale(attrs) {
+            // Nor make a stale route a fresh one (RFC 9494 §4.3), but with filters of BIRD's,
+            // where they may.
+            if info.options.long_lived.stale(attrs) && !policies.as_in_bird() {
                 a.add_community(Community::LLGR_STALE);
             }
             // The mark of a MED export policy set (RFC 4271 §5.1.4).

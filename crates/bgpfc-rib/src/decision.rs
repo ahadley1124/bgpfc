@@ -11,11 +11,11 @@
 //! specified." Each step keeps, of the routes still under consideration,
 //! those it prefers:
 //!
-//! 1. [`Step::LongLivedStale`]: RFC 9494 §4.4, any other route over one that
-//!    is kept, by us or by the neighbor, long after its session ended.
-//! 2. [`Step::Originated`]: a route of our own over any learned one, unless policy gives them
+//! 1. [`Step::Originated`]: a route of our own over any learned one, unless policy gives them
 //!    a preference that says otherwise ([`Extra::preference`]), and of several from one source
 //!    of ours the first.
+//! 2. [`Step::LongLivedStale`]: RFC 9494 §4.4, any other route over one that
+//!    is kept, by us or by the neighbor, long after its session ended.
 //! 3. [`Step::Validation`], under `enforcement prefer-valid` only: the
 //!    validation state the route is used with, Valid over `NotFound` (and
 //!    `disabled`) over Invalid.
@@ -277,10 +277,6 @@ pub fn path_length(attrs: &AttrSet) -> usize {
 /// §9.1.2.2: "selects routes to be removed from consideration").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// RFC 9494 §4.4: a route with the `LLGR_STALE` community, over a session
-    /// for which we advertised the capability, "MUST be treated as less
-    /// preferred than any other route that is not also least preferred".
-    LongLivedStale,
     /// The routes of our own ([`crate::local`]) over any learned one. RFC
     /// 4271 §9.4: "A BGP speaker that originates BGP routes assigns the
     /// degree of preference (e.g., according to local configuration) to these
@@ -293,6 +289,13 @@ pub enum Step {
     /// And the Route Target memberships of our clients over those of others
     /// (RFC 4684 §3.2, [`Marks::preferred`](crate::Marks::preferred)).
     Originated,
+    /// RFC 9494 §4.4: a route with the `LLGR_STALE` community, over a session
+    /// for which we advertised the capability, "MUST be treated as less
+    /// preferred than any other route that is not also least preferred".
+    ///
+    /// NOTE(interop): among those of one preference, where policy gives any
+    /// ([`Step::Originated`]), as in BIRD.
+    LongLivedStale,
     /// With `enforcement prefer-valid` only ([`Step::applies`]): the
     /// highest [`Enforcement::rank`] of the state the route is used with,
     /// Valid over `NotFound` over Invalid, `disabled` ranking as
@@ -360,8 +363,8 @@ pub enum Step {
 /// §9.1.2.2: "The criteria MUST be applied in the order specified."
 /// RFC 4456 §9 puts [`Step::ClusterList`] between two of them.
 pub const ORDER: [Step; 15] = [
-    Step::LongLivedStale,
     Step::Originated,
+    Step::LongLivedStale,
     Step::Validation,
     Step::PathVerification,
     Step::DegreeOfPreference,
