@@ -1063,8 +1063,15 @@ const PEER_BATCH: usize = 64;
 /// Octets of UPDATEs for several peers put together at the most, about.
 const SHARED_BATCH: usize = 1 << 18;
 
-/// How long outputs may wait for those of the next UPDATE, if that is there.
+/// How long outputs may wait for those of the next UPDATE, if that is there, at least.
 const HOLD: Duration = Duration::from_millis(1);
+
+/// And at the most.
+const HOLD_MOST: Duration = Duration::from_millis(50);
+
+/// How many times as long as handing them on took the last time: with hundreds of
+/// neighbors, the waking of their threads would otherwise take most of the time.
+const HOLD_TIMES: u32 = 8;
 
 /// Hands RIB outputs to the FIB and peer threads in batches, sent when full and
 /// after each input, or after several UPDATEs that were there together: waking a
@@ -1081,6 +1088,8 @@ struct Deliver<'a> {
     shared: Vec<(Arc<[IpAddr]>, Shared)>,
     /// When the oldest input was handled that has outputs here.
     since: Option<Instant>,
+    /// How long they may wait: from [`HOLD`] to [`HOLD_MOST`].
+    patience: Duration,
     /// Whether a batch of this input's changes went out with more to
     /// follow, so that its end must be sent even with no change left.
     open: bool,
@@ -1103,6 +1112,7 @@ impl<'a> Deliver<'a> {
             updates: HashMap::new(),
             shared: Vec::new(),
             since: None,
+            patience: HOLD,
             open: false,
             selected: Vec::new(),
         }
@@ -1111,7 +1121,7 @@ impl<'a> Deliver<'a> {
     /// Whether what there is may wait for the next input, `now` being the time of
     /// this one.
     fn may_hold(&mut self, now: Instant) -> bool {
-        self.selected.is_empty() && now < *self.since.get_or_insert(now) + HOLD
+        self.selected.is_empty() && now < *self.since.get_or_insert(now) + self.patience
     }
 
     /// `messages` are for `peer`, with those that are there already.
@@ -1143,6 +1153,7 @@ impl<'a> Deliver<'a> {
     /// At the end of an input: the rest of its outputs, its changes as the last
     /// batch.
     fn flush(&mut self) {
+        let start = Instant::now();
         self.since = None;
         self.send(false);
         // One that had nothing since the last time may have gone.
@@ -1156,6 +1167,7 @@ impl<'a> Deliver<'a> {
             some
         });
         self.send_shared(|_| true);
+        self.patience = (start.elapsed() * HOLD_TIMES).clamp(HOLD, HOLD_MOST);
     }
 
     /// Send what there is for the lists of peers that `which` picks.
@@ -2215,6 +2227,14 @@ mod tests {
         assert!(!out.may_hold(start + HOLD), "no longer than that");
         out.flush();
         assert!(out.may_hold(start + HOLD));
+        // As long as handing on is worth, and never long.
+        assert!((HOLD..=HOLD_MOST).contains(&out.patience));
+        out.flush();
+        out.patience = HOLD_MOST;
+        assert!(out.may_hold(start));
+        assert!(out.may_hold(start + HOLD));
+        assert!(!out.may_hold(start + HOLD_MOST));
+        out.flush();
         out.selected.push(V4);
         assert!(!out.may_hold(start + HOLD));
     }
