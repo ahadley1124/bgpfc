@@ -41,6 +41,12 @@ pub trait ValidationSource: Send + Sync {
     /// [`RouteOrigin::from_as_path`]).
     fn rov(&self, prefix: Prefix, origin: RouteOrigin) -> RovState;
 
+    /// Whether [`rov`](Self::rov) has to look for its answer, so that a caller who has it
+    /// from another route with the same prefix and origin does well not to ask.
+    fn looks(&self) -> bool {
+        true
+    }
+
     /// The ASPA verdict for a route with `path` that must run in
     /// `direction` (draft-ietf-sidrops-aspa-verification-29 §5; see
     /// [`AspaSet::verify`](crate::AspaSet::verify)). A source without ASPA
@@ -67,6 +73,10 @@ pub struct NullSource;
 impl ValidationSource for NullSource {
     fn rov(&self, _prefix: Prefix, _origin: RouteOrigin) -> RovState {
         RovState::Disabled
+    }
+
+    fn looks(&self) -> bool {
+        false
     }
 
     fn aspa(&self, _path: PathRef<'_>, _direction: PathDirection) -> AspaState {

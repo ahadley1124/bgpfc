@@ -156,6 +156,15 @@ impl<K: Key, V> Buckets<K, V> {
         Some(&b.values[b.find(key)?])
     }
 
+    /// Something of the bucket of `key`.
+    fn glance(&self, key: K) -> u32 {
+        if self.all.is_empty() {
+            return 0;
+        }
+        let b = &self.all[self.at(key, self.all.len())];
+        u32::from(b.keys.first() == Some(&key))
+    }
+
     fn get_mut(&mut self, key: K) -> Option<&mut V> {
         if self.all.is_empty() {
             return None;
@@ -722,6 +731,21 @@ impl<V> PrefixMap<V> {
             Some(k) => self.v4.get(k),
             None => self.v6.get(prefix),
         }
+    }
+
+    /// Look at what there is for `prefixes`, and with `of` at more of each, before each of
+    /// them is looked up: the waits for main memory are then for many at once.
+    ///
+    /// Time: O(n), n the prefixes.
+    pub(crate) fn glance(&self, prefixes: &[Prefix], of: impl Fn(&V) -> u32) {
+        let first = |p: &Prefix| match Ipv4Key::new(*p) {
+            Some(k) => self.v4.table.glance(k),
+            None => self.v6.table.glance(*p),
+        };
+        let sum = |n: u32, more: u32| n.wrapping_add(more);
+        let seen = prefixes.iter().map(first).fold(0, sum);
+        let more = |p: &Prefix| self.get(*p).map_or(0, &of);
+        std::hint::black_box(prefixes.iter().map(more).fold(seen, sum));
     }
 
     /// Every entry, in prefix order (IPv4 sorts first).

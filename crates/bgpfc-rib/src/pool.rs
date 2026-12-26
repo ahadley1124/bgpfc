@@ -653,6 +653,14 @@ impl<S: BuildHasher> AttrPool<S> {
         }
     }
 
+    /// The same without the work, where policy changed the path.
+    ///
+    /// Time: O(p), p the ASes of the path.
+    pub(crate) fn origin_at_hand(&self, packed: &Packed, us: Asn) -> Option<RouteOrigin> {
+        (self.undo(packed).is_none_or(Undo::is_alike))
+            .then(|| RouteOrigin::from_as_path(&self.attrs(packed).as_path(), us))
+    }
+
     /// The next hop it is used with ([`Route::next_hop`]).
     ///
     /// Time: O(1).
