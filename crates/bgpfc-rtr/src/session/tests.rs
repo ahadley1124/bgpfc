@@ -1399,6 +1399,40 @@ fn refresh_and_retry_follow_the_cache() {
 }
 
 #[test]
+fn the_operator_may_say_how_often_to_ask() {
+    let of_cache = Intervals {
+        refresh: 120,
+        retry: 30,
+        expire: 900,
+    };
+    let with = |keep| {
+        let polls = Polls {
+            refresh: Some((50, keep)),
+            retry: Some((7, keep)),
+        };
+        let mut h = H::with(Config {
+            polls,
+            ..Config::default()
+        });
+        h.wait(0);
+        // Before the cache has said anything it is the operator's, in any case.
+        h.step(Event::Disconnected);
+        assert_eq!(h.s.next_deadline(), Some(h.secs(7)));
+        h.wait(7);
+        h.step(Event::Connected);
+        h.pdus(&[response(V1, SID), eod_with(SID, 1, of_cache)]);
+        h
+    };
+    let h = with(true);
+    assert_eq!((h.s.intervals().refresh, h.s.intervals().retry), (50, 7));
+    assert_eq!(h.s.next_deadline(), Some(h.secs(50)));
+    // How long the data lasts is for the cache to say (RFC 8210 §6).
+    assert_eq!(h.s.expires_at(), Some(h.secs(900)));
+    let h = with(false);
+    assert_eq!(h.s.intervals(), of_cache);
+}
+
+#[test]
 fn a_shell_can_pace_reconnects_itself() {
     let mut h = idle();
     // The delay set before a step applies to the failure in that step,

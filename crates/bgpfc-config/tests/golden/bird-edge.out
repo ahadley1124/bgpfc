@@ -165,6 +165,20 @@ Config {
         connect_timeout: 10s,
         response_timeout: 60s,
         reply_timeout: 1800s,
+        polls: [
+            Some(
+                (
+                    900,
+                    true,
+                ),
+            ),
+            Some(
+                (
+                    90,
+                    true,
+                ),
+            ),
+        ],
         max_expire: 172800s,
         max_vrps: 4000000,
         backoff_min: 1s,
@@ -3409,13 +3423,6 @@ Config {
                 col: 130,
             },
             message: "bgpfcd follows the kernel's notifications and needs no scans",
-        },
-        ConfigError {
-            pos: Pos {
-                line: 18,
-                col: 1,
-            },
-            message: "bgpfcd asks a cache as often as the cache says",
         },
     ],
 }

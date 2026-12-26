@@ -139,6 +139,39 @@ pub struct Config {
     /// Internal Error (§12 code 1) and dropped whole. The same number, on
     /// its own, bounds the ASPA records and their providers together.
     pub max_vrps: usize,
+    /// How often to ask, if the operator says.
+    pub polls: Polls,
+}
+
+/// The Refresh and the Retry Interval in seconds (RFC 8210 §6) as the operator has them, each
+/// with whether what a cache says of it is ignored; else it is only until a cache does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Polls {
+    /// Between two queries.
+    pub refresh: Option<(u32, bool)>,
+    /// After a failure.
+    pub retry: Option<(u32, bool)>,
+}
+
+impl Polls {
+    /// The intervals to begin with.
+    fn first(self) -> Intervals {
+        Intervals {
+            refresh: self.refresh.map_or(Intervals::DEFAULT.refresh, |r| r.0),
+            retry: self.retry.map_or(Intervals::DEFAULT.retry, |r| r.0),
+            ..Intervals::DEFAULT
+        }
+    }
+
+    /// `intervals`, but for what a cache has no say in.
+    fn kept(self, intervals: Intervals) -> Intervals {
+        let kept = |own: Option<(u32, bool)>| own.filter(|o| o.1).map(|o| o.0);
+        Intervals {
+            refresh: kept(self.refresh).unwrap_or(intervals.refresh),
+            retry: kept(self.retry).unwrap_or(intervals.retry),
+            ..intervals
+        }
+    }
 }
 
 /// The longest time between two queries in a version 0 session:
@@ -183,6 +216,7 @@ impl Default for Config {
             response_timeout: Config::DEFAULT_RESPONSE_TIMEOUT,
             reply_timeout: Config::DEFAULT_REPLY_TIMEOUT,
             max_vrps: Config::DEFAULT_MAX_VRPS,
+            polls: Polls::default(),
         }
     }
 }
@@ -504,7 +538,7 @@ impl Session {
             // RFC 8210 §6: "If the router has never issued a successful
             // query against a particular cache, it SHOULD retry
             // periodically using the default Retry Interval".
-            intervals: Intervals::DEFAULT,
+            intervals: config.polls.first(),
             expire_at: None,
             synced_at: None,
             queried_at: None,
@@ -1430,16 +1464,19 @@ impl Session {
         // RFC 8210 §6, for both Refresh and Expire: "Countdown for this
         // timer starts upon receipt of the containing End Of Data PDU."
         self.expire_at = after(now, self.expire_interval());
-        self.deadline = match intervals {
-            Some(_) => after(now, secs(self.intervals.refresh)),
+        self.deadline = if intervals.is_some() {
+            after(now, secs(self.intervals.refresh))
+        } else {
             // RFC 6810 §6.1: "a router MUST send either a Serial Query or a
             // Reset Query no less frequently than once an hour", since "the
             // cache MAY not keep updates for little more than one hour".
             // Version 0 has no Refresh Interval to count from End of Data,
             // so the hour counts from the query this End of Data answers:
             // however long the reply took, the next query goes out within
-            // the hour of the last, or at once if the hour has passed.
-            None => after(self.queried_at.unwrap_or(now), VERSION_0_POLL).map(|at| at.max(now)),
+            // the hour of the last, or at once if the hour has passed. Sooner
+            // if the operator says so.
+            let poll = VERSION_0_POLL.min(secs(self.intervals.refresh));
+            after(self.queried_at.unwrap_or(now), poll).map(|at| at.max(now))
         };
         log(
             out,
@@ -1471,7 +1508,7 @@ impl Session {
             // than once an hour" (§6.1), which on_end_of_data counts from
             // the query, and data deleted after "twice the polling period"
             // (§8).
-            None => self.intervals = Intervals::DEFAULT,
+            None => self.intervals = self.config.polls.first(),
             Some(intervals) => {
                 if !intervals.within_limits() {
                     // RFC 8210 §6 bounds each interval, and "Caches MUST set
@@ -1488,7 +1525,8 @@ impl Session {
                         ],
                     );
                 }
-                self.intervals = merge_intervals(self.intervals, intervals);
+                let merged = merge_intervals(self.intervals, intervals);
+                self.intervals = self.config.polls.kept(merged);
             }
         }
         if self.expire_interval() <= secs(self.intervals.refresh) {
