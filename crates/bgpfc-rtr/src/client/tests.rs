@@ -93,6 +93,22 @@ fn back_off_bounds_are_made_sane() {
     assert_eq!(Backoff::default(), Backoff::DEFAULT);
 }
 
+#[test]
+fn without_data_the_back_off_stays_short() {
+    let of = |min, max| {
+        let b = Backoff {
+            min: min * SEC,
+            max: max * SEC,
+        };
+        (b.without_data().min / 1000, b.without_data().max / 1000)
+    };
+    assert_eq!(of(1, 600), (MS, 30 * MS));
+    assert_eq!(of(1, 5), (MS, 5 * MS));
+    // Who asks for the Retry Interval of RFC 8210 §6 gets it.
+    assert_eq!(of(600, 600), (600 * MS, 600 * MS));
+    assert_eq!(of(45, 600), (45 * MS, 45 * MS));
+}
+
 // ---------------------------------------------------------- the caches
 
 #[test]
