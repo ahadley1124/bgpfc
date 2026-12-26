@@ -301,7 +301,14 @@ impl Links {
         }
         if let RibMsg::Plane(n, msg) = msg {
             if let Some(link) = n.checked_sub(1).and_then(|n| self.all.get(n)) {
+                let is_anew = matches!(*msg, RibMsg::SetPolicies { .. });
                 let _ = link.rib.send(*msg);
+                // What the IGPs have found goes through the new ones too: the main RIB
+                // was told of its own before.
+                let protocols = self.igp.protocols.clone().filter(|_| is_anew);
+                if let Some(protocols) = protocols {
+                    let _ = link.rib.send(RibMsg::Igp(protocols));
+                }
             }
             return None;
         }
