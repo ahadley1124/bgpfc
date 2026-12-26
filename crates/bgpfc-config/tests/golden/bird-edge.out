@@ -21,11 +21,14 @@ Config {
     srv6: None,
     signing_key: None,
     igp_cost: Learned,
+    threads: Some(
+        4,
+    ),
     route_times: false,
     originate: Some(
         Originate {
             pos: Pos {
-                line: 17,
+                line: 18,
                 col: 1,
             },
             policy: Some(
@@ -76,7 +79,7 @@ Config {
     redistribute: Some(
         Redistribute {
             pos: Pos {
-                line: 13,
+                line: 14,
                 col: 1,
             },
             protocols: [],
@@ -217,7 +220,7 @@ Config {
     neighbors: [
         Neighbor {
             pos: Pos {
-                line: 50,
+                line: 51,
                 col: 1,
             },
             addr: 192.0.2.2,
@@ -347,7 +350,7 @@ Config {
         },
         Neighbor {
             pos: Pos {
-                line: 51,
+                line: 52,
                 col: 1,
             },
             addr: 2001:db8:ffff::2,
@@ -469,7 +472,7 @@ Config {
         },
         Neighbor {
             pos: Pos {
-                line: 53,
+                line: 54,
                 col: 1,
             },
             addr: 198.51.100.2,
@@ -573,7 +576,7 @@ Config {
         },
         Neighbor {
             pos: Pos {
-                line: 54,
+                line: 55,
                 col: 1,
             },
             addr: 198.51.100.3,
@@ -3175,14 +3178,14 @@ Config {
     warnings: [
         ConfigError {
             pos: Pos {
-                line: 12,
+                line: 13,
                 col: 29,
             },
             message: "bgpfcd follows the kernel's notifications and needs no scans",
         },
         ConfigError {
             pos: Pos {
-                line: 14,
+                line: 15,
                 col: 130,
             },
             message: "bgpfcd follows the kernel's notifications and needs no scans",

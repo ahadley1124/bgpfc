@@ -58,7 +58,7 @@ use bgpfc_log::Level;
 use bgpfc_rib::nexthop::{KernelChange, KernelTable, KernelUpdate, NextHopsChanged, Resolution};
 use bgpfc_rib::{
     AspaRejudged, EnhancedRefresh, FibChange, Output, PathLimit, PeerInfo, RefreshIgnored,
-    Reimport, Rejudged, Revalidation, Rib, RouteStatus, Sink, StartupChange, Transition,
+    Reimport, Rejudged, Revalidation, Rib, RouteStatus, Shard, Sink, StartupChange, Transition,
 };
 use bgpfc_rib::{Cleared, Counted, LimitReport, Over, PrefixLimit};
 use bgpfc_rpki::AffectedPrefixes;
@@ -73,12 +73,13 @@ use bgpfc_wire::vpn::Label;
 use crate::bmp::Feed;
 use crate::convergence::Tracker;
 use crate::coordinator::PeerTable;
+use crate::cores::{Joint, Part, Said};
 use crate::fib_queue::FibQueue;
 use crate::igpd::Igps;
 use crate::messages::{
-    AdjRibsInRoute, ArrivalMsg, FibMsg, Intervals, NeighborSettings, NextHopsReport, PAGE,
-    PeerInput, Recorded, RefreshingReport, RestartReport, RibMsg, RibQuery, RibReply, RibSettings,
-    RouteReport, StaleReport, TransitionsReport,
+    AdjRibsInRoute, ArrivalMsg, FibMsg, Intervals, NeighborSettings, NewPolicies, NextHopsReport,
+    PAGE, PeerInput, Recorded, RefreshingReport, RestartReport, RibMsg, RibQuery, RibReply,
+    RibSettings, RouteReport, StaleReport, TransitionsReport,
 };
 use crate::messages::{PrefixLimitHit, Which};
 use crate::outbox::{Sending, Shared};
@@ -98,9 +99,10 @@ pub(crate) fn spawn(
     restart: Arc<RestartState>,
     feed: Feed,
 ) {
-    let name = match settings.plane {
-        0 => "rib".to_owned(),
-        n => format!("rib-{n}"),
+    let name = match (settings.plane, &settings.part) {
+        (0, None) => "rib".to_owned(),
+        (0, Some(part)) => format!("rib/{}", part.shard.index),
+        (n, _) => format!("rib-{n}"),
     };
     thread::Builder::new()
         .name(name)
@@ -133,14 +135,14 @@ fn run(
     fib: &FibQueue,
     restart: &RestartState,
 ) {
-    let mut out = Deliver::new(peers, fib, settings.here.clone());
+    let mut out = Deliver::new(peers, fib, &settings);
     let mut inbox = Inbox::default();
     let mut pages = Pages {
         next: Instant::now(),
     };
     let mut transitions = Transitions::default();
     let mut start: Option<Box<Tracker>> = None;
-    let mut shrink = Shrink::default();
+    let mut shrink = Shrink::of(rib.shard());
     let mut bell: Option<crate::flowspec::Bell> = None;
     let mut checker: Option<crate::bgpsec::Checker> = None;
     let mut planes = Links::default();
@@ -165,7 +167,7 @@ fn run(
             }
             inbox.taken.pop_front()
         };
-        let msg = msg.and_then(|m| planes.pass_on(m));
+        let (number, msg) = numbered(msg, &mut planes);
         let now = Instant::now();
         let update = matches!(msg, Some(RibMsg::Update { .. }));
         let idle = msg.is_none();
@@ -173,6 +175,7 @@ fn run(
         let seen = msg.as_ref().map(|m| loads.before(m));
         if let Some(msg) = msg {
             shrink.changed(now, is_large(&msg));
+            out.follow(&msg);
             feed.before(&rib, &msg);
             if let Some(start) = &mut start {
                 start.before(&msg, now);
@@ -184,10 +187,7 @@ fn run(
                 RibMsg::CheckWith(c) => checker = Some(c),
                 RibMsg::SetPlanes(links) => planes.set(links, &rib),
                 RibMsg::FeedAgain(to, routes) => planes.feed(to, &routes, &settings.here),
-                RibMsg::SetHere(here) => {
-                    out.here.clone_from(&here);
-                    settings.here = here;
-                }
+                RibMsg::SetHere(here) => (out.here, settings.here) = (here.clone(), here),
                 RibMsg::Checked(done) => {
                     if let Some(c) = &checker {
                         c.checked(&mut rib, done, now, &mut feed.tee(&mut out));
@@ -197,15 +197,18 @@ fn run(
                     let _ = reply.send(converged(start.as_deref(), now));
                 }
                 RibMsg::Igp(m) => (out.igps.take(m)).heed(&mut rib, now, &mut feed.tee(&mut out)),
-                msg => handle(
-                    (&mut rib, checker.as_ref()),
-                    &mut settings,
-                    &mut transitions,
-                    msg,
-                    now,
-                    fib,
-                    &mut feed.tee(&mut out),
-                ),
+                msg => {
+                    let said = handle(
+                        (&mut rib, checker.as_ref()),
+                        &mut settings,
+                        &mut transitions,
+                        msg,
+                        now,
+                        fib,
+                        &mut feed.tee(&mut out),
+                    );
+                    out.say(said);
+                }
             }
         }
         // RFC 4271 §9.2.1.1: release what is due. After a message too, so
@@ -226,12 +229,23 @@ fn run(
                 start.after(&rib, fib, now);
             }
         }
+        out.said(number);
         fib.look();
         shrink.go_on(&rib, now);
         #[cfg(feature = "profiling")]
         if let Some(seen) = seen {
             loads.after(seen, &rib);
         }
+    }
+}
+
+/// `msg`, and its number if it is one that all parts of the table say something of.
+/// What the thread has to do itself of what is for the `planes` too.
+fn numbered(msg: Option<RibMsg>, planes: &mut Links) -> (Option<u64>, Option<RibMsg>) {
+    match msg {
+        // There is one table then.
+        Some(RibMsg::Counted(number, msg)) => (Some(number), Some(*msg)),
+        msg => (None, msg.and_then(|m| planes.pass_on(m))),
     }
 }
 
@@ -355,7 +369,7 @@ pub(crate) fn next(
 }
 
 /// Apply one message to the RIB, its outputs going to `out`; the routes
-/// a change of the validation source moved are kept in `transitions`.
+/// a change of the validation source moved are kept in `transitions`. What there is to say of it.
 fn handle(
     (rib, checker): (&mut Rib, Option<&crate::bgpsec::Checker>),
     settings: &mut RibSettings,
@@ -364,7 +378,8 @@ fn handle(
     now: Instant,
     fib: &FibQueue,
     out: &mut impl Sink,
-) {
+) -> Option<Said> {
+    let speaks = settings.speaks();
     match msg {
         RibMsg::PeerUp {
             peer,
@@ -372,6 +387,7 @@ fn handle(
             session,
             settings: neighbor,
             transport: _,
+            joint,
         } => {
             let mut info = session_up(
                 settings,
@@ -384,6 +400,9 @@ fn handle(
             );
             planes::restrict(&mut info, &settings.here);
             rib.peer_up(info, now, out);
+            if settings.part.is_some() {
+                rib.share_limits(peer, Arc::clone(&joint.limits));
+            }
         }
         RibMsg::Update { peer, update, .. } => {
             if planes::takes(&settings.here, peer, &update) {
@@ -396,13 +415,18 @@ fn handle(
         | RibMsg::Filter { .. }
         | RibMsg::RefreshBegin { .. }
         | RibMsg::RefreshEnd { .. }
-        | RibMsg::EndOfRib { .. }) => route_refresh(rib, msg, now, out),
+        | RibMsg::EndOfRib { .. }) => return route_refresh((rib, speaks), msg, now, out),
         RibMsg::ClearDamping(peer, reply) => {
             let _ = reply.send(rib.clear_damping(peer, now, out));
         }
-        RibMsg::PeerDown { peer, retain, .. } => peer_down(rib, peer, retain.as_ref(), now, out),
-        // `Inbox` takes the first apart, and `run` hands the others to the feed.
+        RibMsg::PeerDown { peer, retain, .. } => {
+            return Some(peer_down(rib, peer, retain.as_ref(), now, out));
+        }
+        // `Inbox` takes the first apart, the hub the next two, and `run` hands the others to the
+        // feed.
         RibMsg::Updates(_)
+        | RibMsg::Parts(_)
+        | RibMsg::Counted(..)
         | RibMsg::Bmp(_)
         | RibMsg::Converge(_)
         | RibMsg::TellFlows(_)
@@ -422,7 +446,53 @@ fn handle(
             policies,
             reimport,
             reexport,
-        } => set_policies(rib, policies.0, (&reimport, &reexport), now, out),
+        } => {
+            for peer in reexport.iter().filter(|_| speaks) {
+                bgpfc_log::info!("rib: re-export", peer = peer);
+            }
+            set_policies(rib, policies, (&reimport, &reexport), now, out);
+        }
+        msg @ (RibMsg::SetIntervals(_)
+        | RibMsg::SetPrefixLimits(_)
+        | RibMsg::SetAddPathLimits(_)
+        | RibMsg::SetDraining(_)) => follow(rib, settings, msg, now, out),
+        RibMsg::Resend { peer } => resend((rib, speaks), peer, now, out),
+        RibMsg::Validation(change) => {
+            let mut out = Recording {
+                transitions,
+                out,
+                when: now,
+            };
+            validation_changed((rib, checker), change, now, &mut out);
+        }
+        msg @ (RibMsg::SetEnforcement(_) | RibMsg::SetAspa(_) | RibMsg::SetStartup(_)) => {
+            judge(rib, &msg, now, out);
+        }
+        RibMsg::SetMultipath(multipath) => return Some(set_multipath(rib, multipath, out)),
+        RibMsg::SetIgpCost(source) => rib.set_igp_cost(source, now, out),
+        RibMsg::SetTimes(on) => rib.set_times(on, now),
+        RibMsg::SetOrigination(config) => rib.set_origination(config, now, out),
+        // The changes of earlier messages went to the FIB first: the loop
+        // hands them on after each.
+        RibMsg::ToFib(msg) => drop(fib.send(*msg)),
+        RibMsg::FibMode(mode, reply) => fib_mode(rib, fib, mode, reply),
+        RibMsg::Kernel(table, update) => kernel(rib, table, update, now, out),
+        // After the changes of the table it follows, which went first.
+        RibMsg::VerifyFib => verify_fib(fib),
+    }
+    None
+}
+
+/// What a reload says of the neighbors but for their policies, for the sessions that are up and
+/// later ones.
+fn follow(
+    rib: &mut Rib,
+    settings: &mut RibSettings,
+    msg: RibMsg,
+    now: Instant,
+    out: &mut impl Sink,
+) {
+    match msg {
         RibMsg::SetIntervals(new) => {
             settings.intervals = new;
             follow_intervals(rib, settings, now, out);
@@ -439,35 +509,7 @@ fn handle(
             bgpfc_log::debug!("rib: graceful shutdown", neighbors = peers.len());
             rib.set_draining(peers, now, out);
         }
-        RibMsg::Resend { peer } => resend(rib, peer, now, out),
-        RibMsg::Validation(change) => {
-            let mut out = Recording {
-                transitions,
-                out,
-                when: now,
-            };
-            validation_changed((rib, checker), change, now, &mut out);
-        }
-        RibMsg::SetEnforcement(mode) => {
-            bgpfc_log::debug!("rib: rpki enforcement", mode = mode);
-            rib.set_enforcement(mode, now, out);
-        }
-        RibMsg::SetAspa(mode) => {
-            bgpfc_log::debug!("rib: rpki aspa", mode = mode);
-            rib.set_aspa(mode, now, out);
-        }
-        RibMsg::SetStartup(startup) => set_startup(rib, startup, now, out),
-        RibMsg::SetMultipath(multipath) => set_multipath(rib, multipath, out),
-        RibMsg::SetIgpCost(source) => rib.set_igp_cost(source, now, out),
-        RibMsg::SetTimes(on) => rib.set_times(on, now),
-        RibMsg::SetOrigination(config) => rib.set_origination(config, now, out),
-        // The changes of earlier messages went to the FIB first: the loop
-        // hands them on after each.
-        RibMsg::ToFib(msg) => drop(fib.send(*msg)),
-        RibMsg::FibMode(mode, reply) => fib_mode(rib, fib, mode, reply),
-        RibMsg::Kernel(table, update) => kernel(rib, table, update, now, out),
-        // After the changes of the table it follows, which went first.
-        RibMsg::VerifyFib => verify_fib(fib),
+        _ => {}
     }
 }
 
@@ -485,39 +527,63 @@ fn update_from(
     }
 }
 
-fn set_startup(rib: &mut Rib, startup: bgpfc_rpki::Startup, now: Instant, out: &mut impl Sink) {
-    bgpfc_log::debug!("rib: rpki startup", startup = startup);
-    rib.set_startup(startup, now, out);
+/// What a reload says of routes by their validation state.
+fn judge(rib: &mut Rib, msg: &RibMsg, now: Instant, out: &mut impl Sink) {
+    match msg {
+        RibMsg::SetEnforcement(mode) => {
+            bgpfc_log::debug!("rib: rpki enforcement", mode = mode);
+            rib.set_enforcement(*mode, now, out);
+        }
+        RibMsg::SetAspa(mode) => {
+            bgpfc_log::debug!("rib: rpki aspa", mode = mode);
+            rib.set_aspa(*mode, now, out);
+        }
+        RibMsg::SetStartup(startup) => {
+            bgpfc_log::debug!("rib: rpki startup", startup = startup);
+            rib.set_startup(*startup, now, out);
+        }
+        _ => {}
+    }
 }
 
 /// A ROUTE-REFRESH of a peer, of whichever kind (RFC 2918, RFC 5291, RFC 7313), or the end of
-/// what it sends without being asked.
-fn route_refresh(rib: &mut Rib, msg: RibMsg, now: Instant, out: &mut impl Sink) {
+/// what it sends without being asked. `speaks` as [`RibSettings::speaks`].
+fn route_refresh(
+    (rib, speaks): (&mut Rib, bool),
+    msg: RibMsg,
+    now: Instant,
+    out: &mut impl Sink,
+) -> Option<Said> {
+    let log = |msg: &str, peer: IpAddr, family: AddressFamily| {
+        if speaks {
+            bgpfc_log::info!(msg, peer = peer, family = family);
+        }
+    };
     match msg {
         RibMsg::RouteRefresh { peer, family } => {
-            bgpfc_log::info!("rib: route refresh", peer = peer, family = family);
+            log("rib: route refresh", peer, family);
             rib.refresh(peer, family, now, out);
         }
-        RibMsg::Filter { peer, message } => filter(rib, peer, &message, now, out),
+        RibMsg::Filter { peer, message } => filter((rib, speaks), peer, &message, now, out),
         RibMsg::EndOfRib { peer, family } => {
-            bgpfc_log::info!("rib: end-of-rib", peer = peer, family = family);
+            log("rib: end-of-rib", peer, family);
             rib.end_of_rib(peer, family, now, out);
         }
         RibMsg::RefreshBegin { peer, family } => {
             let stale = rib.refresh_begin(peer, family, now, out);
-            bgpfc_log::info!(
-                "rib: route refresh begins",
-                peer = peer,
-                family = family,
-                stale_routes = stale
-            );
+            return Some(Said::RefreshBegins {
+                peer,
+                family,
+                stale,
+            });
         }
         RibMsg::RefreshEnd { peer, family } => {
-            bgpfc_log::info!("rib: route refresh ends", peer = peer, family = family);
+            log("rib: route refresh ends", peer, family);
             rib.refresh_end(peer, family, now, out);
         }
         _ => {}
     }
+    None
 }
 
 /// Judge the routes a change of the validation source affects again.
@@ -538,25 +604,20 @@ fn validation_changed(
 }
 
 /// Use as many routes to a destination as a reload says.
-fn set_multipath(rib: &mut Rib, multipath: bgpfc_rib::Multipath, out: &mut impl Sink) {
-    let changed = rib.set_multipath(multipath, out);
-    bgpfc_log::info!(
-        "rib: multipath",
-        external = multipath.external,
-        internal = multipath.internal,
-        relax = multipath.relax,
-        destinations = changed
-    );
+fn set_multipath(rib: &mut Rib, multipath: bgpfc_rib::Multipath, out: &mut impl Sink) -> Said {
+    Said::Multipath(multipath, rib.set_multipath(multipath, out))
 }
 
 /// Send `peer` every family of its session again (a soft reset).
-fn resend(rib: &mut Rib, peer: IpAddr, now: Instant, out: &mut impl Sink) {
+fn resend((rib, speaks): (&mut Rib, bool), peer: IpAddr, now: Instant, out: &mut impl Sink) {
     let families: Vec<_> = rib
         .peer(peer)
         .map(|p| p.families.clone())
         .unwrap_or_default();
     for family in families {
-        bgpfc_log::info!("rib: resend", peer = peer, family = family);
+        if speaks {
+            bgpfc_log::info!("rib: resend", peer = peer, family = family);
+        }
         rib.refresh(peer, family, now, out);
     }
 }
@@ -581,32 +642,9 @@ fn session_up(settings: &RibSettings, up: &SessionUp<'_>) -> PeerInfo {
     } = *up;
     let interval = advertisement_interval(configured(&settings.intervals, peer), session.peer);
     let limits = prefix_limits(settings, peer);
-    bgpfc_log::info!(
-        "rib: peer up",
-        peer = peer,
-        local = local_addr,
-        families = session
-            .families
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(","),
-        extended_next_hop_send = session
-            .extended_next_hop_send
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(","),
-        role = session
-            .role
-            .map_or_else(|| "none".to_owned(), |r| r.to_string()),
-        route_reflector = match neighbor.reflector {
-            None => "no",
-            Some(r) if r.client => "client",
-            Some(_) => "non-client",
-        },
-        advertisement_interval = interval.as_secs()
-    );
+    if settings.speaks() {
+        log_session_up(up, interval);
+    }
     let mut info = peer_info(peer, local_addr, session, interval);
     info.prefix_limits = limits;
     info.restart = restart::rib_restart(session, neighbor.stale_time);
@@ -624,7 +662,8 @@ fn session_up(settings: &RibSettings, up: &SessionUp<'_>) -> PeerInfo {
         info.filters = session.filters_receive.iter().map(|f| (*f, most)).collect();
     }
     info.add_path_send = add_path_send(settings, peer, &session.add_path_send);
-    if !info.add_path_receive.is_empty() || !info.add_path_send.is_empty() {
+    let has_paths = !info.add_path_receive.is_empty() || !info.add_path_send.is_empty();
+    if has_paths && settings.speaks() {
         bgpfc_log::info!(
             "rib: add-path",
             peer = peer,
@@ -633,6 +672,33 @@ fn session_up(settings: &RibSettings, up: &SessionUp<'_>) -> PeerInfo {
         );
     }
     info
+}
+
+/// The line for a session that reached Established.
+fn log_session_up(up: &SessionUp<'_>, interval: Duration) {
+    let session = up.session;
+    let list = |f: &[AddressFamily]| {
+        f.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    bgpfc_log::info!(
+        "rib: peer up",
+        peer = up.peer,
+        local = up.local_addr,
+        families = list(&session.families),
+        extended_next_hop_send = list(&session.extended_next_hop_send),
+        role = session
+            .role
+            .map_or_else(|| "none".to_owned(), |r| r.to_string()),
+        route_reflector = match up.neighbor.reflector {
+            None => "no",
+            Some(r) if r.client => "client",
+            Some(_) => "non-client",
+        },
+        advertisement_interval = interval.as_secs()
+    );
 }
 
 /// What the RIB needs of a session's Enhanced Route Refresh (RFC 7313 §4):
@@ -751,15 +817,15 @@ fn kernel_update(update: &KernelUpdate) -> Vec<(&'static str, String)> {
 /// 2918), each of which the peer then sends again whole.
 fn set_policies(
     rib: &mut Rib,
-    policies: Box<dyn bgpfc_rib::Policies>,
+    policies: NewPolicies,
     (reimport, reexport): (&[IpAddr], &[IpAddr]),
     now: Instant,
     out: &mut impl Sink,
 ) {
-    for peer in reexport {
-        bgpfc_log::info!("rib: re-export", peer = peer);
+    // One for this part of the table.
+    if let Some(policies) = policies.0.into_iter().next() {
+        rib.set_policies(policies, reexport, now, out);
     }
-    rib.set_policies(policies, reexport, now, out);
     rib.reimport(reimport, now, out);
 }
 
@@ -772,21 +838,59 @@ fn peer_down(
     retain: Option<&bgpfc_fsm::Retain>,
     now: Instant,
     out: &mut impl Sink,
-) {
+) -> Said {
     let stats = rib.peer_stats(peer).unwrap_or_default();
     let routes = stats.received.iter().map(|(_, n)| n).sum::<usize>();
-    if let Some(retain) = retain {
+    let kept = if let Some(retain) = retain {
         let kept = rib.peer_retain(peer, &restart::retention(retain), now, out);
-        bgpfc_log::info!(
+        Some((kept, retain.restart_time.secs()))
+    } else {
+        rib.peer_down(peer, now, out);
+        None
+    };
+    Said::Down {
+        peer,
+        deleted: routes.saturating_sub(kept.map_or(0, |(n, _)| n)),
+        kept,
+    }
+}
+
+/// Do and log what all parts of the table have said of something together ([`crate::cores`]);
+/// `here` as [`RibSettings::here`].
+pub(crate) fn say(said: Said, peers: &PeerTable, here: &Reach) {
+    match said {
+        Said::Down {
+            peer,
+            deleted,
+            kept: Some((kept, time)),
+        } => bgpfc_log::info!(
             "rib: peer down, routes kept as stale",
             peer = peer,
             routes_kept = kept,
-            routes_deleted = routes.saturating_sub(kept),
-            restart_time = retain.restart_time.secs()
-        );
-    } else {
-        bgpfc_log::info!("rib: peer down", peer = peer, routes_deleted = routes);
-        rib.peer_down(peer, now, out);
+            routes_deleted = deleted,
+            restart_time = time
+        ),
+        Said::Down { peer, deleted, .. } => {
+            bgpfc_log::info!("rib: peer down", peer = peer, routes_deleted = deleted);
+        }
+        Said::RefreshBegins {
+            peer,
+            family,
+            stale,
+        } => bgpfc_log::info!(
+            "rib: route refresh begins",
+            peer = peer,
+            family = family,
+            stale_routes = stale
+        ),
+        Said::Multipath(multipath, changed) => bgpfc_log::info!(
+            "rib: multipath",
+            external = multipath.external,
+            internal = multipath.internal,
+            relax = multipath.relax,
+            destinations = changed
+        ),
+        Said::Report(output) => report(output, peers, here),
     }
 }
 
@@ -800,42 +904,46 @@ const RECONCILE_BATCH: usize = 4096;
 /// (RFC 4724 §4.1) is left out: its routes are not all learned yet, and
 /// the FIB is brought in line with them when the deferral ends.
 fn fib_mode(rib: &Rib, fib: &FibQueue, mode: bgpfc_fib::Mode, reply: SyncSender<usize>) {
-    let send = |msg| fib.send(msg).is_ok();
-    let mut ok = send(FibMsg::SetMode(mode));
+    let (send, part) = (|msg| fib.send(msg).is_ok(), rib.shard());
+    // The hub has said so for several.
+    let mut ok = part.of > 1 || send(FibMsg::SetMode(mode));
     if mode == bgpfc_fib::Mode::Install {
         let deferred = rib.deferred();
         if deferred.is_empty() {
-            ok &= send(FibMsg::ReconcileFamily(None));
-            ok &= send_routes(fib, rib.fib_routes());
+            ok &= send(FibMsg::ReconcileFamily(part, None));
+            ok &= send_routes((fib, part), rib.fib_routes());
         } else {
             for family in [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST] {
                 if deferred.iter().all(|(f, ..)| *f != family) {
-                    ok &= send(FibMsg::ReconcileFamily(Some(family.afi)));
-                    ok &= send_routes(fib, rib.fib_routes_of(family));
+                    ok &= send(FibMsg::ReconcileFamily(part, Some(family.afi)));
+                    ok &= send_routes((fib, part), rib.fib_routes_of(family));
                 }
             }
         }
     }
-    ok &= send(FibMsg::ReconcileEnd(reply));
+    ok &= send(FibMsg::ReconcileEnd(part, reply));
     if !ok {
         bgpfc_log::error!("fib thread gone");
     }
 }
 
-/// `routes` to the FIB thread, in batches.
-fn send_routes(fib: &FibQueue, routes: impl Iterator<Item = (Prefix, bgpfc_rib::Hops)>) -> bool {
+/// `routes`, those of `part`, to the FIB thread, in batches.
+fn send_routes(
+    (fib, part): (&FibQueue, Shard),
+    routes: impl Iterator<Item = (Prefix, bgpfc_rib::Hops)>,
+) -> bool {
     let mut ok = true;
     let mut batch = Vec::with_capacity(RECONCILE_BATCH);
     for (prefix, hops) in routes {
         batch.push((prefix, crate::fib::fib_hops(&hops)));
         if batch.len() == RECONCILE_BATCH {
             ok &= fib
-                .send(FibMsg::Reconcile(std::mem::take(&mut batch)))
+                .send(FibMsg::Reconcile(part, std::mem::take(&mut batch)))
                 .is_ok();
             batch.reserve(RECONCILE_BATCH);
         }
     }
-    ok & fib.send(FibMsg::Reconcile(batch)).is_ok()
+    ok & fib.send(FibMsg::Reconcile(part, batch)).is_ok()
 }
 
 /// RFC 4724 §4.1: route selection for the families in `out.selected` has
@@ -850,24 +958,28 @@ fn selection_done(rib: &Rib, out: &mut Deliver<'_>, restart: &RestartState) {
     if out.selected.is_empty() {
         return;
     }
+    let part = rib.shard();
     for family in std::mem::take(&mut out.selected) {
-        bgpfc_log::info!("rib: route selection no longer deferred", family = family);
+        if part.index == 0 {
+            bgpfc_log::info!("rib: route selection no longer deferred", family = family);
+        }
         if !family.is_unicast() {
             continue;
         }
         let (done, _) = sync_channel(1);
         let ok = out
             .fib
-            .send(FibMsg::ReconcileFamily(Some(family.afi)))
+            .send(FibMsg::ReconcileFamily(part, Some(family.afi)))
             .is_ok()
-            && send_routes(out.fib, rib.fib_routes_of(family))
-            && out.fib.send(FibMsg::ReconcileEnd(done)).is_ok();
+            && send_routes((out.fib, part), rib.fib_routes_of(family))
+            && out.fib.send(FibMsg::ReconcileEnd(part, done)).is_ok();
         if !ok {
             bgpfc_log::error!("fib thread gone");
         }
     }
-    if rib.deferred().is_empty() && restart.restarting() {
-        restart.set_restarting(false);
+    let here = !rib.deferred().is_empty();
+    let some = out.part.as_ref().map_or(here, |p| p.defers(here));
+    if !some && restart.finish() {
         bgpfc_log::info!("graceful restart finished: route selection is no longer deferred");
     }
 }
@@ -891,11 +1003,13 @@ fn follow_intervals(rib: &mut Rib, settings: &RibSettings, now: Instant, out: &m
     for (peer, kind, old) in up {
         let interval = advertisement_interval(configured(&settings.intervals, peer), kind);
         if interval != old {
-            bgpfc_log::info!(
-                "rib: advertisement interval",
-                peer = peer,
-                seconds = interval.as_secs()
-            );
+            if settings.speaks() {
+                bgpfc_log::info!(
+                    "rib: advertisement interval",
+                    peer = peer,
+                    seconds = interval.as_secs()
+                );
+            }
             rib.set_advertisement_interval(peer, interval, now, out);
         }
     }
@@ -912,11 +1026,13 @@ fn follow_prefix_limits(rib: &mut Rib, settings: &RibSettings, now: Instant, out
     for (peer, old) in up {
         let limits = prefix_limits(settings, peer);
         if limits != old {
-            bgpfc_log::info!(
-                "rib: prefix limits",
-                peer = peer,
-                limits = describe_limits(&limits)
-            );
+            if settings.speaks() {
+                bgpfc_log::info!(
+                    "rib: prefix limits",
+                    peer = peer,
+                    limits = describe_limits(&limits)
+                );
+            }
             rib.set_prefix_limits(peer, limits, now, out);
         }
     }
@@ -941,11 +1057,13 @@ fn follow_add_path_limits(
         let families: Vec<_> = old.iter().map(|(f, _)| *f).collect();
         let limits = add_path_send(settings, peer, &families);
         if limits != old {
-            bgpfc_log::info!(
-                "rib: add-path send",
-                peer = peer,
-                limits = describe_path_limits(&limits)
-            );
+            if settings.speaks() {
+                bgpfc_log::info!(
+                    "rib: add-path send",
+                    peer = peer,
+                    limits = describe_path_limits(&limits)
+                );
+            }
             rib.set_add_path_limits(peer, &limits, now, out);
         }
     }
@@ -1057,8 +1175,18 @@ fn log_limit(r: &LimitReport) {
 }
 
 /// Filters of what `peer` wants (RFC 5291 §6).
-fn filter(rib: &mut Rib, peer: IpAddr, message: &FilterMessage, now: Instant, out: &mut impl Sink) {
-    let Some(done) = rib.filter(peer, message, now, out) else {
+fn filter(
+    (rib, speaks): (&mut Rib, bool),
+    peer: IpAddr,
+    message: &FilterMessage,
+    now: Instant,
+    out: &mut impl Sink,
+) {
+    let done = rib.filter(peer, message, now, out);
+    if !speaks {
+        return;
+    }
+    let Some(done) = done else {
         bgpfc_log::debug!("rib: filters ignored", peer = peer, family = message.family);
         return;
     };
@@ -1177,6 +1305,12 @@ struct Deliver<'a> {
     selected: Vec<AddressFamily>,
     /// The OSPF protocols.
     igps: Igps,
+    /// Which part of the table it is of, if there are several.
+    part: Option<Part>,
+    /// What the thread has in common with others of each session that is up.
+    joints: HashMap<IpAddr, Arc<Joint>>,
+    /// What there is to say of the input, for all parts together.
+    said: Vec<Said>,
 }
 
 /// The message of the line for [`Output::OutOfLabels`].
@@ -1184,10 +1318,13 @@ const NO_LABEL: &str =
     "rib: no label left, some routes do not go to neighbors that have them with labels";
 
 impl<'a> Deliver<'a> {
-    fn new(peers: &'a PeerTable, fib: &'a FibQueue, here: Reach) -> Deliver<'a> {
+    fn new(peers: &'a PeerTable, fib: &'a FibQueue, settings: &RibSettings) -> Deliver<'a> {
         Deliver {
             peers,
-            here,
+            here: settings.here.clone(),
+            part: settings.part.clone(),
+            joints: HashMap::new(),
+            said: Vec::new(),
             fib,
             changes: Vec::new(),
             updates: HashMap::new(),
@@ -1200,6 +1337,55 @@ impl<'a> Deliver<'a> {
         }
     }
 
+    /// `msg` is about to be handled: the sessions there are.
+    fn follow(&mut self, msg: &RibMsg) {
+        match msg {
+            RibMsg::PeerUp { peer, joint, .. } => {
+                self.joints.insert(*peer, Arc::clone(joint));
+            }
+            // Nothing is sent to it from now on.
+            RibMsg::PeerDown { peer, .. } => drop(self.joints.remove(peer)),
+            _ => {}
+        }
+    }
+
+    /// Have `said` said, at once or together with what the other parts say.
+    fn say(&mut self, said: Option<Said>) {
+        match &self.part {
+            Some(_) => self.said.extend(said),
+            None => said
+                .into_iter()
+                .for_each(|s| say(s, self.peers, &self.here)),
+        }
+    }
+
+    /// The input with `number`, if it has one, is handled, or there was none.
+    fn said(&mut self, number: Option<u64>) {
+        if let Some(part) = &self.part {
+            part.say(number, std::mem::take(&mut self.said));
+        }
+    }
+
+    /// Have `messages`, which mark a point in what `peer` is sent, go there once all parts of
+    /// the table have come to it, or the first, after what there is for it.
+    fn mark(&mut self, part: &Part, peer: IpAddr, messages: &[Vec<u8>]) {
+        self.send_shared(|peers| peers.contains(&peer));
+        if let Some(own) = self.updates.get_mut(&peer).filter(|m| !m.is_empty()) {
+            let own = Sending::Own(std::mem::take(own));
+            send_updates((self.peers, &self.joints), peer, own);
+        }
+        let Some(joint) = self.joints.get(&peer) else {
+            return;
+        };
+        part.mark(joint, messages, || {
+            send_updates(
+                (self.peers, &self.joints),
+                peer,
+                Sending::Own(messages.to_vec()),
+            );
+        });
+    }
+
     /// Whether what there is may wait for the next input, `now` being the time of
     /// this one.
     fn may_hold(&mut self, now: Instant) -> bool {
@@ -1208,6 +1394,9 @@ impl<'a> Deliver<'a> {
 
     /// `messages` are for `peer`, with those that are there already.
     fn hold(&mut self, peer: IpAddr, messages: Vec<Vec<u8>>) {
+        if let Some(part) = self.part.clone().filter(|_| Part::is_mark(&messages)) {
+            return self.mark(&part, peer, &messages);
+        }
         let mut lists = (self.shared.iter_mut()).filter(|(peers, _)| peers.contains(&peer));
         match (lists.next(), lists.next()) {
             (Some((_, shared)), None) => return shared.add_for(peer, &messages),
@@ -1217,7 +1406,11 @@ impl<'a> Deliver<'a> {
         let held = self.updates.entry(peer).or_default();
         held.extend(messages);
         if held.len() >= PEER_BATCH {
-            send_updates(self.peers, peer, Sending::Own(std::mem::take(held)));
+            send_updates(
+                (self.peers, &self.joints),
+                peer,
+                Sending::Own(std::mem::take(held)),
+            );
         }
     }
 
@@ -1244,7 +1437,7 @@ impl<'a> Deliver<'a> {
             if some {
                 let next = Vec::with_capacity(messages.len());
                 let messages = std::mem::replace(messages, next);
-                send_updates(self.peers, *peer, Sending::Own(messages));
+                send_updates((self.peers, &self.joints), *peer, Sending::Own(messages));
             }
             some
         });
@@ -1259,9 +1452,17 @@ impl<'a> Deliver<'a> {
             for peer in peers.iter() {
                 // What was for it alone before.
                 if let Some(own) = self.updates.get_mut(peer).filter(|m| !m.is_empty()) {
-                    send_updates(self.peers, *peer, Sending::Own(std::mem::take(own)));
+                    send_updates(
+                        (self.peers, &self.joints),
+                        *peer,
+                        Sending::Own(std::mem::take(own)),
+                    );
                 }
-                send_updates(self.peers, *peer, Sending::Shared(Arc::clone(&shared)));
+                send_updates(
+                    (self.peers, &self.joints),
+                    *peer,
+                    Sending::Shared(Arc::clone(&shared)),
+                );
             }
         }
     }
@@ -1395,13 +1596,18 @@ fn handle_of(peers: &PeerTable, peer: IpAddr) -> Option<crate::peer::PeerHandle>
     peers.read().ok().and_then(|t| t.get(&peer).cloned())
 }
 
-/// Queue `messages` for `peer`'s thread to send.
-fn send_updates(peers: &PeerTable, peer: IpAddr, sending: Sending) {
+/// Queue `sending` for `peer`'s thread to send in the session of `joints`.
+fn send_updates(
+    (peers, joints): (&PeerTable, &HashMap<IpAddr, Arc<Joint>>),
+    peer: IpAddr,
+    sending: Sending,
+) {
     let Some(handle) = handle_of(peers, peer) else {
         return;
     };
+    let session = joints.get(&peer).map_or(0, |j| j.session);
     bgpfc_log::debug!("rib: send", peer = peer, octets = sending.octets());
-    match handle.send_updates(sending) {
+    match handle.send_updates(session, sending) {
         Ok(()) => {}
         Err(SendError::Overrun) => {
             // AGENTS.md §3: never drop updates silently; the
@@ -1411,6 +1617,67 @@ fn send_updates(peers: &PeerTable, peer: IpAddr, sending: Sending) {
         Err(SendError::Gone) => {
             bgpfc_log::warn!("rib: peer thread gone", peer = peer);
         }
+    }
+}
+
+/// What is done with the outputs of the RIB that are of a whole table: they are logged, and
+/// neighbors asked for routes.
+fn report(output: Output, peers: &PeerTable, here: &Reach) {
+    match output {
+        Output::StaleRemoved {
+            peer,
+            family,
+            routes,
+            why,
+        } => stale_removed(peer, family, routes, why),
+        Output::LongLived {
+            peer,
+            family,
+            routes,
+            time,
+        } => long_lived(peer, family, routes, time),
+        Output::Revalidated(r) => {
+            // RFC 6811 §4: the routes a change of the validation source
+            // moved, counted in one line however many routes it moved:
+            // turning validation on or off, or the expiry of the VRPs,
+            // moves every route of the table, and a line per route
+            // would hold the RIB thread and flood the log. Then a line
+            // per route it moved among valid, invalid and not-found
+            // (issue #59), as many as `LOGGED` at info.
+            let debug = bgpfc_log::enabled(Level::Debug);
+            for line in revalidation_lines(&r, debug) {
+                log_line(line.level, line.msg, &line.fields);
+            }
+        }
+        Output::Enforcement(r) => {
+            // RFC 6811 §5: every route judged again under the
+            // operator's new enforcement mode, counted in one line.
+            log_line(Level::Info, ENFORCEMENT_CHANGED, &rejudged(&r));
+        }
+        Output::Aspa(r) => {
+            // draft-ietf-sidrops-aspa-verification-29 §5.7: likewise
+            // for the paths, under the new `aspa`.
+            log_line(Level::Info, ASPA_CHANGED, &aspa_rejudged(&r));
+        }
+        Output::Startup(r) => {
+            // RFC 6811 §2: the routes not validated yet held or used
+            // under the operator's new startup setting, in one line.
+            log_line(Level::Info, STARTUP_CHANGED, &startup_changed(&r));
+        }
+        Output::Reimported(r) => log_reimported(&r, here),
+        Output::RequestRoutes { peer, families } => request_routes((peers, here), peer, families),
+        Output::NextHops(r) => {
+            // RFC 4271 §9.1.2: a change of the kernel's routing table
+            // moved what next hops resolve to. One line however many
+            // routes it moved; the routes show in the FIB's folded
+            // `fib: changes` lines, and a line per next hop at debug.
+            let debug = bgpfc_log::enabled(Level::Debug);
+            for line in next_hop_lines(&r, debug) {
+                log_line(line.level, line.msg, &line.fields);
+            }
+        }
+        // `Deliver` has dealt with the others.
+        _ => {}
     }
 }
 
@@ -1451,7 +1718,12 @@ impl Sink for Deliver<'_> {
                 family,
                 prefix,
                 next_hop,
-            } => log_off_link(peer, family, prefix, next_hop),
+            } => {
+                let joint = self.joints.get(&peer);
+                if joint.is_none_or(|j| j.first_off_link(family)) {
+                    log_off_link(peer, family, prefix, next_hop);
+                }
+            }
             Output::BadTunnels {
                 peer,
                 family,
@@ -1470,78 +1742,19 @@ impl Sink for Deliver<'_> {
                 routes,
                 first,
             } => route_leak((peer, family), otc, routes, first),
-            Output::StaleRemoved {
-                peer,
-                family,
-                routes,
-                why,
-            } => stale_removed(peer, family, routes, why),
-            Output::LongLived {
-                peer,
-                family,
-                routes,
-                time,
-            } => long_lived(peer, family, routes, time),
-            Output::RefreshIgnored { peer, family, why } => refresh_ignored(peer, family, why),
+            Output::RefreshIgnored { peer, family, why } => {
+                // All parts pass it by.
+                if self.part.as_ref().is_none_or(|p| p.shard.index == 0) {
+                    refresh_ignored(peer, family, why);
+                }
+            }
             Output::SelectionDone { family } => self.selected.push(family),
-            Output::Revalidated(r) => {
-                // RFC 6811 §4: the routes a change of the validation source
-                // moved, counted in one line however many routes it moved:
-                // turning validation on or off, or the expiry of the VRPs,
-                // moves every route of the table, and a line per route
-                // would hold the RIB thread and flood the log. Then a line
-                // per route it moved among valid, invalid and not-found
-                // (issue #59), as many as `LOGGED` at info.
-                let debug = bgpfc_log::enabled(Level::Debug);
-                for line in revalidation_lines(&r, debug) {
-                    log_line(line.level, line.msg, &line.fields);
-                }
-            }
-            Output::Enforcement(r) => {
-                // RFC 6811 §5: every route judged again under the
-                // operator's new enforcement mode, counted in one line.
-                log_line(Level::Info, ENFORCEMENT_CHANGED, &rejudged(&r));
-            }
-            Output::Aspa(r) => {
-                // draft-ietf-sidrops-aspa-verification-29 §5.7: likewise
-                // for the paths, under the new `aspa`.
-                log_line(Level::Info, ASPA_CHANGED, &aspa_rejudged(&r));
-            }
-            Output::Startup(r) => {
-                // RFC 6811 §2: the routes not validated yet held or used
-                // under the operator's new startup setting, in one line.
-                log_line(Level::Info, STARTUP_CHANGED, &startup_changed(&r));
-            }
-            Output::Reimported(r) => self.reimported(&r),
-            Output::RequestRoutes { peer, families } => self.request_routes(peer, families),
-            Output::NextHops(r) => {
-                // RFC 4271 §9.1.2: a change of the kernel's routing table
-                // moved what next hops resolve to. One line however many
-                // routes it moved; the routes show in the FIB's folded
-                // `fib: changes` lines, and a line per next hop at debug.
-                let debug = bgpfc_log::enabled(Level::Debug);
-                for line in next_hop_lines(&r, debug) {
-                    log_line(line.level, line.msg, &line.fields);
-                }
-            }
+            other => self.say(Some(Said::Report(other))),
         }
     }
 }
 
 impl Deliver<'_> {
-    fn reimported(&self, r: &Reimport) {
-        // RFC 4271 §3 (a): a peer's routes put through its new
-        // import policy again, counted in one line however many;
-        // then what only the peer can send again and cannot be
-        // asked for, a line each.
-        log_line(Level::Info, REIMPORTED, &reimported(r));
-        let own =
-            |(peer, family): &&(IpAddr, AddressFamily)| planes::sends(&self.here, *peer, *family);
-        for (peer, family) in r.missing.iter().filter(own) {
-            bgpfc_log::warn!(MISSING, peer = peer, family = family);
-        }
-    }
-
     /// The peers that are being sent a table and have room for more of it.
     fn with_room(&self, rib: &Rib) -> Vec<IpAddr> {
         let room = |peer: &IpAddr| self.handle(*peer).is_some_and(|h| h.has_room());
@@ -1552,30 +1765,44 @@ impl Deliver<'_> {
     fn next_page(&self, rib: &Rib) -> bool {
         (rib.unfinished()).any(|p| self.handle(p).is_some_and(|h| h.has_room()))
     }
+}
 
-    /// RFC 4271 §3 (b), RFC 2918 §4: have `peer`'s thread send a
-    /// ROUTE-REFRESH for each of `families`. A full queue means it is busy
-    /// and reads the slot after its current input; the RIB never blocks on
-    /// a peer (AGENTS.md §3).
-    fn request_routes(&self, peer: IpAddr, mut families: Vec<AddressFamily>) {
-        // Those that come here through a pipe come again from the table before it.
-        families.retain(|f| planes::sends(&self.here, peer, *f));
-        if families.is_empty() {
-            return;
-        }
-        let Some(handle) = self.handle(peer) else {
-            return;
-        };
-        match handle.tx.try_send(PeerInput::RequestRoutes(families)) {
-            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
-            Err(TrySendError::Full(input)) => {
-                if let (PeerInput::RequestRoutes(families), Ok(mut slot)) =
-                    (input, handle.refresh.lock())
-                {
-                    for f in families {
-                        if !slot.contains(&f) {
-                            slot.push(f);
-                        }
+/// RFC 4271 §3 (a): a peer's routes put through its new import policy again, counted in one line
+/// however many; then what only the peer can send again and cannot be asked for, a line each.
+fn log_reimported(r: &Reimport, here: &Reach) {
+    log_line(Level::Info, REIMPORTED, &reimported(r));
+    let own = |(peer, family): &&(IpAddr, AddressFamily)| planes::sends(here, *peer, *family);
+    for (peer, family) in r.missing.iter().filter(own) {
+        bgpfc_log::warn!(MISSING, peer = peer, family = family);
+    }
+}
+
+/// RFC 4271 §3 (b), RFC 2918 §4: have `peer`'s thread send a
+/// ROUTE-REFRESH for each of `families`. A full queue means it is busy
+/// and reads the slot after its current input; the RIB never blocks on
+/// a peer (AGENTS.md §3).
+fn request_routes(
+    (peers, here): (&PeerTable, &Reach),
+    peer: IpAddr,
+    mut families: Vec<AddressFamily>,
+) {
+    // Those that come here through a pipe come again from the table before it.
+    families.retain(|f| planes::sends(here, peer, *f));
+    if families.is_empty() {
+        return;
+    }
+    let Some(handle) = handle_of(peers, peer) else {
+        return;
+    };
+    match handle.tx.try_send(PeerInput::RequestRoutes(families)) {
+        Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+        Err(TrySendError::Full(input)) => {
+            if let (PeerInput::RequestRoutes(families), Ok(mut slot)) =
+                (input, handle.refresh.lock())
+            {
+                for f in families {
+                    if !slot.contains(&f) {
+                        slot.push(f);
                     }
                 }
             }
@@ -2311,7 +2538,7 @@ mod tests {
 
     /// `outputs` through a [`Deliver`], as the thread hands them on.
     fn deliver(outputs: Vec<Output>, peers: &PeerTable, fib: &FibQueue) {
-        let mut out = Deliver::new(peers, fib, None);
+        let mut out = Deliver::new(peers, fib, &RibSettings::default());
         for o in outputs {
             out.put(o);
         }
@@ -2355,6 +2582,7 @@ mod tests {
             session: session(peer_as, kind),
             settings: NeighborSettings::default(),
             transport: Box::new(crate::bmp::transport()),
+            joint: Arc::default(),
         }
     }
 
@@ -2385,7 +2613,7 @@ mod tests {
         let (fib_tx, _fib_rx) = sync_channel(1);
         let fib_tx = FibQueue::new(fib_tx);
         let peers = PeerTable::default();
-        let mut out = Deliver::new(&peers, &fib_tx, None);
+        let mut out = Deliver::new(&peers, &fib_tx, &RibSettings::default());
         let start = Instant::now();
         assert!(out.may_hold(start));
         assert!(out.may_hold(start + HOLD / 2));
@@ -2646,6 +2874,7 @@ mod tests {
                 session: s,
                 settings: NeighborSettings::default(),
                 transport: Box::new(crate::bmp::transport()),
+                joint: Arc::default(),
             };
             handle(&mut rib, &mut settings, msg, now);
         }
@@ -3071,9 +3300,9 @@ mod tests {
     fn set_policies(old: &bgpfc_config::Config, new: &bgpfc_config::Config) -> RibMsg {
         let diff = bgpfc_config::diff::ConfigDiff::between(old, new);
         RibMsg::SetPolicies {
-            policies: crate::messages::NewPolicies(Box::new(
+            policies: crate::messages::NewPolicies(vec![Box::new(
                 bgpfc_policy::Engine::new(new).unwrap(),
-            )),
+            )]),
             reimport: diff.import_changed,
             reexport: diff.export_changed,
         }
@@ -3372,6 +3601,7 @@ mod tests {
                 ..NeighborSettings::default()
             },
             transport: Box::new(crate::bmp::transport()),
+            joint: Arc::default(),
         }
     }
 
@@ -3408,6 +3638,7 @@ mod tests {
                 ..NeighborSettings::default()
             },
             transport: Box::new(crate::bmp::transport()),
+            joint: Arc::default(),
         }
     }
 
@@ -3730,7 +3961,7 @@ mod tests {
         let (fib_tx, fib_rx) = sync_channel(16);
         let fib_tx = FibQueue::new(fib_tx);
         let peers = PeerTable::default();
-        let mut out = Deliver::new(&peers, &fib_tx, None);
+        let mut out = Deliver::new(&peers, &fib_tx, &RibSettings::default());
         let outputs = handle(
             &mut rib,
             &mut settings,
@@ -3750,9 +3981,9 @@ mod tests {
             matches!(
                 &sent[..],
                 [
-                    FibMsg::ReconcileFamily(Some(bgpfc_wire::types::Afi::Ipv4)),
-                    FibMsg::Reconcile(routes),
-                    FibMsg::ReconcileEnd(_),
+                    FibMsg::ReconcileFamily(_, Some(bgpfc_wire::types::Afi::Ipv4)),
+                    FibMsg::Reconcile(_, routes),
+                    FibMsg::ReconcileEnd(_, _),
                 ] if routes.len() == 1
             ),
             "{sent:?}"
@@ -3781,9 +4012,9 @@ mod tests {
                 &sent[..],
                 [
                     FibMsg::SetMode(bgpfc_fib::Mode::Install),
-                    FibMsg::ReconcileFamily(None),
-                    FibMsg::Reconcile(_),
-                    FibMsg::ReconcileEnd(_),
+                    FibMsg::ReconcileFamily(_, None),
+                    FibMsg::Reconcile(_, _),
+                    FibMsg::ReconcileEnd(_, _),
                 ]
             ),
             "{sent:?}"
@@ -3798,9 +4029,9 @@ mod tests {
                 &sent[..],
                 [
                     FibMsg::SetMode(_),
-                    FibMsg::ReconcileFamily(Some(bgpfc_wire::types::Afi::Ipv6)),
-                    FibMsg::Reconcile(_),
-                    FibMsg::ReconcileEnd(_),
+                    FibMsg::ReconcileFamily(_, Some(bgpfc_wire::types::Afi::Ipv6)),
+                    FibMsg::Reconcile(_, _),
+                    FibMsg::ReconcileEnd(_, _),
                 ]
             ),
             "{sent:?}"
@@ -4027,6 +4258,7 @@ mod tests {
             unresolved: 9,
             moved: 1,
             next_hops: vec![moved],
+            shifts: Vec::new(),
             held: 27,
             released: 0,
             best_changed: 27,
@@ -4288,9 +4520,9 @@ mod tests {
         assert!(
             matches!(&msgs[..], [
                 FibMsg::SetMode(bgpfc_fib::Mode::Install),
-                FibMsg::ReconcileFamily(None),
-                FibMsg::Reconcile(routes),
-                FibMsg::ReconcileEnd(_),
+                FibMsg::ReconcileFamily(_, None),
+                FibMsg::Reconcile(_, routes),
+                FibMsg::ReconcileEnd(_, _),
             ] if *routes == want),
             "{msgs:?}"
         );
@@ -4352,7 +4584,7 @@ mod tests {
         let (fib_tx, fib_rx) = sync_channel(8);
         let fib_tx = FibQueue::new(fib_tx);
         let peers = PeerTable::default();
-        let mut out = Deliver::new(&peers, &fib_tx, None);
+        let mut out = Deliver::new(&peers, &fib_tx, &RibSettings::default());
         for i in 0..FIB_BATCH {
             out.put(change(i));
         }

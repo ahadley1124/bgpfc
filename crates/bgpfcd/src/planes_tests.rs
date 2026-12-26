@@ -63,6 +63,7 @@ fn up(peer: &str, peer_as: u32) -> RibMsg {
         session,
         settings: NeighborSettings::default(),
         transport: Box::new(bmp::transport()),
+        joint: Arc::default(),
     }
 }
 
@@ -146,7 +147,7 @@ impl Threads {
         let next = self.planes.next(&self.config, &new).unwrap();
         let diff = ConfigDiff::between(&self.config, &new);
         let moved = self.planes.moved(&self.config, &new, &next);
-        let policies = crate::messages::NewPolicies(Box::new(engine(&new).unwrap()));
+        let policies = crate::messages::NewPolicies(vec![Box::new(engine(&new).unwrap())]);
         let set = RibMsg::SetPolicies {
             policies,
             reimport: diff.import_changed.clone(),

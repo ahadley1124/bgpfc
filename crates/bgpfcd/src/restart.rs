@@ -44,6 +44,11 @@ impl RestartState {
         self.restarting.store(restarting, Ordering::Relaxed);
     }
 
+    /// We are restarting no longer. Whether we were until now.
+    pub(crate) fn finish(&self) -> bool {
+        self.restarting.swap(false, Ordering::Relaxed)
+    }
+
     /// Whether we are restarting.
     pub(crate) fn restarting(&self) -> bool {
         self.restarting.load(Ordering::Relaxed)

@@ -447,6 +447,8 @@ pub struct NextHopsChanged {
     /// Each of those next hops, as it is now, in address order: as many
     /// as next hops in use at most, never one per route.
     pub next_hops: Vec<NextHopReport>,
+    /// What became of each of them.
+    pub shifts: Vec<Shift>,
     /// Routes the change took out of use: candidates before, held after.
     pub held: usize,
     /// Routes it put back into use: held before, candidates after.
@@ -459,7 +461,7 @@ pub struct NextHopsChanged {
 
 /// How a next hop's resolution changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Shift {
+pub enum Shift {
     /// It resolves and did not.
     Resolved,
     /// It no longer resolves.

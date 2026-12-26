@@ -393,8 +393,8 @@ pub(crate) fn is_bird(text: &str) -> bool {
         match first.as_str() {
             "protocol" | "template" | "define" | "filter" | "function" | "attribute"
             | "timeformat" | "watchdog" | "roa4" | "roa6" | "aspa" | "flow4" | "flow6" | "vpn4"
-            | "vpn6" | "ipv4" | "ipv6" | "evpn" | "eth" | "threads" | "thread" | "hostname"
-            | "mrtdump" | "cli" | "eval" | "debug"
+            | "vpn6" | "ipv4" | "ipv6" | "evpn" | "eth" | "thread" | "hostname" | "mrtdump"
+            | "cli" | "eval" | "debug"
                 if is_name || matches!(second, Some(Token::Number(_) | Token::Text(_))) =>
             {
                 return true;

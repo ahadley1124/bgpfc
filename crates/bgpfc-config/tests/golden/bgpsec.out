@@ -19,6 +19,7 @@ Config {
         "/etc/bgpfc/router.pem",
     ),
     igp_cost: Off,
+    threads: None,
     route_times: false,
     originate: None,
     redistribute: None,

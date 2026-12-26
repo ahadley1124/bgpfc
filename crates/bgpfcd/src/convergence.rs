@@ -222,8 +222,9 @@ pub(crate) struct Tracker {
     state: Convergence,
     /// Who is to know.
     coordinator: SyncSender<CoordMsg>,
-    /// The FIB thread's answer to a question put after the last route.
-    installed: Option<Receiver<bgpfc_fib::Mode>>,
+    /// The FIB thread's answers to questions put after the last route, one for each part of the
+    /// table.
+    installed: Option<Vec<Receiver<bgpfc_fib::Mode>>>,
     /// The coordinator does not know yet.
     untold: bool,
     /// There has been validation data.
@@ -251,6 +252,12 @@ impl Tracker {
                 self.state.up(*peer, families, promised, now);
             }
             RibMsg::Update { peer, .. } => self.state.heard(*peer, now),
+            // All of one neighbor.
+            RibMsg::Updates(some) => some.iter().take(1).for_each(|u| self.before(u, now)),
+            RibMsg::Parts(parts) => {
+                let some = parts.iter().flat_map(|(_, some)| some);
+                some.take(1).for_each(|u| self.before(u, now));
+            }
             RibMsg::EndOfRib { peer, family } => self.state.end_of_rib(*peer, *family, now),
             RibMsg::PeerDown { peer, .. } => self.state.down(*peer),
             RibMsg::Validation(_) => self.validated = true,
@@ -262,23 +269,37 @@ impl Tracker {
     /// Go on, once what the messages so far made of the RIB is with the FIB
     /// thread.
     pub(crate) fn after(&mut self, rib: &Rib, fib: &FibQueue, now: Instant) {
+        let has_chosen = rib.deferred().is_empty();
+        self.go_on(has_chosen, rib.startup() == Startup::Accept, now, || {
+            let (tx, rx) = sync_channel(1);
+            let asked = fib.post(FibMsg::Mode(tx));
+            asked.is_ok().then_some(rx).into_iter().collect()
+        });
+    }
+
+    /// The same, where `has_chosen` says that route selection is not deferred, `accepts` that
+    /// `startup` is `accept`, and `ask` puts a question to the FIB thread that it answers in
+    /// turn, after every change that comes of the messages so far.
+    pub(crate) fn go_on(
+        &mut self,
+        has_chosen: bool,
+        accepts: bool,
+        now: Instant,
+        ask: impl FnOnce() -> Vec<Receiver<bgpfc_fib::Mode>>,
+    ) {
         // RFC 4724 §4.1: the routes of a deferred selection are still to be
         // chosen; and `startup hold` keeps them out until there is
         // validation data.
-        let ready =
-            rib.deferred().is_empty() && (self.validated || rib.startup() == Startup::Accept);
+        let ready = has_chosen && (self.validated || accepts);
         if self.state.advance(ready, now) {
-            // It answers in turn, after every change sent before.
-            let (tx, rx) = sync_channel(1);
-            if fib.post(FibMsg::Mode(tx)).is_ok() {
-                self.installed = Some(rx);
-            }
+            self.installed = Some(ask());
         }
-        if let Some(rx) = &self.installed
-            && !matches!(rx.try_recv(), Err(TryRecvError::Empty))
-        {
-            self.installed = None;
-            self.state.installed(now);
+        if let Some(answers) = &mut self.installed {
+            answers.retain(|rx| matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+            if answers.is_empty() {
+                self.installed = None;
+                self.state.installed(now);
+            }
         }
         if self.untold && matches!(self.state.stage, Stage::Converged(_)) {
             // Never waits: the coordinator may be waiting for this thread.

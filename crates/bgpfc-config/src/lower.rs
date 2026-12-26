@@ -39,7 +39,7 @@ mod template;
 mod vrf;
 
 use std::net::{IpAddr, SocketAddr};
-use std::num::NonZeroU8;
+use std::num::{NonZeroU8, NonZeroU16};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -59,7 +59,7 @@ use crate::ast::{
     Neighbor, OrfPrefix, Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar,
     SendHoldTime, label,
 };
-use crate::ast::{IgpCost, LimitOn, LocalAs, MaximumPrefix, Mpls, Srv6};
+use crate::ast::{IgpCost, LimitOn, LocalAs, MOST_THREADS, MaximumPrefix, Mpls, Srv6};
 use crate::community::CommunityKind;
 use crate::error::{ConfigError, Pos};
 use crate::parser::{Arg, Statement};
@@ -162,6 +162,7 @@ struct RoutingBuilder {
     maximum_paths: Once<Multipath>,
     multipath_relax: Once<bool>,
     igp_cost: Once<IgpCost>,
+    threads: Once<NonZeroU16>,
     route_times: Once<bool>,
     confederation: Once<Confederation>,
     mpls: Once<Mpls>,
@@ -171,7 +172,7 @@ struct RoutingBuilder {
 
 impl RoutingBuilder {
     /// The statements that are its.
-    const HAS: [&str; 10] = [
+    const HAS: [&str; 11] = [
         "bgpsec",
         "cluster-id",
         "client-to-client-reflection",
@@ -182,6 +183,7 @@ impl RoutingBuilder {
         "multipath-relax",
         "route-times",
         "srv6",
+        "threads",
     ];
 
     fn new() -> RoutingBuilder {
@@ -191,6 +193,7 @@ impl RoutingBuilder {
             maximum_paths: Once::new("maximum-paths"),
             multipath_relax: Once::new("multipath-relax"),
             igp_cost: Once::new("igp-cost"),
+            threads: Once::new("threads"),
             route_times: Once::new("route-times"),
             confederation: Once::new("confederation"),
             mpls: Once::new("mpls"),
@@ -214,6 +217,7 @@ impl RoutingBuilder {
                 self.maximum_paths.set(l, s.pos, v);
             }
             "igp-cost" => self.igp_cost.read(l, s, Lowerer::igp_cost),
+            "threads" => self.threads.read(l, s, Lowerer::threads),
             "route-times" => self.route_times.read(l, s, Lowerer::yes_no),
             "confederation" => self.confederation.read(l, s, Lowerer::confederation),
             "mpls" => self.mpls.read(l, s, Lowerer::mpls),
@@ -564,6 +568,7 @@ impl Lowerer {
             srv6: routing.srv6.value.take(),
             signing_key: routing.bgpsec.value.take(),
             igp_cost: routing.igp_cost.value.unwrap_or_default(),
+            threads: routing.threads.value,
             route_times: routing.route_times.value.unwrap_or(false),
             originate: originate.value,
             redistribute: redistribute.value,
@@ -607,6 +612,12 @@ impl Lowerer {
     fn own_as(&mut self, s: &Statement) -> Option<Asn> {
         let a = self.arg(s)?;
         self.speaker_asn(a)
+    }
+
+    /// `threads N`.
+    fn threads(&mut self, s: &Statement) -> Option<NonZeroU16> {
+        let a = self.arg(s)?;
+        self.number(a, NonZeroU16::MIN..=MOST_THREADS)
     }
 
     /// `maximum-paths [external N] [internal N]`, at least one of them.

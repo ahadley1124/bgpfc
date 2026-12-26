@@ -77,6 +77,7 @@ mod extra;
 mod flows;
 mod groups;
 pub mod igp;
+pub mod join;
 mod labels;
 pub mod limits;
 pub mod local;
@@ -140,6 +141,7 @@ pub use decision::{Candidate, Neighbor, Ranking};
 pub use export::{Batch, Source};
 pub use extra::Extra;
 pub use flows::FlowValidation;
+pub use join::Join;
 pub use limits::{Counted, LimitReport, Over, PrefixLimit};
 pub use monitor::{Change, Watch};
 pub use multipath::{Hops, Multipath};
@@ -1781,6 +1783,12 @@ impl Rib {
         self.shard = shard;
     }
 
+    /// Which part of a table over several RIBs it has.
+    #[must_use]
+    pub fn shard(&self) -> Shard {
+        self.shard
+    }
+
     /// Have the limits of `addr`, which has just come up, count the routes of the other parts
     /// of the table as well (RFC 4271 §6.7).
     pub fn share_limits(&mut self, addr: IpAddr, joint: Arc<Joint>) {
@@ -3099,6 +3107,7 @@ impl Rib {
                 .iter()
                 .map(|(a, _)| self.s.nexthops.report(*a))
                 .collect(),
+            shifts: shifts.iter().map(|(_, s)| *s).collect(),
             held: tally.held,
             released: tally.released,
             best_changed: validation::best_changed(&scratch.dirty),

@@ -29,7 +29,7 @@ use std::io;
 use std::net::{IpAddr, Shutdown, TcpStream};
 use std::num::NonZeroU8;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{
     Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError, channel, sync_channel,
 };
@@ -62,6 +62,7 @@ use bgpfc_wire::update::{
 use crate::auth::PeerAuth;
 use crate::bfd::Bfd;
 use crate::bgpsec::Signing;
+use crate::cores::{self, Joint};
 use crate::drain::Drain;
 use crate::ended::Ended;
 use crate::link::{Loss, Watch};
@@ -195,7 +196,7 @@ pub(crate) struct PeerHandle {
     /// Filters to send from now on ([`PeerHandle::set_filters`]), likewise.
     new_filters: Arc<Mutex<Option<Filters>>>,
     /// UPDATEs for the peer, from the RIB thread: see [`Outbox`].
-    outbox: Sender<Sending>,
+    outbox: Sender<(u64, Sending)>,
     /// Shared with the peer thread.
     state: Arc<Outbox>,
     /// Set by the RIB thread when the peer exceeded a prefix limit and
@@ -265,6 +266,8 @@ impl Brief {
 /// Adj-RIB-Out, RFC 2918 refresh).
 #[derive(Debug, Default)]
 struct Outbox {
+    /// The number of the session: what is of another is not sent.
+    session: AtomicU64,
     /// Octets queued.
     queued: AtomicUsize,
     /// Set when UPDATEs had to be dropped: the peer thread resets the
@@ -420,32 +423,36 @@ impl PeerHandle {
         }
         self.state.awaited.store(true, Ordering::SeqCst);
         // It may have written the last of it meanwhile, and seen nobody
-        // waiting.
-        room() && self.state.awaited.swap(false, Ordering::SeqCst)
+        // waiting. Others that have a part of the table may wait as well: it still tells
+        // everyone the next time.
+        room()
     }
 
-    /// Queue UPDATEs for the peer thread to write, in order. Never blocks
-    /// the caller (the RIB thread).
+    /// Queue UPDATEs for the peer thread to write, in order, in the session with the number
+    /// `session` ([`Joint::session`](crate::cores::Joint)) and in no later one, which begins
+    /// with what there is then. Never blocks the caller (a RIB thread).
     ///
     /// # Errors
     /// [`SendError::Overrun`] when more than [`OUTBOX_BYTES`] already
     /// wait: the UPDATEs are dropped and the session is reset. Whatever
     /// its size, a batch is taken when nothing waits.
-    pub(crate) fn send_updates(&self, sending: Sending) -> Result<(), SendError> {
-        if self.state.overrun.load(Ordering::Relaxed) {
-            // Said already: the session is about to end, and these are of it.
+    pub(crate) fn send_updates(&self, session: u64, sending: Sending) -> Result<(), SendError> {
+        let is_over = self.state.session.load(Ordering::SeqCst) != session;
+        if is_over || self.state.overrun.load(Ordering::Relaxed) {
+            // Said already: the session is about to end, or has, and these are of it.
             return Ok(());
         }
         let octets = sending.octets();
-        // Only this thread adds and only the peer thread subtracts, so
-        // the figure can only have dropped by the time it is added to.
+        // The peer thread subtracts, and only the RIB threads add: what they do at the same
+        // time may go beyond the bound by that much.
         let queued = self.state.queued.load(Ordering::Relaxed);
         let result = if queued > 0 && queued + octets > OUTBOX_BYTES {
             self.state.overrun.store(true, Ordering::Relaxed);
             Err(SendError::Overrun)
         } else {
             self.state.queued.fetch_add(octets, Ordering::Relaxed);
-            self.outbox.send(sending).map_err(|_| SendError::Gone)
+            let sent = self.outbox.send((session, sending));
+            sent.map_err(|_| SendError::Gone)
         };
         // A wake-up for a thread waiting on its input queue. When the
         // queue is full the thread is busy, and it looks at the outbox
@@ -561,7 +568,7 @@ pub(crate) struct Peer {
     attempt: u64,
     session: Option<Session>,
     write_failed: bool,
-    outbox: Receiver<Sending>,
+    outbox: Receiver<(u64, Sending)>,
     outbox_state: Arc<Outbox>,
     prefix_limit: Arc<Mutex<Option<PrefixLimitHit>>>,
     refresh: Arc<Mutex<Vec<AddressFamily>>>,
@@ -1070,6 +1077,8 @@ impl Peer {
         self.last_error = None;
         self.ended = None;
         self.aigp_said = false;
+        // What is still to come of the session before is for nobody.
+        let number = 1 + self.outbox_state.session.fetch_add(1, Ordering::SeqCst);
         self.outbox_state.overrun.store(false, Ordering::Relaxed);
         self.session = Some(session.clone());
         let conn = self.conn.as_ref();
@@ -1088,6 +1097,7 @@ impl Peer {
             session,
             settings: self.cfg.settings,
             transport: Box::new(transport),
+            joint: Arc::new(Joint::of_session(number)),
         });
         // The lifetime of a filter is that of the session (RFC 5291 §6).
         self.send_filters(&Vec::new(), Instant::now());
@@ -1902,16 +1912,17 @@ impl Peer {
 
     /// Write the UPDATEs waiting in the outbox, or drop them outside
     /// Established (RFC 4271 §9.2: UPDATEs go out only then; a new
-    /// session starts from a full Adj-RIB-Out).
+    /// session starts from a full Adj-RIB-Out), and those of a session that is over.
     fn write_outbox(&mut self, now: Instant) {
         // What the neighbor does not take now stays in the outbox, whose bound is there for
         // a neighbor that takes nothing.
         while self.write_unsent(now)
-            && let Ok(sending) = self.outbox.try_recv()
+            && let Ok((session, sending)) = self.outbox.try_recv()
         {
             let octets = sending.octets();
             let mut waits = false;
-            if self.fsm.state() == State::Established {
+            let is_current = self.outbox_state.session.load(Ordering::SeqCst) == session;
+            if is_current && self.fsm.state() == State::Established {
                 self.write_updates(sending);
                 self.updates_out += 1;
                 if let Some(c) = &mut self.conn {
@@ -2090,12 +2101,10 @@ impl Peer {
     /// Send the RIB thread the UPDATEs that wait to go together.
     fn send_bundle(&mut self) {
         let bundle = self.bundle.as_mut().map(std::mem::take).unwrap_or_default();
-        match bundle.len() {
-            0 => {}
-            1 => bundle.into_iter().for_each(|msg| self.rib_send_now(msg)),
-            _ => {
-                self.rib_send_now(RibMsg::Updates(bundle));
-            }
+        match (bundle.len(), cores::count()) {
+            (0, _) => {}
+            (1, 1) => bundle.into_iter().for_each(|msg| self.rib_send_now(msg)),
+            (_, parts) => self.rib_send_now(cores::apart(bundle, parts)),
         }
     }
 

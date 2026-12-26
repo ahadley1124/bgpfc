@@ -471,8 +471,10 @@ fn a_refresh_that_is_never_ended_is_cut_off_by_the_stale_time() {
         .read_until(&d, |r| r.withdrawn.len() == ROUTES.len())
         .unwrap_or_else(|e| panic!("{e:?}\n{}", d.log()));
     assert_eq!(got.withdrawn, set(&ROUTES));
-    let detail = d.ask("show neighbor 127.0.0.1").join("\n");
-    assert!(!detail.contains("route refresh under way"), "{detail}");
+    // Every part of the table has a clock of its own for it.
+    d.wait_for("show neighbor 127.0.0.1", |r| {
+        !r.contains("route refresh under way")
+    });
     // An EoRR after that is one without a BoRR, ignored and logged.
     a.refresh(EORR);
     let log = d.wait_for("show neighbor 127.0.0.1", |_| d.log().contains("ignored"));

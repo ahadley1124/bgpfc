@@ -114,6 +114,9 @@ pub struct Redistribute {
     pub sources: Vec<(u8, u16)>,
 }
 
+/// The most `threads` there may be.
+pub const MOST_THREADS: std::num::NonZeroU16 = std::num::NonZeroU16::new(1024).unwrap();
+
 /// `igp-cost kernel-metric|off`: the interior cost to a next hop in route
 /// selection (RFC 4271 §9.1.2.2 e)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -192,6 +195,9 @@ pub struct Config {
     pub signing_key: Option<PathBuf>,
     /// `igp-cost`: where the interior cost to a next hop comes from.
     pub igp_cost: IgpCost,
+    /// `threads`: over how many cores the route table is at the most; `None` for as many as there
+    /// are.
+    pub threads: Option<std::num::NonZeroU16>,
     /// `route-times`: whether it is kept when each route last changed.
     pub route_times: bool,
     /// `originate`: the networks we announce of our own.

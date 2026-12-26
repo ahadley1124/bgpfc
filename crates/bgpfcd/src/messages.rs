@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, TcpStream};
 use std::num::NonZeroU8;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -296,13 +297,13 @@ pub(crate) enum FibMsg {
     /// first. Sent for a switch to install, and when the RIB's route
     /// selection for a family stops being deferred (RFC 4724 §4.1), which
     /// removes the routes kept across a restart and not learned again.
-    ReconcileFamily(Option<bgpfc_wire::types::Afi>),
+    ReconcileFamily(bgpfc_rib::Shard, Option<bgpfc_wire::types::Afi>),
     /// The RIB's routes, continuing in prefix order those sent since
     /// `ReconcileFamily`.
-    Reconcile(Vec<(Prefix, bgpfc_fib::Hops)>),
+    Reconcile(bgpfc_rib::Shard, Vec<(Prefix, bgpfc_fib::Hops)>),
     /// The end of a reconcile; the reply says how many operations it and
     /// the ones before it since `SetMode` took.
-    ReconcileEnd(SyncSender<usize>),
+    ReconcileEnd(bgpfc_rib::Shard, SyncSender<usize>),
     /// Report the mode on the sender.
     Mode(SyncSender<bgpfc_fib::Mode>),
     /// Report the mode and a page of the installed routes: at most
@@ -661,6 +662,15 @@ pub(crate) struct RibSettings {
     pub(crate) here: crate::planes::Reach,
     /// Which table it is for: 0 for the main ones, or the number of a plane.
     pub(crate) plane: usize,
+    /// Which part of the table, if it is over several cores.
+    pub(crate) part: Option<crate::cores::Part>,
+}
+
+impl RibSettings {
+    /// Whether the thread is the one that logs what all parts of a table do alike.
+    pub(crate) fn speaks(&self) -> bool {
+        self.part.as_ref().is_none_or(|p| p.shard.index == 0)
+    }
 }
 
 /// The settings of a neighbor that its peer thread hands the RIB with each
@@ -702,6 +712,8 @@ pub(crate) enum RibMsg {
         /// The connection and the OPENs, for the monitoring stations
         /// (RFC 7854 §4.10).
         transport: Box<bgpfc_bmp::Session>,
+        /// What all threads with routes of the session have in common.
+        joint: Arc<crate::cores::Joint>,
     },
     /// A decoded UPDATE (announcements, withdrawals, treat-as-withdraw, and
     /// the families an incorrect MP attribute disabled, RFC 4760 §7).
@@ -718,6 +730,12 @@ pub(crate) enum RibMsg {
     /// Several messages, each a [`RibMsg::Update`]: what a thread has at once, so that
     /// it wakes the RIB thread once.
     Updates(Vec<RibMsg>),
+    /// The same, taken apart for the parts of a table over several cores, by their numbers
+    /// ([`crate::cores::apart`]).
+    Parts(Vec<(usize, Vec<RibMsg>)>),
+    /// One that every part of the table is given, with a number by which what they say of it is
+    /// put together ([`crate::cores`]).
+    Counted(u64, Box<RibMsg>),
     /// The peer asked for its Adj-RIB-Out of a family again (RFC 2918 §4).
     RouteRefresh {
         /// Peer address.
@@ -890,7 +908,9 @@ pub(crate) enum RibMsg {
 
 /// A policy set on its way to the RIB thread (`dyn Policies` has no
 /// `Debug`, and the message enum wants one).
-pub(crate) struct NewPolicies(pub(crate) Box<dyn bgpfc_rib::Policies>);
+///
+/// One for each part of the table ([`crate::cores`]).
+pub(crate) struct NewPolicies(pub(crate) Vec<Box<dyn bgpfc_rib::Policies>>);
 
 impl std::fmt::Debug for NewPolicies {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -49,15 +49,29 @@ pub(crate) struct Shrink {
     calm: Option<(Instant, usize)>,
     /// When memory was returned last.
     last: Option<Instant>,
+    /// Another thread does all of this.
+    idle: bool,
 }
 
 impl Shrink {
     /// Fewer routes than this are not worth it.
     pub(crate) const WORTH: usize = 50_000;
 
+    /// For the thread that has `part` of the table: what is free is of all threads, and the
+    /// first looks after it, for all.
+    pub(crate) fn of(part: bgpfc_rib::Shard) -> Shrink {
+        Shrink {
+            idle: part.index != 0,
+            ..Shrink::default()
+        }
+    }
+
     /// Something may have changed at `now`: one message of a neighbor, or, if it is `large`,
     /// the routes of a whole one.
     pub(crate) fn changed(&mut self, now: Instant, large: bool) {
+        if self.idle {
+            return;
+        }
         self.due.get_or_insert(now + SETTLE);
         self.since += if large { MUCH } else { 1 };
         if self.since >= MUCH && self.calm.is_none() {
@@ -74,8 +88,10 @@ impl Shrink {
 
     /// Give back what is free, if it is time.
     pub(crate) fn go_on(&mut self, rib: &Rib, now: Instant) {
-        let holes = self.is_calm(now) && self.most.max(rib.routes_held()) >= Shrink::WORTH;
-        if self.check(|| rib.routes_held(), now) || holes {
+        // The other parts of the table have about as many each.
+        let held = || rib.routes_held() * rib.shard().of;
+        let holes = self.is_calm(now) && self.most.max(held()) >= Shrink::WORTH;
+        if self.check(held, now) || holes {
             (self.since, self.last) = (0, Some(now));
             let begun = Instant::now();
             bgpfc_sys::give_back_free_memory();

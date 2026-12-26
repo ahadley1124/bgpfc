@@ -78,6 +78,8 @@ pub enum GlobalChange {
     Multipath,
     /// `igp-cost`: route selection runs again, and no session notices.
     IgpCost,
+    /// `threads`: the table is taken apart at the start alone.
+    Threads,
     /// `route-times`: from now on, and no session notices.
     RouteTimes,
     /// `originate`, `redistribute` or `aggregate`, or a policy or prefix
@@ -286,6 +288,7 @@ fn global_changes(old: &Config, new: &Config) -> Vec<GlobalChange> {
         (old.fib != new.fib, GlobalChange::Fib),
         (old.multipath != new.multipath, GlobalChange::Multipath),
         (old.igp_cost != new.igp_cost, GlobalChange::IgpCost),
+        (old.threads != new.threads, GlobalChange::Threads),
         (old.route_times != new.route_times, GlobalChange::RouteTimes),
         (own_differs(old, new), GlobalChange::Own),
         (
@@ -626,7 +629,10 @@ mod tests {
     }
 
     #[test]
-    fn keeping_times_of_routes_resets_no_session() {
+    fn a_change_of_the_threads_resets_no_session() {
+        let diff = ConfigDiff::between(&cfg(BASE), &cfg(&format!("threads 4; {BASE}")));
+        assert_eq!(diff.global, [GlobalChange::Threads]);
+        assert_eq!(diff.reset, Vec::<IpAddr>::new());
         let diff = ConfigDiff::between(&cfg(BASE), &cfg(&format!("route-times yes; {BASE}")));
         assert_eq!(diff.global, [GlobalChange::RouteTimes]);
         assert_eq!(diff.reset, Vec::<IpAddr>::new());

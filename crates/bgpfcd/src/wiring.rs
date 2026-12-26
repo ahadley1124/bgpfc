@@ -540,6 +540,7 @@ pub(crate) fn rib_settings(config: &bgpfc_config::Config) -> RibSettings {
         add_path_send: add_path_limits(config),
         here: crate::planes::reach(config),
         plane: 0,
+        part: None,
     }
 }
 
