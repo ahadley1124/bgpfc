@@ -2776,7 +2776,8 @@ neighbor 192.0.2.1 { remote-as 65010; aigp yes; import IN; export OUT; }
   that of `igp-cost`, and 1 where there is none. A change of the cost is sent.
 - In route selection the routes that have it come before those that have not,
   and of them the lowest sum of the metric and the cost to the next hop wins,
-  before the length of the AS_PATH.
+  before the length of the AS_PATH. As with BIRD a cost of 0 counts as 1 there, and
+  one that is not known as more than any other.
 - It is taken from and sent to internal neighbors, and external ones with
   `aigp yes`. From any other it is ignored, which the log says once a session.
 

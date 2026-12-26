@@ -89,6 +89,7 @@ use bgpfc_wire::update::PeerKind;
 use crate::attr_set::AttrSet;
 use crate::extra::Extra;
 use crate::local::LocalSource;
+use crate::nexthop::UNKNOWN_COST;
 use crate::peer::{Compares, PeerInfo, is_long_lived_stale};
 
 /// What Phase 2 compares about the peer a route was learned from. It is
@@ -497,9 +498,17 @@ fn standing(c: &Candidate<'_>) -> (u32, bool, Option<Reverse<u32>>) {
 
 /// What [`Step::AccumulatedMetric`] orders by: a route with a metric before
 /// one without.
+///
+/// NOTE(interop): RFC 7311 §4.1 adds the distance to the next hop, and says nothing of one that
+/// is 0 or not known. As with BIRD the one counts as 1, which is the least that the metric grows
+/// by when the route goes on (§3.4.3, "a non-zero amount"), and the other as more than any.
 fn accumulated(c: &Candidate<'_>) -> Option<Reverse<u64>> {
     let metric = c.attrs.aigp()?.metric()?;
-    Some(Reverse(metric.saturating_add(u64::from(c.cost))))
+    let distance = match c.cost {
+        UNKNOWN_COST.. => u64::MAX,
+        cost => cost.max(1).into(),
+    };
+    Some(Reverse(metric.saturating_add(distance)))
 }
 
 /// RFC 4271 §9.1.2.2 c): "If route n has no `MULTI_EXIT_DISC` attribute, the
