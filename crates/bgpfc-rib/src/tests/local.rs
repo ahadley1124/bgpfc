@@ -497,7 +497,7 @@ impl crate::Policies for Direct {
 /// announced all the same.
 #[test]
 fn the_networks_of_interfaces_are_announced() {
-    let (mut rib, _, i2) = rib();
+    let (mut rib, e1, _) = rib();
     outputs(|o| rib.set_policies(Box::new(Direct), &[], now(), o));
     let marks = crate::OwnMarks {
         protocol: Some(5),
@@ -517,7 +517,9 @@ fn the_networks_of_interfaces_are_announced() {
     let link = on("127.0.0.0/8", 2);
     let there = vec![on("192.0.2.1/32", 2), on("198.51.100.0/24", 3), link];
     let out = outputs(|o| rib.kernel(networks(there), now(), o));
-    assert_eq!(told(&out, &i2), (vec![p("192.0.2.1/32")], vec![]));
+    assert_eq!(told(&out, &e1), (vec![p("192.0.2.1/32")], vec![]));
+    // The kernel may have it as well, to the link.
+    assert_eq!(installed(&rib)[&p("192.0.2.1/32")].oif, Some(2));
     let (_, route, _) = rib.own_routes().next().unwrap();
     assert_eq!(route.attrs.extra().unwrap().source, Some(7));
     // Of an interface that is called otherwise now.
@@ -526,10 +528,10 @@ fn the_networks_of_interfaces_are_announced() {
         name: "lan".to_owned(),
     };
     let out = outputs(|o| rib.kernel(KernelUpdate::Changes(vec![named]), now(), o));
-    assert_eq!(told(&out, &i2), (vec![p("198.51.100.0/24")], vec![]));
+    assert_eq!(told(&out, &e1), (vec![p("198.51.100.0/24")], vec![]));
     let out = outputs(|o| rib.kernel(networks(vec![]), now(), o));
     let both = vec![p("192.0.2.1/32"), p("198.51.100.0/24")];
-    assert_eq!(told(&out, &i2), (vec![], both));
+    assert_eq!(told(&out, &e1), (vec![], both));
 }
 
 /// Several sources of ours may have a route to one destination: route selection has all.

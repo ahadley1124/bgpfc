@@ -86,12 +86,17 @@ fn a_static_route_may_have_a_preference_of_its_own() {
     assert_eq!(of(&format!("{b} {c}")), Some((Some(300), Some(6))));
 }
 
-/// The next hop and the `LOCAL_PREF` that a static route which goes `way` has for a neighbor
-/// with `options` in its block and `channel` in its channel, as export policy leaves it.
-fn sent(way: Way, (options, channel): (&str, &str)) -> (IpAddr, Option<u32>) {
+/// The next hop and the `LOCAL_PREF` that a static route which goes `way` has for a neighbor in
+/// our AS with `options` in its block and `channel` in its channel, as export policy leaves it.
+fn sent(way: Way, given: (&str, &str)) -> (IpAddr, Option<u32>) {
+    sent_to(65_000, way, given)
+}
+
+/// [`sent`], to a neighbor in the AS `asn`.
+fn sent_to(asn: u32, way: Way, (options, channel): (&str, &str)) -> (IpAddr, Option<u32>) {
     let text = format!(
         "router id 192.0.2.1; protocol static {{ ipv4; route 10.0.0.0/24 blackhole; }}
-         protocol bgp a {{ local 192.0.2.1 as 65000; neighbor 192.0.2.9 as 65000; {options}
+         protocol bgp a {{ local 192.0.2.1 as 65000; neighbor 192.0.2.9 as {asn}; {options}
            ipv4 {{ import all; export all; {channel} }}; }}"
     );
     let config = bgpfc_config::parse_str("test", &text).unwrap_or_else(|e| panic!("{e}"));
@@ -117,9 +122,13 @@ fn sent(way: Way, (options, channel): (&str, &str)) -> (IpAddr, Option<u32>) {
         filters: Vec::new(),
         addr: IpAddr::from([192, 0, 2, 9]),
         local_addr: IpAddr::from([192, 0, 2, 1]),
-        remote_as: Asn(65_000),
+        remote_as: Asn(asn),
         router_id: RouterId::new(9).unwrap(),
-        kind: PeerKind::Internal,
+        kind: if asn == 65_000 {
+            PeerKind::Internal
+        } else {
+            PeerKind::External
+        },
         families: vec![v4],
         receive_families: vec![v4],
         four_octet_as: true,
@@ -165,6 +174,10 @@ fn neighbors_are_told_where_a_static_route_goes() {
     assert_eq!(sent(both(), ("", "")).0, ours);
     assert_eq!(sent(both(), ("", "next hop keep;")).0, ours);
     assert_eq!(sent(both(), ("", given)).0, ip("192.0.2.77"));
+    // One of another AS that is not known to be on the link of the router is told of us.
+    assert_eq!(sent_to(65_009, to("192.0.2.7"), ("", "")).0, ours);
+    let far = sent_to(65_009, to("192.0.2.7"), ("rs client;", given));
+    assert_eq!(far.0, ip("192.0.2.77"));
     let own = "next hop self; next hop address 192.0.2.77;";
     assert_eq!(sent(to("192.0.2.7"), ("", own)).0, ip("192.0.2.77"));
     assert_eq!(sent(both(), ("", "")).1, None);
