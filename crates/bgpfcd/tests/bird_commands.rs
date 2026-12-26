@@ -309,7 +309,7 @@ fn birdc_is_answered_as_by_bird() {
         "     Neighbor AS:      65001",
         "     Session:          external AS4",
         "     Routes:         2 imported, 1 exported, 2 preferred",
-        "       Import updates:              2          0          0          0        ---        ---          2",
+        "       Import updates:              2          0          0          0          0          0          2",
     ] {
         assert!(all.lines().any(|l| l == line), "{line}\nis not in\n{all}");
     }

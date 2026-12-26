@@ -10,7 +10,7 @@ use bgpfc_birdc::command::{Direction, Protocols};
 use bgpfc_birdc::reply::code;
 use bgpfc_config::Config;
 use bgpfc_config::ast::{
-    Also, DynamicNeighbors, FibMode, LimitAction, LimitOn, Neighbor, NextHopCheck,
+    Also, DynamicNeighbors, FibMode, LimitAction, LimitOn, MaximumPrefix, Neighbor, NextHopCheck,
     RouteServerClient, RpkiMode,
 };
 use bgpfc_config::bird::{Protocol, Settings, ShownChannel, ShownPipe};
@@ -666,7 +666,16 @@ fn details_of_channel(
     say(&format!(
         "    Routes:         {all} imported, {exported} exported, {best} preferred",
     ))?;
-    changes([all as u64, 0, 0, 0, 0], say)
+    let own = Changes {
+        announced: all as u64,
+        refused: 0,
+        rejected: 0,
+        ignored: 0,
+        withdrawn: 0,
+        in_vain: 0,
+        is_limited: false,
+    };
+    own.write(say)
 }
 
 /// The first lines of a channel, which is up and takes routes in as the first two say.
@@ -687,28 +696,48 @@ fn channel_head(
     say(&format!("    Output filter:  {}", c.export))
 }
 
-/// The table of what came: updates received, refused, filtered and ignored, and withdrawals.
-/// What bgpfcd does not count, it says so of.
-fn changes(
-    [announced, refused, rejected, ignored, withdrawn]: [u64; 5],
-    say: &mut impl FnMut(&str) -> io::Result<()>,
-) -> io::Result<()> {
-    let accepted = announced.saturating_sub(refused + rejected + ignored);
-    say(
-        "    Route change stats:     received   rejected   filtered    ignored   RX limit      limit   accepted",
-    )?;
-    say(&format!(
-        "      Import updates:     {announced:>10} {refused:>10} {rejected:>10} {ignored:>10}        ---        --- {accepted:>10}",
-    ))?;
-    say(&format!(
-        "      Import withdraws:   {withdrawn:>10}        ---        ---        ---        ---        ---        ---",
-    ))?;
-    say(
-        "      Export updates:            ---        ---        ---        ---        ---        ---        ---",
-    )?;
-    say(
-        "      Export withdraws:          ---        ---        ---        ---        ---        ---        ---",
-    )
+/// The table of what came. What bgpfcd does not count, it says so of.
+struct Changes {
+    announced: u64,
+    refused: u64,
+    rejected: u64,
+    ignored: u64,
+    withdrawn: u64,
+    /// Of routes that there were not.
+    in_vain: u64,
+    /// Whether some may have been left out for a limit.
+    is_limited: bool,
+}
+
+impl Changes {
+    fn write(&self, say: &mut impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+        let left_out = self.refused + self.rejected + self.ignored;
+        let limit = if self.is_limited { "---" } else { "0" };
+        say(
+            "    Route change stats:     received   rejected   filtered    ignored   RX limit      limit   accepted",
+        )?;
+        say(&format!(
+            "      Import updates:     {:>10} {:>10} {:>10} {:>10} {limit:>10} {limit:>10} {:>10}",
+            self.announced,
+            self.refused,
+            self.rejected,
+            self.ignored,
+            self.announced.saturating_sub(left_out)
+        ))?;
+        say(&format!(
+            "      Import withdraws:   {:>10} {:>10}        --- {:>10}        ---        --- {:>10}",
+            self.withdrawn,
+            0,
+            self.in_vain,
+            self.withdrawn.saturating_sub(self.in_vain)
+        ))?;
+        say(
+            "      Export updates:            ---        ---        ---        ---        ---        ---        ---",
+        )?;
+        say(
+            "      Export withdraws:          ---        ---        ---        ---        ---        ---        ---",
+        )
+    }
 }
 
 /// What is said of a protocol that is to be `off`, or not, and was not if it `changed`.
@@ -1059,9 +1088,15 @@ fn a_channel(
     ))?;
     // What bgpfcd counts of these is of the session, not of a family.
     let i = &stats.input;
-    let ignored = i.duplicate_announcements;
-    changes(
-        [i.announced, i.refused, i.rejected, ignored, i.withdrawn],
-        say,
-    )
+    let drops = |l: &MaximumPrefix| l.family == family && l.action == LimitAction::Discard;
+    let its = Changes {
+        announced: i.announced,
+        refused: i.refused,
+        rejected: i.rejected,
+        ignored: i.duplicate_announcements,
+        withdrawn: i.withdrawn,
+        in_vain: i.withdrawn_in_vain,
+        is_limited: n.maximum_prefix.iter().any(drops),
+    };
+    its.write(say)
 }
