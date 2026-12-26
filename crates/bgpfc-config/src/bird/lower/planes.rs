@@ -7,6 +7,8 @@
 //! that protocol gave its routes to this table as well, through its own filter and then through
 //! the pipe's.
 
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use bgpfc_filter::At;
@@ -18,7 +20,7 @@ use super::super::read::{Channel, File, Kind, LimitAction, Protocol, Through};
 use super::made;
 
 /// How many further tables there may be: each has threads of its own.
-const MOST: usize = 63;
+const MOST: usize = 999;
 
 /// The kinds of tables that there may be more than one of: `ipv4` and `ipv6`.
 const KINDS: [u8; 2] = [1, 2];
@@ -35,17 +37,38 @@ type Wrong = (At, String);
 
 /// One direction of a pipe.
 struct Way<'f> {
-    from: &'f Arc<str>,
-    to: &'f Arc<str>,
+    from: &'f str,
+    to: &'f str,
     through: &'f Through,
 }
 
 struct Tables<'f> {
     file: &'f File,
+    /// The kind of each table.
+    kinds: HashMap<&'f str, u8>,
     /// The main table of each kind.
     main: Vec<Arc<str>>,
     ways: Vec<Way<'f>>,
+    /// Those that end at a table, by their places in `ways`.
+    into: HashMap<&'f str, Vec<usize>>,
+    /// The tables that some way begins at.
+    leading: HashSet<&'f str>,
     wrong: Vec<Wrong>,
+}
+
+/// How routes of a table come to another.
+struct Route<'f> {
+    /// The filters on the way, in order.
+    through: Vec<&'f Through>,
+    /// The tables on it, the last one first.
+    tables: Vec<&'f str>,
+}
+
+/// The ways from every table there is one from to some tables.
+struct Routes<'f> {
+    from: HashMap<&'f str, Route<'f>>,
+    /// The tables from which there is a second one.
+    twice: HashSet<&'f str>,
 }
 
 impl File {
@@ -58,12 +81,6 @@ impl File {
         let found = self.tables.iter().find(|t| Some(t.kind) == kind);
         found.map_or_else(|| "".into(), |t| Arc::clone(&t.name))
     }
-
-    /// The kind of a table.
-    fn kind_of(&self, table: &str) -> u8 {
-        let found = self.tables.iter().find(|t| *t.name == *table);
-        found.map_or(0, |t| t.kind)
-    }
 }
 
 /// What `file` is for each of its tables, the main ones first; `None` if it has one of each kind,
@@ -74,8 +91,11 @@ impl File {
 pub(super) fn split(file: &File) -> Result<Option<Vec<Plane>>, Vec<Wrong>> {
     let mut t = Tables {
         file,
+        kinds: file.tables.iter().map(|t| (&*t.name, t.kind)).collect(),
         main: Vec::new(),
         ways: Vec::new(),
+        into: HashMap::new(),
+        leading: HashSet::new(),
         wrong: Vec::new(),
     };
     let others = t.used();
@@ -90,6 +110,10 @@ pub(super) fn split(file: &File) -> Result<Option<Vec<Plane>>, Vec<Wrong>> {
         return Err(vec![(others[MOST].1.clone(), text)]);
     }
     t.watched(&others);
+    for (i, w) in t.ways.iter().enumerate() {
+        t.into.entry(w.to).or_default().push(i);
+        t.leading.insert(w.from);
+    }
     let main = t.main.clone();
     let mut planes = vec![Plane {
         table: "".into(),
@@ -143,8 +167,8 @@ impl<'f> Tables<'f> {
         let first = |name: &Arc<str>| self.file.tables.iter().position(|t| t.name == *name);
         used.sort_by_key(|(name, _)| first(name));
         for (name, at) in used {
-            let kind = self.file.kind_of(&name);
-            match self.main.iter().find(|m| self.file.kind_of(m) == kind) {
+            let kind = self.kind_of(&name);
+            match self.main.iter().find(|m| self.kind_of(m) == kind) {
                 None => self.main.push(name),
                 Some(_) if KINDS.contains(&kind) => others.push((name, at)),
                 Some(m) => {
@@ -186,59 +210,96 @@ impl<'f> Tables<'f> {
         }
     }
 
-    /// The filters on the way of routes from the table `from` to one of `to`: none if they are
-    /// there, `None` if there is no way.
-    fn way(&mut self, from: &Arc<str>, to: &[Arc<str>], at: &At) -> Option<Vec<&'f Through>> {
-        let mut found: Vec<Vec<&Through>> = Vec::new();
-        let mut open: Vec<(Vec<&Arc<str>>, Vec<&Through>)> = vec![(vec![from], Vec::new())];
-        while let Some((seen, through)) = open.pop() {
-            let here = seen[seen.len() - 1];
-            if to.contains(here) {
-                found.push(through);
-                // One is enough to use, and two to refuse.
-                if found.len() > 1 {
-                    break;
+    fn kind_of(&self, table: &str) -> u8 {
+        self.kinds.get(table).copied().unwrap_or(0)
+    }
+
+    /// The ways to the tables `to` from all others.
+    ///
+    /// Time: O(n d), n the pipes, d how many follow each other.
+    fn routes_to(&self, to: &[Arc<str>]) -> Routes<'f> {
+        let mut found = Routes {
+            from: HashMap::new(),
+            twice: HashSet::new(),
+        };
+        let mut open: VecDeque<&'f str> = VecDeque::new();
+        for (name, _) in self
+            .kinds
+            .iter()
+            .filter(|(n, _)| to.iter().any(|t| **t == ***n))
+        {
+            let here = Route {
+                through: Vec::new(),
+                tables: vec![name],
+            };
+            found.from.insert(name, here);
+            open.push_back(name);
+        }
+        // Backwards, from where they end.
+        while let Some(here) = open.pop_front() {
+            for w in self.into.get(here).into_iter().flatten() {
+                let w = &self.ways[*w];
+                let next = &found.from[here];
+                // What was in a table before does not go on from there again.
+                if next.tables.contains(&w.from) {
+                    continue;
                 }
-                continue;
-            }
-            for w in &self.ways {
-                if w.from == here && !seen.contains(&w.to) {
-                    let longer = seen.iter().copied().chain([w.to]);
-                    let more = through.iter().copied().chain([w.through]);
-                    open.push((longer.collect(), more.collect()));
+                let on = Route {
+                    through: std::iter::once(w.through)
+                        .chain(next.through.iter().copied())
+                        .collect(),
+                    tables: next.tables.iter().copied().chain([w.from]).collect(),
+                };
+                match found.from.entry(w.from) {
+                    Entry::Occupied(_) => {
+                        found.twice.insert(w.from);
+                    }
+                    Entry::Vacant(v) => {
+                        v.insert(on);
+                        open.push_back(w.from);
+                    }
                 }
             }
         }
-        if found.len() > 1 {
-            let to = to
-                .iter()
-                .find(|t| self.file.kind_of(t) == self.file.kind_of(from));
+        found
+    }
+
+    /// The filters on the way of routes from the table `from`, if there is one among `routes`.
+    fn way(&mut self, from: &Arc<str>, routes: &Routes<'f>, at: &At) -> Option<Vec<&'f Through>> {
+        let found = routes.from.get(&**from)?;
+        if found.tables.iter().any(|t| routes.twice.contains(t)) {
+            let to = found.tables[0];
             let text = format!(
-                "routes of `{from}` have two ways through pipes to `{}`: BIRD takes them from \
-                 whichever comes first",
-                to.map_or("", |t| t)
+                "routes of `{from}` have two ways through pipes to `{to}`: BIRD takes them from \
+                 whichever comes first"
             );
             if !self.wrong.iter().any(|w| w.1 == text) {
                 self.wrong.push((at.clone(), text));
             }
         }
-        found.pop()
+        Some(found.through.clone())
     }
 
     /// The file for the tables `to`, which are the main ones if `is_main`. Protocols that have
     /// nothing to do with them stay, disabled, so that each keeps its place.
     fn seen_from(&mut self, to: &[Arc<str>], is_main: bool) -> File {
         let mut file = self.file.clone();
+        let routes = self.routes_to(to);
         for p in &mut file.protocols {
             if p.is_template {
                 continue;
             }
-            self.protocol(p, to, is_main);
+            self.protocol(p, (to, &routes), is_main);
         }
         file
     }
 
-    fn protocol(&mut self, p: &mut Protocol, to: &[Arc<str>], is_main: bool) {
+    fn protocol(
+        &mut self,
+        p: &mut Protocol,
+        (to, routes): (&[Arc<str>], &Routes<'f>),
+        is_main: bool,
+    ) {
         let is_bgp = matches!(p.kind, Kind::Bgp(_));
         match &p.kind {
             Kind::Pipe(_) => p.disabled = true,
@@ -252,7 +313,7 @@ impl<'f> Tables<'f> {
                 channels.push(c);
                 continue;
             }
-            if !KINDS.contains(&self.file.kind_of(&from)) {
+            if !KINDS.contains(&self.kind_of(&from)) {
                 // The caches and their ROAs are the same for all; other routes are in the main
                 // tables.
                 if !is_bgp {
@@ -264,7 +325,7 @@ impl<'f> Tables<'f> {
                 None
             } else {
                 let at = c.at.clone();
-                self.way(&from, to, &at)
+                self.way(&from, routes, &at)
             };
             self.goes_on(p, &c);
             match way {
@@ -296,7 +357,7 @@ impl<'f> Tables<'f> {
     /// be the same.
     fn goes_on(&mut self, p: &Protocol, c: &Channel) {
         let from = self.file.table_of(c);
-        let leads_on = self.ways.iter().any(|w| *w.from == from);
+        let leads_on = self.leading.contains(&*from);
         let blocks = [c.receive_limit, c.import_limit].into_iter().flatten();
         let blocks = blocks.map(|l| l.action).any(|a| a == LimitAction::Block);
         let text = if leads_on && blocks {
