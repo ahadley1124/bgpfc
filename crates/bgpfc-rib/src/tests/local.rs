@@ -459,7 +459,7 @@ fn static_routes_go_where_they_say() {
 }
 
 /// Takes the networks of the interfaces but `eth1`, as `direct` of BIRD does.
-struct Direct;
+pub(super) struct Direct;
 
 impl crate::Policies for Direct {
     fn import(

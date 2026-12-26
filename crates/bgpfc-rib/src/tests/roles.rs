@@ -302,6 +302,10 @@ fn routes_learned_from_a_provider_go_to_customers_only() {
     // Not to the peer: the attribute is there (RFC 9234 §5 egress 2).
     assert_eq!(sent_otc(&out, &lateral), []);
     assert_eq!(sends(&out, lateral.addr).len(), 0);
+    // Nor is it shown as offered, with BIRD's ways neither, which show what no neighbor takes.
+    outputs(|o| rib.set_policies(Box::new(super::local::Direct), &[], now(), o));
+    let offered = |to: &PeerInfo| rib.offered_after(to.addr, V4, None).count();
+    assert_eq!([&lateral, &customer].map(offered), [0, 1]);
 }
 
 #[test]
