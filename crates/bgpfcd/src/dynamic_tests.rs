@@ -50,7 +50,7 @@ fn with_coordinator(
         systemd: crate::lifecycle::Systemd::default(),
         inbox: sync_channel(1).0,
         stopping: None,
-        history: crate::bird::coordinator::History::new(),
+        history: crate::bird::coordinator::History::new(crate::bird::coordinator::Latest::default()),
         config,
         table,
         rib_tx,
@@ -76,12 +76,19 @@ fn is_answered(mut near: TcpStream) -> bool {
     std::io::Read::read(&mut near, &mut [0; 19]).is_ok_and(|n| n > 0)
 }
 
-fn known(c: &Coordinator<'_>) -> Vec<IpAddr> {
+fn known(c: &mut Coordinator<'_>) -> Vec<IpAddr> {
     let mut of_table: Vec<IpAddr> = c.table.read().unwrap().keys().copied().collect();
     let mut of_config: Vec<IpAddr> = c.config.neighbors.iter().map(|n| n.addr).collect();
     of_table.sort_unstable();
     of_config.sort_unstable();
     assert_eq!(of_table, of_config);
+    // What BIRD's commands are told, asked for anew each time.
+    let (tx, rx) = sync_channel(1);
+    c.for_bird(crate::bird::coordinator::Ask::View(tx));
+    let view = rx.recv().unwrap();
+    let mut told: Vec<IpAddr> = view.config.neighbors.iter().map(|n| n.addr).collect();
+    told.sort_unstable();
+    assert_eq!(told, of_config);
     of_table
 }
 

@@ -1,6 +1,5 @@
 //! Interfaces, memory, names, BFD sessions and labels.
 
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -24,12 +23,6 @@ fn all_interfaces() -> Result<Vec<Interface>, Failed> {
     Ok(there
         .map(|i| i.all.into_values().collect())
         .unwrap_or_default())
-}
-
-/// The names of the interfaces, by their numbers.
-pub(super) fn link_names() -> Result<HashMap<u32, String>, Failed> {
-    let all = all_interfaces()?.into_iter();
-    Ok(all.map(|i| (i.index, i.name)).collect())
 }
 
 pub(super) fn interfaces(summary: bool, out: &mut dyn Out) -> Done {

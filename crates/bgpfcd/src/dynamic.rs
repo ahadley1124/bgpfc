@@ -159,6 +159,7 @@ impl Coordinator<'_> {
 
     /// Tell who keeps something for each neighbor which there are now.
     fn neighbors_changed(&mut self) {
+        self.history.config_differs();
         self.drains.configure(&self.config);
         self.neighbor_settings(&self.config);
         self.bfd

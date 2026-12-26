@@ -3,8 +3,8 @@
 
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use bgpfc_config::Config;
@@ -23,12 +23,28 @@ pub(crate) struct View {
     pub(crate) started: SystemTime,
     /// When the configuration was read.
     pub(crate) loaded: SystemTime,
-    /// In how long the one before comes back, unless this one is confirmed.
-    pub(crate) undo_in: Option<Duration>,
+    /// When the one before comes back, unless this one is confirmed.
+    pub(crate) undo_at: Option<Instant>,
     /// What was said to the neighbors that are down by order.
     pub(crate) messages: Vec<(IpAddr, String)>,
     /// Whether bgpfcd is about to stop.
     pub(crate) stopping: bool,
+}
+
+/// What the coordinator said last of what runs, until that may be another: nearly every command
+/// needs it, and to wake a thread for it takes longer than all the rest.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Latest(Arc<Mutex<Option<View>>>);
+
+impl Latest {
+    pub(crate) fn get(&self) -> Option<View> {
+        let view = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        view.clone()
+    }
+
+    fn set(&self, view: Option<View>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = view;
+    }
 }
 
 /// What a command asks of the coordinator.
@@ -69,6 +85,7 @@ pub(crate) enum Ask {
 
 /// The configurations of BIRD's commands, beside the one that runs.
 pub(crate) struct History {
+    latest: Latest,
     started: SystemTime,
     loaded: SystemTime,
     /// The one that runs, for those who ask.
@@ -84,9 +101,11 @@ pub(crate) struct History {
 }
 
 impl History {
-    pub(crate) fn new() -> History {
+    /// `latest` is where commands find what runs.
+    pub(crate) fn new(latest: Latest) -> History {
         let now = SystemTime::now();
         History {
+            latest,
             started: now,
             loaded: now,
             now: None,
@@ -95,6 +114,17 @@ impl History {
             file: None,
             undoing: false,
         }
+    }
+
+    /// Something may be about to change: whoever wants to know what runs has to ask.
+    pub(crate) fn may_change(&mut self) {
+        self.latest.set(None);
+    }
+
+    /// The configuration has other neighbors than before, of a range.
+    pub(crate) fn config_differs(&mut self) {
+        self.now = None;
+        self.may_change();
     }
 
     /// Whether what is being applied ran before.
@@ -127,7 +157,9 @@ impl Coordinator<'_> {
         let now = Instant::now();
         match ask {
             Ask::View(reply) => {
-                let _ = reply.send(self.view(now));
+                let view = self.view();
+                self.history.latest.set(Some(view.clone()));
+                let _ = reply.send(view);
             }
             Ask::Stopped {
                 neighbors,
@@ -193,7 +225,7 @@ impl Coordinator<'_> {
         }
     }
 
-    fn view(&mut self, now: Instant) -> View {
+    fn view(&mut self) -> View {
         let config = &self.config;
         let config = (self.history.now).get_or_insert_with(|| Arc::new(config.clone()));
         View {
@@ -201,7 +233,7 @@ impl Coordinator<'_> {
             file: self.opts.config.clone(),
             started: self.history.started,
             loaded: self.history.loaded,
-            undo_in: (self.history.undo_at).map(|at| at.saturating_duration_since(now)),
+            undo_at: self.history.undo_at,
             messages: self.drains.messages(),
             stopping: self.stopping.is_some(),
         }
@@ -254,6 +286,35 @@ impl Coordinator<'_> {
             .flatten()
         {
             let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What commands find without asking is never of before something that may have changed it.
+    #[test]
+    fn what_runs_is_asked_again_once_it_may_differ() {
+        let latest = Latest::default();
+        let mut history = History::new(latest.clone());
+        assert!(latest.get().is_none());
+        let config = bgpfc_config::parse_str("test", "router-id 192.0.2.1; local-as 65000;");
+        let view = View {
+            config: Arc::new(config.unwrap()),
+            file: PathBuf::from("a"),
+            started: history.started,
+            loaded: history.loaded,
+            undo_at: None,
+            messages: Vec::new(),
+            stopping: false,
+        };
+        for change in [History::may_change, |h: &mut History| h.config_differs()] {
+            latest.set(Some(view.clone()));
+            assert!(latest.get().is_some());
+            change(&mut history);
+            assert!(latest.get().is_none());
         }
     }
 }

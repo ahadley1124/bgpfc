@@ -1,5 +1,6 @@
 //! `show route` and `show static`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -27,7 +28,7 @@ use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use super::coordinator::View;
 use super::protocols::Other;
 use super::tables::{self, Holds, Listed, roa};
-use super::{COORDINATOR, Done, Failed, Out, Session, nothing, silent};
+use super::{Done, Failed, Out, Session, nothing};
 use crate::control;
 use crate::messages::{NextHopsReport, PAGE, RouteReport, Which};
 use crate::peer::Brief;
@@ -73,6 +74,20 @@ fn attribute(symbols: &Symbols, n: u16) -> Option<(String, Attribute)> {
     })
 }
 
+/// The names of interfaces, each asked for once.
+#[derive(Default)]
+struct Links(RefCell<HashMap<u32, Option<Arc<str>>>>);
+
+impl Links {
+    fn get(&self, index: u32) -> Option<Arc<str>> {
+        let mut known = self.0.borrow_mut();
+        let name = known
+            .entry(index)
+            .or_insert_with(|| bgpfc_sys::interface_name(index).ok().map(Into::into));
+        name.clone()
+    }
+}
+
 /// What the lines of routes need beside the routes.
 struct Shown<'a> {
     asked: &'a ShowRoute,
@@ -82,7 +97,7 @@ struct Shown<'a> {
     /// What the operator calls the attributes of the configuration, by their numbers.
     named: &'a dyn Fn(u16) -> Option<(String, Attribute)>,
     /// The names of the interfaces.
-    links: HashMap<u32, String>,
+    links: Links,
     /// Since when each neighbor's session is up. When a route last changed is not kept: it
     /// would take a quarter more memory.
     since: HashMap<IpAddr, String>,
@@ -181,11 +196,10 @@ impl Shown<'_> {
             (_, Some(w)) => Some(((!w.hop.is_link()).then_some(w.hop.gateway), w.hop.oif)),
             _ => None,
         };
-        let interface = hop.and_then(|h| h.1).and_then(|oif| self.links.get(&oif));
+        let interface = hop.and_then(|h| h.1).and_then(|oif| self.links.get(oif));
         let more = bird::More {
             gateway: hop.map_or_else(|| way.and_then(|w| w.gateway), |h| h.0),
-            interface: (interface.map(String::as_str))
-                .or_else(|| way.and_then(|w| w.interface.as_deref())),
+            interface: (interface.as_deref()).or_else(|| way.and_then(|w| w.interface.as_deref())),
             cost: way.map_or(0, |w| w.cost),
             state: &state,
         };
@@ -278,8 +292,8 @@ impl Shown<'_> {
     /// The ways of a route that goes several at once, and the rest.
     fn write_hops(&self, r: &RouteReport, hops: &[Weighted], out: &mut dyn Out) -> io::Result<()> {
         for h in hops {
-            let on = h.hop.oif.and_then(|oif| self.links.get(&oif));
-            let on = on.map_or("---", String::as_str);
+            let on = h.hop.oif.and_then(|oif| self.links.get(oif));
+            let on = on.as_deref().unwrap_or("---");
             let weight = h.weight;
             let text = if h.hop.is_link() {
                 // NOTE(interop): BIRD says nothing of its weight.
@@ -301,7 +315,8 @@ impl Shown<'_> {
             line.push_str("\tdev ---");
             return;
         };
-        let name = self.links.get(&oif).map_or("---", String::as_str);
+        let name = self.links.get(oif);
+        let name = name.as_deref().unwrap_or("---");
         match gateway {
             Some(gateway) => {
                 line.push_str("\tvia ");
@@ -514,7 +529,7 @@ impl Session<'_> {
             _ => None,
         }
         .map(|(p, which)| control::rib_routes(self.ctx, p.family(), Some(p), None, which));
-        let v = v.recv_timeout(COORDINATOR).map_err(|_| silent())?;
+        let v = v.get()?;
         let mut tables = tables::asked(r, &v.config)?;
         let names = Session::names(&v);
         let exports = match &r.exports {
@@ -669,17 +684,12 @@ impl Session<'_> {
         });
         // Only a filter asks for it.
         let rpki = (r.filter.as_ref()).and_then(|_| control::rpki_report(self.ctx).ok());
-        // So does the way of a route of the kernel's own.
-        let links = match r.stats {
-            Stats::CountOnly if r.filter.is_none() => HashMap::new(),
-            _ => super::show::link_names()?,
-        };
         Ok(Shown {
             asked: r,
             names,
             own: Vec::new(),
             named: declared,
-            links,
+            links: Links::default(),
             since: since.collect(),
             started,
             ids: ids.collect(),

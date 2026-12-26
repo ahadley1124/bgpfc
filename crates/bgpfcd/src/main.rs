@@ -67,6 +67,7 @@ use bgpfc_fib::route::RT_TABLE_MAIN;
 use bgpfc_wire::error::CeaseSubcode;
 use bgpfc_wire::prefix::Prefix;
 
+use crate::bird::coordinator::Latest;
 use crate::control::CoordMsg;
 use crate::coordinator::PeerTable;
 use crate::drain::{Drain, Drains};
@@ -424,9 +425,8 @@ fn run(
     door.follow(&config);
     let listeners = open_listeners(&config, &door, &auths);
     // Its files are opened once it is configured, after the privilege drop.
-    let mrt = start_mrt(&config, &rib_tx);
-    let bmp = bmp::Bmp::new(rib_tx.clone());
-    let flows = start_flows(&config, &rib_tx);
+    let (mrt, bmp) = (start_mrt(&config, &rib_tx), bmp::Bmp::new(rib_tx.clone()));
+    let (flows, latest) = (start_flows(&config, &rib_tx), Latest::default());
     let igpd = start_igpd(&config, opts, &rib_tx);
     start_control(
         &config,
@@ -439,6 +439,7 @@ fn run(
             bmp: bmp.clone(),
             flows: flows.clone(),
             igpd: igpd.clone(),
+            latest: latest.clone(),
             local_as: config.local_as,
             router_id: config.router_id,
             writes: config.control.http.as_ref().is_some_and(|h| h.writes),
@@ -514,7 +515,7 @@ fn run(
         systemd,
         inbox: coord_tx,
         stopping: None,
-        history: bird::coordinator::History::new(),
+        history: bird::coordinator::History::new(latest),
     };
     coord.run(&coord_rx);
 }
@@ -943,7 +944,7 @@ impl Coordinator<'_> {
                 return;
             }
             match inbox.recv_timeout(self.idle_for(Instant::now())) {
-                Ok(msg) => match msg {
+                Ok(msg) => match self.seen(msg) {
                     CoordMsg::GracefulShutdown(order, reply) => {
                         let done = self.drains.order(&order, &self.config, Instant::now());
                         if done.is_ok() {
@@ -995,10 +996,23 @@ impl Coordinator<'_> {
                         let _ = reply.send(r);
                     }
                 },
-                Err(RecvTimeoutError::Timeout) => {}
+                // Something is due.
+                Err(RecvTimeoutError::Timeout) => self.history.may_change(),
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
+    }
+
+    /// `msg`, which may change what runs unless it only asks.
+    fn seen(&mut self, msg: CoordMsg) -> CoordMsg {
+        let only_asks = matches!(
+            msg,
+            CoordMsg::Rpki(_) | CoordMsg::Bird(bird::coordinator::Ask::View(_))
+        );
+        if !only_asks {
+            self.history.may_change();
+        }
+        msg
     }
 
     /// How long nothing is due: until a drained session is to close, or a

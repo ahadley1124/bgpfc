@@ -14,7 +14,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use bgpfc_birdc::command::{Command, Mask, Protocols, TimeFormat};
 use bgpfc_birdc::reply::{self, Out, VERSION, code};
@@ -93,6 +93,21 @@ fn nothing() -> (u16, String) {
 
 fn silent() -> Failed {
     "the coordinator did not answer".to_owned().into()
+}
+
+/// What runs, or the promise of it.
+enum Asked {
+    Known(Box<View>),
+    Coming(Receiver<View>),
+}
+
+impl Asked {
+    fn get(self) -> Result<View, Failed> {
+        match self {
+            Asked::Known(view) => Ok(*view),
+            Asked::Coming(rx) => rx.recv_timeout(COORDINATOR).map_err(|_| silent()),
+        }
+    }
 }
 
 /// A client's session.
@@ -301,17 +316,18 @@ impl Session<'_> {
     }
 
     fn view(&self) -> Result<View, Failed> {
-        self.ask_view()?
-            .recv_timeout(COORDINATOR)
-            .map_err(|_| silent())
+        self.ask_view()?.get()
     }
 
-    /// Ask for it, to ask others as well before it is there.
-    fn ask_view(&self) -> Result<Receiver<View>, Failed> {
+    /// Ask for it, to ask others as well before it is there, unless it is known.
+    fn ask_view(&self) -> Result<Asked, Failed> {
+        if let Some(view) = self.ctx.latest.get() {
+            return Ok(Asked::Known(Box::new(view)));
+        }
         let (tx, rx) = sync_channel(1);
         let sent = self.ctx.coord.send(CoordMsg::Bird(Ask::View(tx)));
         sent.map_err(|_| "bgpfcd is stopping".to_owned())?;
-        Ok(rx)
+        Ok(Asked::Coming(rx))
     }
 
     /// `time` as the session has it, or as the configuration has `usual`, or else as BIRD
@@ -335,7 +351,7 @@ impl Session<'_> {
 
     fn status(&self, out: &mut dyn Out) -> Done {
         let (v, restart) = (self.ask_view()?, control::rib_restart(self.ctx, None));
-        let v = v.recv_timeout(COORDINATOR).map_err(|_| silent())?;
+        let v = v.get()?;
         let named = v.config.bird.as_ref().and_then(|b| b.hostname.as_deref());
         let host = named.map_or_else(
             || std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default(),
@@ -433,7 +449,8 @@ impl Session<'_> {
         } else {
             out.line(code::RECONFIGURED, "Daemon is up and running")?;
         }
-        if let Some(left) = v.undo_in {
+        let left = |at: Instant| at.saturating_duration_since(Instant::now());
+        if let Some(left) = v.undo_at.map(left) {
             let text = format!(
                 "Configuration unconfirmed, undo in {} s",
                 protocols::seconds(left)

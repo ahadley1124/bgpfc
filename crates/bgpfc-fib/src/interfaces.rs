@@ -214,7 +214,13 @@ impl Watch {
         if !self.dirty && !self.socket.wait(Some(timeout))? {
             return Ok(None);
         }
-        while self.socket.wait(Some(GATHER))? {
+        // Nothing is on its way that the first read has not.
+        let gather = if self.seq == 0 {
+            Duration::ZERO
+        } else {
+            GATHER
+        };
+        while self.socket.wait(Some(gather))? {
             self.receive(None, &mut Interfaces::default())?;
         }
         let mut found = Interfaces::default();
