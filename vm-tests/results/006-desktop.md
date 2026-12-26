@@ -6,3 +6,4 @@ Quick checks, the two test runs at once, with four miri runs beside them. Since 
 The commits of branch `checks-2`, numbered as in the request.
 
 c5895f6 miri-fib PASS 177s  
+28a0d72 miri-fib PASS 167s  
