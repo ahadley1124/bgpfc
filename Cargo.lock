@@ -74,6 +74,7 @@ dependencies = [
  "bgpfc-log",
  "bgpfc-rpki",
  "bgpfc-wire",
+ "proptest",
 ]
 
 [[package]]

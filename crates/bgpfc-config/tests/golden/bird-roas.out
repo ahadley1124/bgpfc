@@ -315,64 +315,113 @@ Config {
                                     name: None,
                                     slots: 0,
                                     body: [
-                                        Statement {
-                                            line: 40,
-                                            does: If(
-                                                And(
-                                                    (
+                                        If(
+                                            And(
+                                                (
+                                                    Call(
+                                                        Function {
+                                                            name: "is_valid_network",
+                                                            takes: [],
+                                                            gives: Bool,
+                                                            slots: 0,
+                                                            body: [
+                                                                Return(
+                                                                    Two(
+                                                                        In,
+                                                                        (
+                                                                            Get(
+                                                                                Known(
+                                                                                    Net,
+                                                                                ),
+                                                                            ),
+                                                                            Is(
+                                                                                PrefixSet(
+                                                                                    PrefixSet(
+                                                                                        V4(
+                                                                                            Lengths {
+                                                                                                default: false,
+                                                                                                of: [
+                                                                                                    (
+                                                                                                        8,
+                                                                                                        [
+                                                                                                            (
+                                                                                                                167772160,
+                                                                                                                16760832,
+                                                                                                            ),
+                                                                                                        ],
+                                                                                                    ),
+                                                                                                    (
+                                                                                                        14,
+                                                                                                        [
+                                                                                                            (
+                                                                                                                2886991872,
+                                                                                                                535822336,
+                                                                                                            ),
+                                                                                                        ],
+                                                                                                    ),
+                                                                                                ],
+                                                                                            },
+                                                                                        ),
+                                                                                    ),
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                            ],
+                                                            uses: [
+                                                                Uses(
+                                                                    33,
+                                                                ),
+                                                                Uses(
+                                                                    33,
+                                                                ),
+                                                            ],
+                                                        },
+                                                        [],
+                                                    ),
+                                                    Not(
                                                         Call(
                                                             Function {
-                                                                name: "is_valid_network",
+                                                                name: "is_self_net",
                                                                 takes: [],
                                                                 gives: Bool,
                                                                 slots: 0,
                                                                 body: [
-                                                                    Statement {
-                                                                        line: 15,
-                                                                        does: Return(
-                                                                            Two(
-                                                                                In,
-                                                                                (
-                                                                                    Get(
-                                                                                        Known(
-                                                                                            Net,
-                                                                                        ),
+                                                                    Return(
+                                                                        Two(
+                                                                            In,
+                                                                            (
+                                                                                Get(
+                                                                                    Known(
+                                                                                        Net,
                                                                                     ),
-                                                                                    Is(
+                                                                                ),
+                                                                                Is(
+                                                                                    PrefixSet(
                                                                                         PrefixSet(
-                                                                                            PrefixSet(
-                                                                                                V4(
-                                                                                                    Lengths {
-                                                                                                        default: false,
-                                                                                                        of: [
-                                                                                                            (
-                                                                                                                8,
-                                                                                                                [
-                                                                                                                    (
-                                                                                                                        167772160,
-                                                                                                                        16760832,
-                                                                                                                    ),
-                                                                                                                ],
-                                                                                                            ),
-                                                                                                            (
-                                                                                                                14,
-                                                                                                                [
-                                                                                                                    (
-                                                                                                                        2886991872,
-                                                                                                                        535822336,
-                                                                                                                    ),
-                                                                                                                ],
-                                                                                                            ),
-                                                                                                        ],
-                                                                                                    },
-                                                                                                ),
+                                                                                            V4(
+                                                                                                Lengths {
+                                                                                                    default: false,
+                                                                                                    of: [
+                                                                                                        (
+                                                                                                            27,
+                                                                                                            [
+                                                                                                                (
+                                                                                                                    2886993152,
+                                                                                                                    4227858432,
+                                                                                                                ),
+                                                                                                            ],
+                                                                                                        ),
+                                                                                                    ],
+                                                                                                },
                                                                                             ),
                                                                                         ),
                                                                                     ),
                                                                                 ),
                                                                             ),
                                                                         ),
-                                                                    },
+                                                                    ),
                                                                 ],
                                                                 uses: [
                                                                     Uses(
@@ -385,157 +434,84 @@ Config {
                                                             },
                                                             [],
                                                         ),
-                                                        Not(
-                                                            Call(
-                                                                Function {
-                                                                    name: "is_self_net",
-                                                                    takes: [],
-                                                                    gives: Bool,
-                                                                    slots: 0,
-                                                                    body: [
-                                                                        Statement {
-                                                                            line: 13,
-                                                                            does: Return(
-                                                                                Two(
-                                                                                    In,
-                                                                                    (
-                                                                                        Get(
-                                                                                            Known(
-                                                                                                Net,
-                                                                                            ),
-                                                                                        ),
-                                                                                        Is(
-                                                                                            PrefixSet(
-                                                                                                PrefixSet(
-                                                                                                    V4(
-                                                                                                        Lengths {
-                                                                                                            default: false,
-                                                                                                            of: [
-                                                                                                                (
-                                                                                                                    27,
-                                                                                                                    [
-                                                                                                                        (
-                                                                                                                            2886993152,
-                                                                                                                            4227858432,
-                                                                                                                        ),
-                                                                                                                    ],
-                                                                                                                ),
-                                                                                                            ],
-                                                                                                        },
-                                                                                                    ),
-                                                                                                ),
-                                                                                            ),
-                                                                                        ),
-                                                                                    ),
-                                                                                ),
-                                                                            ),
-                                                                        },
-                                                                    ],
-                                                                    uses: [
-                                                                        Uses(
-                                                                            33,
-                                                                        ),
-                                                                        Uses(
-                                                                            33,
-                                                                        ),
-                                                                    ],
-                                                                },
-                                                                [],
-                                                            ),
-                                                        ),
                                                     ),
                                                 ),
-                                                [
-                                                    Statement {
-                                                        line: 41,
-                                                        does: If(
-                                                            Two(
-                                                                IsNot,
-                                                                (
-                                                                    Roa(
-                                                                        "their_roa",
-                                                                        Some(
-                                                                            (
-                                                                                Get(
-                                                                                    Known(
-                                                                                        Net,
-                                                                                    ),
-                                                                                ),
-                                                                                Of(
-                                                                                    Last,
-                                                                                    Get(
-                                                                                        Known(
-                                                                                            Path,
-                                                                                        ),
-                                                                                    ),
-                                                                                    None,
-                                                                                ),
+                                            ),
+                                            [
+                                                If(
+                                                    Two(
+                                                        IsNot,
+                                                        (
+                                                            Roa(
+                                                                "their_roa",
+                                                                Some(
+                                                                    (
+                                                                        Get(
+                                                                            Known(
+                                                                                Net,
                                                                             ),
                                                                         ),
-                                                                    ),
-                                                                    Is(
-                                                                        Enum(
-                                                                            57,
-                                                                            1,
+                                                                        Of(
+                                                                            Last,
+                                                                            Get(
+                                                                                Known(
+                                                                                    Path,
+                                                                                ),
+                                                                            ),
+                                                                            None,
                                                                         ),
                                                                     ),
                                                                 ),
                                                             ),
-                                                            [
-                                                                Statement {
-                                                                    line: 42,
-                                                                    does: Print(
-                                                                        [
-                                                                            Is(
-                                                                                Text(
-                                                                                    "ROA check failed for ",
-                                                                                ),
-                                                                            ),
-                                                                            Get(
-                                                                                Known(
-                                                                                    Net,
-                                                                                ),
-                                                                            ),
-                                                                            Is(
-                                                                                Text(
-                                                                                    " AS",
-                                                                                ),
-                                                                            ),
-                                                                            Of(
-                                                                                Last,
-                                                                                Get(
-                                                                                    Known(
-                                                                                        Path,
-                                                                                    ),
-                                                                                ),
-                                                                                None,
-                                                                            ),
-                                                                        ],
-                                                                        true,
-                                                                    ),
-                                                                },
-                                                                Statement {
-                                                                    line: 43,
-                                                                    does: Reject,
-                                                                },
-                                                            ],
-                                                            [
-                                                                Statement {
-                                                                    line: 44,
-                                                                    does: Accept,
-                                                                },
-                                                            ],
+                                                            Is(
+                                                                Enum(
+                                                                    57,
+                                                                    1,
+                                                                ),
+                                                            ),
                                                         ),
-                                                    },
-                                                ],
-                                                [
-                                                    Statement {
-                                                        line: 45,
-                                                        does: Reject,
-                                                    },
-                                                ],
-                                            ),
-                                        },
+                                                    ),
+                                                    [
+                                                        Print(
+                                                            [
+                                                                Is(
+                                                                    Text(
+                                                                        "ROA check failed for ",
+                                                                    ),
+                                                                ),
+                                                                Get(
+                                                                    Known(
+                                                                        Net,
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Text(
+                                                                        " AS",
+                                                                    ),
+                                                                ),
+                                                                Of(
+                                                                    Last,
+                                                                    Get(
+                                                                        Known(
+                                                                            Path,
+                                                                        ),
+                                                                    ),
+                                                                    None,
+                                                                ),
+                                                            ],
+                                                            true,
+                                                        ),
+                                                        Reject,
+                                                    ],
+                                                    [
+                                                        Accept,
+                                                    ],
+                                                ),
+                                            ],
+                                            [
+                                                Reject,
+                                            ],
+                                        ),
                                     ],
                                     uses: Uses(
                                         131,
@@ -568,123 +544,111 @@ Config {
                                     name: None,
                                     slots: 0,
                                     body: [
-                                        Statement {
-                                            line: 47,
-                                            does: If(
-                                                And(
-                                                    (
-                                                        Call(
-                                                            Function {
-                                                                name: "is_valid_network",
-                                                                takes: [],
-                                                                gives: Bool,
-                                                                slots: 0,
-                                                                body: [
-                                                                    Statement {
-                                                                        line: 15,
-                                                                        does: Return(
-                                                                            Two(
-                                                                                In,
-                                                                                (
-                                                                                    Get(
-                                                                                        Known(
-                                                                                            Net,
-                                                                                        ),
-                                                                                    ),
-                                                                                    Is(
-                                                                                        PrefixSet(
-                                                                                            PrefixSet(
-                                                                                                V4(
-                                                                                                    Lengths {
-                                                                                                        default: false,
-                                                                                                        of: [
+                                        If(
+                                            And(
+                                                (
+                                                    Call(
+                                                        Function {
+                                                            name: "is_valid_network",
+                                                            takes: [],
+                                                            gives: Bool,
+                                                            slots: 0,
+                                                            body: [
+                                                                Return(
+                                                                    Two(
+                                                                        In,
+                                                                        (
+                                                                            Get(
+                                                                                Known(
+                                                                                    Net,
+                                                                                ),
+                                                                            ),
+                                                                            Is(
+                                                                                PrefixSet(
+                                                                                    PrefixSet(
+                                                                                        V4(
+                                                                                            Lengths {
+                                                                                                default: false,
+                                                                                                of: [
+                                                                                                    (
+                                                                                                        8,
+                                                                                                        [
                                                                                                             (
-                                                                                                                8,
-                                                                                                                [
-                                                                                                                    (
-                                                                                                                        167772160,
-                                                                                                                        16760832,
-                                                                                                                    ),
-                                                                                                                ],
-                                                                                                            ),
-                                                                                                            (
-                                                                                                                14,
-                                                                                                                [
-                                                                                                                    (
-                                                                                                                        2886991872,
-                                                                                                                        535822336,
-                                                                                                                    ),
-                                                                                                                ],
+                                                                                                                167772160,
+                                                                                                                16760832,
                                                                                                             ),
                                                                                                         ],
-                                                                                                    },
-                                                                                                ),
-                                                                                            ),
+                                                                                                    ),
+                                                                                                    (
+                                                                                                        14,
+                                                                                                        [
+                                                                                                            (
+                                                                                                                2886991872,
+                                                                                                                535822336,
+                                                                                                            ),
+                                                                                                        ],
+                                                                                                    ),
+                                                                                                ],
+                                                                                            },
                                                                                         ),
                                                                                     ),
                                                                                 ),
                                                                             ),
                                                                         ),
-                                                                    },
-                                                                ],
-                                                                uses: [
-                                                                    Uses(
-                                                                        33,
-                                                                    ),
-                                                                    Uses(
-                                                                        33,
-                                                                    ),
-                                                                ],
-                                                            },
-                                                            [],
-                                                        ),
-                                                        Two(
-                                                            In,
-                                                            (
-                                                                Get(
-                                                                    Known(
-                                                                        Source,
                                                                     ),
                                                                 ),
-                                                                Is(
-                                                                    Set(
-                                                                        Set {
-                                                                            of: Enum(
-                                                                                49,
-                                                                            ),
-                                                                            ranges: Short(
-                                                                                [
-                                                                                    (
-                                                                                        1,
-                                                                                        1,
-                                                                                    ),
-                                                                                    (
-                                                                                        11,
-                                                                                        11,
-                                                                                    ),
-                                                                                ],
-                                                                            ),
-                                                                        },
-                                                                    ),
+                                                            ],
+                                                            uses: [
+                                                                Uses(
+                                                                    33,
+                                                                ),
+                                                                Uses(
+                                                                    33,
+                                                                ),
+                                                            ],
+                                                        },
+                                                        [],
+                                                    ),
+                                                    Two(
+                                                        In,
+                                                        (
+                                                            Get(
+                                                                Known(
+                                                                    Source,
+                                                                ),
+                                                            ),
+                                                            Is(
+                                                                Set(
+                                                                    Set {
+                                                                        of: Enum(
+                                                                            49,
+                                                                        ),
+                                                                        ranges: Short(
+                                                                            [
+                                                                                (
+                                                                                    1,
+                                                                                    1,
+                                                                                ),
+                                                                                (
+                                                                                    11,
+                                                                                    11,
+                                                                                ),
+                                                                            ],
+                                                                        ),
+                                                                    },
                                                                 ),
                                                             ),
                                                         ),
                                                     ),
                                                 ),
-                                                [
-                                                    Statement {
-                                                        line: 47,
-                                                        does: Accept,
-                                                    },
-                                                ],
-                                                [
-                                                    Statement {
-                                                        line: 47,
-                                                        does: Reject,
-                                                    },
-                                                ],
                                             ),
-                                        },
+                                            [
+                                                Accept,
+                                            ],
+                                            [
+                                                Reject,
+                                            ],
+                                        ),
                                     ],
                                     uses: Uses(
                                         5,

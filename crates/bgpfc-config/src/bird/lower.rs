@@ -5,6 +5,7 @@
 
 mod neighbor;
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -83,6 +84,8 @@ pub(super) struct Lower<'f> {
     bird: Settings,
     pub(super) pos: &'f dyn Fn(&At) -> Pos,
     errors: Vec<ConfigError>,
+    /// The filters there are, by their outlines.
+    filters: HashMap<u64, Vec<Arc<Filter>>>,
 }
 
 /// The configuration that `file` is.
@@ -111,6 +114,7 @@ pub(super) fn lower(
         },
         pos,
         errors: Vec::new(),
+        filters: HashMap::new(),
     };
     l.config.igp_cost = IgpCost::Learned;
     l.globals();
@@ -159,8 +163,7 @@ fn set(attribute: Known, value: u32) -> Statement {
     }
 }
 
-/// Whether the two do the same: the same filter, not only an equal one, which would take
-/// long to find out for each neighbor.
+/// Whether the two do the same. Equal filters are one here ([`Lower::one_of`]).
 fn same(a: &ChannelFilter, b: &ChannelFilter) -> bool {
     let through = match (&a.through, &b.through) {
         (Through::Filter(a), Through::Filter(b)) => Arc::ptr_eq(a, b),
@@ -744,8 +747,24 @@ impl<'f> Lower<'f> {
         }
     }
 
+    /// The first filter that is equal to `f`: what neighbors have in common is worked out for
+    /// all of them at once, wherever in the file each says it.
+    fn one_of(&mut self, f: &Arc<Filter>) -> Arc<Filter> {
+        let alike = self.filters.entry(f.outline()).or_default();
+        if let Some(same) = alike.iter().find(|a| Arc::ptr_eq(a, f) || *a == f) {
+            return Arc::clone(same);
+        }
+        alike.push(Arc::clone(f));
+        Arc::clone(f)
+    }
+
     /// The name of what `channels` are, new or that of what is the same.
-    fn filtering(&mut self, name: &str, channels: Vec<ChannelFilter>) -> String {
+    fn filtering(&mut self, name: &str, mut channels: Vec<ChannelFilter>) -> String {
+        for c in &mut channels {
+            if let Through::Filter(f) = &c.through {
+                c.through = Through::Filter(self.one_of(f));
+            }
+        }
         let is = |f: &&Filtering| {
             f.channels.len() == channels.len()
                 && f.channels.iter().zip(&channels).all(|(a, b)| same(a, b))
