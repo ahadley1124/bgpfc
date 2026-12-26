@@ -27,7 +27,7 @@
 //! `NullSource` is, every next hop resolves to itself with no interface:
 //! every route is a candidate, as before resolution existed.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
@@ -487,7 +487,7 @@ pub enum Shift {
     Resolved,
     /// It no longer resolves.
     Unresolved,
-    /// It resolves through another hop.
+    /// It resolves through another hop, or is on a network of ours now, or no longer.
     Moved,
     /// It resolves through the same hop at another cost.
     Recosted,
@@ -619,6 +619,16 @@ impl Ways {
     }
 }
 
+/// Whether `addr` is the first or the last of `prefix`, an IPv4 network of more than two.
+fn stands_for_all(prefix: Prefix, addr: IpAddr) -> bool {
+    let (IpAddr::V4(first), IpAddr::V4(addr)) = (prefix.addr(), addr) else {
+        return false;
+    };
+    let len = u32::from(prefix.prefix_len());
+    let hosts = u32::MAX.checked_shr(len).unwrap_or(0);
+    len < 31 && [first.to_bits(), first.to_bits() | hosts].contains(&addr.to_bits())
+}
+
 /// What stands for a link as a gateway: no host has it (RFC 4291 §2.6.1).
 pub(crate) const LINK: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0);
 
@@ -645,6 +655,8 @@ pub(crate) struct Kernel {
     link_locals: HashMap<u32, Ipv6Addr>,
     /// The networks that the interfaces have addresses in, in their order.
     networks: Vec<OnLink>,
+    /// The lengths of their prefixes.
+    network_lengths: BTreeSet<u8>,
     /// Which interface has each of those addresses.
     interfaces: HashMap<IpAddr, u32>,
     /// The first address of each interface that others than those on its link can use, of IPv6
@@ -675,8 +687,12 @@ impl Kernel {
         }
     }
 
-    fn set_networks(&mut self, mut networks: Vec<OnLink>) {
+    /// Have the interfaces be on `networks` from now on; those that are new or gone.
+    ///
+    /// Time: O(n log n), n of them.
+    fn set_networks(&mut self, mut networks: Vec<OnLink>) -> Vec<Prefix> {
         networks.sort_unstable();
+        self.network_lengths = networks.iter().map(|n| n.prefix.prefix_len()).collect();
         (self.interfaces, self.chosen) = Default::default();
         for n in &networks {
             self.interfaces.entry(n.addr).or_insert(n.index);
@@ -686,7 +702,29 @@ impl Kernel {
                 self.chosen.entry(of).or_insert(n.addr);
             }
         }
-        self.networks = networks;
+        let old = std::mem::replace(&mut self.networks, networks);
+        let has = |all: &[OnLink], n: &&OnLink| all.binary_search(n).is_ok();
+        let gone = old.iter().filter(|n| !has(&self.networks, n));
+        let new = self.networks.iter().filter(|n| !has(&old, n));
+        gone.chain(new).map(|n| n.prefix).collect()
+    }
+
+    /// Whether `addr` is that of a host on a network that an interface has an address in: not
+    /// the first or the last of an IPv4 one, which stand for the network and for all of its
+    /// hosts (RFC 1122 §3.2.1.3), but where it is of two addresses (RFC 3021).
+    ///
+    /// Time: O(w log n), n the networks, w their lengths.
+    fn is_near(&self, addr: IpAddr) -> bool {
+        let of = |len: &u8| Prefix::new(addr, *len);
+        let covering = self.network_lengths.iter().filter_map(of).flat_map(|p| {
+            let from = self.networks.partition_point(|n| n.prefix < p);
+            self.networks[from..]
+                .iter()
+                .take_while(move |n| n.prefix == p)
+        });
+        let is_host = |n: &&OnLink| !stands_for_all(n.prefix, addr);
+        let (hosts, others): (Vec<&OnLink>, Vec<&OnLink>) = covering.partition(is_host);
+        (hosts.iter()).any(|h| others.iter().all(|o| o.index != h.index))
     }
 
     /// The address of the other kind on the interface that has `ours`.
@@ -975,6 +1013,8 @@ struct Tracked {
     /// Our label for what is sent there.
     label: Option<Label>,
     resolution: Resolution,
+    /// Whether it is on a network of ours ([`Kernel::is_near`]).
+    is_near: bool,
     /// The resolution that the input being handled replaced, for
     /// [`NextHops::hop_before`].
     before: Option<Resolution>,
@@ -1180,6 +1220,7 @@ impl NextHops {
                 to,
                 label,
                 resolution,
+                is_near: self.is_near(to),
                 before: None,
                 changed: false,
                 routes: 0,
@@ -1340,7 +1381,7 @@ impl NextHops {
     /// the `NEXT_HOP` MUST be the sender's IP address that is used to
     /// establish the BGP connection, or the interface associated with the
     /// `NEXT_HOP` IP address MUST share a common subnet with the receiving BGP
-    /// speaker." An address on such a subnet resolves through no gateway.
+    /// speaker." So a route of the kernel's that leads to an interface is not enough.
     ///
     /// NOTE(interop): any subnet of ours will do, as in the text and in
     /// BIRD, not only the one the session is on.
@@ -1348,16 +1389,18 @@ impl NextHops {
     /// Time: O(1), and as [`Kernel::lookup`] the first time.
     pub(crate) fn holds(&mut self, to: Target, info: &PeerInfo) -> Option<Held> {
         let s = self.slot(to);
-        let resolution = self.get_mut(s).resolution;
+        let Tracked {
+            resolution,
+            is_near,
+            ..
+        } = *self.get_mut(s);
         if resolution == Resolution::Kernel {
             return None;
         }
-        let Some(hop) = resolution.hop() else {
+        if !resolution.is_resolved() {
             return Some(Held::NextHop);
-        };
-        let on_link = hop.gateway == to.reached_at()
-            || scope::is_scoped(to.addr)
-            || to.addr.to_canonical() == info.addr.to_canonical();
+        }
+        let on_link = is_near || to.addr.to_canonical() == info.addr.to_canonical();
         (info.options.on_link_next_hops && !on_link).then_some(Held::OffLink)
     }
 
@@ -1708,7 +1751,12 @@ impl NextHops {
                                 None => kernel.link_locals.remove(&index),
                             };
                         }
-                        KernelChange::Networks(all) => kernel.set_networks(all),
+                        KernelChange::Networks(all) => {
+                            let moved = kernel.set_networks(all);
+                            if let Some(t) = &mut touched {
+                                t.extend(moved);
+                            }
+                        }
                         KernelChange::Address(a) => {
                             kernel.ours.insert(a.to_canonical());
                             if let Some(t) = &mut touched {
@@ -1843,6 +1891,15 @@ impl NextHops {
         Hop::to(IpAddr::V6(gateway.unwrap_or(LINK)), interface)
     }
 
+    /// Whether `to` is on a network that we are on, or on the link of an interface. Every one
+    /// is without a kernel table.
+    ///
+    /// Time: O(1), and as [`Kernel::is_near`].
+    pub(crate) fn is_near(&self, to: Target) -> bool {
+        let kernel = self.kernel.as_ref();
+        scope::is_scoped(to.addr) || kernel.is_none_or(|k| k.is_near(to.reached_at()))
+    }
+
     /// [`Kernel::link_local`]; none without a kernel table.
     ///
     /// Time: O(l), l the link-local addresses.
@@ -1975,13 +2032,15 @@ impl NextHops {
                 continue;
             }
             let new = self.resolve(to);
+            let is_near = self.is_near(to);
             // invariant: `s` is occupied, checked above.
             let t = self.slots[s].as_mut().unwrap();
             let old = std::mem::replace(&mut t.resolution, new);
+            let was_near = std::mem::replace(&mut t.is_near, is_near);
             let shift = match (old.hop(), new.hop()) {
                 (None, Some(_)) => Shift::Resolved,
                 (Some(_), None) => Shift::Unresolved,
-                (Some(a), Some(b)) if a != b => Shift::Moved,
+                (Some(a), Some(b)) if a != b || was_near != is_near => Shift::Moved,
                 (Some(_), Some(_)) if old.cost() != new.cost() => Shift::Recosted,
                 _ => continue,
             };
@@ -2086,6 +2145,16 @@ impl NextHops {
             Prefix::Object(_) => return None,
         };
         family.routes.get(&prefix)?.first()
+    }
+
+    /// The copy of the kernel's routes.
+    ///
+    /// Time: O(n), n of them, for tests.
+    #[cfg(test)]
+    pub(crate) fn kernel_table(&self) -> Vec<KernelRoute> {
+        let all = self.kernel.iter().flat_map(|k| [&k.v4, &k.v6]);
+        all.flat_map(|f| f.routes.values().flatten().copied())
+            .collect()
     }
 
     /// Whether the kernel has a route to `prefix` or to a prefix that covers

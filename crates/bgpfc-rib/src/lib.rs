@@ -3457,7 +3457,7 @@ impl Rib {
                     let hop = self.s.nexthops.resolution(key).hop();
                     let resolved = hop.is_some();
                     let on_link = !info.options.on_link_next_hops
-                        || hop.is_some_and(|h| h.gateway == key.addr)
+                        || self.s.nexthops.is_near(key)
                         || key.addr == info.addr;
                     match r.held() {
                         None => {
