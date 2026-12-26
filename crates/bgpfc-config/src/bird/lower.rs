@@ -187,6 +187,10 @@ fn one(
         filters: HashMap::new(),
     };
     l.config.igp_cost = IgpCost::Learned;
+    if whole.protocols.is_empty() {
+        let text = "No protocol is specified in the config file";
+        (l.errors).push(ConfigError::new(Pos { line: 1, col: 1 }, text));
+    }
     l.globals();
     l.kernels();
     l.own_routes();

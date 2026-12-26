@@ -508,3 +508,10 @@ fn aspas_of_the_file() {
     let e = of("protocol kernel { ipv4 { export where aspa_check_upstream(a) = ASPA_VALID; }; }");
     assert!(e.unwrap_err().contains("no `aspa_check` for the kernel's"));
 }
+
+/// BIRD starts with no such file, and one that was cut short must not end every session.
+#[test]
+fn a_file_without_a_protocol_is_refused() {
+    let e = parsed("router id 192.0.2.1; ipv4 table one;").unwrap_err();
+    assert!(e.starts_with("t.conf:1:1: No protocol"), "{e}");
+}
