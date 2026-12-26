@@ -117,6 +117,8 @@ pub(crate) struct Ctx {
     pub(crate) bmp: Bmp,
     pub(crate) flows: crate::flowspec::Flows,
     pub(crate) igpd: crate::igpd::Igpd,
+    /// What runs, for BIRD's commands.
+    pub(crate) latest: crate::bird::coordinator::Latest,
     pub(crate) local_as: Asn,
     pub(crate) router_id: RouterId,
     /// `writes yes;` for the HTTP API.
@@ -7561,6 +7563,7 @@ mod tests {
             bmp: Bmp::new(rib2.clone()),
             igpd: crate::igpd::Igpd::new(rib2.clone(), None).unwrap(),
             flows: crate::flowspec::Flows::start(rib2).unwrap(),
+            latest: crate::bird::coordinator::Latest::default(),
             local_as: Asn(65_000),
             router_id: RouterId::new(0xC000_0201).unwrap(),
             writes: false,
