@@ -431,10 +431,12 @@ interop/         tests against BIRD / FRR / GoBGP, StayRTR, a fake and the real 
 You need Rust stable (the version is pinned in `rust-toolchain.toml`, 2024 edition).
 
 ```sh
-cargo build --release
+scripts/build.sh
 ```
 
-The binaries are written to `target/release/bgpfcd` and `target/release/bgpfcctl`.
+The binaries are written to `target/release/`: `bgpfcd`, `bgpfcctl` and `bgpfc-igpd`. The script
+is `cargo build --release`, and links `bgpfcctl` with the C library in it, for commands to start
+faster.
 
 For time and memory measurements, `cargo build --profile profiling --features
 profiling` adds counters, latency histograms and a counting allocator, plus a
