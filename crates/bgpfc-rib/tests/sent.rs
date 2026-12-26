@@ -437,7 +437,7 @@ proptest! {
         };
         prop_assert_eq!(best(&rib), best(&fresh));
         loop {
-            let next = rib.unfinished().next();
+            let next = rib.unfinished().chain(rib.changing()).next();
             let Some(addr) = next else { break };
             let mut out = Vec::new();
             rib.more(addr, now, &mut out);

@@ -46,7 +46,9 @@ use crate::flows::Flows;
 use crate::names::Names;
 use crate::nexthop::{NextHops, Shift, Target};
 use crate::pool::Packed;
+use crate::reimport::PAGE;
 use crate::store::{Destination, PeerId, Route, Table, Verdicts};
+use crate::walk::Before;
 use crate::{
     Acting, Checks, Decide, Dirty, Held, Judged, LocalSource, Output, PeerInfo, PeerState,
     Policies, Rib, Scratch, Sink, bgpsec, judge, unused, verdict_on_path,
@@ -240,6 +242,32 @@ pub(crate) struct Tally {
 }
 
 impl Tally {
+    /// With `more`, of the destinations that come after.
+    fn join(&mut self, more: Tally) {
+        for (all, more) in [
+            (&mut self.routes, more.routes),
+            (&mut self.destinations, more.destinations),
+            (&mut self.held, more.held),
+            (&mut self.released, more.released),
+            (&mut self.changed, more.changed),
+            (&mut self.dropped, more.dropped),
+            (&mut self.unlisted, more.unlisted),
+        ] {
+            *all += more;
+        }
+        for (all, more) in [(&mut self.moved, more.moved), (&mut self.aspa, more.aspa)] {
+            for (all, more) in all.iter_mut().flatten().zip(more.into_iter().flatten()) {
+                *all += more;
+            }
+        }
+        let room = Revalidation::SAMPLE - self.sample.len();
+        self.sample.extend(more.sample.into_iter().take(room));
+        let room = Revalidation::LISTED - self.transitions.len();
+        self.unlisted += more.transitions.len().saturating_sub(room);
+        self.transitions
+            .extend(more.transitions.into_iter().take(room));
+    }
+
     /// The report, with `best_changed` from the decision process that
     /// followed; `None` when no route changed state or verdict.
     fn finish(self, best_changed: usize) -> Option<Revalidation> {
@@ -301,6 +329,24 @@ fn aspa_slot(state: AspaState) -> usize {
     }
 }
 
+/// Routes that are being validated again, some destinations at a time.
+pub(crate) struct Restating {
+    rov: bool,
+    aspa: bool,
+    /// The last destination that is done, if any is.
+    done: Option<(AddressFamily, Prefix)>,
+    /// So far.
+    tally: Tally,
+    best_changed: usize,
+    /// What [`Rib::set_startup`] was told meanwhile: it is about the routes that have no state,
+    /// and which those are is known in the end.
+    startup: Option<Startup>,
+}
+
+/// So many changed prefixes, and more, are looked at as if all had changed: that is done in
+/// pages, with other inputs between them.
+const MANY: usize = 4096;
+
 /// ASPA verdicts of one walk over the tables, by the attribute set of the
 /// path and the direction it must run in (issue #80): the interner shares a
 /// set among the routes that have it, so a full table's paths are verified
@@ -344,6 +390,11 @@ impl Rib {
     /// verified again, once for each set of attributes; no index leads
     /// from an AS to the paths through it. Likewise where policy has paths
     /// verified itself ([`Policies::import_checks`]).
+    ///
+    /// Where [`Rib::set_page`] has set a page, a change that may concern every route is not done
+    /// at once but by [`Rib::import_more`], and for the peers whose export policy reads the state
+    /// by [`Rib::more`]. A route is used with the state it had until its turn comes, one that
+    /// arrives with the new one.
     pub fn validation_changed(
         &mut self,
         change: ValidationChange,
@@ -356,10 +407,20 @@ impl Rib {
             aspa,
             keys: _,
         } = change;
-        self.s.validated_by = Some(std::mem::replace(&mut self.s.cx.validation, source));
-        self.s.cx.policies.checks_with(&self.s.cx.validation);
         let paths = aspa;
         let aspa = aspa && (self.aspa().verifies() || self.imports_check_paths());
+        let many = paths
+            || match &affected {
+                AffectedPrefixes::All => true,
+                AffectedPrefixes::CoveredBy(changed) => changed.len() >= MANY,
+            };
+        if many && self.s.page != usize::MAX {
+            let old = std::mem::replace(&mut self.s.cx.validation, source);
+            self.restate(old, (!affected.is_empty(), aspa, paths), now, out);
+            return;
+        }
+        self.s.validated_by = Some(std::mem::replace(&mut self.s.cx.validation, source));
+        self.s.cx.policies.checks_with(&self.s.cx.validation);
         let rejudge = Rejudge::Restated {
             rov: !affected.is_empty(),
             aspa,
@@ -392,6 +453,77 @@ impl Rib {
         self.reexport_validated(&reads, ranges.as_deref(), &done, now, out);
         self.reexport_validated(&checks, None, &done, now, out);
         self.s.validated_by = None;
+    }
+
+    /// [`Rib::validation_changed`] in pages, `old` being the source before: of the origins if
+    /// `rov`, of the paths where routes come in if `aspa`, and where they go out if `paths`.
+    fn restate(
+        &mut self,
+        old: Arc<dyn ValidationSource>,
+        (rov, aspa, paths): (bool, bool, bool),
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
+        let policies = Arc::clone(&self.s.cx.policies);
+        policies.checks_with(&self.s.cx.validation);
+        let asks = |p: &PeerInfo| {
+            rov && policies.export_reads_rov(p) || paths && policies.export_checks_paths(p)
+        };
+        let peers: Vec<IpAddr> = (self.peers()).filter(|p| asks(p)).map(|p| p.addr).collect();
+        let past = Before {
+            policies: Arc::clone(&policies),
+            validation: old,
+        };
+        self.export_again(&past, &peers, now, out);
+        if !rov && !aspa {
+            return;
+        }
+        // One that is on the way begins again, for what it was about too.
+        let before = self.restating.take();
+        let (was_rov, was_aspa) = before.as_ref().map_or((false, false), |b| (b.rov, b.aspa));
+        let (startup, tally, best_changed) =
+            before.map_or_else(Default::default, |b| (b.startup, b.tally, b.best_changed));
+        self.s.cx.has_old_states = true;
+        self.restating = Some(Restating {
+            rov: rov || was_rov,
+            aspa: aspa || was_aspa,
+            done: None,
+            tally,
+            best_changed,
+            startup,
+        });
+    }
+
+    /// The next page of what [`restate`](Self::restate) began.
+    ///
+    /// Time: O(r), r the routes to the destinations of a page.
+    pub(crate) fn restate_more(&mut self, now: Instant, out: &mut impl Sink) {
+        let Some(mut all) = self.restating.take() else {
+            return;
+        };
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let rejudge = Rejudge::Restated {
+            rov: all.rov,
+            aspa: all.aspa,
+        };
+        let page = self.s.page.min(PAGE);
+        let (tally, done) = self.walk_page(all.done, page, rejudge, &mut scratch);
+        all.tally.join(tally);
+        all.best_changed += best_changed(&scratch.dirty);
+        all.done = done;
+        self.finish(&mut scratch, now, out);
+        self.scratch = scratch;
+        if done.is_some() {
+            self.restating = Some(all);
+            return;
+        }
+        self.s.cx.has_old_states = false;
+        if let Some(report) = all.tally.finish(all.best_changed) {
+            out.put(Output::Revalidated(report));
+        }
+        if let Some(startup) = all.startup {
+            self.set_startup(startup, now, out);
+        }
     }
 
     /// Whether import policy for some peer has paths verified. Our own routes have none to
@@ -567,6 +699,11 @@ impl Rib {
     ///
     /// [`NullSource`]: bgpfc_rpki::NullSource
     pub fn set_startup(&mut self, startup: Startup, now: Instant, out: &mut impl Sink) {
+        if let Some(all) = &mut self.restating {
+            // Those that have no state yet are about to have one: none is released before.
+            all.startup = Some(startup);
+            return;
+        }
         let from = self.s.cx.acting.startup;
         if from == startup {
             return;

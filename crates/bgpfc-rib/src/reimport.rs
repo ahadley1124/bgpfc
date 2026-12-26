@@ -177,13 +177,15 @@ impl Rib {
         self.judged = common;
     }
 
-    /// Whether routes are still to be imported again ([`Rib::import_more`]).
+    /// Whether routes are still to be imported again, or validated again after a change of all
+    /// validation data ([`Rib::import_more`]).
     #[must_use]
     pub fn is_importing(&self) -> bool {
-        self.again.is_some()
+        self.again.is_some() || self.restating.is_some()
     }
 
-    /// Go on importing routes again after a change of import policy. That is all done
+    /// Go on importing routes again after a change of import policy, or validating them
+    /// ([`Rib::validation_changed`]). That is all done
     /// at once, unless [`Rib::set_page`] has set a page: then it goes on by some
     /// destinations each time, so that other inputs are handled meanwhile. What they
     /// bring meets the new policy.
@@ -191,6 +193,7 @@ impl Rib {
     /// Time: O(r), r the routes to the destinations of a page.
     pub fn import_more(&mut self, now: Instant, out: &mut impl Sink) {
         let Some(mut again) = self.again.take() else {
+            self.restate_more(now, out);
             return;
         };
         // Peers may have come since.
@@ -232,7 +235,7 @@ impl Rib {
 
 /// Destinations that are gone through at once, where not all are: a few
 /// milliseconds with the routes of many peers to each.
-const PAGE: usize = 256;
+pub(crate) const PAGE: usize = 256;
 
 /// Routes that are being imported again.
 #[derive(Default)]

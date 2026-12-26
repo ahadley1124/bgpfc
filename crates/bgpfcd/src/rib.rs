@@ -139,6 +139,7 @@ fn run(
     let mut inbox = Inbox::default();
     let mut pages = Pages {
         next: Instant::now(),
+        turn: 0,
     };
     let mut transitions = Transitions::default();
     let mut start: Option<Box<Tracker>> = None;
@@ -214,10 +215,7 @@ fn run(
         // RFC 4271 §9.2.1.1: release what is due. After a message too, so
         // that a busy channel cannot starve the deadlines.
         rib.flush(now, &mut feed.tee(&mut out));
-        for peer in out.with_room(&rib) {
-            rib.more(peer, now, &mut feed.tee(&mut out));
-        }
-        pages.go_on((&mut rib, &mut planes), idle, now, &mut feed.tee(&mut out));
+        pages.send((&mut rib, &mut planes), idle, now, (&mut feed, &mut out));
         feed.after(&mut rib);
         if let Some(bell) = bell.as_ref().filter(|_| rib.flows_changed()) {
             bell.ring();
@@ -259,7 +257,10 @@ fn next_due(
 ) -> Option<Instant> {
     // A page of a table for each peer that has room for one goes out
     // between the messages, and without waiting for one.
-    let page = out.next_page(rib) || rib.is_importing() || planes.is_feeding();
+    let page = out.next_page(rib)
+        || out.with_change(rib).next().is_some()
+        || rib.is_importing()
+        || planes.is_feeding();
     let now = Instant::now();
     (rib.next_deadline().into_iter())
         .chain(page.then_some(now))
@@ -277,17 +278,37 @@ fn converged(start: Option<&Tracker>, now: Instant) -> RibReply {
 /// imported again, while there are any.
 const IMPORT_PAUSE: Duration = Duration::from_millis(5);
 
-/// When routes are imported again after a reload: as long as it takes, a page when there
-/// is nothing else to do, and one between the messages now and then.
+/// How long neighbors are told of changed policies at a time: several of them, or several pages.
+const CHANGE_SLICE: Duration = Duration::from_millis(4);
+
+/// When routes are imported again after a reload, and exported again: as long as it takes, a
+/// page when there is nothing else to do, and one between the messages now and then.
 struct Pages {
     /// Not before then, while messages come.
     next: Instant,
+    /// Whose turn it is of the neighbors that are told of changed policies.
+    turn: usize,
 }
 
 impl Pages {
-    fn go_on(
+    /// The next page of each table that a neighbor is being sent, and of what is done again.
+    fn send(
         &mut self,
         (rib, planes): (&mut Rib, &mut Links),
+        idle: bool,
+        now: Instant,
+        (feed, out): (&mut Feed, &mut Deliver<'_>),
+    ) {
+        for peer in out.with_room(rib) {
+            rib.more(peer, now, &mut feed.tee(out));
+        }
+        let changed: Vec<IpAddr> = out.with_change(rib).collect();
+        self.go_on((rib, planes, &changed), idle, now, &mut feed.tee(out));
+    }
+
+    fn go_on(
+        &mut self,
+        (rib, planes, changed): (&mut Rib, &mut Links, &[IpAddr]),
         idle: bool,
         now: Instant,
         out: &mut impl Sink,
@@ -298,9 +319,22 @@ impl Pages {
             }
             self.next = Instant::now() + IMPORT_PAUSE;
         }
-        if rib.is_importing() && (idle || now >= self.next) {
+        if !idle && now < self.next {
+            return;
+        }
+        if rib.is_importing() {
             rib.import_more(now, out);
             self.next = Instant::now() + IMPORT_PAUSE;
+        }
+        // Whether there is room is asked again each time, so each has one page.
+        let until = now + CHANGE_SLICE;
+        for peer in changed.iter().skip(self.turn % changed.len().max(1)) {
+            rib.more(*peer, now, out);
+            self.turn = self.turn.wrapping_add(1);
+            self.next = Instant::now() + IMPORT_PAUSE;
+            if Instant::now() >= until {
+                break;
+            }
         }
     }
 }
@@ -1795,6 +1829,12 @@ impl Deliver<'_> {
     fn with_room(&self, rib: &Rib) -> Vec<IpAddr> {
         let room = |peer: &IpAddr| self.handle(*peer).is_some_and(|h| h.has_room());
         rib.unfinished().filter(room).collect()
+    }
+
+    /// The peers that are to be told of changed policies, and have room for it.
+    fn with_change(&self, rib: &Rib) -> impl Iterator<Item = IpAddr> {
+        rib.changing()
+            .filter(|p| self.handle(*p).is_some_and(|h| h.has_room()))
     }
 
     /// Whether there is one.

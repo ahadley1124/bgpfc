@@ -179,7 +179,7 @@ use pool::Packed;
 use prefix_map::{Key, Map, PrefixMap};
 use shutdown::Local;
 use store::{Destination, FamilyMap, PeerId, Route, Table, Verdicts};
-use walk::Walk;
+use walk::{Before, Walk};
 
 /// What a policy decided about a route.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1291,6 +1291,8 @@ pub struct Rib {
     scratch: Scratch,
     /// Routes that are being imported again after a change of policy.
     again: Option<reimport::Again>,
+    /// Routes that are being validated again, after a change that may concern them all.
+    restating: Option<validation::Restating>,
     /// What the parts of the table share while they do.
     judged: Option<Arc<Common>>,
 }
@@ -1380,6 +1382,9 @@ struct Context {
     /// every route `Disabled`, until [`Rib::validation_changed`] says
     /// otherwise.
     validation: Arc<dyn ValidationSource>,
+    /// Whether there are routes with states of the source before, which are still to be validated
+    /// again ([`validation::Restating`]).
+    has_old_states: bool,
     /// What acts on the verdicts.
     acting: Acting,
 }
@@ -1783,6 +1788,7 @@ impl Rib {
                     names: Names::default(),
                     flows: Flows::default(),
                     validation: Arc::new(NullSource),
+                    has_old_states: false,
                     // RFC 8481 §5: "Absent specific operator
                     // configuration, policy MUST NOT be applied"; the
                     // daemon sets the configured mode.
@@ -1823,6 +1829,7 @@ impl Rib {
             scratch: Scratch::default(),
             again: None,
             judged: None,
+            restating: None,
         }
     }
 
@@ -1885,26 +1892,11 @@ impl Rib {
         {
             self.share_all_again(out);
         }
-        self.reexport_all(&*old, reexport, now, out);
-    }
-
-    /// [`Rib::reexport`] to each of `peers` that is up, for every family.
-    fn reexport_all(
-        &mut self,
-        old: &dyn Policies,
-        peers: &[IpAddr],
-        now: Instant,
-        out: &mut impl Sink,
-    ) {
-        for addr in peers {
-            let Some(id) = self.s.up_id(*addr) else {
-                continue;
-            };
-            let families = self.s.peer(id).info.families.clone();
-            for family in families {
-                self.reexport(old, id, family, now, out);
-            }
-        }
+        let past = Before {
+            policies: old,
+            validation: Arc::clone(&self.s.cx.validation),
+        };
+        self.export_again(&past, reexport, now, out);
     }
 
     /// Our AS.
@@ -2192,51 +2184,6 @@ impl Rib {
             && !self.s.deferred(family)
             && !self.s.awaits_filter(id, family)
             && !self.s.awaits_members(id, family)
-    }
-
-    /// After a change of export policy from `old`: what differs for `id`
-    /// in `family` between exporting every best route under `old` and
-    /// under the current policies, paced like any other change.
-    fn reexport(
-        &mut self,
-        old: &dyn Policies,
-        id: PeerId,
-        family: AddressFamily,
-        now: Instant,
-        out: &mut impl Sink,
-    ) {
-        if !self.s.peer(id).info.speaks(family) || self.s.deferred(family) {
-            return;
-        }
-        self.s.tick(now);
-        let mut batch = Batch::default();
-        if self.s.peer(id).info.path_limit(family).is_some() {
-            // What the peer has been sent is kept, so the new policies are
-            // compared with that, not with the old policies.
-            self.resync_paths(id, family, out);
-            return;
-        }
-        if let Some(table) = self.tables.get(family) {
-            for (prefix, dest) in table.iter() {
-                let best = self.s.best(dest);
-                let before = Exporting {
-                    policies: old,
-                    ..self.s.exporting()
-                };
-                let before = self.s.exported(before, family, prefix, best.as_ref(), id);
-                let after = self
-                    .s
-                    .exported(self.s.exporting(), family, prefix, best.as_ref(), id);
-                self.s.offer(
-                    id,
-                    (family, prefix),
-                    (before, after),
-                    Some(dest),
-                    &mut batch,
-                );
-            }
-        }
-        self.s.send(id, family, batch, out);
     }
 
     /// Bring the paths peer `id` has of `family` up to date with the
@@ -3462,16 +3409,16 @@ impl Rib {
         family: AddressFamily,
         from: Option<Prefix>,
     ) -> impl Iterator<Item = Offered<'_>> {
-        let to = (self.s.up_id(addr)).map(|id| &self.s.peer(id).info);
-        let table = to.and_then(|to| Some((to, self.tables.get(family)?)));
-        table.into_iter().flat_map(move |(to, table)| {
+        let table = (self.s.up_id(addr)).and_then(|id| Some((id, self.tables.get(family)?)));
+        table.into_iter().flat_map(move |(id, table)| {
+            let to = &self.s.peer(id).info;
             table.after(from).filter_map(move |(prefix, dest)| {
                 let packed = dest.best()?;
                 let source = Source::of(&self.s.peer(packed.peer()).info);
                 if !export::eligible(family, source, to) {
                     return None;
                 }
-                let by = self.s.exporting();
+                let by = self.s.exporting_to(id, family, prefix);
                 let best = self.s.pool().open(packed);
                 let egress = Egress {
                     is_sent: false,
@@ -4322,17 +4269,52 @@ impl Sessions {
         best: Option<&Route>,
         to: PeerId,
     ) -> Option<Exported> {
-        match self.exported_next(by, (family, prefix), best?, to, &mut None) {
-            Next::As(e) => Some(e),
-            // There was no route before it.
-            Next::Nothing | Next::Same => None,
-        }
+        self.exported_next(by, (family, prefix), best?, to, &mut None)
+            .alone()
+    }
+
+    /// The same by `by` and nothing else, whatever the peer has been told of yet.
+    fn exported_by(
+        &self,
+        by: Exporting<'_>,
+        family: AddressFamily,
+        prefix: Prefix,
+        best: Option<&Route>,
+        to: PeerId,
+    ) -> Option<Exported> {
+        self.judged_next(by, (family, prefix), best?, to, &mut None)
+            .alone()
     }
 
     /// The same for the next of several routes, `last` being what policy did to the one
     /// before, if that had the same attributes and came from the same peer, and becoming
-    /// what it did to this one.
+    /// what it did to this one. By what it was before the last change, where that is what the
+    /// peer has been told by ([`Sessions::past`]).
     fn exported_next(
+        &self,
+        by: Exporting<'_>,
+        (family, prefix): (AddressFamily, Prefix),
+        best: &Route,
+        to: PeerId,
+        last: &mut Option<usize>,
+    ) -> Next {
+        let Some(past) = self.past(to, family, prefix) else {
+            return self.judged_next(by, (family, prefix), best, to, last);
+        };
+        // The numbers of what policy did are those of the policies in use.
+        *last = None;
+        self.judged_next(past.instead(by), (family, prefix), best, to, &mut None)
+    }
+
+    /// What export to `to` goes by for `prefix` now ([`Sessions::past`]).
+    ///
+    /// Time: O(1).
+    fn exporting_to(&self, to: PeerId, family: AddressFamily, prefix: Prefix) -> Exporting<'_> {
+        let by = self.exporting();
+        (self.past(to, family, prefix)).map_or(by, |past| past.instead(by))
+    }
+
+    fn judged_next(
         &self,
         by: Exporting<'_>,
         (family, prefix): (AddressFamily, Prefix),
@@ -4842,6 +4824,16 @@ enum Next {
     As(Exported),
 }
 
+impl Next {
+    /// Of a route with none before it.
+    fn alone(self) -> Option<Exported> {
+        match self {
+            Next::As(e) => Some(e),
+            Next::Nothing | Next::Same => None,
+        }
+    }
+}
+
 /// What export makes of a route for one peer, before the session rewrite.
 enum Exported {
     /// The route's own set: the policy accepted it unchanged.
@@ -5153,7 +5145,7 @@ fn look_at(tables: &FamilyMap<Table>, pool: &AttrPool, family: AddressFamily, pr
 /// The validation state of a route for `prefix` from `origin`, if the first route there is
 /// has the same origin: what the lookup of RFC 6811 §2 gives depends on these two alone,
 /// and the states of all routes are those of the present validation data
-/// ([`Rib::validation_changed`]).
+/// ([`Rib::validation_changed`]), or it is not asked.
 ///
 /// Time: O(1).
 fn known_rov(
@@ -5163,7 +5155,7 @@ fn known_rov(
     (family, prefix): (AddressFamily, Prefix),
     origin: RouteOrigin,
 ) -> Option<RovState> {
-    if !family.is_unicast() || !cx.validation.looks() {
+    if !family.is_unicast() || cx.has_old_states || !cx.validation.looks() {
         return None;
     }
     let (first, _) = tables.get(family)?.get(prefix)?.iter().next()?;

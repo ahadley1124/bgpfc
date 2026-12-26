@@ -498,7 +498,10 @@ Ship `contrib/bgpfcd.service` with the ambient-capabilities setup.
   thread without a reset: a changed export policy to the Loc-RIB, and a
   changed import policy to the routes the Adj-RIBs-In kept, held ones
   included (RFC 4271 §3 (a), `Rib::reimport`), some destinations at a time, so that
-  other messages are handled meanwhile. The RIB does not keep the
+  other messages are handled meanwhile. So is a changed export policy, neighbor by
+  neighbor, which is a walk through the table (`bgpfc-rib`, `walk.rs`): what the walk has
+  not come to is exported by the old policy still, whatever changes. And so is validation
+  data that may concern every route, as the first whole set does (`Rib::validation_changed`). The RIB does not keep the
   routes an import policy rejected whatever their validation state, so
   that `maximum-prefix` bounds a filtered peer's memory. For a changed
   import policy it therefore sends a route refresh (RFC 2918), where the
