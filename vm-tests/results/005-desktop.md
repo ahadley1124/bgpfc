@@ -1,9 +1,11 @@
 # 005: results from the desktop
 
 Ryzen 7 5700X, WSL 2 (kernel 6.18.58.1), Ubuntu 22.04, 12 threads, 12 GB. Toolchain of `rust-toolchain.toml`; miri with nightly.
-Quick checks, the two test runs at once, with four miri runs beside them.
+Quick checks, the two test runs at once, with four miri runs beside them. Since 2026-12-26 about 17:40 local, each test program has a network of its own (`side_by_side.py`).
 
-Known here: `auth::socket_tests::a_connection_older_than_the_key_goes_no_further` fails under load with `Interrupted system call`, also on `main` at c9a9978, where it passed 8 of 8 runs by itself. A `quick FAIL` whose only failures are this test with `again by itself: PASS` is that.
+Numbers 60 on are those of request 006: see `006-desktop.md`.
+
+Known here up to number 59: `auth::socket_tests::a_connection_older_than_the_key_goes_no_further` fails under load with `Interrupted system call`, also on `main` at c9a9978, where it passed 8 of 8 runs by itself. A `quick FAIL` whose only failures are this test with `again by itself: PASS` is that.
 
 9ca4d7d quick FAIL test test-profiling 172s  
 test-profiling
@@ -511,6 +513,75 @@ test
     
     --
     test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.01s
+    
+    error: test failed, to rerun pass `-p bgpfcd --test bird_commands`
+         Running tests/enhanced_refresh.rs (/home/bench/checks/005/target-a/debug/deps/enhanced_refresh-5f9c40fd07277fcf)
+    
+    running 10 tests
+    --
+    error: 2 targets failed:
+        `-p bgpfc-sys --lib`
+        `-p bgpfcd --test bird_commands`
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+    again by itself: aspas_are_shown_and_asked_for FAIL
+6c64ab9 quick FAIL test test-profiling 171s  
+test-profiling
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (131725) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 87 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    error: test failed, to rerun pass `-p bgpfc-sys --lib`
+         Running tests/signals.rs (/home/bench/checks/005/target-b/debug/deps/signals-1f1f5ea16994cf55)
+    
+    running 1 test
+    --
+    ---- aspas_are_shown_and_asked_for stdout ----
+    
+    thread 'aspas_are_shown_and_asked_for' (134139) panicked at crates/bgpfcd/tests/bird_commands.rs:116:27:
+    /tmp/bgpfcd-aspas-134137/bird.ctl: No such file or directory (os error 2)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    
+    --
+    test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.02s
+    
+    error: test failed, to rerun pass `-p bgpfcd --test bird_commands`
+         Running tests/enhanced_refresh.rs (/home/bench/checks/005/target-b/debug/deps/enhanced_refresh-f698e5d691db85fc)
+    
+    running 10 tests
+    --
+    error: 2 targets failed:
+        `-p bgpfc-sys --lib`
+        `-p bgpfcd --test bird_commands`
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+    again by itself: aspas_are_shown_and_asked_for FAIL
+test
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (131837) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 82 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    error: test failed, to rerun pass `-p bgpfc-sys --lib`
+         Running tests/signals.rs (/home/bench/checks/005/target-a/debug/deps/signals-ae7c34ea2504bb88)
+    
+    running 1 test
+    --
+    ---- aspas_are_shown_and_asked_for stdout ----
+    
+    thread 'aspas_are_shown_and_asked_for' (134268) panicked at crates/bgpfcd/tests/bird_commands.rs:116:27:
+    /tmp/bgpfcd-aspas-134266/bird.ctl: No such file or directory (os error 2)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    
+    --
+    test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.02s
     
     error: test failed, to rerun pass `-p bgpfcd --test bird_commands`
          Running tests/enhanced_refresh.rs (/home/bench/checks/005/target-a/debug/deps/enhanced_refresh-5f9c40fd07277fcf)
