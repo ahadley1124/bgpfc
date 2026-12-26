@@ -10,7 +10,7 @@ use std::ffi::{c_int, c_void};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::num::NonZeroU8;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::time::Duration;
 
 use crate::connect::{RawAddr, bind, bind_to_device, datagram_socket, set_ttl_on};
@@ -36,6 +36,8 @@ pub struct Datagram {
     pub to: Option<IpAddr>,
     /// The TTL or hop limit it arrived with.
     pub ttl: Option<u8>,
+    /// Whether some of it did not fit.
+    pub is_cut: bool,
 }
 
 impl UdpReceiver {
@@ -85,41 +87,48 @@ impl UdpReceiver {
     ///
     /// # Errors
     /// The `recvmsg(2)` failure.
-    #[allow(unsafe_code, reason = "FFI call with borrowed buffers")]
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<Datagram> {
-        let mut from = ffi::sockaddr_storage { octets: [0; 128] };
-        let mut control: ControlBuffer = [0; 16];
-        let mut iov = ffi::iovec {
-            iov_base: buf.as_mut_ptr().cast::<c_void>(),
-            iov_len: buf.len(),
-        };
-        let mut msg = ffi::msghdr {
-            msg_name: (&raw mut from).cast::<c_void>(),
-            // invariant: 128.
-            msg_namelen: ffi::socklen_t::try_from(size_of_val(&from)).unwrap_or(0),
-            msg_iov: &raw mut iov,
-            msg_iovlen: 1,
-            msg_control: control.as_mut_ptr().cast::<c_void>(),
-            msg_controllen: size_of_val(&control),
-            msg_flags: 0,
-        };
-        // SAFETY: the descriptor is borrowed from `self` for the call, so it
-        // stays open. `msg` and what it points to, `from`, `control`, `iov`
-        // and `buf`, live until the call returns and are not used otherwise
-        // meanwhile; each has the length given, which bounds what the kernel
-        // writes there. All of them are plain integers, for which any
-        // octets are valid.
-        let n = unsafe { ffi::recvmsg(self.0.as_raw_fd(), &raw mut msg, 0) };
-        let len = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
-        let octets: Vec<u8> = control.iter().flat_map(|w| w.to_ne_bytes()).collect();
-        let (to, ttl) = parse_control(octets.get(..msg.msg_controllen).unwrap_or_default());
-        Ok(Datagram {
-            len,
-            from: source(&from.octets).ok_or(io::ErrorKind::InvalidData)?,
-            to,
-            ttl,
-        })
+        receive_on(self.0.as_fd(), buf)
     }
+}
+
+/// Wait for a datagram on the socket `fd`, which asks for the control messages that
+/// [`parse_control`] reads, and put its payload into `buf`.
+#[allow(unsafe_code, reason = "FFI call with borrowed buffers")]
+pub(crate) fn receive_on(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<Datagram> {
+    let mut from = ffi::sockaddr_storage { octets: [0; 128] };
+    let mut control: ControlBuffer = [0; 16];
+    let mut iov = ffi::iovec {
+        iov_base: buf.as_mut_ptr().cast::<c_void>(),
+        iov_len: buf.len(),
+    };
+    let mut msg = ffi::msghdr {
+        msg_name: (&raw mut from).cast::<c_void>(),
+        // invariant: 128.
+        msg_namelen: ffi::socklen_t::try_from(size_of_val(&from)).unwrap_or(0),
+        msg_iov: &raw mut iov,
+        msg_iovlen: 1,
+        msg_control: control.as_mut_ptr().cast::<c_void>(),
+        msg_controllen: size_of_val(&control),
+        msg_flags: 0,
+    };
+    // SAFETY: the descriptor is borrowed for the call, so it
+    // stays open. `msg` and what it points to, `from`, `control`, `iov`
+    // and `buf`, live until the call returns and are not used otherwise
+    // meanwhile; each has the length given, which bounds what the kernel
+    // writes there. All of them are plain integers, for which any
+    // octets are valid.
+    let n = unsafe { ffi::recvmsg(fd.as_raw_fd(), &raw mut msg, 0) };
+    let len = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+    let octets: Vec<u8> = control.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    let (to, ttl) = parse_control(octets.get(..msg.msg_controllen).unwrap_or_default());
+    Ok(Datagram {
+        len,
+        from: source(&from.octets).ok_or(io::ErrorKind::InvalidData)?,
+        to,
+        ttl,
+        is_cut: msg.msg_flags & ffi::MSG_TRUNC != 0,
+    })
 }
 
 /// A socket that sends datagrams from `local`, all with `ttl` as their TTL

@@ -121,14 +121,14 @@ pub fn keep_capabilities() -> io::Result<()> {
     Ok(())
 }
 
-/// Leave the calling thread `cap` alone of what it is permitted, and let it
-/// use it. A program it starts does not inherit it.
+/// Leave the calling thread `caps` alone of what it is permitted, and let it
+/// use them. A program it starts does not inherit them.
 ///
 /// # Errors
 /// The `capget(2)` or `capset(2)` failure: `PermissionDenied` if the thread
-/// is not permitted `cap`.
-pub fn keep_only(cap: Capability) -> io::Result<()> {
-    change_sets(|_| only(cap))
+/// is not permitted one of `caps`.
+pub fn keep_only(caps: &[Capability]) -> io::Result<()> {
+    change_sets(|_| only(caps))
 }
 
 /// Give the calling thread the sets that `change` makes of those it has.
@@ -158,12 +158,14 @@ fn change_sets(change: impl FnOnce(Sets) -> Sets) -> io::Result<()> {
 /// The capability sets of a thread, as `capget(2)` fills them.
 type Sets = [ffi::cap_user_data; ffi::LINUX_CAPABILITY_U32S_3];
 
-/// Sets with `cap` permitted and effective, and nothing else.
-fn only(cap: Capability) -> Sets {
+/// Sets with `caps` permitted and effective, and nothing else.
+fn only(caps: &[Capability]) -> Sets {
     let mut sets = Sets::default();
-    if let Some(set) = sets.get_mut((cap.bit() / 32) as usize) {
-        set.permitted = 1 << (cap.bit() % 32);
-        set.effective = set.permitted;
+    for cap in caps {
+        if let Some(set) = sets.get_mut((cap.bit() / 32) as usize) {
+            set.permitted |= 1 << (cap.bit() % 32);
+            set.effective = set.permitted;
+        }
     }
     sets
 }
@@ -249,9 +251,9 @@ mod tests {
     }
 
     #[test]
-    fn only_has_one_bit() {
-        let [low, high] = only(Capability::NetAdmin);
-        assert_eq!((low.effective, low.permitted), (1 << 12, 1 << 12));
+    fn only_has_these_bits() {
+        let [low, high] = only(&[Capability::NetAdmin, Capability::NetRaw]);
+        assert_eq!((low.effective, low.permitted), (3 << 12, 3 << 12));
         assert_eq!(low.inheritable, 0);
         assert_eq!(high, ffi::cap_user_data::default());
     }

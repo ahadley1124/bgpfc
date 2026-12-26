@@ -7,6 +7,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use bgpfc_sys::NetlinkSocket;
+use bgpfc_wire::prefix::Prefix;
 
 use crate::FibError;
 use crate::kernel::{
@@ -35,6 +36,18 @@ const GATHER: Duration = Duration::from_millis(10);
 /// Room for a datagram ([`crate::monitor`]).
 const BUF: usize = 64 << 10;
 
+/// Whether an interface can be used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Link {
+    /// Nobody has turned it on.
+    #[default]
+    Off,
+    /// It is on (`IFF_UP`), and has no carrier.
+    NoCarrier,
+    /// It is on, and its link is there (`IFF_RUNNING`).
+    There,
+}
+
 /// An interface.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Interface {
@@ -44,6 +57,8 @@ pub struct Interface {
     pub name: String,
     /// Whether it is up, and has a carrier (`IFF_UP`, `IFF_RUNNING`).
     pub up: bool,
+    /// The same for those that do without a carrier.
+    pub link: Link,
     /// Whether it is the loopback interface (`IFF_LOOPBACK`).
     pub loopback: bool,
     /// Whether its link has two ends (`IFF_POINTOPOINT`).
@@ -55,6 +70,9 @@ pub struct Interface {
     /// Its addresses, with the lengths of their prefixes, in the order that the kernel
     /// has them: the first of IPv4 is the primary one.
     pub addresses: Vec<(IpAddr, u8)>,
+    /// Addresses of ours with the other ends of their links, where that is no address of the
+    /// network that ours is in (`ip address add ... peer ...`).
+    pub peers: Vec<(IpAddr, Prefix)>,
 }
 
 /// The interfaces, and those of them that were down in between.
@@ -89,17 +107,23 @@ fn link(payload: &[u8]) -> Result<Option<Interface>, NetlinkError> {
         index: known.index,
         name: known.name,
         up: flags & (IFF_UP | IFF_RUNNING) == IFF_UP | IFF_RUNNING,
+        link: match (flags & IFF_UP, flags & IFF_RUNNING) {
+            (0, _) => Link::Off,
+            (_, 0) => Link::NoCarrier,
+            _ => Link::There,
+        },
         loopback: flags & IFF_LOOPBACK != 0,
         point_to_point: flags & IFF_POINTOPOINT != 0,
         mtu,
         mac,
         addresses: Vec::new(),
+        peers: Vec::new(),
     }))
 }
 
-/// Decode an `RTM_NEWADDR` payload: the interface, the address and its prefix length;
-/// `None` for one that is not to be used.
-fn address(payload: &[u8]) -> Result<Option<(u32, IpAddr, u8)>, NetlinkError> {
+/// Decode an `RTM_NEWADDR` payload: the address, whose interface says where it is, and its
+/// prefix length; `None` for one that is not to be used.
+fn address(payload: &[u8]) -> Result<Option<(kernel::Address, u8)>, NetlinkError> {
     let Some(known) = kernel::decode_address(payload)? else {
         return Ok(None);
     };
@@ -114,7 +138,7 @@ fn address(payload: &[u8]) -> Result<Option<(u32, IpAddr, u8)>, NetlinkError> {
                 .map_or(flags, |v| u32::from_ne_bytes(*v));
         }
     }
-    Ok((flags & NOT_USABLE == 0).then_some((known.index, known.addr, head[1])))
+    Ok((flags & NOT_USABLE == 0).then_some((known, head[1])))
 }
 
 /// Take one message of the dump `seq`, if there is one, or a notification, whose number is
@@ -133,10 +157,12 @@ fn take(m: &Message<'_>, seq: Option<u32>, found: &mut Interfaces) -> Result<boo
             }
         }
         RTM_NEWADDR if ours => {
-            if let Some((index, addr, len)) = address(m.payload)?
-                && let Some(i) = found.all.get_mut(&index)
+            if let Some((known, len)) = address(m.payload)?
+                && let Some(i) = found.all.get_mut(&known.index)
             {
-                i.addresses.push((addr, len));
+                i.addresses.push((known.addr, len));
+                let other = known.network.filter(|n| !n.covers(known.addr));
+                i.peers.extend(other.map(|n| (known.addr, n)));
             }
         }
         // Notifications: what is there is read whole, but not that something was gone.
@@ -313,6 +339,15 @@ mod tests {
                 message(RTM_NEWLINK, 1, &[&eth0(0x1043)]),
                 message(RTM_NEWADDR, 1, &[&addr(2, 24, 0x80, &[192, 0, 2, 1])]),
                 message(RTM_NEWADDR, 1, &[&addr(10, 64, 0x80, &link_local.octets())]),
+                // `IFA_LOCAL`: ours, and the other end.
+                message(
+                    RTM_NEWADDR,
+                    1,
+                    &[
+                        &addr(2, 32, 0x80, &[10, 0, 0, 1]),
+                        &attr(2, &[192, 0, 2, 9]),
+                    ],
+                ),
                 // Tentative: another may have it.
                 message(RTM_NEWADDR, 1, &[&addr(10, 64, 0x40, &[1; 16])]),
                 message(netlink::NLMSG_DONE, 1, &[&[0; 4]]),
@@ -324,13 +359,23 @@ mod tests {
             index: 2,
             name: "eth0".to_owned(),
             up: true,
+            link: Link::There,
             loopback: false,
             point_to_point: false,
             mtu: 9000,
             mac: Some([2, 0, 0, 0, 0, 7]),
-            addresses: vec![([192, 0, 2, 1].into(), 24), (link_local.into(), 64)],
+            addresses: vec![
+                ([192, 0, 2, 1].into(), 24),
+                (link_local.into(), 64),
+                ([192, 0, 2, 9].into(), 32),
+            ],
+            peers: vec![([192, 0, 2, 9].into(), "10.0.0.1/32".parse().unwrap())],
         };
         assert_eq!(found.all.into_values().collect::<Vec<_>>(), [expected]);
+        for (flags, is) in [(0x1002, Link::Off), (0x1003, Link::NoCarrier)] {
+            let i = link(&eth0(flags)).unwrap().unwrap();
+            assert_eq!((i.link, i.up), (is, false));
+        }
     }
 
     #[test]
