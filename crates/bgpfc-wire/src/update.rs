@@ -1107,15 +1107,14 @@ fn unknown_attribute(raw: &RawAttribute<'_>) -> Result<Outcome, UpdateError> {
         // quietly ignored.
         return Ok(Outcome::Ignore);
     }
-    // Known here only where it was negotiated, but nowhere is it transitive (RFC 8205 §3): what
-    // says that it is goes no further, to a neighbor that would have to withdraw the route.
-    if raw.code == code::BGPSEC_PATH {
-        return Ok(Outcome::Ignore);
-    }
     // RFC 4271 §5: unrecognised transitive optional attributes are kept and
     // passed on with the Partial bit set. RFC 4271 §4.3: the low-order four
     // flag bits are ignored on receipt, and Extended Length is a property
     // of the encoding, so only the category bits and Partial are kept.
+    //
+    // NOTE(interop): so is one with the code of a signed path, on a session where none was
+    // negotiated. RFC 8205 §3 has that not transitive; one that says it is, is no
+    // signed path, and BIRD passes it on.
     Ok(Outcome::Keep(PathAttribute::Unknown {
         flags: raw.flags & (flags::OPTIONAL | flags::TRANSITIVE | flags::PARTIAL),
         code: raw.code,
@@ -2151,7 +2150,7 @@ mod tests {
     /// A fuzzer found that an `AS_PATH` was left out beside an attribute with the code of a
     /// signed path that was none.
     #[test]
-    fn a_signed_path_that_was_not_negotiated_goes_no_further() {
+    fn what_has_the_code_of_a_signed_path_where_none_was_negotiated_is_not_known() {
         let mut m = announce();
         let stray = |flags| PathAttribute::Unknown {
             flags,
@@ -2161,9 +2160,10 @@ mod tests {
         m.attributes.push(stray(0xe0));
         let wire = m.encode(&ENC2).unwrap();
         let mut sent = wire.clone();
-        // The AS_PATH is there all the same, whoever has made such a message.
+        // Transitive, it is kept as any other, and the AS_PATH is there beside it.
         let d = UpdateMessage::decode(&wire, &EBGP2).unwrap();
-        assert_eq!(d.message, announce());
+        assert_eq!(d.message, m);
+        assert!(d.message.as_path().is_some());
         assert_eq!(d.treated_as_withdraw, None);
         // Not transitive, as it is by its specification.
         let at = sent.windows(2).position(|w| w == [0xe0, code::BGPSEC_PATH]);

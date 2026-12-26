@@ -374,6 +374,11 @@ pub fn rewrite(
     }
     // RFC 8205 §4: the path as it goes, signed where it may be.
     out.signed = bgpsec::sent(us.outside, family, out.signed.take(), &out.as_path, to);
+    // §3: the attribute is not transitive. One that said it was, which came where none was
+    // negotiated, is an error to a neighbor that knows better (§5.2).
+    if to.options.signing.sends.any() {
+        out.remove_unknown(code::BGPSEC_PATH);
+    }
     out.next_hop = sent_next_hop(family, attrs, to);
     if members::echoes(family, to)
         && let Some(us) = to.reflector

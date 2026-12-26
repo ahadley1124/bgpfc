@@ -121,6 +121,31 @@ fn a_signed_path_goes_on_with_us_in_front() {
     }
 }
 
+/// RFC 8205 §3 has the attribute not transitive. One that says it is, from a neighbor without
+/// `BGPsec`, is one that nobody here knows; a neighbor with it would take the route for
+/// withdrawn (§5.2).
+#[test]
+fn an_unknown_attribute_of_its_code_is_not_for_who_knows_it() {
+    let from = peer("10.0.0.1", 65_001, 1);
+    let (to, plain) = (signing(2, 65_002), peer("10.0.0.3", 65_003, 3));
+    let mut rib = up(&[&from, &to, &plain]);
+    let mut a = attrs(&[65_001], "10.0.0.1");
+    let stray = |flags| crate::attrs::UnknownAttribute {
+        flags,
+        code: 33,
+        value: vec![0, 2],
+    };
+    a.unknown = [stray(0xc0)].into();
+    let out = outputs(|o| rib.update(from.addr, &announce(&["192.0.2.0/24"], &a), now(), o));
+    for (to, unknown) in [(&to, vec![]), (&plain, vec![stray(0xe0)])] {
+        let [m] = &sent(&out, to)[..] else {
+            panic!("{out:?}")
+        };
+        let got = PathAttrs::from_update(m, NextHop::None).unknown;
+        assert_eq!(got.to_vec(), unknown, "{}", to.addr);
+    }
+}
+
 /// RFC 8205 §4.1: "If a `BGPsec` router has received only a non-BGPsec UPDATE message ... then it
 /// MUST NOT attach a `BGPsec_PATH` attribute"; what comes from our own AS with an empty path is
 /// signed.
