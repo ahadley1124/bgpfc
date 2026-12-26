@@ -49,9 +49,10 @@ pub struct AttrSet<W: ?Sized = [u32]> {
     flags: Flags,
     /// Not one of the attributes.
     place: Place,
-    /// The next hop, the `AS_PATH`, and the three kinds of communities, one
-    /// after the other: as many words of each as the counts say. Then perhaps
-    /// some more, which mean nothing ([`AttrSet::sized`]).
+    /// The next hop, who the route is only for the customers of, the aggregator, the
+    /// `AS_PATH`, and the three kinds of communities, one after the other: as many words
+    /// of each as the flags and the counts say. Then perhaps some more, which mean
+    /// nothing ([`AttrSet::sized`]).
     words: W,
 }
 
@@ -69,9 +70,7 @@ impl Eq for AttrSet {}
 /// Attributes that few routes have.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Rare {
-    aggregator: Option<Aggregator>,
     unknown: Box<[UnknownAttribute]>,
-    otc: Option<Asn>,
     reflection: Option<Box<Reflection>>,
     aigp: Option<Box<Aigp>>,
     nlri_rest: Box<[u8]>,
@@ -197,6 +196,8 @@ impl Flags {
     const PREFERRED: u16 = 1 << 13;
     /// There is no next hop at all.
     const NO_NEXT_HOP: u16 = 1 << 12;
+    const OTC: u16 = 1 << 14;
+    const AGGREGATOR: u16 = 1 << 15;
 
     fn of(a: &PathAttrs) -> Flags {
         let (v6, link_local) = match a.next_hop {
@@ -216,6 +217,8 @@ impl Flags {
             (a.marks.forward == Forward::Nowhere, Flags::NOWHERE),
             (a.next_hop == NextHop::None, Flags::NO_NEXT_HOP),
             (a.marks.preferred, Flags::PREFERRED),
+            (a.otc.is_some(), Flags::OTC),
+            (a.aggregator.is_some(), Flags::AGGREGATOR),
         ];
         let origin = u16::from(a.origin as u8);
         Flags(
@@ -260,7 +263,7 @@ impl From<PathAttrs> for Arc<AttrSet> {
     fn from(a: PathAttrs) -> Arc<AttrSet> {
         let flags = Flags::of(&a);
         let path = a.as_path.words();
-        let n = 8
+        let n = 11
             + path.len()
             + a.communities.len()
             + 2 * a.ext_communities.len()
@@ -274,14 +277,14 @@ impl From<PathAttrs> for Arc<AttrSet> {
                 words.extend(link_local.into_iter().flat_map(words_of));
             }
         }
+        words.extend(a.otc.map(|asn| asn.0));
+        words.extend((a.aggregator.iter()).flat_map(|a| [a.asn.0, a.address.to_bits()]));
         words.extend(path);
         words.extend(a.communities.iter().map(|c| c.0));
         words.extend((a.ext_communities.iter()).flat_map(|c| halves(u64::from_be_bytes(c.0))));
         words.extend((a.large_communities.iter()).flat_map(|c| [c.global, c.local1, c.local2]));
         let rare = Rare {
-            aggregator: a.aggregator,
             unknown: a.unknown,
-            otc: a.otc,
             reflection: a.reflection,
             aigp: a.aigp,
             nlri_rest: a.nlri_rest,
@@ -442,7 +445,7 @@ impl AttrSet {
 
     /// Those of the words that mean something.
     fn used_words(&self) -> &[u32] {
-        let n = self.next_hop_words()
+        let n = self.words_before_path()
             + usize::from(self.path)
             + usize::from(self.communities)
             + 2 * usize::from(self.ext_communities)
@@ -473,9 +476,15 @@ impl AttrSet {
         }
     }
 
-    /// The `n` words after the next hop and `before` more.
+    fn words_before_path(&self) -> usize {
+        self.next_hop_words()
+            + usize::from(self.flags.has(Flags::OTC))
+            + 2 * usize::from(self.flags.has(Flags::AGGREGATOR))
+    }
+
+    /// The `n` words `before` words after the path begins.
     fn list(&self, before: usize, n: usize) -> &[u32] {
-        let from = self.next_hop_words() + before;
+        let from = self.words_before_path() + before;
         // invariant: the words are as many as the counts say.
         &self.words[from..from + n]
     }
@@ -607,7 +616,15 @@ impl AttrSet {
     /// AGGREGATOR.
     #[must_use]
     pub fn aggregator(&self) -> Option<Aggregator> {
-        self.rare.as_ref()?.aggregator
+        if !self.flags.has(Flags::AGGREGATOR) {
+            return None;
+        }
+        // invariant: the flag says that they are there, before the path.
+        let at = self.words_before_path() - 2;
+        Some(Aggregator {
+            asn: Asn(self.words[at]),
+            address: Ipv4Addr::from_bits(self.words[at + 1]),
+        })
     }
 
     /// The attributes that are only passed on, by type code.
@@ -619,7 +636,8 @@ impl AttrSet {
     /// Only to Customer (RFC 9234 §5).
     #[must_use]
     pub fn otc(&self) -> Option<Asn> {
-        self.rare.as_ref()?.otc
+        // invariant: the flag says that it is there, after the next hop.
+        (self.flags.has(Flags::OTC)).then(|| Asn(self.words[self.next_hop_words()]))
     }
 
     /// `ORIGINATOR_ID` and `CLUSTER_LIST` (RFC 4456 §8).
@@ -695,13 +713,6 @@ impl Hash for AttrSet {
 
 impl Rare {
     fn write<H: Hasher>(&self, w: &mut Chunks<'_, H>) {
-        let aggregator = self
-            .aggregator
-            .map_or([0; 2], |a| [a.asn.0, a.address.to_bits()]);
-        let otc = self.otc.map_or(0, |a| a.0);
-        for n in aggregator.into_iter().chain([otc]) {
-            w.put(&n.to_ne_bytes());
-        }
         if let Some(r) = &self.reflection {
             w.put(&r.originator.map_or(0, RouterId::to_u32).to_ne_bytes());
             w.len(r.clusters.len());
