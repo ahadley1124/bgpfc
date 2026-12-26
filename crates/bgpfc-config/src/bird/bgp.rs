@@ -316,8 +316,6 @@ pub(super) struct OfChannel {
     pub(super) next_hop_keep: Option<For>,
     /// `gateway recursive`.
     pub(super) recursive: Option<bool>,
-    pub(super) igp_tables: Vec<Arc<str>>,
-    pub(super) base_table: Option<Arc<str>>,
     pub(super) aigp: Option<bool>,
     pub(super) cost: Option<u32>,
     pub(super) restart: Option<bool>,
@@ -786,9 +784,10 @@ impl Reader<'_, '_> {
             b.set(Is::PathsIn, paths_in);
             b.set(Is::PathsOut, paths_out);
         } else if self.phrase("igp table")? {
-            b.igp_tables.push(self.table_name(0)?);
+            self.igp_table()?;
         } else if self.phrase("base table")? {
-            b.base_table = Some(self.table_name(0)?);
+            self.table_name(0)?;
+            self.note("flow specifications are validated with the routes of the first tables");
         } else {
             return self.rare_channel_option(c);
         }

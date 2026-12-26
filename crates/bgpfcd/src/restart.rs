@@ -102,7 +102,8 @@ pub(crate) fn keepable(config: &bgpfc_config::Config) -> Vec<Afi> {
 /// `kept` have routes in the kernel from before the restart: the
 /// End-of-RIB of every neighbor with `graceful-restart yes` for each
 /// family it has, for as long as the longest `restart-time` among them
-/// from `now`. `None` when there is nothing to wait for.
+/// from `now`, or as a file in BIRD's language says for all. `None` when
+/// there is nothing to wait for.
 pub(crate) fn deferral(
     config: &bgpfc_config::Config,
     kept: &[AddressFamily],
@@ -125,6 +126,9 @@ pub(crate) fn deferral(
         }
         longest = longest.max(Duration::from_secs(u64::from(gr.restart_time.secs())));
         waiting.push((n.addr, families));
+    }
+    if let Some(bird) = &config.bird {
+        longest = bird.restart_wait;
     }
     (!waiting.is_empty()).then(|| Deferral {
         waiting,
@@ -251,6 +255,17 @@ mod tests {
         assert_eq!(d.waiting.len(), 3);
         assert_eq!(d.until, now + Duration::from_secs(200));
         assert!(deferral(&c, &[], now).is_none());
+        // BIRD has one time for all.
+        let wait = |of: &str| {
+            let text = format!(
+                "router id 192.0.2.1; {of} protocol bgp {{ local as 65000; graceful restart;
+                   neighbor 192.0.2.2 as 65001; ipv4 {{ import all; export all; }}; }}"
+            );
+            let c = bgpfc_config::parse_str("t.conf", &text).unwrap();
+            deferral(&c, &[V4], now).unwrap().until - now
+        };
+        assert_eq!(wait("").as_secs(), 240);
+        assert_eq!(wait("graceful restart wait 30;").as_secs(), 30);
     }
 
     #[test]

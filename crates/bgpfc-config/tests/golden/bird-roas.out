@@ -746,6 +746,7 @@ Config {
                 },
             ],
             numbered: [],
+            restart_wait: 240s,
             tables: [
                 (
                     "their_roa",

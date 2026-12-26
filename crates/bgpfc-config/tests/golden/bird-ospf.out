@@ -281,6 +281,7 @@ Config {
                 },
             ],
             numbered: [],
+            restart_wait: 240s,
             tables: [
                 (
                     "master4",

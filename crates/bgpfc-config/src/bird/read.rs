@@ -88,6 +88,8 @@ pub(super) struct Protocol {
     pub(super) is_template: bool,
     pub(super) disabled: bool,
     pub(super) description: Option<Arc<str>>,
+    /// `hostname`, in the place of the one of the file.
+    pub(super) hostname: Option<Arc<str>>,
     pub(super) router_id: Option<u32>,
     pub(super) vrf: Option<Arc<str>>,
     /// `mrtdump`, if it is said.
@@ -829,6 +831,7 @@ impl<'p, 'a> Reader<'p, 'a> {
             is_template,
             disabled: false,
             description: None,
+            hostname: None,
             router_id: None,
             vrf: None,
             mrtdump: None,
@@ -936,7 +939,7 @@ impl<'p, 'a> Reader<'p, 'a> {
         } else if self.phrase("router id")? {
             of.router_id = Some(self.id()?);
         } else if self.phrase("hostname")? {
-            self.p.text()?;
+            of.hostname = Some(self.p.text()?);
         } else if self.phrase("description")? {
             of.description = Some(self.p.text()?);
         } else if self.phrase("vrf default")? {

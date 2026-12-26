@@ -48,6 +48,8 @@ pub(super) struct Hop {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Static {
     pub(super) routes: Vec<Route>,
+    /// What it asks for that bgpfcd does not do.
+    pub(super) not_here: Vec<(&'static str, At)>,
 }
 
 /// `learn` of `kernel`.
@@ -158,6 +160,16 @@ impl Default for Pipe {
 }
 
 impl Reader<'_, '_> {
+    /// The table that next hops are looked for in.
+    pub(super) fn igp_table(&mut self) -> Read<()> {
+        self.table_name(0)?;
+        self.note(
+            "next hops are looked for among the kernel's routes and the static ones of the \
+             channel's table",
+        );
+        Ok(())
+    }
+
     pub(super) fn static_option(
         &mut self,
         s: &mut Static,
@@ -166,9 +178,12 @@ impl Reader<'_, '_> {
         if self.phrase("route")? {
             s.routes.push(self.route()?);
         } else if self.phrase("check link")? {
-            self.switch()?;
+            let at = self.p.words.last().clone();
+            if self.switch()? {
+                s.not_here.push(("check link", at));
+            }
         } else if self.phrase("igp table")? {
-            self.table_name(0)?;
+            self.igp_table()?;
         } else if !self.channel(channels)? {
             return Err(self.p.words.unexpected("an option of a static protocol")?);
         }
@@ -363,7 +378,10 @@ impl Reader<'_, '_> {
         if self.phrase("interface")? {
             d.interfaces.extend(self.interfaces()?);
         } else if self.phrase("check link")? {
-            self.switch()?;
+            let at = self.p.words.last().clone();
+            if self.switch()? {
+                d.not_here.push(("check link", at));
+            }
         } else if self.phrase("host")? {
             let at = self.p.words.last().clone();
             if self.switch()? {
