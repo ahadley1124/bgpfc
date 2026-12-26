@@ -35,6 +35,7 @@ fn networks(all: impl IntoIterator<Item = (Prefix, Network)>) -> Origination {
 
 fn route(prefix: &str, metric: u32, protocol: u8) -> KernelRoute {
     KernelRoute {
+        is_shared: false,
         prefix: p(prefix),
         metric,
         via: Via::Unicast {

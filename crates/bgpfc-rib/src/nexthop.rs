@@ -65,6 +65,8 @@ pub struct KernelRoute {
     pub via: Via,
     /// Who installed it (`rtm_protocol`).
     pub protocol: u8,
+    /// Whether it shares what it matches among several next hops, of which `via` is the first.
+    pub is_shared: bool,
 }
 
 /// Where a kernel route sends what it matches.
@@ -2033,32 +2035,17 @@ impl NextHops {
         (self.kernel.iter()).flat_map(|k| k.v4.routes.keys().chain(k.v6.routes.keys()).copied())
     }
 
-    /// The metric of the route the kernel uses to `prefix` itself, and who
-    /// installed it.
+    /// The route the kernel uses to `prefix` itself.
     ///
     /// Time: O(log n).
-    pub(crate) fn kernel_route(&self, prefix: Prefix) -> Option<(u32, u8)> {
+    pub(crate) fn kernel_route(&self, prefix: Prefix) -> Option<&KernelRoute> {
         let kernel = self.kernel.as_ref()?;
         let family = match prefix {
             Prefix::V4 { .. } => &kernel.v4,
             Prefix::V6 { .. } => &kernel.v6,
             Prefix::Object(_) => return None,
         };
-        let route = family.routes.get(&prefix)?.first()?;
-        Some((route.metric, route.protocol))
-    }
-
-    /// Where the kernel's route to `prefix` itself sends what it matches.
-    ///
-    /// Time: O(log n).
-    pub(crate) fn kernel_way(&self, prefix: Prefix) -> Option<Via> {
-        let kernel = self.kernel.as_ref()?;
-        let family = match prefix {
-            Prefix::V4 { .. } => &kernel.v4,
-            Prefix::V6 { .. } => &kernel.v6,
-            Prefix::Object(_) => return None,
-        };
-        Some(family.routes.get(&prefix)?.first()?.via)
+        family.routes.get(&prefix)?.first()
     }
 
     /// Whether the kernel has a route to `prefix` or to a prefix that covers

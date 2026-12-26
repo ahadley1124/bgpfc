@@ -109,6 +109,7 @@ mod sorted;
 mod store;
 #[cfg(test)]
 mod tests;
+mod third_party;
 mod times;
 mod validation;
 mod walk;
@@ -163,6 +164,7 @@ pub use refresh::{RefreshIgnored, RefreshReport};
 pub use reimport::Reimport;
 pub use restart::{Deferral, PeerRestart, Restart, Retention, StaleEnd, StalePeer};
 pub use shard::{Joint, Shard};
+pub use third_party::NextHopSelf;
 pub use validation::{
     AspaRejudged, Rejudged, Revalidation, RouteStatus, StartupChange, Transition,
 };
@@ -1535,6 +1537,10 @@ struct ForPeer {
     places: Vec<(AddressFamily, usize)>,
     made: LastMade,
 }
+
+/// What was done to a route that policy leaves as it is, where the next hop stays: for the
+/// next with the same attributes. Policy counts from 0.
+const THIRD_PARTY: usize = usize::MAX;
 
 /// What export policy made of the attributes of a route, for the next one with the same
 /// ([`Policies::export_next`]).
@@ -3292,7 +3298,7 @@ impl Rib {
             onlink: false,
             labels: bgpfc_wire::encap::Stack::default(),
         });
-        self.s.nexthops.kernel_way(prefix).or(on)
+        self.s.nexthops.kernel_route(prefix).map(|r| r.via).or(on)
     }
 
     /// Whether the kernel is given the best route to `prefix`.
@@ -4349,17 +4355,7 @@ impl Sessions {
             ),
             is_sent: true,
             on_link: self.on_link(best, to),
-            // One that shares its packets among several has none to tell of.
-            gateway: (LocalSource::of(self.peer(best.peer).info.addr))
-                .filter(|_| !best.goes_several_ways())
-                .and_then(|_| {
-                    // Whoever is one, this router among them.
-                    if best.received().marks().forward == Forward::Overlay {
-                        return Some(best.next_hop().addr);
-                    }
-                    let hop = self.one_hop(best).filter(|h| !h.is_discard());
-                    hop.map(|h| h.gateway)
-                }),
+            gateway: self.gateway(best),
             prefix,
             received: best.received().as_path(),
             // With both ASes in front, ours is the one behind.
@@ -4373,6 +4369,30 @@ impl Sessions {
         }
     }
 
+    /// The router that the packets of `best`, a route of our own, go to, if it is to one.
+    ///
+    /// Time: O(1).
+    fn gateway(&self, best: &Route) -> Option<IpAddr> {
+        LocalSource::of(self.peer(best.peer).info.addr)?;
+        if best.attrs.forward() == Forward::Kernel {
+            return match best.attrs.next_hop() {
+                NextHop::Ipv4(a) if !a.is_unspecified() => Some(a.into()),
+                NextHop::Ipv6 { global, .. } if !global.is_unspecified() => Some(global.into()),
+                _ => None,
+            };
+        }
+        // One that shares its packets among several has none to tell of.
+        if best.goes_several_ways() {
+            return None;
+        }
+        // Whoever is one, this router among them.
+        if best.received().marks().forward == Forward::Overlay {
+            return Some(best.next_hop().addr);
+        }
+        let hop = self.one_hop(best)?;
+        (!hop.is_discard()).then_some(hop.gateway)
+    }
+
     /// Whether the next hop of `best` is on the one link to `to`: it came over that, or, of a
     /// route of our own, its packets go there.
     ///
@@ -4384,6 +4404,9 @@ impl Sessions {
         let from = &self.peer(best.peer).info;
         let on = match LocalSource::of(from.addr) {
             Some(_) if best.goes_several_ways() => None,
+            Some(_) if best.attrs.forward() == Forward::Kernel => {
+                self.gateway(best).and_then(|g| self.nexthops.interface(g))
+            }
             Some(_) => self.one_hop(best).and_then(|h| h.oif),
             None => from.options.link.interface(),
         };
@@ -4536,10 +4559,28 @@ impl Sessions {
         *last = last.filter(|_| plain);
         let route = (to, family, self.cx.names.subject(prefix));
         self.say_way(by.policies, prefix, &best.attrs);
+        let before = *last;
         let verdict = by.policies.export_next(route, &best.attrs, &egress, last);
-        let Some(verdict) = verdict else {
+        let Some(mut verdict) = verdict else {
             return Next::Same;
         };
+        let changed = match &verdict {
+            Verdict::Modified(a) => Some(&**a),
+            _ => None,
+        };
+        let told = if by.policies.as_in_bird() || matches!(verdict, Verdict::Reject) {
+            None
+        } else {
+            third_party::told((family, source), best, changed, &egress, to)
+        };
+        if told.is_some() && changed.is_none() {
+            if before == Some(THIRD_PARTY) {
+                *last = before;
+                return Next::Same;
+            }
+            *last = Some(THIRD_PARTY);
+            verdict = Verdict::Modified(Box::new(best.attrs.unpack()));
+        }
         *last = last.filter(|_| plain);
         if by.stays(source, &best.attrs, to) {
             return Next::Nothing;
@@ -4575,6 +4616,9 @@ impl Sessions {
                 }
                 if long_lived && !by.policies.as_in_bird() {
                     a.add_community(Community::LLGR_STALE);
+                }
+                if let Some((next_hop, forward)) = told {
+                    (a.next_hop, a.marks.forward) = (next_hop, forward);
                 }
                 a.mark_partial(&best.attrs, LocalSource::of(source.peer).is_some());
                 if a.aigp.is_some() && to.options.aigp {

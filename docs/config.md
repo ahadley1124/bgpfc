@@ -265,6 +265,8 @@ neighbor-item
              | "segment-routing" yes-no ";"          (* default: yes for a neighbor of our AS or
                                                         confederation; see "Segment routing" *)
              | "route-server-client" yes-no ";"      (* default no; external neighbors only; see "Route server" *)
+             | "next-hop-self" ( yes-no | "ebgp" | "ibgp" ) ";"
+                                                     (* default no; see "Next hops sent" *)
              | "next-hop-check" yes-no ";"           (* default yes; external neighbors a hop away *)
              | "maximum-prefix" family u32 { limit-option } ";"
                                                      (* once per family, options once each; default none;
@@ -506,12 +508,11 @@ would have left with.
 Set actions change the route's attributes before the decision process
 (import) or before sending (export). On export they run before the
 session rewriting of RFC 4271 §5.1 (our AS is prepended after a policy's
-`as-path prepend`; the next hop of a route to an external peer is our
-address on the session, see `extended-next-hop` below for IPv4 routes on an
-IPv6 session). `next-hop self` is therefore only meaningful in export
-policies towards internal peers, and there not on a route a route
-reflector reflects, unless it says `set next-hop self all` (see **Route
-reflection**). `set med N` in an export policy is sent to
+`as-path prepend`; see **Next hops sent** for the next hop of a route, and
+`extended-next-hop` below for IPv4 routes on an IPv6 session). `next-hop
+self` in an export policy has it be our address on the session, but not on a
+route a route reflector reflects, unless it says `set next-hop self all` (see
+**Route reflection**). `set med N` in an export policy is sent to
 internal and external peers alike; a MED that was received, or that an
 import policy set, goes to internal peers only (RFC 4271 §5.1.4: a received
 MED "MUST NOT be propagated to other neighboring ASes"). `set med none`
@@ -1203,6 +1204,25 @@ IPv6 next hop is malformed, and IPv4 unicast is disabled for the session
 (RFC 7606 §7.11); IPv4 routes sent over an IPv6 session keep the next hop
 they were received with. In the FIB, an IPv4 route via an IPv6 next hop is
 installed with `RTA_VIA`.
+
+**Next hops sent.** A route goes on with the next hop that suits whom it is sent
+to (RFC 4271 §5.1.3), as in BIRD:
+
+| The route is from | to an internal neighbor | to an external one |
+|---|---|---|
+| an external neighbor one hop away | as received | as received if both are on one link of ours, else our address |
+| another neighbor | as received | our address |
+| `redistribute` | the router that the kernel's route goes to, if it is one, else our address | the same if that router is on the link to the neighbor, else our address |
+| `originate`, `aggregate` | our address | our address |
+
+Our address is that on the session. A neighbor is not sent a route whose next hop
+would be itself. Where the routers on a link cannot all reach each other, as on an
+imperfectly bridged network, `next-hop-self yes;` has a neighbor told of our address
+for every route; with `ebgp` for those of external neighbors, which is what a border
+router wants towards the others of its AS if they have no route to the networks
+outside, and with `ibgp` for those of internal ones. On a route reflector `yes`
+and `ibgp` put it into the path of what it reflects as well. A change of it resets the
+session.
 
 **Local AS.** Two networks that become one move their routers into one AS,
 while their neighbors still have sessions with the other (RFC 7705).
@@ -2741,8 +2761,9 @@ bgpfcd itself, which would come back as our own. Some hints on names:
 These routes have the ORIGIN IGP (`originate`) or INCOMPLETE, and an empty
 AS_PATH, to which our AS is added towards external neighbors; an export
 policy can tell them by `match as-path "^$"`. The next hop is our address on
-each session, so a neighbor gets those of a family only where the session has
-an address of it. A redistributed route has the metric as its MED, also for
+each session, or for a redistributed route the router it goes to (**Next hops
+sent**), so a neighbor gets the others of a family only where the session has an
+address of it. A redistributed route has the metric as its MED, also for
 external neighbors, unless the policy says otherwise (`set med none;`).
 
 They win over any route a neighbor announces for the same prefix, before

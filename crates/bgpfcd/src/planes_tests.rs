@@ -100,6 +100,7 @@ struct Threads {
 /// Both neighbors are on a network of ours.
 fn kernel(rib: &mut Rib) {
     let connected = KernelRoute {
+        is_shared: false,
         prefix: "192.0.2.0/24".parse().unwrap(),
         metric: 0,
         via: Via::Unicast {

@@ -56,8 +56,8 @@ use crate::ast::{
     AddPathSend, Authentication, Bfd, CommunitySet, Confederation, Config, Control,
     DEFAULT_REFRESH_STALE_TIME, DEFAULT_RESTART_LIMIT, DEFAULT_RESTART_TIME, DEFAULT_STALE_TIME,
     Damping, DynamicNeighbors, EnhancedRefresh, Fib, FibMode, GracefulRestart, Http, Multipath,
-    Neighbor, OrfPrefix, Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar,
-    SendHoldTime, label,
+    Neighbor, NextHopSelf, OrfPrefix, Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode,
+    RpkiSidecar, SendHoldTime, label,
 };
 use crate::ast::{Also, IgpCost, LimitOn, LocalAs, MOST_THREADS, MaximumPrefix, Mpls, Srv6};
 use crate::community::CommunityKind;
@@ -460,6 +460,22 @@ impl Lowerer {
                 None
             }
         }
+    }
+
+    /// `next-hop-self yes | no | ebgp | ibgp`.
+    fn next_hop_self(&mut self, s: &Statement) -> Option<NextHopSelf> {
+        let a = self.arg(s)?;
+        Some(match a.value.as_str() {
+            "yes" | "on" | "true" => NextHopSelf::Yes,
+            "no" | "off" | "false" => NextHopSelf::No,
+            "ebgp" => NextHopSelf::External,
+            "ibgp" => NextHopSelf::Internal,
+            other => {
+                let text = format!("`{other}` is not `yes`, `no`, `ebgp` or `ibgp`");
+                self.err(a.pos, text);
+                return None;
+            }
+        })
     }
 
     fn unknown(&mut self, s: &Statement, context: &str) {
@@ -1893,6 +1909,7 @@ struct NeighborBuilder {
     graceful_shutdown: Once<bool>,
     client: Once<bool>,
     local_as: Once<LocalAs>,
+    next_hop_self: Once<NextHopSelf>,
     next_hop_check: Once<bool>,
     first_as: Once<bool>,
     prefer_older: Once<bool>,
@@ -1962,6 +1979,7 @@ impl NeighborBuilder {
             graceful_shutdown: Once::new("graceful-shutdown"),
             client: Once::new("route-reflector-client"),
             local_as: Once::new("local-as"),
+            next_hop_self: Once::new("next-hop-self"),
             next_hop_check: Once::new("next-hop-check"),
             first_as: Once::new("enforce-first-as"),
             prefer_older: Once::new("prefer-older"),
@@ -2073,6 +2091,7 @@ impl NeighborBuilder {
             "damping" => self.damping(l, t),
             "orf-prefix" => self.orf_prefix(l, t),
             "route-server-client" => self.route_server_client.read(l, t, Lowerer::yes_no),
+            "next-hop-self" => self.next_hop_self.read(l, t, Lowerer::next_hop_self),
             "next-hop-check" => self.next_hop_check.read(l, t, Lowerer::yes_no),
             "ttl-security" => {
                 // RFC 5082 §3: directly connected unless said otherwise.
@@ -2483,10 +2502,9 @@ impl NeighborBuilder {
         let (restart, mut also) = self.restart_times(restarts);
         also.extend((self.prefer_older.value == Some(true)).then_some(Also::PreferOlder));
         let refresh = enhanced_refresh.then(|| self.refresh_times());
-        let extended_next_hop = if self.extended_next_hop.value.unwrap_or(false) {
-            over_ipv6(self.families.value.as_deref())
-        } else {
-            Vec::new()
+        let extended_next_hop = match self.extended_next_hop.value {
+            Some(true) => over_ipv6(self.families.value.as_deref()),
+            _ => Vec::new(),
         };
         Some(Neighbor {
             pos,
@@ -2549,6 +2567,7 @@ impl NeighborBuilder {
             graceful_shutdown: self.graceful_shutdown.value.unwrap_or(false).into(),
             client: self.client.value.unwrap_or(false).into(),
             local_as: self.local_as.value,
+            next_hop_self: self.next_hop_self.value.unwrap_or_default(),
             next_hop_check: self.next_hop_check.value.unwrap_or(true).into(),
             first_as: self.first_as.value.unwrap_or(false).into(),
             flow_validation: self.flow_validation.value.unwrap_or(true).into(),

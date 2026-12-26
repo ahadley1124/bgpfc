@@ -45,6 +45,7 @@ fn rib(vrf: Vrf) -> (Rib, PeerInfo, PeerInfo) {
     rib.set_vrf(vrf);
     outputs(|out| rib.kernel(table(&[connected("10.1.0.0/24", 2)]), now(), out));
     let behind = |prefix: &str, labels: &[u32]| KernelRoute {
+        is_shared: false,
         prefix: p(prefix),
         metric: 20,
         via: Via::Unicast {

@@ -4487,6 +4487,7 @@ mod tests {
     fn connected_on_eth0() -> bgpfc_rib::nexthop::KernelRoute {
         use bgpfc_rib::nexthop::{KernelRoute, Via};
         KernelRoute {
+            is_shared: false,
             protocol: 4,
             prefix: "192.0.2.0/24".parse().unwrap(),
             metric: 0,
@@ -4634,6 +4635,7 @@ mod tests {
             link_locals: Vec::new(),
             addresses: Vec::new(),
             routes: vec![KernelRoute {
+                is_shared: false,
                 protocol: 4,
                 prefix: "192.0.2.0/24".parse().unwrap(),
                 metric: 0,

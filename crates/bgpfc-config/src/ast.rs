@@ -1981,6 +1981,9 @@ pub struct Neighbor {
     /// `local-as`: another AS of ours that the neighbor knows (RFC 7705).
     /// `None` by default: it knows the global one.
     pub local_as: Option<LocalAs>,
+    /// `next-hop-self`: the routes that the neighbor is to send the packets for to us,
+    /// whoever the next hop is (RFC 4271 §5.1.3). None by default.
+    pub next_hop_self: NextHopSelf,
     /// `next-hop-check yes`, the default: an external neighbor a hop away
     /// sends no next hop but itself and what is on a network of ours (RFC
     /// 4271 §6.3 b)).
@@ -2041,6 +2044,20 @@ pub struct LocalAs {
     /// `replace-as`: the neighbor sees this AS and not the global one
     /// ("Replace Old AS", §3.3).
     pub replace: bool,
+}
+
+/// `next-hop-self` of a neighbor: for the routes of whom.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NextHopSelf {
+    /// Nobody.
+    #[default]
+    No,
+    /// Everybody.
+    Yes,
+    /// Other ASes.
+    External,
+    /// Our own AS.
+    Internal,
 }
 
 /// `next-hop-check yes-no` of a neighbor.

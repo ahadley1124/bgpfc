@@ -1,0 +1,94 @@
+//! Whom a neighbor is told to send the packets for a route to, where that need not be this
+//! router (RFC 4271 §5.1.3): the "third party" next hops of our own configuration language. A
+//! file in BIRD's language says the same with its channels, which `bgpfc-policy` runs.
+
+use bgpfc_wire::mp::NextHop;
+use bgpfc_wire::scope;
+use bgpfc_wire::types::AddressFamily;
+use bgpfc_wire::update::PeerKind;
+
+use crate::attrs::{Forward, PathAttrs};
+use crate::edge::Edge;
+use crate::export::{Source, own_next_hop};
+use crate::local::{self, LocalSource};
+use crate::store::Route;
+use crate::{Egress, PeerInfo};
+
+/// The routes that a neighbor is told to send the packets for to us, whoever the next hop is.
+///
+/// RFC 4271 §5.1.3: "A BGP speaker MUST be able to support the disabling advertisement of
+/// third party `NEXT_HOP` attributes in order to handle imperfectly bridged media."
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NextHopSelf {
+    /// None but those that nobody else can be told of.
+    #[default]
+    No,
+    /// All.
+    All,
+    /// Those of external neighbors, and of others in our confederation.
+    External,
+    /// Those of internal neighbors.
+    Internal,
+}
+
+impl NextHopSelf {
+    fn is_for(self, from: PeerKind) -> bool {
+        match self {
+            NextHopSelf::No => false,
+            NextHopSelf::All => true,
+            NextHopSelf::External => from != PeerKind::Internal,
+            NextHopSelf::Internal => from == PeerKind::Internal,
+        }
+    }
+}
+
+/// The next hop that `to` is told of for the route `best`, of which export policy made
+/// `changed` if anything, where it is another than the one that the session gives it by
+/// itself; and whether that is to stay, whatever the session would have there.
+///
+/// Time: O(1).
+pub(crate) fn told(
+    (family, source): (AddressFamily, Source),
+    best: &Route,
+    changed: Option<&PathAttrs>,
+    egress: &Egress<'_>,
+    to: &PeerInfo,
+) -> Option<(NextHop, Forward)> {
+    let (next_hop, marks) = (best.attrs.next_hop(), best.attrs.marks());
+    // What policy says goes first, and nobody else gets the packets of a route whose traffic
+    // we drop.
+    let is_said = changed.is_some_and(|a| {
+        a.marks.next_hop || a.marks.forward != marks.forward || a.next_hop != next_hop
+    });
+    if is_said || to.options.edge == Edge::Vpn {
+        return None;
+    }
+    let near = to.kind != PeerKind::External || egress.on_link;
+    let on = to.options.next_hop_self;
+    if LocalSource::of(source.peer).is_some() {
+        // RFC 4271 §5.1.3 1): "When announcing a locally-originated route to an internal peer,
+        // the BGP speaker SHOULD use the interface address of the router through which the
+        // announced network is reachable for the speaker as the `NEXT_HOP`"; 2) has the same
+        // for an external one that "shares a common subnet with this address".
+        let gateway = egress.gateway.filter(|g| {
+            marks.forward == Forward::Kernel
+                && near
+                && on != NextHopSelf::All
+                && !scope::is_scoped(*g)
+        })?;
+        let gateway = local::next_hop(gateway);
+        return (to.takes_next_hop(family, &gateway)).then_some((gateway, Forward::Given));
+    }
+    if marks.forward != Forward::NextHop {
+        return None;
+    }
+    if on.is_for(source.kind) {
+        // An external neighbor is told of us by itself, unless we are a route server for it.
+        return own_next_hop(family, to).map(|ours| (ours, Forward::NextHop));
+    }
+    // §5.1.3 2): "the speaker can use an IP address of any adjacent router (known from the
+    // received `NEXT_HOP` attribute) that the speaker itself uses for local route calculation in
+    // the `NEXT_HOP` attribute, provided that peer X shares a common subnet with this address."
+    let given = to.kind == PeerKind::External && near && !to.options.is_client();
+    (given && to.takes_next_hop(family, &next_hop)).then_some((next_hop, Forward::Given))
+}

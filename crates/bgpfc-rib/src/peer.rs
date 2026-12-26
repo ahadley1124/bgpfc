@@ -28,6 +28,7 @@ use crate::limits::{Counted, PrefixLimit};
 use crate::local::LocalSource;
 use crate::reflection::Reflector;
 use crate::restart::Restart;
+use crate::third_party::NextHopSelf;
 
 /// How many paths of a prefix to send a peer with ADD-PATH (RFC 7911 §5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,6 +146,9 @@ pub struct SessionOptions {
     pub link_local: Option<Ipv6Addr>,
     /// Whether the neighbor may be told of others on the link to it.
     pub link: Link,
+    /// The routes that it is told of us for all the same. A file in BIRD's language has that
+    /// with its filters.
+    pub next_hop_self: NextHopSelf,
     /// RFC 7311 §3.3, `AIGP_SESSION`: the Accumulated IGP Metric is taken
     /// from the neighbor and sent to it.
     pub aigp: bool,
