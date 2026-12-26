@@ -99,6 +99,34 @@ impl Prefix {
         matches!(self, Prefix::Object(_))
     }
 
+    /// Whether its addresses are no hosts on any network, so that a route to it is nothing
+    /// that a neighbor should send: RFC 4271 §6.3 has such a prefix, "e.g., an unexpected
+    /// multicast IP address", ignored. A default route is none of them, nor is any other
+    /// network at the address zero.
+    ///
+    /// NOTE(interop): the RFC does not say which. These are the ones BIRD ignores: this
+    /// network and loopback (RFC 1122 §3.2.1.3), multicast and the limited broadcast address;
+    /// of IPv6 loopback, link-local and multicast addresses (RFC 4291 §2.4), and
+    /// those that hold one of the IPv4 ones (§2.5.5). Private addresses and `240.0.0.0/4`
+    /// are for import policy to reject.
+    ///
+    /// Time: O(1).
+    #[must_use]
+    pub fn is_bogus(&self) -> bool {
+        let v4 =
+            |a: Ipv4Addr| matches!(a.octets()[0], 0 | 127 | 224..=239) || a == Ipv4Addr::BROADCAST;
+        match self {
+            Prefix::V4 { addr, .. } => !addr.is_unspecified() && v4(*addr),
+            Prefix::V6 { addr, .. } => {
+                addr.is_multicast()
+                    || addr.is_unicast_link_local()
+                    // `::1` is `::0.0.0.1`.
+                    || !addr.is_unspecified() && addr.to_ipv4().is_some_and(v4)
+            }
+            Prefix::Object(_) => false,
+        }
+    }
+
     /// Prefix length in bits.
     #[must_use]
     pub const fn prefix_len(&self) -> u8 {
@@ -467,6 +495,60 @@ mod tests {
         assert!("::/129".parse::<Prefix>().is_err());
         assert!("10.0.0.0".parse::<Prefix>().is_err());
         assert!("x/8".parse::<Prefix>().is_err());
+    }
+
+    #[test]
+    fn networks_of_no_hosts_are_bogus() {
+        let bogus = [
+            "0.0.0.1/32",
+            "0.1.0.0/16",
+            "127.0.0.0/8",
+            "127.1.2.0/24",
+            "224.0.0.0/4",
+            "239.255.255.255/32",
+            "255.255.255.255/32",
+            "::1/128",
+            "fe80::/10",
+            "febf::/16",
+            "ff00::/8",
+            "ff02::1/128",
+            "::127.0.0.1/128",
+            "::224.0.0.0/100",
+            "::ffff:0.0.0.0/96",
+            "::ffff:127.0.0.0/104",
+        ];
+        // Any network at the address zero, what private ones there are, and the neighbors of
+        // those above.
+        let others = [
+            "0.0.0.0/0",
+            "0.0.0.0/8",
+            "0.0.0.0/32",
+            "1.0.0.0/8",
+            "10.0.0.0/8",
+            "126.0.0.0/7",
+            "128.0.0.0/8",
+            "169.254.0.0/16",
+            "192.168.0.0/16",
+            "223.255.255.0/24",
+            "240.0.0.0/4",
+            "255.255.255.254/32",
+            "::/0",
+            "::/128",
+            "::10.0.0.0/104",
+            "::ffff:192.0.2.0/120",
+            "64:ff9b::/96",
+            "2001:db8::/32",
+            "fc00::/7",
+            "fe00::/9",
+            "fec0::/10",
+        ];
+        for s in bogus {
+            assert!(p(s).is_bogus(), "{s}");
+        }
+        for s in others {
+            assert!(!p(s).is_bogus(), "{s}");
+        }
+        assert!(!Prefix::Object([127, 0, 0, 1]).is_bogus());
     }
 
     #[test]

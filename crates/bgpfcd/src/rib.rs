@@ -1581,6 +1581,18 @@ fn route_leak(
     );
 }
 
+/// RFC 4271 §6.3: "an error SHOULD be logged locally, and the prefix SHOULD be ignored". One
+/// line per UPDATE part.
+fn bogus_prefixes(peer: IpAddr, family: AddressFamily, routes: usize, first: Prefix) {
+    bgpfc_log::warn!(
+        "rib: bogus prefixes, routes ignored",
+        peer = peer,
+        family = family,
+        routes = routes,
+        first = first
+    );
+}
+
 /// The same for b), once for a session.
 fn log_off_link(peer: IpAddr, family: AddressFamily, prefix: Prefix, next_hop: IpAddr) {
     bgpfc_log::warn!(
@@ -1742,6 +1754,12 @@ impl Sink for Deliver<'_> {
                 routes,
                 first,
             } => route_leak((peer, family), otc, routes, first),
+            Output::BogusPrefixes {
+                peer,
+                family,
+                routes,
+                first,
+            } => bogus_prefixes(peer, family, routes, first),
             Output::RefreshIgnored { peer, family, why } => {
                 // All parts pass it by.
                 if self.part.as_ref().is_none_or(|p| p.shard.index == 0) {
@@ -2744,6 +2762,19 @@ mod tests {
         let (fib_tx, fib_rx) = sync_channel(4);
         let fib_tx = FibQueue::new(fib_tx);
         let table: PeerTable = std::sync::Arc::default();
+        deliver(out, &table, &fib_tx);
+        assert!(fib_rx.try_recv().is_err());
+        // Nor is anything done about a prefix that is no network but to say so.
+        let out = handle(
+            &mut rib,
+            &mut settings,
+            routes("192.0.2.1", 65_001, &["127.0.0.0/8"]),
+            now,
+        );
+        assert!(
+            matches!(&out[..], [Output::BogusPrefixes { routes: 1, .. }]),
+            "{out:?}"
+        );
         deliver(out, &table, &fib_tx);
         assert!(fib_rx.try_recv().is_err());
         let prefixes: Vec<_> = (0..9)
