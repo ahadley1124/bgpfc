@@ -13,6 +13,7 @@ use bgpfc_wire::prefix::Prefix;
 
 use super::Interface;
 use super::bgp::Bgp;
+use super::ospf::Ospf;
 use super::others::{Bfd, Bmp, Direct, Kernel, Mrt, Pipe, Rpki, Static};
 
 /// What is said to be so more than once, and what of it counts, is as in the file: the last.
@@ -104,6 +105,7 @@ pub(super) enum Kind {
     Mrt(Mrt),
     Bmp(Bmp),
     Pipe(Pipe),
+    Ospf(Box<Ospf>),
 }
 
 impl Kind {
@@ -120,6 +122,7 @@ impl Kind {
             Kind::Mrt(_) => "mrt",
             Kind::Bmp(_) => "bmp",
             Kind::Pipe(_) => "pipe",
+            Kind::Ospf(_) => "ospf",
         }
     }
 }
@@ -210,7 +213,7 @@ pub(super) fn net(name: &str) -> Option<u8> {
 }
 
 /// The protocols of BIRD that there are none of here, with why.
-const NOT_HERE: [(&str, &str); 10] = [
+const NOT_HERE: [(&str, &str); 9] = [
     ("rip", "bgpfc has no RIP"),
     ("babel", "bgpfc has no Babel"),
     ("radv", "bgpfc sends no router advertisements"),
@@ -222,10 +225,6 @@ const NOT_HERE: [(&str, &str); 10] = [
     ),
     ("bridge", "bgpfc has no `bridge` protocol"),
     ("perf", "bgpfc has no `perf` protocol"),
-    (
-        "ospf",
-        "OSPF is of bgpfc-igpd, which has a file of its own (docs/igp.md)",
-    ),
     ("snmp", "bgpfc has no `snmp` protocol"),
 ];
 
@@ -736,6 +735,13 @@ impl<'p, 'a> Reader<'p, 'a> {
             "mrt" => Some(Kind::Mrt(Mrt::default())),
             "bmp" => Some(Kind::Bmp(Bmp::default())),
             "pipe" => Some(Kind::Pipe(Pipe::default())),
+            "ospf" => {
+                let is_v3 = self.phrase("v3")?;
+                if !is_v3 {
+                    self.phrase("v2")?;
+                }
+                Some(Kind::Ospf(Box::new(Ospf::new(is_v3))))
+            }
             _ => None,
         };
         let Some(kind) = new else {
@@ -807,6 +813,9 @@ impl<'p, 'a> Reader<'p, 'a> {
             }
             self.option(&mut made)?;
         }
+        if matches!(&made.kind, Kind::Ospf(o) if o.is_empty()) && !is_template {
+            return Err(self.p.wrong("No configured areas in OSPF"));
+        }
         self.file.protocols.push(made);
         Ok(())
     }
@@ -844,6 +853,7 @@ impl<'p, 'a> Reader<'p, 'a> {
             Kind::Mrt(m) => self.mrt_option(m)?,
             Kind::Bmp(b) => self.bmp_option(b)?,
             Kind::Pipe(p) => self.pipe_option(p)?,
+            Kind::Ospf(o) => self.ospf_option(o, channels)?,
         }
         self.p.words.expect(";")
     }

@@ -22,6 +22,7 @@ mod secrets;
 mod show;
 mod show_isis;
 mod speaker;
+mod under;
 
 use std::process::ExitCode;
 
@@ -42,7 +43,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let config = match igp::parse_file(&args.config) {
+    let config = match load(&args) {
         Ok(config) => config,
         Err(e) => {
             eprintln!("{e}");
@@ -59,13 +60,35 @@ fn main() -> ExitCode {
         };
     }
     bgpfc_log::init(config.log_level);
-    match prepare(&config).and_then(|()| daemon::run(config, args.config)) {
+    let ready = prepare(&config).and_then(|()| args.user.as_ref().map_or(Ok(()), leave_root));
+    match ready.and_then(|()| daemon::run(config, args.config, args.under.is_some())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             bgpfc_log::error!("cannot go on", error = e);
             ExitCode::FAILURE
         }
     }
+}
+
+/// Read the file: in its own language, or what of one in BIRD's is for OSPF.
+fn load(args: &args::Args) -> Result<Config, bgpfc_config::LoadError> {
+    match args.under {
+        None => igp::parse_file(&args.config),
+        Some(router_id) => load_bird(&args.config, router_id),
+    }
+}
+
+/// What of the file `path`, which is in BIRD's language, is for OSPF, with the router ID that
+/// bgpfcd has found.
+pub(crate) fn load_bird(
+    path: &std::path::Path,
+    router_id: std::net::Ipv4Addr,
+) -> Result<Config, bgpfc_config::LoadError> {
+    let config = bgpfc_config::parse_file(path)?;
+    Ok(Config {
+        router_id,
+        ..Config::of_bird(&config)
+    })
 }
 
 /// Join the network namespace, and see that we may do what is asked. Before any socket
@@ -98,6 +121,24 @@ fn prepare(config: &Config) -> Result<(), String> {
             missing.join(", ")
         ))
     }
+}
+
+/// Be another user than root, with no right but that to raw sockets, which interfaces need as
+/// they come. Before any thread is started, as each has its own.
+fn leave_root((user, group): &(String, Option<String>)) -> Result<(), String> {
+    let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+    let mut id = bgpfc_sys::lookup_user(&read("/etc/passwd"), user)
+        .ok_or_else(|| format!("there is no user {user}"))?;
+    if let Some(group) = group {
+        id.gid = bgpfc_sys::lookup_group(&read("/etc/group"), group)
+            .ok_or_else(|| format!("there is no group {group}"))?;
+    }
+    let fail = |e: std::io::Error| format!("cannot stop being root: {e}");
+    bgpfc_sys::keep_capabilities().map_err(fail)?;
+    bgpfc_sys::drop_to(id).map_err(|e| format!("cannot be {user}: {e}"))?;
+    bgpfc_sys::keep_only(Capability::NetRaw).map_err(fail)?;
+    bgpfc_log::info!("privileges dropped", uid = id.uid, gid = id.gid);
+    Ok(())
 }
 
 fn join(target: &NetNs) -> Result<(), String> {

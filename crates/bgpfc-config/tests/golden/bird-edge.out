@@ -20,7 +20,7 @@ Config {
     mpls: None,
     srv6: None,
     signing_key: None,
-    igp_cost: Off,
+    igp_cost: Learned,
     originate: Some(
         Originate {
             pos: Pos {
@@ -691,7 +691,9 @@ Config {
                             ),
                             within: None,
                             before: Before {
-                                preference: None,
+                                preference: Some(
+                                    200,
+                                ),
                                 local_pref: None,
                             },
                             next_hop: NextHop {
@@ -770,7 +772,9 @@ Config {
                             ),
                             within: None,
                             before: Before {
-                                preference: None,
+                                preference: Some(
+                                    200,
+                                ),
                                 local_pref: None,
                             },
                             next_hop: NextHop {
@@ -3327,6 +3331,8 @@ Config {
                     ],
                 },
             ],
+            ospf: [],
+            igp_import: None,
             restricted: false,
             router_id_from: None,
         },

@@ -18,6 +18,7 @@ use bgpfc_filter::value::{constant, lc_key, path_last};
 use bgpfc_filter::visit::{Act, visit};
 use bgpfc_filter::{Attribute, Filter, Known, Net, Outcome, Type, Uses, Value};
 use bgpfc_rib::attrs::UnknownAttribute;
+use bgpfc_rib::igp::Told;
 use bgpfc_rib::{AttrSet, Extra, ForKernel, Forward, LocalSource, PathAttrs, RovState, Verdict};
 use bgpfc_wire::as_path::{AsPath, PathRef};
 use bgpfc_wire::attribute::{Origin, flags};
@@ -161,6 +162,82 @@ pub fn shows(
     bgpfc_filter::run(filter, &mut seen).accepts
 }
 
+/// What OSPF has found out about a route.
+#[derive(Clone, Copy, Debug)]
+pub struct OfOspf {
+    /// Its place in the order of RFC 2328 §11: within an area, to another, and to outside with
+    /// a metric of the first and of the second type.
+    pub kind: u8,
+    /// What it costs, inside only for the second type.
+    pub cost: u32,
+    /// The metric of the second type.
+    pub external: u32,
+    /// Its tag, if it leads outside.
+    pub tag: u32,
+    /// The router that tells of it.
+    pub router: std::net::Ipv4Addr,
+}
+
+/// The kinds of the routes of OSPF: what `source` is for each, and how commands show it.
+const OSPF: [(&str, &str); 4] = [
+    ("RTS_OSPF", "I"),
+    ("RTS_OSPF_IA", "IA"),
+    ("RTS_OSPF_EXT1", "E1"),
+    ("RTS_OSPF_EXT2", "E2"),
+];
+
+impl OfOspf {
+    /// The same as [`Extra::own`] has it, for filters and commands.
+    #[must_use]
+    pub fn kept(&self) -> Vec<(u32, Box<[u8]>)> {
+        let mut extra = Extra::default();
+        let mut set = |k: Known, v: Box<[u8]>| extra.set(number_of(k).unwrap_or(KNOWN), Some(v));
+        let int = |n: u32| -> Box<[u8]> { n.to_be_bytes().into() };
+        set(Known::Source, [self.kind.min(3)].into());
+        set(Known::OspfMetric1, int(self.cost));
+        set(Known::OspfRouterId, int(self.router.to_bits()));
+        if self.kind > 1 {
+            set(Known::OspfTag, int(self.tag));
+        }
+        if self.kind > 2 {
+            set(Known::OspfMetric2, int(self.external));
+        }
+        extra.own
+    }
+}
+
+/// What `source` is of a route of OSPF, as commands show it.
+#[must_use]
+pub fn ospf_source(extra: &Extra) -> &'static str {
+    let shown = ["OSPF", "OSPF-IA", "OSPF-E1", "OSPF-E2"];
+    ospf_kind(extra).map_or(shown[0], |k| shown[usize::from(k)])
+}
+
+/// The kind of a route of OSPF.
+fn ospf_kind(extra: &Extra) -> Option<u8> {
+    let v = extra.get(number_of(Known::Source)?)?;
+    v.first().copied().filter(|k| *k < 4)
+}
+
+/// What the line of a route of OSPF has after its name, as in ` E2 (150/10/10000) [4d]
+/// [192.0.2.1]`, if it is one.
+#[must_use]
+pub fn ospf_line(extra: &Extra, preference: u32) -> Option<String> {
+    let kind = ospf_kind(extra)?;
+    let int = |k: Known| {
+        let v = extra.get(number_of(k)?)?;
+        v.first_chunk().map(|n| u32::from_be_bytes(*n))
+    };
+    let metrics = [Known::OspfMetric1, Known::OspfMetric2].into_iter();
+    let metrics: Vec<String> = metrics.filter_map(int).map(|n| format!("/{n}")).collect();
+    let tag = int(Known::OspfTag).filter(|t| *t > 0);
+    let tag = tag.map_or_else(String::new, |t| format!(" [{t:x}]"));
+    let router = int(Known::OspfRouterId).map(std::net::Ipv4Addr::from_bits);
+    let router = router.map_or_else(String::new, |r| format!(" [{r}]"));
+    let (kind, metrics) = (OSPF[usize::from(kind)].1, metrics.concat());
+    Some(format!(" {kind} ({preference}{metrics}){tag}{router}"))
+}
+
 /// What of `extra` a command shows: each attribute by its name, which `own` has for those of
 /// the operator, and its value.
 #[must_use]
@@ -168,7 +245,11 @@ pub fn shown(
     extra: &Extra,
     own: &dyn Fn(u16) -> Option<(String, Attribute)>,
 ) -> Vec<(String, String)> {
+    let source = number_of(Known::Source);
     let one = |(n, v): &(u32, Box<[u8]>)| {
+        if Some(*n) == source {
+            return None;
+        }
         let (name, a) = match *n {
             n if n >= KNOWN => {
                 let at = usize::try_from(n - KNOWN).ok()?;
@@ -181,7 +262,12 @@ pub fn shown(
             }
             n => own(u16::try_from(n).ok()?)?,
         };
-        Some((name, bgpfc_filter::run::plain(&decoded(a.of(), v))))
+        let value = decoded(a.of(), v);
+        let text = match (a, &value) {
+            (Attribute::Known(Known::OspfTag), Value::Int(n)) => format!("0x{n:08x}"),
+            _ => bgpfc_filter::run::plain(&value),
+        };
+        Some((name, text))
     };
     extra.own.iter().filter_map(one).collect()
 }
@@ -223,6 +309,10 @@ impl Seen<'_> {
                 Value::Int(2) => "RTS_DEVICE",
                 _ => "RTS_INHERIT",
             },
+            Some(LocalSource::Learned) => {
+                let kind = self.extra().and_then(ospf_kind);
+                kind.map_or("RTS_OSPF", |k| OSPF[usize::from(k)].0)
+            }
         }
     }
 
@@ -842,6 +932,8 @@ pub(crate) struct Kernel {
     directs: Vec<Direct>,
     /// An import filter may have said which address packets go out with.
     has_source: bool,
+    /// What the OSPF protocols tell others of, each with its place among all protocols.
+    igps: Vec<(u16, ChannelFilter)>,
 }
 
 impl Kernel {
@@ -860,6 +952,11 @@ impl Kernel {
             given: Some(b.kernel.clone()),
             directs: b.directs.clone(),
             has_source,
+            igps: b
+                .ospf
+                .iter()
+                .map(|o| (o.source, o.export.clone()))
+                .collect(),
         }
     }
 
@@ -882,6 +979,63 @@ impl Kernel {
         self.given.as_ref().is_some_and(|all| {
             let is_all = |c: &ChannelFilter| c.through == Through::All && c.within.is_none();
             self.has_source || all.len() < 2 || !all.iter().all(is_all)
+        })
+    }
+
+    /// How many OSPF protocols there are.
+    pub(crate) fn igps(&self) -> usize {
+        self.igps.len()
+    }
+
+    /// Whether and how the OSPF protocol in the place `igp` tells others of `route`.
+    ///
+    /// NOTE(interop): the defaults are BIRD's: a metric of the second type, 10000, unless a
+    /// filter has set one; and with metrics of both types the second is one more.
+    pub(crate) fn told(&self, igp: usize, names: &Names, route: &Route<'_>) -> Option<Told> {
+        /// The most that there is room for (RFC 2328 §A.4.5), which is unreachable.
+        const INFINITY: u32 = 0x00ff_ffff;
+        let (source, c) = self.igps.get(igp)?;
+        let is_its_own = route.attrs.extra().and_then(|e| e.source) == Some(*source);
+        if is_its_own || c.family != route.family {
+            return None;
+        }
+        if c.within.is_some_and(|w| !w.contains(&route.prefix)) || c.through == Through::None {
+            return None;
+        }
+        let of = |from, extra: Option<&Extra>| names.of(from, extra);
+        let mut seen = Seen {
+            route,
+            names: &of,
+            more: None,
+            from: (route.neighbor, route.kind),
+            now: Now::Before(route.attrs),
+            has_next_hop: false,
+            line: String::new(),
+        };
+        if let Through::Filter(f) = &c.through
+            && !ran(f, &mut seen).accepts
+        {
+            return None;
+        }
+        let int = |k| match seen.own(Attribute::Known(k)) {
+            Value::Int(n) => Some(n),
+            _ => None,
+        };
+        let (first, second) = (int(Known::OspfMetric1), int(Known::OspfMetric2));
+        let mut metric = second.unwrap_or(10_000).min(INFINITY);
+        let type_2 = second.is_some() || first.is_none();
+        if first.is_some_and(|n| n > 0) && metric < INFINITY {
+            metric += 1;
+        }
+        Some(Told {
+            type_2,
+            metric: match first {
+                Some(n) if !type_2 => n.min(INFINITY),
+                _ => metric,
+            },
+            tag: int(Known::OspfTag).unwrap_or(0),
+            // The RIB knows.
+            via: None,
         })
     }
 

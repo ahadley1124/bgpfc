@@ -29,6 +29,11 @@ pub struct Config {
     pub max_paths: usize,
     /// Whether others are to route around us (RFC 6987).
     pub stub_router: bool,
+    /// Whether the not-so-stubby areas of a border router hear of its own external routes as
+    /// well as the backbone. RFC 3101 §2.3 has it so; BIRD tells the backbone alone.
+    pub nssa_externals: bool,
+    /// Whether routes from outside that several routers tell of alike are used together.
+    pub merge_externals: bool,
 }
 
 /// An area.
@@ -119,6 +124,9 @@ pub struct InterfaceConfig {
     pub hello: u16,
     /// Seconds without one after which a neighbor is gone.
     pub dead: u32,
+    /// Seconds to listen for who is Designated Router before one is chosen; RFC 2328 §9.1 has
+    /// it be those of `dead`.
+    pub wait: u32,
     /// Seconds after which what was not acknowledged is sent again.
     pub retransmit: u16,
     /// Seconds that a packet takes to get across.
@@ -157,6 +165,7 @@ impl InterfaceConfig {
         let same = InterfaceConfig {
             cost: new.cost,
             retransmit: new.retransmit,
+            wait: new.wait,
             delay: new.delay,
             auth: new.auth.clone(),
             name: new.name.clone(),
@@ -176,4 +185,7 @@ pub struct External {
     pub metric: u32,
     /// The tag.
     pub tag: u32,
+    /// The router to go to in place of us: one that is on a network of OSPF's as well, so that
+    /// others need not go by us (RFC 2328 §12.4.4.1).
+    pub forward: Option<IpAddr>,
 }

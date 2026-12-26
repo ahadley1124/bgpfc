@@ -73,6 +73,13 @@ pub(crate) fn load(auth: &igp::Auth) -> Result<Auth, String> {
                 .copy_from_slice(&secret);
             Ok(Auth::Password(password))
         }
+        // As BIRD has it: what is over that is left out.
+        igp::Auth::Plain(secret) => {
+            let mut password = [0; 8];
+            let long = secret.0.len().min(password.len());
+            password[..long].copy_from_slice(&secret.0[..long]);
+            Ok(Auth::Password(password))
+        }
         igp::Auth::Keys(all) => keys(all).map(Auth::Keys),
     }
 }
@@ -95,6 +102,7 @@ pub(crate) fn load_isis(auth: &igp::Auth) -> Result<isis::Auth, String> {
             }
             Ok(isis::Auth::Password(secret))
         }
+        igp::Auth::Plain(secret) => Ok(isis::Auth::Password(secret.0.to_vec())),
         igp::Auth::Keys(all) => keys(all).map(isis::Auth::Keys),
     }
 }
@@ -104,7 +112,10 @@ fn keys(all: &[igp::Key]) -> Result<Vec<Key>, String> {
         Ok(Key {
             id: k.id,
             hash: hash(k.algorithm),
-            secret: read(&k.secret_file, k.hex)?,
+            secret: match &k.secret {
+                Some(secret) => secret.0.to_vec(),
+                None => read(&k.secret_file, k.hex)?,
+            },
         })
     };
     all.iter().map(one).collect()
@@ -137,6 +148,7 @@ mod tests {
                 algorithm: Algorithm::HmacSha256,
                 secret_file: path,
                 hex,
+                secret: None,
             }])
         };
         let Ok(Auth::Keys(keys)) = load(&key(file("c", "00fF"), true)) else {

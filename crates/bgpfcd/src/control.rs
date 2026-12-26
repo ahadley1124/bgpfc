@@ -113,6 +113,7 @@ pub(crate) struct Ctx {
     pub(crate) mrt: Mrt,
     pub(crate) bmp: Bmp,
     pub(crate) flows: crate::flowspec::Flows,
+    pub(crate) igpd: crate::igpd::Igpd,
     pub(crate) local_as: Asn,
     pub(crate) router_id: RouterId,
     /// `writes yes;` for the HTTP API.
@@ -3358,7 +3359,15 @@ pub(crate) fn rib_routes(
     })
 }
 
-/// How many routes of `family` there are.
+/// How many routes each of `igps` OSPF protocols tells others of.
+pub(crate) fn rib_told(ctx: &Ctx, igps: usize) -> Later<Vec<usize>> {
+    Later::ask(ctx, RibQuery::Told(igps), |r| match r {
+        RibReply::Told(all) => Some(all),
+        _ => None,
+    })
+}
+
+/// The routes of our own.
 pub(crate) fn rib_own(ctx: &Ctx) -> Later<Vec<RouteReport>> {
     Later::ask(ctx, RibQuery::Own, |r| match r {
         RibReply::Own(all) => Some(all),
@@ -7531,6 +7540,7 @@ mod tests {
             coord,
             mrt,
             bmp: Bmp::new(rib2.clone()),
+            igpd: crate::igpd::Igpd::new(rib2.clone(), None).unwrap(),
             flows: crate::flowspec::Flows::start(rib2).unwrap(),
             local_as: Asn(65_000),
             router_id: RouterId::new(0xC000_0201).unwrap(),

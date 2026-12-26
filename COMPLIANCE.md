@@ -1429,7 +1429,7 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | 5340 §4.8.1 | Routers without the R-bit or V6-bit are not gone through; NU prefixes ignored | MUST / SHOULD NOT | done | ospf/spf.rs | |
 | 5340 §4.9 | Several interfaces to one link | | todo (each is an interface by itself) | | |
 | 5340 §A.1 | Protocol 89, DSCP CS6 | SHOULD | done | sys/raw.rs | |
-| 5340 §A.4.7, §A.4.8 | A forwarding address that others can reach | MUST | done | ospf/origin.rs | areas.rs `a_not_so_stubby_area_has_an_outside_of_its_own` |
+| 5340 §A.4.7, §A.4.8 | A forwarding address that others can reach | MUST | done (also that of a route told of for bgpfcd, whose next hop is on a network that OSPF speaks on) | ospf/origin.rs, igpd/ospf.rs `external` | areas.rs `a_not_so_stubby_area_has_an_outside_of_its_own`, `others_go_to_a_forwarding_address_themselves` |
 | 5340 §C.3 | An interface cost above 0 | MUST | done | config/igp.rs | |
 | 5838 §2.1 | Instance IDs by family | | done | config/igp.rs | |
 | 5838 §2.4 | The AF-bit, and Hellos without it discarded, but for IPv6 unicast | MUST | done | ospf/engine.rs `hello` | sim (IPv4 in version 3) |

@@ -191,6 +191,8 @@ impl Lowerer {
         let mut instance = Once::new("instance");
         let mut out = Ospf {
             pos: s.pos,
+            name: None,
+            merge_externals: true,
             version,
             afi: if version == 2 { Afi::Ipv4 } else { Afi::Ipv6 },
             instance: 0,
@@ -358,6 +360,7 @@ impl Lowerer {
             id: id?,
             kind: kind.value.unwrap_or(AreaKind::Normal),
             ranges,
+            stubnets: Vec::new(),
             interfaces,
         })
     }
@@ -408,10 +411,12 @@ impl Lowerer {
         let mut out = OspfInterface {
             pos: s.pos,
             name: name.value.clone(),
+            among: Vec::new(),
             cost: None,
             kind: None,
             hello: 10,
             dead: 40,
+            wait: None,
             retransmit: 5,
             delay: 1,
             priority: 1,
@@ -479,7 +484,7 @@ impl Lowerer {
                 self.err(t.pos, format!("two keys have the number {}", key.id));
             }
             Auth::Keys(keys) => keys.push(key),
-            Auth::Password(_) => both(self),
+            Auth::Password(_) | Auth::Plain(_) => both(self),
         }
     }
 
@@ -519,6 +524,7 @@ impl Lowerer {
             algorithm: algorithm.value.unwrap_or_default(),
             secret_file: secret_file.value?,
             hex: hex.value.unwrap_or(false),
+            secret: None,
         })
     }
 }

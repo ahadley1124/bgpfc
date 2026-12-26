@@ -10,6 +10,7 @@
 
 mod bgp;
 mod lower;
+mod ospf;
 mod others;
 mod read;
 
@@ -47,6 +48,11 @@ pub struct Settings {
     pub kernel: Vec<ChannelFilter>,
     /// The `direct` protocols.
     pub directs: Vec<Direct>,
+    /// The `ospf` protocols, which `bgpfc-igpd` runs.
+    pub ospf: Vec<Igp>,
+    /// What their routes go through on the way in, by its name among
+    /// [`Settings::filterings`].
+    pub igp_import: Option<String>,
     /// The socket for commands is for looking only.
     pub restricted: bool,
     /// The router ID is the lowest address of these interfaces, none being all of them.
@@ -95,6 +101,17 @@ pub struct Direct {
     pub families: Vec<AddressFamily>,
     /// Of which interfaces; none is all of them.
     pub interfaces: Vec<Interface>,
+}
+
+/// An `ospf` protocol.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Igp {
+    /// Its place among [`Settings::protocols`].
+    pub source: u16,
+    /// What it is told.
+    pub run: crate::igp::Ospf,
+    /// Which routes it tells others of.
+    pub export: ChannelFilter,
 }
 
 /// A pattern of interfaces.

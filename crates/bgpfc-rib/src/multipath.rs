@@ -199,6 +199,11 @@ impl Sink for Discard {
 }
 
 impl crate::Sessions {
+    /// Whether any destination may have several hops.
+    pub(crate) fn may_share(&self) -> bool {
+        self.multipath.enabled() || self.hops_given
+    }
+
     /// The routes of `dest` in use, the best first: with it those level
     /// with it, as many as [`Multipath`] allows with different next hops,
     /// in the order of the tie-breaks.
@@ -230,6 +235,11 @@ impl crate::Sessions {
     /// What the FIB is to send the traffic of `dest` through; `None`
     /// without a best route.
     pub(crate) fn hops(&self, dest: &Destination) -> Option<Hops> {
+        // Those that it came with say so.
+        let own = dest.best().and_then(|best| self.pool().attrs(best).extra());
+        if let Some(hops) = own.and_then(|e| e.hops.clone()) {
+            return Some(Hops::Several(hops));
+        }
         let ways: Vec<(Hop, Option<f32>)> = self
             .in_use(dest)
             .into_iter()
@@ -302,8 +312,8 @@ impl Rib {
         };
         let mut changed = 0;
         for (prefix, dest) in table.after(None) {
-            // One route has one hop, before and after.
-            if dest.candidates() < 2 {
+            // One route has one hop, before and after, unless it came with several.
+            if dest.candidates() < 2 && !self.s.hops_given {
                 continue;
             }
             let best = self.s.best(dest);

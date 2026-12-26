@@ -1091,7 +1091,7 @@ proptest! {
                 .filter(|((p, _), _)| Prefix::new(addr, p.prefix_len()) == Some(*p))
                 .max_by(|((p, m), _), ((q, n), _)| p.prefix_len().cmp(&q.prefix_len()).then(n.cmp(m)))
                 .map(|((p, m), v)| (*p, *m, *v));
-            prop_assert_eq!(k.lookup(addr), want, "{}", addr);
+            prop_assert_eq!(k.lookup_kernel(addr), want, "{}", addr);
         }
     }
 }

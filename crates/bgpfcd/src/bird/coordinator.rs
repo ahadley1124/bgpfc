@@ -77,6 +77,10 @@ pub(crate) struct History {
     before: Option<Config>,
     /// When that comes back.
     undo_at: Option<Instant>,
+    /// The file that is being applied, if it is not the usual one.
+    file: Option<PathBuf>,
+    /// It is the one before that is being applied.
+    undoing: bool,
 }
 
 impl History {
@@ -88,7 +92,19 @@ impl History {
             now: None,
             before: None,
             undo_at: None,
+            file: None,
+            undoing: false,
         }
+    }
+
+    /// Whether what is being applied ran before.
+    pub(crate) fn is_undoing(&self) -> bool {
+        self.undoing
+    }
+
+    /// The file that is being applied.
+    pub(crate) fn file<'a>(&'a self, opts: &'a crate::args::Args) -> &'a std::path::Path {
+        self.file.as_deref().unwrap_or(&opts.config)
     }
 
     /// Another configuration runs in place of `before`.
@@ -193,9 +209,11 @@ impl Coordinator<'_> {
 
     fn configure(&mut self, file: Option<PathBuf>, soft: bool) -> Result<String, String> {
         let mut opts = self.opts.clone();
-        opts.config = file.unwrap_or(opts.config);
+        opts.config = file.clone().unwrap_or(opts.config);
         let (new, engine) = crate::load_checked(&opts)?;
+        self.history.file = file;
         let done = self.apply(new, engine, soft);
+        self.history.file = None;
         match &done {
             Ok(summary) => bgpfc_log::info!("reloaded", summary = summary),
             Err(e) => {
@@ -212,12 +230,16 @@ impl Coordinator<'_> {
         let Ok(engine) = bgpfc_policy::Engine::new(&before) else {
             return Some(Err("the configuration before cannot run".to_owned()));
         };
-        Some(self.apply(before, engine, false))
+        self.history.undoing = true;
+        let done = self.apply(before, engine, false);
+        self.history.undoing = false;
+        Some(done)
     }
 
     /// End without a word to the neighbors, which then keep our routes (RFC 4724 §4.2), and
     /// leave the kernel's where they are for the next start.
     fn leave(&mut self) {
+        self.igpd.stop();
         self.rpki.begin_stop().finish();
         self.mrt.stop();
         self.remove_sockets();

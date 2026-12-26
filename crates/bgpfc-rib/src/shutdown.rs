@@ -162,6 +162,21 @@ impl Policies for Local {
         self.policies.import_reads_rov(peer)
     }
 
+    fn igps(&self) -> usize {
+        self.policies.igps()
+    }
+
+    fn for_igp(
+        &self,
+        igp: usize,
+        from: IpAddr,
+        to: (AddressFamily, Prefix),
+        attrs: &AttrSet,
+        rov: RovState,
+    ) -> Option<crate::igp::Told> {
+        self.policies.for_igp(igp, from, to, attrs, rov)
+    }
+
     fn for_kernel(
         &self,
         from: IpAddr,

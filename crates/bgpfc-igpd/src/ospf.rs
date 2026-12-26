@@ -7,6 +7,7 @@ use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime};
 
 use bgpfc_config::igp::{self, LinkKind};
+use bgpfc_control::igp::Told;
 use bgpfc_fib::interfaces::{Interface, Interfaces};
 use bgpfc_ospf::engine::{ALL_DESIGNATED_V4, ALL_DESIGNATED_V6, ALL_ROUTERS_V4, ALL_ROUTERS_V6};
 use bgpfc_ospf::neighbor::State;
@@ -25,6 +26,10 @@ use crate::secrets;
 use crate::speaker::{
     self, Between, Changed, Drops, Found, Installed, Port, Socket, Speaker, Taken,
 };
+
+/// Where the numbers of interfaces start that stand for networks which are told of alone
+/// ([`igp::Area::stubnets`]).
+pub(crate) const STUBNETS: u32 = 1 << 31;
 
 /// OSPF's number among the IP protocols (RFC 2328 §A.1).
 const PROTOCOL: u8 = 89;
@@ -54,12 +59,17 @@ pub(crate) struct Process {
     ports: BTreeMap<u32, (Port<RawSocket>, (String, bool))>,
     tx: SyncSender<Msg>,
     taken: Taken,
+    /// What bgpfcd has us tell others of.
+    told: BTreeMap<Prefix, Told>,
     drops: Drops,
 }
 
 /// How a process is called: `v2`, `v3`, or `v3-ipv4`, with its instance if that is not
 /// the first of its family.
 fn name(o: &igp::Ospf) -> String {
+    if let Some(name) = &o.name {
+        return name.clone();
+    }
     let (name, first) = match (o.version, o.afi) {
         (2, _) => ("v2", 0),
         (_, Afi::Ipv4) => ("v3-ipv4", 64),
@@ -106,6 +116,8 @@ fn engine_config(o: &igp::Ospf, router: std::net::Ipv4Addr) -> bgpfc_ospf::Confi
         areas: o.areas.iter().map(area).collect(),
         max_paths: o.max_paths.into(),
         stub_router: o.stub_router,
+        nssa_externals: o.name.is_none(),
+        merge_externals: o.merge_externals,
     }
 }
 
@@ -135,6 +147,7 @@ impl Process {
             auths: auths(&config)?,
             engine: Ospf::new(engine_config(&config, router), now, wall),
             taken: Taken::new(&config.redistribute, lists),
+            told: BTreeMap::new(),
             config,
             ports: BTreeMap::new(),
             tx,
@@ -173,10 +186,116 @@ impl Process {
         speaker::matching(all, |(_, i)| &i.name, name)
     }
 
+    /// The same in BIRD's language: the first that is about it, by its name or the address
+    /// `addr`.
+    fn interface_among(
+        &self,
+        name: &str,
+        addr: IpAddr,
+    ) -> Option<(&igp::Area, &igp::OspfInterface)> {
+        let all = self.config.areas.iter();
+        let mut all = all.flat_map(|a| a.interfaces.iter().map(move |i| (a, i)));
+        all.find(|(_, i)| bgpfc_config::bird::Interface::is_among(&i.among, name, addr))
+    }
+
+    /// What stands for the networks that are told of alone.
+    fn stubnets(&self) -> impl Iterator<Item = InterfaceConfig> {
+        let all = self.config.areas.iter();
+        let all = all.flat_map(|a| a.stubnets.iter().map(|s| (a.id, *s)));
+        (STUBNETS..)
+            .zip(all)
+            .map(|(index, (area, (net, cost)))| InterfaceConfig {
+                index,
+                name: String::new(),
+                area,
+                kind: Kind::Passive,
+                cost,
+                hello: 0,
+                dead: 0,
+                wait: 0,
+                retransmit: 0,
+                delay: 0,
+                priority: 0,
+                auth: bgpfc_ospf::auth::Auth::None,
+                mtu: 0,
+                ignore_mtu: true,
+                source: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                addresses: vec![(net.addr(), net.prefix_len())],
+            })
+    }
+
+    /// Tell others of a route from outside, or no longer.
+    pub(crate) fn tell(&mut self, prefix: Prefix, told: Option<Told>, now: Instant) {
+        let external = told.map(|t| self.external(&t));
+        self.engine.set_external(prefix, external, now);
+        match told {
+            Some(told) => drop(self.told.insert(prefix, told)),
+            None => drop(self.told.remove(&prefix)),
+        }
+    }
+
+    /// `t` as the engine takes it. Others may go to the next hop themselves if that is on a
+    /// network which OSPF speaks on.
+    fn external(&self, t: &Told) -> External {
+        let speaks = |(gateway, interface): &(Option<IpAddr>, u32)| {
+            let gateway = (*gateway)?;
+            if matches!(gateway, IpAddr::V6(a) if a.is_unicast_link_local()) {
+                return None;
+            }
+            let mut on = self.engine.interfaces().map(|i| &i.config);
+            let i = on.find(|c| c.index == *interface)?;
+            let mut nets = i.addresses.iter();
+            let covers =
+                |(a, len): &(IpAddr, u8)| Prefix::new(*a, *len).is_some_and(|p| p.covers(gateway));
+            (self.config.version == 3 || nets.any(covers)).then_some(gateway)
+        };
+        External {
+            type_2: t.type_2,
+            metric: t.metric,
+            tag: t.tag,
+            forward: t.via.as_ref().and_then(speaks),
+        }
+    }
+
+    /// The path to `prefix` with, for a network of ours, the interface that is on it.
+    pub(crate) fn path(&self, prefix: &Prefix) -> Option<bgpfc_ospf::Path> {
+        let mut path = self.engine.table().get(prefix)?;
+        if path.hops.is_empty() {
+            let is_on = |(a, len): &(IpAddr, u8)| Prefix::new(*a, *len).as_ref() == Some(prefix);
+            let host = |(a, _): &(IpAddr, u8)| Prefix::host(*a) == *prefix;
+            let mut on = self.engine.interfaces().map(|i| &i.config);
+            let on = on.find(|c| c.addresses.iter().any(|a| is_on(a) || host(a)))?;
+            path.hops.push(bgpfc_ospf::Hop {
+                interface: on.index,
+                gateway: None,
+            });
+        }
+        Some(path)
+    }
+
+    /// Have what [`Process::tell`] changed go out.
+    pub(crate) fn settle(&mut self, now: Instant, changed: &mut Changed) {
+        let mut out = Vec::new();
+        self.engine.settle(now, &mut out);
+        self.carry_out(out, changed);
+    }
+
+    /// Whether some neighbor knows all that we do.
+    pub(crate) fn has_neighbors(&self) -> bool {
+        let mut all = self.engine.interfaces().flat_map(|i| i.neighbors.values());
+        all.any(|n| n.state == State::Full)
+    }
+
     /// What the engine is told of the kernel's interface `i`, if it is one of ours and
     /// can be used.
     fn interface_config(&self, i: &Interface) -> Option<InterfaceConfig> {
-        let (area, c) = self.interface_for(&i.name)?;
+        let (area, c) = if self.config.name.is_some() {
+            let first = i.addresses.first();
+            let unknown = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+            self.interface_among(&i.name, first.map_or(unknown, |(a, _)| *a))?
+        } else {
+            self.interface_for(&i.name)?
+        };
         let link_local = |a: &IpAddr| matches!(a, IpAddr::V6(a) if a.is_unicast_link_local());
         let ours = |a: &IpAddr| match self.config.afi {
             Afi::Ipv4 => a.is_ipv4(),
@@ -199,7 +318,9 @@ impl Process {
             _ => i.addresses.iter().map(|(a, _)| *a).find(link_local),
         };
         // Without an address to send from there is nothing to say either.
-        let source = source.or((!speaks).then_some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)))?;
+        // NOTE(interop): in version 3 BIRD has an interface with a link-local address alone.
+        let quiet = !speaks && (self.config.name.is_none() || self.config.version == 2);
+        let source = source.or(quiet.then_some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)))?;
         Some(InterfaceConfig {
             index: i.index,
             name: i.name.clone(),
@@ -211,6 +332,7 @@ impl Process {
             }),
             hello: c.hello,
             dead: c.dead,
+            wait: c.wait.unwrap_or(c.dead),
             retransmit: c.retransmit,
             delay: c.delay,
             priority: c.priority,
@@ -420,6 +542,7 @@ impl Speaker for Process {
         let wanted: BTreeMap<u32, InterfaceConfig> = (all.all.values())
             .filter(|i| i.up)
             .filter_map(|i| Some((i.index, self.interface_config(i)?)))
+            .chain(self.stubnets().map(|s| (s.index, s)))
             .collect();
         let up: Vec<u32> = self.engine.interfaces().map(|i| i.config.index).collect();
         for index in up {
@@ -435,6 +558,15 @@ impl Speaker for Process {
             }
             self.engine.interface_up(config, now, &mut out);
         }
+        // Some may be on a network that OSPF speaks on now, or no longer.
+        let told: Vec<_> = (self.told.iter())
+            .filter(|(_, t)| t.via.is_some())
+            .map(|(p, t)| (*p, self.external(t)))
+            .collect();
+        for (prefix, external) in told {
+            self.engine.set_external(prefix, Some(external), now);
+        }
+        self.engine.settle(now, &mut out);
         self.carry_out(out, changed);
     }
 
@@ -504,6 +636,7 @@ fn external(m: igp::Metric) -> External {
         type_2: m.type_2,
         metric: m.metric,
         tag: m.tag,
+        forward: None,
     }
 }
 

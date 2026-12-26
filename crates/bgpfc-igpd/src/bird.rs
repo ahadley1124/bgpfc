@@ -26,7 +26,7 @@ use bgpfc_ospf::{AreaKind, At, Kind, Path, PathKind, Version};
 use bgpfc_wire::prefix::Prefix;
 
 use crate::daemon::{Daemon, Msg};
-use crate::ospf::Process;
+use crate::ospf::{Process, STUBNETS};
 
 /// The lines of an answer, each with its number, and the last one.
 pub(crate) type Answer = (Vec<(u16, String)>, (u16, String));
@@ -90,7 +90,10 @@ fn ask(
 /// elsewhere (`v2`, `v3`) they are known too.
 fn processes(d: &Daemon) -> impl Iterator<Item = (String, &Process)> {
     let numbered = d.ospf.iter().enumerate();
-    numbered.map(|(i, p)| (format!("ospf{}", i + 1), p))
+    numbered.map(|(i, p)| {
+        let own = p.config.name.clone();
+        (own.unwrap_or_else(|| format!("ospf{}", i + 1)), p)
+    })
 }
 
 /// Answer `command`.
@@ -243,6 +246,17 @@ impl Lines<'_> {
         let named = |(name, p): &(String, &Process)| {
             (o.name.as_ref()).is_none_or(|n| n == name || *n == p.name)
         };
+        if o.what == Ospf::Summary {
+            for (i, (name, p)) in processes(d).filter(named).enumerate() {
+                if i > 0 {
+                    self.line(code::OSPF, "");
+                }
+                self.summary(&name, p);
+            }
+            if processes(d).any(|x| named(&x)) {
+                return nothing();
+            }
+        }
         let found = processes(d).find(named);
         let Some((name, p)) = found else {
             let text = match &o.name {
@@ -257,10 +271,12 @@ impl Lines<'_> {
             return (code::PARSE_ERROR, text);
         }
         let wanted = |i: &&Interface| {
-            (o.interface.as_ref()).is_none_or(|pattern| glob(pattern, &i.config.name))
+            i.config.index < STUBNETS
+                && (o.interface.as_ref()).is_none_or(|pattern| glob(pattern, &i.config.name))
         };
         match o.what {
-            Ospf::Summary => self.summary(&name, p),
+            // Done above.
+            Ospf::Summary => {}
             Ospf::Interfaces => {
                 self.line(code::OSPF_INTERFACES, format!("{name}:"));
                 for i in p.engine.interfaces().filter(wanted) {
@@ -302,19 +318,21 @@ impl Lines<'_> {
             self.line(code::OSPF, text);
         }
         for (id, area) in &c.areas {
-            let backbone = if *id == BACKBONE { " [BACKBONE]" } else { "" };
-            let interfaces = || p.engine.interfaces().filter(|i| i.config.area == *id);
+            let backbone = if *id == BACKBONE { "[BACKBONE]" } else { "" };
+            let is_its = |i: &&Interface| i.config.area == *id && i.config.index < STUBNETS;
+            let interfaces = || p.engine.interfaces().filter(is_its);
             let neighbors = || interfaces().flat_map(|i| i.neighbors.values());
             let (stub, nssa) = (
                 matches!(area.kind, AreaKind::Stub(_)),
                 matches!(area.kind, AreaKind::Nssa(_)),
             );
             for text in [
-                format!("\tArea: {id} ({}){backbone}", id.to_bits()),
+                format!("\tArea: {id} ({}) {backbone}", id.to_bits()),
                 format!("\t\tStub:\t{}", yes(stub)),
                 format!("\t\tNSSA:\t{}", yes(nssa)),
                 // There are no virtual links.
                 "\t\tTransit:\tNo".to_owned(),
+                format!("\t\tNSSA translation:\t{}", yes(p.engine.translates(*id))),
                 format!("\t\tNumber of interfaces:\t{}", interfaces().count()),
                 format!("\t\tNumber of neighbors:\t{}", neighbors().count()),
                 format!(
@@ -322,7 +340,27 @@ impl Lines<'_> {
                     neighbors().filter(|n| is_full(n)).count()
                 ),
             ] {
-                self.line(code::OSPF, text);
+                if nssa || !text.contains("translation") {
+                    self.line(code::OSPF, text);
+                }
+            }
+            if !area.ranges.is_empty() {
+                self.line(code::OSPF, "\t\tArea networks:");
+            }
+            for r in &area.ranges {
+                let within = |(net, path): (Prefix, bgpfc_ospf::Path)| {
+                    path.kind == PathKind::IntraArea && path.area == *id && r.prefix.contains(&net)
+                };
+                let (how, active) = (
+                    if r.advertise { "Advertise" } else { "Hidden" },
+                    if p.engine.table().iter().any(within) {
+                        "Active"
+                    } else {
+                        ""
+                    },
+                );
+                let net = r.prefix.to_string();
+                self.line(code::OSPF, format!("\t\t\t{net:>18}\t{how}\t{active}"));
             }
         }
     }
@@ -333,10 +371,12 @@ impl Lines<'_> {
             .addresses
             .first()
             .and_then(|(a, len)| Prefix::new(*a, *len));
+        let net = net.filter(|_| p.engine.config().version == Version::V2);
         let net = net.map_or_else(|| "IID 0".to_owned(), |n| n.to_string());
         let (kind, state) = match (c.kind, i.state) {
             (Kind::PointToPoint, _) => ("ptp", "PtP"),
-            (Kind::Loopback, _) => ("broadcast", "Loopback (stub)"),
+            // NOTE(interop): as BIRD has it, though there is nobody to wait for.
+            (Kind::Loopback, _) => ("nbma", "Waiting (stub)"),
             (Kind::Passive, _) => ("broadcast", "Waiting (stub)"),
             (_, InterfaceState::Waiting) => ("broadcast", "Waiting"),
             (_, InterfaceState::Designated) => ("broadcast", "DR"),
@@ -350,15 +390,24 @@ impl Lines<'_> {
             format!("\tState: {state}"),
             format!("\tPriority: {}", c.priority),
             format!("\tCost: {}", c.cost),
-            "\tECMP weight: 1".to_owned(),
-            format!("\tHello timer: {}", c.hello),
-            format!("\tWait timer: {}", c.dead),
+        ] {
+            self.line(code::OSPF_INTERFACES, text);
+        }
+        if p.engine.config().max_paths > 1 {
+            self.line(code::OSPF_INTERFACES, "\tECMP weight: 1");
+        }
+        self.line(code::OSPF_INTERFACES, format!("\tHello timer: {}", c.hello));
+        if kind == "nbma" {
+            self.line(code::OSPF_INTERFACES, "\tPoll timer: 20");
+        }
+        for text in [
+            format!("\tWait timer: {}", c.wait),
             format!("\tDead timer: {}", c.dead),
             format!("\tRetransmit timer: {}", c.retransmit),
         ] {
             self.line(code::OSPF_INTERFACES, text);
         }
-        if kind != "broadcast" {
+        if kind == "ptp" {
             return;
         }
         for (what, who) in [
@@ -435,7 +484,8 @@ impl Lines<'_> {
                 let distance = distances.networks.get(&key).copied();
                 if !self.node(
                     &format!("network {name}"),
-                    Some(h.key.router),
+                    // In version 3 it is in the name.
+                    (version == Version::V2).then_some(h.key.router),
                     distance,
                     all,
                 ) {
@@ -444,6 +494,16 @@ impl Lines<'_> {
                 let routers = read_network(version, body).map(|(.., r)| r);
                 for r in routers.unwrap_or_default() {
                     self.line(code::OSPF_TOPOLOGY, format!("\t\trouter {r}"));
+                }
+                if !state || version == Version::V2 {
+                    continue;
+                }
+                for (_, body) in of(LsType::INTRA_PREFIX, h.key.router) {
+                    let its = IntraPrefixBody::read(p.engine.config().afi, body).ok();
+                    let its = its.filter(|b| b.of.kind == LsType::NETWORK && b.of.id == h.key.id);
+                    for x in its.into_iter().flat_map(|b| b.prefixes) {
+                        self.line(code::OSPF_TOPOLOGY, format!("\t\taddress {}", x.prefix));
+                    }
                 }
             }
         }
@@ -507,7 +567,7 @@ impl Lines<'_> {
                     tag => format!(" tag {tag:08x}"),
                 };
                 let two = if x.type_2 { "2" } else { "" };
-                let text = format!("{name} {}{via} metric{two} {}{tag}", x.prefix, x.metric);
+                let text = format!("{name} {} metric{two} {}{via}{tag}", x.prefix, x.metric);
                 texts.push(text);
             }
         }
@@ -528,7 +588,9 @@ impl Lines<'_> {
                 At::Area(a) => (1, a.to_bits()),
                 At::Link(i) => (2, *i),
             };
-            (place, h.key.router, h.key.kind, h.key.id)
+            // NOTE(interop): what a router says of itself, and then all else by its number.
+            let is_other = h.key.kind != LsType::ROUTER;
+            (place, h.key.router, is_other, h.key.id, h.key.kind)
         });
         for (at, h, _) in all {
             let kind = match c.version {

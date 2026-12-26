@@ -74,6 +74,7 @@ use crate::bmp::Feed;
 use crate::convergence::Tracker;
 use crate::coordinator::PeerTable;
 use crate::fib_queue::FibQueue;
+use crate::igpd::Igps;
 use crate::messages::{
     AdjRibsInRoute, ArrivalMsg, FibMsg, Intervals, NeighborSettings, NextHopsReport, PAGE,
     PeerInput, Recorded, RefreshingReport, RestartReport, RibMsg, RibQuery, RibReply, RibSettings,
@@ -192,6 +193,7 @@ fn run(
                     let report = start.as_ref().map(|s| s.report(now));
                     let _ = reply.send(RibReply::Convergence(report));
                 }
+                RibMsg::Igp(m) => (out.igps.take(m)).heed(&mut rib, now, &mut feed.tee(&mut out)),
                 msg => handle(
                     (&mut rib, checker.as_ref()),
                     &mut settings,
@@ -211,9 +213,7 @@ fn run(
         }
         pages.import(&mut rib, idle, now, &mut feed.tee(&mut out));
         feed.after(&mut rib);
-        if rib.flows_changed()
-            && let Some(bell) = &bell
-        {
+        if let Some(bell) = bell.as_ref().filter(|_| rib.flows_changed()) {
             bell.ring();
         }
         if !(update && inbox.update_waits(rx) && out.may_hold(now)) {
@@ -374,6 +374,7 @@ fn handle(
         | RibMsg::CheckWith(_)
         | RibMsg::Checked(_)
         | RibMsg::SetAwaited(_)
+        | RibMsg::Igp(_)
         | RibMsg::Room => {}
         RibMsg::Query(q, reply) => {
             let _ = reply.send(answer(rib, transitions, &q));
@@ -416,10 +417,7 @@ fn handle(
             bgpfc_log::debug!("rib: rpki aspa", mode = mode);
             rib.set_aspa(mode, now, out);
         }
-        RibMsg::SetStartup(startup) => {
-            bgpfc_log::debug!("rib: rpki startup", startup = startup);
-            rib.set_startup(startup, now, out);
-        }
+        RibMsg::SetStartup(startup) => set_startup(rib, startup, now, out),
         RibMsg::SetMultipath(multipath) => set_multipath(rib, multipath, out),
         RibMsg::SetIgpCost(source) => rib.set_igp_cost(source, now, out),
         RibMsg::SetOrigination(config) => rib.set_origination(config, now, out),
@@ -430,6 +428,11 @@ fn handle(
         // After the changes of the table it follows, which went first.
         RibMsg::VerifyFib => verify_fib(fib),
     }
+}
+
+fn set_startup(rib: &mut Rib, startup: bgpfc_rpki::Startup, now: Instant, out: &mut impl Sink) {
+    bgpfc_log::debug!("rib: rpki startup", startup = startup);
+    rib.set_startup(startup, now, out);
 }
 
 /// A ROUTE-REFRESH of a peer, of whichever kind (RFC 2918, RFC 5291, RFC 7313).
@@ -1108,6 +1111,8 @@ struct Deliver<'a> {
     /// input was handled (RFC 4724 §4.1): [`selection_done`] takes them
     /// once the changes before them have gone to the FIB.
     selected: Vec<AddressFamily>,
+    /// The OSPF protocols.
+    igps: Igps,
 }
 
 /// The message of the line for [`Output::OutOfLabels`].
@@ -1126,6 +1131,7 @@ impl<'a> Deliver<'a> {
             patience: HOLD,
             open: false,
             selected: Vec::new(),
+            igps: Igps::default(),
         }
     }
 
@@ -1343,6 +1349,7 @@ impl Sink for Deliver<'_> {
                     self.send(true);
                 }
             }
+            Output::Igp { igp, prefix, told } => self.igps.tell(igp, prefix, told),
             Output::Label { label, hop } => self.lead(label, hop),
             Output::OutOfLabels => bgpfc_log::error!(NO_LABEL),
             Output::Send { peer, messages } => self.hold(peer, messages),
@@ -2049,6 +2056,19 @@ fn routes(
             .take(PAGE)
             .map(|(prefix, b)| route_report(rib, prefix, &b, true))
             .collect(),
+        Which::Told(igp) => (rib.loc_rib_after(family, after))
+            .filter(|(prefix, _)| rib.tells(igp, *prefix))
+            .take(PAGE)
+            .map(|(prefix, b)| route_report(rib, prefix, &b, true))
+            .collect(),
+        Which::NotTold(igp, own) => (rib.loc_rib_after(family, after))
+            .filter(|(prefix, b)| {
+                let source = b.attrs.extra().and_then(|e| e.source);
+                !rib.tells(igp, *prefix) && source != Some(own)
+            })
+            .take(PAGE)
+            .map(|(prefix, b)| route_report(rib, prefix, &b, true))
+            .collect(),
         Which::Offered(addr) => (rib.offered_after(addr, family, after).take(PAGE))
             .map(|o| route_report(rib, o.prefix, &o.route, true))
             .collect(),
@@ -2085,6 +2105,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
             })
         }
         RibQuery::Totals(family) => RibReply::Totals(rib.totals(*family)),
+        RibQuery::Told(igps) => RibReply::Told(rib.told(*igps)),
         RibQuery::Own => {
             let own = rib.own_routes();
             RibReply::Own(

@@ -44,6 +44,7 @@ fn with_coordinator(
         mrt: crate::mrt::Mrt::start(config.router_id, rib_tx.clone()).unwrap(),
         bmp: crate::bmp::Bmp::new(rib_tx.clone()),
         flows: crate::flowspec::Flows::start(rib_tx.clone()).unwrap(),
+        igpd: crate::igpd::Igpd::new(rib_tx.clone(), None).unwrap(),
         rpki: crate::rpki::Rpki::start(&config.rpki, config.router_id, rib_tx.clone()).unwrap(),
         restart: Arc::default(),
         systemd: crate::lifecycle::Systemd::default(),

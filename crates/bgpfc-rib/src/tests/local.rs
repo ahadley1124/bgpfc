@@ -7,8 +7,11 @@ use proptest::prelude::*;
 
 use super::nexthop::{all, connected, table, vrps};
 use super::*;
-use crate::local::{ORIGINATION_INTERVAL, Way};
-use crate::nexthop::{Hop, KernelChange, KernelRoute, KernelUpdate, OnLink, Resolution, Via};
+use crate::igp::Told;
+use crate::local::{Learned, ORIGINATION_INTERVAL, Way};
+use crate::nexthop::{
+    Hop, IgpCost, KernelChange, KernelRoute, KernelUpdate, OnLink, Resolution, Via,
+};
 use crate::{LocalSource, Network, Origination, Verdict};
 
 /// `rtm_protocol` of OSPF routes, and of static ones.
@@ -525,4 +528,191 @@ fn the_networks_of_interfaces_are_announced() {
     let out = outputs(|o| rib.kernel(networks(vec![]), now(), o));
     let both = vec![p("192.0.2.1/32"), p("198.51.100.0/24")];
     assert_eq!(told(&out, &i2), (vec![], both));
+}
+
+/// A policy that has one IGP tell of the routes of our own that are static.
+struct TellsStatics;
+
+impl Policies for TellsStatics {
+    fn import(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        _: &AttrSet,
+        _: RovState,
+    ) -> crate::Imported {
+        Verdict::Accept.into()
+    }
+
+    fn export(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        _: &AttrSet,
+        _: RovState,
+    ) -> Verdict {
+        Verdict::Accept
+    }
+
+    fn igps(&self) -> usize {
+        1
+    }
+
+    fn for_igp(
+        &self,
+        _: usize,
+        from: IpAddr,
+        (_, prefix): (AddressFamily, Prefix),
+        _: &AttrSet,
+        _: RovState,
+    ) -> Option<Told> {
+        (LocalSource::of(from) == Some(LocalSource::Originated)).then(|| Told {
+            type_2: true,
+            metric: prefix.prefix_len().into(),
+            tag: 0,
+            via: None,
+        })
+    }
+}
+
+fn learned(ways: &[(Option<&str>, u32)], cost: u32) -> Learned {
+    Learned {
+        ways: ways.iter().map(|(a, oif)| (a.map(ip), *oif)).collect(),
+        cost,
+        own: vec![(7, [1].into())],
+    }
+}
+
+/// What an IGP has found is a route of ours, with one or several hops, and neighbors' next hops
+/// are found through it, the nearer one before the other.
+#[test]
+fn routes_of_an_igp_are_used_and_lead_to_next_hops() {
+    let (mut rib, _, i2) = rib();
+    outputs(|o| rib.set_igp_cost(IgpCost::Learned, now(), o));
+    let one = |prefix: &str, l: Option<Learned>| vec![(p(prefix), l)];
+    let first = learned(&[(Some("10.0.0.7"), 2)], 20);
+    let out = outputs(|o| rib.learn(4, one("192.0.2.0/24", Some(first)), now(), o));
+    let hop = fib(&out)[0].next_hop.clone().unwrap();
+    assert!(matches!(&hop, crate::Hops::One(h) if h.gateway == ip("10.0.0.7")));
+
+    // Another way as good: the kernel shares among them.
+    let both = learned(&[(Some("10.0.0.7"), 2), (Some("10.0.0.8"), 2)], 20);
+    let out = outputs(|o| rib.learn(4, one("192.0.2.0/24", Some(both)), now(), o));
+    let change = fib(&out)[0].clone();
+    assert_eq!(change.previous, Some(hop));
+    let Some(crate::Hops::Several(hops)) = change.next_hop else {
+        panic!("{change:?}");
+    };
+    let gateways: Vec<IpAddr> = hops.iter().map(|w| w.hop.gateway).collect();
+    assert_eq!(gateways, [ip("10.0.0.7"), ip("10.0.0.8")]);
+
+    // One on a link of ours, as the kernel has it.
+    let link = learned(&[(None, 3)], 10);
+    let out = outputs(|o| rib.learn(4, one("192.0.3.0/24", Some(link)), now(), o));
+    assert!(matches!(&fib(&out)[0].next_hop, Some(crate::Hops::One(h)) if h.is_link()));
+
+    // A next hop is found through it, at its cost, which decides: the nearer one is used.
+    let far = learned(&[(Some("10.0.0.9"), 2)], 30);
+    outputs(|o| rib.learn(4, one("198.18.0.0/24", Some(far)), now(), o));
+    let i3 = peer("10.0.0.3", LOCAL_AS.0, 1);
+    outputs(|o| rib.peer_up(i3.clone(), now(), o));
+    let route = attrs(&[], "198.18.0.1");
+    outputs(|o| rib.update(i3.addr, &announce(&["198.51.100.0/24"], &route), now(), o));
+    let route = attrs(&[], "192.0.2.1");
+    outputs(|o| rib.update(i2.addr, &announce(&["198.51.100.0/24"], &route), now(), o));
+    let best = |rib: &Rib| {
+        rib.candidates(V4, p("198.51.100.0/24"))
+            .first()
+            .map(|r| r.peer)
+    };
+    assert_eq!(best(&rib), Some(i2.addr));
+    // It gets farther than the other.
+    let farther = learned(&[(Some("10.0.0.7"), 2)], 40);
+    outputs(|o| rib.learn(4, one("192.0.2.0/24", Some(farther)), now(), o));
+    assert_eq!(best(&rib), Some(i3.addr));
+    // And goes, and with it what is found through it.
+    outputs(|o| rib.learn(4, one("198.18.0.0/24", None), now(), o));
+    assert_eq!(best(&rib), Some(i2.addr));
+
+    // The protocol goes by another number: nothing changes. None is left: its routes go.
+    let out = fib(&outputs(|o| rib.learn_from(&[(4, 5)], now(), o)));
+    assert!(out.iter().all(|c| c.next_hop == c.previous), "{out:?}");
+    let out = outputs(|o| rib.learn_from(&[], now(), o));
+    assert_eq!(fib(&out).iter().filter(|c| c.next_hop.is_none()).count(), 3);
+    assert_eq!(best(&rib), None);
+}
+
+/// A static route with several ways goes those that there are.
+#[test]
+fn a_static_route_goes_several_ways() {
+    let (mut rib, ..) = rib();
+    let gateway = |a: &str, weight| (Way::Gateway(ip(a)), weight);
+    let ways = vec![
+        gateway("10.0.0.7", 1),
+        gateway("10.9.0.7", 3),
+        gateway("10.0.0.8", 2),
+    ];
+    let own = networks([way("192.0.2.0/24", Way::Several(ways))]);
+    let shares = |out: &[Output]| {
+        let last = fib(out).last().unwrap().next_hop.clone();
+        let Some(crate::Hops::Several(hops)) = last else {
+            panic!("{last:?}");
+        };
+        let share = |w: &crate::multipath::Weighted| (w.hop.gateway, w.weight);
+        hops.iter().map(share).collect::<Vec<_>>()
+    };
+    let out = outputs(|o| rib.set_origination(own, now(), o));
+    let near = [(ip("10.0.0.7"), 1), (ip("10.0.0.8"), 2)];
+    assert_eq!(shares(&out), near);
+    // The third one's network comes.
+    let far = KernelUpdate::Changes(vec![KernelChange::Route(connected("10.9.0.0/24", 3))]);
+    let mut out = outputs(|o| rib.kernel(far, now(), o));
+    out.extend(outputs(|o| rib.flush(now() + ORIGINATION_INTERVAL, o)));
+    let all = [near[0], near[1], (ip("10.9.0.7"), 3)];
+    assert_eq!(shares(&out), all);
+}
+
+/// An IGP hears of what policy says, of where it goes, and of each change once.
+#[test]
+fn an_igp_tells_others_of_what_policy_says() {
+    let (mut rib, ..) = rib();
+    outputs(|o| rib.set_policies(Box::new(TellsStatics), &[], now(), o));
+    let told = |out: &[Output]| {
+        let one = |o: &Output| match o {
+            Output::Igp {
+                igp: 0,
+                prefix,
+                told,
+            } => Some((*prefix, told.map(|t| (t.metric, t.via)))),
+            _ => None,
+        };
+        out.iter().filter_map(one).collect::<Vec<_>>()
+    };
+    let to = |a: &str| way("192.0.2.0/24", Way::Gateway(ip(a)));
+    let own = networks([to("10.0.0.7"), network("192.0.3.0/25")]);
+    let out = outputs(|o| rib.set_origination(own.clone(), now(), o));
+    let via = |a: &str| Some((ip(a), 2));
+    let first = (p("192.0.2.0/24"), Some((24, via("10.0.0.7"))));
+    let second = (p("192.0.3.0/25"), Some((25, None)));
+    assert_eq!(told(&out), [first, second]);
+    // What it has found itself is none of those.
+    let l = learned(&[(Some("10.0.0.7"), 2)], 20);
+    let out = outputs(|o| rib.learn(4, vec![(p("198.18.0.0/24"), Some(l))], now(), o));
+    assert_eq!(told(&out), []);
+    // Asked again, it knows; one that has started anew is told all.
+    assert_eq!(told(&outputs(|o| rib.tell_igps(false, o))), []);
+    assert_eq!(told(&outputs(|o| rib.tell_igps(true, o))), [first, second]);
+    // The route goes elsewhere, and goes.
+    let later = now() + ORIGINATION_INTERVAL;
+    let own = networks([to("10.0.0.8"), network("192.0.3.0/25")]);
+    let mut out = outputs(|o| rib.set_origination(own, now(), o));
+    out.extend(outputs(|o| rib.flush(later, o)));
+    let moved = (p("192.0.2.0/24"), Some((24, via("10.0.0.8"))));
+    assert_eq!(told(&out).last(), Some(&moved));
+    let out = outputs(|o| rib.set_origination(Origination::default(), later, o));
+    let mut gone = told(&out);
+    gone.sort();
+    assert_eq!(gone, [(p("192.0.2.0/24"), None), (p("192.0.3.0/25"), None)]);
 }

@@ -76,6 +76,7 @@ pub mod export;
 mod extra;
 mod flows;
 mod groups;
+pub mod igp;
 mod labels;
 pub mod limits;
 pub mod local;
@@ -403,6 +404,24 @@ pub trait Policies: Send + std::marker::Sync {
         false
     }
 
+    /// How many IGPs there are that tell others of routes which are not their own.
+    fn igps(&self) -> usize {
+        0
+    }
+
+    /// Whether and how the one in the place `igp` among them tells of the best route to a
+    /// destination, which is `from` that peer and used with the state `rov`.
+    fn for_igp(
+        &self,
+        _igp: usize,
+        _from: IpAddr,
+        _to: (AddressFamily, Prefix),
+        _attrs: &AttrSet,
+        _rov: RovState,
+    ) -> Option<igp::Told> {
+        None
+    }
+
     /// Of a configuration that announces the networks of interfaces: which of its sources
     /// takes the network `prefix` that the interface `name` has the address `addr` in, if one
     /// does ([`Extra::source`]).
@@ -577,6 +596,16 @@ pub enum Output {
         but: Option<IpAddr>,
         /// Framed messages.
         messages: Vec<Vec<u8>>,
+    },
+    /// The IGP in this place among [`Policies::igps`] is to tell others of `prefix` with
+    /// this from now on, or no longer.
+    Igp {
+        /// Its place.
+        igp: usize,
+        /// The destination.
+        prefix: Prefix,
+        /// With what.
+        told: Option<igp::Told>,
     },
     /// What comes to us with `label` goes to `hop` from now on, with its labels in place of
     /// this one, or nowhere.
@@ -1141,6 +1170,10 @@ struct Sessions {
     multipath: Multipath,
     /// The hops of each destination the FIB was given several for.
     several: PrefixMap<Hops>,
+    /// A route has come with several hops of its own ([`Extra::hops`]).
+    hops_given: bool,
+    /// What the IGPs tell others of.
+    telling: igp::Telling,
     /// Pending wake-ups, earliest first. Each `Pacing` knows the one live
     /// entry per destination; an entry an earlier one replaced stays
     /// until due and is then ignored, and those of a peer that went down
@@ -1582,6 +1615,8 @@ impl Rib {
                 page: usize::MAX,
                 multipath: Multipath::default(),
                 several: PrefixMap::default(),
+                hops_given: false,
+                telling: igp::Telling::new(),
                 deadlines: BinaryHeap::new(),
                 sweeps: BinaryHeap::new(),
                 restart_timers: BinaryHeap::new(),
@@ -2527,7 +2562,7 @@ impl Rib {
         // The destination as it is now, for the peers sent several paths of
         // it and the FIB, if it gets several; nothing to look up if neither
         // does.
-        let look = self.s.path_senders > 0 || self.s.multipath.enabled();
+        let look = self.s.path_senders > 0 || self.s.may_share();
         let tables = &self.tables;
         let dest = |d: &Dirty| {
             let table = look.then(|| tables.get(d.family)).flatten();
@@ -3719,7 +3754,7 @@ impl Sessions {
         // reports against that.
         let mut next_hop = None;
         let mut previous = None;
-        if self.multipath.enabled() && family.is_unicast() {
+        if self.may_share() && family.is_unicast() {
             (previous, next_hop) = self.note_hops(prefix, dest);
         }
         let next_hop =
@@ -3730,7 +3765,11 @@ impl Sessions {
         let previous = old.and_then(|r| self.to_kernel((family, prefix), r, previous));
         // A route of our own that the kernel has is not installed.
         let hops = next_hop.is_some() || previous.is_some();
-        if hops && (route_changed || next_hop != previous) {
+        let moved = next_hop != previous;
+        if (route_changed || moved) && family.is_unicast() && self.cx.policies.igps() > 0 {
+            self.tell_igps((family, prefix), new, out);
+        }
+        if hops && (route_changed || moved) {
             out.put(Output::Fib(FibChange {
                 family,
                 prefix,

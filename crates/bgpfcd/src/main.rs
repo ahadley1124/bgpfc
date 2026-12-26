@@ -29,6 +29,7 @@ mod dynamic;
 mod fib;
 mod fib_queue;
 mod flowspec;
+mod igpd;
 mod kernel;
 mod lifecycle;
 mod malformed;
@@ -425,6 +426,7 @@ fn run(
     let mrt = start_mrt(&config, &rib_tx);
     let bmp = bmp::Bmp::new(rib_tx.clone());
     let flows = start_flows(&config, &rib_tx);
+    let igpd = start_igpd(&config, opts, &rib_tx);
     start_control(
         &config,
         control::Ctx {
@@ -435,6 +437,7 @@ fn run(
             mrt: mrt.clone(),
             bmp: bmp.clone(),
             flows: flows.clone(),
+            igpd: igpd.clone(),
             local_as: config.local_as,
             router_id: config.router_id,
             writes: config.control.http.as_ref().is_some_and(|h| h.writes),
@@ -478,9 +481,7 @@ fn run(
     // are validated once, on arrival.
     let rpki = start_rpki(&config, &rib_tx);
     // Its ports are above 1023: opened once a BGP session needs them.
-    let settings = bfd::settings(&config, &watched);
-    let bfd = bfd::Bfd::start(settings, config.device(), Arc::clone(&table));
-    let bfd = or_exit(bfd.map_err(|e| format!("bfd: {e}")));
+    let bfd = start_bfd(&config, &watched, &table);
     for peer in peers {
         peer.equipped(&bfd, &mrt, &signing).start();
     }
@@ -503,6 +504,7 @@ fn run(
         mrt,
         bmp,
         flows,
+        igpd,
         listeners,
         rib_tx,
         fib_tx,
@@ -570,6 +572,30 @@ fn start_mrt(config: &bgpfc_config::Config, rib: &SyncSender<RibMsg>) -> mrt::Mr
             std::process::exit(1);
         }
     }
+}
+
+/// The threads of BFD. Exits if they cannot start.
+fn start_bfd(config: &bgpfc_config::Config, watched: &bfd::Loaded, table: &PeerTable) -> bfd::Bfd {
+    let settings = bfd::settings(config, watched);
+    let bfd = bfd::Bfd::start(settings, config.device(), Arc::clone(table));
+    or_exit(bfd.map_err(|e| format!("bfd: {e}")))
+}
+
+/// The OSPF of a file in BIRD's language, if it has any, while there are the privileges for its
+/// sockets.
+fn start_igpd(
+    config: &bgpfc_config::Config,
+    opts: &args::Args,
+    rib: &SyncSender<RibMsg>,
+) -> igpd::Igpd {
+    let user = opts.user.clone().map(|u| (u, opts.group.clone()));
+    let igpd = or_exit(igpd::Igpd::new(rib.clone(), user));
+    igpd.configure(config, &opts.config);
+    let _ = rib.send(igpd.protocols(config));
+    if opts.user.is_some() {
+        igpd.unprivileged();
+    }
+    igpd
 }
 
 /// The flowspec thread, with what an earlier run left in the kernel taken out
@@ -877,6 +903,7 @@ struct Coordinator<'a> {
     mrt: mrt::Mrt,
     bmp: bmp::Bmp,
     /// The flowspec thread.
+    igpd: igpd::Igpd,
     flows: flowspec::Flows,
     /// The BGP listeners, opened at startup and kept as they are.
     listeners: Vec<coordinator::Listener>,
@@ -1319,6 +1346,15 @@ impl Coordinator<'_> {
         Ok(summary(&diff, &notes))
     }
 
+    /// Have OSPF run what `new` has of it.
+    fn follow_igps(&self, new: &bgpfc_config::Config) {
+        if self.history.is_undoing() {
+            self.igpd.undo();
+        } else {
+            self.igpd.configure(new, self.history.file(self.opts));
+        }
+    }
+
     /// Give the neighbors in `changed` the filters that `new` has for them.
     fn send_filters(&self, new: &bgpfc_config::Config, changed: &[IpAddr]) {
         if let Ok(table) = self.table.read() {
@@ -1467,6 +1503,8 @@ impl Coordinator<'_> {
         // RIB before it turned validation off. The same setting again
         // changes nothing; a new one judges those routes again, under the
         // new import policies, with no restart of the RTR client.
+        let _ = self.rib_tx.send(self.igpd.protocols(new));
+        self.follow_igps(new);
         let _ = self.rib_tx.send(RibMsg::SetStartup(rpki::startup(
             &self.rpki.in_effect(&new.rpki),
         )));
@@ -1524,6 +1562,7 @@ impl Coordinator<'_> {
         self.mrt.stop();
         self.bmp.stop();
         self.flows.stop();
+        self.igpd.stop();
         let (done_tx, done_rx) = sync_channel(1);
         if self.config.fib.persist {
             bgpfc_log::info!("the kernel's routes stay");
