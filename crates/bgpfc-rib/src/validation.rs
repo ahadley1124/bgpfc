@@ -1164,7 +1164,7 @@ impl Pass<'_> {
         }
         let mut route = self.nexthops.pool.open(packed);
         // Made anew, it may be used as it is now: as the instance others have.
-        let received = (route.received.take()).map(|a| self.nexthops.pool.intern(a));
+        let received = (route.received.take()).map(|a| self.nexthops.pool.intern_apart(a));
         route.received.clone_from(&received);
         let done = self.route(prefix, &mut route, path, dropped);
         // invariant: `route` left it as it was, whose slot is occupied.

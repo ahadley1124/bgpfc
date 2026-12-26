@@ -112,7 +112,7 @@ pub(crate) fn policies(
     for _ in 1..count() {
         all.push(Box::new(planes::engine(config)?));
     }
-    Ok(NewPolicies(all))
+    Ok(NewPolicies(all, None))
 }
 
 /// `updates`, each a [`RibMsg::Update`], for the parts that have the destinations; in their order
@@ -129,16 +129,20 @@ pub(crate) fn apart(updates: Vec<RibMsg>, parts: usize) -> RibMsg {
         let RibMsg::Update {
             peer,
             update,
+            common: _,
             #[cfg(feature = "profiling")]
             started,
         } = msg
         else {
             continue;
         };
-        for (place, update) in shard::split(update, parts) {
+        let updates = shard::split(update, parts);
+        let common = (updates.len() > 1).then(Arc::default);
+        for (place, update) in updates {
             each[place].push(RibMsg::Update {
                 peer,
                 update,
+                common: common.clone(),
                 #[cfg(feature = "profiling")]
                 started,
             });
@@ -803,8 +807,12 @@ impl Hub {
                 reexport,
             } => {
                 let mut policies = policies.0.into_iter();
+                let common = Arc::new(bgpfc_rib::Common::table());
                 self.counted(|_| RibMsg::SetPolicies {
-                    policies: NewPolicies(policies.next().into_iter().collect()),
+                    policies: NewPolicies(
+                        policies.next().into_iter().collect(),
+                        Some(Arc::clone(&common)),
+                    ),
                     reimport: reimport.clone(),
                     reexport: reexport.clone(),
                 });

@@ -404,11 +404,7 @@ fn handle(
                 rib.share_limits(peer, Arc::clone(&joint.limits));
             }
         }
-        RibMsg::Update { peer, update, .. } => {
-            if planes::takes(&settings.here, peer, &update) {
-                update_from((rib, checker), peer, &update, now, out);
-            }
-        }
+        msg @ RibMsg::Update { .. } => update_from((rib, checker), settings, msg, now, out),
         // One of another table.
         RibMsg::RouteRefresh { peer, family } if !planes::sends(&settings.here, peer, family) => {}
         msg @ (RibMsg::RouteRefresh { .. }
@@ -515,15 +511,29 @@ fn follow(
 
 fn update_from(
     (rib, checker): (&mut Rib, Option<&crate::bgpsec::Checker>),
-    peer: IpAddr,
-    update: &bgpfc_wire::update::DecodedUpdate,
+    settings: &RibSettings,
+    msg: RibMsg,
     now: Instant,
     out: &mut impl Sink,
 ) {
-    log_update(peer, update);
-    rib.update(peer, update, now, out);
+    let RibMsg::Update {
+        peer,
+        update,
+        common,
+        ..
+    } = msg
+    else {
+        return;
+    };
+    if !planes::takes(&settings.here, peer, &update) {
+        return;
+    }
+    log_update(peer, &update);
+    rib.set_common(common);
+    rib.update(peer, &update, now, out);
+    rib.set_common(None);
     if let Some(c) = checker {
-        c.taken(rib, peer, update);
+        c.taken(rib, peer, &update);
     }
 }
 
@@ -826,6 +836,7 @@ fn set_policies(
     if let Some(policies) = policies.0.into_iter().next() {
         rib.set_policies(policies, reexport, now, out);
     }
+    rib.judge_together(policies.1);
     rib.reimport(reimport, now, out);
 }
 
@@ -2730,6 +2741,7 @@ mod tests {
         };
         RibMsg::Update {
             peer: ip(peer),
+            common: None,
             update: bgpfc_wire::update::DecodedUpdate {
                 message,
                 ..Default::default()
@@ -3338,9 +3350,10 @@ mod tests {
     fn set_policies(old: &bgpfc_config::Config, new: &bgpfc_config::Config) -> RibMsg {
         let diff = bgpfc_config::diff::ConfigDiff::between(old, new);
         RibMsg::SetPolicies {
-            policies: crate::messages::NewPolicies(vec![Box::new(
-                bgpfc_policy::Engine::new(new).unwrap(),
-            )]),
+            policies: crate::messages::NewPolicies(
+                vec![Box::new(bgpfc_policy::Engine::new(new).unwrap())],
+                None,
+            ),
             reimport: diff.import_changed,
             reexport: diff.export_changed,
         }

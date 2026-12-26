@@ -215,9 +215,14 @@ runtime and no hand-rolled epoll.
   configuration. Peer threads take their UPDATEs apart themselves, so that the
   hub's work does not grow with the routes. Behind them the **gatherer** puts
   together what the parts say of one thing: answers, and the lines of the log
-  (`bgpfc-rib`, `join.rs`). The parts share no route data, only counts and marks
+  (`bgpfc-rib`, `join.rs`). The parts share counts and marks
   of a session (`Joint`): the routes for its limits, and who of them sends an
-  End-of-RIB, BoRR or EoRR for all. What has to look at several destinations at
+  End-of-RIB, BoRR or EoRR for all. And they have the attributes that an UPDATE for
+  several of them came to, which never change, once and not once each: the first to
+  make a set leaves it for the others beside the message (`bgpfc-rib`, `pool.rs`,
+  `Common`), with no lock. After a change of import policy they find each other's
+  new sets in one map until all routes are judged, the only thing of the table
+  that has locks. No other route data is shared. What has to look at several destinations at
   once keeps the table in one part (`cores::alone`), and then there is neither
   hub nor gatherer.
 - **RIB thread**: the only owner of all RIB state of its part. It runs import policy, the

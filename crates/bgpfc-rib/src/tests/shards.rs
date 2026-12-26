@@ -60,9 +60,14 @@ proptest! {
             }
             let a = run_with(&mut whole[0], s, &infos, at, &Some);
             let mut b = Vec::new();
+            let common = Arc::default();
             for (i, rib) in parts.iter_mut().enumerate() {
                 let its = |u| split(u, of).into_iter().find(|(p, _)| *p == i).map(|(_, u)| u);
+                rib.set_common(Some(Arc::clone(&common)));
                 b.extend(run_with(rib, s, &infos, at, &its));
+                rib.set_common(None);
+                rib.check_counts();
+                rib.check_next_hops();
             }
             for info in &infos {
                 prop_assert_eq!(read(&a, info), read(&b, info), "{:?} to {}", s, info.addr);
@@ -80,7 +85,100 @@ proptest! {
             prop_assert_eq!(told(&a), told(&b));
             prop_assert_eq!(table(&whole), table(&parts));
         }
+        // What the parts have together goes with the routes.
+        for rib in &mut parts {
+            for info in &infos {
+                outputs(|o| rib.peer_down(info.addr, at, o));
+            }
+            prop_assert_eq!(rib.attribute_sets(), 0);
+        }
     }
+}
+
+/// Gives what has a MED this community.
+struct Marking(u32);
+
+impl Policies for Marking {
+    fn import(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        attrs: &AttrSet,
+        _: RovState,
+    ) -> crate::Imported {
+        if attrs.med().is_none() {
+            return Verdict::Accept.into();
+        }
+        let mut a = attrs.unpack();
+        a.communities = [Community(self.0)].into();
+        Verdict::Modified(a.into()).into()
+    }
+
+    fn export(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        _: &AttrSet,
+        _: RovState,
+    ) -> Verdict {
+        Verdict::Accept
+    }
+}
+
+/// One set of attributes for all parts, as the neighbor sent it or as policy changed it.
+#[test]
+fn the_parts_have_the_attributes_of_an_update_once() {
+    let of = 4;
+    let e1 = peer("10.0.0.1", 65_001, 1);
+    let mut parts: Vec<Rib> = (0..of)
+        .map(|index| {
+            let mut rib = Rib::with_policies(LOCAL_AS, Box::new(Marking(1)));
+            rib.set_shard(Shard { index, of });
+            outputs(|o| rib.peer_up(e1.clone(), now(), o));
+            rib
+        })
+        .collect();
+    let nets: Vec<String> = (0..100).map(|n| format!("10.{n}.0.0/16")).collect();
+    let nets: Vec<&str> = nets.iter().map(String::as_str).collect();
+    for med in [None, Some(1), Some(2)] {
+        let mut a = attrs(&[65_001], "10.0.0.1");
+        a.med = med;
+        let updates = split(announce(&nets, &a), of);
+        assert_eq!(updates.len(), of);
+        let common = Arc::default();
+        for (i, u) in updates {
+            parts[i].set_common(Some(Arc::clone(&common)));
+            outputs(|o| parts[i].update(e1.addr, &u, now(), o));
+            parts[i].set_common(None);
+        }
+        assert_eq!(set_of_all(&parts).med(), med);
+    }
+    // And when policy changes.
+    let common = Arc::new(crate::Common::table());
+    for rib in &mut parts {
+        outputs(|o| rib.set_policies(Box::new(Marking(2)), &[], now(), o));
+        rib.set_page(1);
+        rib.judge_together(Some(Arc::clone(&common)));
+        outputs(|o| rib.reimport(&[e1.addr], now(), o));
+        while rib.is_importing() {
+            outputs(|o| rib.import_more(now(), o));
+        }
+        rib.check_next_hops();
+    }
+    assert!(set_of_all(&parts).has_community(Community(2)));
+    assert_eq!(Arc::strong_count(&common), 1, "they are done with it");
+}
+
+/// The one set that every route of `parts` has.
+fn set_of_all(parts: &[Rib]) -> Arc<AttrSet> {
+    let sets: Vec<Arc<AttrSet>> = (parts.iter())
+        .flat_map(|rib| rib.loc_rib(V4).map(|(_, r)| Arc::clone(r.attrs)))
+        .collect();
+    assert_eq!(sets.len(), 100);
+    assert!(sets.iter().all(|s| Arc::ptr_eq(s, &sets[0])), "{sets:?}");
+    Arc::clone(&sets[0])
 }
 
 /// The limits of a neighbor are on what all the parts have, and one of them says so, once.

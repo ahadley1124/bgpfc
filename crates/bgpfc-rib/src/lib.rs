@@ -152,7 +152,7 @@ pub use peer::{
     Ases, Compares, EnhancedRefresh, Link, LocalAs, LongLived, Passes, PathLimit, PeerInfo,
     Rejected, RouteServer, SessionOptions, SrDomain,
 };
-pub use pool::AttrPool;
+pub use pool::{AttrPool, Common};
 pub use reflection::{Reflection, Reflector};
 pub use refresh::{RefreshIgnored, RefreshReport};
 pub use reimport::Reimport;
@@ -1291,6 +1291,8 @@ pub struct Rib {
     scratch: Scratch,
     /// Routes that are being imported again after a change of policy.
     again: Option<reimport::Again>,
+    /// What the parts of the table share while they do.
+    judged: Option<Arc<Common>>,
 }
 
 struct Sessions {
@@ -1820,6 +1822,7 @@ impl Rib {
             },
             scratch: Scratch::default(),
             again: None,
+            judged: None,
         }
     }
 
@@ -2422,6 +2425,14 @@ impl Rib {
     #[must_use]
     pub fn peer(&self, addr: IpAddr) -> Option<&PeerInfo> {
         self.s.up_id(addr).map(|id| &self.s.peer(id).info)
+    }
+
+    /// What comes next is a part of an UPDATE that other parts of the table have as well, with
+    /// which `common` is shared, or, with `None`, no such.
+    ///
+    /// Time: O(1).
+    pub fn set_common(&mut self, common: Option<Arc<Common>>) {
+        self.s.nexthops.pool.set_common(common);
     }
 
     /// An UPDATE from `addr`: disable the families its incorrect MP

@@ -2829,7 +2829,7 @@ aggregate 192.0.2.0/23 {
 there are cores for bgpfcd (`sched_getaffinity(2)`, and the limit of its control
 group) without it. Each part has a thread of its own and all routes to some
 blocks of addresses, a /16 of IPv4 or a /32 of IPv6 at a time, spread evenly.
-So nothing of the table is ever locked, and what is chosen, sent and installed
+So no route is ever locked, and what is chosen, sent and installed
 is the same with any number of threads:
 
 ```text
@@ -2837,9 +2837,11 @@ threads 4;
 ```
 
 - Every part keeps what is not of a destination for itself: the policies, the
-  kernel's routes that next hops resolve through, and the sets of attributes of
-  its routes. A set that routes in several parts have is there as many times,
-  so that many threads take somewhat more memory than one.
+  kernel's routes that next hops resolve through, and a number for each set of
+  attributes of its routes. The set itself is there once, for all parts with
+  routes that came with it in one UPDATE; one that came again, in another UPDATE
+  with routes for another part, is there again. So many threads take a little
+  more memory than one.
 - What is said of the whole table is said once: `show` commands, the lines of
   the log, `maximum-prefix`, and what marks the end of a table for a neighbor
   (RFC 4724 §2, RFC 7313 §4).

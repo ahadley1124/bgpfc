@@ -266,6 +266,7 @@ impl Loads {
                 peer,
                 update,
                 started,
+                common: _,
             } => What::Update {
                 peer: *peer,
                 end_of_rib: end_of_rib(update),
