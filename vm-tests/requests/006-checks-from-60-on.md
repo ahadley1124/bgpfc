@@ -1,0 +1,59 @@
+# 006: the commits from number 60 on, anew
+
+Numbers 1 to 59 of request 005 stay as they are, on branch `checks`, with the results they have.
+**Numbers 60 to 83 of 005 are not to be checked any more.** In their place are these, on branch
+**`checks-2`** (tip `d877d07`), which goes on after number 59, `9082cb2`:
+
+- 60 and 61 repair the two tests that failed for the machine they ran on: the one that a signal
+  interrupts, and the one that wants port 179. From 60 on neither is a known failure.
+- 62 has a line of the log said once.
+- 63 to 86 are the former 60 to 83. The first of them did not build under Miri, `bgpfc-fib`, and nor did
+  any after it.
+- 87 to 89 are new.
+
+The checks, the script and what to write down are those of 005, and so is the split: by the numbers
+here. Miri in `rest` has `-p bgpfc-rip` from number 79 on, and `-p bgpfc-radv` from where
+`crates/bgpfc-radv` is there.
+
+The checks that are run once only are wanted twice, as `main` is tested after each: on **number 86**,
+and on **number 89**. With them, on number 86, as in `scripts` of the CI job `fuzz smoke`:
+
+    cargo +nightly fuzz build --fuzz-dir fuzz
+    for t in $(cargo +nightly fuzz list --fuzz-dir fuzz); do
+      cargo +nightly fuzz run --fuzz-dir fuzz $t -- -max_total_time=20 -rss_limit_mb=512; done
+
+Up to number 59, a commit that fails for `aspas_are_shown_and_asked_for` alone, for want of a socket,
+is run again on the cloud machine, with a network for each run, so go on with the next.
+
+| # | Commit | Miri | So far | Subject |
+|---|---|---|---|---|
+| 60 | `c5895f6` | rest fib |  | test(sys): wait on when a signal comes meanwhile |
+| 61 | `3a8270c` | - |  | test(bgpfcd): take no port that another run of the tests may have |
+| 62 | `4bed241` | - |  | fix(rib): say once that a neighbor is past its limit |
+| 63 | `28a0d72` | fib |  | feat: run the labels, l3vpn protocols and VRFs of BIRD's files |
+| 64 | `5bcd1ba` | wire rtr rest fib |  | feat: run the ethernet vpns and flow rules of bird's files |
+| 65 | `88124a8` | fib |  | feat: let ipv4 and ipv6 of a vrf share a table of the kernel's |
+| 66 | `4819196` | - |  | feat(config): check the first AS of a path only when told to |
+| 67 | `c979797` | fib |  | feat(rib): tell of the next hop on a shared link in our own language too |
+| 68 | `3d8a67a` | wire rtr rest fib |  | fix(rib): use and pass on link-local next hops on their own link |
+| 69 | `d0e0080` | - |  | fix(rib): take only hosts on our networks as next hops one hop away |
+| 70 | `be3656e` | wire rtr rest fib |  | fix(wire): take an AIGP metric of the greatest value there is |
+| 71 | `1e1dccc` | fib |  | feat(rib): resolve next hops through a default route, as BIRD does |
+| 72 | `59aa3fa` | wire rtr rest fib |  | fix(bgpfcd): end the session on prefixes that cannot be read, as BIRD |
+| 73 | `cf82152` | wire rtr rest fib bfd |  | fix(wire): pass over what BIRD passes over, and know PMSI_TUNNEL |
+| 74 | `db5dda0` | - |  | fix(rib): say no cost of a next hop where nobody knows one |
+| 75 | `11b5a4b` | - |  | docs(rib): claim no more of link-local next hops than is tested |
+| 76 | `abd0adc` | - |  | docs(bird): say when a route has a new time |
+| 77 | `2f410cf` | - |  | perf(rib): keep the time of a route beside it |
+| 78 | `9c57a0e` | - |  | feat(config): keep when routes last changed for BIRD's files |
+| 79 | `633ecf2` | wire rtr rest fib bfd |  | feat(rip): add RIP and RIPng as a protocol engine |
+| 80 | `9a977da` | rest fib |  | feat(sys): add UDP sockets on one interface |
+| 81 | `919ae3a` | wire rtr rest fib bfd |  | feat(igpd): run RIP and RIPng from BIRD's files |
+| 82 | `55cb61f` | wire rtr rest fib bfd |  | test(interop): compare RIP of bgpfcd and BIRD |
+| 83 | `f283403` | wire rtr rest fib bfd |  | feat(igpd): send router advertisements from BIRD's files |
+| 84 | `185ae81` | - |  | fix(bgpfcd): wait longer for the greeting of bgpfc-igpd |
+| 85 | `cd9da04` | - |  | fix(rib): reach a network of ours directly, not through an IGP |
+| 86 | `216eb68` | wire rtr rest fib bfd |  | test(interop): compare router advertisements with BIRD |
+| 87 | `6c4caf5` | - |  | fix(rib): leave nobody with a route of before a table sent again |
+| 88 | `7eef1e4` | - |  | feat: send a neighbor that reads slowly the latest of each route |
+| 89 | `d877d07` | - |  | fix(bgpfcd): start bgpfc-igpd at once after it was told to end |

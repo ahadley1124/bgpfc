@@ -1,5 +1,7 @@
 # 005: check the commits that wait for main
 
+**From number 60 on, see request 006 instead.**
+
 Branch **`checks`** (tip `def1e06`), on top of `main` at `bacbad4`: 83 commits, in the order in
 which they must be merged. Nothing here is merged by whoever checks it.
 
