@@ -671,6 +671,16 @@ fn routes_of_an_igp_are_used_and_lead_to_next_hops() {
             .map(|r| r.peer)
     };
     assert_eq!(best(&rib), Some(i2.addr));
+    // The kernel's routes are read whole again, which these are not among.
+    let update = KernelUpdate::Table {
+        networks: Vec::new(),
+        link_locals: Vec::new(),
+        addresses: Vec::new(),
+        routes: vec![connected("10.0.0.0/24", 2)],
+        links: vec![(2, "eth0".to_owned()), (3, "eth1".to_owned())],
+    };
+    outputs(|o| rib.kernel(update, now(), o));
+    assert_eq!(best(&rib), Some(i2.addr));
     // It gets farther than the other.
     let farther = learned(&[(Some("10.0.0.7"), 2)], 40);
     outputs(|o| rib.learn(4, one("192.0.2.0/24", Some(farther)), now(), o));
