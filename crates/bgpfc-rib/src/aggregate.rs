@@ -400,7 +400,7 @@ impl Rib {
 
     /// Whether the aggregate `prefix` is announced.
     fn has_aggregate(&self, prefix: Prefix) -> bool {
-        self.own_route(LocalSource::Aggregated, prefix).is_some()
+        self.own_route(LocalSource::Aggregated, prefix, 0).is_some()
     }
 
     /// Have `summary` say who hears of what within the aggregate `prefix`,
