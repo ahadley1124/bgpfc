@@ -273,6 +273,7 @@ mod tests {
         assert_eq!(m.nlri.len(), 2, "{m:?}");
         u.disabled.push(DisabledFamily {
             family: AddressFamily::IPV6_UNICAST,
+            ends_session: false,
             error: error(),
         });
         assert_eq!(noted(&u).unwrap().approach, Approach::DisableFamily);
