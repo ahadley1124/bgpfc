@@ -63,7 +63,8 @@ struct Daemon {
 
 impl Daemon {
     /// The configuration: neighbor A (127.0.0.1, `graceful-restart yes`),
-    /// unless `without_a`, and neighbor B (127.0.0.3, nothing special), on
+    /// unless `without_a`, and neighbor B (127.0.0.3, without
+    /// Graceful Restart), on
     /// the stubs' ports.
     fn config(dir: &Path, listen_port: u16, ports: (u16, u16), without_a: bool) -> String {
         let (port_a, port_b) = ports;
@@ -82,7 +83,7 @@ impl Daemon {
              fib {{ mode dry-run; }}\ncontrol {{ socket {}; }}\n\
              policy ANY {{ term all {{ action accept; }} }}\n{a}\
              neighbor 127.0.0.3 {{ remote-as 65002; port {port_b}; families ipv4-unicast;\n\
-               import ANY; export ANY; advertisement-interval 0; }}\n",
+               import ANY; export ANY; advertisement-interval 0; graceful-restart no; }}\n",
             dir.join("ctl.sock").display()
         )
     }

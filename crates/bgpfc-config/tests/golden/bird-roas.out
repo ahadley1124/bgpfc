@@ -240,6 +240,7 @@ Config {
             ),
             long_lived: [],
             also: [
+                LongLivedAware,
                 Direct,
                 NoExtendedMessages,
                 LongLivedAware,

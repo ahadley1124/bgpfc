@@ -311,6 +311,7 @@ Config {
             ),
             long_lived: [],
             also: [
+                LongLivedAware,
                 Direct,
                 NoExtendedMessages,
                 LongLivedAware,
@@ -433,6 +434,7 @@ Config {
             ),
             long_lived: [],
             also: [
+                LongLivedAware,
                 Direct,
                 NoExtendedMessages,
                 LongLivedAware,
@@ -538,6 +540,7 @@ Config {
             ),
             long_lived: [],
             also: [
+                LongLivedAware,
                 NoExtendedMessages,
                 LongLivedAware,
                 Waits(
@@ -642,6 +645,7 @@ Config {
             ),
             long_lived: [],
             also: [
+                LongLivedAware,
                 NoExtendedMessages,
                 LongLivedAware,
                 Disabled,

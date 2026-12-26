@@ -59,7 +59,7 @@ use crate::ast::{
     Neighbor, OrfPrefix, Policy, PrefixList, Rpki, RpkiCache, RpkiKeepalive, RpkiMode, RpkiSidecar,
     SendHoldTime, label,
 };
-use crate::ast::{IgpCost, LimitOn, LocalAs, MOST_THREADS, MaximumPrefix, Mpls, Srv6};
+use crate::ast::{Also, IgpCost, LimitOn, LocalAs, MOST_THREADS, MaximumPrefix, Mpls, Srv6};
 use crate::community::CommunityKind;
 use crate::error::{ConfigError, Pos};
 use crate::parser::{Arg, Statement};
@@ -236,6 +236,16 @@ impl RoutingBuilder {
             ..self.maximum_paths.value.unwrap_or_default()
         }
     }
+}
+
+/// `graceful-restart`: whether the neighbor takes part in Graceful Restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Restarts {
+    /// In both roles.
+    Yes,
+    /// Its routes are kept while it restarts, and it is not asked to keep ours.
+    Aware,
+    No,
 }
 
 /// The blocks that policies are made of.
@@ -612,6 +622,20 @@ impl Lowerer {
     fn own_as(&mut self, s: &Statement) -> Option<Asn> {
         let a = self.arg(s)?;
         self.speaker_asn(a)
+    }
+
+    /// `graceful-restart yes|aware|no`.
+    fn restarts(&mut self, s: &Statement) -> Option<Restarts> {
+        let a = self.arg(s)?;
+        match a.value.as_str() {
+            "yes" => Some(Restarts::Yes),
+            "aware" => Some(Restarts::Aware),
+            "no" => Some(Restarts::No),
+            other => {
+                self.err(a.pos, format!("`{other}` is not `yes`, `aware` or `no`"));
+                None
+            }
+        }
     }
 
     /// `threads N`.
@@ -1889,7 +1913,7 @@ struct NeighborBuilder {
     /// Where `role-strict yes` stands, for the error when there is no
     /// `role` to be strict about.
     role_strict_at: Option<Pos>,
-    graceful_restart: Once<bool>,
+    graceful_restart: Once<Restarts>,
     long_lived: Vec<(AddressFamily, u32)>,
     long_lived_at: Option<Pos>,
     restart_time: Once<RestartTime>,
@@ -2218,14 +2242,14 @@ impl NeighborBuilder {
         }
     }
 
-    /// `graceful-restart yes|no`, and the `restart-time` and `stale-time`
+    /// `graceful-restart yes|aware|no`, and the `restart-time` and `stale-time`
     /// that tune it (RFC 4724, RFC 8538).
     fn graceful_restart(&mut self, l: &mut Lowerer, t: &Statement) {
         match t.keyword.as_str() {
             "restart-time" => self.restart_time(l, t),
             "stale-time" => self.stale_time(l, t),
             _ => {
-                let v = l.yes_no(t);
+                let v = l.restarts(t);
                 self.graceful_restart.set(l, t.pos, v);
             }
         }
@@ -2398,17 +2422,23 @@ impl NeighborBuilder {
         }
     }
 
-    /// What `graceful-restart yes` says, with the times that go with it.
-    fn restart_times(&self) -> GracefulRestart {
+    /// What `graceful-restart` says, with the times that go with `yes`, which `aware` has as well.
+    fn restart_times(&self, restarts: Restarts) -> (Option<GracefulRestart>, Vec<Also>) {
+        if restarts == Restarts::No {
+            return (None, Vec::new());
+        }
         let stale = Duration::from_secs(u64::from(DEFAULT_STALE_TIME));
-        GracefulRestart {
-            aware: false,
+        let restart = GracefulRestart {
+            aware: restarts == Restarts::Aware,
             restart_time: self.restart_time.value.unwrap_or(
                 // invariant: the default is below the 12-bit maximum.
                 RestartTime::new(DEFAULT_RESTART_TIME).unwrap_or(RestartTime::MAX),
             ),
             stale_time: self.stale_time.value.unwrap_or(stale),
-        }
+        };
+        // RFC 9494 §3.1: with the capability of Graceful Restart alone, and once.
+        let knows_stale = self.long_lived.is_empty().then_some(Also::LongLivedAware);
+        (Some(restart), knows_stale.into_iter().collect())
     }
 
     /// The same for `enhanced-refresh yes`.
@@ -2443,10 +2473,11 @@ impl NeighborBuilder {
                 l.err(pos, format!("{label} has no `{kw}`"));
             }
         }
-        let graceful_restart = self.graceful_restart.value.unwrap_or(false);
+        let restarts = self.graceful_restart.value.unwrap_or(Restarts::Aware);
+        let graceful_restart = restarts == Restarts::Yes;
         let enhanced_refresh = self.enhanced_refresh.value.unwrap_or(true);
         self.check_options(l, &label, (graceful_restart, enhanced_refresh));
-        let restart = graceful_restart.then(|| self.restart_times());
+        let (restart, also) = self.restart_times(restarts);
         let refresh = enhanced_refresh.then(|| self.refresh_times());
         let extended_next_hop = if self.extended_next_hop.value.unwrap_or(false) {
             over_ipv6(self.families.value.as_deref())
@@ -2504,7 +2535,7 @@ impl NeighborBuilder {
                 .filter_map(|(family, send)| send.map(|send| (family, send)))
                 .collect(),
             long_lived: self.long_lived,
-            also: Vec::new(),
+            also,
             graceful_restart: restart,
             enhanced_refresh: refresh,
             role: self.role.value.map(|role| LocalRole {

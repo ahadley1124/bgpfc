@@ -121,6 +121,9 @@ BIRD sends an empty path, which many routers refuse from a neighbor of another A
 **Routes that BIRD takes and bgpfcd does not** are those with AS 0 in their path, which RFC 7607 §2 has
 treated as withdrawn.
 
+**`roa_check`** never finds a route without an origin AS valid, whatever ROAs there are (RFC 6811
+§2), as in BIRD 2. BIRD 3.4.1 does if there is a ROA for AS 0.
+
 **Next hops** resolve in the kernel's routing table, in which bgpfcd sees all routes but its
 own, and through the static routes of the file. In BIRD they resolve in a table of its own, in
 which the kernel's routes are only with `learn`, and routes of BGP as well. (A static route with

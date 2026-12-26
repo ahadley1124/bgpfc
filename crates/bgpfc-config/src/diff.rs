@@ -1147,10 +1147,12 @@ mod tests {
             let d = ConfigDiff::between(&on, &with(other));
             assert_eq!(d.reset, vec![addr("192.0.2.3")], "{other}");
         }
-        // Back off, a reset again; `no` is the same as nothing, and the
+        // Back off, a reset again; `aware` is the same as nothing, `no` is not, and the
         // defaults written out are the defaults.
         assert_eq!(ConfigDiff::between(&on, &a).reset, vec![addr("192.0.2.3")]);
-        assert!(ConfigDiff::between(&a, &with("graceful-restart no;")).is_empty());
+        assert!(ConfigDiff::between(&a, &with("graceful-restart aware;")).is_empty());
+        let off = ConfigDiff::between(&a, &with("graceful-restart no;"));
+        assert_eq!(off.reset, vec![addr("192.0.2.3")]);
         assert!(
             ConfigDiff::between(
                 &on,

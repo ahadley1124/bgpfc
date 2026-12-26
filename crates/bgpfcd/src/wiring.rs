@@ -826,6 +826,8 @@ mod tests {
                 Capability::Multiprotocol(AddressFamily::IPV6_UNICAST),
                 Capability::RouteRefresh,
                 Capability::ExtendedMessage,
+                // RFC 9494 §3.1: that we know what stale routes are.
+                Capability::LongLived(Vec::new()),
                 Capability::EnhancedRouteRefresh,
             ]
         );
@@ -839,7 +841,7 @@ mod tests {
         );
         assert_eq!(q.fsm.damping, Some(Damping::default()));
         assert_eq!(q.fsm.hold_time.secs(), 90);
-        assert_eq!(q.fsm.capabilities.len(), 5);
+        assert_eq!(q.fsm.capabilities.len(), 6);
     }
 
     /// docs/config.md, "Neighbors": TTL 1 to an external neighbor unless
@@ -906,7 +908,8 @@ mod tests {
              policy A { term t { action accept; } }
              neighbor 192.0.2.2 { remote-as 65001; import A; export A;
                  graceful-restart yes; restart-time 90; stale-time 200; }
-             neighbor 192.0.2.3 { remote-as 65001; import A; export A; }",
+             neighbor 192.0.2.3 { remote-as 65001; import A; export A; }
+             neighbor 192.0.2.4 { remote-as 65001; import A; export A; graceful-restart no; }",
         )
         .unwrap();
         let p = peer_config(&cfg, &cfg.neighbors[0], None);
@@ -916,10 +919,16 @@ mod tests {
             Some(90)
         );
         assert_eq!(p.settings.stale_time, Some(Duration::from_secs(200)));
-        // Off by default: no capability, nothing kept.
-        let q = peer_config(&cfg, &cfg.neighbors[1], None);
-        assert_eq!(q.fsm.graceful_restart, None);
-        assert_eq!(q.settings.stale_time, None);
+        // By default only the neighbor's routes are kept, as BIRD does.
+        let default = peer_config(&cfg, &cfg.neighbors[1], None);
+        assert_eq!(default.fsm.graceful_restart.map(|g| g.aware), Some(true));
+        assert!(default.settings.stale_time.is_some());
+        // Off: no capability, nothing kept.
+        let off = peer_config(&cfg, &cfg.neighbors[2], None);
+        assert_eq!(off.fsm.graceful_restart, None);
+        assert_eq!(off.settings.stale_time, None);
+        let long_lived = |c: &Capability| matches!(c, Capability::LongLived(_));
+        assert!(!off.fsm.capabilities.iter().any(long_lived));
     }
 
     #[test]

@@ -180,9 +180,19 @@ Config {
             bfd: None,
             add_path_receive: [],
             add_path_send: [],
-            graceful_restart: None,
+            graceful_restart: Some(
+                GracefulRestart {
+                    restart_time: RestartTime(
+                        120,
+                    ),
+                    stale_time: 360s,
+                    aware: true,
+                },
+            ),
             long_lived: [],
-            also: [],
+            also: [
+                LongLivedAware,
+            ],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -252,9 +262,19 @@ Config {
             bfd: None,
             add_path_receive: [],
             add_path_send: [],
-            graceful_restart: None,
+            graceful_restart: Some(
+                GracefulRestart {
+                    restart_time: RestartTime(
+                        120,
+                    ),
+                    stale_time: 360s,
+                    aware: true,
+                },
+            ),
             long_lived: [],
-            also: [],
+            also: [
+                LongLivedAware,
+            ],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -326,9 +346,19 @@ Config {
             bfd: None,
             add_path_receive: [],
             add_path_send: [],
-            graceful_restart: None,
+            graceful_restart: Some(
+                GracefulRestart {
+                    restart_time: RestartTime(
+                        120,
+                    ),
+                    stale_time: 360s,
+                    aware: true,
+                },
+            ),
             long_lived: [],
-            also: [],
+            also: [
+                LongLivedAware,
+            ],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -398,9 +428,19 @@ Config {
             bfd: None,
             add_path_receive: [],
             add_path_send: [],
-            graceful_restart: None,
+            graceful_restart: Some(
+                GracefulRestart {
+                    restart_time: RestartTime(
+                        120,
+                    ),
+                    stale_time: 360s,
+                    aware: true,
+                },
+            ),
             long_lived: [],
-            also: [],
+            also: [
+                LongLivedAware,
+            ],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
