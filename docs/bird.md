@@ -196,6 +196,7 @@ not do what RFC 4861 asks for, bgpfc does:
 The table of routes that hosts are told of is not one to have many in: there is a warning over 17
 (RFC 4191 §4), and what there is no room for in 1024 octets is left out, which is logged.
 A `configure` with a `trigger` in the new file is taken as any other; BIRD 3.4.1 crashes at it.
+Without one what was the trigger is told of as any other route, by BIRD only from its next start.
 
 **What goes on the wire** is the same: the attributes of every route, the next hop among them,
 which a neighbor on the same link is told as it is, and which routes are kept back. Two things

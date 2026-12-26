@@ -8,8 +8,10 @@ description = "Interoperability tests against BIRD, FRR, GoBGP and StayRTR (dev-
 
 # The PDU codec of the RTR stub cache (src/bin/rtr-stub.rs), and the messages
 # and the connection of the BGP stub speaker (src/bin/bgp-stub.rs). The packets
-# of RIP that a test captures (tests/bird_rip.rs).
+# of RIP and the router advertisements that tests capture (tests/bird_rip.rs,
+# tests/bird_radv.rs).
 [dependencies]
+bgpfc-radv.workspace = true
 bgpfc-rip.workspace = true
 bgpfc-rpki.workspace = true
 bgpfc-rtr.workspace = true

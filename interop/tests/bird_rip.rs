@@ -11,11 +11,11 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bgpfc_rip::packet::{Entry, EntryNg, Header};
 use bgpfc_wire::reader::Reader;
-use interop::igp::{Bird, Frr, birdc, sh};
+use interop::igp::{Bird, Found, Frr, birdc, differences, sent as capture, sh};
 use interop::{Daemon, Lab, bgpfcd_path, igpd_path, wait_for};
 
 /// The routes that `ip route` has in A by whoever is tested.
@@ -45,27 +45,14 @@ struct Tested<'a> {
 
 /// The packets that A sent on `dev` for `seconds`, each as its header and its entries, without
 /// what is another one each time.
-fn sent(lab: &Lab, dev: &str, is_v6: bool, seconds: u32) -> BTreeSet<String> {
-    let file = lab.dir.join("sent.pcap");
-    let port = if is_v6 { 521 } else { 520 };
-    let out = sh(
-        lab,
-        &lab.a,
-        &format!(
-            "timeout {seconds} tcpdump -i {dev} -Q out -Z root --immediate-mode -U -w {} \
-             udp port {port}",
-            file.display(),
-        ),
-    );
-    let octets = fs::read(&file).unwrap_or_else(|e| panic!("{e}: {out}"));
+fn sent(lab: &Lab, dev: &str, is_v6: bool, seconds: u64) -> BTreeSet<String> {
+    let filter = if is_v6 {
+        "udp port 521"
+    } else {
+        "udp port 520"
+    };
     let mut found = BTreeSet::new();
-    // The file header, then for each packet the times and lengths, and an Ethernet header.
-    let mut rest = &octets[24..];
-    while let Some((head, more)) = rest.split_first_chunk::<16>() {
-        let len = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
-        let (packet, after) = more.split_at(usize::try_from(len).unwrap());
-        rest = after;
-        let ip = &packet[14..];
+    for ip in capture(lab, dev, filter, seconds, || ()) {
         let (ttl, tos, to, udp) = if is_v6 {
             let class = ip[0] << 4 | ip[1] >> 4;
             (ip[7], class, format!("{:02x?}", &ip[24..40]), &ip[40..])
@@ -76,9 +63,19 @@ fn sent(lab: &Lab, dev: &str, is_v6: bool, seconds: u32) -> BTreeSet<String> {
         let mut r = Reader::new(&udp[8..]);
         let header = Header::read(&mut r).unwrap();
         let mut entries = Vec::new();
+        // A next hop of RIPng is for those after it.
+        let mut next_hop = None;
         while r.remaining() >= 20 {
             if is_v6 {
-                entries.push(format!("{:?}", EntryNg::read(&mut r).unwrap()));
+                let e = EntryNg::read(&mut r).unwrap();
+                if e.metric == 0xff {
+                    // RFC 2080 §2.1.1: it "must always be a link-local address". BIRD sends
+                    // others as well, which say as little as none, and bgpfc does not.
+                    let is_one = e.address.is_unicast_link_local();
+                    next_hop = is_one.then_some(e.address);
+                } else {
+                    entries.push(format!("{e:?} by {next_hop:?}"));
+                }
                 continue;
             }
             let e = Entry::read(&mut r).unwrap();
@@ -92,10 +89,8 @@ fn sent(lab: &Lab, dev: &str, is_v6: bool, seconds: u32) -> BTreeSet<String> {
                 entries.push(format!("{e:?}"));
             }
         }
-        // They lie in BIRD's table in no order, and a next hop of RIPng is for those after it.
-        if !is_v6 {
-            entries.sort();
-        }
+        // They lie in BIRD's table in no order.
+        entries.sort();
         found.insert(format!(
             "to {to} ports {ports} ttl {ttl} tos {tos} {header:?}\n  {}",
             entries.join("\n  ")
@@ -117,13 +112,14 @@ impl Tested<'_> {
     }
 
     /// What is to be the same but for the packets.
-    fn all(&self) -> Vec<(String, Vec<String>)> {
+    fn all(&self) -> Found {
         let of_c = if self.is_v6 {
             self.c.vtysh(self.lab, "ripngd", "show ipv6 ripng")
         } else {
             self.c.vtysh(self.lab, "ripd", "show ip rip")
         };
-        // The last column is a time.
+        // With IPv6 what is of a route stands in the next line. The last column is a time.
+        let of_c = of_c.replace("\n   ", " ");
         let of_c = of_c.lines().map(|l| {
             let words = l
                 .split_whitespace()
@@ -168,19 +164,21 @@ impl Tested<'_> {
     }
 
     /// The same, once nothing changes any more.
-    fn settled(&self, daemon: &Daemon) -> Vec<(String, Vec<String>)> {
+    fn settled(&self, daemon: &Daemon) -> Found {
         assert!(birdc(&self.socket, "show status").len() > 4, "it is gone");
-        let (mut last, mut same, mut changed) = (self.all(), 0, None);
-        let settled = wait_for(Duration::from_mins(2), || {
+        let (mut last, mut since, mut changed) = (self.all(), Instant::now(), None);
+        let settled = wait_for(Duration::from_mins(6), || {
             std::thread::sleep(Duration::from_secs(1));
             let now = self.all();
             let before = std::mem::replace(&mut last, now);
-            same = if before == last { same + 1 } else { 0 };
+            if before != last {
+                since = Instant::now();
+            }
             let differ = before.iter().zip(&last).find(|(a, b)| a != b);
             changed = differ
                 .map(|(a, b)| format!("{a:#?}\n{b:#?}"))
                 .or(changed.take());
-            same == 7
+            since.elapsed() > Duration::from_secs(9)
         });
         let changed = changed.unwrap_or_default();
         assert!(settled, "{}\n{changed}", daemon.log_text());
@@ -189,7 +187,7 @@ impl Tested<'_> {
 
     /// Run `program` with `files`, one after the other, and with commands in between: everything
     /// that is to be the same.
-    fn outcome(&self, program: &Path, files: &[PathBuf; 2]) -> Vec<(String, Vec<String>)> {
+    fn outcome(&self, program: &Path, files: &[PathBuf; 2]) -> Found {
         let mut daemon = self.start(program, &files[0]);
         let up = || birdc(&self.socket, "show route protocol r").len() > 5;
         let is_up = wait_for(Duration::from_secs(60), up);
@@ -202,9 +200,10 @@ impl Tested<'_> {
         }
         let mut say = |command: &str| {
             let said = birdc(&self.socket, command);
-            if command.starts_with("configure") {
-                // B has another password now, and is given up on.
-                std::thread::sleep(Duration::from_secs(25));
+            if command.starts_with("configure") || command == "disable r" {
+                // B has another password now, or both hear nothing more, as neither BIRD nor
+                // bgpfcd says good-bye: what they had from A times out, and then goes.
+                std::thread::sleep(Duration::from_secs(35));
             }
             all.push((command.to_owned(), said));
             all.extend(self.settled(&daemon));
@@ -271,18 +270,16 @@ fn compare(lab: &Lab, is_v6: bool, neighbors: impl Fn() -> (Bird, Frr), files: [
     let theirs = run(Path::new("bird"));
     let own = run(&ours);
     let log = fs::read_to_string(lab.dir.join("run.log")).unwrap();
-    let mut last = "the start";
-    for ((what, a), (_, b)) in theirs.iter().zip(&own) {
-        assert_eq!(a, b, "{what}, after {last}\n{log}");
-        if !what.starts_with("show") && !what.starts_with("the routes") {
-            last = what;
-        }
-    }
+    let differ = differences(&theirs, &own);
+    assert!(differ.is_empty(), "{log}\n{differ}=== end");
     let kernel = &theirs[0].1;
     assert!(kernel.len() > 6, "{kernel:?}");
     // Until B has another password.
     let before = log.split("msg=\"reloaded\"").next().unwrap();
-    assert!(!before.contains("WARN  msg=\"rip"), "{log}");
+    // FRR answers a request for the table with the hop limit 64, which BIRD drops as well.
+    let is_known = |l: &str| is_v6 && l.contains("why=\"wrong TTL (64)\"");
+    let mut warnings = before.lines().filter(|l| l.contains("WARN  msg=\"rip"));
+    assert!(warnings.all(is_known), "{log}");
 }
 
 /// The timers of every interface, short so that the test is: FRR has none below 5 seconds.
