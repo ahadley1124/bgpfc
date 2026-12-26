@@ -8,8 +8,7 @@
 //! reflection, see [`crate::reflection`]), §9.2 and §4.1 (message
 //! size); RFC 1997 (`NO_EXPORT`, `NO_ADVERTISE`); RFC 4360 §6
 //! (non-transitive extended communities stay in the AS); RFC 2545 §3
-//! (IPv6 next hops, never with a link-local address, as bgpfc cannot tell
-//! whether a subnet is shared); RFC 8654 §4 (65535-octet UPDATEs); RFC
+//! (IPv6 next hops, with a link-local address only on the link that it is on); RFC 8654 §4 (65535-octet UPDATEs); RFC
 //! 8950 §4 (an IPv6 next hop for IPv4 NLRI only to a peer that advertised
 //! it), §5 (our own address is of the session's protocol; a next hop
 //! passed on keeps its encoding); RFC 7911 §3, §5 (a Path Identifier with
@@ -22,7 +21,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -48,7 +47,7 @@ use crate::attrs::{Forward, Marks, PathAttrs, add_paths};
 use crate::decision::DEFAULT_LOCAL_PREF;
 use crate::edge::{Edge, is_imported, labeled_next_hop};
 use crate::names::Names;
-use crate::peer::{Ases, Communities, PeerInfo, ServiceNextHop, SrDomain};
+use crate::peer::{Ases, Communities, LinkLocalFormat, PeerInfo, ServiceNextHop, SrDomain};
 use crate::reflection;
 use crate::{bgpsec, members, otc};
 
@@ -226,8 +225,20 @@ pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool 
     {
         return false;
     }
-    // A link-local next hop is of use on its own link alone.
-    if keeps_next_hop(family, attrs.marks().forward, to) && scope::is_scoped(attrs.next_hop_addr())
+    // Our own next hop is wanted, and we have none of that kind on the way to the peer.
+    // NOTE(interop): BIRD keeps such routes back too.
+    if family.is_unicast()
+        && attrs.marks().forward == Forward::NextHop
+        && to.options.edge == Edge::None
+        && hides_next_hop(to)
+        && own_next_hop(family, to).is_none()
+    {
+        return false;
+    }
+    // A link-local next hop is of use on its own link alone, where it is given.
+    if keeps_next_hop(family, attrs.marks().forward, to)
+        && attrs.marks().forward != Forward::Given
+        && scope::is_scoped(attrs.next_hop_addr())
     {
         return false;
     }
@@ -238,7 +249,14 @@ pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool 
     // the peer in any other.
     !keeps_next_hop(family, attrs.marks().forward, to)
         || (to.takes_next_hop(family, &attrs.next_hop())
-            && attrs.next_hop_addr().to_canonical() != to.addr.to_canonical())
+            && attrs.next_hop_addr().to_canonical() != to.addr.to_canonical()
+            && !is_link_local_of(&attrs.next_hop(), to))
+}
+
+/// Whether the link-local address that comes with a next hop is that of `to`.
+fn is_link_local_of(next_hop: &NextHop, to: &PeerInfo) -> bool {
+    let its = scope::is_scoped(to.addr).then(|| scope::raw(to.addr));
+    its.is_some() && next_hop.link_local().map(IpAddr::V6) == its
 }
 
 /// Whether the session rewrite leaves the `NEXT_HOP` as received: an
@@ -255,12 +273,15 @@ pub(crate) fn keeps_next_hop(family: AddressFamily, forward: Forward, to: &PeerI
     if forward == Forward::Given {
         return true;
     }
-    // RFC 7947 §2.2.1: "the NEXT_HOP attribute MUST be passed unmodified to the
-    // route server clients".
-    let ours = to.kind == PeerKind::External && !to.options.is_client();
     let has_one = matches!(forward, Forward::NextHop | Forward::Nowhere) || forward.is_loose();
-    let replaced = ours || !has_one;
+    let replaced = hides_next_hop(to) || !has_one;
     !(replaced && own_next_hop(family, to).is_some())
+}
+
+/// Whether `to` is told of us unless something says otherwise. RFC 7947 §2.2.1: "the `NEXT_HOP`
+/// attribute MUST be passed unmodified to the route server clients".
+fn hides_next_hop(to: &PeerInfo) -> bool {
+    to.kind == PeerKind::External && !to.options.is_client()
 }
 
 /// Our address on the session as the next hop of a route of `family`, if it
@@ -301,7 +322,7 @@ pub(crate) fn own_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextH
             (ServiceNextHop::Ours, _, IpAddr::V6(a)) => Some(v6(a)),
         };
     }
-    match (family, to.local_addr) {
+    match (family, to.our_addr(family)) {
         // Of whichever kind the session is (RFC 9552 §5.5 and others).
         (f, IpAddr::V4(a)) if !f.is_unicast() => Some(NextHop::Ipv4(a)),
         (f, IpAddr::V6(a)) if !f.is_unicast() => Some(v6(a)),
@@ -456,47 +477,50 @@ fn passed_local_pref(attrs: &AttrSet, to: &PeerInfo) -> Option<u32> {
 /// only if the BGP speaker shares a common subnet with the entity identified
 /// by the global IPv6 address ... and the peer the route is being advertised
 /// to." Where that entity is us, the kernel's table says whether we do
-/// ([`crate::SessionOptions::link_local`]). Where it is another, which an
-/// internal peer or one on an IPv4 session is told of, the global address goes
-/// alone, as §3 allows towards an internal peer ("may modify the Network
-/// Address of Next Hop field by removing the link-local IPv6 address").
-/// NOTE(interop): FRR likewise passes a received link-local address on only
-/// when configured to (`nexthop-local unchanged`).
+/// ([`crate::SessionOptions::link_local`]). Where it is another, the one that it came with
+/// stays only if `is_given`: then it is on the link of `to` ([`crate::third_party`]).
 ///
-/// On a session between link-local addresses ours is all that the peer needs,
-/// and it goes in both places. NOTE(interop): RFC 2545 §3 has a global address
-/// in the first, which nobody could use; FRR and BIRD take, and FRR sends, the
-/// link-local one there.
-fn with_link_local(next_hop: NextHop, to: &PeerInfo) -> NextHop {
-    match (next_hop, to.local_addr) {
-        (NextHop::Ipv6 { global, .. }, IpAddr::V6(ours))
-            if global == ours && scope::is_scoped(to.local_addr) =>
-        {
-            return NextHop::Ipv6 {
-                global,
-                link_local: Some(scope::raw_v6(ours)),
-            };
-        }
-        _ => {}
+/// One that has no global address, as ours on a session between link-local addresses, goes as
+/// [`LinkLocalFormat`] says.
+fn with_link_local(
+    family: AddressFamily,
+    next_hop: NextHop,
+    is_given: bool,
+    to: &PeerInfo,
+) -> NextHop {
+    let NextHop::Ipv6 { global, link_local } = next_hop else {
+        return next_hop;
+    };
+    if scope::is_scoped(global.into()) {
+        let raw = scope::raw_v6(global);
+        let (global, link_local) = match to.options.link_local_format {
+            LinkLocalFormat::Double => (raw, Some(raw)),
+            LinkLocalFormat::Native => (Ipv6Addr::UNSPECIFIED, Some(raw)),
+            LinkLocalFormat::Single => (raw, None),
+        };
+        return NextHop::Ipv6 { global, link_local };
     }
-    match next_hop {
-        NextHop::Ipv6 { global, .. } => NextHop::Ipv6 {
-            global,
-            link_local: (to.options.link_local).filter(|_| to.local_addr == IpAddr::V6(global)),
-        },
-        other => other,
+    let is_ours = to.our_addr(family) == IpAddr::V6(global);
+    let with = if is_ours {
+        to.options.link_local
+    } else {
+        link_local.filter(|_| is_given)
+    };
+    NextHop::Ipv6 {
+        global,
+        link_local: with,
     }
 }
 
 /// The next hop that [`rewrite`] gives a route with `attrs`.
 ///
-/// NOTE(interop): for a family the session address does not belong to (IPv4
-/// routes over an IPv6 session), it is left as received, as BIRD does
-/// without RFC 8950.
+/// For a family that the session address does not belong to, ours is another
+/// ([`PeerInfo::our_addr`]).
 fn sent_next_hop(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> NextHop {
-    let own =
-        own_next_hop(family, to).filter(|_| !keeps_next_hop(family, attrs.marks().forward, to));
-    with_link_local(own.unwrap_or(attrs.next_hop()), to)
+    let forward = attrs.marks().forward;
+    let own = own_next_hop(family, to).filter(|_| !keeps_next_hop(family, forward, to));
+    let is_given = forward == Forward::Given;
+    with_link_local(family, own.unwrap_or(attrs.next_hop()), is_given, to)
 }
 
 /// The Partial bits of what `to` is sent of `attrs`: none for the extended communities if none

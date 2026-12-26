@@ -1393,7 +1393,10 @@ fn next_hop(c: &ChannelFilter, seen: &mut Seen<'_>) {
         if seen.has_a_next_hop() {
             seen.attrs().marks.forward = Forward::Given;
         }
-    } else if c.next_hop.address.is_some() && seen.route.kind == PeerKind::External {
+    } else if c.next_hop.address.is_some()
+        && (seen.route.kind == PeerKind::External
+            || scope::is_scoped(seen.route.attrs.next_hop_addr()))
+    {
         // Where the session would put our address, ours is the one that the file has.
         seen.set_our_next_hop(ours);
     }

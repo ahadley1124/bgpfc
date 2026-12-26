@@ -92,7 +92,7 @@ fn hop(gateway: &str, oif: Option<u32>) -> Hop {
 }
 
 /// [`hop`] as what a route goes through.
-fn hops(gateway: &str, oif: Option<u32>) -> Hops {
+pub(super) fn hops(gateway: &str, oif: Option<u32>) -> Hops {
     hop(gateway, oif).into()
 }
 
@@ -1944,8 +1944,16 @@ fn link_local_neighbors_are_told_apart_by_their_link() {
         };
         assert_eq!(sent, vec![next_hop; sent.len()]);
         assert!(!sent.is_empty(), "{global}");
-        // An internal peer elsewhere could do nothing with it.
-        assert_eq!(sends(&out, inside.addr), Vec::<&Vec<Vec<u8>>>::new());
+        // An internal peer elsewhere could do nothing with it: it is told of us, where we
+        // have an address for the family on its session.
+        let inward: Vec<_> = (sends(&out, inside.addr).into_iter())
+            .flat_map(|m| decode_sent(m, &inside))
+            .map(|m| (m.nlri.clone(), m.next_hop(), m.mp_reach.is_none()))
+            .collect();
+        let IpAddr::V4(us) = inside.local_addr else {
+            unreachable!()
+        };
+        assert_eq!(inward, [(vec![p("203.0.113.0/24")], Some(us), true)]);
         outputs(|o| {
             for prefix in ["2001:db8:1::/48", "203.0.113.0/24"] {
                 rib.update(east.addr, &withdraw(&[prefix]), now(), o);
@@ -1968,7 +1976,7 @@ fn link_local_neighbors_are_told_apart_by_their_link() {
 
 /// The next hops that `out` sends `to`, on a session between link-local
 /// addresses.
-fn decode_link_local(out: &[Output], to: &PeerInfo) -> Vec<NextHop> {
+pub(super) fn decode_link_local(out: &[Output], to: &PeerInfo) -> Vec<NextHop> {
     let ctx = DecodeContext {
         local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
         signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,

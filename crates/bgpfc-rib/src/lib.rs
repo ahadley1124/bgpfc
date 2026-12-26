@@ -568,6 +568,8 @@ pub struct Egress<'a> {
     pub on_link: bool,
     /// Of a route of our own that goes to a router: that one.
     pub gateway: Option<IpAddr>,
+    /// Whether the neighbor and the one that the route is from are on one link of ours.
+    same_link: bool,
     /// The destination.
     prefix: Prefix,
     /// The path the route was received with.
@@ -754,8 +756,8 @@ pub enum Output {
         routes: usize,
     },
     /// Routes ignored because their next hop is semantically incorrect
-    /// (RFC 4271 §6.3): our own address on the session. The caller logs
-    /// them; no NOTIFICATION is sent and the session stays up.
+    /// (RFC 4271 §6.3): our own address on the session, or a link-local one of a neighbor
+    /// that is on no link of ours. The caller logs them; no NOTIFICATION is sent and the session stays up.
     InvalidNextHop {
         /// The peer that sent them.
         peer: IpAddr,
@@ -1542,6 +1544,31 @@ struct ForPeer {
 /// next with the same attributes. Policy counts from 0.
 const THIRD_PARTY: usize = usize::MAX;
 
+/// `verdict` on `best` with whom its neighbor is told to send the packets to, if that is another
+/// than the session would say by itself ([`third_party`]). `last` becomes [`THIRD_PARTY`] where
+/// that is all that is done to the route.
+///
+/// Time: O(1), and O(a) if there is another, a the size of the attributes.
+fn with_next_hop(
+    about: (AddressFamily, Source, bool),
+    best: &Route,
+    verdict: Verdict,
+    (egress, to): (&Egress<'_>, &PeerInfo),
+    last: &mut Option<usize>,
+) -> (Verdict, Option<(NextHop, Forward)>) {
+    let changed = match &verdict {
+        Verdict::Reject => return (verdict, None),
+        Verdict::Modified(a) => Some(&**a),
+        Verdict::Accept => None,
+    };
+    let told = third_party::told(about, best, changed, egress, to);
+    if told.is_none() || changed.is_some() {
+        return (verdict, told);
+    }
+    *last = Some(THIRD_PARTY);
+    (Verdict::Modified(best.attrs.unpack().into()), told)
+}
+
 /// What export policy made of the attributes of a route, for the next one with the same
 /// ([`Policies::export_next`]).
 struct MadeFor {
@@ -1986,7 +2013,8 @@ impl Rib {
         }
         let families = info.families.clone();
         info.options.link_local = self.s.link_local(&info);
-        info.options.link = self.s.link(&info);
+        info.options.other_addr = self.s.nexthops.other_addr(&info);
+        (info.options.link, info.options.scope) = self.s.link(&info);
         // RFC 7313 §4: a peer that advertised Graceful Restart sends the
         // End-of-RIB of every family it exchanges (RFC 4724 §2), and a
         // `BoRR` for a family waits for it.
@@ -3186,8 +3214,10 @@ impl Rib {
     fn follow_link_locals(&mut self, now: Instant, out: &mut impl Sink) {
         let changed: Vec<IpAddr> = (self.peers())
             .filter(|p| {
-                p.local_addr.is_ipv6() && self.s.link_local(p) != p.options.link_local
-                    || self.s.link(p) != p.options.link
+                p.our_addr(AddressFamily::IPV6_UNICAST).is_ipv6()
+                    && self.s.link_local(p) != p.options.link_local
+                    || self.s.nexthops.other_addr(p) != p.options.other_addr
+                    || self.s.link(p) != (p.options.link, p.options.scope)
             })
             .map(|p| p.addr)
             .collect();
@@ -3197,9 +3227,12 @@ impl Rib {
             };
             let link_local = self.s.link_local(&self.s.peer(id).info);
             let link = self.s.link(&self.s.peer(id).info);
+            let other = self.s.nexthops.other_addr(&self.s.peer(id).info);
             self.s.regroup();
             let info = &mut self.s.peer_mut(id).info;
-            (info.options.link_local, info.options.link) = (link_local, link);
+            info.options.link_local = link_local;
+            info.options.other_addr = other;
+            (info.options.link, info.options.scope) = link;
             for family in info.families.clone() {
                 self.refresh(addr, family, now, out);
             }
@@ -4356,6 +4389,7 @@ impl Sessions {
             is_sent: true,
             on_link: self.on_link(best, to),
             gateway: self.gateway(best),
+            same_link: self.same_link(best, to),
             prefix,
             received: best.received().as_path(),
             // With both ASes in front, ours is the one behind.
@@ -4423,14 +4457,26 @@ impl Sessions {
         }
     }
 
-    /// [`peer::SessionOptions::link`] of `to` as things are now.
+    /// Whether `to` and the neighbor that `best` is from are on one link of ours.
     ///
     /// Time: O(1).
-    fn link(&self, to: &PeerInfo) -> Link {
-        match to.options.link {
-            Link::Apart => Link::Apart,
-            Link::Shared(_) => Link::Shared(self.nexthops.interface(to.addr)),
-        }
+    fn same_link(&self, best: &Route, to: &PeerInfo) -> bool {
+        let link = to.options.link.nearby();
+        link.is_some() && link == self.peer(best.peer).info.options.link.nearby()
+    }
+
+    /// [`peer::SessionOptions::link`] of `to` as things are now, and the
+    /// [`scope`](peer::SessionOptions::scope) that goes with it.
+    ///
+    /// Time: O(1).
+    fn link(&self, to: &PeerInfo) -> (Link, Option<Ipv6Addr>) {
+        let interface = self.nexthops.interface(to.addr);
+        let link = match to.options.link {
+            Link::Apart => return (Link::Apart, None),
+            Link::Near(_) => return (Link::Near(interface), None),
+            Link::Shared(_) => Link::Shared(interface),
+        };
+        (link, interface.and_then(|i| self.nexthops.link_scope(i)))
     }
 
     /// Our link-local address to give `to` with our own next hop. RFC 2545
@@ -4561,25 +4607,13 @@ impl Sessions {
         self.say_way(by.policies, prefix, &best.attrs);
         let before = *last;
         let verdict = by.policies.export_next(route, &best.attrs, &egress, last);
-        let Some(mut verdict) = verdict else {
+        let Some(verdict) = verdict else {
             return Next::Same;
         };
-        let changed = match &verdict {
-            Verdict::Modified(a) => Some(&**a),
-            _ => None,
-        };
-        let told = if by.policies.as_in_bird() || matches!(verdict, Verdict::Reject) {
-            None
-        } else {
-            third_party::told((family, source), best, changed, &egress, to)
-        };
-        if told.is_some() && changed.is_none() {
-            if before == Some(THIRD_PARTY) {
-                *last = before;
-                return Next::Same;
-            }
-            *last = Some(THIRD_PARTY);
-            verdict = Verdict::Modified(Box::new(best.attrs.unpack()));
+        let about = (family, source, by.policies.as_in_bird());
+        let (verdict, told) = with_next_hop(about, best, verdict, (&egress, to), last);
+        if *last == Some(THIRD_PARTY) && before == *last {
+            return Next::Same;
         }
         *last = last.filter(|_| plain);
         if by.stays(source, &best.attrs, to) {
@@ -4758,7 +4792,7 @@ impl Sessions {
     ) {
         let received = best.received();
         let old = best.next_hop();
-        let ours = attrs.next_hop_addr() == to.local_addr;
+        let ours = attrs.next_hop_addr() == to.our_addr(family);
         if export::keeps_next_hop(family, attrs.marks.forward, to) && !ours {
             if received.aigp().is_none() {
                 attrs.aigp = None;
@@ -5521,7 +5555,7 @@ fn receive(
 /// Adj-RIB-In, whatever import policy would make of them.
 enum Refused {
     /// RFC 4271 §6.3 a): their next hop is our own address.
-    OwnNextHop(NextHop),
+    NextHop(NextHop),
     /// What they say of tunnels is malformed, or an SR Policy lacks what it
     /// needs (RFC 9012 §13, RFC 9830 §5): treated as withdrawn.
     Tunnels,
@@ -5568,7 +5602,7 @@ impl Refused {
         scratch: &mut Scratch,
     ) {
         match (self, prefixes.first()) {
-            (Refused::OwnNextHop(next_hop), _) => scratch.ignored.push(Output::InvalidNextHop {
+            (Refused::NextHop(next_hop), _) => scratch.ignored.push(Output::InvalidNextHop {
                 peer: from.addr,
                 family,
                 next_hop,
@@ -5612,14 +5646,14 @@ fn admit(
     part: attrs::Announced<'_>,
 ) -> Result<Arc<AttrSet>, Refused> {
     let family = part.family;
-    let next_hop = on_link(part.next_hop, info.addr);
+    let next_hop = on_link(part.next_hop, info)?;
     // RFC 4271 §6.3 a): a next hop that is the receiving speaker's own
     // address is semantically incorrect, and RFC 4760 §3 holds
     // MP_REACH_NLRI next hops to the same rule. "The error SHOULD be
     // logged, and the route SHOULD be ignored", with no NOTIFICATION: the
     // caller logs the output.
     if info.is_own_address(&next_hop) {
-        return Err(Refused::OwnNextHop(next_hop));
+        return Err(Refused::NextHop(next_hop));
     }
     let mut built = PathAttrs::from_update(message, next_hop);
     built.nlri_rest = part.rest.into();
@@ -6221,13 +6255,30 @@ fn concerns(update: &DecodedUpdate, family: AddressFamily) -> bool {
 
 /// The next hop of a route from `peer`: on a session between link-local
 /// addresses its link-local one, if it has one, on the link of the session.
-/// Its global address, if there is one too, need not be on a network of ours.
-fn on_link(next_hop: NextHop, peer: IpAddr) -> NextHop {
-    match next_hop.link_local() {
-        Some(link_local) if scope::is_scoped(peer) => NextHop::Ipv6 {
-            global: scope::on_link_of(link_local, peer),
-            link_local: None,
-        },
-        _ => next_hop,
+/// Its global address, if there is one too, need not be on a network of ours. On any other its
+/// global one, or, where it has none, the link-local one on that link, if the neighbor is on
+/// one. RFC 2545 §3 has a speaker advertise "the global IPv6 address of the next hop", and
+/// nothing for who gets none.
+///
+/// NOTE(interop): BIRD takes it as well, and sends such next hops itself.
+fn on_link(next_hop: NextHop, peer: &PeerInfo) -> Result<NextHop, Refused> {
+    let Some(link_local) = next_hop.link_local() else {
+        return Ok(next_hop);
+    };
+    let there = if scope::is_scoped(peer.addr) {
+        peer.addr
+    } else if next_hop.is_valid() {
+        return Ok(next_hop);
+    } else {
+        // An address that is on no link of ours leads nowhere.
+        peer.options.scope.ok_or(Refused::NextHop(next_hop))?.into()
+    };
+    let global = scope::on_link_of(link_local, there);
+    if !scope::is_scoped(global.into()) {
+        return Err(Refused::NextHop(next_hop));
     }
+    Ok(NextHop::Ipv6 {
+        global,
+        link_local: None,
+    })
 }

@@ -645,6 +645,11 @@ pub(crate) struct Kernel {
     link_locals: HashMap<u32, Ipv6Addr>,
     /// The networks that the interfaces have addresses in, in their order.
     networks: Vec<OnLink>,
+    /// Which interface has each of those addresses.
+    interfaces: HashMap<IpAddr, u32>,
+    /// The first address of each interface that others than those on its link can use, of IPv6
+    /// if `true`.
+    chosen: HashMap<(u32, bool), IpAddr>,
     /// Where the costs come from.
     igp_cost: IgpCost,
 }
@@ -672,7 +677,25 @@ impl Kernel {
 
     fn set_networks(&mut self, mut networks: Vec<OnLink>) {
         networks.sort_unstable();
+        (self.interfaces, self.chosen) = Default::default();
+        for n in &networks {
+            self.interfaces.entry(n.addr).or_insert(n.index);
+            let is_far = !matches!(n.addr, IpAddr::V6(a) if a.is_unicast_link_local());
+            if is_far {
+                let of = (n.index, n.addr.is_ipv6());
+                self.chosen.entry(of).or_insert(n.addr);
+            }
+        }
         self.networks = networks;
+    }
+
+    /// The address of the other kind on the interface that has `ours`.
+    ///
+    /// Time: O(1).
+    fn other_addr(&self, ours: IpAddr) -> Option<IpAddr> {
+        let interface = self.interfaces.get(&ours.to_canonical())?;
+        let wanted = (*interface, !ours.to_canonical().is_ipv6());
+        self.chosen.get(&wanted).copied()
     }
 
     /// Remove the route with `prefix` and `metric`, if there is one.
@@ -1332,8 +1355,9 @@ impl NextHops {
         let Some(hop) = resolution.hop() else {
             return Some(Held::NextHop);
         };
-        let on_link =
-            hop.gateway == to.reached_at() || to.addr.to_canonical() == info.addr.to_canonical();
+        let on_link = hop.gateway == to.reached_at()
+            || scope::is_scoped(to.addr)
+            || to.addr.to_canonical() == info.addr.to_canonical();
         (info.options.on_link_next_hops && !on_link).then_some(Held::OffLink)
     }
 
@@ -1842,6 +1866,22 @@ impl NextHops {
         let from = all.partition_point(|n| n.prefix < prefix);
         let its = all[from..].iter().take_while(move |n| n.prefix == prefix);
         its.filter_map(|n| Some((*n, self.names.get(&n.index)?.as_str())))
+    }
+
+    /// The address of the other kind on the interface that has the one we are known to `peer`
+    /// by; what it has now without a kernel table.
+    ///
+    /// Time: O(1).
+    pub(crate) fn other_addr(&self, peer: &PeerInfo) -> Option<IpAddr> {
+        let kernel = self.kernel.as_ref();
+        kernel.map_or(peer.options.other_addr, |k| k.other_addr(peer.local_addr))
+    }
+
+    /// `fe80::` on the interface with this number.
+    ///
+    /// Time: O(1).
+    pub(crate) fn link_scope(&self, interface: u32) -> Option<Ipv6Addr> {
+        scope::scoped(LINK, self.names.get(&interface)?)
     }
 
     /// [`Kernel::interface`]; none without a kernel table.

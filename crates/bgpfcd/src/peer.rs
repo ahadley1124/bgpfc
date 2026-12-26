@@ -2400,7 +2400,12 @@ impl Peer {
     /// How an UPDATE of the peer is read.
     fn reading(&self) -> DecodeContext {
         DecodeContext {
-            next_hops: if bgpfc_wire::scope::is_scoped(self.cfg.addr) {
+            // The RIB finds the link of a neighbor on one.
+            next_hops: if bgpfc_wire::scope::is_scoped(self.cfg.addr)
+                || matches!(
+                    self.cfg.settings.options.link,
+                    bgpfc_rib::peer::Link::Shared(_)
+                ) {
                 NextHops::LinkLocal
             } else {
                 NextHops::Global

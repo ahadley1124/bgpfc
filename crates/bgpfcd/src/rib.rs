@@ -1632,10 +1632,16 @@ impl<'a> Deliver<'a> {
 }
 
 /// RFC 4271 §6.3: a semantically incorrect next hop "SHOULD be logged"; no
-/// NOTIFICATION, and the session stays up. For a), our own address.
+/// NOTIFICATION, and the session stays up. For a), our own address; or one that leads nowhere.
 fn log_own_next_hop(peer: IpAddr, family: AddressFamily, next_hop: &NextHop, prefixes: &[Prefix]) {
+    let what = if next_hop.is_valid() {
+        "our own address"
+    } else {
+        "link-local, on no link of ours"
+    };
     bgpfc_log::warn!(
-        "rib: routes ignored, their next hop is our own address",
+        "rib: routes ignored for their next hop",
+        why = what,
         peer = peer,
         family = family,
         next_hop = next_hop,
