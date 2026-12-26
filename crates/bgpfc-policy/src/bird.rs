@@ -652,6 +652,12 @@ pub fn shown(
         let text = match (a, &value) {
             (Attribute::Known(Known::OspfTag), Value::Int(n)) => format!("0x{n:08x}"),
             (Attribute::Known(Known::RipTag), Value::Int(n)) => format!("{n:04x}"),
+            // RFC 4191 §2.1.
+            (Attribute::Known(Known::RadvPreference), Value::Enum(_, n)) => match n {
+                1 => "high".to_owned(),
+                3 => "low".to_owned(),
+                _ => "medium".to_owned(),
+            },
             _ => bgpfc_filter::run::plain(&value),
         };
         Some((name, text))
@@ -1512,6 +1518,8 @@ struct Telling {
 enum Speaks {
     Ospf,
     Rip,
+    /// Router advertisements, which take this route and, if so, all others.
+    Radv(Option<Prefix>, bool),
 }
 
 impl Kernel {
@@ -1535,10 +1543,11 @@ impl Kernel {
             has_metrics: metric == 0,
             igps: (b.igps())
                 .map(|(_, source, export)| {
-                    let speaks = if b.rip.iter().any(|r| r.source == source) {
-                        Speaks::Rip
-                    } else {
-                        Speaks::Ospf
+                    let mut radv = b.radv.iter().filter(|r| r.source == source);
+                    let speaks = match radv.next() {
+                        Some(r) => Speaks::Radv(r.run.trigger, r.run.propagates),
+                        None if b.rip.iter().any(|r| r.source == source) => Speaks::Rip,
+                        None => Speaks::Ospf,
                     };
                     Telling {
                         source,
@@ -1604,6 +1613,7 @@ impl Kernel {
         let is_wanted = match speaks {
             Speaks::Ospf => !is_its_own,
             Speaks::Rip => true,
+            Speaks::Radv(trigger, all) => *all || *trigger == Some(route.prefix),
         };
         if !is_wanted || c.family != route.family {
             return None;
@@ -1639,6 +1649,21 @@ impl Kernel {
                     is_its_own,
                     metric: int(Known::RipMetric).unwrap_or(1),
                     tag: int(Known::RipTag).unwrap_or(0),
+                    via: None,
+                });
+            }
+            Speaks::Radv(..) => {
+                // The names of the preferences have these numbers (`bgpfc_filter::value`).
+                let preference = match seen.own(Attribute::Known(Known::RadvPreference)) {
+                    Value::Enum(_, n) => Some(u32::from(n)),
+                    _ => None,
+                };
+                let lifetime = int(Known::RadvLifetime);
+                return Some(Told {
+                    type_2: lifetime.is_some(),
+                    is_its_own: false,
+                    metric: preference.map_or(0, |n| n + 1),
+                    tag: lifetime.unwrap_or(0),
                     via: None,
                 });
             }

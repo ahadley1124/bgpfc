@@ -24,8 +24,8 @@ virtual links, no NBMA or point-to-multipoint networks, no narrow metrics of IS-
 graceful restart and no BFD. `COMPLIANCE.md` has the whole list.
 
 The OSPF of a configuration in BIRD's language needs no file for this daemon: bgpfcd starts it
-with `--under` by itself ([`bird.md`](bird.md)). So it does for RIP and RIPng, which this daemon
-has for such a configuration alone, and not in a file of its own.
+with `--under` by itself ([`bird.md`](bird.md)). So it does for RIP, RIPng and router
+advertisements, which this daemon has for such a configuration alone, and not in a file of its own.
 
 ## Run
 

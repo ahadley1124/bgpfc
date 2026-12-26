@@ -133,7 +133,8 @@ client, a small localhost HTTP/JSON API for inspecting the running daemon, and
   for both (RFC 1195, RFC 5305, RFC 5308), of both levels. Its routes go into the kernel,
   where bgpfcd resolves next hops and has the cost of each from. Tested with BIRD and FRR.
   For a configuration in BIRD's language it speaks RIP and RIPng as well (RFC 2453, RFC 2080),
-  with digests (RFC 4822) and demand circuits (RFC 2091).
+  with digests (RFC 4822) and demand circuits (RFC 2091), and sends router advertisements
+  (RFC 4861, RFC 4191, RFC 8106).
 - Flow specifications (RFC 8955, RFC 8956), with `families ipv4-flowspec` or
   `ipv6-flowspec`: rules that say which traffic to filter, used and handed on
   only if the traffic is their sender's (RFC 9117); tested with GoBGP, BIRD and
@@ -424,6 +425,7 @@ crates/
   bgpfc-igp      what OSPF and IS-IS share: checksum, back-off, next hops
   bgpfc-ospf     OSPF versions 2 and 3: packets, database, routes (no I/O, time injected)
   bgpfc-isis     IS-IS: PDUs, database, routes (no I/O, time injected)
+  bgpfc-radv     router advertisements: packets, and when they are sent (no I/O, time injected)
   bgpfc-rip      RIP and RIPng: packets, authentication, routes (no I/O, time injected)
   bgpfcd         daemon binary
   bgpfc-igpd     the IGP daemon (docs/igp.md)

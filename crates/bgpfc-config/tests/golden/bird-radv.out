@@ -1,0 +1,589 @@
+Config {
+    router_id: RouterId(
+        3221225985,
+    ),
+    local_as: Asn(
+        64512,
+    ),
+    confederation: None,
+    cluster_id: None,
+    client_to_client: true,
+    multipath: Multipath {
+        external: 1,
+        internal: 1,
+        relax: false,
+    },
+    mpls: None,
+    srv6: None,
+    signing_key: None,
+    igp_cost: Learned,
+    resolve_via_default: false,
+    threads: None,
+    route_times: true,
+    originate: None,
+    redistribute: None,
+    aggregates: [],
+    log_level: Info,
+    logs: [],
+    listen: [
+        [::]:179,
+    ],
+    fib: Fib {
+        mode: DryRun,
+        table: 254,
+        protocol: 12,
+        metric: 32,
+        persist: false,
+    },
+    control: Control {
+        socket: None,
+        bird_socket: Some(
+            "/run/bird/bird.ctl",
+        ),
+        http: None,
+    },
+    rpki: Rpki {
+        mode: Disabled,
+        enforcement: Off,
+        startup: Accept,
+        aspa: Off,
+        own: [],
+        own_aspas: [],
+        caches: [],
+        sidecar: RpkiSidecar {
+            pos: None,
+            binary: "/usr/bin/routinator",
+            repository_dir: "/var/lib/bgpfc/rpki",
+            rtr_listen: 127.0.0.1:0,
+            rir_tals: true,
+            tals: [],
+            extra_tals_dir: None,
+            accept_arin_rpa: false,
+            refresh: 600s,
+            config_file: None,
+            global_args: [],
+            server_args: [],
+            restart_initial: 1s,
+            restart_cap: 300s,
+            stable_after: 300s,
+            stop_timeout: 10s,
+            failure_threshold: 5,
+        },
+        version: 1,
+        connect_timeout: 10s,
+        response_timeout: 60s,
+        reply_timeout: 1800s,
+        polls: [
+            None,
+            None,
+        ],
+        max_expire: 7200s,
+        max_vrps: 4000000,
+        backoff_min: 1s,
+        backoff_max: 600s,
+        tcp_keepalive: RpkiKeepalive {
+            idle: 60s,
+            interval: 10s,
+            count: 6,
+        },
+    },
+    convergence: Convergence {
+        startup_wait: 180,
+        on_converged: None,
+        ready_when_converged: false,
+        on_stopping: None,
+        stop_wait: 10,
+        drain: 0,
+    },
+    flowspec: Flowspec {
+        install: false,
+        maximum_rules: 1000,
+    },
+    mrt: Mrt {
+        table: None,
+        updates: None,
+    },
+    bmp_stations: [],
+    netns: None,
+    vrf: None,
+    prefix_lists: [],
+    community_sets: [],
+    policies: [],
+    ao_chains: [],
+    neighbors: [],
+    dynamic: [],
+    bird: Some(
+        Settings {
+            filterings: [],
+            protocols: [
+                Protocol {
+                    name: "device1",
+                    kind: "Device",
+                    disabled: false,
+                    description: None,
+                    vrf: None,
+                    channels: [],
+                    pipe: None,
+                },
+                Protocol {
+                    name: "hosts",
+                    kind: "RAdv",
+                    disabled: false,
+                    description: None,
+                    vrf: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv6",
+                            table: "master6",
+                            preference: 0,
+                            import: "ACCEPT",
+                            export: "(unnamed)",
+                            keeps: false,
+                            next_hop: None,
+                        },
+                    ],
+                    pipe: None,
+                },
+                Protocol {
+                    name: "radv1",
+                    kind: "RAdv",
+                    disabled: false,
+                    description: None,
+                    vrf: None,
+                    channels: [],
+                    pipe: None,
+                },
+            ],
+            numbered: [],
+            restart_wait: 240s,
+            tables: [
+                (
+                    "others",
+                    2,
+                ),
+                (
+                    "master6",
+                    2,
+                ),
+            ],
+            symbols: {
+                "device1",
+                "hosts",
+                "master4",
+                "master6",
+                "others",
+                "radv1",
+            },
+            kernel: [],
+            directs: [],
+            ospf: [],
+            rip: [],
+            radv: [
+                Igp {
+                    source: 1,
+                    run: Radv {
+                        pos: Pos {
+                            line: 4,
+                            col: 1,
+                        },
+                        name: Some(
+                            "hosts",
+                        ),
+                        trigger: Some(
+                            ::/0,
+                        ),
+                        propagates: true,
+                        common: Config {
+                            prefixes: [
+                                PrefixInfo {
+                                    within: 2001:db8:9::/48,
+                                    skip: true,
+                                    flags: Flags {
+                                        on_link: true,
+                                        autonomous: true,
+                                        delegated: false,
+                                    },
+                                    valid: Lifetime {
+                                        seconds: 86400,
+                                        while_active: false,
+                                    },
+                                    preferred: Lifetime {
+                                        seconds: 14400,
+                                        while_active: false,
+                                    },
+                                },
+                            ],
+                            options: Options {
+                                servers: [
+                                    (
+                                        2001:db8::53,
+                                        Times(
+                                            3,
+                                        ),
+                                    ),
+                                ],
+                                domains: [
+                                    (
+                                        "a.example",
+                                        Times(
+                                            5,
+                                        ),
+                                    ),
+                                    (
+                                        "b.example",
+                                        Times(
+                                            5,
+                                        ),
+                                    ),
+                                ],
+                                custom: [
+                                    (
+                                        38,
+                                        [
+                                            14,
+                                            16,
+                                            32,
+                                            1,
+                                            13,
+                                            184,
+                                            1,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                        ],
+                                    ),
+                                ],
+                            },
+                        },
+                        interfaces: [
+                            RadvInterface {
+                                among: [
+                                    Interface {
+                                        takes: true,
+                                        mask: Some(
+                                            "eth*",
+                                        ),
+                                        prefix: None,
+                                    },
+                                    Interface {
+                                        takes: false,
+                                        mask: Some(
+                                            "eth9",
+                                        ),
+                                        prefix: None,
+                                    },
+                                ],
+                                settings: Settings {
+                                    interval: (
+                                        20,
+                                        60,
+                                    ),
+                                    delay: 5,
+                                    unicast: true,
+                                    managed: true,
+                                    other: true,
+                                    mtu: 1400,
+                                    reachable: 30000,
+                                    retransmit: 1000,
+                                    hop_limit: 32,
+                                    lifetime: Lifetime {
+                                        seconds: 120,
+                                        while_active: false,
+                                    },
+                                    preference: High,
+                                    route_lifetime: Lifetime {
+                                        seconds: 90,
+                                        while_active: true,
+                                    },
+                                    route_preference: Low,
+                                    prefix_linger: 0,
+                                    route_linger: 100,
+                                    prefixes: [
+                                        PrefixInfo {
+                                            within: 2001:db8::/32,
+                                            skip: false,
+                                            flags: Flags {
+                                                on_link: false,
+                                                autonomous: false,
+                                                delegated: true,
+                                            },
+                                            valid: Lifetime {
+                                                seconds: 600,
+                                                while_active: true,
+                                            },
+                                            preferred: Lifetime {
+                                                seconds: 300,
+                                                while_active: true,
+                                            },
+                                        },
+                                    ],
+                                    options: Options {
+                                        servers: [
+                                            (
+                                                2001:db8::54,
+                                                Seconds(
+                                                    500,
+                                                ),
+                                            ),
+                                            (
+                                                2001:db8::55,
+                                                Seconds(
+                                                    500,
+                                                ),
+                                            ),
+                                        ],
+                                        domains: [],
+                                        custom: [],
+                                    },
+                                    own: Own {
+                                        servers: true,
+                                        domains: true,
+                                        custom: false,
+                                    },
+                                },
+                            },
+                            RadvInterface {
+                                among: [
+                                    Interface {
+                                        takes: true,
+                                        mask: Some(
+                                            "*",
+                                        ),
+                                        prefix: None,
+                                    },
+                                ],
+                                settings: Settings {
+                                    interval: (
+                                        200,
+                                        600,
+                                    ),
+                                    delay: 3,
+                                    unicast: false,
+                                    managed: false,
+                                    other: false,
+                                    mtu: 0,
+                                    reachable: 0,
+                                    retransmit: 0,
+                                    hop_limit: 64,
+                                    lifetime: Lifetime {
+                                        seconds: 1800,
+                                        while_active: true,
+                                    },
+                                    preference: Medium,
+                                    route_lifetime: Lifetime {
+                                        seconds: 1800,
+                                        while_active: false,
+                                    },
+                                    route_preference: Medium,
+                                    prefix_linger: 1800,
+                                    route_linger: 1800,
+                                    prefixes: [],
+                                    options: Options {
+                                        servers: [],
+                                        domains: [],
+                                        custom: [],
+                                    },
+                                    own: Own {
+                                        servers: false,
+                                        domains: false,
+                                        custom: false,
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                    export: ChannelFilter {
+                        family: AddressFamily {
+                            afi: Ipv6,
+                            safi: Unicast,
+                        },
+                        through: Filter(
+                            Filter {
+                                name: None,
+                                slots: 0,
+                                body: [
+                                    If(
+                                        Two(
+                                            NotIn,
+                                            (
+                                                Get(
+                                                    Known(
+                                                        Net,
+                                                    ),
+                                                ),
+                                                Is(
+                                                    PrefixSet(
+                                                        PrefixSet(
+                                                            V6(
+                                                                Lengths {
+                                                                    default: false,
+                                                                    of: [
+                                                                        (
+                                                                            8,
+                                                                            [
+                                                                                (
+                                                                                    336294682933583715844663186250927177728,
+                                                                                    340282366920938463463374607431768211328,
+                                                                                ),
+                                                                            ],
+                                                                        ),
+                                                                    ],
+                                                                },
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                        [
+                                            Accept,
+                                        ],
+                                        [
+                                            Reject,
+                                        ],
+                                    ),
+                                ],
+                                uses: Uses(
+                                    1,
+                                ),
+                            },
+                        ),
+                        within: None,
+                        before: Before {
+                            preference: None,
+                            local_pref: None,
+                            label: None,
+                        },
+                        next_hop: NextHop {
+                            own: None,
+                            keep: None,
+                            address: None,
+                        },
+                    },
+                },
+                Igp {
+                    source: 2,
+                    run: Radv {
+                        pos: Pos {
+                            line: 28,
+                            col: 1,
+                        },
+                        name: Some(
+                            "radv1",
+                        ),
+                        trigger: None,
+                        propagates: false,
+                        common: Config {
+                            prefixes: [],
+                            options: Options {
+                                servers: [],
+                                domains: [],
+                                custom: [],
+                            },
+                        },
+                        interfaces: [
+                            RadvInterface {
+                                among: [
+                                    Interface {
+                                        takes: true,
+                                        mask: Some(
+                                            "wg0",
+                                        ),
+                                        prefix: None,
+                                    },
+                                ],
+                                settings: Settings {
+                                    interval: (
+                                        200,
+                                        600,
+                                    ),
+                                    delay: 3,
+                                    unicast: false,
+                                    managed: false,
+                                    other: false,
+                                    mtu: 0,
+                                    reachable: 0,
+                                    retransmit: 0,
+                                    hop_limit: 64,
+                                    lifetime: Lifetime {
+                                        seconds: 1800,
+                                        while_active: true,
+                                    },
+                                    preference: Medium,
+                                    route_lifetime: Lifetime {
+                                        seconds: 1800,
+                                        while_active: false,
+                                    },
+                                    route_preference: Medium,
+                                    prefix_linger: 1800,
+                                    route_linger: 1800,
+                                    prefixes: [],
+                                    options: Options {
+                                        servers: [],
+                                        domains: [],
+                                        custom: [],
+                                    },
+                                    own: Own {
+                                        servers: false,
+                                        domains: false,
+                                        custom: false,
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                    export: ChannelFilter {
+                        family: AddressFamily {
+                            afi: Ipv6,
+                            safi: Unicast,
+                        },
+                        through: None,
+                        within: None,
+                        before: Before {
+                            preference: None,
+                            local_pref: None,
+                            label: None,
+                        },
+                        next_hop: NextHop {
+                            own: None,
+                            keep: None,
+                            address: None,
+                        },
+                    },
+                },
+            ],
+            igp_import: None,
+            labelers: [],
+            domains: [],
+            crossings: [],
+            crossing_import: None,
+            objects: [],
+            listen: [],
+            restricted: false,
+            router_id_from: None,
+            hostname: None,
+            times: Times {
+                base: None,
+                protocol: None,
+                route: None,
+            },
+            bfd: [],
+            roas: [],
+            aspas: [],
+            not_in_kernel: [],
+            main: [
+                "master6",
+            ],
+            planes: [],
+            here: [],
+            source: Some(
+                Source,
+            ),
+        },
+    ),
+    warnings: [],
+}

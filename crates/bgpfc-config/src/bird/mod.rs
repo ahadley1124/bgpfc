@@ -14,6 +14,7 @@ mod lower;
 mod ospf;
 mod others;
 mod password;
+mod radv;
 mod read;
 mod rip;
 
@@ -68,6 +69,8 @@ pub struct Settings {
     pub ospf: Vec<Igp>,
     /// The `rip` protocols, which it runs as well.
     pub rip: Vec<Igp<crate::igp::Rip>>,
+    /// The `radv` protocols, likewise.
+    pub radv: Vec<Igp<crate::igp::Radv>>,
     /// What the routes of these go through on the way in, by its name among
     /// [`Settings::filterings`].
     pub igp_import: Option<String>,
@@ -189,7 +192,9 @@ impl Settings {
     pub fn igps(&self) -> impl Iterator<Item = (&str, u16, &ChannelFilter)> {
         let ospf = self.ospf.iter().map(|o| (&o.run.name, o.source, &o.export));
         let rip = self.rip.iter().map(|r| (&r.run.name, r.source, &r.export));
-        let all = ospf.chain(rip);
+        let radv = self.radv.iter();
+        let radv = radv.map(|r| (&r.run.name, r.source, &r.export));
+        let all = ospf.chain(rip).chain(radv);
         all.filter_map(|(name, source, export)| Some((name.as_deref()?, source, export)))
     }
 
@@ -428,7 +433,7 @@ impl Protocol {
     /// Whether it is one that `bgpfc-igpd` runs.
     #[must_use]
     pub fn is_igp(&self) -> bool {
-        matches!(self.kind, "OSPF" | "RIP")
+        matches!(self.kind, "OSPF" | "RIP" | "RAdv")
     }
 }
 

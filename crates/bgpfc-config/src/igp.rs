@@ -12,6 +12,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use bgpfc_isis as isis;
+use bgpfc_radv as radv;
 use bgpfc_rip as rip;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Afi;
@@ -45,6 +46,8 @@ pub struct Config {
     pub isis: Option<Isis>,
     /// The `rip` protocols of a file in BIRD's language.
     pub rip: Vec<Rip>,
+    /// Its `radv` protocols.
+    pub radv: Vec<Radv>,
 }
 
 /// What becomes of the routes.
@@ -224,6 +227,32 @@ pub struct RipInterface {
     pub bfd: bool,
     /// `authentication` and `password`.
     pub auth: rip::Auth,
+}
+
+/// `protocol radv` of BIRD's language: what hosts are told in router advertisements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Radv {
+    /// Where it is.
+    pub pos: Pos,
+    /// How it is called.
+    pub name: Option<String>,
+    /// `trigger`: the router is one while it has this route.
+    pub trigger: Option<Prefix>,
+    /// `propagate routes`: hosts are told of all others that `export` lets out.
+    pub propagates: bool,
+    /// What is said on every interface.
+    pub common: radv::Config,
+    /// `interface`.
+    pub interfaces: Vec<RadvInterface>,
+}
+
+/// `interface` of `radv`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RadvInterface {
+    /// The patterns of its name.
+    pub among: Vec<Interface>,
+    /// What is said on it.
+    pub settings: radv::config::Settings,
 }
 
 /// Whom updates are for.
@@ -420,6 +449,7 @@ impl Config {
     pub fn of_bird(config: &ast::Config) -> Config {
         let ospf = config.bird.iter().flat_map(|b| &b.ospf);
         let rip = config.bird.iter().flat_map(|b| &b.rip);
+        let radv = config.bird.iter().flat_map(|b| &b.radv);
         Config {
             router_id: config.router_id.to_u32().into(),
             log_level: config.log_level,
@@ -431,6 +461,7 @@ impl Config {
             ospf: ospf.map(|o| o.run.clone()).collect(),
             isis: None,
             rip: rip.map(|r| r.run.clone()).collect(),
+            radv: radv.map(|r| r.run.clone()).collect(),
         }
     }
 }

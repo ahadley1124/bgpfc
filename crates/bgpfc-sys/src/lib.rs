@@ -50,6 +50,7 @@ mod auth;
 mod caps;
 mod connect;
 mod ffi;
+mod icmp6;
 mod inherit;
 mod interface;
 mod link;
@@ -71,6 +72,7 @@ pub use auth::{
 };
 pub use caps::{Capability, Effective, drop_capability, keep_capabilities, keep_only};
 pub use connect::{TcpConnect, mark_routing_traffic, min_ttl, set_min_ttl, set_ttl, ttl};
+pub use icmp6::RouterSocket;
 pub use inherit::clear_ambient_capabilities;
 pub use inherit::inherit_only_standard_streams;
 pub use interface::{interface_index, interface_name, link_speed};
