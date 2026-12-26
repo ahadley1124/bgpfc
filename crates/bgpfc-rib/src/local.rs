@@ -289,6 +289,9 @@ fn next_hop(to: IpAddr) -> NextHop {
     }
 }
 
+/// The preference of the networks of interfaces that BIRD has by default.
+const OF_DIRECT: u32 = 240;
+
 /// `hops` with their shares, if there are several.
 pub(crate) fn several(mut hops: Vec<Weighted>) -> Option<Arc<[Weighted]>> {
     hops.sort_unstable();
@@ -390,11 +393,17 @@ impl Rib {
         let ways = prefixes.iter().map(|p| {
             let route = self.locals.found(*p).map(|(_, l)| l);
             // One that policy leaves out leads nowhere either.
-            let route = route.filter(|_| self.is_learned(*p));
+            let preference = route.and_then(|_| self.learned_preference(*p));
+            let route = route.filter(|_| preference.is_some());
             let first = route.and_then(|l| Some((l.ways.first()?, l.cost)));
             let hop = |(gateway, oif)| self.s.nexthops.learned_hop(gateway, oif);
-            // A network of ours that is a route by itself is the nearer one, and costs nothing.
-            let cost = |cost| if self.direct(*p).is_some() { 0 } else { cost };
+            // A network of ours that is a route by itself is the nearer one, and costs nothing,
+            // unless policy prefers the other.
+            let is_preferred = preference.is_some_and(|p| p > OF_DIRECT);
+            let cost = |cost| match self.direct(*p) {
+                Some(_) if !is_preferred => 0,
+                _ => cost,
+            };
             (*p, first.map(|(way, c)| (hop(*way), cost(c))))
         });
         let shifts = self.s.nexthops.set_learned(ways.collect());
@@ -403,17 +412,21 @@ impl Rib {
         self.apply_own(changes, now, out);
     }
 
-    /// Whether import policy lets in what another protocol has found for `prefix`.
+    /// The preference that import policy gives what another protocol has found for `prefix`,
+    /// if it lets it in; 0 if it gives none.
     ///
     /// Time: O(log n), n of them, and what policy takes.
-    fn is_learned(&self, prefix: Prefix) -> bool {
-        let Some(attrs) = self.learned(prefix) else {
-            return false;
-        };
-        let (info, attrs) = (self.own_info(LocalSource::Learned), attrs.pack());
+    fn learned_preference(&self, prefix: Prefix) -> Option<u32> {
+        let (info, attrs) = (self.own_info(LocalSource::Learned), self.learned(prefix)?);
+        let attrs = attrs.pack();
         let policies = &self.s.cx.policies;
         let found = policies.import(&info, prefix.family(), prefix, &attrs, RovState::Disabled);
-        !matches!(found.verdict, crate::Verdict::Reject)
+        let given = match found.verdict {
+            crate::Verdict::Reject => return None,
+            crate::Verdict::Accept => attrs.extra().and_then(|e| e.preference),
+            crate::Verdict::Modified(a) => a.extra.and_then(|e| e.preference),
+        };
+        Some(given.unwrap_or(0))
     }
 
     /// The route to `prefix` that another protocol has found.
