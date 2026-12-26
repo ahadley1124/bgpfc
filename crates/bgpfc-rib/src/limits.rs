@@ -18,9 +18,10 @@ use bgpfc_wire::types::AddressFamily;
 
 use crate::export::Batch;
 use crate::peer::PeerInfo;
+use crate::shard::Common;
 use crate::store::{FamilyMap, PeerId};
 use crate::walk::Walk;
-use crate::{Output, Rib, Sessions, Sink};
+use crate::{Counts, Output, Rib, Sessions, Sink};
 
 /// Which routes a limit counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -138,7 +139,7 @@ pub struct LimitReport {
 
 /// What has been reported of one limit.
 #[derive(Clone, Copy, Debug, Default)]
-struct Mark {
+pub(crate) struct Mark {
     warned: bool,
     over: bool,
 }
@@ -147,6 +148,8 @@ struct Mark {
 #[derive(Debug, Default)]
 pub(crate) struct Limits {
     marks: Vec<((Counted, AddressFamily), Mark)>,
+    /// What the other parts of the table have, if it is over several RIBs.
+    pub(crate) shared: Option<Common>,
     /// The routes import policy rejected, by prefix and Path Identifier,
     /// only for a family with a limit on those received. The limit bounds it.
     pub(crate) rejected: FamilyMap<HashSet<(Prefix, u32)>>,
@@ -159,22 +162,34 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
-    fn mark(&mut self, limit: &PrefixLimit) -> &mut Mark {
+    /// Do something with what has been said of `limit`.
+    fn mark<T>(&mut self, limit: &PrefixLimit, f: impl FnOnce(&mut Mark) -> T) -> T {
         let key = (limit.counted, limit.family);
-        let known = self.marks.iter().position(|(k, _)| *k == key);
-        let at = known.unwrap_or_else(|| {
-            self.marks.push((key, Mark::default()));
-            self.marks.len() - 1
-        });
-        &mut self.marks[at].1
+        let of = |marks: &mut Vec<((Counted, AddressFamily), Mark)>| {
+            let known = marks.iter().position(|(k, _)| *k == key);
+            let at = known.unwrap_or_else(|| {
+                marks.push((key, Mark::default()));
+                marks.len() - 1
+            });
+            f(&mut marks[at].1)
+        };
+        match &self.shared {
+            Some(s) if Common::counts(limit) => s.marks(of),
+            _ => of(&mut self.marks),
+        }
     }
 
     /// The limits that are reached.
     pub(crate) fn over(&self) -> Vec<(AddressFamily, Counted)> {
-        (self.marks.iter())
-            .filter(|(_, mark)| mark.over)
-            .map(|((counted, family), _)| (*family, *counted))
-            .collect()
+        let of = |marks: &mut Vec<((Counted, AddressFamily), Mark)>| -> Vec<_> {
+            (marks.iter())
+                .filter(|(_, mark)| mark.over)
+                .map(|((counted, family), _)| (*family, *counted))
+                .collect()
+        };
+        let mut all = of(&mut self.marks.clone());
+        all.extend(self.shared.iter().flat_map(|s| s.marks(of)));
+        all
     }
 
     /// How many routes of `family` the neighbor has been sent, if that is
@@ -186,6 +201,27 @@ impl Limits {
 }
 
 impl Sessions {
+    /// Tell the other parts of the table how many routes of `id` there are here, if it is over
+    /// several RIBs: the limit that ends the session, if all of them are past one that they were
+    /// not past before.
+    pub(crate) fn say_counts(&mut self, id: PeerId) -> Option<PrefixLimit> {
+        let state = self.peer_mut(id);
+        let mut shared = state.limits.shared.take()?;
+        let mut past = None;
+        for limit in &state.info.prefix_limits {
+            let count = state.counted_here(limit, &Counts::default());
+            let Some((before, now)) = shared.say(limit, count) else {
+                continue;
+            };
+            let ends = matches!(limit.over, Over::End { .. });
+            if ends && now > limit.max as usize && now > before {
+                past = past.or(Some(*limit));
+            }
+        }
+        state.limits.shared = Some(shared);
+        past
+    }
+
     /// See to the limits on the routes accepted from `id` once an input is
     /// applied: report those reached, and ask for the routes of a family
     /// again that has room for the ones discarded before.
@@ -227,7 +263,6 @@ impl Sessions {
     ) -> bool {
         let state = self.peer_mut(id);
         let peer = state.info.addr;
-        let mark = state.limits.mark(limit);
         let mut say = |over| {
             out.put(Output::PrefixLimit(LimitReport {
                 peer,
@@ -236,26 +271,28 @@ impl Sessions {
                 over,
             }));
         };
-        if over && !mark.over {
-            // The warning is of no use any more.
-            *mark = Mark {
-                warned: true,
-                over: true,
-            };
-            say(true);
-            return false;
-        }
-        let room = mark.over && !over && PrefixLimit::left_behind(count, limit.max);
-        mark.over &= !room;
-        if let Some(level) = limit.warn_at {
-            if count >= level as usize && !mark.warned {
-                mark.warned = true;
-                say(false);
-            } else if mark.warned && !mark.over && PrefixLimit::left_behind(count, level) {
-                mark.warned = false;
+        state.limits.mark(limit, |mark| {
+            if over && !mark.over {
+                // The warning is of no use any more.
+                *mark = Mark {
+                    warned: true,
+                    over: true,
+                };
+                say(true);
+                return false;
             }
-        }
-        room
+            let room = mark.over && !over && PrefixLimit::left_behind(count, limit.max);
+            mark.over &= !room;
+            if let Some(level) = limit.warn_at {
+                if count >= level as usize && !mark.warned {
+                    mark.warned = true;
+                    say(false);
+                } else if mark.warned && !mark.over && PrefixLimit::left_behind(count, level) {
+                    mark.warned = false;
+                }
+            }
+            room
+        })
     }
 
     /// Ask for the routes of `families` again, of which some were not kept.
@@ -284,7 +321,7 @@ impl Sessions {
         let mut resend = Vec::new();
         for gone in changed(old, &new) {
             // Said again under the new limit, if it is over that too.
-            let was = std::mem::take(state.limits.mark(&gone));
+            let was = state.limits.mark(&gone, std::mem::take);
             let family = gone.family;
             match gone.counted {
                 Counted::Accepted | Counted::Kept => {
@@ -357,8 +394,8 @@ impl Sessions {
             // was no fault of its. It is told once.
             Over::End { .. } => {
                 let state = self.peer_mut(id);
-                let mark = state.limits.mark(&limit);
-                if held_back && !std::mem::replace(&mut mark.over, true) {
+                let was = |mark: &mut Mark| std::mem::replace(&mut mark.over, true);
+                if held_back && !state.limits.mark(&limit, was) {
                     let peer = state.info.addr;
                     let family = state.info.options.edge.outer(family);
                     let limit = PrefixLimit { family, ..limit };

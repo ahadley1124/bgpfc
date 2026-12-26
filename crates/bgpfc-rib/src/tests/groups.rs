@@ -12,8 +12,8 @@ use crate::{Policies, Verdict};
 
 /// By the MED of the route: some are kept back, some changed. Whether `together` or
 /// for each peer by itself.
-struct ByMed {
-    together: bool,
+pub(super) struct ByMed {
+    pub(super) together: bool,
 }
 
 impl Policies for ByMed {
@@ -59,7 +59,7 @@ impl Policies for ByMed {
 }
 
 #[derive(Clone, Debug)]
-enum Step {
+pub(super) enum Step {
     /// By a peer, some of the destinations, with this MED, path length and next hop.
     Announce(usize, Vec<usize>, u32, usize, usize),
     Withdraw(usize, Vec<usize>),
@@ -79,7 +79,7 @@ const DESTINATIONS: [&str; 5] = [
     "2001:db8:2::/48",
 ];
 
-fn step() -> impl Strategy<Value = Step> {
+pub(super) fn step() -> impl Strategy<Value = Step> {
     let some = || prop::collection::vec(0..DESTINATIONS.len(), 1..4);
     prop_oneof![
         8 => (0usize..7, some(), 0u32..4, 1usize..4, 0usize..9)
@@ -94,7 +94,7 @@ fn step() -> impl Strategy<Value = Step> {
 }
 
 /// Four external peers and three internal ones, whose groups are apart.
-fn peers() -> Vec<PeerInfo> {
+pub(super) fn peers() -> Vec<PeerInfo> {
     (1..=7u8)
         .map(|i| {
             let asn = if i < 5 {
@@ -108,7 +108,7 @@ fn peers() -> Vec<PeerInfo> {
 }
 
 /// What `to` reads in `out`: destinations withdrawn, and announced with what.
-fn read(out: &[Output], to: &PeerInfo) -> BTreeSet<String> {
+pub(super) fn read(out: &[Output], to: &PeerInfo) -> BTreeSet<String> {
     (sends(out, to.addr).into_iter())
         .flat_map(|m| decode_sent(m, to))
         .flat_map(|m| {
@@ -124,6 +124,17 @@ fn read(out: &[Output], to: &PeerInfo) -> BTreeSet<String> {
 }
 
 fn run(rib: &mut Rib, step: &Step, infos: &[PeerInfo], at: Instant) -> Vec<Output> {
+    run_with(rib, step, infos, at, &Some)
+}
+
+/// The same with what `given` makes of each UPDATE.
+pub(super) fn run_with(
+    rib: &mut Rib,
+    step: &Step,
+    infos: &[PeerInfo],
+    at: Instant,
+    given: &dyn Fn(DecodedUpdate) -> Option<DecodedUpdate>,
+) -> Vec<Output> {
     outputs(|o| match step {
         Step::Announce(p, some, med, len, hop) => {
             let info = &infos[*p];
@@ -149,12 +160,16 @@ fn run(rib: &mut Rib, step: &Step, infos: &[PeerInfo], at: Instant) -> Vec<Outpu
                 };
                 let mut a = attrs(&path, &next_hop);
                 a.med = Some(*med);
-                rib.update(info.addr, &announce(&some, &a), at, o);
+                if let Some(u) = given(announce(&some, &a)) {
+                    rib.update(info.addr, &u, at, o);
+                }
             }
         }
         Step::Withdraw(p, some) => {
             for d in some {
-                rib.update(infos[*p].addr, &withdraw(&[DESTINATIONS[*d]]), at, o);
+                if let Some(u) = given(withdraw(&[DESTINATIONS[*d]])) {
+                    rib.update(infos[*p].addr, &u, at, o);
+                }
             }
         }
         Step::Down(p) => rib.peer_down(infos[*p].addr, at, o),

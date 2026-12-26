@@ -60,6 +60,7 @@ mod roles_add_path;
 mod route_server;
 mod rov_restart;
 mod services;
+mod shards;
 mod shutdown;
 mod times;
 mod undo;
