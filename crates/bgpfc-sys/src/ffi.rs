@@ -75,6 +75,8 @@ pub(crate) const SO_SNDBUFFORCE: c_int = 32;
 pub(crate) const SO_BINDTODEVICE: c_int = 25;
 // <linux/socket.h>
 pub(crate) const MSG_TRUNC: c_int = 0x20;
+pub(crate) const MSG_DONTWAIT: c_int = 0x40; // <linux/socket.h>
+pub(crate) const MSG_NOSIGNAL: c_int = 0x4000; // <linux/socket.h>
 // <linux/in.h>
 pub(crate) const IPPROTO_IP: c_int = 0;
 pub(crate) const IPPROTO_TCP: c_int = 6;

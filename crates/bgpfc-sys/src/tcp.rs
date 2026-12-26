@@ -178,6 +178,29 @@ pub(crate) fn get_int(fd: BorrowedFd<'_>, level: c_int, name: c_int) -> io::Resu
     Ok(value)
 }
 
+/// Write as much of `bytes` as `stream` takes without waiting, and say how much that is: the
+/// stream itself may be one whose reads wait, on another thread.
+///
+/// # Errors
+/// `WouldBlock` if it takes nothing now, and any failure of the connection.
+#[allow(unsafe_code, reason = "FFI call with a borrowed buffer")]
+pub fn send_at_once(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
+    // SAFETY: the pointer and the length are those of `bytes`, which outlives the call, and
+    // the descriptor is that of `stream`; there is no address, which the null pointer and
+    // the length of 0 say.
+    let sent = unsafe {
+        ffi::sendto(
+            stream.as_raw_fd(),
+            bytes.as_ptr().cast::<c_void>(),
+            bytes.len(),
+            ffi::MSG_DONTWAIT | ffi::MSG_NOSIGNAL,
+            std::ptr::null(),
+            0,
+        )
+    };
+    usize::try_from(sent).map_err(|_| io::Error::last_os_error())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

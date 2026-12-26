@@ -31,6 +31,15 @@ use crate::{
 /// NOTIFICATION error code "Send Hold Timer Expired" (RFC 9687 §9).
 pub const SEND_HOLD_TIMER_EXPIRED: ErrorCode = ErrorCode::Unknown(8);
 
+/// What becomes of what the caller is to send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Output {
+    /// The peer gets it.
+    Flows,
+    /// It is queued: the peer takes nothing.
+    Waits,
+}
+
 /// One peer's session state machine.
 #[derive(Clone, Debug)]
 pub struct Fsm {
@@ -43,6 +52,8 @@ pub struct Fsm {
     delay_open: Timer,
     idle_hold: Timer,
     send_hold: Timer,
+    /// See [`Fsm::sending_waits`].
+    output: Output,
     jitter: Jitter,
     /// Current `IdleHoldTime` under damping; doubles on each damped failure.
     idle_hold_time: Duration,
@@ -104,6 +115,7 @@ impl Fsm {
             delay_open: Timer::default(),
             idle_hold: Timer::default(),
             send_hold: Timer::default(),
+            output: Output::Flows,
             damped_failures: 0,
             automatic_start: true,
             established_at: None,
@@ -218,6 +230,13 @@ impl Fsm {
             .copied()
             .filter(|k| self.timer(*k).has_expired(now))
             .min_by_key(|k| self.timer(*k).deadline())
+    }
+
+    /// Tell the FSM whether what it has the caller send is only queued, as the peer takes
+    /// nothing: the `SendHoldTimer`, which is to expire then, is not started again for a
+    /// KEEPALIVE that nobody gets (RFC 9687 §4.3: it is for messages that are sent).
+    pub fn sending_waits(&mut self, waits: bool) {
+        self.output = if waits { Output::Waits } else { Output::Flows };
     }
 
     /// Tell the FSM the caller wrote a message (an UPDATE) on its own:
@@ -1172,6 +1191,9 @@ impl Fsm {
             self.send_hold.stop();
             return;
         }
+        if self.output == Output::Waits && self.send_hold.is_running() {
+            return;
+        }
         let hold = Duration::from_secs(u64::from(session.hold_time.secs()));
         // RFC 9687 §6: the greater of 8 minutes and twice the Hold Time;
         // §4.4: a configured value must exceed the Hold Time.
@@ -1361,6 +1383,7 @@ impl Fsm {
         self.keepalive.stop();
         self.delay_open.stop();
         self.send_hold.stop();
+        self.output = Output::Flows;
         self.session = None;
         self.established_at = None;
     }

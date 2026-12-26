@@ -25,7 +25,7 @@
 //! with a hint when TTL 1 is the likely cause (`docs/config.md`,
 //! "Neighbors").
 
-use std::io::{self, Write};
+use std::io;
 use std::net::{IpAddr, Shutdown, TcpStream};
 use std::num::NonZeroU8;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -76,14 +76,13 @@ use crate::restart::RestartState;
 /// `ConnectRetryTime` to leave room for it, and 120 s does.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A blocked write to a peer that stopped reading is reported as a TCP
-/// failure after this long (RFC 9687 motivates not waiting forever).
-const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a NOTIFICATION waits for a neighbor that takes nothing, behind what it has not
+/// taken yet: the connection is closed after that without it (RFC 9687 §4.3 has it so for
+/// one that has not read for long: "the NOTIFICATION message can't be sent").
+const LAST_WORDS: Duration = Duration::from_secs(1);
 
-/// How soon a blocked write notices that the path has failed: the peer's
-/// window stays full then, and BFD is there to find out in less than a
-/// second.
-const WRITE_LOOK_UP: Duration = Duration::from_millis(50);
+/// How soon to try again to write what a neighbor did not take, first and at the most.
+const TRY_AGAIN: (Duration, Duration) = (Duration::from_millis(1), Duration::from_millis(50));
 
 /// How long a neighbor whose thread panicked stays without a session: a
 /// message that brought the panic about may well come again.
@@ -438,15 +437,48 @@ struct Conn {
     /// The OPENs sent and received on it, framed.
     sent_open: Vec<u8>,
     received_open: Vec<u8>,
-    /// Whether nothing more can be written on it: the path failed, or the
-    /// queue ran over, in the middle of a message.
-    broken: bool,
-    /// Whether BFD says that its path has failed: nothing waits long to be
+    /// What is still to be written on it, before anything else is: the neighbor did not take
+    /// it at once. The thread does not wait for that, so that it goes on dealing with what the
+    /// neighbor sends: two that send each other a table and read nothing meanwhile would
+    /// wait for each other.
+    unsent: Unsent,
+    /// Whether BFD says that its path has failed: nothing waits to be
     /// written then.
     path_failed: bool,
     /// Whether the session came up on it: a socket error it closes with
     /// before then is the peer's last error.
     up: bool,
+}
+
+/// What a neighbor has not taken yet.
+#[derive(Default)]
+struct Unsent {
+    /// The octets, of which those before `at` have been written.
+    octets: Vec<u8>,
+    at: usize,
+    /// How much of the outbox they count for ([`Outbox::queued`]).
+    counted: usize,
+    /// When to try again, and how long after that once more.
+    again: Option<(Instant, Duration)>,
+}
+
+impl Unsent {
+    fn left(&self) -> &[u8] {
+        self.octets.get(self.at..).unwrap_or_default()
+    }
+
+    /// `written` octets of it are gone; whether that is all.
+    fn advance(&mut self, written: usize) -> bool {
+        self.at += written;
+        let done = self.at >= self.octets.len();
+        if done {
+            self.at = 0;
+            // One page of a table is kept no longer than it has to be.
+            self.octets = Vec::new();
+            self.again = None;
+        }
+        done
+    }
 }
 
 /// A connection a NOTIFICATION was written on, kept open until the
@@ -689,7 +721,7 @@ impl Peer {
             .flatten()
         {
             // RFC 4486 §4: the session is reset for a reason of ours.
-            close_with_cease(conn, CeaseSubcode::AdministrativeReset);
+            close_with_cease(&conn, CeaseSubcode::AdministrativeReset);
         }
         if let Some(l) = self.lingering.take() {
             let _ = l.stream.shutdown(Shutdown::Both);
@@ -725,6 +757,7 @@ impl Peer {
                 self.start_at,
                 self.fsm.next_deadline(),
                 self.lingering.as_ref().map(|l| l.until),
+                self.conn.as_ref().and_then(|c| Some(c.unsent.again?.0)),
             ]
             .into_iter()
             .flatten()
@@ -751,6 +784,10 @@ impl Peer {
                     break;
                 };
                 self.event(kind.event(), now);
+            }
+            let again = self.conn.as_ref().and_then(|c| Some(c.unsent.again?.0));
+            if again.is_some_and(|at| at <= now) {
+                self.flags(now);
             }
         }
     }
@@ -828,7 +865,7 @@ impl Peer {
         {
             // RFC 4271 §6.8: a collision with an Established connection
             // closes the new one.
-            close_with_cease(p, CeaseSubcode::ConnectionCollisionResolution);
+            close_with_cease(&p, CeaseSubcode::ConnectionCollisionResolution);
         }
         if before != after {
             self.say_unused(now);
@@ -955,6 +992,7 @@ impl Peer {
         }
         self.last_error = None;
         self.aigp_said = false;
+        self.outbox_state.overrun.store(false, Ordering::Relaxed);
         self.session = Some(session.clone());
         let conn = self.conn.as_ref();
         let local_addr = conn.and_then(|c| c.local).unwrap_or(self.cfg.addr);
@@ -1029,7 +1067,7 @@ impl Peer {
         match n.encode(extended) {
             Ok(body) => {
                 self.write_message(MessageType::Notification, &body);
-                true
+                self.write_last()
             }
             Err(e) => {
                 bgpfc_log::error!(
@@ -1305,7 +1343,8 @@ impl Peer {
         if std::mem::take(&mut self.write_failed) && self.conn.is_some() {
             self.event(Event::TcpConnectionFails, now);
         }
-        if self.outbox_state.overrun.swap(false, Ordering::Relaxed)
+        // It stays set until the next session, so that it is said once.
+        if self.outbox_state.overrun.load(Ordering::Relaxed)
             && self.fsm.state() == State::Established
         {
             // RFC 4486 §4: Out of Resources. The peer restarts and gets a
@@ -1490,7 +1529,7 @@ impl Peer {
                         peer = self.cfg.addr
                     );
                     let conn = self.new_conn_untracked(stream, initiator);
-                    close_with_cease(conn, CeaseSubcode::ConnectionCollisionResolution);
+                    close_with_cease(&conn, CeaseSubcode::ConnectionCollisionResolution);
                 }
             }
         }
@@ -1563,7 +1602,6 @@ impl Peer {
     fn new_conn_untracked(&mut self, stream: TcpStream, initiator: Initiator) -> Conn {
         let id = self.next_conn;
         self.next_conn += 1;
-        let _ = stream.set_write_timeout(Some(WRITE_LOOK_UP));
         // RFC 4271 Appendix E: each message pushed, none held back to fill a
         // segment, and marked as routing traffic whoever connected.
         let _ = stream.set_nodelay(true);
@@ -1581,7 +1619,7 @@ impl Peer {
             stream,
             extended: Arc::new(AtomicBool::new(false)),
             initiator,
-            broken: false,
+            unsent: Unsent::default(),
             path_failed: false,
             up: false,
         }
@@ -1625,6 +1663,7 @@ impl Peer {
         let Some(c) = self.conn.take() else {
             return;
         };
+        self.written(c.unsent.counted);
         // An ICMP error for what we sent leaves a soft error on the
         // socket and nothing else: with TTL 1 to a neighbor two hops
         // away, an accepted connection's OPEN and KEEPALIVE die at the
@@ -1732,20 +1771,78 @@ impl Peer {
     /// Established (RFC 4271 §9.2: UPDATEs go out only then; a new
     /// session starts from a full Adj-RIB-Out).
     fn write_outbox(&mut self, now: Instant) {
-        while let Ok(sending) = self.outbox.try_recv() {
+        // What the neighbor does not take now stays in the outbox, whose bound is there for
+        // a neighbor that takes nothing.
+        while self.write_unsent(now)
+            && let Ok(sending) = self.outbox.try_recv()
+        {
             let octets = sending.octets();
+            let mut waits = false;
             if self.fsm.state() == State::Established {
                 self.write_updates(sending);
                 self.updates_out += 1;
+                if let Some(c) = &mut self.conn {
+                    waits = !c.unsent.left().is_empty();
+                    c.unsent.counted += if waits { octets } else { 0 };
+                }
                 self.fsm.message_sent(now);
             }
-            let before = self.outbox_state.queued.fetch_sub(octets, Ordering::SeqCst);
-            if before - octets < ROOM_BELOW
-                && self.outbox_state.awaited.swap(false, Ordering::SeqCst)
-            {
-                self.rib_send(RibMsg::Room);
+            if !waits {
+                self.written(octets);
             }
         }
+    }
+
+    /// `octets` of the outbox have left it.
+    fn written(&mut self, octets: usize) {
+        let before = self.outbox_state.queued.fetch_sub(octets, Ordering::SeqCst);
+        if before - octets < ROOM_BELOW && self.outbox_state.awaited.swap(false, Ordering::SeqCst) {
+            self.rib_send(RibMsg::Room);
+        }
+    }
+
+    /// Write what the neighbor did not take before, as far as it does now. Whether there is
+    /// nothing left of it.
+    fn write_unsent(&mut self, now: Instant) -> bool {
+        let Some(c) = self.conn.as_mut().filter(|_| !self.write_failed) else {
+            return true;
+        };
+        if c.unsent.left().is_empty() {
+            return true;
+        }
+        let taken = match bgpfc_sys::send_at_once(&c.stream, c.unsent.left()) {
+            Ok(n) => n,
+            Err(e) if is_not_now(&e) => 0,
+            Err(e) => {
+                bgpfc_log::warn!("write failed", peer = self.cfg.addr, error = e);
+                self.write_failed = true;
+                let counted = std::mem::take(&mut c.unsent).counted;
+                self.written(counted);
+                return true;
+            }
+        };
+        let done = c.unsent.advance(taken);
+        if !done {
+            let wait = match c.unsent.again {
+                Some((_, wait)) if taken == 0 => (wait * 2).min(TRY_AGAIN.1),
+                _ => TRY_AGAIN.0,
+            };
+            c.unsent.again = Some((now + wait, wait));
+        }
+        let counted = if done {
+            std::mem::take(&mut c.unsent.counted)
+        } else {
+            0
+        };
+        self.fsm.sending_waits(!done);
+        if taken > 0 {
+            // RFC 9687 §4.3: the peer reads.
+            self.fsm.sending_waits(false);
+            self.fsm.message_sent(now);
+            self.fsm.sending_waits(!done);
+        }
+        self.written(counted);
+        done
     }
 
     /// Write UPDATEs, as many as fit in [`WRITE_AT_ONCE`] at a time.
@@ -1794,31 +1891,58 @@ impl Peer {
         }
     }
 
+    /// Write `bytes`, whole messages or the next part of some, as far as the neighbor takes
+    /// them at once; the rest follows ([`Peer::write_unsent`]).
     fn write_raw(&mut self, bytes: &[u8]) {
-        let Some(c) = self.conn.as_mut().filter(|c| !c.broken) else {
+        let Some(c) = self.conn.as_mut().filter(|_| !self.write_failed) else {
             return;
         };
-        if self.write_failed {
-            return;
-        }
         // Counted as attempted: a failed write ends the session anyway.
         #[cfg(feature = "profiling")]
         bgpfc_prof::metrics::BYTES_SENT.add(bytes.len());
-        let (known, failure) = (c.path_failed, &self.path_failure);
-        // The same for a queue that ran over: the session ends for that, and at once.
-        let failed = || {
-            known
-                || failure.lock().is_ok_and(|f| f.is_some())
-                || self.outbox_state.overrun.load(Ordering::Relaxed)
-        };
-        match write_whole(&mut c.stream, bytes, failed) {
-            Ok(true) => {}
-            Ok(false) => c.broken = true,
-            Err(e) => {
-                bgpfc_log::warn!("write failed", peer = self.cfg.addr, error = e);
-                self.write_failed = true;
+        let mut rest = bytes;
+        while c.unsent.left().is_empty() && !rest.is_empty() {
+            match bgpfc_sys::send_at_once(&c.stream, rest) {
+                Ok(n) => rest = rest.get(n..).unwrap_or_default(),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if is_not_now(&e) => break,
+                Err(e) => {
+                    bgpfc_log::warn!("write failed", peer = self.cfg.addr, error = e);
+                    self.write_failed = true;
+                    return;
+                }
             }
         }
+        if !rest.is_empty() {
+            c.unsent.octets.extend_from_slice(rest);
+            let (first, _) = TRY_AGAIN;
+            (c.unsent.again).get_or_insert_with(|| (Instant::now() + first, first));
+            self.fsm.sending_waits(true);
+        }
+    }
+
+    /// Write what is left, waiting for the neighbor to take it, but no longer than
+    /// [`LAST_WORDS`] while it takes nothing. Whether it took all.
+    fn write_last(&mut self) -> bool {
+        let mut since = Instant::now();
+        while let Some(c) = self.conn.as_mut().filter(|c| !c.unsent.left().is_empty()) {
+            if self.write_failed || c.path_failed {
+                return false;
+            }
+            let before = c.unsent.left().len();
+            let now = Instant::now();
+            if self.write_unsent(now) {
+                break;
+            }
+            let left = self.conn.as_ref().map_or(0, |c| c.unsent.left().len());
+            if left < before {
+                since = now;
+            } else if now.saturating_duration_since(since) >= LAST_WORDS {
+                return false;
+            }
+            thread::sleep(TRY_AGAIN.0);
+        }
+        !self.write_failed
     }
 
     fn rib_send(&mut self, msg: RibMsg) {
@@ -2241,7 +2365,7 @@ impl Peer {
                 self.event(event, now);
             }
         } else {
-            close_with_cease(pending, CeaseSubcode::ConnectionCollisionResolution);
+            close_with_cease(&pending, CeaseSubcode::ConnectionCollisionResolution);
         }
     }
 }
@@ -2339,32 +2463,12 @@ fn reset_events(message: Option<&str>, hard_reset: bool) -> [Event; 2] {
     [Event::ManualStop(cease), Event::ManualStart]
 }
 
-/// Write `bytes` on `stream`, whose writes block for [`WRITE_LOOK_UP`] at
-/// most, within [`WRITE_TIMEOUT`]. `false` if one blocked and `path_failed`
-/// says that waiting on is no use.
-fn write_whole(
-    stream: &mut TcpStream,
-    mut bytes: &[u8],
-    path_failed: impl Fn() -> bool,
-) -> io::Result<bool> {
-    let start = Instant::now();
-    while !bytes.is_empty() {
-        match stream.write(bytes) {
-            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-            Ok(n) => bytes = bytes.get(n..).unwrap_or_default(),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if path_failed() {
-                    return Ok(false);
-                }
-                if start.elapsed() >= WRITE_TIMEOUT {
-                    return Err(e);
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(true)
+/// Whether a write failed only as there is no room now.
+fn is_not_now(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
 }
 
 /// `cease` wrapped in a Hard Reset where RFC 8538 §5.1 suggests one and
@@ -2428,12 +2532,15 @@ fn collision_events(open: &OpenMessage) -> [Event; 4] {
 }
 
 /// RFC 4271 §6.8: the losing connection is closed with a Cease.
-fn close_with_cease(mut conn: Conn, subcode: CeaseSubcode) {
+fn close_with_cease(conn: &Conn, subcode: CeaseSubcode) {
     let n = NotificationMessage::cease(subcode);
-    if let Ok(body) = n.encode(false)
+    // Not in the middle of another message, and nothing waits for a neighbor that takes
+    // nothing.
+    if conn.unsent.left().is_empty()
+        && let Ok(body) = n.encode(false)
         && let Ok(bytes) = frame(MessageType::Notification, &body)
     {
-        let _ = conn.stream.write_all(&bytes);
+        let _ = bgpfc_sys::send_at_once(&conn.stream, &bytes);
     }
     let _ = conn.stream.shutdown(Shutdown::Both);
 }
@@ -3119,24 +3226,66 @@ mod tests {
         assert_eq!(*failure.lock().unwrap(), None);
     }
 
-    /// The neighbor's window is full, as it is once the path to it is gone:
-    /// a write that waits gives up when BFD says so.
+    /// The neighbor takes nothing more, as once the path to it is gone: nothing waits for it,
+    /// and what is left does not hold up the end.
     #[test]
-    fn a_failed_path_interrupts_a_write() {
+    fn a_neighbor_that_takes_nothing_holds_up_nothing() {
         let caps = refresh_caps(false);
-        let (mut peer, _rib, _theirs) = established(&caps, &caps);
-        let failure = Arc::clone(&peer.path_failure);
-        let teller = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(300));
-            *failure.lock().unwrap() = Some("a test".to_owned());
+        for path_failed in [true, false] {
+            let (mut peer, _rib, _theirs) = established(&caps, &caps);
+            let start = Instant::now();
+            peer.write_raw(&vec![0; 64 << 20]);
+            assert!(start.elapsed() < Duration::from_secs(1));
+            let unsent = &peer.conn.as_ref().unwrap().unsent;
+            assert!(!unsent.left().is_empty() && unsent.again.is_some());
+            if path_failed {
+                *peer.path_failure.lock().unwrap() = Some("a test".to_owned());
+                peer.check_path(Instant::now());
+            } else {
+                peer.reset(None, false, Instant::now());
+            }
+            assert_ne!(peer.fsm.state(), State::Established);
+            let most = if path_failed { 1 } else { 5 };
+            assert!(start.elapsed() < Duration::from_secs(most));
+        }
+    }
+
+    /// What does not go at once goes later, in order, and counts for the outbox until then.
+    #[test]
+    fn what_a_neighbor_does_not_take_at_once_follows_in_order() {
+        use std::io::Read as _;
+        let caps = refresh_caps(false);
+        let (mut peer, _rib, mut theirs) = established(&caps, &caps);
+        let handle = PeerHandle {
+            state: Arc::clone(&peer.outbox_state),
+            ..PeerHandle::on(peer.cfg.addr, peer.tx.clone())
+        };
+        let queued = || handle.state.queued.load(Ordering::SeqCst);
+        // The OPEN and the KEEPALIVE.
+        assert_eq!(received(&mut theirs).len(), 2);
+        let page: Vec<u8> = (0..24_u32 << 20).map(|n| n.to_be_bytes()[2]).collect();
+        handle.state.queued.store(page.len(), Ordering::SeqCst);
+        peer.write_raw(&page);
+        peer.conn.as_mut().unwrap().unsent.counted = page.len();
+        peer.write_raw(&KEEPALIVE);
+        assert_eq!(queued(), page.len());
+        let reader = thread::spawn(move || {
+            theirs
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut all = vec![0; (24 << 20) + KEEPALIVE.len()];
+            theirs.read_exact(&mut all).unwrap();
+            all
         });
         let start = Instant::now();
-        peer.write_raw(&vec![0; 64 << 20]);
-        teller.join().unwrap();
-        assert!(start.elapsed() < Duration::from_secs(10));
-        assert!(peer.conn.as_ref().unwrap().broken);
-        peer.check_path(Instant::now());
-        assert_ne!(peer.fsm.state(), State::Established);
+        while !peer.write_unsent(Instant::now()) {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(queued(), 0);
+        let all = reader.join().unwrap();
+        assert!(all[..page.len()] == page[..] && all[page.len()..] == KEEPALIVE);
+        assert_eq!(peer.conn.as_ref().unwrap().unsent.octets.capacity(), 0);
     }
 
     /// RFC 7606 §6: every malformed UPDATE of the session is counted, and

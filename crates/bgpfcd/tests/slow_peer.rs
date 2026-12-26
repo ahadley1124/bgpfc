@@ -31,8 +31,8 @@ struct Daemon {
 
 impl Daemon {
     /// With a neighbor of AS 65000 + n at 127.0.0.n on each of `ports`, n from 1.
-    fn start(ports: &[u16]) -> Daemon {
-        let dir = std::env::temp_dir().join(format!("bgpfcd-slow-{}", std::process::id()));
+    fn start(name: &str, ports: &[u16]) -> Daemon {
+        let dir = std::env::temp_dir().join(format!("bgpfcd-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let free = TcpListener::bind("127.0.0.7:0").unwrap();
@@ -114,9 +114,10 @@ fn next(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
     Ok((header[18], body))
 }
 
-/// An UPDATE of nearly 4096 octets that announces the /24 number `n` of 11.0.0.0/8.
-fn update(n: u32, next_hop: Ipv4Addr) -> Vec<u8> {
-    let mut attributes = vec![0x40, 1, 1, 0, 0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xe9];
+/// An UPDATE of nearly 4096 octets from `asn` that announces the /24 number `n` of 11.0.0.0/8.
+fn update(n: u32, next_hop: Ipv4Addr, asn: u32) -> Vec<u8> {
+    let mut attributes = vec![0x40, 1, 1, 0, 0x40, 2, 6, 2, 1];
+    attributes.extend(asn.to_be_bytes());
     attributes.extend([0x40, 3, 4]);
     attributes.extend(next_hop.octets());
     attributes.extend([0xd0, 8]);
@@ -140,7 +141,7 @@ fn a_neighbor_that_does_not_read_loses_its_session_and_holds_up_nobody() {
     let ports: Vec<u16> = (listeners.iter())
         .map(|l| l.local_addr().unwrap().port())
         .collect();
-    let d = Daemon::start(&ports);
+    let d = Daemon::start("slow", &ports);
     let mut sessions = (1..)
         .zip(&listeners)
         .map(|(n, l)| establish(l, n, &d))
@@ -149,7 +150,7 @@ fn a_neighbor_that_does_not_read_loses_its_session_and_holds_up_nobody() {
     let [mut from, mut slow, mut other] = std::array::from_fn(|_| sessions.next().unwrap());
     let sender = thread::spawn(move || {
         for n in 0..UPDATES {
-            from.write_all(&update(n, next_hop)).unwrap();
+            from.write_all(&update(n, next_hop, 65_001)).unwrap();
         }
         from
     });
@@ -181,4 +182,51 @@ fn a_neighbor_that_does_not_read_loses_its_session_and_holds_up_nobody() {
     assert_eq!(count(reset), 1, "{log}");
     assert!(count("write failed") <= 1, "{log}");
     drop(sender.join().unwrap());
+}
+
+/// Two routers that send each other a whole table at the same time, of which one, as bgpfcd
+/// itself once did, does not read before it has written: neither waits for the other.
+#[test]
+fn a_neighbor_that_writes_a_table_before_it_reads_one_is_no_deadlock() {
+    // More than the buffers of a connection hold, and less than the queue for a neighbor.
+    const UPDATES: u32 = 5_000;
+    let next_hop = connected_next_hop();
+    let listeners: Vec<TcpListener> = ["127.0.0.1:0", "127.0.0.2:0"]
+        .map(|a| TcpListener::bind(a).unwrap())
+        .into();
+    let ports: Vec<u16> = (listeners.iter())
+        .map(|l| l.local_addr().unwrap().port())
+        .collect();
+    let d = Daemon::start("both", &ports);
+    let mut from = establish(&listeners[0], 1, &d);
+    let mut stream = establish(&listeners[1], 2, &d);
+    for n in 0..UPDATES {
+        from.write_all(&update(n, next_hop, 65_001)).unwrap();
+    }
+    // The daemon's connection is full by now.
+    thread::sleep(Duration::from_secs(1));
+    stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+    let start = Instant::now();
+    for n in UPDATES..2 * UPDATES {
+        if let Err(e) = stream.write_all(&update(n, next_hop, 65_002)) {
+            panic!("{e} after {} of {UPDATES}\n{}", n - UPDATES, d.log());
+        }
+    }
+    // A blocked write of the daemon used to end after a minute.
+    assert!(start.elapsed() < TIMEOUT / 2, "{:?}", start.elapsed());
+    let mut left = UPDATES;
+    while left > 0 {
+        let (kind, body) =
+            next(&mut stream).unwrap_or_else(|e| panic!("{e}, {left} left\n{}", d.log()));
+        left -= u32::from(kind == 2 && body.len() > 4);
+    }
+    // And the daemon has all of it, which it tells the other.
+    let mut left = UPDATES;
+    from.set_read_timeout(Some(TIMEOUT)).unwrap();
+    while left > 0 {
+        let (kind, body) =
+            next(&mut from).unwrap_or_else(|e| panic!("{e}, {left} left\n{}", d.log()));
+        left -= u32::from(kind == 2 && body.len() > 4);
+    }
+    assert!(!d.log().contains("write failed"), "{}", d.log());
 }

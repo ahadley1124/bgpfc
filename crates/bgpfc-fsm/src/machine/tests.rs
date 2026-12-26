@@ -1353,6 +1353,24 @@ fn established_timers_and_send_hold() {
     assert!(!f.timer(TimerKind::SendHold).is_running());
 }
 
+/// RFC 9687 §4.3: a KEEPALIVE that the peer does not take is not sent.
+#[test]
+fn a_message_that_waits_does_not_restart_the_send_hold_timer() {
+    let (mut f, now) = fsm_at(State::Established, config());
+    let expires = |f: &Fsm| f.timer(TimerKind::SendHold).deadline().unwrap() - now;
+    let after = Duration::from_secs;
+    f.sending_waits(true);
+    for n in 1..=3 {
+        f.handle(Event::KeepAliveMsg, now + after(10 * n));
+        f.handle(Event::KeepaliveTimerExpires, now + after(10 * n));
+        assert_eq!(expires(&f), after(480));
+    }
+    // It takes something again.
+    f.sending_waits(false);
+    f.message_sent(now + after(35));
+    assert_eq!(expires(&f), after(515));
+}
+
 #[test]
 fn send_hold_time_configuration() {
     let mut cfg = config();
