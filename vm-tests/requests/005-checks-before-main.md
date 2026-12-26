@@ -20,7 +20,9 @@ All of the quick ones, for every commit, with the toolchain of `rust-toolchain.t
     cargo test --workspace --features profiling --no-fail-fast
 
 `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0` makes the builds faster and smaller, and changes
-nothing that is tested. The two runs of the tests may go at once, with a `CARGO_TARGET_DIR` each.
+nothing that is tested. The two runs of the tests may go at once, with a `CARGO_TARGET_DIR` each, but only with a network
+each, as `quick.sh` gives them (see below): otherwise one takes port 179 from the other, and
+`aspas_are_shown_and_asked_for` fails for want of a socket. That is so up to number 59.
 Keep the target directories from one commit to the next. On four cores that was a minute a commit
 with the test programs side by side, and five to eight minutes as written here.
 
