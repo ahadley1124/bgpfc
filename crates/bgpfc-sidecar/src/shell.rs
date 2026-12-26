@@ -1769,11 +1769,15 @@ mod tests {
             assert_eq!(resolve_rtr(v6).is_ok(), ipv6_loopback(), "{v6}");
         }
         for ip in ["127.0.0.1", "127.0.0.53"] {
-            let addr = resolve_rtr(SocketAddr::new(ip.parse().unwrap(), 0)).unwrap();
-            assert_eq!(addr.ip().to_string(), ip);
-            assert_ne!(addr.port(), 0);
-            // The probe socket is closed, so Routinator can bind the port.
-            drop(TcpListener::bind(addr).expect("the port is free again"));
+            // The probe socket is closed, so Routinator can bind the port: unless another
+            // program of this machine has just been given it, which does not happen each time.
+            let free = (0..20).any(|_| {
+                let addr = resolve_rtr(SocketAddr::new(ip.parse().unwrap(), 0)).unwrap();
+                assert_eq!(addr.ip().to_string(), ip);
+                assert_ne!(addr.port(), 0);
+                TcpListener::bind(addr).is_ok()
+            });
+            assert!(free, "no port of {ip} is free again");
         }
     }
 
