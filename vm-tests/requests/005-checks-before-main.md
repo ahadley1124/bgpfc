@@ -24,6 +24,17 @@ nothing that is tested. The two runs of the tests may go at once, with a `CARGO_
 Keep the target directories from one commit to the next. On four cores that was a minute a commit
 with the test programs side by side, and five to eight minutes as written here.
 
+A script does the quick ones with the test programs side by side, each in a network namespace of its
+own. It was tried on number 1 on four cores: 87 s with the first build. Copy it out of the clone, for
+the commits that are checked out do not have it, and run it in the clone:
+
+    git show origin/vm-tests:vm-tests/tools/quick.sh > ~/tools/quick.sh
+    git show origin/vm-tests:vm-tests/tools/side_by_side.py > ~/tools/side_by_side.py
+    bash ~/tools/quick.sh ~/logs COMMIT COMMIT ...
+
+It prints a line for each commit as it is asked for below. `PT=12` in front has twelve programs run at
+once.
+
 Miri, only for the commits that have a word in the column "Miri": for the others its result is that
 of the commit before, since nothing it runs has changed. With nightly and
 `MIRIFLAGS=-Zmiri-strict-provenance`, each word is a run by itself:
