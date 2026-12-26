@@ -381,3 +381,73 @@ test
     again by itself: aspas_are_shown_and_asked_for FAIL
 1d6eb02 miri-fib PASS 141s  
 1d6eb02 miri-rest PASS 588s  
+907df54 quick FAIL test test-profiling 142s  
+test-profiling
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (110918) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 87 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    error: test failed, to rerun pass `-p bgpfc-sys --lib`
+         Running tests/signals.rs (/home/bench/checks/005/target-b/debug/deps/signals-1f1f5ea16994cf55)
+    
+    running 1 test
+    --
+    ---- aspas_are_shown_and_asked_for stdout ----
+    
+    thread 'aspas_are_shown_and_asked_for' (113333) panicked at crates/bgpfcd/tests/bird_commands.rs:116:27:
+    /tmp/bgpfcd-aspas-113331/bird.ctl: No such file or directory (os error 2)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    
+    --
+    test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.02s
+    
+    error: test failed, to rerun pass `-p bgpfcd --test bird_commands`
+         Running tests/enhanced_refresh.rs (/home/bench/checks/005/target-b/debug/deps/enhanced_refresh-f698e5d691db85fc)
+    
+    running 10 tests
+    --
+    error: 2 targets failed:
+        `-p bgpfc-sys --lib`
+        `-p bgpfcd --test bird_commands`
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+    again by itself: aspas_are_shown_and_asked_for FAIL
+test
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (110794) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 82 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    error: test failed, to rerun pass `-p bgpfc-sys --lib`
+         Running tests/signals.rs (/home/bench/checks/005/target-a/debug/deps/signals-ae7c34ea2504bb88)
+    
+    running 1 test
+    --
+    ---- aspas_are_shown_and_asked_for stdout ----
+    
+    thread 'aspas_are_shown_and_asked_for' (113227) panicked at crates/bgpfcd/tests/bird_commands.rs:116:27:
+    /tmp/bgpfcd-aspas-113225/bird.ctl: No such file or directory (os error 2)
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    
+    --
+    test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.02s
+    
+    error: test failed, to rerun pass `-p bgpfcd --test bird_commands`
+         Running tests/enhanced_refresh.rs (/home/bench/checks/005/target-a/debug/deps/enhanced_refresh-5f9c40fd07277fcf)
+    
+    running 10 tests
+    --
+    error: 2 targets failed:
+        `-p bgpfc-sys --lib`
+        `-p bgpfcd --test bird_commands`
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+    again by itself: aspas_are_shown_and_asked_for FAIL
+1d6eb02 miri-rtr PASS 666s  
