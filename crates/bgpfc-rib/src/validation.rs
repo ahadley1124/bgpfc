@@ -1041,6 +1041,8 @@ impl Pass<'_> {
         let ours = LocalSource::of(info.addr).is_some();
         if !ours && self.acting.holds(now.used(), now.aspa()).is_some()
             || self.policies.import_tells_apart(info, was.rov(), rov)
+            // To a filter of BIRD's one without a path is of AS 0, whatever its state here.
+            || origin == RouteOrigin::As(self.local_as) && self.policies.as_in_bird()
         {
             return None;
         }

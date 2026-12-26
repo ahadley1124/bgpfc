@@ -726,10 +726,16 @@ impl bgpfc_filter::Route for Seen<'_> {
     }
 
     fn roa_check(&self, _: &str, of: Option<(Net, u32)>) -> Result<Value, String> {
-        // The state of a route is of its own prefix and origin.
-        let its_own = |net: &Net, asn: u32| {
-            *net == Net::Ip(self.route.prefix) && asn == path_last(self.path())
+        // The state of a route is of its own prefix and origin: that of an import filter is of the
+        // path as it came.
+        let last = match self.route.egress {
+            Some(_) => path_last(self.path()),
+            None => path_last(self.route.attrs.as_path()),
         };
+        let is_changed = of.is_none() && last != path_last(self.path());
+        let of =
+            of.or_else(|| is_changed.then(|| (Net::Ip(self.route.prefix), path_last(self.path()))));
+        let its_own = |net: &Net, asn: u32| *net == Net::Ip(self.route.prefix) && asn == last;
         let mut other = None;
         if let Some((net, asn)) = of.filter(|(net, asn)| !its_own(net, *asn)) {
             other = net.prefix().zip(self.more).map(|(p, m)| (m.state)(p, asn));
@@ -740,7 +746,13 @@ impl bgpfc_filter::Route for Seen<'_> {
             );
         }
         let own = (self.route.egress).map_or(self.route.rov, |e| e.state(self.path()));
-        let state = other.unwrap_or(own);
+        let state = match (other, own) {
+            (Some(state), _) => state,
+            // BIRD takes a route without a path to be of AS 0, which no ROA is for, and not of
+            // our own as RFC 6811 §2 has it.
+            (None, RovState::Valid) if last == 0 => RovState::Invalid,
+            (None, own) => own,
+        };
         let name = match state {
             RovState::Valid => "ROA_VALID",
             RovState::Invalid => "ROA_INVALID",

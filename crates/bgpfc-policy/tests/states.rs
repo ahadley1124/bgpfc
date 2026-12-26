@@ -2,9 +2,11 @@
 //! goes. Where it says that two validation states are all the same to a policy, they are.
 
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 
 use bgpfc_policy::Engine;
-use bgpfc_rib::{PeerInfo, Policies, Rib, RovState, SessionOptions, Verdict};
+use bgpfc_rib::{AttrSet, PeerInfo, Policies, Rib, RovState, SessionOptions, Verdict};
+use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::PeerKind;
 
@@ -52,7 +54,10 @@ fn apart(config: &str) -> Vec<(RovState, RovState)> {
     rib.set_origination(own, std::time::Instant::now(), &mut Vec::new());
     let prefix = "10.0.0.0/8".parse().unwrap();
     let candidates = rib.candidates(V4, prefix);
-    let attrs = candidates.first().unwrap().attrs;
+    // From another AS: one without a path is never spared.
+    let mut attrs = candidates.first().unwrap().attrs.unpack();
+    attrs.as_path = AsPath::sequence(&[Asn(65_001)]);
+    let attrs = &Arc::<AttrSet>::from(attrs);
     let does = |state| {
         let i = engine.import(&peer, V4, prefix, attrs, state);
         match i.verdict {
