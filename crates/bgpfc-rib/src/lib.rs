@@ -4009,7 +4009,9 @@ impl Sessions {
             ),
             is_sent: true,
             on_link: self.on_link(best, to),
+            // One that shares its packets among several has none to tell of.
             gateway: (LocalSource::of(self.peer(best.peer).info.addr))
+                .filter(|_| !best.goes_several_ways())
                 .and_then(|_| self.nexthops.hop_to(best.next_hop()))
                 .filter(|h| !h.is_discard())
                 .map(|h| h.gateway),
@@ -4036,6 +4038,7 @@ impl Sessions {
         };
         let from = &self.peer(best.peer).info;
         let on = match LocalSource::of(from.addr) {
+            Some(_) if best.goes_several_ways() => None,
             Some(_) => self.nexthops.hop_to(best.next_hop()).and_then(|h| h.oif),
             None => from.options.link.interface(),
         };

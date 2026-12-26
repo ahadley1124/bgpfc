@@ -715,6 +715,68 @@ fn a_static_route_goes_several_ways() {
     assert_eq!(shares(&out), all);
 }
 
+/// Keeps the routers that export policy hears that our routes go to.
+struct Heard(std::sync::Arc<std::sync::Mutex<Vec<Option<IpAddr>>>>);
+
+impl Policies for Heard {
+    fn import(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        _: &AttrSet,
+        _: RovState,
+    ) -> crate::Imported {
+        Verdict::Accept.into()
+    }
+
+    fn export(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        _: &AttrSet,
+        _: RovState,
+    ) -> Verdict {
+        Verdict::Accept
+    }
+
+    fn export_validated(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        _: &AttrSet,
+        egress: &crate::Egress<'_>,
+    ) -> Verdict {
+        self.0.lock().unwrap().push(egress.gateway);
+        Verdict::Accept
+    }
+}
+
+/// Neighbors may be told of the router that a route of ours goes to, if it is one.
+#[test]
+fn a_route_that_goes_several_ways_has_no_one_router() {
+    let gateway = |a: &str| Way::Gateway(ip(a));
+    let two = vec![(gateway("10.0.0.7"), 1), (gateway("10.0.0.8"), 1)];
+    for (to, router) in [
+        (gateway("10.0.0.7"), Some(ip("10.0.0.7"))),
+        (Way::Several(two), None),
+    ] {
+        let (mut rib, ..) = rib();
+        let heard = std::sync::Arc::default();
+        let policies = Heard(std::sync::Arc::clone(&heard));
+        outputs(|o| rib.set_policies(Box::new(policies), &[], now(), o));
+        let own = networks([way("192.0.2.0/24", to)]);
+        outputs(|o| rib.set_origination(own, now(), o));
+        let all = heard.lock().unwrap().clone();
+        assert!(
+            !all.is_empty() && all.iter().all(|h| *h == router),
+            "{all:?}"
+        );
+    }
+}
+
 /// An IGP hears of what policy says, of where it goes, and of each change once.
 #[test]
 fn an_igp_tells_others_of_what_policy_says() {
