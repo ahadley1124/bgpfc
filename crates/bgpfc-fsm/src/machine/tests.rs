@@ -1575,6 +1575,48 @@ fn collision_dump_in_established_needs_the_option() {
 }
 
 #[test]
+fn with_a_delay_of_its_own_only_errors_damp() {
+    let mut cfg = config();
+    cfg.connect_delay = Some(Duration::from_secs(5));
+    let mut f = Fsm::new(cfg);
+    let mut now = t0();
+    f.handle(Event::AutomaticStart, now);
+    let of = |code| NotificationMessage {
+        code,
+        subcode: 2,
+        data: Vec::new(),
+    };
+    let update = DecodeError::update(UpdateSubcode::MalformedAttributeList, Vec::new());
+    for (event, wait) in [
+        (Event::TcpConnectionFails, 0),
+        (Event::NotifMsg(of(ErrorCode::Cease)), 0),
+        (Event::NotifMsg(of(ErrorCode::Open)), 10),
+        (Event::NotifMsg(of(ErrorCode::Cease)), 0),
+        (Event::HoldTimerExpires, 20),
+        (Event::UpdateMsgErr(update), 40),
+        (Event::TcpConnectionFails, 0),
+    ] {
+        f.handle(Event::TcpCrAcked, now);
+        f.handle(Event::BgpOpen(peer_open()), now);
+        f.handle(Event::KeepAliveMsg, now);
+        assert_eq!(f.state(), State::Established);
+        f.handle(event, now);
+        let deadline = f.timer(TimerKind::IdleHold).deadline().unwrap();
+        assert_eq!(deadline - now, Duration::from_secs(wait));
+        now = deadline;
+        f.handle(Event::IdleHoldTimerExpires, now);
+        // Without an error it listens at once, and connects after the delay.
+        if wait == 0 {
+            assert_eq!(f.state(), State::Active);
+            let retry = f.timer(TimerKind::ConnectRetry).deadline().unwrap();
+            assert_eq!(retry - now, Duration::from_secs(5));
+        } else {
+            assert_eq!(f.state(), State::Connect);
+        }
+    }
+}
+
+#[test]
 fn damping_doubles_the_idle_hold_and_a_session_resets_it() {
     let cfg = config();
     let mut f = Fsm::new(cfg);

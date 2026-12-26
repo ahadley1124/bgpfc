@@ -293,6 +293,17 @@ Config {
             also: [
                 NoExtendedMessages,
                 LongLivedAware,
+                Waits(
+                    Waits {
+                        after_errors: (
+                            60,
+                            300,
+                        ),
+                        forget: 300,
+                        connect_delay: 5,
+                        open: 240,
+                    },
+                ),
             ],
             enhanced_refresh: Some(
                 EnhancedRefresh {
@@ -403,6 +414,17 @@ Config {
             also: [
                 NoExtendedMessages,
                 LongLivedAware,
+                Waits(
+                    Waits {
+                        after_errors: (
+                            60,
+                            300,
+                        ),
+                        forget: 300,
+                        connect_delay: 5,
+                        open: 240,
+                    },
+                ),
             ],
             enhanced_refresh: Some(
                 EnhancedRefresh {
@@ -496,6 +518,17 @@ Config {
             also: [
                 NoExtendedMessages,
                 LongLivedAware,
+                Waits(
+                    Waits {
+                        after_errors: (
+                            60,
+                            300,
+                        ),
+                        forget: 300,
+                        connect_delay: 5,
+                        open: 240,
+                    },
+                ),
             ],
             enhanced_refresh: Some(
                 EnhancedRefresh {
@@ -590,6 +623,17 @@ Config {
                 NoExtendedMessages,
                 LongLivedAware,
                 Disabled,
+                Waits(
+                    Waits {
+                        after_errors: (
+                            60,
+                            300,
+                        ),
+                        forget: 300,
+                        connect_delay: 5,
+                        open: 240,
+                    },
+                ),
             ],
             enhanced_refresh: Some(
                 EnhancedRefresh {

@@ -1553,9 +1553,7 @@ fn routes_of_a_family_only_we_advertised_are_taken_and_go_with_the_session() {
     let out = outputs(|o| rib.update(e1.addr, &more, now(), o));
     assert!(out.contains(&Output::PrefixLimitExceeded {
         peer: e1.addr,
-        family: V6,
-        limit: 2,
-        restart: None,
+        limit: ends_at(V6, 2)
     }));
     assert!(rib.candidates(V6, p("2001:db8:1::/48")).is_empty());
     // Withdrawn with the session, like any other: none outlives it.
@@ -2285,12 +2283,7 @@ fn limited(mut info: PeerInfo, family: AddressFamily, limit: u32) -> PeerInfo {
 fn limit_hits(out: &[Output]) -> Vec<(IpAddr, AddressFamily, u32)> {
     out.iter()
         .filter_map(|o| match o {
-            Output::PrefixLimitExceeded {
-                peer,
-                family,
-                limit,
-                ..
-            } => Some((*peer, *family, *limit)),
+            Output::PrefixLimitExceeded { peer, limit } => Some((*peer, limit.family, limit.max)),
             _ => None,
         })
         .collect()
@@ -2461,9 +2454,7 @@ fn prefix_limit_crossed_inside_one_update_passes_nothing_on() {
         out,
         vec![Output::PrefixLimitExceeded {
             peer: e1.addr,
-            family: V4,
-            limit: 2,
-            restart: None,
+            limit: ends_at(V4, 2)
         }]
     );
     let loc: Vec<_> = rib.loc_rib(V4).map(|(p, b)| (p, b.peer)).collect();

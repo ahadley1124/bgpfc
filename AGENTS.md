@@ -287,6 +287,8 @@ runtime and no hand-rolled epoll.
   is free at the end of each thread's heap, of which glibc is told at the start
   to keep no more than a mebibyte (`mallopt(3)`). And once things are calm after much
   has changed, once a minute at the most: a table that keeps its size leaves holes too.
+- **Why a session ended** (`ended.rs`): the peer thread keeps it in the words that
+  BIRD's commands have.
 - **Convergence** (`convergence.rs`, `lifecycle.rs`): the RIB thread follows
   when the neighbors have sent their routes and the FIB thread has installed
   them, and tells the coordinator once a start, which tells systemd and runs

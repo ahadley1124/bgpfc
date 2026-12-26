@@ -63,6 +63,7 @@ use crate::auth::PeerAuth;
 use crate::bfd::Bfd;
 use crate::bgpsec::Signing;
 use crate::drain::Drain;
+use crate::ended::Ended;
 use crate::malformed::Malformed;
 use crate::messages::PrefixLimitHit;
 use crate::messages::{
@@ -231,6 +232,8 @@ pub(crate) struct Brief {
     pub(crate) router_id: Option<RouterId>,
     /// The last error of a connection, and when it was.
     pub(crate) last_error: Option<(String, Instant)>,
+    /// Why the last session ended.
+    pub(crate) ended: Option<Ended>,
 }
 
 impl Brief {
@@ -244,6 +247,7 @@ impl Brief {
             remote_as,
             router_id: None,
             last_error: None,
+            ended: None,
         }
     }
 }
@@ -572,6 +576,11 @@ pub(crate) struct Peer {
     /// connect, or a socket error a connection closed with before the
     /// session came up on it. Cleared when a session comes up.
     last_error: Option<(String, Instant)>,
+    /// Why the last session ended, until another is up.
+    ended: Option<Ended>,
+    /// The last shutdown communication of the neighbor (RFC 9003), until a command
+    /// starts the session again.
+    message: Option<String>,
     /// The log has said that the session brings a metric it is not to.
     aigp_said: bool,
     updates_in: u64,
@@ -657,6 +666,8 @@ pub(crate) fn prepare(
         start_at: None,
         state_since: Instant::now(),
         last_error: None,
+        ended: None,
+        message: None,
         aigp_said: false,
         updates_in: 0,
         bundle: None,
@@ -810,6 +821,7 @@ impl Peer {
             && b.admin_down == admin_down
             && b.restart_limit_reached == restart_limit_reached
             && failed(&b.last_error) == failed(&self.last_error)
+            && b.ended == self.ended
         {
             return;
         }
@@ -822,6 +834,7 @@ impl Peer {
             remote_as: self.cfg.fsm.remote_as,
             router_id: self.session.as_ref().map(|s| s.peer_router_id),
             last_error: self.last_error.clone(),
+            ended: self.ended.clone(),
         };
     }
 
@@ -836,6 +849,7 @@ impl Peer {
         }
         let number = event.number();
         let why = ended_by(&event);
+        self.note_end(&event);
         let actions = self.fsm.handle(event, now);
         let after = self.fsm.state();
         if before == after {
@@ -886,6 +900,30 @@ impl Peer {
         }
     }
 
+    /// Keep what `event` says of why the session ends.
+    fn note_end(&mut self, event: &Event) {
+        match event {
+            Event::NotifMsg(n) => {
+                self.ended = Some(Ended::received(n));
+                if let Some(Ok(text)) = n.shutdown_communication() {
+                    self.message = Some(text.to_owned());
+                }
+            }
+            Event::NotifMsgVerErr => {
+                let subcode = OpenSubcode::UnsupportedVersionNumber as u8;
+                self.ended = Some(Ended::Received(ErrorCode::Open, subcode));
+            }
+            Event::TcpConnectionFails if self.session.is_some() => {
+                self.ended = Some(Ended::Connection("Connection closed".to_owned()));
+            }
+            Event::ManualStop(_) | Event::ManualStart => {
+                self.ended = None;
+                self.message = None;
+            }
+            _ => {}
+        }
+    }
+
     /// Execute what the FSM asks for. `why` is why a session ends, if one
     /// does without a NOTIFICATION of ours.
     fn apply(&mut self, actions: Vec<Action>, why: Down) {
@@ -926,7 +964,10 @@ impl Peer {
                     }
                 }
                 Action::SendKeepalive => self.write_raw(&KEEPALIVE),
-                Action::SendNotification(n) => notified |= self.send_notification(&n),
+                Action::SendNotification(n) => {
+                    self.ended = Ended::sent(&n).or(self.ended.take());
+                    notified |= self.send_notification(&n);
+                }
                 Action::SessionUp(session) => self.session_up(*session),
                 Action::SessionDown { retain } => {
                     self.kept_until = retain.as_ref().map(|r| {
@@ -994,6 +1035,7 @@ impl Peer {
             c.up = true;
         }
         self.last_error = None;
+        self.ended = None;
         self.aigp_said = false;
         self.outbox_state.overrun.store(false, Ordering::Relaxed);
         self.session = Some(session.clone());
@@ -1270,6 +1312,8 @@ impl Peer {
                 .as_ref()
                 .map(|a| a.report(self.conn.as_ref().map(|c| &c.stream))),
             drain: self.drain,
+            ended: self.ended.clone(),
+            message: self.message.clone(),
             last_error: self
                 .last_error
                 .as_ref()
@@ -1393,13 +1437,31 @@ impl Peer {
         let cease = self.hard_if_suggested(NotificationMessage::cease(CeaseSubcode::BfdDown));
         self.event(Event::AutomaticStop(cease), now);
         self.last_error = Some((format!("BFD session down: {why}"), now));
+        self.ended = Some(Ended::Path);
     }
 
     /// The RIB dropped this peer's routes for exceeding its `maximum-prefix`
     /// for `family`: end the session (RFC 4271 §6.7 (b)). Only while
     /// Established; otherwise the session it was about has ended already.
-    fn prefix_limit(&mut self, (family, limit, restart): PrefixLimitHit, now: Instant) {
+    fn prefix_limit(&mut self, hit: PrefixLimitHit, now: Instant) {
         if self.fsm.state() != State::Established {
+            return;
+        }
+        let (family, limit) = (hit.family, hit.max);
+        if hit.counted == bgpfc_rib::Counted::Sent {
+            bgpfc_log::error!(
+                "maximum prefixes sent, closing session",
+                peer = self.cfg.addr,
+                family = family,
+                limit = limit
+            );
+            // The neighbor did not reach anything: it is we that shut the peering down.
+            let cease = NotificationMessage::cease(CeaseSubcode::AdministrativeShutdown);
+            self.event(Event::AutomaticStop(self.hard_if_suggested(cease)), now);
+            self.ended = Some(Ended::Limit(family, hit.counted));
+            if let Some(after) = hit.restart() {
+                self.fsm.restart_after(after, now);
+            }
             return;
         }
         // RFC 4271 §6.7: "The speaker MAY also log this locally."
@@ -1416,7 +1478,8 @@ impl Peer {
         let cease =
             self.hard_if_suggested(NotificationMessage::max_prefixes_reached(family, limit));
         self.event(Event::AutomaticStop(cease), now);
-        if let Some(after) = restart {
+        self.ended = Some(Ended::Limit(family, hit.counted));
+        if let Some(after) = hit.restart() {
             self.fsm.restart_after(after, now);
         }
     }
@@ -1720,6 +1783,7 @@ impl Peer {
             fields.push(("hint", hint.to_owned()));
         }
         crate::rib::log_line(level, msg, &fields);
+        self.ended = Some(Ended::Connection(text.clone()));
         self.last_error = Some((text, now));
     }
 

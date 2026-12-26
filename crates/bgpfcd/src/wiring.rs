@@ -202,6 +202,25 @@ pub(crate) fn peer_config(
         restart_limit: n.restart_limit,
         ..Damping::default()
     });
+    let waits = n.also.iter().find_map(|a| match a {
+        Also::Waits(w) => Some(w),
+        _ => None,
+    });
+    if let Some(w) = waits {
+        let seconds = |n: u32| Duration::from_secs(n.into());
+        let (least, most) = w.after_errors;
+        fsm.damping = Some(Damping {
+            restart_limit: n.restart_limit,
+            initial: seconds(least),
+            max: seconds(most.max(least)),
+            forget_after: seconds(w.forget),
+        });
+        fsm.connect_delay = Some(seconds(w.connect_delay));
+        // Of zero, none is waited for.
+        if w.open > 0 {
+            fsm.open_hold_time = seconds(w.open);
+        }
+    }
     fsm.send_hold_time = match n.send_hold_time {
         ast::SendHoldTime::Default => SendHoldTime::Default,
         ast::SendHoldTime::Twice => SendHoldTime::Twice,

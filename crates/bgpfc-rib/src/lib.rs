@@ -625,20 +625,18 @@ pub enum Output {
         /// Why.
         error: bgpfc_wire::error::EncodeError,
     },
-    /// The peer has more routes of `family` than its prefix limit allows
+    /// The peer has more routes than a prefix limit that ends the session allows
     /// (RFC 4271 §6.7). The RIB has already dropped every route the peer
     /// sent and forgotten the peer, so nothing it sends from now on is
     /// used; the caller ends the session with a Cease / Maximum Number of
-    /// Prefixes Reached carrying `family` and `limit` (RFC 4486 §4).
+    /// Prefixes Reached carrying the family and the limit (RFC 4486 §4). Or the peer
+    /// was about to be sent more than it may be ([`Counted::Sent`]): the RIB goes on
+    /// until it is told that the session is down.
     PrefixLimitExceeded {
         /// The peer.
         peer: IpAddr,
-        /// The family over its limit.
-        family: AddressFamily,
-        /// The limit.
-        limit: u32,
-        /// How long the session is to stay down, if that is configured.
-        restart: Option<Duration>,
+        /// The limit, with the family as the peer knows it.
+        limit: PrefixLimit,
     },
     /// The routes of a session reached one of its prefix limits, or the
     /// warning level of one, and the session goes on. The caller logs it.
@@ -1872,7 +1870,9 @@ impl Rib {
         let state = self.s.peer_mut(id);
         let old = std::mem::replace(&mut state.info.prefix_limits, limits);
         let ends = |l: &&PrefixLimit| {
-            matches!(l.over, Over::End { .. }) && state.counted(l) > l.max as usize
+            matches!(l.over, Over::End { .. })
+                && l.counted != Counted::Sent
+                && state.counted(l) > l.max as usize
         };
         if let Some(limit) = state.info.prefix_limits.iter().find(ends).copied() {
             let mut scratch = std::mem::take(&mut self.scratch);
@@ -1909,11 +1909,9 @@ impl Rib {
         let edge = self.s.peer(id).info.options.edge;
         out.put(Output::PrefixLimitExceeded {
             peer: addr,
-            family: edge.outer(limit.family),
-            limit: limit.max,
-            restart: match limit.over {
-                Over::End { restart } => restart,
-                Over::Discard | Over::Keep => None,
+            limit: PrefixLimit {
+                family: edge.outer(limit.family),
+                ..limit
             },
         });
         merge_all(&mut scratch.dirty, &mut scratch.order);

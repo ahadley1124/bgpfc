@@ -26,6 +26,7 @@ mod convergence;
 mod coordinator;
 mod drain;
 mod dynamic;
+mod ended;
 mod fib;
 mod fib_queue;
 mod flowspec;

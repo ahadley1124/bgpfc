@@ -200,6 +200,10 @@ pub(crate) struct PeerReport {
     /// comes up: a failed connect, or a socket error a connection closed
     /// with before its session was up (`docs/config.md`, "Neighbors").
     pub(crate) last_error: Option<(String, Duration)>,
+    /// Why the last session ended, until another is up, for the commands of BIRD.
+    pub(crate) ended: Option<crate::ended::Ended>,
+    /// What the neighbor said as it shut a session down (RFC 9003).
+    pub(crate) message: Option<String>,
     /// Negotiated session, when Established.
     pub(crate) session: Option<Session>,
     /// UPDATEs received since the thread started.
@@ -610,7 +614,7 @@ pub(crate) type Intervals = HashMap<IpAddr, Option<Duration>>;
 
 /// The family and number of a prefix limit the neighbor went past, and how
 /// long its session is to stay down, if configured.
-pub(crate) type PrefixLimitHit = (AddressFamily, u32, Option<Duration>);
+pub(crate) type PrefixLimitHit = bgpfc_rib::PrefixLimit;
 
 /// Each neighbor's `maximum-prefix` limits per family (RFC 4271 §6.7).
 pub(crate) type PrefixLimits = HashMap<IpAddr, Vec<PrefixLimit>>;

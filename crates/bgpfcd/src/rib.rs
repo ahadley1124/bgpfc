@@ -981,6 +981,7 @@ fn log_limit(r: &LimitReport) {
         return;
     }
     let message = match (r.limit.counted, r.limit.over) {
+        (Counted::Sent, Over::Keep) => "rib: limit on routes sent exceeded",
         (Counted::Sent, _) => "rib: limit on routes sent reached, sending no more",
         (_, Over::Discard) => "rib: prefix limit reached, discarding further routes",
         _ => "rib: prefix limit exceeded",
@@ -1239,20 +1240,29 @@ impl<'a> Deliver<'a> {
 
     /// A peer is over its prefix limit (RFC 4271 §6.7): log it and tell the
     /// peer thread to end the session.
-    fn prefix_limit_exceeded(&self, peer: IpAddr, (family, limit, restart): PrefixLimitHit) {
-        bgpfc_log::error!(
-            "rib: prefix limit exceeded, routes dropped",
-            peer = peer,
-            family = family,
-            limit = limit
-        );
+    fn prefix_limit_exceeded(&self, peer: IpAddr, hit: PrefixLimitHit) {
+        let (family, limit) = (hit.family, hit.max);
+        if hit.counted == bgpfc_rib::Counted::Sent {
+            bgpfc_log::error!(
+                "rib: prefix limit exceeded, no more routes sent",
+                peer = peer,
+                family = family,
+                limit = limit
+            );
+        } else {
+            bgpfc_log::error!(
+                "rib: prefix limit exceeded, routes dropped",
+                peer = peer,
+                family = family,
+                limit = limit
+            );
+        }
         let Some(handle) = self.handle(peer) else {
             return;
         };
         // RFC 4271 §6.7: the session must end. A full queue means the peer
         // thread is busy and checks the slot after its current input; the
         // RIB never blocks on a peer (AGENTS.md §3).
-        let hit = (family, limit, restart);
         match handle.tx.try_send(PeerInput::PrefixLimit(hit)) {
             Ok(()) | Err(TrySendError::Disconnected(_)) => {}
             Err(TrySendError::Full(_)) => {
@@ -1361,12 +1371,9 @@ impl Sink for Deliver<'_> {
             Output::EncodeFailed { peer, error } => {
                 bgpfc_log::error!("rib: cannot encode update", peer = peer, error = error);
             }
-            Output::PrefixLimitExceeded {
-                peer,
-                family,
-                limit,
-                restart,
-            } => self.prefix_limit_exceeded(peer, (family, limit, restart)),
+            Output::PrefixLimitExceeded { peer, limit } => {
+                self.prefix_limit_exceeded(peer, limit);
+            }
             Output::PrefixLimit(report) => log_limit(&report),
             Output::OwnRouteInvalid { source, prefix } => {
                 bgpfc_log::error!(
@@ -2447,12 +2454,9 @@ mod tests {
     fn limit_hits(out: &[Output]) -> Vec<(IpAddr, AddressFamily, u32)> {
         out.iter()
             .filter_map(|o| match o {
-                Output::PrefixLimitExceeded {
-                    peer,
-                    family,
-                    limit,
-                    ..
-                } => Some((*peer, *family, *limit)),
+                Output::PrefixLimitExceeded { peer, limit } => {
+                    Some((*peer, limit.family, limit.max))
+                }
                 _ => None,
             })
             .collect()
@@ -2702,31 +2706,28 @@ mod tests {
         ));
         let (fib_tx, _fib_rx) = sync_channel(4);
         let fib_tx = FibQueue::new(fib_tx);
+        let seven = ends_at(V4, 7);
         let hit = || {
             vec![Output::PrefixLimitExceeded {
                 peer: addr,
-                family: V4,
-                limit: 7,
-                restart: None,
+                limit: seven,
             }]
         };
         deliver(hit(), &table, &fib_tx);
         assert!(matches!(
             rx.try_recv(),
-            Ok(PeerInput::PrefixLimit((V4, 7, None)))
+            Ok(PeerInput::PrefixLimit(l)) if l == seven
         ));
         // The queue full: the slot the peer thread checks after each input.
         h.tx.try_send(PeerInput::SoftReset).unwrap();
         deliver(hit(), &table, &fib_tx);
-        assert_eq!(*h.prefix_limit.lock().unwrap(), Some((V4, 7, None)));
+        assert_eq!(*h.prefix_limit.lock().unwrap(), Some(seven));
         assert!(matches!(rx.try_recv(), Ok(PeerInput::SoftReset)));
         assert!(rx.try_recv().is_err());
         // An unknown peer: nothing to tell.
         let other = vec![Output::PrefixLimitExceeded {
             peer: ip("192.0.2.9"),
-            family: V4,
-            limit: 7,
-            restart: None,
+            limit: seven,
         }];
         deliver(other, &table, &fib_tx);
     }
@@ -2829,9 +2830,7 @@ mod tests {
         let mut conn = establish(&listener, &rib_rx);
         let hit = vec![Output::PrefixLimitExceeded {
             peer: addr,
-            family: V4,
-            limit: 1000,
-            restart: None,
+            limit: ends_at(V4, 1000),
         }];
         deliver(hit, &table, &fib_tx);
         assert_eq!(notification(&mut conn), expected);
@@ -2848,7 +2847,7 @@ mod tests {
         })
         .unwrap();
         let mut conn = establish(&listener, &rib_rx);
-        *h.prefix_limit.lock().unwrap() = Some((V4, 1000, None));
+        *h.prefix_limit.lock().unwrap() = Some(ends_at(V4, 1000));
         let (report, _) = sync_channel(1);
         h.tx.send(PeerInput::Report(report)).unwrap();
         assert_eq!(notification(&mut conn), expected);
@@ -2857,7 +2856,8 @@ mod tests {
             Ok(RibMsg::PeerDown { .. })
         ));
         // Out of Established a stale request is ignored.
-        h.tx.send(PeerInput::PrefixLimit((V4, 1000, None))).unwrap();
+        h.tx.send(PeerInput::PrefixLimit(ends_at(V4, 1000)))
+            .unwrap();
         h.tx.send(PeerInput::Stop(
             bgpfc_wire::error::CeaseSubcode::AdministrativeShutdown,
         ))
