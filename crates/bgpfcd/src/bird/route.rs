@@ -174,9 +174,18 @@ impl Shown<'_> {
             rov: r.rov_set.unwrap_or(r.rov),
             egress: None,
         };
+        // One of the kernel's own, or the first of several.
+        let hops = r.attrs.extra().and_then(|e| e.hops.as_deref());
+        let hop = match (r.kernel, hops.and_then(<[_]>::first)) {
+            (Some(Via::Unicast { gateway, oif, .. }), _) => Some((gateway, Some(oif))),
+            (_, Some(w)) => Some(((!w.hop.is_link()).then_some(w.hop.gateway), w.hop.oif)),
+            _ => None,
+        };
+        let interface = hop.and_then(|h| h.1).and_then(|oif| self.links.get(&oif));
         let more = bird::More {
-            gateway: way.and_then(|w| w.gateway),
-            interface: way.and_then(|w| w.interface.as_deref()),
+            gateway: hop.map_or_else(|| way.and_then(|w| w.gateway), |h| h.0),
+            interface: (interface.map(String::as_str))
+                .or_else(|| way.and_then(|w| w.interface.as_deref())),
             cost: way.map_or(0, |w| w.cost),
             state: &state,
         };
@@ -662,7 +671,7 @@ impl Session<'_> {
         let rpki = (r.filter.as_ref()).and_then(|_| control::rpki_report(self.ctx).ok());
         // So does the way of a route of the kernel's own.
         let links = match r.stats {
-            Stats::CountOnly => HashMap::new(),
+            Stats::CountOnly if r.filter.is_none() => HashMap::new(),
             _ => super::show::link_names()?,
         };
         Ok(Shown {

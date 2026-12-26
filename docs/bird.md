@@ -65,11 +65,12 @@ connection does not wait for the `connect delay time`; every other does.
 **Filters.** The language is whole: variables, functions, `case`, `for`, sets, path masks, all
 types and their methods, custom attributes. The outcomes of its expressions and those of
 BIRD's own test file agree with BIRD, but for values of the types `flow4`, `flow6` and `evpn`,
-which are refused. A filter cannot
-read or set what bgpfcd does not tell filters of a route: `gw`, `ifname`, `ifindex`, `weight`,
-`onlink`, `igp_metric`, `local_metric` and what is about MPLS. `roa_check()` takes the route's own prefix and
-the last AS of its path, given or not, and there is no `aspa_check()`: `local role` has bgpfcd
-verify paths by itself.
+which are refused. `gw` and
+`ifname` are those of the route when the filter is asked, which it is not again when only they
+change; it cannot set them. It cannot read or set what bgpfcd does not tell filters of a route:
+`ifindex`, `weight`, `onlink`, `igp_metric`, `local_metric` and what is about MPLS.
+`roa_check()` takes the route's own prefix and the last AS of its path, given or not, and there
+is no `aspa_check()`: `local role` has bgpfcd verify paths by itself.
 
 **OSPF** is spoken by a process of its own, `bgpfc-igpd`, which bgpfcd starts for it, and starts
 again should it end: it has to lie beside bgpfcd or on the `PATH`. With `-u` it is that user as

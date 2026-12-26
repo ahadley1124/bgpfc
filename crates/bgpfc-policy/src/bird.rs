@@ -4,10 +4,10 @@
 //! [`Extra`], in octets that this module alone reads and writes.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
-use std::sync::Arc;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bgpfc_config::Config;
@@ -19,6 +19,7 @@ use bgpfc_filter::visit::{Act, visit};
 use bgpfc_filter::{Attribute, Filter, Known, Net, Outcome, Type, Uses, Value};
 use bgpfc_rib::attrs::UnknownAttribute;
 use bgpfc_rib::igp::Told;
+use bgpfc_rib::nexthop::Hop;
 use bgpfc_rib::{AttrSet, Extra, ForKernel, Forward, LocalSource, PathAttrs, RovState, Verdict};
 use bgpfc_wire::as_path::{AsPath, PathRef};
 use bgpfc_wire::attribute::{Origin, flags};
@@ -71,6 +72,10 @@ pub(crate) struct Names {
     neighbors: HashMap<IpAddr, Arc<str>>,
     /// Those of all protocols, in the order that [`Extra::source`] counts them.
     protocols: Vec<Arc<str>>,
+    /// Whether a filter asks for `gw` or `ifname`.
+    asks_ways: bool,
+    /// Those of the route at hand, as the RIB says before. It asks from one thread.
+    way: Arc<Mutex<(Option<IpAddr>, String)>>,
 }
 
 impl Names {
@@ -82,7 +87,21 @@ impl Names {
         Names {
             neighbors: neighbors.map(|(a, n)| (a, n.into())).collect(),
             protocols: bird.protocols.iter().map(|p| Arc::clone(&p.name)).collect(),
+            asks_ways: asks_ways(bird),
+            way: Arc::default(),
         }
+    }
+
+    pub(crate) fn asks_ways(&self) -> bool {
+        self.asks_ways
+    }
+
+    /// See [`Policies::goes`](bgpfc_rib::Policies::goes).
+    pub(crate) fn goes(&self, router: Option<IpAddr>, interface: Option<&str>) {
+        let mut way = self.way.lock().unwrap_or_else(PoisonError::into_inner);
+        way.0 = router;
+        way.1.clear();
+        way.1.push_str(interface.unwrap_or_default());
     }
 
     /// The name of the protocol that a route is `from`.
@@ -94,6 +113,20 @@ impl Names {
             None => from.to_string().into(),
         }
     }
+}
+
+/// Whether any filter for routes asks where they go.
+fn asks_ways(bird: &Settings) -> bool {
+    let of_neighbors = bird.filterings.iter().flat_map(|f| &f.channels);
+    let of_igps = bird.ospf.iter().map(|o| &o.export);
+    of_neighbors.chain(&bird.kernel).chain(of_igps).any(|c| {
+        let mut asks = false;
+        if let Through::Filter(f) = &c.through {
+            let ways = [Known::Gw, Known::Ifname].map(|k| Act::Reads(Attribute::Known(k)));
+            visit(&f.body, &mut |act, _| asks |= ways.contains(&act));
+        }
+        asks
+    })
 }
 
 /// The attributes as they are now: those that the route came with, or a copy that something
@@ -110,6 +143,8 @@ struct Seen<'a> {
     names: &'a dyn Fn(IpAddr, Option<&Extra>) -> Arc<str>,
     /// What only a command knows.
     more: Option<&'a More<'a>>,
+    /// Else what the RIB has said.
+    way: Option<&'a Names>,
     /// The neighbor it is from, or what stands for a source of our own, and its kind.
     from: (IpAddr, PeerKind),
     now: Now<'a>,
@@ -154,6 +189,7 @@ pub fn shows(
         route,
         names,
         more: Some(more),
+        way: None,
         from: (route.neighbor, route.kind),
         now: Now::Before(route.attrs),
         has_next_hop: false,
@@ -364,9 +400,20 @@ impl Seen<'_> {
             Known::Net => self.net(),
             Known::Proto => Value::Text((self.names)(self.from.0, self.extra())),
             Known::Source => is(self.source()),
+            Known::From if LocalSource::of(self.from.0).is_some() => Value::Void,
             Known::From => Value::Ip(self.from.0),
             Known::Dest => match now!(a => a.forward(), a.marks.forward) {
-                Forward::Discard => is("RTD_BLACKHOLE"),
+                Forward::Discard => {
+                    let how = match now!(a => a.next_hop(), a.next_hop) {
+                        NextHop::Ipv4(a) => Hop::drops(a.into()),
+                        _ => None,
+                    };
+                    is(match how {
+                        Some("unreachable") => "RTD_UNREACHABLE",
+                        Some("prohibit") => "RTD_PROHIBIT",
+                        _ => "RTD_BLACKHOLE",
+                    })
+                }
                 _ => is("RTD_UNICAST"),
             },
             Known::Preference => {
@@ -420,7 +467,16 @@ impl Seen<'_> {
     /// Where it goes, which commands alone can tell.
     fn way(&self, k: Known) -> Value {
         let Some(more) = self.more else {
-            return Value::Void;
+            let Some(names) = self.way else {
+                return Value::Void;
+            };
+            let way = names.way.lock().unwrap_or_else(PoisonError::into_inner);
+            // BIRD has these for none.
+            return match k {
+                Known::Gw => Value::Ip(way.0.unwrap_or(Ipv6Addr::UNSPECIFIED.into())),
+                Known::Ifname => Value::Text(way.1.as_str().into()),
+                _ => Value::Void,
+            };
         };
         match k {
             Known::Gw => more.gateway.map_or(Value::Void, Value::Ip),
@@ -829,6 +885,7 @@ pub(crate) fn run_next(
         route,
         names: &of,
         more: None,
+        way: Some(names),
         from: route
             .egress
             .map_or((route.neighbor, route.kind), |e| e.from),
@@ -854,6 +911,7 @@ pub(crate) fn run_next(
                 || e.gateway.is_some()
                 || c.next_hop != NextHopRule::default()
         });
+        let depends = depends || names.asks_ways;
         let tells = !depends && !f.uses.has(Uses::CARRIES) && !f.uses.has(Uses::PRINTS);
         if tells && matches!(seen.now, Now::Changed(_)) {
             *last = outcome.way.and_then(|w| usize::try_from(w).ok());
@@ -1012,6 +1070,7 @@ impl Kernel {
             route,
             names: &of,
             more: None,
+            way: Some(names),
             from: (route.neighbor, route.kind),
             now: Now::Before(route.attrs),
             has_next_hop: false,
@@ -1065,6 +1124,7 @@ impl Kernel {
             route,
             names: &of,
             more: None,
+            way: Some(names),
             from: (route.neighbor, route.kind),
             now: Now::Before(route.attrs),
             has_next_hop: false,

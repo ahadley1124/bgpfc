@@ -177,3 +177,30 @@ fn commands_show_what_ospf_says_of_a_route() {
     ];
     assert_eq!(shown, all);
 }
+
+/// A filter that asks where a route goes is told of each, whatever it was told before.
+#[test]
+fn filters_see_where_a_route_goes() {
+    let text = CONFIG.replace(
+        "export where source = RTS_STATIC && net != 10.0.5.0/24;",
+        "export where ifname ~ \"dum*\" || gw = 10.1.0.2;",
+    );
+    let config = bgpfc_config::parse_str("test", &text).unwrap_or_else(|e| panic!("{e}"));
+    let engine = Engine::new(&config).unwrap();
+    assert!(engine.asks_ways());
+    assert!(!self::engine().asks_ways());
+    let rib = rib(&[]);
+    let to = p("10.0.0.0/24");
+    let best = rib.candidates(V4, to);
+    let best = best.first().unwrap();
+    let tells = |router: Option<&str>, interface| {
+        engine.goes(router.map(|r| r.parse().unwrap()), interface);
+        let told = engine.for_igp(0, best.peer, (V4, to), best.attrs, RovState::Disabled);
+        told.is_some()
+    };
+    assert!(tells(None, Some("dummy0")));
+    assert!(!tells(None, Some("eth0")));
+    assert!(tells(Some("10.1.0.2"), Some("eth0")));
+    assert!(!tells(Some("10.1.0.3"), Some("eth0")));
+    assert!(!tells(None, None));
+}

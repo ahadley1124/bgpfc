@@ -703,6 +703,14 @@ impl Policies for Engine {
         self.set.kernel.asked(&self.set.protocols, &route)
     }
 
+    fn asks_ways(&self) -> bool {
+        self.set.protocols.asks_ways()
+    }
+
+    fn goes(&self, gateway: Option<IpAddr>, interface: Option<&str>) {
+        self.set.protocols.goes(gateway, interface);
+    }
+
     fn igps(&self) -> usize {
         self.set.kernel.igps()
     }

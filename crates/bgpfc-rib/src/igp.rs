@@ -51,6 +51,7 @@ impl Sessions {
             let told = new.and_then(|r| {
                 let from = self.peer(r.peer).info.addr;
                 let rov = r.effective_rov();
+                self.say_way(&*self.cx.policies, prefix, &r.attrs);
                 let told = (self.cx.policies).for_igp(igp, from, (family, prefix), &r.attrs, rov);
                 told.map(|told| Told { via, ..told })
             });

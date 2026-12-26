@@ -51,9 +51,7 @@ fn preference(kind: &Kind) -> u32 {
 }
 
 /// What only the kernel's side of bgpfcd knows of a route, or nobody here.
-const ELSEWHERE: [Known; 12] = [
-    Known::Gw,
-    Known::Ifname,
+const ELSEWHERE: [Known; 10] = [
     Known::Ifindex,
     Known::Weight,
     Known::Onlink,
@@ -411,7 +409,10 @@ impl<'f> Lower<'f> {
                 Act::Reads(Attribute::Known(k)) if ELSEWHERE.contains(&k) => {
                     format!("bgpfcd tells filters nothing of `{}`", Attribute::Known(k))
                 }
-                Act::Sets(Attribute::Known(k)) if ELSEWHERE.contains(&k) || k == Known::From => {
+                Act::Sets(Attribute::Known(k))
+                    if ELSEWHERE.contains(&k)
+                        || matches!(k, Known::From | Known::Gw | Known::Ifname) =>
+                {
                     format!("filters cannot set `{}` with bgpfcd", Attribute::Known(k))
                 }
                 Act::Sets(a) if of_kernel(a) || to_kernel && !matches!(a, Attribute::Own(..)) => {

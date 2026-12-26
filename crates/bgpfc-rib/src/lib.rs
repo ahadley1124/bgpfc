@@ -404,6 +404,15 @@ pub trait Policies: Send + std::marker::Sync {
         false
     }
 
+    /// Whether it asks where routes go, for [`Policies::goes`] to say.
+    fn asks_ways(&self) -> bool {
+        false
+    }
+
+    /// The route that comes next goes to `gateway`, if there is a router on the way, over
+    /// `interface`, if it goes anywhere.
+    fn goes(&self, _gateway: Option<IpAddr>, _interface: Option<&str>) {}
+
     /// How many IGPs there are that tell others of routes which are not their own.
     fn igps(&self) -> usize {
         0
@@ -3243,6 +3252,7 @@ impl Rib {
                     return None;
                 }
                 let names = self.s.cx.names.subject(prefix);
+                self.s.say_way(by.policies, prefix, attrs);
                 let verdict = (by.policies).export_validated(to, family, names, attrs, &egress);
                 let accepted = match verdict {
                     Verdict::Accept => Some(Arc::clone(attrs)),
@@ -3795,6 +3805,16 @@ impl Sessions {
         }
     }
 
+    /// Say to `policies`, if they ask, where the route is going that they are given next.
+    ///
+    /// Time: O(1), and as [`NextHops::way`] if they do.
+    pub(crate) fn say_way(&self, policies: &dyn Policies, prefix: Prefix, attrs: &AttrSet) {
+        if policies.asks_ways() {
+            let (router, interface) = self.nexthops.way(prefix, attrs);
+            policies.goes(router, interface);
+        }
+    }
+
     /// What the kernel gets of `route`, which goes through `hops`.
     ///
     /// Time: O(1), and what policy takes if it has a say in it.
@@ -3810,6 +3830,7 @@ impl Sessions {
         }
         let from = self.peer(route.peer).info.addr;
         let rov = route.effective_rov();
+        self.say_way(&*self.cx.policies, prefix, &route.attrs);
         match (self.cx.policies).for_kernel(from, family, prefix, &route.attrs, rov) {
             ForKernel::AsItIs => Some(hops),
             ForKernel::Nothing => None,
@@ -4117,6 +4138,7 @@ impl Sessions {
             && best.attrs.aigp().is_none();
         *last = last.filter(|_| plain);
         let route = (to, family, self.cx.names.subject(prefix));
+        self.say_way(by.policies, prefix, &best.attrs);
         let verdict = by.policies.export_next(route, &best.attrs, &egress, last);
         let Some(verdict) = verdict else {
             return Next::Same;
@@ -5472,6 +5494,16 @@ fn judge(
     let seen = migrated.as_ref().unwrap_or(attrs);
     // The other routes of an UPDATE have the same attributes, of which policy mostly makes
     // the same.
+    if policies.asks_ways() {
+        // As with BIRD, where a route with a next hop to be looked for goes is not known yet.
+        let known = info.options.on_link_next_hops || LocalSource::of(info.addr).is_some();
+        let way = if known {
+            nexthops.way(prefix, seen)
+        } else {
+            (None, None)
+        };
+        policies.goes(way.0, way.1);
+    }
     let before = made.as_ref().filter(|m| m.is_of(info.addr, family, attrs));
     let mut did = before.map(|m| m.did);
     let (verdict, rov_set, undamped) =
