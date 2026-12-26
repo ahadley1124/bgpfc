@@ -1,0 +1,12 @@
+names-errors.conf:3:14: unknown statement `name` in `template`
+  template T { name t; remote-as 65001; import ANY; export ANY; }
+               ^
+names-errors.conf:4:28: `1up` cannot be the name of a neighbor: letters, digits, `_`, `-` and `.`, with a letter first, and not `all`
+  neighbor 192.0.2.11 { name 1up; remote-as 65001; import ANY; export ANY; }
+                             ^
+names-errors.conf:5:28: `all` cannot be the name of a neighbor: letters, digits, `_`, `-` and `.`, with a letter first, and not `all`
+  neighbor 192.0.2.12 { name all; remote-as 65001; import ANY; export ANY; }
+                             ^
+names-errors.conf:6:28: `up 1` cannot be the name of a neighbor: letters, digits, `_`, `-` and `.`, with a letter first, and not `all`
+  neighbor 192.0.2.13 { name "up 1"; remote-as 65001; import ANY; export ANY; }
+                             ^

@@ -33,6 +33,7 @@ Config {
         socket: Some(
             "/run/bgpfc/bgpfc.sock",
         ),
+        bird_socket: None,
         http: Some(
             Http {
                 listen: 127.0.0.1:8179,
@@ -213,6 +214,7 @@ Config {
             remote_as: Asn(
                 64511,
             ),
+            name: None,
             description: Some(
                 "transit",
             ),

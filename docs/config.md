@@ -112,6 +112,7 @@ fib-item     = "mode" ( "dry-run" | "install" ) ";"   (* default dry-run *)
              | "protocol" u8 ";" ;                    (* default 186, RTPROT_BGP *)
 
 control-item = "socket" path ";"
+             | "bird-socket" path ";"                 (* for `birdc`; see docs/control.md, "BIRD's commands" *)
              | "http" "{" "listen" ip ":" u16 ";"     (* loopback only *)
                        [ "writes" yes-no ";" ]        (* default no *)
                        [ "token-file" path ";" ] "}" ;
@@ -233,6 +234,7 @@ neighbor-item
              = "remote-as" asn ";"                   (* required, here or in the template *)
              | "import" name ";"                     (* the same *)
              | "export" name ";"                     (* the same *)
+             | "name" name ";"                       (* for BIRD's commands; not in a template; default bgp1, bgp2, ... *)
              | "description" string ";"
              | "port" u16 ";"                        (* default 179 *)
              | "hold-time" u16 ";"                   (* 0 or >= 3; default 90 *)
@@ -620,6 +622,12 @@ send 255. It goes with external and internal neighbors alike, and not with
 - What the kernel sends for itself, a reset for a connection it does not
   know or an ICMP error, has the system's TTL, not 255.
 - `show neighbor` says `ttl 255, ttl-security takes M or more`.
+
+`name` is what the commands of BIRD (`docs/control.md`, "BIRD's commands") know a
+neighbor by; bgpfc's own know it by its address. Without one they are called
+`bgp1`, `bgp2` and so on, in the order they stand in the file, and one that a
+`dynamic-neighbors` let in after its address, such as `dyn_192_0_2_1`. A change
+of it resets nothing.
 
 **Templates.** Neighbors that have much in common can share it:
 

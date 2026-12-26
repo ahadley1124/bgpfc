@@ -383,6 +383,26 @@ impl Lowerer {
         })
     }
 
+    /// What BIRD's commands can call a neighbor.
+    fn protocol_name(&mut self, a: &Arg) -> Option<String> {
+        let first = |c: char| c.is_ascii_alphabetic() || c == '_';
+        let good = a.value.starts_with(first)
+            && (a.value.chars()).all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        // It stands for all of them.
+        if !good || a.value == "all" {
+            self.err(
+                a.pos,
+                format!(
+                    "`{}` cannot be the name of a neighbor: letters, digits, `_`, `-` and `.`, \
+                     with a letter first, and not `all`",
+                    a.value
+                ),
+            );
+            return None;
+        }
+        Some(a.value.clone())
+    }
+
     fn speaker_asn(&mut self, a: &Arg) -> Option<Asn> {
         let asn = self.asn(a)?;
         if asn == Asn::TRANS {
@@ -755,12 +775,17 @@ impl Lowerer {
 
     fn control(&mut self, s: &Statement) -> Option<Control> {
         let mut socket = Once::new("socket");
+        let mut bird_socket = Once::new("bird-socket");
         let mut http = Once::new("http");
         for t in self.block(s, 0)? {
             match t.keyword.as_str() {
                 "socket" => {
                     let v = self.arg(t).map(|a| PathBuf::from(&a.value));
                     socket.set(self, t.pos, v);
+                }
+                "bird-socket" => {
+                    let v = self.arg(t).map(|a| PathBuf::from(&a.value));
+                    bird_socket.set(self, t.pos, v);
                 }
                 "http" => {
                     let v = self.http(t);
@@ -771,6 +796,7 @@ impl Lowerer {
         }
         Some(Control {
             socket: socket.value,
+            bird_socket: bird_socket.value,
             http: http.value,
         })
     }
@@ -1797,6 +1823,7 @@ struct NeighborBuilder {
     /// What the statements are in, for the error about an unknown one.
     context: &'static str,
     remote_as: Once<Asn>,
+    name: Once<String>,
     description: Once<String>,
     port: Once<u16>,
     hold_time: Once<HoldTime>,
@@ -1864,6 +1891,7 @@ impl NeighborBuilder {
         NeighborBuilder {
             context,
             remote_as: Once::new("remote-as"),
+            name: Once::new("name"),
             description: Once::new("description"),
             port: Once::new("port"),
             hold_time: Once::new("hold-time"),
@@ -1923,6 +1951,15 @@ impl NeighborBuilder {
             "remote-as" => {
                 let v = l.arg(t).and_then(|a| l.speaker_asn(a));
                 self.remote_as.set(l, t.pos, v);
+            }
+            "name" => {
+                // Each has its own.
+                if self.context != "`neighbor`" {
+                    l.unknown(t, self.context);
+                    return;
+                }
+                let v = l.arg(t).and_then(|a| l.protocol_name(a));
+                self.name.set(l, t.pos, v);
             }
             "description" => {
                 let v = l.arg(t).map(|a| a.value.clone());
@@ -2396,6 +2433,7 @@ impl NeighborBuilder {
             addr,
             range,
             remote_as: self.remote_as.value?,
+            name: self.name.value,
             description: self.description.value,
             port: self.port.value.unwrap_or(179),
             // RFC 4271 §10: 90 s suggested.

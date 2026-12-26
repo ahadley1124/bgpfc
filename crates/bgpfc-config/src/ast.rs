@@ -4,6 +4,7 @@
 //! point at (neighbors, policies, terms, prefix lists); everything else is
 //! plain data so that reload diffing can compare values.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::num::{NonZeroU8, NonZeroU32};
 use std::path::PathBuf;
@@ -335,6 +336,32 @@ impl Config {
         self.neighbors.iter().find(|n| n.addr == addr)
     }
 
+    /// What BIRD's commands know the neighbors by: their `name`, or `bgp1`, `bgp2` and so
+    /// on in the order they stand in the file, as BIRD names a protocol without a name. One
+    /// from a `dynamic-neighbors` is named after its address, `dyn_192_0_2_1`.
+    ///
+    /// Time: O(n), n the neighbors.
+    #[must_use]
+    pub fn protocol_names(&self) -> Vec<(IpAddr, String)> {
+        let given: BTreeSet<&str> = (self.neighbors.iter())
+            .filter_map(|n| n.name.as_deref())
+            .collect();
+        let mut free = (1u64..).map(|n| format!("bgp{n}"));
+        let name = |n: &Neighbor| match (&n.name, n.range) {
+            (Some(name), _) => name.clone(),
+            (None, Some(_)) => {
+                let addr = n.addr.to_string().replace(['.', ':', '%'], "_");
+                format!("dyn_{addr}")
+            }
+            // invariant: more numbers than names are given.
+            (None, None) => free
+                .find(|n| !given.contains(n.as_str()))
+                .unwrap_or_default(),
+        };
+        let names: Vec<String> = self.neighbors.iter().map(name).collect();
+        self.neighbors.iter().map(|n| n.addr).zip(names).collect()
+    }
+
     /// Every `neighbor`, and what each `dynamic-neighbors` says of those it
     /// is for ([`DynamicNeighbors::neighbor`]).
     pub fn neighbor_blocks(&self) -> impl Iterator<Item = &Neighbor> {
@@ -596,6 +623,8 @@ impl Default for Fib {
 pub struct Control {
     /// `socket`: the Unix socket `bgpfcctl` talks to.
     pub socket: Option<PathBuf>,
+    /// `bird-socket`: the Unix socket `birdc` talks to.
+    pub bird_socket: Option<PathBuf>,
     /// `http { ... }`, when the HTTP API is enabled.
     pub http: Option<Http>,
 }
@@ -1639,6 +1668,8 @@ pub struct Neighbor {
     pub range: Option<Prefix>,
     /// `remote-as`.
     pub remote_as: Asn,
+    /// `name`: what BIRD's commands know it by ([`Config::protocol_names`]).
+    pub name: Option<String>,
     /// `description`.
     pub description: Option<String>,
     /// `port`: TCP port to connect to (179 by default).
@@ -2089,7 +2120,7 @@ pub const DEFAULT_RESTART_LIMIT: u32 = 10;
 
 impl Neighbor {
     /// Whether the session parameters, the ones a change to which needs
-    /// the session reset, are the same. Description, policies, the
+    /// the session reset, are the same. Name, description, policies, the
     /// advertisement interval, the prefix limits and how many paths
     /// `add-path send` sends are not session parameters, nor is
     /// `graceful-shutdown`, which is there to be changed on a running session: the interval
@@ -2118,6 +2149,7 @@ impl Neighbor {
         let same = Neighbor {
             pos: other.pos,
             range: other.range,
+            name: other.name.clone(),
             description: other.description.clone(),
             import: other.import.clone(),
             export: other.export.clone(),
@@ -2144,6 +2176,34 @@ mod tests {
 
     /// No `rpki` block is `mode disabled` with every default (issues #60,
     /// #72): the file never asked for validation.
+    #[test]
+    fn neighbors_without_a_name_are_numbered() {
+        let one = |addr: &str, more: &str| {
+            format!("neighbor {addr} {{ {more} remote-as 65001; import ANY; export ANY; }}\n")
+        };
+        let text = [
+            "router-id 192.0.2.1; local-as 65000; policy ANY { term t { action accept; } }\n",
+            &one("192.0.2.9", ""),
+            &one("192.0.2.3", "name bgp2;"),
+            &one("192.0.2.5", ""),
+        ]
+        .concat();
+        let config = crate::parse_str("t", &text).unwrap();
+        let names = config.protocol_names();
+        let names: Vec<_> = (names.iter())
+            .map(|(a, n)| (a.to_string(), n.as_str()))
+            .collect();
+        let is = |a: &str, n| (a.to_owned(), n);
+        assert_eq!(
+            names,
+            [
+                is("192.0.2.9", "bgp1"),
+                is("192.0.2.3", "bgp2"),
+                is("192.0.2.5", "bgp3")
+            ]
+        );
+    }
+
     #[test]
     fn the_implicit_rpki_block_is_disabled() {
         let implicit = Rpki::implicit();
