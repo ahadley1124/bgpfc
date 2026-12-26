@@ -158,6 +158,7 @@ fn sent_to(asn: u32, way: Way, (options, channel): (&str, &str)) -> (IpAddr, Opt
     let mut rib = Rib::with_policies(Asn(65_000), Box::new(engine));
     let (now, out) = (Instant::now(), &mut Vec::new());
     let connected = KernelRoute {
+        is_shared: false,
         prefix: "192.0.2.0/24".parse().unwrap(),
         metric: 0,
         via: Via::Unicast {

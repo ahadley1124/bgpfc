@@ -1412,7 +1412,7 @@ fn own_next_hop(c: &ChannelFilter, ours: IpAddr, seen: &mut Seen<'_>) {
     let gateway = gateway.filter(|g| {
         is_near && c.next_hop.own != For::All && !scope::is_scoped(*g) && seen.takes_next_hop(*g)
     });
-    if let Some(gateway) = gateway.filter(|_| seen.has_a_next_hop()) {
+    if let Some(gateway) = gateway {
         seen.set_next_hop(gateway);
     } else if c.next_hop.address.is_some() || seen.has_a_next_hop() && seen.takes_next_hop(ours) {
         seen.set_our_next_hop(ours);

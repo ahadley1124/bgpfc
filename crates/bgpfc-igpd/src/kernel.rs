@@ -76,7 +76,7 @@ fn follow_routes(monitor: &mut Monitor, tx: &SyncSender<Msg>) -> Result<(), Stri
     let mut mirror = snapshot.mirror;
     let all = mirror
         .routes()
-        .map(|(p, metric, (_, by))| ((p, metric), by));
+        .map(|(p, metric, used)| ((p, metric), used.protocol));
     if tx.send(Msg::Table(all.collect())).is_err() {
         return Ok(());
     }
@@ -91,7 +91,7 @@ fn follow_routes(monitor: &mut Monitor, tx: &SyncSender<Msg>) -> Result<(), Stri
             }
             match mirror.apply(&event) {
                 Ok(Some(key)) => {
-                    changed.push((key, mirror.used(&key).map(|(_, by)| by)));
+                    changed.push((key, mirror.used(&key).map(|u| u.protocol)));
                 }
                 Ok(None) => {}
                 Err(_) => return Err("a change that cannot be placed".to_owned()),

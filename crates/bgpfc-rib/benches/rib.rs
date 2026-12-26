@@ -781,6 +781,7 @@ fn unicast(gateway: Option<IpAddr>, oif: u32) -> Via {
 /// A route to the network of an interface.
 fn connected(prefix: Prefix, oif: u32) -> KernelRoute {
     KernelRoute {
+        is_shared: false,
         protocol: 2,
         prefix,
         metric: 0,
@@ -860,6 +861,7 @@ fn nexthops(c: &mut Criterion, routes: u32) {
         });
     });
     let through = change(vec![KernelChange::Route(KernelRoute {
+        is_shared: false,
         protocol: 4,
         prefix: lan,
         metric: 0,

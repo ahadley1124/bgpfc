@@ -66,6 +66,7 @@ mod rov_restart;
 mod services;
 mod shards;
 mod shutdown;
+mod third_party;
 mod times;
 mod undo;
 mod validation;

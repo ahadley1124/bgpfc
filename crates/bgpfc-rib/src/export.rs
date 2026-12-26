@@ -270,7 +270,9 @@ pub(crate) fn keeps_next_hop(family: AddressFamily, forward: Forward, to: &PeerI
 /// the NLRI's family (RFC 2545 §3 for IPv6). RFC 8950 §5: on a session over
 /// IPv6 our own address is an IPv6 one, which IPv4 NLRI may carry to a peer
 /// that advertised RFC 8950 §4 Extended Next Hop Encoding, where we did too.
-fn own_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextHop> {
+///
+/// Time: O(1).
+pub(crate) fn own_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextHop> {
     let v6 = |global| NextHop::Ipv6 {
         global,
         link_local: None,
