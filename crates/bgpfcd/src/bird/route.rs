@@ -21,6 +21,7 @@ use bgpfc_rib::nexthop::{Hop, Resolution, Target, UNKNOWN_COST, Via};
 use bgpfc_rib::{AttrSet, Extra, Forward, LocalSource, OriginSaid};
 use bgpfc_rpki::{Vrp, VrpSet};
 use bgpfc_wire::attribute::Origin;
+use bgpfc_wire::community::Community;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
@@ -310,7 +311,7 @@ impl Shown<'_> {
             let a = &*r.attrs;
             let cost = self.ways.get(&r.used.target()).map_or(0, |w| w.cost);
             (
-                r.stale,
+                a.communities().any(|c| c == Community::LLGR_STALE),
                 std::cmp::Reverse(a.local_pref().unwrap_or(100)),
                 if g.any_length { 0 } else { a.hop_count() },
                 a.origin(),
@@ -379,7 +380,8 @@ impl Shown<'_> {
         if let Some(ospf) = &ospf {
             line.push_str(ospf);
         } else if own.is_none() {
-            if r.stale {
+            // By the community alone, as it is where the route is stale for a longer time.
+            if a.communities().any(|c| c == Community::LLGR_STALE) {
                 line.push('s');
             }
             if let Some(cost) = way.map(|w| w.cost).filter(|c| *c > 0) {
