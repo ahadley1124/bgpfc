@@ -30,6 +30,9 @@ pub enum Counted {
     Accepted,
     /// Those and the ones import policy rejected.
     Received,
+    /// All that the Adj-RIB-In keeps: of the rejected ones those that are held to be looked at
+    /// ([`Rejected::Held`](crate::Rejected::Held)).
+    Kept,
     /// Those the neighbor is sent.
     Sent,
 }
@@ -92,7 +95,7 @@ pub(crate) enum Past {
     /// address prefixes from the neighbor" (RFC 4271 §6.7 (a)).
     Discard,
     /// The session ends.
-    End(PrefixLimit),
+    End,
 }
 
 /// See [`Past`]: there are now `count` routes.
@@ -109,16 +112,14 @@ pub(crate) enum Past {
 /// policy makes of it.
 ///
 /// NOTE(interop): FRR's `maximum-prefix` without `force` and BIRD's `import
-/// limit` count accepted routes too, and BIRD's `receive limit` those
-/// received.
-pub(crate) fn past(limit: Option<PrefixLimit>, count: usize) -> Past {
-    match limit {
-        Some(limit) if count > limit.max as usize => match limit.over {
-            Over::End { .. } => Past::End(limit),
-            Over::Discard => Past::Discard,
-            Over::Keep => Past::Nothing,
-        },
-        _ => Past::Nothing,
+/// limit` count accepted routes too, and BIRD's `receive limit` is
+/// [`Counted::Kept`]: the rejected ones only if it keeps them.
+pub(crate) fn past(limit: PrefixLimit, count: usize) -> Past {
+    match limit.over {
+        _ if count <= limit.max as usize => Past::Nothing,
+        Over::End { .. } => Past::End,
+        Over::Discard => Past::Discard,
+        Over::Keep => Past::Nothing,
     }
 }
 
@@ -188,11 +189,11 @@ impl Sessions {
     /// See to the limits on the routes accepted from `id` once an input is
     /// applied: report those reached, and ask for the routes of a family
     /// again that has room for the ones discarded before.
-    /// `discarded` are the families a route of was just discarded.
+    /// `discarded` are those past which a route was just discarded.
     pub(crate) fn check_limits(
         &mut self,
         id: PeerId,
-        discarded: &[AddressFamily],
+        discarded: &[PrefixLimit],
         out: &mut impl Sink,
     ) {
         if self.peer(id).info.prefix_limits.is_empty() {
@@ -200,10 +201,11 @@ impl Sessions {
         }
         let limits = self.peer(id).info.prefix_limits.clone();
         let mut room = Vec::new();
-        for limit in limits.iter().filter(|l| l.counted == Counted::Accepted) {
-            let count = self.peer(id).received(limit.family);
+        let on_kept = |l: &&PrefixLimit| matches!(l.counted, Counted::Accepted | Counted::Kept);
+        for limit in limits.iter().filter(on_kept) {
+            let count = self.peer(id).counted(limit);
             let over = match limit.over {
-                Over::Discard => discarded.contains(&limit.family),
+                Over::Discard => discarded.contains(limit),
                 Over::End { .. } | Over::Keep => count > limit.max as usize,
             };
             if self.report(id, limit, count, over, out) && limit.over == Over::Discard {
@@ -285,8 +287,11 @@ impl Sessions {
             let was = std::mem::take(state.limits.mark(&gone));
             let family = gone.family;
             match gone.counted {
-                Counted::Accepted if was.over && gone.over == Over::Discard => ask.push(family),
-                Counted::Accepted => {}
+                Counted::Accepted | Counted::Kept => {
+                    if was.over && gone.over == Over::Discard && !ask.contains(&family) {
+                        ask.push(family);
+                    }
+                }
                 Counted::Received => {
                     if state.info.limit(Counted::Received, family).is_none() {
                         state.limits.rejected.remove(family);

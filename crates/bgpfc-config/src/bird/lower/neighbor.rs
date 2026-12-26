@@ -789,37 +789,32 @@ impl Lower<'_> {
         if let Some(on) = c.bgp.aigp {
             n.aigp = Some(on);
         }
-        self.limits(c, family, n);
+        limits(c, family, n);
     }
+}
 
-    fn limits(&mut self, c: &Channel, family: AddressFamily, n: &mut Neighbor) {
-        let action = |l: &Limit| match l.action {
-            LimitAction::Warn => ast::LimitAction::Log,
-            LimitAction::Block => ast::LimitAction::Discard,
-            // As `error wait time` has it without a word.
-            LimitAction::Restart => ast::LimitAction::Restart(Duration::from_mins(1)),
-            LimitAction::Disable => ast::LimitAction::Disable,
-        };
-        for (limit, on) in [
-            (&c.receive_limit, LimitOn::Received),
-            (&c.import_limit, LimitOn::Accepted),
-            (&c.export_limit, LimitOn::Sent),
-        ] {
-            let Some(limit) = limit else { continue };
-            let action = action(limit);
-            let ends = !matches!(action, ast::LimitAction::Log | ast::LimitAction::Discard);
-            if on == LimitOn::Received && !ends {
-                let text = "bgpfcd has `receive limit` with `action restart` or `disable` alone";
-                self.wrong(&c.at, text);
-            }
-            n.maximum_prefix.push(MaximumPrefix {
-                on,
-                family,
-                max: limit.most,
-                warn: None,
-                action,
-            });
-        }
+/// The limits of a channel.
+fn limits(c: &Channel, family: AddressFamily, n: &mut Neighbor) {
+    let action = |l: &Limit| match l.action {
+        LimitAction::Warn => ast::LimitAction::Log,
+        LimitAction::Block => ast::LimitAction::Discard,
+        // As `error wait time` has it without a word.
+        LimitAction::Restart => ast::LimitAction::Restart(Duration::from_mins(1)),
+        LimitAction::Disable => ast::LimitAction::Disable,
+    };
+    for (limit, on) in [
+        (&c.receive_limit, LimitOn::Kept),
+        (&c.import_limit, LimitOn::Accepted),
+        (&c.export_limit, LimitOn::Sent),
+    ] {
+        let Some(limit) = limit else { continue };
+        n.maximum_prefix.push(MaximumPrefix {
+            on,
+            family,
+            max: limit.most,
+            warn: None,
+            action: action(limit),
+        });
     }
 }
 

@@ -1246,6 +1246,11 @@ impl Pass<'_> {
         if !gone && was_held != is_held {
             recount_held(peer, self.family, is_held, self.tally);
         }
+        let refused = [was.1, held.filter(|_| !gone)].map(|h| h == Some(Held::Policy));
+        if refused[0] != refused[1] {
+            let n = peer.adj_in_refused.or_default(self.family);
+            *n = n.saturating_add_signed(if refused[1] { 1 } else { -1 });
+        }
         let replaced = std::mem::replace(&mut route.attrs, attrs);
         let unchanged = Arc::ptr_eq(&replaced, &route.attrs);
         self.relink(replaced.target(), route.next_hop(), gone);

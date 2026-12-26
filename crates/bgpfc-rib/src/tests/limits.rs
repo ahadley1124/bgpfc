@@ -7,7 +7,7 @@ use bgpfc_wire::update::UpdateMessage;
 use proptest::prelude::*;
 
 use super::*;
-use crate::LimitReport;
+use crate::{LimitReport, Rejected};
 
 const NETS: [&str; 6] = [
     "10.0.0.0/16",
@@ -317,4 +317,58 @@ proptest! {
             }
         }
     }
+}
+
+/// BIRD's `receive limit` counts what is kept, and so do both limits with a policy that rejects
+/// some: those are kept only where they are to be looked at, and the limit on the accepted ones
+/// passes over them.
+#[test]
+fn a_limit_on_routes_kept_counts_rejected_ones_if_they_are_held() {
+    let limits = |over| {
+        vec![
+            limit(Counted::Kept, 4, over),
+            limit(Counted::Accepted, 2, Over::Keep),
+        ]
+    };
+    let start = |rejected, over| {
+        let mut rib = Rib::with_policies(LOCAL_AS, Box::new(RejectOne(p(NETS[0]))));
+        let mut e1 = peer("10.0.0.1", 65_001, 1);
+        (e1.prefix_limits, e1.route_refresh) = (limits(over), true);
+        e1.options.rejected = rejected;
+        outputs(|o| rib.peer_up(e1.clone(), now(), o));
+        (rib, e1)
+    };
+    // One of the six is rejected and gone.
+    let (mut rib, e1) = start(Rejected::Dropped, Over::Keep);
+    let out = send(&mut rib, &e1, &NETS);
+    let both = |kept, accepted| {
+        [
+            (Counted::Kept, kept, true),
+            (Counted::Accepted, accepted, true),
+        ]
+    };
+    assert_eq!(received(&rib, &e1), 5);
+    assert_eq!(reports(&out), both(5, 5));
+    // Or held, and none of those accepted.
+    let (mut rib, e1) = start(Rejected::Held, Over::Keep);
+    assert_eq!(reports(&send(&mut rib, &e1, &NETS[..3])), []);
+    let out = send(&mut rib, &e1, &NETS[3..]);
+    assert_eq!(reports(&out), both(6, 5));
+    rib.check_counts();
+    // The fifth is not kept, whatever it is; one that is there may change.
+    let (mut rib, e1) = start(Rejected::Held, Over::Discard);
+    let out = send(&mut rib, &e1, &NETS[2..]);
+    assert_eq!(reports(&out), [(Counted::Accepted, 4, true)]);
+    let out = send(&mut rib, &e1, &NETS[..3]);
+    assert_eq!(
+        (received(&rib, &e1), reports(&out)),
+        (4, vec![(Counted::Kept, 4, true)])
+    );
+    let out = take_back(&mut rib, &e1, &NETS[2..3]);
+    assert!(asked(&out));
+    let end = Over::End { restart: None };
+    let (mut rib, e1) = start(Rejected::Held, end);
+    assert_eq!(limit_hits(&send(&mut rib, &e1, &NETS[..4])), []);
+    let hits = limit_hits(&send(&mut rib, &e1, &NETS[4..]));
+    assert_eq!(hits.len(), 1);
 }

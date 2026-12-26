@@ -956,6 +956,8 @@ struct PeerState {
     /// [`PeerStats::held`] reports. Kept as routes come, go and change
     /// places, so that the control plane never walks the table for it.
     adj_in_held: FamilyMap<usize>,
+    /// How many of those are held for what import policy says of them, kept likewise.
+    adj_in_refused: FamilyMap<usize>,
     /// How many of them are stale ones ([`Rib::stale_routes`]), kept likewise.
     adj_in_stale: FamilyMap<usize>,
     /// How many of them are the best of their destination, kept likewise.
@@ -1037,8 +1039,26 @@ impl PeerState {
 
     /// How many routes `limit` counts now.
     fn counted(&self, limit: &PrefixLimit) -> usize {
+        self.counted_with(limit, &Counts::default())
+    }
+
+    /// [`counted`](Self::counted) with the changes of an UPDATE being applied, not yet counted;
+    /// without those that it had policy reject for [`Counted::Received`], and for those sent.
+    ///
+    /// Time: O(1).
+    fn counted_with(&self, limit: &PrefixLimit, delta: &Counts) -> usize {
         match limit.counted {
-            Counted::Accepted => self.received(limit.family),
+            Counted::Kept => self.received_with(limit.family, &delta.all),
+            Counted::Accepted => {
+                let kept = self.received_with(limit.family, &delta.all);
+                // They are there to be looked at.
+                if self.info.options.rejected == Rejected::Dropped {
+                    return kept;
+                }
+                let refused = self.adj_in_refused.get(limit.family).copied().unwrap_or(0);
+                let more = delta.refused.get(limit.family).copied().unwrap_or(0);
+                kept.saturating_sub(refused.saturating_add_signed(more))
+            }
             Counted::Received => {
                 let rejected = self.limits.rejected.get(limit.family);
                 self.received(limit.family) + rejected.map_or(0, HashSet::len)
@@ -1443,8 +1463,8 @@ struct Scratch {
     /// Families in which import policy dropped a route of the UPDATE,
     /// for the peer's [`PeerState::filtered`].
     filtered: Vec<AddressFamily>,
-    /// Families of which a route was past the limit and not kept.
-    discarded: Vec<AddressFamily>,
+    /// The limits that a route was past, and was not kept for.
+    discarded: Vec<PrefixLimit>,
     /// The parts of the UPDATE ignored for their next hop (RFC 4271
     /// §6.3) or as route leaks (RFC 9234 §5), reported before what the
     /// UPDATE changed.
@@ -1489,14 +1509,21 @@ struct Counts {
     all: FamilyMap<isize>,
     /// Held routes added minus held routes removed.
     held: FamilyMap<isize>,
+    /// The same of those held for what import policy says of them.
+    refused: FamilyMap<isize>,
     /// Minus the stale routes removed or replaced: a peer sends none.
     stale: FamilyMap<isize>,
 }
 
 impl Counts {
     /// Each of them, in the order they are declared.
-    fn parts(&mut self) -> [&mut FamilyMap<isize>; 3] {
-        [&mut self.all, &mut self.held, &mut self.stale]
+    fn parts(&mut self) -> [&mut FamilyMap<isize>; 4] {
+        [
+            &mut self.all,
+            &mut self.held,
+            &mut self.refused,
+            &mut self.stale,
+        ]
     }
 }
 
@@ -1507,6 +1534,9 @@ impl Scratch {
         if route.held.is_some() {
             *self.counts.held.or_default(family) += 1;
         }
+        if route.held == Some(Held::Policy) {
+            *self.counts.refused.or_default(family) += 1;
+        }
     }
 
     /// Count `route`, removed from the Adj-RIB-In of `family`.
@@ -1515,17 +1545,20 @@ impl Scratch {
         if route.held.is_some() {
             *self.counts.held.or_default(family) -= 1;
         }
+        if route.held == Some(Held::Policy) {
+            *self.counts.refused.or_default(family) -= 1;
+        }
         if route.stale {
             *self.counts.stale.or_default(family) -= 1;
         }
     }
 
-    /// Note that a route of `family` was past the limit and not kept: like
-    /// one import policy dropped, the peer has to send it again.
-    fn note_discarded(&mut self, family: AddressFamily) {
-        self.note_filtered(family);
-        if !self.discarded.contains(&family) {
-            self.discarded.push(family);
+    /// Note that a route was past `limit` and not kept: like one import
+    /// policy dropped, the peer has to send it again.
+    fn note_discarded(&mut self, limit: PrefixLimit) {
+        self.note_filtered(limit.family);
+        if !self.discarded.contains(&limit) {
+            self.discarded.push(limit);
         }
     }
 
@@ -1548,6 +1581,7 @@ impl Scratch {
         let of_peer = [
             &mut state.adj_in_count,
             &mut state.adj_in_held,
+            &mut state.adj_in_refused,
             &mut state.adj_in_stale,
         ];
         for (all, changes) in of_peer.into_iter().zip(self.counts.parts()) {
@@ -1765,6 +1799,7 @@ impl Rib {
             advertised: FamilyMap::default(),
             adj_in_count: FamilyMap::default(),
             adj_in_held: FamilyMap::default(),
+            adj_in_refused: FamilyMap::default(),
             adj_in_stale: FamilyMap::default(),
             chosen: FamilyMap::default(),
             pacing: FamilyMap::default(),
@@ -1795,6 +1830,7 @@ impl Rib {
         if let Some(old) = retained {
             state.adj_in_count = old.adj_in_count;
             state.adj_in_held = old.adj_in_held;
+            state.adj_in_refused = old.adj_in_refused;
             state.adj_in_stale = old.adj_in_stale;
             state.chosen = old.chosen;
             state.stale = old.stale;
@@ -2485,7 +2521,7 @@ impl Rib {
                 attrs: &attrs,
                 damper: state.damper.as_deref(),
             };
-            let limit = info.limit(Counted::Accepted, family);
+            let limits = [Counted::Kept, Counted::Accepted].map(|c| info.limit(c, family));
             let all = info.limit(Counted::Received, family);
             for (k, &prefix) in prefixes.iter().enumerate() {
                 if k % AT_ONCE == 0 {
@@ -2493,6 +2529,7 @@ impl Rib {
                     look_at(&self.tables, &nexthops.pool, family, next);
                 }
                 let path = path_at(path_ids, k);
+                let before = limits.map(|l| l.map(|l| state.counted_with(&l, &scratch.counts)));
                 let kept = receive(
                     cx,
                     (decide, &mut *nexthops),
@@ -2502,20 +2539,26 @@ impl Rib {
                     (prefix, path),
                     scratch,
                 );
-                let mut count = state.received_with(family, &scratch.counts.all);
-                match limits::past(limit, count) {
-                    Past::Nothing => {}
-                    Past::End(limit) => exceeded = Some(limit),
-                    Past::Discard => {
-                        if let Some(table) = self.tables.get_mut(family) {
-                            let from = (id, path);
-                            withdraw(decide, nexthops, table, family, prefix, from, scratch);
+                for (limit, before) in limits.into_iter().zip(before) {
+                    // A limit is about new routes: one that takes the place of another passes.
+                    let (Some(limit), Some(before)) = (limit, before) else {
+                        continue;
+                    };
+                    let count = state.counted_with(&limit, &scratch.counts);
+                    match limits::past(limit, count) {
+                        Past::End if count > before => exceeded = exceeded.or(Some(limit)),
+                        Past::Discard if count > before => {
+                            if let Some(table) = self.tables.get_mut(family) {
+                                let from = (id, path);
+                                withdraw(decide, nexthops, table, family, prefix, from, scratch);
+                            }
+                            scratch.note_discarded(limit);
                         }
-                        scratch.note_discarded(family);
-                        count -= 1;
+                        Past::Nothing | Past::End | Past::Discard => {}
                     }
                 }
                 if let Some(all) = all {
+                    let count = state.received_with(family, &scratch.counts.all);
                     let rejected = rejected.or_default(family);
                     if kept {
                         rejected.remove(&(prefix, path));
@@ -2553,6 +2596,7 @@ impl Rib {
         state.disabled.push(family);
         state.adj_in_count.insert(family, 0);
         state.adj_in_held.insert(family, 0);
+        state.adj_in_refused.insert(family, 0);
         state.adj_in_stale.insert(family, 0);
         state.limits.rejected.remove(family);
         if let Some(table) = self.tables.get_mut(family) {
@@ -3065,22 +3109,26 @@ impl Rib {
     /// tables: how many there are, how many are held and how many stale.
     #[cfg(test)]
     pub(crate) fn check_counts(&self) {
-        let mut want: HashMap<(IpAddr, AddressFamily), [usize; 3]> = HashMap::new();
+        let mut want: HashMap<(IpAddr, AddressFamily), [usize; 4]> = HashMap::new();
         for (family, table) in self.tables.iter() {
             for (r, _) in table.iter().flat_map(|(_, d)| d.iter()) {
                 let of = self.s.peer(r.peer()).info.addr;
                 let n = want.entry((of, family)).or_default();
                 n[0] += 1;
                 n[1] += usize::from(r.is_held());
-                n[2] += usize::from(r.is_stale());
+                n[2] += usize::from(r.held() == Some(Held::Policy));
+                n[3] += usize::from(r.is_stale());
             }
         }
-        let mut have: HashMap<(IpAddr, AddressFamily), [usize; 3]> = HashMap::new();
+        let mut have: HashMap<(IpAddr, AddressFamily), [usize; 4]> = HashMap::new();
         for p in self.s.peers.iter().flatten() {
-            for (i, counts) in [&p.adj_in_count, &p.adj_in_held, &p.adj_in_stale]
-                .into_iter()
-                .enumerate()
-            {
+            let of_peer = [
+                &p.adj_in_count,
+                &p.adj_in_held,
+                &p.adj_in_refused,
+                &p.adj_in_stale,
+            ];
+            for (i, counts) in of_peer.into_iter().enumerate() {
                 for (family, n) in counts.iter().filter(|(_, n)| **n > 0) {
                     have.entry((p.info.addr, family)).or_default()[i] += n;
                 }

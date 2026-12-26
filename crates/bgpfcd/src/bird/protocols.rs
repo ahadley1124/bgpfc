@@ -978,6 +978,7 @@ fn a_channel(
     channel_head(&shown, [up, up], export, say)?;
     for (on, counted, text) in [
         (LimitOn::Received, Counted::Received, "Receive limit:"),
+        (LimitOn::Kept, Counted::Kept, "Receive limit:"),
         (LimitOn::Accepted, Counted::Accepted, "Import limit:"),
         (LimitOn::Sent, Counted::Sent, "Export limit:"),
     ] {
