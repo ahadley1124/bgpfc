@@ -420,6 +420,27 @@ impl AttrSet {
         self.hops
     }
 
+    /// Whether export finds the same in `self`, a set received, as in `after`, which
+    /// policy made of it: the path, whose origin it validates, where the route is to
+    /// go, and whether there is an accumulated metric.
+    ///
+    /// Time: O(p), p the ASes of the path.
+    pub(crate) fn exports_as(&self, after: &AttrSet) -> bool {
+        self.as_path() == after.as_path()
+            && self.forward() == after.forward()
+            && self.aigp().is_some() == after.aigp().is_some()
+    }
+
+    /// Something of all of it but the last words, to have it at hand, the count of
+    /// its holders included.
+    ///
+    /// Time: O(1).
+    pub(crate) fn glance(this: &Arc<AttrSet>) -> u32 {
+        let words = this.words.get(12).or(this.words.last());
+        let holders = u32::try_from(Arc::strong_count(this)).unwrap_or_default();
+        holders ^ this.med ^ words.copied().unwrap_or_default()
+    }
+
     /// The leftmost AS of the path outside our confederation (RFC 5065), if
     /// it has one.
     pub(crate) fn first_as(&self) -> Option<Asn> {
