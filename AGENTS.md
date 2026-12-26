@@ -288,6 +288,9 @@ runtime and no hand-rolled epoll.
   peer in pages, the next one when it has room (`bgpfc-rib`, `walk.rs`), so
   that a slow one is not behind before it has begun. When a peer falls too far behind,
   reset its session and log it. Never drop updates silently.
+  A slow kernel holds up nobody: changes that find the FIB thread's queue full wait in
+  the RIB thread (`fib_queue.rs`), those of one destination made one, so that they are
+  bounded by the table.
 
 **The IGP daemon** (`bgpfc-igpd`) is a process by itself, so that a fault in it
 leaves BGP alone. Its main thread owns every engine (`Ospf` of `bgpfc-ospf`, `Isis` of `bgpfc-isis`),

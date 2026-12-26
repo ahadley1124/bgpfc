@@ -26,6 +26,7 @@ mod coordinator;
 mod drain;
 mod dynamic;
 mod fib;
+mod fib_queue;
 mod flowspec;
 mod kernel;
 mod lifecycle;
