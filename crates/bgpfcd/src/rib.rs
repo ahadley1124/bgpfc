@@ -73,6 +73,7 @@ use bgpfc_wire::vpn::Label;
 use crate::bmp::Feed;
 use crate::convergence::Tracker;
 use crate::coordinator::PeerTable;
+use crate::fib_queue::FibQueue;
 use crate::messages::{
     AdjRibsInRoute, ArrivalMsg, FibMsg, Intervals, NeighborSettings, NextHopsReport, PAGE,
     PeerInput, Recorded, RefreshingReport, RestartReport, RibMsg, RibQuery, RibReply, RibSettings,
@@ -98,6 +99,7 @@ pub(crate) fn spawn(
     thread::Builder::new()
         .name("rib".to_owned())
         .spawn(move || {
+            let fib = FibQueue::new(fib);
             crate::vital::run("rib", || {
                 run(rib, settings, feed, &rx, &peers, &fib, &restart);
             });
@@ -111,7 +113,7 @@ fn run(
     mut feed: Feed,
     rx: &Receiver<RibMsg>,
     peers: &PeerTable,
-    fib: &SyncSender<FibMsg>,
+    fib: &FibQueue,
     restart: &RestartState,
 ) {
     let mut out = Deliver::new(peers, fib);
@@ -139,6 +141,7 @@ fn run(
                 .chain(page)
                 .chain(due)
                 .chain(shrink.next_deadline())
+                .chain(fib.next_deadline(Instant::now()))
                 .min();
             #[cfg(not(feature = "profiling"))]
             let Ok(msg) = next(rx, due) else {
@@ -209,6 +212,7 @@ fn run(
                 start.after(&rib, fib, now);
             }
         }
+        fib.look();
         shrink.go_on(&rib, now);
         #[cfg(feature = "profiling")]
         if let Some(seen) = seen {
@@ -308,7 +312,7 @@ fn handle(
     transitions: &mut Transitions,
     msg: RibMsg,
     now: Instant,
-    fib: &SyncSender<FibMsg>,
+    fib: &FibQueue,
     out: &mut impl Sink,
 ) {
     match msg {
@@ -606,8 +610,8 @@ fn long_lived(peer: IpAddr, family: AddressFamily, routes: usize, time: Duration
 /// The kernel thread's request that the FIB check the routes it
 /// installed, passed on in its place after the RIB's changes
 /// (`FibMsg::Verify`).
-fn verify_fib(fib: &SyncSender<FibMsg>) {
-    if fib.send(FibMsg::Verify).is_err() {
+fn verify_fib(fib: &FibQueue) {
+    if fib.post(FibMsg::Verify).is_err() {
         bgpfc_log::error!("fib thread gone");
     }
 }
@@ -721,7 +725,7 @@ const RECONCILE_BATCH: usize = 4096;
 /// table-sized list. A family whose route selection is still deferred
 /// (RFC 4724 §4.1) is left out: its routes are not all learned yet, and
 /// the FIB is brought in line with them when the deferral ends.
-fn fib_mode(rib: &Rib, fib: &SyncSender<FibMsg>, mode: bgpfc_fib::Mode, reply: SyncSender<usize>) {
+fn fib_mode(rib: &Rib, fib: &FibQueue, mode: bgpfc_fib::Mode, reply: SyncSender<usize>) {
     let send = |msg| fib.send(msg).is_ok();
     let mut ok = send(FibMsg::SetMode(mode));
     if mode == bgpfc_fib::Mode::Install {
@@ -745,10 +749,7 @@ fn fib_mode(rib: &Rib, fib: &SyncSender<FibMsg>, mode: bgpfc_fib::Mode, reply: S
 }
 
 /// `routes` to the FIB thread, in batches.
-fn send_routes(
-    fib: &SyncSender<FibMsg>,
-    routes: impl Iterator<Item = (Prefix, bgpfc_rib::Hops)>,
-) -> bool {
+fn send_routes(fib: &FibQueue, routes: impl Iterator<Item = (Prefix, bgpfc_rib::Hops)>) -> bool {
     let mut ok = true;
     let mut batch = Vec::with_capacity(RECONCILE_BATCH);
     for (prefix, hops) in routes {
@@ -1071,7 +1072,7 @@ const HOLD: Duration = Duration::from_millis(1);
 /// FIB changes is marked as such for the FIB thread's log.
 struct Deliver<'a> {
     peers: &'a PeerTable,
-    fib: &'a SyncSender<FibMsg>,
+    fib: &'a FibQueue,
     changes: Vec<FibChange>,
     /// UPDATEs for one peer each.
     updates: HashMap<IpAddr, Vec<Vec<u8>>>,
@@ -1094,7 +1095,7 @@ const NO_LABEL: &str =
     "rib: no label left, some routes do not go to neighbors that have them with labels";
 
 impl<'a> Deliver<'a> {
-    fn new(peers: &'a PeerTable, fib: &'a SyncSender<FibMsg>) -> Deliver<'a> {
+    fn new(peers: &'a PeerTable, fib: &'a FibQueue) -> Deliver<'a> {
         Deliver {
             peers,
             fib,
@@ -1134,7 +1135,7 @@ impl<'a> Deliver<'a> {
         self.send(true);
         let way = hop.map(|h| Way::Hop(crate::fib::fib_hop(h)));
         let message = FibMsg::Arrival(ArrivalMsg::Lead(Arrival::Label(label), way));
-        if self.fib.send(message).is_err() {
+        if self.fib.post(message).is_err() {
             bgpfc_log::error!("fib thread gone");
         }
     }
@@ -1196,9 +1197,9 @@ impl<'a> Deliver<'a> {
         let next = Vec::with_capacity(self.changes.len());
         let changes = std::mem::replace(&mut self.changes, next);
         self.open = more;
-        // A bounded channel: a slow kernel slows the RIB rather than
-        // growing memory (AGENTS.md §3 backpressure).
-        if self.fib.send(FibMsg::Changes { changes, more }).is_err() {
+        // A slow kernel does not hold up the RIB, and what waits for it is
+        // bounded (AGENTS.md §3 backpressure).
+        if self.fib.changes(changes, more).is_err() {
             bgpfc_log::error!("fib thread gone");
         }
     }
@@ -2125,13 +2126,14 @@ mod tests {
         now: Instant,
     ) -> Vec<Output> {
         let (fib, _) = sync_channel(1);
+        let fib = FibQueue::new(fib);
         let mut out = Vec::new();
         super::handle((rib, None), settings, transitions, msg, now, &fib, &mut out);
         out
     }
 
     /// `outputs` through a [`Deliver`], as the thread hands them on.
-    fn deliver(outputs: Vec<Output>, peers: &PeerTable, fib: &SyncSender<FibMsg>) {
+    fn deliver(outputs: Vec<Output>, peers: &PeerTable, fib: &FibQueue) {
         let mut out = Deliver::new(peers, fib);
         for o in outputs {
             out.put(o);
@@ -2204,6 +2206,7 @@ mod tests {
         assert!(inbox.take(&rx).is_none());
 
         let (fib_tx, _fib_rx) = sync_channel(1);
+        let fib_tx = FibQueue::new(fib_tx);
         let peers = PeerTable::default();
         let mut out = Deliver::new(&peers, &fib_tx);
         let start = Instant::now();
@@ -2326,6 +2329,7 @@ mod tests {
         assert!(rib.peer(peer).is_some());
         assert_eq!(rib.loc_rib(V4).count(), 0);
         let (fib_tx, fib_rx) = sync_channel(4);
+        let fib_tx = FibQueue::new(fib_tx);
         let table: PeerTable = std::sync::Arc::default();
         deliver(out, &table, &fib_tx);
         assert!(fib_rx.try_recv().is_err());
@@ -2603,6 +2607,7 @@ mod tests {
             std::collections::HashMap::from([(addr, h.clone())]),
         ));
         let (fib_tx, _fib_rx) = sync_channel(4);
+        let fib_tx = FibQueue::new(fib_tx);
         let hit = || {
             vec![Output::PrefixLimitExceeded {
                 peer: addr,
@@ -2720,6 +2725,7 @@ mod tests {
             std::collections::HashMap::from([(addr, h.clone())]),
         ));
         let (fib_tx, _fib_rx) = sync_channel(4);
+        let fib_tx = FibQueue::new(fib_tx);
         peer.start();
         // RFC 4486 §4 Figure 1: Cease (6) / Maximum Number of Prefixes
         // Reached (1), AFI 1, SAFI 1, upper bound 1000.
@@ -2795,6 +2801,7 @@ mod tests {
             std::collections::HashMap::from([(addr, h.clone())]),
         ));
         let (fib_tx, _fib_rx) = sync_channel(4);
+        let fib_tx = FibQueue::new(fib_tx);
         peer.start();
         let mut conn = establish_with(
             &listener,
@@ -2836,6 +2843,7 @@ mod tests {
             std::collections::HashMap::from([(addr, h.clone())]),
         ));
         let (fib_tx, _fib_rx) = sync_channel(4);
+        let fib_tx = FibQueue::new(fib_tx);
         let ask = |families: Vec<AddressFamily>| {
             vec![Output::RequestRoutes {
                 peer: addr,
@@ -3536,6 +3544,7 @@ mod tests {
         assert_eq!(out, vec![]);
         assert_eq!(rib.deferred().len(), 1);
         let (fib_tx, fib_rx) = sync_channel(16);
+        let fib_tx = FibQueue::new(fib_tx);
         let peers = PeerTable::default();
         let mut out = Deliver::new(&peers, &fib_tx);
         let outputs = handle(
@@ -3576,6 +3585,7 @@ mod tests {
         let now = Instant::now();
         let mut rib = Rib::new(Asn(65_000));
         let (fib_tx, fib_rx) = sync_channel(16);
+        let fib_tx = FibQueue::new(fib_tx);
         let switch = |rib: &Rib| {
             let (reply, _) = sync_channel(1);
             fib_mode(rib, &fib_tx, bgpfc_fib::Mode::Install, reply);
@@ -3702,6 +3712,7 @@ mod tests {
         // The best routes stayed the same, so the FIB hears nothing; the
         // changes are only logged.
         let (fib_tx, fib_rx) = sync_channel(4);
+        let fib_tx = FibQueue::new(fib_tx);
         deliver(out, &PeerTable::default(), &fib_tx);
         assert!(fib_rx.try_recv().is_err());
         assert_eq!(describe_affected(&AffectedPrefixes::All), "all");
@@ -3880,6 +3891,7 @@ mod tests {
         let mut rib = Rib::new(Asn(65_000));
         let mut settings = RibSettings::default();
         let (fib, fib_rx) = sync_channel(4);
+        let fib = FibQueue::new(fib);
         let mut out = Vec::new();
         super::handle(
             (&mut rib, None),
@@ -4077,6 +4089,7 @@ mod tests {
             }),
         )];
         let (fib, fib_rx) = sync_channel(8);
+        let fib = FibQueue::new(fib);
         let (reply, _) = sync_channel(1);
         fib_mode(&rib, &fib, bgpfc_fib::Mode::Install, reply);
         let msgs: Vec<FibMsg> = fib_rx.try_iter().collect();
@@ -4130,6 +4143,7 @@ mod tests {
             ),
         ] {
             let (fib_tx, fib_rx) = sync_channel(8);
+            let fib_tx = FibQueue::new(fib_tx);
             deliver((0..n).map(change).collect(), &PeerTable::default(), &fib_tx);
             let batches: Vec<(usize, bool)> = fib_rx
                 .try_iter()
@@ -4142,6 +4156,7 @@ mod tests {
         }
         // The next input starts afresh.
         let (fib_tx, fib_rx) = sync_channel(8);
+        let fib_tx = FibQueue::new(fib_tx);
         let peers = PeerTable::default();
         let mut out = Deliver::new(&peers, &fib_tx);
         for i in 0..FIB_BATCH {
@@ -4368,6 +4383,7 @@ mod tests {
         );
         // The withdrawn destination reaches the FIB after the line.
         let (fib_tx, fib_rx) = sync_channel(4);
+        let fib_tx = FibQueue::new(fib_tx);
         deliver(out, &PeerTable::default(), &fib_tx);
         match fib_rx.try_recv() {
             Ok(FibMsg::Changes { changes: c, more }) => {
@@ -4427,6 +4443,7 @@ mod tests {
         );
         // Both destinations lose their only route, after the line.
         let (fib_tx, fib_rx) = sync_channel(4);
+        let fib_tx = FibQueue::new(fib_tx);
         deliver(out, &PeerTable::default(), &fib_tx);
         match fib_rx.try_recv() {
             Ok(FibMsg::Changes { changes: c, more }) => {

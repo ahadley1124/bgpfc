@@ -21,6 +21,7 @@ use bgpfc_rib::{Rib, Startup};
 use bgpfc_wire::types::AddressFamily;
 
 use crate::control::CoordMsg;
+use crate::fib_queue::FibQueue;
 use crate::messages::{FibMsg, RibMsg};
 
 /// How long a neighbor that has not promised an End-of-RIB sends nothing
@@ -260,7 +261,7 @@ impl Tracker {
 
     /// Go on, once what the messages so far made of the RIB is with the FIB
     /// thread.
-    pub(crate) fn after(&mut self, rib: &Rib, fib: &SyncSender<FibMsg>, now: Instant) {
+    pub(crate) fn after(&mut self, rib: &Rib, fib: &FibQueue, now: Instant) {
         // RFC 4724 §4.1: the routes of a deferred selection are still to be
         // chosen; and `startup hold` keeps them out until there is
         // validation data.
@@ -269,7 +270,7 @@ impl Tracker {
         if self.state.advance(ready, now) {
             // It answers in turn, after every change sent before.
             let (tx, rx) = sync_channel(1);
-            if fib.send(FibMsg::Mode(tx)).is_ok() {
+            if fib.post(FibMsg::Mode(tx)).is_ok() {
                 self.installed = Some(rx);
             }
         }

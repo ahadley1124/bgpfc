@@ -93,7 +93,7 @@ pub const MAX_WEIGHT: u16 = 256;
 
 /// What the FIB sends a destination's traffic through: one hop, or several
 /// sorted by hop, each once.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Hops {
     /// One.
     One(Hop),
