@@ -10,7 +10,7 @@ use bgpfc_birdc::command::{Direction, Protocols};
 use bgpfc_birdc::reply::code;
 use bgpfc_config::Config;
 use bgpfc_config::ast::{
-    FibMode, LimitAction, LimitOn, Neighbor, NextHopCheck, RouteServerClient, RpkiMode,
+    Also, FibMode, LimitAction, LimitOn, Neighbor, NextHopCheck, RouteServerClient, RpkiMode,
 };
 use bgpfc_config::bird::{Protocol, Settings, ShownChannel, ShownPipe};
 use bgpfc_fsm::State;
@@ -802,7 +802,7 @@ fn session(
         (
             // An internal one is that by itself.
             n.multihop.is_some_and(|h| h.get() > 1)
-                || c.bird.is_some() && n.next_hop_check == NextHopCheck::Off,
+                || c.bird.is_some() && !n.also.contains(&Also::Direct),
             " multihop",
         ),
         (r.reflector.is_some_and(|r| r.client), " route-reflector"),

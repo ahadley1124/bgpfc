@@ -306,6 +306,7 @@ Config {
             ),
             long_lived: [],
             also: [
+                Direct,
                 NoExtendedMessages,
                 LongLivedAware,
                 Disabled,

@@ -1,6 +1,7 @@
 //! What is said of single statements. Whole files are in `tests/golden`.
 
 use super::*;
+use crate::ast::{Also, NextHopCheck};
 
 fn parsed(text: &str) -> Result<Config, String> {
     crate::parse_str("t.conf", text).map_err(|e| e.to_string())
@@ -397,13 +398,27 @@ fn a_session_with_another_table_keeps_what_filters_reject() {
     let (without, keeps) = (with(""), with("import keep filtered;"));
     let plane = |c: &Config| c.bird.as_ref().unwrap().planes[0].1.clone();
     for (old, new) in [(&without, &keeps), (&plane(&without), &plane(&keeps))] {
-        assert!(
-            new.neighbors[0]
-                .also
-                .contains(&crate::ast::Also::KeepFiltered)
-        );
+        assert!(new.neighbors[0].also.contains(&Also::KeepFiltered));
         // It starts again for that, as in BIRD.
         let diff = crate::ConfigDiff::between(old, new);
         assert_eq!(diff.reset, [new.neighbors[0].addr]);
     }
+}
+
+/// Next hops are looked for in the table for neighbors that are far away, and as `gateway` has it.
+#[test]
+fn next_hops_are_where_gateway_says() {
+    let of = |options: &str, channel: &str| {
+        let mut c = parsed(&neighbor(options, channel))?;
+        let n = c.neighbors.remove(0);
+        Ok::<_, String>((n.next_hop_check, n.also.contains(&Also::Direct)))
+    };
+    let (on, off) = (NextHopCheck::On, NextHopCheck::Off);
+    assert_eq!(of("", ""), Ok((on, true)));
+    assert_eq!(of("", "gateway recursive;"), Ok((off, true)));
+    assert_eq!(of("multihop 3;", ""), Ok((off, false)));
+    let wrong = of("multihop 3;", "gateway direct;").unwrap_err();
+    assert!(wrong.contains("cannot use direct gateway mode"), "{wrong}");
+    let mixed = "ipv6 { import all; export all; gateway recursive; };";
+    assert!(of(mixed, "").unwrap_err().contains("all channels"));
 }

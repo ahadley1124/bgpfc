@@ -1540,6 +1540,8 @@ pub enum Action {
 pub enum Also {
     /// `disabled`: down until a command starts it.
     Disabled,
+    /// `direct`: the session goes over one link.
+    Direct,
     /// `min hold time`: no session with one that wants less, unless it wants none.
     MinHoldTime(u16),
     /// `min keepalive time`: nor with one that wants so little that it would have to be told

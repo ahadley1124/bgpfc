@@ -429,6 +429,22 @@ impl Lower<'_> {
         }
     }
 
+    /// `gateway`: whether next hops have to be on our own networks, or may be found through
+    /// other routes.
+    fn gateway(&mut self, p: &Protocol, n: &mut Neighbor, is_direct: bool) {
+        let mut modes = p.channels.iter().map(|c| c.bgp.recursive);
+        if !is_direct && modes.clone().any(|m| m == Some(false)) {
+            self.wrong(&p.at, "Multihop BGP cannot use direct gateway mode");
+        }
+        let found = |m: Option<bool>| m.unwrap_or(!is_direct);
+        let is_recursive = modes.next().map_or(!is_direct, found);
+        if modes.any(|m| found(m) != is_recursive) {
+            let text = "bgpfcd has `gateway recursive` for all channels of a neighbor or for none";
+            self.wrong(&p.at, text);
+        }
+        n.next_hop_check = (!is_recursive).into();
+    }
+
     /// How far away the neighbor is, and the address the session runs from.
     fn hops(&mut self, p: &Protocol, b: &Bgp, n: &mut Neighbor, is_internal: bool) {
         // Without a word an internal one is far away.
@@ -444,7 +460,10 @@ impl Lower<'_> {
             n.multihop = None;
             n.ttl_security = NonZeroU8::new(hops.max(1));
         }
-        n.next_hop_check = is_direct.into();
+        if is_direct {
+            n.also.push(Also::Direct);
+        }
+        self.gateway(p, n, is_direct);
         if b.is_on(Switch::OnLink) {
             self.wrong(&p.at, "bgpfcd has no `onlink` for neighbors");
         }
