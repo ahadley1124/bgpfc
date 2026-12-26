@@ -75,6 +75,8 @@ fn draining_a_peer_tags_what_it_is_sent_and_demotes_what_it_sent() {
     let demoted = demoted.iter().find(|r| r.peer == drained.addr).unwrap();
     assert_eq!(demoted.attrs.local_pref(), Some(0));
     assert_eq!(demoted.attrs.communities().collect::<Vec<_>>(), TAG);
+    // RFC 4271 §5: we attached the attribute, and did not originate the route.
+    assert!(demoted.attrs.partial().has(8));
     // OTHER goes to the drained peer again, tagged, and now NET does.
     assert_eq!(
         announced(&out, &drained),

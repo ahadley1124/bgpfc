@@ -13,7 +13,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::as_path::{AsPath, AsPathSegment, Segment, SegmentType};
-use bgpfc_wire::attribute::{Aggregator, Origin, PathAttribute, code};
+use bgpfc_wire::attribute::{Aggregator, Origin, Partial, PathAttribute, code};
 use bgpfc_wire::bgpsec::Support;
 use bgpfc_wire::capability::{
     AddPathMode, AddPathTuple, Capability, GracefulRestart, GracefulRestartFamily, LongLivedFamily,
@@ -442,10 +442,13 @@ fn update_message() -> impl Strategy<Value = UpdateMessage> {
         ],
         as_path(false),
         host_v4(),
-        optional_attributes(),
+        (
+            optional_attributes(),
+            any::<u8>().prop_map(Partial::from_bits),
+        ),
     )
         .prop_map(
-            |(withdrawn, nlri, mp_reach, mp_unreach, origin, path, nh, mut optional)| {
+            |(withdrawn, nlri, mp_reach, mp_unreach, origin, path, nh, (mut optional, bits))| {
                 // The mandatory three are always present so the message is
                 // valid whether or not it announces anything.
                 let mut attributes = vec![
@@ -455,12 +458,15 @@ fn update_message() -> impl Strategy<Value = UpdateMessage> {
                 ];
                 attributes.append(&mut optional);
                 attributes.sort_by_key(PathAttribute::code);
+                let there = |c| attributes.iter().any(|a| a.code() == c);
+                let partial = Partial::those(|c| bits.has(c) && there(c));
                 UpdateMessage {
                     withdrawn,
                     nlri,
                     mp_reach,
                     mp_unreach,
                     attributes,
+                    partial,
                     path_ids: None,
                 }
             },

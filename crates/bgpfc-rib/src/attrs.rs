@@ -2,7 +2,8 @@
 //! the same attributes (AGENTS.md §7, "Allocation").
 //!
 //! Implements: RFC 4271 §4.3 (the well-known attributes), §5 (unknown
-//! optional transitive attributes are carried with the Partial bit);
+//! optional transitive attributes are carried with the Partial bit, and that
+//! of a known one is kept);
 //! RFC 4760 §3 (the next hop of multiprotocol routes); RFC 8950 §3 (IPv4
 //! routes with an IPv6 next hop); RFC 1997, 4360, 8092 (communities);
 //! RFC 7911 §3 (the Path Identifiers of announced and sent prefixes);
@@ -17,7 +18,7 @@ use std::sync::Arc;
 
 use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::as_path::AsPath;
-use bgpfc_wire::attribute::{Aggregator, Origin, PathAttribute, code, flags};
+use bgpfc_wire::attribute::{Aggregator, Origin, Partial, PathAttribute, code, flags};
 use bgpfc_wire::bgpsec::Signed;
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::link_state;
@@ -164,6 +165,9 @@ pub struct PathAttrs {
     /// The path with its signatures (RFC 8205), and what came of checking them.
     /// [`PathAttrs::as_path`] is what counts of the path.
     pub signed: Option<Box<Signed>>,
+    /// Which of the attributes above have the Partial bit. What it says of one that
+    /// is not there means nothing.
+    pub partial: Partial,
     /// What policy keeps with the route besides: no part of what is received or sent.
     pub extra: Option<Box<Extra>>,
 }
@@ -288,6 +292,7 @@ impl PathAttrs {
             nlri_rest: Box::default(),
             reflection: None,
             signed: None,
+            partial: m.partial,
             extra: None,
         };
         let mut unknown = Vec::new();
@@ -354,6 +359,38 @@ impl PathAttrs {
         sort_unique(&mut self.ext_communities);
         sort_unique(&mut self.large_communities);
         self.unknown.sort_by_key(|u| u.code);
+    }
+
+    /// Which of the attributes that [`Partial`] tells of there are.
+    fn optional(&self) -> Partial {
+        Partial::those(|c| match c {
+            code::AGGREGATOR => self.aggregator.is_some(),
+            code::COMMUNITIES => !self.communities.is_empty(),
+            code::EXTENDED_COMMUNITIES => !self.ext_communities.is_empty(),
+            code::LARGE_COMMUNITIES => !self.large_communities.is_empty(),
+            _ => self.otc.is_some(),
+        })
+    }
+
+    /// Say nothing with [`PathAttrs::partial`] of what is not there.
+    pub(crate) fn trim_partial(&mut self) {
+        let there = self.optional();
+        self.partial = Partial::those(|c| self.partial.has(c) && there.has(c));
+    }
+
+    /// Set the Partial bits after policy, which had the route with `before`; `ours` if we
+    /// originate it. RFC 4271 §5: once set the bit "MUST NOT be set back to 0 by the current
+    /// AS", and if new optional transitive attributes "are not attached by the originator, the
+    /// Partial bit in the Attribute Flags octet is set to 1".
+    ///
+    /// NOTE(interop): the Only to Customer attribute that RFC 9234 §5 has us add, which is no
+    /// policy, goes without it, as with BIRD.
+    ///
+    /// Time: O(1).
+    pub(crate) fn mark_partial(&mut self, before: &AttrSet, ours: bool) {
+        let (was, had) = (before.partial(), before.optional());
+        self.partial = Partial::those(|c| was.has(c) || !ours && !had.has(c));
+        self.trim_partial();
     }
 
     /// Leave out Next Hop-Dependent Characteristics that are not about the
@@ -481,26 +518,36 @@ impl PathAttrs {
     #[must_use]
     pub fn into_update(mut self, family: AddressFamily, nlri: Vec<Prefix>) -> UpdateMessage {
         let (next_hop, signed) = (self.next_hop, self.signed.take());
+        self.trim_partial();
+        let partial = self.partial;
         let mut attributes = self.into_attributes();
         pass_on(&mut attributes);
         let is_signed = signed.is_some();
         attributes.extend(signed.map(|s| PathAttribute::BgpsecPath(*s)));
-        update_with(attributes, next_hop, is_signed, family, nlri)
+        UpdateMessage {
+            partial,
+            ..update_with(attributes, next_hop, is_signed, family, nlri)
+        }
     }
 
     /// As [`PathAttrs::into_update`], with the flags the attributes came with:
     /// not to send the routes on, but to say what they are, with an `AS_PATH`.
     pub(crate) fn into_description(
-        self,
+        mut self,
         family: AddressFamily,
         nlri: Vec<Prefix>,
     ) -> UpdateMessage {
         let next_hop = self.next_hop;
-        update_with(self.into_attributes(), next_hop, false, family, nlri)
+        self.trim_partial();
+        let partial = self.partial;
+        UpdateMessage {
+            partial,
+            ..update_with(self.into_attributes(), next_hop, false, family, nlri)
+        }
     }
 
     /// The attributes other than the next hop, in type order, with the
-    /// flags they came with.
+    /// flags they came with, but for what [`PathAttrs::partial`] says.
     #[must_use]
     pub fn attributes(&self) -> Vec<PathAttribute> {
         self.clone().into_attributes()

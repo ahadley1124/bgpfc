@@ -12,7 +12,7 @@ use bgpfc_rib::attrs::UnknownAttribute;
 use bgpfc_rib::export::{rewrite, same_rewrite};
 use bgpfc_rib::{Forward, Marks, PathAttrs, PeerInfo, Reflection, Reflector};
 use bgpfc_wire::as_path::{AsPath, AsPathSegment, SegmentType};
-use bgpfc_wire::attribute::{Aggregator, Origin};
+use bgpfc_wire::attribute::{Aggregator, Origin, Partial, code};
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::role::Role;
@@ -96,6 +96,7 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
                 asn: Asn(1),
                 address: Ipv4Addr::new(192, 0, 2, 9),
             })),
+            any::<u8>().prop_map(Partial::from_bits),
         ),
         (
             list((1u32..3).prop_map(Community)),
@@ -117,11 +118,12 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
         .prop_map(
             |(
                 (origin, as_path, next_hop, (med, policy_med, forward)),
-                (local_pref, atomic, aggregator),
+                (local_pref, atomic, aggregator, partial),
                 (c, e, l, u, otc, reflection),
             )| {
-                PathAttrs {
+                trimmed(PathAttrs {
                     signed: None,
+                    partial,
                     extra: None,
                     nlri_rest: Box::default(),
                     aigp: None,
@@ -144,9 +146,22 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
                     unknown: u,
                     otc,
                     reflection,
-                }
+                })
             },
         )
+}
+
+/// `a` with no Partial bit for what it has not, as the RIB keeps them.
+fn trimmed(mut a: PathAttrs) -> PathAttrs {
+    let has = |code| match code {
+        code::AGGREGATOR => a.aggregator.is_some(),
+        code::COMMUNITIES => !a.communities.is_empty(),
+        code::EXTENDED_COMMUNITIES => !a.ext_communities.is_empty(),
+        code::LARGE_COMMUNITIES => !a.large_communities.is_empty(),
+        _ => a.otc.is_some(),
+    };
+    a.partial = Partial::those(|c| a.partial.has(c) && has(c));
+    a
 }
 
 /// External over IPv4, over IPv6 without and with RFC 8950 Extended Next
@@ -272,5 +287,8 @@ fn mix(a: &PathAttrs, b: &PathAttrs, mask: u16) -> PathAttrs {
     if take(12) {
         m.reflection.clone_from(&b.reflection);
     }
-    m
+    if take(14) {
+        m.partial = b.partial;
+    }
+    trimmed(m)
 }

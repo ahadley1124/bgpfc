@@ -4,7 +4,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use bgpfc_wire::attribute::{PathAttribute, code, encode_attribute, flags, parse_raw};
+use bgpfc_wire::attribute::{Partial, PathAttribute, code, encode_attribute, flags, parse_raw};
 use bgpfc_wire::error::EncodeError;
 use bgpfc_wire::header::HEADER_LEN as BGP_HEADER_LEN;
 use bgpfc_wire::mp::{NextHop, family_of};
@@ -173,14 +173,15 @@ fn short(n: usize) -> [u8; 2] {
 /// §4.3.4): four-octet ASNs, and an `MP_REACH_NLRI` of nothing but the
 /// next hop, which any route but an IPv4 one with an IPv4 next hop has.
 ///
-/// `list` has every other attribute, in the order of their codes.
+/// `list` has every other attribute, in the order of their codes, of which
+/// `partial` have the Partial bit.
 ///
 /// # Errors
 /// [`EncodeError`] for an attribute too long to be sent in the first place.
 pub fn attributes(
     prefix_afi: Afi,
     next_hop: NextHop,
-    list: &[PathAttribute],
+    (list, partial): (&[PathAttribute], Partial),
 ) -> Result<Vec<u8>, EncodeError> {
     let mut out = Vec::new();
     let mut next = Vec::new();
@@ -197,7 +198,7 @@ pub fn attributes(
         if a.code() > at {
             out.append(&mut next);
         }
-        a.encode(true, &mut out)?;
+        a.encode_with(true, partial, &mut out)?;
     }
     out.append(&mut next);
     Ok(out)

@@ -1,6 +1,6 @@
 //! A routing table to send: attribute sets and the routes that use them.
 
-use bgpfc_wire::attribute::PathAttribute;
+use bgpfc_wire::attribute::{Partial, PathAttribute};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Afi};
@@ -12,6 +12,8 @@ pub struct AttrSet {
     /// Attributes other than `NEXT_HOP`, `MP_REACH_NLRI` and
     /// `MP_UNREACH_NLRI`.
     pub attributes: Vec<PathAttribute>,
+    /// Which of them have the Partial bit.
+    pub partial: Partial,
     /// The next hop: the `NEXT_HOP` attribute for IPv4 unicast with an IPv4
     /// next hop, the `MP_REACH_NLRI` next hop otherwise.
     pub next_hop: NextHop,

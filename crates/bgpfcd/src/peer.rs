@@ -3700,6 +3700,7 @@ mod tests {
         let mp = Capability::Multiprotocol(v4);
         let attrs = bgpfc_rib::PathAttrs {
             signed: None,
+            partial: bgpfc_wire::attribute::Partial::NONE,
             extra: None,
             nlri_rest: Box::default(),
             aigp: None,

@@ -670,7 +670,7 @@ impl TableWriter {
                 if let std::collections::hash_map::Entry::Vacant(v) = encoded.entry(key) {
                     let a = r.received.unpack();
                     v.insert(
-                        bgpfc_mrt::attributes(afi, a.next_hop, &a.attributes())
+                        bgpfc_mrt::attributes(afi, a.next_hop, (&a.attributes(), a.partial))
                             .map_err(|e| format!("a route to {prefix}: {e}"))?,
                     );
                 }

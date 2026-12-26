@@ -24,6 +24,7 @@ fn ip(s: &str) -> IpAddr {
 fn attrs(path: &[u32]) -> PathAttrs {
     PathAttrs {
         signed: None,
+        partial: bgpfc_wire::attribute::Partial::NONE,
         extra: None,
         nlri_rest: Box::default(),
         aigp: None,

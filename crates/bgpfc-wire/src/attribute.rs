@@ -84,6 +84,67 @@ pub mod code {
     pub const NEXT_HOP_CHARACTERISTICS: u8 = 39;
 }
 
+/// Which of the optional transitive attributes that are known here have the Partial
+/// bit. RFC 4271 §5: it "MUST NOT be set back to 0 by the current AS" once an AS before has set
+/// it. An attribute that is not known has its flags with it ([`PathAttribute::Unknown`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Partial(u8);
+
+impl Partial {
+    /// None has.
+    pub const NONE: Partial = Partial(0);
+
+    /// The attributes it can tell of, by type code.
+    pub const CODES: [u8; 5] = [
+        code::AGGREGATOR,
+        code::COMMUNITIES,
+        code::EXTENDED_COMMUNITIES,
+        code::LARGE_COMMUNITIES,
+        code::ONLY_TO_CUSTOMER,
+    ];
+
+    const fn bit(code: u8) -> u8 {
+        match code {
+            code::AGGREGATOR => 1,
+            code::COMMUNITIES => 1 << 1,
+            code::EXTENDED_COMMUNITIES => 1 << 2,
+            code::LARGE_COMMUNITIES => 1 << 3,
+            code::ONLY_TO_CUSTOMER => 1 << 4,
+            _ => 0,
+        }
+    }
+
+    /// Those of [`Partial::CODES`] of which `is` says so.
+    #[must_use]
+    pub fn those(is: impl Fn(u8) -> bool) -> Partial {
+        let all = Partial::CODES.into_iter().filter(|c| is(*c));
+        Partial(all.fold(0, |bits, c| bits | Partial::bit(c)))
+    }
+
+    /// Whether the attribute `code` has it.
+    #[must_use]
+    pub const fn has(self, code: u8) -> bool {
+        self.0 & Partial::bit(code) != 0
+    }
+
+    /// Give it to the attribute `code`, if that is one of [`Partial::CODES`].
+    pub fn set(&mut self, code: u8) {
+        self.0 |= Partial::bit(code);
+    }
+
+    /// As one octet, for keeping.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// From what [`Partial::bits`] gave.
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Partial {
+        Partial(bits)
+    }
+}
+
 /// ORIGIN values (RFC 4271 §4.3 a).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
@@ -225,8 +286,8 @@ impl PathAttribute {
 
     /// Attribute Flags to send (Extended Length bit excluded; the encoder
     /// sets it from the value length). Known attributes get the flags
-    /// RFC 4271 §4.3/§5 require for their category; unknown ones keep what
-    /// they came with.
+    /// RFC 4271 §4.3/§5 require for their category, and no Partial bit, which
+    /// [`Partial`] tells of; unknown ones keep what they came with.
     #[must_use]
     pub fn flags(&self) -> u8 {
         match self {
@@ -249,7 +310,22 @@ impl PathAttribute {
     /// [`EncodeError`] if a value exceeds 65535 octets or an `AS_PATH`
     /// segment cannot be encoded.
     pub fn encode(&self, four_octet: bool, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        put_attribute(self.flags(), self.code(), out, |value| {
+        self.encode_with(four_octet, Partial::NONE, out)
+    }
+
+    /// [`PathAttribute::encode`] with the Partial bit if `partial` has it.
+    ///
+    /// # Errors
+    /// As [`PathAttribute::encode`].
+    pub fn encode_with(
+        &self,
+        four_octet: bool,
+        partial: Partial,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
+        let code = self.code();
+        let bit = if partial.has(code) { flags::PARTIAL } else { 0 };
+        put_attribute(self.flags() | bit, code, out, |value| {
             self.encode_value(four_octet, value)
         })
     }
@@ -560,6 +636,34 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn the_partial_bit_is_for_optional_transitive_attributes() {
+        for code in 0..=255 {
+            let partial = Partial::those(|c| c == code);
+            assert_eq!(partial.has(code), Partial::CODES.contains(&code), "{code}");
+            assert_eq!(Partial::from_bits(partial.bits()), partial);
+            let mut set = Partial::NONE;
+            set.set(code);
+            assert_eq!(set, partial);
+            if partial.has(code) {
+                assert_eq!(
+                    expected_flags(code),
+                    Some(flags::OPTIONAL | flags::TRANSITIVE)
+                );
+            }
+        }
+        let mut partial = Partial::NONE;
+        partial.set(code::COMMUNITIES);
+        let mut out = Vec::new();
+        for a in [
+            PathAttribute::Communities(vec![Community(1)]),
+            PathAttribute::OnlyToCustomer(Asn(2)),
+        ] {
+            a.encode_with(true, partial, &mut out).unwrap();
+        }
+        assert_eq!(out, [0xe0, 8, 4, 0, 0, 0, 1, 0xc0, 35, 4, 0, 0, 0, 2]);
     }
 
     #[test]

@@ -5365,6 +5365,7 @@ mod tests {
         let path: Vec<Asn> = path.iter().map(|&a| Asn(a)).collect();
         let attrs: Arc<bgpfc_rib::AttrSet> = Arc::from(bgpfc_rib::PathAttrs {
             signed: None,
+            partial: bgpfc_wire::attribute::Partial::NONE,
             extra: None,
             nlri_rest: Box::default(),
             aigp: None,

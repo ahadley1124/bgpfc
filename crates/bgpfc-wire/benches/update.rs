@@ -39,7 +39,7 @@ fn message(prefixes: u32) -> UpdateMessage {
                 local2: 2,
             }]),
         ],
-        path_ids: None,
+        ..UpdateMessage::default()
     }
 }
 

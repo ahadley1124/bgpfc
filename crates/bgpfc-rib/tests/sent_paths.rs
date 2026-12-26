@@ -338,7 +338,11 @@ fn expected(
         match policy.export(target, V4, p, c.attrs, c.rov) {
             Verdict::Reject => {}
             Verdict::Accept => open.push((k, c.attrs.unpack())),
-            Verdict::Modified(a) => open.push((k, *a)),
+            Verdict::Modified(mut a) => {
+                // RFC 4271 §5: the one attribute it adds, to a learned route.
+                a.partial.set(8);
+                open.push((k, *a));
+            }
         }
     }
     let exportable = open.iter().map(|(_, a)| who(a)).collect();
