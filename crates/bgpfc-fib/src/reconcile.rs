@@ -186,6 +186,16 @@ pub struct Merge {
     done: Option<Prefix>,
     /// The one family it reconciles; `None` for all of them.
     family: Option<Afi>,
+    /// The part of the destinations it is about, if not all.
+    part: Option<Part>,
+}
+
+/// Some of the destinations: those that `place` gives the number `index`, of `of` numbers.
+#[derive(Clone, Copy, Debug)]
+struct Part {
+    place: fn(Prefix, usize) -> usize,
+    index: usize,
+    of: usize,
 }
 
 impl Merge {
@@ -198,7 +208,24 @@ impl Merge {
         Merge {
             done: None,
             family: Some(family),
+            part: None,
         }
+    }
+
+    /// The same for some destinations alone: those that `place` gives the number `index`, of
+    /// `of` numbers. Routes installed for others are left as they are: whoever knows them
+    /// reconciles them.
+    #[must_use]
+    pub fn within(self, place: fn(Prefix, usize) -> usize, (index, of): (usize, usize)) -> Merge {
+        Merge {
+            part: (of > 1).then_some(Part { place, index, of }),
+            ..self
+        }
+    }
+
+    /// Whether it is about `prefix`.
+    fn has(&self, prefix: Prefix) -> bool {
+        self.part.is_none_or(|p| (p.place)(prefix, p.of) == p.index)
     }
 }
 
@@ -303,6 +330,7 @@ impl Routes {
             for (stale, id) in self
                 .after_in(merge.family, merge.done)
                 .take_while(|(p, _)| *p < prefix)
+                .filter(|(p, _)| merge.has(*p))
             {
                 ops.push(Op::Delete {
                     prefix: stale,
@@ -322,7 +350,8 @@ impl Routes {
     /// End a reconcile: delete what is installed past the last desired
     /// route.
     pub fn merge_end(&self, merge: Merge, ops: &mut Vec<Op>) {
-        for (stale, id) in self.after_in(merge.family, merge.done) {
+        let rest = self.after_in(merge.family, merge.done);
+        for (stale, id) in rest.filter(|(p, _)| merge.has(*p)) {
             ops.push(Op::Delete {
                 prefix: stale,
                 hop: self.hops.hop(id),
