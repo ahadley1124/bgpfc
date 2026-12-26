@@ -2,6 +2,9 @@
 
 **From number 60 on, see request 006 instead.**
 
+The cloud machine takes quick checks of the desktop's share from number 59 downwards, as it has time.
+Where the two meet, go on with number 60. What passed there is in `vm-tests/results/005-cloud.md`.
+
 Branch **`checks`** (tip `def1e06`), on top of `main` at `bacbad4`: 83 commits, in the order in
 which they must be merged. Nothing here is merged by whoever checks it.
 
