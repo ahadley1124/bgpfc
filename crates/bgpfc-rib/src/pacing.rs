@@ -748,7 +748,7 @@ mod tests {
     const IV: Duration = Duration::from_secs(30);
 
     fn route(asn: u32) -> Arc<AttrSet> {
-        Arc::new(AttrSet::from(PathAttrs {
+        Arc::from(PathAttrs {
             signed: None,
             nlri_rest: Box::default(),
             aigp: None,
@@ -766,7 +766,7 @@ mod tests {
             unknown: Box::default(),
             otc: None,
             reflection: None,
-        }))
+        })
     }
 
     /// Exactly `secs` seconds after the epoch.

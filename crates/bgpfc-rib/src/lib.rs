@@ -87,6 +87,7 @@ pub mod otc;
 pub mod pacing;
 pub mod peer;
 mod pool;
+mod prefix_map;
 #[cfg(feature = "profiling")]
 pub mod profiling;
 pub mod reflection;
@@ -104,8 +105,7 @@ mod validation;
 mod walk;
 
 use std::cmp::Reverse;
-use std::collections::btree_map::Entry as Slot;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -124,7 +124,7 @@ use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 use crate::edge::Edge;
 use crate::flows::{Flows, Unicast};
 pub use attr_set::AttrSet;
-pub use attrs::{Forward, Interner, Marks, PathAttrs};
+pub use attrs::{Forward, Marks, PathAttrs};
 pub use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RouteOrigin, RovState, Startup};
 pub use damping::{Damped, Damping};
 pub use decision::{Candidate, Neighbor, Ranking};
@@ -139,6 +139,7 @@ pub use peer::{
     Ases, EnhancedRefresh, LocalAs, LongLived, PathLimit, PeerInfo, RouteServer, SessionOptions,
     SrDomain,
 };
+pub use pool::AttrPool;
 pub use reflection::{Reflection, Reflector};
 pub use refresh::{RefreshIgnored, RefreshReport};
 pub use reimport::Reimport;
@@ -160,9 +161,10 @@ use nexthop::{
 };
 use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
 
-use pool::{AttrPool, Packed};
+use pool::Packed;
+use prefix_map::{Key, Map, PrefixMap};
 use shutdown::Local;
-use store::{Destination, FamilyMap, PeerId, PrefixMap, Route, Table, Verdicts};
+use store::{Destination, FamilyMap, PeerId, Route, Table, Verdicts};
 use walk::Walk;
 
 /// What a policy decided about a route.
@@ -982,7 +984,6 @@ struct Context {
     /// §8).
     router_id: Option<RouterId>,
     policies: Arc<Local>,
-    interner: Interner,
     /// The destinations that are no IP prefixes.
     names: Names,
     /// What is to be known of the flow specifications among them.
@@ -1234,7 +1235,6 @@ impl Rib {
                     us: us.into(),
                     router_id: None,
                     policies: Arc::new(Local::new(policies)),
-                    interner: Interner::default(),
                     names: Names::default(),
                     flows: Flows::default(),
                     validation: Arc::new(NullSource),
@@ -2041,7 +2041,7 @@ impl Rib {
                 continue;
             }
             let paths = (prefixes, path_ids);
-            let attrs = match admit(cx, info, &update.message, part) {
+            let attrs = match admit(cx, &mut nexthops.pool, info, &update.message, part) {
                 Ok(attrs) => attrs,
                 // Not kept in the Adj-RIB-In, and what the peer sent before
                 // for the prefixes goes too: the new announcement replaced
@@ -2195,7 +2195,7 @@ impl Rib {
         let memberships = (scratch.dirty.iter()).any(|d| d.family == AddressFamily::ROUTE_TARGET);
         scratch.dirty.clear();
         for a in scratch.released.drain(..) {
-            self.s.cx.interner.release(a);
+            self.s.nexthops.pool.release(a);
         }
         scratch.trim();
         self.settle_next_hops(now, out);
@@ -2680,8 +2680,7 @@ impl Rib {
                     continue;
                 }
                 match self.s.told(id, family, prefix, self.s.best(dest).as_ref()) {
-                    Some(Exported::Own(a)) => out.push((prefix, a)),
-                    Some(Exported::Changed(a)) => out.push((prefix, Arc::new(a))),
+                    Some(Exported::Own(a) | Exported::Changed(a)) => out.push((prefix, a)),
                     None => {}
                 }
             }
@@ -2860,7 +2859,7 @@ impl Rib {
     /// Distinct attribute sets held.
     #[must_use]
     pub fn attribute_sets(&self) -> usize {
-        self.s.cx.interner.len()
+        self.s.nexthops.pool.len()
     }
 }
 
@@ -2946,21 +2945,21 @@ impl Sessions {
         state.info.options.route_server = RouteServer::No;
         for instead in std::mem::take(&mut state.instead).into_values() {
             for (_, a) in instead.into_entries() {
-                self.cx.interner.release(a);
+                self.nexthops.pool.release(a);
             }
         }
         // The attribute sets of the paths it was sent.
         for sent in std::mem::take(&mut state.sent).into_values() {
             for (_, paths) in sent.into_entries() {
                 for p in paths.into_vec() {
-                    self.cx.interner.release(p.attrs);
+                    self.nexthops.pool.release(p.attrs);
                 }
             }
         }
         for pacing in std::mem::take(&mut state.pacing).into_values() {
             for h in pacing.into_held() {
                 if let Some(has) = h.has {
-                    self.cx.interner.release(has);
+                    self.nexthops.pool.release(has);
                 }
             }
         }
@@ -3130,9 +3129,9 @@ impl Sessions {
     /// Give the attribute sets of a route no longer held back to the
     /// interner.
     fn release_route(&mut self, route: Route) {
-        self.cx.interner.release(route.attrs);
+        self.nexthops.pool.release(route.attrs);
         if let Some(r) = route.received {
-            self.cx.interner.release(r);
+            self.nexthops.pool.release(r);
         }
     }
 
@@ -3405,7 +3404,7 @@ impl Sessions {
                     self.accumulate(by, family, best, &mut a, to);
                 }
                 self.label(by, (family, prefix), best, &mut a, to)?;
-                let a = AttrSet::from(a);
+                let a = Arc::<AttrSet>::from(a);
                 export::permitted(family, &a, to).then_some(Exported::Changed(a))
             }
             Verdict::Accept => export::permitted(family, &best.attrs, to)
@@ -3427,7 +3426,7 @@ impl Sessions {
                     self.accumulate(by, family, best, &mut a, to);
                 }
                 self.label(by, (family, prefix), best, &mut a, to)?;
-                let a = AttrSet::from(a);
+                let a = Arc::<AttrSet>::from(a);
                 export::permitted(family, &a, to).then_some(Exported::Changed(a))
             }
         }
@@ -3537,7 +3536,7 @@ impl Sessions {
         let before = was.clone().map(Exported::Own).or(before);
         self.offer_only(id, family, prefix, (before, after), batch);
         if let Some(was) = was {
-            self.cx.interner.release(was);
+            self.nexthops.pool.release(was);
         }
     }
 
@@ -3573,7 +3572,7 @@ impl Sessions {
                 // invariant: a held destination's pacing exists.
                 let pacing = state.pacing.get_mut(family).unwrap();
                 if let Some(has) = pacing.withdrew_held(prefix, &pace) {
-                    self.cx.interner.release(has);
+                    self.nexthops.pool.release(has);
                 }
             }
             return;
@@ -3603,11 +3602,11 @@ impl Sessions {
                         if !had {
                             count(state, family, 1);
                         }
-                        let a = a.intern(&mut self.cx.interner);
+                        let a = a.intern(&mut self.nexthops.pool);
                         batch.announce(&a, prefix);
                     }
                     Offer::Hold(due) => {
-                        let has = before.map(|b| b.intern(&mut self.cx.interner));
+                        let has = before.map(|b| b.intern(&mut self.nexthops.pool));
                         pacing.hold(prefix, due, has);
                         if pacing.queue(prefix, due) {
                             self.deadlines.push(Reverse(Deadline {
@@ -3698,12 +3697,12 @@ impl Sessions {
                 if !had {
                     count(state, family, 1);
                 }
-                let a = a.intern(&mut self.cx.interner);
+                let a = a.intern(&mut self.nexthops.pool);
                 batch.announce(&a, prefix);
             }
         }
         if let Some(has) = held.has {
-            self.cx.interner.release(has);
+            self.nexthops.pool.release(has);
         }
     }
 
@@ -3734,7 +3733,7 @@ impl Sessions {
                         &self.peer(id).info,
                     ) => {}
             (_, Some(a)) => {
-                let a = a.intern(&mut self.cx.interner);
+                let a = a.intern(&mut self.nexthops.pool);
                 batch.announce(&a, prefix);
             }
         }
@@ -3748,7 +3747,7 @@ impl Sessions {
         }
         Sessions::encode(&self.cx, &self.peer(id).info, family, &batch, out);
         for a in batch.take_sets() {
-            self.cx.interner.release(a);
+            self.nexthops.pool.release(a);
         }
     }
 
@@ -3766,7 +3765,7 @@ impl Sessions {
             Sessions::encode(&self.cx, &self.peer(*id).info, *family, batch, out);
             // The sets a policy changed are held by nothing else.
             for a in batch.take_sets() {
-                self.cx.interner.release(a);
+                self.nexthops.pool.release(a);
             }
         }
         batches.0.clear();
@@ -3820,14 +3819,13 @@ enum Exported {
     /// The route's own set: the policy accepted it unchanged.
     Own(Arc<AttrSet>),
     /// The set the policy changed it to, not interned until it is sent.
-    Changed(AttrSet),
+    Changed(Arc<AttrSet>),
 }
 
 impl Exported {
     fn attrs(&self) -> &AttrSet {
         match self {
-            Exported::Own(a) => a,
-            Exported::Changed(a) => a,
+            Exported::Own(a) | Exported::Changed(a) => a,
         }
     }
 
@@ -3844,10 +3842,10 @@ impl Exported {
     }
 
     /// As an interned set.
-    fn intern(self, interner: &mut Interner) -> Arc<AttrSet> {
+    fn intern(self, pool: &mut AttrPool) -> Arc<AttrSet> {
         match self {
             Exported::Own(a) => a,
-            Exported::Changed(a) => interner.intern(a),
+            Exported::Changed(a) => pool.intern(a),
         }
     }
 }
@@ -4091,7 +4089,7 @@ fn receive(
     let judged = judge(
         &*cx.policies,
         cx.acting,
-        (&mut cx.interner, &mut *nexthops),
+        &mut *nexthops,
         info,
         (family, cx.names.subject(prefix)),
         part.attrs,
@@ -4199,7 +4197,8 @@ impl Refused {
 /// The attributes, as received, of the routes of one part of an UPDATE
 /// from the peer `info`, or why they are not kept.
 fn admit(
-    cx: &mut Context,
+    cx: &Context,
+    pool: &mut AttrPool,
     info: &PeerInfo,
     message: &UpdateMessage,
     part: attrs::Announced<'_>,
@@ -4246,7 +4245,7 @@ fn admit(
     {
         built.remove_unknown(tunnel::PREFIX_SID);
     }
-    let attrs = cx.interner.intern(built);
+    let attrs = pool.intern(built);
     // RFC 4271 §9.1.2: a route whose AS_PATH contains our AS is an AS loop
     // and is excluded from Phase 2. RFC 4271 §6.3 and RFC 7606 §7.2: on an
     // external session the leftmost AS must be the peer's, else the route
@@ -4318,18 +4317,17 @@ fn withdraw_each(
     }
 }
 
-fn withdraw_in<K: Ord>(
+fn withdraw_in<K: Key>(
     decide: Decide<'_>,
     nexthops: &mut NextHops,
-    map: &mut BTreeMap<K, Destination>,
+    map: &mut Map<K, Destination>,
     key: K,
     (family, prefix, (id, path)): (AddressFamily, Prefix, (PeerId, u32)),
     scratch: &mut Scratch,
 ) {
-    let Slot::Occupied(mut slot) = map.entry(key) else {
+    let Some(dest) = map.get_mut(key) else {
         return;
     };
-    let dest = slot.get_mut();
     let Some(i) = dest.position(id, path) else {
         return;
     };
@@ -4346,7 +4344,7 @@ fn withdraw_in<K: Ord>(
     decide.run(nexthops, dest);
     let new = nexthops.best(dest);
     if dest.is_empty() {
-        slot.remove();
+        map.remove(key);
     }
     scratch.dirty.push(Dirty {
         family,
@@ -4376,28 +4374,27 @@ fn announce(
     }
 }
 
-fn announce_in<K: Ord>(
+fn announce_in<K: Key>(
     decide: Decide<'_>,
     nexthops: &mut NextHops,
-    map: &mut BTreeMap<K, Destination>,
+    map: &mut Map<K, Destination>,
     key: K,
     (family, prefix): (AddressFamily, Prefix),
     (route, path): (Route, u32),
     scratch: &mut Scratch,
 ) {
-    let (old, new) = match map.entry(key) {
-        Slot::Vacant(slot) => {
+    let (old, new) = match map.get_mut(key) {
+        None => {
             // A new destination: its one route is the best, unless it is
             // held.
             let new = route.held.is_none().then(|| route.clone());
             nexthops.link(route.next_hop(), prefix, true);
             scratch.note_added(family, &route);
             scratch.touch((route.peer, path), (family, prefix), None, Some(&route));
-            slot.insert(Destination::single(nexthops.pool.pack(&route), path));
+            map.insert_new(key, Destination::single(nexthops.pool.pack(&route), path));
             (None, new)
         }
-        Slot::Occupied(mut slot) => {
-            let dest = slot.get_mut();
+        Some(dest) => {
             let old = nexthops.best(dest);
             let from = (route.peer, path);
             // Whether the best is still the first.
@@ -4625,7 +4622,7 @@ impl Judged {
 fn judge(
     policies: &dyn Policies,
     acting: Acting,
-    (interner, nexthops): (&mut Interner, &mut NextHops),
+    nexthops: &mut NextHops,
     info: &PeerInfo,
     (family, prefix): (AddressFamily, Prefix),
     attrs: &Arc<AttrSet>,
@@ -4639,7 +4636,7 @@ fn judge(
     let migrated = info.prepended_inbound().map(|asn| {
         let mut a = attrs.unpack();
         a.as_path = a.as_path.prepend(asn);
-        AttrSet::from(a)
+        Arc::<AttrSet>::from(a)
     });
     let seen = migrated.as_ref().unwrap_or(attrs);
     let Imported {
@@ -4648,7 +4645,7 @@ fn judge(
         undamped,
     } = policies.import(info, family, prefix, seen, rov);
     let attrs = match verdict {
-        Verdict::Accept => migrated.map_or_else(|| Arc::clone(attrs), |a| interner.intern(a)),
+        Verdict::Accept => migrated.map_or_else(|| Arc::clone(attrs), |a| nexthops.pool.intern(a)),
         Verdict::Modified(mut a) => {
             // RFC 9234 §5: the ingress procedure has run, and no policy may
             // undo it or change the attribute (see `exported`).
@@ -4671,7 +4668,7 @@ fn judge(
             a.marks.next_hop = false;
             a.reflection = attrs.reflection().map(|r| Box::new(r.clone()));
             a.signed = attrs.signed().map(|s| Box::new(s.clone()));
-            interner.intern(a)
+            nexthops.pool.intern(a)
         }
         Verdict::Reject => {
             let admitted = policies.import_reads_rov(info)
@@ -4715,7 +4712,7 @@ fn judge(
     };
     // Held as received, like any held route: the set policy made of it
     // goes back to the interner.
-    interner.release(attrs);
+    nexthops.pool.release(attrs);
     Judged::Held { by, rov_set }
 }
 

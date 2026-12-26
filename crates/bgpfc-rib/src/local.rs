@@ -367,7 +367,7 @@ impl Rib {
             let has = self.own_route(source, prefix);
             let same = match (&has, &want) {
                 (None, None) => true,
-                (Some(has), Some(want)) => ***has == AttrSet::from(want.clone()),
+                (Some(has), Some(want)) => **has == want.pack(),
                 _ => false,
             };
             let key = (source, prefix);
@@ -456,7 +456,7 @@ impl Rib {
                 }
                 continue;
             };
-            let attrs = cx.interner.intern(attrs);
+            let attrs = nexthops.pool.intern(attrs);
             // RFC 8481 §4: validated like any route, with our AS as the
             // origin (RFC 6811 §2, an empty `AS_PATH`).
             let origin = RouteOrigin::from_as_path(&attrs.as_path(), cx.us.outside);

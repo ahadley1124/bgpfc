@@ -207,7 +207,7 @@ impl Rib {
             if self.s.choose(id, family, prefix, dest).is_none() {
                 batch.withdraw.push(prefix);
             }
-            self.s.cx.interner.release(has);
+            self.s.nexthops.pool.release(has);
         }
     }
 }

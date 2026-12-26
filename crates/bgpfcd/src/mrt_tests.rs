@@ -243,7 +243,7 @@ fn attrs(peer: u8, med: u32) -> Arc<AttrSet> {
         ],
         ..UpdateMessage::default()
     };
-    Arc::new(PathAttrs::from_update(&update, next_hop).pack())
+    PathAttrs::from_update(&update, next_hop).pack()
 }
 
 fn peer(host: u8) -> PeerInfo {

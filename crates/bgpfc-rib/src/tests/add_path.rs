@@ -1270,7 +1270,7 @@ fn a_batch_without_identifiers_for_a_peer_sent_paths_is_an_error_not_a_panic() {
         batch.encode(Asn(65_000).into(), V4, &to, &crate::Names::default()),
         Err(EncodeError::PathIdsMissing(V4))
     );
-    let a = Arc::new(attrs(&[65_001], "192.0.2.1").pack());
+    let a = attrs(&[65_001], "192.0.2.1").pack();
     let mut batch = Batch::default();
     batch.announce(&a, dst);
     assert_eq!(

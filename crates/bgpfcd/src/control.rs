@@ -5117,7 +5117,7 @@ mod tests {
             name: None,
             prefix: prefix.parse().unwrap(),
             peer: IpAddr::V4(peer),
-            attrs: Arc::new(bgpfc_rib::AttrSet::from(bgpfc_rib::PathAttrs {
+            attrs: Arc::from(bgpfc_rib::PathAttrs {
                 signed: None,
                 nlri_rest: Box::default(),
                 aigp: None,
@@ -5135,7 +5135,7 @@ mod tests {
                 unknown: Box::default(),
                 otc: None,
                 reflection: None,
-            })),
+            }),
             path_id: None,
             best: false,
             multipath: false,
@@ -5632,7 +5632,7 @@ mod tests {
                 originator,
                 clusters,
             }));
-            r.attrs = Arc::new(a.pack());
+            r.attrs = a.pack();
             let text = route_line(&r);
             assert!(text.ends_with(&format!("198.51.100.1{line}")), "{text}");
             let mut j = Json::new();
@@ -5648,7 +5648,7 @@ mod tests {
         let mut with = route("192.0.2.0/24", "198.51.100.1", &[64_511], Some(100), None);
         let mut marked = with.attrs.unpack();
         marked.otc = Some(Asn(64_511));
-        with.attrs = Arc::new(marked.pack());
+        with.attrs = marked.pack();
         let without = route(
             "198.51.100.0/24",
             "198.51.100.1",
@@ -5690,7 +5690,7 @@ mod tests {
         r.path_id = Some(PathId(7));
         let mut marked = r.attrs.unpack();
         marked.otc = Some(Asn(64_511));
-        r.attrs = Arc::new(marked.pack());
+        r.attrs = marked.pack();
         assert!(
             route_line(&r).ends_with("64511 via 198.51.100.1 id 7 otc 64511"),
             "{}",

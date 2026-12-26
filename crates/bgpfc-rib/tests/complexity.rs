@@ -30,6 +30,8 @@ fn silent(source: &str) -> Vec<String> {
 fn functions_that_run_for_each_route_say_what_they_cost() {
     for (name, source) in [
         ("store.rs", include_str!("../src/store.rs")),
+        ("pool.rs", include_str!("../src/pool.rs")),
+        ("prefix_map.rs", include_str!("../src/prefix_map.rs")),
         ("decision.rs", include_str!("../src/decision.rs")),
         ("export.rs", include_str!("../src/export.rs")),
         ("nexthop.rs", include_str!("../src/nexthop.rs")),

@@ -522,11 +522,14 @@ impl Rib {
                         marked.entry(Arc::as_ptr(a)).or_insert_with(|| {
                             let mut a = a.unpack();
                             a.add_community(Community::LLGR_STALE);
-                            self.s.cx.interner.intern(a)
+                            a.into()
                         });
                     }
                 }
             }
+        }
+        for a in marked.values_mut() {
+            *a = self.s.nexthops.pool.intern(Arc::clone(a));
         }
         let (decide, nexthops) = self.s.split();
         let mut routes = 0;

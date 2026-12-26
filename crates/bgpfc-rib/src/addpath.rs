@@ -27,12 +27,13 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, PathId};
 
 use crate::attr_set::AttrSet;
-use crate::attrs::Interner;
 use crate::decision::{self, Candidate};
 use crate::export::{self, Batch};
 use crate::pacing::{Offer, Pace, Pacing, Tick};
 use crate::peer::{Ases, PathLimit, PeerInfo};
-use crate::store::{Destination, PeerId, PrefixMap};
+use crate::pool::AttrPool;
+use crate::prefix_map::PrefixMap;
+use crate::store::{Destination, PeerId};
 use crate::{Batches, Deadline, Exported, PeerState, Sessions, count};
 
 /// A path sent to a peer: where it came from, the identifier we gave it,
@@ -389,7 +390,7 @@ impl Sessions {
                 let p = paths.swap_remove(k);
                 batch.withdraw_path(prefix, PathId(p.tx));
                 count(state, family, -1);
-                self.cx.interner.release(p.attrs);
+                self.nexthops.pool.release(p.attrs);
             }
         }
         match release {
@@ -400,7 +401,7 @@ impl Sessions {
                     &mut paths,
                     (&plan.announce, open.paths),
                     batch,
-                    &mut self.cx.interner,
+                    &mut self.nexthops.pool,
                 );
                 // A whole Adj-RIB-Out sent at once is remembered as that.
                 if how != Sync::Full {
@@ -494,14 +495,14 @@ fn announce_sent(
     paths: &mut Vec<SentPath>,
     (announce, chosen): (&[Announce], Vec<Chosen>),
     batch: &mut Batch,
-    interner: &mut Interner,
+    pool: &mut AttrPool,
 ) {
     let mut announce = announce.iter().peekable();
     for (n, c) in chosen.into_iter().enumerate() {
         let Some(a) = announce.next_if(|a| a.chosen == n) else {
             continue;
         };
-        let attrs = c.exported.intern(interner);
+        let attrs = c.exported.intern(pool);
         batch.announce_path(&attrs, prefix, PathId(a.tx));
         if a.new {
             paths.push(SentPath {
@@ -513,7 +514,7 @@ fn announce_sent(
             count(state, family, 1);
         } else if let Some(p) = paths.iter_mut().find(|p| p.tx == a.tx) {
             let replaced = std::mem::replace(&mut p.attrs, attrs);
-            interner.release(replaced);
+            pool.release(replaced);
         }
     }
 }
@@ -538,7 +539,7 @@ mod tests {
     const LOCAL: Asn = Asn(65_000);
 
     fn attrs(asn: u32) -> Arc<AttrSet> {
-        Arc::new(AttrSet::from(PathAttrs {
+        Arc::from(PathAttrs {
             signed: None,
             nlri_rest: Box::default(),
             aigp: None,
@@ -556,7 +557,7 @@ mod tests {
             unknown: Box::default(),
             otc: None,
             reflection: None,
-        }))
+        })
     }
 
     fn info() -> PeerInfo {

@@ -313,7 +313,7 @@ impl Feed {
             let (family, prefixes, ids) = (part.family, part.prefixes, part.ids);
             let mut attrs = PathAttrs::from_update(&update.message, part.next_hop);
             attrs.nlri_rest = part.rest.into();
-            let attrs = Arc::new(attrs.into());
+            let attrs = Arc::from(attrs);
             let mut batch = Batch::default();
             for (i, prefix) in prefixes.iter().enumerate() {
                 let id = ids.get(i).copied().unwrap_or_default();

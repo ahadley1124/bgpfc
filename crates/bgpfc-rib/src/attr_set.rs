@@ -3,14 +3,15 @@
 //! A full table has a set for every five or six of its routes, so what a set
 //! takes is, after the routes themselves, most of what the table does; and
 //! route selection reads the sets of a million destinations, each a wait for
-//! main memory. An [`AttrSet`] is therefore 48 octets, a cache line with the
-//! counts of its [`Arc`](std::sync::Arc), with what route selection asks for in
-//! it, and one allocation for all its lists, the path among them. What few
-//! routes have is apart. [`PathAttrs`] is the same with a field for each
-//! attribute, for making and changing one.
+//! main memory. An [`AttrSet`] is therefore one allocation, with what route
+//! selection asks for first and all its lists after that, the path among them:
+//! about a hundred octets, the counts of its [`Arc`] included. What few routes
+//! have is apart. [`PathAttrs`] is the same with a field for each attribute, for
+//! making and changing one.
 
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::as_path::PathRef;
@@ -28,10 +29,10 @@ use crate::reflection::Reflection;
 
 /// The path attributes of a route, packed. Equal ones are equal attributes,
 /// as [`PathAttrs::normalise`] left their lists.
-pub struct AttrSet {
-    /// The next hop, the `AS_PATH`, and the three kinds of communities, one
-    /// after the other: as many words of each as the counts below say.
-    words: Box<[u32]>,
+///
+/// The type parameter is that of `AttrSet::sized`; there is none but in an
+/// `Arc`, of an unsized one.
+pub struct AttrSet<W: ?Sized = [u32]> {
     rare: Option<Box<Rare>>,
     /// 0 without one, as route selection has it (RFC 4271 §9.1.2.2 c)).
     /// Whether there is one is among the flags.
@@ -48,10 +49,14 @@ pub struct AttrSet {
     flags: Flags,
     /// Not one of the attributes.
     place: Place,
+    /// The next hop, the `AS_PATH`, and the three kinds of communities, one
+    /// after the other: as many words of each as the counts say. Then perhaps
+    /// some more, which mean nothing ([`AttrSet::sized`]).
+    words: W,
 }
 
-// An `Arc` of one takes 80 octets of the C library's, as one of 48 would.
-const _: () = assert!(size_of::<AttrSet>() == 56);
+// Four octets more would be a hundred kilobytes and more for each full table.
+const _: () = assert!(size_of::<AttrSet<[u32; 1]>>() == 40);
 
 impl PartialEq for AttrSet {
     fn eq(&self, other: &AttrSet) -> bool {
@@ -159,8 +164,8 @@ fn v6_of(words: &[u32]) -> Ipv6Addr {
     Ipv6Addr::from_bits(words.iter().fold(0, |a, w| a << 32 | u128::from(*w)))
 }
 
-impl From<PathAttrs> for AttrSet {
-    fn from(a: PathAttrs) -> AttrSet {
+impl From<PathAttrs> for Arc<AttrSet> {
+    fn from(a: PathAttrs) -> Arc<AttrSet> {
         let flags = Flags::of(&a);
         let path = a.as_path.words();
         let n = 8
@@ -190,8 +195,7 @@ impl From<PathAttrs> for AttrSet {
             nlri_rest: a.nlri_rest,
             signed: a.signed,
         };
-        AttrSet {
-            words: words.into_boxed_slice(),
+        let head = AttrSet {
             rare: (rare != Rare::default()).then(|| Box::new(rare)),
             med: a.med.unwrap_or(0),
             local_pref: a.local_pref.unwrap_or(0),
@@ -203,7 +207,51 @@ impl From<PathAttrs> for AttrSet {
             large_communities: count(a.large_communities.len()),
             flags,
             place: Place::default(),
+            words: [],
+        };
+        head.sized(&words)
+    }
+}
+
+impl AttrSet<[u32; 0]> {
+    /// The set with `words`, in an allocation of their size, or a little larger:
+    /// an array has a length that the compiler knows, and with these the C library
+    /// gives no more than it would for the exact one, up to 61 words.
+    fn sized(self, words: &[u32]) -> Arc<AttrSet> {
+        macro_rules! first_of {
+            ($($n:literal)*) => {
+                $(if words.len() <= $n {
+                    return self.with::<$n>(words);
+                })*
+            };
         }
+        first_of!(1 5 9 13 17 21 25 29 33 37 41 45 49 53 57 61 77 93 125 189 253 381 509);
+        first_of!(1021 2045 4093 8189 16_381 32_765 65_533);
+        // invariant: as `count` has it, for the attributes of a message are not
+        // all communities and all path.
+        unreachable!("invariant: attributes of fewer than 65536 words")
+    }
+
+    // Not inline: the array is on the stack for a moment, and not for those that
+    // need a shorter one.
+    #[inline(never)]
+    fn with<const N: usize>(self, words: &[u32]) -> Arc<AttrSet> {
+        let mut all = [0; N];
+        all[..words.len()].copy_from_slice(words);
+        Arc::new(AttrSet {
+            rare: self.rare,
+            med: self.med,
+            local_pref: self.local_pref,
+            first_as: self.first_as,
+            path: self.path,
+            hops: self.hops,
+            communities: self.communities,
+            ext_communities: self.ext_communities,
+            large_communities: self.large_communities,
+            flags: self.flags,
+            place: self.place,
+            words: all,
+        })
     }
 }
 
@@ -405,8 +453,10 @@ impl AttrSet {
 
     /// Large Communities, sorted and unique.
     pub fn large_communities(&self) -> impl ExactSizeIterator<Item = LargeCommunity> + '_ {
-        let n = 3 * usize::from(self.large_communities);
-        let words = &self.words[self.words.len() - n..];
+        let before = usize::from(self.path)
+            + usize::from(self.communities)
+            + 2 * usize::from(self.ext_communities);
+        let words = self.list(before, 3 * usize::from(self.large_communities));
         let members = words.as_chunks().0.iter();
         members.map(|&[global, local1, local2]| LargeCommunity {
             global,
@@ -457,10 +507,10 @@ impl AttrSet {
         self.rare.as_ref()?.signed.as_deref()
     }
 
-    /// Octets on the heap beyond the set itself, for memory accounting.
+    /// Octets it takes, with those apart, for memory accounting.
     #[must_use]
     pub fn heap_size(&self) -> usize {
-        size_of_val::<[u32]>(&self.words)
+        size_of_val(self)
             + self.rare.as_ref().map_or(0, |r| {
                 size_of::<Rare>()
                     + (r.unknown.iter())
