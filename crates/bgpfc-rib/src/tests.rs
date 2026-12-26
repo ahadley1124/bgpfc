@@ -1860,6 +1860,98 @@ fn large_batches_are_packed_within_the_message_limit() {
     assert_eq!(rib.attribute_sets(), 0);
 }
 
+/// RFC 4271 §9.2: "If [...] a single route doesn't fit into the message, the BGP speaker MUST not
+/// advertise the route to its peers"; RFC 8654 §4: "if the NLRI was previously advertised to that
+/// peer, it must be withdrawn from service". What is sent with it goes all the same.
+#[test]
+fn a_route_that_fits_no_message_is_withdrawn_and_the_rest_is_sent() {
+    // One neighbor alone, and two that are told the same.
+    for receivers in [1, 2] {
+        let mut rib = Rib::new(LOCAL_AS);
+        let mut e1 = peer("10.0.0.1", 65_001, 1);
+        e1.extended_messages = true;
+        let mut e2 = peer("10.0.0.2", 65_002, 2);
+        e2.extended_messages = true;
+        let to: Vec<PeerInfo> = (3..3 + receivers)
+            .map(|n| peer(&format!("10.0.0.{n}"), 65_000 + n, n))
+            .collect();
+        for r in [&e1, &e2].into_iter().chain(&to) {
+            outputs(|o| rib.peer_up(r.clone(), now(), o));
+        }
+        let (best, next) = (
+            attrs(&[65_001], "10.0.0.1"),
+            attrs(&[65_002, 7], "10.0.0.2"),
+        );
+        let mut long = next.clone();
+        long.communities = (0..2000).map(|n| Community(0xfde9_0000 | n)).collect();
+        let all = ["192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"];
+        outputs(|o| rib.update(e1.addr, &announce(&all, &best), now(), o));
+        outputs(|o| rib.update(e2.addr, &announce(&all[..1], &long), now(), o));
+        outputs(|o| rib.update(e2.addr, &announce(&all[1..2], &next), now(), o));
+        // All in one: a route that does not fit, another one, and none.
+        let out = outputs(|o| rib.peer_down(e1.addr, now(), o));
+        for r in &to {
+            let messages: Vec<UpdateMessage> = (sends(&out, r.addr).into_iter())
+                .flat_map(|m| decode_sent(m, r))
+                .collect();
+            let mut gone: Vec<_> = messages
+                .iter()
+                .flat_map(|m| &m.withdrawn)
+                .copied()
+                .collect();
+            gone.sort_unstable();
+            assert_eq!(gone, [p(all[0]), p(all[2])], "{out:?}");
+            let come: Vec<_> = messages.iter().flat_map(|m| &m.nlri).copied().collect();
+            assert_eq!(come, [p(all[1])]);
+            let told = out.iter().any(|o| {
+                matches!(o, Output::NotSent { peer, unsent }
+                    if *peer == r.addr && (unsent.first, unsent.routes) == (p(all[0]), 1))
+            });
+            assert!(told, "{out:?}");
+        }
+        // A neighbor with Extended Messages is sent it.
+        let mut e9 = peer("10.0.0.9", 65_009, 9);
+        e9.extended_messages = true;
+        let out = outputs(|o| rib.peer_up(e9.clone(), now(), o));
+        let sent: usize = (sends(&out, e9.addr).into_iter())
+            .flat_map(|m| decode_sent(m, &e9))
+            .map(|m| m.nlri.len())
+            .sum();
+        assert_eq!(sent, 2);
+    }
+}
+
+/// RFC 8654 §4: "the speaker SHOULD try to reduce the outgoing message size by removing attributes
+/// eligible under the "attribute discard" approach of [RFC7606]."
+#[test]
+fn an_aggregator_goes_where_the_route_fits_without_it() {
+    let mut rib = Rib::new(LOCAL_AS);
+    let mut e1 = peer("10.0.0.1", 65_001, 1);
+    e1.extended_messages = true;
+    let e2 = peer("10.0.0.2", 65_002, 2);
+    outputs(|o| rib.peer_up(e1.clone(), now(), o));
+    outputs(|o| rib.peer_up(e2.clone(), now(), o));
+    let mut kept = [0; 3];
+    for n in 980..1020u32 {
+        let mut a = attrs(&[65_001], "10.0.0.1");
+        a.communities = (0..n).map(|n| Community(0xfde9_0000 | n)).collect();
+        a.aggregator = Some(bgpfc_wire::attribute::Aggregator {
+            asn: Asn(65_001),
+            address: "10.0.0.1".parse().unwrap(),
+        });
+        let out = outputs(|o| rib.update(e1.addr, &announce(&["192.0.2.0/24"], &a), now(), o));
+        let sent = decode_sent(sends(&out, e2.addr)[0], &e2);
+        assert_eq!(sent.len(), 1);
+        kept[match (sent[0].nlri.len(), sent[0].withdrawn.len()) {
+            // Whether it is without its AGGREGATOR.
+            (1, 0) => usize::from(sent[0].attribute(7).is_none()),
+            (0, 1) => 2,
+            other => panic!("{other:?}"),
+        }] += 1;
+    }
+    assert!(kept.iter().all(|n| *n > 0), "{kept:?}");
+}
+
 #[test]
 fn each_update_carries_one_kind_of_route_with_mp_attributes_first() {
     let mut rib = Rib::new(LOCAL_AS);
