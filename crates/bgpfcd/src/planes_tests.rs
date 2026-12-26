@@ -300,6 +300,74 @@ fn tables_come_and_go_with_a_reload() {
     assert_eq!(t.reload(config(pipe, &text)), [ip("192.0.2.3")]);
 }
 
+/// What OSPF, RIP and Babel have found goes through the changed filters of their protocols into
+/// every table.
+#[test]
+fn filters_of_an_igp_change_what_a_pipe_hands_on() {
+    let ospf = bgpfc_policy::OfOspf {
+        kind: 0,
+        cost: 1,
+        external: 0,
+        tag: 0,
+        router: std::net::Ipv4Addr::new(192, 0, 2, 9),
+    };
+    let rip = bgpfc_policy::OfRip {
+        metric: 1,
+        tag: 0,
+        from: None,
+    };
+    let babel = bgpfc_policy::OfBabel {
+        metric: 1,
+        router: 9,
+        seqno: 1,
+        from: "fe80::9".parse().unwrap(),
+    };
+    for (kind, on, own) in [
+        ("ospf v2", "area 0 { interface \"x\"; }", ospf.kept()),
+        ("rip", "interface \"x\"", rip.kept()),
+        (
+            "babel",
+            "interface \"x\"",
+            bgpfc_policy::OfBabel::kept(Some(&babel)),
+        ),
+    ] {
+        filters_change(kind, on, &own);
+    }
+}
+
+#[track_caller]
+fn filters_change(kind: &str, on: &str, own: &[(u32, Box<[u8]>)]) {
+    let with = |kept: &str| {
+        let text = format!("protocol {kind} f {{ ipv4 {{ import where net = {kept}; }}; {on}; }}");
+        config("import all; export none;", &text)
+    };
+    let mut t = Threads::start(with(A8.0));
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let tell = |t: &Threads| {
+        let names = crate::igpd::protocols(&t.config);
+        let msg = IgpMsg::Protocols(names, tx.clone());
+        t.main.send(RibMsg::Igp(msg)).unwrap();
+    };
+    tell(&t);
+    let route = |prefix: &str| {
+        let route = Learned {
+            ways: vec![(Some(ip("192.0.2.9")), 2, 1)],
+            cost: 1,
+            rank: 1,
+            own: own.to_vec(),
+        };
+        ("f".to_owned(), prefix.parse().unwrap(), Some(route))
+    };
+    let found = IgpMsg::Found(vec![route(A8.0), route(A24.0)]);
+    t.main.send(RibMsg::Igp(found)).unwrap();
+    let learned = bgpfc_rib::LocalSource::Learned.addr().to_string();
+    t.has(0, &[(A8.0, &learned), OWN]);
+    t.has(1, &[(A8.0, &learned), OWN]);
+    tell(&t);
+    t.reload(with(A24.0));
+    t.has(1, &[(A24.0, &learned), OWN]);
+}
+
 #[test]
 fn a_session_has_the_families_of_its_tables() {
     let c = config("export all; import none;", "");
