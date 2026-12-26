@@ -21,3 +21,5 @@ f606fa0 quick PASS 85s
 d4b0c1f quick PASS 98s
 2449678 quick PASS 94s
 3dae4e9 quick PASS 94s
+a34b5b7 quick PASS 101s
+59d48ed quick PASS 127s
