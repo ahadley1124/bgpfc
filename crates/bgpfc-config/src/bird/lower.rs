@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bgpfc_filter::tree::{Does, Expr, Op, Statement};
+use bgpfc_filter::value::constant;
 use bgpfc_filter::visit::{Act, visit};
 use bgpfc_filter::{At, Attribute, Filter, Known, Net, Symbols, Uses, Value};
 use bgpfc_log::Level;
@@ -52,6 +53,7 @@ fn preference(kind: &Kind) -> u32 {
         Kind::Rip(_) => 120,
         // Router advertisements have no routes for a table, and this is what BIRD shows.
         Kind::L3vpn(_) | Kind::Radv(_) => 0,
+        Kind::Babel(_) => 130,
         _ => 100,
     }
 }
@@ -934,9 +936,44 @@ impl<'f> Lower<'f> {
             let own = given.unwrap_or(preference(&p.kind));
             into(&mut channels, family, (&p.name, import, own));
         }
+        self.babels(&mut channels);
         if !channels.is_empty() {
             let name = self.filtering("igp", channels);
             self.bird.igp_import = Some(name);
+        }
+    }
+
+    /// The `babel` ones.
+    fn babels(&mut self, channels: &mut Vec<ChannelFilter>) {
+        for p in self.protocols().filter(|p| !p.disabled) {
+            let Kind::Babel(b) = &p.kind else { continue };
+            let Some(source) = self.place(p) else {
+                continue;
+            };
+            let run = self.babel(p, b);
+            let mut exports = Vec::new();
+            for c in &p.channels {
+                let Some(family) = family(&c.name) else {
+                    continue;
+                };
+                self.check(&c.at, c.import.as_ref(), false);
+                self.check(&c.at, c.export.as_ref(), false);
+                let mut export =
+                    ChannelFilter::new(family, c.export.clone().unwrap_or(Through::None));
+                export.within = c.export_in;
+                exports.push(export);
+                let own = c.preference.unwrap_or(preference(&p.kind));
+                let import = held(c.import.as_ref().unwrap_or(&Through::All));
+                into(channels, family, (&p.name, import, own));
+            }
+            // As with OSPF.
+            if p.channels.iter().all(|c| c.elsewhere.is_none()) {
+                self.bird.babel.push(super::Babel {
+                    source,
+                    run,
+                    export: exports,
+                });
+            }
         }
     }
 
@@ -1122,6 +1159,7 @@ impl<'f> Lower<'f> {
                 Kind::L3vpn(_) => "L3VPN",
                 Kind::Rip(_) => "RIP",
                 Kind::Radv(_) => "RAdv",
+                Kind::Babel(_) => "Babel",
                 _ => "Pipe",
             };
             let pipe = match &p.kind {
@@ -1237,6 +1275,18 @@ fn only_for(net: &Net, protocol: &Arc<str>, body: Vec<Statement>) -> Statement {
         has(Known::Proto, Value::Text(Arc::clone(protocol))),
     )));
     one_if(is, body, Vec::new())
+}
+
+/// What routes of Babel go through on the way in: one that leads nowhere, for a while, comes after
+/// any other, whatever the preference of the channel is.
+fn held(import: &Through) -> Through {
+    let nowhere = constant("RTD_UNREACHABLE").unwrap_or(Value::Void);
+    let pair = (Expr::Get(Attribute::Known(Known::Dest)), Expr::Is(nowhere));
+    let is_nowhere = Expr::Two(Op::Is, Box::new(pair));
+    let last = vec![set(Known::Preference, 1)];
+    let (mut body, slots) = body_of(import);
+    body.insert(0, one_if(is_nowhere, last, Vec::new()));
+    Through::Filter(made(body, slots))
 }
 
 /// `a` as one of the family of `b`'s kind of address.

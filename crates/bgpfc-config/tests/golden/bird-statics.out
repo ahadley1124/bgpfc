@@ -932,6 +932,7 @@ Config {
             ospf: [],
             rip: [],
             radv: [],
+            babel: [],
             igp_import: None,
             labelers: [],
             domains: [],

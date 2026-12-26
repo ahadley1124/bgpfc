@@ -57,7 +57,7 @@ use bgpfc_fsm::Session;
 use bgpfc_log::Level;
 use bgpfc_rib::nexthop::{KernelChange, KernelTable, KernelUpdate, NextHopsChanged, Resolution};
 use bgpfc_rib::{
-    AspaRejudged, EnhancedRefresh, FibChange, Output, PathLimit, PeerInfo, RefreshIgnored,
+    AspaRejudged, EnhancedRefresh, FibChange, Forward, Output, PathLimit, PeerInfo, RefreshIgnored,
     Reimport, Rejudged, Revalidation, Rib, RouteStatus, Shard, Sink, StartupChange, Transition,
 };
 use bgpfc_rib::{Cleared, Counted, LimitReport, Over, PrefixLimit};
@@ -1385,7 +1385,7 @@ struct Deliver<'a> {
     /// input was handled (RFC 4724 §4.1): [`selection_done`] takes them
     /// once the changes before them have gone to the FIB.
     selected: Vec<AddressFamily>,
-    /// The OSPF protocols.
+    /// The protocols of `bgpfc-igpd`.
     igps: Igps,
     /// The ways to other tables.
     roads: Crossroads,
@@ -2544,10 +2544,11 @@ fn routes(
             .take(PAGE)
             .map(|(prefix, b)| route_report(rib, (family, prefix), &b, true))
             .collect(),
-        Which::NotTold(igp, own) => (rib.loc_rib_after(family, after))
+        Which::NotTold(igp, own, may_tell) => (rib.loc_rib_after(family, after))
             .filter(|(prefix, b)| {
-                let source = b.attrs.extra().and_then(|e| e.source);
-                !rib.tells(igp, *prefix) && source != Some(own)
+                let is_own = b.attrs.extra().and_then(|e| e.source) == Some(own);
+                let is_out = is_own && (!may_tell || b.attrs.forward() == Forward::Discard);
+                !rib.tells(igp, *prefix) && !is_out
             })
             .take(PAGE)
             .map(|(prefix, b)| route_report(rib, (family, prefix), &b, true))

@@ -144,7 +144,7 @@ for the other families `vpn4tab`, `flow4tab` and so on.
 | `show ospf ...` | with a file in BIRD's language what OSPF knows; else that there is none running: `bgpfc-igpd` answers over its own sockets (`docs/igp.md`) |
 | `show rip interfaces\|neighbors [NAME] ["INTERFACE"]` | with a file in BIRD's language what RIP knows |
 | `show radv interfaces [NAME] ["INTERFACE"]` | the same of router advertisements |
-| `show babel ...` | that there is none running, as BIRD without it says. |
+| `show babel interfaces\|neighbors [NAME] ["INTERFACE"]`, `show babel entries\|routes [NAME]` | with a file in BIRD's language what Babel knows; else that there is none running |
 
 In a filter there is the whole language, and `filter NAME` is one of a configuration in BIRD's
 language ([`docs/bird.md`](bird.md)); the names of bgpfcd's own policies are no filters of BIRD's. `gw`, `ifname`,

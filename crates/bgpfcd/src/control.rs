@@ -3372,8 +3372,8 @@ pub(crate) fn rib_routes(
     })
 }
 
-/// How many routes each of `igps` OSPF protocols tells others of.
-pub(crate) fn rib_told(ctx: &Ctx, igps: usize) -> Later<Vec<usize>> {
+/// How many routes of IPv4 and of IPv6 each of `igps` protocols of `bgpfc-igpd` tells others of.
+pub(crate) fn rib_told(ctx: &Ctx, igps: usize) -> Later<Vec<[usize; 2]>> {
     Later::ask(ctx, RibQuery::Told(igps), |r| match r {
         RibReply::Told(all) => Some(all),
         _ => None,

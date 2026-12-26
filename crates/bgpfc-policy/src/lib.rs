@@ -42,7 +42,7 @@ use bgpfc_wire::update::PeerKind;
 
 use bird::{Channels, Kernel, Names};
 
-pub use bird::{OfOspf, OfRip, number_of};
+pub use bird::{OfBabel, OfOspf, OfRip, number_of};
 pub use community_set::CommunitySet;
 pub use prefix_list::{PrefixList, PrefixRule};
 pub use regex::{AsPathRegex, RegexError};
@@ -655,7 +655,7 @@ impl Policies for Engine {
                 let own = self.own(source);
                 if own.is_none() {
                     *last = None;
-                    // A table that no route of OSPF comes to has no filter for them.
+                    // A table that no route of theirs comes to has no filter for them.
                     let verdict = if source == LocalSource::Learned {
                         Verdict::Reject
                     } else {

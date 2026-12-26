@@ -21,11 +21,13 @@ const IFLA_ADDRESS: u16 = 1;
 const IFLA_MTU: u16 = 4;
 /// `ARPHRD_ETHER`, `<linux/if_arp.h>`.
 const ARPHRD_ETHER: u16 = 1;
-/// `IFF_UP`, `IFF_LOOPBACK`, `IFF_POINTOPOINT` and `IFF_RUNNING`, `<linux/if.h>`.
+/// `IFF_UP`, `IFF_LOOPBACK`, `IFF_POINTOPOINT`, `IFF_RUNNING` and `IFF_MULTICAST`,
+/// `<linux/if.h>`.
 const IFF_UP: u32 = 0x1;
 const IFF_LOOPBACK: u32 = 0x8;
 const IFF_POINTOPOINT: u32 = 0x10;
 const IFF_RUNNING: u32 = 0x40;
+const IFF_MULTICAST: u32 = 0x1000;
 /// `IFA_FLAGS`, `<linux/if_addr.h>`: all 32 bits of the flags.
 const IFA_FLAGS: u16 = 8;
 /// `IFA_F_DADFAILED` and `IFA_F_TENTATIVE`: the address is not ours, or not yet.
@@ -64,6 +66,8 @@ pub struct Interface {
     pub loopback: bool,
     /// Whether its link has two ends (`IFF_POINTOPOINT`).
     pub point_to_point: bool,
+    /// `ifi_flags`, all of them.
+    pub flags: u32,
     /// Its MTU.
     pub mtu: u32,
     /// Its address, if its link is an Ethernet.
@@ -76,6 +80,14 @@ pub struct Interface {
     /// Addresses of ours with the other ends of their links, where that is no address of the
     /// network that ours is in (`ip address add ... peer ...`).
     pub peers: Vec<(IpAddr, Prefix)>,
+}
+
+impl Interface {
+    /// Whether packets can be sent to all on its link.
+    #[must_use]
+    pub const fn has_groups(&self) -> bool {
+        self.flags & IFF_MULTICAST != 0
+    }
 }
 
 /// The interfaces, and those of them that were down in between.
@@ -117,6 +129,7 @@ fn link(payload: &[u8]) -> Result<Option<Interface>, NetlinkError> {
         },
         loopback: flags & IFF_LOOPBACK != 0,
         point_to_point: flags & IFF_POINTOPOINT != 0,
+        flags,
         mtu,
         mac,
         addresses: Vec::new(),
@@ -372,6 +385,7 @@ mod tests {
             link: Link::There,
             loopback: false,
             point_to_point: false,
+            flags: 0x1043,
             mtu: 9000,
             mac: Some([2, 0, 0, 0, 0, 7]),
             addresses: vec![

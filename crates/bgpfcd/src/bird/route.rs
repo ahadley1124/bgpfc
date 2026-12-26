@@ -11,7 +11,7 @@ use std::time::Instant;
 use bgpfc_birdc::command::{Channel, Destination, Exports, Protocols, ShowRoute, Stats, Tables};
 use bgpfc_birdc::reply::code;
 use bgpfc_config::ast as config;
-use bgpfc_config::bird::object;
+use bgpfc_config::bird::{AnyIgp, IgpKind, object};
 use bgpfc_fib::Hop as FibHop;
 use bgpfc_filter::value::{PathText, extended_text};
 use bgpfc_filter::{Attribute, Net, Symbol, Symbols, Value};
@@ -97,11 +97,22 @@ enum To {
     Neighbor(IpAddr),
     /// The kernel's table of this family.
     Kernel(AddressFamily),
-    /// The neighbors of this protocol of OSPF or RIP, by its place among those, for its family, and by
-    /// that among all protocols.
-    Igp(usize, AddressFamily, u16),
+    /// The neighbors of this protocol of `bgpfc-igpd`.
+    Igp(ToIgp),
     /// The other table of this `pipe`, by its place among the protocols.
     Pipe(usize),
+}
+
+/// A protocol of `bgpfc-igpd` that routes go to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ToIgp {
+    /// Its place among those, and among all protocols.
+    at: usize,
+    source: u16,
+    /// Its family, if it has one alone.
+    family: Option<AddressFamily>,
+    /// Whether its filter is asked about its own routes, too.
+    tells_own: bool,
 }
 
 /// The attribute that has the number `n` among those that `symbols` declare, and its name.
@@ -495,7 +506,7 @@ impl Shown<'_> {
         }
         let from = match own {
             None => Some(r.peer),
-            Some(_) => a.extra().and_then(|e| e.from),
+            Some(_) => a.extra().and_then(|e| e.from.or_else(|| bird::told_by(e))),
         };
         if let Some(from) = from.filter(|f| found != Some(*f)) {
             line.push_str(" from ");
@@ -834,10 +845,19 @@ impl Session<'_> {
         if let Some(at) = all.clone().position(|p| is_pipe(&p)) {
             return Ok(To::Pipe(at));
         }
-        let igps = written.iter().flat_map(|b| b.igps());
-        let mut its = igps.enumerate().filter(|(_, o)| o.0 == c.protocol);
-        if let Some((at, (_, source, export))) = its.next() {
-            return Ok(To::Igp(at, export.family, source));
+        let mut igps = written.iter().flat_map(|b| b.igps()).enumerate();
+        let is_it = |(_, p): &(usize, AnyIgp<'_>)| p.name == c.protocol;
+        if let Some((at, p)) = igps.find(is_it) {
+            let family = match p.export {
+                [one] => Some(one.family),
+                _ => None,
+            };
+            return Ok(To::Igp(ToIgp {
+                at,
+                source: p.source,
+                family,
+                tells_own: p.kind != IgpKind::Ospf,
+            }));
         }
         Ok(match kernel {
             Some(true) => To::Kernel(AddressFamily::IPV4_UNICAST),
@@ -1000,7 +1020,15 @@ impl Session<'_> {
         names: &HashMap<IpAddr, Arc<str>>,
         tables: &mut Vec<Listed>,
     ) -> Result<(), Failed> {
-        if let Some((_, To::Kernel(family) | To::Igp(_, family, _))) = exports {
+        if let Some((
+            _,
+            To::Kernel(family)
+            | To::Igp(ToIgp {
+                family: Some(family),
+                ..
+            }),
+        )) = exports
+        {
             tables.retain(|t| t.holds == Holds::Routes(family));
         }
         // The ones that its channels have.
@@ -1236,8 +1264,8 @@ impl Session<'_> {
             }
             Some((Exports::PreExport, To::Neighbor(peer))) => Which::Offered(peer),
             Some((Exports::PreExport, To::Kernel(_) | To::Igp(..))) => Which::Used,
-            Some((Exports::NoExport, To::Igp(at, _, own))) => Which::NotTold(at, own),
-            Some((_, To::Igp(at, ..))) => Which::Told(at),
+            Some((Exports::NoExport, To::Igp(p))) => Which::NotTold(p.at, p.source, p.tells_own),
+            Some((_, To::Igp(p))) => Which::Told(p.at),
             Some((Exports::NoExport, To::Kernel(_))) => Which::NotInstalled,
             Some((_, To::Kernel(_))) => Which::Installed,
             // `through_pipe` is for those.

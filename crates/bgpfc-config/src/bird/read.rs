@@ -11,6 +11,7 @@ use bgpfc_filter::parse::{Read, Symbol};
 use bgpfc_filter::{At, Filter, Net, Parser, Token, Value};
 use bgpfc_wire::prefix::Prefix;
 
+use super::babel::Babel;
 use super::bgp::Bgp;
 use super::labels::{Domain, L3vpn, OfLabels};
 use super::ospf::Ospf;
@@ -123,6 +124,7 @@ pub(super) enum Kind {
     L3vpn(L3vpn),
     Rip(Rip),
     Radv(Box<Radv>),
+    Babel(Babel),
 }
 
 impl Kind {
@@ -143,6 +145,7 @@ impl Kind {
             Kind::L3vpn(_) => "l3vpn",
             Kind::Rip(_) => "rip",
             Kind::Radv(_) => "radv",
+            Kind::Babel(_) => "babel",
         }
     }
 }
@@ -240,8 +243,7 @@ pub(super) fn net(name: &str) -> Option<u8> {
 }
 
 /// The protocols of BIRD that there are none of here, with why.
-const NOT_HERE: [(&str, &str); 6] = [
-    ("babel", "bgpfc has no Babel"),
+const NOT_HERE: [(&str, &str); 5] = [
     ("aggregator", "bgpfc has no `aggregator` protocol"),
     (
         "evpn",
@@ -811,6 +813,7 @@ impl<'p, 'a> Reader<'p, 'a> {
             "mrt" => Some(Kind::Mrt(Mrt::default())),
             "bmp" => Some(Kind::Bmp(Bmp::default())),
             "pipe" => Some(Kind::Pipe(Pipe::default())),
+            "babel" => Some(Kind::Babel(Babel::default())),
             "ospf" => {
                 let is_v3 = self.phrase("v3")?;
                 if !is_v3 {
@@ -950,6 +953,7 @@ impl<'p, 'a> Reader<'p, 'a> {
             Kind::L3vpn(l) => self.l3vpn_option(l, channels)?,
             Kind::Rip(r) => self.rip_option(r, channels)?,
             Kind::Radv(r) => self.radv_option(r, channels)?,
+            Kind::Babel(b) => self.babel_option(b, channels)?,
         }
         self.p.words.expect(";")
     }

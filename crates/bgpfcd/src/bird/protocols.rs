@@ -51,7 +51,9 @@ impl Other {
         match self.channels.as_slice() {
             // The first is what its routes are of, and there may be one for their labels.
             [one, ..] if self.kind == "Static" => &one.table,
-            [one] if matches!(self.kind, "Kernel" | "OSPF" | "RIP" | "RAdv") => &one.table,
+            [one] if matches!(self.kind, "Kernel" | "OSPF" | "RIP" | "RAdv" | "Babel") => {
+                &one.table
+            }
             _ => "---",
         }
     }
@@ -278,7 +280,7 @@ impl Session<'_> {
             reports.extend(all.into_iter().map(|r| (r.addr, r)));
             stats = self.counted(&v, only)?;
             let igps = v.config.bird.iter().flat_map(|b| b.igps());
-            let igps: Vec<u16> = igps.map(|(_, source, _)| source).collect();
+            let igps: Vec<u16> = igps.map(|p| p.source).collect();
             let told = control::rib_told(self.ctx, igps.len()).get()?;
             own.told = igps.into_iter().zip(told).collect();
             own.records = self.record_counts(&v.config);
@@ -525,7 +527,8 @@ impl Session<'_> {
         for o in &others {
             // Their routes are those that they have: there is nothing to ask them for.
             let is_off = o.state == "down" && o.info.is_empty();
-            let has_none = ["Direct", "RPKI"].contains(&o.kind) && !o.channels.is_empty();
+            let kinds = ["Direct", "RPKI", "Babel"];
+            let has_none = kinds.contains(&o.kind) && !o.channels.is_empty();
             let (code, text) = match () {
                 () if is_bgp && what == Direction::Out => continue,
                 () if is_bgp => (code::RELOAD_FAILED, NO_REFRESH),
@@ -557,8 +560,8 @@ impl Session<'_> {
 struct Own {
     /// By the number of the plane, 0 for the main tables.
     tables: Vec<(Vec<RouteReport>, (usize, usize))>,
-    /// How many routes the protocol of `bgpfc-igpd` in each place tells others of.
-    told: HashMap<u16, usize>,
+    /// How many routes of IPv4 and of IPv6 the protocol of `bgpfc-igpd` in each place tells others of.
+    told: HashMap<u16, [usize; 2]>,
     /// How many ROAs and ASPA records are from each protocol and channel.
     records: super::tables::RecordCounts,
     /// How many routes of a table each `l3vpn` protocol has in the other one.
@@ -746,7 +749,7 @@ fn details_of_channel(
         "Static" => Some(LocalSource::Originated),
         "L3VPN" => Some(LocalSource::Crossed),
         "Direct" | "Kernel" => Some(LocalSource::Redistributed),
-        "OSPF" | "RIP" => Some(LocalSource::Learned),
+        "OSPF" | "RIP" | "Babel" => Some(LocalSource::Learned),
         _ => None,
     };
     let up = o.state == "up";
@@ -763,9 +766,10 @@ fn details_of_channel(
         ("Kernel", Some(AddressFamily::IPV6_UNICAST)) => installed.1,
         ("Kernel", _) => own.labels,
         ("L3VPN", _) => crossed(),
-        ("OSPF" | "RIP" | "RAdv", _) => (o.source.and_then(|s| own.told.get(&s)))
-            .copied()
-            .unwrap_or(0),
+        ("OSPF" | "RIP" | "RAdv" | "Babel", _) => {
+            let at = usize::from(family == Some(AddressFamily::IPV6_UNICAST));
+            (o.source.and_then(|s| own.told.get(&s))).map_or(0, |told| told[at])
+        }
         _ => 0,
     };
     let exports = match () {

@@ -3,6 +3,8 @@
 //! bgpfcd and everybody else finds them. It is a process of its own, so that nothing
 //! that happens in it can take BGP down.
 //!
+//! Babel is spoken for bgpfcd alone, of a file in BIRD's language ([`under`]).
+//!
 //! Threads: the main one runs the protocols, whose engines have no sockets and no
 //! clock ([`daemon`]). One reads the packets of each interface ([`speaker`]), one
 //! follows the kernel's interfaces and one its routes ([`kernel`]), one changes routes
@@ -11,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod args;
+mod babel;
 mod bird;
 mod bird_radv;
 mod bird_rip;
@@ -24,6 +27,7 @@ mod radv;
 mod rip;
 mod secrets;
 mod show;
+mod show_babel;
 mod show_isis;
 mod speaker;
 mod under;
