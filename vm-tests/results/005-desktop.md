@@ -593,3 +593,36 @@ test
         `-p bgpfcd --test bird_commands`
     again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
     again by itself: aspas_are_shown_and_asked_for FAIL
+5d8864a quick FAIL test test-profiling 76s  
+test-profiling
+    ---- a_missing_routinator_stops_the_start stdout ----
+    
+    thread 'a_missing_routinator_stops_the_start' (141081) panicked at crates/bgpfcd/tests/start.rs:372:28:
+    2026-12-26T22:47:58.370Z INFO  msg="profiling build" spans=true interval_secs=0
+    2026-12-26T22:47:58.370Z INFO  msg="bgpfcd starting" version=1.1.0 config=/tmp/bgpfcd-test-141056-missing-routinator/bgpfcd.conf netns=- vrf=- local_as=AS65000 router_id=192.0.2.1 fib_mode=dry-run rpki=sidecar enforcement=drop-invalid startup=accept
+    2026-12-26T22:47:58.371Z INFO  msg="kernel: table read" routes=2 links=3 reason=startup
+    --
+    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.86s
+    
+    
+    error: test failed: start (101)
+         Running bgpfc_config (/home/bench/checks/005/target-b/debug/deps/bgpfc_config-af1ef39dcf314ff3) in 0.1s
+    
+    running 87 tests
+    again by itself: a_missing_routinator_stops_the_start FAIL
+test
+    ---- a_missing_routinator_stops_the_start stdout ----
+    
+    thread 'a_missing_routinator_stops_the_start' (139614) panicked at crates/bgpfcd/tests/start.rs:372:28:
+    2026-12-26T22:47:54.453Z INFO  msg="bgpfcd starting" version=1.1.0 config=/tmp/bgpfcd-test-139573-missing-routinator/bgpfcd.conf netns=- vrf=- local_as=AS65000 router_id=192.0.2.1 fib_mode=dry-run rpki=sidecar enforcement=drop-invalid startup=accept
+    2026-12-26T22:47:54.456Z INFO  msg="kernel: table read" routes=2 links=3 reason=startup
+    2026-12-26T22:47:54.456Z INFO  msg="listening" address=127.0.0.1:37253
+    --
+    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.88s
+    
+    
+    error: test failed: start (101)
+         Running bgpfc_config (/home/bench/checks/005/target-a/debug/deps/bgpfc_config-15d1337d790f4232) in 0.1s
+    
+    running 87 tests
+    again by itself: a_missing_routinator_stops_the_start FAIL
