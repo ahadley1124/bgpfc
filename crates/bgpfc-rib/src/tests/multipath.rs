@@ -391,3 +391,79 @@ fn the_paths_of_one_peer_share_too() {
         .collect();
     assert_eq!(ids, [(Some(PathId(5)), true), (Some(PathId(7)), true)]);
 }
+
+/// Keeps the routes with one MED from the kernel.
+struct NotWith(u32);
+
+impl crate::Policies for NotWith {
+    fn import(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        _: &AttrSet,
+        _: RovState,
+    ) -> crate::Imported {
+        crate::Verdict::Accept.into()
+    }
+
+    fn export(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        _: &AttrSet,
+        _: RovState,
+    ) -> crate::Verdict {
+        crate::Verdict::Accept
+    }
+
+    fn for_kernel(
+        &self,
+        _: IpAddr,
+        _: AddressFamily,
+        _: Prefix,
+        attrs: &AttrSet,
+        _: RovState,
+    ) -> crate::ForKernel {
+        if attrs.med() == Some(self.0) {
+            crate::ForKernel::Nothing
+        } else {
+            crate::ForKernel::AsItIs
+        }
+    }
+
+    fn filters_kernel(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn a_route_that_is_not_for_the_kernel_shares_nothing_there() {
+    let relaxed = Multipath {
+        relax: true,
+        ..FOUR
+    };
+    // Of one neighboring AS each, so that the MEDs are not compared.
+    let peers = [1, 2, 3].map(|n| peer(&format!("10.0.0.{n}"), 65_000 + n, n));
+    let mut rib = rib_with(relaxed, &[&peers[0], &peers[1], &peers[2]]);
+    for (last, peer) in (1..).zip(&peers) {
+        let with = attrs(&[65_000 + last], &format!("10.0.0.{last}"));
+        say(
+            &mut rib,
+            peer,
+            &PathAttrs {
+                med: Some(last),
+                ..with
+            },
+        );
+    }
+    assert_eq!(hops(&rib), [(1, 1), (2, 1), (3, 1)]);
+    let out = outputs(|o| rib.set_policies(Box::new(NotWith(2)), &[], now(), o));
+    assert_eq!(fib(&out).len(), 1, "{out:?}");
+    rib.check_multipath();
+    assert_eq!(hops(&rib), [(1, 1), (3, 1)]);
+    let out = outputs(|o| rib.set_policies(Box::new(crate::AcceptAll), &[], now(), o));
+    assert_eq!(fib(&out).len(), 1, "{out:?}");
+    assert_eq!(hops(&rib), [(1, 1), (2, 1), (3, 1)]);
+}

@@ -30,6 +30,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::PeerKind;
 
+use crate::Policies as _;
 use crate::attr_set::AttrSet;
 use crate::attrs::Forward;
 use crate::nexthop::Hop;
@@ -208,8 +209,12 @@ impl crate::Sessions {
 
     /// The routes of `dest` in use, the best first: with it those level
     /// with it, as many as [`Multipath`] allows with different next hops,
-    /// in the order of the tie-breaks.
-    pub(crate) fn in_use<'a>(&self, dest: &'a Destination) -> Vec<(&'a Packed, u32)> {
+    /// in the order of the tie-breaks. Not those that the kernel is not to have.
+    pub(crate) fn in_use<'a>(
+        &self,
+        prefix: Prefix,
+        dest: &'a Destination,
+    ) -> Vec<(&'a Packed, u32)> {
         let Some(best) = dest.best() else {
             return Vec::new();
         };
@@ -223,27 +228,43 @@ impl crate::Sessions {
             return dest.iter().take(1).collect();
         }
         let mut next_hops = HashSet::new();
+        // What of the best is for the kernel is seen to with the whole.
+        let goes = |r: &Packed| std::ptr::eq(r, best) || self.is_for_kernel(prefix, r);
         self.decide()
             .level(&self.nexthops, dest, self.multipath.relax)
             .into_iter()
             .filter(|(r, _)| {
                 pool.attrs(r).marks().forward == Forward::NextHop
+                    && goes(r)
                     && next_hops.insert(pool.next_hop(r))
             })
             .take(limit)
             .collect()
     }
 
-    /// What the FIB is to send the traffic of `dest` through; `None`
+    /// Whether policy lets the kernel have `route`.
+    ///
+    /// Time: O(1), and what policy takes if it has a say in it.
+    fn is_for_kernel(&self, prefix: Prefix, route: &Packed) -> bool {
+        if !self.cx.policies.filters_kernel() {
+            return true;
+        }
+        let route = self.pool().used(route);
+        let hops = self.nexthops.current_hop(route.next_hop()).map(Hops::One);
+        self.to_kernel((prefix.family(), prefix), &route, hops)
+            .is_some()
+    }
+
+    /// What the FIB is to send the traffic of `dest`, the routes to `prefix`, through; `None`
     /// without a best route.
-    pub(crate) fn hops(&self, dest: &Destination) -> Option<Hops> {
+    pub(crate) fn hops(&self, prefix: Prefix, dest: &Destination) -> Option<Hops> {
         // Those that it came with say so.
         let own = dest.best().and_then(|best| self.pool().attrs(best).extra());
         if let Some(hops) = own.and_then(|e| e.hops.clone()) {
             return Some(Hops::Several(hops));
         }
         let ways: Vec<(Hop, Option<f32>)> = self
-            .in_use(dest)
+            .in_use(prefix, dest)
             .into_iter()
             // A candidate's next hop resolves (`judge`).
             .filter_map(|(r, _)| {
@@ -262,7 +283,7 @@ impl crate::Sessions {
         prefix: Prefix,
         dest: Option<&Destination>,
     ) -> (Option<Hops>, Option<Hops>) {
-        let hops = dest.and_then(|d| self.hops(d));
+        let hops = dest.and_then(|d| self.hops(prefix, d));
         let before = match &hops {
             Some(h @ Hops::Several(_)) => self.several.insert(prefix, h.clone()),
             _ => self.several.remove(prefix),
@@ -295,6 +316,13 @@ impl Rib {
             return 0;
         }
         self.s.multipath = multipath;
+        self.share_all_again(out)
+    }
+
+    /// [`Rib::share_again`] for all families.
+    ///
+    /// Time: O(n), n the destinations.
+    pub(crate) fn share_all_again(&mut self, out: &mut impl Sink) -> usize {
         let mut changed = 0;
         for family in [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST] {
             // RFC 4724 §4.1: nothing for the FIB while route selection is
