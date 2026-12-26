@@ -3100,6 +3100,10 @@ impl Rib {
                 let best = self.s.pool().open(packed);
                 let egress = self.s.egress(by, prefix, &best, to);
                 let attrs = &best.attrs;
+                // No policy can have those go there that say themselves where they stay.
+                if export::stays(attrs, to) {
+                    return None;
+                }
                 let names = self.s.cx.names.subject(prefix);
                 let verdict = (by.policies).export_validated(to, family, names, attrs, &egress);
                 let accepted = match verdict {
@@ -3107,7 +3111,6 @@ impl Rib {
                     Verdict::Modified(a) => Some(a.pack()),
                     Verdict::Reject => None,
                 };
-                // No policy can have those go there that say themselves where they stay.
                 let goes = |a: &Arc<AttrSet>| export::permitted(family, a, to);
                 if !accepted.as_ref().is_none_or(goes) {
                     return None;
@@ -3915,6 +3918,9 @@ impl Sessions {
             return Next::Same;
         };
         *last = last.filter(|_| plain);
+        if export::stays(&best.attrs, to) {
+            return Next::Nothing;
+        }
         let exported = match verdict {
             Verdict::Reject => None,
             Verdict::Accept
