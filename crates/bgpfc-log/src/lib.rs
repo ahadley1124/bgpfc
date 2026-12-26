@@ -1,4 +1,4 @@
-//! Leveled logger to stderr.
+//! Leveled logger to stderr, to files or to the system's log.
 //!
 //! One line per event, in this shape (AGENTS.md §3, "Logging"):
 //!
@@ -26,12 +26,16 @@
 //! Implements: no RFC; infrastructure only.
 #![forbid(unsafe_code)]
 
+mod target;
+
 use std::borrow::Cow;
 use std::fmt;
 use std::io::Write as _;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub use target::{Target, To, write_to};
 
 /// Severity of a log line, most severe first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -50,6 +54,15 @@ pub enum Level {
 }
 
 impl Level {
+    /// All of them.
+    pub const ALL: [Level; 5] = [
+        Level::Error,
+        Level::Warn,
+        Level::Info,
+        Level::Debug,
+        Level::Trace,
+    ];
+
     /// Upper-case name padded to five columns, as printed on each line.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -146,6 +159,9 @@ pub fn log(level: Level, msg: &str, fields: &[Field<'_>]) {
     }
     let line = format_line(SystemTime::now(), level, msg, fields);
     let line = REWRITE.get().map_or(Cow::Borrowed(&line[..]), |f| f(&line));
+    if target::write(level, &line) {
+        return;
+    }
     // A failed write to stderr (closed pipe, full disk) has nowhere to be
     // reported, and must never take the daemon down.
     let stderr = std::io::stderr();
