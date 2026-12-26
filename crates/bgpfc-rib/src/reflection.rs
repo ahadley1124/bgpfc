@@ -89,17 +89,32 @@ pub(crate) fn receive(from: &PeerInfo, attrs: &mut PathAttrs) {
 
 /// What says that a route received from `from` has been here before, if it
 /// has (RFC 4456 §8): its `ORIGINATOR_ID` is ours (`local_id`), so we brought it into the AS,
-/// or its `CLUSTER_LIST` has our `CLUSTER_ID`. Both "SHOULD" be ignored,
-/// and are. Only a reflector has a `CLUSTER_ID`: a client may well have a
-/// router ID that an operator gave a cluster.
+/// or it is a client and its `CLUSTER_LIST` has our `CLUSTER_ID`. Only a reflector has a
+/// `CLUSTER_ID`: a client may well have a router ID that an operator gave a cluster.
+///
+/// NOTE(interop): §8 has the latter ignored whoever sent it ("SHOULD"). As with BIRD one from a
+/// non-client, such as another reflector of our cluster, is used, and kept from the clients
+/// ([`is_for`]): they had it from the other.
 pub(crate) fn looped(local_id: Option<RouterId>, from: &PeerInfo, attrs: &AttrSet) -> Option<Loop> {
     let r = attrs.reflection()?;
     if r.originator.is_some() && r.originator == local_id {
         return Some(Loop::Originator);
     }
     from.reflector
-        .is_some_and(|us| r.clusters.contains(&us.cluster_id))
+        .is_some_and(|us| us.client && r.clusters.contains(&us.cluster_id))
         .then_some(Loop::Cluster)
+}
+
+/// Whether a route with `attrs` that would be reflected to `to` may be: RFC 4456 §8 has none
+/// reflected without an `ORIGINATOR_ID`, and none goes to a client that has been in our cluster
+/// already ([`looped`]).
+///
+/// Time: O(n), n the length of its `CLUSTER_LIST`.
+pub(crate) fn is_for(attrs: &AttrSet, to: &PeerInfo) -> bool {
+    let been = |r: &Reflection| {
+        (to.reflector).is_some_and(|us| us.client && r.clusters.contains(&us.cluster_id))
+    };
+    attrs.reflection().is_some_and(|r| !been(r))
 }
 
 /// What `reflection` becomes on the way to `to`: "When an RR reflects a

@@ -3456,7 +3456,8 @@ impl Rib {
                 let marked = attrs.forward() != Forward::Nowhere && otc::blocks_egress(attrs, to);
                 let from = &self.s.peer(best.peer).info;
                 let stale = peer::is_long_lived_stale(from.addr, attrs) && !to.takes_stale();
-                if marked || stale || by.stays(source, attrs, to) {
+                let been = reflection::reflected(source, to) && !reflection::is_for(attrs, to);
+                if marked || stale || been || by.stays(source, attrs, to) {
                     return None;
                 }
                 let names = self.s.cx.names.subject(prefix);
@@ -4339,8 +4340,8 @@ impl Sessions {
         let reflected = reflection::reflected(source, to);
         // RFC 4456 §8: no route is reflected without an ORIGINATOR_ID. One
         // kept from a session before we were a reflector (a stale route,
-        // RFC 4724 §4.2) has none yet.
-        if reflected && best.attrs.reflection().is_none() {
+        // RFC 4724 §4.2) has none yet. Nor into the cluster it has been in.
+        if reflected && !reflection::is_for(&best.attrs, to) {
             return Next::Nothing;
         }
         let egress = self.egress(by, prefix, best, to);

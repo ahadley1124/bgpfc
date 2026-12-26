@@ -175,21 +175,37 @@ fn a_reflected_route_carries_its_originator_and_the_cluster() {
 
 #[test]
 fn routes_that_have_been_here_are_ignored() {
-    // RFC 4456 §8: our BGP Identifier as the ORIGINATOR_ID, or our
-    // CLUSTER_ID in the CLUSTER_LIST. The route the peer sent before goes.
-    let from = of_reflector(1, Kind::NonClient);
-    let client = peer("10.0.0.3", 65_000, 3);
-    for (reflector, a, ignored) in [
-        (true, internal(&[64_496], Some(99), &[8]), true),
-        (true, internal(&[64_496], Some(42), &[8, CLUSTER.0]), true),
-        (true, internal(&[64_496], Some(42), &[8]), false),
+    // RFC 4456 §8: our BGP Identifier as the ORIGINATOR_ID, or, from a client,
+    // our CLUSTER_ID in the CLUSTER_LIST. The route the peer sent before goes.
+    let client = of_reflector(1, Kind::Client);
+    let other = of_reflector(2, Kind::NonClient);
+    // Where we are no reflector.
+    let plain = peer("10.0.0.3", 65_000, 3);
+    for (from, a, ignored) in [
+        (&client, internal(&[64_496], Some(99), &[8]), true),
+        (
+            &client,
+            internal(&[64_496], Some(42), &[8, CLUSTER.0]),
+            true,
+        ),
+        (&client, internal(&[64_496], Some(42), &[8]), false),
+        // NOTE(interop): as with BIRD.
+        (&other, internal(&[64_496], Some(99), &[8]), true),
+        (
+            &other,
+            internal(&[64_496], Some(42), &[8, CLUSTER.0]),
+            false,
+        ),
         // The receiving half is a client's too, but it has no cluster.
-        (false, internal(&[64_496], Some(99), &[8]), true),
-        (false, internal(&[64_496], Some(42), &[8, CLUSTER.0]), false),
+        (&plain, internal(&[64_496], Some(99), &[8]), true),
+        (
+            &plain,
+            internal(&[64_496], Some(42), &[8, CLUSTER.0]),
+            false,
+        ),
         // Our identifier in a CLUSTER_LIST is a cluster's name.
-        (false, internal(&[64_496], Some(42), &[99]), false),
+        (&plain, internal(&[64_496], Some(42), &[99]), false),
     ] {
-        let from = if reflector { &from } else { &client };
         let mut rib = rib_with(&[from], Box::new(AcceptAll));
         let update = |rib: &mut Rib, a: &PathAttrs| {
             outputs(|o| rib.update(from.addr, &announce(&["198.51.100.0/24"], a), now(), o))
@@ -205,8 +221,8 @@ fn routes_that_have_been_here_are_ignored() {
 #[test]
 fn two_reflectors_do_not_loop() {
     // RFC 4456 §7: a client with two reflectors, which peer with each other
-    // as non-clients. In one cluster each ignores what the other reflected;
-    // in two, each takes it and prefers the client's own route.
+    // as non-clients. Each takes what the other reflected and prefers the
+    // client's own route. In one cluster it does not go to the clients again.
     for same_cluster in [true, false] {
         let other = ClusterId(if same_cluster { CLUSTER.0 } else { 5 });
         let client = of_reflector(1, Kind::Client);
@@ -226,8 +242,10 @@ fn two_reflectors_do_not_loop() {
         let out = outputs(|o| second.update(to_first.addr, &reflected, now(), o));
         let got = sent(&out, &client_of_other);
         if same_cluster {
-            assert_eq!(second.loc_rib(V4).count(), 0);
+            assert_eq!(second.loc_rib(V4).count(), 1);
             assert_eq!(got, None);
+            let offered = second.offered_after(client.addr, V4, None).count();
+            assert_eq!(offered, 0);
         } else {
             let r = got.unwrap().reflection.unwrap();
             // The client knows its own route by the ORIGINATOR_ID.
