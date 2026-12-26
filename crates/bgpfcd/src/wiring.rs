@@ -377,7 +377,10 @@ fn session_options(
         },
         compares: Compares {
             any_length: n.also.contains(&Also::AnyLength),
-            any_cost: n.also.contains(&Also::AnyCost),
+            // NOTE(interop): with `gateway direct` of BIRD the next hop is on a link of ours,
+            // and nobody is asked what it costs to get there, an IGP over that link either.
+            any_cost: n.also.contains(&Also::AnyCost)
+                || (config.bird.is_some() && n.next_hop_check == ast::NextHopCheck::On),
             all_meds: n.also.contains(&Also::AllMeds),
         },
         rejected: if n.also.contains(&Also::KeepFiltered) {
@@ -1425,5 +1428,27 @@ mod tests {
             "router-id 192.0.2.1; local-as 65000; policy A { term t { action accept; } }
              neighbor 192.0.2.2 { remote-as 65001; import A; export A; }"
         ));
+    }
+
+    /// Where a neighbor's next hops have to be on a link of ours, as BIRD has it for one next
+    /// to us, no metric of an IGP decides among them.
+    #[test]
+    fn next_hops_on_our_links_cost_nothing_in_a_file_of_birds() {
+        let any = |of: &str| {
+            let text = format!(
+                "router id 192.0.2.1; protocol bgp a {{ local as 65000; {of}
+                 ipv4 {{ import all; export none; }}; }}"
+            );
+            let cfg = bgpfc_config::parse_str("t", &text).unwrap();
+            peer_config(&cfg, &cfg.neighbors[0], None)
+                .settings
+                .options
+                .compares
+                .any_cost
+        };
+        assert!(any("neighbor 192.0.2.2 as 65001;"));
+        assert!(any("direct; neighbor 192.0.2.2 as 65000;"));
+        assert!(!any("neighbor 192.0.2.2 as 65000;"));
+        assert!(any("igp metric off; neighbor 192.0.2.2 as 65000;"));
     }
 }

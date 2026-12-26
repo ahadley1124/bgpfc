@@ -64,7 +64,8 @@ fn grouped(c: &config::Config) -> HashMap<IpAddr, Grouped> {
             internal: n.remote_as == local_as,
             local_as,
             any_length: n.also.contains(&config::Also::AnyLength),
-            any_cost: n.also.contains(&config::Also::AnyCost),
+            any_cost: n.also.contains(&config::Also::AnyCost)
+                || n.next_hop_check == config::NextHopCheck::On,
         };
         (n.addr, g)
     };
@@ -155,6 +156,8 @@ struct Shown<'a> {
 /// The routes to a table of a file in BIRD's language whose next hops are looked for in a table.
 #[derive(Default)]
 struct Recursive {
+    /// Whether the file is one, where the others have no metric.
+    known: bool,
     /// The neighbors whose are, each with whether its channel has this very table: what comes
     /// through a `pipe` says no more where its next hop was found.
     neighbors: HashMap<IpAddr, bool>,
@@ -180,6 +183,7 @@ impl Recursive {
             }
         }
         Recursive {
+            known: true,
             neighbors: neighbors.map(|n| (n.addr, is_its(n))).collect(),
             statics,
         }
@@ -384,7 +388,8 @@ impl Shown<'_> {
             if a.communities().any(|c| c == Community::LLGR_STALE) {
                 line.push('s');
             }
-            if let Some(cost) = way.map(|w| w.cost).filter(|c| *c > 0) {
+            let is_found = !self.recursive.known || self.recursive.has(r).is_some();
+            if let Some(cost) = way.map(|w| w.cost).filter(|c| *c > 0 && is_found) {
                 line.push('/');
                 line.push_str(&metric(cost, "?"));
             }

@@ -391,7 +391,9 @@ impl Rib {
             let route = self.locals.found(*p).map(|(_, l)| l);
             let first = route.and_then(|l| Some((l.ways.first()?, l.cost)));
             let hop = |(gateway, oif)| self.s.nexthops.learned_hop(gateway, oif);
-            (*p, first.map(|(way, cost)| (hop(*way), cost)))
+            // A network of ours that is a route by itself is the nearer one, and costs nothing.
+            let cost = |cost| if self.direct(*p).is_some() { 0 } else { cost };
+            (*p, first.map(|(way, c)| (hop(*way), cost(c))))
         });
         let shifts = self.s.nexthops.set_learned(ways.collect());
         self.next_hops_moved(&shifts, now, out);
