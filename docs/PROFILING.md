@@ -554,6 +554,8 @@ stayed:
 | the destinations of a next hop in 2 octets each, not 5 (`163253c`) | 625 MB | 618 MB | stays; without filters |
 | policy asked once for routes that share their attributes, and neighbors woken less often (`1c28ebd`, `042500a`) | 274 s | 224 s | stays; 100 neighbors with an export policy each, three tables of a million |
 | neighbors told while the kernel is busy (`c26a414`) | 20 s | 8 s | stays; to the last UPDATE after three neighbors were lost, with 1.1 million routes in the kernel |
+| free memory given back once nothing large has happened for a while, not only after a loss (`f663ceb`; #268) | 609 to 648 MB | 578 to 592 MB | stays; same times |
+| equal filters of a file in BIRD's language as one, so that neighbors told alike are told once (`f9d043f`) | more than 120 s | 37 s | stays; 34 s with the file in our own language |
 | UPDATEs to a neighbor gathered over time | | 5 to 10 % by estimate | not built: it would delay each |
 
 ### What takes no longer with more routes
