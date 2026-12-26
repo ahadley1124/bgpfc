@@ -314,6 +314,39 @@ pub trait Policies: Send + std::marker::Sync {
         rov: RovState,
     ) -> Imported;
 
+    /// [`Policies::import`] for one of several routes from `peer` with the same `attrs`,
+    /// as those of an UPDATE are. `last` says what policy did to the attributes of the one
+    /// before, by a number that is its own, and is told what it does to this one's. If that
+    /// is the same it need not be done again: `None` stands in place of the verdict, which
+    /// is that of the one before. `last` is `None` for what was no change, or none that a
+    /// number tells of.
+    ///
+    /// The default asks [`Policies::import`] for each, which is always correct.
+    fn import_next(
+        &self,
+        (peer, family, prefix): (&PeerInfo, AddressFamily, Prefix),
+        attrs: &AttrSet,
+        rov: RovState,
+        last: &mut Option<usize>,
+    ) -> (Option<Verdict>, Option<RovState>, bool) {
+        *last = None;
+        let i = self.import(peer, family, prefix, attrs, rov);
+        (Some(i.verdict), i.rov, i.undamped)
+    }
+
+    /// [`Policies::export_validated`] for one of several routes with the same `attrs` to
+    /// `peer`, likewise.
+    fn export_next(
+        &self,
+        (peer, family, prefix): (&PeerInfo, AddressFamily, Prefix),
+        attrs: &AttrSet,
+        egress: &Egress<'_>,
+        last: &mut Option<usize>,
+    ) -> Option<Verdict> {
+        *last = None;
+        Some(self.export_validated(peer, family, prefix, attrs, egress))
+    }
+
     /// Decide whether and how a Loc-RIB route is advertised to `peer`,
     /// before the RFC 4271 §5.1 rewriting for the session. `rov` is the
     /// state the route is used with: the one import policy set, else the
@@ -1146,29 +1179,82 @@ const UNTOLD: usize = 1 << 8;
 /// are, the more routes share an UPDATE, and the longer the peers wait for the first.
 const UNSENT: usize = 1 << 17;
 
-/// UPDATEs being built during one input, per peer and family. A short
-/// list: an input reaches a handful of peers.
+/// UPDATEs being built during one input, per peer and family.
 #[derive(Default)]
 struct Batches {
     own: Vec<(PeerId, AddressFamily, Batch)>,
+    /// What there is for each peer that something was asked or built for, by its number.
+    peers: Vec<ForPeer>,
     /// For those of `groups` that are told together.
     shared: Vec<groups::Shared>,
     groups: Arc<groups::Groups>,
+    /// What export policy made for each of them last.
+    made: Vec<LastMade>,
+}
+
+/// What export policy made last of a route from before the input, and of one of now.
+type LastMade = [Option<MadeFor>; 2];
+
+#[derive(Default)]
+struct ForPeer {
+    /// Where its batches are in [`Batches::own`]: one for each family of the input.
+    places: Vec<(AddressFamily, usize)>,
+    made: LastMade,
+}
+
+/// What export policy made of the attributes of a route, for the next one with the same
+/// ([`Policies::export_next`]).
+struct MadeFor {
+    family: AddressFamily,
+    from: PeerId,
+    of: Arc<AttrSet>,
+    /// What it did, by its own number.
+    did: usize,
+    /// What came of it: interned, unless it is what was sent before the input, which is
+    /// only compared with.
+    attrs: Arc<AttrSet>,
+}
+
+impl MadeFor {
+    fn exported(&self, past: bool) -> Exported {
+        let attrs = Arc::clone(&self.attrs);
+        if past {
+            Exported::Changed(attrs)
+        } else {
+            Exported::Own(attrs)
+        }
+    }
 }
 
 impl Batches {
+    fn for_peer(&mut self, peer: PeerId) -> &mut ForPeer {
+        let i = peer.index();
+        if self.peers.len() <= i {
+            self.peers.resize_with(i + 1, ForPeer::default);
+        }
+        &mut self.peers[i]
+    }
+
+    /// Time: O(f), f the families of the input.
     fn get(&mut self, peer: PeerId, family: AddressFamily) -> &mut Batch {
-        let i = if let Some(i) = self
-            .own
-            .iter()
-            .position(|(p, f, _)| *p == peer && *f == family)
-        {
-            i
+        let next = self.own.len();
+        let places = &mut self.for_peer(peer).places;
+        let i = if let Some((_, i)) = places.iter().find(|(f, _)| *f == family) {
+            *i
         } else {
+            places.push((family, next));
             self.own.push((peer, family, Batch::default()));
-            self.own.len() - 1
+            next
         };
         &mut self.own[i].2
+    }
+
+    /// Forget all that policy made, and where the batches were; the sets that this held.
+    ///
+    /// Time: O(p), p the peers something was built for.
+    fn forget(&mut self) -> impl Iterator<Item = Arc<AttrSet>> + '_ {
+        let made = (self.peers.drain(..).map(|p| p.made)).chain(self.made.drain(..));
+        made.flatten().flatten().flat_map(|m| [m.attrs, m.of])
     }
 }
 
@@ -1200,6 +1286,8 @@ struct Scratch {
     /// Attribute sets of the routes removed or replaced, released from
     /// the interner once nothing else of the UPDATE holds them.
     released: Vec<Arc<AttrSet>>,
+    /// What import policy made of the attributes of the UPDATE last.
+    made: Option<Made>,
     /// What the input comes to for the counts of the peer it is of.
     counts: Counts,
     /// Families in which import policy dropped a route of the UPDATE,
@@ -1219,6 +1307,27 @@ struct Scratch {
     input: InputCounters,
     /// The first route of the input held as [`Held::OffLink`].
     off_link: Option<(AddressFamily, Prefix, IpAddr)>,
+}
+
+/// What policy made of the attributes of a route, for the next one with the same
+/// ([`Policies::import_next`]).
+#[derive(Debug)]
+struct Made {
+    /// The peer the routes are from.
+    peer: IpAddr,
+    family: AddressFamily,
+    of: Arc<AttrSet>,
+    /// What it did, by its own number.
+    did: usize,
+    /// What came of it, interned.
+    attrs: Arc<AttrSet>,
+}
+
+impl Made {
+    /// Whether it is of a route from `peer` with `attrs`.
+    fn is_of(&self, peer: IpAddr, family: AddressFamily, attrs: &Arc<AttrSet>) -> bool {
+        Arc::ptr_eq(&self.of, attrs) && (self.peer, self.family) == (peer, family)
+    }
 }
 
 /// What an input changes of how many routes a peer has, per family.
@@ -2341,7 +2450,8 @@ impl Rib {
         self.s.emit(&mut scratch.batches, out);
         let memberships = (scratch.dirty.iter()).any(|d| d.family == AddressFamily::ROUTE_TARGET);
         scratch.dirty.clear();
-        for a in scratch.released.drain(..) {
+        let made = scratch.made.take().map(|m| [m.of, m.attrs]);
+        for a in scratch.released.drain(..).chain(made.into_iter().flatten()) {
             self.s.nexthops.pool.release(a);
         }
         scratch.trim();
@@ -3504,10 +3614,67 @@ impl Sessions {
         if theirs && !members::echoes(family, &self.peer(id).info) {
             return;
         }
-        let before = self.exported(self.exporting_before(), family, prefix, old, id);
-        let after = self.exported(self.exporting(), family, prefix, new, id);
+        let made = &mut batches.for_peer(id).made;
+        let (before, after) = self.exported_both(made, (family, prefix), (old, new), id);
         let batch = batches.get(id, family);
         self.offer(id, (family, prefix), (before, after), None, batch);
+    }
+
+    /// What export makes of `old`, the best route before the input, and of `new` for `to`,
+    /// `made` being what it made of such routes last.
+    fn exported_both(
+        &mut self,
+        [past, now]: &mut LastMade,
+        destination: (AddressFamily, Prefix),
+        (old, new): (Option<&Route>, Option<&Route>),
+        to: PeerId,
+    ) -> (Option<Exported>, Option<Exported>) {
+        let before = old.and_then(|r| self.exported_again(past, true, destination, r, to));
+        let after = new.and_then(|r| self.exported_again(now, false, destination, r, to));
+        (before, after)
+    }
+
+    /// [`exported`](Self::exported) where the route before may have had the same
+    /// attributes, of which policy mostly makes the same then. By the policies of before
+    /// the input if `past`.
+    fn exported_again(
+        &mut self,
+        made: &mut Option<MadeFor>,
+        past: bool,
+        (family, prefix): (AddressFamily, Prefix),
+        best: &Route,
+        to: PeerId,
+    ) -> Option<Exported> {
+        let is_of = |m: &&MadeFor| {
+            Arc::ptr_eq(&m.of, &best.attrs) && (m.from, m.family) == (best.peer, family)
+        };
+        let last = made.as_ref().filter(is_of);
+        let mut did = last.map(|m| m.did);
+        let by = if past {
+            self.exporting_before()
+        } else {
+            self.exporting()
+        };
+        let a = match self.exported_next(by, (family, prefix), best, to, &mut did) {
+            Next::Nothing => return None,
+            Next::Same => return last.map(|m| m.exported(past)),
+            Next::As(Exported::Changed(a)) if did.is_some() => a,
+            Next::As(e) => return Some(e),
+        };
+        let pool = &mut self.nexthops.pool;
+        let new = MadeFor {
+            family,
+            from: best.peer,
+            of: Arc::clone(&best.attrs),
+            // invariant: one that has a number, or it was given back above.
+            did: did?,
+            attrs: if past { a } else { pool.intern(a) },
+        };
+        let exported = new.exported(past);
+        for a in made.replace(new).into_iter().flat_map(|m| [m.attrs, m.of]) {
+            pool.release(a);
+        }
+        Some(exported)
     }
 
     /// How the route `best` to `prefix` is validated on its way to `to`.
@@ -3571,46 +3738,69 @@ impl Sessions {
         best: Option<&Route>,
         to: PeerId,
     ) -> Option<Exported> {
-        let best = best?;
+        match self.exported_next(by, (family, prefix), best?, to, &mut None) {
+            Next::As(e) => Some(e),
+            // There was no route before it.
+            Next::Nothing | Next::Same => None,
+        }
+    }
+
+    /// The same for the next of several routes, `last` being what policy did to the one
+    /// before, if that had the same attributes and came from the same peer, and becoming
+    /// what it did to this one.
+    fn exported_next(
+        &self,
+        by: Exporting<'_>,
+        (family, prefix): (AddressFamily, Prefix),
+        best: &Route,
+        to: PeerId,
+        last: &mut Option<usize>,
+    ) -> Next {
         if !self.reached(to, family, prefix)
             || !self.wants(by, to, family, prefix)
             || !self.has_member(by, to, family, &best.attrs)
         {
-            return None;
+            return Next::Nothing;
         }
         let source = Source::of(&self.peer(best.peer).info);
         let to = &self.peer(to).info;
         // The route is not offered to the policy at all when §9.2 rules
         // it out, so a policy cannot override those.
         if !export::eligible(family, source, to) {
-            return None;
+            return Next::Nothing;
         }
         let aggregate = source.peer == LocalSource::Aggregated.addr();
         if by.summaries.hide(prefix, aggregate, to) {
-            return None;
+            return Next::Nothing;
         }
         // RFC 9494 §4.3: "The route SHOULD NOT be advertised to any neighbor
         // from which the Long-Lived Graceful Restart Capability has not been
         // received", and to one "The LLGR_STALE community MUST NOT be removed".
         let long_lived = (self.peer(best.peer).info.options.long_lived).stale(&best.attrs);
         if long_lived && !to.options.long_lived.theirs {
-            return None;
+            return Next::Nothing;
         }
         let reflected = reflection::reflected(source, to);
         // RFC 4456 §8: no route is reflected without an ORIGINATOR_ID. One
         // kept from a session before we were a reflector (a stale route,
         // RFC 4724 §4.2) has none yet.
         if reflected && best.attrs.reflection().is_none() {
-            return None;
+            return Next::Nothing;
         }
         let egress = self.egress(by, prefix, best, to);
-        match (by.policies).export_validated(
-            to,
-            family,
-            self.cx.names.subject(prefix),
-            &best.attrs,
-            &egress,
-        ) {
+        // A label goes with the destination, and an accumulated metric with more than the
+        // attributes.
+        let plain = !to.options.edge.labels(family)
+            && self.services.is_none()
+            && best.attrs.aigp().is_none();
+        *last = last.filter(|_| plain);
+        let route = (to, family, self.cx.names.subject(prefix));
+        let verdict = by.policies.export_next(route, &best.attrs, &egress, last);
+        let Some(verdict) = verdict else {
+            return Next::Same;
+        };
+        *last = last.filter(|_| plain);
+        let exported = match verdict {
             Verdict::Reject => None,
             Verdict::Accept
                 if best.attrs.aigp().is_some() && to.options.aigp
@@ -3621,7 +3811,9 @@ impl Sessions {
                 if a.aigp.is_some() && to.options.aigp {
                     self.accumulate(by, family, best, &mut a, to);
                 }
-                self.label(by, (family, prefix), best, &mut a, to)?;
+                if self.label(by, (family, prefix), best, &mut a, to).is_none() {
+                    return Next::Nothing;
+                }
                 let a = Arc::<AttrSet>::from(a);
                 export::permitted(family, &a, to).then_some(Exported::Changed(a))
             }
@@ -3642,12 +3834,16 @@ impl Sessions {
                 }
                 if a.aigp.is_some() && to.options.aigp {
                     self.accumulate(by, family, best, &mut a, to);
+                    *last = None;
                 }
-                self.label(by, (family, prefix), best, &mut a, to)?;
+                if self.label(by, (family, prefix), best, &mut a, to).is_none() {
+                    return Next::Nothing;
+                }
                 let a = Arc::<AttrSet>::from(a);
                 export::permitted(family, &a, to).then_some(Exported::Changed(a))
             }
-        }
+        };
+        exported.map_or(Next::Nothing, Next::As)
     }
 
     /// Give `attrs`, made of the route `best` for `to`, the label that goes with its next hop, if
@@ -3976,6 +4172,9 @@ impl Sessions {
     /// Encode the batches, in peer address and family order, and empty
     /// them.
     fn emit(&mut self, batches: &mut Batches, out: &mut impl Sink) {
+        for a in batches.forget() {
+            self.nexthops.pool.release(a);
+        }
         self.emit_shared(batches, out);
         batches
             .own
@@ -4035,6 +4234,15 @@ fn another(old: Option<&Route>, new: Option<&Route>) -> bool {
         (Some(a), Some(b)) => !a.same(b),
         _ => true,
     }
+}
+
+/// What export makes of a route for a peer, after another with the same attributes.
+enum Next {
+    /// It is not advertised.
+    Nothing,
+    /// What it made of the one before.
+    Same,
+    As(Exported),
 }
 
 /// What export makes of a route for one peer, before the session rewrite.
@@ -4368,7 +4576,7 @@ fn receive(
     cx.flows.learn(unicast, &cx.names, family, prefix);
     let unused = unused(&cx.flows, prefix, info, part.attrs, damped);
     let judged = judge(
-        &*cx.policies,
+        (&*cx.policies, &mut scratch.made),
         cx.acting,
         &mut *nexthops,
         info,
@@ -4903,7 +5111,7 @@ impl Judged {
 /// moves routes between the candidates and [`Held::NextHop`] alone
 /// ([`Rib::kernel`]).
 fn judge(
-    policies: &dyn Policies,
+    (policies, made): (&dyn Policies, &mut Option<Made>),
     acting: Acting,
     nexthops: &mut NextHops,
     info: &PeerInfo,
@@ -4922,12 +5130,18 @@ fn judge(
         Arc::<AttrSet>::from(a)
     });
     let seen = migrated.as_ref().unwrap_or(attrs);
-    let Imported {
-        verdict,
-        rov: rov_set,
-        undamped,
-    } = policies.import(info, family, prefix, seen, rov);
-    let attrs = match verdict {
+    // The other routes of an UPDATE have the same attributes, of which policy mostly makes
+    // the same.
+    let before = made.as_ref().filter(|m| m.is_of(info.addr, family, attrs));
+    let mut did = before.map(|m| m.did);
+    let (verdict, rov_set, undamped) =
+        policies.import_next((info, family, prefix), seen, rov, &mut did);
+    let known = before.filter(|_| verdict.is_none());
+    let attrs = match verdict.unwrap_or(Verdict::Accept) {
+        _ if known.is_some() => {
+            // invariant: just asked.
+            Arc::clone(&known.unwrap().attrs)
+        }
         Verdict::Accept => migrated.map_or_else(|| Arc::clone(attrs), |a| nexthops.pool.intern(a)),
         Verdict::Modified(mut a) => {
             // RFC 9234 §5: the ingress procedure has run, and no policy may
@@ -4951,7 +5165,21 @@ fn judge(
             a.marks.next_hop = false;
             a.reflection = attrs.reflection().map(|r| Box::new(r.clone()));
             a.signed = attrs.signed().map(|s| Box::new(s.clone()));
-            nexthops.pool.intern(a)
+            let a = nexthops.pool.intern(a);
+            if let Some(did) = did {
+                let last = made.replace(Made {
+                    peer: info.addr,
+                    family,
+                    of: Arc::clone(attrs),
+                    did,
+                    attrs: Arc::clone(&a),
+                });
+                if let Some(last) = last {
+                    nexthops.pool.release(last.attrs);
+                    nexthops.pool.release(last.of);
+                }
+            }
+            a
         }
         Verdict::Reject => {
             let admitted = policies.import_reads_rov(info)

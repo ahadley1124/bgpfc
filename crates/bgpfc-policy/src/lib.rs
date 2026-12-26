@@ -215,14 +215,36 @@ impl PolicySet {
     /// Run the policy at `index` (from `names`); `None` rejects, as an
     /// unknown policy does.
     fn run_at(&self, index: Option<usize>, route: &Route<'_>) -> Imported {
+        let (verdict, rov, undamped) = self.run_next(index, route, &mut None);
+        // invariant: there was nothing to be the same as.
+        let verdict = verdict.unwrap_or(Verdict::Reject);
+        Imported {
+            verdict,
+            rov,
+            undamped,
+        }
+    }
+
+    /// The same as [`Policies::import_next`] has it. What a policy does to the attributes
+    /// has a number if one term does it, which accepts the route: that of the term. A
+    /// change depends on nothing of the route but its attributes, its family and its
+    /// neighbor ([`apply`]).
+    fn run_next(
+        &self,
+        index: Option<usize>,
+        route: &Route<'_>,
+        last: &mut Option<usize>,
+    ) -> (Option<Verdict>, Option<RovState>, bool) {
+        let before = last.take();
+        let rejected = (Some(Verdict::Reject), None, false);
         let Some(policy) = index.and_then(|i| self.policies.get(i)) else {
-            return Verdict::Reject.into();
+            return rejected;
         };
         // As the terms so far leave it, for the clauses of the next.
         let mut modified: Option<Arc<AttrSet>> = None;
         let mut rov_set: Option<RovState> = None;
         let mut undamped = false;
-        for term in &policy.terms {
+        for (n, term) in policy.terms.iter().enumerate() {
             let attrs = modified.as_deref().unwrap_or(route.attrs);
             // A later term sees the state an earlier one set, as it sees
             // the attributes an earlier one set.
@@ -234,8 +256,18 @@ impl PolicySet {
             {
                 continue;
             }
+            if term.rov.is_some() {
+                rov_set = term.rov;
+            }
+            undamped |= term.undamped;
             let mut changed = None;
             if !term.sets.is_empty() {
+                if modified.is_none() && term.action == Action::Accept {
+                    *last = Some(n);
+                    if before == *last {
+                        return (None, rov_set, undamped);
+                    }
+                }
                 let mut a = attrs.unpack();
                 for s in &term.sets {
                     match s {
@@ -248,10 +280,6 @@ impl PolicySet {
                 a.normalise();
                 changed = Some(a);
             }
-            if term.rov.is_some() {
-                rov_set = term.rov;
-            }
-            undamped |= term.undamped;
             match term.action {
                 Action::Accept => {
                     let verdict = match (changed, modified) {
@@ -259,18 +287,14 @@ impl PolicySet {
                         (None, Some(a)) => Verdict::Modified(a.unpack()),
                         (None, None) => Verdict::Accept,
                     };
-                    return Imported {
-                        verdict,
-                        rov: rov_set,
-                        undamped,
-                    };
+                    return (Some(verdict), rov_set, undamped);
                 }
                 // A rejected route is used with no state.
-                Action::Reject => return Verdict::Reject.into(),
+                Action::Reject => return rejected,
                 Action::Next => modified = changed.map(Arc::<AttrSet>::from).or(modified),
             }
         }
-        Verdict::Reject.into()
+        rejected
     }
 
     fn holds(&self, clause: &Clause, route: &Route<'_>, attrs: &AttrSet, rov: RovState) -> bool {
@@ -500,16 +524,14 @@ impl Engine {
             .map(|(_, i)| *i)
     }
 
-    /// What the export policy of `peer` makes of a route.
-    fn exported(
+    /// A route from `peer`, or to it, as policies see it.
+    fn route<'a>(
         &self,
-        peer: &PeerInfo,
-        family: AddressFamily,
-        prefix: Prefix,
-        attrs: &AttrSet,
-        (rov, egress): (RovState, Option<&Egress<'_>>),
-    ) -> Verdict {
-        let route = Route {
+        (peer, family, prefix): (&PeerInfo, AddressFamily, Prefix),
+        attrs: &'a AttrSet,
+        (rov, egress): (RovState, Option<&'a Egress<'a>>),
+    ) -> Route<'a> {
+        Route {
             prefix,
             family,
             attrs,
@@ -520,22 +542,13 @@ impl Engine {
             extended_next_hop: peer.extended_next_hop.contains(&family),
             rov,
             egress,
-        };
-        self.run(|n| n.1, peer, &route).verdict
+        }
     }
 
-    fn run(
-        &self,
-        which: fn(NeighborPolicies) -> Option<usize>,
-        peer: &PeerInfo,
-        route: &Route<'_>,
-    ) -> Imported {
-        match self.policies_of(peer) {
-            Some(p) => self.set.run_at(which(p), route),
-            // A peer without configured policies gets nothing and gives
-            // nothing (docs/config.md: every neighbor names both).
-            None => Verdict::Reject.into(),
-        }
+    /// The export policy of `peer`; there is none for a peer without configured policies,
+    /// which gets nothing and gives nothing (docs/config.md: every neighbor names both).
+    fn export_policy(&self, peer: &PeerInfo) -> Option<usize> {
+        self.policies_of(peer).and_then(|p| p.1)
     }
 }
 
@@ -556,25 +569,37 @@ impl Policies for Engine {
         attrs: &AttrSet,
         rov: RovState,
     ) -> Imported {
-        let route = Route {
-            prefix,
-            family,
-            attrs,
-            neighbor: peer.addr,
-            remote_as: peer.remote_as,
-            local_as: self.local_as,
-            local_addr: peer.local_addr,
-            extended_next_hop: peer.extended_next_hop.contains(&family),
+        let (verdict, rov, undamped) =
+            self.import_next((peer, family, prefix), attrs, rov, &mut None);
+        // invariant: there was no route before it.
+        let verdict = verdict.unwrap_or(Verdict::Reject);
+        Imported {
+            verdict,
             rov,
-            egress: None,
-        };
-        if let Some(source) = LocalSource::of(peer.addr) {
-            return match self.own(source) {
-                Some(i) => self.set.run_at(Some(i), &route),
-                None => Verdict::Accept.into(),
-            };
+            undamped,
         }
-        self.run(|n| n.0, peer, &route)
+    }
+
+    fn import_next(
+        &self,
+        (peer, family, prefix): (&PeerInfo, AddressFamily, Prefix),
+        attrs: &AttrSet,
+        rov: RovState,
+        last: &mut Option<usize>,
+    ) -> (Option<Verdict>, Option<RovState>, bool) {
+        let policy = match LocalSource::of(peer.addr) {
+            Some(source) => {
+                let own = self.own(source);
+                if own.is_none() {
+                    *last = None;
+                    return (Some(Verdict::Accept), None, false);
+                }
+                own
+            }
+            None => self.policies_of(peer).and_then(|p| p.0),
+        };
+        let route = self.route((peer, family, prefix), attrs, (rov, None));
+        self.set.run_next(policy, &route, last)
     }
 
     fn export(
@@ -585,7 +610,8 @@ impl Policies for Engine {
         attrs: &AttrSet,
         rov: RovState,
     ) -> Verdict {
-        self.exported(peer, family, prefix, attrs, (rov, None))
+        let route = self.route((peer, family, prefix), attrs, (rov, None));
+        self.set.run_at(self.export_policy(peer), &route).verdict
     }
 
     fn export_validated(
@@ -596,7 +622,21 @@ impl Policies for Engine {
         attrs: &AttrSet,
         egress: &Egress<'_>,
     ) -> Verdict {
-        self.exported(peer, family, prefix, attrs, (egress.used, Some(egress)))
+        let verdict = self.export_next((peer, family, prefix), attrs, egress, &mut None);
+        // invariant: there was no route before it.
+        verdict.unwrap_or(Verdict::Reject)
+    }
+
+    fn export_next(
+        &self,
+        (peer, family, prefix): (&PeerInfo, AddressFamily, Prefix),
+        attrs: &AttrSet,
+        egress: &Egress<'_>,
+        last: &mut Option<usize>,
+    ) -> Option<Verdict> {
+        let state = (egress.used, Some(egress));
+        let route = self.route((peer, family, prefix), attrs, state);
+        self.set.run_next(self.export_policy(peer), &route, last).0
     }
 
     fn export_reads_rov(&self, peer: &PeerInfo) -> bool {

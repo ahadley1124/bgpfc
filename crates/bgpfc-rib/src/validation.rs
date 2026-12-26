@@ -1207,7 +1207,7 @@ impl Pass<'_> {
             (peer.damper.as_ref()).is_some_and(|d| d.suppresses(self.family, prefix, path));
         let unused = unused(self.flows, prefix, &peer.info, &received, damped);
         let judged = judge(
-            self.policies,
+            (self.policies, &mut None),
             self.acting,
             &mut *self.nexthops,
             &peer.info,
