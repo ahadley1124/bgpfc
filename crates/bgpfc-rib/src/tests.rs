@@ -1739,6 +1739,7 @@ fn new_peer_receives_the_loc_rib_and_route_refresh_resends_it() {
 fn disabling(family: AddressFamily, mut d: DecodedUpdate) -> DecodedUpdate {
     d.disabled.push(bgpfc_wire::update::DisabledFamily {
         family,
+        ends_session: false,
         error: bgpfc_wire::error::DecodeError::update(
             bgpfc_wire::error::UpdateSubcode::OptionalAttributeError,
             Vec::new(),
