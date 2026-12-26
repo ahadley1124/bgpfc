@@ -26,6 +26,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::ops::Range;
 use std::sync::Arc;
 
+use bgpfc_wire::attribute::{Partial, code};
 use bgpfc_wire::bgpsec::LONGEST_SIGNATURE;
 use bgpfc_wire::community::{Community, ExtendedCommunity};
 use bgpfc_wire::error::EncodeError;
@@ -397,6 +398,7 @@ pub fn rewrite(
     }
     // Whether this changed the next hop or export policy did.
     out.drop_foreign_characteristics(None);
+    out.trim_partial();
     out
 }
 
@@ -471,6 +473,18 @@ fn sent_next_hop(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> NextH
     with_link_local(own.unwrap_or(attrs.next_hop()), to)
 }
 
+/// The Partial bits of what `to` is sent of `attrs`: none for the extended communities if none
+/// of them goes there. An Only to Customer attribute of ours has none either.
+fn sent_partial(attrs: &AttrSet, to: &PeerInfo) -> Partial {
+    let partial = attrs.partial();
+    let all = to.kind != PeerKind::External || tells_all(to);
+    if all || !partial.has(code::EXTENDED_COMMUNITIES) {
+        return partial;
+    }
+    let any = (attrs.ext_communities()).any(ExtendedCommunity::is_transitive);
+    Partial::those(|c| partial.has(c) && (any || c != code::EXTENDED_COMMUNITIES))
+}
+
 /// Whether [`rewrite`] makes `a` and `b` the same for `to`, worked out
 /// without making either: what the session overwrites or drops is not
 /// compared. When true the rewrites are equal, so the peer needs no new
@@ -493,6 +507,7 @@ pub fn same_rewrite(
         && a.communities().eq(b.communities())
         && a.large_communities().eq(b.large_communities())
         && a.unknown() == b.unknown()
+        && sent_partial(a, to) == sent_partial(b, to)
         && (family.is_unicast() && !to.options.edge.labels(family)
             || a.nlri_rest() == b.nlri_rest())
         && (!to.options.aigp || a.aigp() == b.aigp())

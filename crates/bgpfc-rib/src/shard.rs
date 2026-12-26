@@ -161,6 +161,7 @@ fn part(update: &DecodedUpdate, place: usize, of: usize) -> DecodedUpdate {
             mp_reach: mp_reach.filter(|r| !r.nlri.is_empty() || has_some(&r.objects)),
             mp_unreach: mp_unreach.filter(|r| !r.withdrawn.is_empty() || has_some(&r.objects)),
             attributes: m.attributes.clone(),
+            partial: m.partial,
             path_ids: m.path_ids.is_some().then(|| Box::new(own)),
         },
         treated_as_withdraw: update.treated_as_withdraw.clone(),
@@ -307,6 +308,7 @@ mod tests {
                     objects: Objects::default(),
                 }),
                 attributes: Vec::new(),
+                partial: bgpfc_wire::attribute::Partial::NONE,
                 path_ids,
             },
             ..DecodedUpdate::default()

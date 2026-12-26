@@ -1162,9 +1162,11 @@ fn drop_stale(
 /// `a` with the `LLGR_STALE` community, if it is without.
 fn with_llgr_stale(a: &AttrSet) -> Option<Arc<AttrSet>> {
     (!a.has_community(Community::LLGR_STALE)).then(|| {
-        let mut a = a.unpack();
-        a.add_community(Community::LLGR_STALE);
-        a.into()
+        let mut marked = a.unpack();
+        marked.add_community(Community::LLGR_STALE);
+        // The neighbor is who originated the route, or passed it on.
+        marked.mark_partial(a, false);
+        marked.into()
     })
 }
 

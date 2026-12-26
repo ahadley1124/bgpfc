@@ -34,8 +34,8 @@ use std::sync::Arc;
 use crate::aigp::Aigp;
 use crate::as_path::AsPath;
 use crate::attribute::{
-    Aggregator, Origin, PathAttribute, RawAttribute, code, encode_attribute, expected_flags, flags,
-    length, parse_raw, put_attribute,
+    Aggregator, Origin, Partial, PathAttribute, RawAttribute, code, encode_attribute,
+    expected_flags, flags, length, parse_raw, put_attribute,
 };
 use crate::bgpsec::{SecurePath, SignedFamilies};
 use crate::community::{decode_communities, decode_extended_communities, decode_large_communities};
@@ -218,6 +218,9 @@ pub struct UpdateMessage {
     pub mp_unreach: Option<MpUnreach>,
     /// All other path attributes, at most one per type code.
     pub attributes: Vec<PathAttribute>,
+    /// Which of them have the Partial bit (RFC 4271 §4.3), of those that do
+    /// not have their flags with them.
+    pub partial: Partial,
     /// The Path Identifiers that go with the prefixes of the four lists
     /// above (RFC 7911 §3); `None` on a session, or for a message, with no
     /// ADD-PATH family, so that no UPDATE costs anything for the feature
@@ -471,7 +474,7 @@ impl UpdateMessage {
             while let Some((_, octets)) = companions.pop_front_if(|(c, _)| *c < attr.code()) {
                 out.put_bytes(&octets);
             }
-            attr.encode(ctx.four_octet_as, out)?;
+            attr.encode_with(ctx.four_octet_as, self.partial, out)?;
             if !ctx.four_octet_as {
                 companions.extend(as4_companion(attr)?);
             }
@@ -569,6 +572,7 @@ impl UpdateMessage {
             mp_reach: st.mp_reach.take(),
             mp_unreach: st.mp_unreach.take(),
             attributes: std::mem::take(&mut st.attributes),
+            partial: st.partial,
             path_ids: (!ids.is_empty()).then(|| Box::new(ids)),
         };
         check_mandatory(&message, &mut st);
@@ -720,6 +724,8 @@ fn decode_field(
 
 /// The `AS4_PATH` or `AS4_AGGREGATOR` a two-octet session needs alongside
 /// `attr`, if any (RFC 6793 §4.2.2).
+///
+/// NOTE(interop): it is new and has no Partial bit, whatever `attr` has, as with BIRD.
 fn as4_companion(attr: &PathAttribute) -> Result<Option<(u8, Vec<u8>)>, EncodeError> {
     let mut value = Vec::new();
     let code = match attr {
@@ -762,6 +768,8 @@ fn split_fields(body: &[u8]) -> Result<Fields<'_>, UpdateError> {
 #[derive(Default)]
 struct State {
     attributes: Vec<PathAttribute>,
+    /// Which of them came with the Partial bit.
+    partial: Partial,
     mp_reach: Option<MpReach>,
     mp_unreach: Option<MpUnreach>,
     /// The Path Identifiers of those two (RFC 7911 §3).
@@ -815,7 +823,13 @@ impl State {
                 self.mp_unreach = Some(m);
                 self.mp_unreach_ids = ids;
             }
-            a => self.attributes.push(a),
+            a => {
+                // RFC 4271 §5: once set it "MUST NOT be set back to 0".
+                if raw.flags & flags::PARTIAL != 0 {
+                    self.partial.set(raw.code);
+                }
+                self.attributes.push(a);
+            }
         }
     }
 
@@ -2579,15 +2593,54 @@ mod tests {
                 Some(&PathAttribute::OnlyToCustomer(Asn(asn)))
             );
         }
-        // A Partial bit set by a speaker that did not know it is dropped
-        // with the rest of the flags we re-derive, and the value is kept.
+        // A Partial bit set by a speaker that did not know it is no error.
         let d = UpdateMessage::decode(&announce_with(&[0xe0, 35, 4, 0, 0, 0xfd, 0xe9]), &EBGP4)
             .unwrap();
         assert_eq!(d.treated_as_withdraw, None);
+        assert!(d.message.partial.has(code::ONLY_TO_CUSTOMER));
         assert_eq!(
             d.message.attribute(code::ONLY_TO_CUSTOMER),
             Some(&PathAttribute::OnlyToCustomer(Asn(65_001)))
         );
+    }
+
+    #[test]
+    fn the_partial_bit_of_a_known_attribute_is_kept() {
+        // RFC 4271 §5: it "MUST NOT be set back to 0 by the current AS".
+        let values: [(u8, &[u8]); 5] = [
+            (code::AGGREGATOR, &[0, 0, 0xfd, 0xe9, 192, 0, 2, 9]),
+            (code::COMMUNITIES, &[0xfd, 0xe9, 0, 1]),
+            (code::EXTENDED_COMMUNITIES, &[0, 2, 0xfd, 0xe9, 0, 0, 0, 1]),
+            (
+                code::LARGE_COMMUNITIES,
+                &[0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3],
+            ),
+            (code::ONLY_TO_CUSTOMER, &[0, 0, 0xfd, 0xe9]),
+        ];
+        for (code, value) in values {
+            for flags in [0xc0, 0xe0] {
+                let mut attr = Vec::new();
+                encode_attribute(flags, code, value, &mut attr).unwrap();
+                let d = UpdateMessage::decode(&announce_with(&attr), &EBGP4).unwrap();
+                assert_eq!((d.treated_as_withdraw, d.discarded), (None, vec![]));
+                assert_eq!(d.message.partial.has(code), flags == 0xe0);
+                let wire = d.message.encode(&ENC4).unwrap();
+                assert!(
+                    wire.windows(attr.len()).any(|w| w == attr),
+                    "{flags:x} {code}"
+                );
+            }
+        }
+        // A second one is discarded, and its flags with it (RFC 7606 §3 g).
+        let two = [0xc0, 8, 4, 0, 0, 0, 1, 0xe0, 8, 4, 0, 0, 0, 1];
+        let d = UpdateMessage::decode(&announce_with(&two), &EBGP4).unwrap();
+        assert_eq!(d.message.partial, Partial::NONE);
+        // RFC 4271 §4.3: of a well-known attribute it "MUST be set to 0", and so it is sent.
+        let atomic = [0x60, 6, 0];
+        let d = UpdateMessage::decode(&announce_with(&atomic), &EBGP4).unwrap();
+        assert_eq!(d.message.partial, Partial::NONE);
+        let wire = d.message.encode(&ENC4).unwrap();
+        assert!(wire.windows(3).any(|w| w == [0x40, 6, 0]));
     }
 
     #[test]

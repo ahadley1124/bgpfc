@@ -4348,6 +4348,7 @@ impl Sessions {
                 if long_lived && !by.policies.as_in_bird() {
                     a.add_community(Community::LLGR_STALE);
                 }
+                a.mark_partial(&best.attrs, LocalSource::of(source.peer).is_some());
                 if a.aigp.is_some() && to.options.aigp {
                     self.accumulate(by, family, best, &mut a, to);
                     *last = None;
@@ -5708,6 +5709,7 @@ fn judge(
             }
             // The mark of a MED export policy set (RFC 4271 §5.1.4).
             let ours = LocalSource::of(info.addr).is_some();
+            a.mark_partial(attrs, ours);
             // One of a route of our own is ours whoever set it.
             a.marks.med = ours && a.med.is_some() && !policies.as_in_bird();
             if !family.is_unicast() {

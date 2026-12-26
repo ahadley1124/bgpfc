@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::as_path::PathRef;
-use bgpfc_wire::attribute::{Aggregator, Origin};
+use bgpfc_wire::attribute::{Aggregator, Origin, Partial, code};
 use bgpfc_wire::bgpsec::Signed;
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::encap::Encap;
@@ -51,9 +51,9 @@ pub struct AttrSet<W: ?Sized = [u32]> {
     /// Not one of the attributes.
     place: Place,
     /// The next hop, who the route is only for the customers of, the aggregator, the
-    /// `AS_PATH`, and the three kinds of communities, one after the other: as many words
-    /// of each as the flags and the counts say. Then perhaps some more, which mean
-    /// nothing ([`AttrSet::sized`]).
+    /// `AS_PATH`, the three kinds of communities, and which attributes have the Partial bit,
+    /// one after the other: as many words of each as the flags and the counts say. Then
+    /// perhaps some more, which mean nothing ([`AttrSet::sized`]).
     words: W,
 }
 
@@ -93,6 +93,8 @@ struct Rare {
 pub(crate) struct Undo {
     /// The flags that differ.
     flags: u16,
+    /// The Partial bits that differ.
+    partial: u8,
     /// What was there, of what is not as it was.
     med: Option<u32>,
     local_pref: Option<u32>,
@@ -121,7 +123,7 @@ const WIDTHS: [usize; 3] = [1, 2, 3];
 impl Hash for Undo {
     fn hash<H: Hasher>(&self, state: &mut H) {
         // But for the rare attributes, which most have alike.
-        (self.flags, self.med, self.local_pref).hash(state);
+        (self.flags, self.partial, self.med, self.local_pref).hash(state);
         (&self.front, &self.path, &self.lists).hash(state);
     }
 }
@@ -163,6 +165,7 @@ impl Undo {
         let (here, there) = (received.lists(), after.lists());
         Undo {
             flags: received.flags.0 ^ after.flags.0,
+            partial: received.partial().bits() ^ after.partial().bits(),
             med: Some(received.med).filter(|v| *v != after.med),
             local_pref: Some(received.local_pref).filter(|v| *v != after.local_pref),
             front: unless_same(received.front(), after.front()),
@@ -189,6 +192,7 @@ impl Undo {
             }
             counts[i] = count((words.len() - from) / WIDTHS[i]);
         }
+        words.extend(partial_word(after.partial().bits() ^ self.partial));
         let [communities, ext_communities, large_communities] = counts;
         let (first_as, hops) = if self.path.is_none() {
             (after.first_as, after.hops)
@@ -226,6 +230,7 @@ impl Undo {
     pub(crate) fn makes(&self, received: &AttrSet, after: &AttrSet) -> bool {
         let (here, there) = (received.lists(), after.lists());
         received.flags.0 == after.flags.0 ^ self.flags
+            && received.partial().bits() == after.partial().bits() ^ self.partial
             && received.med == self.med.unwrap_or(after.med)
             && received.local_pref == self.local_pref.unwrap_or(after.local_pref)
             && received.front() == self.front.as_deref().unwrap_or(after.front())
@@ -259,7 +264,8 @@ impl Flags {
     const MED: u16 = 1 << 2;
     const LOCAL_PREF: u16 = 1 << 3;
     const ATOMIC: u16 = 1 << 4;
-    /// The next hop is an IPv6 one, and has a link-local address with it.
+    /// The next hop is an IPv6 one, and has a link-local address with it. The latter without
+    /// the former says that there is no next hop at all.
     const V6: u16 = 1 << 5;
     const LINK_LOCAL: u16 = 1 << 6;
     const OUR_MED: u16 = 1 << 7;
@@ -268,8 +274,9 @@ impl Flags {
     const KERNEL: u16 = 1 << 10;
     const NOWHERE: u16 = 1 << 11;
     const PREFERRED: u16 = 1 << 13;
-    /// There is no next hop at all.
-    const NO_NEXT_HOP: u16 = 1 << 12;
+    /// Some attributes have the Partial bit. Which, the word after the lists says: few routes
+    /// have any, and nothing on the way to the others is to make room for it.
+    const PARTIAL: u16 = 1 << 12;
     const OTC: u16 = 1 << 14;
     const AGGREGATOR: u16 = 1 << 15;
     /// Those of [`AttrSet::forward`].
@@ -277,7 +284,8 @@ impl Flags {
 
     fn of(a: &PathAttrs) -> Flags {
         let (v6, link_local) = match a.next_hop {
-            NextHop::Ipv4(_) | NextHop::None => (false, false),
+            NextHop::Ipv4(_) => (false, false),
+            NextHop::None => (false, true),
             NextHop::Ipv6 { link_local, .. } => (true, link_local.is_some()),
         };
         let bits = [
@@ -298,7 +306,7 @@ impl Flags {
                 Flags::KERNEL,
             ),
             (a.marks.forward == Forward::Nowhere, Flags::NOWHERE),
-            (a.next_hop == NextHop::None, Flags::NO_NEXT_HOP),
+            (a.partial != Partial::NONE, Flags::PARTIAL),
             (a.marks.preferred, Flags::PREFERRED),
             (a.otc.is_some(), Flags::OTC),
             (a.aggregator.is_some(), Flags::AGGREGATOR),
@@ -327,6 +335,11 @@ fn count(n: usize) -> u16 {
     u16::try_from(n).expect("invariant: fewer than 65536 words")
 }
 
+/// The word for the Partial bits `bits`, if there are any.
+fn partial_word(bits: u8) -> Option<u32> {
+    (bits != 0).then_some(u32::from(bits))
+}
+
 /// The high and the low 32 bits.
 fn halves(v: u64) -> [u32; 2] {
     // invariant: 32 bits.
@@ -346,10 +359,11 @@ fn v6_of(words: &[u32]) -> Ipv6Addr {
 }
 
 impl From<PathAttrs> for Arc<AttrSet> {
-    fn from(a: PathAttrs) -> Arc<AttrSet> {
+    fn from(mut a: PathAttrs) -> Arc<AttrSet> {
+        a.trim_partial();
         let flags = Flags::of(&a);
         let path = a.as_path.words();
-        let n = 11
+        let n = 12
             + path.len()
             + a.communities.len()
             + 2 * a.ext_communities.len()
@@ -369,6 +383,7 @@ impl From<PathAttrs> for Arc<AttrSet> {
         words.extend(a.communities.iter().map(|c| c.0));
         words.extend((a.ext_communities.iter()).flat_map(|c| halves(u64::from_be_bytes(c.0))));
         words.extend((a.large_communities.iter()).flat_map(|c| [c.global, c.local1, c.local2]));
+        words.extend(partial_word(a.partial.bits()));
         let rare = Rare {
             unknown: a.unknown,
             reflection: a.reflection,
@@ -464,6 +479,7 @@ impl AttrSet {
             aigp: self.aigp().map(|a| Box::new(a.clone())),
             nlri_rest: self.nlri_rest().into(),
             signed: self.signed().map(|s| Box::new(s.clone())),
+            partial: self.partial(),
             extra: self.extra().map(|e| Box::new(e.clone())),
         }
     }
@@ -565,8 +581,8 @@ impl AttrSet {
     /// How many words the next hop takes.
     fn next_hop_words(&self) -> usize {
         match (self.flags.has(Flags::V6), self.flags.has(Flags::LINK_LOCAL)) {
-            _ if self.flags.has(Flags::NO_NEXT_HOP) => 0,
-            (false, _) => 1,
+            (false, false) => 1,
+            (false, true) => 0,
             (true, false) => 4,
             (true, true) => 8,
         }
@@ -609,7 +625,7 @@ impl AttrSet {
             Forward::Kernel | Forward::Nowhere => return KERNELS,
             Forward::NextHop | Forward::Given => {}
         }
-        if self.flags.has(Flags::NO_NEXT_HOP) {
+        if self.next_hop_words() == 0 {
             KERNELS
         } else if self.flags.has(Flags::V6) {
             v6_of(&self.words[..4]).into()
@@ -718,6 +734,33 @@ impl AttrSet {
         Some(Aggregator {
             asn: Asn(self.words[at]),
             address: Ipv4Addr::from_bits(self.words[at + 1]),
+        })
+    }
+
+    /// Which of the known attributes have the Partial bit (RFC 4271 §5).
+    ///
+    /// Time: O(1).
+    #[must_use]
+    pub fn partial(&self) -> Partial {
+        if !self.flags.has(Flags::PARTIAL) {
+            return Partial::NONE;
+        }
+        let lists: usize = self.lists().iter().map(|l| l.len()).sum();
+        // The word holds an octet.
+        let word = self.list(usize::from(self.path) + lists, 1)[0];
+        Partial::from_bits(u8::try_from(word).unwrap_or_default())
+    }
+
+    /// Which of the attributes that [`Partial`] tells of there are.
+    ///
+    /// Time: O(1).
+    pub(crate) fn optional(&self) -> Partial {
+        Partial::those(|c| match c {
+            code::AGGREGATOR => self.flags.has(Flags::AGGREGATOR),
+            code::COMMUNITIES => self.communities > 0,
+            code::EXTENDED_COMMUNITIES => self.ext_communities > 0,
+            code::LARGE_COMMUNITIES => self.large_communities > 0,
+            _ => self.flags.has(Flags::OTC),
         })
     }
 

@@ -246,6 +246,7 @@ fn global(prefix: Prefix) -> bool {
 pub(crate) fn attributes(prefix: Prefix, origin: Origin, forward: Forward) -> PathAttrs {
     PathAttrs {
         signed: None,
+        partial: bgpfc_wire::attribute::Partial::NONE,
         extra: None,
         aigp: None,
         nlri_rest: Box::default(),

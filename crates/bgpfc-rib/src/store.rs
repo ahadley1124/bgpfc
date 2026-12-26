@@ -853,6 +853,7 @@ mod tests {
         Route {
             attrs: Arc::from(PathAttrs {
                 signed: None,
+                partial: bgpfc_wire::attribute::Partial::NONE,
                 extra: None,
                 nlri_rest: Box::default(),
                 aigp: None,

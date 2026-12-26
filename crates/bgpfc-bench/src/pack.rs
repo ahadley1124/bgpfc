@@ -222,6 +222,7 @@ fn announcement(family: AddressFamily, set: &AttrSet, nlri: Vec<Prefix>) -> (Upd
             (
                 UpdateMessage {
                     attributes,
+                    partial: set.partial,
                     nlri,
                     ..UpdateMessage::default()
                 },
@@ -232,6 +233,7 @@ fn announcement(family: AddressFamily, set: &AttrSet, nlri: Vec<Prefix>) -> (Upd
         (family, next_hop) => (
             UpdateMessage {
                 attributes,
+                partial: set.partial,
                 mp_reach: Some(MpReach {
                     family,
                     next_hop,
@@ -381,6 +383,7 @@ mod tests {
             .collect();
         let set = AttrSet {
             attributes: table(1, 1).sets[0].attributes.clone(),
+            partial: bgpfc_wire::attribute::Partial::NONE,
             next_hop: NextHop::Ipv6 {
                 global: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
                 link_local: None,

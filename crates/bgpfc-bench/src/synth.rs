@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use bgpfc_wire::as_path::AsPath;
-use bgpfc_wire::attribute::{Origin, PathAttribute};
+use bgpfc_wire::attribute::{Origin, Partial, PathAttribute};
 use bgpfc_wire::community::{Community, LargeCommunity};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
@@ -300,6 +300,7 @@ fn attribute_set(o: &SynthOpts, rng: &mut Rng, path: &[u32]) -> AttrSet {
     let next_hop = NextHop::Ipv4(o.next_hops[rng.index(o.next_hops.len())]);
     AttrSet {
         attributes,
+        partial: Partial::NONE,
         next_hop,
     }
 }

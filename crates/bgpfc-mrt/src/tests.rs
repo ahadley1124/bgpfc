@@ -3,7 +3,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use bgpfc_wire::attribute::Origin;
+use bgpfc_wire::attribute::{Origin, Partial};
 use bgpfc_wire::types::Asn;
 use proptest::prelude::*;
 
@@ -153,7 +153,7 @@ fn the_next_hop_stands_where_its_attribute_would() {
     ];
     let v4 = NextHop::Ipv4(Ipv4Addr::new(192, 0, 2, 2));
     assert_eq!(
-        attributes(Afi::Ipv4, v4, &list).unwrap(),
+        attributes(Afi::Ipv4, v4, (&list, Partial::NONE)).unwrap(),
         [
             0x40, 1, 1, 0, 0x40, 3, 4, 192, 0, 2, 2, 0x80, 4, 4, 0, 0, 0, 5, 0xc0, 35, 4, 0, 0, 0,
             1
@@ -168,14 +168,18 @@ fn the_next_hop_stands_where_its_attribute_would() {
         let mut b = vec![0x40, 1, 1, 0, 0x80, 4, 4, 0, 0, 0, 5, 0x80, 14, 17, 16];
         b.extend(global.octets());
         b.extend([0xc0, 35, 4, 0, 0, 0, 1]);
-        assert_eq!(attributes(afi, v6, &list).unwrap(), b);
+        assert_eq!(attributes(afi, v6, (&list, Partial::NONE)).unwrap(), b);
     };
     expected(Afi::Ipv6);
     // RFC 8950.
     expected(Afi::Ipv4);
     // And last where nothing comes after it.
-    let b = attributes(Afi::Ipv4, v4, &list[..1]).unwrap();
+    let b = attributes(Afi::Ipv4, v4, (&list[..1], Partial::NONE)).unwrap();
     assert_eq!(b, [0x40, 1, 1, 0, 0x40, 3, 4, 192, 0, 2, 2]);
+    // With the Partial bit that it came with.
+    let partial = Partial::those(|c| c == 35);
+    let b = attributes(Afi::Ipv4, v4, (&list[2..], partial)).unwrap();
+    assert_eq!(b[7..], [0xe0, 35, 4, 0, 0, 0, 1]);
 }
 
 /// A message with `body`.

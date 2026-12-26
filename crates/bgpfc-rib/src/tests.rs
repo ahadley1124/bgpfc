@@ -51,6 +51,7 @@ mod multipath;
 mod names;
 mod nexthop;
 mod orf;
+mod partial;
 mod reflection;
 mod refresh;
 mod reimport;
@@ -123,6 +124,7 @@ pub(crate) fn attrs(path: &[u32], next_hop: &str) -> PathAttrs {
     };
     PathAttrs {
         signed: None,
+        partial: bgpfc_wire::attribute::Partial::NONE,
         extra: None,
         nlri_rest: Box::default(),
         aigp: None,

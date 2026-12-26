@@ -129,6 +129,8 @@ fn a_route_kept_beyond_the_restart_time_is_the_last_resort() {
     );
     assert_eq!(best(&rib, OTHER), None);
     assert_eq!(best(&rib, NET), Some(a.addr));
+    // RFC 4271 §5: the attribute is not the originator's.
+    assert!(rib.routes(V4, p(NET))[0].attrs.partial().has(8));
     assert_eq!(
         last(&out, &takes),
         Told::Announced(vec![Community::LLGR_STALE])

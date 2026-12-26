@@ -304,6 +304,10 @@ fn export_policy_cannot_change_what_a_reflector_must_leave_alone() {
         let mut expected = internal(&[64_496], Some(1), &[CLUSTER.0]);
         // What §10 does not name is policy's.
         expected.communities = Box::new([Community(5)]);
+        // RFC 4271 §5: attached by another than the originator.
+        expected
+            .partial
+            .set(bgpfc_wire::attribute::code::COMMUNITIES);
         if all {
             expected.next_hop = NextHop::Ipv4(Ipv4Addr::new(10, 0, 0, 254));
         }

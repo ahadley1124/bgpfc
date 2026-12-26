@@ -541,6 +541,7 @@ mod tests {
     fn attrs(asn: u32) -> Arc<AttrSet> {
         Arc::from(PathAttrs {
             signed: None,
+            partial: bgpfc_wire::attribute::Partial::NONE,
             extra: None,
             nlri_rest: Box::default(),
             aigp: None,

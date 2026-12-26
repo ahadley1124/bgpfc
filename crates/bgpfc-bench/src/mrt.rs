@@ -124,6 +124,7 @@ fn attr_set(raw: &[u8], prefix: &Prefix) -> Option<AttrSet> {
     if decoded.treated_as_withdraw.is_some() {
         return None;
     }
+    let partial = decoded.message.partial;
     let mut attributes = decoded.message.attributes;
     let v4_next_hop = attributes.iter().find_map(|a| match a {
         PathAttribute::NextHop(n) => Some(*n),
@@ -143,6 +144,7 @@ fn attr_set(raw: &[u8], prefix: &Prefix) -> Option<AttrSet> {
     }
     Some(AttrSet {
         attributes,
+        partial,
         next_hop,
     })
 }

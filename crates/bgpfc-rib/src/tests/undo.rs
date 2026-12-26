@@ -1,6 +1,6 @@
 //! What a route came with, made of what policy made of it.
 
-use bgpfc_wire::attribute::{Aggregator, Origin};
+use bgpfc_wire::attribute::{Aggregator, Origin, Partial};
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use proptest::prelude::*;
 
@@ -19,6 +19,7 @@ fn any_attrs() -> impl Strategy<Value = PathAttrs> {
         any::<bool>(),
         prop::option::of(1u32..3),
         any::<bool>(),
+        (0u8..32).prop_map(Partial::from_bits),
     );
     let next_hop = prop::sample::select(vec!["192.0.2.1", "192.0.2.2", "2001:db8::1"]);
     let communities = (
@@ -38,7 +39,8 @@ fn any_attrs() -> impl Strategy<Value = PathAttrs> {
     )
         .prop_map(|(path, next_hop, numbers, communities)| {
             let mut a = attrs(&path, next_hop);
-            let (med, local_pref, atomic, otc, aggregated) = numbers;
+            let (med, local_pref, atomic, otc, aggregated, partial) = numbers;
+            a.partial = partial;
             (a.med, a.local_pref, a.atomic_aggregate) = (med, local_pref, atomic);
             a.otc = otc.map(Asn);
             a.origin = if atomic { Origin::Egp } else { Origin::Igp };
