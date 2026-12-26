@@ -3309,7 +3309,9 @@ impl Rib {
                     ..self.s.egress(by, prefix, &best, to)
                 };
                 let attrs = &best.attrs;
-                if by.stays(source, attrs, to) {
+                // RFC 9234 §5: nor is there anything for policy to say of these.
+                let marked = attrs.forward() != Forward::Nowhere && otc::blocks_egress(attrs, to);
+                if marked || by.stays(source, attrs, to) {
                     return None;
                 }
                 let names = self.s.cx.names.subject(prefix);
