@@ -31,3 +31,5 @@ cf82152 miri-wire PASS 585s
 f283403 miri-fib PASS 190s  
 cf82152 miri-rest PASS 747s  
 be3656e miri-rtr PASS 1261s  
+633ecf2 miri-rest PASS 725s  
+59aa3fa miri-rtr PASS 1142s  
