@@ -2,7 +2,7 @@
 //! FRR, each with nothing but the lines that a test gives it.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -76,6 +76,8 @@ impl Frr {
     #[must_use]
     pub fn start(lab: &Lab, ns: &str, config: &[(&str, &str)]) -> Frr {
         let dir = lab.dir.join(format!("frr-{ns}"));
+        // The sockets of ones that were here before say nothing of these.
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("frr dir");
         for (name, lines) in config {
             let text = format!("hostname frr\nlog stdout\n{lines}\n");
@@ -124,6 +126,46 @@ impl Frr {
         let words = format!("vtysh --vty_socket {dir} -d {daemon} -c '{command}'");
         sh(lab, &self.ns, &words)
     }
+}
+
+/// What `birdc` says at `socket`, but for its greeting, the times, BIRD's own numbers, and the
+/// order of the routes.
+///
+/// # Panics
+/// If there is no `birdc`.
+#[must_use]
+pub fn birdc(socket: &Path, command: &str) -> Vec<String> {
+    let mut cmd = Command::new("birdc");
+    let out = cmd.arg("-s").arg(socket).args(command.split(' ')).output();
+    let text = String::from_utf8_lossy(&out.expect("birdc").stdout).into_owned();
+    let is_time = |w: &&str| {
+        w.len() == 12 && w.matches(':').count() == 2 || w.contains('.') && w.parse::<f32>().is_ok()
+    };
+    let mut blocks: Vec<String> = Vec::new();
+    for line in text.lines().skip(1) {
+        // What is not counted here, and BIRD's own numbers.
+        if line.contains("Internal route handling")
+            || line.contains(" updates: ")
+            || line.contains(" withdraws: ")
+        {
+            continue;
+        }
+        let words = line.split([' ', ']', '\t']).filter(is_time);
+        let mut line = words.fold(line.trim_end().to_owned(), |l, w| l.replace(w, "TIME"));
+        // How many spaces are before a time goes by its length.
+        while line.contains("  TIME") {
+            line = line.replace("  TIME", " TIME");
+        }
+        match blocks.last_mut() {
+            Some(last) if line.starts_with('\t') => {
+                last.push('\n');
+                last.push_str(&line);
+            }
+            _ => blocks.push(line),
+        }
+    }
+    blocks.sort();
+    blocks
 }
 
 /// A route of the kernel in `ns`, without what it says of the interface.
