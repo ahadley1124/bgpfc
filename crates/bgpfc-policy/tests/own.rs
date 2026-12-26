@@ -245,3 +245,36 @@ fn a_route_without_a_path_is_of_no_as() {
     let of = [Valid, Invalid, NotFound].map(|s| seen(&[65_001], s));
     assert_eq!(of, [Some(3), Some(2), Some(1)]);
 }
+
+/// Each loop over the path doubles it, or adds a community for each AS and so on: such a filter
+/// fails, and the route is rejected, long before the numbers are more than a set of attributes
+/// counts. BIRD goes on, and has a route that it cannot send.
+#[test]
+fn a_filter_makes_no_attributes_without_end() {
+    let path = |loops: usize| {
+        let double = "for int a in bgp_path do bgp_path.prepend(a); ".repeat(loops);
+        let text = format!(
+            "protocol static own {{ ipv4 {{ import filter {{ bgp_path.prepend(65001); {double}
+             accept; }}; }}; route 10.0.0.0/24 blackhole; }}"
+        );
+        best(&text, |a| a.as_path().asns().count())
+    };
+    assert_eq!(path(0), Some(1));
+    assert_eq!(path(10), Some(1024));
+    assert_eq!(path(20), None);
+    // Each of the lists is short enough, and all together are not.
+    let lists = "int n = 0; bgp_path.prepend(65001);
+        for int a in bgp_path do bgp_path.prepend(a);";
+    let more = "for int a in bgp_path do { n = n + 1;
+        bgp_large_community.add((n, 1, 1)); bgp_ext_community.add((rt, 1, n)); }";
+    let text = |loops: usize| {
+        let double = "for int a in bgp_path do bgp_path.prepend(a); ".repeat(loops);
+        format!(
+            "protocol static own {{ ipv4 {{ import filter {{ {lists} {double} {more} accept; }};
+             }}; route 10.0.0.0/24 blackhole; }}"
+        )
+    };
+    let count = |a: &bgpfc_rib::AttrSet| a.large_communities().count();
+    assert_eq!(best(&text(3), count), Some(16));
+    assert_eq!(best(&text(13), count), None);
+}

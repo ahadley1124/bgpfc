@@ -20,6 +20,11 @@ const DEEPEST: usize = 100;
 /// How many statements and calls a filter may take for one route.
 const MOST_STEPS: u32 = 10_000_000;
 
+/// How many ASes or communities a filter may put together in one value. An UPDATE has room for
+/// fewer than 16,384 of them in all (RFC 8654 §4), and a loop over a path that prepends to it
+/// makes that many in a few lines.
+const LONGEST: usize = 20_000;
+
 /// The route that a filter runs on.
 pub trait Route {
     /// The value of an attribute, [`Value::Void`] if the route has none.
@@ -772,6 +777,9 @@ fn path_method(m: Method, p: &AsPath, given: &Value) -> Step1<Value> {
         return Ok(v);
     }
     let made = match (m, given) {
+        (Method::Prepend, Value::Int(_)) if p.words().len() > LONGEST => {
+            return wrong("AS path is too long for any message");
+        }
         (Method::Prepend, Value::Int(n)) => p.prepend(Asn(*n)),
         (Method::Delete, Value::Int(n)) => path_kept(p.by_ref(), |a| a != *n),
         (Method::Delete | Method::Filter, Value::Set(s))
@@ -821,6 +829,9 @@ fn edited(m: Method, v: &Value, given: &Value) -> Step1<Value> {
                     if !all.contains(&item) {
                         all.push(item);
                     }
+                }
+                if all.len() > LONGEST {
+                    return wrong("List is too long for any message");
                 }
             } else {
                 let mut kept = Vec::with_capacity(all.len());

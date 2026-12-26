@@ -341,7 +341,8 @@ impl Flags {
 fn count(n: usize) -> u16 {
     // invariant: a message has at most 65535 octets (RFC 8654 §4), and no
     // list has two of them for a word; policy adds what the configuration
-    // spells out.
+    // spells out, and a filter that goes round in a loop no more than
+    // `PathAttrs::is_oversized` lets through.
     u16::try_from(n).expect("invariant: fewer than 65536 words")
 }
 
