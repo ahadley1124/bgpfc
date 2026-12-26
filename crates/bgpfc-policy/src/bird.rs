@@ -932,6 +932,7 @@ pub(crate) fn run_next(
                 || e.on_link
                 || e.gateway.is_some()
                 || c.next_hop != NextHopRule::default()
+                || c.before.local_pref.is_some()
         });
         let depends = depends || names.asks_ways;
         let tells = !depends && !f.uses.has(Uses::CARRIES) && !f.uses.has(Uses::PRINTS);
@@ -944,6 +945,7 @@ pub(crate) fn run_next(
     }
     if route.egress.is_some_and(|e| e.is_sent) {
         next_hop(c, &mut seen);
+        local_pref(c, &mut seen);
     }
     Some(match seen.now {
         Now::Before(_) => Verdict::Accept,
@@ -961,13 +963,25 @@ fn prepare(c: &ChannelFilter, seen: &mut Seen<'_>) {
         extra.preference = Some(n);
     }
     if let Some(n) = c.before.local_pref
+        && seen.route.egress.is_none()
         && seen.route.kind == PeerKind::External
     {
         seen.attrs().local_pref.get_or_insert(n);
     }
 }
 
-/// `next hop self` and `next hop keep`, for what the filter has not set itself.
+/// `default bgp_local_pref`, for a route of our own that the filter has given none.
+fn local_pref(c: &ChannelFilter, seen: &mut Seen<'_>) {
+    if let Some(n) = c.before.local_pref
+        && seen.route.kind != PeerKind::External
+        && LocalSource::of(seen.from.0).is_some()
+    {
+        seen.attrs().local_pref.get_or_insert(n);
+    }
+}
+
+/// `next hop self`, `next hop keep` and `next hop address`, for what the filter has not set
+/// itself.
 fn next_hop(c: &ChannelFilter, seen: &mut Seen<'_>) {
     let is_for = |f: For| match f {
         For::None => false,
@@ -987,13 +1001,22 @@ fn next_hop(c: &ChannelFilter, seen: &mut Seen<'_>) {
     let (own, keep) = (is_for(c.next_hop.own) || unknown, is_for(c.next_hop.keep));
     let ours = c.next_hop.address.unwrap_or(seen.route.local_addr);
     let on_link = seen.route.egress.is_some_and(|e| e.on_link) && seen.takes_next_hop();
-    if own {
+    let is_ours = LocalSource::of(seen.from.0).is_some();
+    let fits = ours.is_ipv4() == seen.route.prefix.addr().is_ipv4() || seen.route.extended_next_hop;
+    // One of our own that goes several ways has no one router to tell of, whatever is kept.
+    let is_shared = is_ours && seen.has_a_next_hop() && fits;
+    let is_shared = is_shared && seen.route.egress.is_some_and(|e| e.gateway.is_none());
+    if own || is_shared {
         seen.set_next_hop(ours);
     } else if (keep || on_link) && seen.has_a_next_hop() {
         seen.attrs().marks.forward = Forward::Given;
     }
     // The router that packets go to, and not one that is found through it.
-    let through = seen.route.egress.and_then(|e| e.gateway).filter(|_| !own);
+    let through = seen
+        .route
+        .egress
+        .and_then(|e| e.gateway)
+        .filter(|_| !own && !is_shared);
     if let Some(gateway) = through
         && seen.has_a_next_hop()
         && gateway != seen.next_hop()
@@ -1001,6 +1024,16 @@ fn next_hop(c: &ChannelFilter, seen: &mut Seen<'_>) {
         let forward = seen.attrs().marks.forward;
         seen.set_next_hop(gateway);
         seen.attrs().marks.forward = forward;
+        return;
+    }
+    // Where the session would put our address, ours is the one that the file has.
+    let is_put = if is_ours {
+        through.is_none()
+    } else {
+        seen.route.kind == PeerKind::External && !keep && !on_link
+    };
+    if c.next_hop.address.is_some() && is_put {
+        seen.set_next_hop(ours);
     }
 }
 

@@ -337,8 +337,7 @@ pub fn rewrite(
             // discriminate among multiple exit or entry points".
             out.med = sent_med(attrs, to);
             // RFC 4271 §5.1.5: LOCAL_PREF is never sent to external peers.
-            out.local_pref = (to.options.passes.local_pref)
-                .then(|| attrs.local_pref().unwrap_or(DEFAULT_LOCAL_PREF));
+            out.local_pref = passed_local_pref(attrs, to);
             // RFC 4360 §6: non-transitive extended communities stay in
             // the AS.
             if !to.options.is_client() && out.ext_communities.iter().any(|c| !c.is_transitive()) {
@@ -405,6 +404,15 @@ pub fn rewrite(
 fn sent_med(attrs: &AttrSet, to: &PeerInfo) -> Option<u32> {
     let passes = to.options.is_client() || to.options.passes.med;
     (attrs.med()).filter(|_| attrs.marks().med || passes)
+}
+
+/// The `LOCAL_PREF` an external peer is sent, if the configuration has it be told (RFC 4271
+/// §5.1.5 has it not be): none for a route of our own that policy has given none, of which
+/// [`Extra::source`](crate::Extra::source) speaks.
+fn passed_local_pref(attrs: &AttrSet, to: &PeerInfo) -> Option<u32> {
+    let is_own = attrs.extra().is_some_and(|e| e.source.is_some());
+    let default = (!is_own).then_some(DEFAULT_LOCAL_PREF);
+    (attrs.local_pref().or(default)).filter(|_| to.options.passes.local_pref)
 }
 
 /// `next_hop` with the link-local address that goes with it to `to`. RFC 2545
@@ -490,6 +498,7 @@ pub fn same_rewrite(
             let all = to.options.is_client();
             let transitive = |x: &ExtendedCommunity| all || x.is_transitive();
             sent_med(a, to) == sent_med(b, to)
+                && passed_local_pref(a, to) == passed_local_pref(b, to)
                 && a.ext_communities()
                     .filter(transitive)
                     .eq(b.ext_communities().filter(transitive))

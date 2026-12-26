@@ -728,14 +728,15 @@ impl Lower<'_> {
                 preference: c.preference.filter(|n| *n != 100),
                 local_pref: b.number(Number::DefaultLocalPref).filter(|n| *n != 100),
             };
-            import.push(from);
             let mut to = ChannelFilter::new(family, c.export.clone().unwrap_or(Through::None));
             to.within = c.export_in;
+            to.before.local_pref = from.before.local_pref;
             to.next_hop = NextHop {
                 own: c.bgp.next_hop_self.unwrap_or(For::None),
                 keep: c.bgp.next_hop_keep.unwrap_or(For::None),
                 address: c.bgp.next_hop_address,
             };
+            import.push(from);
             export.push(to);
         }
         n.import = self.filtering(&format!("{}.import", p.name), import);

@@ -211,6 +211,14 @@ impl Route {
         self.verdicts.used()
     }
 
+    /// Whether the kernel shares its packets among several next hops, as those of a route of our
+    /// own with many.
+    ///
+    /// Time: O(1).
+    pub(crate) fn goes_several_ways(&self) -> bool {
+        self.attrs.extra().is_some_and(|e| e.hops.is_some())
+    }
+
     /// The attributes as the peer sent them.
     ///
     /// Time: O(1).

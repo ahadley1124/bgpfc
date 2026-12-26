@@ -41,7 +41,8 @@ pub struct Settings {
     pub filterings: Vec<Filtering>,
     /// Every protocol, in the order of the file.
     pub protocols: Vec<Protocol>,
-    /// The routing tables, `master4` and `master6` first.
+    /// The routing tables that there are, in the order in which BIRD comes to have them, with
+    /// their kinds.
     pub tables: Vec<(Arc<str>, u8)>,
     /// What names stand for, for the commands.
     pub symbols: Arc<Symbols>,
@@ -254,7 +255,8 @@ impl ChannelFilter {
 pub struct Before {
     /// `preference`.
     pub preference: Option<u32>,
-    /// `default bgp_local_pref`, for routes that come without.
+    /// `default bgp_local_pref`, for routes that come without; of an export filter, what routes
+    /// of our own that have none after it go out with to a neighbor who is told of it.
     pub local_pref: Option<u32>,
 }
 

@@ -1,9 +1,15 @@
 //! What the filters of a configuration in BIRD's language see of a route of our own.
 
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
 use bgpfc_policy::Engine;
-use bgpfc_rib::{OriginSaid, Origination, Rib};
+use bgpfc_rib::local::Way;
+use bgpfc_rib::nexthop::{KernelChange, KernelRoute, KernelTable, KernelUpdate, Via};
+use bgpfc_rib::{Network, OriginSaid, Origination, PeerInfo, Rib, SessionOptions};
 use bgpfc_wire::attribute::Origin;
-use bgpfc_wire::types::{AddressFamily, Asn};
+use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
+use bgpfc_wire::update::PeerKind;
 
 /// What `of` finds in the best route to the first network of a file.
 fn best<T>(text: &str, of: impl Fn(&bgpfc_rib::AttrSet) -> T) -> Option<T> {
@@ -78,4 +84,90 @@ fn a_static_route_may_have_a_preference_of_its_own() {
     let c = "protocol static c { ipv4 { preference 9; import filter { bgp_med = bgp_med + 1;
         accept; }; }; route 10.0.0.0/24 blackhole { preference = 300; bgp_med = 5; }; }";
     assert_eq!(of(&format!("{b} {c}")), Some((Some(300), Some(6))));
+}
+
+/// The next hop and the `LOCAL_PREF` that a static route which goes `way` has for a neighbor
+/// with `options` in its block and `channel` in its channel, as export policy leaves it.
+fn sent(way: Way, (options, channel): (&str, &str)) -> (IpAddr, Option<u32>) {
+    let text = format!(
+        "router id 192.0.2.1; protocol static {{ ipv4; route 10.0.0.0/24 blackhole; }}
+         protocol bgp a {{ local 192.0.2.1 as 65000; neighbor 192.0.2.9 as 65000; {options}
+           ipv4 {{ import all; export all; {channel} }}; }}"
+    );
+    let config = bgpfc_config::parse_str("test", &text).unwrap_or_else(|e| panic!("{e}"));
+    let engine = Engine::new(&config).unwrap();
+    let mut rib = Rib::with_policies(Asn(65_000), Box::new(engine));
+    let (now, out) = (Instant::now(), &mut Vec::new());
+    let connected = KernelRoute {
+        prefix: "192.0.2.0/24".parse().unwrap(),
+        metric: 0,
+        via: Via::Unicast {
+            gateway: None,
+            oif: 2,
+            onlink: false,
+            labels: bgpfc_wire::encap::Stack::default(),
+        },
+        protocol: 2,
+    };
+    let kernel = KernelUpdate::Changes(vec![KernelChange::Route(connected)]);
+    rib.kernel_table(KernelTable::Own, kernel, now, out);
+    let v4 = AddressFamily::IPV4_UNICAST;
+    let peer = PeerInfo {
+        damping: None,
+        filters: Vec::new(),
+        addr: IpAddr::from([192, 0, 2, 9]),
+        local_addr: IpAddr::from([192, 0, 2, 1]),
+        remote_as: Asn(65_000),
+        router_id: RouterId::new(9).unwrap(),
+        kind: PeerKind::Internal,
+        families: vec![v4],
+        receive_families: vec![v4],
+        four_octet_as: true,
+        extended_messages: false,
+        route_refresh: true,
+        extended_next_hop: Vec::new(),
+        advertisement_interval: Duration::ZERO,
+        prefix_limits: Vec::new(),
+        add_path_receive: Vec::new(),
+        add_path_send: Vec::new(),
+        role: None,
+        restart: None,
+        enhanced_refresh: None,
+        reflector: None,
+        options: SessionOptions::default(),
+    };
+    rib.peer_up(peer.clone(), now, out);
+    let network = &config.originate.as_ref().unwrap().networks[0];
+    let own = Network {
+        way: Some(way),
+        source: network.source,
+        ..Network::default()
+    };
+    let own = Origination {
+        networks: [(network.prefix, own)].into(),
+        ..Origination::default()
+    };
+    rib.set_origination(own, now, out);
+    let (_, a) = rib.adj_rib_out(peer.addr, v4).next().unwrap();
+    (a.next_hop_addr(), a.local_pref())
+}
+
+/// A neighbor is told of the one router that a static route goes to, else of our address, which
+/// `next hop address` says; and of the preference that is the default of its block.
+#[test]
+fn neighbors_are_told_where_a_static_route_goes() {
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let to = |s: &str| Way::Gateway(ip(s));
+    let both = || Way::Several(vec![(to("192.0.2.7"), 1), (to("192.0.2.8"), 1)]);
+    let (ours, given) = (ip("192.0.2.1"), "next hop address 192.0.2.77;");
+    assert_eq!(sent(to("192.0.2.7"), ("", "")).0, ip("192.0.2.7"));
+    assert_eq!(sent(to("192.0.2.7"), ("", given)).0, ip("192.0.2.7"));
+    assert_eq!(sent(both(), ("", "")).0, ours);
+    assert_eq!(sent(both(), ("", "next hop keep;")).0, ours);
+    assert_eq!(sent(both(), ("", given)).0, ip("192.0.2.77"));
+    let own = "next hop self; next hop address 192.0.2.77;";
+    assert_eq!(sent(to("192.0.2.7"), ("", own)).0, ip("192.0.2.77"));
+    assert_eq!(sent(both(), ("", "")).1, None);
+    let preferred = ("default bgp_local_pref 150;", "");
+    assert_eq!(sent(both(), preferred).1, Some(150));
 }

@@ -109,6 +109,8 @@ which bgpfc-igpd does not.
 which a neighbor on the same link is told as it is, and which routes are kept back. Two things
 nobody acts on differ: the order of the capabilities in an OPEN, and the Partial bit (RFC 4271
 §4.3), which BIRD sets on communities that a filter adds to a route that had none.
+A route of our own goes to an `rs client` with our AS in its path, as RFC 4271 §5.1.2 has it, where
+BIRD sends an empty path, which many routers refuse from a neighbor of another AS.
 
 **Next hops** resolve in the kernel's routing table, in which bgpfcd sees all routes but its
 own, and through the static routes of the file. In BIRD they resolve in a table of its own, in
