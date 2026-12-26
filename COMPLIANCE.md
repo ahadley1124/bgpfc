@@ -812,7 +812,7 @@ attribute with the routes it passes on.
 | 3 | One AIGP TLV when the attribute is created; of several received the first counts, and the others are passed along unchanged | SHOULD / MUST | done | wire/aigp.rs | aigp.rs `the_first_metric_counts_and_the_rest_is_kept` |
 | 3.2 | A malformed attribute, or one with the Transitive bit, is ignored and not passed along | MUST | done (attribute discard) | wire/update.rs `accumulated_metric` | update.rs `a_malformed_aigp_attribute_is_discarded` |
 | 3.2 | Several TLVs of a type, or unknown ones, do not make it malformed | MUST NOT | done | wire/aigp.rs `first` | aigp.rs `the_first_metric_counts_and_the_rest_is_kept` |
-| 3.2 | One whose first value is the maximum is malformed | SHOULD | done | wire/aigp.rs `decode` | aigp.rs `a_metric_is_capped` |
+| 3.2 | One whose first value is the maximum is malformed | SHOULD | deviates (it is taken, and is the greatest metric, as BIRD has it and as a capped sum is, §3.4: NOTE(interop)) | wire/aigp.rs `decode` | aigp.rs `a_metric_is_capped`, update.rs `a_malformed_aigp_attribute_is_discarded` |
 | 3.3 | AIGP_SESSION for each session: on for IBGP, off for EBGP by default | MUST / SHOULD | done (`aigp`) | bgpfcd/wiring.rs | config golden `aigp.conf` |
 | 3.3 | With it off the attribute is not sent, and one received is ignored and not passed along | MUST NOT / MUST | done | rib/export.rs `rewrite`, rib/lib.rs `admit` | rib/tests/aigp.rs `the_metric_grows_with_the_next_hop` |
 | 3.3 | That one was received there is logged, rate-limited | SHOULD | done (once a session) | bgpfcd/peer.rs | |

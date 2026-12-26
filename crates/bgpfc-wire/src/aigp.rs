@@ -68,16 +68,19 @@ impl Aigp {
     }
 
     /// Read the attribute's value. `None` for a malformed one, which "MUST be
-    /// quietly ignored and not passed along" (§3.2): TLVs that do not fill it,
-    /// a first AIGP TLV of another length, or one with the highest value there
-    /// is, which "SHOULD be considered to be malformed".
+    /// quietly ignored and not passed along" (§3.2): TLVs that do not fill it, or
+    /// a first AIGP TLV of another length.
+    ///
+    /// NOTE(interop): one with the highest value there is "SHOULD be considered to be malformed".
+    /// BIRD takes it as the greatest metric, and passes it on, which it is where a sum is
+    /// capped (§3.4), and so do we.
     #[must_use]
     pub fn decode(value: &[u8]) -> Option<Aigp> {
         let metric = match first(value).ok()? {
             Some(at) => Some(u64::from_be_bytes(*value.get(at..)?.first_chunk()?)),
             None => None,
         };
-        (metric != Some(u64::MAX)).then(|| Aigp {
+        Some(Aigp {
             metric,
             tlvs: value.into(),
         })
@@ -154,7 +157,8 @@ mod tests {
     #[test]
     fn a_metric_is_capped() {
         assert_eq!(Aigp::new(u64::MAX - 1).plus(9).metric(), Some(u64::MAX));
-        assert_eq!(Aigp::decode(Aigp::new(u64::MAX).as_bytes()), None);
+        let most = Aigp::new(u64::MAX);
+        assert_eq!(Aigp::decode(most.as_bytes()), Some(most));
     }
 
     #[test]

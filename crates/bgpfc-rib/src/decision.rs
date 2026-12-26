@@ -129,6 +129,10 @@ impl Neighbor {
 
     /// What [`Candidate::neighbor_as`] is for a route of this peer with `attrs`.
     ///
+    /// NOTE(interop): an external route without a path has the peer's AS, which RFC 4271
+    /// §9.1.2.2 c) calls "the neighbor AS from which the route was received". BIRD has ours
+    /// there, and so compares the MEDs of such routes from different ASes.
+    ///
     /// Time: as there.
     fn neighbor_as(&self, attrs: &AttrSet) -> Asn {
         if self.compares.all_meds {
