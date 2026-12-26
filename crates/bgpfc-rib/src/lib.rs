@@ -2216,6 +2216,10 @@ impl Rib {
             let limit = info.limit(Counted::Accepted, family);
             let all = info.limit(Counted::Received, family);
             for (k, &prefix) in prefixes.iter().enumerate() {
+                if k % AT_ONCE == 0 {
+                    let next = &prefixes[k..prefixes.len().min(k + AT_ONCE)];
+                    look_at(&self.tables, &nexthops.pool, family, next);
+                }
                 let path = path_at(path_ids, k);
                 let kept = receive(
                     cx,
@@ -4298,6 +4302,44 @@ struct Part<'a> {
     damper: Option<&'a damping::Damper>,
 }
 
+/// Destinations looked at together before an UPDATE changes them.
+const AT_ONCE: usize = 32;
+
+/// Have the best routes to `prefixes` at hand, as `Rib::glance` does.
+///
+/// Time: O(n), n the prefixes.
+fn look_at(tables: &FamilyMap<Table>, pool: &AttrPool, family: AddressFamily, prefixes: &[Prefix]) {
+    if prefixes.len() > 1
+        && let Some(table) = tables.get(family)
+    {
+        table.glance(prefixes, |dest| {
+            let first = dest.iter().next();
+            first.map_or(0, |(r, _)| AttrSet::glance(pool.attrs(r)))
+        });
+    }
+}
+
+/// The validation state of a route for `prefix` from `origin`, if the first route there is
+/// has the same origin: what the lookup of RFC 6811 §2 gives depends on these two alone,
+/// and the states of all routes are those of the present validation data
+/// ([`Rib::validation_changed`]).
+///
+/// Time: O(1).
+fn known_rov(
+    cx: &Context,
+    tables: &FamilyMap<Table>,
+    pool: &AttrPool,
+    (family, prefix): (AddressFamily, Prefix),
+    origin: RouteOrigin,
+) -> Option<RovState> {
+    if !family.is_unicast() || !cx.validation.looks() {
+        return None;
+    }
+    let (first, _) = tables.get(family)?.get(prefix)?.iter().next()?;
+    let theirs = pool.origin_at_hand(first, cx.us.outside)?;
+    (theirs == origin).then(|| first.verdicts().rov())
+}
+
 /// Put the route to `prefix` with Path Identifier `path` (zero where the
 /// peer `info` sends none) in the Adj-RIB-In, as import policy and
 /// enforcement make of it. RFC 7911 §5: the route is the prefix with its
@@ -4315,7 +4357,8 @@ fn receive(
     #[cfg(feature = "profiling")]
     let _span = bgpfc_prof::Timer::start(&bgpfc_prof::metrics::RIB_INSERT);
     let family = part.family;
-    let rov = cx.validation.rov(prefix, part.origin);
+    let rov = known_rov(cx, tables, &nexthops.pool, (family, prefix), part.origin)
+        .unwrap_or_else(|| cx.validation.rov(prefix, part.origin));
     let damped = (part.damper).is_some_and(|d| d.suppresses(family, prefix, path));
     let unicast = Unicast {
         tables,
