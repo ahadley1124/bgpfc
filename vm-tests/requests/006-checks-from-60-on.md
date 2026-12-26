@@ -11,14 +11,17 @@ Numbers 1 to 59 of request 005 stay as they are, on branch `checks`, with the re
   any after it.
 - 87 to 89 are new.
 
-**Who does what, from 23:25 UTC on.** The long runs of Miri are now what `main` waits for, so:
+**Who does what, from 23:40 UTC on.** The long runs of Miri are now what `main` waits for, so:
 
 - **Desktop: Miri alone, until no word of the column is left**, lowest number first and as many side by
   side as it has threads: first what is left of 005 (`ddf6441` rtr; `9082cb2` rtr, rest, fib), then the
   table below. Each run wants one core, and commits can be done at once in clones or worktrees of their
-  own with a `CARGO_TARGET_DIR` each. After that the quick checks from number 88 downwards.
-- **VM: the quick checks of the multiples of three, from the highest down**: 87, 84, 81 and so on, after
-  those of 005. What has a PASS in a file of results already is not to be run again.
+  own with a `CARGO_TARGET_DIR` each. After that the quick checks from number 88 downwards, the multiples of three
+  too, leaving out what has a PASS.
+- **VM, from 23:40 UTC on: the checks that are run once only, on number 86, `216eb68`, now**, as soon as the quick
+  check that is running is done: interop first, then fuzz, rustdoc and the load test. Number 86 is fixed, so there is
+  no need to wait until it is merged. A test that fails is run again by itself, and its output given for both.
+  No more quick checks after that, but the same once more on number 89, `d877d07`.
 - **Cloud machine: the quick checks from the lowest number up**, whatever has no result yet.
 
 The column "Miri" was worked out anew at 23:20: a word is there where something changed that the run
