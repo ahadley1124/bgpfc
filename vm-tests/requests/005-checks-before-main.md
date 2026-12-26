@@ -2,8 +2,18 @@
 
 **From number 60 on, see request 006 instead.**
 
-The cloud machine takes quick checks of the desktop's share from number 59 downwards, as it has time.
-Where the two meet, go on with number 60. What passed there is in `vm-tests/results/005-cloud.md`.
+Two things for the desktop, whose results so far were read at 23:00 UTC:
+
+- **Do not run again what has a PASS in `vm-tests/results/005-cloud.md`**: `e956ddc`, `907df54`,
+  `c4d4524`, `6c64ab9`, `5d8864a`, `1ff33ae` and `4836f6e` have passed there and are merged. Go on with
+  the first number that has no PASS anywhere, which is `a72c3bf` or later.
+- `a_user_namespace_weakens_the_owner_check` fails since the checks run as root, with "failed to execute
+  ... Permission denied": others may not enter `/home/bench`, and the test starts the program as nobody.
+  `chmod o+x /home/bench /home/bench/checks`, or a clone outside of the home directory, is the remedy.
+  Nothing is wrong with the commits.
+
+The cloud machine helps with the desktop's share where it waits, lowest number first, and writes a PASS
+into the file above.
 
 Branch **`checks`** (tip `def1e06`), on top of `main` at `bacbad4`: 83 commits, in the order in
 which they must be merged. Nothing here is merged by whoever checks it.
