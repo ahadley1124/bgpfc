@@ -63,8 +63,8 @@ impl Sessions {
         prefix: Prefix,
         dest: Option<&Destination>,
     ) -> Option<Exported> {
-        let best = dest.and_then(Destination::best);
-        let after = self.exported(self.exporting(), family, prefix, best, id);
+        let best = dest.and_then(|d| self.best(d));
+        let after = self.exported(self.exporting(), family, prefix, best.as_ref(), id);
         if !self.serves(id) {
             return after;
         }
@@ -121,8 +121,7 @@ impl Sessions {
             {
                 continue;
             }
-            // invariant: fewer than 2^32 peers.
-            let id = PeerId(u32::try_from(i).unwrap());
+            let id = PeerId::at(i);
             let before = Exporting {
                 past: true,
                 validation: (self.validated_by.as_deref()).unwrap_or(&*self.cx.validation),

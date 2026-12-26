@@ -333,7 +333,7 @@ impl Rib {
                 break;
             }
             if aggregate.config.takes(p)
-                && let Some(seen) = dest.best().and_then(|r| Seen::of(r, own))
+                && let Some(seen) = self.s.best(dest).and_then(|r| Seen::of(&r, own))
             {
                 aggregate.note(&seen, true);
             }
@@ -467,8 +467,9 @@ impl Rib {
                 summaries: old,
                 ..self.s.exporting()
             };
-            let before = self.s.exported(before, family, p, dest.best(), id);
-            let after = (self.s).exported(self.s.exporting(), family, p, dest.best(), id);
+            let best = self.s.best(dest);
+            let before = self.s.exported(before, family, p, best.as_ref(), id);
+            let after = (self.s).exported(self.s.exporting(), family, p, best.as_ref(), id);
             (self.s).offer(id, (family, p), (before, after), Some(dest), &mut batch);
         }
         self.s.send(id, family, batch, out);

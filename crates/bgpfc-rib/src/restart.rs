@@ -36,7 +36,8 @@ use bgpfc_wire::types::AddressFamily;
 use crate::attr_set::AttrSet;
 use crate::multipath::Discard;
 use crate::nexthop::NextHops;
-use crate::store::{PeerId, Route, Table};
+use crate::pool::{AttrPool, Packed};
+use crate::store::{PeerId, Table};
 use crate::walk::Walk;
 use crate::{
     Decide, Destination, Output, PeerState, Rib, Scratch, Sink, drop_routes, merge_all, shrink_heap,
@@ -514,8 +515,9 @@ impl Rib {
         // Each set of attributes once, however many routes have it.
         let mut marked: HashMap<*const AttrSet, Arc<AttrSet>> = HashMap::new();
         for (_, dest) in table.after(None) {
-            for (r, _) in dest.iter().filter(|(r, _)| r.stale && r.peer == id) {
-                for a in std::iter::once(&r.attrs).chain(&r.received) {
+            for (r, _) in dest.iter().filter(|(r, _)| r.is_stale() && r.peer() == id) {
+                let pool = &self.s.nexthops.pool;
+                for a in [pool.attrs(r), pool.received(r)] {
                     if !a.has_community(Community::LLGR_STALE) {
                         marked.entry(Arc::as_ptr(a)).or_insert_with(|| {
                             let mut a = a.unpack();
@@ -532,25 +534,31 @@ impl Rib {
             if dest.position_stale(id).is_none() {
                 return true;
             }
-            let old = dest.best().cloned();
+            let old = nexthops.best(dest);
             for i in 0..dest.len() {
-                let r = dest.route_mut(i);
-                if !r.stale || r.peer != id {
+                let packed = dest.route_mut(i);
+                if !packed.is_stale() || packed.peer() != id {
                     continue;
                 }
                 routes += 1;
+                let pool = &mut nexthops.pool;
+                let mut r = pool.open(packed);
                 for a in std::iter::once(&mut r.attrs).chain(&mut r.received) {
                     if let Some(new) = marked.get(&Arc::as_ptr(a)) {
-                        scratch.released.push(std::mem::replace(a, Arc::clone(new)));
+                        *a = Arc::clone(new);
                     }
                 }
+                let marked = pool.pack(&r);
+                let was = pool.unpack(std::mem::replace(packed, marked));
+                scratch.released.push(was.attrs);
+                scratch.released.extend(was.received);
             }
             decide.run(nexthops, dest);
             scratch.dirty.push(crate::Dirty {
                 family,
                 prefix,
                 old,
-                new: dest.best().cloned(),
+                new: nexthops.best(dest),
                 merged: false,
             });
             true
@@ -1069,7 +1077,7 @@ impl Rib {
         now: Instant,
         out: &mut impl Sink,
     ) -> usize {
-        self.drop_stale_where(id, family, why, |_| true, now, out)
+        self.drop_stale_where(id, family, why, |_, _| true, now, out)
     }
 
     /// Those of them that `which` holds for.
@@ -1078,7 +1086,7 @@ impl Rib {
         id: PeerId,
         family: AddressFamily,
         why: StaleEnd,
-        which: fn(&Route) -> bool,
+        which: fn(&AttrPool, &Packed) -> bool,
         now: Instant,
         out: &mut impl Sink,
     ) -> usize {
@@ -1112,31 +1120,29 @@ fn drop_stale(
     nexthops: &mut NextHops,
     table: &mut Table,
     family: AddressFamily,
-    (id, which): (PeerId, fn(&Route) -> bool),
+    (id, which): (PeerId, fn(&AttrPool, &Packed) -> bool),
     scratch: &mut Scratch,
 ) {
-    let find = |dest: &Destination| {
+    let find = |pool: &AttrPool, dest: &Destination| {
         (0..dest.len()).find(|i| {
             let r = dest.route(*i);
-            r.stale && r.peer == id && which(r)
+            r.is_stale() && r.peer() == id && which(pool, r)
         })
     };
     table.retain(|prefix, dest: &mut Destination| {
-        if let Some(mut i) = find(dest) {
-            let old = dest.best().cloned();
+        if let Some(mut i) = find(&nexthops.pool, dest) {
+            let old = nexthops.best(dest);
             // A peer sent with ADD-PATH has a stale route for each path.
             loop {
                 scratch.note_touched((id, dest.id(i)), (family, prefix), true);
-                let removed = dest.remove(i);
-                let key = removed.next_hop();
-                nexthops.unlink(key, prefix, !dest.has_next_hop(key, None));
+                let removed = crate::take(nexthops, prefix, dest, i);
                 scratch.note_removed(family, &removed);
                 scratch.released.push(removed.attrs);
                 scratch.released.extend(removed.received);
                 if dest.is_empty() {
                     break;
                 }
-                match find(dest) {
+                match find(&nexthops.pool, dest) {
                     Some(next) => i = next,
                     None => break,
                 }
@@ -1146,7 +1152,7 @@ fn drop_stale(
                 family,
                 prefix,
                 old,
-                new: dest.best().cloned(),
+                new: nexthops.best(dest),
                 merged: false,
             });
         }
@@ -1156,6 +1162,8 @@ fn drop_stale(
 
 /// Whether a route is not to be kept as a long-lived one, by the word of its
 /// peer or of policy (RFC 9494 §4.2).
-fn unwilling(r: &Route) -> bool {
-    r.attrs.has_community(Community::NO_LLGR) || r.received().has_community(Community::NO_LLGR)
+fn unwilling(pool: &AttrPool, r: &Packed) -> bool {
+    [pool.attrs(r), pool.received(r)]
+        .iter()
+        .any(|a| a.has_community(Community::NO_LLGR))
 }

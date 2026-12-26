@@ -192,15 +192,15 @@ fn plan(
 
 impl Sessions {
     /// A candidate route for Phase 2, from route `i` of `dest`.
-    fn candidate<'a>(&self, dest: &'a Destination, i: usize) -> Candidate<'a> {
+    fn candidate(&self, dest: &Destination, i: usize) -> Candidate<'_> {
         let route = dest.route(i);
         Candidate {
-            from: self.peer(route.peer).neighbor,
-            attrs: &route.attrs,
-            rov: route.effective_rov(),
-            aspa: route.verdicts.aspa(),
+            from: self.peer(route.peer()).neighbor,
+            attrs: self.pool().attrs(route),
+            rov: route.verdicts().used(),
+            aspa: route.verdicts().aspa(),
             path_id: dest.id(i),
-            cost: self.nexthops.cost(route.next_hop()),
+            cost: self.nexthops.cost(self.pool().next_hop(route)),
         }
     }
 
@@ -227,16 +227,12 @@ impl Sessions {
         };
         let mut paths = Vec::with_capacity(dest.candidates());
         for route in 0..dest.candidates() {
-            if let Some(exported) = self.exported(
-                self.exporting(),
-                family,
-                prefix,
-                Some(dest.route(route)),
-                to,
-            ) {
+            let candidate = self.pool().open(dest.route(route));
+            let by = self.exporting();
+            if let Some(exported) = self.exported(by, family, prefix, Some(&candidate), to) {
                 paths.push(Chosen {
                     route,
-                    src: dest.route(route).peer,
+                    src: candidate.peer,
                     rx: dest.id(route),
                     exported,
                 });
@@ -283,8 +279,7 @@ impl Sessions {
             if to.leaving || to.info.path_limit(family).is_none() {
                 continue;
             }
-            // invariant: fewer than 2^32 peers.
-            let id = PeerId(u32::try_from(i).unwrap());
+            let id = PeerId::at(i);
             let batch = batches.get(id, family);
             self.sync_paths(id, family, prefix, dest, Sync::Change, batch);
         }
@@ -591,7 +586,7 @@ mod tests {
         }
     }
 
-    fn sent(src: u32, rx: u32, tx: u32, a: &Arc<AttrSet>) -> SentPath {
+    fn sent(src: u16, rx: u32, tx: u32, a: &Arc<AttrSet>) -> SentPath {
         SentPath {
             src: PeerId(src),
             rx,
@@ -600,7 +595,7 @@ mod tests {
         }
     }
 
-    fn chosen(src: u32, rx: u32, a: &Arc<AttrSet>) -> Chosen {
+    fn chosen(src: u16, rx: u32, a: &Arc<AttrSet>) -> Chosen {
         Chosen {
             route: 0,
             src: PeerId(src),

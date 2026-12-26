@@ -335,13 +335,14 @@ impl Rib {
                     (self.s).sync_paths(id, family, prefix, Some(dest), Sync::Change, &mut batch);
                     continue;
                 }
+                let best = self.s.best(dest);
                 let before = Exporting {
                     filter: Some(&old),
                     ..self.s.exporting()
                 };
-                let before = self.s.exported(before, family, prefix, dest.best(), id);
+                let before = self.s.exported(before, family, prefix, best.as_ref(), id);
                 let by = self.s.exporting();
-                let after = self.s.exported(by, family, prefix, dest.best(), id);
+                let after = self.s.exported(by, family, prefix, best.as_ref(), id);
                 (self.s).offer(
                     id,
                     (family, prefix),

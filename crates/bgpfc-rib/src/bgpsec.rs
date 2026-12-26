@@ -142,14 +142,14 @@ impl Rib {
         for (family, table) in self.tables.iter() {
             for (prefix, dest) in table.iter() {
                 for (route, id) in dest.iter() {
-                    let Some(signed) = route.received().signed() else {
+                    let Some(signed) = self.s.pool().received(route).signed() else {
                         continue;
                     };
                     let named = |b: &bgpfc_wire::bgpsec::SignatureBlock| {
                         let by = signed.path.segments.iter().zip(&b.signatures);
                         by.into_iter().any(|(s, x)| keys(s.asn, &x.ski))
                     };
-                    let info = &self.s.peer(route.peer).info;
+                    let info = &self.s.peer(route.peer()).info;
                     if info.kind == PeerKind::External && signed.path.known().is_some_and(named) {
                         out.push(SignedRoute {
                             peer: info.addr,

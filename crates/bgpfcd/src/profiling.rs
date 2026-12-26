@@ -414,6 +414,7 @@ fn duplication(peer: IpAddr, rib: &Rib) -> Line {
         .field("attr_sets", d.attr_sets)
         .field("attr_values", d.attr_values)
         .field("interned", d.interned)
+        .field("pool_bytes", d.pool_bytes)
         .field("as_paths", d.as_paths)
         .field("as_path_bytes", d.as_path_bytes)
         .field("as_path_bytes_if_interned", d.as_path_bytes_if_interned)
@@ -522,6 +523,7 @@ mod tests {
             "attr_sets",
             "as_paths",
             "interned",
+            "pool_bytes",
             "pre_policy",
             "pacing_bytes",
             "walk_ms",

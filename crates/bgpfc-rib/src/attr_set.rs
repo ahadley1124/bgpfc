@@ -23,11 +23,11 @@ use bgpfc_wire::types::{Asn, RouterId};
 
 use crate::attrs::{Chunks, Forward, Marks, PathAttrs, UnknownAttribute};
 use crate::nexthop::{Hop, KERNELS, Target};
+use crate::pool::Place;
 use crate::reflection::Reflection;
 
 /// The path attributes of a route, packed. Equal ones are equal attributes,
 /// as [`PathAttrs::normalise`] left their lists.
-#[derive(Clone, PartialEq, Eq)]
 pub struct AttrSet {
     /// The next hop, the `AS_PATH`, and the three kinds of communities, one
     /// after the other: as many words of each as the counts below say.
@@ -46,9 +46,27 @@ pub struct AttrSet {
     ext_communities: u16,
     large_communities: u16,
     flags: Flags,
+    /// Not one of the attributes.
+    place: Place,
 }
 
-const _: () = assert!(size_of::<AttrSet>() == 48);
+// An `Arc` of one takes 80 octets of the C library's, as one of 48 would.
+const _: () = assert!(size_of::<AttrSet>() == 56);
+
+impl PartialEq for AttrSet {
+    fn eq(&self, other: &AttrSet) -> bool {
+        let numbers = |a: &AttrSet| {
+            (
+                (a.med, a.local_pref, a.first_as, a.flags),
+                (a.path, a.hops),
+                (a.communities, a.ext_communities, a.large_communities),
+            )
+        };
+        numbers(self) == numbers(other) && self.words == other.words && self.rare == other.rare
+    }
+}
+
+impl Eq for AttrSet {}
 
 /// Attributes that few routes have.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -184,11 +202,17 @@ impl From<PathAttrs> for AttrSet {
             ext_communities: count(a.ext_communities.len()),
             large_communities: count(a.large_communities.len()),
             flags,
+            place: Place::default(),
         }
     }
 }
 
 impl AttrSet {
+    /// Where the pool of the routes has it.
+    pub(crate) fn place(&self) -> &Place {
+        &self.place
+    }
+
     /// The attributes a field each, to change them.
     #[must_use]
     pub fn unpack(&self) -> PathAttrs {

@@ -41,7 +41,8 @@ use bgpfc_wire::vpn::Label;
 use crate::Held;
 use crate::labels::Labels;
 use crate::peer::PeerInfo;
-use crate::store::Destination;
+use crate::pool::AttrPool;
+use crate::store::{Destination, Route};
 
 /// A route of the kernel's main table a next hop may resolve through.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -781,6 +782,9 @@ pub(crate) struct NextHops {
     /// Slots whose destinations or resolution the input changed, each once
     /// ([`Tracked::changed`]).
     changed: Vec<u32>,
+    /// The attributes of the routes in the tables, which say what next hops
+    /// they have.
+    pub(crate) pool: AttrPool,
 }
 
 /// `addr` as the prefixes that cover it alone, as it is and as the
@@ -1095,16 +1099,24 @@ impl NextHops {
     /// or validation.
     pub(crate) fn remark(&mut self, prefix: Prefix, before: &[Target], dest: &Destination) {
         for (i, (r, _)) in dest.iter().enumerate() {
-            let k = r.next_hop();
-            if !dest.iter().take(i).any(|(o, _)| o.next_hop() == k) && !before.contains(&k) {
+            let k = self.pool.next_hop(r);
+            let mut others = dest.iter().take(i);
+            if !others.any(|(o, _)| self.pool.next_hop(o) == k) && !before.contains(&k) {
                 self.mark(k, prefix, true);
             }
         }
         for (i, &k) in before.iter().enumerate() {
-            if !before[..i].contains(&k) && !dest.has_next_hop(k, None) {
+            if !before[..i].contains(&k) && !dest.has_next_hop(&self.pool, k, None) {
                 self.mark(k, prefix, false);
             }
         }
+    }
+
+    /// The best route of `dest`, to work with.
+    ///
+    /// Time: O(1).
+    pub(crate) fn best(&self, dest: &Destination) -> Option<Route> {
+        dest.best().map(|r| self.pool.open(r))
     }
 
     /// The hop of `addr` now, if it resolves.

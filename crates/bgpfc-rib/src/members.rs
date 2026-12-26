@@ -18,6 +18,7 @@ use crate::addpath::Sync;
 use crate::attr_set::AttrSet;
 use crate::export::Batch;
 use crate::peer::PeerInfo;
+use crate::pool::Packed;
 use crate::store::PeerId;
 use crate::walk::Walk;
 use crate::{Exporting, Rib, Sessions, Sink};
@@ -156,7 +157,7 @@ impl Rib {
         let mut keys = BTreeSet::new();
         if let Some(table) = self.tables.get(FAMILY) {
             for (object, dest) in table.iter() {
-                let theirs = |(r, _): (&crate::store::Route, _)| r.peer == id && r.held.is_none();
+                let theirs = |(r, _): (&Packed, _)| r.peer() == id && !r.is_held();
                 if dest.iter().any(theirs) {
                     keys.extend(self.s.cx.names.key(object).map(|(_, key)| key.into()));
                 }
@@ -177,7 +178,7 @@ impl Rib {
             let paths = self.s.peer(id).info.path_limit(family).is_some();
             let mut batch = Batch::default();
             for (object, dest) in self.tables.get(family).iter().flat_map(|t| t.iter()) {
-                let mut routes = dest.iter().map(|(r, _)| &r.attrs);
+                let mut routes = dest.iter().map(|(r, _)| self.s.pool().attrs(r));
                 if routes.all(|a| old.wants(a) == new.wants(a)) {
                     continue;
                 }
@@ -189,9 +190,10 @@ impl Rib {
                     members: Some(&old),
                     ..self.s.exporting()
                 };
-                let before = self.s.exported(before, family, object, dest.best(), id);
+                let best = self.s.best(dest);
+                let before = self.s.exported(before, family, object, best.as_ref(), id);
                 let by = self.s.exporting();
-                let after = self.s.exported(by, family, object, dest.best(), id);
+                let after = self.s.exported(by, family, object, best.as_ref(), id);
                 let change = (before, after);
                 (self.s).offer(id, (family, object), change, Some(dest), &mut batch);
             }

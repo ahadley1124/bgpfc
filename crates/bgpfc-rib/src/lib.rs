@@ -86,6 +86,7 @@ mod orf;
 pub mod otc;
 pub mod pacing;
 pub mod peer;
+mod pool;
 #[cfg(feature = "profiling")]
 pub mod profiling;
 pub mod reflection;
@@ -159,8 +160,9 @@ use nexthop::{
 };
 use pacing::{Clock, Jitter, Now, Offer, Pace, Pacing, Tick};
 
+use pool::{AttrPool, Packed};
 use shutdown::Local;
-use store::{Destination, FamilyMap, Hint, PeerId, PrefixMap, Route, Table, Verdicts};
+use store::{Destination, FamilyMap, PeerId, PrefixMap, Route, Table, Verdicts};
 use walk::Walk;
 
 /// What a policy decided about a route.
@@ -240,6 +242,19 @@ pub enum Held {
 }
 
 impl Held {
+    /// Every one, in the order they are declared.
+    pub(crate) const ALL: [Held; 9] = [
+        Held::Policy,
+        Held::Enforcement,
+        Held::Startup,
+        Held::Aspa,
+        Held::NextHop,
+        Held::OffLink,
+        Held::Damped,
+        Held::Flow,
+        Held::Bgpsec,
+    ];
+
     /// The name used in logs and control output: `policy`,
     /// `enforcement`, `startup`, `aspa`, `next-hop`, `off-link`, `damped`,
     /// `flow-validation` or `bgpsec`.
@@ -1596,14 +1611,15 @@ impl Rib {
         }
         if let Some(table) = self.tables.get(family) {
             for (prefix, dest) in table.iter() {
+                let best = self.s.best(dest);
                 let before = Exporting {
                     policies: old,
                     ..self.s.exporting()
                 };
-                let before = self.s.exported(before, family, prefix, dest.best(), id);
+                let before = self.s.exported(before, family, prefix, best.as_ref(), id);
                 let after = self
                     .s
-                    .exported(self.s.exporting(), family, prefix, dest.best(), id);
+                    .exported(self.s.exporting(), family, prefix, best.as_ref(), id);
                 self.s.offer(
                     id,
                     (family, prefix),
@@ -2345,7 +2361,7 @@ impl Rib {
             if let Some(hops) = self.s.several.get(p) {
                 return Some((p, hops.clone()));
             }
-            let key = d.best()?.next_hop();
+            let key = self.s.pool().next_hop(d.best()?);
             let hop = match last {
                 Some((k, hop)) if k == key => hop,
                 _ => {
@@ -2540,11 +2556,11 @@ impl Rib {
                 .tables
                 .get(family)
                 .and_then(|t| t.get(prefix))
-                .and_then(Destination::best)
+                .and_then(|d| self.s.best(d))
             else {
                 continue;
             };
-            if let Some(hops) = self.s.given(prefix, best) {
+            if let Some(hops) = self.s.given(prefix, &best) {
                 out.put(Output::Fib(FibChange {
                     family,
                     prefix,
@@ -2576,7 +2592,8 @@ impl Rib {
     pub(crate) fn check_multipath(&self) {
         for (_, table) in self.tables.iter() {
             for (prefix, dest) in table.iter() {
-                let given = dest.best().and_then(|b| self.s.given(prefix, b));
+                let best = self.s.best(dest);
+                let given = best.and_then(|b| self.s.given(prefix, &b));
                 assert_eq!(given, self.s.hops(dest), "{prefix}");
             }
         }
@@ -2590,10 +2607,15 @@ impl Rib {
     #[cfg(test)]
     pub(crate) fn check_next_hops(&self) {
         let mut want: HashMap<Target, nexthop::Uses> = HashMap::new();
+        self.s.pool().check(
+            (self.tables.iter())
+                .flat_map(|(_, t)| t.iter())
+                .flat_map(|(_, d)| d.iter().map(|(r, _)| r)),
+        );
         for (_, table) in self.tables.iter() {
             for (prefix, dest) in table.iter() {
                 for (r, _) in dest.iter() {
-                    let key = r.next_hop();
+                    let key = self.s.pool().next_hop(r);
                     let uses = want.entry(key).or_default();
                     uses.0 += 1;
                     match Ipv4Key::new(prefix) {
@@ -2601,16 +2623,16 @@ impl Rib {
                         None => uses.2.insert(prefix),
                     };
                     if key.addr == nexthop::KERNELS {
-                        assert_eq!(r.held, None, "{prefix}");
+                        assert_eq!(r.held(), None, "{prefix}");
                         continue;
                     }
-                    let info = &self.s.peer(r.peer).info;
+                    let info = &self.s.peer(r.peer()).info;
                     let hop = self.s.nexthops.resolution(key).hop();
                     let resolved = hop.is_some();
                     let on_link = !info.options.on_link_next_hops
                         || hop.is_some_and(|h| h.gateway == key.addr)
                         || key.addr == info.addr;
-                    match r.held {
+                    match r.held() {
                         None => {
                             assert!(resolved && on_link, "{prefix}: candidate through {key}");
                         }
@@ -2657,7 +2679,7 @@ impl Rib {
                 if pacing.and_then(|p| p.held(prefix)).is_some() {
                     continue;
                 }
-                match self.s.told(id, family, prefix, dest.best()) {
+                match self.s.told(id, family, prefix, self.s.best(dest).as_ref()) {
                     Some(Exported::Own(a)) => out.push((prefix, a)),
                     Some(Exported::Changed(a)) => out.push((prefix, Arc::new(a))),
                     None => {}
@@ -2718,13 +2740,14 @@ impl Rib {
         let table = to.and_then(|to| Some((to, self.tables.get(family)?)));
         table.into_iter().flat_map(move |(to, table)| {
             table.after(from).filter_map(move |(prefix, dest)| {
-                let best = dest.best()?;
-                let source = Source::of(&self.s.peer(best.peer).info);
+                let packed = dest.best()?;
+                let source = Source::of(&self.s.peer(packed.peer()).info);
                 if !export::eligible(family, source, to) {
                     return None;
                 }
                 let by = self.s.exporting();
-                let egress = self.s.egress(by, prefix, best, to);
+                let best = self.s.pool().open(packed);
+                let egress = self.s.egress(by, prefix, &best, to);
                 let attrs = &best.attrs;
                 match (by.policies).export_validated(
                     to,
@@ -2734,7 +2757,7 @@ impl Rib {
                     &egress,
                 ) {
                     Verdict::Reject => {
-                        let route = self.s.route_ref(family, best, dest.id(0));
+                        let route = self.s.route_ref(family, packed, dest.id(0));
                         Some((prefix, route, egress.state(attrs.as_path())))
                     }
                     Verdict::Accept | Verdict::Modified(_) => None,
@@ -2764,7 +2787,7 @@ impl Rib {
             let first = d
                 .iter()
                 .next()
-                .is_none_or(|(r, _)| r.peer == d.first_peer());
+                .is_none_or(|(r, _)| r.peer() == d.first_peer());
             let second = !d.ranked() || matches!(decide.pick(hops, d, 1, n), None | Some(1));
             first && second && matches!(decide.pick(hops, d, 0, n), None | Some(0))
         };
@@ -2892,8 +2915,7 @@ impl Sessions {
                 self.peers.push(None);
                 self.peers.len() - 1
             };
-            // invariant: fewer than 2^32 peers.
-            let id = PeerId(u32::try_from(i).unwrap());
+            let id = PeerId::at(i);
             self.by_addr.insert(state.info.addr, id);
             id
         };
@@ -2999,20 +3021,33 @@ impl Sessions {
         )
     }
 
+    /// The attributes of the routes in the tables.
+    fn pool(&self) -> &AttrPool {
+        &self.nexthops.pool
+    }
+
+    /// The best route of `dest`, to work with.
+    ///
+    /// Time: O(1).
+    fn best(&self, dest: &Destination) -> Option<Route> {
+        dest.best().map(|r| self.pool().open(r))
+    }
+
     /// A route of `family` as the control plane sees it, which has the Path
     /// Identifier `id` it came with if its peer sends them (RFC 7911 §3).
-    fn route_ref<'a>(&self, family: AddressFamily, r: &'a Route, id: u32) -> RouteRef<'a> {
-        let peer = self.peer(r.peer);
+    fn route_ref(&self, family: AddressFamily, r: &Packed, id: u32) -> RouteRef<'_> {
+        let peer = self.peer(r.peer());
+        let verdicts = r.verdicts();
         RouteRef {
             peer: peer.neighbor.addr,
-            attrs: &r.attrs,
-            received: r.received.as_ref().unwrap_or(&r.attrs),
-            rov: r.verdicts.rov(),
-            rov_set: r.verdicts.rov_set(),
-            aspa: r.verdicts.aspa(),
-            held: r.held,
+            attrs: self.pool().attrs(r),
+            received: self.pool().received(r),
+            rov: verdicts.rov(),
+            rov_set: verdicts.rov_set(),
+            aspa: verdicts.aspa(),
+            held: r.held(),
             path_id: peer.info.receives_paths(family).then_some(PathId(id)),
-            stale: r.stale,
+            stale: r.is_stale(),
             shared: false,
         }
     }
@@ -3038,37 +3073,35 @@ impl Sessions {
             && !self.multipath.enabled()
             && !self.decide().depends_on(&self.nexthops, dest, i)
         {
-            let gone = dest.remove(i);
-            self.unlink(prefix, dest, &gone);
+            let gone = self.take(prefix, dest, i);
             self.release_route(gone);
             return true;
         }
-        let old = dest.best().cloned();
+        let old = self.best(dest);
         // The next one is the best then, and has been chosen already.
         let chosen = i == 0 && dest.ranked();
-        let removed = dest.remove(i);
-        self.unlink(prefix, dest, &removed);
+        let removed = self.take(prefix, dest, i);
         // More only for a peer sent with ADD-PATH, so nothing is allocated
         // for any other.
         let mut more: Vec<Route> = Vec::new();
         while let Some(next) = dest.position_of_peer(id) {
-            let r = dest.remove(next);
-            self.unlink(prefix, dest, &r);
-            more.push(r);
+            more.push(self.take(prefix, dest, next));
         }
         if !chosen || !more.is_empty() {
             self.decide().run(&self.nexthops, dest);
         }
+        let new = self.best(dest);
         if self.path_senders > 0 {
             // They are told of the destination as a whole.
-            let best = (old.as_ref(), dest.best());
+            let best = (old.as_ref(), new.as_ref());
             self.changed(family, prefix, best, Some(dest), &mut leaving.batches, out);
             drop(old);
         } else if self.deferred(family) {
             drop(old);
         } else {
-            self.forward(family, prefix, (old.as_ref(), dest.best()), Some(dest), out);
-            (leaving.untold).push((family, prefix, old, dest.best().cloned()));
+            let best = (old.as_ref(), new.as_ref());
+            self.forward(family, prefix, best, Some(dest), out);
+            (leaving.untold).push((family, prefix, old, new));
         }
         self.release_route(removed);
         for r in more {
@@ -3088,12 +3121,10 @@ impl Sessions {
         }
     }
 
-    /// Note in the next-hop index that `removed` left `dest`, the
-    /// destination of `prefix`.
-    fn unlink(&mut self, prefix: Prefix, dest: &Destination, removed: &Route) {
-        let key = removed.next_hop();
-        self.nexthops
-            .unlink(key, prefix, !dest.has_next_hop(key, None));
+    /// Take the route at `i` out of `dest`, the destination of `prefix`, and
+    /// note it in the next-hop index.
+    fn take(&mut self, prefix: Prefix, dest: &mut Destination, i: usize) -> Route {
+        take(&mut self.nexthops, prefix, dest, i)
     }
 
     /// Give the attribute sets of a route no longer held back to the
@@ -3242,8 +3273,7 @@ impl Sessions {
             {
                 continue;
             }
-            // invariant: fewer than 2^32 peers.
-            let id = PeerId(u32::try_from(i).unwrap());
+            let id = PeerId::at(i);
             // A peer is never sent its own routes (export::eligible): from
             // it before and after, there is nothing to do. With one peer
             // up, that is every route.
@@ -3888,8 +3918,7 @@ impl Decide<'_> {
     /// at `i`, which was not, is new or another. O(1) where no route has a
     /// MED: then the steps order all routes, and it is this one or the best.
     fn run_for(self, hops: &NextHops, dest: &mut Destination, i: usize) {
-        let meds =
-            (dest.iter().take_while(|(r, _)| r.held.is_none())).any(|(r, _)| r.hint.has_med());
+        let meds = (dest.iter().take_while(|(r, _)| !r.is_held())).any(|(r, _)| r.has_med());
         if meds {
             return self.run(hops, dest);
         }
@@ -3898,11 +3927,11 @@ impl Decide<'_> {
             (candidate(a).zip(candidate(b)))
                 .is_some_and(|(a, b)| decision::beats(&a, &b, self.ranking))
         };
-        if dest.route(i).held.is_none() && beats(i, 0) {
+        if !dest.route(i).is_held() && beats(i, 0) {
             dest.overtake(i);
         } else if !dest.ranked() {
             self.rank(hops, dest);
-        } else if i > 1 && dest.route(i).held.is_none() && beats(i, 1) {
+        } else if i > 1 && !dest.route(i).is_held() && beats(i, 1) {
             dest.rank_second(i);
         }
     }
@@ -3913,27 +3942,28 @@ impl Decide<'_> {
     fn depends_on(self, hops: &NextHops, dest: &Destination, i: usize) -> bool {
         let gone = dest.route(i);
         let mut rest = dest.iter().enumerate().filter(|(j, _)| *j != i);
-        if dest.id(i) != 0 || rest.any(|(_, (r, _))| r.peer == gone.peer) {
+        if dest.id(i) != 0 || rest.any(|(_, (r, _))| r.peer() == gone.peer()) {
             return true;
         }
         // Without a MED it has the lowest there is, and nothing to lose to.
         let candidates = (dest.iter().enumerate())
-            .filter(|(j, (r, _))| *j != i && r.held.is_none() && r.hint.has_med())
+            .filter(|(j, (r, _))| *j != i && !r.is_held() && r.has_med())
             .map(|(_, (r, id))| self.candidate(hops, r, id));
-        gone.held.is_none()
-            && decision::held_others_back(&self.candidate(hops, gone, 0), candidates)
+        !gone.is_held() && decision::held_others_back(&self.candidate(hops, gone, 0), candidates)
     }
 
     /// `route`, sent with Path Identifier `path_id`, as Phase 2 sees it.
-    fn candidate<'r>(self, hops: &NextHops, route: &'r Route, path_id: u32) -> Candidate<'r> {
+    fn candidate<'r>(self, hops: &'r NextHops, route: &Packed, path_id: u32) -> Candidate<'r> {
+        let attrs = hops.pool.attrs(route);
+        let verdicts = route.verdicts();
         Candidate {
             // invariant: a route's peer slot is occupied (Sessions::peer).
-            from: self.peers[route.peer.index()].as_ref().unwrap().neighbor,
-            attrs: &route.attrs,
-            rov: route.effective_rov(),
-            aspa: route.verdicts.aspa(),
+            from: self.peers[route.peer().index()].as_ref().unwrap().neighbor,
+            attrs,
+            rov: verdicts.used(),
+            aspa: verdicts.aspa(),
             path_id,
-            cost: hops.cost(route.next_hop()),
+            cost: hops.cost(attrs.target()),
         }
     }
 
@@ -3945,7 +3975,7 @@ impl Decide<'_> {
         hops: &NextHops,
         dest: &'r Destination,
         relax: bool,
-    ) -> Vec<(&'r Route, u32)> {
+    ) -> Vec<(&'r Packed, u32)> {
         let n = dest.candidates();
         // invariant: `i` is below the count of candidates.
         let at = |i| dest.candidate(i).unwrap();
@@ -3962,6 +3992,18 @@ impl Decide<'_> {
     }
 }
 
+/// Take the route at `i` out of `dest`, the destination of `prefix`, and note it
+/// in the next-hop index.
+///
+/// Time: O(k), k the routes to the destination.
+fn take(nexthops: &mut NextHops, prefix: Prefix, dest: &mut Destination, i: usize) -> Route {
+    let removed = nexthops.pool.unpack(dest.remove(i));
+    let key = removed.next_hop();
+    let last = !dest.has_next_hop(&nexthops.pool, key, None);
+    nexthops.unlink(key, prefix, last);
+    removed
+}
+
 /// Remove every route `id` sent from `table`, a table of `family`, noting
 /// each destination's best route before and after.
 fn drop_routes(
@@ -3974,13 +4016,11 @@ fn drop_routes(
 ) {
     table.retain(|prefix, dest| {
         if let Some(mut i) = dest.position_of_peer(id) {
-            let old = dest.best().cloned();
+            let old = nexthops.best(dest);
             // A peer sent with ADD-PATH has a route for each path.
             loop {
                 scratch.note_touched((id, dest.id(i)), (family, prefix), true);
-                let removed = dest.remove(i);
-                let key = removed.next_hop();
-                nexthops.unlink(key, prefix, !dest.has_next_hop(key, None));
+                let removed = take(nexthops, prefix, dest, i);
                 scratch.note_removed(family, &removed);
                 scratch.released.push(removed.attrs);
                 scratch.released.extend(removed.received);
@@ -3994,7 +4034,7 @@ fn drop_routes(
                 family,
                 prefix,
                 old,
-                new: dest.best().cloned(),
+                new: nexthops.best(dest),
                 merged: false,
             });
         }
@@ -4044,6 +4084,7 @@ fn receive(
     let unicast = Unicast {
         tables,
         peers: decide.peers,
+        pool: &nexthops.pool,
     };
     cx.flows.learn(unicast, &cx.names, family, prefix);
     let unused = unused(&cx.flows, prefix, info, part.attrs, damped);
@@ -4292,20 +4333,18 @@ fn withdraw_in<K: Ord>(
     let Some(i) = dest.position(id, path) else {
         return;
     };
-    let old = dest.best().cloned();
-    let removed = dest.remove(i);
+    let old = nexthops.best(dest);
+    let removed = take(nexthops, prefix, dest, i);
     if scratch.damps {
         let key = (family, prefix, path);
         scratch.flaps.push((key, damping::Event::Withdrawn));
     }
     scratch.touch((id, path), (family, prefix), Some(&removed), None);
-    let key = removed.next_hop();
-    nexthops.unlink(key, prefix, !dest.has_next_hop(key, None));
     scratch.note_removed(family, &removed);
     scratch.released.push(removed.attrs);
     scratch.released.extend(removed.received);
     decide.run(nexthops, dest);
-    let new = dest.best().cloned();
+    let new = nexthops.best(dest);
     if dest.is_empty() {
         slot.remove();
     }
@@ -4354,60 +4393,58 @@ fn announce_in<K: Ord>(
             nexthops.link(route.next_hop(), prefix, true);
             scratch.note_added(family, &route);
             scratch.touch((route.peer, path), (family, prefix), None, Some(&route));
-            slot.insert(Destination::single(route, path));
+            slot.insert(Destination::single(nexthops.pool.pack(&route), path));
             (None, new)
         }
         Slot::Occupied(mut slot) => {
             let dest = slot.get_mut();
-            let old = dest.best().cloned();
+            let old = nexthops.best(dest);
             let from = (route.peer, path);
             // Whether the best is still the first.
             let mut best_stays = old.is_some();
             if let Some(i) = dest.position(route.peer, path) {
                 let r = dest.route(i);
-                if Arc::ptr_eq(&r.attrs, &route.attrs)
-                    && r.received.as_ref().map(Arc::as_ptr)
-                        == route.received.as_ref().map(Arc::as_ptr)
-                    && r.same_state(&route)
-                    && r.held == route.held
-                    // A stale route the peer sends again is no longer
-                    // stale, though it is the same route (RFC 4724 §4.2).
-                    && !r.stale
-                {
+                // A stale route the peer sends again is no longer stale,
+                // though it is the same route (RFC 4724 §4.2).
+                if !r.is_stale() && nexthops.pool.is(r, &route) {
                     // An implicit re-announcement of the same route.
                     scratch.input.duplicate_announcements += 1;
                     return;
                 }
                 scratch.note_added(family, &route);
-                if scratch.damps && !Arc::ptr_eq(r.received(), route.received()) {
+                if scratch.damps && !Arc::ptr_eq(nexthops.pool.received(r), route.received()) {
                     let key = (family, prefix, path);
                     scratch.flaps.push((key, damping::Event::Changed));
                 }
-                let (key, was) = (route.next_hop(), r.next_hop());
+                let (key, was) = (route.next_hop(), nexthops.pool.next_hop(r));
                 if key != was {
                     // The other routes decide whether the destination
                     // gains the one and keeps the other.
-                    nexthops.link(key, prefix, !dest.has_next_hop(key, Some(i)));
-                    nexthops.unlink(was, prefix, !dest.has_next_hop(was, Some(i)));
+                    let first = !dest.has_next_hop(&nexthops.pool, key, Some(i));
+                    nexthops.link(key, prefix, first);
+                    let last = !dest.has_next_hop(&nexthops.pool, was, Some(i));
+                    nexthops.unlink(was, prefix, last);
                 }
                 best_stays &= i > 0;
-                scratch.touch(from, (family, prefix), Some(dest.route(i)), Some(&route));
-                let replaced = dest.replace(i, route);
+                let packed = nexthops.pool.pack(&route);
+                let replaced = nexthops.pool.unpack(dest.replace(i, packed));
+                scratch.touch(from, (family, prefix), Some(&replaced), Some(&route));
                 scratch.note_removed(family, &replaced);
                 scratch.released.push(replaced.attrs);
                 scratch.released.extend(replaced.received);
             } else {
                 let key = route.next_hop();
-                nexthops.link(key, prefix, !dest.has_next_hop(key, None));
+                let first = !dest.has_next_hop(&nexthops.pool, key, None);
+                nexthops.link(key, prefix, first);
                 scratch.note_added(family, &route);
                 scratch.touch((route.peer, path), (family, prefix), None, Some(&route));
-                dest.push(route, path);
+                dest.push(nexthops.pool.pack(&route), path);
             }
             match dest.position(from.0, from.1) {
                 Some(i) if best_stays => decide.run_for(nexthops, dest, i),
                 _ => decide.run(nexthops, dest),
             }
-            (old, dest.best().cloned())
+            (old, nexthops.best(dest))
         }
     };
     scratch.dirty.push(Dirty {
@@ -4517,7 +4554,6 @@ impl Judged {
         };
         let received = (!Arc::ptr_eq(&attrs, received)).then(|| Arc::clone(received));
         Some(Route {
-            hint: Hint::of(&attrs),
             attrs,
             received,
             peer,

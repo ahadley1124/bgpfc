@@ -2,7 +2,8 @@
 //! sizes, how much the attributes repeat, and the size of the structures a
 //! route is made of.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, RandomState};
 use std::mem::size_of;
 use std::sync::Arc;
 
@@ -12,7 +13,8 @@ use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 
 use crate::attr_set::AttrSet;
 use crate::peer::PeerInfo;
-use crate::store::{Destination, Route};
+use crate::pool::Packed;
+use crate::store::Destination;
 use crate::{PeerState, Rib};
 
 /// Table sizes, cheap to compute: one addition per family and peer.
@@ -57,10 +59,12 @@ impl Rib {
     pub fn duplication(&self) -> Duplication {
         let mut d = Duplication {
             interned: self.s.cx.interner.len(),
+            pool_bytes: self.s.pool().heap_bytes(),
             ..Duplication::default()
         };
         let mut by_ptr: HashSet<usize> = HashSet::new();
-        let mut by_value: HashSet<&AttrSet> = HashSet::new();
+        let hasher = RandomState::new();
+        let mut by_value: HashMap<u64, Vec<&AttrSet>> = HashMap::new();
         let mut paths: HashSet<PathRef<'_>> = HashSet::new();
         for table in self.tables.values() {
             d.destinations += table.len();
@@ -68,17 +72,22 @@ impl Rib {
                 d.candidate_bytes += dest.heap_bytes();
                 for (c, _) in dest.iter() {
                     d.routes += 1;
-                    d.pre_policy += usize::from(c.received.is_some());
-                    if by_ptr.insert(Arc::as_ptr(&c.attrs).addr()) {
-                        by_value.insert(&c.attrs);
-                        paths.insert(c.attrs.as_path());
-                        d.as_path_bytes += c.attrs.as_path().heap_size();
+                    let attrs = self.s.pool().attrs(c);
+                    let received = self.s.pool().received(c);
+                    d.pre_policy += usize::from(!Arc::ptr_eq(attrs, received));
+                    if by_ptr.insert(Arc::as_ptr(attrs).addr()) {
+                        let alike = by_value.entry(hasher.hash_one(&**attrs)).or_default();
+                        if !alike.contains(&&**attrs) {
+                            alike.push(attrs);
+                        }
+                        paths.insert(attrs.as_path());
+                        d.as_path_bytes += attrs.as_path().heap_size();
                     }
                 }
             }
         }
         d.attr_sets = by_ptr.len();
-        d.attr_values = by_value.len();
+        d.attr_values = by_value.values().map(Vec::len).sum();
         d.as_paths = paths.len();
         d.as_path_bytes_if_interned = paths.iter().map(PathRef::heap_size).sum();
         d.adj_rib_out = self
@@ -117,6 +126,8 @@ pub struct Duplication {
     /// one still held elsewhere at that moment (a control-plane reply,
     /// say) goes at the next sweep, when the set has doubled.
     pub interned: usize,
+    /// Heap octets of the table that gives the routes' attributes their numbers.
+    pub pool_bytes: usize,
     /// Distinct `AS_PATH`s among the attribute sets.
     pub as_paths: usize,
     /// Heap octets of `AS_PATH`s as stored: one copy per attribute set.
@@ -155,7 +166,7 @@ pub fn type_sizes() -> Vec<(&'static str, usize)> {
             size_of::<Prefix>() + size_of::<Destination>(),
         ),
         ("Destination", size_of::<Destination>()),
-        ("Route [Adj-RIB-In route]", size_of::<Route>()),
+        ("Packed [Adj-RIB-In route]", size_of::<Packed>()),
         ("AttrSet", size_of::<AttrSet>()),
         (
             "Arc<AttrSet> allocation",
@@ -279,7 +290,7 @@ mod tests {
         assert!(d.as_path_bytes > d.as_path_bytes_if_interned);
         assert!(d.interned >= d.attr_sets);
         // Only 192.0.2.0/24 has two routes; the others hold theirs inline.
-        assert_eq!(d.candidate_bytes, 2 * size_of::<Route>());
+        assert_eq!(d.candidate_bytes, 2 * size_of::<Packed>());
         // A has the lower BGP Identifier and wins all three destinations
         // (RFC 4271 §9.1.2.2 f), so only B is sent routes.
         assert_eq!(d.adj_rib_out, 3);
@@ -297,6 +308,6 @@ mod tests {
             println!("{name:48} {size:5}");
             assert!(*size > 0, "{name}");
         }
-        assert!(sizes.iter().any(|(n, _)| n.starts_with("Route")));
+        assert!(sizes.iter().any(|(n, _)| n.starts_with("Packed")));
     }
 }

@@ -45,7 +45,8 @@ use crate::export::Batch;
 use crate::flows::Flows;
 use crate::names::Names;
 use crate::nexthop::{NextHops, Shift, Target};
-use crate::store::{Destination, Hint, PeerId, Route, Table, Verdicts};
+use crate::pool::Packed;
+use crate::store::{Destination, PeerId, Route, Table, Verdicts};
 use crate::{
     Acting, Decide, Dirty, Held, Interner, Judged, Output, PeerInfo, PeerState, Policies, Rib,
     Scratch, Sink, bgpsec, judge, unused, verdict_on_path,
@@ -450,8 +451,9 @@ impl Rib {
                         validation: (self.s.validated_by.as_deref()).unwrap_or(now.validation),
                         ..now
                     };
-                    let before = self.s.exported(before, family, prefix, dest.best(), id);
-                    let after = (self.s).exported(now, family, prefix, dest.best(), id);
+                    let best = self.s.best(dest);
+                    let before = self.s.exported(before, family, prefix, best.as_ref(), id);
+                    let after = (self.s).exported(now, family, prefix, best.as_ref(), id);
                     (self.s).offer(
                         id,
                         (family, prefix),
@@ -854,21 +856,23 @@ impl Pass<'_> {
     /// its best route before and after if its candidates, or its best
     /// route, changed.
     fn destination(&mut self, prefix: Prefix, dest: &mut Destination) {
-        let old = dest.best().cloned();
+        let old = self.nexthops.best(dest);
         self.keys.clear();
-        self.keys.extend(dest.iter().map(|(r, _)| r.next_hop()));
+        let pool = &self.nexthops.pool;
+        self.keys.extend(dest.iter().map(|(r, _)| pool.next_hop(r)));
         self.relinked = false;
         let mut done = Redone::default();
         // The routes no state admits any more.
         let mut dropped: Vec<(PeerId, u32)> = Vec::new();
         for i in 0..dest.len() {
             let id = dest.id(i);
-            let from = (dest.route(i).peer, id);
+            let from = (dest.route(i).peer(), id);
             let watched = self.scratch.touched.is_some();
-            let was = watched.then(|| crate::monitor::look(dest.route(i)));
-            let r = self.route(prefix, dest.route_mut(i), id, &mut dropped);
+            let look = |pass: &Self, r: &Packed| crate::monitor::look(&pass.nexthops.pool, r);
+            let was = watched.then(|| look(self, dest.route(i)));
+            let r = self.packed(prefix, dest.route_mut(i), id, &mut dropped);
             // One no state admits any more is held until it goes, below.
-            if was.is_some_and(|was| was != crate::monitor::look(dest.route(i))) {
+            if was.is_some_and(|was| was != look(self, dest.route(i))) {
                 self.scratch
                     .note_touched(from, (self.family, prefix), false);
             }
@@ -882,7 +886,7 @@ impl Pass<'_> {
         }
         for (peer, id) in dropped {
             if let Some(i) = dest.position(peer, id) {
-                let r = dest.remove(i);
+                let r = self.nexthops.pool.unpack(dest.remove(i));
                 self.scratch.released.push(r.attrs);
                 self.scratch.released.extend(r.received);
             }
@@ -905,7 +909,7 @@ impl Pass<'_> {
             }
             .run(self.nexthops, dest);
         }
-        let new = dest.best();
+        let new = self.nexthops.best(dest);
         // A pass that is not a change of the validation source judges
         // routes again whose state did not change, and most come out as
         // they were: only a destination whose best route is another, or
@@ -914,14 +918,14 @@ impl Pass<'_> {
         // destination. Where a peer is sent several paths (RFC 7911 §5),
         // one that any route came out different of is noted too: that peer
         // may have been sent the route without its being the best.
-        let same = match (&old, new) {
+        let same = match (&old, &new) {
             (None, None) => true,
             (Some(a), Some(b)) => a.same(b) && a.same_state(b),
             _ => false,
         };
         let moved = match self.rejudge {
             Rejudge::NextHop(shifts) => {
-                new.is_some_and(|r| match shift(shifts, r.next_hop()) {
+                new.as_ref().is_some_and(|r| match shift(shifts, r.next_hop()) {
                     Some(Shift::Moved) => true,
                     // Its metric is sent with the cost (RFC 7311 §3.4.3).
                     Some(Shift::Recosted) => r.attrs.aigp().is_some(),
@@ -932,7 +936,10 @@ impl Pass<'_> {
                         && dest
                             .iter()
                             .take(dest.candidates())
-                            .any(|(r, _)| shift(shifts, r.next_hop()) == Some(Shift::Moved))
+                            .any(|(r, _)| {
+                                let next_hop = self.nexthops.pool.next_hop(r);
+                                shift(shifts, next_hop) == Some(Shift::Moved)
+                            })
             }
             _ => false,
         };
@@ -944,7 +951,7 @@ impl Pass<'_> {
                 family: self.family,
                 prefix,
                 old,
-                new: new.cloned(),
+                new,
                 merged: false,
             });
         }
@@ -965,7 +972,7 @@ impl Pass<'_> {
                 self.tally.unlisted += 1;
                 continue;
             };
-            let route = match dest.route(i).held {
+            let route = match dest.route(i).held() {
                 Some(by) => RouteStatus::Held(by),
                 // The candidates come first, the best first of all.
                 None if i == 0 => RouteStatus::Best,
@@ -1004,6 +1011,41 @@ impl Pass<'_> {
         Some(self.interner.intern(attrs))
     }
 
+    /// [`Pass::route`] for a route as the table holds it.
+    fn packed(
+        &mut self,
+        prefix: Prefix,
+        packed: &mut Packed,
+        path: u32,
+        dropped: &mut Vec<(PeerId, u32)>,
+    ) -> Redone {
+        if let Rejudge::NextHop(shifts) = self.rejudge {
+            return self.follow(packed, shifts);
+        }
+        // The startup setting acts on no route that has a state.
+        let state = packed.verdicts().used();
+        if self.rejudge == Rejudge::Unvalidated && state != RovState::Disabled {
+            return Redone::default();
+        }
+        // A new import policy acts on the routes of its peers only.
+        if let Rejudge::Import(selected) = self.rejudge
+            && !selected
+                .get(packed.peer().index())
+                .copied()
+                .unwrap_or(false)
+        {
+            return Redone::default();
+        }
+        let mut route = self.nexthops.pool.open(packed);
+        let done = self.route(prefix, &mut route, path, dropped);
+        let pool = &mut self.nexthops.pool;
+        let now = pool.pack(&route);
+        let was = pool.unpack(std::mem::replace(packed, now));
+        self.scratch.released.push(was.attrs);
+        self.scratch.released.extend(was.received);
+        done
+    }
+
     /// Validate `route` to `prefix` again and, if its state changed or
     /// the pass judges it again whatever its state, judge it again;
     /// `dropped` gets its peer and its Path Identifier `path` if no state
@@ -1015,19 +1057,6 @@ impl Pass<'_> {
         path: u32,
         dropped: &mut Vec<(PeerId, u32)>,
     ) -> Redone {
-        if let Rejudge::NextHop(shifts) = self.rejudge {
-            return self.follow(route, shifts);
-        }
-        // The startup setting acts on no route that has a state.
-        if self.rejudge == Rejudge::Unvalidated && route.effective_rov() != RovState::Disabled {
-            return Redone::default();
-        }
-        // A new import policy acts on the routes of its peers only.
-        if let Rejudge::Import(selected) = self.rejudge
-            && !selected.get(route.peer.index()).copied().unwrap_or(false)
-        {
-            return Redone::default();
-        }
         let Some(received) = self.received(prefix, route, path) else {
             return Redone::default();
         };
@@ -1109,7 +1138,6 @@ impl Pass<'_> {
         if !gone && was_held != is_held {
             recount_held(peer, self.family, is_held, self.tally);
         }
-        route.hint = Hint::of(&attrs);
         let replaced = std::mem::replace(&mut route.attrs, attrs);
         let unchanged = Arc::ptr_eq(&replaced, &route.attrs);
         self.relink(replaced.target(), route.next_hop(), gone);
@@ -1216,19 +1244,20 @@ impl Pass<'_> {
     /// candidate, and nothing else changes. Neither policy nor the
     /// validation rules run: they admitted the route before its next hop
     /// was looked at (`judge`), and their own changes judge it again.
-    fn follow(&mut self, route: &mut Route, shifts: &[(Target, Shift)]) -> Redone {
-        let next_hop = route.next_hop();
-        let for_its_next_hop = matches!(route.held, None | Some(Held::NextHop | Held::OffLink));
+    fn follow(&mut self, route: &mut Packed, shifts: &[(Target, Shift)]) -> Redone {
+        let next_hop = self.nexthops.pool.next_hop(route);
+        let for_its_next_hop = matches!(route.held(), None | Some(Held::NextHop | Held::OffLink));
         let Some(how) = shift(shifts, next_hop).filter(|_| for_its_next_hop) else {
             return Redone::default();
         };
         // Always found: the Adj-RIBs-In hold routes only of peers that
         // are up.
-        let Some(peer) = self.peers[route.peer.index()].as_mut() else {
+        let Some(peer) = self.peers[route.peer().index()].as_mut() else {
             return Redone::default();
         };
         let held = self.nexthops.holds(next_hop, &peer.info);
-        let was = std::mem::replace(&mut route.held, held);
+        let was = route.held();
+        route.set_held(held);
         if was.is_some() == held.is_some() {
             // Its cost may be another (RFC 4271 §9.1.2.2 e)), which is only
             // of interest in a candidate.

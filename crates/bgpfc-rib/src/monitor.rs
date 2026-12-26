@@ -15,6 +15,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, PathId};
 
 use crate::attr_set::AttrSet;
+use crate::pool::{AttrPool, Packed};
 use crate::store::{Destination, PeerId, Route};
 use crate::{Exported, Held, PeerInfo, Rib, RouteRef, Scratch};
 
@@ -110,8 +111,8 @@ impl RouteRef<'_> {
 }
 
 /// What `route` looks like after policy, to compare it with later.
-pub(crate) fn look(route: &Route) -> Option<Arc<AttrSet>> {
-    post_policy(route).map(Arc::clone)
+pub(crate) fn look(pool: &AttrPool, route: &Packed) -> Option<Arc<AttrSet>> {
+    usable(route.held()).then(|| Arc::clone(pool.attrs(route)))
 }
 
 impl Scratch {
@@ -203,7 +204,13 @@ impl Rib {
                     .tables
                     .get(t.family)
                     .and_then(|table| table.get(t.prefix))
-                    .and_then(|dest| Some(dest.route(dest.position(t.peer, t.path)?)));
+                    .and_then(|dest| {
+                        Some(
+                            self.s
+                                .pool()
+                                .open(dest.route(dest.position(t.peer, t.path)?)),
+                        )
+                    });
                 each(Change::AdjRibIn {
                     peer: &state.info,
                     family: t.family,
@@ -213,7 +220,7 @@ impl Rib {
                         .add_path_receive
                         .contains(&t.family)
                         .then_some(PathId(t.path)),
-                    attrs: route.and_then(post_policy),
+                    attrs: route.as_ref().and_then(post_policy),
                     removed: t.removed && route.is_none(),
                 });
             }
@@ -233,7 +240,7 @@ impl Rib {
                         .get(family)
                         .and_then(|table| table.get(prefix))
                         .and_then(Destination::best)
-                        .map(|r| &r.attrs),
+                        .map(|r| self.s.pool().attrs(r)),
                 });
             }
             chosen.clear();
@@ -307,7 +314,7 @@ impl Rib {
             // at once, so none is missed by going through the table.
             let has = match pacing.and_then(|p| p.held(prefix)) {
                 Some(held) => held.has.as_ref().map(Arc::clone),
-                None => match self.s.told(id, family, prefix, dest.best()) {
+                None => match self.s.told(id, family, prefix, self.s.best(dest).as_ref()) {
                     Some(Exported::Own(a)) => Some(a),
                     Some(Exported::Changed(a)) => Some(Arc::new(a)),
                     None => None,
