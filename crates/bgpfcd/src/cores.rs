@@ -482,16 +482,19 @@ fn gather(rx: &Receiver<Gather>, parts: usize, say: &mut impl FnMut(Said)) {
     }
 }
 
-/// Put sorted lists together, each of whose destinations is in one of them, and leave out what
-/// is past the destination with which there are [`PAGE`].
+/// Put a page of each part together, sorted lists each of whose destinations is in one of them.
+/// One that has [`PAGE`] may have more after it: what the others have past its last destination
+/// is left out, which is little where the parts are alike. So a page has as many times more as
+/// there are parts, and to list the whole table each of them goes through its own once.
 fn page<T>(lists: Vec<Vec<T>>, key: impl Fn(&T) -> Prefix) -> Vec<T> {
+    let full = lists.iter().filter(|part| part.len() >= PAGE);
+    let end = full.filter_map(|part| part.last()).map(&key).min();
     let mut all: Vec<T> = lists.into_iter().flatten().collect();
+    if let Some(end) = end {
+        all.retain(|t| key(t) <= end);
+    }
     // Runs that are in order already.
     all.sort_by_key(|t| key(t));
-    if let Some(last) = all.get(PAGE - 1).map(&key) {
-        let end = all[PAGE..].iter().position(|t| key(t) != last);
-        all.truncate(end.map_or(all.len(), |n| PAGE + n));
-    }
     all
 }
 
