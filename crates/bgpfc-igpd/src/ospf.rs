@@ -26,6 +26,7 @@ use crate::secrets;
 use crate::speaker::{
     self, Between, Changed, Drops, Found, Installed, Port, Socket, Speaker, Taken,
 };
+use crate::under;
 
 /// Where the numbers of interfaces start that stand for networks which are told of alone
 /// ([`igp::Area::stubnets`]).
@@ -227,16 +228,6 @@ impl Process {
             })
     }
 
-    /// Tell others of a route from outside, or no longer.
-    pub(crate) fn tell(&mut self, prefix: Prefix, told: Option<Told>, now: Instant) {
-        let external = told.map(|t| self.external(&t));
-        self.engine.set_external(prefix, external, now);
-        match told {
-            Some(told) => drop(self.told.insert(prefix, told)),
-            None => drop(self.told.remove(&prefix)),
-        }
-    }
-
     /// `t` as the engine takes it. Others may go to the next hop themselves if that is on a
     /// network which OSPF speaks on.
     fn external(&self, t: &Told) -> External {
@@ -261,7 +252,7 @@ impl Process {
     }
 
     /// The path to `prefix` with, for a network of ours, the interface that is on it.
-    pub(crate) fn path(&self, prefix: &Prefix) -> Option<bgpfc_ospf::Path> {
+    fn path_to(&self, prefix: &Prefix) -> Option<bgpfc_ospf::Path> {
         let mut path = self.engine.table().get(prefix)?;
         if path.hops.is_empty() {
             let is_on = |(a, len): &(IpAddr, u8)| Prefix::new(*a, *len).as_ref() == Some(prefix);
@@ -274,45 +265,6 @@ impl Process {
             });
         }
         Some(path)
-    }
-
-    /// Have what [`Process::tell`] changed go out.
-    pub(crate) fn settle(&mut self, now: Instant, changed: &mut Changed) {
-        let mut out = Vec::new();
-        self.engine.settle(now, &mut out);
-        self.carry_out(out, changed);
-    }
-
-    /// Whether some neighbor knows all that we do.
-    pub(crate) fn has_neighbors(&self) -> bool {
-        let mut all = self.engine.interfaces().flat_map(|i| i.neighbors.values());
-        all.any(|n| n.state == State::Full)
-    }
-
-    /// The neighbors on links with `bfd`: our address, theirs, and the interface.
-    pub(crate) fn watched(&self) -> Vec<(IpAddr, IpAddr, u32)> {
-        let with = (self.engine.interfaces()).filter(|i| self.with_bfd.contains(&i.config.index));
-        let one = |i: &bgpfc_ospf::interface::Interface| {
-            let (source, index) = (i.config.source, i.config.index);
-            let all = i.neighbors.values();
-            all.map(move |n| (source, n.address, index))
-                .collect::<Vec<_>>()
-        };
-        with.flat_map(one).collect()
-    }
-
-    /// BFD says that a neighbor cannot be reached.
-    pub(crate) fn lost(
-        &mut self,
-        interface: u32,
-        neighbor: IpAddr,
-        now: Instant,
-        changed: &mut Changed,
-    ) {
-        let mut out = Vec::new();
-        self.engine
-            .neighbor_lost(interface, neighbor, now, &mut out);
-        self.carry_out(out, changed);
     }
 
     /// What the configuration has for the kernel's interface `i`, and in which area.
@@ -540,6 +492,10 @@ impl Speaker for Process {
         self.id
     }
 
+    fn name(&self) -> &str {
+        &self.name
+    }
+
     fn deadline(&self) -> Option<Instant> {
         self.engine.deadline()
     }
@@ -665,6 +621,48 @@ impl Speaker for Process {
 
     fn prefixes(&self) -> Vec<Prefix> {
         self.engine.table().iter().map(|(p, _)| p).collect()
+    }
+
+    fn path(&self, prefix: &Prefix) -> Option<bgpfc_control::igp::Path> {
+        self.path_to(prefix).as_ref().and_then(under::path)
+    }
+
+    fn tell(&mut self, prefix: Prefix, told: Option<Told>, now: Instant, _: &mut Changed) {
+        let external = told.map(|t| self.external(&t));
+        self.engine.set_external(prefix, external, now);
+        match told {
+            Some(told) => drop(self.told.insert(prefix, told)),
+            None => drop(self.told.remove(&prefix)),
+        }
+    }
+
+    fn settle(&mut self, now: Instant, changed: &mut Changed) {
+        let mut out = Vec::new();
+        self.engine.settle(now, &mut out);
+        self.carry_out(out, changed);
+    }
+
+    fn has_neighbors(&self) -> bool {
+        let mut all = self.engine.interfaces().flat_map(|i| i.neighbors.values());
+        all.any(|n| n.state == State::Full)
+    }
+
+    fn watched(&self) -> Vec<(IpAddr, IpAddr, u32)> {
+        let with = (self.engine.interfaces()).filter(|i| self.with_bfd.contains(&i.config.index));
+        let one = |i: &bgpfc_ospf::interface::Interface| {
+            let (source, index) = (i.config.source, i.config.index);
+            let all = i.neighbors.values();
+            all.map(move |n| (source, n.address, index))
+                .collect::<Vec<_>>()
+        };
+        with.flat_map(one).collect()
+    }
+
+    fn lost(&mut self, interface: u32, neighbor: IpAddr, now: Instant, changed: &mut Changed) {
+        let mut out = Vec::new();
+        self.engine
+            .neighbor_lost(interface, neighbor, now, &mut out);
+        self.carry_out(out, changed);
     }
 }
 

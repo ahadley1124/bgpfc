@@ -295,8 +295,12 @@ pub enum Command {
     ShowOther {
         /// Which kind of protocol.
         kind: &'static str,
+        /// What of it: `interfaces` and so on.
+        what: &'static str,
         /// The one with this name.
         name: Option<String>,
+        /// Of the interfaces with names like this alone.
+        interface: Option<String>,
     },
     /// `disable`.
     Disable {
@@ -820,19 +824,19 @@ fn other(t: &mut Tokens) -> Result<Command, String> {
         let mut found = None;
         for (word, kind, what) in kinds {
             if t.word(word) {
-                if !what.iter().any(|w| t.word(w)) {
-                    return Err(t.unexpected());
-                }
-                found = Some(kind);
+                let what = what.iter().find(|w| t.word(w));
+                found = Some((kind, *what.ok_or_else(|| t.unexpected())?));
             }
         }
         found
     };
-    let kind = found.ok_or_else(|| t.unexpected())?;
-    let of = name(t);
-    // An interface.
-    text(t);
-    Ok(Command::ShowOther { kind, name: of })
+    let (kind, what) = found.ok_or_else(|| t.unexpected())?;
+    Ok(Command::ShowOther {
+        kind,
+        what,
+        name: name(t),
+        interface: text(t),
+    })
 }
 
 fn ospf(t: &mut Tokens) -> Result<Ospf, String> {

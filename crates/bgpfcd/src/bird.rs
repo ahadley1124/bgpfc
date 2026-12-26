@@ -188,12 +188,28 @@ impl Session<'_> {
             let times = view.and_then(|v| v.config.bird.as_ref().map(|b| b.times.clone()));
             self.usual = times.unwrap_or_default();
         }
-        if matches!(command, Command::ShowOspf(_))
-            && self
-                .view()
-                .is_ok_and(|v| !crate::igpd::protocols(&v.config).is_empty())
+        let of_igp = match &command {
+            Command::ShowOspf(o) => Some(("OSPF", "", &o.name)),
+            Command::ShowOther {
+                kind, what, name, ..
+            } => Some((*kind, *what, name)),
+            _ => None,
+        };
+        if let Some((kind, what, name)) = of_igp
+            && let Ok(v) = self.view()
         {
-            return self.ospf(line, out);
+            let all = v.config.bird.iter().flat_map(|b| &b.protocols);
+            let mut its = all.filter(|p| p.kind == kind);
+            // One that is there and not running says so.
+            let named = |p: &&bgpfc_config::bird::Protocol| Some(&*p.name) == name.as_deref();
+            if its.clone().filter(named).any(|p| p.disabled) && !what.is_empty() {
+                let text = format!("{}: is not up", name.as_deref().unwrap_or_default());
+                out.line(code::of_other(kind, what), &text)?;
+                return out.end(code::OK, "");
+            }
+            if its.any(|p| !p.disabled) {
+                return self.of_igp(line, out);
+            }
         }
         let answered = match self.run(&command, out) {
             // Without the number that std has for an error of the system's.
@@ -208,8 +224,8 @@ impl Session<'_> {
         answered
     }
 
-    /// What `line` asks of OSPF.
-    fn ospf(&self, line: &str, out: &mut dyn Out) -> io::Result<()> {
+    /// What `line` asks of a protocol that `bgpfc-igpd` runs.
+    fn of_igp(&self, line: &str, out: &mut dyn Out) -> io::Result<()> {
         let mut lines = match self.ctx.igpd.ask(line) {
             Ok(lines) => lines,
             Err(e) => return out.end(code::RELOAD_FAILED, &e),
@@ -249,7 +265,9 @@ impl Session<'_> {
             Command::ShowMplsRanges(of) => self.labels(of, out),
             // `answer` has asked for those.
             Command::ShowOspf(o) => Err(Session::not_running("OSPF", o.name.as_deref())),
-            Command::ShowOther { kind, name } => Err(Session::not_running(kind, name.as_deref())),
+            Command::ShowOther { kind, name, .. } => {
+                Err(Session::not_running(kind, name.as_deref()))
+            }
             Command::Disable { which, message } => {
                 self.switch(which, true, message.as_deref(), out)
             }

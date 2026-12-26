@@ -15,6 +15,7 @@ use super::bgp::Bgp;
 use super::labels::{Domain, L3vpn, OfLabels};
 use super::ospf::Ospf;
 use super::others::{Bfd, Bmp, Direct, Kernel, Mrt, Pipe, Rpki, Static};
+use super::rip::Rip;
 use super::{Interface, TimeFormat, Times};
 use crate::ast::MOST_THREADS;
 
@@ -119,6 +120,7 @@ pub(super) enum Kind {
     Pipe(Pipe),
     Ospf(Box<Ospf>),
     L3vpn(L3vpn),
+    Rip(Rip),
 }
 
 impl Kind {
@@ -137,6 +139,7 @@ impl Kind {
             Kind::Pipe(_) => "pipe",
             Kind::Ospf(_) => "ospf",
             Kind::L3vpn(_) => "l3vpn",
+            Kind::Rip(_) => "rip",
         }
     }
 }
@@ -234,10 +237,9 @@ pub(super) fn net(name: &str) -> Option<u8> {
 }
 
 /// The protocols of BIRD that there are none of here, with why.
-const NOT_HERE: [(&str, &str); 8] = [
-    ("rip", "bgpfc has no RIP"),
-    ("babel", "bgpfc has no Babel"),
+const NOT_HERE: [(&str, &str); 7] = [
     ("radv", "bgpfc sends no router advertisements"),
+    ("babel", "bgpfc has no Babel"),
     ("aggregator", "bgpfc has no `aggregator` protocol"),
     (
         "evpn",
@@ -815,6 +817,7 @@ impl<'p, 'a> Reader<'p, 'a> {
                 Some(Kind::Ospf(Box::new(Ospf::new(is_v3))))
             }
             "l3vpn" => Some(Kind::L3vpn(L3vpn::default())),
+            "rip" => Some(Kind::Rip(Rip::new(self.phrase("ng")?))),
             _ => None,
         };
         let Some(kind) = new else {
@@ -942,6 +945,7 @@ impl<'p, 'a> Reader<'p, 'a> {
             Kind::Pipe(p) => self.pipe_option(p)?,
             Kind::Ospf(o) => self.ospf_option(o, channels)?,
             Kind::L3vpn(l) => self.l3vpn_option(l, channels)?,
+            Kind::Rip(r) => self.rip_option(r, channels)?,
         }
         self.p.words.expect(";")
     }

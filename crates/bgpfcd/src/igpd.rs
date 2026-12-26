@@ -1,4 +1,4 @@
-//! OSPF for a file in BIRD's language (`docs/bird.md`): a `bgpfc-igpd` of our own speaks it,
+//! OSPF and RIP for a file in BIRD's language (`docs/bird.md`): a `bgpfc-igpd` of our own speaks them,
 //! which bgpfcd starts, and starts again should it end, and which ends with bgpfcd. A fault in
 //! it leaves BGP alone. Its routes come to the RIB thread like any others, and what it is to
 //! tell its neighbors of the others goes back, a line for each ([`bgpfc_control::igp`]).
@@ -24,7 +24,7 @@ use bgpfc_config::Config;
 use bgpfc_config::bird::Interface;
 use bgpfc_control::igp::{self, Asked, Kind, Path, Said};
 use bgpfc_log::Level;
-use bgpfc_policy::OfOspf;
+use bgpfc_policy::{OfOspf, OfRip};
 use bgpfc_rib::local::Learned;
 use bgpfc_rib::{Rib, Sink};
 use bgpfc_wire::prefix::Prefix;
@@ -56,6 +56,8 @@ pub(crate) type Found = (String, Prefix, Option<Path>);
 struct Run {
     file: PathBuf,
     router_id: Ipv4Addr,
+    /// The protocols of the file that it is to run, by their names.
+    names: Vec<String>,
 }
 
 /// Who it is to be instead of root, and of which group.
@@ -64,12 +66,12 @@ pub(crate) type User = Option<(String, Option<String>)>;
 /// What the RIB thread is told.
 #[derive(Clone, Debug)]
 pub(crate) enum IgpMsg {
-    /// The OSPF protocols, each with its name and its place among all protocols, and where
-    /// what they are to tell their neighbors goes; sent after a change of the policies.
+    /// The protocols that it runs, each with its name and its place among all protocols, and
+    /// where what they are to tell their neighbors goes; sent after a change of the policies.
     Protocols(Vec<(String, u16)>, Sender<Asked>),
-    /// What OSPF has found.
+    /// What they have found.
     Found(Vec<Found>),
-    /// OSPF knows nothing any more.
+    /// They know nothing any more.
     FoundNothing,
     /// It has to be told everything again that it is to tell its neighbors.
     TellAgain,
@@ -77,8 +79,9 @@ pub(crate) enum IgpMsg {
 
 /// The same with the numbers that the RIB has for the protocols.
 pub(crate) enum Told {
-    /// Each goes by the second number, and no longer by the first.
-    Moved(Vec<(u16, u16)>),
+    /// Each goes by the second number, and no longer by the first. If it is not the same
+    /// protocols as before in the same order, they are to be told everything again.
+    Moved(Vec<(u16, u16)>, bool),
     /// These routes.
     Learned(Vec<(u16, Routes)>),
     /// Everything is to be told again.
@@ -86,12 +89,12 @@ pub(crate) enum Told {
 }
 
 impl Told {
-    /// Have `rib` do what OSPF asks for.
+    /// Have `rib` do what they ask for.
     pub(crate) fn heed(self, rib: &mut Rib, now: Instant, out: &mut impl Sink) {
         match self {
-            Told::Moved(moved) => {
+            Told::Moved(moved, are_others) => {
                 rib.learn_from(&moved, now, out);
-                rib.tell_igps(false, out);
+                rib.tell_igps(are_others, out);
             }
             Told::Learned(all) => {
                 for (source, routes) in all {
@@ -103,7 +106,7 @@ impl Told {
     }
 }
 
-/// What the RIB thread knows of the OSPF protocols.
+/// What the RIB thread knows of the protocols that it runs.
 #[derive(Debug, Default)]
 pub(crate) struct Igps {
     /// Their names, in the order of [`bgpfc_rib::Policies::igps`], each with the place of the
@@ -124,6 +127,7 @@ impl Igps {
             prefix,
             told: told.map(|t| igp::Told {
                 type_2: t.type_2,
+                is_its_own: t.is_its_own,
                 metric: t.metric,
                 tag: t.tag,
                 via: t.via.map(|(a, i)| (Some(bgpfc_wire::scope::raw(a)), i)),
@@ -140,11 +144,15 @@ impl Igps {
                     Some((*was, now.1))
                 };
                 let moved = self.names.iter().filter_map(moved).collect();
+                let are_others = !names
+                    .iter()
+                    .map(|n| &n.0)
+                    .eq(self.names.iter().map(|n| &n.0));
                 (self.names, self.asked) = (names, Some(asked));
-                Told::Moved(moved)
+                Told::Moved(moved, are_others)
             }
             IgpMsg::Found(found) => Told::Learned(self.learned(found)),
-            IgpMsg::FoundNothing => Told::Moved(Vec::new()),
+            IgpMsg::FoundNothing => Told::Moved(Vec::new(), false),
             IgpMsg::TellAgain => Told::Again,
         }
     }
@@ -170,22 +178,36 @@ impl Igps {
 type Routes = Vec<(Prefix, Option<Learned>)>;
 
 fn learned(p: &Path) -> Learned {
-    let of = OfOspf {
-        kind: match p.kind {
-            Kind::Intra => 0,
-            Kind::Inter => 1,
-            Kind::External1 => 2,
-            Kind::External2 => 3,
-        },
-        cost: p.cost,
-        external: p.external,
-        tag: p.tag,
-        router: p.router,
+    let kind = match p.kind {
+        Kind::Intra => Some(0),
+        Kind::Inter => Some(1),
+        Kind::External1 => Some(2),
+        Kind::External2 => Some(3),
+        Kind::Rip => None,
+    };
+    let own = match (kind, p.router) {
+        (Some(kind), IpAddr::V4(router)) => OfOspf {
+            kind,
+            cost: p.cost,
+            external: p.external,
+            tag: p.tag,
+            router,
+        }
+        .kept(),
+        _ => OfRip {
+            metric: p.cost,
+            tag: p.tag,
+            from: Some(p.router).filter(|a| !a.is_unspecified()),
+        }
+        .kept(),
     };
     Learned {
-        ways: p.hops.clone(),
+        ways: (p.hops.iter())
+            .map(|((gateway, oif), weight)| (*gateway, *oif, *weight))
+            .collect(),
         cost: p.cost,
-        own: of.kept(),
+        rank: if kind.is_none() { p.cost } else { 0 },
+        own,
     }
 }
 
@@ -280,10 +302,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The names of the OSPF protocols of `config`, each with its place among all protocols.
+/// The names of the protocols of `config` that `bgpfc-igpd` runs, each with its place among all.
 pub(crate) fn protocols(config: &Config) -> Vec<(String, u16)> {
-    let all = config.bird.iter().flat_map(|b| &b.ospf);
-    all.filter_map(|o| Some((o.run.name.clone()?, o.source)))
+    let all = config.bird.iter().flat_map(|b| b.igps());
+    all.map(|(name, source, _)| (name.to_owned(), source))
         .collect()
 }
 
@@ -308,14 +330,18 @@ impl Igpd {
         RibMsg::Igp(IgpMsg::Protocols(protocols(config), self.asked.clone()))
     }
 
-    /// Run the OSPF of `config`, which is that of `file`, or none if it has none. What runs
-    /// already goes on, with what changed.
+    /// Run those protocols of `config`, which is that of `file`, or nothing if it has none. What
+    /// runs already goes on, with what changed.
     pub(crate) fn configure(&self, config: &Config, file: &std::path::Path) {
-        let run = (!protocols(config).is_empty()).then(|| Run {
+        let names: Vec<String> = protocols(config).into_iter().map(|p| p.0).collect();
+        let mut shared = lock(&self.shared);
+        // Once it has ended there may be no right to start it again.
+        let stays = shared.dropped && shared.words.is_some();
+        let run = (!names.is_empty() || stays).then(|| Run {
             file: file.to_owned(),
             router_id: config.router_id.to_u32().into(),
+            names,
         });
-        let mut shared = lock(&self.shared);
         let was = std::mem::replace(&mut shared.run, run.clone());
         let Some(run) = run else {
             end(&mut shared);
@@ -323,13 +349,16 @@ impl Igpd {
         };
         if was.is_some() && shared.words.is_some() {
             let file = run.file.display().to_string();
-            let _ = self.asked.send(Asked::Configure(run.router_id, file));
+            let asked = Asked::Configure(run.router_id, run.names, file);
+            let _ = self.asked.send(asked);
         }
         if shared.is_watched {
             return;
         }
         if shared.dropped {
-            bgpfc_log::error!("OSPF takes a restart: bgpfcd has not the privileges to start it");
+            bgpfc_log::error!(
+                "OSPF and RIP take a restart: bgpfcd has not the privileges to start them"
+            );
             return;
         }
         let (own, rib) = (Arc::clone(&self.shared), self.rib.clone());
@@ -337,7 +366,7 @@ impl Igpd {
         shared.is_watched = true;
         if let Err(e) = spawn("igpd", move || watch(&own, &rib, &asked)) {
             shared.is_watched = false;
-            bgpfc_log::error!("cannot start OSPF", error = e);
+            bgpfc_log::error!("cannot start bgpfc-igpd", error = e);
         }
     }
 
@@ -348,7 +377,7 @@ impl Igpd {
         watch_neighbors(&shared, &self.asked);
     }
 
-    /// The sessions of BFD that are for OSPF.
+    /// The sessions of BFD that are for its neighbors.
     pub(crate) fn sessions(&self) -> Vec<(bgpfc_bfd::Path, BfdReport)> {
         let bfd = lock(&self.shared).bfd.as_ref().map(|b| b.0.clone());
         bfd.map_or_else(Vec::new, |b| b.report_others())
@@ -478,6 +507,7 @@ fn start(run: &Run, user: &User) -> std::io::Result<Started> {
         .arg("-c")
         .arg(&run.file)
         .args(["--under", &run.router_id.to_string()])
+        .args(["--only", &run.names.join(",")])
         .stdin(end(its_words))
         .stdout(end(its_commands))
         .stderr(Stdio::piped())
@@ -506,10 +536,10 @@ fn watch(shared: &Mutex<Shared>, rib: &SyncSender<RibMsg>, asked: &Sender<Asked>
         lock(shared).tried = true;
         match started {
             Ok(started) => {
-                bgpfc_log::info!("OSPF started", pid = started.child.id());
+                bgpfc_log::info!("bgpfc-igpd started", pid = started.child.id());
                 follow(started, shared, rib, asked);
             }
-            Err(e) => bgpfc_log::error!("cannot start OSPF", program = PROGRAM, error = e),
+            Err(e) => bgpfc_log::error!("cannot start bgpfc-igpd", program = PROGRAM, error = e),
         }
         {
             let mut s = lock(shared);
@@ -524,7 +554,7 @@ fn watch(shared: &Mutex<Shared>, rib: &SyncSender<RibMsg>, asked: &Sender<Asked>
         // Its neighbors have lost it too.
         let _ = rib.send(RibMsg::Igp(IgpMsg::FoundNothing));
         if lock(shared).dropped {
-            bgpfc_log::error!("OSPF is gone until bgpfcd is started again");
+            bgpfc_log::error!("bgpfc-igpd is gone until bgpfcd is started again");
             lock(shared).is_watched = false;
             return;
         }
@@ -532,7 +562,7 @@ fn watch(shared: &Mutex<Shared>, rib: &SyncSender<RibMsg>, asked: &Sender<Asked>
             pause = PAUSE;
         }
         bgpfc_log::error!(
-            "OSPF ended, and is started again",
+            "bgpfc-igpd ended, and is started again",
             in_seconds = pause.as_secs()
         );
         std::thread::sleep(pause);
@@ -610,7 +640,7 @@ fn finish(child: &mut Child) {
                 return;
             }
             Ok(Some(status)) => {
-                bgpfc_log::info!("OSPF ended", status = status);
+                bgpfc_log::info!("bgpfc-igpd ended", status = status);
                 return;
             }
             Err(_) => return,

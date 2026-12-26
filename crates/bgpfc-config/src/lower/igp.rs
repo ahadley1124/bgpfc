@@ -81,6 +81,7 @@ impl Lowerer {
             prefix_lists: named.prefix_lists,
             ospf,
             isis,
+            rip: Vec::new(),
         })
     }
 

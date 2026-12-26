@@ -130,7 +130,7 @@ impl Reader<'_, '_> {
     }
 
     /// A number in a range that has a name.
-    fn ranged(&mut self, what: &str, least: u32, most: u32) -> Read<u32> {
+    pub(super) fn ranged(&mut self, what: &str, least: u32, most: u32) -> Read<u32> {
         let n = self.p.number()?;
         if (least..=most).contains(&n) {
             return Ok(n);

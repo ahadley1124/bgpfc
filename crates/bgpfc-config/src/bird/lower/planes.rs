@@ -424,6 +424,8 @@ impl<'f> Tables<'f> {
             "bgpfcd gives the routes of the main tables labels alone"
         } else if matches!(p.kind, Kind::Ospf(_)) {
             "bgpfcd has OSPF in the main table alone"
+        } else if matches!(p.kind, Kind::Rip(_)) {
+            "bgpfcd has RIP in the main table alone"
         } else if matches!(&p.kind, Kind::Kernel(k) if k.learn != Learn::None) {
             "bgpfcd has `learn` for the main table alone"
         } else {

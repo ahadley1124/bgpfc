@@ -18,8 +18,8 @@ use bgpfc_wire::prefix::Prefix;
 use crate::fib::{self, FibMsg, Wanted};
 use crate::kernel::{self, KernelRoute, spawn};
 use crate::speaker::{Between, Changed, Found, Speaker};
-use crate::under::{self, Link};
-use crate::{bird, control, isis, ospf, show, show_isis};
+use crate::under::Link;
+use crate::{bird, control, isis, ospf, rip, show, show_isis};
 
 /// Messages that wait at most: a reader of packets waits then, and the kernel's queues
 /// fill.
@@ -82,10 +82,11 @@ impl Outlet {
 pub(crate) struct Daemon {
     path: PathBuf,
     pub(crate) config: Config,
-    /// Of those of OSPF, in the order of the file, and that of IS-IS after them, the first
-    /// that has a route to a prefix has its way.
+    /// Of those of OSPF, in the order of the file, that of IS-IS after them, and those of RIP,
+    /// the first that has a route to a prefix has its way.
     pub(crate) ospf: Vec<ospf::Process>,
     pub(crate) isis: Option<isis::Process>,
+    pub(crate) rip: Vec<rip::Process>,
     next_id: usize,
     interfaces: Interfaces,
     /// The kernel's routes, if anything is to be redistributed.
@@ -146,6 +147,7 @@ pub(crate) fn run(config: Config, path: PathBuf, under: bool) -> Result<(), Stri
         path,
         ospf: Vec::new(),
         isis: None,
+        rip: Vec::new(),
         next_id: 0,
         interfaces,
         kernel: None,
@@ -161,6 +163,7 @@ pub(crate) fn run(config: Config, path: PathBuf, under: bool) -> Result<(), Stri
         config: Config {
             ospf: Vec::new(),
             isis: None,
+            rip: Vec::new(),
             ..config.clone()
         },
     };
@@ -290,9 +293,7 @@ impl Daemon {
     fn tick(&mut self) {
         let now = Instant::now();
         if std::mem::take(&mut self.told) {
-            for p in &mut self.ospf {
-                p.settle(now, &mut self.changed);
-            }
+            self.each(|p, changed| p.settle(now, changed));
         }
         self.each(|p, changed| {
             if p.deadline().is_some_and(|at| at <= now) {
@@ -315,7 +316,9 @@ impl Daemon {
 
     fn speakers(&self) -> impl Iterator<Item = &dyn Speaker> {
         let ospf = self.ospf.iter().map(|p| p as &dyn Speaker);
-        ospf.chain(self.isis.iter().map(|p| p as &dyn Speaker))
+        let isis = self.isis.iter().map(|p| p as &dyn Speaker);
+        let rip = self.rip.iter().map(|p| p as &dyn Speaker);
+        ospf.chain(isis).chain(rip)
     }
 
     /// Have every process do something, and note which routes changed.
@@ -324,6 +327,9 @@ impl Daemon {
             what(p, &mut self.changed);
         }
         if let Some(p) = &mut self.isis {
+            what(p, &mut self.changed);
+        }
+        for p in &mut self.rip {
             what(p, &mut self.changed);
         }
     }
@@ -351,16 +357,17 @@ impl Daemon {
     fn install(&mut self) {
         let changed = std::mem::take(&mut self.changed);
         if let Outlet::Bgpfcd(link) = &mut self.outlet {
-            for p in &self.ospf {
+            let ospf = self.ospf.iter().map(|p| p as &dyn Speaker);
+            for p in ospf.chain(self.rip.iter().map(|p| p as &dyn Speaker)) {
                 for prefix in &changed {
                     link.say(Said::Route {
-                        protocol: p.name.clone(),
+                        protocol: p.name().to_owned(),
                         prefix: *prefix,
-                        path: p.path(prefix).as_ref().and_then(under::path),
+                        path: p.path(prefix),
                     });
                 }
-                link.neighbors(&p.name, p.has_neighbors());
-                link.watch(&p.name, p.watched());
+                link.neighbors(p.name(), p.has_neighbors());
+                link.watch(p.name(), p.watched());
             }
         } else if !changed.is_empty() {
             let routes = changed.into_iter().map(|p| (p, self.route(p))).collect();
@@ -376,22 +383,26 @@ impl Daemon {
                 prefix,
                 told,
             } => {
-                if let Some(p) = self.ospf.iter_mut().find(|p| p.name == protocol) {
-                    p.tell(prefix, told, now);
-                    self.told = true;
-                }
+                self.each(|p, changed| {
+                    if p.name() == protocol {
+                        p.tell(prefix, told, now, changed);
+                    }
+                });
+                self.told = true;
             }
             Asked::Lost {
                 protocol,
                 neighbor,
                 interface,
             } => {
-                if let Some(p) = self.ospf.iter_mut().find(|p| p.name == protocol) {
-                    p.lost(interface, neighbor, now, &mut self.changed);
-                }
+                self.each(|p, changed| {
+                    if p.name() == protocol {
+                        p.lost(interface, neighbor, now, changed);
+                    }
+                });
             }
-            Asked::Configure(router, file) => {
-                let config = crate::load_bird(std::path::Path::new(&file), router);
+            Asked::Configure(router, names, file) => {
+                let config = crate::load_bird(std::path::Path::new(&file), router, &names);
                 self.switch(config.map_err(|e| e.to_string()), now);
             }
             Asked::Undo => {
@@ -499,6 +510,7 @@ impl Daemon {
         let order = |p: &ospf::Process| config.ospf.iter().position(|o| key(o) == key(&p.config));
         self.ospf.sort_by_key(order);
         self.configure_isis(&config, isis, changed, now);
+        self.configure_rip(&config, now);
         self.config = config;
         self.apply_interfaces(now);
         let ospf = self.config.ospf.iter().map(|o| &o.redistribute);
@@ -538,6 +550,27 @@ impl Daemon {
             self.isis = Some(isis::Process::new(i.clone(), shared, auths, to, now));
             self.next_id += 1;
         }
+    }
+
+    fn configure_rip(&mut self, config: &Config, now: Instant) {
+        let gone = |p: &rip::Process| !config.rip.iter().any(|r| p.is(r));
+        while let Some(n) = self.rip.iter().position(gone) {
+            let mut process = self.rip.remove(n);
+            process.stop(now, &mut self.changed);
+            self.changed.extend(process.prefixes());
+        }
+        for r in &config.rip {
+            if let Some(process) = self.rip.iter_mut().find(|p| p.is(r)) {
+                process.reconfigure(r.clone(), &mut self.changed);
+            } else {
+                let tx = self.tx.clone();
+                self.rip
+                    .push(rip::Process::new(r.clone(), self.next_id, tx, now));
+                self.next_id += 1;
+            }
+        }
+        self.rip
+            .sort_by_key(|p| config.rip.iter().position(|r| p.is(r)));
     }
 
     /// Tell the neighbors that we go, and remove our routes.

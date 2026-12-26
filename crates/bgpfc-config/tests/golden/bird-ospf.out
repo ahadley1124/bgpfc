@@ -116,7 +116,7 @@ Config {
         Settings {
             filterings: [
                 Filtering {
-                    name: "ospf",
+                    name: "igp",
                     channels: [
                         ChannelFilter {
                             family: AddressFamily {
@@ -748,8 +748,9 @@ Config {
                     },
                 },
             ],
+            rip: [],
             igp_import: Some(
-                "ospf",
+                "igp",
             ),
             labelers: [],
             domains: [],

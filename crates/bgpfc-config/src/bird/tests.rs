@@ -71,7 +71,6 @@ fn what_cannot_be_done_is_refused_and_says_why() {
         assert!(e.starts_with("t.conf:1:"), "{e}");
     }
     for (text, why) in [
-        ("protocol rip { ipv4; interface \"eth0\"; }", "no RIP"),
         ("protocol babel { ipv6; interface \"eth0\"; }", "no Babel"),
         (
             "protocol radv { interface \"eth0\"; }",

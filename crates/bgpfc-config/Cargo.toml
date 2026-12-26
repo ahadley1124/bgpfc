@@ -8,9 +8,11 @@ rust-version.workspace = true
 description = "bgpfc configuration language lexer, parser and validation"
 
 [dependencies]
+bgpfc-crypto.workspace = true
 bgpfc-filter.workspace = true
 bgpfc-isis.workspace = true
 bgpfc-log.workspace = true
+bgpfc-rip.workspace = true
 bgpfc-rpki.workspace = true
 bgpfc-wire.workspace = true
 

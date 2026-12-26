@@ -51,7 +51,7 @@ impl Other {
         match self.channels.as_slice() {
             // The first is what its routes are of, and there may be one for their labels.
             [one, ..] if self.kind == "Static" => &one.table,
-            [one] if matches!(self.kind, "Kernel" | "OSPF") => &one.table,
+            [one] if matches!(self.kind, "Kernel" | "OSPF" | "RIP") => &one.table,
             _ => "---",
         }
     }
@@ -276,8 +276,8 @@ impl Session<'_> {
             let all = control::peer_reports(self.ctx, only)?.all;
             reports.extend(all.into_iter().map(|r| (r.addr, r)));
             stats = self.counted(&v, only)?;
-            let igps = v.config.bird.iter().flat_map(|b| &b.ospf);
-            let igps: Vec<u16> = igps.map(|o| o.source).collect();
+            let igps = v.config.bird.iter().flat_map(|b| b.igps());
+            let igps: Vec<u16> = igps.map(|(_, source, _)| source).collect();
             let told = control::rib_told(self.ctx, igps.len()).get()?;
             own.told = igps.into_iter().zip(told).collect();
             own.records = self.record_counts(&v.config);
@@ -556,7 +556,7 @@ impl Session<'_> {
 struct Own {
     /// By the number of the plane, 0 for the main tables.
     tables: Vec<(Vec<RouteReport>, (usize, usize))>,
-    /// How many routes the OSPF protocol in each place tells others of.
+    /// How many routes the protocol of `bgpfc-igpd` in each place tells others of.
     told: HashMap<u16, usize>,
     /// How many ROAs and ASPA records are from each protocol and channel.
     records: super::tables::RecordCounts,
@@ -745,7 +745,7 @@ fn details_of_channel(
         "Static" => Some(LocalSource::Originated),
         "L3VPN" => Some(LocalSource::Crossed),
         "Direct" | "Kernel" => Some(LocalSource::Redistributed),
-        "OSPF" => Some(LocalSource::Learned),
+        "OSPF" | "RIP" => Some(LocalSource::Learned),
         _ => None,
     };
     let up = o.state == "up";
@@ -762,7 +762,7 @@ fn details_of_channel(
         ("Kernel", Some(AddressFamily::IPV6_UNICAST)) => installed.1,
         ("Kernel", _) => own.labels,
         ("L3VPN", _) => crossed(),
-        ("OSPF", _) => (o.source.and_then(|s| own.told.get(&s)))
+        ("OSPF" | "RIP", _) => (o.source.and_then(|s| own.told.get(&s)))
             .copied()
             .unwrap_or(0),
         _ => 0,
