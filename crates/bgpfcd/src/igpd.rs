@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{Ipv4Addr, Shutdown};
+use std::net::{IpAddr, Ipv4Addr, Shutdown};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -18,15 +18,19 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use bgpfc_bfd::Params;
 use bgpfc_birdc::reply::Line;
 use bgpfc_config::Config;
+use bgpfc_config::bird::Interface;
 use bgpfc_control::igp::{self, Asked, Kind, Path, Said};
 use bgpfc_log::Level;
 use bgpfc_policy::OfOspf;
 use bgpfc_rib::local::Learned;
 use bgpfc_rib::{Rib, Sink};
 use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::scope;
 
+use crate::bfd::{Bfd, BfdReport, Other};
 use crate::messages::RibMsg;
 
 /// The program, which lies beside bgpfcd.
@@ -203,6 +207,10 @@ struct Shared {
     commands: Option<Arc<Mutex<BufReader<UnixStream>>>>,
     /// The protocols that have a neighbor which knows all that they do.
     running: HashMap<String, bool>,
+    /// The neighbors that BFD is to watch, by protocol.
+    watched: HashMap<String, Vec<(IpAddr, IpAddr, u32)>>,
+    /// Who does, and with what on which interfaces.
+    bfd: Option<(Bfd, Links)>,
 }
 
 /// The handle.
@@ -211,6 +219,60 @@ pub(crate) struct Igpd {
     shared: Arc<Mutex<Shared>>,
     rib: SyncSender<RibMsg>,
     asked: Sender<Asked>,
+}
+
+/// What sessions of BFD run with, by interface.
+pub(crate) type Links = Vec<(Vec<Interface>, Params)>;
+
+/// The same for `config`.
+///
+/// # Errors
+/// As [`crate::bfd::params`].
+pub(crate) fn links(config: &Config) -> Result<Links, String> {
+    let all = config.bird.iter().flat_map(|b| &b.bfd);
+    let one = |(names, bfd): &(Vec<Interface>, _)| Ok((names.clone(), crate::bfd::params(bfd)?));
+    all.map(one).collect()
+}
+
+/// Have BFD watch the neighbors that are to be watched, and no others.
+fn watch_neighbors(s: &Shared, asked: &Sender<Asked>) {
+    let Some((bfd, links)) = &s.bfd else {
+        return;
+    };
+    let mut all = Vec::new();
+    for (protocol, sessions) in &s.watched {
+        for (ours, its, on) in sessions {
+            // An interface that has just gone has no name.
+            let Ok(name) = bgpfc_sys::interface_name(*on) else {
+                continue;
+            };
+            let on_it = |a: IpAddr| match a {
+                IpAddr::V6(a) => scope::scoped(a, &name).unwrap_or(a).into(),
+                IpAddr::V4(_) => a,
+            };
+            let found = links
+                .iter()
+                .find(|l| Interface::is_among(&l.0, &name, *ours));
+            let Some((_, params)) = found else { continue };
+            all.push(Other {
+                path: bgpfc_bfd::Path {
+                    local: on_it(*ours),
+                    remote: on_it(*its),
+                    multihop: false,
+                },
+                params: params.clone(),
+                lost: (
+                    asked.clone(),
+                    Asked::Lost {
+                        protocol: protocol.clone(),
+                        neighbor: *its,
+                        interface: *on,
+                    },
+                ),
+            });
+        }
+    }
+    bfd.others(all);
 }
 
 /// What the other threads have done to it is done.
@@ -271,11 +333,25 @@ impl Igpd {
             return;
         }
         let (own, rib) = (Arc::clone(&self.shared), self.rib.clone());
+        let asked = self.asked.clone();
         shared.is_watched = true;
-        if let Err(e) = spawn("igpd", move || watch(&own, &rib)) {
+        if let Err(e) = spawn("igpd", move || watch(&own, &rib, &asked)) {
             shared.is_watched = false;
             bgpfc_log::error!("cannot start OSPF", error = e);
         }
+    }
+
+    /// Have `bfd` watch its neighbors, with `links`.
+    pub(crate) fn watch_with(&self, bfd: &Bfd, links: Links) {
+        let mut shared = lock(&self.shared);
+        shared.bfd = Some((bfd.clone(), links));
+        watch_neighbors(&shared, &self.asked);
+    }
+
+    /// The sessions of BFD that are for OSPF.
+    pub(crate) fn sessions(&self) -> Vec<(bgpfc_bfd::Path, BfdReport)> {
+        let bfd = lock(&self.shared).bfd.as_ref().map(|b| b.0.clone());
+        bfd.map_or_else(Vec::new, |b| b.report_others())
     }
 
     /// Have it go back to what it ran before.
@@ -414,7 +490,7 @@ fn start(run: &Run, user: &User) -> std::io::Result<Started> {
 }
 
 /// Run the process for as long as there is something for it to run.
-fn watch(shared: &Mutex<Shared>, rib: &SyncSender<RibMsg>) {
+fn watch(shared: &Mutex<Shared>, rib: &SyncSender<RibMsg>, asked: &Sender<Asked>) {
     let mut pause = PAUSE;
     loop {
         let (run, user) = {
@@ -431,7 +507,7 @@ fn watch(shared: &Mutex<Shared>, rib: &SyncSender<RibMsg>) {
         match started {
             Ok(started) => {
                 bgpfc_log::info!("OSPF started", pid = started.child.id());
-                follow(started, shared, rib);
+                follow(started, shared, rib, asked);
             }
             Err(e) => bgpfc_log::error!("cannot start OSPF", program = PROGRAM, error = e),
         }
@@ -439,6 +515,8 @@ fn watch(shared: &Mutex<Shared>, rib: &SyncSender<RibMsg>) {
             let mut s = lock(shared);
             (s.words, s.commands) = (None, None);
             s.running.clear();
+            s.watched.clear();
+            watch_neighbors(&s, asked);
             if s.run.is_none() {
                 continue;
             }
@@ -463,7 +541,12 @@ fn watch(shared: &Mutex<Shared>, rib: &SyncSender<RibMsg>) {
 }
 
 /// Hand on what the process says until it ends.
-fn follow(started: Started, shared: &Mutex<Shared>, rib: &SyncSender<RibMsg>) {
+fn follow(
+    started: Started,
+    shared: &Mutex<Shared>,
+    rib: &SyncSender<RibMsg>,
+    asked: &Sender<Asked>,
+) {
     let Started {
         mut child,
         words,
@@ -497,6 +580,11 @@ fn follow(started: Started, shared: &Mutex<Shared>, rib: &SyncSender<RibMsg>) {
             }) => found.push((protocol, prefix, path)),
             Ok(Said::Neighbors { protocol, any }) => {
                 lock(shared).running.insert(protocol, any);
+            }
+            Ok(Said::Watched { protocol, sessions }) => {
+                let mut s = lock(shared);
+                s.watched.insert(protocol, sessions);
+                watch_neighbors(&s, asked);
             }
             Ok(Said::Done) => {}
             Err(e) => bgpfc_log::error!("bgpfc-igpd says", error = e),

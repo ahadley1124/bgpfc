@@ -40,8 +40,11 @@ fn service(neighbor: &str) -> (Service, PeerHandle) {
         device: None,
         senders: HashMap::new(),
         receivers: HashMap::new(),
+        idle: HashMap::new(),
         retry_at: None,
         peers,
+        others: Vec::new(),
+        strangers: Arc::default(),
         tx,
     };
     (service, handle)
@@ -82,8 +85,10 @@ impl Service {
         assert_eq!(self.state(), Some(State::Down));
         let sent = self.table.expire(Instant::now() + Duration::from_secs(2));
         let ours = sent.iter().find_map(|o| match o {
-            Output::Send(_, octets) => Some(Packet::decode(octets).unwrap().0.my_discr),
-            Output::Changed(..) => None,
+            Output::Send(path, octets) if path.remote == ip(THEIRS) => {
+                Some(Packet::decode(octets).unwrap().0.my_discr)
+            }
+            _ => None,
         });
         assert!(ours.is_some());
         self.hears(State::Down, None);
@@ -225,4 +230,74 @@ fn a_socket_that_cannot_be_opened_is_reported_and_tried_again() {
     s.act(out);
     let report = s.report(ip(THEIRS), due).unwrap();
     assert!(report.error.is_some(), "{report:?}");
+}
+
+/// RFC 5882 §4.4, §10.1: OSPF has a session with a neighbor of its own, or shares that of BGP,
+/// and hears of its failure.
+#[test]
+fn ospf_has_sessions_of_its_own() {
+    let (mut service, _peer) = service("bfd yes;");
+    let (to, lost) = std::sync::mpsc::channel();
+    let other = |remote: &str| {
+        let asked = Asked::Lost {
+            protocol: "ospf1".to_owned(),
+            neighbor: ip(remote),
+            interface: 3,
+        };
+        Other {
+            path: Path {
+                local: ip(OURS),
+                remote: ip(remote),
+                multihop: false,
+            },
+            params: settings("bfd yes;")[&ip(THEIRS)].clone().unwrap().params,
+            lost: (to.clone(), asked),
+        }
+    };
+    let elsewhere = "192.0.2.77";
+    service.message(Msg::Others(vec![other(THEIRS), other(elsewhere)]));
+    assert_eq!(service.table.paths().count(), 2);
+    assert!(service.strangers.read().unwrap().contains(&ip(elsewhere)));
+    let (tx, reports) = sync_channel(1);
+    service.message(Msg::ReportOthers(tx));
+    let reports = reports.recv().unwrap();
+    assert_eq!(reports.len(), 2);
+    assert!(reports.iter().all(|r| r.1.session.is_some()));
+    // One session for both, which OSPF goes on with once BGP wants none.
+    service.up();
+    assert_eq!(service.table.paths().count(), 2);
+    let ours = service.comes_up();
+    service.hears(State::Down, ours);
+    let Ok(Asked::Lost { neighbor, .. }) = lost.try_recv() else {
+        panic!("nobody heard of it");
+    };
+    assert_eq!(neighbor, ip(THEIRS));
+    assert!(lost.try_recv().is_err());
+    service.message(Msg::Settings(settings("")));
+    assert_eq!(service.table.paths().count(), 2);
+    service.message(Msg::Others(Vec::new()));
+    assert_eq!(service.table.paths().count(), 0);
+}
+
+/// A session that ends and comes back finds its socket as it was; one that stays away has
+/// it closed after a while.
+#[test]
+fn a_socket_waits_for_the_next_session() {
+    let (mut service, _peer) = service("");
+    let kind = Kind {
+        multihop: false,
+        ipv6: false,
+    };
+    let socket = Receiving(Arc::default());
+    let stopped = Arc::clone(&socket.0);
+    service.receivers.insert(kind, Ok(socket));
+    let now = Instant::now();
+    service.receive(now);
+    assert_eq!(service.retry_at, Some(now + LINGER));
+    service.receive(now + LINGER / 2);
+    assert_eq!(service.retry_at, Some(now + LINGER));
+    assert!(!stopped.load(Ordering::Relaxed));
+    service.receive(now + LINGER);
+    assert!(stopped.load(Ordering::Relaxed));
+    assert_eq!((service.retry_at, service.receivers.len()), (None, 0));
 }

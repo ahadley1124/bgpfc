@@ -68,6 +68,30 @@ pub struct Report {
     pub detection_time: Option<Duration>,
     /// How often the session has failed ([`Change::is_failure`]).
     pub failures: u64,
+    /// When the next packet is due, if one is.
+    pub sends_at: Option<Instant>,
+    /// When the session fails unless a packet comes.
+    pub fails_at: Option<Instant>,
+    /// What our packets say.
+    pub ours: End,
+    /// And what the neighbor's say.
+    pub theirs: End,
+}
+
+/// What one end of a session says in its packets; of a neighbor that has not said anything,
+/// zeros.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct End {
+    /// My Discriminator.
+    pub discr: u32,
+    /// Desired Min TX Interval, in microseconds.
+    pub min_tx: u32,
+    /// Required Min RX Interval, in microseconds.
+    pub min_rx: u32,
+    /// The D bit.
+    pub demand: bool,
+    /// Detect Mult.
+    pub multiplier: u8,
 }
 
 /// A Poll Sequence (§6.5) of ours.
@@ -189,6 +213,22 @@ impl Session {
             tx_interval: self.tx_interval(),
             detection_time: self.detection_time(),
             failures: self.failures,
+            sends_at: self.next,
+            fails_at: (self.remote.heard.zip(self.detection_time())).map(|(at, time)| at + time),
+            ours: End {
+                discr: self.discr.get(),
+                min_tx: self.advertised_tx,
+                min_rx: self.params.min_rx.get(),
+                demand: false,
+                multiplier: self.params.multiplier.get(),
+            },
+            theirs: End {
+                discr: self.remote.discr.map_or(0, NonZeroU32::get),
+                min_tx: self.remote.min_tx,
+                min_rx: self.remote.multiplier.map_or(0, |_| self.remote.min_rx),
+                demand: self.remote.demand,
+                multiplier: self.remote.multiplier.map_or(0, NonZeroU8::get),
+            },
         }
     }
 

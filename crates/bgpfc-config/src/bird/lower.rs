@@ -716,6 +716,10 @@ impl<'f> Lower<'f> {
                 continue;
             };
             let run = self.ospf(p, o);
+            let mut all = run.areas.iter().flat_map(|a| &a.interfaces);
+            if all.any(|i| i.bfd) && self.bird.bfd.is_empty() {
+                self.links_with_bfd(p);
+            }
             let family = super::ospf::family(o, &p.channels);
             let c = p.channels.first();
             let (at, given) = c.map_or((&p.at, None), |c| (&c.at, c.import.as_ref()));

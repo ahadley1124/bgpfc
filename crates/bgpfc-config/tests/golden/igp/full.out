@@ -130,6 +130,7 @@ Config {
                             priority: 1,
                             ignore_mtu: false,
                             auth: None,
+                            bfd: false,
                         },
                         OspfInterface {
                             pos: Pos {
@@ -152,6 +153,7 @@ Config {
                             auth: Password(
                                 "/etc/bgpfc/ospf.pw",
                             ),
+                            bfd: false,
                         },
                         OspfInterface {
                             pos: Pos {
@@ -189,6 +191,7 @@ Config {
                                     },
                                 ],
                             ),
+                            bfd: false,
                         },
                     ],
                 },
@@ -226,6 +229,7 @@ Config {
                             priority: 1,
                             ignore_mtu: false,
                             auth: None,
+                            bfd: false,
                         },
                     ],
                 },
@@ -263,6 +267,7 @@ Config {
                             priority: 1,
                             ignore_mtu: false,
                             auth: None,
+                            bfd: false,
                         },
                     ],
                 },
@@ -311,6 +316,7 @@ Config {
                             priority: 1,
                             ignore_mtu: false,
                             auth: None,
+                            bfd: false,
                         },
                     ],
                 },
@@ -369,6 +375,7 @@ Config {
                                     },
                                 ],
                             ),
+                            bfd: false,
                         },
                     ],
                 },

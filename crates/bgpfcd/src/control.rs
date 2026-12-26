@@ -4504,6 +4504,13 @@ mod tests {
             json(Some(&b)),
             r#"{"bfd":{"multihop":true,"authenticated":true,"state":null,"since_seconds":null,"diagnostic":null,"neighbor_state":null,"neighbor_diagnostic":null,"interval_ms":null,"detection_time_ms":null,"failures":null,"error":null}}"#
         );
+        let end = bgpfc_bfd::End {
+            discr: 0,
+            min_tx: 0,
+            min_rx: 0,
+            demand: false,
+            multiplier: 0,
+        };
         b.multihop = false;
         b.authenticated = false;
         b.error = Some("Address already in use".to_owned());
@@ -4517,6 +4524,10 @@ mod tests {
                 tx_interval: Duration::from_secs(1),
                 detection_time: Some(Duration::from_millis(900)),
                 failures: 2,
+                sends_at: None,
+                fails_at: None,
+                ours: end,
+                theirs: end,
             },
             Duration::from_secs(7),
         ));

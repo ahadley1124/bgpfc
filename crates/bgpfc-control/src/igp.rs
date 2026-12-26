@@ -90,6 +90,14 @@ pub enum Said {
         /// Whether there is one.
         any: bool,
     },
+    /// The neighbors of a protocol that BFD is to watch: all there are now, each with our
+    /// address on the link.
+    Watched {
+        /// The name of the protocol.
+        protocol: String,
+        /// Ours, its, and the number of the interface.
+        sessions: Vec<(IpAddr, IpAddr, u32)>,
+    },
     /// Everything that there was to say of the routes at the start, or after another
     /// configuration, has been said.
     Done,
@@ -106,6 +114,16 @@ pub enum Asked {
         prefix: Prefix,
         /// With what.
         told: Option<Told>,
+    },
+    /// The way to a neighbor has failed, as BFD says: this one, over the interface with this
+    /// number.
+    Lost {
+        /// The name of the protocol that it is a neighbor of.
+        protocol: String,
+        /// Its address.
+        neighbor: IpAddr,
+        /// The interface.
+        interface: u32,
     },
     /// Run the file of this name, with this router ID.
     Configure(Ipv4Addr, String),
@@ -161,6 +179,11 @@ impl fmt::Display for Said {
                     if *any { "yes" } else { "no" }
                 )
             }
+            Said::Watched { protocol, sessions } => {
+                write!(f, "watch {protocol}")?;
+                let one = |(ours, its, on): &(IpAddr, IpAddr, u32)| write!(f, " {ours}-{its}%{on}");
+                sessions.iter().try_for_each(one)
+            }
             Said::Done => f.write_str("done"),
         }
     }
@@ -184,6 +207,11 @@ impl fmt::Display for Asked {
                 t.via.iter().try_for_each(|way| write_way(f, way))
             }
             Asked::Configure(router, file) => write!(f, "configure {router} {file}"),
+            Asked::Lost {
+                protocol,
+                neighbor,
+                interface,
+            } => write!(f, "lost {protocol} {neighbor}%{interface}"),
             Asked::Undo => f.write_str("undo"),
         }
     }
@@ -244,6 +272,20 @@ impl FromStr for Said {
                 let any = words.word()? == "yes";
                 words.end(Said::Neighbors { protocol, any })
             }
+            "watch" => {
+                let protocol = words.word()?.to_owned();
+                let mut sessions = Vec::new();
+                while let Some(word) = words.1.next() {
+                    let (ours, rest) = word.split_once('-').ok_or_else(|| words.unread())?;
+                    let (its, on) = rest.split_once('%').ok_or_else(|| words.unread())?;
+                    let session = (ours.parse().ok())
+                        .zip(its.parse().ok())
+                        .zip(on.parse().ok());
+                    let ((ours, its), on) = session.ok_or_else(|| words.unread())?;
+                    sessions.push((ours, its, on));
+                }
+                Ok(Said::Watched { protocol, sessions })
+            }
             "gone" => {
                 let gone = Said::Route {
                     protocol: words.word()?.to_owned(),
@@ -294,6 +336,16 @@ impl FromStr for Asked {
             return words.end(Asked::Undo);
         }
         let protocol = words.word()?.to_owned();
+        if what == "lost" {
+            let Some((Some(neighbor), interface)) = words.way()? else {
+                return Err(words.unread());
+            };
+            return words.end(Asked::Lost {
+                protocol,
+                neighbor,
+                interface,
+            });
+        }
         let prefix = words.read()?;
         let told = match what {
             "forget" => None,
@@ -336,7 +388,23 @@ mod tests {
             protocol: "o".to_owned(),
             any: true,
         };
-        for said in [route(Some(path)), route(None), neighbors, Said::Done] {
+        let watched = |sessions| Said::Watched {
+            protocol: "o".to_owned(),
+            sessions,
+        };
+        let session = |ours: &str, its: &str| (ours.parse().unwrap(), its.parse().unwrap(), 3);
+        let two = vec![
+            session("10.0.0.1", "10.0.0.2"),
+            session("fe80::1", "fe80::2"),
+        ];
+        for said in [
+            route(Some(path)),
+            route(None),
+            neighbors,
+            watched(two),
+            watched(Vec::new()),
+            Said::Done,
+        ] {
             assert_eq!(said.to_string().parse(), Ok(said));
         }
         let tell = |told| Asked::Tell {
@@ -352,7 +420,12 @@ mod tests {
         };
         let file = "/etc/a name/bird.conf".to_owned();
         let configure = Asked::Configure(Ipv4Addr::new(1, 2, 3, 4), file);
-        for asked in [tell(Some(told)), tell(None), configure, Asked::Undo] {
+        let lost = Asked::Lost {
+            protocol: "o".to_owned(),
+            neighbor: "fe80::2".parse().unwrap(),
+            interface: 3,
+        };
+        for asked in [tell(Some(told)), tell(None), lost, configure, Asked::Undo] {
             assert_eq!(asked.to_string().parse(), Ok(asked));
         }
     }
@@ -367,6 +440,9 @@ mod tests {
             "route o 10.0.0.0/8 I 1 2 3 4.4.4.4 10.0.0.1",
             "route o 10.0.0.0/8 I 1 2 3 4.4.4.4 x%1",
             "gone o 10.0.0.0/8 x",
+            "watch o 10.0.0.1",
+            "watch o 10.0.0.1-10.0.0.2",
+            "watch o 10.0.0.1-x%3",
         ] {
             assert!(line.parse::<Said>().is_err(), "{line}");
         }
@@ -375,6 +451,8 @@ mod tests {
             "tell o 10.0.0.0/8 2 1",
             "forget o x",
             "say o 10.0.0.0/8",
+            "lost o",
+            "lost o %3",
         ] {
             assert!(line.parse::<Asked>().is_err(), "{line}");
         }

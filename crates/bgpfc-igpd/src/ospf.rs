@@ -1,7 +1,7 @@
 //! An OSPF process: its engine, the sockets of its interfaces, and what of the
 //! configuration and of the kernel it is made from.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant, SystemTime};
@@ -62,6 +62,8 @@ pub(crate) struct Process {
     /// What bgpfcd has us tell others of.
     told: BTreeMap<Prefix, Told>,
     drops: Drops,
+    /// The interfaces whose neighbors BFD is to watch.
+    with_bfd: BTreeSet<u32>,
 }
 
 /// How a process is called: `v2`, `v3`, or `v3-ipv4`, with its instance if that is not
@@ -148,6 +150,7 @@ impl Process {
             engine: Ospf::new(engine_config(&config, router), now, wall),
             taken: Taken::new(&config.redistribute, lists),
             told: BTreeMap::new(),
+            with_bfd: BTreeSet::new(),
             config,
             ports: BTreeMap::new(),
             tx,
@@ -286,16 +289,46 @@ impl Process {
         all.any(|n| n.state == State::Full)
     }
 
+    /// The neighbors on links with `bfd`: our address, theirs, and the interface.
+    pub(crate) fn watched(&self) -> Vec<(IpAddr, IpAddr, u32)> {
+        let with = (self.engine.interfaces()).filter(|i| self.with_bfd.contains(&i.config.index));
+        let one = |i: &bgpfc_ospf::interface::Interface| {
+            let (source, index) = (i.config.source, i.config.index);
+            let all = i.neighbors.values();
+            all.map(move |n| (source, n.address, index))
+                .collect::<Vec<_>>()
+        };
+        with.flat_map(one).collect()
+    }
+
+    /// BFD says that a neighbor cannot be reached.
+    pub(crate) fn lost(
+        &mut self,
+        interface: u32,
+        neighbor: IpAddr,
+        now: Instant,
+        changed: &mut Changed,
+    ) {
+        let mut out = Vec::new();
+        self.engine
+            .neighbor_lost(interface, neighbor, now, &mut out);
+        self.carry_out(out, changed);
+    }
+
+    /// What the configuration has for the kernel's interface `i`, and in which area.
+    fn said_of(&self, i: &Interface) -> Option<(&igp::Area, &igp::OspfInterface)> {
+        if self.config.name.is_none() {
+            return self.interface_for(&i.name);
+        }
+        let first = i.addresses.first();
+        let unknown = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+        self.interface_among(&i.name, first.map_or(unknown, |(a, _)| *a))
+    }
+
     /// What the engine is told of the kernel's interface `i`, if it is one of ours and
     /// can be used.
     fn interface_config(&self, i: &Interface) -> Option<InterfaceConfig> {
-        let (area, c) = if self.config.name.is_some() {
-            let first = i.addresses.first();
-            let unknown = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-            self.interface_among(&i.name, first.map_or(unknown, |(a, _)| *a))?
-        } else {
-            self.interface_for(&i.name)?
-        };
+        let (area, c) = self.said_of(i)?;
         let link_local = |a: &IpAddr| matches!(a, IpAddr::V6(a) if a.is_unicast_link_local());
         let ours = |a: &IpAddr| match self.config.afi {
             Afi::Ipv4 => a.is_ipv4(),
@@ -543,6 +576,10 @@ impl Speaker for Process {
             .filter(|i| i.up)
             .filter_map(|i| Some((i.index, self.interface_config(i)?)))
             .chain(self.stubnets().map(|s| (s.index, s)))
+            .collect();
+        let with_bfd = |i: &&Interface| self.said_of(i).is_some_and(|(_, c)| c.bfd);
+        self.with_bfd = (all.all.values().filter(with_bfd))
+            .map(|i| i.index)
             .collect();
         let up: Vec<u32> = self.engine.interfaces().map(|i| i.config.index).collect();
         for index in up {

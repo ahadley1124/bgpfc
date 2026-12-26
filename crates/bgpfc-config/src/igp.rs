@@ -254,6 +254,8 @@ pub struct OspfInterface {
     pub ignore_mtu: bool,
     /// `password-file` or `key`.
     pub auth: Auth,
+    /// `bfd` of BIRD's language: bgpfcd has a session of BFD with each neighbor.
+    pub bfd: bool,
 }
 
 /// What kind of link an interface is on.

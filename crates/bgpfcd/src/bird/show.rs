@@ -2,15 +2,18 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use bgpfc_bfd::Diag;
 use bgpfc_birdc::command::{Protocols, ShowBfd};
 use bgpfc_birdc::reply::code;
 use bgpfc_fib::interfaces::{Interface, Watch};
 use bgpfc_filter::Symbol;
+use bgpfc_wire::scope;
 
 use super::protocols::seconds;
 use super::{Done, Failed, Out, Session, nothing};
+use crate::bfd::BfdReport;
 use crate::control;
 
 /// The interfaces, as the kernel has them now.
@@ -176,6 +179,79 @@ pub(super) fn memory(out: &mut dyn Out) -> Done {
     Ok(nothing())
 }
 
+/// Why a session of BFD is as it is, as BIRD says it.
+fn why(diag: Diag) -> String {
+    match diag {
+        Diag::None => "None",
+        Diag::DetectionTimeExpired => "Time expired",
+        Diag::EchoFailed => "Echo failed",
+        Diag::NeighborSignaledDown => "Neighbor down",
+        Diag::ForwardingPlaneReset => "Fwd plane reset",
+        Diag::PathDown => "Path down",
+        Diag::ConcatenatedPathDown => "Concat path down",
+        Diag::AdministrativelyDown => "Admin down",
+        Diag::ReverseConcatenatedPathDown => "Rev concat path down",
+        Diag::Unknown(_) => "Unknown",
+    }
+    .to_owned()
+}
+
+/// A session of BFD, with everything there is to say of it.
+fn in_full(
+    (shown, on, since): (&str, &str, &str),
+    (is_far, s): (bool, &bgpfc_bfd::Report),
+    out: &mut dyn Out,
+) -> std::io::Result<()> {
+    let left = |at: Option<Instant>| {
+        seconds(at.map_or(Duration::ZERO, |at| {
+            at.saturating_duration_since(Instant::now())
+        }))
+    };
+    let kind = if is_far { "Multihop" } else { "Direct" };
+    let transmit = format!("{} / {}", left(s.sends_at), seconds(s.tx_interval));
+    let detect = (s.fails_at).map(|at| {
+        format!(
+            "{} / {}",
+            left(Some(at)),
+            seconds(s.detection_time.unwrap_or_default())
+        )
+    });
+    for (name, value) in [
+        ("Address:", Some(shown.to_owned())),
+        ("Interface:", Some(on.to_owned())),
+        ("Session type:", Some(kind.to_owned())),
+        ("Session state:", Some(s.state.to_string())),
+        ("Remote state:", Some(s.remote.to_string())),
+        ("Last state change:", Some(since.to_owned())),
+        ("Local diagnostic:", Some(why(s.diag))),
+        ("Remote diagnostic:", Some(why(s.remote_diag))),
+        ("Local discriminator:", Some(s.ours.discr.to_string())),
+        ("Remote discriminator:", Some(s.theirs.discr.to_string())),
+        ("Transmit timer:", Some(transmit)),
+        ("Detect timer:", detect),
+    ] {
+        if let Some(value) = value {
+            out.line(code::BFD, &format!("  {name:<21} {value}"))?;
+        }
+    }
+    for (whose, end) in [("Local", s.ours), ("Remote", s.theirs)] {
+        let time = |micros: u32| seconds(Duration::from_micros(micros.into()));
+        let demand = if end.demand { "Yes" } else { "No" };
+        out.line(
+            code::BFD,
+            &format!(
+                "  {whose} parameters:\n    Min TX interval:    {}\n    \
+                 Min RX interval:    {}\n    Demand mode:        {demand}\n    \
+                 Multiplier:         {}",
+                time(end.min_tx),
+                time(end.min_rx),
+                end.multiplier
+            ),
+        )?;
+    }
+    Ok(())
+}
+
 impl Session<'_> {
     /// The names of the configuration, by what BIRD calls their class.
     pub(super) fn symbols(
@@ -239,13 +315,20 @@ impl Session<'_> {
 
     pub(super) fn bfd(&self, args: &ShowBfd, out: &mut dyn Out) -> Done {
         let v = self.view()?;
-        if !v.config.neighbor_blocks().any(|n| n.bfd.is_some()) {
+        let written = v.config.bird.as_ref().map(|b| {
+            let bfd = b.protocols.iter().find(|p| p.kind == "BFD" && !p.disabled);
+            bfd.map(|p| p.name.to_string())
+        });
+        let assumed = || {
+            let any = v.config.neighbor_blocks().any(|n| n.bfd.is_some());
+            any.then(|| "bfd1".to_owned())
+        };
+        let name = written.unwrap_or_else(assumed);
+        let name = name.filter(|n| args.protocol.as_ref().is_none_or(|p| p == n));
+        let Some(name) = name else {
             return Err(Session::not_running("BFD", args.protocol.as_deref()));
-        }
-        if let Some(p) = args.protocol.as_deref().filter(|p| *p != "bfd1") {
-            return Err(Session::not_running("BFD", Some(p)));
-        }
-        out.line(code::BFD, "bfd1:")?;
+        };
+        out.line(code::BFD, &format!("{name}:"))?;
         if !args.verbose {
             let head = format!(
                 "{:<25} {:<10} {:<10} {:<12}  {:>8} {:>8}",
@@ -254,17 +337,28 @@ impl Session<'_> {
             out.line(code::BFD, &head)?;
         }
         let interfaces = all_interfaces()?;
-        for r in control::peer_reports(self.ctx, None)?.all {
-            let Some(b) = &r.bfd else { continue };
+        let of_bgp = control::peer_reports(self.ctx, None)?.all.into_iter();
+        let of_bgp = of_bgp.filter_map(|r| Some((r.addr, r.local_addr, r.bfd?)));
+        let mut all: Vec<(IpAddr, Option<IpAddr>, BfdReport)> = of_bgp.collect();
+        for (path, report) in self.ctx.igpd.sessions() {
+            if !all
+                .iter()
+                .any(|a| (a.0, a.1) == (path.remote, Some(path.local)))
+            {
+                all.push((path.remote, Some(path.local), report));
+            }
+        }
+        for (addr, local, b) in &all {
+            let (addr, shown) = (*addr, scope::show(&addr.to_string()).into_owned());
             // Where our end is: the interface with that address.
             let on = interfaces.iter().find(|i| {
-                let ours = |(a, _): &(IpAddr, u8)| Some(*a) == r.local_addr;
+                let ours = |(a, _): &(IpAddr, u8)| Some(*a) == local.map(scope::raw);
                 i.addresses.iter().any(ours)
             });
             let on = on.filter(|_| !b.multihop).map(|i| i.name.as_str());
-            let wanted = args.address.is_none_or(|p| p.covers(r.addr))
+            let wanted = args.address.is_none_or(|p| p.covers(addr))
                 && args.interface.as_deref().is_none_or(|i| Some(i) == on)
-                && args.ipv4.is_none_or(|v4| v4 == r.addr.is_ipv4())
+                && args.ipv4.is_none_or(|v4| v4 == addr.is_ipv4())
                 && args.direct.is_none_or(|d| d != b.multihop);
             let Some((s, since)) = b.session.as_ref().filter(|_| wanted) else {
                 continue;
@@ -274,8 +368,7 @@ impl Session<'_> {
             let on = on.unwrap_or("---");
             if !args.verbose {
                 let text = format!(
-                    "{:<25} {on:<10} {:<10} {since:<12}  {:>7}  {:>7}",
-                    r.addr.to_string(),
+                    "{shown:<25} {on:<10} {:<10} {since:<12}  {:>7}  {:>7}",
                     s.state.to_string(),
                     seconds(s.tx_interval),
                     seconds(detect)
@@ -283,24 +376,7 @@ impl Session<'_> {
                 out.line(code::BFD, &text)?;
                 continue;
             }
-            let kind = if b.multihop { "Multihop" } else { "Direct" };
-            for (name, value) in [
-                ("Address:", r.addr.to_string()),
-                ("Interface:", on.to_owned()),
-                ("Session type:", kind.to_owned()),
-                ("Session state:", s.state.to_string()),
-                ("Remote state:", s.remote.to_string()),
-                ("Last state change:", since),
-                ("Local diagnostic:", s.diag.to_string()),
-                ("Remote diagnostic:", s.remote_diag.to_string()),
-                (
-                    "Transmit timer:",
-                    format!("--- / {}", seconds(s.tx_interval)),
-                ),
-                ("Detect timer:", format!("--- / {}", seconds(detect))),
-            ] {
-                out.line(code::BFD, &format!("  {name:<21} {value}"))?;
-            }
+            in_full((&shown, on, &since), (b.multihop, s), out)?;
             out.line(code::BFD, "")?;
         }
         Ok(nothing())

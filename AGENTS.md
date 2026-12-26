@@ -254,11 +254,12 @@ runtime and no hand-rolled epoll.
   change, the RIB thread finds the routes concerned, and one more thread checks those
   again (`RibMsg::Checked`).
 - **BFD threads** (`bfd.rs`): one owns every BFD session and sends its
-  packets; one more for each UDP socket they arrive on, open only while a
-  neighbor with `bfd` needs it, hands them over through a bounded queue. A
+  packets; one more for each UDP socket they arrive on, open while a
+  neighbor with `bfd` needs it and a little longer, hands them over through a bounded queue. A
   peer thread says when its BGP session is up, which starts the BFD
   session; a session that fails tells the peer thread through its handle
-  (`PeerHandle::path_failed`), which interrupts a blocked write too.
+  (`PeerHandle::path_failed`), which interrupts a blocked write too. OSPF of a file in
+  BIRD's language has sessions there as well (`igpd.rs`).
 - **Control thread(s)**: the Unix-socket server and the HTTP server. They
   query the RIB and coordinator through request/response channels, for
   example `(Query, mpsc::Sender<Reply>)`. They never read shared state

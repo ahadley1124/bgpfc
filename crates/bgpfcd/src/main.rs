@@ -482,7 +482,7 @@ fn run(
     // are validated once, on arrival.
     let rpki = start_rpki(&config, &rib_tx);
     // Its ports are above 1023: opened once a BGP session needs them.
-    let bfd = start_bfd(&config, &watched, &table);
+    let bfd = start_bfd(&config, &watched, &table, &igpd);
     for peer in peers {
         peer.equipped(&bfd, &mrt, &signing).start();
     }
@@ -576,10 +576,17 @@ fn start_mrt(config: &bgpfc_config::Config, rib: &SyncSender<RibMsg>) -> mrt::Mr
 }
 
 /// The threads of BFD. Exits if they cannot start.
-fn start_bfd(config: &bgpfc_config::Config, watched: &bfd::Loaded, table: &PeerTable) -> bfd::Bfd {
+fn start_bfd(
+    config: &bgpfc_config::Config,
+    watched: &bfd::Loaded,
+    table: &PeerTable,
+    igpd: &igpd::Igpd,
+) -> bfd::Bfd {
     let settings = bfd::settings(config, watched);
     let bfd = bfd::Bfd::start(settings, config.device(), Arc::clone(table));
-    or_exit(bfd.map_err(|e| format!("bfd: {e}")))
+    let bfd = or_exit(bfd.map_err(|e| format!("bfd: {e}")));
+    igpd.watch_with(&bfd, or_exit(igpd::links(config)));
+    bfd
 }
 
 /// The OSPF of a file in BIRD's language, if it has any, while there are the privileges for its
@@ -1225,7 +1232,7 @@ impl Coordinator<'_> {
         let mut notes = self.keep(&mut new)?;
         log_warnings(&new);
         let auths = auth::load(&new)?;
-        let watched = bfd::load(&new)?;
+        let (watched, links) = (bfd::load(&new)?, igpd::links(&new)?);
         let key = bgpsec::read_key(&new)?;
         let mut diff = ConfigDiff::between(&self.config, &new);
         if soft {
@@ -1321,9 +1328,7 @@ impl Coordinator<'_> {
         self.change_keys(auths, &rekeyed);
         self.sign_with(key, &new, &diff);
         self.send_filters(&new, &diff.filters_changed);
-        // Always: a key file may have changed.
-        self.bfd.configure(bfd::settings(&new, &watched));
-        self.watched = watched;
+        self.watch_paths(&new, watched, links);
         self.door.follow(&new);
         // A new neighbor's session is let through before it starts.
         notes.extend(self.enforce_flows(&new));
@@ -1354,6 +1359,18 @@ impl Coordinator<'_> {
         } else {
             self.igpd.configure(new, self.history.file(self.opts));
         }
+    }
+
+    /// Have BFD run with the settings of `new`. Always: a key file may have changed.
+    fn watch_paths(
+        &mut self,
+        new: &bgpfc_config::Config,
+        watched: bfd::Loaded,
+        links: igpd::Links,
+    ) {
+        self.bfd.configure(bfd::settings(new, &watched));
+        self.igpd.watch_with(&self.bfd, links);
+        self.watched = watched;
     }
 
     /// Give the neighbors in `changed` the filters that `new` has for them.

@@ -21,7 +21,7 @@ mod table;
 
 pub use auth::{Auth, Key};
 pub use packet::{DecodeError, Diag, Flags, Packet, State};
-pub use session::{Change, Params, Report};
+pub use session::{Change, End, Params, Report};
 pub use table::{Arrival, Output, Path, Table};
 
 /// The UDP port of single-hop BFD Control packets (RFC 5881 §4).
