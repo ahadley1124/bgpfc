@@ -58,8 +58,8 @@ Routes to the kernel have the protocol number and the metric that BIRD gives the
 as4 off`, `default bgp_med` other than 0, `prefer older`, `interface range`, `onlink`, `cost`
 and `aigp originate` for a channel, `strict bind` together with `free bind`, and the
 limits of restart and stale times. `path metric`, `med metric` and `igp metric` have to be the
-same for all neighbors, as have `rr cluster id` and the confederation. The time that BIRD waits
-after errors (`error wait time`, `connect delay time`) is bgpfcd's own.
+same for all neighbors, as have `rr cluster id` and the confederation. The first
+connection does not wait for the `connect delay time`; every other does.
 
 **Filters.** The language is whole: variables, functions, `case`, `for`, sets, path masks, all
 types and their methods, custom attributes. The outcomes of its expressions and those of

@@ -4086,6 +4086,8 @@ mod tests {
             bfd: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
+            ended: None,
+            message: None,
             session: Some(session.clone()),
             updates_in: 0,
             malformed: crate::malformed::MalformedReport::default(),
@@ -4358,6 +4360,8 @@ mod tests {
             bfd: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
+            ended: None,
+            message: None,
             session: Some(plain_session(&[v4, v6])),
             updates_in: 7,
             malformed: crate::malformed::MalformedReport::default(),
@@ -4598,6 +4602,8 @@ mod tests {
             bfd: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
+            ended: None,
+            message: None,
             session: None,
             updates_in: 0,
             malformed: crate::malformed::MalformedReport::default(),
@@ -4679,6 +4685,8 @@ mod tests {
             bfd: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
+            ended: None,
+            message: None,
             session: None,
             updates_in: 0,
             malformed: crate::malformed::MalformedReport::default(),
@@ -5437,6 +5445,8 @@ mod tests {
             drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
+            ended: None,
+            message: None,
         }
     }
 
@@ -5595,6 +5605,8 @@ mod tests {
             drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
+            ended: None,
+            message: None,
             restart_time: None,
             reflector: None,
             range: None,
@@ -5644,30 +5656,11 @@ mod tests {
     #[test]
     fn neighbor_detail_shows_graceful_restart_and_the_stale_routes() {
         use crate::messages::StaleReport;
-        use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RestartTime, RouterId};
+        use bgpfc_wire::types::{AddressFamily, RestartTime};
         let v4 = AddressFamily::IPV4_UNICAST;
         let v6 = AddressFamily::IPV6_UNICAST;
         let addr: IpAddr = "192.0.2.2".parse().unwrap();
         let session = bgpfc_fsm::Session {
-            signed_send: bgpfc_wire::bgpsec::SignedFamilies::NONE,
-            signed_receive: bgpfc_wire::bgpsec::SignedFamilies::NONE,
-            filters_send: Vec::new(),
-            filters_receive: Vec::new(),
-            peer_as: Asn(65_001),
-            peer_router_id: RouterId::new(2).unwrap(),
-            peer: bgpfc_wire::update::PeerKind::External,
-            hold_time: HoldTime::new(90).unwrap(),
-            keepalive_time: Duration::from_secs(30),
-            four_octet_as: true,
-            extended_messages: false,
-            route_refresh: bgpfc_fsm::RouteRefresh::Supported,
-            families: vec![v4, v6],
-            receive_families: vec![v4, v6],
-            extended_next_hop_receive: Vec::new(),
-            extended_next_hop_send: Vec::new(),
-            add_path_receive: Vec::new(),
-            add_path_send: Vec::new(),
-            role: None,
             restart: Some(Box::new(bgpfc_fsm::Restart {
                 peer: Some(bgpfc_fsm::PeerRestart {
                     long_lived: Vec::new(),
@@ -5678,7 +5671,7 @@ mod tests {
                     families: vec![(v4, true), (v6, false)],
                 }),
             })),
-            peer_capabilities: Vec::new(),
+            ..plain_session(&[v4, v6])
         };
         let report = PeerReport {
             timers: [None; 3],
@@ -5706,6 +5699,8 @@ mod tests {
             drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
+            ended: None,
+            message: None,
         };
         let stale = RestartReport {
             refreshing: Vec::new(),
@@ -5780,6 +5775,8 @@ mod tests {
             drain: crate::drain::Drain::Off,
             local_addr: None,
             last_error: None,
+            ended: None,
+            message: None,
         };
         // A neighbor whose session is down, its routes kept and its timer
         // running; the session is not there to report what it said.
@@ -6146,6 +6143,8 @@ mod tests {
             bfd: None,
             drain: crate::drain::Drain::Off,
             last_error: None,
+            ended: None,
+            message: None,
             session: None,
             updates_in: 0,
             malformed: crate::malformed::MalformedReport::default(),

@@ -42,6 +42,16 @@ enum Op {
     Withdraw(Vec<u8>),
 }
 
+fn ends_at(family: AddressFamily, max: u32) -> PrefixLimit {
+    PrefixLimit {
+        family,
+        counted: Counted::Accepted,
+        max,
+        warn_at: None,
+        over: Over::End { restart: None },
+    }
+}
+
 fn info(limit: u32) -> PeerInfo {
     PeerInfo {
         damping: None,
@@ -58,13 +68,7 @@ fn info(limit: u32) -> PeerInfo {
         route_refresh: true,
         extended_next_hop: Vec::new(),
         advertisement_interval: Duration::ZERO,
-        prefix_limits: vec![PrefixLimit {
-            family: V4,
-            counted: Counted::Accepted,
-            max: limit,
-            warn_at: None,
-            over: Over::End { restart: None },
-        }],
+        prefix_limits: vec![ends_at(V4, limit)],
         add_path_receive: Vec::new(),
         add_path_send: Vec::new(),
         role: None,
@@ -208,7 +212,7 @@ proptest! {
             if over {
                 prop_assert_eq!(
                     out.first(),
-                    Some(&Output::PrefixLimitExceeded { peer: peer.addr, family: V4, limit, restart: None })
+                    Some(&Output::PrefixLimitExceeded { peer: peer.addr, limit: ends_at(V4, limit) })
                 );
                 prop_assert_eq!(hits, 1);
                 prop_assert!(rib.peer(peer.addr).is_none());
@@ -305,9 +309,7 @@ fn the_prefix_limit_counts_held_routes_and_never_moves_with_enforcement() {
         out.first(),
         Some(&Output::PrefixLimitExceeded {
             peer: peer.addr,
-            family: V4,
-            limit: 3,
-            restart: None,
+            limit: ends_at(V4, 3)
         })
     );
 }

@@ -1559,6 +1559,8 @@ pub enum Also {
     LongLivedAware,
     /// `disable after cease`: for which subcodes; none is any.
     DisableAfterCease(Vec<u8>),
+    /// `error wait time`, `error forget time`, `connect delay time`, `startup hold time`.
+    Waits(Waits),
     /// `advertise hostname`: the capability as it goes into the OPEN.
     Advertise(Capability),
 }
@@ -1608,6 +1610,19 @@ impl LimitOn {
             LimitOn::Sent => "maximum-prefix-out",
         }
     }
+}
+
+/// How long BIRD waits for what, in seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waits {
+    /// After an error, and at most after several in a row.
+    pub after_errors: (u32, u32),
+    /// Without an error, until the next is the first again.
+    pub forget: u32,
+    /// Before a connection is tried again.
+    pub connect_delay: u32,
+    /// For the OPEN of the neighbor.
+    pub open: u32,
 }
 
 /// `action` of a `maximum-prefix`: what happens once there are more.

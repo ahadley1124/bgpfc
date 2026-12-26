@@ -101,11 +101,7 @@ fn what_cannot_be_done_is_refused_and_says_why() {
 
 #[test]
 fn what_makes_no_difference_is_a_warning() {
-    for (options, channel) in [
-        ("connect delay time 3;", ""),
-        ("", "rpki reload off;"),
-        ("password \"x\";", ""),
-    ] {
+    for (options, channel) in [("", "rpki reload off;"), ("password \"x\";", "")] {
         let c = parsed(&neighbor(options, channel)).unwrap();
         assert_eq!(c.warnings.len(), 1, "{options} {channel}: {:?}", c.warnings);
     }

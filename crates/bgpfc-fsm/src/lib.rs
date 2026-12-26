@@ -541,6 +541,10 @@ pub struct Config {
     /// `DampPeerOscillations` with its `IdleHoldTime` schedule, or none, in
     /// which case automatic restarts wait `connect_retry_time`.
     pub damping: Option<Damping>,
+    /// With one, damping is for errors alone: what a NOTIFICATION says, ours or the
+    /// neighbor's, but for a Cease. After all else the peer may connect at once, and
+    /// we do after this long.
+    pub connect_delay: Option<Duration>,
     /// `SendHoldTime` (RFC 9687).
     pub send_hold_time: SendHoldTime,
     /// Capabilities to advertise. Four-octet AS is added automatically, and
@@ -625,6 +629,7 @@ impl Config {
             open_hold_time: Duration::from_secs(240),
             delay_open: None,
             damping: Some(Damping::default()),
+            connect_delay: None,
             send_hold_time: SendHoldTime::Default,
             capabilities: Vec::new(),
             role: None,

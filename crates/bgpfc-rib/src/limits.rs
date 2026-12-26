@@ -38,7 +38,8 @@ pub enum Counted {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Over {
     /// The session ends (RFC 4271 §6.7 (b)), to start again after
-    /// `restart`, or as after any other failure.
+    /// `restart`, or as after any other failure. For those sent it is the caller that
+    /// ends it, and no more are sent until then.
     End {
         /// How long the session stays down.
         restart: Option<Duration>,
@@ -65,6 +66,15 @@ pub struct PrefixLimit {
 }
 
 impl PrefixLimit {
+    /// How long a session that it ends is to stay down, if that is configured.
+    #[must_use]
+    pub const fn restart(&self) -> Option<Duration> {
+        match self.over {
+            Over::End { restart } => restart,
+            Over::Discard | Over::Keep => None,
+        }
+    }
+
     /// How far `level` has to be left behind before reaching it again is
     /// news: a tenth of it, so that a count that wavers around it is
     /// reported once, and a neighbor is not asked for its routes over and
@@ -323,10 +333,33 @@ impl Sessions {
         let renewed = state.limits.renewed.contains(&family);
         state.limits.renewed.retain(|f| *f != family);
         let sent = state.limits.sent.or_default(family);
-        let held_back = batch.hold_to(sent, limit.max as usize, renewed);
+        let most = match limit.over {
+            Over::Keep => usize::MAX,
+            Over::Discard | Over::End { .. } => limit.max as usize,
+        };
+        let held_back = batch.hold_to(sent, most, renewed);
         let count = sent.len();
-        if self.report(id, &limit, count, held_back, out) {
-            self.room.push((id, family));
+        match limit.over {
+            Over::Keep => {
+                self.report(id, &limit, count, count > limit.max as usize, out);
+            }
+            Over::Discard => {
+                if self.report(id, &limit, count, held_back, out) {
+                    self.room.push((id, family));
+                }
+            }
+            // The caller ends the session, and until it has, what the neighbor sent stands: this
+            // was no fault of its. It is told once.
+            Over::End { .. } => {
+                let state = self.peer_mut(id);
+                let mark = state.limits.mark(&limit);
+                if held_back && !std::mem::replace(&mut mark.over, true) {
+                    let peer = state.info.addr;
+                    let family = state.info.options.edge.outer(family);
+                    let limit = PrefixLimit { family, ..limit };
+                    out.put(Output::PrefixLimitExceeded { peer, limit });
+                }
+            }
         }
     }
 }

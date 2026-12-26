@@ -18,7 +18,7 @@ use super::{Lower, family, same_kind};
 use crate::ast::{
     self, AddPathSend, Also, AoAlgorithm, AoChain, AoKey, Authentication, Bfd, BfdAuth,
     Confederation, DynamicNeighbors, GracefulRestart, Key, LimitOn, LocalAs, MaximumPrefix,
-    Neighbor, SendHoldTime,
+    Neighbor, SendHoldTime, Waits,
 };
 
 /// The port of BGP.
@@ -150,7 +150,7 @@ impl Lower<'_> {
     }
 
     /// What bgpfcd does not do of what `b` asks for.
-    fn refuse(&mut self, p: &Protocol, b: &Bgp) {
+    fn refuse(&mut self, b: &Bgp) {
         for (switch, on, at) in &b.switches {
             if let Some(fixed) = FIXED.iter().find(|f| f.0 == *switch && f.1 != *on) {
                 let words = SWITCHES.iter().find(|s| s.1 == *switch).map_or("", |s| s.0);
@@ -166,24 +166,6 @@ impl Lower<'_> {
                     "bgpfcd keeps stale routes for its own `long lived stale time` at most"
                 }
                 Number::DefaultMed if *n != 0 => "bgpfcd takes a MED that is missing for 0",
-                Number::StartupHoldTime if *n != 240 => {
-                    self.warn(
-                        at,
-                        "bgpfcd waits four minutes for the OPEN (RFC 4271 §8.2.2)",
-                    );
-                    continue;
-                }
-                Number::ConnectDelayTime => {
-                    self.warn(at, "bgpfcd connects as soon as it can");
-                    continue;
-                }
-                Number::ErrorForgetTime => {
-                    self.warn(
-                        at,
-                        "bgpfcd waits longer after each failure in a row, as it has it",
-                    );
-                    continue;
-                }
                 _ => continue,
             };
             self.wrong(at, text);
@@ -191,16 +173,10 @@ impl Lower<'_> {
         if let Some(at) = &b.interfaces {
             self.wrong(at, "bgpfcd has no `interface range`");
         }
-        if b.error_wait.is_some() {
-            self.warn(
-                &p.at,
-                "bgpfcd waits longer after each failure in a row, as it has it",
-            );
-        }
     }
 
     fn neighbor(&mut self, p: &Protocol, b: &Bgp) -> Option<Neighbor> {
-        self.refuse(p, b);
+        self.refuse(b);
         let Some(local_as) = b.local_as else {
             self.wrong(&p.at, "Local AS number must be set");
             return None;
@@ -297,6 +273,13 @@ impl Lower<'_> {
         if let Some(n) = b.allow_local_as.filter(|n| *n > 0) {
             also.push(Also::OwnAs(u8::try_from(n).unwrap_or(u8::MAX)));
         }
+        let or = |number, assumed| b.number(number).unwrap_or(assumed);
+        also.push(Also::Waits(Waits {
+            after_errors: b.error_wait.unwrap_or((60, 300)),
+            forget: or(Number::ErrorForgetTime, 300),
+            connect_delay: or(Number::ConnectDelayTime, 5).max(1),
+            open: or(Number::StartupHoldTime, 240),
+        }));
         if let Some(subcodes) = &b.after_cease {
             also.push(Also::DisableAfterCease(subcodes.clone()));
         }
@@ -765,16 +748,8 @@ impl Lower<'_> {
             let Some(limit) = limit else { continue };
             let action = action(limit);
             let ends = !matches!(action, ast::LimitAction::Log | ast::LimitAction::Discard);
-            let fits = match on {
-                LimitOn::Received => ends,
-                LimitOn::Accepted => true,
-                LimitOn::Sent => action == ast::LimitAction::Discard,
-            };
-            if !fits {
-                let text = match on {
-                    LimitOn::Sent => "bgpfcd has `export limit` with `action block` alone",
-                    _ => "bgpfcd has `receive limit` with `action restart` or `disable` alone",
-                };
+            if on == LimitOn::Received && !ends {
+                let text = "bgpfcd has `receive limit` with `action restart` or `disable` alone";
                 self.wrong(&c.at, text);
             }
             n.maximum_prefix.push(MaximumPrefix {

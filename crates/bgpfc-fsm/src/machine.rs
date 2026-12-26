@@ -59,6 +59,10 @@ pub struct Fsm {
     idle_hold_time: Duration,
     /// Damped failures in the current run (see [`crate::Damping`]).
     damped_failures: u32,
+    /// What an automatic start does first.
+    next: First,
+    /// The NOTIFICATION that is at hand, if it is one.
+    notified: Option<ErrorCode>,
     /// `AllowAutomaticStart` (RFC 4271 §8.1.1): cleared when the run
     /// exceeds the restart limit (RFC 4486 §4), set again by `ManualStart`.
     automatic_start: bool,
@@ -74,6 +78,15 @@ pub struct Fsm {
     /// The AS our next OPEN names: ours, or `Config::alias` once the peer
     /// refused ours (RFC 7705 §4.2).
     open_as: Asn,
+}
+
+/// What a peer does first that is not passive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum First {
+    /// Connect.
+    Connect,
+    /// Wait for a connection, for this long.
+    Listen(Duration),
 }
 
 /// How an Established session ended, as far as the Graceful Restart
@@ -117,6 +130,8 @@ impl Fsm {
             send_hold: Timer::default(),
             output: Output::Flows,
             damped_failures: 0,
+            next: First::Connect,
+            notified: None,
             automatic_start: true,
             established_at: None,
             admin_down: false,
@@ -208,6 +223,7 @@ impl Fsm {
     /// changes for a peer that does not restart by itself.
     pub fn restart_after(&mut self, after: Duration, now: Instant) {
         if self.state == State::Idle && self.idle_hold.is_running() {
+            self.next = First::Connect;
             self.idle_hold.start(now, after);
         }
     }
@@ -261,6 +277,10 @@ impl Fsm {
     /// Apply one event (RFC 4271 §8.2.2; RFC 9687 §4.3).
     pub fn handle(&mut self, event: Event, now: Instant) -> Vec<Action> {
         let mut actions = Vec::new();
+        self.notified = match &event {
+            Event::NotifMsg(n) => Some(n.code),
+            _ => None,
+        };
         // Its OPEN may have come first, and so this in OpenConfirm.
         if let (State::OpenSent | State::OpenConfirm, Event::NotifMsg(n)) = (self.state, &event) {
             self.refused(n);
@@ -328,9 +348,13 @@ impl Fsm {
     fn start(&mut self, now: Instant, passive: bool, actions: &mut Vec<Action>) {
         self.idle_hold.stop();
         self.connect_retry_counter = 0;
-        let retry = self.jitter.apply(self.config.connect_retry_time);
-        self.connect_retry.start(now, retry);
-        if passive {
+        let next = std::mem::replace(&mut self.next, First::Connect);
+        let listen = match next {
+            First::Listen(d) => d,
+            First::Connect => self.config.connect_retry_time,
+        };
+        self.connect_retry.start(now, self.jitter.apply(listen));
+        if passive || next != First::Connect {
             self.state = State::Active;
         } else {
             actions.push(Action::Connect);
@@ -517,8 +541,9 @@ impl Fsm {
             // RFC 4271 §8.2.2 OpenSent: TcpConnectionFails goes to Active.
             Event::TcpConnectionFails => {
                 actions.push(Action::DropConnection);
-                let retry = self.jitter.apply(self.config.connect_retry_time);
-                self.connect_retry.start(now, retry);
+                let retry = self.config.connect_delay;
+                let retry = retry.unwrap_or(self.config.connect_retry_time);
+                self.connect_retry.start(now, self.jitter.apply(retry));
                 self.release_resources();
                 self.state = State::Active;
             }
@@ -1441,6 +1466,14 @@ impl Fsm {
             self.idle_hold.stop();
             return;
         }
+        let is_error =
+            |a: &Action| matches!(a, Action::SendNotification(n) if n.code != ErrorCode::Cease);
+        let damp = match self.config.connect_delay {
+            Some(_) => {
+                self.notified.is_some_and(|c| c != ErrorCode::Cease) || actions.iter().any(is_error)
+            }
+            None => damp,
+        };
         let damping = if damp { self.config.damping } else { None };
         if let Some(d) = damping {
             self.damped_failures = self.damped_failures.saturating_add(1);
@@ -1463,9 +1496,13 @@ impl Fsm {
         // before an automatic restart; damping lengthens that hold.
         // One that only did not come about waits no longer than the operator has it wait for
         // a connection.
-        let hold = match damping {
-            Some(_) => self.idle_hold_time,
-            None => self.idle_hold_time.min(self.config.connect_retry_time),
+        let hold = match (damping, self.config.connect_delay) {
+            (Some(_), _) => self.idle_hold_time,
+            (None, Some(delay)) => {
+                self.next = First::Listen(delay);
+                Duration::ZERO
+            }
+            (None, None) => self.idle_hold_time.min(self.config.connect_retry_time),
         };
         let wait = self.jitter.apply(hold);
         self.idle_hold.start(now, wait);

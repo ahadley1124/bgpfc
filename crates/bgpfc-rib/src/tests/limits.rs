@@ -164,7 +164,7 @@ fn a_limit_on_routes_received_counts_what_policy_rejects() {
     let out = send(&mut rib, &e1, &NETS[3..4]);
     assert_eq!(limit_hits(&out), [(e1.addr, V4, 3)]);
     let restart = out.iter().find_map(|o| match o {
-        Output::PrefixLimitExceeded { restart, .. } => *restart,
+        Output::PrefixLimitExceeded { limit, .. } => limit.restart(),
         _ => None,
     });
     assert_eq!(restart, Some(Duration::from_secs(60)));
@@ -226,6 +226,54 @@ fn a_limit_on_routes_sent_holds_new_ones_back_until_there_is_room() {
     let out = outputs(|o| rib.set_prefix_limits(e2.addr, one, now(), o));
     apply_sent(&out, &e2, &mut has);
     assert_eq!(has.len(), 1);
+}
+
+#[test]
+fn a_limit_on_routes_sent_ends_the_session_or_says_so() {
+    let (mut rib, e1) = with(vec![]);
+    let mut e2 = unpaced(peer("10.0.0.2", 65_002, 2));
+    let restart = Some(Duration::from_secs(60));
+    let ends = limit(Counted::Sent, 2, Over::End { restart });
+    e2.prefix_limits = vec![ends];
+    let mut has = BTreeSet::new();
+    outputs(|o| rib.peer_up(e2.clone(), now(), o));
+    send(&mut rib, &e2, &["203.0.113.0/24"]);
+    let hits = |out: &[Output]| -> Vec<(IpAddr, PrefixLimit)> {
+        let one = |o: &Output| match o {
+            Output::PrefixLimitExceeded { peer, limit } => Some((*peer, *limit)),
+            _ => None,
+        };
+        out.iter().filter_map(one).collect()
+    };
+    let out = send(&mut rib, &e1, &NETS[..2]);
+    apply_sent(&out, &e2, &mut has);
+    assert_eq!((has.len(), hits(&out)), (2, vec![]));
+    // It is told once, never has more than it may, and what it sent stands until it is down.
+    let out = send(&mut rib, &e1, &NETS[2..4]);
+    apply_sent(&out, &e2, &mut has);
+    assert_eq!((has.len(), hits(&out)), (2, vec![(e2.addr, ends)]));
+    let out = send(&mut rib, &e1, &NETS[4..5]);
+    apply_sent(&out, &e2, &mut has);
+    assert_eq!((has.len(), hits(&out)), (2, vec![]));
+    assert_eq!(
+        rib.peer_stats(e2.addr).unwrap().received,
+        [(V4, 1), (V6, 0)]
+    );
+    // So it is at the start, and with a limit that a reload brings.
+    outputs(|o| rib.peer_down(e2.addr, now(), o));
+    let out = outputs(|o| rib.peer_up(e2.clone(), now(), o));
+    assert_eq!(hits(&out), [(e2.addr, ends)]);
+    let keeps = limit(Counted::Sent, 2, Over::Keep);
+    has.clear();
+    apply_sent(&out, &e2, &mut has);
+    let out = outputs(|o| rib.set_prefix_limits(e2.addr, vec![keeps], now(), o));
+    apply_sent(&out, &e2, &mut has);
+    // All the same, and a word about it.
+    assert_eq!((has.len(), hits(&out)), (5, vec![]));
+    assert_eq!(reports(&out), [(Counted::Sent, 5, true)]);
+    let one = limit(Counted::Sent, 1, Over::End { restart });
+    let out = outputs(|o| rib.set_prefix_limits(e2.addr, vec![one], now(), o));
+    assert_eq!(hits(&out), [(e2.addr, one)]);
 }
 
 proptest! {

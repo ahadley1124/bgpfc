@@ -14,7 +14,7 @@ use bgpfc_config::ast::{
 };
 use bgpfc_config::bird::{Protocol, Settings, ShownChannel};
 use bgpfc_fsm::State;
-use bgpfc_rib::{LocalSource, PeerStats};
+use bgpfc_rib::{Counted, LocalSource, PeerStats};
 use bgpfc_wire::capability::{AddPathMode, Capability};
 use bgpfc_wire::open::OpenMessage;
 use bgpfc_wire::prefix::Prefix;
@@ -25,6 +25,7 @@ use super::coordinator::{Ask, View};
 use super::{Done, Failed, Out, Session, nothing};
 use crate::control;
 use crate::drain::Drain;
+use crate::ended::Ended;
 use crate::messages::{PeerInput, PeerReport, RibMsg, RouteReport};
 use crate::peer::{Brief, PeerHandle};
 
@@ -112,6 +113,7 @@ fn doing(r: &Brief, passive: bool) -> String {
     match r.state {
         State::Active if passive => "Passive".to_owned(),
         // It waits to try again.
+        State::Idle if matches!(r.ended, Some(Ended::Limit(..))) => "Down".to_owned(),
         State::Idle if r.last_error.is_some() => State::Active.to_string(),
         s => s.to_string(),
     }
@@ -119,15 +121,8 @@ fn doing(r: &Brief, passive: bool) -> String {
 
 /// `up`, `start` or `down`, and what the session does.
 fn state_of(r: &Brief, passive: bool) -> (&'static str, String) {
-    let error = match &r.last_error {
-        // Without the number that Rust puts after it.
-        Some((e, _)) => {
-            let text = e.clone();
-            format!(
-                "Socket: {}",
-                text.split(" (os error").next().unwrap_or_default()
-            )
-        }
+    let error = match &r.ended {
+        Some(e) => e.text(),
         None if r.restart_limit_reached => "Automatic shutdown: Too many restarts".to_owned(),
         None => String::new(),
     };
@@ -135,6 +130,7 @@ fn state_of(r: &Brief, passive: bool) -> (&'static str, String) {
         return ("down", String::new());
     }
     match r.state {
+        State::Idle if matches!(r.ended, Some(Ended::Limit(..))) => ("down", error),
         State::Established => ("up", format!("{:<14}", "Established")),
         _ => ("start", format!("{:<14}{error}", doing(r, passive))),
     }
@@ -578,8 +574,9 @@ fn details(
     if let Some(d) = &n.description {
         say(&format!("  Description:        {d}"))?;
     }
-    if let Some((_, m)) = v.messages.iter().find(|(a, _)| *a == r.addr) {
-        say(&format!("  Message:        {m}"))?;
+    let of_a_command = v.messages.iter().find(|(a, _)| *a == r.addr);
+    if let Some(m) = of_a_command.map(|(_, m)| m).or(r.message.as_ref()) {
+        say(&format!("  Message:            {m}"))?;
     }
     say(&format!(
         "  Created:            {}\n  BGP state:          {}",
@@ -608,8 +605,8 @@ fn details(
         }
         session(&v.config, n, r, s, &mut say)?;
     }
-    if let Some((e, _)) = &r.last_error {
-        say(&format!("    Last error:       Socket: {e}"))?;
+    if let Some(e) = &r.ended {
+        say(&format!("    Last error:       {}", e.text()))?;
     }
     let named = (n.name.as_deref()).zip(v.config.bird.as_ref());
     let written = named.and_then(|(name, b)| b.protocols.iter().find(|p| *p.name == *name));
@@ -618,14 +615,26 @@ fn details(
             .session
             .as_ref()
             .is_some_and(|s| s.families.contains(family));
-        a_channel((n, written), *family, up, stats, &mut say)?;
-        if let (true, Some(a)) = (up, r.local_addr) {
+        let hit: Vec<Counted> = match (&r.ended, stats) {
+            (Some(Ended::Limit(f, counted)), _) if f == family => vec![*counted],
+            (_, Some(s)) if up => (s.over.iter())
+                .filter(|(f, _)| f == family)
+                .map(|(_, counted)| *counted)
+                .collect(),
+            _ => Vec::new(),
+        };
+        a_channel((n, written), *family, up, (stats, &hit), &mut say)?;
+        let ours = r.local_addr.filter(|_| up);
+        if let Some(a) = ours {
             say(&format!("    BGP Next hop:   {a}"))?;
-            if v.config.bird.is_some() && n.next_hop_check == NextHopCheck::Off {
-                let ip = if a.is_ipv4() { "IPv4" } else { "IPv6" };
-                let table = channel(Prefix::host(a).family()).1;
-                say(&format!("    IGP {ip} table: {table}"))?;
-            }
+        }
+        if v.config.bird.is_some() && n.next_hop_check == NextHopCheck::Off {
+            let a = ours.unwrap_or(n.addr);
+            let ip = if a.is_ipv4() { "IPv4" } else { "IPv6" };
+            let table = channel(Prefix::host(a).family()).1;
+            say(&format!("    IGP {ip} table: {table}"))?;
+        }
+        if up {
             say("    Pending 0 attribute sets with total 0 prefixes to send")?;
         }
     }
@@ -805,7 +814,7 @@ fn a_channel(
     (n, written): (&Neighbor, Option<&Protocol>),
     family: AddressFamily,
     up: bool,
-    stats: Option<&PeerStats>,
+    (stats, hit): (Option<&PeerStats>, &[Counted]),
     say: &mut impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
     let (name, table) = channel(family);
@@ -817,11 +826,17 @@ fn a_channel(
         import: n.import.as_str().into(),
         export: n.export.as_str().into(),
     });
-    channel_head(&shown, [up, up], if up { "READY" } else { "DOWN" }, say)?;
-    for (on, text) in [
-        (LimitOn::Received, "Receive limit:"),
-        (LimitOn::Accepted, "Import limit:"),
-        (LimitOn::Sent, "Export limit:"),
+    let export = match up {
+        false => "DOWN",
+        // Of `action block` alone, as the session goes on.
+        true if hit.contains(&Counted::Sent) => "PARTIAL",
+        true => "READY",
+    };
+    channel_head(&shown, [up, up], export, say)?;
+    for (on, counted, text) in [
+        (LimitOn::Received, Counted::Received, "Receive limit:"),
+        (LimitOn::Accepted, Counted::Accepted, "Import limit:"),
+        (LimitOn::Sent, Counted::Sent, "Export limit:"),
     ] {
         for l in (n.maximum_prefix.iter()).filter(|l| l.on == on && l.family == family) {
             let action = match l.action {
@@ -830,7 +845,9 @@ fn a_channel(
                 LimitAction::Shutdown | LimitAction::Disable => "disable",
                 LimitAction::Restart(_) => "restart",
             };
-            say(&format!("    {text:<16}{}", l.max))?;
+            let hit = hit.contains(&counted) && l.action != LimitAction::Log;
+            let hit = if hit { " [HIT]" } else { "" };
+            say(&format!("    {text:<16}{}{hit}", l.max))?;
             say(&format!("      Action:       {action}"))?;
         }
     }

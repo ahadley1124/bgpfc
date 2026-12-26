@@ -312,6 +312,17 @@ Config {
                 OwnAs(
                     2,
                 ),
+                Waits(
+                    Waits {
+                        after_errors: (
+                            60,
+                            300,
+                        ),
+                        forget: 300,
+                        connect_delay: 5,
+                        open: 240,
+                    },
+                ),
                 DisableAfterCease(
                     [
                         1,
