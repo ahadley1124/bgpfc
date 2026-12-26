@@ -627,8 +627,14 @@ impl Rib {
         }
         let mut there = self.s.nexthops.networks_of(prefix);
         let policies = &self.s.cx.policies;
-        let source = there.find_map(|(n, name)| policies.direct(prefix, n.addr, name))?;
-        let mut attrs = attributes(prefix, Origin::Igp, Forward::Kernel);
+        let (source, link) = there.find_map(|(n, name)| {
+            let source = policies.direct(prefix, n.addr, name)?;
+            Some((source, scope::scoped(LINK, name)?))
+        })?;
+        // To the link, as BIRD has the kernel have it once more if its filter says so: another
+        // table of the kernel's has none of these.
+        let mut attrs = attributes(prefix, Origin::Igp, Forward::NextHop);
+        attrs.next_hop = next_hop(IpAddr::V6(link));
         let mut extra = Extra {
             source: Some(source),
             ..Extra::default()
