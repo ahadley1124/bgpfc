@@ -353,7 +353,11 @@ fn session_options(
             bgpfc_rib::SrDomain::Outside
         },
         long_lived: LongLived {
-            ours: n.also.contains(&Also::LongLivedAware) || !n.long_lived.is_empty(),
+            // NOTE(interop): BIRD goes by the community alone, whether it has said that it
+            // knows of these or not.
+            ours: config.bird.is_some()
+                || n.also.contains(&Also::LongLivedAware)
+                || !n.long_lived.is_empty(),
             // The session tells.
             theirs: false,
         },
@@ -1400,5 +1404,26 @@ mod tests {
             s.prefix_limits.get(&"192.0.2.3".parse::<IpAddr>().unwrap()),
             Some(&Vec::new())
         );
+    }
+
+    /// In a file of BIRD's a route with the community is the last to be used, whether the
+    /// neighbor is told that we know of it or not; in ours only where it is.
+    #[test]
+    fn long_lived_stale_routes_are_last_in_a_file_of_birds() {
+        let ours = |text: &str| {
+            let cfg = bgpfc_config::parse_str("t", text).unwrap();
+            let n = &cfg.neighbors[0];
+            peer_config(&cfg, n, None).settings.options.long_lived.ours
+        };
+        for gr in ["", "long lived graceful restart off;"] {
+            assert!(ours(&format!(
+                "router id 192.0.2.1; protocol bgp a {{ local as 65000; {gr}
+                 neighbor 192.0.2.2 as 65001; ipv4 {{ import all; export none; }}; }}"
+            )));
+        }
+        assert!(!ours(
+            "router-id 192.0.2.1; local-as 65000; policy A { term t { action accept; } }
+             neighbor 192.0.2.2 { remote-as 65001; import A; export A; }"
+        ));
     }
 }
