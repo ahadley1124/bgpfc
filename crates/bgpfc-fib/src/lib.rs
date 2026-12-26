@@ -285,6 +285,13 @@ impl Fib {
     /// A dump failure; nothing is changed then.
     #[cfg(not(miri))]
     pub fn sync_keeping(&mut self, keep: &[Afi]) -> Result<Vec<Applied>, FibError> {
+        let there = self.ours()?;
+        Ok(self.adopt(&there, keep))
+    }
+
+    /// What the kernel has with our protocol number in our table.
+    #[cfg(not(miri))]
+    fn ours(&mut self) -> Result<Table, FibError> {
         let mut installed = Table::new();
         for afi in [Afi::Ipv4, Afi::Ipv6] {
             for r in self.dump(afi)? {
@@ -298,7 +305,7 @@ impl Fib {
                 }
             }
         }
-        Ok(self.adopt(&installed, keep))
+        Ok(installed)
     }
 
     /// Take `kernel` as what is installed, and remove the routes of the
@@ -483,6 +490,19 @@ impl Fib {
             Mode::DryRun => Vec::new(),
             Mode::Install => self.arrivals.all(self.protocol, on),
         }
+    }
+
+    /// Go by `table` and `metric` from now on, after [`Fib::clear`]. What is there with our
+    /// protocol number is taken for ours. Nothing changes in the kernel before a reconcile.
+    ///
+    /// # Errors
+    /// The new table cannot be read.
+    #[cfg(not(miri))]
+    pub fn move_to(&mut self, table: u32, metric: u32) -> Result<(), FibError> {
+        (self.table, self.metric) = (table, metric);
+        let there = self.ours()?;
+        self.routes.set_installed(&there);
+        Ok(())
     }
 
     /// Remove every route installed (shutdown).
