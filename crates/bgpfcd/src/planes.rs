@@ -335,6 +335,7 @@ fn up(msg: &RibMsg) -> Option<RibMsg> {
         session,
         settings,
         transport,
+        joint,
     } = msg
     else {
         return None;
@@ -345,6 +346,7 @@ fn up(msg: &RibMsg) -> Option<RibMsg> {
         session: session.clone(),
         settings: *settings,
         transport: transport.clone(),
+        joint: Arc::clone(joint),
     })
 }
 
@@ -784,7 +786,7 @@ impl Plane<'_> {
             self.send(crate::fib::move_to_place(new));
         }
         self.send(RibMsg::SetPolicies {
-            policies: crate::messages::NewPolicies(Box::new(engine)),
+            policies: crate::messages::NewPolicies(vec![Box::new(engine)]),
             // For those that it has no longer, no policy is there, which rejects what it has.
             reimport: [&diff.import_changed[..], &diff.added, &diff.removed].concat(),
             reexport: diff.export_changed.clone(),

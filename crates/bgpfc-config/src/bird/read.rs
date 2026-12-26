@@ -15,6 +15,7 @@ use super::bgp::Bgp;
 use super::ospf::Ospf;
 use super::others::{Bfd, Bmp, Direct, Kernel, Mrt, Pipe, Rpki, Static};
 use super::{Interface, TimeFormat, Times};
+use crate::ast::MOST_THREADS;
 
 /// What is said to be so more than once, and what of it counts, is as in the file: the last.
 #[derive(Clone, Debug, Default)]
@@ -36,6 +37,8 @@ pub(super) struct File {
     pub(super) mrtdump: Option<(At, Arc<str>)>,
     /// Those of the protocols whose messages are to be dumped by default.
     pub(super) mrtdump_all: bool,
+    /// `threads`, of the file or of a group of them: the most that one says.
+    pub(super) threads: Option<std::num::NonZeroU16>,
     /// The tables, by name, with their kind.
     pub(super) tables: Vec<Table>,
     /// Those that there are, in the order in which BIRD comes to have them: `master4` and
@@ -442,10 +445,7 @@ impl<'p, 'a> Reader<'p, 'a> {
             ("cli", Self::socket),
             ("thread group", Self::thread_group),
             ("threads", |r| {
-                if r.p.number()? < 1 {
-                    return Err(r.p.wrong("Number of threads must be at least one."));
-                }
-                r.note("bgpfcd has a thread for each neighbor and one for the routes");
+                r.count_threads()?;
                 Ok(())
             }),
             ("watchdog warning", |r| {
@@ -665,10 +665,22 @@ impl<'p, 'a> Reader<'p, 'a> {
         self.p.words.expect(";")
     }
 
+    /// How many threads there may be. Those of neighbors are not among them: each has one.
+    fn count_threads(&mut self) -> Read<()> {
+        let n = self.p.number()?;
+        if n < 1 {
+            return Err(self.p.wrong("Number of threads must be at least one."));
+        }
+        let n = u16::try_from(n).ok().and_then(std::num::NonZeroU16::new);
+        let n = n.unwrap_or(MOST_THREADS).min(MOST_THREADS);
+        self.file.threads = self.file.threads.max(Some(n));
+        Ok(())
+    }
+
     fn thread_group(&mut self) -> Read<()> {
         let name = self.p.name()?;
         self.p.define(&name, Symbol::Other("thread group"))?;
-        self.note("bgpfcd has a thread for each neighbor and one for the routes");
+        self.note("bgpfcd has one group of threads, with as many as any has here");
         if !self.p.words.sign("{")? {
             return Ok(());
         }
@@ -677,7 +689,7 @@ impl<'p, 'a> Reader<'p, 'a> {
             if self.one_of(&times)?.is_some() {
                 self.time()?;
             } else if self.phrase("threads")? {
-                self.p.number()?;
+                self.count_threads()?;
             } else if self.phrase("default")? {
                 self.switch()?;
             } else {

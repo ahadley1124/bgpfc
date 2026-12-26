@@ -404,14 +404,16 @@ mod tests {
             let model = &mut model;
             s.spawn(move || {
                 while let Ok(msg) = rx.recv() {
-                    let last = matches!(msg, FibMsg::Reconcile(_));
+                    let last = matches!(msg, FibMsg::Reconcile(..));
                     model.take(msg);
                     if last {
                         break;
                     }
                 }
             });
-            queue.send(FibMsg::Reconcile(Vec::new())).unwrap();
+            queue
+                .send(FibMsg::Reconcile(bgpfc_rib::Shard::default(), Vec::new()))
+                .unwrap();
         });
         assert!(model.table.values().all(|h| *h == hops(had)));
         assert_eq!(model.table.len(), 2000);

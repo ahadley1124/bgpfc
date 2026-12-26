@@ -56,6 +56,8 @@ global       = "include" argument ";"            (* repeatable; see "Files" *)
                                                     either order; each 1 by default *)
              | "multipath-relax" yes-no ";"      (* default no *)
              | "igp-cost" ( "kernel-metric" | "off" ) ";"   (* default off *)
+             | "threads" threads ";"             (* default: as many as there are cores;
+                                                    see "Several cores" *)
              | "route-times" yes-no ";"          (* default no; see "Command line" *)
              | "originate" "{" { "policy" name ";" | prefix network } "}"   (* see "Our own routes" *)
              | "aggregate" prefix ( ";" | "{" { aggregate-item } "}" )   (* repeatable; see "Aggregates" *)
@@ -86,6 +88,7 @@ vrf-item     = "rd" rd ";"                       (* once, required *)
                                                     the session *)
 
 paths        = u8 ;                              (* 1 to 64 *)
+threads      = u16 ;                             (* 1 to 1024 *)
 
 flowspec-item = "install" yes-no ";"                  (* default no *)
              | "maximum-rules" u32 ";" ;             (* 1 to 10000; default 1000 *)
@@ -2800,6 +2803,34 @@ aggregate 192.0.2.0/23 {
   spares the other external neighbors the contributors. Internal neighbors
   get all of it, for theirs to do likewise.
 - An aggregate does not contribute to a larger one.
+
+**Several cores.** The route table is in as many parts as `threads` says, or as
+there are cores for bgpfcd (`sched_getaffinity(2)`, and the limit of its control
+group) without it. Each part has a thread of its own and all routes to some
+blocks of addresses, a /16 of IPv4 or a /32 of IPv6 at a time, spread evenly.
+So nothing of the table is ever locked, and what is chosen, sent and installed
+is the same with any number of threads:
+
+```text
+threads 4;
+```
+
+- Every part keeps what is not of a destination for itself: the policies, the
+  kernel's routes that next hops resolve through, and the sets of attributes of
+  its routes. A set that routes in several parts have is there as many times,
+  so that many threads take somewhat more memory than one.
+- What is said of the whole table is said once: `show` commands, the lines of
+  the log, `maximum-prefix`, and what marks the end of a table for a neighbor
+  (RFC 4724 §2, RFC 7313 §4).
+- Each neighbor has a thread besides, and the kernel's routes one, whatever
+  `threads` says.
+- The table has one thread, and the log says at the start why, as long as the
+  file has one of: `aggregate`, `bmp-station`, `mpls`, `srv6`, `vrf`, `bgpsec`,
+  a family other than IPv4 and IPv6 unicast, `maximum-prefix-out` or a
+  `maximum-prefix` with `discard`, or, in BIRD's language, a second table for
+  IPv4 or IPv6, which has a thread of its own. A reload that adds one of them to
+  a table in several parts is refused: it takes a restart, as a change of
+  `threads` does.
 
 **Working with an IGP.** An OSPF or IS-IS daemon beside bgpfcd, bgpfc's own
 `bgpfc-igpd` ([`igp.md`](igp.md)) or another, puts its

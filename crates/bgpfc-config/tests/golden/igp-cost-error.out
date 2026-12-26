@@ -7,3 +7,18 @@ igp-cost-error.conf:4:1: `igp-cost` is given more than once
 igp-cost-error.conf:5:1: `igp-cost` is given more than once
   igp-cost off;
   ^
+igp-cost-error.conf:6:9: `0` is not a number from 1 to 1024
+  threads 0;
+          ^
+igp-cost-error.conf:7:1: `threads` is given more than once
+  threads 1025;
+  ^
+igp-cost-error.conf:7:9: `1025` is not a number from 1 to 1024
+  threads 1025;
+          ^
+igp-cost-error.conf:8:1: `threads` takes one argument, found 0
+  threads;
+  ^
+igp-cost-error.conf:8:1: `threads` is given more than once
+  threads;
+  ^

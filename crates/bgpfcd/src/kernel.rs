@@ -388,12 +388,13 @@ impl Tables {
         }
     }
 
-    /// Give `rib`, which has no route yet, what they had.
-    pub(crate) fn told(mut self, rib: &mut bgpfc_rib::Rib) -> Tables {
-        for (table, _, update) in &mut self.all {
-            if let Some(update) = update.take() {
-                rib.kernel_table(*table, update, Instant::now(), &mut Vec::new());
-            }
+    /// Give `ribs`, which have no route yet, what they had.
+    pub(crate) fn told(mut self, ribs: &mut [bgpfc_rib::Rib]) -> Tables {
+        for rib in ribs {
+            self.tell(rib);
+        }
+        for (.., update) in &mut self.all {
+            *update = None;
         }
         self
     }

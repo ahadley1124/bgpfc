@@ -26,6 +26,7 @@ Config {
     ),
     signing_key: None,
     igp_cost: Off,
+    threads: None,
     route_times: false,
     originate: None,
     redistribute: None,

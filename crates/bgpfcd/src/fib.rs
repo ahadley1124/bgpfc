@@ -56,6 +56,7 @@
 //! them; the thread also says which families have forwarding state, for
 //! the Forwarding State bit).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread;
@@ -64,6 +65,7 @@ use std::time::{Duration, Instant};
 use bgpfc_fib::arrivals::Arrival;
 use bgpfc_fib::{Applied, Change, Fib, Hop, Hops, Merge, Mode, Op, Weighted};
 use bgpfc_log::Level;
+use bgpfc_rib::Shard;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Afi};
 
@@ -274,10 +276,9 @@ fn serve(
 ) {
     // Kept between batches, so that applying one allocates nothing.
     let mut applied = Vec::new();
-    // A reconcile in progress, and the operations taken since the mode
-    // was set.
-    let mut merge: Option<Merge> = None;
-    let mut ops = 0;
+    // The reconciles in progress, one for each part of the table that has begun one, and the
+    // operations it has taken since the mode was set.
+    let mut merges: HashMap<usize, (Option<Merge>, usize)> = HashMap::new();
     loop {
         let msg = match recv(fold.due()) {
             Ok(msg) => msg,
@@ -309,8 +310,7 @@ fn serve(
                 // its inputs, so no change of the RIB is open.
                 fold.flush(now(), out);
                 switch(&mut fib, mode, out);
-                merge = None;
-                ops = 0;
+                merges.clear();
             }
             FibMsg::Leave(done) => {
                 fold.flush(now(), out);
@@ -321,29 +321,31 @@ fn serve(
                 let _ = done.send(());
             }
             FibMsg::Move { table, metric } => move_to(&mut fib, table, metric, out),
-            FibMsg::ReconcileFamily(family) => {
+            FibMsg::ReconcileFamily(part, family) => {
+                let (merge, ops) = merges.entry(part.index).or_default();
                 if let Some(m) = merge.take() {
                     fib.reconcile_end(m, &mut applied);
                 }
-                ops += applied.len();
+                *ops += applied.len();
                 fold.add(&applied, debug(), now(), out);
-                merge = Some(family.map_or_else(Merge::default, Merge::of));
+                let whole = family.map_or_else(Merge::default, Merge::of);
+                *merge = Some(whole.within(Shard::place, (part.index, part.of)));
             }
-            FibMsg::Reconcile(routes) => {
-                if let Some(m) = &mut merge {
+            FibMsg::Reconcile(part, routes) => {
+                let (merge, ops) = merges.entry(part.index).or_default();
+                if let Some(m) = merge {
                     fib.reconcile(m, &routes, &mut applied);
                 }
-                ops += applied.len();
+                *ops += applied.len();
                 fold.add(&applied, debug(), now(), out);
             }
-            FibMsg::ReconcileEnd(reply) => {
-                if let Some(m) = merge.take() {
+            FibMsg::ReconcileEnd(part, reply) => {
+                let (merge, ops) = merges.remove(&part.index).unwrap_or_default();
+                if let Some(m) = merge {
                     fib.reconcile_end(m, &mut applied);
                 }
-                ops += applied.len();
                 publish(&fib, state);
-                let _ = reply.send(ops);
-                ops = 0;
+                let _ = reply.send(ops + applied.len());
                 fold.add(&applied, debug(), now(), out);
                 fold.end_change();
             }
@@ -1279,12 +1281,12 @@ mod tests {
                 // A switch to install at 2.3 s: with no socket, every
                 // operation of its reconcile fails.
                 Step::Msg(FibMsg::SetMode(Mode::Install)),
-                Step::Msg(FibMsg::ReconcileFamily(None)),
-                Step::Msg(FibMsg::Reconcile(vec![(
-                    p("192.0.2.0/24"),
-                    gw("192.0.2.1"),
-                )])),
-                Step::Msg(FibMsg::ReconcileEnd(end_tx)),
+                Step::Msg(FibMsg::ReconcileFamily(Shard::default(), None)),
+                Step::Msg(FibMsg::Reconcile(
+                    Shard::default(),
+                    vec![(p("192.0.2.0/24"), gw("192.0.2.1"))],
+                )),
+                Step::Msg(FibMsg::ReconcileEnd(Shard::default(), end_tx)),
                 // Half an input, then the shutdown, before its line is due.
                 changes(600..610, true),
                 Step::Wait(ms(500)),

@@ -17,6 +17,7 @@ Config {
     srv6: None,
     signing_key: None,
     igp_cost: Learned,
+    threads: None,
     route_times: false,
     originate: Some(
         Originate {

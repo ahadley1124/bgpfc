@@ -48,6 +48,9 @@ client, a small localhost HTTP/JSON API for inspecting the running daemon, and
 
 ### What works
 
+- **Several cores**: the route table is spread over as many threads as the
+  machine has cores, or `threads` says, with no lock on it, and with the same
+  routes chosen, sent and installed for any number of them.
 - **In the place of BIRD** ([`docs/bird.md`](docs/bird.md)): bgpfcd runs a configuration written for
   BIRD 3, filters, functions and templates included, and answers `birdc`. What it cannot
   do as BIRD does it refuses with the line and the reason.

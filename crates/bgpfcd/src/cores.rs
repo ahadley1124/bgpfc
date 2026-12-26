@@ -1,0 +1,1198 @@
+//! The route table over several cores.
+//!
+//! The table has as many parts as there are cores for it (`threads`), each with a RIB thread of
+//! its own that has every route to some blocks of addresses ([`Shard`]), and so needs nothing of
+//! the others: nothing of the table is ever locked. In front of them is the hub, which is told
+//! everything in the order it happens, and hands it on in that order: to one of them what is
+//! about one destination, to all of them what is about a session, a table of the kernel's or the
+//! configuration. The peer threads take their UPDATEs apart themselves ([`apart`]), so that the
+//! hub does the same little for many routes as for one.
+//!
+//! What the parts say of one thing is put together by the gatherer, one more thread: the answers
+//! to a question, and the lines of the log. And what a neighbor is told of the whole table, that
+//! it is complete (RFC 4724 §2) or being sent again (RFC 7313 §4), one part says for all
+//! ([`Joint`]).
+//!
+//! With one part there is neither hub nor gatherer, and the RIB thread is told everything itself.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use bgpfc_config::Config;
+use bgpfc_rib::join::{Join, join_next_hops, keyed};
+use bgpfc_rib::{Multipath, Output, Rib, Shard, shard};
+use bgpfc_rpki::Startup;
+use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::types::{AddressFamily, Afi, Safi};
+
+use crate::convergence::Tracker;
+use crate::coordinator::PeerTable;
+use crate::messages::{FibMsg, NewPolicies, PAGE, RibMsg, RibQuery, RibReply, RibSettings, Which};
+use crate::restart::RestartState;
+use crate::{RIB_QUEUE, bmp, planes, rib};
+
+/// How many parts the table has: decided at the start, and never changed.
+static PARTS: AtomicUsize = AtomicUsize::new(1);
+
+/// How many parts the table has.
+pub(crate) fn count() -> usize {
+    PARTS.load(Ordering::Relaxed)
+}
+
+/// Why the table of `config` has to be in one part, if it does: something of it looks at more
+/// than one destination at a time.
+pub(crate) fn alone(config: &Config) -> Option<&'static str> {
+    let all = || {
+        let ranges = config.dynamic.iter().map(|d| &d.neighbor);
+        config.neighbors.iter().chain(ranges)
+    };
+    let holds_back = |l: &bgpfc_config::ast::MaximumPrefix| {
+        l.action == bgpfc_config::ast::LimitAction::Discard
+            || l.on == bgpfc_config::ast::LimitOn::Sent
+    };
+    match () {
+        () if config.bird.as_ref().is_some_and(|b| !b.planes.is_empty()) => {
+            Some("there are several tables, each with threads of its own")
+        }
+        () if !config.aggregates.is_empty() => Some("there are aggregates"),
+        () if !config.bmp_stations.is_empty() => Some("there are monitoring stations"),
+        () if config.mpls.is_some() || config.srv6.is_some() || config.vrf.is_some() => {
+            Some("there are labels, SRv6 or a VRF")
+        }
+        () if config.signing_key.is_some() || all().any(|n| n.bgpsec.is_some()) => {
+            Some("there are signed paths")
+        }
+        () if all().any(|n| n.families.iter().any(|f| !f.is_unicast())) => {
+            Some("there are routes of other kinds than IPv4 and IPv6 unicast")
+        }
+        () if all().any(|n| n.maximum_prefix.iter().any(holds_back)) => {
+            Some("there are prefix limits past which routes are held back")
+        }
+        () => None,
+    }
+}
+
+/// Decide how many parts the table of `config` has while bgpfcd runs: as many as `threads` says,
+/// or else as there are cores for us, unless there is a reason for one alone.
+pub(crate) fn decide(config: &Config) -> usize {
+    let cores = || thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let wanted = config.threads.map_or_else(cores, |n| usize::from(n.get()));
+    let mut parts = wanted.clamp(1, shard::MOST);
+    if let Some(why) = alone(config).filter(|_| parts > 1) {
+        bgpfc_log::info!("the route table has one thread", why = why);
+        parts = 1;
+    } else {
+        bgpfc_log::info!("route table", threads = parts);
+    }
+    PARTS.store(parts, Ordering::Relaxed);
+    parts
+}
+
+/// The policies of `config` once for each part, `first` being those of one: each has notes of
+/// its own of the route it looks at.
+///
+/// # Errors
+/// `config` cannot do with the parts there are, after a reload; or the policies cannot be
+/// compiled, which `first` could.
+pub(crate) fn policies(
+    config: &Config,
+    first: bgpfc_policy::Engine,
+) -> Result<NewPolicies, String> {
+    if let Some(why) = alone(config).filter(|_| count() > 1) {
+        return Err(format!(
+            "{why}, which takes a route table with one thread: restart bgpfcd"
+        ));
+    }
+    let mut all: Vec<Box<dyn bgpfc_rib::Policies>> = vec![Box::new(first)];
+    for _ in 1..count() {
+        all.push(Box::new(planes::engine(config)?));
+    }
+    Ok(NewPolicies(all))
+}
+
+/// `updates`, each a [`RibMsg::Update`], for the parts that have the destinations; in their order
+/// for each.
+///
+/// Time: as [`shard::split`] for each.
+pub(crate) fn apart(updates: Vec<RibMsg>, parts: usize) -> RibMsg {
+    if parts == 1 {
+        return RibMsg::Updates(updates);
+    }
+    let mut each: Vec<Vec<RibMsg>> = Vec::new();
+    each.resize_with(parts, Vec::new);
+    for msg in updates {
+        let RibMsg::Update {
+            peer,
+            update,
+            #[cfg(feature = "profiling")]
+            started,
+        } = msg
+        else {
+            continue;
+        };
+        for (place, update) in shard::split(update, parts) {
+            each[place].push(RibMsg::Update {
+                peer,
+                update,
+                #[cfg(feature = "profiling")]
+                started,
+            });
+        }
+    }
+    let some = each.into_iter().enumerate().filter(|(_, u)| !u.is_empty());
+    RibMsg::Parts(some.collect())
+}
+
+/// What a message to a neighbor says of a whole family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Mark {
+    /// Everything has been sent once (RFC 4724 §2).
+    EndOfRib,
+    /// Everything is sent again from here (RFC 7313 §4).
+    Begin,
+    /// To here.
+    End,
+}
+
+/// What the framed `message` marks, if it does.
+fn mark_of(message: &[u8]) -> Option<(Mark, AddressFamily)> {
+    // RFC 4271 §4.1: the header is 19 octets, the last of them the type.
+    let (kind, body) = (*message.get(18)?, message.get(19..)?);
+    let family = |afi: [u8; 2], safi: u8| AddressFamily {
+        afi: Afi::from_u16(u16::from_be_bytes(afi)),
+        safi: Safi::from_u8(safi),
+    };
+    match (kind, body) {
+        // RFC 7313 §3.2: the subtype is between the AFI and the SAFI.
+        (5, [a, b, 1, safi]) => Some((Mark::Begin, family([*a, *b], *safi))),
+        (5, [a, b, 2, safi]) => Some((Mark::End, family([*a, *b], *safi))),
+        // RFC 4724 §2: an empty UPDATE, or one with an empty MP_UNREACH_NLRI alone (type 15).
+        (2, [0, 0, 0, 0]) => Some((Mark::EndOfRib, AddressFamily::IPV4_UNICAST)),
+        (2, [0, 0, 0, 6, _, 15, 3, a, b, safi]) => Some((Mark::EndOfRib, family([*a, *b], *safi))),
+        (2, [0, 0, 0, 7, _, 15, 0, 3, a, b, safi]) => {
+            Some((Mark::EndOfRib, family([*a, *b], *safi)))
+        }
+        _ => None,
+    }
+}
+
+/// What the parts have in common of one session.
+#[derive(Debug, Default)]
+pub(crate) struct Joint {
+    /// The number of the session among those of the neighbor's thread: 0 for none of its.
+    pub(crate) session: u64,
+    /// The routes it has sent, for its limits.
+    pub(crate) limits: Arc<bgpfc_rib::Joint>,
+    /// How often each part has come to each mark.
+    marks: Mutex<HashMap<(Mark, AddressFamily), Vec<u64>>>,
+    /// The families of which it has been said that a route is held for a next hop that is on no
+    /// network of ours.
+    off_link: Mutex<Vec<AddressFamily>>,
+}
+
+impl Joint {
+    /// That of the session with the number `session`.
+    pub(crate) fn of_session(session: u64) -> Joint {
+        Joint {
+            session,
+            ..Joint::default()
+        }
+    }
+
+    /// Whether nobody has asked this of `family` before.
+    pub(crate) fn first_off_link(&self, family: AddressFamily) -> bool {
+        let mut said = self.off_link.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_first = !said.contains(&family);
+        if is_first {
+            said.push(family);
+        }
+        is_first
+    }
+
+    /// `part` has come to `mark`, everything before which it has handed to the peer thread: do
+    /// `send` if it is the one to say so for all. The first part that begins to send a family
+    /// again says that, before any other goes on, and the last that ends says that. One that
+    /// ends after another has begun once more does not: what the neighbor has then is not all.
+    ///
+    /// Time: O(n), n the parts.
+    fn reach(&self, (mark, family): (Mark, AddressFamily), part: Shard, send: impl FnOnce()) {
+        let mut marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        let begun = || {
+            let all = marks.get(&(Mark::Begin, family));
+            all.and_then(|v| v.iter().max().copied()).unwrap_or(0)
+        };
+        let before = begun();
+        let times = (marks.entry((mark, family))).or_insert_with(|| vec![0; part.of]);
+        times[part.index] += 1;
+        let mine = times[part.index];
+        let is_last = times.iter().all(|n| *n >= mine);
+        let says = match mark {
+            Mark::EndOfRib => is_last,
+            Mark::Begin => mine > before,
+            Mark::End => is_last && mine == before,
+        };
+        if says {
+            send();
+        }
+    }
+
+    /// How often all parts have sent `family` again to the end.
+    fn sent_again(&self, family: AddressFamily) -> u64 {
+        let marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner);
+        let ends = marks.get(&(Mark::End, family));
+        ends.and_then(|v| v.iter().min().copied()).unwrap_or(0)
+    }
+}
+
+/// What a RIB thread that has a part knows of the others.
+#[derive(Clone, Debug)]
+pub(crate) struct Part {
+    pub(crate) shard: Shard,
+    gatherer: Sender<Gather>,
+    /// Whether each defers route selection (RFC 4724 §4.1).
+    deferring: Arc<[AtomicBool]>,
+}
+
+impl Part {
+    /// Have `messages` go to a neighbor with `send`, unless they are a mark that another part
+    /// makes. What there was before for the neighbor has to be with its thread.
+    pub(crate) fn mark(&self, joint: &Joint, messages: &[Vec<u8>], send: impl FnOnce()) {
+        match messages {
+            [one] => match mark_of(one) {
+                Some(mark) => joint.reach(mark, self.shard, send),
+                None => send(),
+            },
+            _ => send(),
+        }
+    }
+
+    /// Whether one of `messages` is such a mark. The RIB has each by itself.
+    pub(crate) fn is_mark(messages: &[Vec<u8>]) -> bool {
+        matches!(messages, [one] if mark_of(one).is_some())
+    }
+
+    /// Say what became of the message with the number `seq`, or what came by itself.
+    pub(crate) fn say(&self, seq: Option<u64>, said: Vec<Said>) {
+        let gather = match seq {
+            Some(seq) => Gather::Counted(seq, said),
+            None if said.is_empty() => return,
+            None => Gather::Late(said),
+        };
+        // It is there as long as bgpfcd is.
+        let _ = self.gatherer.send(gather);
+    }
+
+    /// Whether route selection is deferred here still, and whether it is anywhere.
+    pub(crate) fn defers(&self, here: bool) -> bool {
+        self.deferring[self.shard.index].store(here, Ordering::SeqCst);
+        self.deferring.iter().any(|d| d.load(Ordering::SeqCst))
+    }
+}
+
+/// Something of which every part has said its share.
+#[derive(Debug)]
+pub(crate) enum Said {
+    /// A session ended: how many of its routes were deleted, and how many are kept for how long.
+    Down {
+        peer: IpAddr,
+        deleted: usize,
+        kept: Option<(usize, u16)>,
+    },
+    /// A neighbor began to send its routes again: how many wait for it.
+    RefreshBegins {
+        peer: IpAddr,
+        family: AddressFamily,
+        stale: usize,
+    },
+    /// Traffic is shared among other routes from now on: to how many destinations.
+    Multipath(Multipath, usize),
+    /// One of the reports of the RIB.
+    Report(Output),
+}
+
+impl Said {
+    /// Add `other` if it is of the same thing, else give it back.
+    fn join(&mut self, other: Said) -> Option<Said> {
+        match (self, other) {
+            (
+                Said::Down {
+                    peer,
+                    deleted,
+                    kept,
+                },
+                Said::Down {
+                    peer: its,
+                    deleted: more,
+                    kept: others,
+                },
+            ) if *peer == its => {
+                *deleted += more;
+                if let (Some(all), Some(others)) = (kept, others) {
+                    all.0 += others.0;
+                }
+            }
+            (
+                Said::RefreshBegins {
+                    peer,
+                    family,
+                    stale,
+                },
+                Said::RefreshBegins {
+                    peer: its,
+                    family: of,
+                    stale: more,
+                },
+            ) if (*peer, *family) == (its, of) => *stale += more,
+            (Said::Multipath(_, n), Said::Multipath(_, m)) => *n += m,
+            (Said::Report(all), Said::Report(more)) => {
+                return join_reports(all, more).map(Said::Report);
+            }
+            (_, other) => return Some(other),
+        }
+        None
+    }
+}
+
+/// Add `more` to `all` if it is of the same thing, else give it back.
+fn join_reports(all: &mut Output, more: Output) -> Option<Output> {
+    use Output as O;
+    match (all, more) {
+        (O::Revalidated(all), O::Revalidated(more)) => all.join(more),
+        (O::Enforcement(all), O::Enforcement(more)) => all.join(more),
+        (O::Aspa(all), O::Aspa(more)) => all.join(more),
+        (O::Startup(all), O::Startup(more)) => all.join(more),
+        (O::Reimported(all), O::Reimported(more)) => all.join(more),
+        (O::NextHops(all), O::NextHops(more)) => all.join(more),
+        (
+            O::RequestRoutes { peer, families },
+            O::RequestRoutes {
+                peer: its,
+                families: more,
+            },
+        ) if *peer == its => {
+            let new = more.into_iter().filter(|f| !families.contains(f));
+            let new: Vec<_> = new.collect();
+            families.extend(new);
+        }
+        (
+            O::StaleRemoved {
+                peer,
+                family,
+                routes,
+                why,
+            },
+            O::StaleRemoved {
+                peer: its,
+                family: of,
+                routes: more,
+                why: end,
+            },
+        ) if (*peer, *family, *why) == (its, of, end) => *routes += more,
+        (
+            O::LongLived {
+                peer,
+                family,
+                routes,
+                time,
+            },
+            O::LongLived {
+                peer: its,
+                family: of,
+                routes: more,
+                time: long,
+            },
+        ) if (*peer, *family, *time) == (its, of, long) => *routes += more,
+        (_, more) => return Some(more),
+    }
+    None
+}
+
+/// Add each of `more` to the one of `all` that is of the same thing, or by itself.
+fn join_all(all: &mut Vec<Said>, more: Vec<Said>) {
+    for said in more {
+        let mut left = Some(said);
+        for a in all.iter_mut() {
+            left = left.and_then(|s| a.join(s));
+        }
+        all.extend(left);
+    }
+}
+
+/// What the gatherer is told.
+enum Gather {
+    /// What one part says of the message with this number.
+    Counted(u64, Vec<Said>),
+    /// What one says without being asked: the others will as well, about now.
+    Late(Vec<Said>),
+    /// The answers of all to a question, for who asked it.
+    Answers(RibQuery, Vec<Receiver<RibReply>>, SyncSender<RibReply>),
+    /// Numbers that belong together.
+    Sum(Vec<Receiver<usize>>, SyncSender<usize>),
+}
+
+/// How long the others are waited for that have something to say of a thing.
+const ABOUT_NOW: Duration = Duration::from_millis(100);
+
+/// Put together what `parts` parts say, for as long as there is one.
+fn gather(rx: &Receiver<Gather>, parts: usize, say: &mut impl FnMut(Said)) {
+    let mut open: BTreeMap<u64, (usize, Vec<Said>)> = BTreeMap::new();
+    let mut late: Vec<Said> = Vec::new();
+    let mut due: Option<Instant> = None;
+    loop {
+        let msg = match due {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
+        };
+        match msg {
+            Ok(Gather::Counted(seq, said)) => {
+                let (heard, all) = open.entry(seq).or_default();
+                *heard += 1;
+                join_all(all, said);
+                if *heard == parts {
+                    let (_, all) = open.remove(&seq).unwrap_or_default();
+                    all.into_iter().for_each(&mut *say);
+                }
+            }
+            Ok(Gather::Late(said)) => {
+                join_all(&mut late, said);
+                due.get_or_insert(Instant::now() + ABOUT_NOW);
+            }
+            Ok(Gather::Answers(query, answers, reply)) => {
+                let answers = answers.into_iter().filter_map(|a| a.recv().ok()).collect();
+                if let Some(answer) = answer(&query, answers) {
+                    let _ = reply.send(answer);
+                }
+            }
+            Ok(Gather::Sum(numbers, reply)) => {
+                let sum = numbers.into_iter().filter_map(|n| n.recv().ok()).sum();
+                let _ = reply.send(sum);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if due.is_some_and(|at| at <= Instant::now()) {
+            due = None;
+            std::mem::take(&mut late).into_iter().for_each(&mut *say);
+        }
+    }
+}
+
+/// Put sorted lists together, each of whose destinations is in one of them, and leave out what
+/// is past the destination with which there are [`PAGE`].
+fn page<T>(lists: Vec<Vec<T>>, key: impl Fn(&T) -> Prefix) -> Vec<T> {
+    let mut all: Vec<T> = lists.into_iter().flatten().collect();
+    // Runs that are in order already.
+    all.sort_by_key(|t| key(t));
+    if let Some(last) = all.get(PAGE - 1).map(&key) {
+        let end = all[PAGE..].iter().position(|t| key(t) != last);
+        all.truncate(end.map_or(all.len(), |n| PAGE + n));
+    }
+    all
+}
+
+/// What `answers`, those of the parts in their order, come to; `None` without one.
+fn answer(query: &RibQuery, answers: Vec<RibReply>) -> Option<RibReply> {
+    macro_rules! lists {
+        ($kind:ident) => {
+            answers
+                .into_iter()
+                .filter_map(|a| match a {
+                    RibReply::$kind(v) => Some(v),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+    }
+    /// The first with the others added.
+    fn joined<T>(all: Vec<T>, mut add: impl FnMut(&mut T, T)) -> Option<T> {
+        let mut all = all.into_iter();
+        let mut first = all.next()?;
+        all.for_each(|other| add(&mut first, other));
+        Some(first)
+    }
+    Some(match query {
+        RibQuery::Routes {
+            prefix: Some(_), ..
+        } => {
+            // The longest one that covers it.
+            let found = lists!(Routes).into_iter().filter(|r| !r.is_empty());
+            let longest = found.max_by_key(|r| r[0].prefix.prefix_len());
+            RibReply::Routes(longest.unwrap_or_default())
+        }
+        RibQuery::Routes { .. } => RibReply::Routes(page(lists!(Routes), |r| r.prefix)),
+        RibQuery::AdjRibsIn { .. } => RibReply::AdjRibsIn(page(lists!(AdjRibsIn), |r| r.0)),
+        RibQuery::FibRoutes { .. } => RibReply::FibRoutes(page(lists!(FibRoutes), |r| r.0)),
+        RibQuery::Own => {
+            let mut all = lists!(Own).concat();
+            all.sort_by_key(|r| r.prefix);
+            RibReply::Own(all)
+        }
+        RibQuery::Totals(_) => RibReply::Totals(joined(lists!(Totals), Join::join)?),
+        RibQuery::Peers(_) => RibReply::Peers(joined(lists!(Peers), |all, other| {
+            keyed(all, other, |p| p.0.addr, |a, b| a.1.join(b.1));
+        })?),
+        RibQuery::Sources => RibReply::Sources(joined(lists!(Sources), |all, other| {
+            keyed(all, other, |p| p.addr, |_, _| {});
+        })?),
+        RibQuery::Told(_) => RibReply::Told(joined(lists!(Told), |all, other| {
+            all.iter_mut().zip(other).for_each(|(a, b)| *a += b);
+        })?),
+        RibQuery::NextHops => RibReply::NextHops(joined(lists!(NextHops), |all, other| {
+            join_next_hops(&mut all.next_hops, other.next_hops);
+        })?),
+        RibQuery::Damped(_) => {
+            let mut all = lists!(Damped).concat();
+            all.sort_by_key(|(_, d)| d.prefix);
+            RibReply::Damped(all)
+        }
+        RibQuery::Transitions => RibReply::Transitions(joined(lists!(Transitions), |all, b| {
+            all.unrecorded += b.unrecorded;
+            all.entries.extend(b.entries);
+            // The latest last, as each has them.
+            all.entries.sort_by_key(|e| e.when);
+            let left = all.entries.len().saturating_sub(all.capacity);
+            all.entries.drain(..left);
+        })?),
+        RibQuery::Restart(_) => RibReply::Restart(joined(lists!(Restart), join_restarts)?),
+        // One part alone is asked, or the hub knows.
+        RibQuery::Page { .. } | RibQuery::Convergence | RibQuery::FlowRules => {
+            answers.into_iter().next()?
+        }
+    })
+}
+
+/// Graceful Restart: whatever waits in one part waits, and the routes are those of all.
+fn join_restarts(all: &mut crate::messages::RestartReport, other: crate::messages::RestartReport) {
+    keyed(
+        &mut all.deferred,
+        other.deferred,
+        |d| d.0,
+        |a, b| {
+            a.1 = a.1.max(b.1);
+            a.2 = a.2.max(b.2);
+        },
+    );
+    keyed(
+        &mut all.stale,
+        other.stale,
+        |s| s.peer.addr,
+        |a, b| {
+            keyed(&mut a.routes, b.routes, |r| r.0, |a, b| a.1 += b.1);
+        },
+    );
+    keyed(
+        &mut all.refreshing,
+        other.refreshing,
+        |r| (r.refresh.addr, r.refresh.family),
+        |a, b| a.routes += b.routes,
+    );
+}
+
+/// How long the routes of a family are waited for that are being sent to a neighbor again,
+/// before it is sent them once more.
+const AT_LAST: Duration = Duration::from_mins(5);
+
+/// How often the hub looks whether they have been.
+const LOOK: Duration = Duration::from_millis(100);
+
+/// A family that a neighbor is sent again, between marks.
+#[derive(Debug)]
+struct Again {
+    /// How often it has been.
+    times: u64,
+    since: Instant,
+    /// Once more after that.
+    waits: bool,
+}
+
+/// A session of whose routes that are sent again the neighbor is told the beginning and the end.
+struct Marked {
+    joint: Arc<Joint>,
+    families: Vec<AddressFamily>,
+    again: HashMap<AddressFamily, Again>,
+}
+
+/// Hands on what it is told ([the module](self)).
+struct Hub {
+    parts: Vec<SyncSender<RibMsg>>,
+    gatherer: Sender<Gather>,
+    fib: SyncSender<FibMsg>,
+    deferring: Arc<[AtomicBool]>,
+    start: Option<Box<Tracker>>,
+    startup: Startup,
+    /// The number of the last message that all are to say something of.
+    seq: u64,
+    marked: HashMap<IpAddr, Marked>,
+}
+
+/// Start a RIB thread for each of `ribs`, and what is in front of and behind them.
+pub(crate) fn spawn(
+    ribs: Vec<Rib>,
+    settings: &RibSettings,
+    (rx, peers, fib): (Receiver<RibMsg>, &PeerTable, &SyncSender<FibMsg>),
+    restart: &Arc<RestartState>,
+    (feed, startup): (impl Fn() -> bmp::Feed, Startup),
+) {
+    let of = ribs.len();
+    let (gatherer, answers) = channel();
+    let deferring: Arc<[AtomicBool]> = (ribs.iter())
+        .map(|r| AtomicBool::new(!r.deferred().is_empty()))
+        .collect();
+    let mut parts = Vec::with_capacity(of);
+    for (index, rib) in ribs.into_iter().enumerate() {
+        let (tx, rx) = sync_channel(RIB_QUEUE);
+        parts.push(tx);
+        let part = Part {
+            shard: Shard { index, of },
+            gatherer: gatherer.clone(),
+            deferring: Arc::clone(&deferring),
+        };
+        let settings = RibSettings {
+            part: Some(part),
+            ..settings.clone()
+        };
+        rib::spawn(
+            rib,
+            settings,
+            rx,
+            Arc::clone(peers),
+            fib.clone(),
+            Arc::clone(restart),
+            feed(),
+        );
+    }
+    let to = Arc::clone(peers);
+    run("rib-reports", move || {
+        gather(&answers, of, &mut |said| rib::say(said, &to, &None));
+    });
+    let mut hub = Hub {
+        parts,
+        gatherer,
+        fib: fib.clone(),
+        deferring,
+        start: None,
+        startup,
+        seq: 0,
+        marked: HashMap::new(),
+    };
+    run("rib-hub", move || hub.serve(&rx));
+}
+
+fn run(name: &'static str, f: impl FnOnce() + Send + 'static) {
+    let started = thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || crate::vital::run(name, f));
+    started.expect("spawning a thread of the rib");
+}
+
+impl Hub {
+    fn serve(&mut self, rx: &Receiver<RibMsg>) {
+        loop {
+            let now = Instant::now();
+            let start = self.start.as_ref().and_then(|s| s.next_deadline(now));
+            let waits = self
+                .marked
+                .values()
+                .any(|m| m.again.values().any(|a| a.waits));
+            // The parts tell nobody when they defer route selection no longer.
+            let looks = waits || (self.start.is_some() && self.defers());
+            let due = start.into_iter().chain(looks.then(|| now + LOOK)).min();
+            let Ok(msg) = rib::next(rx, due) else {
+                return;
+            };
+            let now = Instant::now();
+            if let Some(msg) = msg {
+                if let Some(start) = &mut self.start {
+                    start.before(&msg, now);
+                }
+                self.hand_on(msg, now);
+            }
+            if waits {
+                self.once_more(now);
+            }
+            self.follow_start(now);
+        }
+    }
+
+    /// Whether route selection is deferred in some part (RFC 4724 §4.1).
+    fn defers(&self) -> bool {
+        self.deferring.iter().any(|d| d.load(Ordering::SeqCst))
+    }
+
+    /// One part.
+    fn to(&self, place: usize, msg: RibMsg) {
+        // A bounded channel: one that has too much to do holds up those that give it more.
+        if self.parts[place].send(msg).is_err() {
+            bgpfc_log::error!("rib thread gone");
+        }
+    }
+
+    /// Every part, each with what `msg` has for it.
+    fn each(&self, mut msg: impl FnMut(usize) -> RibMsg) {
+        for place in 0..self.parts.len() {
+            self.to(place, msg(place));
+        }
+    }
+
+    /// Every part, which says something of it.
+    fn counted(&mut self, mut msg: impl FnMut(usize) -> RibMsg) {
+        self.seq += 1;
+        let seq = self.seq;
+        self.each(|place| RibMsg::Counted(seq, Box::new(msg(place))));
+    }
+
+    /// Every part, whose numbers `reply` wants the sum of.
+    fn summed(&self, reply: SyncSender<usize>, msg: impl Fn(SyncSender<usize>) -> RibMsg) {
+        let mut numbers = Vec::new();
+        self.each(|_| {
+            let (tx, rx) = sync_channel(1);
+            numbers.push(rx);
+            msg(tx)
+        });
+        let _ = self.gatherer.send(Gather::Sum(numbers, reply));
+    }
+
+    /// Time: O(n), n the parts, whatever is in `msg`, but for UPDATEs that are not taken apart.
+    fn hand_on(&mut self, msg: RibMsg, now: Instant) {
+        match msg {
+            RibMsg::Parts(parts) => {
+                for (place, updates) in parts {
+                    self.to(place, RibMsg::Updates(updates));
+                }
+            }
+            RibMsg::Updates(updates) => self.hand_on(apart(updates, self.parts.len()), now),
+            msg @ RibMsg::Update { .. } => {
+                self.hand_on(apart(vec![msg], self.parts.len()), now);
+            }
+            RibMsg::Query(query, reply) => self.ask(query, reply),
+            RibMsg::Converge(tracker) => self.start = Some(tracker),
+            RibMsg::SetAwaited(_) => {}
+            RibMsg::PeerUp { .. } => self.peer_up(msg),
+            RibMsg::RouteRefresh { peer, family } => {
+                self.send_again(peer, Some(family), now, || RibMsg::RouteRefresh {
+                    peer,
+                    family,
+                });
+            }
+            RibMsg::Resend { peer } => {
+                self.send_again(peer, None, now, || RibMsg::Resend { peer });
+            }
+            RibMsg::ClearDamping(peer, reply) => {
+                self.summed(reply, |tx| RibMsg::ClearDamping(peer, tx));
+            }
+            // The mode changes once, and then each says what is to be there.
+            RibMsg::FibMode(mode, reply) => {
+                if self.fib.send(FibMsg::SetMode(mode)).is_err() {
+                    bgpfc_log::error!("fib thread gone");
+                }
+                self.summed(reply, |tx| RibMsg::FibMode(mode, tx));
+            }
+            RibMsg::ToFib(msg) => drop(self.fib.send(*msg)),
+            RibMsg::VerifyFib => self.to(0, RibMsg::VerifyFib),
+            RibMsg::SetPolicies {
+                policies,
+                reimport,
+                reexport,
+            } => {
+                let mut policies = policies.0.into_iter();
+                self.counted(|_| RibMsg::SetPolicies {
+                    policies: NewPolicies(policies.next().into_iter().collect()),
+                    reimport: reimport.clone(),
+                    reexport: reexport.clone(),
+                });
+            }
+            RibMsg::SetStartup(startup) => {
+                self.startup = startup;
+                self.counted(|_| RibMsg::SetStartup(startup));
+            }
+            RibMsg::PeerDown { peer, retain, why } => {
+                self.marked.remove(&peer);
+                self.counted(|_| RibMsg::PeerDown {
+                    peer,
+                    retain: retain.clone(),
+                    why: why.clone(),
+                });
+            }
+            RibMsg::Validation(change) => {
+                self.counted(|_| RibMsg::Validation(change.clone()));
+            }
+            RibMsg::RefreshBegin { peer, family } => {
+                self.counted(|_| RibMsg::RefreshBegin { peer, family });
+            }
+            RibMsg::SetMultipath(new) => self.counted(|_| RibMsg::SetMultipath(new)),
+            RibMsg::SetEnforcement(mode) => self.counted(|_| RibMsg::SetEnforcement(mode)),
+            RibMsg::SetAspa(mode) => self.counted(|_| RibMsg::SetAspa(mode)),
+            RibMsg::Kernel(table, update) => {
+                self.counted(|_| RibMsg::Kernel(table, update.clone()));
+            }
+            other => self.plainly(other),
+        }
+    }
+
+    /// The messages of which nothing is said, for every part.
+    fn plainly(&self, msg: RibMsg) {
+        match msg {
+            RibMsg::RefreshEnd { peer, family } => {
+                self.each(|_| RibMsg::RefreshEnd { peer, family });
+            }
+            RibMsg::EndOfRib { peer, family } => {
+                self.each(|_| RibMsg::EndOfRib { peer, family });
+            }
+            RibMsg::Filter { peer, message } => self.each(|_| RibMsg::Filter {
+                peer,
+                message: message.clone(),
+            }),
+            RibMsg::SetIntervals(new) => self.each(|_| RibMsg::SetIntervals(new.clone())),
+            RibMsg::SetPrefixLimits(new) => self.each(|_| RibMsg::SetPrefixLimits(new.clone())),
+            RibMsg::SetAddPathLimits(new) => {
+                self.each(|_| RibMsg::SetAddPathLimits(new.clone()));
+            }
+            RibMsg::SetDraining(peers) => self.each(|_| RibMsg::SetDraining(peers.clone())),
+            RibMsg::SetTimes(on) => self.each(|_| RibMsg::SetTimes(on)),
+            RibMsg::SetIgpCost(source) => self.each(|_| RibMsg::SetIgpCost(source)),
+            RibMsg::SetOrigination(own) => self.each(|_| RibMsg::SetOrigination(own.clone())),
+            RibMsg::Igp(msg) => self.each(|_| RibMsg::Igp(msg.clone())),
+            RibMsg::Room => self.each(|_| RibMsg::Room),
+            // What `alone` keeps from being here: tables beside the main ones, stations, flow
+            // specifications and signed paths. That there are none is said all the same.
+            _ => {}
+        }
+    }
+
+    fn peer_up(&mut self, msg: RibMsg) {
+        let RibMsg::PeerUp {
+            peer,
+            local_addr,
+            session,
+            settings,
+            transport,
+            joint,
+        } = msg
+        else {
+            return;
+        };
+        self.marked.remove(&peer);
+        if session.route_refresh.enhanced() {
+            let marked = Marked {
+                joint: Arc::clone(&joint),
+                families: session.families.clone(),
+                again: HashMap::new(),
+            };
+            self.marked.insert(peer, marked);
+        }
+        self.each(|_| RibMsg::PeerUp {
+            peer,
+            local_addr,
+            session: session.clone(),
+            settings,
+            transport: transport.clone(),
+            joint: Arc::clone(&joint),
+        });
+    }
+
+    /// Have `peer` be sent `family`, or all it has, again. Where it is told the beginning and the
+    /// end, the parts do so once each for each time, and one time after the other: a request
+    /// that comes meanwhile is for once more after that, however many there are.
+    fn send_again(
+        &mut self,
+        peer: IpAddr,
+        family: Option<AddressFamily>,
+        now: Instant,
+        msg: impl Fn() -> RibMsg,
+    ) {
+        let Some(marked) = self.marked.get_mut(&peer) else {
+            self.each(|_| msg());
+            return;
+        };
+        let families = family.map_or_else(|| marked.families.clone(), |f| vec![f]);
+        for family in families {
+            let known = marked.families.contains(&family);
+            let again = marked.again.entry(family).or_insert(Again {
+                times: 0,
+                since: now,
+                waits: false,
+            });
+            // One that is not of the session is passed by.
+            again.waits |= known;
+        }
+        self.once_more(now);
+    }
+
+    /// Begin with the families that wait for the last time to be over, where it is.
+    fn once_more(&mut self, now: Instant) {
+        if self.defers() {
+            // Those that defer route selection would pass it by.
+            return;
+        }
+        let mut due = Vec::new();
+        for (peer, marked) in &mut self.marked {
+            for (family, again) in marked.again.iter_mut().filter(|(_, a)| a.waits) {
+                let is_over = marked.joint.sent_again(*family) >= again.times
+                    || now.saturating_duration_since(again.since) >= AT_LAST;
+                if is_over {
+                    *again = Again {
+                        times: again.times + 1,
+                        since: now,
+                        waits: false,
+                    };
+                    due.push((*peer, *family));
+                }
+            }
+        }
+        for (peer, family) in due {
+            self.each(|_| RibMsg::RouteRefresh { peer, family });
+        }
+    }
+
+    /// Ask the parts that know something of `query`.
+    fn ask(&self, query: RibQuery, reply: SyncSender<RibReply>) {
+        let one = match &query {
+            RibQuery::Convergence => {
+                let start = self.start.as_ref().map(|s| s.report(Instant::now()));
+                let _ = reply.send(RibReply::Convergence(start));
+                return;
+            }
+            RibQuery::Routes {
+                prefix: Some(p),
+                which,
+                ..
+            } if *which != Which::Longest => Some(Shard::place(*p, self.parts.len())),
+            RibQuery::FlowRules | RibQuery::Page { .. } => Some(0),
+            _ => None,
+        };
+        if let Some(place) = one {
+            return self.to(place, RibMsg::Query(query, reply));
+        }
+        let mut answers = Vec::new();
+        self.each(|_| {
+            let (tx, rx) = sync_channel(1);
+            answers.push(rx);
+            RibMsg::Query(query.clone(), tx)
+        });
+        let _ = (self.gatherer).send(Gather::Answers(query, answers, reply));
+    }
+
+    /// Whether BGP has converged since the start, as far as that goes on.
+    fn follow_start(&mut self, now: Instant) {
+        let Some(mut start) = self.start.take() else {
+            return;
+        };
+        // RFC 4724 §4.1, and `startup hold`: as the RIB thread has it.
+        let defers = self.defers();
+        start.go_on(!defers, self.startup == Startup::Accept, now, || {
+            // Each asks the FIB thread after every change it has made so far.
+            let mut answers = Vec::new();
+            self.each(|_| {
+                let (tx, rx) = sync_channel(1);
+                answers.push(rx);
+                RibMsg::ToFib(Box::new(FibMsg::Mode(tx)))
+            });
+            answers
+        });
+        self.start = Some(start);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bgpfc_rib::PeerStats;
+    use bgpfc_rib::join;
+    use bgpfc_wire::header::{MessageType, frame};
+    use bgpfc_wire::route_refresh::RouteRefreshMessage;
+    use bgpfc_wire::update::{AddPathFamilies, EncodeContext, UpdateMessage};
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const V4: AddressFamily = AddressFamily::IPV4_UNICAST;
+    const V6: AddressFamily = AddressFamily::IPV6_UNICAST;
+
+    fn update(u: &UpdateMessage) -> Vec<u8> {
+        let to = EncodeContext {
+            four_octet_as: true,
+            extended_next_hop: false,
+            add_path: AddPathFamilies::NONE,
+        };
+        frame(MessageType::Update, &u.encode(&to).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn marks_are_told_from_routes() {
+        for family in [V4, V6] {
+            let begin = RouteRefreshMessage::begin(family).frame();
+            assert_eq!(mark_of(&begin), Some((Mark::Begin, family)));
+            let end = RouteRefreshMessage::end(family).frame();
+            assert_eq!(mark_of(&end), Some((Mark::End, family)));
+            let end = update(&UpdateMessage::end_of_rib(family));
+            assert_eq!(mark_of(&end), Some((Mark::EndOfRib, family)));
+        }
+        let some = update(&UpdateMessage {
+            withdrawn: vec!["10.0.0.0/8".parse().unwrap()],
+            ..UpdateMessage::default()
+        });
+        assert_eq!(mark_of(&some), None);
+        assert_eq!(mark_of(&bgpfc_wire::keepalive::KEEPALIVE), None);
+        assert!(!Part::is_mark(&[some]));
+        assert!(!Part::is_mark(&[]));
+    }
+
+    proptest! {
+        /// Every part sends the table some times over. In whatever order they get on, each time
+        /// is begun by the first, which is before any route of that time, and the last time is
+        /// ended by the last, after all of them; and no end is said that is not one.
+        #[test]
+        fn a_neighbor_is_told_the_beginning_and_the_end_once(
+            of in 1usize..5,
+            times in 1usize..4,
+            order in prop::collection::vec(any::<prop::sample::Index>(), 0..40),
+        ) {
+            let joint = Joint::default();
+            let mut said = Vec::new();
+            // For each part, how many marks it has come to: begin, end, begin, ...
+            let mut at = vec![0usize; of];
+            let mut order = order.into_iter();
+            loop {
+                let left: Vec<usize> = (0..of).filter(|p| at[*p] < 2 * times).collect();
+                if left.is_empty() {
+                    break;
+                }
+                let index = order.next().map_or(left[0], |i| *i.get(&left));
+                let mark = if at[index].is_multiple_of(2) { Mark::Begin } else { Mark::End };
+                let time = at[index] / 2 + 1;
+                joint.reach((mark, V4), Shard { index, of }, || said.push((mark, time)));
+                at[index] += 1;
+                match mark {
+                    // Somebody has said so by now.
+                    Mark::Begin => prop_assert!(said.contains(&(Mark::Begin, time))),
+                    _ => if said.last() == Some(&(Mark::End, time)) {
+                        prop_assert!(at.iter().all(|a| *a == 2 * time), "{:?}", at);
+                    },
+                }
+            }
+            let begins: Vec<_> = said.iter().filter(|s| s.0 == Mark::Begin).collect();
+            prop_assert_eq!(begins.len(), times);
+            prop_assert_eq!(said.last(), Some(&(Mark::End, times)));
+            prop_assert_eq!(joint.sent_again(V4), times as u64);
+        }
+
+        /// A listing in pages is that of the whole table, whatever the parts.
+        #[test]
+        fn pages_of_the_parts_are_pages_of_the_table(
+            nets in prop::collection::btree_map(0u32..5000, 1usize..4, 0..3000),
+            of in 1usize..6,
+        ) {
+            let prefix = |n: u32| Prefix::new(std::net::Ipv4Addr::from_bits(n << 8).into(), 24).unwrap();
+            let all: Vec<(Prefix, usize)> = (nets.iter())
+                .flat_map(|(n, k)| (0..*k).map(|i| (prefix(*n), i)))
+                .collect();
+            // As the parts answer: no destination is cut in two.
+            let part = |place: usize, after: Option<Prefix>| {
+                let mut page: Vec<(Prefix, usize)> = Vec::new();
+                for r in all.iter().filter(|r| Shard::place(r.0, of) == place && Some(r.0) > after) {
+                    if page.len() >= PAGE && page.last().is_some_and(|l| l.0 != r.0) {
+                        break;
+                    }
+                    page.push(*r);
+                }
+                page
+            };
+            let (mut got, mut after) = (Vec::new(), None);
+            loop {
+                let lists = (0..of).map(|p| part(p, after)).collect();
+                let page = page(lists, |r| r.0);
+                let Some(last) = page.last() else { break };
+                after = Some(last.0);
+                let is_last = page.len() < PAGE;
+                got.extend(page);
+                if is_last {
+                    break;
+                }
+            }
+            prop_assert_eq!(got, all);
+        }
+    }
+
+    #[test]
+    fn what_the_parts_say_of_one_thing_is_said_once() {
+        let (tx, rx) = channel();
+        let peer = IpAddr::from([192, 0, 2, 1]);
+        let down = |deleted, kept| Said::Down {
+            peer,
+            deleted,
+            kept,
+        };
+        let asks = |families: &[AddressFamily]| {
+            Said::Report(Output::RequestRoutes {
+                peer,
+                families: families.to_vec(),
+            })
+        };
+        // Two messages, of which one part has done with the second before another has with the
+        // first.
+        tx.send(Gather::Counted(1, vec![down(3, Some((1, 120)))]))
+            .unwrap();
+        tx.send(Gather::Counted(2, vec![asks(&[V4])])).unwrap();
+        tx.send(Gather::Counted(2, vec![])).unwrap();
+        tx.send(Gather::Counted(1, vec![down(4, Some((2, 120)))]))
+            .unwrap();
+        tx.send(Gather::Late(vec![asks(&[V4])])).unwrap();
+        tx.send(Gather::Late(vec![asks(&[V4, V6])])).unwrap();
+        let (sum, summed) = sync_channel(1);
+        let numbers = [5, 7].map(|n| {
+            let (tx, rx) = sync_channel(1);
+            tx.send(n).unwrap();
+            rx
+        });
+        tx.send(Gather::Sum(numbers.into(), sum)).unwrap();
+        let ends = thread::spawn(move || {
+            thread::sleep(3 * ABOUT_NOW);
+            drop(tx);
+        });
+        let mut said = Vec::new();
+        gather(&rx, 2, &mut |s| said.push(format!("{s:?}")));
+        ends.join().unwrap();
+        let want = [asks(&[V4]), down(7, Some((3, 120))), asks(&[V4, V6])];
+        assert_eq!(said, want.map(|s| format!("{s:?}")));
+        assert_eq!(summed.recv().unwrap(), 12);
+    }
+
+    #[test]
+    fn the_counts_of_a_neighbor_are_those_of_all_parts() {
+        let part = |n| PeerStats {
+            received: vec![(V4, n), (V6, 1)],
+            advertised: vec![(V6, 2 * n)],
+            ..PeerStats::default()
+        };
+        let mut all = part(3);
+        join::Join::join(&mut all, part(4));
+        assert_eq!(all.received, [(V4, 7), (V6, 2)]);
+        assert_eq!(all.advertised, [(V6, 14)]);
+    }
+
+    #[test]
+    fn a_table_that_has_to_be_in_one_part_is() {
+        let base = "router-id 192.0.2.1; local-as 65000; threads 4;
+            policy ANY { term a { action accept; } }";
+        let read = |more: &str| bgpfc_config::parse_str("t", &format!("{base} {more}")).unwrap();
+        let with = |of: &str| {
+            read(&format!(
+                "neighbor 192.0.2.2 {{ remote-as 65001; import ANY; export ANY; {of} }}"
+            ))
+        };
+        assert_eq!(alone(&with("")), None);
+        assert_eq!(alone(&with("maximum-prefix ipv4-unicast 10;")), None);
+        for one in [
+            with("maximum-prefix ipv4-unicast 10 action discard;"),
+            with("maximum-prefix-out ipv4-unicast 10;"),
+            with("families ipv4-unicast ipv4-flowspec;"),
+            read("aggregate 10.0.0.0/8;"),
+        ] {
+            assert!(alone(&one).is_some(), "{one:?}");
+        }
+    }
+}

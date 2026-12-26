@@ -39,7 +39,8 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `router id`, also `from` interfaces, or none | yes: without one the lowest address |
 | `log` to `stderr`, `syslog` or a file, with a limit and classes | yes, in the form that bgpfcd's log has. Not `udp`, nor `fixed` |
 | `hostname`, `cli`, `graceful restart wait`, `timeformat` | yes; `timeformat log` changes nothing, as bgpfcd's log has a form of its own |
-| `threads`, `debug`, `watchdog`, the options of tables | nothing that they would change |
+| `threads`, also in a `thread group` | over how many cores the route table is ([`config.md`](config.md), "Several cores"); without it over all there are, where BIRD has one. There is one group |
+| `debug`, `watchdog`, the options of tables | nothing that they would change |
 | `ipv4 table`, `ipv6 table`, `roa4 table`, ... | as many as there are for IPv4 and IPv6 (see "Tables"), and one of each other kind |
 | `protocol bgp` | yes: see below |
 | `protocol static` | `via` a router or an interface, `recursive`, `blackhole`, `unreachable`, `prohibit`, with attributes in braces, and several next hops with `weight`. Not two routes to one prefix in one protocol |

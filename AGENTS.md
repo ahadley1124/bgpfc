@@ -206,7 +206,21 @@ runtime and no hand-rolled epoll.
   to restart.
 - **Connection collision (§6.8)**: resolved by the coordinator, which owns the
   peer table and can see both connections.
-- **RIB thread**: the only owner of all RIB state. It runs import policy, the
+- **RIB threads**: the table is in as many parts as `threads` says, or as there
+  are cores (`cores.rs`). Each part is a whole `Rib` that has every route to
+  some blocks of addresses (`bgpfc-rib`, `shard.rs`) and one thread that owns it:
+  what follows of "the RIB thread" is true of each. In front of them the **hub**
+  gets every `RibMsg` in order and hands it on in that order: to one part what is
+  about a destination, to all what is about a session, the kernel's table or the
+  configuration. Peer threads take their UPDATEs apart themselves, so that the
+  hub's work does not grow with the routes. Behind them the **gatherer** puts
+  together what the parts say of one thing: answers, and the lines of the log
+  (`bgpfc-rib`, `join.rs`). The parts share no route data, only counts and marks
+  of a session (`Joint`): the routes for its limits, and who of them sends an
+  End-of-RIB, BoRR or EoRR for all. What has to look at several destinations at
+  once keeps the table in one part (`cores::alone`), and then there is neither
+  hub nor gatherer.
+- **RIB thread**: the only owner of all RIB state of its part. It runs import policy, the
   decision process, export policy, and update generation. It sends outbound
   UPDATEs to peer threads and route deltas to the FIB thread. **There is no
   `Mutex` around RIB data.** It also keeps the copy of the kernel's table

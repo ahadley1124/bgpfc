@@ -116,6 +116,7 @@ impl Router {
             session,
             settings: NeighborSettings::default(),
             transport: Box::new(crate::bmp::transport()),
+            joint: Arc::default(),
         });
     }
 

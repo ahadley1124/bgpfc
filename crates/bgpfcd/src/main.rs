@@ -24,6 +24,7 @@ mod bmp;
 mod control;
 mod convergence;
 mod coordinator;
+mod cores;
 mod drain;
 mod dynamic;
 mod ended;
@@ -484,10 +485,10 @@ fn run(
     // follows it, before any peer starts; what changed since the table
     // was read waits on its socket.
     or_exit(planes.start(&table, |rib| kernel.tell(rib)));
-    let mut rib = wiring::rib(&config, Box::new(engine));
-    let kernel = kernel.told(&mut rib);
-    defer_selection(&config, &kept, &mut rib, &restart);
-    start_rib(&config, rib, (rib_rx, &table, &fib_tx), &restart);
+    let mut ribs = or_exit(ribs(&config, engine));
+    defer_selection(&config, &kept, &mut ribs, &restart);
+    let kernel = kernel.told(&mut ribs);
+    start_rib(&config, ribs, (rib_rx, &table, &fib_tx), &restart);
     if config.bird.is_some() {
         let _ = rib_tx.send(planes.links());
     }
@@ -539,22 +540,46 @@ fn run(
     coord.run(&coord_rx);
 }
 
-/// The RIB thread of the main tables.
+/// The main tables, in as many parts as they have.
+fn ribs(
+    config: &bgpfc_config::Config,
+    engine: bgpfc_policy::Engine,
+) -> Result<Vec<bgpfc_rib::Rib>, String> {
+    let of = cores::decide(config);
+    let policies = cores::policies(config, engine)?.0;
+    let parts = policies.into_iter().enumerate().map(|(index, policies)| {
+        let mut rib = wiring::rib(config, policies);
+        rib.set_shard(bgpfc_rib::Shard { index, of });
+        rib
+    });
+    Ok(parts.collect())
+}
+
+/// The RIB threads of the main tables.
 fn start_rib(
     config: &bgpfc_config::Config,
-    rib: bgpfc_rib::Rib,
+    mut ribs: Vec<bgpfc_rib::Rib>,
     (rx, peers, fib): (Receiver<RibMsg>, &PeerTable, &SyncSender<FibMsg>),
     restart: &Arc<RestartState>,
 ) {
-    rib::spawn(
-        rib,
-        wiring::rib_settings(config),
-        rx,
-        Arc::clone(peers),
-        fib.clone(),
-        Arc::clone(restart),
-        bmp::Feed::new(wiring::ases(config), config.router_id),
-    );
+    let settings = wiring::rib_settings(config);
+    let feed = || bmp::Feed::new(wiring::ases(config), config.router_id);
+    match ribs.pop() {
+        Some(rib) if ribs.is_empty() => rib::spawn(
+            rib,
+            settings,
+            rx,
+            Arc::clone(peers),
+            fib.clone(),
+            Arc::clone(restart),
+            feed(),
+        ),
+        last => {
+            ribs.extend(last);
+            let startup = rpki::startup(&config.rpki);
+            cores::spawn(ribs, &settings, (rx, peers, fib), restart, (feed, startup));
+        }
+    }
 }
 
 /// Stop being root, if `--user` says who to be instead.
@@ -758,7 +783,7 @@ fn fib_of(
 fn defer_selection(
     config: &bgpfc_config::Config,
     kept: &[bgpfc_wire::types::AddressFamily],
-    rib: &mut bgpfc_rib::Rib,
+    ribs: &mut [bgpfc_rib::Rib],
     restart: &RestartState,
 ) {
     let Some(deferral) = restart::deferral(config, kept, Instant::now()) else {
@@ -777,7 +802,9 @@ fn defer_selection(
             .saturating_duration_since(Instant::now())
             .as_secs()
     );
-    rib.defer_selection(&deferral);
+    for rib in ribs {
+        rib.defer_selection(&deferral);
+    }
     restart.set_restarting(true);
 }
 
@@ -1316,6 +1343,7 @@ impl Coordinator<'_> {
             GlobalChange::Listen
             | GlobalChange::Control
             | GlobalChange::Mpls
+            | GlobalChange::Threads
             | GlobalChange::Srv6 => {
                 Some(format!("{change:?} changed: takes effect at the next restart"))
             }
@@ -1364,6 +1392,7 @@ impl Coordinator<'_> {
         soft: bool,
     ) -> Result<String, String> {
         let mut notes = self.keep(&mut new)?;
+        let policies = cores::policies(&new, engine)?;
         log_warnings(&new);
         let auths = auth::load(&new)?;
         let (watched, links) = (bfd::load(&new)?, igpd::links(&new)?);
@@ -1415,7 +1444,7 @@ impl Coordinator<'_> {
         ];
         let changed = changed.into_iter().filter(|(_, n)| !n.is_empty());
         notes.extend(changed.map(|(what, n)| format!("{what} {}", n.len())));
-        self.reload_rib(&new, engine, &diff);
+        self.reload_rib(&new, policies, &diff);
         notes.extend(self.kernel_filters(&new));
         notes.extend(self.follow_planes(&new, planes, &diff, soft)?);
         secure_listeners(&new, &self.listeners);
@@ -1620,7 +1649,7 @@ impl Coordinator<'_> {
     fn reload_rib(
         &self,
         new: &bgpfc_config::Config,
-        engine: bgpfc_policy::Engine,
+        policies: messages::NewPolicies,
         diff: &ConfigDiff,
     ) {
         // Policies always follow the new file: the engine knows every
@@ -1630,7 +1659,7 @@ impl Coordinator<'_> {
         // policy dropped, which the RIB asks for itself (RFC 2918); those
         // whose export policy changed are sent the difference.
         let _ = self.rib_tx.send(RibMsg::SetPolicies {
-            policies: messages::NewPolicies(Box::new(engine)),
+            policies,
             reimport: diff.import_changed.clone(),
             reexport: diff.export_changed.clone(),
         });
