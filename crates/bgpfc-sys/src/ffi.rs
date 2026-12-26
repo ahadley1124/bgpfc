@@ -83,6 +83,7 @@ pub(crate) const MSG_NOSIGNAL: c_int = 0x4000; // <linux/socket.h>
 pub(crate) const IPPROTO_IP: c_int = 0;
 pub(crate) const IPPROTO_TCP: c_int = 6;
 pub(crate) const IPPROTO_IPV6: c_int = 41;
+pub(crate) const IPPROTO_ICMPV6: c_int = 58;
 pub(crate) const IP_TOS: c_int = 1;
 pub(crate) const IP_TTL: c_int = 2;
 pub(crate) const IP_PKTINFO: c_int = 8;
@@ -106,6 +107,8 @@ pub(crate) const IPV6_RECVHOPLIMIT: c_int = 51;
 pub(crate) const IPV6_HOPLIMIT: c_int = 52;
 pub(crate) const IPV6_TCLASS: c_int = 67;
 pub(crate) const IPV6_MINHOPCOUNT: c_int = 73;
+// <linux/icmpv6.h>
+pub(crate) const ICMPV6_FILTER: c_int = 1;
 // <linux/tcp.h>
 pub(crate) const TCP_KEEPIDLE: c_int = 4;
 pub(crate) const TCP_KEEPINTVL: c_int = 5;

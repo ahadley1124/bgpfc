@@ -749,6 +749,7 @@ Config {
                 },
             ],
             rip: [],
+            radv: [],
             igp_import: Some(
                 "igp",
             ),

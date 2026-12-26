@@ -841,6 +841,7 @@ fn emptied(old: &Config, new: &Config) -> Config {
         bird.kernel.clear();
         bird.ospf.clear();
         bird.rip.clear();
+        bird.radv.clear();
         bird.igp_import = None;
         bird.labelers.clear();
         bird.objects.clear();

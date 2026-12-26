@@ -3,7 +3,7 @@
 Inputs for the `update`, `rtr_pdu`, `rtr_session`, `bfd`, `ospf`, `isis` and `rip` fuzz
 targets (issue #77), kept in the repository, unlike the corpus fuzzing grows
 from them. `cargo test` replays them too (`tests/seeds.rs` in `bgpfc-wire`,
-`bgpfc-rtr`, `bgpfc-bfd`, `bgpfc-ospf`, `bgpfc-isis` and `bgpfc-rip`), so each is a regression test.
+`bgpfc-rtr`, `bgpfc-bfd`, `bgpfc-ospf`, `bgpfc-isis`, `bgpfc-rip` and `bgpfc-radv`), so each is a regression test.
 
 Three kinds:
 

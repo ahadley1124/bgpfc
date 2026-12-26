@@ -62,7 +62,8 @@ pub struct Path {
     pub hops: Vec<(Way, u16)>,
 }
 
-/// What a protocol tells others of a route.
+/// What a protocol tells others of a route. For router advertisements `metric` is 0, or 1, 2 or 4
+/// for a preference that is medium, high or low, and `type_2` says whether `tag` is a lifetime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Told {
     /// Whether the metric is of OSPF's second type.

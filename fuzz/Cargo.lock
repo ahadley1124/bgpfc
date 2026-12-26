@@ -26,6 +26,7 @@ dependencies = [
  "bgpfc-filter",
  "bgpfc-isis",
  "bgpfc-log",
+ "bgpfc-radv",
  "bgpfc-rip",
  "bgpfc-rpki",
  "bgpfc-wire",
@@ -54,6 +55,7 @@ dependencies = [
  "bgpfc-isis",
  "bgpfc-ospf",
  "bgpfc-policy",
+ "bgpfc-radv",
  "bgpfc-rip",
  "bgpfc-rpki",
  "bgpfc-rtr",
@@ -98,6 +100,13 @@ dependencies = [
  "bgpfc-filter",
  "bgpfc-log",
  "bgpfc-rib",
+ "bgpfc-wire",
+]
+
+[[package]]
+name = "bgpfc-radv"
+version = "1.1.0"
+dependencies = [
  "bgpfc-wire",
 ]
 

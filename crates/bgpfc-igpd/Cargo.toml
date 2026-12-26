@@ -18,6 +18,7 @@ bgpfc-isis.workspace = true
 bgpfc-log.workspace = true
 bgpfc-ospf.workspace = true
 bgpfc-policy.workspace = true
+bgpfc-radv.workspace = true
 bgpfc-rip.workspace = true
 bgpfc-sys.workspace = true
 bgpfc-wire.workspace = true

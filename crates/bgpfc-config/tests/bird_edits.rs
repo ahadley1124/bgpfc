@@ -4,9 +4,10 @@
 
 use proptest::prelude::*;
 
-const FILES: [&str; 6] = [
+const FILES: [&str; 7] = [
     include_str!("golden/bird-edge.conf"),
     include_str!("golden/bird-ospf.conf"),
+    include_str!("golden/bird-radv.conf"),
     include_str!("golden/bird-rip.conf"),
     include_str!("golden/bird-refused.conf"),
     include_str!("golden/bird-roas.conf"),

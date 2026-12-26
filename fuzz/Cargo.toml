@@ -19,6 +19,7 @@ bgpfc-bfd = { path = "../crates/bgpfc-bfd" }
 bgpfc-igp = { path = "../crates/bgpfc-igp" }
 bgpfc-isis = { path = "../crates/bgpfc-isis" }
 bgpfc-ospf = { path = "../crates/bgpfc-ospf" }
+bgpfc-radv = { path = "../crates/bgpfc-radv" }
 bgpfc-rip = { path = "../crates/bgpfc-rip" }
 bgpfc-crypto = { path = "../crates/bgpfc-crypto" }
 bgpfc-config = { path = "../crates/bgpfc-config" }
@@ -120,6 +121,13 @@ bench = false
 [[bin]]
 name = "ospf"
 path = "fuzz_targets/ospf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "radv"
+path = "fuzz_targets/radv.rs"
 test = false
 doc = false
 bench = false

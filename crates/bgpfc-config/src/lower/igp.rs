@@ -82,6 +82,7 @@ impl Lowerer {
             ospf,
             isis,
             rip: Vec::new(),
+            radv: Vec::new(),
         })
     }
 

@@ -13,6 +13,10 @@ use crate::store::Route;
 use crate::{Output, Policies as _, Rib, Sessions, Sink};
 
 /// What an IGP tells others of a route from outside.
+///
+/// Router advertisements have a preference and a lifetime in the place of a metric and a tag:
+/// `metric` is 0 without a preference, else one more than the number that policy has for it, and
+/// `type_2` says whether `tag` is a lifetime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Told {
     /// Whether the metric is of OSPF's second type, above any cost inside.

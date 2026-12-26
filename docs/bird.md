@@ -54,10 +54,11 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `protocol mrt`, `protocol bmp` | yes |
 | `protocol ospf` | both versions: see below |
 | `protocol rip`, `rip ng` | yes: see below |
+| `protocol radv` | yes: see below |
 | `protocol pipe` | yes: see "Tables" |
 | `protocol l3vpn` | yes: see "Labels and VPNs" |
 | `evpn table`, `flow4 table`, `flow6 table`, and channels and static routes for them | yes: see "Ethernet VPNs and flow specifications" |
-| `protocol evpn`, `bridge`, `aggregator`, `babel`, `radv` | no |
+| `protocol evpn`, `bridge`, `aggregator`, `babel` | no |
 
 Routes to the kernel have the protocol number and the metric that BIRD gives them (12 and
 32), so that whichever of the two is started finds what the other left.
@@ -85,7 +86,7 @@ table that goes on to another takes its memory twice. These are refused:
   logs an error;
 - `import limit` and `export limit` of a `pipe`, and `action block` for a neighbor whose routes go
   on through one;
-- `ospf`, `rip` and `learn` for another table than the first, `mrt` for any but the first ones, and `bmp`
+- `ospf`, `rip`, `radv` and `learn` for another table than the first, `mrt` for any but the first ones, and `bmp`
   if neighbors have others.
 
 A reload may add tables and pipes, take them away and change their filters: sessions go on, and
@@ -181,6 +182,20 @@ Where BIRD does not do what an RFC asks for, bgpfc does:
 `ecmp yes limit 1` leaves BIRD 3.4.1 without next hops, and here a route with one. An interface that
 has to begin anew at a `configure`, as for another `port` or `ttl security`, does so here; BIRD
 3.4.1 often crashes.
+
+**Router advertisements** (`radv`) come from the same process, with every option of the manual but
+`router discovery` and its `neighbors` channel, for which bgpfc has no table, and `vrf`: those are
+refused. An `import` filter does nothing, as no route comes in, and is warned about. Where BIRD does
+not do what RFC 4861 asks for, bgpfc does:
+
+- a host that does not forward IPv6 (`net.ipv6.conf.all.forwarding`) says so, whatever `default
+  lifetime` is: the lifetimes of the router and of its routes are 0 (§6.2.5), and the log has it;
+- a solicitation is answered after up to half a second, also with `solicited ra unicast` (§6.2.6);
+- another router on the link that tells hosts something else is logged (§6.2.7).
+
+The table of routes that hosts are told of is not one to have many in: there is a warning over 17
+(RFC 4191 §4), and what there is no room for in 1024 octets is left out, which is logged.
+A `configure` with a `trigger` in the new file is taken as any other; BIRD 3.4.1 crashes at it.
 
 **What goes on the wire** is the same: the attributes of every route, the next hop among them,
 which a neighbor on the same link is told as it is, and which routes are kept back. Two things

@@ -49,8 +49,9 @@ fn preference(kind: &Kind) -> u32 {
         Kind::Pipe(_) => 70,
         Kind::Kernel(_) => 10,
         Kind::Ospf(_) => 150,
-        Kind::L3vpn(_) => 0,
         Kind::Rip(_) => 120,
+        // Router advertisements have no routes for a table, and this is what BIRD shows.
+        Kind::L3vpn(_) | Kind::Radv(_) => 0,
         _ => 100,
     }
 }
@@ -873,6 +874,7 @@ impl<'f> Lower<'f> {
             let family = match &p.kind {
                 Kind::Ospf(o) => super::ospf::family(o, &p.channels),
                 Kind::Rip(r) => r.family(),
+                Kind::Radv(_) => AddressFamily::IPV6_UNICAST,
                 _ => continue,
             };
             let Some(source) = self.place(p) else {
@@ -911,6 +913,17 @@ impl<'f> Lower<'f> {
                     };
                     self.bird.rip.extend(is_here.then_some(new));
                     bfd
+                }
+                Kind::Radv(r) => {
+                    let run = self.radv(p, r);
+                    let new = Igp {
+                        source,
+                        run,
+                        export,
+                    };
+                    self.bird.radv.extend(is_here.then_some(new));
+                    // It has no routes for a table.
+                    continue;
                 }
                 _ => false,
             };
@@ -1108,6 +1121,7 @@ impl<'f> Lower<'f> {
                 Kind::Ospf(_) => "OSPF",
                 Kind::L3vpn(_) => "L3VPN",
                 Kind::Rip(_) => "RIP",
+                Kind::Radv(_) => "RAdv",
                 _ => "Pipe",
             };
             let pipe = match &p.kind {

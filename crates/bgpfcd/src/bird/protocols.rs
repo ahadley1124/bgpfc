@@ -51,7 +51,7 @@ impl Other {
         match self.channels.as_slice() {
             // The first is what its routes are of, and there may be one for their labels.
             [one, ..] if self.kind == "Static" => &one.table,
-            [one] if matches!(self.kind, "Kernel" | "OSPF" | "RIP") => &one.table,
+            [one] if matches!(self.kind, "Kernel" | "OSPF" | "RIP" | "RAdv") => &one.table,
             _ => "---",
         }
     }
@@ -231,6 +231,7 @@ impl Session<'_> {
                 ("BGP", _) => ("start", "Passive"),
                 ("OSPF", _) if self.ctx.igpd.is_running(&o.name) => ("up", "Running"),
                 ("OSPF", _) => ("up", "Alone"),
+                ("RAdv", _) if !self.ctx.igpd.is_running(&o.name) => ("up", "Suppressed"),
                 _ => ("up", ""),
             };
         }
@@ -762,7 +763,7 @@ fn details_of_channel(
         ("Kernel", Some(AddressFamily::IPV6_UNICAST)) => installed.1,
         ("Kernel", _) => own.labels,
         ("L3VPN", _) => crossed(),
-        ("OSPF" | "RIP", _) => (o.source.and_then(|s| own.told.get(&s)))
+        ("OSPF" | "RIP" | "RAdv", _) => (o.source.and_then(|s| own.told.get(&s)))
             .copied()
             .unwrap_or(0),
         _ => 0,

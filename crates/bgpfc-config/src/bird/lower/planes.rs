@@ -426,6 +426,8 @@ impl<'f> Tables<'f> {
             "bgpfcd has OSPF in the main table alone"
         } else if matches!(p.kind, Kind::Rip(_)) {
             "bgpfcd has RIP in the main table alone"
+        } else if matches!(p.kind, Kind::Radv(_)) {
+            "bgpfcd has RAdv in the main table alone"
         } else if matches!(&p.kind, Kind::Kernel(k) if k.learn != Learn::None) {
             "bgpfcd has `learn` for the main table alone"
         } else {

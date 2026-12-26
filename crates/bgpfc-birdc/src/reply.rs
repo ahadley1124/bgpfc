@@ -94,6 +94,8 @@ pub mod code {
     pub const RIP_INTERFACES: u16 = 1021;
     /// RIP's neighbors.
     pub const RIP_NEIGHBORS: u16 = 1022;
+    /// The interfaces with router advertisements.
+    pub const RADV_INTERFACES: u16 = 1028;
     /// OSPF's LSAs.
     pub const OSPF_LSAS: u16 = 1017;
     /// The heading of the protocols.
@@ -128,6 +130,7 @@ pub mod code {
         match (kind, what) {
             ("RIP", "interfaces") => RIP_INTERFACES,
             ("RIP", _) => RIP_NEIGHBORS,
+            ("RAdv", _) => RADV_INTERFACES,
             _ => PROTOCOL_DETAILS,
         }
     }
