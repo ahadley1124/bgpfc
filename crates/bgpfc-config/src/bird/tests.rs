@@ -333,3 +333,19 @@ fn tables_of_one_kind_are_a_configuration_each() {
     let c = parsed("router id 192.0.2.1; ipv4 table one; protocol static { ipv4 { table one; }; }");
     assert_eq!(bird(&c.unwrap()).planes, []);
 }
+
+/// A filter for the kernel may set what its routes have no place for, and ask for it later.
+#[test]
+fn filters_for_the_kernel_may_set_attributes_of_bgp() {
+    let kernel = |act: &str| {
+        parsed(&format!(
+            "router id 192.0.2.1; protocol static {{ ipv4; route 192.0.2.0/24 blackhole; }}
+             protocol kernel {{ ipv4 {{ export filter {{ {act} accept; }}; }}; }}"
+        ))
+    };
+    kernel("bgp_med = 5; bgp_community.add((1, 2)); if bgp_med > 4 then krt_metric = 7;").unwrap();
+    let refused = kernel("dest = RTD_BLACKHOLE;").unwrap_err();
+    assert!(refused.contains("cannot set `dest`"), "{refused}");
+    let refused = kernel("krt_mtu = 1400;").unwrap_err();
+    assert!(refused.contains("no `krt_mtu`"), "{refused}");
+}

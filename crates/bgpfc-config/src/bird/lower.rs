@@ -449,7 +449,12 @@ impl<'f> Lower<'f> {
                 {
                     format!("filters cannot set `{}` with bgpfcd", Attribute::Known(k))
                 }
-                Act::Sets(a) if of_kernel(a) || to_kernel && !matches!(a, Attribute::Own(..)) => {
+                Act::Sets(Attribute::Known(Known::Dest)) if to_kernel => {
+                    "filters cannot set `dest` for the kernel alone with bgpfcd".to_owned()
+                }
+                // What is not for the kernel makes no difference to its routes, but to the rest
+                // of the filter.
+                Act::Sets(a) if of_kernel(a) => {
                     if let Attribute::Known(Known::KrtPrefsrc | Known::KrtMetric) = a {
                         return;
                     }
