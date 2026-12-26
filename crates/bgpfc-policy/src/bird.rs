@@ -20,7 +20,9 @@ use bgpfc_filter::{Attribute, Filter, Known, Net, Outcome, Type, Uses, Value};
 use bgpfc_rib::attrs::UnknownAttribute;
 use bgpfc_rib::igp::Told;
 use bgpfc_rib::nexthop::Hop;
-use bgpfc_rib::{AttrSet, Extra, ForKernel, Forward, LocalSource, PathAttrs, RovState, Verdict};
+use bgpfc_rib::{
+    AttrSet, Extra, ForKernel, Forward, LocalSource, OriginSaid, PathAttrs, RovState, Verdict,
+};
 use bgpfc_wire::as_path::{AsPath, PathRef};
 use bgpfc_wire::attribute::{Origin, flags};
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
@@ -436,6 +438,9 @@ impl Seen<'_> {
                 let ours = LocalSource::of(self.from.0).is_some();
                 Value::Int(given.unwrap_or_else(|| Extra::preference_of(ours)))
             }
+            Known::Origin if now!(a => a.marks().origin, a.marks.origin) == OriginSaid::Nobody => {
+                Value::Void
+            }
             Known::Origin => is(match now!(a => a.origin(), a.origin) {
                 Origin::Igp => "ORIGIN_IGP",
                 Origin::Egp => "ORIGIN_EGP",
@@ -641,7 +646,9 @@ impl bgpfc_filter::Route for Seen<'_> {
                 self.attrs().extra.get_or_insert_default().preference = Some(*n);
             }
             (Known::Origin, Value::Enum(_, n)) => {
-                self.attrs().origin = Origin::from_u8(*n).unwrap_or(Origin::Incomplete);
+                let a = self.attrs();
+                a.origin = Origin::from_u8(*n).unwrap_or(Origin::Incomplete);
+                a.marks.origin = OriginSaid::Somebody;
             }
             (Known::NextHop, Value::Ip(a)) => self.set_next_hop(*a),
             // It is one of those: nothing else can be asked for (`Known::Dest`).

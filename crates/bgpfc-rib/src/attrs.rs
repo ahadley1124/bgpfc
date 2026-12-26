@@ -67,6 +67,19 @@ pub struct Marks {
     pub preferred: bool,
     /// Where the traffic to the route goes.
     pub forward: Forward,
+    /// Who says what the origin is.
+    pub origin: OriginSaid,
+}
+
+/// Who says what the origin of a route is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OriginSaid {
+    /// Its neighbor, or policy.
+    #[default]
+    Somebody,
+    /// Nobody: it is IGP because a route has one. A route of our own that no filter gave one, of
+    /// which BIRD's filters see none.
+    Nobody,
 }
 
 /// Where the traffic to a route goes.

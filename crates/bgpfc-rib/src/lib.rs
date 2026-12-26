@@ -128,7 +128,7 @@ use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 use crate::edge::Edge;
 use crate::flows::{Flows, Unicast};
 pub use attr_set::AttrSet;
-pub use attrs::{Forward, Marks, PathAttrs};
+pub use attrs::{Forward, Marks, OriginSaid, PathAttrs};
 pub use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RouteOrigin, RovState, Startup};
 pub use damping::{Damped, Damping};
 pub use decision::{Candidate, Neighbor, Ranking};

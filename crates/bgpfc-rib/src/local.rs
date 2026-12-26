@@ -36,7 +36,7 @@ use bgpfc_wire::update::PeerKind;
 
 use crate::aggregate::Aggregation;
 use crate::attr_set::AttrSet;
-use crate::attrs::{Forward, Marks, PathAttrs, UnknownAttribute};
+use crate::attrs::{Forward, Marks, OriginSaid, PathAttrs, UnknownAttribute};
 use crate::extra::Extra;
 use crate::multipath::Weighted;
 use crate::nexthop::{Hop, KernelChange, KernelUpdate, LINK};
@@ -264,6 +264,7 @@ pub(crate) fn attributes(prefix: Prefix, origin: Origin, forward: Forward) -> Pa
         med: None,
         marks: Marks {
             forward,
+            origin: OriginSaid::Nobody,
             ..Marks::default()
         },
         local_pref: None,
