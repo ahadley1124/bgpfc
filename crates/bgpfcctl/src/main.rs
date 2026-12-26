@@ -55,7 +55,13 @@ BIRD's commands, as birdc takes them, in full or in short:
 ";
 
 fn main() {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = std::env::args();
+    let program = args.next().unwrap_or_default();
+    let mut args: Vec<String> = args.collect();
+    // A link to it with the name of BIRD's client, or of the one without an editor for lines.
+    if matches!(program.rsplit('/').next(), Some("birdc" | "birdcl")) {
+        std::process::exit(bird::birdc(&args));
+    }
     let mut socket = std::env::var("BGPFC_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET.to_owned());
     while let Some(first) = args.first() {
         match first.as_str() {

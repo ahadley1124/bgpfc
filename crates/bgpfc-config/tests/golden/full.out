@@ -21,6 +21,7 @@ Config {
     redistribute: None,
     aggregates: [],
     log_level: Debug,
+    logs: [],
     listen: [
         10.0.0.1:179,
         [2001:db8::1]:1179,
@@ -29,6 +30,8 @@ Config {
         mode: Install,
         table: 100,
         protocol: 200,
+        metric: 20,
+        persist: false,
     },
     control: Control {
         socket: Some(
@@ -381,6 +384,7 @@ Config {
             ],
             graceful_restart: None,
             long_lived: [],
+            also: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -502,6 +506,7 @@ Config {
             ],
             graceful_restart: None,
             long_lived: [],
+            also: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -578,6 +583,7 @@ Config {
             add_path_send: [],
             graceful_restart: None,
             long_lived: [],
+            also: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -607,6 +613,7 @@ Config {
         },
     ],
     dynamic: [],
+    bird: None,
     warnings: [
         ConfigError {
             pos: Pos {

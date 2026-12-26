@@ -126,7 +126,7 @@ impl Policies for Pref {
     ) -> Imported {
         let mut a = a.unpack();
         a.local_pref = Some(self.0);
-        Verdict::Modified(a).into()
+        Verdict::Modified(a.into()).into()
     }
 
     fn export(
@@ -803,6 +803,7 @@ fn nexthops(c: &mut Criterion, routes: u32) {
     outputs(|o| {
         rib.kernel(
             KernelUpdate::Table {
+                networks: Vec::new(),
                 link_locals: Vec::new(),
                 addresses: Vec::new(),
                 routes: vec![connected(lan, 2), connected(other, 3)],

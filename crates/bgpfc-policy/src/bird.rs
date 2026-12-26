@@ -1,0 +1,922 @@
+//! Filters of a configuration in BIRD's language ([`bgpfc_config::bird`]), run on routes.
+//!
+//! The attributes that filters set and that are none of BGP go with the route as
+//! [`Extra`], in octets that this module alone reads and writes.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bgpfc_config::Config;
+use bgpfc_config::bird::{
+    ChannelFilter, Direct, For, Interface, NextHop as NextHopRule, Settings, Through,
+};
+use bgpfc_filter::value::{constant, lc_key, path_last};
+use bgpfc_filter::visit::{Act, visit};
+use bgpfc_filter::{Attribute, Filter, Known, Net, Outcome, Type, Uses, Value};
+use bgpfc_rib::attrs::UnknownAttribute;
+use bgpfc_rib::{AttrSet, Extra, ForKernel, Forward, LocalSource, PathAttrs, RovState, Verdict};
+use bgpfc_wire::as_path::{AsPath, PathRef};
+use bgpfc_wire::attribute::{Origin, flags};
+use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
+use bgpfc_wire::mp::NextHop;
+use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::scope;
+use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, RouterId};
+use bgpfc_wire::update::PeerKind;
+
+use crate::Route;
+
+/// Where the numbers of the kernel's metrics start, and those of the attributes that every
+/// configuration has, among those of [`Extra::own`]; the operator's own start at 0.
+const KERNEL: u32 = 0x1_0000;
+const KNOWN: u32 = 0x2_0000;
+
+/// How many lines a second say that a filter went wrong.
+const MOST_LINES: u64 = 10;
+
+/// What routes go through, by family.
+#[derive(Clone, Debug)]
+pub(crate) struct Channels(Vec<ChannelFilter>);
+
+impl Channels {
+    pub(crate) fn new(channels: &[ChannelFilter]) -> Channels {
+        Channels(channels.to_vec())
+    }
+
+    fn uses(&self, what: Uses) -> bool {
+        self.0.iter().any(|c| match &c.through {
+            Through::Filter(f) => f.uses.has(what),
+            Through::All | Through::None => false,
+        })
+    }
+
+    /// Whether a route's validation state makes a difference.
+    pub(crate) fn reads_rov(&self) -> bool {
+        self.uses(Uses::VALIDITY)
+    }
+
+    fn of(&self, family: AddressFamily) -> Option<&ChannelFilter> {
+        self.0.iter().find(|c| c.family == family)
+    }
+}
+
+/// What the names of the protocols are, for `proto`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Names {
+    neighbors: HashMap<IpAddr, Arc<str>>,
+    /// Those of all protocols, in the order that [`Extra::source`] counts them.
+    protocols: Vec<Arc<str>>,
+}
+
+impl Names {
+    pub(crate) fn new(cfg: &Config) -> Names {
+        let Some(bird) = &cfg.bird else {
+            return Names::default();
+        };
+        let neighbors = cfg.protocol_names().into_iter();
+        Names {
+            neighbors: neighbors.map(|(a, n)| (a, n.into())).collect(),
+            protocols: bird.protocols.iter().map(|p| Arc::clone(&p.name)).collect(),
+        }
+    }
+
+    /// The name of the protocol that a route is `from`.
+    fn of(&self, from: IpAddr, attrs: Option<&Extra>) -> Arc<str> {
+        let own = attrs.and_then(|e| e.source);
+        let own = own.and_then(|n| self.protocols.get(usize::from(n)));
+        match own.or_else(|| self.neighbors.get(&from)) {
+            Some(name) => Arc::clone(name),
+            None => from.to_string().into(),
+        }
+    }
+}
+
+/// The attributes as they are now: those that the route came with, or a copy that something
+/// was changed in.
+enum Now<'a> {
+    Before(&'a AttrSet),
+    Changed(Box<PathAttrs>),
+}
+
+/// A route as a filter sees it.
+struct Seen<'a> {
+    route: &'a Route<'a>,
+    /// The name of the protocol that a route is from.
+    names: &'a dyn Fn(IpAddr, Option<&Extra>) -> Arc<str>,
+    /// What only a command knows.
+    more: Option<&'a More<'a>>,
+    /// The neighbor it is from, or what stands for a source of our own, and its kind.
+    from: (IpAddr, PeerKind),
+    now: Now<'a>,
+    /// Whether it has set the next hop itself.
+    has_next_hop: bool,
+    /// What it has printed of a line.
+    line: String,
+}
+
+/// What commands know of a route that policy does not.
+pub struct More<'a> {
+    /// The router that packets go to.
+    pub gateway: Option<IpAddr>,
+    /// Over which interface.
+    pub interface: Option<&'a str>,
+    /// The cost to the next hop.
+    pub cost: u32,
+    /// The validation state of a prefix with an origin.
+    pub state: &'a dyn Fn(Prefix, u32) -> RovState,
+}
+
+impl std::fmt::Debug for More<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("More")
+            .field("gateway", &self.gateway)
+            .field("interface", &self.interface)
+            .field("cost", &self.cost)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether `filter`, one of a command, accepts `route`, which is from its neighbor and whose
+/// protocol has a name by `names`. One that goes wrong does not.
+#[must_use]
+pub fn shows(
+    filter: &Filter,
+    route: &Route<'_>,
+    names: &dyn Fn(IpAddr, Option<&Extra>) -> Arc<str>,
+    more: &More<'_>,
+) -> bool {
+    let mut seen = Seen {
+        route,
+        names,
+        more: Some(more),
+        from: (route.neighbor, route.kind),
+        now: Now::Before(route.attrs),
+        has_next_hop: false,
+        line: String::new(),
+    };
+    bgpfc_filter::run(filter, &mut seen).accepts
+}
+
+/// What of `extra` a command shows: each attribute by its name, which `own` has for those of
+/// the operator, and its value.
+#[must_use]
+pub fn shown(
+    extra: &Extra,
+    own: &dyn Fn(u16) -> Option<(String, Attribute)>,
+) -> Vec<(String, String)> {
+    let one = |(n, v): &(u32, Box<[u8]>)| {
+        let (name, a) = match *n {
+            n if n >= KNOWN => {
+                let at = usize::try_from(n - KNOWN).ok()?;
+                let a = Attribute::Known(bgpfc_filter::tree::KNOWN.get(at)?.0);
+                (a.to_string(), a)
+            }
+            n if n >= KERNEL => {
+                let a = Attribute::Kernel(u8::try_from(n - KERNEL).ok()?);
+                (a.to_string(), a)
+            }
+            n => own(u16::try_from(n).ok()?)?,
+        };
+        Some((name, bgpfc_filter::run::plain(&decoded(a.of(), v))))
+    };
+    extra.own.iter().filter_map(one).collect()
+}
+
+/// The `rtm_protocol` that `extra` of a route of the kernel's has.
+#[must_use]
+pub fn kernel_protocol(extra: Option<&Extra>) -> Option<u32> {
+    let v = extra?.get(number_of(Known::KrtSource)?)?;
+    v.first_chunk().map(|n| u32::from_be_bytes(*n))
+}
+
+impl Seen<'_> {
+    fn attrs(&mut self) -> &mut PathAttrs {
+        if let Now::Before(a) = self.now {
+            self.now = Now::Changed(Box::new(a.unpack()));
+        }
+        match &mut self.now {
+            Now::Changed(a) => a,
+            // invariant: it was made one above.
+            Now::Before(_) => unreachable!("invariant: a copy"),
+        }
+    }
+
+    fn extra(&self) -> Option<&Extra> {
+        match &self.now {
+            Now::Before(a) => a.extra(),
+            Now::Changed(a) => a.extra.as_deref(),
+        }
+    }
+
+    fn source(&self) -> &'static str {
+        let krt = Known::KrtSource;
+        match LocalSource::of(self.from.0) {
+            None => "RTS_BGP",
+            Some(LocalSource::Originated) => "RTS_STATIC",
+            Some(LocalSource::Aggregated) => "RTS_AGGREGATED",
+            // The kernel's own, `RTPROT_KERNEL`, are those of interfaces.
+            Some(LocalSource::Redistributed) => match self.own(Attribute::Known(krt)) {
+                Value::Int(2) => "RTS_DEVICE",
+                _ => "RTS_INHERIT",
+            },
+        }
+    }
+
+    /// The value of an attribute that is kept in [`Extra`].
+    fn own(&self, a: Attribute) -> Value {
+        let found = self.extra().zip(number(a)).and_then(|(e, n)| e.get(n));
+        found.map_or_else(|| Value::empty(a.of()), |v| decoded(a.of(), v))
+    }
+
+    fn net(&self) -> Value {
+        match self.route.prefix {
+            // The number of a destination of another kind says nothing.
+            p if p.is_object() => Value::Void,
+            p => Value::Net(Net::Ip(p)),
+        }
+    }
+
+    fn lists(&self, list: Known) -> Value {
+        macro_rules! of {
+            ($a:expr, $kind:ident, $field:ident, $make:expr) => {
+                match $a {
+                    Now::Before(a) => a.$field().map($make).collect::<Vec<_>>(),
+                    Now::Changed(a) => a.$field.iter().copied().map($make).collect(),
+                }
+            };
+        }
+        let now = &self.now;
+        match list {
+            Known::Community => Value::Clist(of!(now, Clist, communities, |c| c.0).into()),
+            Known::ExtCommunity => {
+                Value::Eclist(of!(now, Eclist, ext_communities, |c| u64::from_be_bytes(c.0)).into())
+            }
+            _ => Value::Lclist(of!(now, Lclist, large_communities, large).into()),
+        }
+    }
+
+    fn known(&self, k: Known) -> Value {
+        let is = |name| constant(name).unwrap_or(Value::Void);
+        let int = |n: Option<u32>| n.map_or(Value::Void, Value::Int);
+        macro_rules! now {
+            ($a:ident => $before:expr, $changed:expr) => {
+                match &self.now {
+                    Now::Before($a) => $before,
+                    Now::Changed($a) => $changed,
+                }
+            };
+        }
+        match k {
+            Known::Net => self.net(),
+            Known::Proto => Value::Text((self.names)(self.from.0, self.extra())),
+            Known::Source => is(self.source()),
+            Known::From => Value::Ip(self.from.0),
+            Known::Dest => match now!(a => a.forward(), a.marks.forward) {
+                Forward::Discard => is("RTD_BLACKHOLE"),
+                _ => is("RTD_UNICAST"),
+            },
+            Known::Preference => {
+                let given = self.extra().and_then(|e| e.preference);
+                let ours = LocalSource::of(self.from.0).is_some();
+                Value::Int(given.unwrap_or_else(|| Extra::preference_of(ours)))
+            }
+            Known::Origin => is(match now!(a => a.origin(), a.origin) {
+                Origin::Igp => "ORIGIN_IGP",
+                Origin::Egp => "ORIGIN_EGP",
+                Origin::Incomplete => "ORIGIN_INCOMPLETE",
+            }),
+            Known::Path => {
+                let path = now!(a => a.as_path().to_owned(), a.as_path.clone());
+                Value::Path(Arc::new(path))
+            }
+            Known::NextHop => match now!(a => a.next_hop(), a.next_hop) {
+                NextHop::None => Value::Void,
+                NextHop::Ipv4(a) => Value::Ip(a.into()),
+                NextHop::Ipv6 { global, .. } => Value::Ip(global.into()),
+            },
+            Known::Med => int(now!(a => a.med(), a.med)),
+            Known::LocalPref => {
+                let own = LocalSource::of(self.from.0).is_some();
+                let given = now!(a => a.local_pref(), a.local_pref);
+                int(given.or((!own).then_some(100)))
+            }
+            Known::AtomicAggregate => present(now!(a => a.atomic_aggregate(), a.atomic_aggregate)),
+            Known::Aggregator => match now!(a => a.aggregator(), a.aggregator) {
+                Some(g) => Value::Text(format!("{} AS{}", g.address, g.asn.0).into()),
+                None => Value::Void,
+            },
+            Known::Community | Known::ExtCommunity | Known::LargeCommunity => self.lists(k),
+            Known::Originator => {
+                let r = now!(a => a.reflection(), a.reflection.as_deref());
+                let id = r.and_then(|r| r.originator);
+                id.map_or(Value::Void, |id| Value::Quad(id.to_u32()))
+            }
+            Known::ClusterList => {
+                let r = now!(a => a.reflection(), a.reflection.as_deref());
+                let all = r.map(|r| r.clusters.iter().map(|c| c.0).collect());
+                Value::Clist(all.unwrap_or_default())
+            }
+            Known::Otc => int(now!(a => a.otc(), a.otc).map(|a| a.0)),
+            Known::Aigp => present(now!(a => a.aigp().is_some(), a.aigp.is_some())),
+            Known::Gw | Known::Ifname | Known::LocalMetric => self.way(k),
+            _ => self.own(Attribute::Known(k)),
+        }
+    }
+
+    /// Where it goes, which commands alone can tell.
+    fn way(&self, k: Known) -> Value {
+        let Some(more) = self.more else {
+            return Value::Void;
+        };
+        match k {
+            Known::Gw => more.gateway.map_or(Value::Void, Value::Ip),
+            Known::Ifname => Value::Text(more.interface.unwrap_or_default().into()),
+            _ => Value::Int(more.cost),
+        }
+    }
+
+    fn set_list(&mut self, v: &Value) {
+        let a = self.attrs();
+        match v {
+            Value::Clist(l) => a.communities = l.iter().map(|n| Community(*n)).collect(),
+            Value::Eclist(l) => {
+                a.ext_communities = (l.iter())
+                    .map(|n| ExtendedCommunity(n.to_be_bytes()))
+                    .collect();
+            }
+            Value::Lclist(l) => {
+                a.large_communities = (l.iter())
+                    .map(|c| LargeCommunity {
+                        global: c[0],
+                        local1: c[1],
+                        local2: c[2],
+                    })
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+
+    fn set_next_hop(&mut self, to: IpAddr) {
+        self.has_next_hop = true;
+        let is_export = self.route.egress.is_some();
+        let a = self.attrs();
+        a.next_hop = match to {
+            IpAddr::V4(a) => NextHop::Ipv4(a),
+            IpAddr::V6(global) => NextHop::Ipv6 {
+                global,
+                link_local: None,
+            },
+        };
+        if is_export {
+            a.marks.forward = Forward::Given;
+        } else if a.marks.forward == Forward::Kernel {
+            a.marks.forward = Forward::NextHop;
+        }
+    }
+
+    /// Whether the route has a next hop to tell of.
+    fn has_a_next_hop(&self) -> bool {
+        let forward = match &self.now {
+            Now::Before(a) => a.forward(),
+            Now::Changed(a) => a.marks.forward,
+        };
+        matches!(forward, Forward::NextHop | Forward::Given)
+    }
+
+    fn next_hop(&self) -> IpAddr {
+        match &self.now {
+            Now::Before(a) => a.next_hop_addr(),
+            Now::Changed(a) => a.next_hop_addr(),
+        }
+    }
+
+    /// Whether who the route goes to takes a next hop of this kind for it (RFC 8950 §4).
+    fn takes_next_hop(&self) -> bool {
+        let r = self.route;
+        r.attrs.next_hop_addr().is_ipv4() == r.prefix.addr().is_ipv4() || r.extended_next_hop
+    }
+
+    fn set_own(&mut self, a: Attribute, v: Option<&Value>) -> Result<(), String> {
+        let number = number(a).ok_or_else(|| format!("{a} can not be set"))?;
+        let value = match v {
+            None => None,
+            Some(v) => Some(encoded(v).ok_or_else(|| format!("{a} can not be a {}", v.of()))?),
+        };
+        self.attrs()
+            .extra
+            .get_or_insert_default()
+            .set(number, value);
+        Ok(())
+    }
+
+    fn set_unknown(&mut self, code: u8, value: Option<&[u8]>) {
+        let a = self.attrs();
+        let mut all = std::mem::take(&mut a.unknown).into_vec();
+        all.retain(|u| u.code != code);
+        all.extend(value.map(|value| UnknownAttribute {
+            flags: flags::OPTIONAL | flags::TRANSITIVE,
+            code,
+            value: value.to_vec(),
+        }));
+        a.unknown = all.into();
+    }
+}
+
+/// The value of an attribute of which there is nothing to say but that it is there.
+fn present(is: bool) -> Value {
+    if is {
+        Value::Text("".into())
+    } else {
+        Value::Void
+    }
+}
+
+fn large(c: LargeCommunity) -> [u32; 3] {
+    [c.global, c.local1, c.local2]
+}
+
+impl bgpfc_filter::Route for Seen<'_> {
+    fn read(&self, a: Attribute) -> Value {
+        match a {
+            Attribute::Known(k) => self.known(k),
+            Attribute::Bgp(code) => {
+                let all = match &self.now {
+                    Now::Before(a) => a.unknown(),
+                    Now::Changed(a) => &a.unknown,
+                };
+                let found = all.iter().find(|u| u.code == code);
+                found.map_or(Value::Void, |u| Value::Bytes(u.value.as_slice().into()))
+            }
+            Attribute::Own(..) | Attribute::Kernel(_) => self.own(a),
+        }
+    }
+
+    fn write(&mut self, a: Attribute, v: Value) -> Result<(), String> {
+        let Attribute::Known(k) = a else {
+            if let (Attribute::Bgp(code), Value::Bytes(b)) = (a, &v) {
+                self.set_unknown(code, Some(b));
+                return Ok(());
+            }
+            return self.set_own(a, Some(&v));
+        };
+        match (k, &v) {
+            (Known::LocalPref, Value::Int(n)) => self.attrs().local_pref = Some(*n),
+            (Known::Med, Value::Int(n)) => {
+                let a = self.attrs();
+                a.med = Some(*n);
+                // RFC 4271 §5.1.4: it is ours and no neighboring AS's.
+                a.marks.med = true;
+            }
+            (Known::Path, Value::Path(p)) => self.attrs().as_path = AsPath::clone(p),
+            (Known::Community | Known::ExtCommunity | Known::LargeCommunity, v) => {
+                self.set_list(v);
+            }
+            (Known::Preference, Value::Int(n)) => {
+                self.attrs().extra.get_or_insert_default().preference = Some(*n);
+            }
+            (Known::Origin, Value::Enum(_, n)) => {
+                self.attrs().origin = Origin::from_u8(*n).unwrap_or(Origin::Incomplete);
+            }
+            (Known::NextHop, Value::Ip(a)) => self.set_next_hop(*a),
+            // It is one of those: nothing else can be asked for (`Known::Dest`).
+            (Known::Dest, Value::Enum(_, 2..=4)) => self.attrs().marks.forward = Forward::Discard,
+            (Known::Dest, _) => {
+                return Err(
+                    "Destination can be changed only to blackhole, unreachable or prohibit"
+                        .to_owned(),
+                );
+            }
+            (Known::Otc, Value::Int(n)) => self.attrs().otc = Some(Asn(*n)),
+            (Known::Originator, Value::Quad(n)) => {
+                let id = RouterId::from(std::net::Ipv4Addr::from_bits(*n));
+                self.attrs().reflection.get_or_insert_default().originator = Some(id);
+            }
+            (Known::ClusterList, Value::Clist(l)) => {
+                let all = l.iter().map(|n| ClusterId(*n)).collect();
+                self.attrs().reflection.get_or_insert_default().clusters = all;
+            }
+            _ => return self.set_own(a, Some(&v)),
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, a: Attribute) {
+        let Attribute::Known(k) = a else {
+            if let Attribute::Bgp(code) = a {
+                self.set_unknown(code, None);
+            } else {
+                // invariant: what is taken away is of any type.
+                let _ = self.set_own(a, None);
+            }
+            return;
+        };
+        match k {
+            Known::LocalPref => self.attrs().local_pref = None,
+            Known::Med => {
+                let a = self.attrs();
+                a.med = None;
+                a.marks.med = false;
+            }
+            Known::Path => self.attrs().as_path = AsPath::empty(),
+            Known::Community => self.attrs().communities = Box::default(),
+            Known::ExtCommunity => self.attrs().ext_communities = Box::default(),
+            Known::LargeCommunity => self.attrs().large_communities = Box::default(),
+            Known::AtomicAggregate => self.attrs().atomic_aggregate = false,
+            Known::Aggregator => self.attrs().aggregator = None,
+            Known::Otc => self.attrs().otc = None,
+            Known::Aigp => self.attrs().aigp = None,
+            Known::Originator | Known::ClusterList => self.attrs().reflection = None,
+            Known::Preference => {
+                self.attrs().extra.get_or_insert_default().preference = None;
+            }
+            _ => {
+                let _ = self.set_own(a, None);
+            }
+        }
+    }
+
+    fn path(&self) -> PathRef<'_> {
+        match &self.now {
+            Now::Before(a) => a.as_path(),
+            Now::Changed(a) => a.as_path.by_ref(),
+        }
+    }
+
+    fn any(&self, list: Known, is: &mut dyn FnMut(u128) -> bool) -> bool {
+        let ext = |c: ExtendedCommunity| u128::from(u64::from_be_bytes(c.0));
+        match (&self.now, list) {
+            (Now::Before(a), Known::Community) => a.communities().any(|c| is(c.0.into())),
+            (Now::Changed(a), Known::Community) => a.communities.iter().any(|c| is(c.0.into())),
+            (Now::Before(a), Known::ExtCommunity) => a.ext_communities().any(|c| is(ext(c))),
+            (Now::Changed(a), Known::ExtCommunity) => a.ext_communities.iter().any(|c| is(ext(*c))),
+            (Now::Before(a), Known::LargeCommunity) => {
+                a.large_communities().any(|c| is(lc_key(large(c))))
+            }
+            (Now::Changed(a), Known::LargeCommunity) => {
+                (a.large_communities.iter()).any(|c| is(lc_key(large(*c))))
+            }
+            _ => false,
+        }
+    }
+
+    fn roa_check(&self, _: &str, of: Option<(Net, u32)>) -> Result<Value, String> {
+        // The state of a route is of its own prefix and origin.
+        let its_own = |net: &Net, asn: u32| {
+            *net == Net::Ip(self.route.prefix) && asn == path_last(self.path())
+        };
+        let mut other = None;
+        if let Some((net, asn)) = of.filter(|(net, asn)| !its_own(net, *asn)) {
+            other = net.prefix().zip(self.more).map(|(p, m)| (m.state)(p, asn));
+        }
+        if of.is_some_and(|(net, asn)| !its_own(&net, asn)) && other.is_none() {
+            return Err(
+                "bgpfcd checks a route's own prefix and the last AS of its path alone".to_owned(),
+            );
+        }
+        let own = (self.route.egress).map_or(self.route.rov, |e| e.state(self.path()));
+        let state = other.unwrap_or(own);
+        let name = match state {
+            RovState::Valid => "ROA_VALID",
+            RovState::Invalid => "ROA_INVALID",
+            RovState::NotFound | RovState::Disabled => "ROA_UNKNOWN",
+        };
+        Ok(constant(name).unwrap_or(Value::Void))
+    }
+
+    fn aspa_check(&self, _: &str, _: &Value, _: bool) -> Result<Value, String> {
+        Err("bgpfcd has no aspa_check".to_owned())
+    }
+
+    fn print(&mut self, text: &str, ends: bool) {
+        self.line += text;
+        if ends {
+            let line = std::mem::take(&mut self.line);
+            bgpfc_log::info!("filter", says = line);
+        }
+    }
+}
+
+/// The number that an attribute has among those of [`Extra::own`].
+fn number(a: Attribute) -> Option<u32> {
+    Some(match a {
+        Attribute::Own(n, _) => n.into(),
+        Attribute::Kernel(n) => KERNEL + u32::from(n),
+        Attribute::Known(k) => {
+            let at = bgpfc_filter::tree::KNOWN.iter().position(|e| e.0 == k)?;
+            KNOWN + u32::try_from(at).ok()?
+        }
+        Attribute::Bgp(_) => return None,
+    })
+}
+
+/// The number of the attribute `k`, for those that give our own routes one.
+#[must_use]
+pub fn number_of(k: Known) -> Option<u32> {
+    number(Attribute::Known(k))
+}
+
+/// The octets of `v`, which [`decoded`] reads again.
+fn encoded(v: &Value) -> Option<Box<[u8]>> {
+    let words = |all: &mut dyn Iterator<Item = u32>| -> Vec<u8> {
+        all.flat_map(u32::to_be_bytes).collect()
+    };
+    Some(
+        match v {
+            Value::Bool(b) => vec![u8::from(*b)],
+            Value::Int(n) | Value::Pair(n) | Value::Quad(n) => n.to_be_bytes().to_vec(),
+            Value::Rd(n) | Value::Ec(n) => n.to_be_bytes().to_vec(),
+            Value::Lc(c) => words(&mut c.iter().copied()),
+            Value::Mac(m) => m.to_vec(),
+            Value::Enum(_, n) => vec![*n],
+            Value::Text(t) => t.as_bytes().to_vec(),
+            Value::Bytes(b) => b.to_vec(),
+            Value::Ip(IpAddr::V4(a)) => a.octets().to_vec(),
+            Value::Ip(IpAddr::V6(a)) => a.octets().to_vec(),
+            Value::Path(p) => words(&mut p.words().iter().copied()),
+            Value::Clist(l) => words(&mut l.iter().copied()),
+            Value::Eclist(l) => l.iter().flat_map(|n| n.to_be_bytes()).collect(),
+            Value::Lclist(l) => words(&mut l.iter().flatten().copied()),
+            _ => return None,
+        }
+        .into(),
+    )
+}
+
+/// What [`encoded`] has made the octets `v` of, a value of the type `of`.
+fn decoded(of: Type, v: &[u8]) -> Value {
+    let words = || -> Vec<u32> {
+        let (all, _) = v.as_chunks::<4>();
+        all.iter().map(|w| u32::from_be_bytes(*w)).collect()
+    };
+    let long = |b: &[u8; 8]| u64::from_be_bytes(*b);
+    let int = || words().first().copied();
+    let found = match of {
+        Type::Bool => v.first().map(|b| Value::Bool(*b != 0)),
+        Type::Int => int().map(Value::Int),
+        Type::Pair => int().map(Value::Pair),
+        Type::Quad => int().map(Value::Quad),
+        Type::Rd => v.first_chunk().map(|b| Value::Rd(long(b))),
+        Type::Ec => v.first_chunk().map(|b| Value::Ec(long(b))),
+        Type::Lc => words().first_chunk().map(|c| Value::Lc(*c)),
+        Type::Mac => v.first_chunk().map(|m| Value::Mac(*m)),
+        Type::Enum(kind) => v.first().map(|n| Value::Enum(kind, *n)),
+        Type::Text => Some(Value::Text(String::from_utf8_lossy(v).into())),
+        Type::Bytes => Some(Value::Bytes(v.into())),
+        Type::Ip => match v.len() {
+            4 => v.first_chunk::<4>().map(|a| Value::Ip((*a).into())),
+            _ => v.first_chunk::<16>().map(|a| Value::Ip((*a).into())),
+        },
+        Type::Path => {
+            let words = words();
+            Some(Value::Path(Arc::new(
+                PathRef::from_words(&words).to_owned(),
+            )))
+        }
+        Type::Clist => Some(Value::Clist(words().into())),
+        Type::Eclist => Some(Value::Eclist(v.as_chunks().0.iter().map(long).collect())),
+        Type::Lclist => Some(Value::Lclist(words().as_chunks().0.into())),
+        _ => None,
+    };
+    found.unwrap_or(Value::Void)
+}
+
+/// Say that a filter went wrong, but not without end.
+fn complain(filter: &Filter, route: &Route<'_>, (line, what): &(u32, String)) {
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    // The second and how many lines there were in it.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |d| d.as_secs()) << 8;
+    let last = LINES.load(Relaxed);
+    let next = if last >> 8 == now >> 8 { last + 1 } else { now };
+    if next & 0xff >= MOST_LINES {
+        return;
+    }
+    LINES.store(next, Relaxed);
+    let name = filter.name.as_deref().unwrap_or("(unnamed)");
+    bgpfc_log::warn!(
+        "filter failed, and rejects the route",
+        filter = name,
+        line = line,
+        error = what,
+        prefix = route.prefix
+    );
+}
+
+/// Run `filter` on `seen`; whether it accepts it, and which way it went.
+fn ran(filter: &Filter, seen: &mut Seen<'_>) -> Outcome {
+    let outcome = bgpfc_filter::run(filter, seen);
+    if let Some(e) = &outcome.error {
+        complain(filter, seen.route, e);
+    }
+    outcome
+}
+
+/// What `channels` make of `route`, as [`crate::PolicySet::run_next`] has it: `None` if it
+/// is the same as they did to the one before.
+///
+/// Time: as the filter.
+pub(crate) fn run_next(
+    channels: &Channels,
+    names: &Names,
+    route: &Route<'_>,
+    last: &mut Option<usize>,
+) -> Option<Verdict> {
+    let before = last.take();
+    let rejected = Some(Verdict::Reject);
+    let Some(c) = channels.of(route.family) else {
+        return rejected;
+    };
+    if c.within.is_some_and(|w| !w.contains(&route.prefix)) {
+        return rejected;
+    }
+    let of = |from, extra: Option<&Extra>| names.of(from, extra);
+    let mut seen = Seen {
+        route,
+        names: &of,
+        more: None,
+        from: route
+            .egress
+            .map_or((route.neighbor, route.kind), |e| e.from),
+        now: Now::Before(route.attrs),
+        has_next_hop: false,
+        line: String::new(),
+    };
+    prepare(c, &mut seen);
+    if let Through::None = c.through {
+        return rejected;
+    }
+    if let Through::Filter(f) = &c.through {
+        let outcome = ran(f, &mut seen);
+        if !outcome.accepts {
+            return rejected;
+        }
+        // The next with these attributes that goes the same way is changed the same. On
+        // export the routes with them may be from several neighbors, whom the next hop that
+        // goes out may depend on as well.
+        let depends = route.egress.is_some_and(|e| {
+            f.uses.has(Uses::PEER)
+                || e.on_link
+                || e.gateway.is_some()
+                || c.next_hop != NextHopRule::default()
+        });
+        let tells = !depends && !f.uses.has(Uses::CARRIES) && !f.uses.has(Uses::PRINTS);
+        if tells && matches!(seen.now, Now::Changed(_)) {
+            *last = outcome.way.and_then(|w| usize::try_from(w).ok());
+            if last.is_some() && before == *last {
+                return None;
+            }
+        }
+    }
+    if route.egress.is_some_and(|e| e.is_sent) {
+        next_hop(c, &mut seen);
+    }
+    Some(match seen.now {
+        Now::Before(_) => Verdict::Accept,
+        Now::Changed(mut a) => {
+            a.normalise();
+            Verdict::Modified(a)
+        }
+    })
+}
+
+/// What an import filter finds there already.
+fn prepare(c: &ChannelFilter, seen: &mut Seen<'_>) {
+    if let Some(n) = c.before.preference {
+        let extra = seen.attrs().extra.get_or_insert_default();
+        extra.preference = Some(n);
+    }
+    if let Some(n) = c.before.local_pref
+        && seen.route.kind == PeerKind::External
+    {
+        seen.attrs().local_pref.get_or_insert(n);
+    }
+}
+
+/// `next hop self` and `next hop keep`, for what the filter has not set itself.
+fn next_hop(c: &ChannelFilter, seen: &mut Seen<'_>) {
+    let is_for = |f: For| match f {
+        For::None => false,
+        For::All => true,
+        For::Internal => seen.from.1 == PeerKind::Internal,
+        For::External => {
+            seen.from.1 == PeerKind::External && LocalSource::of(seen.from.0).is_none()
+        }
+    };
+    if seen.has_next_hop {
+        return;
+    }
+    // One of our own through a link, or a router that is known on that alone, has none that
+    // means anything to others.
+    let unknown = LocalSource::of(seen.from.0).is_some()
+        && scope::is_scoped(seen.route.attrs.next_hop_addr());
+    let (own, keep) = (is_for(c.next_hop.own) || unknown, is_for(c.next_hop.keep));
+    let ours = c.next_hop.address.unwrap_or(seen.route.local_addr);
+    let on_link = seen.route.egress.is_some_and(|e| e.on_link) && seen.takes_next_hop();
+    if own {
+        seen.set_next_hop(ours);
+    } else if (keep || on_link) && seen.has_a_next_hop() {
+        seen.attrs().marks.forward = Forward::Given;
+    }
+    // The router that packets go to, and not one that is found through it.
+    let through = seen.route.egress.and_then(|e| e.gateway).filter(|_| !own);
+    if let Some(gateway) = through
+        && seen.has_a_next_hop()
+        && gateway != seen.next_hop()
+    {
+        let forward = seen.attrs().marks.forward;
+        seen.set_next_hop(gateway);
+        seen.attrs().marks.forward = forward;
+    }
+}
+
+/// What goes to the kernel.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Kernel {
+    /// By family; `None` where the configuration is not in BIRD's language, and says nothing.
+    given: Option<Vec<ChannelFilter>>,
+    directs: Vec<Direct>,
+    /// An import filter may have said which address packets go out with.
+    has_source: bool,
+}
+
+impl Kernel {
+    pub(crate) fn new(bird: Option<&Settings>) -> Kernel {
+        let Some(b) = bird else {
+            return Kernel::default();
+        };
+        let mut has_source = false;
+        for c in b.filterings.iter().flat_map(|f| &f.channels) {
+            if let Through::Filter(f) = &c.through {
+                let source = Act::Sets(Attribute::Known(Known::KrtPrefsrc));
+                visit(&f.body, &mut |act, _| has_source |= act == source);
+            }
+        }
+        Kernel {
+            given: Some(b.kernel.clone()),
+            directs: b.directs.clone(),
+            has_source,
+        }
+    }
+
+    /// Which `direct` protocol takes the network `prefix` that the interface `name` has the
+    /// address `addr` in.
+    pub(crate) fn direct(&self, prefix: Prefix, addr: IpAddr, name: &str) -> Option<u16> {
+        let has = |d: &&Direct| {
+            d.families.contains(&prefix.family()) && Interface::is_among(&d.interfaces, name, addr)
+        };
+        self.directs.iter().find(has).map(|d| d.source)
+    }
+
+    /// Whether the configuration is in BIRD's language.
+    pub(crate) fn is_of_bird(&self) -> bool {
+        self.given.is_some()
+    }
+
+    /// Whether it says anything but yes.
+    pub(crate) fn filters(&self) -> bool {
+        self.given.as_ref().is_some_and(|all| {
+            let is_all = |c: &ChannelFilter| c.through == Through::All && c.within.is_none();
+            self.has_source || all.len() < 2 || !all.iter().all(is_all)
+        })
+    }
+
+    /// Whether and how `route` goes there.
+    pub(crate) fn asked(&self, names: &Names, route: &Route<'_>) -> ForKernel {
+        let Some(all) = &self.given else {
+            return ForKernel::AsItIs;
+        };
+        let Some(c) = all.iter().find(|c| c.family == route.family) else {
+            return ForKernel::Nothing;
+        };
+        if c.within.is_some_and(|w| !w.contains(&route.prefix)) {
+            return ForKernel::Nothing;
+        }
+        let f = match &c.through {
+            Through::All => None,
+            Through::None => return ForKernel::Nothing,
+            Through::Filter(f) => Some(f),
+        };
+        let of = |from, extra: Option<&Extra>| names.of(from, extra);
+        let mut seen = Seen {
+            route,
+            names: &of,
+            more: None,
+            from: (route.neighbor, route.kind),
+            now: Now::Before(route.attrs),
+            has_next_hop: false,
+            line: String::new(),
+        };
+        if f.is_some_and(|f| !ran(f, &mut seen).accepts) {
+            return ForKernel::Nothing;
+        }
+        match seen.own(Attribute::Known(Known::KrtPrefsrc)) {
+            Value::Ip(a) => ForKernel::From(a),
+            _ => ForKernel::AsItIs,
+        }
+    }
+}

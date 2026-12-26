@@ -1,0 +1,361 @@
+//! Configuration files in BIRD's language (`docs/bird.md`): read as BIRD 3.4 reads them,
+//! and made into the [`Config`] that bgpfcd runs.
+//!
+//! What a file asks for and bgpfcd does not do is an error that says so, with its place: a
+//! file never runs as something else than it says. What makes no difference to routes or
+//! sessions, such as how many threads there are, is a warning.
+//!
+//! The filters are [`bgpfc_filter`]'s; [`Settings`] has what else of such a file there is
+//! no place for in bgpfcd's own language.
+
+mod bgp;
+mod lower;
+mod others;
+mod read;
+
+use std::cmp::Ordering;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use bgpfc_filter::value::glob;
+use bgpfc_filter::{Lexer, Parser, Symbols, Token};
+use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::types::AddressFamily;
+
+use crate::ast::Config;
+use crate::error::{ConfigError, ConfigErrors, Pos};
+use crate::files::Files;
+
+pub use bgp::For;
+pub use read::Through;
+
+/// What a file in BIRD's language has besides what [`Config`] has a place for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// What neighbors' routes go through, in either direction, by the names that
+    /// [`Neighbor::import`](crate::ast::Neighbor::import) and `export` have.
+    pub filterings: Vec<Filtering>,
+    /// Every protocol, in the order of the file.
+    pub protocols: Vec<Protocol>,
+    /// The routing tables, `master4` and `master6` first.
+    pub tables: Vec<(Arc<str>, u8)>,
+    /// What names stand for, for the commands.
+    pub symbols: Arc<Symbols>,
+    /// What goes to the kernel, by family; none of a family that no `kernel` protocol is
+    /// for.
+    pub kernel: Vec<ChannelFilter>,
+    /// The `direct` protocols.
+    pub directs: Vec<Direct>,
+    /// The socket for commands is for looking only.
+    pub restricted: bool,
+    /// The router ID is the lowest address of these interfaces, none being all of them.
+    pub router_id_from: Option<Vec<Interface>>,
+}
+
+impl Settings {
+    /// The protocols in the order that commands list them in: BIRD puts them after the one
+    /// before in the file, if that is there already, and starts some kinds before others.
+    #[must_use]
+    pub fn listed(&self) -> Vec<&Protocol> {
+        let phase = |p: &Protocol| match p.kind {
+            "Device" => 0,
+            "Kernel" | "Pipe" => 1,
+            "Static" | "Direct" | "RPKI" => 2,
+            _ => 3,
+        };
+        let mut listed: Vec<&Protocol> = Vec::with_capacity(self.protocols.len());
+        for now in 0..4 {
+            // Where the one before it in the file is.
+            let mut after = None;
+            for p in &self.protocols {
+                match phase(p).cmp(&now) {
+                    Ordering::Less => {
+                        after = listed.iter().position(|l| l.name == p.name);
+                    }
+                    Ordering::Equal => {
+                        let at = after.map_or(0, |at| at + 1);
+                        listed.insert(at, p);
+                        after = Some(at);
+                    }
+                    Ordering::Greater => after = None,
+                }
+            }
+        }
+        listed
+    }
+}
+
+/// A `direct` protocol, which announces the networks that interfaces have addresses in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Direct {
+    /// Its place among [`Settings::protocols`].
+    pub source: u16,
+    /// Those that it is for.
+    pub families: Vec<AddressFamily>,
+    /// Of which interfaces; none is all of them.
+    pub interfaces: Vec<Interface>,
+}
+
+/// A pattern of interfaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Interface {
+    /// Without `-` before it.
+    pub takes: bool,
+    /// The names.
+    pub mask: Option<Arc<str>>,
+    /// The addresses.
+    pub prefix: Option<Prefix>,
+}
+
+impl Interface {
+    /// Whether the interface `name` with the address `addr` is one of `patterns`: the first
+    /// that is about it says so.
+    #[must_use]
+    pub fn is_among(patterns: &[Interface], name: &str, addr: IpAddr) -> bool {
+        let is_it = |p: &&Interface| {
+            p.mask.as_ref().is_none_or(|m| glob(m, name)) && p.prefix.is_none_or(|n| n.covers(addr))
+        };
+        patterns.is_empty() || patterns.iter().find(is_it).is_some_and(|p| p.takes)
+    }
+}
+
+/// What the routes of one or more protocols go through, by family.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Filtering {
+    /// What it is called: the protocol that it was first of, and the direction.
+    pub name: String,
+    /// Each family's.
+    pub channels: Vec<ChannelFilter>,
+}
+
+/// What the routes of one family go through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelFilter {
+    /// The family.
+    pub family: AddressFamily,
+    /// The filter.
+    pub through: Through,
+    /// `export in`: only what is in this prefix.
+    pub within: Option<Prefix>,
+    /// What routes have before an import filter sees them.
+    pub before: Before,
+    /// What is done with the next hop on export.
+    pub next_hop: NextHop,
+}
+
+impl ChannelFilter {
+    /// The one for `family` that does nothing but `through`.
+    #[must_use]
+    pub fn new(family: AddressFamily, through: Through) -> ChannelFilter {
+        ChannelFilter {
+            family,
+            through,
+            within: None,
+            before: Before::default(),
+            next_hop: NextHop::default(),
+        }
+    }
+}
+
+/// What a route has before an import filter sees it, if not what every route has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Before {
+    /// `preference`.
+    pub preference: Option<u32>,
+    /// `default bgp_local_pref`, for routes that come without.
+    pub local_pref: Option<u32>,
+}
+
+/// `next hop self`, `next hop keep` and `next hop address`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NextHop {
+    /// Whose routes get our own address.
+    pub own: For,
+    /// Whose routes keep theirs where ours would be used.
+    pub keep: For,
+    /// What our own address is.
+    pub address: Option<std::net::IpAddr>,
+}
+
+/// A protocol as commands show it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Protocol {
+    /// Its name.
+    pub name: Arc<str>,
+    /// What it is: `BGP`, `Static` and so on.
+    pub kind: &'static str,
+    /// `disabled`.
+    pub disabled: bool,
+    /// `description`.
+    pub description: Option<Arc<str>>,
+    /// Its channels: each with the table, and what `show protocols all` has for its import
+    /// and its export filter.
+    pub channels: Vec<ShownChannel>,
+}
+
+/// A channel as commands show it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShownChannel {
+    /// `ipv4` and so on.
+    pub name: Arc<str>,
+    /// Its table.
+    pub table: Arc<str>,
+    /// `preference`.
+    pub preference: u32,
+    /// `ACCEPT`, `REJECT`, the name of the filter or `(unnamed)`.
+    pub import: Arc<str>,
+    /// The same of the export filter.
+    pub export: Arc<str>,
+}
+
+/// Whether `text` is in BIRD's language and not in bgpfcd's own: by the first statement
+/// that only one of the two has.
+#[must_use]
+pub(crate) fn is_bird(text: &str) -> bool {
+    // Files that others include may say what these do.
+    let mut words = Lexer::new("", text.to_owned(), None);
+    let mut depth = 0u32;
+    let mut starts = true;
+    loop {
+        let first = match words.peek() {
+            Ok(Token::Word(w)) if starts && depth == 0 => w.clone(),
+            Ok(Token::End) => return false,
+            // What is no word of BIRD's: `include` in the middle of what this looks at, or
+            // the bgpfcd language, whose names have hyphens and slashes.
+            Err(e) => return e.message.contains("Include"),
+            _ => String::new(),
+        };
+        let second = words.peek_at(1).ok().cloned();
+        let after = |w: &str| matches!(&second, Some(Token::Word(s)) if s == w);
+        let is_name = matches!(&second, Some(Token::Word(_) | Token::Name(_)));
+        match first.as_str() {
+            "protocol" | "template" | "define" | "filter" | "function" | "attribute"
+            | "timeformat" | "watchdog" | "roa4" | "roa6" | "aspa" | "flow4" | "flow6" | "vpn4"
+            | "vpn6" | "ipv4" | "ipv6" | "evpn" | "eth" | "threads" | "thread" | "hostname"
+            | "mrtdump" | "cli" | "eval" | "debug"
+                if is_name || matches!(second, Some(Token::Number(_) | Token::Text(_))) =>
+            {
+                return true;
+            }
+            "router" => return after("id"),
+            "log" if !matches!(second, Some(Token::Sign("{"))) => return true,
+            "graceful" => return after("restart"),
+            "neighbor" | "policy" | "prefix" | "local" | "listen" | "fib" | "control" | "rpki"
+            | "bmp" | "originate" | "convergence" => return false,
+            _ => {}
+        }
+        match words.take() {
+            Ok(Token::Sign("{")) => depth += 1,
+            Ok(Token::Sign("}")) => {
+                depth = depth.saturating_sub(1);
+                starts = depth == 0;
+                continue;
+            }
+            Ok(Token::Sign(";")) => {
+                starts = true;
+                continue;
+            }
+            Ok(Token::End) => return false,
+            Err(_) => return true,
+            Ok(_) => {}
+        }
+        starts = false;
+    }
+}
+
+/// The files that `name`, which `from` includes, stands for: one, or those that a pattern
+/// fits, in the order of their names.
+fn included(name: &str, from: &Path) -> Result<Vec<PathBuf>, String> {
+    let path = from.parent().unwrap_or(Path::new("")).join(name);
+    if !name.contains(['*', '?', '[']) {
+        return Ok(vec![path]);
+    }
+    let wrong = |e: &dyn std::fmt::Display| format!("Unable to match pattern {name}: {e}");
+    let folder = path.parent().unwrap_or(Path::new("."));
+    if folder.to_string_lossy().contains(['*', '?', '[']) || name.contains('[') {
+        return Err(wrong(&"only `*` and `?` in the name of the file are known"));
+    }
+    let pattern = path.file_name().unwrap_or_default().to_string_lossy();
+    let folder = if folder.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        folder
+    };
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(folder).map_err(|e| wrong(&e))? {
+        let entry = entry.map_err(|e| wrong(&e))?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        // As glob(7) has it, one with a dot first is not meant.
+        if !file.starts_with('.') && bgpfc_filter::value::glob(&pattern, &file) {
+            all.push(folder.join(file));
+        }
+    }
+    all.sort();
+    Ok(all)
+}
+
+/// Read a file in BIRD's language.
+///
+/// # Errors
+/// The first thing that cannot be read, or everything that cannot be run.
+pub(crate) fn parse(
+    file: &str,
+    text: &str,
+    path: Option<&Path>,
+    check: &dyn Fn(&Config) -> Vec<ConfigError>,
+) -> Result<Config, ConfigErrors> {
+    let mut read: Vec<(String, String)> = vec![(file.to_owned(), text.to_owned())];
+    let done = {
+        let mut include = |name: &str, from: &Path| {
+            let mut all = Vec::new();
+            for path in included(name, from)? {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("Unable to open included file {}: {e}", path.display()))?;
+                read.push((path.display().to_string(), text.clone()));
+                all.push((path, text));
+            }
+            Ok(all)
+        };
+        let include: Option<&mut bgpfc_filter::lexer::Include<'_>> = match path {
+            Some(_) => Some(&mut include),
+            None => None,
+        };
+        let words = Lexer::new(file, text.to_owned(), include);
+        let mut parser = Parser::new(words, Symbols::default());
+        let done = read::Reader::new(&mut parser).read();
+        done.map(|f| (f, parser.symbols))
+    };
+    let files = Files::of(read);
+    let pos = |at: &bgpfc_filter::At| {
+        files.pos(
+            &at.file,
+            Pos {
+                line: at.line,
+                col: at.col,
+            },
+        )
+    };
+    let errors = match done {
+        Ok((read, symbols)) => match lower::lower(&read, symbols, &pos) {
+            Ok(mut config) => {
+                let mut errors = crate::validate::validate(&config);
+                errors.extend(check(&config));
+                if errors.is_empty() {
+                    config.warnings.sort_by_key(|w| w.pos);
+                    return Ok(config);
+                }
+                errors
+            }
+            Err(errors) => errors,
+        },
+        Err(e) => {
+            let at = e.at.as_ref().map_or(Pos { line: 1, col: 1 }, pos);
+            vec![ConfigError::new(at, e.message)]
+        }
+    };
+    Err(ConfigErrors::new(files, errors))
+}
+
+#[cfg(test)]
+mod tests;

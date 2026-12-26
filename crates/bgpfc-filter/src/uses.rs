@@ -26,6 +26,12 @@ impl Uses {
     /// It prints.
     pub const PRINTS: Uses = Uses(128);
 
+    /// What a filter with this body does.
+    #[must_use]
+    pub fn of(body: &Block) -> Uses {
+        of(body, false)
+    }
+
     /// Whether it does all of `what`.
     #[must_use]
     pub fn has(self, what: Uses) -> bool {

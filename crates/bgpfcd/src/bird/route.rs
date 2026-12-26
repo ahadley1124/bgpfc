@@ -3,39 +3,41 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::Instant;
 
 use bgpfc_birdc::command::{
-    Channel, Destination, Exports, Filter, ShowRoute, Stats, Tables, TimeFormat,
+    Channel, Destination, Exports, Protocols, ShowRoute, Stats, Tables, TimeFormat,
 };
-use bgpfc_birdc::expr::{self, Subject};
 use bgpfc_birdc::reply::code;
-use bgpfc_birdc::value::{Segment, Value, constant};
+use bgpfc_config::ast as config;
+use bgpfc_fib::Hop as FibHop;
+use bgpfc_filter::value::{PathText, extended_text};
+use bgpfc_filter::{Attribute, Symbol, Symbols, Value};
 use bgpfc_fsm::State;
-use bgpfc_rib::nexthop::{Resolution, Target};
-use bgpfc_rib::{AttrSet, Forward, LocalSource, RovState};
-use bgpfc_wire::as_path::{AsPathSegment, SegmentType};
+use bgpfc_policy::bird;
+use bgpfc_rib::nexthop::{Hop, Resolution, Target, Via};
+use bgpfc_rib::{AttrSet, Extra, Forward, LocalSource, RovState};
 use bgpfc_wire::attribute::Origin;
-use bgpfc_wire::community::ExtendedCommunity;
 use bgpfc_wire::prefix::Prefix;
-use bgpfc_wire::types::{AddressFamily, RouterId};
+use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 
 use super::coordinator::View;
-use super::protocols::channel;
+use super::protocols::{Other, channel};
 use super::{COORDINATOR, Done, Failed, Out, Session, nothing, silent};
 use crate::control;
 use crate::messages::{NextHopsReport, PAGE, RouteReport, Which};
 use crate::peer::Brief;
 use crate::text;
 
-/// The preference that BIRD has for a route, by where it comes from. bgpfcd has none: a route
-/// of its own wins by its weight (`docs/config.md`, "Routes of our own").
-fn preference(peer: IpAddr) -> u32 {
-    match LocalSource::of(peer) {
+/// The preference of a route: what policy gave it, or what BIRD has for one from there.
+fn preference(r: &RouteReport) -> u32 {
+    let given = r.attrs.extra().and_then(|e| e.preference);
+    given.unwrap_or(match LocalSource::of(r.peer) {
         None => 100,
         Some(LocalSource::Redistributed) => 10,
         Some(_) => 200,
-    }
+    })
 }
 
 /// Where packets for a next hop go.
@@ -46,10 +48,34 @@ struct Way {
     onlink: bool,
 }
 
+/// Who routes go to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum To {
+    Neighbor(IpAddr),
+    /// The kernel's table of this family.
+    Kernel(AddressFamily),
+}
+
+/// The attribute that has the number `n` among those that `symbols` declare, and its name.
+fn attribute(symbols: &Symbols, n: u16) -> Option<(String, Attribute)> {
+    symbols.iter().find_map(|(name, s)| match s {
+        Symbol::Attribute(a @ Attribute::Own(number, _)) if *number == n => {
+            Some((name.to_owned(), *a))
+        }
+        _ => None,
+    })
+}
+
 /// What the lines of routes need beside the routes.
 struct Shown<'a> {
     asked: &'a ShowRoute,
-    names: HashMap<IpAddr, String>,
+    names: HashMap<IpAddr, Arc<str>>,
+    /// Those of all protocols of a file in BIRD's language, in its order.
+    own: Vec<Arc<str>>,
+    /// What the operator calls the attributes of the configuration, by their numbers.
+    named: &'a dyn Fn(u16) -> Option<(String, Attribute)>,
+    /// The names of the interfaces.
+    links: HashMap<u32, String>,
     /// Since when each neighbor's session is up. When a route last changed is not kept: it
     /// would take a quarter more memory.
     since: HashMap<IpAddr, String>,
@@ -59,7 +85,7 @@ struct Shown<'a> {
     ids: HashMap<IpAddr, RouterId>,
     ways: HashMap<Target, Way>,
     /// The VRPs, if there are any.
-    vrps: Option<std::sync::Arc<bgpfc_rpki::VrpSet>>,
+    vrps: Option<Arc<bgpfc_rpki::VrpSet>>,
 }
 
 /// How many there were.
@@ -70,12 +96,6 @@ struct Counts {
     networks: usize,
 }
 
-/// A route as a filter sees it.
-struct Seen<'a> {
-    route: &'a RouteReport,
-    shown: &'a Shown<'a>,
-}
-
 fn origin(o: Origin) -> (&'static str, char) {
     match o {
         Origin::Igp => ("IGP", 'i'),
@@ -84,160 +104,58 @@ fn origin(o: Origin) -> (&'static str, char) {
     }
 }
 
-/// The path, as BIRD prints it and its filters take it.
-fn path(a: &AttrSet) -> Vec<Segment> {
-    let segment = |s: AsPathSegment| Segment {
-        is_set: matches!(s.kind, SegmentType::Set | SegmentType::ConfedSet),
-        is_confederation: s.kind.is_confed(),
-        asns: s.asns.into_iter().map(|a| a.0).collect(),
-    };
-    a.as_path()
-        .segments()
-        .map(|s| segment(s.into_owned()))
-        .collect()
-}
-
-fn extended(c: ExtendedCommunity) -> Value {
-    let [kind, sub, rest @ ..] = c.0;
-    let (high, low) = (u32::from_be_bytes([kind, sub, rest[0], rest[1]]), {
-        u32::from_be_bytes([rest[2], rest[3], rest[4], rest[5]])
-    });
-    let name = match sub {
-        2 => "rt",
-        3 => "ro",
-        _ => return Value::Ec("generic".to_owned(), high, low),
-    };
-    match kind {
-        // Two octets of AS and four of its own; the other way round for the other two.
-        0 => Value::Ec(name.to_owned(), high & 0xffff, low),
-        1 | 2 => {
-            let asn = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]);
-            Value::Ec(name.to_owned(), asn, low & 0xffff)
-        }
-        _ => Value::Ec("generic".to_owned(), high, low),
-    }
-}
-
-fn lists(a: &AttrSet) -> [Vec<Value>; 3] {
-    let pair = |c: bgpfc_wire::community::Community| {
-        let [a, b, c, d] = c.0.to_be_bytes();
-        Value::Pair(u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]))
-    };
-    [
-        a.communities().map(pair).collect(),
-        a.ext_communities().map(extended).collect(),
-        (a.large_communities())
-            .map(|c| Value::Lc(c.global, c.local1, c.local2))
-            .collect(),
-    ]
-}
-
-impl Subject for Seen<'_> {
-    fn attribute(&self, name: &str) -> Option<Value> {
-        let (r, a) = (self.route, &*self.route.attrs);
-        let number = |n: Option<u32>| n.map_or(Value::Void, Value::Int);
-        let way = self.shown.ways.get(&a.target());
-        Some(match name {
-            "net" => Value::Net(r.prefix),
-            "proto" => Value::Text(self.shown.name(r.peer)),
-            "source" => Shown::source(r)?,
-            "scope" => constant("SCOPE_UNIVERSE")?,
-            "dest" => constant(match a.forward() {
-                Forward::Discard => "RTD_BLACKHOLE",
-                _ => "RTD_UNICAST",
-            })?,
-            "preference" => Value::Int(preference(r.peer)),
-            "from" => Value::Ip(r.peer),
-            "gw" => way.and_then(|w| w.gateway).map_or(Value::Void, Value::Ip),
-            "ifname" => {
-                let name = way.and_then(|w| w.interface.clone());
-                Value::Text(name.unwrap_or_default())
-            }
-            "igp_metric" => Value::Int(way.map_or(0, |w| w.cost)),
-            "bgp_origin" => constant(match a.origin() {
-                Origin::Igp => "ORIGIN_IGP",
-                Origin::Egp => "ORIGIN_EGP",
-                Origin::Incomplete => "ORIGIN_INCOMPLETE",
-            })?,
-            "bgp_path" => Value::Path(path(a)),
-            "bgp_next_hop" => Value::Ip(a.next_hop_addr()),
-            "bgp_med" => number(a.med()),
-            "bgp_local_pref" => Value::Int(a.local_pref().unwrap_or(100)),
-            "bgp_atomic_aggr" if a.atomic_aggregate() => Value::Text(String::new()),
-            "bgp_aggregator" => (a.aggregator()).map_or(Value::Void, |g| {
-                Value::Text(format!("{} AS{}", g.address, g.asn.0))
-            }),
-            "bgp_community" => Value::List(lists(a)[0].clone()),
-            "bgp_ext_community" => Value::List(lists(a)[1].clone()),
-            "bgp_large_community" => Value::List(lists(a)[2].clone()),
-            "bgp_originator_id" => {
-                let id = a.reflection().and_then(|r| r.originator);
-                id.map_or(Value::Void, |id| Value::Quad(id.to_u32()))
-            }
-            "bgp_cluster_list" => {
-                let clusters = a.reflection().map(|r| r.clusters.iter());
-                let clusters = clusters.into_iter().flatten();
-                Value::List(clusters.map(|c| Value::Int(c.0)).collect())
-            }
-            "bgp_otc" => number(a.otc().map(|a| a.0)),
-            "bgp_aigp" | "bgp_atomic_aggr" => Value::Void,
-            _ => return None,
-        })
-    }
-
-    fn roa_check(&self, of: Option<(Prefix, u32)>) -> Option<Value> {
-        let state = match of {
-            None => self.route.rov,
-            Some((prefix, asn)) => {
-                let origin = bgpfc_rpki::RouteOrigin::As(bgpfc_wire::types::Asn(asn));
-                self.shown.vrps.as_ref()?.validate(prefix, origin)
-            }
-        };
-        constant(match state {
-            RovState::Valid => "ROA_VALID",
-            RovState::Invalid => "ROA_INVALID",
-            RovState::NotFound | RovState::Disabled => "ROA_UNKNOWN",
-        })
-    }
-}
-
 impl Shown<'_> {
-    fn name(&self, peer: IpAddr) -> String {
-        let own = LocalSource::of(peer).map(|s| match s {
-            LocalSource::Originated => "static1",
-            LocalSource::Redistributed => "kernel1",
-            LocalSource::Aggregated => "aggregate1",
-        });
-        match (self.names.get(&peer), own) {
-            (Some(n), _) => n.clone(),
-            (_, Some(own)) => own.to_owned(),
-            // Gone from the configuration, and its routes about to go.
-            _ => peer.to_string(),
+    /// What the protocol that a route is from is called.
+    fn name(&self, peer: IpAddr, extra: Option<&Extra>) -> Arc<str> {
+        let own = extra.and_then(|e| self.own.get(usize::from(e.source?)));
+        if let Some(name) = own.or_else(|| self.names.get(&peer)) {
+            return Arc::clone(name);
         }
-    }
-
-    fn source(r: &RouteReport) -> Option<Value> {
-        constant(match LocalSource::of(r.peer) {
-            None => "RTS_BGP",
-            Some(LocalSource::Originated) => "RTS_STATIC",
-            Some(LocalSource::Redistributed) => "RTS_INHERIT",
-            Some(LocalSource::Aggregated) => "RTS_AGGREGATED",
-        })
+        match LocalSource::of(peer) {
+            Some(LocalSource::Originated) => "static1".into(),
+            Some(LocalSource::Redistributed) => "kernel1".into(),
+            Some(LocalSource::Aggregated) => "aggregate1".into(),
+            // Gone from the configuration, and its routes about to go.
+            None => peer.to_string().into(),
+        }
     }
 
     /// Whether it is one of those that were asked for.
     fn wants(&self, r: &RouteReport) -> bool {
-        let seen = Seen {
-            route: r,
-            shown: self,
+        let is_from = |p: &String| *self.name(r.peer, r.attrs.extra()) == **p;
+        if !self.asked.protocol.as_ref().is_none_or(is_from) {
+            return false;
+        }
+        let Some(filter) = &self.asked.filter else {
+            return true;
         };
-        let is_from = |p: &String| self.name(r.peer) == *p || r.peer.to_string() == *p;
-        self.asked.protocol.as_ref().is_none_or(is_from)
-            && match &self.asked.filter {
-                None | Some(Filter::Named(_)) => true,
-                Some(Filter::Where(e)) => e.holds(&seen).unwrap_or(false),
-                Some(Filter::Block(b)) => expr::accepts(b, &seen).unwrap_or(false),
-            }
+        let way = self.ways.get(&r.attrs.target());
+        let state = |prefix, asn| {
+            let origin = bgpfc_rpki::RouteOrigin::As(Asn(asn));
+            let vrps = self.vrps.as_ref();
+            vrps.map_or(RovState::NotFound, |v| v.validate(prefix, origin))
+        };
+        let route = bgpfc_policy::Route {
+            prefix: r.prefix,
+            family: r.prefix.family(),
+            attrs: &r.attrs,
+            neighbor: r.peer,
+            // Nothing in a filter of a command asks for these.
+            kind: bgpfc_wire::update::PeerKind::External,
+            remote_as: Asn(0),
+            local_as: Asn(0),
+            local_addr: r.peer,
+            extended_next_hop: false,
+            rov: r.rov_set.unwrap_or(r.rov),
+            egress: None,
+        };
+        let more = bird::More {
+            gateway: way.and_then(|w| w.gateway),
+            interface: way.and_then(|w| w.interface.as_deref()),
+            cost: way.map_or(0, |w| w.cost),
+            state: &state,
+        };
+        bird::shows(filter, &route, &|from, extra| self.name(from, extra), &more)
     }
 
     /// The lines of a route, `first` being the first of its network that is shown. `line` is
@@ -251,21 +169,23 @@ impl Shown<'_> {
     ) -> io::Result<()> {
         let a = &*r.attrs;
         let own = LocalSource::of(r.peer);
-        let way = self.ways.get(&a.target());
+        let used = &*r.used;
+        let way = self.ways.get(&used.target());
         line.clear();
         if first {
             control::write_destination(line, r);
         }
         text::left(line, 0, 20);
-        let discards = a.forward() == Forward::Discard;
-        line.push_str(if discards {
-            " blackhole ["
-        } else {
-            " unicast ["
+        let discards = used.forward() == Forward::Discard;
+        line.push_str(match drops(used) {
+            Some("prohibit") => " prohibited [",
+            Some("unreachable") => " unreachable [",
+            Some(_) => " blackhole [",
+            None => " unicast [",
         });
         match self.names.get(&r.peer) {
             Some(name) => line.push_str(name),
-            None => line.push_str(&self.name(r.peer)),
+            None => line.push_str(&self.name(r.peer, a.extra())),
         }
         line.push(' ');
         line.push_str(self.since.get(&r.peer).unwrap_or(&self.started));
@@ -274,7 +194,7 @@ impl Shown<'_> {
             text::address(line, r.peer);
         }
         line.push_str(if r.best { "] * (" } else { "] (" });
-        text::number(line, preference(r.peer));
+        text::number(line, preference(r));
         if own.is_none() {
             if r.stale {
                 line.push('s');
@@ -296,97 +216,130 @@ impl Shown<'_> {
         out.line(code::ROUTE, line)?;
         if !discards {
             line.clear();
-            write_hop(line, way, a);
+            match r.kernel {
+                Some(via) => self.write_kernel_hop(line, via),
+                None => write_hop(line, way, used),
+            }
             out.line(code::ROUTE, line)?;
         }
         if self.asked.verbose {
-            attributes(r, self.ids.get(&r.peer), out)?;
+            self.attributes(r, out)?;
         }
         Ok(())
     }
 }
 
+impl Shown<'_> {
+    /// Where the kernel's own route goes.
+    fn write_kernel_hop(&self, line: &mut String, via: Via) {
+        let Via::Unicast { gateway, oif, .. } = via else {
+            line.push_str("\tdev ---");
+            return;
+        };
+        let name = self.links.get(&oif).map_or("---", String::as_str);
+        match gateway {
+            Some(gateway) => {
+                line.push_str("\tvia ");
+                text::address(line, gateway);
+                line.push_str(" on ");
+            }
+            None => line.push_str("\tdev "),
+        }
+        line.push_str(name);
+    }
+
+    /// The attributes, in the order of their codes.
+    fn attributes(&self, r: &RouteReport, out: &mut dyn Out) -> io::Result<()> {
+        let a = &*r.attrs;
+        let mut say =
+            |name: &str, value: &str| out.line(code::ATTRIBUTE, &format!("\t{name}: {value}"));
+        say("preference", &preference(r).to_string())?;
+        let from = LocalSource::of(r.peer);
+        let source = match from {
+            None => "BGP",
+            Some(LocalSource::Originated) => "static",
+            // The kernel's own are those of interfaces.
+            Some(LocalSource::Redistributed) if bird::kernel_protocol(a.extra()) == Some(2) => {
+                "device"
+            }
+            Some(LocalSource::Redistributed) => "inherit",
+            Some(LocalSource::Aggregated) => "aggregated",
+        };
+        if from.is_none() {
+            say("from", &r.peer.to_string())?;
+        }
+        say("source", source)?;
+        let next_hop = from.is_none() || a.next_hop_addr() != r.used.next_hop_addr();
+        bgp_attributes(
+            a,
+            (from.is_some(), next_hop),
+            self.ids.get(&r.peer),
+            &mut say,
+        )?;
+        for (name, value) in a
+            .extra()
+            .map_or_else(Vec::new, |e| bird::shown(e, self.named))
+        {
+            if name != "krt_source" {
+                say(&name, &value)?;
+            }
+        }
+        // BIRD's own numbers for its routes, of which there are none here.
+        let number = r.path_id.map_or(0, |id| id.0);
+        out.line(
+            code::ROUTE_TYPE,
+            &format!("\tInternal route handling values: 0L 0G 0S id {number}"),
+        )
+    }
+}
+
+/// How the traffic to a route with `a` is dropped, if it is.
+fn drops(a: &AttrSet) -> Option<&'static str> {
+    if a.forward() != Forward::Discard {
+        return None;
+    }
+    Hop::drops(a.next_hop_addr())
+}
+
 fn write_hop(line: &mut String, way: Option<&Way>, a: &AttrSet) {
-    line.push_str("\tvia ");
     let gateway = way.and_then(|w| w.gateway);
+    let interface = way.and_then(|w| w.interface.as_deref());
+    if gateway == Some(FibHop::NO_GATEWAY) {
+        line.push_str("\tdev ");
+        line.push_str(interface.unwrap_or("---"));
+        return;
+    }
+    line.push_str("\tvia ");
     text::address(line, gateway.unwrap_or(a.next_hop_addr()));
     line.push_str(" on ");
-    line.push_str(way.and_then(|w| w.interface.as_deref()).unwrap_or("---"));
+    line.push_str(interface.unwrap_or("---"));
     if way.is_some_and(|w| w.onlink) {
         line.push_str(" onlink");
     }
 }
 
-/// An extended community as BIRD prints it.
-fn extended_text(c: ExtendedCommunity) -> String {
-    let [kind, sub, rest @ ..] = c.0;
-    let name = match (kind, sub) {
-        (0..=2, 2) => "rt".to_owned(),
-        (0..=2, 3) => "ro".to_owned(),
-        _ => format!("unknown 0x{:x}", u16::from_be_bytes([kind, sub])),
-    };
-    let whole = u64::from_be_bytes(c.0);
-    // The number of the assigning AS or address, and the one that it assigned.
-    let (long, short) = ((whole >> 16) & 0xffff_ffff, whole & 0xffff);
-    match kind & 0xbf {
-        0 => format!(
-            "({name}, {}, {})",
-            u16::from_be_bytes([rest[0], rest[1]]),
-            whole & 0xffff_ffff
-        ),
-        1 => {
-            let address = Ipv4Addr::new(rest[0], rest[1], rest[2], rest[3]);
-            format!("({name}, {address}, {short})")
-        }
-        2 => format!("({name}, {long}, {short})"),
-        _ => format!(
-            "(generic, 0x{:x}, 0x{:x})",
-            whole >> 32,
-            whole & 0xffff_ffff
-        ),
-    }
-}
-
-/// The attributes, in the order of their codes.
-fn attributes(r: &RouteReport, from: Option<&RouterId>, out: &mut dyn Out) -> io::Result<()> {
-    let a = &*r.attrs;
-    let mut say =
-        |name: &str, value: &str| out.line(code::ATTRIBUTE, &format!("\t{name}: {value}"));
-    say("preference", &preference(r.peer).to_string())?;
-    let source = match LocalSource::of(r.peer) {
-        None => "BGP",
-        Some(LocalSource::Originated) => "static",
-        Some(LocalSource::Redistributed) => "inherit",
-        Some(LocalSource::Aggregated) => "aggregated",
-    };
-    let is_bgp = source == "BGP";
-    if is_bgp {
-        say("from", &r.peer.to_string())?;
-    }
-    say("source", source)?;
-    if is_bgp {
-        bgp_attributes(a, from, &mut say)?;
-    }
-    // BIRD's own numbers for its routes, of which there are none here.
-    let number = r.path_id.map_or(0, |id| id.0);
-    out.line(
-        code::ROUTE_TYPE,
-        &format!("\tInternal route handling values: 0L 0G 0S id {number}"),
-    )
-}
-
+/// Those of BGP. A route of `ours` has only what policy gave it.
 fn bgp_attributes(
     a: &AttrSet,
+    (ours, next_hop): (bool, bool),
     from: Option<&RouterId>,
     say: &mut impl FnMut(&str, &str) -> io::Result<()>,
 ) -> io::Result<()> {
-    say("bgp_origin", origin(a.origin()).0)?;
-    say("bgp_path", &Value::Path(path(a)).to_string())?;
-    say("bgp_next_hop", &a.next_hop_addr().to_string())?;
+    if !ours {
+        say("bgp_origin", origin(a.origin()).0)?;
+    }
+    if !ours || a.as_path().segments().next().is_some() {
+        say("bgp_path", &PathText(a.as_path()).to_string())?;
+    }
+    if next_hop {
+        say("bgp_next_hop", &a.next_hop_addr().to_string())?;
+    }
     if let Some(med) = a.med() {
         say("bgp_med", &med.to_string())?;
     }
-    say("bgp_local_pref", &a.local_pref().unwrap_or(100).to_string())?;
+    if let Some(n) = a.local_pref().or((!ours).then_some(100)) {
+        say("bgp_local_pref", &n.to_string())?;
+    }
     if a.atomic_aggregate() {
         say("bgp_atomic_aggr", "")?;
     }
@@ -400,9 +353,8 @@ fn bgp_attributes(
             say(name, &all.join(" "))
         }
     };
-    let [communities, _, large] = lists(a);
-    let text = |all: Vec<Value>| all.iter().map(Value::to_string).collect();
-    list("bgp_community", text(communities))?;
+    let communities = a.communities().map(|c| Value::Pair(c.0).to_string());
+    list("bgp_community", communities.collect())?;
     if let Some(r) = a.reflection() {
         // One that it came without is the neighbor's own ([`bgpfc_rib::Reflection`]).
         let ours = r.clusters.is_empty() && r.originator.as_ref() == from;
@@ -417,9 +369,13 @@ fn bgp_attributes(
     }
     list(
         "bgp_ext_community",
-        a.ext_communities().map(extended_text).collect(),
+        (a.ext_communities())
+            .map(|c| extended_text(u64::from_be_bytes(c.0)))
+            .collect(),
     )?;
-    list("bgp_large_community", text(large))?;
+    let large =
+        (a.large_communities()).map(|c| Value::Lc([c.global, c.local1, c.local2]).to_string());
+    list("bgp_large_community", large.collect())?;
     list(
         "bgp_otc",
         a.otc().iter().map(|asn| asn.0.to_string()).collect(),
@@ -474,9 +430,27 @@ impl Session<'_> {
         Ok(families)
     }
 
+    /// Who `c` names, which routes go to.
+    fn receiver(c: &Channel, v: &View, names: &HashMap<IpAddr, Arc<str>>) -> Result<To, Failed> {
+        let written = v.config.bird.as_ref();
+        let kernel = match written {
+            Some(s) => (s.protocols.iter())
+                .find(|p| p.kind == "Kernel" && *p.name == *c.protocol)
+                .and_then(|p| p.channels.first().map(|c| &*c.name == "ipv4")),
+            None if c.protocol == "kernel1" => Some(true),
+            None if c.protocol == "kernel2" => Some(false),
+            None => None,
+        };
+        Ok(match kernel {
+            Some(true) => To::Kernel(AddressFamily::IPV4_UNICAST),
+            Some(false) => To::Kernel(AddressFamily::IPV6_UNICAST),
+            None => To::Neighbor(Session::neighbor(c, names)?),
+        })
+    }
+
     /// The neighbor that `c` names.
-    fn neighbor(c: &Channel, names: &HashMap<IpAddr, String>) -> Result<IpAddr, Failed> {
-        let mut found = names.iter().filter(|(_, n)| **n == c.protocol);
+    fn neighbor(c: &Channel, names: &HashMap<IpAddr, Arc<str>>) -> Result<IpAddr, Failed> {
+        let mut found = names.iter().filter(|(_, n)| ***n == c.protocol);
         found.next().map(|(a, _)| *a).ok_or_else(|| {
             let text = format!("syntax error, unexpected CF_SYM_UNDEFINED: {}", c.protocol);
             Failed::Said(code::PARSE_ERROR, text)
@@ -484,11 +458,6 @@ impl Session<'_> {
     }
 
     pub(super) fn routes(&self, r: &ShowRoute, out: &mut dyn Out) -> Done {
-        if let Some(Filter::Named(n)) = &r.filter {
-            let text =
-                format!("Not in bgpfc: `{n}` would be a policy; use `where` or `filter {{ ... }}`");
-            return Err(Failed::Said(code::DENIED, text));
-        }
         // The coordinator and the RIB thread at the same time.
         let v = self.ask_view()?;
         let ways = control::rib_next_hops(self.ctx);
@@ -499,17 +468,20 @@ impl Session<'_> {
         }
         .map(|(p, which)| control::rib_routes(self.ctx, p.family(), Some(p), None, which));
         let v = v.recv_timeout(COORDINATOR).map_err(|_| silent())?;
-        let families = Session::tables(r, &v)?;
+        let mut families = Session::tables(r, &v)?;
         let names = Session::names(&v);
         let exports = match &r.exports {
-            Some((how, c)) => Some((*how, Session::neighbor(c, &names)?)),
+            Some((how, c)) => Some((*how, Session::receiver(c, &v, &names)?)),
             None => None,
         };
         let of_channel = match &r.channel_table {
             Some((_, c)) => Some(Session::neighbor(c, &names)?),
             None => None,
         };
-        if let Some((_, to)) = exports {
+        if let Some((_, To::Kernel(family))) = exports {
+            families.retain(|f| *f == family);
+        }
+        if let Some((_, To::Neighbor(to))) = exports {
             let up = |(a, b): &(IpAddr, Brief)| *a == to && b.state == State::Established;
             if !control::briefs(self.ctx)?.iter().any(up) {
                 let text = "Requested 'show route export' to protocols which aren't accepting exports at all.";
@@ -517,8 +489,11 @@ impl Session<'_> {
             }
         }
         if let Some(p) = &r.protocol {
-            let others = ["static1", "kernel1", "aggregate1"];
-            if !names.values().any(|n| n == p) && !others.contains(&p.as_str()) {
+            let is_other = match &v.config.bird {
+                Some(b) => b.protocols.iter().any(|o| *o.name == **p),
+                None => ["static1", "kernel1", "aggregate1"].contains(&p.as_str()),
+            };
+            if !is_other && !names.values().any(|n| **n == **p) {
                 let text = format!("syntax error, unexpected CF_SYM_UNDEFINED: {p}");
                 return Err(Failed::Said(code::PARSE_ERROR, text));
             }
@@ -534,7 +509,11 @@ impl Session<'_> {
             return self.count(&families, r.primary, out);
         }
         let started = self.time(v.started, &TimeFormat::SHORT);
-        let shown = self.shown(r, names, started, ways.get()?)?;
+        let own = v.config.bird.as_deref();
+        let declared = |n| own.and_then(|b| attribute(&b.symbols, n));
+        let mut shown = self.shown(r, names, started, ways.get()?, &declared)?;
+        let written = own.into_iter().flat_map(|b| &b.protocols);
+        shown.own = written.map(|p| Arc::clone(&p.name)).collect();
         let several = families.len() > 1;
         let mut total = Counts::default();
         let mut any = false;
@@ -597,9 +576,10 @@ impl Session<'_> {
     fn shown<'a>(
         &self,
         r: &'a ShowRoute,
-        names: HashMap<IpAddr, String>,
+        names: HashMap<IpAddr, Arc<str>>,
         started: String,
         ways: NextHopsReport,
+        declared: &'a dyn Fn(u16) -> Option<(String, Attribute)>,
     ) -> Result<Shown<'a>, Failed> {
         let (now, briefs) = (Instant::now(), control::briefs(self.ctx)?);
         let since = (briefs.iter())
@@ -622,9 +602,17 @@ impl Session<'_> {
         });
         // Only a filter asks for it.
         let rpki = (r.filter.as_ref()).and_then(|_| control::rpki_report(self.ctx).ok());
+        // So does the way of a route of the kernel's own.
+        let links = match r.stats {
+            Stats::CountOnly => HashMap::new(),
+            _ => super::show::link_names()?,
+        };
         Ok(Shown {
             asked: r,
             names,
+            own: Vec::new(),
+            named: declared,
+            links,
             since: since.collect(),
             started,
             ids: ids.collect(),
@@ -637,7 +625,7 @@ impl Session<'_> {
     fn table(
         &self,
         t: &mut Table<'_>,
-        (exports, of_channel): (Option<(Exports, IpAddr)>, Option<IpAddr>),
+        (exports, of_channel): (Option<(Exports, To)>, Option<IpAddr>),
         early: Option<control::Later<Vec<RouteReport>>>,
         out: &mut dyn Out,
     ) -> Result<(), Failed> {
@@ -659,9 +647,14 @@ impl Session<'_> {
             _ => None,
         };
         let which = match exports {
-            Some((Exports::NoExport, peer)) => Which::Refused(peer),
-            Some((Exports::Export | Exports::Exported, peer)) => Which::Exported(peer),
-            Some((Exports::PreExport, peer)) => Which::Offered(peer),
+            Some((Exports::NoExport, To::Neighbor(peer))) => Which::Refused(peer),
+            Some((Exports::Export | Exports::Exported, To::Neighbor(peer))) => {
+                Which::Exported(peer)
+            }
+            Some((Exports::PreExport, To::Neighbor(peer))) => Which::Offered(peer),
+            Some((Exports::PreExport, To::Kernel(_))) => Which::Used,
+            Some((Exports::NoExport, To::Kernel(_))) => Which::NotInstalled,
+            Some((_, To::Kernel(_))) => Which::Installed,
             _ if r.filtered => Which::Held,
             _ if r.primary && of_channel.is_none() => Which::Used,
             _ => Which::Every,
@@ -691,27 +684,40 @@ impl Session<'_> {
 
     pub(super) fn own_routes(&self, name: Option<&str>, out: &mut dyn Out) -> Done {
         let v = self.view()?;
-        let own = v.config.originate.as_ref();
-        let (Some(own), None | Some("static1")) = (own, name) else {
+        let all = self.others(&v, &Protocols::All);
+        let is_static = |o: &&Other| o.kind == "Static" && name.is_none_or(|n| *o.name == *n);
+        let mut statics = all.iter().filter(is_static);
+        let Some(first) = statics.next() else {
             return Err(Session::not_running("Static", name));
         };
-        for p in &own.networks {
-            let state = control::rib_routes(
-                self.ctx,
-                p.prefix.family(),
-                Some(p.prefix),
-                None,
-                Which::Used,
-            )
-            .get()?;
-            let there = state.iter().any(|r| LocalSource::of(r.peer).is_some());
-            let dormant = if there { "" } else { " (dormant)" };
-            let to = if p.discard {
-                "blackhole"
-            } else {
-                "unreachable"
+        let there = control::rib_own(self.ctx).get()?;
+        // As BIRD asks for a name if there are several.
+        if statics.next().is_some() {
+            let text = "There are multiple Static protocols running".to_owned();
+            return Err(Failed::Said(code::PARSE_ERROR, text));
+        }
+        let own = v.config.originate.iter().flat_map(|o| &o.networks);
+        for p in own.filter(|p| first.source.is_none() || p.source == first.source) {
+            let is_there = |r: &RouteReport| {
+                r.prefix == p.prefix && LocalSource::of(r.peer) == Some(LocalSource::Originated)
             };
-            let text = format!("{}\t{to}{dormant}", p.prefix);
+            let dormant = if there.iter().any(is_there) {
+                ""
+            } else {
+                " (dormant)"
+            };
+            let to = match &p.way {
+                Some(way) => match way {
+                    config::Way::Gateway(a) => format!("\n\tvia {a}"),
+                    config::Way::Link(name) => format!("\n\tdev {name}"),
+                    config::Way::Recursive(a) => format!("\trecursive {a}"),
+                    config::Way::Unreachable => "\tunreachable".to_owned(),
+                    config::Way::Prohibit => "\tprohibited".to_owned(),
+                },
+                None if p.discard => "\tblackhole".to_owned(),
+                None => "\tunreachable".to_owned(),
+            };
+            let text = format!("{}{to}{dormant}", p.prefix);
             out.line(code::STATIC_ROUTE, &text)?;
         }
         Ok(nothing())
@@ -774,7 +780,7 @@ impl Table<'_> {
     fn network(
         &mut self,
         routes: &[RouteReport],
-        exports: Option<(Exports, IpAddr)>,
+        exports: Option<(Exports, To)>,
         of_channel: Option<IpAddr>,
         out: &mut dyn Out,
     ) -> Result<(), Failed> {
@@ -792,7 +798,7 @@ impl Table<'_> {
             self.counts.networks += usize::from(!some);
             some = true;
             // Only the best goes to a neighbor, and never back to who it is from.
-            let goes = exports.is_none_or(|(_, to)| r.best && r.peer != to);
+            let goes = exports.is_none_or(|(_, to)| r.best && to != To::Neighbor(r.peer));
             if !goes || !self.shown.wants(r) {
                 continue;
             }

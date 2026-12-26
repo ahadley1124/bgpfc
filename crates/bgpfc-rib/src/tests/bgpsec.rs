@@ -56,6 +56,7 @@ fn with(policies: Box<dyn Policies>, peers: &[&PeerInfo]) -> Rib {
 /// The messages in `out` to `to`, as it reads them.
 fn sent(out: &[Output], to: &PeerInfo) -> Vec<UpdateMessage> {
     let ctx = DecodeContext {
+        local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
         four_octet_as: true,
@@ -175,7 +176,7 @@ impl Policies for Prepend {
     ) -> crate::Verdict {
         let mut a = a.unpack();
         a.as_path = a.as_path.prepend(Asn(self.0)).prepend(Asn(self.0));
-        crate::Verdict::Modified(a)
+        crate::Verdict::Modified(a.into())
     }
 }
 

@@ -13,7 +13,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use bgpfc_config::Config;
-use bgpfc_config::ast::GracefulShutdown;
+use bgpfc_config::ast::{Also, GracefulShutdown};
 use bgpfc_wire::update::PeerKind;
 
 /// How long a session is drained before it closes, unless the operator
@@ -73,6 +73,8 @@ pub(crate) struct Drains {
     configured: BTreeSet<IpAddr>,
     /// Those shut down by order.
     ordered: BTreeMap<IpAddr, Ordered>,
+    /// Those that the file has disabled.
+    disabled: BTreeSet<IpAddr>,
     /// Those whose thread has not been told of its latest state.
     pub(crate) untold: BTreeSet<IpAddr>,
 }
@@ -99,10 +101,26 @@ fn external(config: &Config) -> impl Iterator<Item = IpAddr> {
 impl Drains {
     /// The file's, at the start.
     pub(crate) fn new(config: &Config) -> Drains {
-        Drains {
+        let mut drains = Drains {
             configured: configured(config),
             ..Drains::default()
-        }
+        };
+        drains.disable(config);
+        drains
+    }
+
+    /// Stop the neighbors that are `disabled` in `config` and were not in the one before, and
+    /// start those that are so no more: what a command did to the others stays, as BIRD has it.
+    fn disable(&mut self, config: &Config) {
+        let is = |n: &&bgpfc_config::ast::Neighbor| n.also.contains(&Also::Disabled);
+        let now: BTreeSet<IpAddr> = (config.neighbors.iter().filter(is))
+            .map(|n| n.addr)
+            .collect();
+        let before = std::mem::replace(&mut self.disabled, now);
+        let new: Vec<IpAddr> = self.disabled.difference(&before).copied().collect();
+        let gone: Vec<IpAddr> = before.difference(&self.disabled).copied().collect();
+        self.stop(&new, None, Instant::now());
+        self.start(&gone);
     }
 
     /// Follow a reload to `config`: orders stay, but for neighbors that are
@@ -115,6 +133,7 @@ impl Drains {
         let there: BTreeSet<IpAddr> = config.neighbors.iter().map(|n| n.addr).collect();
         // One that is only to be down may be internal.
         (self.ordered).retain(|addr, o| external.contains(addr) || o.down && there.contains(addr));
+        self.disable(config);
     }
 
     /// Carry out `order` for the neighbors of `config`, and say what was

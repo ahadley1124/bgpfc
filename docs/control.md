@@ -131,11 +131,11 @@ for the other families `vpn4tab`, `flow4tab` and so on.
 | Command | In bgpfcd |
 |---|---|
 | `show status`, `show protocols [all] [NAME\|"PATTERN"]`, `show interfaces [summary]`, `show threads`, `show symbols`, `show static`, `show bfd sessions`, `show mpls ranges` | as in BIRD |
-| `show route [[for\|in] NET\|IP] [table T\|all] [filter { ... }\|where EXPRESSION] [all] [primary] [filtered] [export\|preexport\|noexport\|exported P] [protocol P] [stats\|count]` | as in BIRD. The networks are in order. The time of a route is when the session it came in came up: when each last changed would take a quarter more memory. `filtered` lists the held routes: those an import policy rejects are not kept |
+| `show route [[for\|in] NET\|IP] [table T\|all] [filter { ... }\|where EXPRESSION] [all] [primary] [filtered] [export\|preexport\|noexport\|exported P] [protocol P] [stats\|count]` | as in BIRD. The networks are in order. The time of a route is when the session it came in came up: when each last changed would take a quarter more memory. `filtered` lists the held routes: those an import policy rejects are kept with `import keep filtered` alone |
 | `disable`, `enable`, `restart`, `reload filters [in\|out]`, `reload bgp [in\|out]` `NAME\|"PATTERN"\|all ["MESSAGE"]` | as in BIRD, MESSAGE for the neighbor (RFC 9003). `disable` lasts until `enable` or the next start, and over reloads |
-| `configure [soft] ["FILE"] [timeout [N]]`, `configure check\|confirm\|undo\|status` | as in BIRD. FILE is in bgpfcd's language. `soft` leaves the routes that are there as they are where only policies changed |
+| `configure [soft] ["FILE"] [timeout [N]]`, `configure check\|confirm\|undo\|status` | as in BIRD. FILE is in either language. `soft` leaves the routes that are there as they are where only policies changed |
 | `down`, `graceful restart` | as in BIRD. The second leaves without a word to the neighbors, and the kernel's routes in place, for a start with `graceful-restart yes` to go on from |
-| `eval EXPRESSION` | constants, sets, paths, communities and their operators; no functions of a configuration |
+| `eval EXPRESSION` | as in BIRD, with the functions, constants and so on of a configuration in BIRD's language ([`docs/bird.md`](bird.md)) |
 | `show memory` | what the process has, all together |
 | `mrt dump table T to "FILE"` | the Adj-RIBs-In of all families, as `dump mrt`; no `where` |
 | `dump routes\|protocols\|interfaces\|resources "FILE"` | what `show` says of them, in a file that must not be there yet |
@@ -143,11 +143,13 @@ for the other families `vpn4tab`, `flow4tab` and so on.
 | `timeformat`, `restrict`, `echo off`, `mrtdump off` | as in BIRD; there is nothing to echo |
 | `show ospf ...`, `show rip ...`, `show babel ...`, `show radv ...` | that there is none running, as BIRD without it says. OSPF and IS-IS are bgpfc-igpd's, which answers `show ospf ...` over its own sockets (`docs/igp.md`) |
 
-In a filter there are all attributes of BGP, `net`, `proto`, `source`, `from`, `gw`, `ifname`,
-`preference` and the others of a route, `~`, `defined()`, `roa_check(T)`, the methods of
-paths and lists that tell something of them, and the statements `if`, `accept` and
-`reject`. There are no variables, no `case` and no functions, and a filter changes nothing
-of a route. The names of bgpfcd's policies are no filters of BIRD's.
+In a filter there is the whole language, and `filter NAME` is one of a configuration in BIRD's
+language ([`docs/bird.md`](bird.md)); the names of bgpfcd's own policies are no filters of BIRD's. `gw`, `ifname`,
+`local_metric` and `roa_check()` of any prefix and AS work here too, where nothing depends on the
+outcome but what is shown. A filter changes nothing of a route.
+
+With a configuration in BIRD's language the protocols are those of the file, by their names and in
+the order that BIRD has.
 
 `Route change stats` count what came since the session came up, in all families together, and have
 `---` for what bgpfcd does not count. The errors for commands that are wrong have the same number, and the

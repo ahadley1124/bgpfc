@@ -14,6 +14,7 @@ bgpfc-config.workspace = true
 bgpfc-control.workspace = true
 bgpfc-crypto.workspace = true
 bgpfc-fib.workspace = true
+bgpfc-filter.workspace = true
 bgpfc-fsm.workspace = true
 bgpfc-log.workspace = true
 bgpfc-bmp.workspace = true

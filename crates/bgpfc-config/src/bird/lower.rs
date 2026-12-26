@@ -1,0 +1,884 @@
+//! From what a file in BIRD's language says to what bgpfcd runs.
+//!
+//! What bgpfcd does otherwise than the file asks for is an error here. Where BIRD has a
+//! default that bgpfcd's own language has another for, BIRD's counts.
+
+mod neighbor;
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bgpfc_filter::tree::{Does, Expr, Op, Statement};
+use bgpfc_filter::visit::{Act, visit};
+use bgpfc_filter::{At, Attribute, Filter, Known, Net, Symbols, Uses, Value};
+use bgpfc_log::Level;
+use bgpfc_rpki::{AspaMode, Enforcement, Startup};
+use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::scope;
+use bgpfc_wire::types::AddressFamily;
+
+use super::others::{Learn, Route, To};
+use super::read::{Channel, File, Kind, Log, LogTo, Protocol, Through, dotted};
+use super::{ChannelFilter, Direct, Filtering, Settings, ShownChannel};
+use crate::ast::{
+    BmpStation, BmpView, Config, FibMode, MrtFile, Multipath, Network, Originate, Redistribute,
+    RpkiCache, RpkiMode, Way,
+};
+use crate::error::{ConfigError, Pos};
+
+/// `RTPROT_BIRD` (`<linux/rtnetlink.h>`): who put a route in the kernel.
+const RTPROT_BIRD: u8 = 12;
+/// `RTPROT_KERNEL`: the kernel's own, those of the addresses of interfaces.
+const RTPROT_KERNEL: u8 = 2;
+/// The metric that BIRD gives the kernel's routes without `metric`.
+const KERNEL_METRIC: u32 = 32;
+/// Where `birdc` looks for the socket, as Debian and Ubuntu have it.
+const SOCKET: &str = "/run/bird/bird.ctl";
+/// How long routes are kept without a word from the cache, without `expire`.
+const EXPIRE: u32 = 7200;
+
+/// What the preference of a protocol's routes is without `preference`.
+fn preference(kind: &Kind) -> u32 {
+    match kind {
+        Kind::Direct(_) => 240,
+        Kind::Static(_) => 200,
+        Kind::Pipe(_) => 70,
+        Kind::Kernel(_) => 10,
+        _ => 100,
+    }
+}
+
+/// What only the kernel's side of bgpfcd knows of a route, or nobody here.
+const ELSEWHERE: [Known; 12] = [
+    Known::Gw,
+    Known::Ifname,
+    Known::Ifindex,
+    Known::Weight,
+    Known::Onlink,
+    Known::GwMpls,
+    Known::IgpMetric,
+    Known::LocalMetric,
+    Known::MplsLabel,
+    Known::MplsPolicy,
+    Known::MplsClass,
+    Known::AspaProviders,
+];
+
+/// Whether `a` is for the kernel alone.
+fn of_kernel(a: Attribute) -> bool {
+    use Known::{KrtMetric, KrtPrefsrc, KrtRealm, KrtScope, KrtSource};
+    match a {
+        Attribute::Kernel(_) => true,
+        Attribute::Known(k) => {
+            matches!(k, KrtPrefsrc | KrtRealm | KrtScope | KrtSource | KrtMetric)
+        }
+        _ => false,
+    }
+}
+
+/// Makes the configuration.
+struct Lower<'f> {
+    file: &'f File,
+    config: Config,
+    bird: Settings,
+    pos: &'f dyn Fn(&At) -> Pos,
+    errors: Vec<ConfigError>,
+}
+
+/// The configuration that `file` is.
+///
+/// # Errors
+/// Everything in it that bgpfcd does not do.
+pub(super) fn lower(
+    file: &File,
+    symbols: Symbols,
+    pos: &dyn Fn(&At) -> Pos,
+) -> Result<Config, Vec<ConfigError>> {
+    // The defaults of whatever the file says nothing of are bgpfcd's own.
+    let blank = "router-id 192.0.2.1; local-as 64512;";
+    let config = crate::parse_str("", blank).map_err(|e| e.errors)?;
+    let mut l = Lower {
+        file,
+        config,
+        bird: Settings {
+            symbols: Arc::new(symbols),
+            tables: file
+                .tables
+                .iter()
+                .map(|t| (Arc::clone(&t.name), t.kind))
+                .collect(),
+            ..Settings::default()
+        },
+        pos,
+        errors: Vec::new(),
+    };
+    l.globals();
+    l.tables();
+    l.kernels();
+    l.own_routes();
+    l.rpki();
+    l.stations_and_dumps();
+    l.neighbors();
+    l.shown();
+    if l.errors.is_empty() {
+        l.config.bird = Some(Box::new(l.bird));
+        Ok(l.config)
+    } else {
+        Err(l.errors)
+    }
+}
+
+/// The family of a channel.
+fn family(name: &str) -> Option<AddressFamily> {
+    Some(match name {
+        "ipv4" => AddressFamily::IPV4_UNICAST,
+        "ipv6" => AddressFamily::IPV6_UNICAST,
+        "ipv4 mpls" => AddressFamily::IPV4_LABELED,
+        "ipv6 mpls" => AddressFamily::IPV6_LABELED,
+        "vpn4 mpls" => AddressFamily::IPV4_VPN,
+        "vpn6 mpls" => AddressFamily::IPV6_VPN,
+        "flow4" => AddressFamily::IPV4_FLOW,
+        "flow6" => AddressFamily::IPV6_FLOW,
+        "evpn" => AddressFamily::EVPN,
+        _ => return None,
+    })
+}
+
+/// A filter that accepts everything, or nothing.
+fn plain(accepts: bool) -> Vec<Statement> {
+    let does = if accepts { Does::Accept } else { Does::Reject };
+    vec![Statement { line: 0, does }]
+}
+
+fn set(attribute: Known, value: u32) -> Statement {
+    Statement {
+        line: 0,
+        does: Does::Set(Attribute::Known(attribute), Expr::Is(Value::Int(value))),
+    }
+}
+
+/// Whether the two do the same: the same filter, not only an equal one, which would take
+/// long to find out for each neighbor.
+fn same(a: &ChannelFilter, b: &ChannelFilter) -> bool {
+    let through = match (&a.through, &b.through) {
+        (Through::Filter(a), Through::Filter(b)) => Arc::ptr_eq(a, b),
+        (a, b) => a == b,
+    };
+    through
+        && (a.family, a.within, a.before, a.next_hop) == (b.family, b.within, b.before, b.next_hop)
+}
+
+impl<'f> Lower<'f> {
+    fn wrong(&mut self, at: &At, what: impl Into<String>) {
+        let error = ConfigError::new((self.pos)(at), what);
+        // What a template has wrong is wrong with each that is made from it.
+        if !self.errors.contains(&error) {
+            self.errors.push(error);
+        }
+    }
+
+    fn warn(&mut self, at: &At, what: impl Into<String>) {
+        let warning = ConfigError::new((self.pos)(at), what);
+        self.config.warnings.push(warning);
+    }
+
+    /// The place of `p` among the protocols, as [`Settings::protocols`] has them.
+    fn place(&self, p: &Protocol) -> Option<u16> {
+        let at = self.protocols().position(|o| o.name == p.name)?;
+        u16::try_from(at).ok()
+    }
+
+    /// The protocols there are, templates left out.
+    fn protocols(&self) -> impl Iterator<Item = &'f Protocol> + use<'f> {
+        self.file.protocols.iter().filter(|p| !p.is_template)
+    }
+
+    /// `log`: BIRD's classes are more than our levels.
+    fn log(&mut self, log: &Log) {
+        let to = match &log.to {
+            LogTo::Stderr => bgpfc_log::To::Stderr,
+            LogTo::Syslog(name) => bgpfc_log::To::Syslog(name.to_string()),
+            LogTo::File(path, limit) => bgpfc_log::To::File {
+                path: (&**path).into(),
+                limit: (limit.as_ref()).map(|(most, old)| (u64::from(*most), (&**old).into())),
+            },
+            LogTo::Fixed(_) => {
+                self.wrong(&log.at, "bgpfcd has no log of a fixed size: use a limit");
+                return;
+            }
+            LogTo::Udp => {
+                self.wrong(&log.at, "bgpfcd does not send its log to another host");
+                return;
+            }
+        };
+        let is_in = |level: &Level| {
+            let names: &[&str] = match level {
+                Level::Error => &["error", "fatal", "bug"],
+                Level::Warn => &["warning", "auth", "remote"],
+                Level::Info => &["info"],
+                Level::Debug | Level::Trace => &["debug", "trace"],
+            };
+            log.classes.is_empty() || log.classes.iter().any(|c| names.contains(&c.as_str()))
+        };
+        let levels = Level::ALL.into_iter().filter(is_in).collect();
+        self.config.logs.push(bgpfc_log::Target { to, levels });
+    }
+
+    fn globals(&mut self) {
+        let file = self.file;
+        for (at, note) in &file.notes {
+            self.warn(at, note.clone());
+        }
+        let first = At {
+            file: "".into(),
+            line: 1,
+            col: 1,
+        };
+        match (file.router_id, &file.router_id_from) {
+            (Some(0), _) => self.wrong(&first, "Router ID must not be 0"),
+            (Some(id), _) => self.config.router_id = bgpfc_wire::types::RouterId::from(dotted(id)),
+            // bgpfcd looks once it is where it runs: this one stands there for the checks.
+            (None, from) => {
+                self.config.router_id = bgpfc_wire::types::RouterId::from(dotted(u32::MAX));
+                let patterns = from.as_ref().map_or_else(Vec::new, |f| f.1.clone());
+                self.bird.router_id_from = Some(patterns);
+            }
+        }
+        for log in &file.logs {
+            self.log(log);
+        }
+        if file.debug {
+            self.config.log_level = bgpfc_log::Level::Debug;
+        }
+        let first = file.sockets.first();
+        let path = first.map_or(SOCKET, |s| &*s.0);
+        self.config.control.bird_socket = Some(path.into());
+        self.bird.restricted = first.is_some_and(|s| s.1);
+        if let Some((at, _)) = &file.mrtdump {
+            let used = file.mrtdump_all || self.protocols().any(|p| p.mrtdump == Some(true));
+            if used {
+                self.wrong(
+                    at,
+                    "bgpfcd has no `mrtdump`: `updates` of `mrt` in its own language is the same",
+                );
+            }
+        }
+        for p in self.protocols() {
+            if p.router_id.is_some_and(|id| file.router_id != Some(id)) {
+                self.wrong(&p.at, "bgpfcd has one router ID for all protocols");
+            }
+        }
+        self.vrf();
+    }
+
+    /// All protocols are of one VRF, or of none.
+    fn vrf(&mut self) {
+        let mut all = self.protocols().filter(|p| {
+            matches!(
+                p.kind,
+                Kind::Bgp(_) | Kind::Kernel(_) | Kind::Direct(_) | Kind::Static(_)
+            )
+        });
+        let Some(first) = all.next() else { return };
+        if let Some(other) = all.find(|p| p.vrf != first.vrf) {
+            self.wrong(&other.at, "bgpfcd is of one VRF: run one for each");
+        }
+        self.config.vrf = first.vrf.as_ref().map(|name| crate::ast::Vrf {
+            name: name.to_string(),
+            vpn: None,
+        });
+    }
+
+    /// There is one table for each kind of routes, whatever it is called.
+    fn tables(&mut self) {
+        let file = self.file;
+        let mut used: Vec<(u8, Arc<str>)> = Vec::new();
+        for p in self.protocols() {
+            for c in &p.channels {
+                let name = self.table_of(c);
+                let kind = file
+                    .tables
+                    .iter()
+                    .find(|t| t.name == name)
+                    .map_or(0, |t| t.kind);
+                match used.iter().find(|u| u.0 == kind) {
+                    Some(u) if u.1 != name => {
+                        let text = format!(
+                            "bgpfcd has one table for each kind of routes, and here are `{}` and \
+                             `{name}`",
+                            u.1
+                        );
+                        self.wrong(&c.at, text);
+                    }
+                    Some(_) => {}
+                    None => used.push((kind, name)),
+                }
+            }
+        }
+    }
+
+    /// The table of a channel: without a name, the first of its kind.
+    fn table_of(&self, c: &Channel) -> Arc<str> {
+        if let Some(t) = &c.table {
+            return Arc::clone(t);
+        }
+        let kind = c.name.split(' ').next().and_then(super::read::net);
+        let found = self.file.tables.iter().find(|t| Some(t.kind) == kind);
+        found.map_or_else(|| "".into(), |t| Arc::clone(&t.name))
+    }
+
+    /// The routes that go to the kernel.
+    fn kernels(&mut self) {
+        let fib = &mut self.config.fib;
+        fib.protocol = RTPROT_BIRD;
+        fib.metric = KERNEL_METRIC;
+        let mut seen: Option<(Option<u32>, Option<u32>, Option<u8>)> = None;
+        for p in self.protocols() {
+            let Kind::Kernel(k) = &p.kind else { continue };
+            let [c] = &p.channels[..] else {
+                let what = if p.channels.is_empty() {
+                    "Channel not specified"
+                } else {
+                    "Different channel type"
+                };
+                self.wrong(&p.at, what);
+                continue;
+            };
+            let family = match c.name.as_str() {
+                "ipv4" => AddressFamily::IPV4_UNICAST,
+                "ipv6" => AddressFamily::IPV6_UNICAST,
+                _ => {
+                    self.wrong(&c.at, "bgpfcd has IP routes alone for the kernel");
+                    continue;
+                }
+            };
+            if p.disabled {
+                continue;
+            }
+            if self.bird.kernel.iter().any(|k| k.family == family) {
+                let text = format!("Kernel syncer ({}) already attached to table", p.name);
+                self.wrong(&p.at, text);
+                continue;
+            }
+            let own = (k.table, k.metric, k.paths);
+            if seen.is_some_and(|s| s != own) {
+                self.wrong(
+                    &p.at,
+                    "`kernel table`, `metric` and `merge paths` have to be the same for IPv4 and \
+                     IPv6",
+                );
+            }
+            seen = Some(own);
+            self.config.fib.persist |= k.persist;
+            let mut through = ChannelFilter::new(family, c.export.clone().unwrap_or(Through::None));
+            through.within = c.export_in;
+            if through.through != Through::None {
+                self.config.fib.mode = FibMode::Install;
+            }
+            self.check(&c.at, Some(&through.through), true);
+            self.bird.kernel.push(through);
+        }
+        let Some((table, metric, paths)) = seen else {
+            return;
+        };
+        self.config.fib.table = table.unwrap_or(self.config.fib.table);
+        self.config.fib.metric = metric.unwrap_or(KERNEL_METRIC);
+        if let Some(most) = paths {
+            let most = most.min(crate::ast::Multipath::MAX);
+            self.config.multipath = Multipath {
+                external: most,
+                internal: most,
+                relax: true,
+            };
+        }
+    }
+
+    /// What the filter of a channel may do. BIRD's filters see more of a route than bgpfcd's:
+    /// what there is nothing of here must not look as if it were not there.
+    fn check(&mut self, at: &At, through: Option<&Through>, to_kernel: bool) {
+        let Some(Through::Filter(f)) = through else {
+            return;
+        };
+        let mut found: Vec<(String, u32)> = Vec::new();
+        visit(&f.body, &mut |act, line| {
+            let text = match act {
+                Act::Reads(Attribute::Known(k)) if ELSEWHERE.contains(&k) => {
+                    format!("bgpfcd tells filters nothing of `{}`", Attribute::Known(k))
+                }
+                Act::Sets(Attribute::Known(k)) if ELSEWHERE.contains(&k) || k == Known::From => {
+                    format!("filters cannot set `{}` with bgpfcd", Attribute::Known(k))
+                }
+                Act::Sets(a) if of_kernel(a) || to_kernel && !matches!(a, Attribute::Own(..)) => {
+                    if a == Attribute::Known(Known::KrtPrefsrc) {
+                        return;
+                    }
+                    format!("bgpfcd gives the kernel's routes no `{a}`: `krt_prefsrc` alone")
+                }
+                Act::ChecksOther => "bgpfcd checks a route's own origin alone: \
+                                     `roa_check(TABLE, net, bgp_path.last)`"
+                    .to_owned(),
+                Act::ChecksPath => "bgpfcd has no `aspa_check` for filters".to_owned(),
+                _ => return,
+            };
+            if !found.contains(&(text.clone(), line)) {
+                found.push((text, line));
+            }
+        });
+        let name = f
+            .name
+            .as_deref()
+            .map_or_else(String::new, |n| format!(" {n}"));
+        for (text, line) in found {
+            self.wrong(at, format!("{text} (the filter{name}, line {line})"));
+        }
+    }
+
+    /// Those of `static`, and those that `direct` and `learn` take from the kernel.
+    fn own_routes(&mut self) {
+        let mut networks: Vec<Network> = Vec::new();
+        let mut channels: Vec<ChannelFilter> = Vec::new();
+        let mut settings: Vec<Statement> = Vec::new();
+        let mut pos = Pos { line: 1, col: 1 };
+        for p in self.protocols() {
+            let Kind::Static(s) = &p.kind else { continue };
+            let Some(c) = self.own_channel(p) else {
+                continue;
+            };
+            if p.disabled {
+                continue;
+            }
+            pos = (self.pos)(&p.at);
+            for r in &s.routes {
+                if let Net::Roa(..) | Net::Aspa(_) = r.net {
+                    self.wrong(&r.at, "bgpfcd has ROAs and ASPAs from caches alone");
+                    break;
+                }
+                let Some(mut network) = self.network(r) else {
+                    continue;
+                };
+                network.source = self.place(p);
+                if networks.iter().any(|n| n.prefix == network.prefix) {
+                    let text = format!("bgpfcd has one static route to {}", network.prefix);
+                    self.wrong(&r.at, text);
+                    continue;
+                }
+                if let Some(f) = &r.with {
+                    self.check(&r.at, Some(&Through::Filter(Arc::clone(f))), false);
+                    settings.push(only_for(network.prefix, f));
+                }
+                networks.push(network);
+            }
+            let Some(family) = family(&c.name) else {
+                self.wrong(&c.at, "bgpfcd has static routes to IP prefixes alone");
+                continue;
+            };
+            self.check(&c.at, c.import.as_ref(), false);
+            let import = c.import.clone().unwrap_or(Through::All);
+            let before = c.preference.filter(|n| *n != 200);
+            if let Some(there) = channels.iter().find(|o| o.family == family) {
+                if there.through != import || there.before.preference != before {
+                    self.wrong(
+                        &c.at,
+                        "the static routes of one family have one import filter and preference",
+                    );
+                }
+                continue;
+            }
+            let mut filter = ChannelFilter::new(family, import);
+            filter.before.preference = before;
+            channels.push(filter);
+        }
+        if networks.is_empty() {
+            self.taken_routes();
+            return;
+        }
+        if !settings.is_empty() {
+            for c in &mut channels {
+                let mut body = settings.clone();
+                let more = body_of(&c.through);
+                body.extend(more.0);
+                c.through = Through::Filter(made(body, more.1));
+            }
+        }
+        let policy = self.filtering("static", channels);
+        self.config.originate = Some(Originate {
+            pos,
+            policy: Some(policy),
+            networks,
+        });
+        self.taken_routes();
+    }
+
+    /// The one channel of a protocol that has one.
+    fn own_channel(&mut self, p: &'f Protocol) -> Option<&'f Channel> {
+        if let [c] = &p.channels[..] {
+            return Some(c);
+        }
+        let what = if p.channels.is_empty() {
+            "Channel not specified"
+        } else {
+            "Different channel type"
+        };
+        self.wrong(&p.at, what);
+        None
+    }
+
+    fn network(&mut self, r: &Route) -> Option<Network> {
+        let Net::Ip(prefix) = r.net else {
+            self.wrong(&r.at, "bgpfcd has static routes to IP prefixes alone");
+            return None;
+        };
+        let way = match &r.to {
+            To::Blackhole | To::Nothing => None,
+            To::Unreachable => Some(Way::Unreachable),
+            To::Prohibit => Some(Way::Prohibit),
+            To::Recursive(a) => Some(Way::Recursive(*a)),
+            To::Providers(_) => {
+                self.wrong(&r.at, "bgpfcd has static routes to IP prefixes alone");
+                return None;
+            }
+            To::Via(hops) => {
+                let [hop] = &hops[..] else {
+                    self.wrong(&r.at, "bgpfcd has one next hop for a static route");
+                    return None;
+                };
+                if let Some(what) = hop.not_here {
+                    let text = format!("bgpfcd has no `{what}` for static routes");
+                    self.wrong(&r.at, text);
+                }
+                match (hop.gateway, &hop.interface) {
+                    (Some(a), Some(name)) => {
+                        let on_link = scope::parse(&format!("{a}%{name}"));
+                        if on_link.is_none() {
+                            self.warn(&r.at, "the kernel's routes say on which interface it is");
+                        }
+                        Some(Way::Gateway(on_link.unwrap_or(a)))
+                    }
+                    (Some(a), None) => Some(Way::Gateway(a)),
+                    (None, Some(name)) => Some(Way::Link(name.to_string())),
+                    (None, None) => None,
+                }
+            }
+        };
+        let discard = r.to == To::Blackhole;
+        Some(Network {
+            prefix,
+            if_route: false,
+            discard,
+            way,
+            label_index: None,
+            communities: Vec::new(),
+            large_communities: Vec::new(),
+            source: None,
+        })
+    }
+
+    /// `direct`, and `learn` of `kernel`.
+    fn taken_routes(&mut self) {
+        let mut channels: Vec<ChannelFilter> = Vec::new();
+        let mut protocols: Vec<u8> = Vec::new();
+        let mut sources: Vec<(u8, u16)> = Vec::new();
+        let mut pos = Pos { line: 1, col: 1 };
+        for p in self.protocols().filter(|p| !p.disabled) {
+            let is_direct = match &p.kind {
+                Kind::Direct(d) => {
+                    for (what, at) in &d.not_here {
+                        self.wrong(at, format!("bgpfcd has no `{what}` for `direct`"));
+                    }
+                    let of = |c: &Channel| family(&c.name);
+                    if let Some(source) = self.place(p) {
+                        self.bird.directs.push(Direct {
+                            source,
+                            families: p.channels.iter().filter_map(of).collect(),
+                            interfaces: d.interfaces.clone(),
+                        });
+                    }
+                    true
+                }
+                Kind::Kernel(k) if k.learn == Learn::Alien => false,
+                Kind::Kernel(k) if k.learn == Learn::All => {
+                    self.wrong(&p.at, "bgpfcd has `learn` and `direct`, and no `learn all`");
+                    continue;
+                }
+                _ => continue,
+            };
+            pos = (self.pos)(&p.at);
+            for c in &p.channels {
+                let family = match c.name.as_str() {
+                    "ipv4" => AddressFamily::IPV4_UNICAST,
+                    "ipv6" => AddressFamily::IPV6_UNICAST,
+                    _ => {
+                        self.wrong(&c.at, "bgpfcd takes IP routes alone from the kernel");
+                        continue;
+                    }
+                };
+                let own = c.preference.unwrap_or(preference(&p.kind));
+                self.check(&c.at, c.import.as_ref(), false);
+                let import = c.import.clone().unwrap_or(Through::All);
+                let (body, slots) = body_of(&import);
+                let mut with = vec![set(Known::Preference, own)];
+                with.extend(body);
+                // Those of the kernel itself are of `direct`.
+                let ours = Expr::Two(
+                    Op::Is,
+                    Box::new((
+                        Expr::Get(Attribute::Known(Known::KrtSource)),
+                        Expr::Is(Value::Int(RTPROT_KERNEL.into())),
+                    )),
+                );
+                let (then, other) = if is_direct {
+                    (with, plain(false))
+                } else {
+                    (plain(false), with)
+                };
+                match channels.iter_mut().find(|o| o.family == family) {
+                    None => channels.push(ChannelFilter::new(
+                        family,
+                        Through::Filter(made(vec![one_if(ours, then, other)], slots)),
+                    )),
+                    Some(there) => {
+                        let (before, more) = body_of(&there.through);
+                        let first = if is_direct { then } else { before.clone() };
+                        let second = if is_direct { before } else { other };
+                        there.through = Through::Filter(made(
+                            vec![one_if(ours, first, second)],
+                            slots.max(more),
+                        ));
+                    }
+                }
+            }
+            let taken: Vec<u8> = if is_direct {
+                Vec::new()
+            } else {
+                // `<linux/rtnetlink.h>`: 0 to 2 are the kernel's own.
+                (3..=u8::MAX).filter(|p| *p != RTPROT_BIRD).collect()
+            };
+            if let Some(place) = self.place(p) {
+                sources.extend(taken.iter().map(|t| (*t, place)));
+            }
+            protocols.extend(taken);
+        }
+        if channels.is_empty() {
+            return;
+        }
+        protocols.sort_unstable();
+        protocols.dedup();
+        let policy = self.filtering("kernel", channels);
+        self.config.redistribute = Some(Redistribute {
+            pos,
+            protocols,
+            policy,
+            sources,
+        });
+    }
+
+    /// The name of what `channels` are, new or that of what is the same.
+    fn filtering(&mut self, name: &str, channels: Vec<ChannelFilter>) -> String {
+        let is = |f: &&Filtering| {
+            f.channels.len() == channels.len()
+                && f.channels.iter().zip(&channels).all(|(a, b)| same(a, b))
+        };
+        if let Some(there) = self.bird.filterings.iter().find(is) {
+            return there.name.clone();
+        }
+        self.bird.filterings.push(Filtering {
+            name: name.to_owned(),
+            channels,
+        });
+        name.to_owned()
+    }
+
+    /// The caches, which all have the same to say.
+    fn rpki(&mut self) {
+        let mut rpki = self.config.rpki.clone();
+        let mut expire: Option<u32> = None;
+        for p in self.protocols().filter(|p| !p.disabled) {
+            let Kind::Rpki(r) = &p.kind else { continue };
+            for (what, at) in &r.not_here {
+                self.wrong(at, format!("bgpfcd has no `{what}` for caches"));
+            }
+            let Some(host) = &r.remote else {
+                self.wrong(&p.at, "IP address or hostname of cache server must be set");
+                continue;
+            };
+            if p.channels.is_empty() {
+                self.wrong(&p.at, "Channel not specified");
+            }
+            for c in &p.channels {
+                if c.import.as_ref().is_some_and(|i| *i != Through::All) {
+                    self.wrong(&c.at, "bgpfcd takes everything that a cache says");
+                }
+                if c.name == "aspa" {
+                    rpki.aspa = AspaMode::Monitor;
+                }
+            }
+            if rpki.caches.len() == 1 {
+                self.warn(
+                    &p.at,
+                    "bgpfcd takes the data of one cache at a time, the first that answers in the \
+                     order of the file, and not of all together",
+                );
+            }
+            if r.refresh.is_some_and(|i| i.1) || r.retry.is_some_and(|i| i.1) {
+                self.warn(&p.at, "bgpfcd asks a cache as often as the cache says");
+            }
+            if let Some((n, _)) = r.expire {
+                expire = Some(expire.unwrap_or(0).max(n));
+            }
+            rpki.mode = RpkiMode::External;
+            rpki.version = match (r.least_version, r.most_version) {
+                (_, Some(n)) => u8::try_from(n).unwrap_or(1),
+                _ if rpki.aspa == AspaMode::Monitor => 2,
+                _ => 1,
+            };
+            let preference = u32::try_from(rpki.caches.len()).unwrap_or(u32::MAX);
+            rpki.caches.push(RpkiCache {
+                host: host.to_string(),
+                port: r.port.unwrap_or(323),
+                preference,
+            });
+        }
+        // The filters alone say what becomes of a route.
+        rpki.enforcement = Enforcement::Off;
+        rpki.startup = Startup::Accept;
+        rpki.max_expire = Duration::from_secs(expire.unwrap_or(EXPIRE).into());
+        self.config.rpki = rpki;
+    }
+
+    fn stations_and_dumps(&mut self) {
+        for p in self.protocols().filter(|p| !p.disabled) {
+            match &p.kind {
+                Kind::Bmp(b) => {
+                    let (Some(ip), Some(port)) = (b.station, b.port) else {
+                        self.wrong(&p.at, "Station address must be set");
+                        continue;
+                    };
+                    if let Some(at) = &b.local {
+                        self.wrong(at, "bgpfcd has no `local address` for a station");
+                    }
+                    let views = [
+                        (b.before, BmpView::PrePolicy),
+                        (b.after, BmpView::PostPolicy),
+                    ];
+                    self.config.bmp_stations.push(BmpStation {
+                        name: p.name.to_string(),
+                        address: SocketAddr::new(ip, port),
+                        monitor: views.into_iter().filter(|v| v.0).map(|v| v.1).collect(),
+                        statistics_interval: 0,
+                    });
+                }
+                Kind::Mrt(m) => {
+                    let (Some(name), Some(period)) = (&m.file, m.period) else {
+                        self.wrong(&p.at, "Filename and period must be set");
+                        continue;
+                    };
+                    if m.filter.as_ref().is_some_and(|f| *f != Through::All) {
+                        self.wrong(&p.at, "bgpfcd dumps every route: there is no filter for it");
+                    }
+                    if self.config.mrt.table.is_some() {
+                        self.wrong(&p.at, "bgpfcd has one `mrt` for the tables");
+                    }
+                    if name.contains("%N") {
+                        self.warn(&p.at, "bgpfcd dumps all tables to one file: `%N` is `all`");
+                    }
+                    self.config.mrt.table = Some(MrtFile {
+                        name: name.replace("%N", "all"),
+                        period,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The protocols and their channels, for the commands.
+    fn shown(&mut self) {
+        let all: Vec<_> = self.protocols().collect();
+        for p in all {
+            let is_bgp = matches!(p.kind, Kind::Bgp(_));
+            let text = |t: Option<&Through>, default: &str| -> Arc<str> {
+                match t {
+                    None => default.into(),
+                    Some(Through::All) => "ACCEPT".into(),
+                    Some(Through::None) => "REJECT".into(),
+                    Some(Through::Filter(f)) => {
+                        f.name.clone().unwrap_or_else(|| "(unnamed)".into())
+                    }
+                }
+            };
+            let channels = p.channels.iter().map(|c| ShownChannel {
+                name: c.name.as_str().into(),
+                table: self.table_of(c),
+                preference: c.preference.unwrap_or(preference(&p.kind)),
+                import: text(c.import.as_ref(), "ACCEPT"),
+                export: text(c.export.as_ref(), "REJECT"),
+            });
+            let channels = channels.collect();
+            let kind = match &p.kind {
+                _ if is_bgp => "BGP",
+                Kind::Static(_) => "Static",
+                Kind::Kernel(_) => "Kernel",
+                Kind::Device => "Device",
+                Kind::Direct(_) => "Direct",
+                Kind::Rpki(_) => "RPKI",
+                Kind::Bfd(_) => "BFD",
+                Kind::Mrt(_) => "MRT",
+                Kind::Bmp(_) => "BMP",
+                _ => "Pipe",
+            };
+            self.bird.protocols.push(super::Protocol {
+                name: Arc::clone(&p.name),
+                kind,
+                disabled: p.disabled,
+                description: p.description.clone(),
+                channels,
+            });
+        }
+    }
+}
+
+/// The statements of what routes go through, and how many variables they have.
+fn body_of(t: &Through) -> (Vec<Statement>, u16) {
+    match t {
+        Through::All => (plain(true), 0),
+        Through::None => (plain(false), 0),
+        Through::Filter(f) => (f.body.clone(), f.slots),
+    }
+}
+
+fn made(body: Vec<Statement>, slots: u16) -> Arc<Filter> {
+    Arc::new(Filter {
+        name: None,
+        slots,
+        uses: Uses::of(&body),
+        body,
+    })
+}
+
+fn one_if(e: Expr, then: Vec<Statement>, other: Vec<Statement>) -> Statement {
+    Statement {
+        line: 0,
+        does: Does::If(e, then, other),
+    }
+}
+
+/// What `f`, the settings of the static route to `prefix`, does, for that route.
+fn only_for(prefix: Prefix, f: &Filter) -> Statement {
+    let is = Expr::Two(
+        Op::Is,
+        Box::new((
+            Expr::Get(Attribute::Known(Known::Net)),
+            Expr::Is(Value::Net(Net::Ip(prefix))),
+        )),
+    );
+    let mut body = f.body.clone();
+    // It goes on with the filter of the channel, and not with an `accept` of its own.
+    body.pop();
+    one_if(is, body, Vec::new())
+}
+
+/// `a` as one of the family of `b`'s kind of address.
+fn same_kind(a: IpAddr, b: IpAddr) -> bool {
+    a.is_ipv4() == b.is_ipv4()
+}

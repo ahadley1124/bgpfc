@@ -857,8 +857,10 @@ impl Fsm {
                 restart_time: gr.restart_time,
                 // RFC 4724 §3: a tuple for each family we support
                 // Graceful Restart for, and §4: every family we exchange.
+                // None if only the neighbor's routes are kept (§4.2 without §4.1).
                 families: advertised_families(&self.config.capabilities)
                     .into_iter()
+                    .filter(|_| !gr.aware)
                     .map(|family| GracefulRestartFamily {
                         family,
                         forwarding: self.restart_advert.forwarding.contains(&family),
@@ -994,6 +996,46 @@ impl Fsm {
         Ok((signed(theirs, ours), signed(ours, theirs)))
     }
 
+    /// What the operator demands of a peer beside what RFC 4271 does: a Hold Time that is long
+    /// enough, and capabilities.
+    fn check_demands(&self, open: &OpenMessage) -> Result<(), DecodeError> {
+        let asked = open.hold_time.secs();
+        if asked > 0 && asked < self.config.min_hold_time {
+            return Err(short_hold_time(open));
+        }
+        // RFC 5492 §3: "If a BGP speaker that supports a certain capability determines that
+        // its peer doesn't support this capability, the speaker MAY send a NOTIFICATION message
+        // to the peer and terminate peering".
+        let lacks = |c: &&Capability| match c {
+            Capability::Multiprotocol(_) => !open.has(c),
+            _ => !open.capabilities.iter().any(|o| o.code() == c.code()),
+        };
+        let missing: Vec<&Capability> = self.config.required.iter().filter(lacks).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(unsupported(&self.config.required, |c| missing.contains(&c)))
+    }
+
+    /// How often we say that we are here on a session with `hold_time`.
+    fn keepalive_time(
+        &self,
+        hold_time: HoldTime,
+        open: &OpenMessage,
+    ) -> Result<Duration, DecodeError> {
+        if hold_time.is_zero() {
+            return Ok(Duration::ZERO);
+        }
+        // RFC 4271 §10: KeepaliveTime one third of the Hold Time unless
+        // configured smaller.
+        let third = Duration::from_secs(u64::from(hold_time.secs()) / 3);
+        let time = self.config.keepalive_time.map_or(third, |k| k.min(third));
+        if time < Duration::from_secs(self.config.min_keepalive_time.into()) {
+            return Err(short_hold_time(open));
+        }
+        Ok(time)
+    }
+
     /// The §6.2 checks the codec cannot do, and capability negotiation.
     fn accept_open(&self, open: &OpenMessage) -> Result<Session, DecodeError> {
         // RFC 4271 §6.2: an unacceptable AS is Bad Peer AS; here that is any
@@ -1009,18 +1051,12 @@ impl Fsm {
         if self.config.is_internal() && open.router_id == self.config.router_id {
             return Err(DecodeError::open(OpenSubcode::BadBgpIdentifier, Vec::new()));
         }
+        self.check_demands(open)?;
         // RFC 4271 §4.2: the Hold Timer is the smaller of the two.
         let secs = self.config.hold_time.secs().min(open.hold_time.secs());
         // invariant: the minimum of two valid Hold Times is valid.
         let hold_time = HoldTime::new(secs).unwrap_or(open.hold_time);
-        // RFC 4271 §10: KeepaliveTime one third of the Hold Time unless
-        // configured smaller.
-        let third = Duration::from_secs(u64::from(secs) / 3);
-        let keepalive_time = if hold_time.is_zero() {
-            Duration::ZERO
-        } else {
-            self.config.keepalive_time.map_or(third, |k| k.min(third))
-        };
+        let keepalive_time = self.keepalive_time(hold_time, open)?;
         // RFC 6793 §3 / RFC 8654 §4: both sides must advertise.
         let ours = &self.config.capabilities;
         let four_octet_as = open.has(&Capability::FourOctetAs(peer_as))
@@ -1204,6 +1240,7 @@ impl Fsm {
                 return;
             }
             SendHoldTime::Fixed(d) if d > hold => d,
+            SendHoldTime::Twice => hold * 2,
             SendHoldTime::Fixed(_) | SendHoldTime::Default => default,
         };
         self.send_hold.start(now, after);
@@ -1441,6 +1478,14 @@ impl Fsm {
             .map_or(self.config.connect_retry_time, |d| d.initial);
         self.damped_failures = 0;
     }
+}
+
+/// RFC 4271 §6.2: Unacceptable Hold Time, with the one that `open` asks for.
+///
+/// NOTE(interop): the RFC names no data for it; BIRD sends the value too.
+fn short_hold_time(open: &OpenMessage) -> DecodeError {
+    let asked = open.hold_time.secs().to_be_bytes();
+    DecodeError::open(OpenSubcode::UnacceptableHoldTime, asked.to_vec())
 }
 
 /// RFC 5492 §5: Unsupported Capability, with those of our capabilities that we require, encoded

@@ -13,7 +13,8 @@ use bgpfc_birdc::command::{
     Command, Destination, Flooded, Lsas, Ospf, Protocols, ShowOspf, ShowRoute, Stats, TimeFormat,
 };
 use bgpfc_birdc::reply::{self, Out, VERSION, code};
-use bgpfc_birdc::value::glob;
+use bgpfc_filter::run::{Nothing, evaluate};
+use bgpfc_filter::value::glob;
 use bgpfc_ospf::body::{
     ExternalBody, IntraPrefixBody, RouterBody, To, read_asbr, read_network, read_summary,
 };
@@ -117,8 +118,8 @@ pub(crate) fn answer(d: &mut Daemon, command: &Command, time: Option<&TimeFormat
         }
         // The daemon ends once this is sent.
         Command::Down => (code::SHUTDOWN, "Shutdown requested".to_owned()),
-        Command::Eval(e) => match e.value(&bgpfc_birdc::expr::Nothing) {
-            Ok(v) => (code::VALUE, v.evaluated()),
+        Command::Eval(e) => match evaluate(e, &mut Nothing) {
+            Ok(v) => (code::VALUE, v.to_string()),
             Err(e) => (code::PARSE_ERROR, e),
         },
         Command::ShowBfdSessions(_) => (code::PARSE_ERROR, not_running("BFD")),

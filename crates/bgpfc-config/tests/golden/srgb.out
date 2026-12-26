@@ -48,21 +48,25 @@ Config {
                     prefix: 192.0.2.1/32,
                     if_route: false,
                     discard: false,
+                    way: None,
                     label_index: Some(
                         1,
                     ),
                     communities: [],
                     large_communities: [],
+                    source: None,
                 },
                 Network {
                     prefix: 2001:db8::1/128,
                     if_route: false,
                     discard: false,
+                    way: None,
                     label_index: Some(
                         7999,
                     ),
                     communities: [],
                     large_communities: [],
+                    source: None,
                 },
             ],
         },
@@ -70,6 +74,7 @@ Config {
     redistribute: None,
     aggregates: [],
     log_level: Info,
+    logs: [],
     listen: [
         [::]:179,
     ],
@@ -77,6 +82,8 @@ Config {
         mode: DryRun,
         table: 254,
         protocol: 186,
+        metric: 20,
+        persist: false,
     },
     control: Control {
         socket: None,
@@ -213,6 +220,7 @@ Config {
             add_path_send: [],
             graceful_restart: None,
             long_lived: [],
+            also: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -239,6 +247,7 @@ Config {
         },
     ],
     dynamic: [],
+    bird: None,
     warnings: [
         ConfigError {
             pos: Pos {

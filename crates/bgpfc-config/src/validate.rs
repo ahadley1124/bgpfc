@@ -137,7 +137,7 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
 
     misplaced_actions(cfg, &mut err);
     for (what, pos, name) in cfg.own_policies() {
-        if cfg.policy(name).is_none() {
+        if !cfg.has_policy(name) {
             err(pos, format!("`{what}` uses undefined policy `{name}`"));
         }
     }
@@ -191,7 +191,7 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
         }
         signed_twin(cfg, n, &mut err);
         for (what, name) in [("import", &n.import), ("export", &n.export)] {
-            if cfg.policy(name).is_none() {
+            if !cfg.has_policy(name) {
                 err(
                     n.pos,
                     format!("{} {what}s undefined policy `{name}`", n.label()),
@@ -689,13 +689,18 @@ fn dynamic(cfg: &Config, err: &mut impl FnMut(Pos, String)) {
             }
             // The kernel holds every address in the range to its key, but
             // for those that have an MD5 key of their own.
-            Some(Authentication::Md5 { .. }) => {
+            Some(Authentication::Md5 { .. } | Authentication::Md5Key(_)) => {
                 for n in cfg.neighbor_blocks() {
                     let inside = match n.range {
                         None => range.covers(n.addr),
                         Some(r) => range.covers(r.addr()) && r.prefix_len() > range.prefix_len(),
                     };
-                    if inside && !matches!(n.authentication, Some(Authentication::Md5 { .. })) {
+                    if inside
+                        && !matches!(
+                            n.authentication,
+                            Some(Authentication::Md5 { .. } | Authentication::Md5Key(_))
+                        )
+                    {
                         err(
                             n.pos,
                             format!(

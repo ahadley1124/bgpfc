@@ -56,7 +56,7 @@ use bgpfc_wire::role::Role;
 use bgpfc_wire::route_refresh::{ROUTE_REFRESH_LEN, RefreshSubtype, RouteRefreshMessage};
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::{
-    DecodeContext, DecodedUpdate, NextHops, PeerKind, UpdateError, UpdateMessage,
+    DecodeContext, DecodedUpdate, ExternalLocalPref, NextHops, PeerKind, UpdateError, UpdateMessage,
 };
 
 use crate::auth::PeerAuth;
@@ -132,6 +132,9 @@ pub(crate) struct PeerConfig {
     pub(crate) fsm: bgpfc_fsm::Config,
     /// Accept `AS_SET` in UPDATEs (RFC 9774 §3 override).
     pub(crate) allow_as_set: bool,
+    /// The subcodes of a Cease from it after which it stays down until a command starts it;
+    /// none is any of them.
+    pub(crate) disable_after: Option<Vec<u8>>,
     /// The TTL every segment to the neighbor is sent with, on our
     /// connections and on accepted ones; `None` keeps the system's.
     pub(crate) ttl: Option<NonZeroU8>,
@@ -1293,6 +1296,9 @@ impl Peer {
                         let twice = Duration::from_secs(2 * u64::from(s.hold_time.secs()));
                         Some(twice.max(Duration::from_secs(480)))
                     }
+                    SendHoldTime::Twice => {
+                        Some(Duration::from_secs(2 * u64::from(s.hold_time.secs())))
+                    }
                     SendHoldTime::Fixed(d) => Some(d),
                     SendHoldTime::Disabled => None,
                 }),
@@ -2086,7 +2092,15 @@ impl Peer {
                 {
                     self.event(Event::NotifMsgVerErr, now);
                 } else {
+                    let is_one =
+                        |subcodes: &Vec<u8>| subcodes.is_empty() || subcodes.contains(&n.subcode);
+                    let stays = n.code == ErrorCode::Cease
+                        && self.cfg.disable_after.as_ref().is_some_and(is_one);
                     self.event(Event::NotifMsg(n), now);
+                    if stays {
+                        // Until a command starts it.
+                        self.fsm.restart_after(crate::wiring::NEVER, now);
+                    }
                 }
             }
             Ok(Inbound::Keepalive) => self.event(Event::KeepAliveMsg, now),
@@ -2211,20 +2225,30 @@ impl Peer {
         }
     }
 
-    fn update_received(&mut self, body: &[u8], now: Instant) {
-        #[cfg(feature = "profiling")]
-        let started = bgpfc_prof::now();
-        #[cfg(feature = "profiling")]
-        bgpfc_prof::metrics::UPDATES_RECEIVED.inc();
-        let ctx = DecodeContext {
+    /// How an UPDATE of the peer is read.
+    fn reading(&self) -> DecodeContext {
+        DecodeContext {
             next_hops: if bgpfc_wire::scope::is_scoped(self.cfg.addr) {
                 NextHops::LinkLocal
             } else {
                 NextHops::Global
             },
             confederation: self.cfg.fsm.confederation,
+            local_pref: if self.cfg.settings.options.passes.local_pref {
+                ExternalLocalPref::Taken
+            } else {
+                ExternalLocalPref::Discarded
+            },
             ..decode_context(self.session.as_ref(), self.cfg.allow_as_set)
-        };
+        }
+    }
+
+    fn update_received(&mut self, body: &[u8], now: Instant) {
+        #[cfg(feature = "profiling")]
+        let started = bgpfc_prof::now();
+        #[cfg(feature = "profiling")]
+        bgpfc_prof::metrics::UPDATES_RECEIVED.inc();
+        let ctx = self.reading();
         let families = (self.session.as_ref()).map_or(&[][..], |s| &s.receive_families);
         let decoded = UpdateMessage::decode(body, &ctx);
         match decoded.and_then(|d| unless_alone(d, families)) {
@@ -2550,6 +2574,7 @@ fn close_with_cease(conn: &Conn, subcode: CeaseSubcode) {
 fn decode_context(session: Option<&Session>, allow_as_set: bool) -> DecodeContext {
     match session {
         Some(s) => DecodeContext {
+            local_pref: ExternalLocalPref::Discarded,
             next_hops: bgpfc_wire::update::NextHops::Global,
             four_octet_as: s.four_octet_as,
             peer: s.peer,
@@ -2568,6 +2593,7 @@ fn decode_context(session: Option<&Session>, allow_as_set: bool) -> DecodeContex
             signed_paths: s.signed_receive,
         },
         None => DecodeContext {
+            local_pref: ExternalLocalPref::Discarded,
             next_hops: bgpfc_wire::update::NextHops::Global,
             four_octet_as: false,
             peer: PeerKind::External,
@@ -2903,10 +2929,12 @@ mod tests {
         let mut fsm = bgpfc_fsm::Config::new(Asn(65_000), RouterId::new(1).unwrap(), Asn(65_001));
         if graceful_restart {
             fsm.graceful_restart = Some(bgpfc_fsm::GracefulRestart {
+                aware: false,
                 restart_time: RestartTime::new(120).unwrap(),
             });
         }
         let cfg = PeerConfig {
+            disable_after: None,
             filters: Vec::new(),
             addr: "127.0.0.1".parse().unwrap(),
             port: listener.local_addr().unwrap().port(),
@@ -3103,6 +3131,7 @@ mod tests {
         let mut fsm = bgpfc_fsm::Config::new(Asn(65_000), RouterId::new(1).unwrap(), Asn(65_001));
         fsm.capabilities = ours.to_vec();
         let cfg = PeerConfig {
+            disable_after: None,
             filters: Vec::new(),
             addr: "127.0.0.1".parse().unwrap(),
             port: listener.local_addr().unwrap().port(),
@@ -3518,6 +3547,7 @@ mod tests {
         let mp = Capability::Multiprotocol(v4);
         let attrs = bgpfc_rib::PathAttrs {
             signed: None,
+            extra: None,
             nlri_rest: Box::default(),
             aigp: None,
             marks: bgpfc_rib::Marks::default(),

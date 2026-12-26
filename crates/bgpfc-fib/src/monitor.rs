@@ -386,6 +386,7 @@ mod tests {
             oif: Some(2),
             onlink: false,
             encap: bgpfc_wire::encap::Encap::None,
+            source: None,
         };
         let mut part = RouteMsg::through(
             "192.0.2.0/24".parse().unwrap(),
@@ -503,6 +504,7 @@ mod tests {
         let address = |addr: &str| Address {
             index: 2,
             addr: addr.parse().unwrap(),
+            network: None,
         };
         let (v4, v6) = (address("10.1.0.1"), address("2001:db8::1"));
         let dst = route("198.51.100.0/24", 0).dst;
@@ -792,6 +794,7 @@ mod root_tests {
                             oif: None,
                             onlink: false,
                             encap: bgpfc_wire::encap::Encap::None,
+                            source: None,
                         }
                         .into(),
                     ),
@@ -878,6 +881,7 @@ mod root_tests {
                     oif: None,
                     onlink: false,
                     encap: bgpfc_wire::encap::Encap::None,
+                    source: None,
                 })
             };
             let set = |fib: &mut Fib, h, previous| {
@@ -1005,6 +1009,7 @@ mod root_tests {
                 oif: Some(index_of("bh1")),
                 onlink: false,
                 encap: bgpfc_wire::encap::Encap::None,
+                source: None,
             });
             for (hop, shown) in [
                 (Some(&discard), "blackhole 203.0.113.0/24"),
@@ -1054,6 +1059,7 @@ mod root_tests {
                                 oif: Some(index_of(&format!("mp{i}"))),
                                 onlink: false,
                                 encap: bgpfc_wire::encap::Encap::None,
+                                source: None,
                             },
                             weight,
                         })
@@ -1142,6 +1148,7 @@ mod root_tests {
                                 oif: Some(index_of(&format!("mp{i}"))),
                                 onlink: false,
                                 encap: bgpfc_wire::encap::Encap::None,
+                                source: None,
                             },
                             weight,
                         })
@@ -1199,6 +1206,7 @@ mod root_tests {
                 oif: Some(index_of("vf0")),
                 onlink: false,
                 encap: bgpfc_wire::encap::Encap::None,
+                source: None,
             });
             let dst: Prefix = "203.0.113.0/24".parse().unwrap();
             let set = fib.set(Change {

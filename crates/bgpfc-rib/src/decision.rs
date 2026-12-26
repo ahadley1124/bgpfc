@@ -13,7 +13,8 @@
 //!
 //! 1. [`Step::LongLivedStale`]: RFC 9494 §4.4, any other route over one that
 //!    is kept, by us or by the neighbor, long after its session ended.
-//! 2. [`Step::Originated`]: a route of our own over any learned one.
+//! 2. [`Step::Originated`]: a route of our own over any learned one, unless policy gives them
+//!    a preference that says otherwise ([`Extra::preference`]).
 //! 3. [`Step::Validation`], under `enforcement prefer-valid` only: the
 //!    validation state the route is used with, Valid over `NotFound` (and
 //!    `disabled`) over Invalid.
@@ -85,8 +86,9 @@ use bgpfc_wire::types::{Asn, RouterId};
 use bgpfc_wire::update::PeerKind;
 
 use crate::attr_set::AttrSet;
+use crate::extra::Extra;
 use crate::local::LocalSource;
-use crate::peer::{LongLived, PeerInfo};
+use crate::peer::{Compares, LongLived, PeerInfo};
 
 /// What Phase 2 compares about the peer a route was learned from. It is
 /// fixed for the life of a session, so the RIB keeps one per peer rather
@@ -105,6 +107,8 @@ pub struct Neighbor {
     pub prepended: Option<Asn>,
     /// Who takes long-lived stale routes on the session.
     pub long_lived: LongLived,
+    /// What counts of its routes.
+    pub compares: Compares,
 }
 
 impl Neighbor {
@@ -120,6 +124,7 @@ impl Neighbor {
             remote_as: info.remote_as,
             prepended: info.prepended_inbound(),
             long_lived: info.options.long_lived,
+            compares: info.options.compares,
         }
     }
 
@@ -127,6 +132,9 @@ impl Neighbor {
     ///
     /// Time: as there.
     fn neighbor_as(&self, attrs: &AttrSet) -> Asn {
+        if self.compares.all_meds {
+            return THE_LOCAL_AS;
+        }
         let own = || match self.kind {
             PeerKind::External => self.remote_as,
             PeerKind::Internal | PeerKind::Confederation => THE_LOCAL_AS,
@@ -152,8 +160,8 @@ impl Neighbor {
     ///
     /// Time: O(1).
     pub(crate) fn is_alike(&self, other: &Neighbor) -> bool {
-        (self.kind, self.remote_as, self.prepended)
-            == (other.kind, other.remote_as, other.prepended)
+        (self.kind, self.remote_as, self.prepended, self.compares)
+            == (other.kind, other.remote_as, other.prepended, other.compares)
     }
 }
 
@@ -217,6 +225,15 @@ impl Candidate<'_> {
     #[must_use]
     pub fn degree_of_preference(&self) -> u32 {
         self.attrs.local_pref().unwrap_or(DEFAULT_LOCAL_PREF)
+    }
+
+    /// What comes before everything that BGP compares ([`Extra::preference`]).
+    ///
+    /// Time: O(1).
+    #[must_use]
+    pub fn preference(&self) -> u32 {
+        let own = self.attrs.extra().and_then(|e| e.preference);
+        own.unwrap_or_else(|| Extra::preference_of(LocalSource::of(self.from.addr).is_some()))
     }
 
     /// The BGP Identifier of the speaker the route came from: the peer, or
@@ -420,16 +437,13 @@ impl Step {
     fn by_key<'a, W: WithKey<'a>>(self, with: W) -> Option<W::Out> {
         Some(match self {
             Step::LongLivedStale => with.key(|c| !c.from.long_lived.stale(c.attrs)),
-            Step::Originated => with.key(|c| {
-                (
-                    LocalSource::of(c.from.addr).is_some(),
-                    c.attrs.is_preferred(),
-                )
-            }),
+            Step::Originated => with.key(|c| (c.preference(), c.attrs.is_preferred())),
             Step::Validation => with.key(|c| Enforcement::rank(c.rov)),
             Step::PathVerification => with.key(|c| c.aspa != AspaState::Invalid),
             Step::DegreeOfPreference => with.key(Candidate::degree_of_preference),
-            Step::AsPathLength => with.key(|c| Reverse(path_length(c.attrs))),
+            Step::AsPathLength => {
+                with.key(|c| Reverse((!c.from.compares.any_length).then(|| path_length(c.attrs))))
+            }
             Step::Origin => with.key(|c| Reverse(c.attrs.origin())),
             Step::External => with.key(|c| c.from.kind == PeerKind::External),
             Step::RouterId => with.key(|c| Reverse(c.originator())),
@@ -437,7 +451,9 @@ impl Step {
             Step::AccumulatedMetric => with.key(accumulated),
             Step::PeerAddress => with.key(|c| Reverse(c.from.addr)),
             Step::PathId => with.key(|c| Reverse(c.path_id)),
-            Step::InteriorCost => with.key(|c| Reverse(c.cost)),
+            Step::InteriorCost => {
+                with.key(|c| Reverse((!c.from.compares.any_cost).then_some(c.cost)))
+            }
             Step::Med => return None,
         })
     }

@@ -122,6 +122,7 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
             )| {
                 PathAttrs {
                     signed: None,
+                    extra: None,
                     nlri_rest: Box::default(),
                     aigp: None,
                     origin: Origin::from_u8(origin).unwrap(),

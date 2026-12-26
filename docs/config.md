@@ -7,6 +7,9 @@ This is the authoritative grammar for `bgpfcd` configuration files
 and validation live in `crates/bgpfc-config`; every change to that crate
 updates this file in the same commit.
 
+A file that is written for BIRD 3 is run as well, whole: bgpfcd tells the two languages apart by
+itself. [`docs/bird.md`](bird.md) has what is there of it.
+
 ## Lexical structure
 
 - A file is UTF-8 text. `#` starts a comment that runs to the end of the line.
@@ -307,7 +310,7 @@ protocol     = "connected" | "static" | "boot" | "dhcp" | "ra" | "ospf" | "isis"
              | "eigrp" | "babel" | "bird" | u8 ;     (* rtm_protocol; not 186, nor fib's *)
 
 limit-option = "warn" ( u8 | "off" )                 (* percent, 1-100; default 80 *)
-             | "action" ( "shutdown" | "restart" u32 | "discard" | "log" ) ;
+             | "action" ( "shutdown" | "restart" u32 | "disable" | "discard" | "log" ) ;
                                                      (* default shutdown; restart: 1-86400 seconds *)
 family       = "ipv4-unicast" | "ipv6-unicast" | "link-state"
              | "ipv4-flowspec" | "ipv6-flowspec"
@@ -1242,6 +1245,7 @@ neighbor (RFC 7454 §8). `action` says what happens past the limit:
 |---|---|
 | `shutdown` | the default, as above. The neighbor restarts as after any other damped failure, so one that keeps sending too many routes is retried `restart-limit` times and then left Idle; `restart-limit 0` leaves it Idle at once |
 | `restart SECONDS` | the same, but the next try comes after that time. `restart-limit` counts it all the same |
+| `disable` | the session is closed as with `shutdown`, and stays so until a command starts it: `enable` or `restart` of BIRD's, or `bgpfcctl clear neighbor` |
 | `discard` | the session goes on, and new routes past the limit are not kept (RFC 4271 §6.7 (a)); those already there are still replaced and withdrawn. Which routes are kept is then an accident of the order they came in, so this bounds memory and is no filter. Once the count has fallen by a tenth, or a reload raised the limit, bgpfcd asks the neighbor for the family again with a route refresh |
 | `log` | nothing but the line in the log |
 

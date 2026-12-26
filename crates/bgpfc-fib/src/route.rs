@@ -33,8 +33,20 @@ const RT_TABLE_UNSPEC: u8 = 0;
 pub(crate) const RTN_UNICAST: u8 = 1;
 /// `RTN_BLACKHOLE`: the kernel drops what the route matches.
 pub(crate) const RTN_BLACKHOLE: u8 = 6;
+/// `RTN_UNREACHABLE` and `RTN_PROHIBIT`: it tells who sent it as well.
+const RTN_UNREACHABLE: u8 = 7;
+const RTN_PROHIBIT: u8 = 8;
+
+/// The hops that each of them is.
+const DROPS: [(u8, Hop); 3] = [
+    (RTN_BLACKHOLE, Hop::DISCARD),
+    (RTN_UNREACHABLE, Hop::UNREACHABLE),
+    (RTN_PROHIBIT, Hop::PROHIBIT),
+];
 /// `RT_SCOPE_UNIVERSE`.
 const RT_SCOPE_UNIVERSE: u8 = 0;
+/// `RT_SCOPE_LINK`: of a route with no gateway.
+const RT_SCOPE_LINK: u8 = 253;
 /// `RT_SCOPE_NOWHERE`: what `ip route del` sends.
 const RT_SCOPE_NOWHERE: u8 = 255;
 /// `RTM_F_CLONED`: routes the kernel made itself; never ours.
@@ -51,6 +63,7 @@ pub(crate) const RTA_DST: u16 = 1;
 pub(crate) const RTA_OIF: u16 = 4;
 pub(crate) const RTA_GATEWAY: u16 = 5;
 pub(crate) const RTA_PRIORITY: u16 = 6;
+pub(crate) const RTA_PREFSRC: u16 = 7;
 /// A run of `struct rtnexthop`.
 pub(crate) const RTA_MULTIPATH: u16 = 9;
 pub(crate) const RTA_TABLE: u16 = 15;
@@ -126,6 +139,8 @@ pub struct RouteMsg {
     /// The gateways of a route with several next hops
     /// (`RTA_MULTIPATH`), which then has none of its own.
     pub multipath: Option<Hops>,
+    /// `RTA_PREFSRC`: the address that packets of our own go out with.
+    pub source: Option<IpAddr>,
 }
 
 impl RouteMsg {
@@ -140,23 +155,26 @@ impl RouteMsg {
             Hops::One(hop) => Some(*hop),
             Hops::Several(_) => None,
         };
-        let discard = one.is_some_and(|h| h.is_discard());
-        let one = one.filter(|_| !discard);
+        let drops = DROPS
+            .iter()
+            .find(|(_, hop)| one.is_some_and(|h| h.gateway == hop.gateway));
+        let one = one.filter(|_| drops.is_none());
         RouteMsg {
             dst,
             table,
             protocol,
-            gateway: one.map(|h| h.gateway),
+            gateway: one.map(|h| h.gateway).filter(|g| *g != Hop::NO_GATEWAY),
             oif: one.and_then(|h| h.oif),
             encap: one.map(|h| h.encap).unwrap_or_default(),
             priority: Some(METRIC),
-            kind: if discard { RTN_BLACKHOLE } else { RTN_UNICAST },
+            kind: drops.map_or(RTN_UNICAST, |(kind, _)| *kind),
             flags: if one.is_some_and(|h| h.onlink) {
                 u32::from(RTNH_F_ONLINK)
             } else {
                 0
             },
             multipath: matches!(hops, Hops::Several(_)).then(|| hops.clone()),
+            source: hops.iter().next().and_then(|h| h.hop.source),
         }
     }
 
@@ -164,18 +182,25 @@ impl RouteMsg {
     /// is none of ours.
     #[must_use]
     pub fn hops(&self) -> Option<Hops> {
-        if self.kind == RTN_BLACKHOLE {
+        if let Some((_, hop)) = DROPS.iter().find(|(kind, _)| *kind == self.kind) {
             // Of an IPv6 one the kernel names the interface `lo`.
-            return Some(Hops::One(Hop::DISCARD));
+            return Some(Hops::One(Hop {
+                source: self.source,
+                ..*hop
+            }));
         }
         if let Some(hops) = &self.multipath {
-            return Some(hops.clone());
+            return Some(hops.clone().with_source(self.source));
         }
         Some(Hops::One(Hop {
-            gateway: self.gateway?,
+            gateway: match self.gateway {
+                Some(gateway) => gateway,
+                None => self.oif.map(|_| Hop::NO_GATEWAY)?,
+            },
             oif: self.oif,
             onlink: self.onlink(),
             encap: self.encap,
+            source: self.source,
         }))
     }
 
@@ -195,6 +220,16 @@ impl RouteMsg {
 
     fn table_byte(&self) -> u8 {
         u8::try_from(self.table).unwrap_or(RT_TABLE_UNSPEC)
+    }
+
+    fn scope(&self) -> u8 {
+        let to_link =
+            self.kind == RTN_UNICAST && self.gateway.is_none() && self.multipath.is_none();
+        if to_link && self.dst.afi() == Afi::Ipv4 {
+            RT_SCOPE_LINK
+        } else {
+            RT_SCOPE_UNIVERSE
+        }
     }
 
     /// The `struct rtmsg` and attributes of a request.
@@ -229,6 +264,9 @@ impl RouteMsg {
         if let Some(prio) = self.priority {
             netlink::push_attr(&mut p, RTA_PRIORITY, &prio.to_ne_bytes());
         }
+        if let Some(source) = self.source {
+            netlink::push_attr(&mut p, RTA_PREFSRC, &addr_bytes(source));
+        }
         if self.table > 255 {
             netlink::push_attr(&mut p, RTA_TABLE, &self.table.to_ne_bytes());
         }
@@ -258,7 +296,7 @@ impl RouteMsg {
                 | netlink::NLM_F_CREATE
                 | netlink::NLM_F_EXCL,
             seq,
-            &self.payload(RT_SCOPE_UNIVERSE, self.kind),
+            &self.payload(self.scope(), self.kind),
         )
     }
 
@@ -274,7 +312,7 @@ impl RouteMsg {
                 | netlink::NLM_F_CREATE
                 | netlink::NLM_F_REPLACE,
             seq,
-            &self.payload(RT_SCOPE_UNIVERSE, self.kind),
+            &self.payload(self.scope(), self.kind),
         )
     }
 
@@ -339,6 +377,7 @@ impl RouteMsg {
         let mut gateway = None;
         let mut oif = None;
         let mut priority = None;
+        let mut source = None;
         let mut multipath = None;
         let mut encap = RawEncap::default();
         let mut table = u32::from(table_byte);
@@ -351,6 +390,7 @@ impl RouteMsg {
                 RTA_ENCAP => encap.value = Some(value),
                 RTA_OIF => oif = parse_u32(value),
                 RTA_PRIORITY => priority = parse_u32(value),
+                RTA_PREFSRC => source = parse_addr(afi, value),
                 RTA_MULTIPATH => multipath = hops_of(&parse_multipath(afi, value)?),
                 RTA_TABLE => {
                     if let Some(t) = parse_u32(value) {
@@ -360,7 +400,8 @@ impl RouteMsg {
                 _ => {}
             }
         }
-        if !matches!(kind, RTN_UNICAST | RTN_BLACKHOLE) || flags & RTM_F_CLONED != 0 {
+        let drops = DROPS.iter().any(|(k, _)| *k == kind);
+        if !(kind == RTN_UNICAST || drops) || flags & RTM_F_CLONED != 0 {
             return Ok(None);
         }
         let dst = match dst {
@@ -381,6 +422,7 @@ impl RouteMsg {
             kind,
             flags,
             multipath,
+            source,
         }))
     }
 }
@@ -542,6 +584,7 @@ fn hops_of(nexthops: &[RawNextHop]) -> Option<Hops> {
                     oif: n.oif.filter(|&i| i != 0),
                     onlink: n.flags & RTNH_F_ONLINK != 0,
                     encap: n.encap,
+                    source: None,
                 },
                 weight: u16::from(n.hops) + 1,
             })
@@ -641,6 +684,7 @@ mod tests {
             oif: None,
             onlink: false,
             encap: Encap::None,
+            source: None,
         }
     }
 
@@ -864,7 +908,7 @@ mod tests {
         // Not unicast, cloned, unknown family: None.
         let r = RouteMsg::through(p("192.0.2.0/24"), &h("10.0.0.1"), RT_TABLE_MAIN, RTPROT_BGP);
         let mut m = r.encode_set(1);
-        m[netlink::HEADER_LEN + 7] = 7; // RTN_UNREACHABLE
+        m[netlink::HEADER_LEN + 7] = 9; // RTN_THROW
         assert_eq!(RouteMsg::decode(&m[netlink::HEADER_LEN..]).unwrap(), None);
         let mut m = r.encode_set(1);
         m[netlink::HEADER_LEN + 8..netlink::HEADER_LEN + 12]
@@ -907,6 +951,38 @@ mod tests {
         assert_eq!(Hop::DISCARD.to_string(), "blackhole");
     }
 
+    /// The kinds of routes that tell who sent a packet, and one to the link of an interface,
+    /// which has no gateway: each comes back as it went.
+    #[test]
+    fn routes_without_a_gateway_come_back_as_they_went() {
+        let to_link = Hop {
+            gateway: Hop::NO_GATEWAY,
+            oif: Some(3),
+            ..Hop::DISCARD
+        };
+        // `struct rtmsg`: the scope at 6, the kind at 7. That of a route to a link is
+        // `RT_SCOPE_LINK` with IPv4, as `ip route add ... dev` has it.
+        for (dst, hop, scope, kind) in [
+            ("203.0.113.0/24", Hop::UNREACHABLE, 0, 7),
+            ("203.0.113.0/24", Hop::PROHIBIT, 0, 8),
+            ("203.0.113.0/24", to_link, 253, 1),
+            ("2001:db8::/32", to_link, 0, 1),
+        ] {
+            let r = RouteMsg::through(p(dst), &Hops::One(hop), RT_TABLE_MAIN, RTPROT_BGP);
+            assert_eq!(r.gateway, None);
+            let m = r.encode_set(1);
+            let payload = &m[netlink::HEADER_LEN..];
+            assert_eq!((payload[6], payload[7]), (scope, kind), "{dst} {hop}");
+            let back = RouteMsg::decode(payload).unwrap().unwrap();
+            assert_eq!((back.hops(), &back), (Some(Hops::One(hop)), &r));
+        }
+        assert_eq!(Hop::UNREACHABLE.to_string(), "unreachable");
+        // The address that packets go out with stays, also of one that drops them.
+        let from = Hops::One(Hop::DISCARD).with_source(Some(ip("192.0.2.1")));
+        let r = RouteMsg::through(p("203.0.113.0/24"), &from, RT_TABLE_MAIN, RTPROT_BGP);
+        assert_eq!((r.kind, r.hops()), (RTN_BLACKHOLE, Some(from)));
+    }
+
     /// A hop with an interface: `RTA_OIF` after the gateway, as `ip route
     /// add ... via GATEWAY dev DEV` sends it, in a set and in a delete,
     /// and back.
@@ -917,6 +993,7 @@ mod tests {
             oif: Some(3),
             onlink: false,
             encap: Encap::None,
+            source: None,
         };
         let r = RouteMsg::through(p("192.0.2.0/24"), &hop.into(), RT_TABLE_MAIN, RTPROT_BGP);
         assert_eq!(r.oif, Some(3));
@@ -1021,6 +1098,7 @@ mod tests {
             oif: Some(3),
             onlink: true,
             encap: Encap::None,
+            source: None,
         };
         let r = RouteMsg::through(p("203.0.113.0/24"), &hop.into(), RT_TABLE_MAIN, RTPROT_BGP);
         assert!(r.onlink());

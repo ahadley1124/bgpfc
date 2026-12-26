@@ -30,6 +30,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+pub mod bird;
 pub mod community;
 pub mod diff;
 pub mod error;
@@ -89,6 +90,9 @@ fn parse_from(
     path: Option<&Path>,
     check: &dyn Fn(&Config) -> Vec<ConfigError>,
 ) -> Result<Config, ConfigErrors> {
+    if bird::is_bird(text) {
+        return bird::parse(file, text, path, check);
+    }
     let (files, statements, errors) = Files::read(file, text, path);
     if !errors.is_empty() {
         return Err(ConfigErrors::new(files, errors));

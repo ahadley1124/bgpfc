@@ -76,6 +76,7 @@ impl Lowerer {
             multiplier: multiplier.value.unwrap_or(DEFAULT_BFD_MULTIPLIER),
             multihop: multihop.value,
             auth: file.value.map(|file| BfdAuth {
+                key: None,
                 file,
                 key_id: key_id.value.unwrap_or(1),
                 meticulous: meticulous.value.unwrap_or(true),

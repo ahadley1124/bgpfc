@@ -9,6 +9,7 @@ description = "Interior routing daemon beside bgpfcd: OSPF for IPv4 and IPv6"
 
 [dependencies]
 bgpfc-birdc.workspace = true
+bgpfc-filter.workspace = true
 bgpfc-config.workspace = true
 bgpfc-control.workspace = true
 bgpfc-crypto.workspace = true

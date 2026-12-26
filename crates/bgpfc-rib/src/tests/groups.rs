@@ -40,7 +40,7 @@ impl Policies for ByMed {
             Some(2) => {
                 let mut a = attrs.unpack();
                 a.communities = [Community(0xfe00_0001)].into();
-                Verdict::Modified(a)
+                Verdict::Modified(a.into())
             }
             _ => Verdict::Accept,
         }

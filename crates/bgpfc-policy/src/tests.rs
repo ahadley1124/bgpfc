@@ -24,6 +24,7 @@ fn ip(s: &str) -> IpAddr {
 fn attrs(path: &[u32]) -> PathAttrs {
     PathAttrs {
         signed: None,
+        extra: None,
         nlri_rest: Box::default(),
         aigp: None,
         marks: bgpfc_rib::Marks::default(),
@@ -63,6 +64,7 @@ fn route<'a>(prefix: &str, a: &'a AttrSet) -> Route<'a> {
         family: V4,
         attrs: a,
         neighbor: ip("10.0.0.1"),
+        kind: bgpfc_wire::update::PeerKind::External,
         remote_as: Asn(65_001),
         local_as: Asn(65_000),
         local_addr: ip("10.0.0.254"),

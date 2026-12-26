@@ -285,7 +285,10 @@ fn global_changes(old: &Config, new: &Config) -> Vec<GlobalChange> {
         (old.multipath != new.multipath, GlobalChange::Multipath),
         (old.igp_cost != new.igp_cost, GlobalChange::IgpCost),
         (own_differs(old, new), GlobalChange::Own),
-        (old.log_level != new.log_level, GlobalChange::Log),
+        (
+            old.log_level != new.log_level || old.logs != new.logs,
+            GlobalChange::Log,
+        ),
         (old.control != new.control, GlobalChange::Control),
         (
             old.convergence != new.convergence,
@@ -341,7 +344,10 @@ fn own_differs(old: &Config, new: &Config) -> bool {
     let protocols = |c: &Config| c.redistribute.clone().map(|r| r.protocols);
     let policies = |c: &Config| -> Vec<_> {
         c.own_policies()
-            .map(|(what, _, name)| (what, policy_fingerprint(c, name)))
+            .map(|(what, _, name)| {
+                let filters = c.filtering(name).map(|f| f.channels.clone());
+                (what, policy_fingerprint(c, name), filters)
+            })
             .collect()
     };
     let aggregates = |c: &Config| -> Vec<_> {
@@ -370,6 +376,11 @@ fn own_differs(old: &Config, new: &Config) -> bool {
 /// import or its export policy, differs between the configurations,
 /// prefix lists it uses included.
 fn policy_differs(old: &Config, o: &str, new: &Config, n: &str) -> bool {
+    match (old.filtering(o), new.filtering(n)) {
+        (Some(a), Some(b)) => return a.channels != b.channels,
+        (None, None) => {}
+        _ => return true,
+    }
     policy_fingerprint(old, o) != policy_fingerprint(new, n)
 }
 

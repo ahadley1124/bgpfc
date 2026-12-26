@@ -322,6 +322,8 @@ pub(crate) struct FibReport {
     pub(crate) mode: bgpfc_fib::Mode,
     /// Routes believed installed, each with its hop: a page.
     pub(crate) installed: Vec<(Prefix, bgpfc_fib::Hops)>,
+    /// How many of IPv4 and of IPv6 there are in all.
+    pub(crate) counts: (usize, usize),
 }
 
 /// Which routes [`RibQuery::Routes`] asks for.
@@ -346,6 +348,10 @@ pub(crate) enum Which {
     Offered(IpAddr),
     /// Those of them that export policy accepts, with the attributes it gives them.
     Exported(IpAddr),
+    /// The routes in use that the kernel is given.
+    Installed,
+    /// Those that it is not.
+    NotInstalled,
 }
 
 /// A question for the RIB thread.
@@ -373,6 +379,8 @@ pub(crate) enum RibQuery {
     Damped(Option<IpAddr>),
     /// Every flow specification chosen.
     FlowRules,
+    /// Every route of our own.
+    Own,
     /// The peers with routes in the Adj-RIBs-In.
     Sources,
     /// The Adj-RIBs-In of a family, the destinations after `after`: a page.
@@ -414,6 +422,8 @@ pub(crate) struct RouteReport {
     pub(crate) peer: IpAddr,
     /// Its attributes.
     pub(crate) attrs: std::sync::Arc<bgpfc_rib::AttrSet>,
+    /// Those that it is used with, where `attrs` are what a neighbor is sent.
+    pub(crate) used: std::sync::Arc<bgpfc_rib::AttrSet>,
     /// The Path Identifier its peer sent it with (RFC 7911 §3), for a
     /// family the peer sends them for.
     pub(crate) path_id: Option<bgpfc_wire::types::PathId>,
@@ -436,6 +446,8 @@ pub(crate) struct RouteReport {
     pub(crate) aspa: bgpfc_rib::AspaState,
     /// Why the Adj-RIB-In holds it while it is no candidate, if it does.
     pub(crate) held: Option<bgpfc_rib::Held>,
+    /// Where the kernel's own route goes that it stands for, if it does for one.
+    pub(crate) kernel: Option<bgpfc_rib::nexthop::Via>,
 }
 
 /// A destination and every route the Adj-RIBs-In hold for it.
@@ -461,6 +473,8 @@ pub(crate) enum RibReply {
     Routes(Vec<RouteReport>),
     /// Answer to [`RibQuery::Totals`].
     Totals(bgpfc_rib::Totals),
+    /// Answer to [`RibQuery::Own`].
+    Own(Vec<RouteReport>),
     /// Answer to [`RibQuery::Sources`].
     Sources(Vec<bgpfc_rib::PeerInfo>),
     /// Answer to [`RibQuery::AdjRibsIn`].

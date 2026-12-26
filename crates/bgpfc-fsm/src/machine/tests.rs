@@ -945,6 +945,92 @@ fn bad_peer_as_and_unsupported_capability() {
     assert_eq!(n.data, vec![1, 4, 0, 2, 0, 1]);
 }
 
+/// RFC 4271 §4.2: a peer that wants a shorter Hold Time than we take, or one that has us send
+/// too many KEEPALIVEs, is told so with the value; none at all is no short one.
+#[test]
+fn a_hold_time_that_is_too_short_is_refused() {
+    let open = |secs| {
+        let caps = vec![Capability::Multiprotocol(AddressFamily::IPV4_UNICAST)];
+        Event::BgpOpen(OpenMessage::new(PEER_AS, hold(secs), rid(2), caps))
+    };
+    for (least, keepalive, asked, taken) in [
+        (30, 0, 29, false),
+        (30, 0, 30, true),
+        (30, 0, 0, true),
+        (0, 10, 29, false),
+        (0, 10, 30, true),
+        (0, 10, 0, true),
+        (0, 0, 3, true),
+    ] {
+        let mut cfg = config();
+        (cfg.min_hold_time, cfg.min_keepalive_time) = (least, keepalive);
+        let (mut f, now) = fsm_at(State::OpenSent, cfg);
+        let a = f.handle(open(asked), now);
+        assert_eq!(
+            f.state() == State::OpenConfirm,
+            taken,
+            "{least} {keepalive} {asked}"
+        );
+        if !taken {
+            assert_eq!(tags(&a), ["notif 2/6", "drop"]);
+            let Action::SendNotification(n) = &a[0] else {
+                panic!()
+            };
+            assert_eq!(n.data, asked.to_be_bytes());
+        }
+    }
+}
+
+/// RFC 5492 §3: a capability that the operator demands, whatever its value, and a family by
+/// itself.
+#[test]
+fn a_peer_without_what_is_demanded_is_refused() {
+    let v4 = Capability::Multiprotocol(AddressFamily::IPV4_UNICAST);
+    let v6 = Capability::Multiprotocol(AddressFamily::IPV6_UNICAST);
+    let run = |required: &[&Capability], theirs: &[&Capability]| {
+        let mut cfg = config();
+        cfg.required = required.iter().copied().cloned().collect();
+        let (mut f, now) = fsm_at(State::OpenSent, cfg);
+        let caps = theirs.iter().copied().cloned().collect();
+        let a = f.handle(
+            Event::BgpOpen(OpenMessage::new(PEER_AS, hold(90), rid(2), caps)),
+            now,
+        );
+        match &a[0] {
+            Action::SendNotification(n) => Err((tags(&a)[0].clone(), n.data.clone())),
+            _ => Ok(()),
+        }
+    };
+    let refresh = Capability::RouteRefresh;
+    let four = Capability::FourOctetAs(Asn(0));
+    let theirs = Capability::FourOctetAs(PEER_AS);
+    assert_eq!(run(&[&refresh, &four], &[&v4, &refresh, &theirs]), Ok(()));
+    let lacks = |data: &[u8]| Err(("notif 2/7".to_owned(), data.to_vec()));
+    assert_eq!(run(&[&refresh, &v4], &[&v4]), lacks(&[2, 0]));
+    assert_eq!(run(&[&v4, &v6], &[&v4]), lacks(&[1, 4, 0, 2, 0, 1]));
+}
+
+/// Where the operator has not said which AS the peer is in, any is right but ours.
+#[test]
+fn a_peer_of_any_other_as_is_taken_if_none_is_named() {
+    let mut cfg = config();
+    cfg.remote_as = Asn(0);
+    let local_as = cfg.local_as;
+    for (asn, taken) in [
+        (Asn(65_002), true),
+        (Asn(4_200_000_001), true),
+        (local_as, false),
+    ] {
+        let (mut f, now) = fsm_at(State::OpenSent, cfg.clone());
+        let caps = vec![Capability::Multiprotocol(AddressFamily::IPV4_UNICAST)];
+        f.handle(
+            Event::BgpOpen(OpenMessage::new(asn, hold(90), rid(2), caps)),
+            now,
+        );
+        assert_eq!(f.state() == State::OpenConfirm, taken, "{asn}");
+    }
+}
+
 /// RFC 6286 §2.2: our own BGP Identifier is refused from an internal peer,
 /// and is fine from an external one (§2.1: unique within an AS).
 #[test]
@@ -2014,6 +2100,7 @@ fn received_ceases_damp_as_rfc4486_recommends() {
 fn gr_config() -> Config {
     let mut c = config();
     c.graceful_restart = Some(crate::GracefulRestart {
+        aware: false,
         restart_time: RestartTime::new(120).unwrap(),
     });
     c

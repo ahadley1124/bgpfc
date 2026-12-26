@@ -27,7 +27,7 @@ const MOST_VARIABLES: u16 = 255;
 const MOST_RANGES: u32 = 0x1_0000;
 
 /// What a name stands for.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Symbol {
     /// `define`.
     Constant(Value),
@@ -48,11 +48,20 @@ pub enum Symbol {
 }
 
 /// The names of a configuration.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Symbols {
     all: HashMap<Arc<str>, Symbol>,
     /// How many attributes of its own it has declared.
     attributes: u16,
+}
+
+impl std::fmt::Debug for Symbols {
+    /// The names alone, in their order.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut names: Vec<&Arc<str>> = self.all.keys().collect();
+        names.sort_unstable();
+        f.debug_set().entries(names).finish()
+    }
 }
 
 impl Symbols {
@@ -447,6 +456,22 @@ impl<'a> Parser<'a> {
             slots: frame.most,
             body,
         }
+    }
+
+    /// Statements up to `}` that say what a route of our own is like, as a filter that
+    /// accepts it with that.
+    ///
+    /// # Errors
+    /// What is wrong with them.
+    pub fn settings(&mut self) -> Read<Arc<Filter>> {
+        self.frame = Frame::default();
+        let mut body = self.block()?;
+        let line = self.words.last().line;
+        body.push(Statement {
+            line,
+            does: Does::Accept,
+        });
+        Ok(Arc::new(self.made(None, body)))
     }
 
     /// The term after `where`, as a filter that accepts what it holds for.
@@ -1080,13 +1105,16 @@ impl<'a> Parser<'a> {
         match self.symbols.get(name) {
             Some(Symbol::Constant(v)) => return Ok((Expr::Is(v.clone()), v.of())),
             Some(Symbol::Attribute(a)) => return Ok((Expr::Get(*a), a.of())),
-            Some(Symbol::Function(f)) => {
+            Some(Symbol::Function(f)) if *self.words.peek()? == Token::Sign("(") => {
                 let f = Arc::clone(f);
                 let given = self.arguments(name, &f.takes)?;
                 let returns = f.gives;
                 return Ok((Expr::Call(f, given), returns));
             }
-            Some(_) => return Err(self.wrong(format!("Can't get value of symbol {name}"))),
+            Some(_) => {
+                self.words.take()?;
+                return Err(self.wrong("Variable name or attribute name required"));
+            }
             None => {}
         }
         if let Some((own, takes, gives)) = &self.frame.function

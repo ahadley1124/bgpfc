@@ -96,9 +96,11 @@ impl Lowerer {
             }
         }
         Some(Network {
+            source: None,
             prefix,
             if_route: if_route.value.unwrap_or(false),
             discard: discard.value.unwrap_or(false),
+            way: None,
             label_index: label_index.value,
             communities: communities.value.unwrap_or_default(),
             large_communities: large_communities.value.unwrap_or_default(),
@@ -203,6 +205,7 @@ impl Lowerer {
             }
         }
         Some(Redistribute {
+            sources: Vec::new(),
             pos: s.pos,
             protocols: protocols.value?,
             policy: policy.value?,

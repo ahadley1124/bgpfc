@@ -838,6 +838,7 @@ mod tests {
         Route {
             attrs: Arc::from(PathAttrs {
                 signed: None,
+                extra: None,
                 nlri_rest: Box::default(),
                 aigp: None,
                 marks: crate::Marks::default(),

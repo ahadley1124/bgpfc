@@ -129,7 +129,7 @@ impl Policies for Picky {
             2 => {
                 let mut a = attrs.unpack();
                 a.communities = [Community::new(65_000, u16::from(octet))].into();
-                Verdict::Modified(a)
+                Verdict::Modified(a.into())
             }
             _ => Verdict::Accept,
         }
@@ -270,6 +270,7 @@ fn deliver(out: &[Output], infos: &[PeerInfo], views: &mut [View]) {
         let i = infos.iter().position(|p| p.addr == peer).unwrap();
         let with_ids = infos[i].path_limit(V4).is_some();
         let ctx = DecodeContext {
+            local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
             signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
             confederation: bgpfc_wire::update::Confederation::Outside,
             next_hops: bgpfc_wire::update::NextHops::Global,
@@ -337,7 +338,7 @@ fn expected(
         match policy.export(target, V4, p, c.attrs, c.rov) {
             Verdict::Reject => {}
             Verdict::Accept => open.push((k, c.attrs.unpack())),
-            Verdict::Modified(a) => open.push((k, a)),
+            Verdict::Modified(a) => open.push((k, *a)),
         }
     }
     let exportable = open.iter().map(|(_, a)| who(a)).collect();

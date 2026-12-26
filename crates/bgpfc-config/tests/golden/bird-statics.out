@@ -1,0 +1,991 @@
+Config {
+    router_id: RouterId(
+        4294967295,
+    ),
+    local_as: Asn(
+        65000,
+    ),
+    confederation: None,
+    cluster_id: None,
+    client_to_client: true,
+    multipath: Multipath {
+        external: 1,
+        internal: 1,
+        relax: false,
+    },
+    mpls: None,
+    srv6: None,
+    signing_key: None,
+    igp_cost: Off,
+    originate: Some(
+        Originate {
+            pos: Pos {
+                line: 17,
+                col: 1,
+            },
+            policy: Some(
+                "static",
+            ),
+            networks: [
+                Network {
+                    prefix: 198.51.100.0/27,
+                    if_route: false,
+                    discard: false,
+                    way: Some(
+                        Gateway(
+                            192.0.2.1,
+                        ),
+                    ),
+                    label_index: None,
+                    communities: [],
+                    large_communities: [],
+                    source: Some(
+                        2,
+                    ),
+                },
+                Network {
+                    prefix: 198.51.100.32/27,
+                    if_route: false,
+                    discard: false,
+                    way: Some(
+                        Link(
+                            "wg0",
+                        ),
+                    ),
+                    label_index: None,
+                    communities: [],
+                    large_communities: [],
+                    source: Some(
+                        2,
+                    ),
+                },
+                Network {
+                    prefix: 198.51.100.64/27,
+                    if_route: false,
+                    discard: false,
+                    way: Some(
+                        Unreachable,
+                    ),
+                    label_index: None,
+                    communities: [],
+                    large_communities: [],
+                    source: Some(
+                        2,
+                    ),
+                },
+                Network {
+                    prefix: 198.51.100.96/27,
+                    if_route: false,
+                    discard: false,
+                    way: Some(
+                        Prohibit,
+                    ),
+                    label_index: None,
+                    communities: [],
+                    large_communities: [],
+                    source: Some(
+                        2,
+                    ),
+                },
+                Network {
+                    prefix: 198.51.100.128/27,
+                    if_route: false,
+                    discard: true,
+                    way: None,
+                    label_index: None,
+                    communities: [],
+                    large_communities: [],
+                    source: Some(
+                        2,
+                    ),
+                },
+                Network {
+                    prefix: 198.51.100.160/27,
+                    if_route: false,
+                    discard: false,
+                    way: Some(
+                        Recursive(
+                            203.0.113.7,
+                        ),
+                    ),
+                    label_index: None,
+                    communities: [],
+                    large_communities: [],
+                    source: Some(
+                        2,
+                    ),
+                },
+                Network {
+                    prefix: 198.51.100.192/27,
+                    if_route: false,
+                    discard: false,
+                    way: Some(
+                        Gateway(
+                            192.0.2.2,
+                        ),
+                    ),
+                    label_index: None,
+                    communities: [],
+                    large_communities: [],
+                    source: Some(
+                        2,
+                    ),
+                },
+                Network {
+                    prefix: ::/0,
+                    if_route: false,
+                    discard: false,
+                    way: Some(
+                        Gateway(
+                            fe80:1::1,
+                        ),
+                    ),
+                    label_index: None,
+                    communities: [],
+                    large_communities: [],
+                    source: Some(
+                        3,
+                    ),
+                },
+            ],
+        },
+    ),
+    redistribute: Some(
+        Redistribute {
+            pos: Pos {
+                line: 6,
+                col: 1,
+            },
+            protocols: [],
+            policy: "kernel",
+            sources: [],
+        },
+    ),
+    aggregates: [],
+    log_level: Info,
+    logs: [],
+    listen: [
+        [::]:179,
+    ],
+    fib: Fib {
+        mode: Install,
+        table: 254,
+        protocol: 12,
+        metric: 32,
+        persist: true,
+    },
+    control: Control {
+        socket: None,
+        bird_socket: Some(
+            "/run/bird/bird.ctl",
+        ),
+        http: None,
+    },
+    rpki: Rpki {
+        mode: Disabled,
+        enforcement: Off,
+        startup: Accept,
+        aspa: Off,
+        caches: [],
+        sidecar: RpkiSidecar {
+            pos: None,
+            binary: "/usr/bin/routinator",
+            repository_dir: "/var/lib/bgpfc/rpki",
+            rtr_listen: 127.0.0.1:0,
+            rir_tals: true,
+            tals: [],
+            extra_tals_dir: None,
+            accept_arin_rpa: false,
+            refresh: 600s,
+            config_file: None,
+            global_args: [],
+            server_args: [],
+            restart_initial: 1s,
+            restart_cap: 300s,
+            stable_after: 300s,
+            stop_timeout: 10s,
+            failure_threshold: 5,
+        },
+        version: 1,
+        connect_timeout: 10s,
+        response_timeout: 60s,
+        reply_timeout: 1800s,
+        max_expire: 7200s,
+        max_vrps: 4000000,
+        backoff_min: 1s,
+        backoff_max: 600s,
+        tcp_keepalive: RpkiKeepalive {
+            idle: 60s,
+            interval: 10s,
+            count: 6,
+        },
+    },
+    convergence: Convergence {
+        startup_wait: 180,
+        on_converged: None,
+        ready_when_converged: false,
+        on_stopping: None,
+        stop_wait: 10,
+        drain: 0,
+    },
+    flowspec: Flowspec {
+        install: false,
+        maximum_rules: 1000,
+    },
+    mrt: Mrt {
+        table: None,
+        updates: None,
+    },
+    bmp_stations: [],
+    netns: None,
+    vrf: None,
+    prefix_lists: [],
+    community_sets: [],
+    policies: [],
+    ao_chains: [],
+    neighbors: [
+        Neighbor {
+            pos: Pos {
+                line: 22,
+                col: 1,
+            },
+            addr: 192.0.2.1,
+            range: None,
+            remote_as: Asn(
+                0,
+            ),
+            name: Some(
+                "one",
+            ),
+            description: None,
+            port: 179,
+            hold_time: HoldTime(
+                240,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Twice,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+            ],
+            import: "one.import",
+            export: "one.export",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: Some(
+                0ns,
+            ),
+            extended_next_hop: [],
+            restart_limit: None,
+            maximum_prefix: [],
+            multihop: None,
+            ttl_security: None,
+            local_address: None,
+            authentication: None,
+            bfd: None,
+            add_path_receive: [],
+            add_path_send: [],
+            graceful_restart: Some(
+                GracefulRestart {
+                    restart_time: RestartTime(
+                        120,
+                    ),
+                    stale_time: 360s,
+                    aware: true,
+                },
+            ),
+            long_lived: [],
+            also: [
+                NoExtendedMessages,
+                LongLivedAware,
+                Disabled,
+                MinHoldTime(
+                    9,
+                ),
+                MinKeepaliveTime(
+                    3,
+                ),
+                OwnAs(
+                    2,
+                ),
+                DisableAfterCease(
+                    [
+                        1,
+                        3,
+                    ],
+                ),
+                LocalPref,
+                Med,
+                AnyCommunities,
+                AnyLength,
+                AllMeds,
+                NoRefresh,
+                Require(
+                    GracefulRestart(
+                        GracefulRestart {
+                            restarting: false,
+                            notification: false,
+                            restart_time: RestartTime(
+                                4095,
+                            ),
+                            families: [],
+                        },
+                    ),
+                ),
+                Require(
+                    Multiprotocol(
+                        AddressFamily {
+                            afi: Ipv4,
+                            safi: Unicast,
+                        },
+                    ),
+                ),
+                KeepFiltered,
+            ],
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+            local_as: None,
+            next_hop_check: On,
+            first_as: Any,
+            flow_validation: On,
+            segment_routing: None,
+            route_server_client: No,
+            damping: None,
+            orf_prefix: OrfPrefix {
+                send: None,
+                receive: None,
+            },
+            aigp: None,
+            bgpsec: None,
+        },
+    ],
+    dynamic: [],
+    bird: Some(
+        Settings {
+            filterings: [
+                Filtering {
+                    name: "static",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: None,
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 0,
+                                            does: If(
+                                                Two(
+                                                    Is,
+                                                    (
+                                                        Get(
+                                                            Known(
+                                                                Net,
+                                                            ),
+                                                        ),
+                                                        Is(
+                                                            Net(
+                                                                Ip(
+                                                                    198.51.100.192/27,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 15,
+                                                        does: Set(
+                                                            Known(
+                                                                Med,
+                                                            ),
+                                                            Is(
+                                                                Int(
+                                                                    77,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    },
+                                                    Statement {
+                                                        line: 15,
+                                                        does: Set(
+                                                            Known(
+                                                                Preference,
+                                                            ),
+                                                            Is(
+                                                                Int(
+                                                                    300,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 0,
+                                            does: Accept,
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        65,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv6,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: None,
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 0,
+                                            does: If(
+                                                Two(
+                                                    Is,
+                                                    (
+                                                        Get(
+                                                            Known(
+                                                                Net,
+                                                            ),
+                                                        ),
+                                                        Is(
+                                                            Net(
+                                                                Ip(
+                                                                    198.51.100.192/27,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 15,
+                                                        does: Set(
+                                                            Known(
+                                                                Med,
+                                                            ),
+                                                            Is(
+                                                                Int(
+                                                                    77,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    },
+                                                    Statement {
+                                                        line: 15,
+                                                        does: Set(
+                                                            Known(
+                                                                Preference,
+                                                            ),
+                                                            Is(
+                                                                Int(
+                                                                    300,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 0,
+                                            does: Accept,
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        65,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+                Filtering {
+                    name: "kernel",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: None,
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 0,
+                                            does: If(
+                                                Two(
+                                                    Is,
+                                                    (
+                                                        Get(
+                                                            Known(
+                                                                KrtSource,
+                                                            ),
+                                                        ),
+                                                        Is(
+                                                            Int(
+                                                                2,
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 0,
+                                                        does: Set(
+                                                            Known(
+                                                                Preference,
+                                                            ),
+                                                            Is(
+                                                                Int(
+                                                                    240,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    },
+                                                    Statement {
+                                                        line: 0,
+                                                        does: Accept,
+                                                    },
+                                                ],
+                                                [
+                                                    Statement {
+                                                        line: 0,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                            ),
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        64,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+                Filtering {
+                    name: "one.import",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: None,
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 28,
+                                            does: Set(
+                                                Own(
+                                                    0,
+                                                    Int,
+                                                ),
+                                                Of(
+                                                    Len,
+                                                    Get(
+                                                        Known(
+                                                            Path,
+                                                        ),
+                                                    ),
+                                                    None,
+                                                ),
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 28,
+                                            does: Accept,
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        64,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+                Filtering {
+                    name: "one.export",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: Some(
+                                        "out",
+                                    ),
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 20,
+                                            does: If(
+                                                And(
+                                                    (
+                                                        Defined(
+                                                            Get(
+                                                                Own(
+                                                                    0,
+                                                                    Int,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                        Two(
+                                                            More,
+                                                            (
+                                                                Get(
+                                                                    Own(
+                                                                        0,
+                                                                        Int,
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Int(
+                                                                        5,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 20,
+                                                        does: Set(
+                                                            Known(
+                                                                Med,
+                                                            ),
+                                                            Get(
+                                                                Own(
+                                                                    0,
+                                                                    Int,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 20,
+                                            does: Accept,
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        64,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+            ],
+            protocols: [
+                Protocol {
+                    name: "device1",
+                    kind: "Device",
+                    disabled: false,
+                    description: None,
+                    channels: [],
+                },
+                Protocol {
+                    name: "direct1",
+                    kind: "Direct",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 240,
+                            import: "ACCEPT",
+                            export: "REJECT",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "ways",
+                    kind: "Static",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 200,
+                            import: "ACCEPT",
+                            export: "REJECT",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "six",
+                    kind: "Static",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv6",
+                            table: "master6",
+                            preference: 200,
+                            import: "ACCEPT",
+                            export: "REJECT",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "k4",
+                    kind: "Kernel",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 10,
+                            import: "ACCEPT",
+                            export: "(unnamed)",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "one",
+                    kind: "BGP",
+                    disabled: true,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 100,
+                            import: "(unnamed)",
+                            export: "out",
+                        },
+                    ],
+                },
+            ],
+            tables: [
+                (
+                    "master6",
+                    2,
+                ),
+                (
+                    "master4",
+                    1,
+                ),
+            ],
+            symbols: {
+                "ME",
+                "T",
+                "device1",
+                "direct1",
+                "k4",
+                "master4",
+                "master6",
+                "one",
+                "out",
+                "seen",
+                "six",
+                "ways",
+            },
+            kernel: [
+                ChannelFilter {
+                    family: AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    through: Filter(
+                        Filter {
+                            name: None,
+                            slots: 0,
+                            body: [
+                                Statement {
+                                    line: 18,
+                                    does: If(
+                                        Two(
+                                            IsNot,
+                                            (
+                                                Get(
+                                                    Known(
+                                                        Source,
+                                                    ),
+                                                ),
+                                                Is(
+                                                    Enum(
+                                                        49,
+                                                        3,
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                        [
+                                            Statement {
+                                                line: 18,
+                                                does: Accept,
+                                            },
+                                        ],
+                                        [
+                                            Statement {
+                                                line: 18,
+                                                does: Reject,
+                                            },
+                                        ],
+                                    ),
+                                },
+                            ],
+                            uses: Uses(
+                                4,
+                            ),
+                        },
+                    ),
+                    within: None,
+                    before: Before {
+                        preference: None,
+                        local_pref: None,
+                    },
+                    next_hop: NextHop {
+                        own: None,
+                        keep: None,
+                        address: None,
+                    },
+                },
+            ],
+            directs: [
+                Direct {
+                    source: 1,
+                    families: [
+                        AddressFamily {
+                            afi: Ipv4,
+                            safi: Unicast,
+                        },
+                    ],
+                    interfaces: [
+                        Interface {
+                            takes: false,
+                            mask: Some(
+                                "dummy2",
+                            ),
+                            prefix: None,
+                        },
+                        Interface {
+                            takes: true,
+                            mask: Some(
+                                "dummy*",
+                            ),
+                            prefix: None,
+                        },
+                        Interface {
+                            takes: true,
+                            mask: None,
+                            prefix: Some(
+                                192.0.2.0/24,
+                            ),
+                        },
+                    ],
+                },
+            ],
+            restricted: false,
+            router_id_from: Some(
+                [
+                    Interface {
+                        takes: true,
+                        mask: Some(
+                            "eth*",
+                        ),
+                        prefix: None,
+                    },
+                    Interface {
+                        takes: false,
+                        mask: Some(
+                            "*",
+                        ),
+                        prefix: None,
+                    },
+                ],
+            ),
+        },
+    ),
+    warnings: [],
+}

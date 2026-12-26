@@ -436,7 +436,7 @@ impl crate::Policies for TamperWithOtc {
     ) -> crate::Imported {
         let mut a = a.unpack();
         a.otc = a.otc.map_or(Some(Asn(65_098)), |_| None);
-        crate::Verdict::Modified(a).into()
+        crate::Verdict::Modified(a.into()).into()
     }
 
     fn export(
@@ -449,7 +449,7 @@ impl crate::Policies for TamperWithOtc {
     ) -> crate::Verdict {
         let mut a = a.unpack();
         a.otc = a.otc.map_or(Some(Asn(65_097)), |_| None);
-        crate::Verdict::Modified(a)
+        crate::Verdict::Modified(a.into())
     }
 }
 

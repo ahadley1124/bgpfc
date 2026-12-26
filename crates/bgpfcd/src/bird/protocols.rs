@@ -3,14 +3,16 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bgpfc_birdc::command::{Direction, Protocols, TimeFormat};
 use bgpfc_birdc::reply::code;
 use bgpfc_config::Config;
 use bgpfc_config::ast::{FibMode, LimitAction, LimitOn, Neighbor, RouteServerClient, RpkiMode};
+use bgpfc_config::bird::{Protocol, Settings, ShownChannel};
 use bgpfc_fsm::State;
-use bgpfc_rib::PeerStats;
+use bgpfc_rib::{LocalSource, PeerStats};
 use bgpfc_wire::capability::{AddPathMode, Capability};
 use bgpfc_wire::open::OpenMessage;
 use bgpfc_wire::types::{AddressFamily, Safi};
@@ -20,16 +22,44 @@ use super::coordinator::{Ask, View};
 use super::{Done, Failed, Out, Session, nothing};
 use crate::control;
 use crate::drain::Drain;
-use crate::messages::{PeerInput, PeerReport, RibMsg};
-use crate::peer::Brief;
+use crate::messages::{PeerInput, PeerReport, RibMsg, RouteReport};
+use crate::peer::{Brief, PeerHandle};
 
 /// A protocol that is no neighbor.
 pub(super) struct Other {
-    pub(super) name: &'static str,
-    kind: &'static str,
-    table: &'static str,
+    pub(super) name: Arc<str>,
+    pub(super) kind: &'static str,
     state: &'static str,
-    info: String,
+    info: &'static str,
+    /// The number that routes from it have ([`bgpfc_rib::Extra::source`]).
+    pub(super) source: Option<u16>,
+    description: Option<Arc<str>>,
+    pub(super) channels: Vec<ShownChannel>,
+}
+
+impl Other {
+    /// The one table that it is of, as its line has it.
+    fn table(&self) -> &str {
+        match self.channels.as_slice() {
+            [one] if matches!(self.kind, "Static" | "Kernel") => &one.table,
+            _ => "---",
+        }
+    }
+}
+
+/// A line of `show protocols` and what comes with it.
+enum Row {
+    Other(Other),
+    Neighbor(IpAddr, String, Option<PeerHandle>),
+}
+
+impl Row {
+    fn name(&self) -> &str {
+        match self {
+            Row::Other(o) => &o.name,
+            Row::Neighbor(_, name, _) => name,
+        }
+    }
 }
 
 /// Neighbors with their names, and other protocols.
@@ -85,7 +115,14 @@ fn doing(r: &Brief, passive: bool) -> String {
 /// `up`, `start` or `down`, and what the session does.
 fn state_of(r: &Brief, passive: bool) -> (&'static str, String) {
     let error = match &r.last_error {
-        Some((e, _)) => format!("Socket: {e}"),
+        // Without the number that Rust puts after it.
+        Some((e, _)) => {
+            let text = e.clone();
+            format!(
+                "Socket: {}",
+                text.split(" (os error").next().unwrap_or_default()
+            )
+        }
         None if r.restart_limit_reached => "Automatic shutdown: Too many restarts".to_owned(),
         None => String::new(),
     };
@@ -120,81 +157,97 @@ impl Session<'_> {
         Ok((neighbors, others))
     }
 
-    /// What BIRD has as protocols beside the neighbors.
-    /// Those that `which` names.
+    /// What BIRD has as protocols beside the neighbors: those that `which` names.
     pub(super) fn others(&self, v: &View, which: &Protocols) -> Vec<Other> {
-        let c = &v.config;
-        let one = |name, kind, table, state, info: &str| Other {
-            name,
-            kind,
-            table,
-            state,
-            info: info.to_owned(),
+        let mut all = match &v.config.bird {
+            Some(settings) => written(settings),
+            None => assumed(&v.config),
         };
-        let mut all = vec![one("device1", "Device", "---", "up", "")];
-        let (state, info) = match c.fib.mode {
-            FibMode::Install => ("up", ""),
-            FibMode::DryRun => ("down", "dry-run"),
-        };
-        all.push(one("kernel1", "Kernel", "master4", state, info));
-        all.push(one("kernel2", "Kernel", "master6", state, info));
-        if c.originate.is_some() {
-            all.push(one("static1", "Static", "master4", "up", ""));
-        }
-        if c.rpki.mode != RpkiMode::Disabled && which.has("rpki1") {
-            let synced = control::rpki_report(self.ctx).is_ok_and(|r| {
-                (r.status.as_ref()).is_some_and(|s| s.connected && s.synced_at.is_some())
-            });
-            let (state, info) = if synced {
-                ("up", "Established")
-            } else {
-                ("start", "Connecting")
+        all.retain(|o| which.has(&o.name));
+        for o in &mut all {
+            if o.state == "down" {
+                continue;
+            }
+            (o.state, o.info) = match (o.kind, v.config.fib.mode) {
+                ("Kernel", FibMode::DryRun) => ("down", "dry-run"),
+                ("RPKI", _) => {
+                    let synced = control::rpki_report(self.ctx).is_ok_and(|r| {
+                        (r.status.as_ref()).is_some_and(|s| s.connected && s.synced_at.is_some())
+                    });
+                    if synced {
+                        ("up", "Established")
+                    } else {
+                        ("start", "Connecting")
+                    }
+                }
+                _ => ("up", ""),
             };
-            all.push(one("rpki1", "RPKI", "---", state, info));
         }
-        if c.neighbor_blocks().any(|n| n.bfd.is_some()) {
-            all.push(one("bfd1", "BFD", "---", "up", ""));
-        }
-        all.retain(|o| which.has(o.name));
         all
+    }
+
+    /// The lines of `show protocols`, in the order that BIRD has.
+    fn rows(&self, v: &View, which: &Protocols) -> Result<Vec<Row>, Failed> {
+        let (neighbors, others) = self.named(v, which)?;
+        let handles = self.handles(&neighbors)?;
+        let others = others.into_iter().map(Row::Other);
+        let neighbors = neighbors.into_iter().zip(handles);
+        let neighbors = neighbors.map(|((addr, name), h)| Row::Neighbor(addr, name, h));
+        let mut rows: Vec<Row> = others.chain(neighbors).collect();
+        if let Some(settings) = &v.config.bird {
+            let listed = settings.listed();
+            let places = listed.iter().enumerate().map(|(i, p)| (&*p.name, i));
+            let places: HashMap<&str, usize> = places.collect();
+            // Those of a range come last.
+            rows.sort_by_key(|r| places.get(r.name()).copied().unwrap_or(usize::MAX));
+        }
+        Ok(rows)
     }
 
     pub(super) fn protocols(&self, which: &Protocols, verbose: bool, out: &mut dyn Out) -> Done {
         let v = self.view()?;
-        let (neighbors, others) = self.named(&v, which)?;
-        let only = match neighbors.as_slice() {
-            [(addr, _)] => Some(*addr),
-            _ => None,
-        };
+        let rows = self.rows(&v, which)?;
         out.line(
             code::PROTOCOLS,
             &row("Name", "Proto", "Table", "State", "Since", "Info"),
         )?;
         let started = self.time(v.started, &TimeFormat::SHORT);
-        for o in others {
-            let text = row(o.name, o.kind, o.table, o.state, &started, &o.info);
-            out.line(code::PROTOCOL, &text)?;
-            if verbose {
-                out.line(code::PROTOCOL_DETAILS, "")?;
-            }
-        }
-        if neighbors.is_empty() {
-            return Ok(nothing());
-        }
         // The threads are asked for the details alone.
         let mut reports: HashMap<IpAddr, PeerReport> = HashMap::new();
         let mut stats: HashMap<IpAddr, PeerStats> = HashMap::new();
+        let mut own = Own::default();
         if verbose {
+            let mut neighbors = rows.iter().filter_map(|r| match r {
+                Row::Neighbor(addr, ..) => Some(*addr),
+                Row::Other(_) => None,
+            });
+            let only = neighbors.next().filter(|_| neighbors.next().is_none());
             let its = control::rib_peers(self.ctx, only);
+            let routes = control::rib_own(self.ctx);
             let all = control::peer_reports(self.ctx, only)?.all;
             reports.extend(all.into_iter().map(|r| (r.addr, r)));
             stats.extend(its.get()?.into_iter().map(|(p, s)| (p.addr, s)));
+            own = Own {
+                routes: routes.get()?,
+                installed: control::fib_report(self.ctx, None)?.counts,
+            };
         }
-        let handles = self.handles(&neighbors)?;
         let blocks: HashMap<IpAddr, &Neighbor> =
             v.config.neighbors.iter().map(|n| (n.addr, n)).collect();
         let now = Instant::now();
-        for ((addr, name), handle) in neighbors.into_iter().zip(handles) {
+        for r in rows {
+            let (addr, name, handle) = match r {
+                Row::Other(o) => {
+                    let text = row(&o.name, o.kind, o.table(), o.state, &started, o.info);
+                    out.line(code::PROTOCOL, &text)?;
+                    if verbose {
+                        details_of_other(&o, &started, &own, out)?;
+                        out.line(code::PROTOCOL_DETAILS, "")?;
+                    }
+                    continue;
+                }
+                Row::Neighbor(addr, name, handle) => (addr, name, handle),
+            };
             // It went as this was put together.
             let Some(brief) = handle.map(|h| h.brief()) else {
                 continue;
@@ -326,10 +379,7 @@ impl Session<'_> {
         Ok(nothing())
     }
 
-    fn handles(
-        &self,
-        neighbors: &[(IpAddr, String)],
-    ) -> Result<Vec<Option<crate::peer::PeerHandle>>, Failed> {
+    fn handles(&self, neighbors: &[(IpAddr, String)]) -> Result<Vec<Option<PeerHandle>>, Failed> {
         let table = self.ctx.peers.read();
         let table = table.map_err(|_| "peer table poisoned".to_owned())?;
         Ok(neighbors
@@ -337,6 +387,158 @@ impl Session<'_> {
             .map(|(a, _)| table.get(a).cloned())
             .collect())
     }
+}
+
+/// The routes of our own, and how many of IPv4 and IPv6 the kernel has.
+#[derive(Default)]
+struct Own {
+    routes: Vec<RouteReport>,
+    installed: (usize, usize),
+}
+
+/// The protocols of a file in BIRD's language, but for neighbors.
+fn written(settings: &Settings) -> Vec<Other> {
+    let all = settings.protocols.iter().enumerate();
+    all.filter(|(_, p)| p.kind != "BGP")
+        .map(|(i, p)| Other {
+            name: Arc::clone(&p.name),
+            kind: p.kind,
+            state: if p.disabled { "down" } else { "up" },
+            info: "",
+            source: u16::try_from(i).ok(),
+            description: p.description.clone(),
+            channels: p.channels.clone(),
+        })
+        .collect()
+}
+
+/// What BIRD would call a protocol of what a file in our own language has.
+fn assumed(c: &Config) -> Vec<Other> {
+    let channel = |family, preference, [import, export]: [&str; 2]| {
+        let (name, table) = channel(family);
+        ShownChannel {
+            name: name.into(),
+            table: table.into(),
+            preference,
+            import: import.into(),
+            export: export.into(),
+        }
+    };
+    let one = |name: &str, kind, channels| Other {
+        name: name.into(),
+        kind,
+        state: "up",
+        info: "",
+        source: None,
+        description: None,
+        channels,
+    };
+    let (v4, v6) = (AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST);
+    let kernel = |family| channel(family, 10, ["REJECT", "ACCEPT"]);
+    let mut all = vec![
+        one("device1", "Device", Vec::new()),
+        one("kernel1", "Kernel", vec![kernel(v4)]),
+        one("kernel2", "Kernel", vec![kernel(v6)]),
+    ];
+    if let Some(own) = &c.originate {
+        let is_v6 = own.networks.iter().all(|n| !n.prefix.addr().is_ipv4());
+        let family = if is_v6 { v6 } else { v4 };
+        let channel = channel(family, 200, ["ACCEPT", "REJECT"]);
+        all.push(one("static1", "Static", vec![channel]));
+    }
+    if c.rpki.mode != RpkiMode::Disabled {
+        all.push(one("rpki1", "RPKI", Vec::new()));
+    }
+    if c.neighbor_blocks().any(|n| n.bfd.is_some()) {
+        all.push(one("bfd1", "BFD", Vec::new()));
+    }
+    all
+}
+
+/// What `show protocols all` has of a protocol that is no neighbor after its line.
+fn details_of_other(o: &Other, created: &str, own: &Own, out: &mut dyn Out) -> io::Result<()> {
+    let mut say = |text: &str| out.line(code::PROTOCOL_DETAILS, text);
+    if let Some(d) = &o.description {
+        say(&format!("  Description:        {d}"))?;
+    }
+    say(&format!("  Created:            {created}"))?;
+    let wanted = match o.kind {
+        "Static" => Some(LocalSource::Originated),
+        "Direct" | "Kernel" => Some(LocalSource::Redistributed),
+        _ => None,
+    };
+    for c in &o.channels {
+        let up = o.state == "up";
+        let v4 = &*c.name == "ipv4";
+        let of = |r: &&RouteReport| {
+            LocalSource::of(r.peer) == wanted
+                && (o.source.is_none() || r.attrs.extra().and_then(|e| e.source) == o.source)
+                && r.prefix.addr().is_ipv4() == v4
+        };
+        let its: Vec<&RouteReport> = own.routes.iter().filter(of).collect();
+        let exported = match (o.kind, v4) {
+            ("Kernel", true) => own.installed.0,
+            ("Kernel", false) => own.installed.1,
+            _ => 0,
+        };
+        let exports = match () {
+            () if !up || &*c.export == "REJECT" => "DOWN",
+            () => "READY",
+        };
+        channel_head(c, [up, up], exports, &mut say)?;
+        if !up {
+            continue;
+        }
+        let best = its.iter().filter(|r| r.best).count();
+        say(&format!(
+            "    Routes:         {} imported, {exported} exported, {best} preferred",
+            its.len()
+        ))?;
+        changes([its.len() as u64, 0, 0, 0, 0], &mut say)?;
+    }
+    Ok(())
+}
+
+/// The first lines of a channel, which is up and takes routes in as the first two say.
+fn channel_head(
+    c: &ShownChannel,
+    [up, takes]: [bool; 2],
+    exports: &str,
+    say: &mut impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let word = |up: bool| if up { "UP" } else { "DOWN" };
+    say(&format!("  Channel {}", c.name))?;
+    say(&format!("    State:          {}", word(up)))?;
+    say(&format!("    Import state:   {}", word(takes)))?;
+    say(&format!("    Export state:   {exports}"))?;
+    say(&format!("    Table:          {}", c.table))?;
+    say(&format!("    Preference:     {}", c.preference))?;
+    say(&format!("    Input filter:   {}", c.import))?;
+    say(&format!("    Output filter:  {}", c.export))
+}
+
+/// The table of what came: updates received, refused, filtered and ignored, and withdrawals.
+/// What bgpfcd does not count, it says so of.
+fn changes(
+    [announced, refused, rejected, ignored, withdrawn]: [u64; 5],
+    say: &mut impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let accepted = announced.saturating_sub(refused + rejected + ignored);
+    say(
+        "    Route change stats:     received   rejected   filtered    ignored   RX limit      limit   accepted",
+    )?;
+    say(&format!(
+        "      Import updates:     {announced:>10} {refused:>10} {rejected:>10} {ignored:>10}        ---        --- {accepted:>10}",
+    ))?;
+    say(&format!(
+        "      Import withdraws:   {withdrawn:>10}        ---        ---        ---        ---        ---        ---",
+    ))?;
+    say(
+        "      Export updates:            ---        ---        ---        ---        ---        ---        ---",
+    )?;
+    say(
+        "      Export withdraws:          ---        ---        ---        ---        ---        ---        ---",
+    )
 }
 
 /// What the configuration alone turns on and off.
@@ -392,12 +594,14 @@ fn details(
     if let Some((e, _)) = &r.last_error {
         say(&format!("    Last error:       Socket: {e}"))?;
     }
+    let named = (n.name.as_deref()).zip(v.config.bird.as_ref());
+    let written = named.and_then(|(name, b)| b.protocols.iter().find(|p| *p.name == *name));
     for family in &n.families {
         let up = r
             .session
             .as_ref()
             .is_some_and(|s| s.families.contains(family));
-        a_channel(n, *family, up, stats, &mut say)?;
+        a_channel((n, written), *family, up, stats, &mut say)?;
         if let (true, Some(a)) = (up, r.local_addr) {
             say(&format!("    BGP Next hop:   {a}"))?;
             say("    Pending 0 attribute sets with total 0 prefixes to send")?;
@@ -421,7 +625,7 @@ fn session(
     }
     .to_owned();
     for (is, word) in [
-        (n.multihop.is_some(), " multihop"),
+        (n.multihop.is_some_and(|h| h.get() > 1), " multihop"),
         (r.reflector.is_some_and(|r| r.client), " route-reflector"),
         (
             n.route_server_client == RouteServerClient::Yes,
@@ -568,24 +772,22 @@ fn number(of: &[(AddressFamily, usize)], family: AddressFamily) -> usize {
 }
 
 fn a_channel(
-    n: &Neighbor,
+    (n, written): (&Neighbor, Option<&Protocol>),
     family: AddressFamily,
     up: bool,
     stats: Option<&PeerStats>,
     say: &mut impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
     let (name, table) = channel(family);
-    say(&format!("  Channel {name}"))?;
-    say(&format!(
-        "    State:          {}\n    Import state:   {}\n    Export state:   {}",
-        if up { "UP" } else { "DOWN" },
-        if up { "UP" } else { "DOWN" },
-        if up { "READY" } else { "DOWN" }
-    ))?;
-    say(&format!("    Table:          {table}"))?;
-    say("    Preference:     100")?;
-    say(&format!("    Input filter:   {}", n.import))?;
-    say(&format!("    Output filter:  {}", n.export))?;
+    let written = written.and_then(|p| p.channels.iter().find(|c| *c.name == *name));
+    let shown = written.cloned().unwrap_or_else(|| ShownChannel {
+        name: name.into(),
+        table: table.into(),
+        preference: 100,
+        import: n.import.as_str().into(),
+        export: n.export.as_str().into(),
+    });
+    channel_head(&shown, [up, up], if up { "READY" } else { "DOWN" }, say)?;
     for (on, text) in [
         (LimitOn::Received, "Receive limit:"),
         (LimitOn::Accepted, "Import limit:"),
@@ -595,7 +797,7 @@ fn a_channel(
             let action = match l.action {
                 LimitAction::Log => "warn",
                 LimitAction::Discard => "block",
-                LimitAction::Shutdown => "disable",
+                LimitAction::Shutdown | LimitAction::Disable => "disable",
                 LimitAction::Restart(_) => "restart",
             };
             say(&format!("    {text:<16}{}", l.max))?;
@@ -617,26 +819,11 @@ fn a_channel(
         number(&stats.advertised, family),
         number(&stats.chosen, family)
     ))?;
-    // What bgpfcd counts of these is of the session, not of a family. What it does not count,
-    // it says so of.
+    // What bgpfcd counts of these is of the session, not of a family.
     let i = &stats.input;
     let ignored = i.duplicate_announcements;
-    let accepted = i.announced.saturating_sub(i.refused + i.rejected + ignored);
-    say(
-        "    Route change stats:     received   rejected   filtered    ignored   RX limit      limit   accepted",
-    )?;
-    say(&format!(
-        "      Import updates:     {:>10} {:>10} {:>10} {ignored:>10}        ---        --- {accepted:>10}",
-        i.announced, i.refused, i.rejected
-    ))?;
-    say(&format!(
-        "      Import withdraws:   {:>10}        ---        ---        ---        ---        ---        ---",
-        i.withdrawn
-    ))?;
-    say(
-        "      Export updates:            ---        ---        ---        ---        ---        ---        ---",
-    )?;
-    say(
-        "      Export withdraws:          ---        ---        ---        ---        ---        ---        ---",
+    changes(
+        [i.announced, i.refused, i.rejected, ignored, i.withdrawn],
+        say,
     )
 }

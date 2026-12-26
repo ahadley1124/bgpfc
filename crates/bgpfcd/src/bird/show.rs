@@ -1,11 +1,13 @@
 //! Interfaces, memory, names, BFD sessions and labels.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
 use bgpfc_birdc::command::{Protocols, ShowBfd};
 use bgpfc_birdc::reply::code;
 use bgpfc_fib::interfaces::{Interface, Watch};
+use bgpfc_filter::Symbol;
 
 use super::protocols::seconds;
 use super::{Done, Failed, Out, Session, nothing};
@@ -19,6 +21,12 @@ fn all_interfaces() -> Result<Vec<Interface>, Failed> {
     Ok(there
         .map(|i| i.all.into_values().collect())
         .unwrap_or_default())
+}
+
+/// The names of the interfaces, by their numbers.
+pub(super) fn link_names() -> Result<HashMap<u32, String>, Failed> {
+    let all = all_interfaces()?.into_iter();
+    Ok(all.map(|i| (i.index, i.name)).collect())
 }
 
 pub(super) fn interfaces(summary: bool, out: &mut dyn Out) -> Done {
@@ -181,11 +189,27 @@ impl Session<'_> {
         let mut all: Vec<(String, &str, &str)> = Vec::new();
         let others = self.others(&v, &Protocols::All);
         let names = c.protocol_names().into_iter().map(|(_, n)| n);
-        for n in names.chain(others.into_iter().map(|o| o.name.to_owned())) {
+        for n in names.chain(others.into_iter().map(|o| o.name.to_string())) {
             all.push((n, "protocol", "protocol"));
         }
-        for t in ["master4", "master6"] {
-            all.push((t.to_owned(), "table", "routing table"));
+        match &c.bird {
+            Some(b) => all.extend(b.symbols.iter().filter_map(|(n, s)| {
+                let (class, what) = match s {
+                    Symbol::Constant(_) => ("constant", "constant"),
+                    Symbol::Function(_) => ("function", "function"),
+                    Symbol::Filter(_) => ("filter", "filter"),
+                    Symbol::Attribute(_) => ("attribute", "custom attribute"),
+                    Symbol::Table(_) => ("table", "routing table"),
+                    Symbol::Template => ("template", "protocol template"),
+                    Symbol::Protocol | Symbol::Other(_) => return None,
+                };
+                Some((n.to_owned(), class, what))
+            })),
+            None => {
+                for t in ["master4", "master6"] {
+                    all.push((t.to_owned(), "table", "routing table"));
+                }
+            }
         }
         for p in &c.policies {
             all.push((p.name.clone(), "filter", "filter"));

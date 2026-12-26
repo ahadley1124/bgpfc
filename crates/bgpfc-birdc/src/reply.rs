@@ -268,6 +268,18 @@ impl Line {
 /// # Errors
 /// Of reading and writing.
 pub fn relay(from: &mut impl BufRead, out: &mut impl Write) -> io::Result<u16> {
+    relay_as(from, out, false)
+}
+
+/// The same, with the numbers of the lines as they came `with_numbers`.
+///
+/// # Errors
+/// Likewise.
+pub fn relay_as(
+    from: &mut impl BufRead,
+    out: &mut impl Write,
+    with_numbers: bool,
+) -> io::Result<u16> {
     let mut raw = String::new();
     loop {
         raw.clear();
@@ -276,7 +288,11 @@ pub fn relay(from: &mut impl BufRead, out: &mut impl Write) -> io::Result<u16> {
         }
         let line = Line::read(&raw);
         // An empty last line only ends the answer.
-        if !(line.is_last && line.text.is_empty()) {
+        if with_numbers {
+            // One with the number of the line before is set under that.
+            let indent = if raw.starts_with(' ') { "    " } else { "" };
+            write!(out, "{indent}{raw}")?;
+        } else if !(line.is_last && line.text.is_empty()) {
             writeln!(out, "{}", line.text)?;
         }
         if line.is_last {

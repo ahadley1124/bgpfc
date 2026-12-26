@@ -30,6 +30,7 @@ policy IN {
 fn attrs() -> PathAttrs {
     PathAttrs {
         signed: None,
+        extra: None,
         nlri_rest: Box::default(),
         aigp: None,
         marks: bgpfc_rib::Marks::default(),
@@ -59,6 +60,7 @@ fn bench(c: &mut Criterion) {
         family: AddressFamily::IPV4_UNICAST,
         attrs: &a.pack(),
         neighbor: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        kind: bgpfc_wire::update::PeerKind::External,
         remote_as: Asn(65_001),
         local_as: Asn(65_000),
         local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 254)),

@@ -299,7 +299,7 @@ pub enum Method {
 }
 
 /// Part of a path mask that is worked out each time.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Piece {
     /// One that stands there.
     Step(Step),
@@ -308,7 +308,7 @@ pub enum Piece {
 }
 
 /// An expression.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
     /// A constant.
     Is(Value),
@@ -362,6 +362,8 @@ pub struct Statement {
     pub does: Does,
 }
 
+impl Eq for Statement {}
+
 impl PartialEq for Statement {
     fn eq(&self, other: &Statement) -> bool {
         self.does == other.does
@@ -369,7 +371,7 @@ impl PartialEq for Statement {
 }
 
 /// What a statement does.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Does {
     /// Set a variable.
     Let(u16, Expr),
@@ -427,6 +429,8 @@ pub struct Function {
     pub uses: [Uses; 2],
 }
 
+impl Eq for Function {}
+
 impl PartialEq for Function {
     fn eq(&self, other: &Function) -> bool {
         (&self.name, &self.takes, self.gives, self.slots, &self.body)
@@ -452,6 +456,8 @@ pub struct Filter {
     /// What that depends on.
     pub uses: Uses,
 }
+
+impl Eq for Filter {}
 
 impl PartialEq for Filter {
     fn eq(&self, other: &Filter) -> bool {

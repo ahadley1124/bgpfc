@@ -23,7 +23,9 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 
 use crate::attr_set::AttrSet;
-use crate::{Egress, Imported, PathAttrs, PeerInfo, PeerKind, Policies, Rib, Sink, Verdict};
+use crate::{
+    Egress, ForKernel, Imported, PathAttrs, PeerInfo, PeerKind, Policies, Rib, Sink, Verdict,
+};
 
 /// The operator's policies, and the peers being drained on top of them.
 pub(crate) struct Local {
@@ -64,12 +66,12 @@ fn marked(verdict: Verdict, attrs: &AttrSet, mark: impl FnOnce(&mut PathAttrs)) 
     let mut attrs = match verdict {
         Verdict::Reject => return Verdict::Reject,
         Verdict::Accept => attrs.unpack(),
-        Verdict::Modified(a) => a,
+        Verdict::Modified(a) => *a,
     };
     attrs.normalise();
     attrs.add_community(Community::GRACEFUL_SHUTDOWN);
     mark(&mut attrs);
-    Verdict::Modified(attrs)
+    Verdict::Modified(attrs.into())
 }
 
 impl Policies for Local {
@@ -158,6 +160,29 @@ impl Policies for Local {
 
     fn import_reads_rov(&self, peer: &PeerInfo) -> bool {
         self.policies.import_reads_rov(peer)
+    }
+
+    fn for_kernel(
+        &self,
+        from: IpAddr,
+        family: AddressFamily,
+        prefix: Prefix,
+        attrs: &AttrSet,
+        rov: RovState,
+    ) -> ForKernel {
+        self.policies.for_kernel(from, family, prefix, attrs, rov)
+    }
+
+    fn filters_kernel(&self) -> bool {
+        self.policies.filters_kernel()
+    }
+
+    fn direct(&self, prefix: Prefix, addr: IpAddr, name: &str) -> Option<u16> {
+        self.policies.direct(prefix, addr, name)
+    }
+
+    fn as_in_bird(&self) -> bool {
+        self.policies.as_in_bird()
     }
 
     fn exports_alike(&self, a: &PeerInfo, b: &PeerInfo) -> bool {

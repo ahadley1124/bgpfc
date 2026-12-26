@@ -737,7 +737,7 @@ impl Policies for RaiseFrom {
         }
         let mut a = a.unpack();
         a.local_pref = Some(200);
-        Verdict::Modified(a).into()
+        Verdict::Modified(a.into()).into()
     }
 
     fn export(

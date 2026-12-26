@@ -11,6 +11,7 @@
 //! function"); `docs/config.md`, "Policies".
 #![forbid(unsafe_code)]
 
+pub mod bird;
 pub mod community_set;
 mod compile;
 pub mod prefix_list;
@@ -27,8 +28,8 @@ use bgpfc_config::ast::{Action, CommunityOp, Config, Neighbor, SetAction, SetAig
 use bgpfc_config::community::CommunityKind;
 use bgpfc_config::error::Pos;
 use bgpfc_rib::{
-    AttrSet, Egress, Forward, Imported, LocalSource, PathAttrs, PeerInfo, Policies, RovState,
-    Verdict,
+    AttrSet, Egress, ForKernel, Forward, Imported, LocalSource, PathAttrs, PeerInfo, Policies,
+    RovState, Verdict,
 };
 use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::attribute::Origin;
@@ -37,7 +38,11 @@ use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn};
+use bgpfc_wire::update::PeerKind;
 
+use bird::{Channels, Kernel, Names};
+
+pub use bird::number_of;
 pub use community_set::CommunitySet;
 pub use prefix_list::{PrefixList, PrefixRule};
 pub use regex::{AsPathRegex, RegexError};
@@ -130,6 +135,8 @@ struct Policy {
     reads_rov: bool,
     /// Whether it depends on who the neighbor is.
     reads_peer: bool,
+    /// The filters of a configuration in BIRD's language, in place of terms.
+    channels: Option<Channels>,
 }
 
 /// Every policy and prefix list of a configuration, compiled.
@@ -140,6 +147,10 @@ pub struct PolicySet {
     policies: Vec<Policy>,
     /// Each policy's index in `policies`.
     names: HashMap<String, usize>,
+    /// What filters know the neighbors by.
+    protocols: Names,
+    /// What of the routes goes to the kernel.
+    kernel: Kernel,
 }
 
 /// The route a policy looks at.
@@ -154,6 +165,8 @@ pub struct Route<'a> {
     /// The peer the route came from (import) or goes to (export); what
     /// `match neighbor` compares.
     pub neighbor: IpAddr,
+    /// What kind of a neighbor that is.
+    pub kind: PeerKind,
     /// That peer's AS.
     pub remote_as: Asn,
     /// Our AS; what `set as-path remove-private ... replace` puts in.
@@ -235,9 +248,14 @@ impl PolicySet {
         route: &Route<'_>,
         last: &mut Option<usize>,
     ) -> (Option<Verdict>, Option<RovState>, bool) {
+        let policy = index.and_then(|i| self.policies.get(i));
+        if let Some(channels) = policy.and_then(|p| p.channels.as_ref()) {
+            let verdict = bird::run_next(channels, &self.protocols, route, last);
+            return (verdict, None, false);
+        }
         let before = last.take();
         let rejected = (Some(Verdict::Reject), None, false);
-        let Some(policy) = index.and_then(|i| self.policies.get(i)) else {
+        let Some(policy) = policy else {
             return rejected;
         };
         // As the terms so far leave it, for the clauses of the next.
@@ -283,8 +301,8 @@ impl PolicySet {
             match term.action {
                 Action::Accept => {
                     let verdict = match (changed, modified) {
-                        (Some(a), _) => Verdict::Modified(a),
-                        (None, Some(a)) => Verdict::Modified(a.unpack()),
+                        (Some(a), _) => Verdict::Modified(a.into()),
+                        (None, Some(a)) => Verdict::Modified(a.unpack().into()),
                         (None, None) => Verdict::Accept,
                     };
                     return (Some(verdict), rov_set, undamped);
@@ -536,6 +554,7 @@ impl Engine {
             family,
             attrs,
             neighbor: peer.addr,
+            kind: peer.kind,
             remote_as: peer.remote_as,
             local_as: self.local_as,
             local_addr: peer.local_addr,
@@ -642,6 +661,43 @@ impl Policies for Engine {
     fn export_reads_rov(&self, peer: &PeerInfo) -> bool {
         self.policies_of(peer)
             .is_some_and(|p| self.set.reads_rov_at(p.1))
+    }
+
+    fn for_kernel(
+        &self,
+        from: IpAddr,
+        family: AddressFamily,
+        prefix: Prefix,
+        attrs: &AttrSet,
+        rov: RovState,
+    ) -> ForKernel {
+        let route = Route {
+            prefix,
+            family,
+            attrs,
+            neighbor: from,
+            // Nothing that is done for the kernel asks for these.
+            kind: PeerKind::External,
+            remote_as: self.local_as,
+            local_as: self.local_as,
+            local_addr: from,
+            extended_next_hop: false,
+            rov,
+            egress: None,
+        };
+        self.set.kernel.asked(&self.set.protocols, &route)
+    }
+
+    fn filters_kernel(&self) -> bool {
+        self.set.kernel.filters()
+    }
+
+    fn direct(&self, prefix: Prefix, addr: IpAddr, name: &str) -> Option<u16> {
+        self.set.kernel.direct(prefix, addr, name)
+    }
+
+    fn as_in_bird(&self) -> bool {
+        self.set.kernel.is_of_bird()
     }
 
     /// Whether the two export with one policy that does not ask who the neighbor is.

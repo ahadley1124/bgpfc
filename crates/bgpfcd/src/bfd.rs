@@ -88,14 +88,16 @@ pub(crate) fn load(config: &Config) -> Result<Loaded, String> {
                     None => None,
                     Some(a) => Some(Auth {
                         key_id: a.key_id,
-                        key: Key::new(&crate::auth::read_key(&a.file, false)?).ok_or_else(
-                            || {
-                                format!(
-                                    "cannot use the key in {} for bfd: it has more than 20 octets",
-                                    a.file.display()
-                                )
-                            },
-                        )?,
+                        key: Key::new(&match &a.key {
+                            Some(k) => k.0.to_vec(),
+                            None => crate::auth::read_key(&a.file, false)?,
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "cannot use the key in {} for bfd: it has more than 20 octets",
+                                a.file.display()
+                            )
+                        })?,
                         meticulous: a.meticulous,
                     }),
                 };

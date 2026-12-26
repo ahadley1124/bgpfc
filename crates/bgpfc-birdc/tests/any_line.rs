@@ -1,36 +1,9 @@
 //! A line from the socket may be anything: it is read or refused, and never a panic.
 
-use std::net::IpAddr;
-
-use bgpfc_birdc::command::{Command, Filter};
-use bgpfc_birdc::expr::{Subject, accepts};
+use bgpfc_birdc::command::Command;
 use bgpfc_birdc::table;
-use bgpfc_birdc::value::{Segment, Value, constant};
-use bgpfc_wire::prefix::Prefix;
+use bgpfc_filter::run::{Nothing, evaluate, run};
 use proptest::prelude::*;
-
-struct Route;
-
-impl Subject for Route {
-    fn attribute(&self, name: &str) -> Option<Value> {
-        Some(match name {
-            "net" => Value::Net("192.0.2.0/24".parse::<Prefix>().ok()?),
-            "bgp_path" => Value::Path(vec![Segment {
-                is_set: false,
-                is_confederation: false,
-                asns: vec![65001, 174],
-            }]),
-            "bgp_community" => Value::List(vec![Value::Pair(174, 9)]),
-            "from" => Value::Ip(IpAddr::from([192, 0, 2, 1])),
-            "bgp_med" => Value::Void,
-            _ => return None,
-        })
-    }
-
-    fn roa_check(&self, _: Option<(Prefix, u32)>) -> Option<Value> {
-        constant("ROA_VALID")
-    }
-}
 
 /// Words of commands and expressions, in no order.
 fn words() -> impl Strategy<Value = String> {
@@ -120,17 +93,13 @@ fn words() -> impl Strategy<Value = String> {
 fn read(line: &str) {
     match Command::parse(line) {
         Ok(Command::Eval(e)) => {
-            let _ = e.value(&Route).map(|v| v.evaluated());
+            let _ = evaluate(&e, &mut Nothing).map(|v| v.to_string());
         }
-        Ok(Command::ShowRoute(r)) => match &r.filter {
-            Some(Filter::Where(e)) => {
-                let _ = e.holds(&Route);
+        Ok(Command::ShowRoute(r)) => {
+            if let Some(filter) = &r.filter {
+                let _ = run(filter, &mut Nothing).accepts;
             }
-            Some(Filter::Block(b)) => {
-                let _ = accepts(b, &Route);
-            }
-            _ => {}
-        },
+        }
         _ => {}
     }
     let _ = (

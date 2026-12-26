@@ -3,13 +3,18 @@
 use std::num::NonZeroU8;
 use std::time::{Duration, Instant};
 
-use bgpfc_config::ast::{self, LimitAction, LimitOn, MaximumPrefix, Neighbor};
+use bgpfc_config::ast::{self, Also, LimitAction, LimitOn, MaximumPrefix, Neighbor};
+use bgpfc_filter::Known;
 use bgpfc_fsm::SignedPaths;
 use bgpfc_fsm::{Config, Damping, SendHoldTime};
 use bgpfc_rib::edge::{Edge, Service, Vrf};
-use bgpfc_rib::nexthop::IgpCost;
+use bgpfc_rib::local::Way;
+use bgpfc_rib::nexthop::{Hop, IgpCost};
+use bgpfc_rib::peer::{Compares, Link, Passes, Rejected};
 use bgpfc_rib::services::Services;
-use bgpfc_rib::{Aggregation, Ases, LocalAs, LongLived, Network, Origination, SessionOptions};
+use bgpfc_rib::{
+    Aggregation, Ases, LocalAs, LongLived, Network, Origination, OwnMarks, SessionOptions,
+};
 use bgpfc_rib::{
     Counted, Output, Over, PathLimit, Policies, PrefixLimit, Reflector, Rib, RouteServer,
 };
@@ -80,13 +85,25 @@ fn signed_paths<'a>(
 /// The capabilities for `n` that do not change while it is configured so; the
 /// FSM adds those of the session. `filters` are ours for it.
 fn capabilities(config: &bgpfc_config::Config, n: &Neighbor, filters: &Filters) -> Vec<Capability> {
-    // RFC 2918 §4 and RFC 8654 §4: always offered.
+    // RFC 2918 §4: always offered.
     let mut all: Vec<Capability> = n
         .families
         .iter()
         .map(|f| Capability::Multiprotocol(*f))
-        .chain([Capability::RouteRefresh, Capability::ExtendedMessage])
+        .chain((!n.also.contains(&Also::NoRefresh)).then_some(Capability::RouteRefresh))
         .collect();
+    // RFC 8654 §4.
+    if !n.also.contains(&Also::NoExtendedMessages) {
+        all.push(Capability::ExtendedMessage);
+    }
+    all.extend(n.also.iter().filter_map(|a| match a {
+        Also::Advertise(c) => Some(c.clone()),
+        _ => None,
+    }));
+    // RFC 9494 §3.1: the value "consists of zero or more tuples".
+    if n.also.contains(&Also::LongLivedAware) {
+        all.push(Capability::LongLived(Vec::new()));
+    }
     // RFC 7313 §3.1, §4: a speaker that supports the message subtypes
     // SHOULD advertise the capability; `enhanced-refresh no` does not.
     if n.enhanced_refresh.is_some() {
@@ -187,6 +204,7 @@ pub(crate) fn peer_config(
     });
     fsm.send_hold_time = match n.send_hold_time {
         ast::SendHoldTime::Default => SendHoldTime::Default,
+        ast::SendHoldTime::Twice => SendHoldTime::Twice,
         ast::SendHoldTime::Off => SendHoldTime::Disabled,
         ast::SendHoldTime::Seconds(s) => SendHoldTime::Fixed(Duration::from_secs(u64::from(s))),
     };
@@ -203,7 +221,9 @@ pub(crate) fn peer_config(
     // peer thread's to fill in for each OPEN.
     fsm.graceful_restart = n.graceful_restart.map(|gr| bgpfc_fsm::GracefulRestart {
         restart_time: gr.restart_time,
+        aware: gr.aware,
     });
+    demands(n, &mut fsm);
     // RFC 9494 §3.1.
     fsm.long_lived.clone_from(&n.long_lived);
     // RFC 4271 §10: jitter from something that differs per process.
@@ -214,6 +234,10 @@ pub(crate) fn peer_config(
         port: n.port,
         fsm,
         allow_as_set: n.allow_as_set,
+        disable_after: (n.also.iter()).find_map(|a| match a {
+            Also::DisableAfterCease(subcodes) => Some(subcodes.clone()),
+            _ => None,
+        }),
         settings: NeighborSettings {
             stale_time: n.graceful_restart.map(|gr| gr.stale_time),
             filter_entries: n.orf_prefix.receive,
@@ -230,39 +254,7 @@ pub(crate) fn peer_config(
                 client: r.client,
                 client_to_client: r.client_to_client,
             }),
-            options: SessionOptions {
-                local_as: n.local_as.filter(|_| external).map(|l| LocalAs {
-                    asn: l.asn,
-                    prepend_inbound: !l.no_prepend,
-                    replace: l.replace,
-                }),
-                // One IP hop away, whether TTL 1 or `ttl-security 1` holds it
-                // to that.
-                any_first_as: n.first_as == ast::FirstAs::Any,
-                flow_validation: match n.flow_validation {
-                    ast::FlowValidation::On => bgpfc_rib::FlowValidation::On,
-                    ast::FlowValidation::Off => bgpfc_rib::FlowValidation::Off,
-                },
-                route_server: route_server(n),
-                aigp: n.aigp.unwrap_or(!external),
-                sr_domain: if n.segment_routing.unwrap_or(!external) {
-                    bgpfc_rib::SrDomain::Inside
-                } else {
-                    bgpfc_rib::SrDomain::Outside
-                },
-                long_lived: LongLived {
-                    ours: !n.long_lived.is_empty(),
-                    // The session tells.
-                    theirs: false,
-                },
-                edge,
-                signing: path_signing(n),
-                // The RIB finds it out.
-                link_local: None,
-                on_link_next_hops: n.next_hop_check == ast::NextHopCheck::On
-                    && external
-                    && (ttls.single_hop || n.ttl_security == Some(NonZeroU8::MIN)),
-            },
+            options: session_options(config, n, edge, &ttls),
         },
         ttl: ttls.sent,
         min_ttl: ttls.least,
@@ -272,6 +264,87 @@ pub(crate) fn peer_config(
         filters,
         auth: auth.cloned(),
         single_hop: ttls.single_hop,
+    }
+}
+
+/// What the operator demands of the neighbor's OPEN.
+fn demands(n: &Neighbor, fsm: &mut Config) {
+    for also in &n.also {
+        match also {
+            Also::MinHoldTime(n) => fsm.min_hold_time = *n,
+            Also::MinKeepaliveTime(n) => fsm.min_keepalive_time = *n,
+            Also::Require(c) => fsm.required.push(c.clone()),
+            _ => {}
+        }
+    }
+}
+
+/// What only the RIB acts on.
+fn session_options(
+    config: &bgpfc_config::Config,
+    n: &Neighbor,
+    edge: Edge,
+    ttls: &Ttls,
+) -> SessionOptions {
+    let external = config.kind(n) == PeerKind::External;
+    let own_as = n.also.iter().find_map(|a| match a {
+        Also::OwnAs(times) => Some(*times),
+        _ => None,
+    });
+    let link = if config.bird.is_some() && n.next_hop_check == ast::NextHopCheck::On {
+        Link::Shared(None)
+    } else {
+        Link::Apart
+    };
+    SessionOptions {
+        local_as: n.local_as.filter(|_| external).map(|l| LocalAs {
+            asn: l.asn,
+            prepend_inbound: !l.no_prepend,
+            replace: l.replace,
+        }),
+        // One IP hop away, whether TTL 1 or `ttl-security 1` holds it
+        // to that.
+        any_first_as: n.first_as == ast::FirstAs::Any,
+        flow_validation: match n.flow_validation {
+            ast::FlowValidation::On => bgpfc_rib::FlowValidation::On,
+            ast::FlowValidation::Off => bgpfc_rib::FlowValidation::Off,
+        },
+        route_server: route_server(n),
+        aigp: n.aigp.unwrap_or(!external),
+        sr_domain: if n.segment_routing.unwrap_or(!external) {
+            bgpfc_rib::SrDomain::Inside
+        } else {
+            bgpfc_rib::SrDomain::Outside
+        },
+        long_lived: LongLived {
+            ours: n.also.contains(&Also::LongLivedAware) || !n.long_lived.is_empty(),
+            // The session tells.
+            theirs: false,
+        },
+        edge,
+        signing: path_signing(n),
+        own_as: own_as.unwrap_or(0),
+        passes: Passes {
+            local_pref: n.also.contains(&Also::LocalPref),
+            med: n.also.contains(&Also::Med),
+            communities: n.also.contains(&Also::AnyCommunities),
+        },
+        compares: Compares {
+            any_length: n.also.contains(&Also::AnyLength),
+            any_cost: n.also.contains(&Also::AnyCost),
+            all_meds: n.also.contains(&Also::AllMeds),
+        },
+        rejected: if n.also.contains(&Also::KeepFiltered) {
+            Rejected::Held
+        } else {
+            Rejected::Dropped
+        },
+        // The RIB finds it out.
+        link_local: None,
+        link,
+        on_link_next_hops: n.next_hop_check == ast::NextHopCheck::On
+            && external
+            && (ttls.single_hop || n.ttl_security == Some(NonZeroU8::MIN)),
     }
 }
 
@@ -373,6 +446,10 @@ pub(crate) fn prefix_limits(config: &bgpfc_config::Config) -> PrefixLimits {
         .collect()
 }
 
+/// How long a session waits that is not to come back by itself: ten years, which a clock can
+/// count.
+pub(crate) const NEVER: Duration = Duration::from_hours(24 * 3650);
+
 /// A `maximum-prefix` as the RIB takes it.
 fn prefix_limit(m: &MaximumPrefix) -> PrefixLimit {
     PrefixLimit {
@@ -393,6 +470,10 @@ fn prefix_limit(m: &MaximumPrefix) -> PrefixLimit {
             LimitAction::Shutdown => Over::End { restart: None },
             LimitAction::Restart(after) => Over::End {
                 restart: Some(after),
+            },
+            // Until a command starts it.
+            LimitAction::Disable => Over::End {
+                restart: Some(NEVER),
             },
             LimitAction::Discard => Over::Discard,
             LimitAction::Log => Over::Keep,
@@ -442,6 +523,16 @@ fn aggregation(config: &bgpfc_config::Config, a: &ast::Aggregate) -> Aggregation
     }
 }
 
+fn way(way: &ast::Way) -> Way {
+    match way {
+        ast::Way::Gateway(a) => Way::Gateway(*a),
+        ast::Way::Recursive(a) => Way::Recursive(*a),
+        ast::Way::Link(name) => Way::Link(name.clone()),
+        ast::Way::Unreachable => Way::Drop(Hop::UNREACHABLE),
+        ast::Way::Prohibit => Way::Drop(Hop::PROHIBIT),
+    }
+}
+
 /// `originate`, `redistribute` and `aggregate` as the RIB takes them.
 pub(crate) fn origination(config: &bgpfc_config::Config) -> Origination {
     let block = config.mpls.and_then(|m| m.srgb);
@@ -450,10 +541,19 @@ pub(crate) fn origination(config: &bgpfc_config::Config) -> Origination {
         prefix_sid: (n.label_index.zip(block)).map(|(i, b)| tunnel::prefix_sid(i, b)),
         if_route: n.if_route,
         discard: n.discard,
+        way: n.way.as_ref().map(way),
         communities: n.communities.clone(),
         large_communities: n.large_communities.clone(),
+        source: n.source,
     };
+    // What filters know a route of the kernel's by.
+    let mark = (config.bird.is_some()).then(|| bgpfc_policy::number_of(Known::KrtSource));
+    let sources = (config.redistribute.iter()).flat_map(|r| r.sources.iter().copied());
     Origination {
+        marks: OwnMarks {
+            protocol: mark.flatten(),
+            sources: sources.collect(),
+        },
         networks: (config.originate.iter())
             .flat_map(|o| &o.networks)
             .map(|n| (n.prefix, network(n)))

@@ -84,6 +84,7 @@ impl Lowerer {
                         "shutdown" => LimitAction::Shutdown,
                         "discard" => LimitAction::Discard,
                         "log" => LimitAction::Log,
+                        "disable" => LimitAction::Disable,
                         "restart" => {
                             let secs = rest.first();
                             rest = rest.get(1..).unwrap_or_default();
@@ -93,7 +94,7 @@ impl Lowerer {
                             self.err(
                                 value.pos,
                                 format!(
-                                    "`{}` is not `shutdown`, `restart SECONDS`, `discard` or `log`",
+                                    "`{}` is not `shutdown`, `restart SECONDS`, `disable`, `discard` or `log`",
                                     value.value
                                 ),
                             );

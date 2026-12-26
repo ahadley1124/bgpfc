@@ -1965,6 +1965,7 @@ fn route_report(rib: &Rib, prefix: Prefix, r: &bgpfc_rib::RouteRef<'_>, best: bo
         name: rib.names().name(prefix),
         peer: r.peer,
         attrs: std::sync::Arc::clone(r.attrs),
+        used: std::sync::Arc::clone(r.attrs),
         path_id: r.path_id,
         best,
         multipath: r.shared,
@@ -1973,6 +1974,9 @@ fn route_report(rib: &Rib, prefix: Prefix, r: &bgpfc_rib::RouteRef<'_>, best: bo
         aspa: r.aspa,
         held: r.held,
         stale: r.stale,
+        kernel: (r.attrs.forward() == bgpfc_rib::Forward::Kernel)
+            .then(|| rib.kernel_way(prefix))
+            .flatten(),
     }
 }
 
@@ -2038,6 +2042,13 @@ fn routes(
                 report
             })
             .collect(),
+        Which::Installed | Which::NotInstalled => (rib.loc_rib_after(family, after))
+            .filter(|(prefix, _)| {
+                rib.goes_to_kernel(family, *prefix) == (which == Which::Installed)
+            })
+            .take(PAGE)
+            .map(|(prefix, b)| route_report(rib, prefix, &b, true))
+            .collect(),
         Which::Offered(addr) => (rib.offered_after(addr, family, after).take(PAGE))
             .map(|o| route_report(rib, o.prefix, &o.route, true))
             .collect(),
@@ -2074,6 +2085,13 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
             })
         }
         RibQuery::Totals(family) => RibReply::Totals(rib.totals(*family)),
+        RibQuery::Own => {
+            let own = rib.own_routes();
+            RibReply::Own(
+                own.map(|(p, r, best)| route_report(rib, p, &r, best))
+                    .collect(),
+            )
+        }
         RibQuery::Routes {
             family,
             prefix,
@@ -2761,6 +2779,7 @@ mod tests {
         let mut fsm = bgpfc_fsm::Config::new(Asn(65_000), RouterId::new(1).unwrap(), Asn(65_001));
         fsm.capabilities = vec![bgpfc_wire::capability::Capability::Multiprotocol(V4)];
         let cfg = crate::peer::PeerConfig {
+            disable_after: None,
             filters: Vec::new(),
             addr,
             port: listener.local_addr().unwrap().port(),
@@ -2837,6 +2856,7 @@ mod tests {
         let mut fsm = bgpfc_fsm::Config::new(Asn(65_000), RouterId::new(1).unwrap(), Asn(65_001));
         fsm.capabilities = vec![Capability::Multiprotocol(V4), Capability::RouteRefresh];
         let cfg = crate::peer::PeerConfig {
+            disable_after: None,
             filters: Vec::new(),
             addr,
             port: listener.local_addr().unwrap().port(),
@@ -3081,6 +3101,7 @@ mod tests {
         let mut fsm = bgpfc_fsm::Config::new(Asn(65_000), RouterId::new(1).unwrap(), Asn(65_001));
         fsm.capabilities = vec![bgpfc_wire::capability::Capability::Multiprotocol(V4)];
         let cfg = crate::peer::PeerConfig {
+            disable_after: None,
             filters: Vec::new(),
             addr,
             port: listener.local_addr().unwrap().port(),
@@ -3883,6 +3904,7 @@ mod tests {
                     oif: Some(4),
                     onlink: false,
                     encap: bgpfc_wire::encap::Encap::None,
+                    source: None,
                 },
                 through: Some("10.255.7.30/32".parse().unwrap()),
             },
@@ -3990,6 +4012,7 @@ mod tests {
             oif: Some(2),
             onlink: false,
             encap: bgpfc_wire::encap::Encap::None,
+            source: None,
         }
     }
 
@@ -4005,6 +4028,7 @@ mod tests {
         let mut settings = RibSettings::default();
         let connected = connected_on_eth0();
         let table = KernelUpdate::Table {
+            networks: Vec::new(),
             link_locals: Vec::new(),
             addresses: Vec::new(),
             routes: vec![connected],
@@ -4106,6 +4130,7 @@ mod tests {
         let mut rib = Rib::new(Asn(65_000));
         let mut settings = RibSettings::default();
         let table = KernelUpdate::Table {
+            networks: Vec::new(),
             link_locals: Vec::new(),
             addresses: Vec::new(),
             routes: vec![KernelRoute {
@@ -4141,6 +4166,7 @@ mod tests {
                 oif: Some(7),
                 onlink: false,
                 encap: bgpfc_wire::encap::Encap::None,
+                source: None,
             }),
         )];
         let (fib, fib_rx) = sync_channel(8);
@@ -4183,6 +4209,7 @@ mod tests {
                     oif: None,
                     onlink: false,
                     encap: bgpfc_wire::encap::Encap::None,
+                    source: None,
                 })),
                 previous: None,
             })

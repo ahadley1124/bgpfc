@@ -265,7 +265,7 @@ impl Policies for Meddling {
         let mut a = a.unpack();
         a.reflection = None;
         a.marks.next_hop = true;
-        Verdict::Modified(a).into()
+        Verdict::Modified(a.into()).into()
     }
 
     fn export(
@@ -287,7 +287,7 @@ impl Policies for Meddling {
         a.med = Some(1);
         a.communities = Box::new([Community(5)]);
         a.reflection = None;
-        Verdict::Modified(a)
+        Verdict::Modified(a.into())
     }
 }
 

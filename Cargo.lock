@@ -52,6 +52,7 @@ dependencies = [
 name = "bgpfc-birdc"
 version = "1.1.0"
 dependencies = [
+ "bgpfc-filter",
  "bgpfc-wire",
  "proptest",
 ]
@@ -68,6 +69,7 @@ dependencies = [
 name = "bgpfc-config"
 version = "1.1.0"
 dependencies = [
+ "bgpfc-filter",
  "bgpfc-isis",
  "bgpfc-log",
  "bgpfc-rpki",
@@ -122,6 +124,7 @@ dependencies = [
  "bgpfc-control",
  "bgpfc-crypto",
  "bgpfc-fib",
+ "bgpfc-filter",
  "bgpfc-isis",
  "bgpfc-log",
  "bgpfc-ospf",
@@ -167,6 +170,8 @@ name = "bgpfc-policy"
 version = "1.1.0"
 dependencies = [
  "bgpfc-config",
+ "bgpfc-filter",
+ "bgpfc-log",
  "bgpfc-rib",
  "bgpfc-wire",
  "criterion",
@@ -249,6 +254,7 @@ dependencies = [
  "bgpfc-control",
  "bgpfc-crypto",
  "bgpfc-fib",
+ "bgpfc-filter",
  "bgpfc-fsm",
  "bgpfc-log",
  "bgpfc-mrt",

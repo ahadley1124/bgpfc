@@ -50,7 +50,7 @@ impl Policies for Strict {
         if egress.state(a.as_path.by_ref()) == RovState::Invalid {
             Verdict::Reject
         } else {
-            Verdict::Modified(a)
+            Verdict::Modified(a.into())
         }
     }
 

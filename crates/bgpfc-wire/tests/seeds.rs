@@ -20,6 +20,7 @@ mod checks;
 fn reaction(body: &[u8], add_path: bool) -> &'static str {
     let families = [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST];
     let ctx = DecodeContext {
+        local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
         signed_paths: bgpfc_wire::bgpsec::SignedFamilies {
             ipv4: true,
             ipv6: true,

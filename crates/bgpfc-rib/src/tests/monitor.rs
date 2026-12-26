@@ -36,7 +36,7 @@ impl Policies for ByPrefix {
             2 => {
                 let mut a = a.unpack();
                 a.local_pref = Some(if self.strict { 50 } else { 200 });
-                Verdict::Modified(a).into()
+                Verdict::Modified(a.into()).into()
             }
             _ => Verdict::Accept.into(),
         }
@@ -341,6 +341,7 @@ fn act(rib: &mut Rib, op: &Op, peers: &[PeerInfo], t: Instant, mirror: &mut Mirr
                 },
             };
             let table = KernelUpdate::Table {
+                networks: Vec::new(),
                 link_locals: Vec::new(),
                 addresses: Vec::new(),
                 routes: Vec::from_iter(there.then_some(connected)),
@@ -413,6 +414,7 @@ fn a_batch_is_described_as_it_is() {
     };
     let over_v6 = attrs.pack();
     let ctx = |add_path| DecodeContext {
+        local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
         signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,

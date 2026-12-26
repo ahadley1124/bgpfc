@@ -4,6 +4,7 @@
 use bgpfc_config::ast::{Config, Match, SetAction, Term as Source};
 use bgpfc_config::community::CommunityKind;
 
+use crate::bird::{Channels, Kernel, Names};
 use crate::{
     AsPathRegex, Clause, CommunitySet, Policy, PolicyError, PolicySet, PrefixList, PrefixRule, Set,
     Term,
@@ -24,8 +25,21 @@ impl PolicySet {
             community_sets: (cfg.community_sets.iter())
                 .map(|s| CommunitySet::new(&s.entries))
                 .collect(),
+            protocols: Names::new(cfg),
+            kernel: Kernel::new(cfg.bird.as_deref()),
             ..PolicySet::default()
         };
+        for f in cfg.bird.iter().flat_map(|b| &b.filterings) {
+            let channels = Channels::new(&f.channels);
+            set.names.insert(f.name.clone(), set.policies.len());
+            set.policies.push(Policy {
+                terms: Vec::new(),
+                reads_rov: channels.reads_rov(),
+                // What a filter sees of neighbors is whom a route is from.
+                reads_peer: false,
+                channels: Some(channels),
+            });
+        }
         for p in &cfg.policies {
             let terms: Vec<Term> = (p.terms.iter())
                 .map(|t| term(cfg, t, &mut errors))
@@ -39,6 +53,7 @@ impl PolicySet {
                 terms,
                 reads_rov,
                 reads_peer,
+                channels: None,
             });
         }
         if errors.is_empty() {

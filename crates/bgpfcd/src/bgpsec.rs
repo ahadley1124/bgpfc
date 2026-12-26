@@ -151,6 +151,7 @@ impl Signing {
         // As it was written, it is read.
         let add_path = AddPathFamilies::of(&session.add_path_send);
         let ctx = DecodeContext {
+            local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
             four_octet_as: session.four_octet_as,
             peer: session.peer,
             confederation: bgpfc_wire::update::Confederation::Outside,
@@ -442,6 +443,7 @@ mod tests {
 
     fn read(message: &[u8]) -> DecodedUpdate {
         let ctx = DecodeContext {
+            local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
             four_octet_as: true,
             peer: PeerKind::External,
             confederation: Confederation::Outside,

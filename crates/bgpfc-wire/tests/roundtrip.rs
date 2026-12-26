@@ -513,6 +513,7 @@ fn with_path_ids(mut m: UpdateMessage, on: AddPathFamilies, pool: &[u32]) -> Upd
 /// The round trips negotiate RFC 8950 so that IPv4 NLRI may carry an IPv6
 /// next hop; `ipv6_next_hop_for_ipv4_only_when_negotiated` covers the rest.
 const IBGP4: DecodeContext = DecodeContext {
+    local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
     signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
     confederation: bgpfc_wire::update::Confederation::Outside,
     next_hops: bgpfc_wire::update::NextHops::Global,
@@ -847,6 +848,7 @@ proptest! {
             .encode(&EncodeContext { four_octet_as: true, extended_next_hop, add_path: paths })
             .unwrap();
         let d = UpdateMessage::decode(&wire, &DecodeContext {
+        local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
         signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
 confederation: bgpfc_wire::update::Confederation::Outside,
 next_hops: bgpfc_wire::update::NextHops::Global,

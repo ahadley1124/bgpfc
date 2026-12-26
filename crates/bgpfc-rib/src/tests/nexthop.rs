@@ -60,6 +60,7 @@ fn blackhole(prefix: &str) -> KernelRoute {
 /// A whole table, with interfaces 2 (`eth0`) and 3 (`eth1`).
 pub(super) fn table(routes: &[KernelRoute]) -> KernelUpdate {
     KernelUpdate::Table {
+        networks: Vec::new(),
         link_locals: Vec::new(),
         addresses: Vec::new(),
         routes: routes.to_vec(),
@@ -82,6 +83,7 @@ fn hop(gateway: &str, oif: Option<u32>) -> Hop {
         oif,
         onlink: false,
         encap: bgpfc_wire::encap::Encap::None,
+        source: None,
     }
 }
 
@@ -701,7 +703,7 @@ impl Policies for NextHopSelf {
         };
         let mut a = a.unpack();
         a.next_hop = NextHop::Ipv4(local);
-        Verdict::Modified(a).into()
+        Verdict::Modified(a.into()).into()
     }
 
     fn export(
@@ -1765,7 +1767,7 @@ impl Policies for DropHosts {
         if prefix.prefix_len() == 32 {
             a.marks.forward = Forward::Discard;
         }
-        Verdict::Modified(a).into()
+        Verdict::Modified(a.into()).into()
     }
 
     fn export(
@@ -1962,6 +1964,7 @@ fn link_local_neighbors_are_told_apart_by_their_link() {
 /// addresses.
 fn decode_link_local(out: &[Output], to: &PeerInfo) -> Vec<NextHop> {
     let ctx = DecodeContext {
+        local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
         signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::LinkLocal,

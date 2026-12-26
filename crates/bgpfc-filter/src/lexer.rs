@@ -188,6 +188,16 @@ impl<'a> Lexer<'a> {
         Ok(&self.ahead[n].0)
     }
 
+    /// Where the next word stands.
+    ///
+    /// # Errors
+    /// What is there is no word.
+    pub fn next_at(&mut self) -> Result<At, Error> {
+        self.peek()?;
+        // invariant: it is there.
+        Ok(self.ahead[0].1.clone())
+    }
+
     /// Take the next word.
     ///
     /// # Errors

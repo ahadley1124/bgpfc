@@ -87,7 +87,7 @@ pub(crate) fn keepable(config: &bgpfc_config::Config) -> Vec<Afi> {
     for n in config
         .neighbors
         .iter()
-        .filter(|n| n.graceful_restart.is_some())
+        .filter(|n| n.graceful_restart.is_some_and(|g| !g.aware))
     {
         for f in &n.families {
             if !afis.contains(&f.afi) {
@@ -111,7 +111,7 @@ pub(crate) fn deferral(
     let mut waiting: Vec<(IpAddr, Vec<AddressFamily>)> = Vec::new();
     let mut longest = Duration::ZERO;
     for n in &config.neighbors {
-        let Some(gr) = &n.graceful_restart else {
+        let Some(gr) = n.graceful_restart.as_ref().filter(|g| !g.aware) else {
             continue;
         };
         let families: Vec<AddressFamily> = n

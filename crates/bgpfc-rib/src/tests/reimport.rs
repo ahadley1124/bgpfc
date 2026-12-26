@@ -48,7 +48,7 @@ impl Policies for Import {
             Some(pref) => {
                 let mut a = a.unpack();
                 a.local_pref = Some(pref);
-                Verdict::Modified(a).into()
+                Verdict::Modified(a.into()).into()
             }
             None => Verdict::Accept.into(),
         }

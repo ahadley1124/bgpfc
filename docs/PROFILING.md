@@ -529,6 +529,40 @@ next hop of a full table stalls the RIB about as long as losing the peer
 that sent it, and a next hop with a thousand routes costs what a thousand
 routes do, however large the table.
 
+## Forty neighbors with full tables
+
+What a route costs when many neighbors have one to the same destination, which is what the
+RIB is laid out for. The table is that of a route collector: 40 neighbors, 13.2 million IPv4
+routes to 1.1 million destinations, all exported to two more neighbors. Measured from the
+outside, by a program that plays the neighbors, on a virtual machine with four processors
+of 2.1 GHz; "memory" is `Rss` and `Swap` of `/proc/PID/smaps_rollup` a minute after the
+last UPDATE. The designs were tried one after the other, each on top of those above that
+stayed:
+
+| Tried | Before | After | |
+|---|---|---|---|
+| a route as a number of its attributes, its peer and its states (`bc9aee1`; #264, #265, #266) | 24 octets | 8 | stays |
+| a hash table that grows a bucket at a time, in place of a B-tree (`d99af8c`; #267) | 540 ns a lookup, 48 to 61 octets a destination | 145 ns, 35 octets | stays |
+| the same with open addressing that doubles | | 30 to 58 octets, and half as much again while it grows | does not |
+| each set of attributes in one allocation (`1a3653d`; #269) | 180 octets a set | 140 | stays |
+| what neighbors are told that are told the same, worked out once (`8780669`) | load 96 s | 41 s | stays |
+| UPDATEs handed on in bundles from the socket to the RIB (`b659928`) | load 41 s | 32 s | stays |
+| fewer malloc arenas and lower thresholds to give memory back (#268) | | no gain | does not: `shrink.rs` gives back what is free already |
+| what policy changed of a route kept, not the whole (`0c3760b`) | 1391 MB | 1189 MB | stays; with a filter that changes every route |
+| the same kept once for all sets it was done to (`fd1c57f`) | 1189 MB | 738 MB | stays, with the rest of that batch |
+| Only to Customer and the aggregator with the other attributes (`07b8fde`) | 707 MB | 625 MB | stays; without filters |
+| the destinations of a next hop in 2 octets each, not 5 (`163253c`) | 625 MB | 618 MB | stays; without filters |
+| policy asked once for routes that share their attributes, and neighbors woken less often (`1c28ebd`, `042500a`) | 274 s | 224 s | stays; 100 neighbors with an export policy each, three tables of a million |
+| neighbors told while the kernel is busy (`c26a414`) | 20 s | 8 s | stays; to the last UPDATE after three neighbors were lost, with 1.1 million routes in the kernel |
+| UPDATEs to a neighbor gathered over time | | 5 to 10 % by estimate | not built: it would delay each |
+
+### What takes no longer with more routes
+
+Looking up a route, its neighbor's counts, the VRPs that cover a prefix and the routes of a
+next hop are lookups in hash tables. What a change costs is O(1) for each route that it is
+about, with the number of routes to that destination as the bound; losing a neighbor is
+O(its routes). `docs/control.md`, "What a command costs", has the commands.
+
 ## Caveats
 
 - `bytes_per_prefix` counts everything allocated during the load in every

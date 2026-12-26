@@ -17,6 +17,7 @@ use bgpfc_wire::update::{AddPathFamilies, DecodeContext, EncodeContext, PeerKind
 
 const PLAIN: [DecodeContext; 4] = [
     DecodeContext {
+        local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
         signed_paths: bgpfc_wire::bgpsec::SignedFamilies {
             ipv4: true,
             ipv6: true,
@@ -30,6 +31,7 @@ const PLAIN: [DecodeContext; 4] = [
         add_path: bgpfc_wire::update::AddPathFamilies::NONE,
     },
     DecodeContext {
+        local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
         signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
@@ -40,6 +42,7 @@ const PLAIN: [DecodeContext; 4] = [
         add_path: bgpfc_wire::update::AddPathFamilies::NONE,
     },
     DecodeContext {
+        local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
         signed_paths: bgpfc_wire::bgpsec::SignedFamilies {
             ipv4: true,
             ipv6: true,
@@ -53,6 +56,7 @@ const PLAIN: [DecodeContext; 4] = [
         add_path: bgpfc_wire::update::AddPathFamilies::NONE,
     },
     DecodeContext {
+        local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
         signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
