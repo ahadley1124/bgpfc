@@ -335,6 +335,9 @@ impl Lower<'_> {
                 also.push(what);
             }
         }
+        if b.is_on(Switch::RouteServerClient) && b.is_on(Switch::InterpretCommunities) {
+            also.push(Also::HeedCommunities);
+        }
         // Of one that is asked for, the code is all that counts.
         let long_lived = Capability::LongLived(Vec::new());
         let restart = Capability::GracefulRestart(RestartCapability {

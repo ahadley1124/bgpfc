@@ -211,7 +211,20 @@ pub struct Passes {
     /// The MED that a route was received with (RFC 4271 §5.1.4).
     pub med: bool,
     /// The routes whose communities say that they stay (RFC 1997).
-    pub communities: bool,
+    pub communities: Communities,
+}
+
+/// For whom the communities of the routes that a neighbor is sent are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Communities {
+    /// For us, and those of a client of a route server for the other clients alone (RFC 7947
+    /// §2.2.4).
+    #[default]
+    Usual,
+    /// For us, whoever the neighbor is: what they say of a route is done.
+    Heeded,
+    /// For the neighbor alone.
+    Passed,
 }
 
 /// Steps of route selection that the operator has go otherwise for the routes of a neighbor.

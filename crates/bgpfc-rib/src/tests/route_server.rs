@@ -25,6 +25,30 @@ fn route(n: u8, more: &[u32]) -> PathAttrs {
     a
 }
 
+/// BIRD does what the communities say towards the clients of a route server too, unless it is told
+/// not to interpret any, and keeps non-transitive ones to itself.
+#[test]
+fn communities_of_clients_may_be_heeded() {
+    use crate::peer::Communities;
+    let from = Source::of(&peer(1, true));
+    let mut a = route(1, &[]);
+    a.communities = [Community::new(65_001, 7)].into();
+    a.ext_communities = vec![ExtendedCommunity([0x40, 2, 0, 1, 0, 0, 0, 1])].into();
+    let mut stays = a.clone();
+    stays.communities = [Community::NO_EXPORT].into();
+    let sent = |a: &PathAttrs, communities| {
+        let mut to = peer(2, true);
+        to.options.passes.communities = communities;
+        let sent = export(LOCAL_AS, V4, from, &a.pack(), &to)?;
+        Some((sent.communities.len(), sent.ext_communities.len()))
+    };
+    assert_eq!(sent(&a, Communities::Usual), Some((1, 1)));
+    assert_eq!(sent(&stays, Communities::Usual), Some((1, 1)));
+    assert_eq!(sent(&a, Communities::Heeded), Some((1, 0)));
+    assert_eq!(sent(&stays, Communities::Heeded), None);
+    assert_eq!(sent(&stays, Communities::Passed), Some((1, 0)));
+}
+
 /// Lets no route with the community `0:AS` through to the client of that AS, as
 /// exchanges have it.
 struct Blocks;

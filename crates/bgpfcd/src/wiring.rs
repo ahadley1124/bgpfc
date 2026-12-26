@@ -12,7 +12,7 @@ use bgpfc_fsm::{Config, Damping, SendHoldTime};
 use bgpfc_rib::edge::{Edge, Service, Vrf};
 use bgpfc_rib::local::Way;
 use bgpfc_rib::nexthop::{Hop, IgpCost};
-use bgpfc_rib::peer::{Compares, Link, Passes, Rejected};
+use bgpfc_rib::peer::{Communities, Compares, Link, Passes, Rejected};
 use bgpfc_rib::services::Services;
 use bgpfc_rib::{
     Aggregation, Ases, LocalAs, LongLived, Network, Origination, OwnMarks, SessionOptions,
@@ -350,7 +350,13 @@ fn session_options(
         passes: Passes {
             local_pref: n.also.contains(&Also::LocalPref),
             med: n.also.contains(&Also::Med),
-            communities: n.also.contains(&Also::AnyCommunities),
+            communities: if n.also.contains(&Also::AnyCommunities) {
+                Communities::Passed
+            } else if n.also.contains(&Also::HeedCommunities) {
+                Communities::Heeded
+            } else {
+                Communities::Usual
+            },
         },
         compares: Compares {
             any_length: n.also.contains(&Also::AnyLength),

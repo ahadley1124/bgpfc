@@ -1555,6 +1555,9 @@ pub enum Also {
     Med,
     /// `interpret communities off`: the well-known ones are for it alone.
     AnyCommunities,
+    /// Without that, of an `rs client`: they are for us too, where RFC 7947 §2.2.4 has a route
+    /// server pass them on.
+    HeedCommunities,
     /// `path metric off`: the lengths of paths do not count.
     AnyLength,
     /// `igp metric off`: nor how far away the next hops are.
