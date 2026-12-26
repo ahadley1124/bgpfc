@@ -61,7 +61,8 @@ as4 off`, `default bgp_med` other than 0, `prefer older`, `interface range`, `on
 and `aigp originate` for a channel, `strict bind` together with `free bind`, and the
 limits of restart and stale times. `path metric`, `med metric` and `igp metric` have to be the
 same for all neighbors, as have `rr cluster id` and the confederation. `secondary`, for the clients
-of a route server, is for all channels of one or for none. The first
+of a route server, is for all channels of one or for none. A session that is `direct` ends when our address on the
+network of the neighbor goes, or the carrier with `check link`, which it has by itself. The first
 connection does not wait for the `connect delay time`; every other does.
 
 **Tables.** A file may have many tables for IPv4 and for IPv6, with neighbors, static routes and a

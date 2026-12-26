@@ -8,6 +8,8 @@ use bgpfc_wire::error::ErrorCode;
 use bgpfc_wire::notification::NotificationMessage;
 use bgpfc_wire::types::AddressFamily;
 
+use crate::link::Loss;
+
 /// The last thing that went wrong with a session, until the next is up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Ended {
@@ -19,6 +21,8 @@ pub(crate) enum Ended {
     Sent(ErrorCode, u8),
     /// Its BFD session went down.
     Path,
+    /// The link that it goes over failed.
+    Link(Loss),
     /// There were more routes than this limit allows. It is down until it may start again.
     Limit(AddressFamily, Counted),
 }
@@ -45,6 +49,7 @@ impl Ended {
             Ended::Received(code, subcode) => format!("Received: {}", name(*code, *subcode)),
             Ended::Sent(code, subcode) => format!("BGP Error: {}", name(*code, *subcode)),
             Ended::Path => "Error: BFD session down".to_owned(),
+            Ended::Link(loss) => format!("Error: {}", loss.as_str()),
             Ended::Limit(..) => "Automatic shutdown: Route limit exceeded".to_owned(),
         }
     }

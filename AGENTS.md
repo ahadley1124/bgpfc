@@ -246,7 +246,9 @@ runtime and no hand-rolled epoll.
   route of bgpfcd's among others' at one destination and metric): 100 ms
   after the first cause and a second after the read before at the
   earliest, and again, after a pause that doubles up to a minute, while a
-  read is not the whole table. After a whole read that any of those but
+  read is not the whole table. It tells the peer threads of neighbors that are
+  `direct` in a file of BIRD's (`link.rs`) when their network or its carrier goes, which
+  ends the session. After a whole read that any of those but
   the startup asked for, it has the FIB check its routes
   (`RibMsg::VerifyFib`). It never writes to the kernel, in dry-run and
   install mode alike.

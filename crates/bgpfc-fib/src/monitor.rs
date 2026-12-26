@@ -488,6 +488,7 @@ mod tests {
             index,
             name: format!("if{index}"),
             up,
+            carrier: up,
         }
     }
 
@@ -734,7 +735,8 @@ mod root_tests {
                 Event::Link(Link {
                     index: oif,
                     name: "mo0".to_owned(),
-                    up: false
+                    up: false,
+                    carrier: false
                 })
             );
             // IPv4 removed the connected route and 198.51.100.0/24, the

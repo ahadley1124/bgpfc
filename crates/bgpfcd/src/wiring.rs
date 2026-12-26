@@ -29,6 +29,7 @@ use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::{Confederation, PeerKind};
 
 use crate::auth::PeerAuth;
+use crate::link::Watch;
 use crate::messages::{AddPathLimits, Intervals, NeighborSettings, PrefixLimits, RibSettings};
 use crate::peer::{Filters, PeerConfig};
 use crate::rpki;
@@ -281,6 +282,7 @@ pub(crate) fn peer_config(
         },
         ttl: ttls.sent,
         min_ttl: ttls.least,
+        watch: watch(n),
         local: n.local_address,
         // One in the VPN is not in the VRF.
         device: (config.device().filter(|_| edge != Edge::Vpn)).map(ToOwned::to_owned),
@@ -299,6 +301,17 @@ fn demands(n: &Neighbor, fsm: &mut Config) {
             Also::Require(c) => fsm.required.push(c.clone()),
             _ => {}
         }
+    }
+}
+
+/// What of its link ends the session of `n`.
+fn watch(n: &Neighbor) -> Watch {
+    if !n.also.contains(&Also::Direct) {
+        Watch::Nothing
+    } else if n.also.contains(&Also::NoLinkCheck) {
+        Watch::Address
+    } else {
+        Watch::Carrier
     }
 }
 

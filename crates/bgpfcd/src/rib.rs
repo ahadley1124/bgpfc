@@ -2885,6 +2885,7 @@ mod tests {
         let mut fsm = bgpfc_fsm::Config::new(Asn(65_000), RouterId::new(1).unwrap(), Asn(65_001));
         fsm.capabilities = vec![bgpfc_wire::capability::Capability::Multiprotocol(V4)];
         let cfg = crate::peer::PeerConfig {
+            watch: crate::link::Watch::Nothing,
             disable_after: None,
             filters: Vec::new(),
             addr,
@@ -2961,6 +2962,7 @@ mod tests {
         let mut fsm = bgpfc_fsm::Config::new(Asn(65_000), RouterId::new(1).unwrap(), Asn(65_001));
         fsm.capabilities = vec![Capability::Multiprotocol(V4), Capability::RouteRefresh];
         let cfg = crate::peer::PeerConfig {
+            watch: crate::link::Watch::Nothing,
             disable_after: None,
             filters: Vec::new(),
             addr,
@@ -3206,6 +3208,7 @@ mod tests {
         let mut fsm = bgpfc_fsm::Config::new(Asn(65_000), RouterId::new(1).unwrap(), Asn(65_001));
         fsm.capabilities = vec![bgpfc_wire::capability::Capability::Multiprotocol(V4)];
         let cfg = crate::peer::PeerConfig {
+            watch: crate::link::Watch::Nothing,
             disable_after: None,
             filters: Vec::new(),
             addr,
