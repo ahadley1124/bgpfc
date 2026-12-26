@@ -849,6 +849,11 @@ Config {
                     ],
                 ),
             ],
+            main: [
+                "master4",
+                "their_roa",
+                "their_roa_v6",
+            ],
             planes: [],
             here: [],
             source: Some(

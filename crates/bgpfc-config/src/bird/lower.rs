@@ -92,21 +92,26 @@ pub(super) struct Lower<'f> {
     filters: HashMap<u64, Vec<Arc<Filter>>>,
 }
 
-/// The configuration that `file` is.
+/// The configuration that `file` is. The tables `running` are the main ones now, if any run.
 ///
 /// # Errors
 /// Everything in it that bgpfcd does not do.
 pub(super) fn lower(
     file: &File,
     symbols: Arc<Symbols>,
+    running: &[Arc<str>],
     pos: &dyn Fn(&At) -> Pos,
 ) -> Result<Config, Vec<ConfigError>> {
-    let planes = planes::split(file).map_err(|wrong| {
+    let (main_tables, planes) = planes::split(file, running).map_err(|wrong| {
         let error = |(at, text)| ConfigError::new(pos(&at), text);
         wrong.into_iter().map(error).collect::<Vec<_>>()
     })?;
     let Some(planes) = planes else {
-        return one(file, file, false, symbols, pos);
+        let mut config = one(file, file, false, symbols, pos)?;
+        if let Some(bird) = &mut config.bird {
+            bird.main = main_tables;
+        }
+        return Ok(config);
     };
     let mut errors: Vec<ConfigError> = Vec::new();
     let mut all = Vec::new();
@@ -128,6 +133,7 @@ pub(super) fn lower(
     let (_, mut main) = all.remove(0);
     if let Some(bird) = &mut main.bird {
         bird.planes = all;
+        bird.main = main_tables;
     }
     Ok(main)
 }

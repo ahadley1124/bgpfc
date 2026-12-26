@@ -999,6 +999,10 @@ Config {
             },
             bfd: [],
             roas: [],
+            main: [
+                "master6",
+                "master4",
+            ],
             planes: [],
             here: [],
             source: Some(

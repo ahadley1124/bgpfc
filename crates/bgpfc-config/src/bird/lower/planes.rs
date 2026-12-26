@@ -35,6 +35,10 @@ pub(super) struct Plane {
 /// What is wrong with a file, and where.
 type Wrong = (At, String);
 
+/// The main table of each kind that is used, and a file for them and for each other table, if
+/// there are any.
+type Split = (Vec<Arc<str>>, Option<Vec<Plane>>);
+
 /// One direction of a pipe.
 struct Way<'f> {
     from: &'f str,
@@ -88,7 +92,7 @@ impl File {
 ///
 /// # Errors
 /// What of it has no such form.
-pub(super) fn split(file: &File) -> Result<Option<Vec<Plane>>, Vec<Wrong>> {
+pub(super) fn split(file: &File, running: &[Arc<str>]) -> Result<Split, Vec<Wrong>> {
     let mut t = Tables {
         file,
         kinds: file.tables.iter().map(|t| (&*t.name, t.kind)).collect(),
@@ -98,12 +102,12 @@ pub(super) fn split(file: &File) -> Result<Option<Vec<Plane>>, Vec<Wrong>> {
         leading: HashSet::new(),
         wrong: Vec::new(),
     };
-    let others = t.used();
+    let others = t.used(running);
     if !t.wrong.is_empty() {
         return Err(t.wrong);
     }
     if others.is_empty() {
-        return Ok(None);
+        return Ok((t.main, None));
     }
     if others.len() > MOST {
         let text = format!("bgpfcd has {MOST} further tables at most");
@@ -126,7 +130,7 @@ pub(super) fn split(file: &File) -> Result<Option<Vec<Plane>>, Vec<Wrong>> {
         });
     }
     if t.wrong.is_empty() {
-        Ok(Some(planes))
+        Ok((main, Some(planes)))
     } else {
         Err(t.wrong)
     }
@@ -138,8 +142,9 @@ impl<'f> Tables<'f> {
     }
 
     /// The tables that are not the main one of their kind, each with where it is used first.
-    /// Fills in those and the ways between all.
-    fn used(&mut self) -> Vec<(Arc<str>, At)> {
+    /// Fills in those and the ways between all. The ones that are main in `running` stay so while
+    /// they are there, used or not: what goes on in the others is not to move.
+    fn used(&mut self, running: &[Arc<str>]) -> Vec<(Arc<str>, At)> {
         let mut used: Vec<(Arc<str>, At)> = Vec::new();
         let mut add = |name: Arc<str>, at: &At| {
             if !used.iter().any(|u| u.0 == name) {
@@ -166,6 +171,13 @@ impl<'f> Tables<'f> {
         // The table that is there without being defined is the main one if anything has it.
         let first = |name: &Arc<str>| self.file.tables.iter().position(|t| t.name == *name);
         used.sort_by_key(|(name, _)| first(name));
+        for name in running {
+            let kind = self.kind_of(name);
+            if KINDS.contains(&kind) && used.iter().any(|(n, _)| self.kind_of(n) == kind) {
+                self.main.push(Arc::clone(name));
+                used.retain(|(n, _)| n != name);
+            }
+        }
         for (name, at) in used {
             let kind = self.kind_of(&name);
             match self.main.iter().find(|m| self.kind_of(m) == kind) {

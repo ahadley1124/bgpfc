@@ -3196,6 +3196,12 @@ Config {
             },
             bfd: [],
             roas: [],
+            main: [
+                "master4",
+                "master6",
+                "r4",
+                "r6",
+            ],
             planes: [],
             here: [],
             source: Some(

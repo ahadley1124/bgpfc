@@ -68,6 +68,8 @@ pub struct Settings {
     pub bfd: Vec<(Vec<Interface>, Bfd)>,
     /// The ROAs of the `static` protocols, by their names.
     pub roas: Vec<(Arc<str>, Vec<Vrp>)>,
+    /// The main table of each kind that is used.
+    pub main: Vec<Arc<str>>,
     /// The tables beside the main one of each kind, by name, each with a configuration of its
     /// own: of the protocols that have it or are led to it by a `pipe`, and of what goes from it
     /// to the kernel. The sessions of neighbors are those of the main configuration.
@@ -488,13 +490,15 @@ impl Eq for Source {}
 
 impl Source {
     /// The configuration that it is with the protocols of `switched` disabled, or not, as it says
-    /// there.
+    /// there. The main tables stay those of `running` ([`Settings::main`]) while the file has
+    /// them.
     ///
     /// # Errors
     /// Why there is none.
     pub fn switched(
         &self,
         switched: &BTreeMap<Arc<str>, bool>,
+        running: &[Arc<str>],
         check: &dyn Fn(&Config) -> Vec<ConfigError>,
     ) -> Result<Config, ConfigErrors> {
         let mut file = self.0.file.clone();
@@ -503,21 +507,22 @@ impl Source {
                 p.disabled = *disabled;
             }
         }
-        self.lowered(&file, check)
+        self.lowered(&file, running, check)
     }
 
     fn run(&self, check: &dyn Fn(&Config) -> Vec<ConfigError>) -> Result<Config, ConfigErrors> {
-        self.lowered(&self.0.file, check)
+        self.lowered(&self.0.file, &[], check)
     }
 
     fn lowered(
         &self,
         file: &read::File,
+        running: &[Arc<str>],
         check: &dyn Fn(&Config) -> Vec<ConfigError>,
     ) -> Result<Config, ConfigErrors> {
         let Whole { symbols, files, .. } = &*self.0;
         let pos = |at: &bgpfc_filter::At| place(files, at);
-        let errors = match lower::lower(file, Arc::clone(symbols), &pos) {
+        let errors = match lower::lower(file, Arc::clone(symbols), running, &pos) {
             Ok(mut config) => {
                 let mut errors = Vec::new();
                 let planes = config.bird.iter().flat_map(|b| &b.planes);

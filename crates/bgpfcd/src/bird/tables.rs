@@ -1,7 +1,6 @@
 //! The tables of `show route`, by the names that a file in BIRD's language gives them, and what
 //! those with the ROAs have in them.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use bgpfc_birdc::command::{Destination, ShowRoute, Stats, Tables};
@@ -49,21 +48,13 @@ pub(super) fn name_of(config: &Config, family: AddressFamily) -> String {
     used.unwrap_or(assumed)
 }
 
-/// The one table that channels of `kind` are to, or the main one of several: the first in the
-/// file, after the ones that are always there.
+/// The one table that channels of `kind` are to, or the main one of several.
 fn used<'a>(settings: &'a Settings, kind: &str) -> Option<&'a str> {
-    let of_kind = |name: &str| {
-        let is_it = |t: &&(Arc<str>, u8)| *t.0 == *name;
-        let table = settings.tables.iter().find(is_it);
+    let of_kind = |name: &&Arc<str>| {
+        let table = settings.tables.iter().find(|t| t.0 == **name);
         table.is_some_and(|t| net_word(t.1) == kind)
     };
-    let channels = settings.protocols.iter().flat_map(|p| &p.channels);
-    let pipes = settings.protocols.iter().filter_map(|p| p.pipe.as_ref());
-    let used: HashSet<&str> = (channels.map(|c| &*c.table))
-        .chain(pipes.flat_map(|p| [&*p.table, &*p.peer]))
-        .collect();
-    let mut all = settings.tables.iter().map(|t| &*t.0);
-    all.find(|t| used.contains(t) && of_kind(t))
+    settings.main.iter().find(of_kind).map(|t| &**t)
 }
 
 /// All tables: those that the file declares, and then those that are always there.
