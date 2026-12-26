@@ -42,6 +42,7 @@ Config {
         enforcement: DropInvalid,
         startup: Accept,
         aspa: Monitor,
+        own: [],
         caches: [],
         sidecar: RpkiSidecar {
             pos: Some(

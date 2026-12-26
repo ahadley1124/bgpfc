@@ -46,6 +46,7 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `protocol kernel` | `export`, `metric`, `kernel table`, `learn`, `persist`, `merge paths`; of its attributes `krt_prefsrc` alone |
 | `protocol direct`, `protocol device` | yes, with patterns of interfaces |
 | `protocol rpki` | over TCP, with `roa4`, `roa6` and `aspa` tables. Of several caches the first that answers is asked, not all |
+| `protocol static` with `roa4` or `roa6` | yes: its ROAs count beside those of a cache |
 | `protocol bfd` | `interface` and `neighbor` options that hold for the neighbors of BGP |
 | `protocol mrt`, `protocol bmp` | yes |
 | `protocol ospf` | both versions: see below |

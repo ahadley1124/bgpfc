@@ -10,7 +10,7 @@ use std::num::{NonZeroU8, NonZeroU32};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use bgpfc_rpki::{AspaMode, Enforcement, RovState, Startup};
+use bgpfc_rpki::{AspaMode, Enforcement, RovState, Startup, Vrp};
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::bgpsec::Verdict;
 use bgpfc_wire::capability::Capability;
@@ -729,6 +729,9 @@ pub struct Rpki {
     /// (draft-ietf-sidrops-aspa-verification-29). [`AspaMode::Off`] unless
     /// given: the drafts are not RFCs (issue #28).
     pub aspa: AspaMode,
+    /// VRPs of the file's own, sorted, beside those of a cache: the `static` protocols of
+    /// a `roa4` or `roa6` channel in BIRD's language.
+    pub own: Vec<Vrp>,
     /// `cache` statements in file order: the router's cache list
     /// (RFC 8210 §10). At least one in [`RpkiMode::External`], none in
     /// [`RpkiMode::Sidecar`].
@@ -842,6 +845,7 @@ impl Rpki {
             enforcement: Rpki::DEFAULT_ENFORCEMENT,
             startup: Rpki::DEFAULT_STARTUP,
             aspa: AspaMode::Off,
+            own: Vec::new(),
             caches: Vec::new(),
             sidecar: RpkiSidecar::default(),
             version: 1,
@@ -896,6 +900,8 @@ impl Rpki {
             // Nor is this: it acts on the routes while the client has no
             // data, which the client neither knows nor changes.
             startup: _,
+            // Nor these: they are put beside what the client has.
+            own: _,
             // Nor this: the client asks for the records by `version`, and
             // what they do to the routes is the RIB's business.
             aspa: _,

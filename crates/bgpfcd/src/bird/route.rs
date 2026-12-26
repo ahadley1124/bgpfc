@@ -18,13 +18,15 @@ use bgpfc_policy::bird;
 use bgpfc_rib::multipath::Weighted;
 use bgpfc_rib::nexthop::{Hop, Resolution, Target, UNKNOWN_COST, Via};
 use bgpfc_rib::{AttrSet, Extra, Forward, LocalSource, RovState};
+use bgpfc_rpki::{Vrp, VrpSet};
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 
 use super::coordinator::View;
-use super::protocols::{Other, channel};
+use super::protocols::Other;
+use super::tables::{self, Holds, Listed, roa};
 use super::{COORDINATOR, Done, Failed, Out, Session, nothing, silent};
 use crate::control;
 use crate::messages::{NextHopsReport, PAGE, RouteReport, Which};
@@ -91,16 +93,26 @@ struct Shown<'a> {
     ways: HashMap<Target, Way>,
     /// The neighbors of a file in BIRD's language whose next hops are looked for in the table.
     recursive: HashSet<IpAddr>,
-    /// The VRPs, if there are any.
-    vrps: Option<Arc<bgpfc_rpki::VrpSet>>,
+    /// The VRPs of the cache and of the configuration.
+    vrps: Vec<Arc<VrpSet>>,
+    /// The names of the tables for IPv4 and for IPv6.
+    table_of: [String; 2],
 }
 
 /// How many there were.
 #[derive(Clone, Copy, Default)]
-struct Counts {
-    shown: usize,
-    routes: usize,
-    networks: usize,
+pub(super) struct Counts {
+    pub(super) shown: usize,
+    pub(super) routes: usize,
+    pub(super) networks: usize,
+}
+
+impl Counts {
+    fn add(&mut self, other: &Counts) {
+        self.shown += other.shown;
+        self.routes += other.routes;
+        self.networks += other.networks;
+    }
 }
 
 fn origin(o: Origin) -> (&'static str, char) {
@@ -140,8 +152,13 @@ impl Shown<'_> {
         let way = self.ways.get(&r.attrs.target());
         let state = |prefix, asn| {
             let origin = bgpfc_rpki::RouteOrigin::As(Asn(asn));
-            let vrps = self.vrps.as_ref();
-            vrps.map_or(RovState::NotFound, |v| v.validate(prefix, origin))
+            let states = self.vrps.iter().map(|v| v.validate(prefix, origin));
+            let better = |s: &RovState| match s {
+                RovState::Valid => 2,
+                RovState::Invalid => 1,
+                _ => 0,
+            };
+            states.max_by_key(better).unwrap_or(RovState::NotFound)
         };
         let route = bgpfc_policy::Route {
             prefix: r.prefix,
@@ -295,7 +312,7 @@ impl Shown<'_> {
         let to = a.next_hop_addr();
         let found = self.recursive.contains(&r.peer);
         if found {
-            let table = channel(Prefix::host(to).family()).1;
+            let table = self.table_of[usize::from(to.is_ipv6())].as_str();
             say("hostentry", &format!("via {to} table {table}"))?;
         }
         say("preference", &preference(r).to_string())?;
@@ -446,48 +463,6 @@ fn bgp_attributes(
 }
 
 impl Session<'_> {
-    /// The families whose tables were asked for.
-    fn tables(r: &ShowRoute, v: &View) -> Result<Vec<AddressFamily>, Failed> {
-        let usual = [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST];
-        let mut all: Vec<AddressFamily> = usual.to_vec();
-        for n in v.config.neighbor_blocks() {
-            all.extend(n.families.iter().filter(|f| !usual.contains(f)));
-        }
-        all.sort();
-        all.dedup();
-        let wrong = |t: &str| {
-            let text = format!("syntax error, unexpected CF_SYM_UNDEFINED: {t}");
-            Failed::Said(code::PARSE_ERROR, text)
-        };
-        let mut families = match &r.tables {
-            Tables::Usual => usual.to_vec(),
-            Tables::All => all.clone(),
-            Tables::These(names) => {
-                let find = |t: &String| {
-                    let is = |f: &&AddressFamily| channel(**f).1 == *t;
-                    all.iter().find(is).copied().ok_or_else(|| wrong(t))
-                };
-                names.iter().map(find).collect::<Result<_, _>>()?
-            }
-        };
-        let of = (r.exports.as_ref().map(|e| &e.1)).or(r.channel_table.as_ref().map(|t| &t.1));
-        if let Some(name) = of.and_then(|c| c.name.as_ref()) {
-            let is = |f: &&AddressFamily| channel(**f).0 == *name;
-            families = all.iter().filter(is).copied().collect();
-        }
-        if let Destination::Net(p) | Destination::For(p) | Destination::In(p) = r.to {
-            let v4 = p.addr().is_ipv4();
-            families.retain(|f| f.is_unicast() && (*f == AddressFamily::IPV4_UNICAST) == v4);
-        }
-        if families.is_empty() {
-            return Err(Failed::Said(
-                code::PARSE_ERROR,
-                "No valid tables".to_owned(),
-            ));
-        }
-        Ok(families)
-    }
-
     /// Who `c` names, which routes go to.
     fn receiver(c: &Channel, v: &View, names: &HashMap<IpAddr, Arc<str>>) -> Result<To, Failed> {
         let written = v.config.bird.as_ref();
@@ -531,7 +506,7 @@ impl Session<'_> {
         }
         .map(|(p, which)| control::rib_routes(self.ctx, p.family(), Some(p), None, which));
         let v = v.recv_timeout(COORDINATOR).map_err(|_| silent())?;
-        let mut families = Session::tables(r, &v)?;
+        let mut tables = tables::asked(r, &v.config)?;
         let names = Session::names(&v);
         let exports = match &r.exports {
             Some((how, c)) => Some((*how, Session::receiver(c, &v, &names)?)),
@@ -542,7 +517,7 @@ impl Session<'_> {
             None => None,
         };
         if let Some((_, To::Kernel(family) | To::Igp(_, family, _))) = exports {
-            families.retain(|f| *f == family);
+            tables.retain(|t| t.holds == Holds::Routes(family));
         }
         if let Some((_, To::Neighbor(to))) = exports {
             let up = |(a, b): &(IpAddr, Brief)| *a == to && b.state == State::Established;
@@ -569,74 +544,82 @@ impl Session<'_> {
             && r.stats == Stats::CountOnly
             && !r.filtered
         {
-            return self.count(&families, r.primary, out);
+            return self.count(r, &v.config, &tables, out);
         }
         let started = self.time(v.started, self.usual.route.as_ref());
         let own = v.config.bird.as_deref();
         let declared = |n| own.and_then(|b| attribute(&b.symbols, n));
         let mut shown = self.shown(r, names, started, ways.get()?, &declared)?;
         let written = own.into_iter().flat_map(|b| &b.protocols);
+        shown.table_of = [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST]
+            .map(|f| tables::name_of(&v.config, f));
         shown.own = written.map(|p| Arc::clone(&p.name)).collect();
         if own.is_some() {
             let all = v.config.neighbor_blocks();
             let far = all.filter(|n| n.next_hop_check == config::NextHopCheck::Off);
             shown.recursive = far.map(|n| n.addr).collect();
         }
-        let several = families.len() > 1;
+        let several = tables.len();
         let mut total = Counts::default();
         let mut any = false;
-        for family in families {
-            let mut c = Counts::default();
-            let mut table = Table {
-                shown: &shown,
-                family,
-                named: false,
+        for listed in tables {
+            let mut head = Head {
+                name: &listed.name,
+                is_written: false,
                 after_one: any,
-                counts: &mut c,
-                line: String::new(),
             };
-            self.table(&mut table, (exports, of_channel), early.take(), out)?;
+            let of = (listed.holds, exports, of_channel, early.take());
+            let c = self.one_table(&v.config, &shown, &mut head, of, out)?;
             if r.stats != Stats::No {
                 if r.stats == Stats::Yes {
-                    table.name(out)?;
+                    head.write(out)?;
                 }
-                out.line(code::ROUTE, &counted(&c, &channel(family).1))?;
+                out.line(code::ROUTE, &counted(&c, &listed.name))?;
             }
-            any |= c.shown > 0;
-            total.shown += c.shown;
-            total.routes += c.routes;
-            total.networks += c.networks;
+            any |= head.is_written;
+            total.add(&c);
         }
         let one = matches!(r.to, Destination::Net(_) | Destination::For(_));
         if one && total.routes == 0 {
             return Err(Failed::Said(code::NO_ROUTE, "Network not found".to_owned()));
         }
-        if r.stats != Stats::No && several {
+        if r.stats != Stats::No && several > 1 {
             if any && r.stats == Stats::Yes {
                 out.line(code::ROUTE, "")?;
             }
-            return Ok((code::ROUTE_COUNT, in_all(&total, 2)));
+            return Ok((code::ROUTE_COUNT, in_all(&total, several)));
         }
         Ok(nothing())
     }
 
     /// `show route count` alone.
-    fn count(&self, families: &[AddressFamily], primary: bool, out: &mut dyn Out) -> Done {
+    fn count(
+        &self,
+        r: &ShowRoute,
+        config: &config::Config,
+        tables: &[Listed],
+        out: &mut dyn Out,
+    ) -> Done {
         let mut total = Counts::default();
-        for family in families {
-            let t = control::rib_totals(self.ctx, *family).get()?;
-            let c = Counts {
-                shown: if primary { t.chosen } else { t.candidates },
-                routes: if primary { t.chosen } else { t.candidates },
-                networks: t.chosen,
+        for table in tables {
+            let c = match table.holds {
+                Holds::Routes(family) => {
+                    let t = control::rib_totals(self.ctx, family).get()?;
+                    let routes = if r.primary { t.chosen } else { t.candidates };
+                    Counts {
+                        shown: routes,
+                        routes,
+                        networks: t.chosen,
+                    }
+                }
+                Holds::Roas(v6) => self.roa_table((r, config, v6), "", &mut |_| Ok(()), out)?,
+                Holds::Nothing => Counts::default(),
             };
-            out.line(code::ROUTE, &counted(&c, &channel(*family).1))?;
-            total.shown += c.shown;
-            total.routes += c.routes;
-            total.networks += c.networks;
+            out.line(code::ROUTE, &counted(&c, &table.name))?;
+            total.add(&c);
         }
-        if families.len() > 1 {
-            return Ok((code::ROUTE_COUNT, in_all(&total, families.len())));
+        if tables.len() > 1 {
+            return Ok((code::ROUTE_COUNT, in_all(&total, tables.len())));
         }
         Ok(nothing())
     }
@@ -693,22 +676,58 @@ impl Session<'_> {
             ids: ids.collect(),
             ways: ways.collect(),
             recursive: HashSet::new(),
-            vrps: rpki.and_then(|r| r.status).and_then(|s| s.vrps),
+            vrps: rpki.map_or_else(Vec::new, |r| {
+                let own = r.config.own.iter().copied().collect();
+                let cache = r.status.and_then(|s| s.vrps);
+                cache.into_iter().chain([Arc::new(own)]).collect()
+            }),
+            table_of: Default::default(),
         })
+    }
+
+    /// One table with its name, if that was asked for or there is anything in it.
+    fn one_table(
+        &self,
+        config: &config::Config,
+        shown: &Shown<'_>,
+        head: &mut Head<'_>,
+        (holds, exports, of_channel, early): OfTable,
+        out: &mut dyn Out,
+    ) -> Result<Counts, Failed> {
+        let r = shown.asked;
+        if r.tables != Tables::Usual {
+            head.write(out)?;
+        }
+        let mut counts = Counts::default();
+        match holds {
+            Holds::Routes(family) => {
+                let mut table = Table {
+                    shown,
+                    family,
+                    head,
+                    counts: &mut counts,
+                    line: String::new(),
+                };
+                self.table(&mut table, (exports, of_channel), early, out)?;
+            }
+            Holds::Roas(v6) => {
+                let name = &mut |out: &mut dyn Out| head.write(out);
+                return self.roa_table((r, config, v6), &shown.started, name, out);
+            }
+            Holds::Nothing => {}
+        }
+        Ok(counts)
     }
 
     /// The routes of one table.
     fn table(
         &self,
-        t: &mut Table<'_>,
+        t: &mut Table<'_, '_>,
         (exports, of_channel): (Option<(Exports, To)>, Option<IpAddr>),
         early: Option<control::Later<Vec<RouteReport>>>,
         out: &mut dyn Out,
     ) -> Result<(), Failed> {
         let (r, family) = (t.shown.asked, t.family);
-        if r.tables != Tables::Usual {
-            t.name(out)?;
-        }
         if let Destination::Net(p) | Destination::For(p) = r.to {
             let which = match r.to {
                 Destination::For(_) => Which::Longest,
@@ -768,12 +787,20 @@ impl Session<'_> {
         let Some(first) = statics.next() else {
             return Err(Session::not_running("Static", name));
         };
-        let there = control::rib_own(self.ctx).get()?;
         // As BIRD asks for a name if there are several.
         if statics.next().is_some() {
             let text = "There are multiple Static protocols running".to_owned();
             return Err(Failed::Said(code::PARSE_ERROR, text));
         }
+        let settings = v.config.bird.as_ref();
+        let is_it = |r: &&(Arc<str>, Vec<Vrp>)| *r.0 == *first.name;
+        if let Some((_, roas)) = settings.and_then(|s| s.roas.iter().find(is_it)) {
+            for r in roas {
+                out.line(code::STATIC_ROUTE, &format!("{}\t", roa(*r)))?;
+            }
+            return Ok(nothing());
+        }
+        let there = control::rib_own(self.ctx).get()?;
         let own = v.config.originate.iter().flat_map(|o| &o.networks);
         for p in own.filter(|p| first.source.is_none() || p.source == first.source) {
             let is_there = |r: &RouteReport| {
@@ -857,30 +884,47 @@ fn in_all(c: &Counts, tables: usize) -> String {
     )
 }
 
-/// A table that is being shown.
-struct Table<'a> {
-    shown: &'a Shown<'a>,
-    family: AddressFamily,
-    /// Whether its name stands there.
-    named: bool,
-    /// Whether another one was shown before.
+/// What of a table is to be shown: what it has, only what goes to somebody, only what came from
+/// a neighbor, and its routes, if they were asked for already.
+type OfTable = (
+    Holds,
+    Option<(Exports, To)>,
+    Option<IpAddr>,
+    Option<control::Later<Vec<RouteReport>>>,
+);
+
+/// The line with the name of a table.
+struct Head<'a> {
+    name: &'a str,
+    /// Whether it stands there.
+    is_written: bool,
+    /// Whether another table was shown before.
     after_one: bool,
-    counts: &'a mut Counts,
-    /// See [`Shown::write`].
-    line: String,
 }
 
-impl Table<'_> {
-    fn name(&mut self, out: &mut dyn Out) -> io::Result<()> {
-        if std::mem::replace(&mut self.named, true) {
+impl Head<'_> {
+    fn write(&mut self, out: &mut dyn Out) -> io::Result<()> {
+        if std::mem::replace(&mut self.is_written, true) {
             return Ok(());
         }
         if self.after_one {
             out.line(code::ROUTE, "")?;
         }
-        out.line(code::ROUTE, &format!("Table {}:", channel(self.family).1))
+        out.line(code::ROUTE, &format!("Table {}:", self.name))
     }
+}
 
+/// A table that is being shown.
+struct Table<'a, 'n> {
+    shown: &'a Shown<'a>,
+    family: AddressFamily,
+    head: &'a mut Head<'n>,
+    counts: &'a mut Counts,
+    /// See [`Shown::write`].
+    line: String,
+}
+
+impl Table<'_, '_> {
     /// The routes to one network.
     fn network(
         &mut self,
@@ -909,7 +953,7 @@ impl Table<'_> {
             }
             self.counts.shown += 1;
             if asked.stats != Stats::CountOnly {
-                self.name(out)?;
+                self.head.write(out)?;
                 self.shown.write(r, first, &mut self.line, out)?;
             }
             first = false;

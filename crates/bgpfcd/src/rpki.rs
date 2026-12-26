@@ -93,7 +93,10 @@ use std::time::Instant;
 
 use bgpfc_config::ast::{self, RpkiMode};
 use bgpfc_config::{ConfigError, Pos};
-use bgpfc_rpki::{RpkiError, Startup, ValidationChange, ValidationSink};
+use bgpfc_rpki::{
+    AffectedPrefixes, NullSource, RpkiError, Startup, ValidationChange, ValidationSink,
+    ValidationSource, Vrp, VrpSet, WithOwn,
+};
 use bgpfc_rtr::Version;
 use bgpfc_rtr::client::{self, Backoff, Cache, Client, ConnectionCheck, Held, Status};
 use bgpfc_rtr::session;
@@ -516,12 +519,97 @@ pub(crate) const fn waiting_line(startup: Startup) -> &'static str {
     }
 }
 
+/// What the RIB thread is given to validate with: what the client has, with the VRPs of the
+/// configuration beside it.
+#[derive(Debug)]
+struct All {
+    rib: SyncSender<RibMsg>,
+    now: Mutex<Now>,
+}
+
+struct Now {
+    /// The client's, or what stands for none.
+    source: Arc<dyn ValidationSource>,
+    own: Arc<VrpSet>,
+}
+
+impl std::fmt::Debug for Now {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Now")
+            .field("own", &self.own.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl All {
+    fn new(rib: SyncSender<RibMsg>) -> Arc<All> {
+        Arc::new(All {
+            rib,
+            now: Mutex::new(Now {
+                source: Arc::new(NullSource),
+                own: Arc::default(),
+            }),
+        })
+    }
+
+    /// Hand `change` of the client's on. The lock is held until it is in the channel, so that
+    /// the RIB has the changes in their order.
+    fn publish(&self, mut change: ValidationChange) -> Result<(), ()> {
+        let mut now = lock(&self.now);
+        now.source = Arc::clone(&change.source);
+        if !now.own.is_empty() {
+            change.source = now.together();
+        }
+        self.rib.send(RibMsg::Validation(change)).map_err(|_| ())
+    }
+
+    /// Take `own` for the VRPs of the configuration, if they are others than before.
+    fn set_own(&self, own: &[Vrp]) -> bool {
+        let mut now = lock(&self.now);
+        let own: VrpSet = own.iter().copied().collect();
+        let gone = now.own.iter().filter(|v| !own.contains(*v));
+        let new = own.iter().filter(|v| !now.own.contains(*v));
+        let changes: Vec<Vrp> = gone.chain(new).collect();
+        if changes.is_empty() {
+            return false;
+        }
+        // Without any, and without a client, validation is off: that changes every route.
+        let affected = if now.own.is_empty() || own.is_empty() {
+            AffectedPrefixes::All
+        } else {
+            AffectedPrefixes::from_vrps(changes)
+        };
+        now.own = Arc::new(own);
+        let source = if now.own.is_empty() {
+            Arc::clone(&now.source)
+        } else {
+            now.together()
+        };
+        let _ = self.rib.send(RibMsg::Validation(ValidationChange {
+            source,
+            affected,
+            aspa: false,
+            keys: false,
+        }));
+        true
+    }
+}
+
+impl Now {
+    fn together(&self) -> Arc<dyn ValidationSource> {
+        Arc::new(WithOwn {
+            source: Arc::clone(&self.source),
+            own: Arc::clone(&self.own),
+        })
+    }
+}
+
 /// Where the client publishes: the RIB thread's bounded channel. A send
 /// waits while the channel is full, and fails once the RIB thread is
 /// gone, which stops the client. The first change ends the wait for
 /// validation data, if routes were waiting, and says so (issue #71: the
 /// startup window is not silent; m14 design §3.3).
-fn sink(rib: SyncSender<RibMsg>, waiting: Arc<Mutex<Option<Instant>>>) -> impl ValidationSink {
+fn sink(all: Arc<All>, waiting: Arc<Mutex<Option<Instant>>>) -> impl ValidationSink {
     move |change: ValidationChange| {
         let since = lock(&waiting).take();
         if let Some(since) = since {
@@ -533,8 +621,7 @@ fn sink(rib: SyncSender<RibMsg>, waiting: Arc<Mutex<Option<Instant>>>) -> impl V
                 waited = format!("{}s", since.elapsed().as_secs())
             );
         }
-        rib.send(RibMsg::Validation(change))
-            .map_err(|_| RpkiError::SinkClosed)
+        all.publish(change).map_err(|()| RpkiError::SinkClosed)
     }
 }
 
@@ -564,7 +651,7 @@ impl Stopping {
 /// Routinator, with `mode sidecar`.
 #[derive(Debug)]
 pub(crate) struct Rpki {
-    rib: SyncSender<RibMsg>,
+    all: Arc<All>,
     router_id: RouterId,
     client: Option<Client>,
     /// Routinator, supervised; the client's one cache.
@@ -598,13 +685,14 @@ impl Rpki {
         rib: SyncSender<RibMsg>,
     ) -> Result<Rpki, String> {
         let mut rpki = Rpki {
-            rib,
+            all: All::new(rib),
             router_id,
             client: None,
             sidecar: None,
             keepalive: Keepalive::new(&config.tcp_keepalive),
             waiting: Arc::default(),
         };
+        rpki.all.set_own(&config.own);
         if config.mode == RpkiMode::Sidecar {
             rpki.sidecar = Some(start_sidecar(config)?);
         }
@@ -642,7 +730,7 @@ impl Rpki {
         if held.is_none() {
             self.wait_for_data(config);
         }
-        let sink = sink(self.rib.clone(), Arc::clone(&self.waiting));
+        let sink = sink(Arc::clone(&self.all), Arc::clone(&self.waiting));
         let client = Client::start_holding(client_config, sink, held)?;
         Ok(Some(client))
     }
@@ -719,8 +807,13 @@ impl Rpki {
         old: &ast::Rpki,
         new: &ast::Rpki,
     ) -> Result<&'static str, String> {
+        let own = self.all.set_own(&new.own);
         if old.same_as(new) {
-            return Ok("rpki unchanged");
+            return Ok(if own {
+                "rpki: other roas of the configuration"
+            } else {
+                "rpki unchanged"
+            });
         }
         let sidecar = new.mode == RpkiMode::Sidecar;
         let had_sidecar = self.sidecar.is_some();
@@ -866,10 +959,8 @@ impl Rpki {
         *lock(&self.waiting) = None;
         bgpfc_log::info!("rpki: validation disabled; every route is disabled again");
         // A RIB thread that is gone has no routes to tell.
-        let _ = self.rib.send(RibMsg::SetStartup(Startup::Accept));
-        let _ = self
-            .rib
-            .send(RibMsg::Validation(ValidationChange::disabled()));
+        let _ = self.all.rib.send(RibMsg::SetStartup(Startup::Accept));
+        let _ = self.all.publish(ValidationChange::disabled());
     }
 
     /// Begin to stop the block for good, at shutdown: the client, which
@@ -1411,6 +1502,46 @@ mod tests {
         let conn = cache.serve(vrps);
         assert_eq!(next_change(&rx).affected, AffectedPrefixes::All);
         (rpki, rx, conn)
+    }
+
+    /// Those of the configuration count without a cache, beside one, and change alone.
+    #[test]
+    fn roas_of_the_configuration_stand_beside_the_cache_s() {
+        let (tx, rx) = sync_channel(8);
+        let mut first = config("rpki { mode disabled; }").rpki;
+        first.own = vec![vrp("192.0.2.0/24", 24, 1)];
+        let id = RouterId::new(1).unwrap();
+        let mut rpki = Rpki::start(&first, id, tx).unwrap();
+        let change = next_change(&rx);
+        assert_eq!(change.affected, AffectedPrefixes::All);
+        assert_eq!(rov(&change, "192.0.2.0/24", 1), RovState::Valid);
+        assert_eq!(rov(&change, "192.0.2.0/24", 2), RovState::Invalid);
+        assert_eq!(rov(&change, "198.51.100.0/24", 2), RovState::NotFound);
+        let mut second = first.clone();
+        second.own.push(vrp("198.51.100.0/24", 24, 2));
+        let said = rpki.reconfigure(&first, &second);
+        assert_eq!(said, Ok("rpki: other roas of the configuration"));
+        let change = next_change(&rx);
+        let new = [vrp("198.51.100.0/24", 24, 2)];
+        assert_eq!(change.affected, AffectedPrefixes::from_vrps(new));
+        // What a cache says comes beside them.
+        let cache: VrpSet = [vrp("203.0.113.0/24", 24, 3)].into_iter().collect();
+        let change = ValidationChange {
+            source: Arc::new(cache),
+            affected: AffectedPrefixes::All,
+            aspa: false,
+            keys: false,
+        };
+        rpki.all.publish(change).unwrap();
+        let change = next_change(&rx);
+        assert_eq!(rov(&change, "203.0.113.0/24", 3), RovState::Valid);
+        assert_eq!(rov(&change, "198.51.100.0/24", 2), RovState::Valid);
+        // And without any the cache's are left.
+        second.own.clear();
+        rpki.reconfigure(&first, &second).unwrap();
+        let change = next_change(&rx);
+        assert_eq!(rov(&change, "203.0.113.0/24", 3), RovState::Valid);
+        assert_eq!(rov(&change, "192.0.2.0/24", 1), RovState::NotFound);
     }
 
     #[test]
