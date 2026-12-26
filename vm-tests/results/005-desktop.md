@@ -1,0 +1,199 @@
+# 005: results from the desktop
+
+Ryzen 7 5700X, WSL 2 (kernel 6.18.58.1), Ubuntu 22.04, 12 threads, 12 GB. Toolchain of `rust-toolchain.toml`; miri with nightly.
+Quick checks, the two test runs at once, with four miri runs beside them.
+
+Known here: `auth::socket_tests::a_connection_older_than_the_key_goes_no_further` fails under load with `Interrupted system call`, also on `main` at c9a9978, where it passed 8 of 8 runs by itself. A `quick FAIL` whose only failures are this test with `again by itself: PASS` is that.
+
+9ca4d7d quick FAIL test test-profiling 172s  
+test-profiling
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (18172) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 87 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    error: test failed, to rerun pass `-p bgpfc-sys --lib`
+         Running tests/signals.rs (/home/bench/checks/005/target-b/debug/deps/signals-1f1f5ea16994cf55)
+    
+    running 1 test
+    --
+    error: 1 target failed:
+        `-p bgpfc-sys --lib`
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+test
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (18035) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 82 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    error: test failed, to rerun pass `-p bgpfc-sys --lib`
+         Running tests/signals.rs (/home/bench/checks/005/target-a/debug/deps/signals-ae7c34ea2504bb88)
+    
+    running 1 test
+    --
+    error: 1 target failed:
+        `-p bgpfc-sys --lib`
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+c8ec169 miri-fib PASS 194s  
+77ee2b0 quick FAIL test test-profiling 122s  
+test-profiling
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (28625) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 87 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.02s
+    
+    error: test failed, to rerun pass `-p bgpfc-sys --lib`
+         Running tests/signals.rs (/home/bench/checks/005/target-b/debug/deps/signals-1f1f5ea16994cf55)
+    
+    running 1 test
+    --
+    error: 1 target failed:
+        `-p bgpfc-sys --lib`
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+test
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (28508) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 82 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    error: test failed, to rerun pass `-p bgpfc-sys --lib`
+         Running tests/signals.rs (/home/bench/checks/005/target-a/debug/deps/signals-ae7c34ea2504bb88)
+    
+    running 1 test
+    --
+    error: 1 target failed:
+        `-p bgpfc-sys --lib`
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+01ccdf4 miri-fib PASS 167s  
+0479bf9 quick FAIL test test-profiling 81s  
+test-profiling
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (38759) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 87 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    error: test failed, to rerun pass `-p bgpfc-sys --lib`
+         Running tests/signals.rs (/home/bench/checks/005/target-b/debug/deps/signals-1f1f5ea16994cf55)
+    
+    running 1 test
+    --
+    error: 1 target failed:
+        `-p bgpfc-sys --lib`
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+test
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (38883) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 82 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    error: test failed, to rerun pass `-p bgpfc-sys --lib`
+         Running tests/signals.rs (/home/bench/checks/005/target-a/debug/deps/signals-ae7c34ea2504bb88)
+    
+    running 1 test
+    --
+    error: 1 target failed:
+        `-p bgpfc-sys --lib`
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+01ccdf4 miri-wire PASS 462s  
+01ccdf4 miri-bfd PASS 186s  
+eedab1e quick FAIL test test-profiling 112s  
+test-profiling
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (48337) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 87 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    error: test failed, to rerun pass `-p bgpfc-sys --lib`
+         Running tests/signals.rs (/home/bench/checks/005/target-b/debug/deps/signals-1f1f5ea16994cf55)
+    
+    running 1 test
+    --
+    error: 1 target failed:
+        `-p bgpfc-sys --lib`
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+test
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (48217) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 82 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    error: test failed, to rerun pass `-p bgpfc-sys --lib`
+         Running tests/signals.rs (/home/bench/checks/005/target-a/debug/deps/signals-ae7c34ea2504bb88)
+    
+    running 1 test
+    --
+    error: 1 target failed:
+        `-p bgpfc-sys --lib`
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+01ccdf4 miri-rest PASS 630s  
+c8ec169 quick FAIL test test-profiling 109s  
+test-profiling
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (58034) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 87 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    error: test failed, to rerun pass `-p bgpfc-sys --lib`
+         Running tests/signals.rs (/home/bench/checks/005/target-b/debug/deps/signals-1f1f5ea16994cf55)
+    
+    running 1 test
+    --
+    error: 1 target failed:
+        `-p bgpfc-sys --lib`
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+test
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (57816) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 82 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    error: test failed, to rerun pass `-p bgpfc-sys --lib`
+         Running tests/signals.rs (/home/bench/checks/005/target-a/debug/deps/signals-ae7c34ea2504bb88)
+    
+    running 1 test
+    --
+    error: 1 target failed:
+        `-p bgpfc-sys --lib`
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+3dae4e9 miri-fib PASS 152s  
+01ccdf4 miri-rtr PASS 704s  
