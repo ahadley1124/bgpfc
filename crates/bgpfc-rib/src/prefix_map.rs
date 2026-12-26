@@ -264,14 +264,21 @@ impl<K: Key, V> Buckets<K, V> {
         self.all.iter().map(bucket).sum::<usize>() + self.all.capacity() * size_of::<Bucket<K, V>>()
     }
 
-    /// Keep the entries `keep` says to. The keys of the others.
-    fn retain(&mut self, keep: &mut impl FnMut(K, &mut V) -> bool) -> Vec<K> {
+    /// Keep the entries `keep` says to, asked after `glance` had a look at those of
+    /// its bucket. The keys of the others.
+    fn retain<C: ?Sized>(
+        &mut self,
+        cx: &mut C,
+        glance: &impl Fn(&C, &[V]),
+        keep: &mut impl FnMut(&mut C, K, &mut V) -> bool,
+    ) -> Vec<K> {
         let mut gone = Vec::new();
         for b in &mut self.all {
+            glance(cx, &b.values);
             let mut i = 0;
             let before = b.keys.len();
             while i < b.keys.len() {
-                if keep(b.keys[i], &mut b.values[i]) {
+                if keep(cx, b.keys[i], &mut b.values[i]) {
                     i += 1;
                 } else {
                     gone.push(b.keys.swap_remove(i));
@@ -648,8 +655,13 @@ impl<K: Key, V> Map<K, V> {
         self.table.all.iter_mut().flat_map(|b| &mut b.values)
     }
 
-    fn retain(&mut self, mut keep: impl FnMut(K, &mut V) -> bool) {
-        let gone = self.table.retain(&mut keep);
+    fn retain<C: ?Sized>(
+        &mut self,
+        cx: &mut C,
+        glance: &impl Fn(&C, &[V]),
+        mut keep: impl FnMut(&mut C, K, &mut V) -> bool,
+    ) {
+        let gone = self.table.retain(cx, glance, &mut keep);
         for key in gone {
             self.keys.note(key, false);
         }
@@ -779,8 +791,23 @@ impl<V> PrefixMap<V> {
     ///
     /// Time: O(n), one pass, and O(m log m) for the m that go.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(Prefix, &mut V) -> bool) {
-        self.v4.retain(|k, v| keep(k.prefix(), v));
-        self.v6.retain(|p, v| keep(p, v));
+        self.retain_with(&mut (), |(), _| {}, |(), p, v| keep(p, v));
+    }
+
+    /// [`PrefixMap::retain`] where `keep` works with `cx`, and what it needs of a
+    /// value is somewhere else in memory: `glance` has a look at some of them
+    /// before `keep` is asked of each, so that the waits for it are one.
+    ///
+    /// Time: as [`PrefixMap::retain`].
+    pub(crate) fn retain_with<C: ?Sized>(
+        &mut self,
+        cx: &mut C,
+        glance: impl Fn(&C, &[V]),
+        mut keep: impl FnMut(&mut C, Prefix, &mut V) -> bool,
+    ) {
+        self.v4
+            .retain(cx, &glance, |cx, k, v| keep(cx, k.prefix(), v));
+        self.v6.retain(cx, &glance, |cx, p, v| keep(cx, p, v));
     }
 
     /// Heap octets, but for what the values have.
@@ -866,7 +893,7 @@ mod tests {
                         prop_assert_eq!(m.remove(key(k)), model.remove(&key(k)));
                     }
                     Op::Retain(n, r) => {
-                        m.retain(|_, v| *v % n == r);
+                        m.retain(&mut (), &|(), _| {}, |(), _, v| *v % n == r);
                         model.retain(|_, v| *v % n == r);
                         check(&m, &model);
                     }

@@ -1464,29 +1464,37 @@ impl Rib {
         // the peer was the best for, which say so without a look at their
         // routes.
         for (family, table) in self.tables.iter_mut() {
-            table.retain(|prefix, dest| {
-                if dest.first_peer() != id {
-                    return true;
-                }
-                if leaving.untold.len() == UNTOLD {
-                    self.s.tell_all(&mut leaving);
-                }
-                (self.s).remove_route((family, prefix), dest, id, &mut leaving, out)
-            });
+            table.retain_with(
+                &mut self.s,
+                |s, some| s.glance(id, some, true),
+                |s, prefix, dest| {
+                    if dest.first_peer() != id {
+                        return true;
+                    }
+                    if leaving.untold.len() == UNTOLD {
+                        s.tell_all(&mut leaving);
+                    }
+                    s.remove_route((family, prefix), dest, id, &mut leaving, out)
+                },
+            );
         }
         self.s.tell_all(&mut leaving);
         self.s.emit(&mut leaving.batches, out);
         // Then its other routes, of every table: the slot is free for another
         // peer once this returns, so no route may still name it.
         for (family, table) in self.tables.iter_mut() {
-            table.retain(|prefix, dest| {
-                let kept = (self.s).remove_route((family, prefix), dest, id, &mut leaving, out);
-                if kept && !dest.ranked() {
-                    // For the next peer that goes.
-                    self.s.decide().rank(&self.s.nexthops, dest);
-                }
-                kept
-            });
+            table.retain_with(
+                &mut self.s,
+                |s, some| s.glance(id, some, false),
+                |s, prefix, dest| {
+                    let kept = s.remove_route((family, prefix), dest, id, &mut leaving, out);
+                    if kept && !dest.ranked() {
+                        // For the next peer that goes.
+                        s.decide().rank(&s.nexthops, dest);
+                    }
+                    kept
+                },
+            );
         }
         self.s.tell_all(&mut leaving);
         self.s.emit(&mut leaving.batches, out);
@@ -2673,6 +2681,7 @@ impl Rib {
         for (_, table) in self.tables.iter() {
             for (prefix, dest) in table.iter() {
                 for (r, _) in dest.iter() {
+                    self.s.nexthops.check_hop(r);
                     let key = self.s.pool().next_hop(r);
                     let uses = want.entry(key).or_default();
                     uses.0 += 1;
@@ -3109,6 +3118,34 @@ impl Sessions {
         }
     }
 
+    /// Look at what removing the routes of `id` from `some` destinations will, or
+    /// from those `only_best` that it is the best for. Each of them is somewhere else
+    /// in memory, and the processor waits for many at once when nothing else is in
+    /// between: one after the other, with the work on each, takes three times as
+    /// long.
+    ///
+    /// Time: O(n k), n the destinations and k their routes.
+    fn glance(&self, id: PeerId, some: &[Destination], only_best: bool) {
+        let some = || some.iter().filter(|d| !only_best || d.first_peer() == id);
+        let mut seen = some().fold(0, |n: u32, d| n.wrapping_add(d.glance()));
+        let pool = self.pool();
+        for d in some() {
+            if let Some(i) = d.position_of_peer(id) {
+                seen = seen.wrapping_add(pool.glance(d.route(i)));
+            }
+            // The one that takes its place.
+            if only_best && let Some((next, _)) = d.candidate(1) {
+                seen = seen.wrapping_add(pool.glance(next));
+            }
+        }
+        if only_best {
+            for r in some().flat_map(|d| d.iter().take(2)) {
+                seen = seen.wrapping_add(pool.attrs(r.0).med_or_0());
+            }
+        }
+        std::hint::black_box(seen);
+    }
+
     /// Remove `id`'s routes from `dest`, if it has any, and settle the
     /// destination. Whether it still has routes. A peer sent with ADD-PATH
     /// has a route for each path (RFC 7911 §5).
@@ -3130,19 +3167,20 @@ impl Sessions {
             && !self.multipath.enabled()
             && !self.decide().depends_on(&self.nexthops, dest, i)
         {
-            let gone = self.take(prefix, dest, i);
-            self.release_route(gone);
+            if let Some(gone) = self.nexthops.forget(prefix, dest, i) {
+                self.release_route(gone);
+            }
             return true;
         }
         let old = self.best(dest);
         // The next one is the best then, and has been chosen already.
         let chosen = i == 0 && dest.ranked();
-        let removed = self.take(prefix, dest, i);
+        let removed = self.nexthops.take(prefix, dest, i);
         // More only for a peer sent with ADD-PATH, so nothing is allocated
         // for any other.
         let mut more: Vec<Route> = Vec::new();
         while let Some(next) = dest.position_of_peer(id) {
-            more.push(self.take(prefix, dest, next));
+            more.push(self.nexthops.take(prefix, dest, next));
         }
         if !chosen || !more.is_empty() {
             self.decide().run(&self.nexthops, dest);
@@ -3176,12 +3214,6 @@ impl Sessions {
                 self.release_route(r);
             }
         }
-    }
-
-    /// Take the route at `i` out of `dest`, the destination of `prefix`, and
-    /// note it in the next-hop index.
-    fn take(&mut self, prefix: Prefix, dest: &mut Destination, i: usize) -> Route {
-        take(&mut self.nexthops, prefix, dest, i)
     }
 
     /// Give the attribute sets of a route no longer held back to the
@@ -4002,10 +4034,13 @@ impl Decide<'_> {
             return true;
         }
         // Without a MED it has the lowest there is, and nothing to lose to.
-        let candidates = (dest.iter().enumerate())
+        let mut candidates = (dest.iter().enumerate())
             .filter(|(j, (r, _))| *j != i && !r.is_held() && r.has_med())
-            .map(|(_, (r, id))| self.candidate(hops, r, id));
-        !gone.is_held() && decision::held_others_back(&self.candidate(hops, gone, 0), candidates)
+            .map(|(_, (r, id))| self.candidate(hops, r, id))
+            .peekable();
+        !gone.is_held()
+            && candidates.peek().is_some()
+            && decision::held_others_back(&self.candidate(hops, gone, 0), candidates)
     }
 
     /// `route`, sent with Path Identifier `path_id`, as Phase 2 sees it.
@@ -4048,18 +4083,6 @@ impl Decide<'_> {
     }
 }
 
-/// Take the route at `i` out of `dest`, the destination of `prefix`, and note it
-/// in the next-hop index.
-///
-/// Time: O(k), k the routes to the destination.
-fn take(nexthops: &mut NextHops, prefix: Prefix, dest: &mut Destination, i: usize) -> Route {
-    let removed = nexthops.pool.unpack(dest.remove(i));
-    let key = removed.next_hop();
-    let last = !dest.has_next_hop(&nexthops.pool, key, None);
-    nexthops.unlink(key, prefix, last);
-    removed
-}
-
 /// Remove every route `id` sent from `table`, a table of `family`, noting
 /// each destination's best route before and after.
 fn drop_routes(
@@ -4076,7 +4099,7 @@ fn drop_routes(
             // A peer sent with ADD-PATH has a route for each path.
             loop {
                 scratch.note_touched((id, dest.id(i)), (family, prefix), true);
-                let removed = take(nexthops, prefix, dest, i);
+                let removed = nexthops.take(prefix, dest, i);
                 scratch.note_removed(family, &removed);
                 scratch.released.push(removed.attrs);
                 scratch.released.extend(removed.received);
@@ -4390,7 +4413,7 @@ fn withdraw_in<K: Key>(
         return;
     };
     let old = nexthops.best(dest);
-    let removed = take(nexthops, prefix, dest, i);
+    let removed = nexthops.take(prefix, dest, i);
     if scratch.damps {
         let key = (family, prefix, path);
         scratch.flaps.push((key, damping::Event::Withdrawn));
@@ -4449,7 +4472,7 @@ fn announce_in<K: Key>(
             nexthops.link(route.next_hop(), prefix, true);
             scratch.note_added(family, &route);
             scratch.touch((route.peer, path), (family, prefix), None, Some(&route));
-            map.insert_new(key, Destination::single(nexthops.pool.pack(&route), path));
+            map.insert_new(key, Destination::single(nexthops.pack(&route), path));
             (None, new)
         }
         Some(dest) => {
@@ -4481,7 +4504,7 @@ fn announce_in<K: Key>(
                     nexthops.unlink(was, prefix, last);
                 }
                 best_stays &= i > 0;
-                let packed = nexthops.pool.pack(&route);
+                let packed = nexthops.pack(&route);
                 let replaced = nexthops.pool.unpack(dest.replace(i, packed));
                 scratch.touch(from, (family, prefix), Some(&replaced), Some(&route));
                 scratch.note_removed(family, &replaced);
@@ -4493,7 +4516,7 @@ fn announce_in<K: Key>(
                 nexthops.link(key, prefix, first);
                 scratch.note_added(family, &route);
                 scratch.touch((route.peer, path), (family, prefix), None, Some(&route));
-                dest.push(nexthops.pool.pack(&route), path);
+                dest.push(nexthops.pack(&route), path);
             }
             match dest.position(from.0, from.1) {
                 Some(i) if best_stays => decide.run_for(nexthops, dest, i),

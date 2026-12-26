@@ -54,8 +54,9 @@ struct Entry {
     /// The next entry with the same `attrs`, all of which begin with the one that
     /// has nothing else received; or the next free one.
     next: u32,
-    /// What `attrs` hash to.
-    hash: u32,
+    /// Which of the next hops in use theirs is ([`crate::nexthop::NextHops`]),
+    /// if that was known when a route last got the number.
+    hop: u32,
 }
 
 const _: () = assert!(size_of::<Entry>() == 32);
@@ -180,12 +181,17 @@ impl Packed {
         self.bits & Packed::MED != 0
     }
 
-    /// Whether its next hop may be that of `hint`.
-    fn may_use(&self, hint: Hint) -> bool {
-        // invariant: four bits.
+    /// What it has of its next hop.
+    fn tag(&self) -> u8 {
+        // invariant: four bits, and three.
         let high = u8::try_from(self.set & 0xf).unwrap_or_default();
         let low = u8::try_from(self.bits >> Packed::TAG).unwrap_or_default();
-        hint.next_hop() == high << 3 | low
+        high << 3 | low
+    }
+
+    /// Whether its next hop may be that of `hint`.
+    fn may_use(&self, hint: Hint) -> bool {
+        hint.next_hop() == self.tag()
     }
 
     fn at(&self) -> usize {
@@ -272,7 +278,7 @@ impl<S: BuildHasher> AttrPool<S> {
             received: NONE,
             uses: 0,
             next: NONE,
-            hash,
+            hop: NONE,
         });
         self.index.insert_new(hash, n);
         attrs.place().0.store(n, Relaxed);
@@ -300,14 +306,17 @@ impl<S: BuildHasher> AttrPool<S> {
             .unwrap_or_else(|| self.add(attrs, self.hash(attrs)))
     }
 
-    /// `route` as the tables hold it.
+    /// `route` as the tables hold it, whose next hop is the one at `hop`, if that is
+    /// known.
     ///
     /// Time: O(1).
-    pub(crate) fn pack(&mut self, route: &Route) -> Packed {
+    pub(crate) fn pack(&mut self, route: &Route, hop: Option<u32>) -> Packed {
         let hint = Hint::of(&route.attrs);
+        let hop = hop.unwrap_or(NONE);
         let first = self.number(&route.attrs);
         let Some(received) = &route.received else {
-            self.entries[index(first)].uses += 1;
+            let e = &mut self.entries[index(first)];
+            (e.uses, e.hop) = (e.uses + 1, hop);
             return Packed::new(first, route, hint);
         };
         let received = self.number(received);
@@ -316,7 +325,7 @@ impl<S: BuildHasher> AttrPool<S> {
             // invariant: a chain leads through entries.
             let e = &mut self.entries[index(at)];
             if e.received == received {
-                e.uses += 1;
+                (e.uses, e.hop) = (e.uses + 1, hop);
                 return Packed::new(at, route, hint);
             }
             (at, seen) = (e.next, seen + 1);
@@ -328,7 +337,7 @@ impl<S: BuildHasher> AttrPool<S> {
             received,
             uses: 1,
             next: if seen < NEAR { first.next } else { NONE },
-            hash: first.hash,
+            hop,
         };
         let n = self.put(entry);
         if seen < NEAR {
@@ -392,7 +401,7 @@ impl<S: BuildHasher> AttrPool<S> {
             received: NONE,
             uses: 0,
             next: self.free,
-            hash: 0,
+            hop: NONE,
         };
         self.free = own;
     }
@@ -417,8 +426,9 @@ impl<S: BuildHasher> AttrPool<S> {
     }
 
     fn drop_set(&mut self, n: u32) {
-        self.index
-            .remove_by(self.entries[index(n)].hash, |m| *m == n);
+        // invariant: the entry of a set has it.
+        let hash = self.hash(self.entries[index(n)].attrs.as_ref().unwrap());
+        self.index.remove_by(hash, |m| *m == n);
         self.free(index(n));
     }
 
@@ -499,6 +509,45 @@ impl<S: BuildHasher> AttrPool<S> {
         self.attrs(packed).target()
     }
 
+    /// Which of the next hops in use its is, if that is known, and whether other
+    /// routes have its number too: without a look at its attributes.
+    ///
+    /// Time: O(1).
+    pub(crate) fn hop(&self, packed: &Packed) -> (Option<u32>, bool) {
+        let e = self.entry(packed);
+        (Some(e.hop).filter(|h| *h != NONE), e.uses > 1)
+    }
+
+    /// Give `packed` back where others have its number ([`AttrPool::hop`]): there
+    /// is nothing to release.
+    ///
+    /// Time: O(1).
+    pub(crate) fn drop_one(&mut self, packed: Packed) {
+        let e = &mut self.entries[packed.into_number()];
+        debug_assert!(e.uses > 1);
+        e.uses -= 1;
+    }
+
+    /// Whether `a` and `b` have one next hop: mostly without a look at the
+    /// attributes of either.
+    ///
+    /// Time: O(1).
+    pub(crate) fn same_hop(&self, a: &Packed, b: &Packed) -> bool {
+        a.tag() == b.tag()
+            && match (self.hop(a).0, self.hop(b).0) {
+                (Some(a), Some(b)) => a == b,
+                _ => self.next_hop(a) == self.next_hop(b),
+            }
+    }
+
+    /// Something of what `packed` stands for, to have it at hand
+    /// ([`crate::prefix_map::PrefixMap::retain_with`]).
+    ///
+    /// Time: O(1).
+    pub(crate) fn glance(&self, packed: &Packed) -> u32 {
+        self.entry(packed).uses
+    }
+
     /// Whether its next hop is `to`, whose hint is `hint`: mostly without a look
     /// at its attributes.
     ///
@@ -557,7 +606,7 @@ impl<S: BuildHasher> AttrPool<S> {
             assert_eq!(first, at);
             sets += 1;
             let same = |n: &u32| index(*n) == at;
-            assert!(self.index.find_by(e.hash, same).is_some(), "{at}");
+            assert!(self.index.find_by(self.hash(attrs), same).is_some(), "{at}");
         }
         assert_eq!((used, sets), (self.used, self.index.len()));
     }
@@ -626,7 +675,7 @@ mod tests {
                                 stale: aspa == AspaState::Valid,
                                 ..route(attrs, None)
                             };
-                            all.push((pool.pack(&route), route));
+                            all.push((pool.pack(&route, None), route));
                         }
                     }
                 }
@@ -658,10 +707,10 @@ mod tests {
         let mut pool = AttrPool::default();
         let (after, one, other) = (set(1), set(2), set(3));
         assert!(Arc::ptr_eq(&pool.intern(Arc::clone(&one)), &one));
-        let a = pool.pack(&route(&after, Some(&one)));
-        let b = pool.pack(&route(&after, Some(&other)));
-        let c = pool.pack(&route(&after, None));
-        let again = pool.pack(&route(&after, Some(&one)));
+        let a = pool.pack(&route(&after, Some(&one)), None);
+        let b = pool.pack(&route(&after, Some(&other)), None);
+        let c = pool.pack(&route(&after, None), None);
+        let again = pool.pack(&route(&after, Some(&one)), None);
         assert_eq!(a, again);
         assert!(a != b && b != c && a != c);
         assert!(Arc::ptr_eq(pool.received(&a), &one));
@@ -672,7 +721,7 @@ mod tests {
         pool.unpack(b);
         pool.check([&a, &again, &c].into_iter());
         pool.unpack(c);
-        let more = pool.pack(&route(&after, Some(&one)));
+        let more = pool.pack(&route(&after, Some(&one)), None);
         assert_eq!(more, a);
         for r in [a, again, more] {
             let r = pool.unpack(r);
@@ -682,7 +731,7 @@ mod tests {
         pool.check([].into_iter());
         assert_eq!((pool.len(), pool.used), (3, 3), "those held here");
         // Nothing is left of it for one that comes later.
-        let d = pool.pack(&route(&after, None));
+        let d = pool.pack(&route(&after, None), None);
         assert!(Arc::ptr_eq(pool.received(&d), &after));
         pool.release(one);
         assert_eq!(pool.len(), 2);
@@ -701,7 +750,7 @@ mod tests {
         let received: Vec<_> = (0..1000).map(|i| set(i + 2)).collect();
         let mut packed: Vec<_> = received
             .iter()
-            .map(|r| pool.pack(&route(&after, Some(r))))
+            .map(|r| pool.pack(&route(&after, Some(r)), None))
             .collect();
         assert_eq!((pool.len(), pool.used), (1001, 2001));
         let mut linked = 0;
@@ -724,12 +773,15 @@ mod tests {
     fn a_set_in_another_pool_is_not_mistaken() {
         let (mut a, mut b) = (AttrPool::default(), AttrPool::default());
         let (one, two) = (set(1), set(2));
-        let mut held = vec![a.pack(&route(&one, None)), a.pack(&route(&two, None))];
+        let mut held = vec![
+            a.pack(&route(&one, None), None),
+            a.pack(&route(&two, None), None),
+        ];
         // Entry 1 of `a`, and there is none in `b`; then entry 0 of `b`, which is
         // that of another set in `a`.
-        let there = b.pack(&route(&two, None));
+        let there = b.pack(&route(&two, None), None);
         assert!(Arc::ptr_eq(b.attrs(&there), &two));
-        held.push(a.pack(&route(&two, None)));
+        held.push(a.pack(&route(&two, None), None));
         a.check(held.iter());
         for p in held {
             a.unpack(p);

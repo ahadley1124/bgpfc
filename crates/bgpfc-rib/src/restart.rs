@@ -545,15 +545,14 @@ impl Rib {
                     continue;
                 }
                 routes += 1;
-                let pool = &mut nexthops.pool;
-                let mut r = pool.open(packed);
+                let mut r = nexthops.pool.open(packed);
                 for a in std::iter::once(&mut r.attrs).chain(&mut r.received) {
                     if let Some(new) = marked.get(&Arc::as_ptr(a)) {
                         *a = Arc::clone(new);
                     }
                 }
-                let marked = pool.pack(&r);
-                let was = pool.unpack(std::mem::replace(packed, marked));
+                let marked = nexthops.pack(&r);
+                let was = (nexthops.pool).unpack(std::mem::replace(packed, marked));
                 scratch.released.push(was.attrs);
                 scratch.released.extend(was.received);
             }
@@ -1140,7 +1139,7 @@ fn drop_stale(
             // A peer sent with ADD-PATH has a stale route for each path.
             loop {
                 scratch.note_touched((id, dest.id(i)), (family, prefix), true);
-                let removed = crate::take(nexthops, prefix, dest, i);
+                let removed = nexthops.take(prefix, dest, i);
                 scratch.note_removed(family, &removed);
                 scratch.released.push(removed.attrs);
                 scratch.released.extend(removed.received);
