@@ -121,7 +121,6 @@ fn build(i: usize, d: &Drawn) -> Built {
     let neighbor = NEIGHBORS[d.neighbor];
     let from = Neighbor {
         compares: bgpfc_rib::peer::Compares::default(),
-        long_lived: bgpfc_rib::LongLived::default(),
         prepended: None,
         addr: addr(i),
         kind: if d.internal {

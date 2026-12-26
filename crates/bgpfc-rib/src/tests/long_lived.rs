@@ -2,9 +2,7 @@
 //! Time, how they are used and passed on, and what ends them.
 
 use super::*;
-use crate::{
-    AcceptAll, Imported, LongLived, PeerRestart, Policies, Restart, Retention, StaleEnd, Verdict,
-};
+use crate::{AcceptAll, Imported, PeerRestart, Policies, Restart, Retention, StaleEnd, Verdict};
 
 const NET: &str = "203.0.113.0/24";
 const OTHER: &str = "198.51.100.0/24";
@@ -20,10 +18,7 @@ fn at(secs: u64) -> Duration {
 fn gr(n: u8, long: bool, forwarding: bool) -> PeerInfo {
     let mut info = super::peer(&format!("10.0.0.{n}"), 65_000 + u32::from(n), u32::from(n));
     info.advertisement_interval = Duration::ZERO;
-    info.options.long_lived = LongLived {
-        ours: long,
-        theirs: long,
-    };
+    info.options.long_lived.theirs = long;
     info.restart = Some(Restart {
         peer: Some(PeerRestart {
             restarting: false,
@@ -321,10 +316,8 @@ impl Policies for Prefers {
 fn a_preference_counts_before_a_stale_route_does() {
     let t0 = now();
     let mut rib = Rib::with_policies(LOCAL_AS, Box::new(Prefers));
-    let mut plain = gr(3, false, false);
+    let plain = gr(3, false, false);
     let mut passed = gr(4, false, false);
-    plain.options.long_lived.ours = true;
-    passed.options.long_lived.ours = true;
     passed.options.passes.communities = crate::peer::Communities::Passed;
     let (a, b) = (gr(1, true, true), gr(2, true, true));
     for info in [&a, &b, &plain, &passed] {
@@ -358,10 +351,39 @@ fn a_route_that_is_stale_elsewhere_is_stale_here() {
     outputs(|o| rib.update(takes.addr, &announce(&[NET], &route(2, 9)), t0, o));
     assert_eq!(best(&rib, NET), Some(takes.addr));
 
-    // From a neighbor we did not advertise the capability to, it is a
-    // community like any other.
+    // NOTE(interop): nor does it count, as with BIRD, that we did not advertise the
+    // capability to the neighbor.
     let mut plainly = route(3, 0);
     plainly.add_community(Community::LLGR_STALE);
     outputs(|o| rib.update(plain.addr, &announce(&[NET], &plainly), t0, o));
-    assert_eq!(best(&rib, NET), Some(plain.addr));
+    assert_eq!(best(&rib, NET), Some(takes.addr));
+    // Among stale ones the other steps decide (§4.4: "that is not also least preferred").
+    outputs(|o| rib.update(takes.addr, &withdraw(&[NET]), t0, o));
+    assert_eq!(best(&rib, NET), Some(a.addr));
+    // It goes to those who sent the capability, and with the community.
+    let mut other = route(3, 0);
+    other.add_community(Community::LLGR_STALE);
+    let out = outputs(|o| rib.update(plain.addr, &announce(&[OTHER], &other), t0, o));
+    for to in [&a, &takes] {
+        let marked = Told::Announced(vec![Community::LLGR_STALE]);
+        assert_eq!(last(&out, to), marked);
+    }
+}
+
+/// A route of ours is not stale, whatever communities it is given.
+#[test]
+fn a_route_of_our_own_is_never_stale() {
+    let t0 = now();
+    let (mut rib, [_, _, plain]) = rib(Box::new(AcceptAll), t0);
+    let network = crate::Network {
+        communities: vec![Community::LLGR_STALE],
+        ..crate::Network::default()
+    };
+    let ours = crate::Origination {
+        networks: [(p(NET), network)].into(),
+        ..crate::Origination::default()
+    };
+    let out = outputs(|o| rib.set_origination(ours, t0, o));
+    let marked = Told::Announced(vec![Community::LLGR_STALE]);
+    assert_eq!(last(&out, &plain), marked);
 }

@@ -3455,7 +3455,7 @@ impl Rib {
                 // RFC 9234 §5: nor is there anything for policy to say of these.
                 let marked = attrs.forward() != Forward::Nowhere && otc::blocks_egress(attrs, to);
                 let from = &self.s.peer(best.peer).info;
-                let stale = from.options.long_lived.stale(attrs) && !to.takes_stale();
+                let stale = peer::is_long_lived_stale(from.addr, attrs) && !to.takes_stale();
                 if marked || stale || by.stays(source, attrs, to) {
                     return None;
                 }
@@ -4332,7 +4332,7 @@ impl Sessions {
         }
         // RFC 9494 §4.3, and to who may have it "The LLGR_STALE community MUST NOT be
         // removed".
-        let long_lived = (self.peer(best.peer).info.options.long_lived).stale(&best.attrs);
+        let long_lived = peer::is_long_lived_stale(source.peer, &best.attrs);
         if long_lived && !to.takes_stale() {
             return Next::Nothing;
         }
@@ -5748,7 +5748,7 @@ fn judge(
             a.otc = attrs.otc();
             // Nor make a stale route a fresh one (RFC 9494 §4.3), but with filters of BIRD's,
             // where they may.
-            if info.options.long_lived.stale(attrs) && !policies.as_in_bird() {
+            if peer::is_long_lived_stale(info.addr, attrs) && !policies.as_in_bird() {
                 a.add_community(Community::LLGR_STALE);
             }
             // The mark of a MED export policy set (RFC 4271 §5.1.4).

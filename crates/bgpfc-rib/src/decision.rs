@@ -89,7 +89,7 @@ use bgpfc_wire::update::PeerKind;
 use crate::attr_set::AttrSet;
 use crate::extra::Extra;
 use crate::local::LocalSource;
-use crate::peer::{Compares, LongLived, PeerInfo};
+use crate::peer::{Compares, PeerInfo, is_long_lived_stale};
 
 /// What Phase 2 compares about the peer a route was learned from. It is
 /// fixed for the life of a session, so the RIB keeps one per peer rather
@@ -106,8 +106,6 @@ pub struct Neighbor {
     pub remote_as: Asn,
     /// Our own AS that import puts in front of its paths (RFC 7705 §3.3).
     pub prepended: Option<Asn>,
-    /// Who takes long-lived stale routes on the session.
-    pub long_lived: LongLived,
     /// What counts of its routes.
     pub compares: Compares,
 }
@@ -124,7 +122,6 @@ impl Neighbor {
             router_id: info.router_id.to_u32(),
             remote_as: info.remote_as,
             prepended: info.prepended_inbound(),
-            long_lived: info.options.long_lived,
             compares: info.options.compares,
         }
     }
@@ -289,11 +286,11 @@ pub enum Step {
     /// And the Route Target memberships of our clients over those of others
     /// (RFC 4684 §3.2, [`Marks::preferred`](crate::Marks::preferred)).
     Originated,
-    /// RFC 9494 §4.4: a route with the `LLGR_STALE` community, over a session
-    /// for which we advertised the capability, "MUST be treated as less
+    /// RFC 9494 §4.4: a route with the `LLGR_STALE` community "MUST be treated as less
     /// preferred than any other route that is not also least preferred".
     ///
-    /// NOTE(interop): among those of one preference, where policy gives any
+    /// NOTE(interop): §4.3 says so of the neighbors we advertised the capability to; as in
+    /// BIRD, the community alone counts here, whoever sent it. Among those of one preference, where policy gives any
     /// ([`Step::Originated`]), as in BIRD.
     LongLivedStale,
     /// With `enforcement prefer-valid` only ([`Step::applies`]): the
@@ -431,7 +428,7 @@ impl Step {
     /// MED, which does not order routes of different neighboring ASes.
     fn by_key<'a, W: WithKey<'a>>(self, with: W) -> Option<W::Out> {
         Some(match self {
-            Step::LongLivedStale => with.key(|c| !c.from.long_lived.stale(c.attrs)),
+            Step::LongLivedStale => with.key(|c| !is_long_lived_stale(c.from.addr, c.attrs)),
             Step::Originated => with.key(standing),
             Step::Validation => with.key(|c| Enforcement::rank(c.rov)),
             Step::PathVerification => with.key(|c| c.aspa != AspaState::Invalid),
