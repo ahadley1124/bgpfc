@@ -1211,6 +1211,14 @@ pub(crate) fn run_next(
     }
     Some(match seen.now {
         Now::Before(_) => Verdict::Accept,
+        Now::Changed(a) if a.is_oversized() => {
+            if let Through::Filter(f) = &c.through {
+                // Of no line in particular.
+                let error = (0, "Attributes are too long for any message".to_owned());
+                complain(f, route, &error);
+            }
+            return rejected;
+        }
         Now::Changed(mut a) => {
             a.normalise();
             Verdict::Modified(a)

@@ -465,6 +465,19 @@ impl PathAttrs {
         true
     }
 
+    /// Whether the attributes are more than an [`AttrSet`](crate::AttrSet) holds, and four times
+    /// what any message does (RFC 8654 §4), so that a policy that made them of a route has to
+    /// have it rejected.
+    ///
+    /// Time: O(1).
+    #[must_use]
+    pub fn is_oversized(&self) -> bool {
+        let communities = self.communities.len()
+            + 2 * self.ext_communities.len()
+            + 3 * self.large_communities.len();
+        self.as_path.words().len() + communities > 65_000
+    }
+
     /// Leave out what is discarded where it is malformed, with the route kept (RFC 7606 §7.6
     /// and §7.7, RFC 7311 §3.2); whether there was any.
     pub(crate) fn discard(&mut self) -> bool {
