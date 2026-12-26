@@ -391,12 +391,15 @@ impl Lower<'_> {
             let name = own.or_else(host).unwrap_or_default();
             also.push(Also::Advertise(host_name(name.trim())));
         }
-        let keeps = p.channels.iter().filter(|c| c.keep_filtered).count();
+        // The routes of `import table` are there before the filter sees them.
+        let keeps = |c: &&Channel| c.keep_filtered || c.bgp.import_table;
+        let keeps = p.channels.iter().filter(keeps).count();
         if keeps > 0 {
             if keeps < p.channels.len() {
                 self.wrong(
                     &p.at,
-                    "bgpfcd has `import keep filtered` for all channels or for none",
+                    "bgpfcd has `import keep filtered` and `import table` for all channels or for \
+                     none",
                 );
             }
             also.push(Also::KeepFiltered);

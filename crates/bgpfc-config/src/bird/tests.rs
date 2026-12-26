@@ -396,6 +396,8 @@ fn a_session_with_another_table_keeps_what_filters_reject() {
         parsed(&text).unwrap()
     };
     let (without, keeps) = (with(""), with("import keep filtered;"));
+    // The routes of an import table are there before a filter sees them.
+    assert_eq!(with("import table;").neighbors, keeps.neighbors);
     let plane = |c: &Config| c.bird.as_ref().unwrap().planes[0].1.clone();
     for (old, new) in [(&without, &keeps), (&plane(&without), &plane(&keeps))] {
         assert!(new.neighbors[0].also.contains(&Also::KeepFiltered));
