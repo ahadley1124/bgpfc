@@ -28,7 +28,7 @@ use bgpfc_wire::types::AddressFamily;
 
 use crate::restart::StaleEnd;
 use crate::store::PeerId;
-use crate::{Output, Rib, Sink};
+use crate::{Output, PeerState, Rib, Sink};
 
 /// Why a message of a route refresh was ignored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +140,7 @@ impl Rib {
         self.s.cancel_refresh_timers(id, Some(family));
         let expires = (marked > 0).then(|| now + stale_time);
         let state = self.s.peer_mut(id);
+        state.adj_in_stale.insert(family, marked);
         match state.refreshing.iter_mut().find(|r| r.family == family) {
             Some(r) => r.expires = expires,
             None => state.refreshing.push(Refreshing { family, expires }),
@@ -219,22 +220,29 @@ impl Rib {
     /// peer and family.
     #[must_use]
     pub fn refreshes(&self, now: Instant) -> Vec<RefreshReport> {
-        let mut reports: Vec<RefreshReport> = self
-            .s
-            .peers
-            .iter()
-            .flatten()
-            .flat_map(|p| {
-                p.refreshing.iter().map(|r| RefreshReport {
-                    addr: p.info.addr,
-                    family: r.family,
-                    stale_in: r.expires.map(|t| t.saturating_duration_since(now)),
-                })
-            })
+        let mut reports: Vec<RefreshReport> = (self.s.peers.iter().flatten())
+            .flat_map(|p| refreshes(p, now))
             .collect();
         reports.sort_by_key(|r| (r.addr, r.family));
         reports
     }
+
+    /// Those of `addr`.
+    #[must_use]
+    pub fn refreshes_of(&self, addr: IpAddr, now: Instant) -> Vec<RefreshReport> {
+        let peer = self.s.id(addr).map(|id| self.s.peer(id));
+        let mut reports: Vec<_> = (peer.into_iter()).flat_map(|p| refreshes(p, now)).collect();
+        reports.sort_by_key(|r| r.family);
+        reports
+    }
+}
+
+fn refreshes(p: &PeerState, now: Instant) -> impl Iterator<Item = RefreshReport> {
+    p.refreshing.iter().map(move |r| RefreshReport {
+        addr: p.info.addr,
+        family: r.family,
+        stale_in: r.expires.map(|t| t.saturating_duration_since(now)),
+    })
 }
 
 /// Queue the `BoRR` or `EoRR` `message` for `addr`, framed, among the

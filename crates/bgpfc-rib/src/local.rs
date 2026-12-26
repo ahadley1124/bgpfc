@@ -39,7 +39,7 @@ use crate::attrs::{Forward, Marks, PathAttrs, UnknownAttribute};
 use crate::nexthop::{KernelChange, KernelUpdate};
 use crate::pacing::Jitter;
 use crate::peer::{PeerInfo, SessionOptions};
-use crate::{Decide, Output, Part, Rib, Sink, merge_all, receive, withdraw};
+use crate::{Counts, Decide, Output, Part, Rib, Sink, merge_all, receive, withdraw};
 
 /// `MinASOriginationInterval`, RFC 4271 §10: "The suggested default value".
 pub const ORIGINATION_INTERVAL: Duration = Duration::from_secs(15);
@@ -439,8 +439,12 @@ impl Rib {
             ranking: cx.acting.ranking,
         };
         let nexthops = &mut self.s.nexthops;
+        // What the changes come to for each source.
+        let mut counts = ids.map(|(_, id)| (id, Counts::default()));
         for (source, prefix, want) in changes {
             let id = of(source);
+            // invariant: `of` found it there.
+            let count = counts.iter_mut().find(|(i, _)| *i == Some(id)).unwrap();
             let family = prefix.family();
             let Some(attrs) = want else {
                 if let Some(table) = self.tables.get_mut(family) {
@@ -453,6 +457,7 @@ impl Rib {
                         (id, 0),
                         &mut scratch,
                     );
+                    scratch.move_counts(&mut count.1);
                 }
                 continue;
             };
@@ -485,12 +490,14 @@ impl Rib {
                 target,
                 &mut scratch,
             );
+            scratch.move_counts(&mut count.1);
             scratch.released.push(attrs);
         }
-        // The counts of the two are nobody's to see, so they need not be told
-        // apart.
-        if let Some(id) = ids.into_iter().find_map(|(_, id)| id) {
-            scratch.count_into(self.s.peer_mut(id));
+        for (id, count) in counts {
+            if let Some(id) = id {
+                scratch.counts = count;
+                scratch.count_into(self.s.peer_mut(id));
+            }
         }
         for o in scratch.ignored.drain(..) {
             out.put(o);

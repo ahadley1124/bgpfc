@@ -80,7 +80,7 @@ impl Router {
     fn settle(&self) {
         for _ in 0..2 {
             let (reply, answer) = sync_channel(1);
-            self.send(RibMsg::Query(RibQuery::Peers, reply));
+            self.send(RibMsg::Query(RibQuery::Peers(None), reply));
             answer.recv().unwrap();
         }
     }

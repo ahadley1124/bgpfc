@@ -857,6 +857,11 @@ impl Pass<'_> {
         for (peer, id) in dropped {
             if let Some(i) = dest.position(peer, id) {
                 let r = self.nexthops.pool.unpack(dest.remove(i));
+                let state = self.peers[peer.index()].as_mut().filter(|_| r.stale);
+                if let Some(state) = state {
+                    let n = state.adj_in_stale.or_default(self.family);
+                    *n = n.saturating_sub(1);
+                }
                 self.scratch.released.push(r.attrs);
                 self.scratch.released.extend(r.received);
             }

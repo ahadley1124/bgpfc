@@ -1793,11 +1793,13 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
             next_hops: rib.next_hops(),
             kernel_routes: rib.kernel_routes(),
         }),
-        RibQuery::Peers => RibReply::Peers(
-            rib.peers()
-                .map(|p| (p.clone(), rib.peer_stats(p.addr).unwrap_or_default()))
-                .collect(),
-        ),
+        RibQuery::Peers(only) => {
+            let of = |p: &PeerInfo| (p.clone(), rib.peer_stats(p.addr).unwrap_or_default());
+            RibReply::Peers(match only {
+                Some(addr) => rib.peer(*addr).map(of).into_iter().collect(),
+                None => rib.peers().map(of).collect(),
+            })
+        }
         RibQuery::Routes {
             family,
             prefix: Some(prefix),
@@ -1877,20 +1879,27 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
                 .map(|(prefix, hops)| (prefix, crate::fib::fib_hops(&hops)))
                 .collect(),
         ),
-        RibQuery::Restart => RibReply::Restart(restart_report(rib, Instant::now())),
+        RibQuery::Restart(only) => RibReply::Restart(restart_report(rib, *only, Instant::now())),
     }
 }
 
-/// Graceful Restart as the RIB has it at `now` (RFC 4724 §4.1, §4.2).
-fn restart_report(rib: &Rib, now: Instant) -> RestartReport {
+/// Graceful Restart as the RIB has it at `now` (RFC 4724 §4.1, §4.2), of all
+/// peers or `only` of one.
+fn restart_report(rib: &Rib, only: Option<IpAddr>, now: Instant) -> RestartReport {
+    let (stale, refreshing) = match only {
+        Some(addr) => (
+            rib.stale_peer(addr, now).into_iter().collect(),
+            rib.refreshes_of(addr, now),
+        ),
+        None => (rib.stale_peers(now), rib.refreshes(now)),
+    };
     RestartReport {
         deferred: rib
             .deferred()
             .into_iter()
             .map(|(family, peers, until)| (family, peers, until.saturating_duration_since(now)))
             .collect(),
-        stale: rib
-            .stale_peers(now)
+        stale: stale
             .into_iter()
             .map(|peer| StaleReport {
                 routes: rib.stale_routes(peer.addr),
@@ -1898,8 +1907,7 @@ fn restart_report(rib: &Rib, now: Instant) -> RestartReport {
             })
             .collect(),
         // RFC 7313 §4: the routes of a refresh still stale, by family.
-        refreshing: rib
-            .refreshes(now)
+        refreshing: refreshing
             .into_iter()
             .map(|refresh| RefreshingReport {
                 routes: rib
@@ -3051,7 +3059,7 @@ mod tests {
             RibReply::Routes(r) => assert!(r.iter().all(|r| r.stale) && r.len() == 2),
             other => panic!("{other:?}"),
         }
-        let report = match answer(&rib, &Transitions::default(), &RibQuery::Restart) {
+        let report = match answer(&rib, &Transitions::default(), &RibQuery::Restart(None)) {
             RibReply::Restart(r) => r,
             other => panic!("{other:?}"),
         };
@@ -3084,7 +3092,7 @@ mod tests {
             RibReply::Routes(r) => assert!(r.iter().all(|r| !r.stale)),
             other => panic!("{other:?}"),
         }
-        match answer(&rib, &Transitions::default(), &RibQuery::Restart) {
+        match answer(&rib, &Transitions::default(), &RibQuery::Restart(None)) {
             RibReply::Restart(r) => assert_eq!(r.refreshing.len(), 0),
             other => panic!("{other:?}"),
         }
@@ -3224,7 +3232,7 @@ mod tests {
         // Kept: nothing goes to the FIB or to the other peer.
         assert_eq!(out, vec![]);
         assert_eq!(rib.loc_rib(V4).count(), 2);
-        let report = match answer(&rib, &Transitions::default(), &RibQuery::Restart) {
+        let report = match answer(&rib, &Transitions::default(), &RibQuery::Restart(None)) {
             RibReply::Restart(r) => r,
             other => panic!("{other:?}"),
         };
