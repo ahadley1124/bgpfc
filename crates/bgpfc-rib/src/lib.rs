@@ -959,6 +959,8 @@ pub struct Rib {
     s: Sessions,
     /// Buffers each UPDATE reuses.
     scratch: Scratch,
+    /// Routes that are being imported again after a change of policy.
+    again: Option<reimport::Again>,
 }
 
 struct Sessions {
@@ -1360,6 +1362,7 @@ impl Rib {
                 groups: None,
             },
             scratch: Scratch::default(),
+            again: None,
         }
     }
 

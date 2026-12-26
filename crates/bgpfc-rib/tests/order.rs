@@ -635,9 +635,11 @@ impl Policies for PerPeer {
 /// marked in `changed`, applied from the Adj-RIBs-In (`Rib::reimport`):
 /// each peer asked for its routes again sends its last word on each
 /// prefix again, as a ROUTE-REFRESH has it do (RFC 2918 §4). Counts are
-/// checked after every input.
+/// checked after every input. It is done `page` destinations at a time, and the
+/// last `late` steps come one after each.
 fn reimported(
     steps: &[Step],
+    (page, late): (usize, usize),
     (source, mode): (&ValidationData, Acting),
     before: [Variant; 4],
     after: [Variant; 4],
@@ -657,9 +659,14 @@ fn reimported(
     for info in &infos {
         outputs(|o| rib.peer_up(info.clone(), now, o));
     }
-    for s in steps {
+    let (steps_before, late) = steps.split_at(steps.len().saturating_sub(late));
+    let mut late = late.iter();
+    let take = |rib: &mut Rib, s: &Step| {
         let info = &infos[usize::from(s.peer)];
         outputs(|o| rib.update(info.addr, &update(s, info), now, o));
+    };
+    for s in steps_before {
+        take(&mut rib, s);
     }
     let names: Vec<IpAddr> = infos
         .iter()
@@ -668,8 +675,19 @@ fn reimported(
         .map(|(i, _)| i.addr)
         .collect();
     outputs(|o| rib.set_policies(Box::new(PerPeer(after)), &[], now, o));
-    let out = outputs(|o| rib.reimport(&names, now, o));
+    rib.set_page(page);
+    let mut out = outputs(|o| rib.reimport(&names, now, o));
     check_counts(&rib, &infos);
+    while rib.is_importing() {
+        if let Some(s) = late.next() {
+            take(&mut rib, s);
+        }
+        rib.import_more(now, &mut out);
+        check_counts(&rib, &infos);
+    }
+    let reports = out.iter().filter(|o| matches!(o, Output::Reimported(_)));
+    assert_eq!(reports.count(), usize::from(!names.is_empty()));
+    late.for_each(|s| take(&mut rib, s));
     let words = last_words(steps);
     for o in out {
         let Output::RequestRoutes { peer, families } = o else {
@@ -756,6 +774,8 @@ proptest! {
         before in proptest::array::uniform4(variant()),
         new in proptest::array::uniform4(variant()),
         changed in proptest::array::uniform4(any::<bool>()),
+        page in prop_oneof![1usize..4, Just(usize::MAX)],
+        late in 0usize..5,
     ) {
         // RFC 4271 §3: a RIB whose import policy changed for some peers,
         // imported again from what it kept and given again what it asked
@@ -768,7 +788,7 @@ proptest! {
                 after[i] = new[i];
             }
         }
-        let got = reimported(&steps, (&source, mode), before, after, changed);
+        let got = reimported(&steps, (page, late), (&source, mode), before, after, changed);
         let fresh = source_first_under(
             Box::new(PerPeer(after)),
             &last_words(&steps),

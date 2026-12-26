@@ -116,6 +116,9 @@ fn run(
 ) {
     let mut out = Deliver::new(peers, fib);
     let mut inbox = Inbox::default();
+    let mut pages = Pages {
+        next: Instant::now(),
+    };
     let mut transitions = Transitions::default();
     let mut start: Option<Box<Tracker>> = None;
     let mut shrink = Shrink::default();
@@ -130,7 +133,8 @@ fn run(
             let due = (start.as_ref()).and_then(|s| s.next_deadline(Instant::now()));
             // A page of a table for each peer that has room for one goes out
             // between the messages, and without waiting for one.
-            let page = out.next_page(&rib).then(Instant::now);
+            let page = out.next_page(&rib) || rib.is_importing();
+            let page = page.then(Instant::now);
             let due = (rib.next_deadline().into_iter())
                 .chain(page)
                 .chain(due)
@@ -151,6 +155,7 @@ fn run(
         };
         let now = Instant::now();
         let update = matches!(msg, Some(RibMsg::Update { .. }));
+        let idle = msg.is_none();
         #[cfg(feature = "profiling")]
         let seen = msg.as_ref().map(|m| loads.before(m));
         if let Some(msg) = msg {
@@ -190,6 +195,7 @@ fn run(
         for peer in out.with_room(&rib) {
             rib.more(peer, now, &mut feed.tee(&mut out));
         }
+        pages.import(&mut rib, idle, now, &mut feed.tee(&mut out));
         feed.after(&mut rib);
         if rib.flows_changed()
             && let Some(bell) = &bell
@@ -203,17 +209,30 @@ fn run(
                 start.after(&rib, fib, now);
             }
         }
-        if shrink.check(|| rib.routes_held(), now) {
-            let begun = Instant::now();
-            bgpfc_sys::give_back_free_memory();
-            bgpfc_log::debug!(
-                "rib: free memory returned",
-                milliseconds = begun.elapsed().as_millis()
-            );
-        }
+        shrink.go_on(&rib, now);
         #[cfg(feature = "profiling")]
         if let Some(seen) = seen {
             loads.after(seen, &rib);
+        }
+    }
+}
+
+/// How long at least other messages are handled between two pages of routes that are
+/// imported again, while there are any.
+const IMPORT_PAUSE: Duration = Duration::from_millis(5);
+
+/// When routes are imported again after a reload: as long as it takes, a page when there
+/// is nothing else to do, and one between the messages now and then.
+struct Pages {
+    /// Not before then, while messages come.
+    next: Instant,
+}
+
+impl Pages {
+    fn import(&mut self, rib: &mut Rib, idle: bool, now: Instant, out: &mut impl Sink) {
+        if rib.is_importing() && (idle || now >= self.next) {
+            rib.import_more(now, out);
+            self.next = Instant::now() + IMPORT_PAUSE;
         }
     }
 }

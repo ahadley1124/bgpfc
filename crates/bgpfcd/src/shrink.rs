@@ -9,6 +9,8 @@
 
 use std::time::{Duration, Instant};
 
+use bgpfc_rib::Rib;
+
 /// How long after the last change, at the least, the routes are counted: a
 /// table that is withdrawn is gone by then.
 const SETTLE: Duration = Duration::from_secs(1);
@@ -39,6 +41,18 @@ impl Shrink {
     /// When to call [`Shrink::check`] though nothing happens.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         self.due.into_iter().chain(self.again).min()
+    }
+
+    /// Give back what is free, if it is time.
+    pub(crate) fn go_on(&mut self, rib: &Rib, now: Instant) {
+        if self.check(|| rib.routes_held(), now) {
+            let begun = Instant::now();
+            bgpfc_sys::give_back_free_memory();
+            bgpfc_log::debug!(
+                "rib: free memory returned",
+                milliseconds = begun.elapsed().as_millis()
+            );
+        }
     }
 
     /// Whether memory is to be returned: once the count is due and `routes`

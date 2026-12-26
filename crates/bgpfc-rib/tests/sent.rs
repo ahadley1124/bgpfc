@@ -376,6 +376,9 @@ proptest! {
                     // peers asked send what they announced again.
                     rib.set_policies(Box::new(Picky(*which)), &everyone, now, &mut out);
                     rib.reimport(&everyone, now, &mut out);
+                    while rib.is_importing() {
+                        rib.import_more(now, &mut out);
+                    }
                     let asked: Vec<IpAddr> = out
                         .iter()
                         .filter_map(|o| match o {
