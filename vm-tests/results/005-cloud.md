@@ -33,3 +33,6 @@ e098278 quick PASS 100s
 ddf6441 quick PASS 50s
 7fae206 quick PASS 95s
 9396c87 quick PASS 112s
+c5895f6 quick PASS 137s
+3a8270c quick PASS 47s
+4bed241 quick FAIL test 
