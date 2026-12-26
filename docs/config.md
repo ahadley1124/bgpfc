@@ -2168,15 +2168,17 @@ the Retry Interval it stands in for, and MAX must not be below MIN. RFC
 8210 §6 says a router SHOULD NOT retry sooner than the cache's Retry
 Interval, 600 seconds by default; bgpfcd's default, `backoff 1 600`, does,
 so that a validator that restarts is picked up within seconds (issue #57),
-and reaches 600 seconds by the eleventh failure in a row. `backoff 600
+and reaches 600 seconds by the eleventh failure in a row. While bgpfcd has
+no VRPs at all, before the first set or once they have expired, it waits 30 seconds
+at the most, or MIN if that is longer: a router that starts before its cache is there
+would else find it only minutes after. `backoff 600
 600` keeps to the RFC's default. With `mode sidecar` the default is
 `backoff 1 30`: the cache is bgpfcd's own child on loopback, which starts
 to listen only once its first validation run has ended, minutes after it
 starts from a cold repository, and the client should not then wait
 minutes more to try it. With `1 600`, a client that starts with a cold
-Routinator would have backed off to about 511 seconds by the time
-Routinator listens, and could find it up to about 15 minutes later; with
-`1 30` it finds it within about 45 seconds. Each attempt costs a SYN and a
+Routinator has no VRPs and finds it within about 45 seconds too; `1 30` has
+the same hold once there are some. Each attempt costs a SYN and a
 RST on loopback and one warning line, about 25 lines over a ten-minute
 cold start. This departs further from the Retry Interval of RFC 8210 §6,
 for a cache that is the router's own child; write `backoff` to choose

@@ -53,7 +53,7 @@
 //!
 //! After a failure the client waits a back-off that starts at
 //! [`Backoff::min`] and doubles with each consecutive failure up to
-//! [`Backoff::max`], lengthened by a jitter of up to half that is fixed by
+//! [`Backoff::max`], or [`Backoff::WITHOUT_DATA`] while there is none, lengthened by a jitter of up to half that is fixed by
 //! [`Config::jitter_seed`] (issue #57). A cache that restarts is picked
 //! up again within seconds without the operator, and routers that lost it
 //! at the same moment do not all come back at the same moment. The last
@@ -195,6 +195,9 @@ impl fmt::Display for Cache {
 /// hammered. [`Backoff::DEFAULT`] grows to that default Retry Interval,
 /// and the jitter only lengthens a delay, so a cache that stays away is
 /// tried no more often than the RFC asks once the back-off has grown.
+/// While there is no data at all, it grows to [`Backoff::WITHOUT_DATA`] only: a router that
+/// starts before its cache does would else go on without validation for up to a quarter of an
+/// hour after that is there.
 /// The same goes for the periodic Reset Queries to the only cache when it
 /// has No Data Available (§8.4), which is how a restarting validator
 /// answers until its first run. The other queries on an open connection
@@ -214,6 +217,18 @@ impl Backoff {
         min: Duration::from_secs(1),
         max: Duration::from_secs(600),
     };
+
+    /// The longest delay before the jitter while there is no data at all, unless `min` is
+    /// longer: nothing is validated until some comes.
+    pub const WITHOUT_DATA: Duration = Duration::from_secs(30);
+
+    /// The back-off for a client that has no data.
+    fn without_data(self) -> Backoff {
+        Backoff {
+            max: self.max.min(Backoff::WITHOUT_DATA.max(self.min)),
+            ..self
+        }
+    }
 
     /// The delay before the next attempt after `failures` consecutive
     /// failures (0 after a connection that was in sync was lost).
@@ -985,6 +1000,12 @@ impl<S: ValidationSink> Worker<S> {
         }
     }
 
+    /// Whether the RIB has anything to validate with: not before the first set, and no longer
+    /// once that expired.
+    fn has_data(&self) -> bool {
+        (self.published.as_ref()).is_some_and(|data| !data.vrps.is_empty())
+    }
+
     /// When the data the RIB validates with expires: that of the session
     /// once it has committed, and until then what the client holds from
     /// elsewhere.
@@ -1156,7 +1177,12 @@ impl<S: ValidationSink> Worker<S> {
         } else {
             self.failures.saturating_add(1)
         };
-        let delay = self.backoff.delay(failures, self.jitter_seed);
+        let backoff = if self.has_data() {
+            self.backoff
+        } else {
+            self.backoff.without_data()
+        };
+        let delay = backoff.delay(failures, self.jitter_seed);
         // NOTE: sooner than the Retry Interval of RFC 8210 §6; see Backoff.
         self.session.set_retry_delay(Some(delay));
         let context = self.pending_error.take();
