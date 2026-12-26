@@ -494,7 +494,7 @@ impl World {
         }
         self.rib.flush(now, &mut out);
         // One of the peers that are being sent a table has room for more.
-        let next = self.rib.unfinished().last();
+        let next = self.rib.unfinished().chain(self.rib.changing()).last();
         if let Some(addr) = next {
             self.rib.more(addr, now, &mut out);
         }
@@ -562,7 +562,7 @@ fn run(
         before = after;
         // What the peer has been sent is what it received, always.
         check_views(&w.rib, &w.infos, &w.views)?;
-        if w.rib.unfinished().next().is_some() {
+        if w.rib.unfinished().chain(w.rib.changing()).next().is_some() {
             continue;
         }
         if interval.is_zero() {
@@ -572,7 +572,7 @@ fn run(
         }
     }
     loop {
-        let next = w.rib.unfinished().next();
+        let next = w.rib.unfinished().chain(w.rib.changing()).next();
         let Some(addr) = next else { break };
         let mut out = Vec::new();
         w.rib.more(addr, w.now, &mut out);

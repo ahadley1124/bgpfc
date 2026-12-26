@@ -23,6 +23,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 
 use crate::attr_set::AttrSet;
+use crate::walk::Before;
 use crate::{
     Checks, Egress, ForKernel, Imported, PathAttrs, PeerInfo, PeerKind, Policies, Rib, Sink,
     Verdict,
@@ -255,7 +256,11 @@ impl Rib {
         });
         let old = std::mem::replace(&mut self.s.cx.policies, new);
         self.s.regroup();
-        self.reexport_all(&*old, &changed, now, out);
+        let past = Before {
+            policies: old,
+            validation: Arc::clone(&self.s.cx.validation),
+        };
+        self.export_again(&past, &changed, now, out);
         self.import_again(&changed, false, now, out);
     }
 }

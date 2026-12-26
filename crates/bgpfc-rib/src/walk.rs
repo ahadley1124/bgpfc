@@ -8,9 +8,18 @@
 //! has nothing of the destinations not reached yet, so it is told of a change
 //! to one when the walk gets there ([`Sessions::reached`]). Over a later one it
 //! has them all, and is told of each change as it comes.
+//!
+//! Export policy that changes, or a validation state that it reads, may make something else of
+//! every route for every neighbor. That is a walk too, on which each is told what differs: up to
+//! where the walk is, a neighbor has what export makes of the routes now, and after that still
+//! what it made of them before ([`Sessions::past`]), whatever changes in between.
 
+use std::fmt;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Instant;
+
+use bgpfc_rpki::ValidationSource;
 
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::route_refresh::RouteRefreshMessage;
@@ -18,11 +27,12 @@ use bgpfc_wire::types::AddressFamily;
 
 use crate::addpath::Sync;
 use crate::export::Batch;
+use crate::shutdown::Local;
 use crate::store::PeerId;
-use crate::{Output, Rib, Sessions, Sink, count, refresh};
+use crate::{Exporting, Output, Rib, Sessions, Sink, count, refresh};
 
 /// A neighbor's way through the table of a family.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Walk {
     family: AddressFamily,
     /// The last destination it was sent; `None` before it began.
@@ -30,14 +40,55 @@ pub(crate) struct Walk {
     why: Why,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 enum Why {
     /// The initial update.
     First,
     /// A route refresh, or room for routes held back by a limit: `marked`
     /// with a `BoRR` before and an `EoRR` after it (RFC 7313 §4).
     Again { marked: bool },
+    /// Export went by this until now.
+    Changed(Before),
 }
+
+/// What export went by before a change.
+#[derive(Clone)]
+pub(crate) struct Before {
+    pub(crate) policies: Arc<Local>,
+    pub(crate) validation: Arc<dyn ValidationSource>,
+}
+
+impl Before {
+    /// `by` with the policies and the validation data of before.
+    pub(crate) fn instead<'a>(&'a self, by: Exporting<'a>) -> Exporting<'a> {
+        Exporting {
+            policies: &*self.policies,
+            validation: &*self.validation,
+            ..by
+        }
+    }
+}
+
+impl fmt::Debug for Before {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Before")
+    }
+}
+
+impl Why {
+    /// Whether one walk does for both, if it has not begun.
+    fn is_like(&self, other: &Why) -> bool {
+        match (self, other) {
+            (Why::First, Why::First) | (Why::Changed(_), Why::Changed(_)) => true,
+            (Why::Again { marked: a }, Why::Again { marked: b }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Destinations of a page where export has changed: each is judged twice, and none may
+/// have anything to send.
+const CHANGED: usize = 512;
 
 impl Walk {
     pub(crate) fn first(family: AddressFamily) -> Walk {
@@ -55,6 +106,14 @@ impl Walk {
             why: Why::Again { marked },
         }
     }
+
+    pub(crate) fn changed(family: AddressFamily, past: Before) -> Walk {
+        Walk {
+            family,
+            at: None,
+            why: Why::Changed(past),
+        }
+    }
 }
 
 impl Sessions {
@@ -63,8 +122,26 @@ impl Sessions {
     pub(crate) fn reached(&self, id: PeerId, family: AddressFamily, prefix: Prefix) -> bool {
         !self.awaits_filter(id, family)
             && (self.peer(id).walks.iter())
-                .find(|w| w.family == family && w.why == Why::First)
+                .find(|w| w.family == family && matches!(w.why, Why::First))
                 .is_none_or(|w| w.at.is_some_and(|at| prefix <= at))
+    }
+
+    /// What export goes by for `prefix` to peer `id`, where that is not what is in use: the
+    /// first of the changes that the peer has not been told of there.
+    ///
+    /// Time: O(1), for a peer has no more walks of a family than a few.
+    pub(crate) fn past(
+        &self,
+        id: PeerId,
+        family: AddressFamily,
+        prefix: Prefix,
+    ) -> Option<&Before> {
+        (self.peer(id).walks.iter())
+            .filter(|w| w.family == family && w.at.is_none_or(|at| at < prefix))
+            .find_map(|w| match &w.why {
+                Why::Changed(past) => Some(past),
+                Why::First | Why::Again { .. } => None,
+            })
     }
 }
 
@@ -77,8 +154,22 @@ impl Rib {
 
     /// The peers that have not been sent all of a table yet.
     pub fn unfinished(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.walking(false)
+    }
+
+    /// The peers that are to be told what a change of export policy, or of what it reads, made of
+    /// the routes: that takes a page at a time as well, with little in it to send as a rule.
+    pub fn changing(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.walking(true)
+    }
+
+    fn walking(&self, for_change: bool) -> impl Iterator<Item = IpAddr> + '_ {
+        let first = |p: &crate::PeerState| {
+            let first = p.walks.first()?;
+            Some(matches!(first.why, Why::Changed(_)))
+        };
         (self.s.peers.iter().flatten())
-            .filter(|p| !p.leaving && !p.walks.is_empty())
+            .filter(move |p| !p.leaving && first(p) == Some(for_change))
             .map(|p| p.info.addr)
     }
 
@@ -91,30 +182,65 @@ impl Rib {
 
     /// Send peer `id` a table, after those it is being sent.
     pub(crate) fn send_table(&mut self, id: PeerId, walk: Walk, now: Instant, out: &mut impl Sink) {
+        let at_once = self.s.page == usize::MAX || !matches!(walk.why, Why::Changed(_));
         let walks = &mut self.s.peer_mut(id).walks;
-        // One that has not begun does for both.
-        let waits = |w: &Walk| w.family == walk.family && w.why == walk.why && w.at.is_none();
+        let waits = |w: &Walk| w.family == walk.family && w.at.is_none();
         let busy = !walks.is_empty();
-        if busy && walks.iter().skip(1).any(waits) {
+        // One that has not begun does for both.
+        if busy && (walks.iter().skip(1)).any(|w| waits(w) && w.why.is_like(&walk.why)) {
+            return;
+        }
+        // And nobody has been told anything by what was before a change who is only now to be sent
+        // the table, or is still to be told of a change before it, all in one then.
+        let whole = |w: &Walk| waits(w) && matches!(w.why, Why::First | Why::Changed(_));
+        if matches!(walk.why, Why::Changed(_)) && walks.iter().any(whole) {
             return;
         }
         walks.push(walk);
         self.s.regroup();
-        if !busy {
+        if !busy && at_once {
             self.page(id, now, out);
+        }
+    }
+
+    /// Tell each of `peers` that is up, in pages, what differs for it now that export no longer
+    /// goes by `past`, paced like any other change.
+    pub(crate) fn export_again(
+        &mut self,
+        past: &Before,
+        peers: &[IpAddr],
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
+        for addr in peers {
+            let Some(id) = self.s.up_id(*addr) else {
+                continue;
+            };
+            for family in self.s.peer(id).info.families.clone() {
+                // RFC 4724 §4.1: nothing has been sent while route selection is deferred.
+                if self.s.peer(id).info.speaks(family) && !self.s.deferred(family) {
+                    self.send_table(id, Walk::changed(family, past.clone()), now, out);
+                }
+            }
         }
     }
 
     /// The next page of the first of `id`'s walks. O(destinations of a page).
     fn page(&mut self, id: PeerId, now: Instant, out: &mut impl Sink) {
-        let Some(&Walk { family, at, why }) = self.s.peer(id).walks.first() else {
+        let Some(Walk { family, at, why }) = self.s.peer(id).walks.first().cloned() else {
             return;
+        };
+        let past = match &why {
+            Why::Changed(past) => Some(past),
+            Why::First | Why::Again { .. } => None,
         };
         let addr = self.s.peer(id).info.addr;
         let now = self.s.tick(now);
         let mut batch = Batch::default();
-        if at.is_none() {
-            if why == (Why::Again { marked: true }) {
+        if past.is_some() {
+            // It says nothing of the routes that are as they were.
+        } else if at.is_none() {
+            if matches!(why, Why::Again { marked: true }) {
                 let family = self.s.peer(id).info.options.edge.outer(family);
                 refresh::mark(addr, RouteRefreshMessage::begin(family), out);
             }
@@ -123,7 +249,10 @@ impl Rib {
             self.s.peer_mut(id).pacing.or_default(family).sent_now(now);
         }
         // The page, and whether it is the last.
-        let size = self.s.page;
+        let size = match past {
+            Some(_) if self.s.page != usize::MAX => self.s.page.min(CHANGED),
+            _ => self.s.page,
+        };
         let (mut last, mut n, mut whole) = (at, 0, true);
         if let Some(table) = self.tables.get(family) {
             for (prefix, _) in table.after(at) {
@@ -144,8 +273,22 @@ impl Rib {
                 if paths {
                     // RFC 7911 §5 with RFC 2918 §4: every path again, under
                     // the identifiers it has, and those it should not have
-                    // withdrawn.
-                    (self.s).sync_paths(id, family, prefix, Some(dest), Sync::Full, &mut batch);
+                    // withdrawn. What the peer has been sent is kept, which is what a change
+                    // is found by.
+                    let sync = past.map_or(Sync::Full, |_| Sync::Change);
+                    (self.s).sync_paths(id, family, prefix, Some(dest), sync, &mut batch);
+                    continue;
+                }
+                if let Some(past) = past {
+                    let best = self.s.best(dest);
+                    let before = past.instead(self.s.exporting());
+                    let before = self
+                        .s
+                        .exported_by(before, family, prefix, best.as_ref(), id);
+                    let by = self.s.exporting();
+                    let after = self.s.exported(by, family, prefix, best.as_ref(), id);
+                    let what = (before, after);
+                    (self.s).offer(id, (family, prefix), what, Some(dest), &mut batch);
                     continue;
                 }
                 let a = self.s.choose(id, family, prefix, Some(dest));
@@ -153,7 +296,7 @@ impl Rib {
                 self.s.compare(id, family, prefix, None, a, &mut batch);
             }
         }
-        if !paths && why == Why::First {
+        if !paths && matches!(why, Why::First) {
             // Over a later walk the changes keep the count.
             count(self.s.peer_mut(id), family, announced);
         }
@@ -188,7 +331,7 @@ impl Rib {
                     },
                 });
             }
-            Why::First | Why::Again { .. } => {}
+            Why::First | Why::Again { .. } | Why::Changed(_) => {}
         }
     }
 
