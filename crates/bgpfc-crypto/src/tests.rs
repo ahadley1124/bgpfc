@@ -2,7 +2,7 @@
 //! came from another implementation.
 
 use crate::Hash::{Md5, Sha1, Sha224, Sha256, Sha384, Sha512};
-use crate::{Digest, Hash};
+use crate::{Digest, Hash, Mac};
 
 fn hex(d: &Digest) -> String {
     format!("{d:?}")
@@ -136,4 +136,87 @@ fn the_hmac_of_the_rfcs() {
         assert!(!digest.matches(&digest.as_bytes()[1..]));
         assert!(!digest.matches(&[0; 64][..Hash::len(hash)]));
     }
+}
+
+/// RFC 7693 §E: every length about a block, with keys of every length, against another
+/// implementation; the codes are hashed together.
+// Miri takes a quarter of an hour for it, and has the vectors below.
+#[cfg(not(miri))]
+#[test]
+fn blake2_with_keys_of_every_length() {
+    let message = [b'a'; 300];
+    let key: Vec<u8> = (0..64).collect();
+    for (mac, all) in [
+        (
+            Mac::Blake2s128,
+            "99f3f13c6ac5801dde04359f8cfc03a1b2921a8aa11569cdaad141f0c5b9a74d",
+        ),
+        (
+            Mac::Blake2s256,
+            "15c072d86bebf483b760dada5bdd97e4885ee1967dc9e57000e2230895444f9c",
+        ),
+        (
+            Mac::Blake2b256,
+            "4c1618613b3efea9b0e8c696b5d8e47efb333dfc3d338fa3a450f6d3ff6a7f72",
+        ),
+        (
+            Mac::Blake2b512,
+            "82d42c15346cca1d37b1375c4af9ec91dcd8f390875ca97c9362a5c9f32405a1",
+        ),
+    ] {
+        let most = mac.longest_key().unwrap();
+        let codes = (0..300).flat_map(|n| {
+            // However it is cut.
+            let parts = message[..n].split_at(n / 3);
+            let code = mac.of(&key[..n % (most + 1)], &[parts.0, parts.1]);
+            assert_eq!(code.as_bytes().len(), mac.len());
+            code.as_bytes().to_vec()
+        });
+        assert_eq!(
+            hex(&Sha256.digest(&[&codes.collect::<Vec<u8>>()])),
+            all,
+            "{mac:?}"
+        );
+    }
+    // What a key has over what there is room for does not count.
+    let long = Mac::Blake2s128.of(&key, &[b"abc"]);
+    assert_eq!(long, Mac::Blake2s128.of(&key[..32], &[b"abc"]));
+}
+
+/// RFC 7693 §A and §B, without a key, and the first vectors with one of the reference
+/// implementation.
+#[test]
+fn the_vectors_of_blake2() {
+    let key: Vec<u8> = (0..64).collect();
+    for (mac, key, message, code) in [
+        (
+            Mac::Blake2b512,
+            &key[..0],
+            &b"abc"[..],
+            "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923",
+        ),
+        (
+            Mac::Blake2s256,
+            &key[..0],
+            &b"abc"[..],
+            "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982",
+        ),
+        (
+            Mac::Blake2s256,
+            &key[..32],
+            &b""[..],
+            "48a8997da407876b3d79c0d92325ad3b89cbb754d86ab71aee047ad345fd2c49",
+        ),
+        (
+            Mac::Blake2b512,
+            &key[..],
+            &b""[..],
+            "10ebb67700b1868efb4417987acf4690ae9d972fb7a590c2f02871799aaa4786b5e996e8f0f4eb981fc214b005f42d2ff4233499391653df7aefcbc13fc51568",
+        ),
+    ] {
+        assert_eq!(hex(&mac.of(key, &[message])), code, "{mac:?}");
+    }
+    let hmac = Mac::Hmac(Sha256);
+    assert_eq!(hmac.of(b"k", &[b"m"]), Sha256.hmac(b"k", &[b"m"]));
+    assert_eq!((hmac.len(), hmac.longest_key()), (32, None));
 }
