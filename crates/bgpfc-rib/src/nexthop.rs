@@ -681,6 +681,8 @@ pub(crate) struct Kernel {
     /// The static routes of our own that go somewhere, which a next hop may resolve through
     /// as well: BIRD has them in the one table with the others.
     own: Ways,
+    /// The routers that those go to, on networks of ours.
+    gateways: HashSet<IpAddr>,
     /// Those that another protocol has found, likewise.
     learned: Ways,
     /// The addresses of this host, in canonical form.
@@ -775,21 +777,37 @@ impl Kernel {
     }
 
     /// The route `addr` matches: the longest prefix that covers it (RFC
-    /// 4271 §9.1.2.1 1)), and of that prefix's routes our own, or else the lowest metric,
-    /// as the kernel chooses; with what it costs to go by it.
+    /// 4271 §9.1.2.1 1)), and of that prefix's routes our own, or else that of a network we are
+    /// in, or else one that another protocol has found, or else the lowest metric, as the
+    /// kernel chooses; with what it costs to go by it.
     ///
     /// Time: O(w log n), w the prefix lengths in use, at most 33 or 129.
     pub(crate) fn lookup(&self, addr: IpAddr) -> Option<(Prefix, u32, Via)> {
-        let own = [self.own.lookup(addr), self.learned.lookup(addr)];
         let default = || {
             let prefix = Prefix::new(addr, 0).filter(|_| self.through_default)?;
             let route = self.route(prefix)?;
             Some((prefix, route.metric, route.via))
         };
         let kernels = self.lookup_kernel(addr).or_else(default);
+        // Another router tells of a network that it shares with us, but what is on it is
+        // reached there.
+        let is_ours = |via: &Via| matches!(via, Via::Unicast { gateway: None, .. });
+        let is_ours = kernels.as_ref().is_some_and(|(_, _, via)| is_ours(via));
+        // NOTE(interop): the router of a static route is a neighbor on that network, as in BIRD,
+        // whatever else is said of its address.
+        if is_ours && self.gateways.contains(&addr) {
+            return kernels.map(|(p, _, via)| (p, 0, via));
+        }
         let kernels = kernels.map(|(p, metric, via)| (p, (via, self.cost(metric, &via))));
+        let learned = self.learned.lookup(addr);
+        let others = if is_ours {
+            [kernels, learned]
+        } else {
+            [learned, kernels]
+        };
         let mut best: Option<(Prefix, (Via, u32))> = None;
-        for found in own.into_iter().chain([kernels]).flatten() {
+        let own = self.own.lookup(addr);
+        for found in [own].into_iter().chain(others).flatten() {
             if best.is_none_or(|(p, _)| p.prefix_len() < found.0.prefix_len()) {
                 best = Some(found);
             }
@@ -1874,7 +1892,16 @@ impl NextHops {
         let (old, new) = (&old.routes, &kernel.own.routes);
         let both = old.keys().chain(new.keys());
         let moved = both.filter(|p| old.get(p) != new.get(p));
-        moved.copied().collect()
+        let mut moved: Vec<Prefix> = moved.copied().collect();
+        let gateways = self
+            .ways
+            .iter()
+            .flat_map(|(_, way)| way.gateways())
+            .collect();
+        let old = std::mem::replace(&mut kernel.gateways, gateways);
+        let others = old.symmetric_difference(&kernel.gateways);
+        moved.extend(others.map(|a| Prefix::host(*a)));
+        moved
     }
 
     /// Have the routes that another protocol has found lead as `ways` say: next hops may
