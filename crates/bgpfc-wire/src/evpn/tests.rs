@@ -20,6 +20,8 @@ fn read(wire: &[u8]) -> (String, String) {
     Codec::Evpn.encode(&objects.all, &[], &mut again);
     assert_eq!(again, wire);
     let nlri = &objects.all[0];
+    let (rd, what) = route(&nlri.key).unwrap();
+    assert_eq!(key(rd, &what), nlri.key);
     assert!(wire.len() <= Codec::Evpn.wire_len(&nlri.key, nlri.rest.len()));
     (
         Codec::Evpn.show(&nlri.key).to_string(),
@@ -169,4 +171,36 @@ fn a_prefix_needs_a_label_or_something_in_its_place() {
     let by_router = |mac| is_unusable_prefix(&nlri(&none, &[0; 4], &[0; 3]), Some(mac));
     assert!(!by_router([2, 0, 0, 0, 0, 1]));
     assert!(by_router([0; 6]) && by_router([0xff; 6]) && by_router([1, 0, 0x5e, 0, 0, 1]));
+}
+
+#[test]
+fn a_label_takes_the_place_of_those_there_are() {
+    let mac = Route::Mac {
+        tag: 0,
+        mac: MAC,
+        ip: None,
+    };
+    let of = |route: &Route| key(RouteDistinguisher(RD), route);
+    let own = of(&mac);
+    let with = |segment: [u8; 10]| [&segment[..], &[0, 1, 244]].concat();
+    // One of our own is on no segment.
+    assert_eq!(*with_label(&own, &[], 500), with([0; 10]));
+    // The second label goes, and the segment stays.
+    let rest = [&ESI[..], &[0, 0, 7, 0, 0, 8]].concat();
+    assert_eq!(*with_label(&own, &rest, 500), with(ESI));
+    let ad = of(&Route::EthernetAd {
+        segment: Segment(ESI),
+        tag: 0,
+    });
+    assert_eq!(*with_label(&ad, &[0, 0, 7], 500), [0, 1, 244]);
+    // These have no label, or one that is not for this.
+    let router = "192.0.2.1".parse().unwrap();
+    let multicast = of(&Route::Multicast { tag: 0, router });
+    assert_eq!(*with_label(&multicast, &[], 500), [0; 0]);
+    let prefix = of(&Route::Prefix {
+        tag: 0,
+        prefix: "10.0.0.0/8".parse().unwrap(),
+    });
+    let rest = [7; 17];
+    assert_eq!(*with_label(&prefix, &rest, 500), rest);
 }

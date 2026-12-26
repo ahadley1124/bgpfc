@@ -28,6 +28,7 @@ use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, flags};
 use bgpfc_wire::community::{Community, LargeCommunity};
 use bgpfc_wire::encap::Stack;
+use bgpfc_wire::evpn;
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
@@ -643,10 +644,23 @@ impl Rib {
                 };
                 // RFC 4271 §5.1.1: interior to the originating AS.
                 let mut attrs = attributes(prefix, Origin::Igp, forward);
+                let name = self.s.cx.names.key(prefix);
+                let evpn = name.filter(|(family, _)| *family == AddressFamily::EVPN);
                 if let Some(way) = &n.way {
-                    let on_link = |a| self.s.nexthops.interface(a).is_some();
+                    // The router of an Ethernet VPN may be this one.
+                    let is_ours = |a: IpAddr| {
+                        let mut networks = self.s.nexthops.networks();
+                        evpn.is_some() && networks.any(|(net, _)| net.prefix.covers(a))
+                    };
+                    let on_link = |a| self.s.nexthops.interface(a).is_some() || is_ours(a);
                     attrs.next_hop = next_hop(way.next_hop(on_link)?);
                     attrs.nlri_rest = way.labels();
+                }
+                if let Some((_, key)) = evpn.filter(|_| forward == Forward::NextHop) {
+                    attrs.marks.forward = Forward::Overlay;
+                    let label = attrs.nlri_rest.first_chunk::<3>();
+                    let label = label.map_or(Label::IMPLICIT_NULL, |l| Label::from_octets(*l));
+                    attrs.nlri_rest = evpn::with_label(key, &[], label.to_u32());
                 }
                 attrs.communities = n.communities.clone().into();
                 sort_unique(&mut attrs.communities);

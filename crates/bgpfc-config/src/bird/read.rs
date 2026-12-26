@@ -243,7 +243,10 @@ const NOT_HERE: [(&str, &str); 8] = [
         "evpn",
         "bgpfc passes EVPN routes on and has none of its own",
     ),
-    ("bridge", "bgpfc has no `bridge` protocol"),
+    (
+        "bridge",
+        "bgpfc has no `bridge` protocol and leaves the bridges of the kernel alone",
+    ),
     ("perf", "bgpfc has no `perf` protocol"),
     ("snmp", "bgpfc has no `snmp` protocol"),
 ];

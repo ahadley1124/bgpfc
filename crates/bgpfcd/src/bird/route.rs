@@ -24,6 +24,7 @@ use bgpfc_rpki::{Vrp, VrpSet};
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::community::Community;
 use bgpfc_wire::encap::Encap;
+use bgpfc_wire::evpn::{Route as Evpn, Segment};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
@@ -252,8 +253,10 @@ fn ways_of(all: NextHopsReport) -> HashMap<Target, Way> {
             Resolution::Resolved { hop, cost, .. } => (Some(hop), cost),
             _ => (None, 0),
         };
+        // Of an Ethernet VPN this router may be the one that it is to.
+        let ours = (n.resolution == Resolution::Ours).then_some(n.to.addr);
         let way = Way {
-            gateway: hop.map(|h| h.gateway),
+            gateway: hop.map(|h| h.gateway).or(ours),
             interface: n.interface,
             cost,
             onlink: hop.is_some_and(|h| h.onlink),
@@ -467,13 +470,16 @@ impl Shown<'_> {
             labels::destination(line, r);
         }
         text::left(line, 0, 20);
-        let found = way.and_then(|w| w.gateway);
+        let is_flow = matches!(net_of(r), Net::Flow(_));
+        let found = way.and_then(|w| w.gateway).filter(|_| !is_flow);
         let is_lost = used.forward().is_loose() && found.is_none();
         let drops = drops(used).or(is_lost.then_some("unreachable"));
         line.push_str(match drops {
             Some("prohibit") => " prohibited [",
             Some("unreachable") => " unreachable [",
             Some(_) => " blackhole [",
+            // Whether it is one of who has the traffic is not looked at.
+            None if is_flow => " unknown [",
             None => " unicast [",
         });
         match self.names.get(&r.peer) {
@@ -538,7 +544,7 @@ impl Shown<'_> {
             line.push(')');
         }
         out.line(code::ROUTE, line)?;
-        if drops.is_none() {
+        if drops.is_none() && !is_flow {
             self.write_ways(r, line, out)?;
         }
         if self.asked.verbose {
@@ -598,7 +604,8 @@ impl Shown<'_> {
         let mut say =
             |name: &str, value: &str| out.line(code::ATTRIBUTE, &format!("\t{name}: {value}"));
         let to = a.next_hop_addr();
-        let found = self.recursive(r);
+        let is_flow = matches!(net_of(r), Net::Flow(_));
+        let found = self.recursive(r).filter(|_| !is_flow);
         if found == Some(true) {
             let table = self.table_of[usize::from(to.is_ipv6())].as_str();
             let labels = labels::asked_for(a);
@@ -647,7 +654,13 @@ impl Shown<'_> {
         {
             say(name, &value)?;
         }
+        if let Net::Evpn(_, Evpn::Mac { .. }) = net_of(r)
+            && let Some(segment) = bird::labels::segment(a.nlri_rest())
+        {
+            say("evpn_esi", &Segment(segment).to_string())?;
+        }
         let next_hop = from.is_none() || a.next_hop_addr() != r.used.next_hop_addr();
+        let next_hop = next_hop && !is_flow;
         bgp_attributes(
             a,
             (from.is_some() && first.is_none(), next_hop),
@@ -700,7 +713,17 @@ fn write_hop(line: &mut String, way: Option<&Way>, a: &AttrSet) {
     text::address(line, gateway.unwrap_or(a.next_hop_addr()));
     line.push_str(" on ");
     line.push_str(interface.unwrap_or("---"));
-    line.push_str(&way.map_or_else(String::new, |w| labels::within(w.encap)));
+    let mut within = way.map_or_else(String::new, |w| labels::within(w.encap));
+    // Nothing but the route itself knows those of an Ethernet VPN.
+    if a.forward() == Forward::Overlay {
+        let own = labels::asked_for(a);
+        within = if within.is_empty() {
+            own
+        } else {
+            within + &own.replace(" mpls ", "/")
+        };
+    }
+    line.push_str(&within);
     if way.is_some_and(|w| w.onlink) {
         line.push_str(" onlink");
     }
@@ -776,6 +799,12 @@ fn bgp_attributes(
     }
     for u in a.unknown() {
         let octets = u.value.iter().map(|o| format!("{o:02x}")).collect();
+        if u.code == labels::PMSI_TUNNEL
+            && let Some(tunnel) = labels::tunnel(&u.value)
+        {
+            list("bgp_pmsi_tunnel", vec![tunnel])?;
+            continue;
+        }
         list(&format!("bgp_unknown_0x{:02x}", u.code), octets)?;
     }
     Ok(())
@@ -1391,6 +1420,7 @@ impl Session<'_> {
                     }
                 },
                 None if p.discard => "\tblackhole".to_owned(),
+                None if matches!(net, Net::Flow(_)) => String::new(),
                 None => "\tunreachable".to_owned(),
             };
             let text = format!("{net}{to}{dormant}");

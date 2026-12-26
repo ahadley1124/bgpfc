@@ -348,6 +348,59 @@ pub fn components(rule: &[u8], v6: bool) -> Option<Vec<Component>> {
     (!all.is_empty()).then_some(all)
 }
 
+/// The octets of the rule that has these components, each once: what [`components`] read them from,
+/// with each value in as few octets as it takes.
+#[must_use]
+pub fn rule(all: &[Component], v6: bool) -> Box<[u8]> {
+    let mut parts: Vec<Vec<u8>> = all.iter().map(|c| part(c, v6)).collect();
+    // RFC 8955 §4.2: "strict type ordering by increasing numerical order".
+    parts.sort_by_key(|p| p[0]);
+    parts.concat().into()
+}
+
+fn part(c: &Component, v6: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (field, terms) = match c {
+        Component::Destination(p) | Component::Source(p) => {
+            let is_source = matches!(c, Component::Source(_));
+            out.put_u8(if is_source { SOURCE } else { DESTINATION });
+            out.put_u8(p.len);
+            let octets = usize::from(p.len.saturating_sub(p.offset).div_ceil(8));
+            match p.addr {
+                IpAddr::V4(a) => out.put_bytes(&a.octets()[..octets.min(4)]),
+                IpAddr::V6(a) => {
+                    out.put_u8(p.offset);
+                    let bits = u128::from(a).checked_shl(p.offset.into()).unwrap_or(0);
+                    out.put_bytes(&bits.to_be_bytes()[..octets.min(16)]);
+                }
+            }
+            return out;
+        }
+        Component::Field(field, terms) => (*field, terms),
+    };
+    let kind = (PROTOCOL..=FLOW_LABEL).find(|k| Field::of(*k, v6) == Some(field));
+    out.put_u8(kind.unwrap_or(FLOW_LABEL));
+    for (i, t) in terms.iter().enumerate() {
+        let set = |is: bool, bit: u8| if is { bit } else { 0 };
+        let how = match t.test {
+            Test::Compare { lt, gt, eq } => set(lt, LT) | set(gt, GT) | set(eq, EQ),
+            Test::Bits { all, not } => set(all, MATCH) | set(not, NOT),
+        };
+        // RFC 8956 §3.7: a flow label "SHOULD be encoded as 4-octet quantities".
+        let len: u8 = match t.value {
+            _ if field == Field::FlowLabel => 2,
+            0..=0xff => 0,
+            0x100..=0xffff => 1,
+            0x1_0000..=0xffff_ffff => 2,
+            _ => 3,
+        };
+        let is_last = i + 1 == terms.len();
+        out.put_u8(set(is_last, END) | set(t.and && i > 0, AND) | len << 4 | how);
+        out.put_bytes(&t.value.to_be_bytes()[8 - (1 << len)..]);
+    }
+    out
+}
+
 /// `rule`, which is well formed, with the bits that mean nothing cleared, so
 /// that two that say the same in the same octets are one.
 fn canonical(rule: &[u8], v6: bool) -> Option<Box<[u8]>> {

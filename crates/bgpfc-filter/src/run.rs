@@ -5,6 +5,8 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use bgpfc_wire::as_path::{AsPath, PathRef};
+use bgpfc_wire::evpn::Route as Evpn;
+use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Asn;
 
 use crate::set::Set;
@@ -746,24 +748,85 @@ fn masked(a: IpAddr, len: u32) -> Value {
     })
 }
 
+/// The prefix that `n` is about: that of the destination of a flow, which no set of prefixes has.
+fn to_prefix(n: &Net) -> Option<Prefix> {
+    match n {
+        Net::Flow(f) => f.prefix(false),
+        n => n.prefix(),
+    }
+}
+
+/// Of a route of an Ethernet VPN.
+fn of_evpn(m: Method, rd: u64, route: &Evpn) -> Step1<Value> {
+    let kind = match route {
+        Evpn::EthernetAd { .. } => 1,
+        Evpn::Mac { .. } => 2,
+        Evpn::Multicast { .. } => 3,
+        Evpn::Segment { .. } => 4,
+        Evpn::Prefix { .. } => 5,
+    };
+    let nowhere = Value::Ip(std::net::Ipv6Addr::UNSPECIFIED.into());
+    Ok(match (m, route) {
+        (Method::Rd, _) => Value::Rd(rd),
+        (Method::EvpnType, _) => Value::Enum(kind::EVPN, kind),
+        (Method::Mac, Evpn::Mac { mac, .. }) => Value::Mac(*mac),
+        (Method::Mac, _) => return wrong("Ethernet or EVPN MAC expected"),
+        (Method::Ip, Evpn::Mac { ip: Some(ip), .. }) => Value::Ip(*ip),
+        (Method::Ip, _) => nowhere,
+        // NOTE(interop): what BIRD says of it, which is the type.
+        (Method::Len, _) => Value::Int(kind.into()),
+        (
+            Method::EvpnTag,
+            Evpn::EthernetAd { tag, .. }
+            | Evpn::Mac { tag, .. }
+            | Evpn::Multicast { tag, .. }
+            | Evpn::Prefix { tag, .. },
+        ) => Value::Int(*tag),
+        (Method::EvpnTag, _) => return wrong("EVPN EAD/MAC/IMET address expected"),
+        (Method::EvpnEsi, Evpn::EthernetAd { segment, .. } | Evpn::Segment { segment, .. }) => {
+            Value::Bytes(segment.0[..].into())
+        }
+        (Method::EvpnEsi, _) => return wrong("EVPN EAD/ES address expected"),
+        (Method::RouterIp, Evpn::Multicast { router, .. } | Evpn::Segment { router, .. }) => {
+            Value::Ip(*router)
+        }
+        (Method::RouterIp, _) => return wrong("EVPN IMET/ES address expected"),
+        (Method::Vlan, _) => return wrong("Ethernet address expected"),
+        (Method::MaxLen, _) => return wrong("ROA expected"),
+        (Method::Asn, _) => return wrong("ROA or ASPA expected"),
+        _ => return wrong("No such method of type prefix"),
+    })
+}
+
 fn of_net(m: Method, n: &Net) -> Step1<Value> {
     Ok(match (m, n) {
         (Method::Type, n) => Value::Enum(kind::NET, n.kind()),
         (Method::Len, Net::Neighbor(..)) => Value::Int(0),
         (Method::Ip, Net::Neighbor(a, _)) => Value::Ip(*a),
         (Method::Src, Net::Sadr(_, p)) | (Method::Dst, Net::Sadr(p, _)) => Value::Net(Net::Ip(*p)),
+        (Method::Src | Method::Dst, Net::Flow(f)) => {
+            let is_source = m == Method::Src;
+            let Some(p) = f.prefix(is_source) else {
+                return Ok(Value::Void);
+            };
+            Value::Net(Net::Ip(p))
+        }
         (Method::Src | Method::Dst, _) => return wrong("Flow or SADR expected"),
+        (_, Net::Evpn(rd, route)) => return of_evpn(m, *rd, route),
         (Method::Mac, Net::Eth(m, _)) => Value::Mac(*m),
         (Method::Mac, _) => return wrong("Ethernet or EVPN MAC expected"),
         (Method::Vlan, Net::Eth(_, vlan)) => Value::Int((*vlan).into()),
         (Method::Vlan, _) => return wrong("Ethernet address expected"),
-        (Method::Len | Method::Ip, n) => match (m, n.prefix()) {
+        (Method::Len | Method::Ip, n) => match (m, to_prefix(n)) {
             (Method::Len, Some(p)) => Value::Int(p.prefix_len().into()),
             (_, Some(p)) => Value::Ip(p.addr()),
             _ => return wrong("IP prefix expected"),
         },
         (Method::Rd, Net::Vpn(rd, _)) => Value::Rd(*rd),
         (Method::Rd, _) => return wrong("VPN or EVPN address expected"),
+        (Method::EvpnType | Method::EvpnTag | Method::EvpnEsi | Method::RouterIp, _) => {
+            return wrong("EVPN address expected");
+        }
         (Method::MaxLen, Net::Roa(_, max, _)) => Value::Int((*max).into()),
         (Method::MaxLen, _) => return wrong("ROA expected"),
         (Method::Asn, Net::Roa(_, _, asn) | Net::Aspa(asn)) => Value::Int(*asn),

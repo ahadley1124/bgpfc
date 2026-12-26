@@ -521,3 +521,106 @@ fn routes_of_vpns_come_beside_those_with_labels() {
     assert_eq!(counts(&rib, V4), 1);
     rib.check_counts();
 }
+
+const EVPN: AddressFamily = AddressFamily::EVPN;
+
+/// A MAC address of an Ethernet VPN with the label 500, and the tunnel of RFC 9012 §4.1.
+fn mac_route(next_hop: &str) -> DecodedUpdate {
+    let mac = bgpfc_wire::evpn::Route::Mac {
+        tag: 0,
+        mac: [2, 0, 0, 0, 0, 1],
+        ip: None,
+    };
+    let mut a = attrs(&[65_001], next_hop);
+    a.ext_communities = [VXLAN].into();
+    let mut m = a.to_update(EVPN, Vec::new());
+    m.mp_reach.as_mut().unwrap().objects = vec![Nlri {
+        key: bgpfc_wire::evpn::key(RD, &mac),
+        rest: [&[0; 10][..], &[0, 1, 244]].concat().into(),
+    }]
+    .into();
+    DecodedUpdate {
+        message: m,
+        ..DecodedUpdate::default()
+    }
+}
+
+/// The Encapsulation extended community with VXLAN.
+const VXLAN: ExtendedCommunity = ExtendedCommunity([3, 0x0c, 0, 0, 0, 0, 0, 8]);
+
+/// The label behind the segment, the next hop, and whether the tunnel is said, of the one route
+/// of an Ethernet VPN that `to` is told.
+fn told_of_mac(out: &[Output], to: &PeerInfo) -> (u32, String, bool) {
+    let all = sends(out, to.addr);
+    let sent = all.iter().flat_map(|m| decode_sent(m, to));
+    let mut its = sent.filter_map(|m| {
+        let says = m.attribute(16).is_some_and(|a| match a {
+            PathAttribute::ExtendedCommunities(all) => all.contains(&VXLAN),
+            _ => false,
+        });
+        let reach = m.mp_reach?;
+        let rest = &reach.objects.all.first()?.rest;
+        let label = u32::from_be_bytes([0, rest[10], rest[11], rest[12]]);
+        let NextHop::Ipv4(next_hop) = reach.next_hop else {
+            panic!("{reach:?}")
+        };
+        Some((label, next_hop.to_string(), says))
+    });
+    its.next().unwrap()
+}
+
+#[test]
+fn a_route_of_an_ethernet_vpn_has_no_label_of_another_with_our_next_hop() {
+    let with_evpn = |addr: &str, asn: u32, id: u32| {
+        let mut info = in_bird(peer(addr, asn, id));
+        info.families = vec![EVPN];
+        info.receive_families = vec![EVPN];
+        info
+    };
+    let from = with_evpn("10.0.0.1", 65_001, 1);
+    let outside = with_evpn("10.0.0.2", 65_002, 2);
+    let inside = with_evpn("10.0.0.3", LOCAL_AS.0, 3);
+    let mut rib = rib(LabelPolicy::None, &[&from, &outside, &inside], Vec::new());
+    let out = outputs(|out| rib.update(from.addr, &mac_route("10.0.0.1"), now(), out));
+    // NOTE(interop): as BIRD has them, but for the tunnel: RFC 9012 §11 has that filtered from
+    // what a neighbor of another AS sends, and kept from it.
+    let ours = outside.local_addr.to_string();
+    assert_eq!(told_of_mac(&out, &outside), (3, ours, false));
+    let theirs = "10.0.0.1".to_owned();
+    assert_eq!(told_of_mac(&out, &inside), (500, theirs, false));
+}
+
+#[test]
+fn rules_that_nothing_matches_go_on_with_a_file_of_birds() {
+    let flow = AddressFamily::IPV4_FLOW;
+    let with_flow = |addr: &str, asn: u32, id: u32| {
+        let mut info = in_bird(peer(addr, asn, id));
+        info.families = vec![flow];
+        info.receive_families = vec![flow];
+        info.options.flow_validation = crate::FlowValidation::Off;
+        info
+    };
+    let from = with_flow("10.0.0.1", 65_001, 1);
+    let to = with_flow("10.0.0.2", 65_002, 2);
+    // Port 80 of ICMP.
+    let mut m = attrs(&[65_001], "10.0.0.1").to_update(flow, Vec::new());
+    m.mp_reach.as_mut().unwrap().objects = vec![Nlri {
+        key: [3, 0x81, 1, 5, 0x81, 80].into(),
+        rest: Box::default(),
+    }]
+    .into();
+    let update = DecodedUpdate {
+        message: m,
+        ..DecodedUpdate::default()
+    };
+    let mut as_bird = rib(LabelPolicy::None, &[&from, &to], Vec::new());
+    let out = outputs(|out| as_bird.update(from.addr, &update, now(), out));
+    assert_eq!(sends(&out, to.addr).len(), 1);
+    // RFC 8955 §4.2 has them kept back otherwise.
+    let mut own = Rib::new(LOCAL_AS);
+    for info in [&from, &to] {
+        outputs(|out| own.peer_up(info.clone(), now(), out));
+    }
+    let out = outputs(|out| own.update(from.addr, &update, now(), out));
+    assert_eq!(sends(&out, to.addr).len(), 0);
+}

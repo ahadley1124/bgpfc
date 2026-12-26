@@ -4,13 +4,16 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use bgpfc_filter::nets::Flow;
 use bgpfc_filter::run::evaluate;
-use bgpfc_filter::tree::{Does, Statement};
+use bgpfc_filter::tree::{Does, Expr, Statement};
 use bgpfc_filter::{
     Attribute, Error, Filter, Known, Lexer, Net, Outcome, Parser, Route, Symbol, Symbols, Token,
     Uses, Value, run, value,
 };
 use bgpfc_wire::as_path::{AsPath, PathRef};
+use bgpfc_wire::flow::{self, Component, Field, Pattern, Term, Test};
+use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Asn;
 use proptest::prelude::*;
 
@@ -303,6 +306,45 @@ fn what_is_wrong_is_said_before_anything_runs() {
         ("define a = (70000, 1);", "bounds"),
         ("define a = 1 / 0;", "Division by zero"),
         ("attribute bgp 0 bytestring a;", "1-255"),
+        ("define a = flow4 { };", "Empty NLRI"),
+        ("define a = flow4 { dst 2001:db8::/32; };", "IPv4 network"),
+        (
+            "define a = flow4 { dport 70000; };",
+            "dport value 70000 out of range (0-65535)",
+        ),
+        (
+            "define a = flow4 { dport 1; sport 3; dport 2; };",
+            "each component once",
+        ),
+        (
+            "define a = flow4 { label 5; };",
+            "Flow label not valid in flow4",
+        ),
+        (
+            "define a = flow6 { fragment dont_fragment; };",
+            "Flag dont_fragment not valid in flow6",
+        ),
+        (
+            "define a = flow4 { tcp flags 5/2; };",
+            "Value 0x5 outside bitmask 0x2",
+        ),
+        (
+            "define a = flow4 { tcp flags 0x1000/0x1000; };",
+            "must not exceed 0xfff",
+        ),
+        (
+            "define a = flow4 { tcp flags !1/3; };",
+            "For negation, value must be zero or bitmask",
+        ),
+        (
+            "define a = flow6 { dst 2001:db8::/32 offset 33; };",
+            "Prefix offset is higher than prefix length",
+        ),
+        (
+            "define a = evpn ead 65000:1 0 hex:00:11;",
+            "Invalid ESI length 2",
+        ),
+        ("define a = evpn foo 65000:1 0;", "unexpected foo"),
     ] {
         let e = read(text).unwrap_err().to_string();
         assert!(e.contains(what), "{text}: {e}");
@@ -428,7 +470,86 @@ fn filters_are_the_same_wherever_they_stand() {
     assert!(with(1) == with(1) && with(1) != with(2));
 }
 
+/// The terms of a field of numbers up to `most`, or of bits.
+fn terms(field: Field, most: u64) -> impl Strategy<Value = Vec<Term>> {
+    let one = move |(and, a, b, c, value): (bool, bool, bool, bool, u64)| Term {
+        and,
+        test: if field.is_bits() {
+            Test::Bits { all: a, not: b }
+        } else {
+            Test::Compare {
+                lt: a,
+                gt: b,
+                eq: c,
+            }
+        },
+        value,
+    };
+    let term = (any::<(bool, bool, bool, bool)>(), 1..=most);
+    let term = term.prop_map(move |((and, a, b, c), n)| one((and, a, b, c, n)));
+    proptest::collection::vec(term, 1..5).prop_map(|mut all| {
+        all[0].and = false;
+        all
+    })
+}
+
+fn flow_component() -> impl Strategy<Value = Component> {
+    let fields = [
+        (Field::Protocol, 0xff),
+        (Field::Port, 0xffff),
+        (Field::DestinationPort, 0xffff),
+        (Field::IcmpType, 0xff),
+        (Field::TcpFlags, 0xfff),
+        (Field::Length, 0xffff),
+        (Field::Dscp, 0x3f),
+        (Field::Fragment, 0xf),
+        (Field::FlowLabel, 0xf_ffff),
+    ];
+    let field = proptest::sample::select(fields.to_vec()).prop_flat_map(|(field, most)| {
+        // Of a fragment BIRD has words for one bit at a time.
+        let bit = proptest::sample::select(vec![2_u64, 4, 8]);
+        (terms(field, most), bit).prop_map(move |(mut all, bit)| {
+            if field == Field::Fragment {
+                for t in &mut all {
+                    let not = matches!(t.test, Test::Bits { not: true, .. });
+                    (t.value, t.test) = (bit, Test::Bits { all: !not, not });
+                }
+            }
+            Component::Field(field, all)
+        })
+    });
+    let pattern = (any::<u128>(), 1..=128_u8, any::<u8>()).prop_map(|(bits, len, offset)| {
+        let offset = offset % len;
+        let addr = std::net::Ipv6Addr::from_bits(bits & (u128::MAX >> offset));
+        let prefix = Prefix::new(addr.into(), len).unwrap();
+        Component::Destination(Pattern {
+            addr: prefix.addr(),
+            offset,
+            len,
+        })
+    });
+    prop_oneof![pattern, field]
+}
+
 proptest! {
+    /// What is shown of a flow specification is read as the same.
+    #[test]
+    fn flows_are_read_as_they_are_shown(mut all in proptest::collection::vec(flow_component(), 1..6)) {
+        let place = |c: &Component| match c {
+            Component::Field(f, _) => Some(*f),
+            _ => None,
+        };
+        all.sort_by_key(place);
+        all.dedup_by_key(|c| place(c));
+        let flow = Net::Flow(Flow { v6: true, rule: flow::rule(&all, true).into() });
+        let mut p = Parser::new(Lexer::new("t", flow.to_string(), None), Symbols::default());
+        let (again, _) = p.term().unwrap_or_else(|e| panic!("{flow}: {e}"));
+        let Expr::Is(Value::Net(again)) = again else { panic!("{again:?}") };
+        prop_assert_eq!(again.to_string(), flow.to_string());
+        let Net::Flow(again) = again else { panic!("{again:?}") };
+        prop_assert_eq!(flow::components(&again.rule, true), Some(all));
+    }
+
     /// Whatever stands there is a filter or an error.
     #[test]
     fn no_text_is_a_panic(words in proptest::collection::vec(0usize..60, 0..40)) {

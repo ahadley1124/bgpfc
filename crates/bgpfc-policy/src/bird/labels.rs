@@ -1,9 +1,11 @@
 //! What filters see and set of labels and of destinations that are no IP prefixes.
 
+use bgpfc_filter::nets::Flow;
 use bgpfc_filter::value::constant;
 use bgpfc_filter::{Known, Net, Value};
 use bgpfc_rib::fec::{LabelPolicy, Labeling};
 use bgpfc_rib::{AttrSet, Forward};
+use bgpfc_wire::evpn;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::vpn::{Label, labeled_parts};
 
@@ -18,6 +20,14 @@ pub fn net(family: AddressFamily, key: &[u8]) -> Option<Net> {
             Some(Net::Vpn(u64::from_be_bytes(rd?.0), prefix))
         }
         AddressFamily::LABELS => key.first_chunk().map(|l| Net::Mpls(u32::from_be_bytes(*l))),
+        AddressFamily::EVPN => {
+            let (rd, route) = evpn::route(key)?;
+            Some(Net::Evpn(u64::from_be_bytes(rd.0), route))
+        }
+        AddressFamily::IPV4_FLOW | AddressFamily::IPV6_FLOW => Some(Net::Flow(Flow {
+            v6: family == AddressFamily::IPV6_FLOW,
+            rule: key.into(),
+        })),
         _ => None,
     }
 }
@@ -72,9 +82,31 @@ pub(super) fn write(of: &mut Labeling, k: Known, value: &Value) {
 /// The labels that a route came with, as `bgp_mpls_label_stack` has them.
 #[must_use]
 pub fn stack(attrs: &AttrSet) -> Vec<u32> {
-    if !matches!(attrs.forward(), Forward::NextHop | Forward::Loose) {
-        return Vec::new();
+    let rest = attrs.nlri_rest();
+    match attrs.forward() {
+        Forward::NextHop | Forward::Loose => {
+            let labels = rest.as_chunks::<3>().0.iter();
+            labels.map(|l| Label::from_octets(*l).to_u32()).collect()
+        }
+        // After the segment of a MAC address, and the gateway of a prefix. They may be numbers of
+        // virtual networks (RFC 8365 §5.1.3), whole octets.
+        Forward::Overlay => {
+            let labels = match rest.len() {
+                // One of our own has none yet.
+                10 | 13 | 16 => &rest[10..],
+                17 | 29 => &rest[rest.len() - 3..],
+                _ => rest,
+            };
+            let labels = labels.as_chunks::<3>().0.iter();
+            labels.map(|l| evpn::label_or_vni(*l, true)).collect()
+        }
+        _ => Vec::new(),
     }
-    let labels = attrs.nlri_rest().as_chunks::<3>().0.iter();
-    labels.map(|l| Label::from_octets(*l).to_u32()).collect()
+}
+
+/// The Ethernet segment that a route to a MAC address came with, if it is on one.
+#[must_use]
+pub fn segment(rest: &[u8]) -> Option<[u8; 10]> {
+    let segment = rest.first_chunk::<10>().filter(|s| **s != [0; 10])?;
+    Some(*segment)
 }

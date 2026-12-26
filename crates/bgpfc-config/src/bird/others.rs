@@ -249,6 +249,11 @@ impl Reader<'_, '_> {
         if matches!(to, To::Providers(_)) != matches!(net, Net::Aspa(_)) && to != To::Nothing {
             return Err(self.p.wrong("Provider settings available only for ASPA"));
         }
+        // These say all there is, and packets do not go by them.
+        let goes_nowhere = matches!(net, Net::Roa(..) | Net::Aspa(_) | Net::Flow(_));
+        if goes_nowhere != (to == To::Nothing) && !matches!(to, To::Providers(_)) {
+            return Err(self.p.wrong("Unexpected or missing nexthop/type"));
+        }
         let with = if self.p.words.sign("{")? {
             Some(self.p.settings()?)
         } else {

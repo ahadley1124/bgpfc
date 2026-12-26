@@ -6,9 +6,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use bgpfc_wire::as_path::{AsPath, AsPathSegment, PathRef, SegmentType};
+use bgpfc_wire::evpn::Route;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Asn;
 
+use crate::nets::{Flow, show_evpn};
 use crate::set::{PrefixSet, Set};
 
 /// The type of a value.
@@ -249,7 +251,7 @@ pub fn constant(name: &str) -> Option<Value> {
 }
 
 /// What a route is to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Net {
     /// An IP prefix.
     Ip(Prefix),
@@ -267,6 +269,10 @@ pub enum Net {
     Mpls(u32),
     /// A neighbor on an interface.
     Neighbor(IpAddr, u32),
+    /// A route of an Ethernet VPN, with its route distinguisher.
+    Evpn(u64, Route),
+    /// A flow specification.
+    Flow(Flow),
 }
 
 impl Net {
@@ -291,6 +297,8 @@ impl Net {
             Net::Eth(..) => 10,
             Net::Mpls(_) => 11,
             Net::Aspa(_) => 12,
+            Net::Flow(f) => 7 + u8::from(f.v6),
+            Net::Evpn(..) => 13,
             Net::Neighbor(..) => 14,
         }
     }
@@ -315,6 +323,8 @@ impl fmt::Display for Net {
                 }
             }
             Net::Neighbor(a, interface) => write!(f, "{a}%{interface}"),
+            Net::Evpn(rd, route) => show_evpn(f, |f| distinguisher(f, *rd), route),
+            Net::Flow(flow) => flow.fmt(f),
         }
     }
 }

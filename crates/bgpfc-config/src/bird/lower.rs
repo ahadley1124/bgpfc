@@ -533,7 +533,7 @@ impl<'f> Lower<'f> {
                 settings.push(labels::label_by(m.labels.policy));
             }
             for r in &s.routes {
-                if let Net::Roa(..) | Net::Aspa(_) = r.net {
+                if !labels::fits(&r.net, &c.name) {
                     let text = format!("Route {} incompatible with channel type", r.net);
                     self.wrong(&r.at, text);
                     break;
@@ -677,8 +677,8 @@ impl<'f> Lower<'f> {
     }
 
     fn network(&mut self, r: &Route) -> Option<Network> {
-        let prefix = match (r.net, labels::object(&r.net)) {
-            (Net::Ip(prefix), _) => prefix,
+        let prefix = match (&r.net, labels::object(&r.net)) {
+            (Net::Ip(prefix), _) => *prefix,
             // It is named beside it.
             (_, Some(_)) => Prefix::Object([0; 4]),
             _ => {
@@ -1172,7 +1172,7 @@ fn only_for(net: &Net, protocol: &Arc<str>, body: Vec<Statement>) -> Statement {
         Expr::Two(Op::Is, Box::new(pair))
     };
     let is = Expr::And(Box::new((
-        has(Known::Net, Value::Net(*net)),
+        has(Known::Net, Value::Net(net.clone())),
         has(Known::Proto, Value::Text(Arc::clone(protocol))),
     )));
     one_if(is, body, Vec::new())
