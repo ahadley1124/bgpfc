@@ -422,6 +422,7 @@ crates/
   bgpfc-igp      what OSPF and IS-IS share: checksum, back-off, next hops
   bgpfc-ospf     OSPF versions 2 and 3: packets, database, routes (no I/O, time injected)
   bgpfc-isis     IS-IS: PDUs, database, routes (no I/O, time injected)
+  bgpfc-rip      RIP and RIPng: packets, authentication, routes (no I/O, time injected)
   bgpfcd         daemon binary
   bgpfc-igpd     the IGP daemon (docs/igp.md)
   bgpfcctl       CLI binary

@@ -1,0 +1,19 @@
+[package]
+name = "bgpfc-rip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "RIP for IPv4 and IPv6 (RFC 2453, RFC 2080): packets, authentication, the table and its updates"
+
+[dependencies]
+bgpfc-crypto.workspace = true
+bgpfc-wire.workspace = true
+
+# AGENTS.md §1.2: verification only; never a normal dependency.
+[dev-dependencies]
+proptest = "1.11"
+
+[lints]
+workspace = true

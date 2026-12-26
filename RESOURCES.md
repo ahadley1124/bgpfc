@@ -101,6 +101,11 @@ wider list of BGP RFCs, with how far bgpfc implements each.
 - [RFC 6987 - OSPF Stub Router Advertisement](https://datatracker.ietf.org/doc/html/rfc6987)
 - [RFC 8405 - Shortest Path First (SPF) Back-Off Delay Algorithm for Link-State IGPs](https://datatracker.ietf.org/doc/html/rfc8405)
 - [RFC 7474 - Security Extension for OSPFv2 When Using Manual Key Management](https://datatracker.ietf.org/doc/html/rfc7474)
+- [RFC 1058 - Routing Information Protocol](https://datatracker.ietf.org/doc/html/rfc1058)
+- [RFC 2453 - RIP Version 2](https://datatracker.ietf.org/doc/html/rfc2453)
+- [RFC 2080 - RIPng for IPv6](https://datatracker.ietf.org/doc/html/rfc2080)
+- [RFC 2091 - Triggered Extensions to RIP to Support Demand Circuits](https://datatracker.ietf.org/doc/html/rfc2091)
+- [RFC 4822 - RIPv2 Cryptographic Authentication](https://datatracker.ietf.org/doc/html/rfc4822)
 - [RFC 1142 - OSI IS-IS Intra-domain Routing Protocol](https://datatracker.ietf.org/doc/html/rfc1142), the text of ISO 10589
 - [RFC 1195 - Use of OSI IS-IS for Routing in TCP/IP and Dual Environments](https://datatracker.ietf.org/doc/html/rfc1195)
 - [RFC 3719 - Recommendations for Interoperable Networks using IS-IS](https://datatracker.ietf.org/doc/html/rfc3719)
