@@ -77,8 +77,9 @@ static ALLOCATOR: bgpfc_sys::alloc::Counting = bgpfc_sys::alloc::Counting::new()
 /// among them.
 const COORDINATOR_QUEUE: usize = 64;
 
-/// Updates the RIB thread may have queued before peers block.
-const RIB_QUEUE: usize = 1024;
+/// Messages the RIB thread may have queued before peers block. One can be all the
+/// UPDATEs a peer sent at once.
+const RIB_QUEUE: usize = 64;
 
 fn main() {
     bgpfc_sys::keep_little_free_memory();

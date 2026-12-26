@@ -144,7 +144,10 @@ fn run(
             let Ok(msg) = loads.recv(rx, &rib, due) else {
                 return;
             };
-            msg
+            if let Some(msg) = msg {
+                inbox.put(msg);
+            }
+            inbox.taken.pop_front()
         };
         let now = Instant::now();
         let update = matches!(msg, Some(RibMsg::Update { .. }));
@@ -216,7 +219,7 @@ fn run(
 }
 
 /// Messages taken from the channel at once at the most.
-const BURST: usize = 64;
+const BURST: usize = 16;
 
 /// Messages taken from the channel and not handled yet. A full channel has
 /// threads waiting for room, and each message taken wakes one of them, which costs
@@ -230,17 +233,30 @@ struct Inbox {
 impl Inbox {
     /// The next message, if there is one now.
     fn take(&mut self, rx: &Receiver<RibMsg>) -> Option<RibMsg> {
-        if self.taken.is_empty() {
-            self.taken.extend(rx.try_iter().take(BURST));
-        }
+        self.fill(rx);
         self.taken.pop_front()
+    }
+
+    /// Take a burst if there is nothing.
+    fn fill(&mut self, rx: &Receiver<RibMsg>) {
+        if self.taken.is_empty() {
+            for msg in rx.try_iter().take(BURST) {
+                self.put(msg);
+            }
+        }
+    }
+
+    /// Add `msg` as the last one, or what it consists of.
+    fn put(&mut self, msg: RibMsg) {
+        match msg {
+            RibMsg::Updates(several) => self.taken.extend(several),
+            msg => self.taken.push_back(msg),
+        }
     }
 
     /// Whether the next message is there, and an UPDATE.
     fn update_waits(&mut self, rx: &Receiver<RibMsg>) -> bool {
-        if self.taken.is_empty() {
-            self.taken.extend(rx.try_iter().take(BURST));
-        }
+        self.fill(rx);
         matches!(self.taken.front(), Some(RibMsg::Update { .. }))
     }
 }
@@ -316,8 +332,9 @@ fn handle(
         RibMsg::PeerDown { peer, retain, .. } => {
             peer_down(rib, peer, retain.as_ref(), now, out);
         }
-        // `run` hands these to the feed.
-        RibMsg::Bmp(_)
+        // `Inbox` takes the first apart, and `run` hands the others to the feed.
+        RibMsg::Updates(_)
+        | RibMsg::Bmp(_)
         | RibMsg::Converge(_)
         | RibMsg::TellFlows(_)
         | RibMsg::CheckWith(_)

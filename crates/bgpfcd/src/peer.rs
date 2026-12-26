@@ -64,7 +64,7 @@ use crate::drain::Drain;
 use crate::malformed::Malformed;
 use crate::messages::PrefixLimitHit;
 use crate::messages::{
-    ConnId, Inbound, Initiator, NeighborSettings, PeerInput, PeerReport, RibMsg,
+    Bodies, ConnId, Inbound, Initiator, NeighborSettings, PeerInput, PeerReport, RibMsg,
 };
 use crate::outbox::Sending;
 use crate::reader;
@@ -92,8 +92,9 @@ const PANIC_PAUSE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 
 /// as long.
 const UNUSED: Duration = Duration::from_secs(60);
 
-/// Inputs a peer thread will queue before its producers block.
-const INPUT_QUEUE: usize = 256;
+/// Inputs a peer thread will queue before its producers block. One can be all the
+/// UPDATEs of a read.
+const INPUT_QUEUE: usize = 16;
 
 /// How long the connection of an Established session stays open after the
 /// NOTIFICATION that ends it, for the neighbor to read the NOTIFICATION
@@ -484,6 +485,8 @@ pub(crate) struct Peer {
     /// The log has said that the session brings a metric it is not to.
     aigp_said: bool,
     updates_in: u64,
+    /// UPDATEs for the RIB thread, while several are handled one after the other.
+    bundle: Option<Vec<RibMsg>>,
     updates_out: u64,
     /// The malformed ones among `updates_in` (RFC 7606 §6).
     malformed: Malformed,
@@ -562,6 +565,7 @@ pub(crate) fn prepare(
         last_error: None,
         aigp_said: false,
         updates_in: 0,
+        bundle: None,
         updates_out: 0,
         malformed: Malformed::default(),
         #[cfg(feature = "profiling")]
@@ -1007,6 +1011,9 @@ impl Peer {
                 }
                 // Otherwise a reader of a connection already dropped.
             }
+            PeerInput::UpdatesReceived { conn, bodies } => {
+                self.updates_received(conn, &bodies, now);
+            }
             PeerInput::Closed { conn } => {
                 if self.conn.as_ref().is_some_and(|c| c.id == conn) {
                     self.event(Event::TcpConnectionFails, now);
@@ -1052,6 +1059,24 @@ impl Peer {
         }
         self.flags(now);
         true
+    }
+
+    /// UPDATEs read together: the RIB thread gets them together.
+    fn updates_received(&mut self, conn: ConnId, bodies: &Bodies, now: Instant) {
+        self.bundle = Some(Vec::new());
+        for body in bodies.iter() {
+            if self.mrt.as_ref().is_some_and(|l| l.on()) {
+                self.log_message(conn, &Ok(Inbound::Update(body.to_vec())));
+            }
+            if self.conn.as_ref().is_some_and(|c| c.id == conn) {
+                self.update_received(body, now);
+            } else if self.pending.as_ref().is_some_and(|c| c.id == conn) {
+                self.pending_message(Ok(Inbound::Update(body.to_vec())), now);
+            }
+            // One before it may have ended the connection.
+        }
+        self.send_bundle();
+        self.bundle = None;
     }
 
     /// Whether both sides set the Graceful Notification bit on this
@@ -1670,7 +1695,28 @@ impl Peer {
         }
     }
 
-    fn rib_send(&self, msg: RibMsg) {
+    fn rib_send(&mut self, msg: RibMsg) {
+        if let (Some(bundle), RibMsg::Update { .. }) = (&mut self.bundle, &msg) {
+            bundle.push(msg);
+            return;
+        }
+        self.send_bundle();
+        self.rib_send_now(msg);
+    }
+
+    /// Send the RIB thread the UPDATEs that wait to go together.
+    fn send_bundle(&mut self) {
+        let bundle = self.bundle.as_mut().map(std::mem::take).unwrap_or_default();
+        match bundle.len() {
+            0 => {}
+            1 => bundle.into_iter().for_each(|msg| self.rib_send_now(msg)),
+            _ => {
+                self.rib_send_now(RibMsg::Updates(bundle));
+            }
+        }
+    }
+
+    fn rib_send_now(&self, msg: RibMsg) {
         // A bounded channel: a RIB that cannot keep up blocks this peer
         // rather than letting memory grow (AGENTS.md §3 backpressure).
         if self.rib.send(msg).is_err() {
@@ -1762,7 +1808,7 @@ impl Peer {
                 self.open_timer.open();
                 self.event(Event::BgpOpen(open), now);
             }
-            Ok(Inbound::Update(body)) => self.update(&body, now),
+            Ok(Inbound::Update(body)) => self.update_received(&body, now),
             Ok(Inbound::Notification(n)) => {
                 match n.shutdown_communication() {
                     Some(Ok(text)) => bgpfc_log::warn!(
@@ -1914,7 +1960,7 @@ impl Peer {
         }
     }
 
-    fn update(&mut self, body: &[u8], now: Instant) {
+    fn update_received(&mut self, body: &[u8], now: Instant) {
         #[cfg(feature = "profiling")]
         let started = bgpfc_prof::now();
         #[cfg(feature = "profiling")]
