@@ -685,11 +685,13 @@ impl Rib {
         now: Instant,
     ) -> Vec<OwnChange> {
         self.locals.recent.retain(|_, r| r.pending || r.until > now);
+        let shard = self.shard;
         // NOTE(interop): RFC 4271 §9.2.1.2 has us wait; BIRD, whose configuration this is then,
         // tells of its own routes as they are.
         let unpaced = self.s.cx.policies.as_in_bird();
         let mut changes = Vec::new();
-        let each = (prefixes.into_iter()).flat_map(|p| {
+        let here = prefixes.into_iter().filter(|p| shard.has(*p));
+        let each = here.flat_map(|p| {
             let paths = self.own_paths(source, p);
             paths.into_iter().map(move |n| (p, n))
         });

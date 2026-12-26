@@ -99,6 +99,7 @@ mod reimport;
 mod restart;
 mod route_server;
 pub mod services;
+pub mod shard;
 mod shutdown;
 mod sids;
 mod sorted;
@@ -153,6 +154,7 @@ pub use reflection::{Reflection, Reflector};
 pub use refresh::{RefreshIgnored, RefreshReport};
 pub use reimport::Reimport;
 pub use restart::{Deferral, PeerRestart, Restart, Retention, StaleEnd, StalePeer};
+pub use shard::{Joint, Shard};
 pub use validation::{
     AspaRejudged, Rejudged, Revalidation, RouteStatus, StartupChange, Transition,
 };
@@ -1065,6 +1067,29 @@ impl PeerState {
             .saturating_add_signed(delta.get(family).copied().unwrap_or(0))
     }
 
+    /// Whether the peer has sent more routes than `all`, a limit on
+    /// [`Counted::Received`], allows, `route` having come and been `kept` or not; `rejected`
+    /// are those that were not.
+    ///
+    /// Time: O(1).
+    fn is_past_received(
+        &self,
+        all: PrefixLimit,
+        rejected: &mut HashSet<(Prefix, u32)>,
+        counts: &Counts,
+        route: (Prefix, u32),
+        kept: bool,
+    ) -> bool {
+        if kept {
+            rejected.remove(&route);
+        } else {
+            rejected.insert(route);
+        }
+        let others = self.limits.shared.as_ref().map_or(0, |s| s.others(&all));
+        let count = self.received_with(all.family, &counts.all);
+        others + count + rejected.len() > all.max as usize
+    }
+
     /// Whether routes of `family` from the peer are ignored.
     ///
     /// RFC 4760 §8 needs both sides to advertise a family only for a
@@ -1087,6 +1112,12 @@ impl PeerState {
     ///
     /// Time: O(1).
     fn counted_with(&self, limit: &PrefixLimit, delta: &Counts) -> usize {
+        let others = self.limits.shared.as_ref().map_or(0, |s| s.others(limit));
+        others + self.counted_here(limit, delta)
+    }
+
+    /// The same without those of other parts of the table.
+    fn counted_here(&self, limit: &PrefixLimit, delta: &Counts) -> usize {
         match limit.counted {
             Counted::Kept => self.received_with(limit.family, &delta.all),
             Counted::Accepted => {
@@ -1218,6 +1249,8 @@ struct Deadline {
 
 /// All RIB state.
 pub struct Rib {
+    /// Which part of a table over several RIBs it is.
+    shard: Shard,
     /// The routes of our own.
     locals: Locals,
     /// The peers whose filters are waited for.
@@ -1686,6 +1719,7 @@ impl Rib {
     #[must_use]
     pub fn with_policies(us: impl Into<Ases>, policies: Box<dyn Policies>) -> Rib {
         Rib {
+            shard: Shard::default(),
             locals: Locals::default(),
             awaited: Vec::new(),
             aggregates: Aggregates::default(),
@@ -1737,6 +1771,21 @@ impl Rib {
             },
             scratch: Scratch::default(),
             again: None,
+        }
+    }
+
+    /// Have only the routes to the destinations of `shard`, of a table over several RIBs: what
+    /// an UPDATE has of others' is not to be given ([`shard::split`]), and of our own routes
+    /// the others are passed by. To be called before there are any.
+    pub fn set_shard(&mut self, shard: Shard) {
+        self.shard = shard;
+    }
+
+    /// Have the limits of `addr`, which has just come up, count the routes of the other parts
+    /// of the table as well (RFC 4271 §6.7).
+    pub fn share_limits(&mut self, addr: IpAddr, joint: Arc<Joint>) {
+        if let Some(id) = self.s.up_id(addr) {
+            self.s.peer_mut(id).limits.shared = Some(shard::Common::new(joint));
         }
     }
 
@@ -1975,6 +2024,9 @@ impl Rib {
         self.s.regroup();
         let state = self.s.peer_mut(id);
         let old = std::mem::replace(&mut state.info.prefix_limits, limits);
+        // Whoever says it last sees them all.
+        self.s.say_counts(id);
+        let state = self.s.peer_mut(id);
         let ends = |l: &&PrefixLimit| {
             matches!(l.over, Over::End { .. })
                 && l.counted != Counted::Sent
@@ -2012,14 +2064,18 @@ impl Rib {
         // The peer goes with its counts: what the removals added up to
         // must not carry over to the next UPDATE's peer.
         scratch.counts = Counts::default();
-        let edge = self.s.peer(id).info.options.edge;
-        out.put(Output::PrefixLimitExceeded {
-            peer: addr,
-            limit: PrefixLimit {
-                family: edge.outer(limit.family),
-                ..limit
-            },
-        });
+        let state = self.s.peer(id);
+        let edge = state.info.options.edge;
+        let is_first = (state.limits.shared.as_ref()).is_none_or(|s| s.joint.ends());
+        if is_first {
+            out.put(Output::PrefixLimitExceeded {
+                peer: addr,
+                limit: PrefixLimit {
+                    family: edge.outer(limit.family),
+                    ..limit
+                },
+            });
+        }
         merge_all(&mut scratch.dirty, &mut scratch.order);
         self.finish(scratch, now, out);
         self.s.remove(addr);
@@ -2373,7 +2429,8 @@ impl Rib {
         let addr = self.s.peer(id).info.addr;
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.damps = self.s.peer(id).damper.is_some();
-        if let Some(limit) = self.apply(id, update, &mut scratch) {
+        let over = self.apply(id, update, &mut scratch);
+        if let Some(limit) = over.or_else(|| self.s.say_counts(id)) {
             self.prefix_limit_exceeded(id, limit, &mut scratch, now, out);
         } else {
             for o in scratch.ignored.drain(..) {
@@ -2596,14 +2653,9 @@ impl Rib {
                     }
                 }
                 if let Some(all) = all {
-                    let count = state.received_with(family, &scratch.counts.all);
                     let rejected = rejected.or_default(family);
-                    if kept {
-                        rejected.remove(&(prefix, path));
-                    } else {
-                        rejected.insert((prefix, path));
-                    }
-                    if count + rejected.len() > all.max as usize {
+                    let route = (prefix, path);
+                    if state.is_past_received(all, rejected, &scratch.counts, route, kept) {
                         exceeded = Some(all);
                     }
                 }
