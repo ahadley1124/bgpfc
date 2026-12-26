@@ -663,6 +663,9 @@ fn stands_for_all(prefix: Prefix, addr: IpAddr) -> bool {
     len < 31 && [first.to_bits(), first.to_bits() | hosts].contains(&addr.to_bits())
 }
 
+/// Where a route of another protocol leads, without a hop nowhere, and at what cost.
+pub(crate) type LearnedWay = (Option<Hop>, u32);
+
 /// What stands for a link as a gateway: no host has it (RFC 4291 §2.6.1).
 pub(crate) const LINK: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0);
 
@@ -685,6 +688,8 @@ pub(crate) struct Kernel {
     gateways: HashSet<IpAddr>,
     /// Those that another protocol has found, likewise.
     learned: Ways,
+    /// The routers that those go to and that no network of ours has, each alone.
+    routers: Ways,
     /// The addresses of this host, in canonical form.
     ours: HashSet<IpAddr>,
     /// The link-local address of each interface.
@@ -806,8 +811,8 @@ impl Kernel {
             [learned, kernels]
         };
         let mut best: Option<(Prefix, (Via, u32))> = None;
-        let own = self.own.lookup(addr);
-        for found in [own].into_iter().chain(others).flatten() {
+        let own = [&self.routers, &self.own].map(|w| w.lookup(addr));
+        for found in own.into_iter().chain(others).flatten() {
             if best.is_none_or(|(p, _)| p.prefix_len() < found.0.prefix_len()) {
                 best = Some(found);
             }
@@ -1790,6 +1795,7 @@ impl NextHops {
                     through_default: self.through_default,
                     // Not the kernel's.
                     learned: std::mem::take(&mut kernel.learned),
+                    routers: std::mem::take(&mut kernel.routers),
                     ..Kernel::default()
                 };
                 kernel.link_locals = link_locals.into_iter().collect();
@@ -1904,13 +1910,13 @@ impl NextHops {
         moved
     }
 
-    /// Have the routes that another protocol has found lead as `ways` say: next hops may
-    /// resolve through them.
+    /// Have the routes that another protocol has found lead as `ways` say, without a hop
+    /// nowhere: next hops may resolve through them.
     ///
     /// Time: O(n log m + h), n of them, m all there are, h the next hops in use.
     pub(crate) fn set_learned(
         &mut self,
-        ways: Vec<(Prefix, Option<(Hop, u32)>)>,
+        ways: Vec<(Prefix, Option<LearnedWay>)>,
     ) -> Vec<(Target, Shift)> {
         let Some(kernel) = &mut self.kernel else {
             return Vec::new();
@@ -1918,6 +1924,9 @@ impl NextHops {
         let mut moved = Vec::new();
         for (prefix, way) in ways {
             let way = way.and_then(|(hop, cost)| {
+                let Some(hop) = hop else {
+                    return Some((Via::Unreachable, cost));
+                };
                 let via = Via::Unicast {
                     gateway: (!hop.is_link()).then_some(scope::raw(hop.gateway)),
                     oif: hop.oif?,
@@ -1928,6 +1937,41 @@ impl NextHops {
             });
             if kernel.learned.set(prefix, way) {
                 moved.push(prefix);
+            }
+        }
+        if moved.is_empty() {
+            return Vec::new();
+        }
+        self.resolve_again(KernelTable::Own, Some(&moved))
+    }
+
+    /// Have `routers` be reached over the interface with that number, or no longer: another
+    /// protocol says that they are there. One that is on a network of ours there is reached all
+    /// the same.
+    ///
+    /// NOTE(interop): as BIRD has it, so that routers with addresses that are in no network find
+    /// each other, as they do in wireless meshes.
+    ///
+    /// Time: O(n log m + h), as [`NextHops::set_learned`].
+    pub(crate) fn set_routers(
+        &mut self,
+        routers: Vec<(IpAddr, Option<u32>)>,
+    ) -> Vec<(Target, Shift)> {
+        let Some(kernel) = &mut self.kernel else {
+            return Vec::new();
+        };
+        let mut moved = Vec::new();
+        for (router, oif) in routers {
+            let oif = oif.filter(|oif| kernel.interface(router) != Some(*oif));
+            let via = oif.map(|oif| Via::Unicast {
+                gateway: Some(router),
+                oif,
+                onlink: true,
+                labels: Stack::default(),
+            });
+            let host = Prefix::host(router);
+            if kernel.routers.set(host, via.map(|via| (via, 0))) {
+                moved.push(host);
             }
         }
         if moved.is_empty() {
