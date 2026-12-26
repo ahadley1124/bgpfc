@@ -1139,13 +1139,17 @@ mod net {
 
     #[test]
     fn the_client_returns_to_a_more_preferred_cache_that_comes_back() {
-        // The most preferred cache is gone at first: its port refuses.
-        let first = TestCache::new();
-        let port = first.listener.local_addr().unwrap().port();
+        // The most preferred cache is gone at first: its port refuses. The
+        // address is this process's own (a PID has 22 bits), so that nothing
+        // else on the machine takes the port meanwhile, as at 127.0.0.1.
+        let [_, high, middle, low] = std::process::id().to_be_bytes();
+        let host = std::net::Ipv4Addr::new(127, 64 | high, middle, low);
+        let first = TcpListener::bind((host, 0)).unwrap();
+        let port = first.local_addr().unwrap().port();
         drop(first);
         let second = TestCache::new();
         let first_entry = Cache {
-            host: "127.0.0.1".to_owned(),
+            host: host.to_string(),
             port,
             preference: 0,
         };
@@ -1157,7 +1161,7 @@ mod net {
             client.status().synced_at.is_some()
         });
         // It comes back.
-        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let listener = TcpListener::bind((host, port)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let first = TestCache { listener };
         // Not before the Retry Interval of the cache in use, 60 s (RFC 8210
