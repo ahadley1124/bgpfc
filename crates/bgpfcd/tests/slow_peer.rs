@@ -1,6 +1,6 @@
-//! A neighbor that stops reading: what is queued for it is bounded, its session ends soon
-//! after the queue is full (RFC 4486 §4, Out of Resources), and the others are sent
-//! everything meanwhile. The daemon as a process, with neighbors on localhost.
+//! A neighbor that stops reading: what is queued for it is bounded, the others are sent
+//! everything meanwhile, and once it reads again it is told of each route as it is then. The
+//! daemon as a process, with neighbors on localhost.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -20,7 +20,8 @@ use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// More octets than the queue for a neighbor and the buffers of its connection hold.
+/// More octets than wait for a neighbor before it counts as behind, with the buffers of its
+/// connection.
 const UPDATES: u32 = 14_000;
 const COMMUNITIES: u16 = 900;
 
@@ -39,7 +40,7 @@ impl Daemon {
         let listen = free.local_addr().unwrap().port();
         drop(free);
         let mut conf = format!(
-            "router-id 192.0.2.1;\nlocal-as 65535;\nlog {{ level warn; }}\n\
+            "router-id 192.0.2.1;\nlocal-as 65535;\nlog {{ level info; }}\n\
              listen {{ address 127.0.0.7; port {listen}; }}\n\
              fib {{ mode dry-run; }}\ncontrol {{ socket {}; }}\n\
              policy ANY {{ term all {{ action accept; }} }}\n",
@@ -116,13 +117,19 @@ fn next(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
 
 /// An UPDATE of nearly 4096 octets from `asn` that announces the /24 number `n` of 11.0.0.0/8.
 fn update(n: u32, next_hop: Ipv4Addr, asn: u32) -> Vec<u8> {
+    version(0, n, next_hop, asn)
+}
+
+/// The same, for the `v`th time, which is in every community.
+fn version(v: u8, n: u32, next_hop: Ipv4Addr, asn: u32) -> Vec<u8> {
+    let first = u32::from(v) << 24 | n << 10;
     let mut attributes = vec![0x40, 1, 1, 0, 0x40, 2, 6, 2, 1];
     attributes.extend(asn.to_be_bytes());
     attributes.extend([0x40, 3, 4]);
     attributes.extend(next_hop.octets());
     attributes.extend([0xd0, 8]);
     attributes.extend((4 * COMMUNITIES).to_be_bytes());
-    attributes.extend((0..u32::from(COMMUNITIES)).flat_map(|k| (n << 10 | k).to_be_bytes()));
+    attributes.extend((0..u32::from(COMMUNITIES)).flat_map(|k| (first | k).to_be_bytes()));
     let len = u16::try_from(attributes.len()).unwrap();
     let mut body = vec![0, 0];
     body.extend(len.to_be_bytes());
@@ -132,8 +139,35 @@ fn update(n: u32, next_hop: Ipv4Addr, asn: u32) -> Vec<u8> {
     frame(MessageType::Update, &body).unwrap()
 }
 
+/// Which of the routes of [`version`] an UPDATE withdraws, and which it announces, for what time.
+fn told(body: &[u8]) -> (Vec<u32>, Option<(u32, u8)>) {
+    let number = |p: &[u8]| u32::from(p[2]) << 8 | u32::from(p[3]);
+    let length = |at: usize| usize::from(u16::from_be_bytes([body[at], body[at + 1]]));
+    let withdrawn = &body[2..2 + length(0)];
+    let withdrawn = withdrawn.chunks(4).map(number).collect();
+    let mut at = 4 + length(0);
+    let end = at + length(at - 2);
+    let mut v = None;
+    while at < end {
+        let is_long = body[at] & 0x10 != 0;
+        let (from, len) = if is_long {
+            (at + 4, length(at + 2))
+        } else {
+            (at + 3, usize::from(body[at + 2]))
+        };
+        if body[at + 1] == 8 {
+            v = Some(body[from]);
+        }
+        at = from + len;
+    }
+    (withdrawn, v.map(|v| (number(&body[end..]), v)))
+}
+
 #[test]
-fn a_neighbor_that_does_not_read_loses_its_session_and_holds_up_nobody() {
+fn a_neighbor_that_does_not_read_is_told_the_latest_later_and_holds_up_nobody() {
+    /// How often every route is announced, and how many go in the end.
+    const TIMES: u8 = 3;
+    const GONE: u32 = 100;
     let next_hop = connected_next_hop();
     let listeners: Vec<TcpListener> = ["127.0.0.1:0", "127.0.0.2:0", "127.0.0.3:0"]
         .map(|a| TcpListener::bind(a).unwrap())
@@ -149,38 +183,73 @@ fn a_neighbor_that_does_not_read_loses_its_session_and_holds_up_nobody() {
         .into_iter();
     let [mut from, mut slow, mut other] = std::array::from_fn(|_| sessions.next().unwrap());
     let sender = thread::spawn(move || {
-        for n in 0..UPDATES {
-            from.write_all(&update(n, next_hop, 65_001)).unwrap();
+        for v in 0..TIMES {
+            for n in 0..UPDATES {
+                from.write_all(&version(v, n, next_hop, 65_001)).unwrap();
+            }
+        }
+        for n in 0..GONE {
+            let octets = n.to_be_bytes();
+            let body = [0, 4, 24, 11, octets[2], octets[3], 0, 0];
+            let gone = frame(MessageType::Update, &body).unwrap();
+            from.write_all(&gone).unwrap();
         }
         from
     });
-    // The one that reads has all, while the other does not read.
-    let mut left = UPDATES;
-    while left > 0 {
-        match next(&mut other).unwrap_or_else(|e| panic!("{e}, {left} left\n{}", d.log())) {
-            (2, body) if body.ends_with(&[0, 0, 0, 0]) && body.len() == 4 => {}
-            (2, _) => left -= 1,
-            (4, _) => {}
-            (kind, body) => panic!("message of type {kind}: {body:?}\n{}", d.log()),
+    // What there is in the end, read from `stream`: how many UPDATEs with a route that took.
+    let read = |stream: &mut TcpStream| {
+        let mut has = vec![None; UPDATES as usize];
+        let (mut left, mut messages) = (UPDATES as usize, 0);
+        while left > 0 {
+            let (kind, body) =
+                next(stream).unwrap_or_else(|e| panic!("{e}, {left} left\n{}", d.log()));
+            match kind {
+                2 => {
+                    let (withdrawn, announced) = told(&body);
+                    messages += usize::from(announced.is_some());
+                    for n in withdrawn {
+                        has[n as usize] = None;
+                    }
+                    if let Some((n, v)) = announced {
+                        has[n as usize] = Some(v);
+                    }
+                    let last = |(n, v): (usize, &Option<u8>)| {
+                        let is = (n >= GONE as usize).then_some(TIMES - 1);
+                        *v != is
+                    };
+                    // The whole of it, now and then: it costs more than a message.
+                    if messages % 64 == 0 || body.len() < 1000 || messages + 64 > UPDATES as usize {
+                        left = has
+                            .iter()
+                            .enumerate()
+                            .filter(|(n, v)| last((*n, v)))
+                            .count();
+                    }
+                }
+                4 => {}
+                _ => panic!("message of type {kind}: {body:?}\n{}", d.log()),
+            }
         }
-    }
-    let reset = "output queue overrun, resetting session";
+        messages
+    };
+    // The one that reads has all, while the other does not read.
+    read(&mut other);
+    // Of the one that did not read: the other may have been behind for a moment too.
+    let count = |what: &str| {
+        let is = |l: &&str| l.contains(what) && l.contains("peer=127.0.0.2");
+        d.log().lines().filter(is).count()
+    };
+    assert_eq!(count("a neighbor is behind with reading"), 1, "{}", d.log());
+    // What waited, and then each route once, as it is by now.
+    let messages = read(&mut slow);
+    assert!(messages < 2 * UPDATES as usize, "{messages}");
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !d.log().contains(reset) {
+    while count("the neighbor has read what waited") == 0 {
         assert!(Instant::now() < deadline, "{}", d.log());
         thread::sleep(Duration::from_millis(50));
     }
-    // What was in the buffers of its connection, and then the end of it.
-    let mut got = 0;
-    while let Ok((kind, _)) = next(&mut slow) {
-        got += u32::from(kind == 2);
-    }
-    assert!(got < UPDATES, "{got}");
-    let log = d.log();
-    let count = |what: &str| log.lines().filter(|l| l.contains(what)).count();
-    assert_eq!(count("rib: peer outbox full"), 1, "{log}");
-    assert_eq!(count(reset), 1, "{log}");
-    assert!(count("write failed") <= 1, "{log}");
+    assert_eq!(count("rib: peer outbox full"), 0, "{}", d.log());
+    assert_eq!(count("write failed"), 0, "{}", d.log());
     drop(sender.join().unwrap());
 }
 

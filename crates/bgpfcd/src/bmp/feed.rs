@@ -127,6 +127,10 @@ impl<S: Sink> Sink for Tee<'_, S> {
         }
         self.out.put(output);
     }
+
+    fn behind(&mut self) -> Vec<IpAddr> {
+        self.out.behind()
+    }
 }
 
 fn whole(write: impl FnOnce(&mut Vec<u8>)) -> Arc<[u8]> {

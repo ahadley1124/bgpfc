@@ -345,8 +345,11 @@ runtime and no hand-rolled epoll.
   the RIB thread. A slow peer must not be able to grow memory without bound.
   Outbound queues per peer are bounded too. A whole table goes to a
   peer in pages, the next one when it has room (`bgpfc-rib`, `walk.rs`), so
-  that a slow one is not behind before it has begun. When a peer falls too far behind,
-  reset its session and log it. Never drop updates silently.
+  that a slow one is not behind before it has begun. A peer that falls behind with reading
+  keeps its session, and it is logged: its queue is left alone, and the RIB thread keeps each
+  destination that changes once, with what the peer has of it, to tell it of the latest once
+  it has read what waited (`bgpfc-rib`, `behind.rs`), so that this is bounded by the table.
+  Never drop updates silently.
   A slow kernel holds up nobody: changes that find the FIB thread's queue full wait in
   the RIB thread (`fib_queue.rs`), those of one destination made one, so that they are
   bounded by the table.

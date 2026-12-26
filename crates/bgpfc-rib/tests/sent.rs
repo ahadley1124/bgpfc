@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use bgpfc_rib::attrs::announced;
 use bgpfc_rib::export::rewrite;
 use bgpfc_rib::{
-    AttrSet, Damping, Imported, Output, PathAttrs, PeerInfo, Policies, Rib, RovState, Verdict,
+    AttrSet, Damping, Imported, Output, PathAttrs, PeerInfo, Policies, Rib, RovState, Sink, Verdict,
 };
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
@@ -173,6 +173,31 @@ enum Step {
     More {
         peer: u8,
     },
+    /// So much waits for the peer that it counts as behind.
+    Behind {
+        peer: u8,
+    },
+    /// It has read that.
+    CatchUp {
+        peer: u8,
+    },
+}
+
+/// Where the outputs go, and who is behind by them.
+#[derive(Default)]
+struct Queue {
+    out: Vec<Output>,
+    behind: Vec<IpAddr>,
+}
+
+impl Sink for Queue {
+    fn put(&mut self, output: Output) {
+        self.out.push(output);
+    }
+
+    fn behind(&mut self) -> Vec<IpAddr> {
+        std::mem::take(&mut self.behind)
+    }
 }
 
 fn step() -> impl Strategy<Value = Step> {
@@ -184,6 +209,8 @@ fn step() -> impl Strategy<Value = Step> {
         1 => any::<bool>().prop_map(Step::Policy),
         1 => (0u8..4).prop_map(|peer| Step::Refresh { peer }),
         4 => (0u8..4).prop_map(|peer| Step::More { peer }),
+        2 => (0u8..4).prop_map(|peer| Step::Behind { peer }),
+        2 => (0u8..4).prop_map(|peer| Step::CatchUp { peer }),
         3 => (0u8..4, any::<bool>(), proptest::option::weighted(0.8, (0u8..4, any::<bool>(), any::<bool>())))
             .prop_map(|(peer, defer, change)| Step::Filter { peer, defer, change }),
     ]
@@ -330,8 +357,10 @@ proptest! {
         // What each peer has announced to us, for a ROUTE-REFRESH to send
         // again (RFC 2918 §4).
         let mut theirs: Vec<Announced> = vec![BTreeMap::new(); infos.len()];
+        let mut behind = Vec::new();
         for s in &steps {
-            let mut out = Vec::new();
+            let mut out = Queue { out: Vec::new(), behind: std::mem::take(&mut behind) };
+            let were_behind: Vec<IpAddr> = rib.behind().collect();
             match s {
                 Step::Announce { peer, prefix: n, path, med } => {
                     let info = &infos[usize::from(*peer)];
@@ -358,7 +387,7 @@ proptest! {
                     rib.peer_down(infos[i].addr, now, &mut out);
                     theirs[i].clear();
                     views[i].clear();
-                    deliver(&std::mem::take(&mut out), &infos, &mut views);
+                    deliver(&std::mem::take(&mut out.out), &infos, &mut views);
                     views[i].clear();
                     rib.peer_up(infos[i].clone(), now, &mut out);
                 }
@@ -372,6 +401,10 @@ proptest! {
                 Step::More { peer } => {
                     rib.more(infos[usize::from(*peer)].addr, now, &mut out);
                 }
+                Step::Behind { peer } => out.behind.push(infos[usize::from(*peer)].addr),
+                Step::CatchUp { peer } => {
+                    rib.catch_up(infos[usize::from(*peer)].addr, now, &mut out);
+                }
                 Step::Policy(which) => {
                     // A reload: export again, then import again, and the
                     // peers asked send what they announced again.
@@ -381,6 +414,7 @@ proptest! {
                         rib.import_more(now, &mut out);
                     }
                     let asked: Vec<IpAddr> = out
+                        .out
                         .iter()
                         .filter_map(|o| match o {
                             Output::RequestRoutes { peer, .. } => Some(*peer),
@@ -396,7 +430,17 @@ proptest! {
                     }
                 }
             }
-            deliver(&out, &infos, &mut views);
+            // One that is behind hears of what is withdrawn alone.
+            let is_change = matches!(s, Step::Announce { .. } | Step::Withdraw { .. });
+            let before = views.clone();
+            deliver(&out.out, &infos, &mut views);
+            behind = out.behind;
+            for (i, info) in infos.iter().enumerate() {
+                if is_change && were_behind.contains(&info.addr) {
+                    let has_it = |(p, a): (&Prefix, &PathAttrs)| before[i].get(p) == Some(a);
+                    prop_assert!(views[i].iter().all(has_it), "{} after {:?}", info.addr, s);
+                }
+            }
             // Of a table on its way too: what of it the peer has so far.
             for (i, info) in infos.iter().enumerate() {
                 prop_assert_eq!(&views[i], &has(&rib, info), "peer {} after {:?}", info.addr, s);
@@ -436,6 +480,13 @@ proptest! {
             rib.loc_rib(V4).map(|(p, r)| (p, r.peer, Arc::clone(r.attrs))).collect()
         };
         prop_assert_eq!(best(&rib), best(&fresh));
+        loop {
+            let next = rib.behind().next();
+            let Some(addr) = next else { break };
+            let mut out = Vec::new();
+            rib.catch_up(addr, now, &mut out);
+            deliver(&out, &infos, &mut views);
+        }
         loop {
             let next = rib.unfinished().chain(rib.changing()).next();
             let Some(addr) = next else { break };

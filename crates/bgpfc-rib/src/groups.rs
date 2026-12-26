@@ -171,6 +171,7 @@ impl Sessions {
         let p = self.peer(id);
         let i = &p.info;
         !p.leaving
+            && p.behind.is_none()
             && i.speaks(family)
             && i.advertisement_interval.is_zero()
             && p.pacing.get(family).is_none_or(Pacing::holds_none)
