@@ -3246,6 +3246,27 @@ impl Rib {
         self.next_hops_moved(&shifts, now, out);
     }
 
+    /// [`Rib::set_igp_cost`] and [`Rib::set_through_default`].
+    pub fn set_resolving(
+        &mut self,
+        cost: IgpCost,
+        through_default: bool,
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
+        self.set_igp_cost(cost, now, out);
+        self.set_through_default(through_default, now, out);
+    }
+
+    /// Whether a next hop may resolve through a default route. RFC 4271 §9.1.2.1 has it
+    /// unresolvable where "the BGP speaker's Routing Table contains no route matching" it.
+    ///
+    /// NOTE(interop): one does in BIRD, and in FRR with `resolve-via-default`.
+    pub fn set_through_default(&mut self, on: bool, now: Instant, out: &mut impl Sink) {
+        let shifts = self.s.nexthops.set_through_default(on);
+        self.next_hops_moved(&shifts, now, out);
+    }
+
     /// Decide again the destinations of the next hops that `shifts` names.
     ///
     /// RFC 4271 §9.1.2: "If either the immediate next-hop or the IGP cost to
@@ -3264,11 +3285,20 @@ impl Rib {
         let (v4, v6) = self.s.nexthops.destinations(shifts);
         let mut scratch = std::mem::take(&mut self.scratch);
         let tally = self.walk_points(&v4, &v6, validation::Rejudge::NextHop(shifts), &mut scratch);
+        // One that goes another way by the same hop is of no interest by itself.
+        let of_interest =
+            |(_, s): &&(Target, Shift)| *s != Shift::Rerouted || tally.held + tally.released > 0;
+        let shifts: Vec<_> = shifts.iter().filter(of_interest).copied().collect();
+        if shifts.is_empty() {
+            self.finish(&mut scratch, now, out);
+            self.scratch = scratch;
+            return;
+        }
         let count = |s: Shift| shifts.iter().filter(|(_, x)| *x == s).count();
         out.put(Output::NextHops(NextHopsChanged {
             resolved: count(Shift::Resolved),
             unresolved: count(Shift::Unresolved),
-            moved: count(Shift::Moved),
+            moved: count(Shift::Moved) + count(Shift::Rerouted),
             recosted: count(Shift::Recosted),
             next_hops: shifts
                 .iter()
@@ -3455,7 +3485,9 @@ impl Rib {
                     }
                     let info = &self.s.peer(r.peer()).info;
                     let hop = self.s.nexthops.resolution(key).hop();
-                    let resolved = hop.is_some();
+                    let hides = !info.options.on_link_next_hops
+                        && nexthop::would_hide(prefix, key, &self.s.nexthops.resolution(key));
+                    let resolved = hop.is_some() && !hides;
                     let on_link = !info.options.on_link_next_hops
                         || self.s.nexthops.is_near(key)
                         || key.addr == info.addr;
@@ -4808,8 +4840,13 @@ impl Sessions {
         } else {
             self.nexthops.cost(old)
         };
+        // NOTE(interop): with BIRD, one that nobody can say is the greatest.
+        let cost = match cost {
+            nexthop::UNKNOWN_COST => u64::MAX,
+            known => u64::from(known.max(1)),
+        };
         if let Some(a) = &mut attrs.aigp {
-            **a = a.plus(u64::from(cost.max(1)));
+            **a = a.plus(cost);
         }
     }
 
@@ -6192,7 +6229,7 @@ fn judge(
         let Some(attrs) = labeled else {
             return Judged::Dropped;
         };
-        return match nexthops.holds_route(&attrs, info) {
+        return match nexthops.holds_route(&attrs, to.prefix, info) {
             None => Judged::Accepted { attrs, rov_set },
             Some(by) => Judged::Unresolved { by, attrs, rov_set },
         };

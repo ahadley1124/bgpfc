@@ -77,8 +77,8 @@ pub enum GlobalChange {
     /// as its default: the FIB gets the destinations whose routes in use
     /// change, and no session notices.
     Multipath,
-    /// `igp-cost`: route selection runs again, and no session notices.
-    IgpCost,
+    /// `igp-cost` or `resolve-via-default`: route selection runs again, and no session notices.
+    NextHops,
     /// `threads`: the table is taken apart at the start alone.
     Threads,
     /// `route-times`: from now on, and no session notices.
@@ -312,7 +312,10 @@ fn global_changes(old: &Config, new: &Config) -> Vec<GlobalChange> {
         (listens_elsewhere(old, new), GlobalChange::Listen),
         (old.fib != new.fib, GlobalChange::Fib),
         (old.multipath != new.multipath, GlobalChange::Multipath),
-        (old.igp_cost != new.igp_cost, GlobalChange::IgpCost),
+        (
+            (old.igp_cost, old.resolve_via_default) != (new.igp_cost, new.resolve_via_default),
+            GlobalChange::NextHops,
+        ),
         (old.threads != new.threads, GlobalChange::Threads),
         (old.route_times != new.route_times, GlobalChange::RouteTimes),
         (own_differs(old, new), GlobalChange::Own),
@@ -675,10 +678,16 @@ mod tests {
         let old = cfg(BASE);
         let on = cfg(&format!("igp-cost kernel-metric; {BASE}"));
         let diff = ConfigDiff::between(&old, &on);
-        assert_eq!(diff.global, [GlobalChange::IgpCost]);
+        assert_eq!(diff.global, [GlobalChange::NextHops]);
         assert_eq!(diff.reset, Vec::<IpAddr>::new());
-        let off = cfg(&format!("igp-cost off; {BASE}"));
-        assert!(ConfigDiff::between(&old, &off).is_empty());
+        let same = cfg(&format!(
+            "igp-cost connected; resolve-via-default yes; {BASE}"
+        ));
+        assert!(ConfigDiff::between(&old, &same).is_empty());
+        let no = cfg(&format!("resolve-via-default no; {BASE}"));
+        let diff = ConfigDiff::between(&old, &no);
+        assert_eq!(diff.global, [GlobalChange::NextHops]);
+        assert_eq!(diff.reset, Vec::<IpAddr>::new());
     }
 
     #[test]

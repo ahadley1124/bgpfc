@@ -884,8 +884,9 @@ pub(crate) enum RibMsg {
     SetMultipath(bgpfc_rib::Multipath),
     /// Whether it is kept from now on when each route last changed.
     SetTimes(bool),
-    /// Where the interior cost to a next hop comes from from now on.
-    SetIgpCost(IgpCost),
+    /// Where the interior cost to a next hop comes from from now on, and whether one may
+    /// resolve through a default route.
+    SetResolving(IgpCost, bool),
     /// What is to be known of OSPF.
     Igp(crate::igpd::IgpMsg),
     /// The routes of our own from now on; sent after a change of the

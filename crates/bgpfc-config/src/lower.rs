@@ -162,6 +162,7 @@ struct RoutingBuilder {
     maximum_paths: Once<Multipath>,
     multipath_relax: Once<bool>,
     igp_cost: Once<IgpCost>,
+    via_default: Once<bool>,
     threads: Once<NonZeroU16>,
     route_times: Once<bool>,
     confederation: Once<Confederation>,
@@ -172,12 +173,13 @@ struct RoutingBuilder {
 
 impl RoutingBuilder {
     /// The statements that are its.
-    const HAS: [&str; 11] = [
+    const HAS: [&str; 12] = [
         "bgpsec",
         "cluster-id",
         "client-to-client-reflection",
         "maximum-paths",
         "igp-cost",
+        "resolve-via-default",
         "confederation",
         "mpls",
         "multipath-relax",
@@ -193,6 +195,7 @@ impl RoutingBuilder {
             maximum_paths: Once::new("maximum-paths"),
             multipath_relax: Once::new("multipath-relax"),
             igp_cost: Once::new("igp-cost"),
+            via_default: Once::new("resolve-via-default"),
             threads: Once::new("threads"),
             route_times: Once::new("route-times"),
             confederation: Once::new("confederation"),
@@ -217,6 +220,7 @@ impl RoutingBuilder {
                 self.maximum_paths.set(l, s.pos, v);
             }
             "igp-cost" => self.igp_cost.read(l, s, Lowerer::igp_cost),
+            "resolve-via-default" => self.via_default.read(l, s, Lowerer::yes_no),
             "threads" => self.threads.read(l, s, Lowerer::threads),
             "route-times" => self.route_times.read(l, s, Lowerer::yes_no),
             "confederation" => self.confederation.read(l, s, Lowerer::confederation),
@@ -594,6 +598,7 @@ impl Lowerer {
             srv6: routing.srv6.value.take(),
             signing_key: routing.bgpsec.value.take(),
             igp_cost: routing.igp_cost.value.unwrap_or_default(),
+            resolve_via_default: routing.via_default.value.unwrap_or(true),
             threads: routing.threads.value,
             route_times: routing.route_times.value.unwrap_or(false),
             originate: originate.value,
@@ -621,14 +626,16 @@ impl Lowerer {
         })
     }
 
-    /// `igp-cost kernel-metric|off`.
+    /// `igp-cost connected|kernel-metric|off`.
     fn igp_cost(&mut self, s: &Statement) -> Option<IgpCost> {
         let a = self.arg(s)?;
         match a.value.as_str() {
             "off" => Some(IgpCost::Off),
+            "connected" => Some(IgpCost::Learned),
             "kernel-metric" => Some(IgpCost::KernelMetric),
             other => {
-                self.err(a.pos, format!("`{other}` is not `kernel-metric` or `off`"));
+                let text = format!("`{other}` is not `connected`, `kernel-metric` or `off`");
+                self.err(a.pos, text);
                 None
             }
         }

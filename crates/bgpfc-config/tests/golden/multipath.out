@@ -16,7 +16,8 @@ Config {
     mpls: None,
     srv6: None,
     signing_key: None,
-    igp_cost: Off,
+    igp_cost: Learned,
+    resolve_via_default: false,
     threads: Some(
         4,
     ),
@@ -110,14 +111,14 @@ Config {
     policies: [
         Policy {
             pos: Pos {
-                line: 8,
+                line: 9,
                 col: 1,
             },
             name: "A",
             terms: [
                 Term {
                     pos: Pos {
-                        line: 8,
+                        line: 9,
                         col: 12,
                     },
                     name: "t",
@@ -132,7 +133,7 @@ Config {
     neighbors: [
         Neighbor {
             pos: Pos {
-                line: 9,
+                line: 10,
                 col: 1,
             },
             addr: 192.0.2.2,
@@ -220,14 +221,14 @@ Config {
     warnings: [
         ConfigError {
             pos: Pos {
-                line: 9,
+                line: 10,
                 col: 1,
             },
             message: "neighbor 192.0.2.2: import policy `A` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
         },
         ConfigError {
             pos: Pos {
-                line: 9,
+                line: 10,
                 col: 1,
             },
             message: "neighbor 192.0.2.2: export policy `A` announces every route there is (docs/hardening.md)",

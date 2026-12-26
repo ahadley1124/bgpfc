@@ -779,13 +779,13 @@ behind a router (`docs/config.md`, "Next hops") is marked `next hop not on a
 shared network`, `"held":"off-link"`, though the next hop resolves. A route held for its validation state shows that
 reason, whatever its next hop: the RPKI rules come first. In the JSON,
 `gateway`, `oif`, `interface` and `through` are `null` where the text
-has `-`; `cost` is the interior cost with `igp-cost kernel-metric`, else 0; `kernel_routes` counts the routes the copy below holds.
+has `-`; `cost` is the interior cost: by default 0 on a network of ours, else 2147483648, which stands for one that nobody says; `kernel_routes` counts the routes the copy below holds.
 
 A kernel thread follows that table: it reads it whole at startup, before
 the RIB judges any route, and then the kernel's notifications of the
 routes of both families, of the interfaces and of the IPv4 addresses
-removed. It keeps the routes a next hop may resolve through: neither
-bgpfcd's own nor a default route, each route where the kernel holds
+removed. It keeps the routes a next hop may resolve through, all but
+bgpfcd's own, each route where the kernel holds
 several with one prefix and metric, and hands the RIB the one the kernel
 uses there. It reads the table whole again when the kernel drops
 notifications, when an interface goes down or away or an IPv4 address is

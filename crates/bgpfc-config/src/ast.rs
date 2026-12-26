@@ -119,17 +119,18 @@ pub struct Redistribute {
 /// The most `threads` there may be.
 pub const MOST_THREADS: std::num::NonZeroU16 = std::num::NonZeroU16::new(1024).unwrap();
 
-/// `igp-cost kernel-metric|off`: the interior cost to a next hop in route
+/// `igp-cost connected|kernel-metric|off`: the interior cost to a next hop in route
 /// selection (RFC 4271 §9.1.2.2 e)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IgpCost {
     /// None: the step is skipped.
-    #[default]
     Off,
     /// The metric of the kernel route the next hop resolves through.
     KernelMetric,
     /// That of the protocol that has found the route, as in BIRD: none on a network of ours,
-    /// and one above all others where no protocol says.
+    /// and one above all others where no protocol says. Without a protocol that says, a next
+    /// hop on a network of ours goes before one behind a router: `connected`.
+    #[default]
     Learned,
 }
 
@@ -197,6 +198,9 @@ pub struct Config {
     pub signing_key: Option<PathBuf>,
     /// `igp-cost`: where the interior cost to a next hop comes from.
     pub igp_cost: IgpCost,
+    /// `resolve-via-default yes`, the default: a next hop that no other route of the kernel's
+    /// covers resolves through a default route.
+    pub resolve_via_default: bool,
     /// `threads`: over how many cores the route table is at the most; `None` for as many as there
     /// are.
     pub threads: Option<std::num::NonZeroU16>,

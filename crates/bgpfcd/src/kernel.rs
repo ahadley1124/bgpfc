@@ -5,8 +5,8 @@
 //! It owns a netlink socket of its own, subscribed to the route,
 //! interface and address groups (`bgpfc_fib::monitor::Monitor`), waits
 //! on it, and hands the RIB thread what matters as [`RibMsg::Kernel`]:
-//! the routes of the main table, or of that of its VRF, that are neither bgpfcd's own nor a
-//! default route (`bgpfc_fib::kernel::relevant`), and interface names for
+//! the routes of the main table, or of that of its VRF, that are not bgpfcd's own
+//! (`bgpfc_fib::kernel::relevant`), and interface names for
 //! display. It gathers the notifications that come within [`GATHER`] of
 //! the first and hands their net effect on together, so that a route
 //! deleted and added again, as BIRD replaces an IPv6 route and an

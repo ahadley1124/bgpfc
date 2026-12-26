@@ -11,8 +11,7 @@
 //! the interface alone for a connected or device route), or none for a
 //! route that drops what it matches (blackhole, unreachable, prohibit,
 //! throw); never bgpfcd's own routes, so never a BGP route (FRR's default:
-//! no recursion through BGP), and never a default route (FRR's default
-//! without `resolve-via-default`). The interface and address events that
+//! no recursion through BGP). The interface and address events that
 //! remove IPv4 routes without a notification of their own.
 
 use std::fmt;
@@ -316,8 +315,6 @@ impl Of {
 ///   route bgpfcd installed, so never recursively through a BGP route
 ///   (FRR's default), which also makes a route that would become
 ///   unresolvable once installed impossible (RFC 4271 §9.1.2.1);
-/// - not a default route: never through `0.0.0.0/0` or `::/0` (FRR's
-///   default, without `resolve-via-default`);
 /// - `rtm_tos` 0, not a route the kernel cloned (`RTM_F_CLONED`);
 /// - a unicast route, or one that forwards nothing (blackhole,
 ///   unreachable, prohibit, throw), which shadows a covering route as it
@@ -327,19 +324,18 @@ impl Of {
 pub fn relevant(route: &Route, of: Of) -> bool {
     // NOTE(interop): RFC 4271 §9.1.2.1 1) lets a next hop resolve through
     // any route of the Routing Table that does not itself resolve through
-    // the BGP route. As FRR does by default (no `resolve-via-default`),
-    // bgpfc resolves neither through a BGP route, its own, nor through a
-    // default route, through which every next hop would resolve.
+    // the BGP route. As FRR does by default, bgpfc resolves through no BGP
+    // route, its own. Whether a default route will do, which FRR says no to and
+    // BIRD yes, is the RIB's to know.
     route.protocol != of.protocol && candidate(route, of.table)
 }
 
-/// [`relevant`] but for who installed the route: a route of `table`, not a default route, `rtm_tos` 0, not cloned, unicast or one
+/// [`relevant`] but for who installed the route: a route of `table`, `rtm_tos` 0, not cloned, unicast or one
 /// that drops. Of bgpfcd's own routes, these are the ones that compete
 /// with the routes next hops resolve through for a destination and metric.
 #[must_use]
 pub fn candidate(route: &Route, table: u32) -> bool {
     route.table == table
-        && route.dst.prefix_len() > 0
         && route.tos == 0
         && route.flags & RTM_F_CLONED == 0
         && matches!(
@@ -1265,7 +1261,7 @@ mod tests {
         );
         let r = decode_route(&m[netlink::HEADER_LEN..]).unwrap().unwrap();
         assert_eq!(r.dst, p("0.0.0.0/0"));
-        assert!(!relevant(&r, Of::main(186)));
+        assert!(relevant(&r, Of::main(186)));
         // A missing RTA_DST with a length is no prefix.
         let m = rtmsg(AF_INET, 8, 0, RTN_UNICAST, 0, &[(RTA_OIF, &oif)]);
         assert_eq!(decode_route(&m[netlink::HEADER_LEN..]).unwrap(), None);

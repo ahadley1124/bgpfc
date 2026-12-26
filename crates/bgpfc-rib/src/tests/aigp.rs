@@ -214,6 +214,9 @@ fn the_metric_grows_with_the_next_hop() {
     // Without a distance it still grows.
     let out = outputs(|o| rib.set_igp_cost(IgpCost::Off, now(), o));
     assert_eq!(sent(&out, &next_domain), Sent::Metric(101));
+    // Where nobody can say how far it is, by the greatest there is, as in BIRD.
+    let out = outputs(|o| rib.set_igp_cost(IgpCost::Learned, now(), o));
+    assert_eq!(sent(&out, &next_domain), Sent::Metric(u64::MAX));
     // From a session that it is off for it is not taken.
     let b = with(1, &[65_006], Some(5));
     outputs(|o| rib.update(outside.addr, &announce(&["198.51.100.0/24"], &b), now(), o));

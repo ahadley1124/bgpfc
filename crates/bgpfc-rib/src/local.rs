@@ -266,6 +266,14 @@ impl Locals {
     }
 }
 
+/// Whether `a` is an address beyond one link.
+fn is_global(a: &IpAddr) -> bool {
+    match a {
+        IpAddr::V4(_) => true,
+        IpAddr::V6(a) => !a.is_unicast_link_local() && !scope::is_scoped((*a).into()),
+    }
+}
+
 /// Whether a kernel route to `prefix` is one to tell others of: not one that
 /// has a meaning on its own link or host alone (RFC 4291 §2.5.6, §2.7, §2.5.3;
 /// RFC 1122 §3.2.1.3).
@@ -692,7 +700,14 @@ impl Rib {
                 }
                 let route = self.s.nexthops.kernel_route(prefix)?;
                 let (metric, protocol) = (route.metric, route.protocol);
-                if !self.locals.config.protocols.contains(&protocol) || !global(prefix) {
+                // One in BIRD's language says itself whether a default route is among them.
+                let is_default = prefix.prefix_len() == 0;
+                let may_be = if is_default {
+                    self.locals.config.marks.protocol.is_some()
+                } else {
+                    global(prefix)
+                };
+                if !self.locals.config.protocols.contains(&protocol) || !may_be {
                     return None;
                 }
                 // RFC 4271 §5.1.1: "learned by some other means".
@@ -710,10 +725,6 @@ impl Rib {
                 attrs.marks.med = true;
                 // Who has the route, for those who may be told of that router. RFC 2545 §3: by
                 // a global address.
-                let is_global = |a: &IpAddr| match a {
-                    IpAddr::V4(_) => true,
-                    IpAddr::V6(a) => !a.is_unicast_link_local() && !scope::is_scoped((*a).into()),
-                };
                 if let Via::Unicast { gateway, .. } = route.via
                     && let Some(gateway) = gateway.filter(is_global)
                     && !route.is_shared

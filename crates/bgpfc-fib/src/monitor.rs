@@ -346,8 +346,7 @@ mod tests {
     use crate::route::{RT_TABLE_MAIN, RTPROT_BGP};
 
     /// An unprivileged process may read the routing table: the snapshot
-    /// lists the interfaces, `lo` among them, and only routes the filter
-    /// keeps, none of them ours.
+    /// lists the interfaces, `lo` among them, and routes in their order.
     #[test]
     fn snapshot_reads_the_real_table() {
         let mut m = Monitor::open(Of::main(RTPROT_BGP)).expect("subscribed socket");
@@ -355,7 +354,6 @@ mod tests {
         assert!(s.links.iter().any(|l| l.name == "lo"), "{:?}", s.links);
         assert!(s.links.is_sorted_by_key(|l| l.index));
         let routes: Vec<_> = s.mirror.routes().collect();
-        assert!(routes.iter().all(|(dst, _, _)| dst.prefix_len() > 0));
         assert!(routes.is_sorted_by_key(|(dst, metric, _)| (*dst, *metric)));
         assert!(routes.len() <= s.mirror.len());
         // A second one on the same socket reads the same table, give or
