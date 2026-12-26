@@ -41,9 +41,9 @@ use crate::bgpsec::{SecurePath, SignedFamilies};
 use crate::community::{decode_communities, decode_extended_communities, decode_large_communities};
 use crate::error::{DecodeError, EncodeError, UpdateSubcode};
 use crate::header::{HEADER_LEN, Header, MessageType};
-use crate::mp::{MpReach, MpUnreach, NextHop, family_of, is_host_ipv4};
+use crate::mp::{MpError, MpReach, MpUnreach, NextHop, family_of, is_host_ipv4};
 use crate::nhc::Nhc;
-use crate::nlri::Objects;
+use crate::nlri::{Codec, Objects};
 use crate::prefix::{
     Prefix, decode_prefixes, decode_prefixes_with_ids, encode_prefixes, encode_prefixes_with_ids,
 };
@@ -1018,11 +1018,11 @@ fn decode_one(raw: &RawAttribute<'_>, ctx: DecodeContext) -> Result<Outcome, Upd
         code::BGPSEC_PATH => signed_path(raw),
         code::MP_REACH_NLRI => match MpReach::decode_with(v, ctx.extended_next_hop, ctx.add_path) {
             Ok((m, ids)) => Outcome::KeepMp(PathAttribute::MpReach(m), ids),
-            Err(e) => mp_failure(raw, e.family())?,
+            Err(e) => mp_failure(raw, Some(e))?,
         },
         code::MP_UNREACH_NLRI => match MpUnreach::decode_with(v, ctx.add_path) {
             Ok((m, ids)) => Outcome::KeepMp(PathAttribute::MpUnreach(m), ids),
-            Err(e) => mp_failure(raw, e.family())?,
+            Err(e) => mp_failure(raw, Some(e))?,
         },
         // RFC 7606 §7.14.
         code::EXTENDED_COMMUNITIES => match decode_extended_communities(v) {
@@ -1300,13 +1300,30 @@ fn decode_aggregator(v: &[u8], four_octet: bool) -> Option<Aggregator> {
 /// known (RFC 4760 §7, RFC 7606 §3 j), else a session reset, in both cases
 /// with the NOTIFICATION RFC 4760 §7 names (UPDATE Message Error / Optional
 /// Attribute Error).
-fn mp_failure(
-    raw: &RawAttribute<'_>,
-    family: Option<AddressFamily>,
-) -> Result<Outcome, UpdateError> {
+///
+/// NOTE(interop): §7 has the family ignored from then on, "SHOULD", and "MAY terminate the BGP
+/// session". BIRD does the latter for a field of prefixes that cannot be read, and for a length
+/// of the next hop that no family has: [`DisabledFamily::ends_session`]. So the routes come
+/// again. For a next hop of the other IP version it withdraws the routes, where RFC 7606 §7.11
+/// has the one or the other of ours ("MUST"): the family goes, and the session stays.
+fn mp_failure(raw: &RawAttribute<'_>, why: Option<MpError>) -> Result<Outcome, UpdateError> {
     let error = DecodeError::update(UpdateSubcode::OptionalAttributeError, raw.raw.to_vec());
+    let family = why.as_ref().and_then(MpError::family);
     match family.or_else(|| family_of(raw.value)) {
-        Some(family) => Ok(Outcome::Disable(DisabledFamily { family, error })),
+        Some(family) => {
+            let of_prefixes =
+                family.is_unicast() || matches!(Codec::of(family), Some(Codec::Labeled { .. }));
+            let cannot_go_on = match why {
+                Some(MpError::Nlri(_)) => true,
+                Some(MpError::BadNextHopLength { len, .. }) => !matches!(len, 4 | 16 | 32),
+                _ => false,
+            };
+            Ok(Outcome::Disable(DisabledFamily {
+                family,
+                ends_session: of_prefixes && cannot_go_on,
+                error,
+            }))
+        }
         None => Err(UpdateError {
             notification: error,
         }),
@@ -1447,9 +1464,11 @@ impl fmt::Display for UpdateError {
 pub struct DisabledFamily {
     /// The family the attribute named.
     pub family: AddressFamily,
+    /// Whether the session is to end for it, if the family is one that it is used for.
+    pub ends_session: bool,
     /// UPDATE Message Error / Optional Attribute Error with the attribute
     /// as data: what RFC 4760 §7 has sent should the receiver reset the
-    /// session instead, which it MAY. For the log.
+    /// session instead, which it MAY. For the log otherwise.
     pub error: DecodeError,
 }
 
@@ -2775,6 +2794,31 @@ mod tests {
         );
     }
 
+    /// RFC 4760 §7: "the speaker MAY terminate the BGP session".
+    #[test]
+    fn a_field_of_prefixes_that_cannot_be_read_ends_the_session() {
+        const V6: [u8; 3] = [0, 2, 1];
+        let ends = |family: [u8; 3], next_hop: &[u8], nlri: &[u8]| {
+            let mut value = family.to_vec();
+            value.push(u8::try_from(next_hop.len()).unwrap());
+            value.extend_from_slice(next_hop);
+            value.push(0);
+            value.extend_from_slice(nlri);
+            let len = u8::try_from(value.len()).unwrap();
+            let mut wire = vec![0, 0, 0, len + 3, 0x80, 14, len];
+            wire.extend(value);
+            let d = UpdateMessage::decode(&wire, &EBGP4).unwrap();
+            assert_eq!(d.disabled.len(), 1);
+            d.disabled[0].ends_session
+        };
+        assert!(ends(V6, &[0x20; 16], &[129, 0]));
+        assert!(ends(V6, &[0x20; 16], &[48, 0x20, 1]));
+        assert!(ends(V6, &[0x20; 5], &[]));
+        // The other version of IP; a family with rules of its own (RFC 9552 §8.2.2).
+        assert!(!ends(V6, &[192, 0, 2, 1], &[]));
+        assert!(!ends([0x40, 4, 71], &[192, 0, 2, 1], &[0, 1]));
+    }
+
     #[test]
     fn mp_attribute_errors_disable_the_family() {
         // RFC 4760 §7 + RFC 7606 §7.11.
@@ -2787,6 +2831,7 @@ mod tests {
             d.disabled,
             vec![DisabledFamily {
                 family: AddressFamily::IPV6_UNICAST,
+                ends_session: false,
                 error: DecodeError::update(UpdateSubcode::OptionalAttributeError, attr.to_vec()),
             }]
         );
@@ -3052,6 +3097,7 @@ mod tests {
             d.disabled,
             vec![DisabledFamily {
                 family: AddressFamily::IPV4_UNICAST,
+                ends_session: false,
                 error: DecodeError::update(UpdateSubcode::OptionalAttributeError, attr),
             }]
         );

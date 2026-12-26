@@ -2428,7 +2428,7 @@ impl Peer {
         let ctx = self.reading();
         let families = (self.session.as_ref()).map_or(&[][..], |s| &s.receive_families);
         let decoded = UpdateMessage::decode(body, &ctx);
-        match decoded.and_then(|d| unless_alone(d, families)) {
+        match decoded.and_then(|d| unless_lost(d, families)) {
             Ok(mut decoded) => {
                 self.check_signatures(&mut decoded);
                 let established = self.fsm.state() == State::Established;
@@ -2784,24 +2784,29 @@ fn decode_context(session: Option<&Session>, allow_as_set: bool) -> DecodeContex
     }
 }
 
-/// The families `m` carries routes of, announced or withdrawn, that are not
-/// among `taken`, the families we advertised (RFC 4760 §8), each once.
-/// `update`, or a session reset where it has the only family of the session
-/// disabled and that is one of those that say so: RFC 9552 §8.2.2, "the router
+/// `update`, or a session reset where one of the `families` of the session is lost with it and
+/// that is to end it ([`DisabledFamily::ends_session`](bgpfc_wire::update::DisabledFamily)), or
+/// is the only one, and one of those that say so: RFC 9552 §8.2.2, "the router
 /// MUST perform a 'session reset' when the session is only being used for
 /// BGP-LS".
-fn unless_alone(
+fn unless_lost(
     update: DecodedUpdate,
     families: &[AddressFamily],
 ) -> Result<DecodedUpdate, UpdateError> {
-    match (&update.disabled[..], families) {
-        ([lost, ..], [only]) if lost.family == *only && !only.is_unicast() => Err(UpdateError {
+    let lost = update.disabled.iter().find(|d| {
+        let is_only = families == [d.family] && !d.family.is_unicast();
+        is_only || d.ends_session && families.contains(&d.family)
+    });
+    match lost {
+        Some(lost) => Err(UpdateError {
             notification: lost.error.clone(),
         }),
-        _ => Ok(update),
+        None => Ok(update),
     }
 }
 
+/// The families `m` carries routes of, announced or withdrawn, that are not
+/// among `taken`, the families we advertised (RFC 4760 §8), each once.
 fn unadvertised(m: &UpdateMessage, taken: &[AddressFamily]) -> Vec<AddressFamily> {
     let ipv4 =
         (!m.withdrawn.is_empty() || !m.nlri.is_empty()).then_some(AddressFamily::IPV4_UNICAST);
@@ -3865,12 +3870,13 @@ mod tests {
     }
 
     #[test]
-    fn the_only_family_disabled_ends_the_session_where_its_rfc_says_so() {
+    fn a_lost_family_ends_the_session_where_it_is_said_to() {
         // RFC 9552 §8.2.2.
         let (ls, v4) = (AddressFamily::LINK_STATE, AddressFamily::IPV4_UNICAST);
         let lost = |family| DecodedUpdate {
             disabled: vec![bgpfc_wire::update::DisabledFamily {
                 family,
+                ends_session: false,
                 error: DecodeError::update(
                     bgpfc_wire::error::UpdateSubcode::OptionalAttributeError,
                     vec![1],
@@ -3878,9 +3884,14 @@ mod tests {
             }],
             ..DecodedUpdate::default()
         };
-        let error = unless_alone(lost(ls), &[ls]).unwrap_err();
+        let error = unless_lost(lost(ls), &[ls]).unwrap_err();
         assert_eq!(error.notification, lost(ls).disabled[0].error);
-        assert!(unless_alone(lost(ls), &[v4, ls]).is_ok());
-        assert!(unless_alone(lost(v4), &[v4]).is_ok());
+        assert!(unless_lost(lost(ls), &[v4, ls]).is_ok());
+        assert!(unless_lost(lost(v4), &[v4]).is_ok());
+        // RFC 4760 §7, where the attribute says so, and the session has the family.
+        let mut bad = lost(v4);
+        bad.disabled[0].ends_session = true;
+        assert!(unless_lost(bad.clone(), &[v4, ls]).is_err());
+        assert!(unless_lost(bad, &[ls]).is_ok());
     }
 }

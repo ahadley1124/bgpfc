@@ -464,7 +464,7 @@ included, in hexadecimal:
 | `action` | What was done (RFC 7606 §2) |
 |---|---|
 | `session-reset` | The session ended with a NOTIFICATION. `nlri` is `-`: the routes could not be read |
-| `afi-safi-disable` | The family named in `error` is ignored for the rest of the session |
+| `afi-safi-disable` | The family named in `error` is ignored for the rest of the session: for a next hop of the other IP version, and for families other than those of IP prefixes |
 | `treat-as-withdraw` | The routes in `nlri` were withdrawn |
 | `attribute-discard` | The attribute was dropped, and the routes in `nlri` used without it |
 
