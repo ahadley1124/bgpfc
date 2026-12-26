@@ -179,6 +179,16 @@ impl Way {
         }
     }
 
+    /// The routers that it says are on networks of ours.
+    pub(crate) fn gateways(&self) -> Vec<IpAddr> {
+        match self {
+            Way::Gateway(a) => vec![*a],
+            Way::Labeled(way, _) => way.gateways(),
+            Way::Several(all) => all.iter().flat_map(|(way, _)| way.gateways()).collect(),
+            Way::Recursive(_) | Way::Link(_) | Way::Drop(_) => Vec::new(),
+        }
+    }
+
     /// Its labels, each as an NLRI has them.
     fn labels(&self) -> Box<[u8]> {
         match self {

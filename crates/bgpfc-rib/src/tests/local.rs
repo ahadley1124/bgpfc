@@ -778,6 +778,40 @@ fn routes_of_several_igps_are_chosen_among() {
     assert_eq!(sources(&rib), (None, 0));
 }
 
+/// Another router may tell of a network that we are in as well: what is on it is reached there
+/// all the same, and not through that router.
+#[test]
+fn a_network_of_ours_is_not_gone_to_through_an_igp() {
+    let (mut rib, ..) = rib();
+    let own = networks([way("192.0.2.0/24", Way::Gateway(ip("10.0.0.7")))]);
+    outputs(|o| rib.set_origination(own, now(), o));
+    let gateway = |rib: &Rib| installed(rib)[&p("192.0.2.0/24")].gateway;
+    assert_eq!(gateway(&rib), ip("10.0.0.7"));
+    let learn = |rib: &mut Rib, net: &str| {
+        let found = learned(&[(Some("10.0.0.9"), 2)], 2);
+        outputs(|o| rib.learn(4, vec![(p(net), Some(found))], now(), o));
+    };
+    learn(&mut rib, "10.0.0.0/24");
+    assert_eq!(gateway(&rib), ip("10.0.0.7"));
+    // Nor does it matter that it tells of the router alone, which is a neighbor of ours for this
+    // route. One that is `recursive` goes by what it tells, until that router is one as well.
+    learn(&mut rib, "10.0.0.7/32");
+    learn(&mut rib, "10.0.0.8/32");
+    assert_eq!(gateway(&rib), ip("10.0.0.7"));
+    let far = |rib: &Rib| installed(rib)[&p("198.18.0.0/24")].gateway;
+    let first = way("192.0.2.0/24", Way::Gateway(ip("10.0.0.7")));
+    let recursive = way("198.18.0.0/24", Way::Recursive(ip("10.0.0.8")));
+    let mut own = vec![first, recursive];
+    outputs(|o| rib.set_origination(networks(own.clone()), now(), o));
+    assert_eq!((gateway(&rib), far(&rib)), (ip("10.0.0.7"), ip("10.0.0.9")));
+    own.push(way("192.0.3.0/24", Way::Gateway(ip("10.0.0.8"))));
+    outputs(|o| rib.set_origination(networks(own), now(), o));
+    assert_eq!((gateway(&rib), far(&rib)), (ip("10.0.0.7"), ip("10.0.0.8")));
+    // One to more than the network says as little.
+    learn(&mut rib, "10.0.0.0/8");
+    assert_eq!(gateway(&rib), ip("10.0.0.7"));
+}
+
 /// A static route with several ways goes those that there are.
 #[test]
 fn a_static_route_goes_several_ways() {
