@@ -75,6 +75,8 @@ pub enum Way {
     Unreachable,
     /// `prohibit`.
     Prohibit,
+    /// The same, with these labels on what goes there, the first one the outermost.
+    Labeled(Box<Way>, Vec<u32>),
     /// Several of the first and the third kind, each with its `weight`.
     Several(Vec<(Way, u16)>),
 }
@@ -259,6 +261,30 @@ impl Config {
     #[must_use]
     pub fn device(&self) -> Option<&str> {
         self.vrf.as_ref().map(|v| v.name.as_str())
+    }
+
+    /// The interface of the VRF that the neighbor `n` is in, if that is not the default one.
+    #[must_use]
+    pub fn device_of<'a>(&'a self, n: &'a Neighbor) -> Option<&'a str> {
+        if self.bird.is_none() {
+            // One in the VPN is not in the VRF.
+            return self.device().filter(|_| !n.is_in_vpn());
+        }
+        n.also.iter().find_map(|a| match a {
+            Also::Vrf(name) => Some(&**name),
+            _ => None,
+        })
+    }
+
+    /// The interface of the VRF that BFD is for: that of the first neighbor that has it, as all
+    /// have to be of one.
+    #[must_use]
+    pub fn device_of_bfd(&self) -> Option<&str> {
+        if self.bird.is_none() {
+            return self.device();
+        }
+        let mut all = self.neighbor_blocks().filter(|n| n.bfd.is_some());
+        all.next().and_then(|n| self.device_of(n))
     }
 
     /// The prefix list called `name`.
@@ -1606,6 +1632,8 @@ pub enum Also {
     Waits(Waits),
     /// `advertise hostname`: the capability as it goes into the OPEN.
     Advertise(Capability),
+    /// `vrf`: the interface of the VRF that it is in.
+    Vrf(std::sync::Arc<str>),
 }
 
 /// `send-hold-time` (RFC 9687 §4.4, §6).

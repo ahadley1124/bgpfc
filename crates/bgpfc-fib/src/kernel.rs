@@ -86,6 +86,8 @@ const RTNH_F_DEAD: u8 = 1;
 pub(crate) const IFINFOMSG_LEN: usize = 16;
 /// `IFLA_IFNAME` (`<linux/if_link.h>`): the name, NUL-terminated.
 const IFLA_IFNAME: u16 = 3;
+/// `IFLA_MASTER`: what it is enslaved to.
+const IFLA_MASTER: u16 = 10;
 /// `IFF_UP` (`<linux/if.h>`): administratively up.
 const IFF_UP: u32 = 0x1;
 
@@ -185,6 +187,8 @@ pub struct Link {
     pub up: bool,
     /// Whether it has a carrier (`IFF_LOWER_UP`).
     pub carrier: bool,
+    /// The interface that it is part of, such as that of a VRF (`IFLA_MASTER`).
+    pub master: Option<u32>,
 }
 
 /// What one notification says, for a reader of the routes a next hop may
@@ -494,11 +498,13 @@ pub fn decode_link(payload: &[u8]) -> Result<Option<Link>, NetlinkError> {
     };
     let [_, _, _, _, i0, i1, i2, i3, f0, f1, f2, f3, ..] = *head;
     let flags = u32::from_ne_bytes([f0, f1, f2, f3]);
-    let mut name = String::new();
+    let (mut name, mut master) = (String::new(), None);
     for Attr { ty, value } in netlink::parse_attrs(rest)? {
         if ty == IFLA_IFNAME {
             let end = value.iter().position(|&b| b == 0).unwrap_or(value.len());
             name = String::from_utf8_lossy(&value[..end]).into_owned();
+        } else if ty == IFLA_MASTER {
+            master = route::parse_u32(value);
         }
     }
     let index = i32::from_ne_bytes([i0, i1, i2, i3]);
@@ -510,6 +516,7 @@ pub fn decode_link(payload: &[u8]) -> Result<Option<Link>, NetlinkError> {
             name,
             up: flags & IFF_UP != 0,
             carrier: flags & IFF_LOWER_UP != 0,
+            master,
         }))
 }
 
@@ -913,6 +920,7 @@ mod tests {
             name: "ar".to_owned(),
             up,
             carrier: up,
+            master: None,
         };
         assert_eq!(
             event(&message(&down), Of::main(186)).unwrap(),

@@ -3,6 +3,7 @@
 //! What bgpfcd does otherwise than the file asks for is an error here. Where BIRD has a
 //! default that bgpfcd's own language has another for, BIRD's counts.
 
+pub(super) mod labels;
 mod neighbor;
 mod planes;
 
@@ -48,21 +49,19 @@ fn preference(kind: &Kind) -> u32 {
         Kind::Pipe(_) => 70,
         Kind::Kernel(_) => 10,
         Kind::Ospf(_) => 150,
+        Kind::L3vpn(_) => 0,
         _ => 100,
     }
 }
 
 /// What only the kernel's side of bgpfcd knows of a route, or nobody here.
-const ELSEWHERE: [Known; 10] = [
+const ELSEWHERE: [Known; 7] = [
     Known::Ifindex,
     Known::Weight,
     Known::Onlink,
     Known::GwMpls,
     Known::IgpMetric,
     Known::LocalMetric,
-    Known::MplsLabel,
-    Known::MplsPolicy,
-    Known::MplsClass,
     Known::AspaProviders,
 ];
 
@@ -199,6 +198,7 @@ fn one(
     l.rpki();
     l.stations_and_dumps();
     l.neighbors();
+    l.labels();
     l.shown(whole);
     if l.errors.is_empty() {
         l.config.bird = Some(Box::new(l.bird));
@@ -215,11 +215,12 @@ fn family(name: &str) -> Option<AddressFamily> {
         "ipv6" => AddressFamily::IPV6_UNICAST,
         "ipv4 mpls" => AddressFamily::IPV4_LABELED,
         "ipv6 mpls" => AddressFamily::IPV6_LABELED,
-        "vpn4 mpls" => AddressFamily::IPV4_VPN,
-        "vpn6 mpls" => AddressFamily::IPV6_VPN,
+        "vpn4" | "vpn4 mpls" => AddressFamily::IPV4_VPN,
+        "vpn6" | "vpn6 mpls" => AddressFamily::IPV6_VPN,
         "flow4" => AddressFamily::IPV4_FLOW,
         "flow6" => AddressFamily::IPV6_FLOW,
         "evpn" => AddressFamily::EVPN,
+        "mpls" => AddressFamily::LABELS,
         _ => return None,
     })
 }
@@ -355,24 +356,6 @@ impl<'f> Lower<'f> {
         self.vrf();
     }
 
-    /// All protocols are of one VRF, or of none.
-    fn vrf(&mut self) {
-        let mut all = self.protocols().filter(|p| {
-            matches!(
-                p.kind,
-                Kind::Bgp(_) | Kind::Kernel(_) | Kind::Direct(_) | Kind::Static(_)
-            )
-        });
-        let Some(first) = all.next() else { return };
-        if let Some(other) = all.find(|p| p.vrf != first.vrf) {
-            self.wrong(&other.at, "bgpfcd is of one VRF: run one for each");
-        }
-        self.config.vrf = first.vrf.as_ref().map(|name| crate::ast::Vrf {
-            name: name.to_string(),
-            vpn: None,
-        });
-    }
-
     /// The routes that go to the kernel.
     fn kernels(&mut self) {
         let fib = &mut self.config.fib;
@@ -393,8 +376,12 @@ impl<'f> Lower<'f> {
             let family = match c.name.as_str() {
                 "ipv4" => AddressFamily::IPV4_UNICAST,
                 "ipv6" => AddressFamily::IPV6_UNICAST,
+                "mpls" => AddressFamily::LABELS,
                 _ => {
-                    self.wrong(&c.at, "bgpfcd has IP routes alone for the kernel");
+                    self.wrong(
+                        &c.at,
+                        "bgpfcd has routes to IP prefixes and labels for the kernel",
+                    );
                     continue;
                 }
             };
@@ -408,6 +395,10 @@ impl<'f> Lower<'f> {
                 continue;
             }
             let own = (k.table, k.metric, k.paths);
+            if family == AddressFamily::LABELS {
+                self.labels_for_kernel(p, c, k);
+                continue;
+            }
             if seen.is_some_and(|s| s != own) {
                 self.wrong(
                     &p.at,
@@ -438,6 +429,23 @@ impl<'f> Lower<'f> {
                 relax: true,
             };
         }
+    }
+
+    /// The routes to labels go to the one table that the kernel has for them.
+    fn labels_for_kernel(&mut self, p: &Protocol, c: &Channel, k: &super::others::Kernel) {
+        if k.table.is_some() || k.metric.is_some() || k.paths.is_some() || k.learn != Learn::None {
+            let text = "bgpfcd has no `kernel table`, `metric`, `merge paths` and `learn` for the \
+                        kernel's routes to labels";
+            self.wrong(&p.at, text);
+        }
+        self.config.fib.persist |= k.persist;
+        let export = c.export.clone().unwrap_or(Through::None);
+        if export != Through::None {
+            self.config.fib.mode = FibMode::Install;
+        }
+        let through = ChannelFilter::new(AddressFamily::LABELS, export);
+        self.check(&c.at, Some(&through.through), true);
+        self.bird.kernel.push(through);
     }
 
     /// What the filter of a channel may do. BIRD's filters see more of a route than bgpfcd's:
@@ -521,6 +529,9 @@ impl<'f> Lower<'f> {
                 self.wrong(at, format!("bgpfcd has no `{what}` for `static`"));
             }
             let mut settings: Vec<Statement> = Vec::new();
+            if let Some(m) = labels::giving(p).filter(|m| m.name != c.name) {
+                settings.push(labels::label_by(m.labels.policy));
+            }
             for r in &s.routes {
                 if let Net::Roa(..) | Net::Aspa(_) = r.net {
                     let text = format!("Route {} incompatible with channel type", r.net);
@@ -531,6 +542,28 @@ impl<'f> Lower<'f> {
                     continue;
                 };
                 network.source = self.place(p);
+                if let Some(label) = r.label {
+                    if labels::giving(p).is_none() {
+                        let text = format!(
+                            "Route {} has MPLS label, but MPLS channel not specified",
+                            r.net
+                        );
+                        self.wrong(&r.at, text);
+                    }
+                    let own = vec![
+                        labels::label_by(super::LabelPolicy::Static),
+                        set(Known::MplsLabel, label),
+                    ];
+                    settings.push(only_for(&r.net, &p.name, own));
+                }
+                if let Some((family, key)) = labels::object(&r.net) {
+                    if let Some(f) = &r.with {
+                        self.check(&r.at, Some(&Through::Filter(Arc::clone(f))), false);
+                        settings.push(only_for(&r.net, &p.name, own_statements(f)));
+                    }
+                    self.bird.objects.push((family, key, network));
+                    continue;
+                }
                 let same = networks.iter().filter(|(_, n)| n.prefix == network.prefix);
                 if same.clone().any(|(_, n)| n.source == network.source) {
                     let text = format!("bgpfcd has one route to {} a protocol", network.prefix);
@@ -539,12 +572,12 @@ impl<'f> Lower<'f> {
                 }
                 if let Some(f) = &r.with {
                     self.check(&r.at, Some(&Through::Filter(Arc::clone(f))), false);
-                    settings.push(only_for(network.prefix, &p.name, f));
+                    settings.push(only_for(&r.net, &p.name, own_statements(f)));
                 }
                 networks.push((c.pipes, network));
             }
             let Some(family) = family(&c.name) else {
-                self.wrong(&c.at, "bgpfcd has static routes to IP prefixes alone");
+                self.wrong(&c.at, "bgpfcd has no static routes of this kind");
                 continue;
             };
             self.check(&c.at, c.import.as_ref(), false);
@@ -557,7 +590,7 @@ impl<'f> Lower<'f> {
             let own = c.preference.unwrap_or(preference(&p.kind));
             into(&mut channels, family, (&p.name, import, own));
         }
-        if networks.is_empty() {
+        if channels.is_empty() {
             self.taken_routes();
             return;
         }
@@ -629,7 +662,9 @@ impl<'f> Lower<'f> {
 
     /// The one channel of a protocol that has one.
     fn own_channel(&mut self, p: &'f Protocol) -> Option<&'f Channel> {
-        if let [c] = &p.channels[..] {
+        // The routes to labels are of the protocol itself, unless there is nothing else.
+        let mut all = p.channels.iter().filter(|c| c.name != "mpls");
+        if let (Some(c), None) = (all.next().or(p.channels.first()), all.next()) {
             return Some(c);
         }
         let what = if p.channels.is_empty() {
@@ -642,15 +677,20 @@ impl<'f> Lower<'f> {
     }
 
     fn network(&mut self, r: &Route) -> Option<Network> {
-        let Net::Ip(prefix) = r.net else {
-            self.wrong(&r.at, "bgpfcd has static routes to IP prefixes alone");
-            return None;
+        let prefix = match (r.net, labels::object(&r.net)) {
+            (Net::Ip(prefix), _) => prefix,
+            // It is named beside it.
+            (_, Some(_)) => Prefix::Object([0; 4]),
+            _ => {
+                self.wrong(&r.at, "bgpfcd has no static routes of this kind");
+                return None;
+            }
         };
         let way = match &r.to {
             To::Blackhole | To::Nothing => None,
             To::Unreachable => Some(Way::Unreachable),
             To::Prohibit => Some(Way::Prohibit),
-            To::Recursive(a) => Some(Way::Recursive(*a)),
+            To::Recursive(a, labels) => Some(with_labels(Way::Recursive(*a), labels)),
             To::Providers(_) => {
                 self.wrong(&r.at, "bgpfcd has static routes to IP prefixes alone");
                 return None;
@@ -687,7 +727,7 @@ impl<'f> Lower<'f> {
             let text = format!("bgpfcd has no `{what}` for static routes");
             self.wrong(at, text);
         }
-        match (hop.gateway, &hop.interface) {
+        let way = match (hop.gateway, &hop.interface) {
             (Some(a), Some(name)) => {
                 let on_link = scope::parse(&format!("{a}%{name}"));
                 if on_link.is_none() {
@@ -698,7 +738,8 @@ impl<'f> Lower<'f> {
             (Some(a), None) => Some(Way::Gateway(a)),
             (None, Some(name)) => Some(Way::Link(name.to_string())),
             (None, None) => None,
-        }
+        };
+        way.map(|way| with_labels(way, &hop.labels))
     }
 
     /// `direct`, and `learn` of `kernel`.
@@ -993,11 +1034,17 @@ impl<'f> Lower<'f> {
                 }
             };
             let channels = p.channels.iter().map(|c| ShownChannel {
-                name: c.name.as_str().into(),
+                name: c.name.replace(' ', "-").into(),
                 table: whole.table_of(c),
-                preference: c.preference.unwrap_or(preference(&p.kind)),
+                preference: c.preference.unwrap_or(match p.kind {
+                    Kind::L3vpn(_) => labels::preference(&c.name),
+                    _ => preference(&p.kind),
+                }),
                 import: text(c.import.as_ref(), "ACCEPT"),
-                export: text(c.export.as_ref(), "REJECT"),
+                export: match p.kind {
+                    Kind::L3vpn(_) if c.name != "mpls" => text(c.export.as_ref(), "ACCEPT"),
+                    _ => text(c.export.as_ref(), "REJECT"),
+                },
                 keeps: c.keep_filtered || c.bgp.import_table,
                 next_hop: c.bgp.next_hop_address,
             });
@@ -1013,6 +1060,7 @@ impl<'f> Lower<'f> {
                 Kind::Mrt(_) => "MRT",
                 Kind::Bmp(_) => "BMP",
                 Kind::Ospf(_) => "OSPF",
+                Kind::L3vpn(_) => "L3VPN",
                 _ => "Pipe",
             };
             let pipe = match &p.kind {
@@ -1033,6 +1081,7 @@ impl<'f> Lower<'f> {
                 kind,
                 disabled: p.disabled,
                 description: p.description.clone(),
+                vrf: p.vrf.clone(),
                 channels,
                 pipe,
             });
@@ -1099,19 +1148,33 @@ fn one_if(e: Expr, then: Vec<Statement>, other: Vec<Statement>) -> Statement {
     }
 }
 
-/// What `f`, the settings of the static route to `prefix` of `protocol`, does, for that route.
-fn only_for(prefix: Prefix, protocol: &Arc<str>, f: &Filter) -> Statement {
+/// `way`, with `labels` on what goes there if there are any.
+fn with_labels(way: Way, labels: &[u32]) -> Way {
+    if labels.is_empty() {
+        way
+    } else {
+        Way::Labeled(Box::new(way), labels.to_vec())
+    }
+}
+
+/// What `f`, the settings of a static route, does: it goes on with the filter of the channel, and
+/// not with an `accept` of its own.
+fn own_statements(f: &Filter) -> Vec<Statement> {
+    let mut body = f.body.clone();
+    body.pop();
+    body
+}
+
+/// `body` for the static route to `net` of `protocol` alone.
+fn only_for(net: &Net, protocol: &Arc<str>, body: Vec<Statement>) -> Statement {
     let has = |known, value| {
         let pair = (Expr::Get(Attribute::Known(known)), Expr::Is(value));
         Expr::Two(Op::Is, Box::new(pair))
     };
     let is = Expr::And(Box::new((
-        has(Known::Net, Value::Net(Net::Ip(prefix))),
+        has(Known::Net, Value::Net(*net)),
         has(Known::Proto, Value::Text(Arc::clone(protocol))),
     )));
-    let mut body = f.body.clone();
-    // It goes on with the filter of the channel, and not with an `accept` of its own.
-    body.pop();
     one_if(is, body, Vec::new())
 }
 

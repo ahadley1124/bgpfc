@@ -1,7 +1,8 @@
 //! `show route` and `show static`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -10,10 +11,10 @@ use std::time::Instant;
 use bgpfc_birdc::command::{Channel, Destination, Exports, Protocols, ShowRoute, Stats, Tables};
 use bgpfc_birdc::reply::code;
 use bgpfc_config::ast as config;
-use bgpfc_config::bird::Igp;
+use bgpfc_config::bird::{Igp, object};
 use bgpfc_fib::Hop as FibHop;
 use bgpfc_filter::value::{PathText, extended_text};
-use bgpfc_filter::{Attribute, Symbol, Symbols, Value};
+use bgpfc_filter::{Attribute, Net, Symbol, Symbols, Value};
 use bgpfc_fsm::State;
 use bgpfc_policy::bird::{self, Shows};
 use bgpfc_rib::multipath::Weighted;
@@ -22,11 +23,14 @@ use bgpfc_rib::{AttrSet, Extra, Forward, LocalSource, OriginSaid};
 use bgpfc_rpki::{Vrp, VrpSet};
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::community::Community;
+use bgpfc_wire::encap::Encap;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
+use bgpfc_wire::vpn::Label;
 
 use super::coordinator::View;
+use super::labels;
 use super::pipes;
 use super::protocols::Other;
 use super::tables::{self, Holds, Listed, NO_TABLES, roa};
@@ -43,6 +47,10 @@ fn preference(r: &RouteReport) -> u32 {
         None => 100,
         Some(LocalSource::Redistributed) => 10,
         Some(LocalSource::Learned) => 150,
+        // RFC 4364 §4.3.1: what of the VPNs is not our own is told by the family.
+        Some(LocalSource::Crossed) if r.name.is_none() => 80,
+        Some(LocalSource::Crossed) => 120,
+        Some(LocalSource::Labeled) => 0,
         Some(_) => 200,
     })
 }
@@ -78,6 +86,7 @@ struct Way {
     interface: Option<String>,
     cost: u32,
     onlink: bool,
+    encap: Encap,
 }
 
 /// Who routes go to.
@@ -131,6 +140,8 @@ struct Shown<'a> {
     names: HashMap<IpAddr, Arc<str>>,
     /// Those of all protocols of a file in BIRD's language, in its order.
     own: Vec<Arc<str>>,
+    /// Of which kind each of them is.
+    kinds: Vec<&'static str>,
     /// What the operator calls the attributes of the configuration, by their numbers.
     named: &'a dyn Fn(u16) -> Option<(String, Attribute)>,
     /// The names of the interfaces.
@@ -147,10 +158,27 @@ struct Shown<'a> {
     grouped: HashMap<IpAddr, Grouped>,
     ways: HashMap<Target, Way>,
     recursive: Recursive,
+    /// Whether routes to labels go to the kernel.
+    leads_labels: bool,
     /// What a filter may validate with.
     records: bird::Records,
     /// The names of the tables for IPv4 and for IPv6.
     table_of: [String; 2],
+}
+
+/// Where `r` leads, as filters have it.
+fn net_of(r: &RouteReport) -> Net {
+    let named = r.name.as_ref();
+    let named = named.and_then(|(family, key)| bird::labels::net(*family, key));
+    named.unwrap_or(Net::Ip(r.prefix))
+}
+
+/// The static routes of `config`, each with where it leads.
+fn statics_of(config: &bgpfc_config::Config) -> impl Iterator<Item = (Net, &config::Network)> {
+    let networks = config.originate.iter().flat_map(|o| &o.networks);
+    let others = config.bird.iter().flat_map(|b| &b.objects);
+    let others = others.filter_map(|(f, key, n)| Some((bird::labels::net(*f, key)?, n)));
+    networks.map(|n| (Net::Ip(n.prefix), n)).chain(others)
 }
 
 /// The routes to a table of a file in BIRD's language whose next hops are looked for in a table.
@@ -162,7 +190,9 @@ struct Recursive {
     /// through a `pipe` says no more where its next hop was found.
     neighbors: HashMap<IpAddr, bool>,
     /// The static ones, by the protocol, likewise.
-    statics: HashMap<(Prefix, Option<u16>), bool>,
+    statics: HashMap<(Net, Option<u16>), bool>,
+    /// Their next hops, by the protocol, which the routes to their labels have as well.
+    of_labels: HashSet<(IpAddr, Option<u16>)>,
 }
 
 impl Recursive {
@@ -174,18 +204,24 @@ impl Recursive {
         let far = |n: &&config::Neighbor| n.next_hop_check == config::NextHopCheck::Off;
         let is_its = |n: &config::Neighbor| n.name.as_ref().is_some_and(|n| own.has_table(n, name));
         let neighbors = config.neighbor_blocks().filter(far);
-        let mut statics = HashMap::new();
-        for n in config.originate.iter().flat_map(|o| &o.networks) {
-            if let Some(config::Way::Recursive(_)) = n.way {
+        let (mut statics, mut of_labels) = (HashMap::new(), HashSet::new());
+        for (net, n) in statics_of(config) {
+            let way = match &n.way {
+                Some(config::Way::Labeled(way, _)) => Some(&**way),
+                way => way.as_ref(),
+            };
+            if let Some(config::Way::Recursive(to)) = way {
+                of_labels.insert((*to, n.source));
                 let of = n.source.and_then(|s| own.protocols.get(usize::from(s)));
                 let is_its = of.is_some_and(|p| own.has_table(&p.name, name));
-                statics.insert((n.prefix, n.source), is_its);
+                statics.insert((net, n.source), is_its);
             }
         }
         Recursive {
             known: true,
             neighbors: neighbors.map(|n| (n.addr, is_its(n))).collect(),
             statics,
+            of_labels,
         }
     }
 
@@ -193,9 +229,19 @@ impl Recursive {
     fn has(&self, r: &RouteReport) -> Option<bool> {
         if LocalSource::of(r.peer) == Some(LocalSource::Originated) {
             let source = r.attrs.extra().and_then(|e| e.source);
-            return self.statics.get(&(r.prefix, source)).copied();
+            return self.statics.get(&(net_of(r), source)).copied();
+        }
+        if LocalSource::of(r.peer) == Some(LocalSource::Labeled) {
+            let source = r.attrs.extra().and_then(|e| e.source);
+            let has = self.of_labels.contains(&(r.attrs.next_hop_addr(), source));
+            return has.then_some(true);
         }
         self.neighbors.get(&r.peer).copied()
+    }
+
+    /// The same of one to a label that was given to a route of the neighbor `of`.
+    fn has_label_of(&self, of: IpAddr) -> Option<bool> {
+        self.neighbors.get(&of).copied()
     }
 }
 
@@ -211,6 +257,7 @@ fn ways_of(all: NextHopsReport) -> HashMap<Target, Way> {
             interface: n.interface,
             cost,
             onlink: hop.is_some_and(|h| h.onlink),
+            encap: hop.map_or(Encap::None, |h| h.encap),
         };
         (n.to, way)
     });
@@ -259,6 +306,71 @@ impl Shown<'_> {
         }
     }
 
+    /// Of which kind the protocol is that `r`, a route of our own, is from.
+    fn kind(&self, r: &RouteReport) -> Option<&'static str> {
+        let source = r.attrs.extra()?.source?;
+        self.kinds.get(usize::from(source)).copied()
+    }
+
+    /// The neighbor that `r` is from, or the one whose routes have the label that it is to.
+    ///
+    /// Time: O(1), and for the latter O(n), n the neighbors.
+    fn neighbor_of(&self, r: &RouteReport) -> Option<IpAddr> {
+        match LocalSource::of(r.peer) {
+            None => Some(r.peer),
+            Some(LocalSource::Labeled) if self.kind(r) == Some("BGP") => {
+                let name = self.own.get(usize::from(r.attrs.extra()?.source?))?;
+                self.names.iter().find(|(_, n)| *n == name).map(|(a, _)| *a)
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// Whether the next hop of `r` was looked for in a table, and whether in one that is shown.
+    fn recursive(&self, r: &RouteReport) -> Option<bool> {
+        match (LocalSource::of(r.peer), self.neighbor_of(r)) {
+            (Some(_), Some(of)) => self.recursive.has_label_of(of),
+            _ => self.recursive.has(r),
+        }
+    }
+
+    /// The lines on where `r` goes that are after its first one.
+    fn write_ways(&self, r: &RouteReport, line: &mut String, out: &mut dyn Out) -> io::Result<()> {
+        line.clear();
+        let hops = r.attrs.extra().and_then(|e| e.hops.as_deref());
+        match (r.kernel, hops) {
+            (Some(via), _) => self.write_kernel_hop(line, via),
+            (None, Some(hops)) => return self.write_hops(hops, out),
+            (None, None) => write_hop(line, self.ways.get(&r.used.target()), &r.used),
+        }
+        out.line(code::ROUTE, line)
+    }
+
+    /// What is said of a route of ours to a label or through `l3vpn` after its preference: the
+    /// metric that it came with or, of one that BGP is told of, that of its next hop.
+    fn write_metric(&self, r: &RouteReport, line: &mut String) {
+        if let Some(LocalSource::Labeled) = LocalSource::of(r.peer)
+            && self.kind(r) != Some("L3VPN")
+        {
+            let way = self.ways.get(&r.used.target());
+            let cost = way.map_or(0, |w| w.cost);
+            // It is said of those of BGP alone.
+            if cost > 0 && self.neighbor_of(r).is_some() && self.recursive(r).is_some() {
+                line.push('/');
+                line.push_str(&metric(cost, "?"));
+            }
+        } else {
+            let cost = r.attrs.extra().and_then(|e| e.cost);
+            line.push('/');
+            line.push_str(&metric(cost.unwrap_or(UNKNOWN_COST), "?"));
+        }
+        line.push(')');
+        // There is no path, whose last AS would be here.
+        if self.neighbor_of(r).is_some() {
+            line.push_str(" []");
+        }
+    }
+
     /// Whether it is one of those that were asked for, and what the filter made of it.
     fn wants(&self, r: &RouteReport) -> Shows {
         let is_from = |p: &String| *self.name(r.peer, r.attrs.extra()) == **p;
@@ -271,7 +383,7 @@ impl Shown<'_> {
         let way = self.ways.get(&r.attrs.target());
         let route = bgpfc_policy::Route {
             prefix: r.prefix,
-            family: r.prefix.family(),
+            family: (r.name.as_ref()).map_or(r.prefix.family(), |(family, _)| *family),
             attrs: &r.attrs,
             neighbor: r.peer,
             // Nothing in a filter of a command asks for these.
@@ -296,6 +408,8 @@ impl Shown<'_> {
             interface: (interface.as_deref()).or_else(|| way.and_then(|w| w.interface.as_deref())),
             cost: way.map_or(0, |w| w.cost),
             records: &self.records,
+            net: (r.name.as_ref()).and_then(|(family, key)| bird::labels::net(*family, key)),
+            kind: self.kind(r),
         };
         bird::shows(filter, &route, &|from, extra| self.name(from, extra), &more)
     }
@@ -350,11 +464,13 @@ impl Shown<'_> {
         let way = self.ways.get(&used.target());
         line.clear();
         if first {
-            control::write_destination(line, r);
+            labels::destination(line, r);
         }
         text::left(line, 0, 20);
-        let discards = used.forward() == Forward::Discard;
-        line.push_str(match drops(used) {
+        let found = way.and_then(|w| w.gateway);
+        let is_lost = used.forward().is_loose() && found.is_none();
+        let drops = drops(used).or(is_lost.then_some("unreachable"));
+        line.push_str(match drops {
             Some("prohibit") => " prohibited [",
             Some("unreachable") => " unreachable [",
             Some(_) => " blackhole [",
@@ -365,15 +481,30 @@ impl Shown<'_> {
             None => line.push_str(&self.name(r.peer, a.extra())),
         }
         line.push(' ');
+        let of = self.neighbor_of(r).unwrap_or(r.peer);
         match r.changed {
             Some(at) => line.push_str(&(self.changed)(at)),
-            None => line.push_str(self.since.get(&r.peer).unwrap_or(&self.started)),
+            None => line.push_str(self.since.get(&of).unwrap_or(&self.started)),
         }
-        if own.is_none() && way.and_then(|w| w.gateway) != Some(r.peer) {
+        let from = match own {
+            None => Some(r.peer),
+            Some(_) => a.extra().and_then(|e| e.from),
+        };
+        if let Some(from) = from.filter(|f| found != Some(*f)) {
             line.push_str(" from ");
-            text::address(line, r.peer);
+            text::address(line, from);
         }
-        line.push_str(if r.best { "] *" } else { "]" });
+        // The kernel has no way for labels that drops packets.
+        let is_refused = self.leads_labels
+            && drops.is_some()
+            && r.name
+                .as_ref()
+                .is_some_and(|n| n.0 == AddressFamily::LABELS);
+        line.push_str(match (r.best, is_refused) {
+            (true, true) => "] !",
+            (true, false) => "] *",
+            (false, _) => "]",
+        });
         let ospf = own.and_then(|_| bird::ospf_line(a.extra()?, preference(r)));
         if ospf.is_none() {
             line.push_str(" (");
@@ -384,6 +515,8 @@ impl Shown<'_> {
         }
         if let Some(ospf) = &ospf {
             line.push_str(ospf);
+        } else if let Some(LocalSource::Crossed | LocalSource::Labeled) = own {
+            self.write_metric(r, line);
         } else if own.is_none() {
             // By the community alone, as it is where the route is stale for a longer time.
             if a.communities().any(|c| c == Community::LLGR_STALE) {
@@ -405,43 +538,37 @@ impl Shown<'_> {
             line.push(')');
         }
         out.line(code::ROUTE, line)?;
-        if !discards {
-            line.clear();
-            let hops = a.extra().and_then(|e| e.hops.as_deref());
-            match (r.kernel, hops) {
-                (Some(via), _) => self.write_kernel_hop(line, via),
-                (None, Some(hops)) => return self.write_hops(r, hops, out),
-                (None, None) => write_hop(line, way, used),
-            }
-            out.line(code::ROUTE, line)?;
+        if drops.is_none() {
+            self.write_ways(r, line, out)?;
         }
-        self.rest(r, out)
-    }
-
-    /// What `all` shows besides.
-    fn rest(&self, r: &RouteReport, out: &mut dyn Out) -> io::Result<()> {
         if self.asked.verbose {
             self.attributes(r, out)?;
         }
         Ok(())
     }
 
-    /// The ways of a route that goes several at once, and the rest.
-    fn write_hops(&self, r: &RouteReport, hops: &[Weighted], out: &mut dyn Out) -> io::Result<()> {
+    /// The ways of a route that goes several at once, or one that it came with.
+    fn write_hops(&self, hops: &[Weighted], out: &mut dyn Out) -> io::Result<()> {
         for h in hops {
             let on = h.hop.oif.and_then(|oif| self.links.get(oif));
             let on = on.as_deref().unwrap_or("---");
-            let weight = h.weight;
-            let text = if h.hop.is_link() {
-                // NOTE(interop): BIRD says nothing of its weight.
-                format!("\tdev {on}")
+            let labels = labels::within(h.hop.encap);
+            let mut text = if h.hop.is_link() {
+                format!("\tdev {on}{labels}")
             } else {
                 let gateway = scope::raw(h.hop.gateway);
-                format!("\tvia {gateway} on {on} weight {weight}")
+                format!("\tvia {gateway} on {on}{labels}")
             };
+            if h.hop.onlink {
+                text.push_str(" onlink");
+            }
+            // NOTE(interop): BIRD says nothing of the weight of a link.
+            if hops.len() > 1 && !h.hop.is_link() {
+                let _ = write!(text, " weight {}", h.weight);
+            }
             out.line(code::ROUTE, &text)?;
         }
-        self.rest(r, out)
+        Ok(())
     }
 }
 
@@ -471,16 +598,28 @@ impl Shown<'_> {
         let mut say =
             |name: &str, value: &str| out.line(code::ATTRIBUTE, &format!("\t{name}: {value}"));
         let to = a.next_hop_addr();
-        let found = self.recursive.has(r);
+        let found = self.recursive(r);
         if found == Some(true) {
             let table = self.table_of[usize::from(to.is_ipv6())].as_str();
-            say("hostentry", &format!("via {to} table {table}"))?;
-        }
-        say("preference", &preference(r).to_string())?;
-        if let (Some(_), Some(way)) = (found, self.ways.get(&r.used.target())) {
-            say("local_metric", &metric(way.cost, "unknown"))?;
+            let labels = labels::asked_for(a);
+            say("hostentry", &format!("via {to} table {table}{labels}"))?;
         }
         let from = LocalSource::of(r.peer);
+        // Those of a label are the same whoever has it.
+        if from != Some(LocalSource::Labeled) {
+            say("preference", &preference(r).to_string())?;
+        }
+        let first = a.extra().and_then(|e| e.from);
+        let way = self.ways.get(&r.used.target()).filter(|_| found.is_some());
+        let came_with = a.extra().and_then(|e| e.cost.filter(|_| e.hops.is_some()));
+        let is_found = |w: &&Way| w.gateway.is_some();
+        if let Some(cost) = way
+            .filter(is_found)
+            .map(|w| w.cost)
+            .or(came_with.filter(|_| first.is_some()))
+        {
+            say("local_metric", &metric(cost, "unknown"))?;
+        }
         let source = match from {
             None => "BGP",
             Some(LocalSource::Originated) => "static",
@@ -491,16 +630,27 @@ impl Shown<'_> {
             Some(LocalSource::Redistributed) => "inherit",
             Some(LocalSource::Aggregated) => "aggregated",
             Some(LocalSource::Learned) => a.extra().map_or("OSPF", bird::ospf_source),
-            Some(LocalSource::Crossed | LocalSource::Labeled) => "L3VPN",
+            Some(LocalSource::Labeled) => match self.kind(r) {
+                Some("BGP") => "BGP",
+                Some("Static") => "static",
+                _ => "L3VPN",
+            },
+            Some(LocalSource::Crossed) => "L3VPN",
         };
-        if from.is_none() {
-            say("from", &r.peer.to_string())?;
+        if let Some(from) = first.or(from.is_none().then_some(r.peer)) {
+            say("from", &from.to_string())?;
         }
         say("source", source)?;
+        for (name, value) in a
+            .extra()
+            .map_or_else(Vec::new, |e| bird::labels::shown(e.label))
+        {
+            say(name, &value)?;
+        }
         let next_hop = from.is_none() || a.next_hop_addr() != r.used.next_hop_addr();
         bgp_attributes(
             a,
-            (from.is_some(), next_hop),
+            (from.is_some() && first.is_none(), next_hop),
             self.ids.get(&r.peer),
             &mut say,
         )?;
@@ -550,6 +700,7 @@ fn write_hop(line: &mut String, way: Option<&Way>, a: &AttrSet) {
     text::address(line, gateway.unwrap_or(a.next_hop_addr()));
     line.push_str(" on ");
     line.push_str(interface.unwrap_or("---"));
+    line.push_str(&way.map_or_else(String::new, |w| labels::within(w.encap)));
     if way.is_some_and(|w| w.onlink) {
         line.push_str(" onlink");
     }
@@ -617,6 +768,12 @@ fn bgp_attributes(
         "bgp_otc",
         a.otc().iter().map(|asn| asn.0.to_string()).collect(),
     )?;
+    let labels = bird::labels::stack(a);
+    let labels = labels.iter().filter(|_| !ours).map(ToString::to_string);
+    let labels: Vec<String> = labels.collect();
+    if !labels.is_empty() {
+        list("bgp_mpls_label_stack", vec![labels.join("/")])?;
+    }
     for u in a.unknown() {
         let octets = u.value.iter().map(|o| format!("{o:02x}")).collect();
         list(&format!("bgp_unknown_0x{:02x}", u.code), octets)?;
@@ -705,6 +862,10 @@ impl Session<'_> {
             None => (exports, None),
         };
         self.fits(r, &v, exports, &names, &mut tables)?;
+        // From here on by its number.
+        let numbered = self.numbered(&r.to, &tables)?;
+        let numbered = numbered.map(|to| ShowRoute { to, ..r.clone() });
+        let r = numbered.as_ref().unwrap_or(r);
         // How many there are in all is known, and nothing of each need be looked at.
         let plain = r.to == Destination::All && r.filter.is_none() && r.protocol.is_none();
         if plain
@@ -727,7 +888,10 @@ impl Session<'_> {
         let written = own.into_iter().flat_map(|b| &b.protocols);
         shown.table_of = [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST]
             .map(|f| tables::name_of(&v.config, f));
+        shown.kinds = written.clone().map(|p| p.kind).collect();
         shown.own = written.map(|p| Arc::clone(&p.name)).collect();
+        let mut kernel = own.into_iter().flat_map(|b| &b.kernel);
+        shown.leads_labels = kernel.any(|k| k.family == AddressFamily::LABELS);
         shown.grouped = own.map_or_else(HashMap::new, |_| grouped(&v.config));
         let several = tables.len();
         let mut plane = 0;
@@ -765,11 +929,7 @@ impl Session<'_> {
             any |= head.is_written;
             total.add(&c);
         }
-        let one = matches!(
-            r.to,
-            Destination::Net(_) | Destination::For(_) | Destination::Aspa(_)
-        );
-        if one && total.routes == 0 {
+        if is_one(&r.to) && total.routes == 0 {
             return Err(Failed::Said(code::NO_ROUTE, "Network not found".to_owned()));
         }
         if r.stats != Stats::No && several > 1 {
@@ -779,6 +939,25 @@ impl Session<'_> {
             return Ok((code::ROUTE_COUNT, in_all(&total, several)));
         }
         Ok(nothing())
+    }
+
+    /// The number that the one of `tables` has for the destination `to`, if that is no IP prefix.
+    fn numbered(&self, to: &Destination, tables: &[Listed]) -> Result<Option<Destination>, Failed> {
+        let (net, longest) = match to {
+            Destination::Other(net) => (net, false),
+            Destination::ForOther(net) => (net, true),
+            _ => return Ok(None),
+        };
+        // There is one of each kind but for IP prefixes.
+        let there = object(net).zip(tables.first());
+        let found = there.map(|(key, t)| {
+            let is_used = matches!(t.holds, Holds::Routes(_));
+            is_used.then(|| control::rib_find(&self.plane(t.plane), key, longest).get())
+        });
+        match found.flatten().transpose()?.flatten() {
+            Some(p) => Ok(Some(Destination::Net(p))),
+            None => Err(Failed::Said(code::NO_ROUTE, "Network not found".to_owned())),
+        }
     }
 
     /// Leave in `tables` those that `r` is about, whose protocols there are.
@@ -864,7 +1043,7 @@ impl Session<'_> {
                 let n = all.iter().filter(|r| r.held.is_none()).count();
                 (if r.primary { n.min(1) } else { n }, n.min(1))
             }
-            Destination::In(_) | Destination::Aspa(_) => return Ok(()),
+            _ => return Ok(()),
         };
         (c.routes, c.networks) = of;
         Ok(())
@@ -943,6 +1122,7 @@ impl Session<'_> {
             asked: r,
             names,
             own: Vec::new(),
+            kinds: Vec::new(),
             named: how.declared,
             changed: how.changed,
             links: Links::default(),
@@ -952,6 +1132,7 @@ impl Session<'_> {
             grouped: HashMap::new(),
             ways: ways_of(ways),
             recursive: Recursive::default(),
+            leads_labels: false,
             records,
             table_of: Default::default(),
         })
@@ -1093,7 +1274,7 @@ impl Session<'_> {
             Destination::For(p) => (Some((p, Which::Longest)), None),
             Destination::In(p) => (None, before(p)),
             // No table with routes has any of the last.
-            Destination::All | Destination::Aspa(_) => (None, None),
+            _ => (None, None),
         };
         let mut there = pipes::Cursor::new(self.plane(v.plane_of(other)), family, start);
         let mut after = start;
@@ -1175,10 +1356,10 @@ impl Session<'_> {
         }
         let table = first.channels.first().map_or("", |c| &c.table);
         let there = control::rib_own(&self.plane(v.plane_of(table))).get()?;
-        let own = v.config.originate.iter().flat_map(|o| &o.networks);
-        for p in own.filter(|p| first.source.is_none() || p.source == first.source) {
+        let own = statics_of(&v.config);
+        for (net, p) in own.filter(|p| first.source.is_none() || p.1.source == first.source) {
             let is_there = |r: &RouteReport| {
-                r.prefix == p.prefix
+                net_of(r) == net
                     && LocalSource::of(r.peer) == Some(LocalSource::Originated)
                     && r.attrs.extra().and_then(|e| e.source) == p.source
             };
@@ -1192,11 +1373,19 @@ impl Session<'_> {
                     config::Way::Gateway(a) => format!("\n\tvia {a}"),
                     config::Way::Link(name) => format!("\n\tdev {name}"),
                     config::Way::Recursive(a) => format!("\trecursive {a}"),
+                    // BIRD does not say with which labels.
+                    config::Way::Labeled(way, _) => match &**way {
+                        config::Way::Gateway(a) => format!("\n\tvia {a}"),
+                        config::Way::Link(name) => format!("\n\tdev {name}"),
+                        config::Way::Recursive(a) => format!("\trecursive {a}"),
+                        // invariant: labels are for a next hop.
+                        _ => String::new(),
+                    },
                     config::Way::Unreachable => "\tunreachable".to_owned(),
                     config::Way::Prohibit => "\tprohibited".to_owned(),
                     config::Way::Several(all) => {
                         let route = there.iter().find(|r| is_there(r));
-                        let text = format!("{}{}", p.prefix, each_way(all, route));
+                        let text = format!("{net}{}", each_way(all, route));
                         out.line(code::STATIC_ROUTE, &text)?;
                         continue;
                     }
@@ -1204,7 +1393,7 @@ impl Session<'_> {
                 None if p.discard => "\tblackhole".to_owned(),
                 None => "\tunreachable".to_owned(),
             };
-            let text = format!("{}{to}{dormant}", p.prefix);
+            let text = format!("{net}{to}{dormant}");
             out.line(code::STATIC_ROUTE, &text)?;
         }
         Ok(())
@@ -1217,6 +1406,10 @@ fn each_way(all: &[(config::Way, u16)], route: Option<&RouteReport>) -> String {
     let hops = hops.into_iter().flatten().map(|w| w.hop.gateway);
     let there: Vec<IpAddr> = hops.chain(route.map(|r| r.attrs.next_hop_addr())).collect();
     let one = |(way, _): &(config::Way, u16)| {
+        let way = match way {
+            config::Way::Labeled(way, _) => way,
+            way => way,
+        };
         let (text, is_there) = match way {
             config::Way::Link(name) => {
                 let is_it = |a: &IpAddr| scope::interface(*a).as_ref() == Some(name);
@@ -1230,6 +1423,14 @@ fn each_way(all: &[(config::Way, u16)], route: Option<&RouteReport>) -> String {
         format!("\n\t{text}{dormant}")
     };
     all.iter().map(one).collect()
+}
+
+/// Whether one destination was asked for.
+fn is_one(to: &Destination) -> bool {
+    matches!(
+        to,
+        Destination::Net(_) | Destination::For(_) | Destination::Aspa(_)
+    )
 }
 
 /// The last prefix there may be before those in `p`; `None` if there is none.
@@ -1310,7 +1511,8 @@ impl Table<'_, '_> {
         out: &mut dyn Out,
     ) -> Result<(), Failed> {
         let asked = self.shown.asked;
-        let mut first = true;
+        // The label of the last one shown, 0 being none.
+        let mut last = None;
         let used = routes.iter().filter(|r| r.held.is_some() == asked.filtered);
         let used = used.filter(|r| of_channel.is_none_or(|p| p == r.peer));
         let mut some = false;
@@ -1345,9 +1547,11 @@ impl Table<'_, '_> {
                 let is_there = !matches!(exports, Some((_, To::Pipe(_))));
                 let aside = is_there && self.shown.sets_aside(r, routes);
                 let r = changed.as_ref().unwrap_or(r);
+                // One with another label is as if to another network.
+                let label = labels::of(r).map_or(0, Label::to_u32);
+                let first = last.replace(label) != Some(label);
                 self.shown.write(r, (first, aside), &mut self.line, out)?;
             }
-            first = false;
         }
         Ok(())
     }

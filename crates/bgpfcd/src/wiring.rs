@@ -3,13 +3,17 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::num::NonZeroU8;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bgpfc_config::ast::{self, Also, LimitAction, LimitOn, MaximumPrefix, Neighbor};
+use bgpfc_config::bird::CrossesInto;
 use bgpfc_filter::Known;
 use bgpfc_fsm::SignedPaths;
 use bgpfc_fsm::{Config, Damping, SendHoldTime};
+use bgpfc_rib::crossing::{Crossing, Into, Targets};
 use bgpfc_rib::edge::{Edge, Service, Vrf};
+use bgpfc_rib::fec::Labeler;
 use bgpfc_rib::local::Way;
 use bgpfc_rib::nexthop::{Hop, IgpCost};
 use bgpfc_rib::peer::{AmongEquals, Communities, Compares, Link, Passes, Rejected};
@@ -23,13 +27,16 @@ use bgpfc_rib::{
 };
 use bgpfc_wire::bgpsec::Support;
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, FilterTuple, NextHopEncoding};
+use bgpfc_wire::encap::Stack;
 use bgpfc_wire::orf::ADDRESS_PREFIX;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::tunnel;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::{Confederation, PeerKind};
+use bgpfc_wire::vpn::Label;
 
 use crate::auth::PeerAuth;
+use crate::crossroads::Crossroads;
 use crate::link::Watch;
 use crate::messages::{AddPathLimits, Intervals, NeighborSettings, PrefixLimits, RibSettings};
 use crate::peer::{Filters, PeerConfig};
@@ -156,7 +163,7 @@ fn edge(config: &bgpfc_config::Config, n: &Neighbor) -> Edge {
     let v6 = n.families.contains(&AddressFamily::IPV6_LABELED);
     if config.vrf.is_some() && n.is_in_vpn() {
         Edge::Vpn
-    } else if config.mpls.is_some() && (v4 || v6) {
+    } else if (config.mpls.is_some() || config.bird.is_some()) && (v4 || v6) {
         Edge::Labeled { v4, v6 }
     } else {
         Edge::None
@@ -285,8 +292,7 @@ pub(crate) fn peer_config(
         min_ttl: ttls.least,
         watch: watch(n),
         local: n.local_address,
-        // One in the VPN is not in the VRF.
-        device: (config.device().filter(|_| edge != Edge::Vpn)).map(ToOwned::to_owned),
+        device: config.device_of(n).map(ToOwned::to_owned),
         filters,
         auth: auth.cloned(),
         single_hop: ttls.single_hop,
@@ -545,6 +551,7 @@ pub(crate) fn rib_settings(config: &bgpfc_config::Config) -> RibSettings {
         add_path_send: add_path_limits(config),
         here: crate::planes::reach(config),
         plane: 0,
+        roads: Crossroads::default(),
         part: None,
     }
 }
@@ -589,6 +596,12 @@ fn way(way: &ast::Way) -> Way {
         ast::Way::Link(name) => Way::Link(name.clone()),
         ast::Way::Unreachable => Way::Drop(Hop::UNREACHABLE),
         ast::Way::Prohibit => Way::Drop(Hop::PROHIBIT),
+        ast::Way::Labeled(way, labels) => {
+            let labels: Vec<Label> = labels.iter().copied().filter_map(Label::new).collect();
+            // invariant: the reader takes no more than there may be.
+            let labels = Stack::new(&labels).unwrap_or_default();
+            Way::Labeled(Box::new(self::way(way)), labels)
+        }
         ast::Way::Several(all) => {
             Way::Several(all.iter().map(|(w, n)| (self::way(w), *n)).collect())
         }
@@ -627,7 +640,9 @@ pub(crate) fn origination(config: &bgpfc_config::Config) -> Origination {
             sources: sources.collect(),
         },
         networks,
-        objects: Vec::new(),
+        objects: (config.bird.iter().flat_map(|b| &b.objects))
+            .map(|(family, key, n)| (*family, key.clone(), network(n)))
+            .collect(),
         further,
         protocols: (config.redistribute.iter())
             .flat_map(|r| r.protocols.iter().copied())
@@ -636,6 +651,46 @@ pub(crate) fn origination(config: &bgpfc_config::Config) -> Origination {
             .map(|a| (a.prefix, aggregation(config, a)))
             .collect(),
     }
+}
+
+/// The protocols of a file in BIRD's language that give labels, as the RIB takes them.
+pub(crate) fn labelers(config: &bgpfc_config::Config) -> Vec<Labeler> {
+    let all = config.bird.iter().flat_map(|b| &b.labelers);
+    let protocols = config.bird.as_ref().map_or(&[][..], |b| &b.protocols);
+    let name = |n: u16| protocols.get(usize::from(n)).map(|p| p.name.to_string());
+    let one = |l: &bgpfc_config::bird::Labeler| Labeler {
+        name: name(l.source).unwrap_or_default(),
+        source: l.source,
+        neighbor: l.neighbor,
+        range: l.range,
+        fixed: l.fixed,
+        vrf: l.vrf.as_ref().map(ToString::to_string),
+        announces: l.announces,
+    };
+    all.map(one).collect()
+}
+
+/// What its `l3vpn` protocols take to other tables from those that `config` is of.
+pub(crate) fn crossings(config: &bgpfc_config::Config) -> Vec<Crossing> {
+    let all = config.bird.iter().flat_map(|b| &b.crossings);
+    let protocols = config.bird.as_ref().map_or(&[][..], |b| &b.protocols);
+    let one = |c: &bgpfc_config::bird::Crossing| Crossing {
+        name: (protocols.get(usize::from(c.source)))
+            .map_or_else(Arc::default, |p| Arc::clone(&p.name)),
+        source: c.source,
+        family: c.export.family,
+        into: match &c.into {
+            CrossesInto::Vpn { rd, export, vrf } => Into::Vpn {
+                rd: *rd,
+                export: export.clone(),
+                vrf: vrf.as_ref().map(ToString::to_string),
+            },
+            CrossesInto::Vrf { import } => Into::Vrf {
+                import: import.clone().map_or(Targets::All, Targets::Within),
+            },
+        },
+    };
+    all.map(one).collect()
 }
 
 /// `igp-cost` as the RIB takes it.
@@ -685,6 +740,8 @@ pub(crate) fn rib(config: &bgpfc_config::Config, policies: Box<dyn Policies>) ->
             rib.set_label_block(&(first..=last));
         }
     }
+    rib.set_labelers(labelers(config), Instant::now(), &mut Vec::new());
+    rib.set_crossings(crossings(config), &mut Vec::new());
     if let Some(srv6) = &config.srv6 {
         rib.set_services(Services {
             sid: srv6.sid.as_ref().map(|(sid, _)| *sid),

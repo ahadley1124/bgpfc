@@ -9,6 +9,7 @@
 //! no place for in bgpfcd's own language.
 
 mod bgp;
+mod labels;
 mod lower;
 mod ospf;
 mod others;
@@ -16,7 +17,7 @@ mod read;
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,14 +25,18 @@ use std::time::Duration;
 use bgpfc_filter::value::glob;
 use bgpfc_filter::{Lexer, Parser, Symbols, Token};
 use bgpfc_rpki::Vrp;
+use bgpfc_wire::community::ExtendedCommunity;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
+use bgpfc_wire::vpn::RouteDistinguisher;
 
-use crate::ast::{Bfd, Config};
+use crate::ast::{Bfd, Config, Network};
 use crate::error::{ConfigError, ConfigErrors, Pos};
 use crate::files::Files;
 
 pub use bgp::For;
+pub use labels::{LabelPolicy, Range};
+pub use lower::labels::object;
 pub use read::Through;
 
 /// What a file in BIRD's language has besides what [`Config`] has a place for.
@@ -62,6 +67,20 @@ pub struct Settings {
     /// What their routes go through on the way in, by its name among
     /// [`Settings::filterings`].
     pub igp_import: Option<String>,
+    /// The protocols whose routes get labels.
+    pub labelers: Vec<Labeler>,
+    /// `mpls domain`.
+    pub domains: Vec<LabelDomain>,
+    /// What of the tables that this is for the `l3vpn` protocols take to others.
+    pub crossings: Vec<Crossing>,
+    /// What comes to these through them goes through this, by its name among
+    /// [`Settings::filterings`].
+    pub crossing_import: Option<String>,
+    /// The static routes that are to no IP prefix, by the family and the octets that name them
+    /// ([`bgpfc_wire::nlri::Nlri::key`]).
+    pub objects: Vec<(AddressFamily, Box<[u8]>, Network)>,
+    /// Where to listen for neighbors in VRFs, by the names of those.
+    pub listen: Vec<(SocketAddr, Arc<str>)>,
     /// The socket for commands is for looking only.
     pub restricted: bool,
     /// The router ID is the lowest address of these interfaces, none being all of them.
@@ -181,7 +200,7 @@ impl Settings {
     pub fn listed(&self) -> Vec<&Protocol> {
         let phase = |p: &Protocol| match p.kind {
             "Device" => 0,
-            "Kernel" | "Pipe" => 1,
+            "Kernel" | "Pipe" | "L3VPN" => 1,
             "Static" | "Direct" | "RPKI" => 2,
             _ => 3,
         };
@@ -227,6 +246,62 @@ pub struct Igp {
     pub run: crate::igp::Ospf,
     /// Which routes it tells others of.
     pub export: ChannelFilter,
+}
+
+/// A protocol that gives the routes labels that come through it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Labeler {
+    /// Its place among [`Settings::protocols`].
+    pub source: u16,
+    /// The neighbor, or the range of those, if it is `bgp`.
+    pub neighbor: Option<Prefix>,
+    /// The labels that it gives: the first, and the one after the last.
+    pub range: (u32, u32),
+    /// Those that a route may ask for.
+    pub fixed: (u32, u32),
+    /// `vrf`.
+    pub vrf: Option<Arc<str>>,
+    /// Whether the table with the routes to labels gets some for them.
+    pub announces: bool,
+}
+
+/// `mpls domain`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LabelDomain {
+    /// Its name.
+    pub name: Arc<str>,
+    /// Its ranges, `static` and `dynamic` first.
+    pub ranges: Vec<Range>,
+}
+
+/// What an `l3vpn` protocol takes from one table to another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Crossing {
+    /// The place of the protocol among [`Settings::protocols`].
+    pub source: u16,
+    /// Of which family, and through which filter.
+    pub export: ChannelFilter,
+    /// Where to.
+    pub into: CrossesInto,
+}
+
+/// To which table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CrossesInto {
+    /// That of the VPNs.
+    Vpn {
+        /// `rd`.
+        rd: RouteDistinguisher,
+        /// `export target`.
+        export: Vec<ExtendedCommunity>,
+        /// `vrf`.
+        vrf: Option<Arc<str>>,
+    },
+    /// That of a VRF.
+    Vrf {
+        /// `import target`: from the first to the second of each; `None` for all.
+        import: Option<Vec<(u64, u64)>>,
+    },
 }
 
 /// A pattern of interfaces.
@@ -298,6 +373,8 @@ pub struct Before {
     /// `default bgp_local_pref`, for routes that come without; of an export filter, what routes
     /// of our own that have none after it go out with to a neighbor who is told of it.
     pub local_pref: Option<u32>,
+    /// `label policy` of the `mpls` channel, for routes that get labels.
+    pub label: Option<LabelPolicy>,
 }
 
 /// `next hop self`, `next hop keep` and `next hop address`.
@@ -322,6 +399,8 @@ pub struct Protocol {
     pub disabled: bool,
     /// `description`.
     pub description: Option<Arc<str>>,
+    /// `vrf`.
+    pub vrf: Option<Arc<str>>,
     /// Its channels: each with the table, and what `show protocols all` has for its import
     /// and its export filter.
     pub channels: Vec<ShownChannel>,
@@ -393,8 +472,8 @@ pub(crate) fn is_bird(text: &str) -> bool {
         match first.as_str() {
             "protocol" | "template" | "define" | "filter" | "function" | "attribute"
             | "timeformat" | "watchdog" | "roa4" | "roa6" | "aspa" | "flow4" | "flow6" | "vpn4"
-            | "vpn6" | "ipv4" | "ipv6" | "evpn" | "eth" | "thread" | "hostname" | "mrtdump"
-            | "cli" | "eval" | "debug"
+            | "vpn6" | "mpls" | "ipv4" | "ipv6" | "evpn" | "eth" | "thread" | "hostname"
+            | "mrtdump" | "cli" | "eval" | "debug"
                 if is_name || matches!(second, Some(Token::Number(_) | Token::Text(_))) =>
             {
                 return true;

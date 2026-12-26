@@ -216,6 +216,22 @@ impl<'a> Parser<'a> {
         Err(self.words.unexpected("")?)
     }
 
+    /// A route distinguisher with a prefix or an address, which is one with all of its bits.
+    ///
+    /// # Errors
+    /// It is none.
+    pub fn host(&mut self) -> Read<Net> {
+        let Token::Rd(rd) = *self.words.peek()? else {
+            return Err(self.words.unexpected("VPN_RD")?);
+        };
+        self.words.take()?;
+        match self.literal()? {
+            Value::Net(Net::Ip(p)) => Ok(Net::Vpn(rd, p)),
+            Value::Ip(a) => Ok(Net::Vpn(rd, Prefix::host(a))),
+            _ => Err(self.wrong("Prefix expected")),
+        }
+    }
+
     /// The number of a constant expression.
     ///
     /// # Errors

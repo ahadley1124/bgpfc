@@ -695,6 +695,9 @@ impl Reader<'_, '_> {
         if self.phrase("neighbors")? {
             return Err(self.p.wrong("bgpfc finds no neighbors by router discovery"));
         }
+        if self.mpls_channel(channels)? {
+            return Ok(true);
+        }
         let kinds = [
             "ipv4 multicast",
             "ipv6 multicast",
@@ -709,7 +712,6 @@ impl Reader<'_, '_> {
             "flow4",
             "flow6",
             "evpn",
-            "mpls",
         ]
         .map(|k| (k, k));
         let Some(name) = self.one_of(&kinds)? else {
@@ -717,11 +719,6 @@ impl Reader<'_, '_> {
         };
         if name.ends_with("multicast") {
             return Err(self.p.wrong("bgpfc has no multicast routes"));
-        }
-        if name == "mpls" {
-            return Err(self
-                .p
-                .wrong("bgpfc gives labels of its own in its own language alone (`mpls`)"));
         }
         let kind = name.split(' ').next().and_then(super::read::net);
         self.named_channel(name, kind.unwrap_or(0), channels, true)?;

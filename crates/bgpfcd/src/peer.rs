@@ -182,6 +182,8 @@ pub(crate) struct PeerHandle {
     /// The only local address the listener takes a connection from the
     /// neighbor on ([`PeerConfig::local`]).
     pub(crate) local: Option<IpAddr>,
+    /// The interface of the VRF that it is in ([`PeerConfig::device`]).
+    pub(crate) device: Option<Arc<str>>,
     /// The keys a connection from the neighbor is signed with
     /// ([`PeerConfig::auth`]).
     pub(crate) auth: Option<PeerAuth>,
@@ -299,6 +301,7 @@ impl PeerHandle {
             ttl: None,
             min_ttl: None,
             local: None,
+            device: None,
             auth: None,
             range: None,
             unused: Arc::default(),
@@ -666,6 +669,7 @@ pub(crate) fn prepare(
         ttl: cfg.ttl,
         min_ttl: cfg.min_ttl,
         local: cfg.local,
+        device: cfg.device.as_deref().map(Into::into),
         auth: cfg.auth.clone(),
         range: None,
         unused: Arc::clone(&unused),

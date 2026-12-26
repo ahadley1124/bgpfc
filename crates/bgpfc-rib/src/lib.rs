@@ -2444,8 +2444,12 @@ impl Rib {
         }
         let edge = self.s.peer(id).info.options.edge;
         if let Edge::Labeled { .. } = edge {
-            let unlabeled = edge.unlabeled(update);
-            self.take(id, unlabeled.as_ref().unwrap_or(update), now, out);
+            // What has other families beside those is as from any other neighbor.
+            let changed = match edge.unlabeled(update) {
+                Some(unlabeled) => Some(unlabeled),
+                None => self.numbered(update),
+            };
+            self.take(id, changed.as_ref().unwrap_or(update), now, out);
             return;
         }
         let imported = self.s.cx.names.import(update);
@@ -3025,18 +3029,19 @@ impl Rib {
         self.follow_labels(now, out);
     }
 
-    /// Give the routes of `labelers` labels, as each asks for. Before any of them comes, or
-    /// with nothing changed but which there are.
+    /// Give the routes of `labelers` labels, as each asks for, from now on. Those that are here
+    /// already and have none, or one of a range that is not used any more, are to come anew.
     ///
-    /// Time: O(1).
-    pub fn set_labelers(&mut self, labelers: Vec<fec::Labeler>) {
+    /// Time: O(n p), n the labels, p the labelers.
+    pub fn set_labelers(&mut self, labelers: Vec<fec::Labeler>, now: Instant, out: &mut impl Sink) {
         self.s.nexthops.fecs.set(labelers);
+        self.follow_labels(now, out);
     }
 
-    /// How many labels are given of those from the first to before the second of `range`, and
-    /// the last one.
+    /// How many labels are given out of the range from the first to before the second of
+    /// `range`, and the last one that is taken of those there, out of whichever range.
     ///
-    /// Time: O(n), n the labels of the range.
+    /// Time: O(n), n the labels.
     #[must_use]
     pub fn labels_given(&self, range: (u32, u32)) -> (usize, Option<u32>) {
         self.s.nexthops.fecs.taken(range)
@@ -3280,6 +3285,14 @@ impl Rib {
             let hop = self.s.given(p, &self.s.best(dest)?)?.first();
             Some((self.s.cx.names.label(p)?, hop)).filter(|(_, h)| !h.is_discard())
         })
+    }
+
+    /// Whether routes get labels by [`Rib::set_labelers`], or there are any to labels.
+    ///
+    /// Time: O(1).
+    #[must_use]
+    pub fn gives_labels(&self) -> bool {
+        !self.s.nexthops.fecs.is_empty() || self.tables.get(AddressFamily::LABELS).is_some()
     }
 
     /// Every next hop the routes in the Adj-RIBs-In use, in address order:

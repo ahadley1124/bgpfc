@@ -16,6 +16,7 @@ use super::super::bgp::{self, Bgp, For, Is, Number, PeerType, Restart, SWITCHES,
 use super::super::others::BfdOptions;
 use super::super::read::{Channel, Kind, Limit, LimitAction, Protocol, Through, takes};
 use super::super::{Before, ChannelFilter, Here, NextHop};
+use super::labels::giving;
 use super::{Lower, family, same_kind};
 use crate::ast::{
     self, AddPathSend, Also, AoAlgorithm, AoChain, AoKey, Authentication, Bfd, BfdAuth,
@@ -60,6 +61,7 @@ impl Lower<'_> {
         self.comparisons(&all);
         for (p, b) in all {
             if let Some(n) = self.neighbor(p, b) {
+                self.one_address(p, &n);
                 if self.is_plane && !self.here(p, &n) {
                     continue;
                 }
@@ -90,7 +92,7 @@ impl Lower<'_> {
     fn here(&mut self, p: &Protocol, n: &Neighbor) -> bool {
         let of = |elsewhere: Option<bool>| -> Vec<AddressFamily> {
             let of = p.channels.iter().filter(|c| c.elsewhere == elsewhere);
-            of.filter_map(|c| family(&c.name)).collect()
+            of.filter_map(told).collect()
         };
         let here = Here {
             neighbor: n.scope(),
@@ -99,6 +101,23 @@ impl Lower<'_> {
         };
         self.bird.here.push(here);
         !p.channels.is_empty()
+    }
+
+    /// Refuse a second neighbor with the address of another, which may be one in another VRF.
+    fn one_address(&mut self, p: &Protocol, n: &Neighbor) {
+        let is_its =
+            |o: &&Neighbor| o.scope() == n.scope() && o.range.is_some() == n.range.is_some();
+        let same = self.config.neighbors.iter().find(is_its);
+        let vrf = |n: &Neighbor| n.also.iter().any(|a| matches!(a, Also::Vrf(_)));
+        if let Some(other) = same.filter(|o| vrf(o) || vrf(n)) {
+            let text = format!(
+                "bgpfcd tells neighbors apart by their addresses, also those of several VRFs, and \
+                 `{}` has that of `{}`",
+                p.name,
+                other.name.as_deref().unwrap_or_default()
+            );
+            self.wrong(&p.at, text);
+        }
     }
 
     /// Which AS is ours: that of most neighbors, and the confederation it is in.
@@ -158,11 +177,17 @@ impl Lower<'_> {
             } else {
                 SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), port)
             };
-            if !listen.contains(&at) {
+            if let Some(vrf) = &p.vrf {
+                let one = (at, Arc::clone(vrf));
+                if !self.bird.listen.contains(&one) {
+                    self.bird.listen.push(one);
+                }
+            } else if !listen.contains(&at) {
                 listen.push(at);
             }
         }
-        if !listen.is_empty() {
+        // Without a neighbor in the default VRF, for those that commands start.
+        if !listen.is_empty() || !self.bird.listen.is_empty() {
             self.config.listen = listen;
         }
     }
@@ -312,7 +337,7 @@ impl Lower<'_> {
 
     /// What bgpfcd's own language has no words for.
     fn also(&mut self, p: &Protocol, b: &Bgp) -> Vec<Also> {
-        let mut also = Vec::new();
+        let mut also: Vec<Also> = p.vrf.iter().map(|v| Also::Vrf(Arc::clone(v))).collect();
         if p.disabled {
             also.push(Also::Disabled);
         }
@@ -377,7 +402,7 @@ impl Lower<'_> {
             }
         }
         for c in p.channels.iter().filter(|c| c.bgp.is(Is::Mandatory)) {
-            also.extend(family(&c.name).map(|f| Also::Require(Capability::Multiprotocol(f))));
+            also.extend(told(c).map(|f| Also::Require(Capability::Multiprotocol(f))));
         }
         if b.is_on(Switch::Hostname) {
             let given = p.hostname.as_deref().or(self.file.hostname.as_deref());
@@ -740,7 +765,7 @@ impl Lower<'_> {
             let of_all = b.number(Number::StaleTime).unwrap_or(3600);
             n.long_lived = (p.channels.iter())
                 .filter(|c| c.bgp.long_lived != Some(false))
-                .filter_map(|c| Some((family(&c.name)?, c.bgp.stale_time.unwrap_or(of_all))))
+                .filter_map(|c| Some((told(c)?, c.bgp.stale_time.unwrap_or(of_all))))
                 .collect();
         }
         for c in &p.channels {
@@ -758,9 +783,9 @@ impl Lower<'_> {
     fn channels(&mut self, p: &Protocol, b: &Bgp, n: &mut Neighbor, is_internal: bool) {
         n.families.clear();
         let (mut import, mut export) = (Vec::new(), Vec::new());
+        let policy = giving(p).map(|c| c.labels.policy);
         for c in &p.channels {
-            // invariant: the reader takes no other channels of BGP.
-            let Some(family) = family(&c.name) else {
+            let Some(family) = told(c) else {
                 continue;
             };
             n.families.push(family);
@@ -771,12 +796,19 @@ impl Lower<'_> {
                 self.wrong(&c.at, "EBGP requires explicit export policy");
             }
             self.channel(b, c, family, n);
+            // It has the labels of the routes of the table beside them.
+            let family = in_table(family);
+            if import.iter().any(|i: &ChannelFilter| i.family == family) {
+                let text = "bgpfcd has routes of one kind from a neighbor with labels or without";
+                self.wrong(&c.at, text);
+            }
             self.check(&c.at, c.import.as_ref(), false);
             self.check(&c.at, c.export.as_ref(), false);
             let mut from = ChannelFilter::new(family, c.import.clone().unwrap_or(Through::All));
             from.before = Before {
                 preference: c.preference.filter(|n| *n != 100),
                 local_pref: b.number(Number::DefaultLocalPref).filter(|n| *n != 100),
+                label: policy.filter(|_| c.name.ends_with("mpls")),
             };
             let mut to = ChannelFilter::new(family, c.export.clone().unwrap_or(Through::None));
             to.within = c.export_in;
@@ -789,6 +821,8 @@ impl Lower<'_> {
             import.push(from);
             export.push(to);
         }
+        // As BIRD has them in the OPEN.
+        n.families.sort_unstable();
         n.import = self.filtering(&format!("{}.import", p.name), import);
         n.export = self.filtering(&format!("{}.export", p.name), export);
     }
@@ -837,6 +871,20 @@ impl Lower<'_> {
             n.aigp = Some(on);
         }
         limits(c, family, n);
+    }
+}
+
+/// The family of the routes that a neighbor is told through `c`: none for those to labels.
+fn told(c: &Channel) -> Option<AddressFamily> {
+    family(&c.name).filter(|f| *f != AddressFamily::LABELS)
+}
+
+/// The family of the table that routes of `family` from a neighbor are in.
+fn in_table(family: AddressFamily) -> AddressFamily {
+    match family {
+        AddressFamily::IPV4_LABELED => AddressFamily::IPV4_UNICAST,
+        AddressFamily::IPV6_LABELED => AddressFamily::IPV6_UNICAST,
+        other => other,
     }
 }
 

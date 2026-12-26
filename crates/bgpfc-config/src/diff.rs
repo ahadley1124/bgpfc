@@ -4,7 +4,8 @@
 
 use std::net::IpAddr;
 
-use crate::ast::{Aggregate, Config};
+use crate::ast::{Aggregate, Config, Neighbor};
+use crate::bird::Labeler;
 use crate::error::Pos;
 
 /// The difference between an old and a new configuration.
@@ -185,7 +186,9 @@ impl ConfigDiff {
             // RFC 8205 §2.2: whether we are willing to send signed paths is in the OPEN.
             let signs =
                 n.bgpsec.is_some() && old.signing_key.is_some() != new.signing_key.is_some();
-            if identity_changed || reflection || filtered || signs || !o.same_session(n) {
+            let labels = labels_of(old, o) != labels_of(new, n);
+            let same = o.same_session(n) && !labels;
+            if identity_changed || reflection || filtered || signs || !same {
                 d.reset.push(n.addr);
                 continue;
             }
@@ -280,11 +283,33 @@ fn identity_differs(old: &Config, new: &Config) -> bool {
         || old.confederation != new.confederation
 }
 
+/// Which labels the routes of `n` get, by a file in BIRD's language.
+fn labels_of(c: &Config, n: &Neighbor) -> Option<Labeler> {
+    let all = &c.bird.as_ref()?.labelers;
+    let its = all.iter().find(|l| l.neighbor == Some(n.scope()))?;
+    // Where the protocol stands in the file is of no account.
+    Some(Labeler {
+        source: 0,
+        ..its.clone()
+    })
+}
+
+/// Whether the addresses to listen on are others, or the VRFs that they are in.
+fn listens_elsewhere(old: &Config, new: &Config) -> bool {
+    let vrfs = |c: &Config| {
+        c.bird
+            .as_ref()
+            .map(|b| b.listen.clone())
+            .unwrap_or_default()
+    };
+    old.listen != new.listen || vrfs(old) != vrfs(new)
+}
+
 /// What differs outside the neighbor blocks.
 fn global_changes(old: &Config, new: &Config) -> Vec<GlobalChange> {
     [
         (identity_differs(old, new), GlobalChange::Identity),
-        (old.listen != new.listen, GlobalChange::Listen),
+        (listens_elsewhere(old, new), GlobalChange::Listen),
         (old.fib != new.fib, GlobalChange::Fib),
         (old.multipath != new.multipath, GlobalChange::Multipath),
         (old.igp_cost != new.igp_cost, GlobalChange::IgpCost),
@@ -375,7 +400,14 @@ fn own_differs(old: &Config, new: &Config) -> bool {
         all.sort_unstable_by_key(|(_, a)| a.prefix);
         all
     };
+    let objects = |c: &Config| c.bird.as_ref().map(|b| b.objects.clone());
+    let labelers = |c: &Config| {
+        let all = c.bird.iter().flat_map(|b| b.labelers.clone());
+        all.collect::<Vec<_>>()
+    };
     aggregates(old) != aggregates(new)
+        || objects(old) != objects(new)
+        || labelers(old) != labelers(new)
         || networks(old) != networks(new)
         || protocols(old) != protocols(new)
         || policies(old) != policies(new)

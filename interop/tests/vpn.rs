@@ -211,6 +211,33 @@ impl Provider {
         Some(Provider { lab, c, _ce: ce })
     }
 
+    /// As LDP would have it, each reaches the other through a label, which the other takes off.
+    /// Whether the kernel can.
+    fn has_labels(&self) -> bool {
+        let lab = &self.lab;
+        let _ = sh(lab, &lab.a, "modprobe -a mpls_router mpls_iptunnel");
+        for (ns, link, label, to, via) in [
+            (&lab.a, lab.a_link(), 17, "10.9.0.2", lab.b_addr),
+            (&lab.b, lab.b_link(), 16, "", lab.a_addr),
+        ] {
+            let on = format!(
+                "sysctl -w net.mpls.platform_labels=50000 net.mpls.conf.{link}.input=1 \
+                 net.mpls.conf.lo.input=1"
+            );
+            let done = sh(lab, ns, &on);
+            if !done.contains("50000") {
+                println!("skipped: this kernel has no MPLS: {done}");
+                return false;
+            }
+            let _ = sh(lab, ns, &format!("ip -M route add {} dev lo", 33 - label));
+            if !to.is_empty() {
+                let route = format!("ip route replace {to}/32 encap mpls {label} via {via}");
+                assert_eq!(sh(lab, ns, &route), "");
+            }
+        }
+        true
+    }
+
     fn bgpfcd(&self, vpn: &str, neighbor: &str, local: &str) -> Bgpfcd {
         let config = format!(
             "router-id 10.9.0.1; local-as 65000; fib {{ mode install; }}
@@ -288,26 +315,8 @@ fn a_vpn_over_mpls_with_frr() {
         return;
     };
     let lab = &p.lab;
-    let _ = sh(lab, &lab.a, "modprobe -a mpls_router mpls_iptunnel");
-    // As LDP would have it, each reaches the other through a label, which the other takes off.
-    for (ns, link, label, to, via) in [
-        (&lab.a, lab.a_link(), 17, "10.9.0.2", lab.b_addr),
-        (&lab.b, lab.b_link(), 16, "", lab.a_addr),
-    ] {
-        let on = format!(
-            "sysctl -w net.mpls.platform_labels=50000 net.mpls.conf.{link}.input=1 \
-             net.mpls.conf.lo.input=1"
-        );
-        let done = sh(lab, ns, &on);
-        if !done.contains("50000") {
-            println!("skipped: this kernel has no MPLS: {done}");
-            return;
-        }
-        let _ = sh(lab, ns, &format!("ip -M route add {} dev lo", 33 - label));
-        if !to.is_empty() {
-            let route = format!("ip route replace {to}/32 encap mpls {label} via {via}");
-            assert_eq!(sh(lab, ns, &route), "");
-        }
+    if !p.has_labels() {
+        return;
     }
     // The VRF's bgpfcd knows only one in the default VRF, which reflects for it, and for those
     // of other VRFs. It says which routes it wants.
@@ -334,6 +343,173 @@ fn a_vpn_over_mpls_with_frr() {
     assert!(wanted.contains("65000:100"), "{wanted}");
     let routes = pe.show("show routes");
     assert!(routes.contains("label 2000"), "{routes}");
+}
+
+/// The provider edge of [`Provider`] in BIRD's language, with one more VRF that takes the
+/// routes of the first.
+fn in_birds_language(lab: &Lab) -> String {
+    format!(
+        "router id 10.9.0.1;
+         mpls domain labels {{ label range core {{ start 5000; length 100; }}; }};
+         mpls table mtab; vpn4 table vpns; vpn6 table vpns6;
+         ipv4 table red4; ipv6 table red6; ipv4 table blue4;
+         protocol device {{ }}
+         protocol kernel {{ ipv4 {{ export where source = RTS_STATIC; }}; }}
+         protocol kernel km {{ mpls {{ export all; }}; }}
+         protocol kernel kred {{ vrf \"red\"; kernel table 101;
+             ipv4 {{ table red4; export where source != RTS_DEVICE; }}; }}
+         protocol kernel kred6 {{ vrf \"red\"; kernel table 101;
+             ipv6 {{ table red6; export where source != RTS_DEVICE; }}; }}
+         protocol kernel kblue {{ vrf \"blue\"; kernel table 102;
+             ipv4 {{ table blue4; export where source != RTS_DEVICE; }}; }}
+         protocol static core {{ ipv4; route 10.9.0.2/32 via {} mpls 17; }}
+         protocol static sred {{ vrf \"red\"; ipv4 {{ table red4; }};
+             route 192.0.2.0/24 via 10.1.0.2; }}
+         protocol direct dred {{ vrf \"red\"; ipv4 {{ table red4; }}; ipv6 {{ table red6; }}; }}
+         protocol direct dblue {{ vrf \"blue\"; ipv4 {{ table blue4; }}; }}
+         protocol bgp ce {{ vrf \"red\"; local 10.1.0.1 as 65000; neighbor 10.1.0.2 as 65001;
+             ipv4 {{ table red4; import all; export all; }}; }}
+         protocol l3vpn vred {{ vrf \"red\"; ipv4 {{ table red4; }}; vpn4 {{ table vpns; }};
+             ipv6 {{ table red6; }}; vpn6 {{ table vpns6; }}; mpls {{ label policy vrf; }};
+             rd 65000:1; route target (rt, 65000, 100); }}
+         protocol l3vpn vblue {{ vrf \"blue\"; ipv4 {{ table blue4; }}; vpn4 {{ table vpns; }};
+             mpls; rd 65000:3; import target [(rt, 65000, 100), (rt, 65000, 101)];
+             export target (rt, 65000, 101); }}
+         protocol bgp pe {{ local 10.9.0.1 as 65000; neighbor 10.9.0.2 as 65000;
+             connect delay time 1; connect retry time 2;
+             vpn4 mpls {{ table vpns; import all; export all; next hop self; }};
+             vpn6 mpls {{ table vpns6; import all; export all; next hop self; }};
+             mpls {{ label policy aggregate; label range core; }}; }}",
+        lab.b_addr
+    )
+}
+
+/// What of a provider edge is to be the same whoever is one.
+#[derive(Debug)]
+struct Seen {
+    /// The kernel's tables, there and at the other router.
+    kernel: Vec<String>,
+    /// What the other router was told.
+    told: Vec<String>,
+    /// What `birdc` answers.
+    said: Vec<(&'static str, Vec<String>)>,
+}
+
+/// The lines of `text` in order, without what no two runs have alike.
+fn lines(text: &str) -> Vec<String> {
+    let is_time = |w: &str| w.contains(':') && w.starts_with(|c: char| c.is_ascii_digit());
+    let is_clock = |w: &str| is_time(w) && w.trim_end_matches(']').split(['.', ':']).count() >= 3;
+    let line = |l: &str| {
+        let words = l.split(' ').map(|w| if is_clock(w) { "TIME" } else { w });
+        words.collect::<Vec<_>>().join(" ").trim_end().to_owned()
+    };
+    let passes = |l: &&str| !l.contains("ready") && !l.contains("Internal route handling");
+    let mut all: Vec<String> = text.lines().filter(passes).map(line).collect();
+    all.sort();
+    all
+}
+
+/// A provider edge with two VRFs, one file for BIRD and for bgpfcd: the customers reach each
+/// other through FRR, and the kernel, FRR and `birdc` see the same of both.
+#[test]
+#[ignore = "needs root, network namespaces, BIRD, FRR and a kernel with VRFs and MPLS"]
+fn a_provider_edge_in_birds_language() {
+    let Some(p) = Provider::new("vb", 243) else {
+        return;
+    };
+    let lab = &p.lab;
+    if !p.has_labels() {
+        return;
+    }
+    let _ = sh(
+        lab,
+        &lab.a,
+        "ip link add blue type vrf table 102; ip link set blue up;
+         ip link add office type dummy; ip link set office master blue up;
+         ip addr add 10.3.0.1/24 dev office",
+    );
+    let to_us = format!("ip route 10.9.0.1/32 {} label 16\n", lab.a_addr);
+    let source = " neighbor 10.9.0.1 update-source 10.9.0.2\n";
+    let frr = p.frr("10.9.0.1", &to_us, source, "  label vpn export 2000\n");
+    let file = lab.dir.join("edge.conf");
+    fs::write(&file, in_birds_language(lab)).expect("config");
+    let ours = lab.dir.join("bird");
+    std::os::unix::fs::symlink(bgpfcd_path(), &ours).expect("link");
+    // BIRD 2 has other words for much of what it says.
+    let version = Command::new("bird")
+        .arg("--version")
+        .output()
+        .expect("bird");
+    let is_new = String::from_utf8_lossy(&version.stderr).contains("version 3");
+    let run = |program: &str, tag: &str| {
+        let socket = lab.dir.join(format!("{tag}.ctl"));
+        let mut cmd = lab.exec(&lab.a, program);
+        cmd.arg("-f").arg("-c").arg(&file).arg("-s").arg(&socket);
+        let daemon = Daemon::start(cmd, lab.dir.join(format!("{tag}.log")));
+        let edge = Bgpfcd { daemon, socket };
+        p.works(&edge, &frr, "encap mpls  17/2000");
+        let ask = |command: &str| {
+            let words = command.split(' ');
+            let out = Command::new("birdc")
+                .arg("-s")
+                .arg(&edge.socket)
+                .args(words)
+                .output();
+            String::from_utf8_lossy(&out.expect("birdc").stdout).into_owned()
+        };
+        let see = || {
+            let tables = "ip -M route; ip route show table 101; ip route show table 102; \
+                          ip -6 route show table 101 proto bird";
+            let commands = [
+                "show route table vpns all",
+                "show route table vpns6",
+                "show route table red4 all",
+                "show route table blue4 all",
+                "show route table mtab all",
+                "show route table vpns 65000:1 192.0.2.0/24",
+                "show route table vpns where net.rd = 65000:3",
+                "show mpls ranges",
+                "show protocols",
+            ];
+            let commands = commands.iter().filter(|_| is_new);
+            Seen {
+                kernel: [&lab.a, &lab.b]
+                    .map(|ns| lines(&sh(lab, ns, tables)))
+                    .concat(),
+                told: ["ipv4", "ipv6"]
+                    .map(|v| lines(&frr.vtysh(lab, "bgpd", &format!("show bgp {v} vpn"))))
+                    .concat(),
+                said: commands.map(|c| (*c, lines(&ask(c)))).collect(),
+            }
+        };
+        // Until nothing more comes.
+        let mut last = see();
+        let settled = wait_for(WAIT, || {
+            std::thread::sleep(Duration::from_secs(3));
+            let now = see();
+            let is_same =
+                (&now.kernel, &now.told, &now.said) == (&last.kernel, &last.told, &last.said);
+            last = now;
+            is_same
+        });
+        assert!(settled, "{last:?}");
+        let mut edge = edge;
+        assert!(edge.daemon.terminate(Duration::from_secs(20)), "it goes on");
+        let left = sh(
+            lab,
+            &lab.a,
+            "ip -M route show proto bird; ip route show table 101 proto bird",
+        );
+        assert_eq!(left, "", "{tag} took its routes away");
+        last
+    };
+    let theirs = run("bird", "theirs");
+    let its = run(ours.to_str().expect("path"), "ours");
+    assert_eq!(theirs.kernel, its.kernel);
+    assert_eq!(theirs.told, its.told);
+    for ((command, a), (_, b)) in theirs.said.iter().zip(&its.said) {
+        assert_eq!(a, b, "{command}");
+    }
 }
 
 /// RFC 9252: the same, with a SID for each VRF.

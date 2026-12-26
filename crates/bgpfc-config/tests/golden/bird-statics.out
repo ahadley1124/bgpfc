@@ -481,6 +481,7 @@ Config {
                                     200,
                                 ),
                                 local_pref: None,
+                                label: None,
                             },
                             next_hop: NextHop {
                                 own: None,
@@ -500,6 +501,7 @@ Config {
                                     200,
                                 ),
                                 local_pref: None,
+                                label: None,
                             },
                             next_hop: NextHop {
                                 own: None,
@@ -565,6 +567,7 @@ Config {
                             before: Before {
                                 preference: None,
                                 local_pref: None,
+                                label: None,
                             },
                             next_hop: NextHop {
                                 own: None,
@@ -613,6 +616,7 @@ Config {
                             before: Before {
                                 preference: None,
                                 local_pref: None,
+                                label: None,
                             },
                             next_hop: NextHop {
                                 own: None,
@@ -692,6 +696,7 @@ Config {
                             before: Before {
                                 preference: None,
                                 local_pref: None,
+                                label: None,
                             },
                             next_hop: NextHop {
                                 own: None,
@@ -708,6 +713,7 @@ Config {
                     kind: "Device",
                     disabled: false,
                     description: None,
+                    vrf: None,
                     channels: [],
                     pipe: None,
                 },
@@ -716,6 +722,7 @@ Config {
                     kind: "Direct",
                     disabled: false,
                     description: None,
+                    vrf: None,
                     channels: [
                         ShownChannel {
                             name: "ipv4",
@@ -734,6 +741,7 @@ Config {
                     kind: "Static",
                     disabled: false,
                     description: None,
+                    vrf: None,
                     channels: [
                         ShownChannel {
                             name: "ipv4",
@@ -752,6 +760,7 @@ Config {
                     kind: "Static",
                     disabled: false,
                     description: None,
+                    vrf: None,
                     channels: [
                         ShownChannel {
                             name: "ipv6",
@@ -770,6 +779,7 @@ Config {
                     kind: "Kernel",
                     disabled: false,
                     description: None,
+                    vrf: None,
                     channels: [
                         ShownChannel {
                             name: "ipv4",
@@ -788,6 +798,7 @@ Config {
                     kind: "BGP",
                     disabled: true,
                     description: None,
+                    vrf: None,
                     channels: [
                         ShownChannel {
                             name: "ipv4",
@@ -873,6 +884,7 @@ Config {
                     before: Before {
                         preference: None,
                         local_pref: None,
+                        label: None,
                     },
                     next_hop: NextHop {
                         own: None,
@@ -917,6 +929,12 @@ Config {
             ],
             ospf: [],
             igp_import: None,
+            labelers: [],
+            domains: [],
+            crossings: [],
+            crossing_import: None,
+            objects: [],
+            listen: [],
             restricted: false,
             router_id_from: Some(
                 [

@@ -25,6 +25,7 @@ mod control;
 mod convergence;
 mod coordinator;
 mod cores;
+mod crossroads;
 mod drain;
 mod dynamic;
 mod ended;
@@ -484,11 +485,11 @@ fn run(
     // resolvable would install routes that fail. Then the kernel thread
     // follows it, before any peer starts; what changed since the table
     // was read waits on its socket.
-    or_exit(planes.start(&table, |rib| kernel.tell(rib)));
+    let roads = start_planes(&mut planes, (&config, &rib_tx), &table, &kernel);
     let mut ribs = or_exit(ribs(&config, engine));
     defer_selection(&config, &kept, &mut ribs, &restart);
     let kernel = kernel.told(&mut ribs);
-    start_rib(&config, ribs, (rib_rx, &table, &fib_tx), &restart);
+    start_rib(&config, ribs, (rib_rx, &table, &fib_tx), &restart, roads);
     if config.bird.is_some() {
         let _ = rib_tx.send(planes.links());
     }
@@ -555,14 +556,28 @@ fn ribs(
     Ok(parts.collect())
 }
 
+/// Start the tables beside the main ones, whose RIB thread hears `rib`: the ways between all.
+fn start_planes(
+    planes: &mut Planes,
+    (config, rib): (&bgpfc_config::Config, &SyncSender<RibMsg>),
+    peers: &PeerTable,
+    kernel: &kernel::Tables,
+) -> crossroads::Crossroads {
+    let roads = planes.roads(config, rib);
+    or_exit(planes.start(peers, |rib| kernel.tell(rib)));
+    roads
+}
+
 /// The RIB threads of the main tables.
 fn start_rib(
     config: &bgpfc_config::Config,
     mut ribs: Vec<bgpfc_rib::Rib>,
     (rx, peers, fib): (Receiver<RibMsg>, &PeerTable, &SyncSender<FibMsg>),
     restart: &Arc<RestartState>,
+    roads: crossroads::Crossroads,
 ) {
-    let settings = wiring::rib_settings(config);
+    let mut settings = wiring::rib_settings(config);
+    settings.roads = roads;
     let feed = || bmp::Feed::new(wiring::ases(config), config.router_id);
     match ribs.pop() {
         Some(rib) if ribs.is_empty() => rib::spawn(
@@ -652,7 +667,7 @@ fn start_bfd(
     igpd: &igpd::Igpd,
 ) -> bfd::Bfd {
     let settings = bfd::settings(config, watched);
-    let bfd = bfd::Bfd::start(settings, config.device(), Arc::clone(table));
+    let bfd = bfd::Bfd::start(settings, config.device_of_bfd(), Arc::clone(table));
     let bfd = or_exit(bfd.map_err(|e| format!("bfd: {e}")));
     igpd.watch_with(&bfd, or_exit(igpd::links(config)));
     bfd
@@ -695,6 +710,15 @@ fn prepare_arrivals(config: &bgpfc_config::Config, fib: &SyncSender<FibMsg>) {
         let lead = ArrivalMsg::Lead(Arrival::Sid(*sid), Some(Way::Table { oif, table }));
         let _ = fib.send(FibMsg::Arrival(lead));
     }
+    // Of the kernel's protocol for labels of a file in BIRD's language, those that were left.
+    let kernel = config.bird.iter().flat_map(|b| &b.kernel);
+    if kernel
+        .clone()
+        .any(|k| k.family == bgpfc_wire::types::AddressFamily::LABELS)
+    {
+        let all = bgpfc_wire::vpn::Label::FIRST..=bgpfc_wire::vpn::Label::LAST;
+        let _ = fib.send(FibMsg::Arrival(ArrivalMsg::Forget(all)));
+    }
     let Some(mpls) = config.mpls else {
         return;
     };
@@ -734,13 +758,30 @@ fn kernel_of(config: &bgpfc_config::Config) -> Result<kernel::Tables, String> {
         table,
         protocol: config.fib.protocol,
     };
+    let failed = |e| format!("cannot read the kernel's routing table: {e}");
+    // In BIRD's language where the routes go is said apart.
+    if let Some(vrf) = config.vrf.as_ref().filter(|_| config.bird.is_some()) {
+        let (oif, table) = vrf_called(&vrf.name)?;
+        let own = kernel::Tables::of_vrf(of(table), (oif, &vrf.name));
+        return own.map_err(failed);
+    }
     let own = config
         .vrf
         .as_ref()
         .map_or(RT_TABLE_MAIN, |_| config.fib.table);
     let in_vpn = config.vrf.as_ref().is_some_and(|v| v.vpn.is_some());
     let opened = kernel::Tables::open(of(own), in_vpn.then_some(of(RT_TABLE_MAIN)));
-    opened.map_err(|e| format!("cannot read the kernel's routing table: {e}"))
+    opened.map_err(failed)
+}
+
+/// The interface of the VRF `name`, and its table.
+///
+/// # Errors
+/// There is none.
+fn vrf_called(name: &str) -> Result<(u32, u32), String> {
+    let found = bgpfc_fib::interfaces::vrf(name);
+    let found = found.map_err(|e| format!("cannot read the interfaces: {e}"))?;
+    found.ok_or_else(|| format!("there is no VRF called {name}"))
 }
 
 /// Open the netlink socket, flush the routes of our protocol number that
@@ -915,8 +956,13 @@ fn open_listeners(
     auths: &auth::Auths,
 ) -> Vec<coordinator::Listener> {
     let mut listeners = Vec::new();
-    for addr in &config.listen {
-        match coordinator::listen(*addr, config.device(), door.clone(), auths) {
+    // In BIRD's language each neighbor says in which VRF it is.
+    let device = config.device().filter(|_| config.bird.is_none());
+    let in_vrfs = config.bird.iter().flat_map(|b| &b.listen);
+    let all = (config.listen.iter().map(|a| (a, device)))
+        .chain(in_vrfs.map(|(a, vrf)| (a, Some(&**vrf))));
+    for (addr, device) in all {
+        match coordinator::listen(*addr, device, door.clone(), auths) {
             Ok(listener) => listeners.push(listener),
             Err(e) => {
                 bgpfc_log::error!("cannot listen", address = addr, error = e);
@@ -1524,6 +1570,7 @@ impl Coordinator<'_> {
         let of = |here: planes::Reach| here.unwrap_or_default();
         let again = planes::fed((&self.config, &of(was)), (new, &of(here)), diff);
         let _ = self.rib_tx.send(RibMsg::FeedAgain(0, again));
+        self.planes.cross(&self.rib_tx, (&self.config, new));
         done
     }
 
@@ -1685,7 +1732,10 @@ impl Coordinator<'_> {
         if diff.global.contains(&GlobalChange::IgpCost) {
             let _ = self.rib_tx.send(RibMsg::SetIgpCost(wiring::igp_cost(new)));
         }
+        // Before those that get labels.
         if diff.global.contains(&GlobalChange::Own) {
+            let labelers = RibMsg::SetLabelers(wiring::labelers(new));
+            let _ = self.rib_tx.send(labelers);
             let own = RibMsg::SetOrigination(wiring::origination(new));
             let _ = self.rib_tx.send(own);
         }
@@ -1824,9 +1874,7 @@ impl Place {
         let Some(vrf) = &config.vrf else {
             return Ok(Place(None));
         };
-        let found = bgpfc_fib::interfaces::vrf(&vrf.name);
-        let found = found.map_err(|e| format!("cannot read the interfaces: {e}"))?;
-        let (oif, table) = found.ok_or_else(|| format!("there is no VRF called {}", vrf.name))?;
+        let (oif, table) = vrf_called(&vrf.name)?;
         Ok(Place(Some((vrf.clone(), Way::Vrf { oif, table }))))
     }
 
@@ -1834,7 +1882,8 @@ impl Place {
     /// something else.
     fn hold(&self, config: &mut bgpfc_config::Config) -> Option<String> {
         let vrf = self.0.as_ref().map(|(vrf, _)| vrf.clone());
-        if let Some((_, Way::Vrf { table, .. })) = &self.0 {
+        if let Some((_, Way::Vrf { table, .. })) = self.0.as_ref().filter(|_| config.bird.is_none())
+        {
             config.fib.table = *table;
         }
         if config.vrf == vrf {

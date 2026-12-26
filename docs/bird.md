@@ -41,7 +41,9 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `hostname`, `cli`, `graceful restart wait`, `timeformat` | yes; `timeformat log` changes nothing, as bgpfcd's log has a form of its own |
 | `threads`, also in a `thread group` | over how many cores the route table is ([`config.md`](config.md), "Several cores"); without it over all there are, where BIRD has one. There is one group |
 | `debug`, `watchdog`, the options of tables | nothing that they would change |
-| `ipv4 table`, `ipv6 table`, `roa4 table`, ... | as many as there are for IPv4 and IPv6 (see "Tables"), and one of each other kind |
+| `ipv4 table`, `ipv6 table`, `vpn4 table`, `mpls table`, `roa4 table`, ... | as many as there are for IPv4 and IPv6 (see "Tables"), and one of each other kind |
+| `mpls domain`, `mpls` channels, `label range`, `label policy` | yes: see "Labels and VPNs" |
+| `vrf` | for `bgp`, `static`, `direct`, `kernel` and `l3vpn` |
 | `protocol bgp` | yes: see below |
 | `protocol static` | `via` a router or an interface, `recursive`, `blackhole`, `unreachable`, `prohibit`, with attributes in braces, and several next hops with `weight`. Not two routes to one prefix in one protocol |
 | `protocol kernel` | `export`, `metric`, `kernel table`, `learn`, `persist`, `merge paths`; of its attributes `krt_prefsrc`, and `krt_metric` with `metric 0`, as in BIRD |
@@ -52,7 +54,8 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `protocol mrt`, `protocol bmp` | yes |
 | `protocol ospf` | both versions: see below |
 | `protocol pipe` | yes: see "Tables" |
-| `protocol l3vpn`, `evpn`, `aggregator`, `rip`, `babel`, `radv`, `mpls` | no |
+| `protocol l3vpn` | yes: see "Labels and VPNs" |
+| `protocol evpn`, `bridge`, `aggregator`, `rip`, `babel`, `radv` | no |
 
 Routes to the kernel have the protocol number and the metric that BIRD gives them (12 and
 32), so that whichever of the two is started finds what the other left.
@@ -86,13 +89,43 @@ A reload may add tables and pipes, take them away and change their filters: sess
 the routes come from the table before the pipe, with nobody asked for them again. A neighbor that
 gets another table starts its session anew, as in BIRD.
 
+**Labels and VPNs.** Routes get labels as in BIRD, once the import filter of a protocol with an
+`mpls` channel has had its say: by the `label policy` of the channel, or the `mpls_policy`,
+`mpls_label` and `mpls_class` that the filter sets, out of the `label range`, the lowest that is free.
+The routes to these labels are in the `mpls table`, and in the kernel with `protocol kernel { mpls {
+export all; }; }`. Static routes may have a label of their own (`route 10.0.0.0/8 mpls 100 via ...`),
+labels for the next hop (`via ... mpls 100/200`), and lead to labels (`route mpls 100 via ...`) and to
+prefixes of VPNs. `ipv4 mpls`, `ipv6 mpls`, `vpn4 mpls` and `vpn6 mpls` are the channels of `bgp` for
+routes with labels.
+
+`protocol l3vpn` takes routes between the table of a VRF and that of the VPNs, with `rd`, `import
+target`, `export target`, a filter for each channel, and any number of VRFs in one file, whose
+neighbors are reached and listened for within them. A VRF has to be there when bgpfcd starts. Only
+the best route of a destination goes to the other table.
+
+What is different, or refused:
+
+- Labels are for the first table of a kind for IPv4 and for IPv6, those of `l3vpn` apart. All
+  protocols use one `mpls domain`; an `mpls` channel has `import all` or `import none`, and `kernel table`,
+  `metric`, `learn` and `merge paths` are not for the kernel's routes to labels.
+- A stack has six labels at the most. A neighbor is told of one label, as RFC 8277 §2.3 has it without the Multiple Labels Capability: BIRD sends more.
+- A label whose route goes several ways leads to the first of them.
+- A table is of one VRF, or of none, and two neighbors cannot have the same address in two VRFs.
+  `ospf`, `rpki`, `bmp` and `bfd` are in the default VRF alone.
+- Routes of an `l3vpn` protocol do not go on through a `pipe`.
+- IPv6 routes with labels, or of a VPN, go to a neighbor over IPv4 with its IPv4 address as an IPv4-mapped one
+  for the next hop (RFC 4798 §2, RFC 4659 §3.2.1.2), where BIRD needs a `next hop address`.
+- A reload may add VRFs, change their targets, filters and ranges, and leaves the other labels as they are. That of a
+  neighbor whose `mpls` channel changes starts its session anew. A table that is of another VRF
+  than before takes a restart, as do other places to listen at.
+
 **Filters.** The language is whole: variables, functions, `case`, `for`, sets, path masks, all
 types and their methods, custom attributes. The outcomes of its expressions and those of
 BIRD's own test file agree with BIRD, but for values of the types `flow4`, `flow6` and `evpn`,
 which are refused. `gw` and
 `ifname` are those of the route when the filter is asked, which it is not again when only they
 change; it cannot set them. It cannot read or set what bgpfcd does not tell filters of a route:
-`ifindex`, `weight`, `onlink`, `igp_metric`, `local_metric` and what is about MPLS.
+`ifindex`, `weight`, `onlink`, `igp_metric`, `local_metric` and `gw_mpls`.
 `roa_check()` takes the route's own prefix, and any AS; `aspa_check()` and the two short for it are not
 for filters to the kernel. New ROAs and ASPAs have
 the routes that they are about go through the filters again, whatever the session: BIRD does that with `import

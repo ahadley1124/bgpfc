@@ -12,6 +12,7 @@ use bgpfc_filter::{At, Filter, Net, Parser, Token, Value};
 use bgpfc_wire::prefix::Prefix;
 
 use super::bgp::Bgp;
+use super::labels::{Domain, L3vpn, OfLabels};
 use super::ospf::Ospf;
 use super::others::{Bfd, Bmp, Direct, Kernel, Mrt, Pipe, Rpki, Static};
 use super::{Interface, TimeFormat, Times};
@@ -44,6 +45,8 @@ pub(super) struct File {
     /// Those that there are, in the order in which BIRD comes to have them: `master4` and
     /// `master6` once something is about routes of their kind.
     pub(super) created: Vec<Arc<str>>,
+    /// `mpls domain`.
+    pub(super) domains: Vec<Domain>,
     /// The protocols, templates among them.
     pub(super) protocols: Vec<Protocol>,
     /// `cli "path" { ... }`.
@@ -115,6 +118,7 @@ pub(super) enum Kind {
     Bmp(Bmp),
     Pipe(Pipe),
     Ospf(Box<Ospf>),
+    L3vpn(L3vpn),
 }
 
 impl Kind {
@@ -132,6 +136,7 @@ impl Kind {
             Kind::Bmp(_) => "bmp",
             Kind::Pipe(_) => "pipe",
             Kind::Ospf(_) => "ospf",
+            Kind::L3vpn(_) => "l3vpn",
         }
     }
 }
@@ -189,6 +194,8 @@ pub(super) struct Channel {
     pub(super) pipes: usize,
     /// What a channel of BGP has besides.
     pub(super) bgp: super::bgp::OfChannel,
+    /// And an `mpls` one.
+    pub(super) labels: OfLabels,
 }
 
 /// A unit of time, and what a number of it is.
@@ -227,12 +234,11 @@ pub(super) fn net(name: &str) -> Option<u8> {
 }
 
 /// The protocols of BIRD that there are none of here, with why.
-const NOT_HERE: [(&str, &str); 9] = [
+const NOT_HERE: [(&str, &str); 8] = [
     ("rip", "bgpfc has no RIP"),
     ("babel", "bgpfc has no Babel"),
     ("radv", "bgpfc sends no router advertisements"),
     ("aggregator", "bgpfc has no `aggregator` protocol"),
-    ("l3vpn", "bgpfc has VPNs in its own language alone (`vrf`)"),
     (
         "evpn",
         "bgpfc passes EVPN routes on and has none of its own",
@@ -461,11 +467,7 @@ impl<'p, 'a> Reader<'p, 'a> {
                 r.idle("bgpfcd does not log latency")
             }),
             ("debug", Self::debug),
-            ("mpls domain", |r| {
-                Err(r
-                    .p
-                    .wrong("bgpfc has labels in its own language alone (`mpls`)"))
-            }),
+            ("mpls domain", Self::domain),
             ("snmp", |r| Err(r.p.wrong("bgpfc has no SNMP"))),
         ];
         for (phrase, read) in statements {
@@ -809,6 +811,7 @@ impl<'p, 'a> Reader<'p, 'a> {
                 }
                 Some(Kind::Ospf(Box::new(Ospf::new(is_v3))))
             }
+            "l3vpn" => Some(Kind::L3vpn(L3vpn::default())),
             _ => None,
         };
         let Some(kind) = new else {
@@ -890,6 +893,7 @@ impl<'p, 'a> Reader<'p, 'a> {
     fn ends(&mut self, made: &Protocol) -> Read<()> {
         match &made.kind {
             Kind::Pipe(p) => self.pipe_is_whole(p)?,
+            Kind::L3vpn(l) if !made.is_template => self.l3vpn_is_whole(l, &made.channels)?,
             // It looks for next hops of both kinds.
             Kind::Static(_) if !made.is_template => USUAL.iter().for_each(|t| self.created(t.0)),
             Kind::Ospf(o) if o.is_empty() && !made.is_template => {
@@ -934,6 +938,7 @@ impl<'p, 'a> Reader<'p, 'a> {
             Kind::Bmp(b) => self.bmp_option(b)?,
             Kind::Pipe(p) => self.pipe_option(p)?,
             Kind::Ospf(o) => self.ospf_option(o, channels)?,
+            Kind::L3vpn(l) => self.l3vpn_option(l, channels)?,
         }
         self.p.words.expect(";")
     }
@@ -1001,12 +1006,15 @@ impl<'p, 'a> Reader<'p, 'a> {
                 if self.p.words.sign(";")? {
                     continue;
                 }
-                let known = self.channel_option(c, kind)?;
+                let known = self.channel_option(c, kind)? || kind == 11 && self.label_option(c)?;
                 if !known && (!is_bgp || !self.bgp_channel_option(c)?) {
                     return Err(self.p.words.unexpected("an option of a channel")?);
                 }
                 self.p.words.expect(";")?;
             }
+        }
+        if c.table.is_none() && !self.file.tables.iter().any(|t| t.kind == kind) {
+            return Err(self.p.wrong("Routing table not specified"));
         }
         Ok(())
     }
@@ -1132,6 +1140,7 @@ impl Channel {
             elsewhere: None,
             pipes: 0,
             bgp: super::bgp::OfChannel::default(),
+            labels: OfLabels::default(),
         }
     }
 }
