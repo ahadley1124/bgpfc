@@ -312,6 +312,7 @@ pub(super) enum Is {
 pub(super) struct OfChannel {
     pub(super) is: Vec<Is>,
     pub(super) next_hop_address: Option<IpAddr>,
+    pub(super) import_table: bool,
     pub(super) next_hop_self: Option<For>,
     pub(super) next_hop_keep: Option<For>,
     /// `gateway recursive`.
@@ -819,7 +820,7 @@ impl Reader<'_, '_> {
         }
         if self.phrase("import table")? {
             // The routes are there as they came anyway.
-            self.switch()?;
+            b.import_table = self.switch()?;
         } else if self.phrase("export table")? {
             self.switch()?;
         } else if self.phrase("export settle time")? {

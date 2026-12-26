@@ -510,6 +510,8 @@ fn assumed(c: &Config) -> Vec<Other> {
             preference,
             import: import.into(),
             export: export.into(),
+            keeps: false,
+            next_hop: None,
         }
     };
     let one = |name: &str, kind, channels| Other {
@@ -632,7 +634,8 @@ fn details_of_channel(
     let up = o.state == "up";
     let v4 = &*c.name == "ipv4";
     let of = |r: &&RouteReport| {
-        LocalSource::of(r.peer) == wanted
+        r.held.is_none()
+            && LocalSource::of(r.peer) == wanted
             && (o.source.is_none() || r.attrs.extra().and_then(|e| e.source) == o.source)
             && r.prefix.addr().is_ipv4() == v4
     };
@@ -647,7 +650,8 @@ fn details_of_channel(
         _ => 0,
     };
     let exports = match () {
-        () if !up || &*c.export == "REJECT" => "DOWN",
+        // Those that take no routes at all have no use for any.
+        () if !up || matches!(o.kind, "Static" | "Direct" | "RPKI") => "DOWN",
         () => "READY",
     };
     channel_head(c, [up, up], exports, say)?;
@@ -844,7 +848,10 @@ fn details(
         };
         a_channel((n, written), *family, up, (stats, &hit), &mut say)?;
         let ours = r.local_addr.filter(|_| up);
-        if let Some(a) = ours {
+        let (name, _) = channel(*family);
+        let its = written.and_then(|p| p.channels.iter().find(|c| *c.name == *name));
+        let given = its.and_then(|c| c.next_hop);
+        if let Some(a) = given.filter(|_| up).or(ours) {
             say(&format!("    BGP Next hop:   {a}"))?;
         }
         if v.config.bird.is_some() && n.next_hop_check == NextHopCheck::Off {
@@ -1044,11 +1051,19 @@ fn a_channel(
         preference: 100,
         import: n.import.as_str().into(),
         export: n.export.as_str().into(),
+        // It says so where there are any.
+        keeps: stats.is_some_and(|s| number(&s.held, family) > 0),
+        next_hop: None,
     });
+    let blocks = |on: LimitOn| {
+        let its = |l: &&MaximumPrefix| l.family == family && l.on == on;
+        let all = n.maximum_prefix.iter().filter(its);
+        all.into_iter().any(|l| l.action == LimitAction::Discard)
+    };
     let export = match up {
         false => "DOWN",
         // Of `action block` alone, as the session goes on.
-        true if hit.contains(&Counted::Sent) => "PARTIAL",
+        true if hit.contains(&Counted::Sent) && blocks(LimitOn::Sent) => "PARTIAL",
         true => "READY",
     };
     channel_head(&shown, [up, up], export, say)?;
@@ -1075,7 +1090,7 @@ fn a_channel(
         return Ok(());
     };
     let held = number(&stats.held, family);
-    let filtered = if held > 0 {
+    let filtered = if shown.keeps {
         format!("{held} filtered, ")
     } else {
         String::new()
