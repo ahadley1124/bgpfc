@@ -84,6 +84,11 @@ pub const TABLE: &[Entry] = &[
     command("down", "", "stop the daemon"),
     group("dump", "...", "write what the daemon holds to a file"),
     command("dump ao keys", "\"<file>\"", "the keys of TCP-AO"),
+    command(
+        "dump attribute stats",
+        "\"<file>\"",
+        "how the attributes are kept",
+    ),
     command("dump attributes", "\"<file>\"", "the attributes of routes"),
     command("dump events", "\"<file>\"", "the log of events"),
     command("dump filter all", "\"<file>\"", "the filters"),
@@ -93,6 +98,7 @@ pub const TABLE: &[Entry] = &[
     command("dump resources", "\"<file>\"", "what takes memory"),
     command("dump routes", "\"<file>\"", "the routing tables"),
     command("dump sockets", "\"<file>\"", "the sockets"),
+    command("dump tables", "\"<file>\"", "the tables"),
     group("echo", "...", "have the log shown here"),
     command(
         "echo",
@@ -134,19 +140,37 @@ pub const TABLE: &[Entry] = &[
         "what is written of protocols to the MRT log",
     ),
     command("quit", "", "leave"),
+    group("reload", "...", "import or export routes again"),
+    group("reload bgp", "...", "have routes sent again"),
     command(
-        "reload",
-        "(<protocol> | \"<pattern>\" | all)",
+        "reload bgp",
+        "[<name>]",
+        "have the neighbor send its routes, and send ours again",
+    ),
+    command(
+        "reload bgp in",
+        "[<name>]",
+        "have the neighbor send its routes again",
+    ),
+    command("reload bgp out", "[<name>]", "send our routes again"),
+    group(
+        "reload filters",
+        "...",
+        "put routes through the filters again",
+    ),
+    command(
+        "reload filters",
+        "(<protocol> | \"<pattern>\" | all) [partial <prefix>]",
         "import and export the routes again",
     ),
     command(
-        "reload in",
-        "(<protocol> | \"<pattern>\" | all)",
+        "reload filters in",
+        "<protocol> | \"<pattern>\" | all",
         "import the routes again",
     ),
     command(
-        "reload out",
-        "(<protocol> | \"<pattern>\" | all)",
+        "reload filters out",
+        "<protocol> | \"<pattern>\" | all",
         "export the routes again",
     ),
     command(
@@ -268,6 +292,8 @@ pub const TABLE: &[Entry] = &[
         "[table|filter|function|protocol|template|<symbol>]",
         "the names in the configuration",
     ),
+    command("show threads", "", "the threads"),
+    command("show threads all", "", "the threads and what each does"),
     group("timeformat", "...", "how times are shown here"),
     command(
         "timeformat",
@@ -485,7 +511,7 @@ mod tests {
             ("conf s", Err("Ambiguous")),
             ("conf so timeout 5", Ok("configure soft timeout 5")),
             ("conf \"new.conf\"", Ok("configure \"new.conf\"")),
-            ("rel in up1", Ok("reload in up1")),
+            ("rel fil in up1", Ok("reload filters in up1")),
             ("res all", Err("Ambiguous")),
             ("rest all", Err("Ambiguous")),
             ("resta all", Ok("restart all")),
@@ -510,7 +536,7 @@ mod tests {
         assert_eq!(complete("sh"), ["show"]);
         assert_eq!(complete("show pro"), ["protocols"]);
         assert_eq!(complete("show route pri"), ["primary"]);
-        assert_eq!(complete("reload "), ["in", "out"]);
+        assert_eq!(complete("reload "), ["bgp", "filters"]);
         assert_eq!(complete("show route table x al"), ["all"]);
         assert_eq!(complete("show protocols up"), [""; 0]);
     }

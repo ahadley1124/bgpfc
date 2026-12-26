@@ -1,6 +1,6 @@
 //! BIRD's commands (`docs/control.md`): what `birdc` is answered over the socket of
 //! `control { bird-socket PATH; }`, and what `bgpfcctl` gets over its own. The daemon as a
-//! process, with neighbors on localhost. The lines are laid out as those of BIRD 2.20.1,
+//! process, with neighbors on localhost. The lines are laid out as those of BIRD 3.4.1,
 //! which `interop/` compares with BIRD's own.
 
 use std::fs;
@@ -107,7 +107,7 @@ impl Client {
         }
         let hello = c.answer();
         assert!(
-            hello.starts_with("0001 BIRD 2.") && hello.contains(" ready"),
+            hello.starts_with("0001 BIRD 3.") && hello.contains(" ready"),
             "{hello}"
         );
         c
@@ -193,6 +193,33 @@ fn establish(listener: &TcpListener, d: &Daemon) -> TcpStream {
     stream
 }
 
+fn shows_a_route_in_full(c: &mut Client) {
+    let hop = connected_next_hop().to_string();
+    let route = c.ask("show route 100.64.1.0/24 all").replace(&hop, "HOP");
+    let mut lines: Vec<&str> = route.lines().collect();
+    // Which interface that is on is this machine's business.
+    assert!(lines.remove(2).starts_with(" \tvia HOP on "), "{route}");
+    assert_eq!(
+        lines.join("\n"),
+        "\
+1007-Table master4:
+ 100.64.1.0/24        unicast [bgp1 TIME from 127.0.0.1] * (100) [AS64502i]
+1012-\tpreference: 100
+ \tfrom: 127.0.0.1
+ \tsource: BGP
+ \tbgp_origin: IGP
+ \tbgp_path: 65001 64500 64501 64502
+ \tbgp_next_hop: HOP
+ \tbgp_med: 50
+ \tbgp_local_pref: 100
+ \tbgp_community: (65001,1)
+ \tbgp_ext_community: (rt, 65001, 7)
+ \tbgp_large_community: (65001, 2, 3)
+1008-\tInternal route handling values: 0L 0G 0S id 0
+0000 "
+    );
+}
+
 #[test]
 fn birdc_is_answered_as_by_bird() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -218,27 +245,7 @@ fn birdc_is_answered_as_by_bird() {
         let answer = c.ask(&format!("show protocols {name}"));
         assert_eq!(answer, format!("{head}{line}\n0000 "));
     }
-    let hop = connected_next_hop().to_string();
-    let route = c.ask("show route 100.64.1.0/24 all").replace(&hop, "HOP");
-    let mut lines: Vec<&str> = route.lines().collect();
-    // Which interface that is on is this machine's business.
-    assert!(lines.remove(2).starts_with(" \tvia HOP on "), "{route}");
-    assert_eq!(
-        lines.join("\n"),
-        "\
-1007-Table master4:
- 100.64.1.0/24        unicast [bgp1 TIME from 127.0.0.1] * (100) [AS64502i]
-1008-\tType: BGP univ
-1012-\tBGP.origin: IGP
- \tBGP.as_path: 65001 64500 64501 64502
- \tBGP.next_hop: HOP
- \tBGP.med: 50
- \tBGP.local_pref: 100
- \tBGP.community: (65001,1)
- \tBGP.ext_community: (rt, 65001, 7)
- \tBGP.large_community: (65001, 2, 3)
-0000 "
-    );
+    shows_a_route_in_full(&mut c);
     for (command, answer) in [
         (
             "show route count",
@@ -269,8 +276,8 @@ fn birdc_is_answered_as_by_bird() {
         ("disable far \"back soon\"", "0009-far: disabled\n0000 "),
         ("disable far", "0008-far: already disabled\n0000 "),
         ("enable \"f*\"", "0011-far: enabled\n0000 "),
-        ("reload far", "0008-far: is not UP\n0000 "),
-        ("reload out bgp1", "0015-bgp1: reloading\n0000 "),
+        ("reload filters far", "0008-far: is not UP\n0000 "),
+        ("reload bgp out bgp1", "0015-bgp1: reloading\n0000 "),
     ] {
         assert_eq!(c.ask(command), answer, "{command}");
     }
@@ -279,7 +286,7 @@ fn birdc_is_answered_as_by_bird() {
         "     Neighbor AS:      65001",
         "     Session:          external AS4",
         "     Routes:         2 imported, 1 exported, 2 preferred",
-        "       Import updates:              2          0          0          0          2",
+        "       Import updates:              2          0          0          0        ---        ---          2",
     ] {
         assert!(all.lines().any(|l| l == line), "{line}\nis not in\n{all}");
     }

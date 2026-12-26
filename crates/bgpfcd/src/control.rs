@@ -4051,6 +4051,7 @@ mod tests {
         let mut report = PeerReport {
             timers: [None; 3],
             send_hold_time: None,
+            unsent: 0,
             opens: None,
             local_as: Asn(65_000),
             addr: "2001:db8::2".parse().unwrap(),
@@ -4322,6 +4323,7 @@ mod tests {
         let report = PeerReport {
             timers: [None; 3],
             send_hold_time: None,
+            unsent: 0,
             opens: None,
             local_as: Asn(65_000),
             addr,
@@ -4561,6 +4563,7 @@ mod tests {
         let mut report = PeerReport {
             timers: [None; 3],
             send_hold_time: None,
+            unsent: 0,
             opens: None,
             local_as: Asn(65_000),
             addr: "10.255.7.3".parse().unwrap(),
@@ -4641,6 +4644,7 @@ mod tests {
         let mut report = PeerReport {
             timers: [None; 3],
             send_hold_time: None,
+            unsent: 0,
             opens: None,
             local_as: Asn(65_000),
             addr: "192.0.2.2".parse().unwrap(),
@@ -5358,6 +5362,7 @@ mod tests {
         PeerReport {
             timers: [None; 3],
             send_hold_time: None,
+            unsent: 0,
             opens: None,
             local_as: Asn(65_000),
             addr,
@@ -5540,6 +5545,7 @@ mod tests {
         let mut report = PeerReport {
             timers: [None; 3],
             send_hold_time: None,
+            unsent: 0,
             opens: None,
             local_as: Asn(65_000),
             addr: "192.0.2.2".parse().unwrap(),
@@ -5647,6 +5653,7 @@ mod tests {
         let report = PeerReport {
             timers: [None; 3],
             send_hold_time: None,
+            unsent: 0,
             opens: None,
             local_as: Asn(65_000),
             addr,
@@ -5720,6 +5727,7 @@ mod tests {
         let mut report = PeerReport {
             timers: [None; 3],
             send_hold_time: None,
+            unsent: 0,
             opens: None,
             local_as: Asn(65_000),
             addr,
@@ -6094,6 +6102,7 @@ mod tests {
         let report = PeerReport {
             timers: [None; 3],
             send_hold_time: None,
+            unsent: 0,
             opens: None,
             local_as: Asn(65_000),
             addr,

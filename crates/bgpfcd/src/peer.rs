@@ -1283,6 +1283,7 @@ impl Peer {
                 let deadline = self.fsm.timer(k).deadline()?;
                 Some(deadline.saturating_duration_since(now))
             }),
+            unsent: self.outbox_state.queued.load(Ordering::SeqCst),
             send_hold_time: self
                 .session
                 .as_ref()

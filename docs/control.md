@@ -108,7 +108,7 @@ reports as an error.
 ## BIRD's commands
 
 Who knows BIRD can go on with what they know. bgpfcd takes the commands of BIRD
-2.20.1, with their options, and answers in the lines that BIRD has for them, with
+3.4.1, with their options, and answers in the lines that BIRD has for them, with
 their numbers. There are three ways to them:
 
 ```
@@ -130,9 +130,9 @@ for the other families `vpn4tab`, `flow4tab` and so on.
 
 | Command | In bgpfcd |
 |---|---|
-| `show status`, `show protocols [all] [NAME\|"PATTERN"]`, `show interfaces [summary]`, `show symbols`, `show static`, `show bfd sessions`, `show mpls ranges` | as in BIRD |
+| `show status`, `show protocols [all] [NAME\|"PATTERN"]`, `show interfaces [summary]`, `show threads`, `show symbols`, `show static`, `show bfd sessions`, `show mpls ranges` | as in BIRD |
 | `show route [[for\|in] NET\|IP] [table T\|all] [filter { ... }\|where EXPRESSION] [all] [primary] [filtered] [export\|preexport\|noexport\|exported P] [protocol P] [stats\|count]` | as in BIRD. The networks are in order. The time of a route is when the session it came in came up: when each last changed would take a quarter more memory. `filtered` lists the held routes: those an import policy rejects are not kept |
-| `disable`, `enable`, `restart`, `reload [in\|out]` `NAME\|"PATTERN"\|all ["MESSAGE"]` | as in BIRD, MESSAGE for the neighbor (RFC 9003). `disable` lasts until `enable` or the next start, and over reloads |
+| `disable`, `enable`, `restart`, `reload filters [in\|out]`, `reload bgp [in\|out]` `NAME\|"PATTERN"\|all ["MESSAGE"]` | as in BIRD, MESSAGE for the neighbor (RFC 9003). `disable` lasts until `enable` or the next start, and over reloads |
 | `configure [soft] ["FILE"] [timeout [N]]`, `configure check\|confirm\|undo\|status` | as in BIRD. FILE is in bgpfcd's language. `soft` leaves the routes that are there as they are where only policies changed |
 | `down`, `graceful restart` | as in BIRD. The second leaves without a word to the neighbors, and the kernel's routes in place, for a start with `graceful-restart yes` to go on from |
 | `eval EXPRESSION` | constants, sets, paths, communities and their operators; no functions of a configuration |

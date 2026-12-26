@@ -249,6 +249,8 @@ pub enum Mask {
 pub enum Command {
     /// `show status`.
     ShowStatus,
+    /// `show threads`.
+    ShowThreads,
     /// `show memory`.
     ShowMemory,
     /// `show protocols`.
@@ -485,6 +487,9 @@ fn command(t: &mut Tokens) -> Result<Command, String> {
         return dump(t);
     }
     if t.word("reload") {
+        // BIRD 3 has two of it, for the filters alone and for the neighbor to send its routes
+        // again; BIRD 2 one, without a word for it.
+        let _ = t.word("filters") || t.word("bgp");
         let what = if t.word("in") {
             Direction::In
         } else if t.word("out") {
@@ -677,6 +682,8 @@ fn configure(t: &mut Tokens) -> Command {
 fn dump(t: &mut Tokens) -> Result<Command, String> {
     let what = if t.word("ao") {
         t.word("keys").then_some("AO keys")
+    } else if t.word("attribute") {
+        t.word("stats").then_some("attribute stats")
     } else if t.word("filter") {
         t.word("all").then_some("filters")
     } else {
@@ -689,6 +696,7 @@ fn dump(t: &mut Tokens) -> Result<Command, String> {
             "attributes",
             "routes",
             "protocols",
+            "tables",
         ]
         .into_iter()
         .find(|w| t.word(w))
@@ -701,6 +709,10 @@ fn dump(t: &mut Tokens) -> Result<Command, String> {
 fn show(t: &mut Tokens) -> Result<Command, String> {
     if t.word("status") {
         return Ok(Command::ShowStatus);
+    }
+    if t.word("threads") {
+        t.word("all");
+        return Ok(Command::ShowThreads);
     }
     if t.word("memory") {
         return Ok(Command::ShowMemory);

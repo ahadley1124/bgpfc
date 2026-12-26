@@ -222,6 +222,8 @@ pub(crate) struct PeerReport {
     /// and in how long it ends unless what we sent leaves (RFC 4271 §4.4, §6.5, RFC 9687);
     /// `None` for one that does not run.
     pub(crate) timers: [Option<Duration>; 3],
+    /// Octets that wait for the neighbor to take them.
+    pub(crate) unsent: usize,
     /// What the last of them runs for.
     pub(crate) send_hold_time: Option<Duration>,
     /// The OPENs of the session, ours and the neighbor's.
