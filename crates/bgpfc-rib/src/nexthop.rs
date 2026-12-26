@@ -1535,6 +1535,8 @@ impl NextHops {
             } => {
                 *kernel = Kernel {
                     igp_cost: self.igp_cost,
+                    // Not the kernel's.
+                    learned: std::mem::take(&mut kernel.learned),
                     ..Kernel::default()
                 };
                 kernel.link_locals = link_locals.into_iter().collect();
