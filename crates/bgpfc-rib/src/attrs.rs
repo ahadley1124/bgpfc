@@ -456,11 +456,8 @@ impl PathAttrs {
     pub(crate) fn leave_sr_domain(&mut self) {
         self.remove_unknown(tunnel::TUNNEL_ENCAPSULATION);
         self.remove_unknown(tunnel::PREFIX_SID);
-        if self
-            .ext_communities
-            .iter()
-            .any(|c| tunnel::is_encapsulation(*c))
-        {
+        let has = |c: &ExtendedCommunity| tunnel::is_encapsulation(*c);
+        if self.ext_communities.iter().any(has) {
             let mut kept = std::mem::take(&mut self.ext_communities).into_vec();
             kept.retain(|c| !tunnel::is_encapsulation(*c));
             self.ext_communities = kept.into();

@@ -144,7 +144,7 @@ pub(crate) fn write(key: &[u8], rest: &[u8], out: &mut Vec<u8>) {
 }
 
 /// What a route is about.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Route {
     /// Type 1, Ethernet Auto-discovery.
     EthernetAd {
@@ -186,7 +186,7 @@ pub enum Route {
 }
 
 /// An Ethernet Segment Identifier (RFC 7432 §5).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Segment(pub [u8; 10]);
 
 fn colons(v: &[u8]) -> String {
@@ -253,6 +253,56 @@ pub fn route(key: &[u8]) -> Option<(RouteDistinguisher, Route)> {
     Some((rd, route))
 }
 
+/// The key of `route` with this Route Distinguisher: what [`route`] made it from.
+#[must_use]
+pub fn key(rd: RouteDistinguisher, route: &Route) -> Box<[u8]> {
+    fn put(out: &mut Vec<u8>, address: Option<IpAddr>) {
+        match address {
+            Some(IpAddr::V4(a)) => out.extend([&[32][..], &a.octets()].concat()),
+            Some(IpAddr::V6(a)) => out.extend([&[128][..], &a.octets()].concat()),
+            None => out.push(0),
+        }
+    }
+    let kind = match route {
+        Route::EthernetAd { .. } => ETHERNET_AD,
+        Route::Mac { .. } => MAC_IP,
+        Route::Multicast { .. } => MULTICAST,
+        Route::Segment { .. } => SEGMENT,
+        Route::Prefix { .. } => PREFIX,
+    };
+    let mut out = vec![kind];
+    out.extend(rd.0);
+    match route {
+        Route::EthernetAd { segment, tag } => {
+            out.extend(segment.0);
+            out.extend(tag.to_be_bytes());
+        }
+        Route::Mac { tag, mac, ip } => {
+            out.extend(tag.to_be_bytes());
+            out.push(48);
+            out.extend(mac);
+            put(&mut out, *ip);
+        }
+        Route::Multicast { tag, router } => {
+            out.extend(tag.to_be_bytes());
+            put(&mut out, Some(*router));
+        }
+        Route::Segment { segment, router } => {
+            out.extend(segment.0);
+            put(&mut out, Some(*router));
+        }
+        Route::Prefix { tag, prefix } => {
+            out.extend(tag.to_be_bytes());
+            out.push(prefix.prefix_len());
+            match prefix.addr() {
+                IpAddr::V4(a) => out.extend(a.octets()),
+                IpAddr::V6(a) => out.extend(a.octets()),
+            }
+        }
+    }
+    out.into()
+}
+
 /// What else a route says, which is no part of its destination.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Details {
@@ -291,6 +341,22 @@ pub fn details(key: &[u8], rest: &[u8]) -> Details {
         segment: segment.filter(|s| s.0 != [0; 10]),
         gateway: gateway.filter(|a| !a.is_unspecified()),
         labels: labels.as_chunks::<3>().0.to_vec(),
+    }
+}
+
+/// The rest of the route `key` with the label or VNI `label` in place of any that `rest` has, and
+/// with no segment if there is no rest yet. A route with none is as it was, and so is a prefix (type
+/// 5): what its label is for depends on more of it (RFC 9136 §3.2).
+#[must_use]
+pub fn with_label(key: &[u8], rest: &[u8], label: u32) -> Box<[u8]> {
+    let label = &label.to_be_bytes()[1..];
+    match key.first() {
+        Some(&ETHERNET_AD) => label.into(),
+        Some(&MAC_IP) => {
+            let segment = rest.first_chunk::<10>().unwrap_or(&[0; 10]);
+            [&segment[..], label].concat().into()
+        }
+        _ => rest.into(),
     }
 }
 

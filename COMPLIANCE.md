@@ -1256,7 +1256,7 @@ not taken.
 | 8955 §4 | (1, 133) by Capabilities Advertisement | MUST | done | wire/types.rs, `families ipv4-flowspec` | interop `flow_rules_go_from_one_to_the_others_if_the_traffic_is_the_senders` |
 | 8955 §4.1 | A length below 240 in one octet, others in two | info | done | wire/flow.rs `read`, `write` | flow/tests.rs `a_length_of_240_takes_two_octets` |
 | 8955 §4.2 | Components in strict order, each once; anything else, unknown types included, is malformed | MUST | done (AFI/SAFI disable, RFC 7606 §3 j) | wire/flow.rs `components` | flow/tests.rs `malformed_rules`; seeds `disable-flow-*` |
-| 8955 §4.2 | Rules that match no packet are not propagated | SHOULD NOT | done (where a protocol rules out ports, flags or ICMP) | wire/flow.rs `can_match`, rib/flows.rs | flow/tests.rs `rules_that_nothing_matches`; rib tests `a_rule_without_a_destination_needs_the_operators_word` |
+| 8955 §4.2 | Rules that match no packet are not propagated | SHOULD NOT | done (where a protocol rules out ports, flags or ICMP; with a file in BIRD's language they are, as by BIRD) | wire/flow.rs `can_match`, rib/flows.rs | flow/tests.rs `rules_that_nothing_matches`; rib tests `a_rule_without_a_destination_needs_the_operators_word`, `rules_that_nothing_matches_go_on_with_a_file_of_birds` |
 | 8955 §4.2.1 | The AND of a first operator and reserved bits are ignored when read and 0 when sent | MUST | done | wire/flow.rs `terms`, `canonical` | flow/tests.rs `bits_that_mean_nothing_are_cleared` |
 | 8955 §4.2.2.9, .11, .12 | TCP flags of 1 or 2 octets, DSCP and fragment of 1 | MUST | done | wire/flow.rs `Field::most` | flow/tests.rs `malformed_rules` |
 | 8955 §4.2.2 | The lengths of the other values | SHOULD | done (longer ones are taken; none is made here) | wire/flow.rs `Field::most` | |
@@ -1362,7 +1362,7 @@ forwarders and of encapsulation, is `n/a`.
 | 7432 §7 | AFI 25 / SAFI 70, by the capability; types 1 to 4 | | done | wire/evpn.rs | evpn/tests.rs; interop `labels_vpns_and_the_rest_are_handed_on_as_they_came` |
 | 7432 §7 | Other route types | | deviates: passed over and not handed on, as nothing says what of them is the destination | wire/evpn.rs | seed `skip-evpn-unknown-type` |
 | 7432 §7.1 to 7.4 | Which fields make the destination, and that the ESI and labels do not | | done | wire/evpn.rs | evpn/tests.rs |
-| 7432 §7.7 | EVPN routes of another AS keep their next hop and labels | | done | rib/export.rs `own_next_hop` | |
+| 7432 §7.7 | EVPN routes of another AS keep their next hop and labels | | done (with a file in BIRD's language as BIRD has it: with our next hop, unless told otherwise, and then with the label 3) | rib/export.rs `own_next_hop`, rib/lib.rs `no_label_of_evpn` | rib tests `a_route_of_an_ethernet_vpn_has_no_label_of_another_with_our_next_hop`; interop `ethernet_vpns_and_flows_do_the_same` |
 | 9136 §3.1 | The length 34 or 58, the prefix length in bounds | MUST | done | wire/evpn.rs | evpn/tests.rs |
 | 9136 §3.1 | Label 0 without an Overlay Index | MUST | done (treat-as-withdraw) | wire/update.rs `check_prefixes` | seeds `*-evpn-prefix-*` |
 | 9136 §3.2 | An ESI and a gateway at once; no index at all; an invalid MAC address of a router | SHOULD / MUST | done (treat-as-withdraw) | wire/evpn.rs `is_unusable_prefix` | evpn/tests.rs |

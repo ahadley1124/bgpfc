@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -899,6 +899,18 @@ fn listed(v: &View, mut lines: Vec<(String, (u16, &str))>, out: &mut dyn Out) ->
     Ok(())
 }
 
+/// What our address `ours` is as the next hop of routes of `family`: IPv6 over IPv4 as RFC 4659
+/// §3.2.1.2 and RFC 4798 §2 have it, and for flow specifications nothing (RFC 8955 §4).
+fn as_next_hop(ours: IpAddr, family: AddressFamily) -> IpAddr {
+    match (ours, family) {
+        (IpAddr::V4(_), AddressFamily::IPV6_FLOW) => Ipv6Addr::UNSPECIFIED.into(),
+        (IpAddr::V4(a), AddressFamily::IPV6_VPN | AddressFamily::IPV6_LABELED) => {
+            a.to_ipv6_mapped().into()
+        }
+        _ => ours,
+    }
+}
+
 /// The families of `n`, whose protocol `written` is, in the order of the file.
 fn in_file(n: &Neighbor, written: Option<&Protocol>) -> Vec<AddressFamily> {
     let channels = written.map(|p| p.channels.iter().filter_map(|c| family_of(&c.name)));
@@ -996,7 +1008,8 @@ fn details(
         let (name, _) = channel(*family);
         let its = written.and_then(|p| p.channels.iter().find(|c| *c.name == *name));
         let given = its.and_then(|c| c.next_hop);
-        if let Some(a) = given.filter(|_| up).or(ours) {
+        let next_hop = ours.map(|a| as_next_hop(a, *family));
+        if let Some(a) = given.filter(|_| up).or(next_hop) {
             say(&format!("    BGP Next hop:   {a}"))?;
         }
         if v.config.bird.is_some() && n.next_hop_check == NextHopCheck::Off {

@@ -24,6 +24,12 @@ fn rule(codec: Codec, hex: &str) -> Box<[u8]> {
     let [one] = &objects.all[..] else {
         panic!("{objects:?}")
     };
+    // Its components say all that there is in it.
+    let v6 = codec == V6;
+    let all = components(&one.key, v6).unwrap();
+    let again = super::rule(&all, v6);
+    assert_eq!(components(&again, v6), Some(all));
+    assert!(again.len() <= one.key.len() || v6);
     one.key.clone()
 }
 

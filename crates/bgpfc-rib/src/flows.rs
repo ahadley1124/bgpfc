@@ -75,6 +75,8 @@ struct Cover {
 /// The rules there are.
 #[derive(Debug, Default)]
 pub(crate) struct Flows {
+    /// Rules that nothing matches are taken all the same.
+    takes_all: bool,
     /// The destination prefix of each, and whether anything matches it.
     rules: HashMap<Prefix, (Option<Prefix>, bool)>,
     covers: BTreeMap<Prefix, Cover>,
@@ -141,6 +143,14 @@ impl Flows {
         }
     }
 
+    /// None yet; with `takes_all` those that no packet matches are to go on as well.
+    pub(crate) fn new(takes_all: bool) -> Flows {
+        Flows {
+            takes_all,
+            ..Flows::default()
+        }
+    }
+
     /// Whether `object` is a rule.
     pub(crate) fn knows(&self, object: Prefix) -> bool {
         self.rules.contains_key(&object)
@@ -200,8 +210,8 @@ impl Flows {
             return true;
         };
         // RFC 8955 §4.2: rules that "cannot match any packets ... SHOULD NOT
-        // be propagated".
-        if !matchable {
+        // be propagated". NOTE(interop): BIRD does, and so does this with its files.
+        if !matchable && !self.takes_all {
             return false;
         }
         if from.options.flow_validation == FlowValidation::Off {

@@ -272,3 +272,63 @@ fn a_domain_is_there_without_one() {
     assert_eq!(families, [AddressFamily::LABELS, AddressFamily::IPV4_VPN]);
     assert_eq!(*objects[0].1, 1234_u32.to_be_bytes());
 }
+
+#[test]
+fn routes_of_ethernet_vpns_and_flows_are_objects() {
+    let c = parsed(
+        "router id 192.0.2.1; evpn table e; flow4 table f4; flow6 table f6;
+         protocol static own { evpn;
+           route evpn mac 65000:1 0 02:00:00:00:00:0a * via 192.0.2.9 mpls 500;
+           route evpn imet 65000:1 100 192.0.2.1 blackhole; }
+         protocol static four { flow4; route flow4 { dst 10.0.0.0/8; proto = 6; }; }
+         protocol static six { flow6; route flow6 { dst 2001:db8::/32; }; }",
+    )
+    .unwrap();
+    let objects = &bird(&c).objects;
+    let families: Vec<_> = objects.iter().map(|o| o.0).collect();
+    let expected = [
+        AddressFamily::EVPN,
+        AddressFamily::EVPN,
+        AddressFamily::IPV4_FLOW,
+        AddressFamily::IPV6_FLOW,
+    ];
+    assert_eq!(families, expected);
+    // RFC 8955 §4.2: the components, without the length.
+    assert_eq!(*objects[2].1, [1, 8, 10, 3, 0x81, 6]);
+    assert!(objects[0].2.way.is_some() && objects[1].2.way.is_none());
+}
+
+#[test]
+fn a_route_is_one_for_its_channel_and_leads_somewhere() {
+    for (text, what) in [
+        ("evpn; route 10.0.0.0/8 blackhole;", "incompatible"),
+        ("ipv6; route 10.0.0.0/8 blackhole;", "incompatible"),
+        ("flow4; route flow6 { dst 2001:db8::/32; };", "incompatible"),
+        ("vpn4; route 10.0.0.0/8 blackhole;", "incompatible"),
+        ("ipv4; route 10.0.0.0/8;", "missing nexthop"),
+        (
+            "evpn; route evpn imet 65000:1 1 192.0.2.1;",
+            "missing nexthop",
+        ),
+        (
+            "flow4; route flow4 { dst 10.0.0.0/8; } blackhole;",
+            "Unexpected or missing",
+        ),
+    ] {
+        let text = format!(
+            "router id 192.0.2.1; evpn table e; flow4 table f; vpn4 table v;
+             protocol static {{ {text} }}"
+        );
+        let e = parsed(&text).unwrap_err();
+        assert!(e.contains(what), "{text}: {e}");
+    }
+    let refused = [
+        ("evpn", "passes EVPN routes on"),
+        ("bridge", "bridges of the kernel"),
+    ];
+    for (protocol, why) in refused {
+        let text = format!("router id 192.0.2.1; protocol {protocol} {{ }}");
+        let e = parsed(&text).unwrap_err();
+        assert!(e.contains(why), "{e}");
+    }
+}

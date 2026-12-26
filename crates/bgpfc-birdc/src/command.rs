@@ -998,6 +998,10 @@ fn route(t: &mut Tokens) -> Result<ShowRoute, String> {
     Ok(r)
 }
 
+fn is_word(t: &Tokens, word: &str) -> bool {
+    matches!(t.peek(), Some(Token::Word(w)) if w == word)
+}
+
 /// Whether a route distinguisher comes next.
 fn is_of_vpn(t: &Tokens) -> bool {
     matches!(t.peek(), Some(Token::Number(_) | Token::Ip(_)))
@@ -1019,6 +1023,16 @@ fn destination(t: &mut Tokens) -> Result<Option<Destination>, String> {
     if matches!(t.peek_at(1), Some(Token::Number(_))) && t.word("mpls") {
         let label = number(t).unwrap_or_default();
         return Ok(Some(Destination::Other(Net::Mpls(label))));
+    }
+    if ["evpn", "flow4", "flow6"]
+        .into_iter()
+        .any(|w| is_word(t, w))
+    {
+        let (e, _) = t.filter(Parser::term)?;
+        return match e {
+            Expr::Is(Value::Net(net)) => Ok(Some(Destination::Other(net))),
+            _ => Err("Network expected".to_owned()),
+        };
     }
     if is_of_vpn(t) {
         let net = t.filter(Parser::value)?;
@@ -1235,6 +1249,19 @@ mod tests {
             r("in 10.0.0.0/8 table all").to,
             Destination::In("10.0.0.0/8".parse().unwrap())
         );
+        // What is no IP prefix is shown as it is read.
+        for net in [
+            "mpls 100",
+            "65000:1 10.0.0.0/8",
+            "evpn mac 65000:1 5 00:11:22:33:44:57 *",
+            "evpn imet 65000:1 100 192.0.2.1",
+            "flow4 { dst 10.2.0.0/16; proto 17; }",
+        ] {
+            let Destination::Other(found) = r(&format!("all {net} primary")).to else {
+                panic!("{net}")
+            };
+            assert_eq!(found.to_string(), net.trim_start_matches("mpls "));
+        }
         let block = r("filter { if net.len > 8 then accept; reject; } stats").filter;
         assert!(block.is_some_and(|f| f.name.is_none()));
     }
@@ -1249,6 +1276,8 @@ mod tests {
             "show route filtered primary",
             "show route export up1 noexport up2",
             "show route for",
+            "show route flow4 { }",
+            "show route evpn mac 65000:1",
             "disable",
             "enable up1 up2",
             "show bfd sessions ipv4 ipv6",
