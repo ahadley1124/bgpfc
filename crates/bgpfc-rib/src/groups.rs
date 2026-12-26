@@ -17,7 +17,6 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn};
 
 use crate::attr_set::AttrSet;
-use crate::attrs::Forward;
 use crate::edge::Edge;
 use crate::export::{self, Batch};
 use crate::pacing::Pacing;
@@ -37,18 +36,21 @@ pub(crate) struct Group {
     family: AddressFamily,
     members: Vec<PeerId>,
     addrs: Arc<[IpAddr]>,
-    /// Whether they are sent next hops of others.
-    keeps_next_hop: bool,
+    /// Where the members are, in order.
+    hops: Vec<(IpAddr, PeerId)>,
 }
 
 impl Group {
-    /// Whether a route with `attrs` goes through a member, which then is not told of
-    /// it (RFC 4271 §5.1.3): only where the next hop stays as it is.
-    fn is_through(&self, attrs: &AttrSet) -> bool {
-        (self.keeps_next_hop || attrs.forward() == Forward::Given) && {
-            let next_hop = attrs.next_hop_addr().to_canonical();
-            (self.addrs.iter()).any(|a| a.to_canonical() == next_hop)
-        }
+    /// Whether a route from the peer `from` with `attrs` goes through another member,
+    /// which then is not told of it where the next hop stays as it is (RFC 4271 §5.1.3),
+    /// so that it cannot speak for the others. Policy may have it stay. `from` is told
+    /// of none of its own, whoever they go through.
+    ///
+    /// Time: O(log m), m the members.
+    fn is_through(&self, attrs: &AttrSet, from: PeerId) -> bool {
+        let next_hop = attrs.next_hop_addr().to_canonical();
+        let at = self.hops.binary_search_by_key(&next_hop, |h| h.0);
+        at.is_ok_and(|i| self.hops[i].1 != from)
     }
 }
 
@@ -148,14 +150,14 @@ impl Sessions {
                     alone.extend(members);
                     continue;
                 }
+                let addr = |id: &PeerId| self.peer(*id).info.addr;
+                let hop = |id: &PeerId| (addr(id).to_canonical(), *id);
+                let mut hops: Vec<_> = members.iter().map(hop).collect();
+                hops.sort_unstable();
                 all.groups.push(Group {
                     family,
-                    addrs: members.iter().map(|id| self.peer(*id).info.addr).collect(),
-                    keeps_next_hop: export::keeps_next_hop(
-                        family,
-                        Forward::NextHop,
-                        &self.peer(members[0]).info,
-                    ),
+                    addrs: members.iter().map(addr).collect(),
+                    hops,
                     members,
                 });
             }
@@ -210,7 +212,7 @@ impl Sessions {
                 ![old, new]
                     .into_iter()
                     .flatten()
-                    .any(|r| g.is_through(&r.attrs))
+                    .any(|r| g.is_through(&r.attrs, r.peer))
             });
             let told = any.map(|any| {
                 if batches.made.len() <= n {
@@ -221,7 +223,10 @@ impl Sessions {
                 (any, before, after)
             });
             let told = told.filter(|(_, before, after)| {
-                !(before.iter().chain(after)).any(|e| g.is_through(e.attrs()))
+                let each = before.iter().zip(old).chain(after.iter().zip(new));
+                !each
+                    .into_iter()
+                    .any(|(e, r)| g.is_through(e.attrs(), r.peer))
             });
             let Some((any, before, after)) = told else {
                 for id in &g.members {
