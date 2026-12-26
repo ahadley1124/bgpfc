@@ -467,7 +467,8 @@ pub struct Engine {
     /// Those of the neighbors of each `dynamic-neighbors` range, the longest
     /// prefix first.
     dynamic: Vec<(Prefix, NeighborPolicies)>,
-    /// Those that the routes of our own go through; `None` accepts them.
+    /// Those that the routes of our own go through; without one they are accepted, but for
+    /// those of an IGP.
     own: Vec<(LocalSource, usize)>,
     /// Where in `neighbors` the one looked up last is. The RIB asks about
     /// the routes of one UPDATE, one peer, in a row; this spares searching
@@ -543,8 +544,7 @@ impl Engine {
         self.neighbors.get(at).map(|n| n.1)
     }
 
-    /// The policy of the routes of our own from `source`; `None` accepts
-    /// them.
+    /// The policy of the routes of our own from `source`, if there is one.
     fn own(&self, source: LocalSource) -> Option<usize> {
         (self.own.iter())
             .find(|(s, _)| *s == source)
@@ -644,7 +644,13 @@ impl Policies for Engine {
                 let own = self.own(source);
                 if own.is_none() {
                     *last = None;
-                    return (Some(Verdict::Accept), None, false);
+                    // A table that no route of OSPF comes to has no filter for them.
+                    let verdict = if source == LocalSource::Learned {
+                        Verdict::Reject
+                    } else {
+                        Verdict::Accept
+                    };
+                    return (Some(verdict), None, false);
                 }
                 own
             }

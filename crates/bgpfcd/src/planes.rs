@@ -564,14 +564,8 @@ impl Planes {
         }
         let is_new = |(table, _): &&(Arc<str>, Config)| !self.all.iter().any(|p| p.table == *table);
         next.extend(wanted().filter(is_new).cloned());
-        let ospf = |c: &Config| c.bird.as_ref().is_some_and(|b| b.igp_import.is_some());
         let mut checked = Vec::new();
-        for (i, (table, config)) in next.into_iter().enumerate() {
-            if ospf(&config) && !self.all.get(i).is_some_and(|p| ospf(&p.config)) {
-                return Err(format!(
-                    "routes of OSPF come to table {table} by a new pipe: restart the daemon"
-                ));
-            }
+        for (table, config) in next {
             let engine = engine(&config)?;
             checked.push((table, config, engine));
         }

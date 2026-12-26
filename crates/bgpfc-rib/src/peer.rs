@@ -360,6 +360,15 @@ pub struct EnhancedRefresh {
 }
 
 impl PeerInfo {
+    /// Whether it may have long-lived stale routes. RFC 9494 §4.3: "The route SHOULD NOT be
+    /// advertised to any neighbor from which the Long-Lived Graceful Restart Capability has
+    /// not been received".
+    ///
+    /// NOTE(interop): BIRD does not look where communities are not to be interpreted.
+    pub(crate) fn takes_stale(&self) -> bool {
+        self.options.long_lived.theirs || self.options.passes.communities == Communities::Passed
+    }
+
     /// Whether a change of any route to a destination may change what the peer
     /// is sent of it, not only one of the best.
     pub(crate) fn by_destination(&self) -> bool {
