@@ -1575,26 +1575,23 @@ mod tests {
         rpki.stop();
     }
 
-    /// The time left on the keep-alive timer of this host's TCP socket at
-    /// `local`, from the kernel's socket table (`proc(5)`: `tr` 2 is the
-    /// socket's own timer, which an established connection uses for
+    /// The time left on the keep-alive timer of this host's TCP socket from
+    /// `local` to `remote`, from the kernel's socket table (`proc(5)`: `tr` 2
+    /// is the socket's own timer, which an established connection uses for
     /// keep-alive, and `tm->when` the clock ticks left), or `None` while
-    /// another timer, or none, runs.
-    fn keep_alive_ticks(local: SocketAddr) -> Option<u64> {
+    /// another timer, or none, runs. By both ends, for connections to several
+    /// may be from one local port.
+    fn keep_alive_ticks(local: SocketAddr, remote: SocketAddr) -> Option<u64> {
         let table = fs::read_to_string("/proc/net/tcp").unwrap();
-        let ip = match local.ip() {
-            std::net::IpAddr::V4(v4) => v4,
-            std::net::IpAddr::V6(_) => panic!("an IPv4 test"),
-        };
-        let address = format!(
-            "{:08X}:{:04X}",
-            u32::from_ne_bytes(ip.octets()),
-            local.port()
-        );
-        let line = table
-            .lines()
-            .skip(1)
-            .find(|l| l.split_whitespace().nth(1) == Some(address.as_str()))?;
+        let [local, remote] = [local, remote].map(|end| {
+            let std::net::IpAddr::V4(ip) = end.ip() else {
+                panic!("an IPv4 test")
+            };
+            let ip = u32::from_ne_bytes(ip.octets());
+            format!("{ip:08X}:{:04X}", end.port())
+        });
+        let is_it = |l: &&str| l.split_whitespace().skip(1).take(2).eq([&local, &remote]);
+        let line = table.lines().skip(1).find(is_it)?;
         let (timer, when) = line.split_whitespace().nth(5)?.split_once(':')?;
         (timer == "02").then(|| u64::from_str_radix(when, 16).ok())?
     }
@@ -1618,9 +1615,10 @@ mod tests {
         let conn = cache.serve(&[vrp("192.0.2.0/24", 24, 64_496)]);
         assert_eq!(next_change(&rx).affected, AffectedPrefixes::All);
         let client = conn.peer_addr().unwrap();
+        let server = conn.local_addr().unwrap();
         let mut before = 0;
         eventually("the keep-alive timer of the client's end", || {
-            keep_alive_ticks(client).is_some_and(|t| {
+            keep_alive_ticks(client, server).is_some_and(|t| {
                 before = t;
                 t > 0
             })
@@ -1635,7 +1633,7 @@ mod tests {
         );
         // The kernel restarts the timer with the new idle time, less what
         // has gone by: a hundred times as long, whatever the clock tick.
-        let after = keep_alive_ticks(client).expect("the keep-alive timer");
+        let after = keep_alive_ticks(client, server).expect("the keep-alive timer");
         assert!(after > 50 * before, "{before} ticks before, {after} after");
         assert_eq!(
             cache.listener.accept().map_err(|e| e.kind()).err(),
