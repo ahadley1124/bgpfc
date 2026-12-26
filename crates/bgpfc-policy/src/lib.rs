@@ -133,6 +133,9 @@ struct Policy {
     /// Whether a term matches the validation state: without one, the
     /// verdict and the state set are the same whatever the route's state.
     reads_rov: bool,
+    /// Which sets of validation states it asks for, one after the other: whether the route's is
+    /// in one is all that it knows of it.
+    states: Vec<Vec<RovState>>,
     /// Whether it depends on who the neighbor is.
     reads_peer: bool,
     /// The filters of a configuration in BIRD's language, in place of terms.
@@ -755,6 +758,16 @@ impl Policies for Engine {
             None => self.policies_of(peer).and_then(|p| p.0),
         };
         self.set.reads_rov_at(import)
+    }
+
+    fn import_tells_apart(&self, peer: &PeerInfo, a: RovState, b: RovState) -> bool {
+        let import = match LocalSource::of(peer.addr) {
+            Some(source) => self.own(source),
+            None => self.policies_of(peer).and_then(|p| p.0),
+        };
+        let policy = import.and_then(|i| self.set.policies.get(i));
+        let apart = |set: &Vec<RovState>| set.contains(&a) != set.contains(&b);
+        policy.is_some_and(|p| p.states.iter().any(apart))
     }
 }
 

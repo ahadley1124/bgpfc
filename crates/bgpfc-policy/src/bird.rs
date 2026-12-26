@@ -61,6 +61,21 @@ impl Channels {
         self.uses(Uses::VALIDITY)
     }
 
+    /// The sets of validation states that they ask for ([`Policy::states`](crate::Policy)).
+    pub(crate) fn states(&self) -> Vec<Vec<RovState>> {
+        if self.uses(Uses::VALIDITY) && self.uses(Uses::PRINTS) {
+            // It may say what it found.
+            return RovState::ALL.map(|s| vec![s]).into();
+        }
+        // As the filter sees them: a route that is not validated is `ROA_UNKNOWN`.
+        let unknown = vec![RovState::Disabled, RovState::NotFound];
+        let each = [unknown, vec![RovState::Valid], vec![RovState::Invalid]];
+        let asked = each.into_iter().zip(Uses::STATES);
+        asked
+            .filter_map(|(set, s)| self.uses(s).then_some(set))
+            .collect()
+    }
+
     fn of(&self, family: AddressFamily) -> Option<&ChannelFilter> {
         self.0.iter().find(|c| c.family == family)
     }

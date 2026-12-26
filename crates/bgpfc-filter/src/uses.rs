@@ -1,11 +1,12 @@
 //! What the outcome of a filter depends on, so that it need not run again for a route it
 //! must do the same with.
 
-use crate::tree::{Attribute, Block, Does, Expr, Function, Known, Piece};
+use crate::tree::{Attribute, Block, Does, Expr, Function, Known, Op, Piece};
+use crate::value::{Value, kind};
 
 /// What a filter or a function looks at.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Uses(u8);
+pub struct Uses(u16);
 
 impl Uses {
     /// What the route is to.
@@ -25,6 +26,9 @@ impl Uses {
     pub const SETS: Uses = Uses(64);
     /// It prints.
     pub const PRINTS: Uses = Uses(128);
+    /// It has a state of validity that it treats like no other: `ROA_UNKNOWN`, `ROA_VALID` and
+    /// `ROA_INVALID`. One that only asks for the last does the same with the other two.
+    pub const STATES: [Uses; 3] = [Uses(256), Uses(512), Uses(1024)];
 
     /// What a filter with this body does.
     #[must_use]
@@ -129,6 +133,18 @@ impl Walk {
             Expr::Is(_) => false,
             Expr::Var(_) => self.vars,
             Expr::Get(a) => self.attribute(*a),
+            Expr::Two(Op::Is | Op::IsNot, two)
+                if let (Expr::Roa(_, of), Expr::Is(Value::Enum(kind::ROA, n)))
+                | (Expr::Is(Value::Enum(kind::ROA, n)), Expr::Roa(_, of)) = &**two =>
+            {
+                self.all.add(Uses::VALIDITY);
+                self.all.add(Uses::STATES[usize::from(*n).min(2)]);
+                if let Some(of) = of {
+                    self.expr(&of.0);
+                    self.expr(&of.1);
+                }
+                true
+            }
             Expr::Two(_, two)
             | Expr::And(two)
             | Expr::Or(two)
@@ -156,6 +172,7 @@ impl Walk {
             }
             Expr::Roa(_, of) => {
                 self.all.add(Uses::VALIDITY);
+                self.any_state();
                 if let Some(of) = of {
                     self.expr(&of.0);
                     self.expr(&of.1);
@@ -164,10 +181,18 @@ impl Walk {
             }
             Expr::Aspa(_, two) => {
                 self.all.add(Uses::VALIDITY);
+                self.any_state();
                 self.expr(&two.0);
                 self.expr(&two.1);
                 true
             }
+        }
+    }
+
+    /// It may tell any state of validity from any other.
+    fn any_state(&mut self) {
+        for s in Uses::STATES {
+            self.all.add(s);
         }
     }
 
