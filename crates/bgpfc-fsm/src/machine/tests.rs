@@ -1615,6 +1615,19 @@ fn damping_doubles_the_idle_hold_and_a_session_resets_it() {
         f.timer(TimerKind::IdleHold).deadline(),
         Some(now + Duration::from_secs(10))
     );
+    // And waits no longer than ConnectRetryTime, which a failure that damps does.
+    let mut cfg = config();
+    cfg.connect_retry_time = Duration::from_secs(2);
+    for (event, wait) in [
+        (Event::TcpConnectionFails, 2),
+        (Event::HoldTimerExpires, 10),
+    ] {
+        let mut f = Fsm::new(cfg.clone());
+        f.handle(Event::AutomaticStart, now);
+        f.handle(event, now);
+        let deadline = f.timer(TimerKind::IdleHold).deadline().unwrap();
+        assert_eq!(deadline - now, Duration::from_secs(wait));
+    }
     // Without a damping config the restart waits ConnectRetryTime.
     let mut cfg = config();
     cfg.damping = None;
