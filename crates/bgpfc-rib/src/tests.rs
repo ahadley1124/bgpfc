@@ -880,7 +880,7 @@ fn sessions_may_pass_more_and_compare_less() {
     a.communities = [Community::NO_EXPORT].into();
     let a = a.pack();
     assert!(export(LOCAL_AS, V4, src, &a, &to).is_none());
-    to.options.passes.communities = true;
+    to.options.passes.communities = crate::peer::Communities::Passed;
     let e = export(LOCAL_AS, V4, src, &a, &to).unwrap();
     assert_eq!((e.med, e.local_pref), (None, None));
     (to.options.passes.med, to.options.passes.local_pref) = (true, true);

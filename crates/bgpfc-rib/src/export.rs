@@ -47,7 +47,7 @@ use crate::attrs::{Forward, Marks, PathAttrs, add_paths};
 use crate::decision::DEFAULT_LOCAL_PREF;
 use crate::edge::{Edge, is_imported, labeled_next_hop};
 use crate::names::Names;
-use crate::peer::{Ases, PeerInfo, SrDomain};
+use crate::peer::{Ases, Communities, PeerInfo, SrDomain};
 use crate::reflection;
 use crate::{bgpsec, members, otc};
 
@@ -162,8 +162,10 @@ fn only_to_customer(us: Ases, attrs: &AttrSet, to: &PeerInfo) -> Option<Asn> {
 pub fn stays(attrs: &AttrSet, to: &PeerInfo) -> bool {
     // RFC 7947 §2.2.4: what a client of a route server sends "SHOULD NOT be
     // modified, processed, or removed": they are for the other clients.
-    if to.options.is_client() || to.options.passes.communities {
-        return false;
+    match to.options.passes.communities {
+        Communities::Passed => return false,
+        Communities::Usual if to.options.is_client() => return false,
+        Communities::Usual | Communities::Heeded => {}
     }
     let has = |c| attrs.has_community(c);
     // RFC 1997: NO_EXPORT stays inside the "BGP confederation boundary",
@@ -340,7 +342,7 @@ pub fn rewrite(
             out.local_pref = passed_local_pref(attrs, to);
             // RFC 4360 §6: non-transitive extended communities stay in
             // the AS.
-            if !to.options.is_client() && out.ext_communities.iter().any(|c| !c.is_transitive()) {
+            if !tells_all(to) && out.ext_communities.iter().any(|c| !c.is_transitive()) {
                 out.ext_communities = out
                     .ext_communities
                     .iter()
@@ -396,6 +398,12 @@ pub fn rewrite(
     // Whether this changed the next hop or export policy did.
     out.drop_foreign_characteristics(None);
     out
+}
+
+/// Whether a peer gets the communities that others keep within an AS: a client of a route server
+/// (RFC 7947 §2.2.4). NOTE(interop): not from BIRD, which says of each what is done with them.
+fn tells_all(to: &PeerInfo) -> bool {
+    to.options.is_client() && to.options.passes.communities == Communities::Usual
 }
 
 /// The MED an external peer is sent: the one export policy set, never a
@@ -495,7 +503,7 @@ pub fn same_rewrite(
         && sent_next_hop(family, a, to) == sent_next_hop(family, b, to);
     kept && match to.kind {
         PeerKind::External => {
-            let all = to.options.is_client();
+            let all = tells_all(to);
             let transitive = |x: &ExtendedCommunity| all || x.is_transitive();
             sent_med(a, to) == sent_med(b, to)
                 && passed_local_pref(a, to) == passed_local_pref(b, to)
