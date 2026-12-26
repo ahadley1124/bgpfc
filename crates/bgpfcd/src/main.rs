@@ -33,6 +33,7 @@ mod flowspec;
 mod igpd;
 mod kernel;
 mod lifecycle;
+mod link;
 mod malformed;
 mod messages;
 mod mrt;
@@ -492,7 +493,7 @@ fn run(
     }
     before_peers(&config, &rib_tx, &coord_tx, &flows, &signing);
     bmp.configure(&config.bmp_stations);
-    kernel.spawn(&rib_tx);
+    kernel.spawn(&rib_tx, &table);
     // After the privilege drop, so that Routinator, with `mode sidecar`,
     // is born with the service user's credentials and no capabilities
     // (m14 design §4.1); its version check may take up to ten seconds,

@@ -67,6 +67,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -79,6 +80,8 @@ use bgpfc_log::Level;
 use bgpfc_rib::nexthop::{KernelChange, KernelRoute, KernelTable, KernelUpdate, OnLink, Via};
 use bgpfc_wire::prefix::Prefix;
 
+use crate::coordinator::PeerTable;
+use crate::link;
 use crate::messages::RibMsg;
 use crate::rib::{Line, log_line};
 
@@ -186,6 +189,8 @@ pub(crate) struct Tracker {
     /// Which table it is, and whose routes in it are bgpfcd's own, never kept.
     of: Of,
     links: Links,
+    /// The interfaces without a carrier.
+    dark: BTreeSet<u32>,
     /// Its addresses.
     addresses: BTreeSet<Address>,
     /// The routes, as the kernel holds them.
@@ -342,6 +347,7 @@ fn open(of: Of) -> Result<(Tracker, KernelUpdate), FibError> {
         monitor: Monitor::open(of)?,
         of,
         links: Links::new(),
+        dark: BTreeSet::new(),
         addresses: BTreeSet::new(),
         mirror: Mirror::new(of),
         due: Due::default(),
@@ -392,24 +398,27 @@ impl Tables {
         self
     }
 
-    /// Start the threads that tell the RIB thread of what changes.
-    pub(crate) fn spawn(self, rib: &SyncSender<RibMsg>) {
+    /// Start the threads that tell the RIB thread of what changes, and `peers` of links that
+    /// fail.
+    pub(crate) fn spawn(self, rib: &SyncSender<RibMsg>, peers: &PeerTable) {
         for (table, tracker, _) in self.all {
             let rib = rib.clone();
+            let peers = Arc::clone(peers);
             let name = match table {
                 KernelTable::Own => "kernel",
                 KernelTable::Core => "kernel-core",
             };
             thread::Builder::new()
                 .name(name.to_owned())
-                .spawn(move || crate::vital::run(name, || run(tracker, table, &rib)))
+                .spawn(move || crate::vital::run(name, || run(tracker, table, &rib, &peers)))
                 .expect("spawning the kernel thread");
         }
     }
 }
 
-fn run(mut t: Tracker, table: KernelTable, rib: &SyncSender<RibMsg>) {
+fn run(mut t: Tracker, table: KernelTable, rib: &SyncSender<RibMsg>, peers: &PeerTable) {
     let mut lost = Lost::default();
+    let mut networks = t.networks();
     loop {
         let update = if let Some(reason) = t.due.start(Instant::now()) {
             bgpfc_log::debug!("kernel: reading the table again", reason = reason.as_str());
@@ -428,10 +437,14 @@ fn run(mut t: Tracker, table: KernelTable, rib: &SyncSender<RibMsg>) {
                         }
                         t.due.ask(Reason::LostEvents, Instant::now());
                     }
+                    let has_links = t.note_carriers(&batch.events);
                     let (changes, reason) =
                         classify(batch.events, &mut t.links, &mut t.addresses, &mut t.mirror);
                     if let Some(reason) = reason {
                         t.due.ask(reason, Instant::now());
+                    }
+                    if has_links && table == KernelTable::Own {
+                        t.tell(peers, &mut networks);
                     }
                     // A read of the whole table to come makes them moot,
                     // but the RIB is nearer the kernel with them meanwhile.
@@ -447,6 +460,9 @@ fn run(mut t: Tracker, table: KernelTable, rib: &SyncSender<RibMsg>) {
             bgpfc_log::error!("kernel: route monitor failed", error = e);
             t.reopen()
         });
+        if table == KernelTable::Own && matches!(update, KernelUpdate::Table { .. }) {
+            t.tell(peers, &mut networks);
+        }
         if rib.send(RibMsg::Kernel(table, update)).is_err() {
             return;
         }
@@ -461,6 +477,36 @@ fn run(mut t: Tracker, table: KernelTable, rib: &SyncSender<RibMsg>) {
 }
 
 impl Tracker {
+    /// The networks of the interfaces that are up.
+    fn networks(&self) -> link::Networks {
+        let all = networks(&self.addresses, &self.links).into_iter();
+        all.map(|n| (n.prefix, !self.dark.contains(&n.index)))
+            .collect()
+    }
+
+    /// Keep what `events` say of carriers; whether any is about an interface or its addresses.
+    fn note_carriers(&mut self, events: &[Event]) -> bool {
+        let mut any = false;
+        for e in events {
+            match e {
+                Event::Link(l) if l.carrier => _ = self.dark.remove(&l.index),
+                Event::Link(l) => _ = self.dark.insert(l.index),
+                Event::LinkGone(index) => _ = self.dark.remove(index),
+                Event::Address(_) | Event::AddressGone(_) => {}
+                Event::Route { .. } | Event::RouteGone(_) | Event::Own { .. } => continue,
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// Tell `peers` whose link is not as it was `before`, which becomes what it is.
+    fn tell(&self, peers: &PeerTable, before: &mut link::Networks) {
+        let now = self.networks();
+        link::changed(peers, before, &now);
+        *before = now;
+    }
+
     /// Read the whole table on the socket, for `reason`; one that is not
     /// whole asks for another, and a whole one says whether the FIB is to
     /// check its routes ([`Due::ended`]).
@@ -468,6 +514,8 @@ impl Tracker {
         let snapshot = self.monitor.snapshot()?;
         let complete = snapshot.complete;
         self.addresses.clone_from(&snapshot.addresses);
+        let dark = snapshot.links.iter().filter(|l| !l.carrier);
+        self.dark = dark.map(|l| l.index).collect();
         let (update, links, mirror) = table(snapshot);
         self.links = links;
         self.mirror = mirror;
@@ -874,6 +922,7 @@ mod tests {
             index,
             name: name.to_owned(),
             up,
+            carrier: up,
         })
     }
 
@@ -925,11 +974,13 @@ mod tests {
                     index: 1,
                     name: "lo".to_owned(),
                     up: true,
+                    carrier: true,
                 },
                 Link {
                     index: 2,
                     name: "ar".to_owned(),
                     up: false,
+                    carrier: false,
                 },
             ],
             complete: true,

@@ -88,6 +88,9 @@ pub(crate) const IFINFOMSG_LEN: usize = 16;
 const IFLA_IFNAME: u16 = 3;
 /// `IFF_UP` (`<linux/if.h>`): administratively up.
 const IFF_UP: u32 = 0x1;
+
+/// `IFF_LOWER_UP` (`<linux/if.h>`): the driver has a link.
+const IFF_LOWER_UP: u32 = 1 << 16;
 /// `sizeof(struct ifaddrmsg)`: `ifa_family`, `ifa_prefixlen`,
 /// `ifa_flags`, `ifa_scope` (u8 each), `ifa_index` u32
 /// (`<linux/if_addr.h>`).
@@ -180,6 +183,8 @@ pub struct Link {
     pub name: String,
     /// Whether it is administratively up (`IFF_UP`).
     pub up: bool,
+    /// Whether it has a carrier (`IFF_LOWER_UP`).
+    pub carrier: bool,
 }
 
 /// What one notification says, for a reader of the routes a next hop may
@@ -504,6 +509,7 @@ pub fn decode_link(payload: &[u8]) -> Result<Option<Link>, NetlinkError> {
             index,
             name,
             up: flags & IFF_UP != 0,
+            carrier: flags & IFF_LOWER_UP != 0,
         }))
 }
 
@@ -906,6 +912,7 @@ mod tests {
             index: 2,
             name: "ar".to_owned(),
             up,
+            carrier: up,
         };
         assert_eq!(
             event(&message(&down), Of::main(186)).unwrap(),

@@ -1540,8 +1540,10 @@ pub enum Action {
 pub enum Also {
     /// `disabled`: down until a command starts it.
     Disabled,
-    /// `direct`: the session goes over one link.
+    /// `direct`: the session goes over one link, and ends with it.
     Direct,
+    /// `check link off`: that the link has no carrier is no reason.
+    NoLinkCheck,
     /// `min hold time`: no session with one that wants less, unless it wants none.
     MinHoldTime(u16),
     /// `min keepalive time`: nor with one that wants so little that it would have to be told

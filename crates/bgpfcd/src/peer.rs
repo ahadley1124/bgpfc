@@ -64,6 +64,7 @@ use crate::bfd::Bfd;
 use crate::bgpsec::Signing;
 use crate::drain::Drain;
 use crate::ended::Ended;
+use crate::link::{Loss, Watch};
 use crate::malformed::Malformed;
 use crate::messages::PrefixLimitHit;
 use crate::messages::{
@@ -142,6 +143,8 @@ pub(crate) struct PeerConfig {
     /// `ttl-security`: the lowest TTL a segment from the neighbor is taken
     /// with (RFC 5082 §3); `None` takes any.
     pub(crate) min_ttl: Option<NonZeroU8>,
+    /// What of the link that its session goes over ends it.
+    pub(crate) watch: Watch,
     /// `local-address`: our connections are bound to it, and accepted
     /// ones to another local address refused.
     pub(crate) local: Option<IpAddr>,
@@ -206,8 +209,10 @@ pub(crate) struct PeerHandle {
     /// peer thread sends their ROUTE-REFRESH after its current input (RFC
     /// 2918 §4), as it ends the session for [`PeerHandle::prefix_limit`].
     pub(crate) refresh: Arc<Mutex<Vec<AddressFamily>>>,
+    /// See [`PeerHandle::watch`].
+    watch: Watch,
     /// See [`PeerHandle::path_failed`].
-    path_failure: Arc<Mutex<Option<String>>>,
+    path_failure: Arc<Mutex<Option<Failure>>>,
     /// See [`PeerHandle::ask`].
     asked: Asked,
     /// See [`PeerHandle::brief`].
@@ -301,6 +306,7 @@ impl PeerHandle {
             prefix_limit: Arc::default(),
             refresh: Arc::default(),
             path_failure: Arc::default(),
+            watch: Watch::default(),
             asked: Arc::default(),
             brief: Arc::new(Mutex::new(Brief::new(Asn(0), Instant::now()))),
         }
@@ -354,6 +360,20 @@ impl PeerHandle {
     /// session, if there is one, ends (RFC 5882 §4.2). Said here and not in
     /// the queue, which may be full.
     pub(crate) fn path_failed(&self, why: String) {
+        self.failed(Failure::Bfd(why));
+    }
+
+    /// The link that the session goes over has failed: it ends.
+    pub(crate) fn link_failed(&self, loss: Loss) {
+        self.failed(Failure::Link(loss));
+    }
+
+    /// What of its link ends the session.
+    pub(crate) fn watch(&self) -> Watch {
+        self.watch
+    }
+
+    fn failed(&self, why: Failure) {
         if let Ok(mut failure) = self.path_failure.lock() {
             *failure = Some(why);
         }
@@ -365,7 +385,10 @@ impl PeerHandle {
     /// it.
     #[cfg(test)]
     pub(crate) fn path_failure(&self) -> Option<String> {
-        self.path_failure.lock().unwrap().take()
+        match self.path_failure.lock().unwrap().take()? {
+            Failure::Bfd(why) => Some(why),
+            Failure::Link(loss) => Some(loss.as_str().to_owned()),
+        }
     }
 
     /// Sign the neighbor's sessions with the keys of `auth`, the running one
@@ -543,7 +566,7 @@ pub(crate) struct Peer {
     prefix_limit: Arc<Mutex<Option<PrefixLimitHit>>>,
     refresh: Arc<Mutex<Vec<AddressFamily>>>,
     /// See [`PeerHandle::path_failed`].
-    path_failure: Arc<Mutex<Option<String>>>,
+    path_failure: Arc<Mutex<Option<Failure>>>,
     /// See [`PeerHandle::ask`].
     asked: Asked,
     /// See [`PeerHandle::brief`].
@@ -593,6 +616,15 @@ pub(crate) struct Peer {
     open_timer: crate::profiling::OpenTimer,
 }
 
+/// Why the path to a neighbor is of no use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Failure {
+    /// BFD says so, for this reason.
+    Bfd(String),
+    /// The link that it goes over has failed.
+    Link(Loss),
+}
+
 /// Prepare a peer: its handle can go into the peer table before the
 /// thread runs (listeners bind and privileges drop in between).
 pub(crate) fn prepare(
@@ -629,6 +661,7 @@ pub(crate) fn prepare(
         prefix_limit: Arc::clone(&prefix_limit),
         refresh: Arc::clone(&refresh),
         path_failure: Arc::clone(&path_failure),
+        watch: cfg.watch,
         asked: Arc::clone(&asked),
         brief: Arc::clone(&brief),
     };
@@ -1423,21 +1456,44 @@ impl Peer {
         if self.fsm.state() != State::Established {
             return;
         }
-        bgpfc_log::error!(
-            "path to the neighbor failed, closing session",
-            peer = self.cfg.addr,
-            bfd = why
-        );
+        let (cease, error, ended) = self.failure(why);
         // What cannot be written at once will not be.
         if let Some(c) = &mut self.conn {
             c.path_failed = true;
         }
-        // RFC 9384 §3; §4 for the Hard Reset around it, and "BGP speakers
-        // SHOULD provide this reason as part of their operational state".
-        let cease = self.hard_if_suggested(NotificationMessage::cease(CeaseSubcode::BfdDown));
+        let cease = self.hard_if_suggested(NotificationMessage::cease(cease));
         self.event(Event::AutomaticStop(cease), now);
-        self.last_error = Some((format!("BFD session down: {why}"), now));
-        self.ended = Some(Ended::Path);
+        self.last_error = Some((error, now));
+        self.ended = Some(ended);
+    }
+
+    /// What the neighbor and people are told of the failure `why`.
+    fn failure(&self, why: Failure) -> (CeaseSubcode, String, Ended) {
+        let peer = self.cfg.addr;
+        match why {
+            // RFC 9384 §3; §4 for the Hard Reset around it, and "BGP speakers
+            // SHOULD provide this reason as part of their operational state".
+            Failure::Bfd(why) => {
+                bgpfc_log::error!(
+                    "path to the neighbor failed, closing session",
+                    peer = peer,
+                    bfd = why
+                );
+                let error = format!("BFD session down: {why}");
+                (CeaseSubcode::BfdDown, error, Ended::Path)
+            }
+            // The nearest of what RFC 4486 §4 has; it hardly gets there.
+            Failure::Link(loss) => {
+                let why = loss.as_str();
+                bgpfc_log::error!(
+                    "link to the neighbor failed, closing session",
+                    peer = peer,
+                    why = why
+                );
+                let subcode = CeaseSubcode::OtherConfigurationChange;
+                (subcode, why.to_owned(), Ended::Link(loss))
+            }
+        }
     }
 
     /// The RIB dropped this peer's routes for exceeding its `maximum-prefix`
@@ -2998,6 +3054,7 @@ mod tests {
             });
         }
         let cfg = PeerConfig {
+            watch: crate::link::Watch::Nothing,
             disable_after: None,
             filters: Vec::new(),
             addr: "127.0.0.1".parse().unwrap(),
@@ -3195,6 +3252,7 @@ mod tests {
         let mut fsm = bgpfc_fsm::Config::new(Asn(65_000), RouterId::new(1).unwrap(), Asn(65_001));
         fsm.capabilities = ours.to_vec();
         let cfg = PeerConfig {
+            watch: crate::link::Watch::Nothing,
             disable_after: None,
             filters: Vec::new(),
             addr: "127.0.0.1".parse().unwrap(),
@@ -3303,7 +3361,7 @@ mod tests {
         let caps = refresh_caps(false);
         let (mut peer, rib, mut theirs) = established(&caps, &caps);
         let failure = Arc::clone(&peer.path_failure);
-        let fail = || *failure.lock().unwrap() = Some("a test".to_owned());
+        let fail = || *failure.lock().unwrap() = Some(Failure::Bfd("a test".to_owned()));
         fail();
         peer.check_path(Instant::now());
         assert_ne!(peer.fsm.state(), State::Established);
@@ -3320,6 +3378,22 @@ mod tests {
         assert_eq!(*failure.lock().unwrap(), None);
     }
 
+    /// The same for the link, which BIRD has its own words for.
+    #[test]
+    fn a_failed_link_ends_the_session() {
+        let caps = refresh_caps(false);
+        let (mut peer, rib, _theirs) = established(&caps, &caps);
+        *peer.path_failure.lock().unwrap() = Some(Failure::Link(Loss::Carrier));
+        peer.check_path(Instant::now());
+        assert_ne!(peer.fsm.state(), State::Established);
+        assert!(matches!(
+            rib.try_iter().last(),
+            Some(RibMsg::PeerDown { retain: None, .. })
+        ));
+        let text = peer.ended.as_ref().map(Ended::text);
+        assert_eq!(text.as_deref(), Some("Error: Link down"));
+    }
+
     /// The neighbor takes nothing more, as once the path to it is gone: nothing waits for it,
     /// and what is left does not hold up the end.
     #[test]
@@ -3333,7 +3407,7 @@ mod tests {
             let unsent = &peer.conn.as_ref().unwrap().unsent;
             assert!(!unsent.left().is_empty() && unsent.again.is_some());
             if path_failed {
-                *peer.path_failure.lock().unwrap() = Some("a test".to_owned());
+                *peer.path_failure.lock().unwrap() = Some(Failure::Bfd("a test".to_owned()));
                 peer.check_path(Instant::now());
             } else {
                 peer.reset(None, false, Instant::now());

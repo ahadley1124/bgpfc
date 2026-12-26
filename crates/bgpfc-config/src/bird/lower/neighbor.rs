@@ -463,6 +463,13 @@ impl Lower<'_> {
         if is_direct {
             n.also.push(Also::Direct);
         }
+        if is_direct && !b.is_on(Switch::CheckLink) {
+            n.also.push(Also::NoLinkCheck);
+        }
+        let asked = b.switches.iter().find(|s| s.0 == Switch::CheckLink && s.1);
+        if let Some((_, _, at)) = asked.filter(|_| !is_direct) {
+            self.wrong(at, "Multihop BGP cannot depend on link state");
+        }
         self.gateway(p, n, is_direct);
         if b.is_on(Switch::OnLink) {
             self.wrong(&p.at, "bgpfcd has no `onlink` for neighbors");

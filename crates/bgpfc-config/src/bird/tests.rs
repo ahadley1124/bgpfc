@@ -422,3 +422,21 @@ fn next_hops_are_where_gateway_says() {
     let mixed = "ipv6 { import all; export all; gateway recursive; };";
     assert!(of(mixed, "").unwrap_err().contains("all channels"));
 }
+
+/// A session over one link ends with it, unless `check link` is off.
+#[test]
+fn sessions_over_one_link_go_with_its_carrier() {
+    let of = |options: &str| {
+        let mut c = parsed(&neighbor(options, ""))?;
+        let also = c.neighbors.remove(0).also;
+        Ok::<_, String>([Also::Direct, Also::NoLinkCheck].map(|a| also.contains(&a)))
+    };
+    assert_eq!(of(""), Ok([true, false]));
+    assert_eq!(of("check link off;"), Ok([true, true]));
+    assert_eq!(of("multihop;"), Ok([false, false]));
+    assert!(
+        of("multihop; check link;")
+            .unwrap_err()
+            .contains("link state")
+    );
+}
