@@ -112,7 +112,7 @@ crates/
                         IPv6. Pure: no sockets, injected time and randomness.
   bgpfc-radv/           RFC 4861 §6.2, RFC 4191 and RFC 8106: router advertisements.
                         Pure: no sockets, injected time and randomness.
-  bgpfc-crypto/         MD5, SHA-1, SHA-2 and HMAC, for the authentication of
+  bgpfc-crypto/         MD5, SHA-1, SHA-2, HMAC and BLAKE2, for the authentication of
                         protocols that carry their own, and ECDSA with P-256 for
                         BGPsec. Pure.
   bgpfc-bfd/            RFC 5880 to 5883: packets, SHA1 authentication, the session

@@ -2,13 +2,14 @@
 //! written here as shipped crates use std only (AGENTS.md §1.1).
 //!
 //! Implements: RFC 1321 (MD5), RFC 3174 (SHA-1), RFC 6234 (SHA-2), RFC 2104
-//! (HMAC); and signatures for `BGPsec` ([`p256`]).
+//! (HMAC), RFC 7693 (BLAKE2 with a key, [`Mac`]); and signatures for `BGPsec` ([`p256`]).
 //!
 //! MD5 and SHA-1 are broken as hashes of documents. Protocols that have nothing
 //! else use them still, in ways that the attacks on them do not reach (RFC 6151
 //! §2, RFC 6194 §3).
 #![forbid(unsafe_code)]
 
+mod blake2;
 mod md5;
 mod modular;
 pub mod p256;
@@ -176,6 +177,62 @@ impl Hash {
         all.extend(parts);
         let digest = self.digest(&all);
         self.digest(&[&outer[..block], digest.as_bytes()])
+    }
+}
+
+/// What makes a code of a message and a secret, by which who has the secret too knows that
+/// the message is as it was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Mac {
+    /// RFC 2104, with this hash.
+    Hmac(Hash),
+    /// RFC 7693 §2.9, `BLAKE2s` with 128 bits.
+    Blake2s128,
+    /// `BLAKE2s` with 256 bits.
+    Blake2s256,
+    /// `BLAKE2b` with 256 bits.
+    Blake2b256,
+    /// `BLAKE2b` with 512 bits.
+    Blake2b512,
+}
+
+impl Mac {
+    /// Octets of a code.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        match self {
+            Mac::Hmac(hash) => hash.len(),
+            Mac::Blake2s128 => 16,
+            Mac::Blake2s256 | Mac::Blake2b256 => 32,
+            Mac::Blake2b512 => 64,
+        }
+    }
+
+    /// Never: there is no code of nothing.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        false
+    }
+
+    /// The octets that a key may have at most; `None` for any number. What a longer one has
+    /// over that does not count.
+    #[must_use]
+    pub const fn longest_key(self) -> Option<usize> {
+        match self {
+            Mac::Hmac(_) => None,
+            Mac::Blake2s128 | Mac::Blake2s256 => Some(32),
+            Mac::Blake2b256 | Mac::Blake2b512 => Some(64),
+        }
+    }
+
+    /// The code of `parts`, one after the other, with `key`.
+    #[must_use]
+    pub fn of(self, key: &[u8], parts: &[&[u8]]) -> Digest {
+        match self {
+            Mac::Hmac(hash) => hash.hmac(key, parts),
+            Mac::Blake2s128 | Mac::Blake2s256 => blake2::blake2s::mac(key, parts, self.len()),
+            Mac::Blake2b256 | Mac::Blake2b512 => blake2::blake2b::mac(key, parts, self.len()),
+        }
     }
 }
 
