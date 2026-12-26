@@ -61,7 +61,14 @@ const _: () = assert!(size_of::<AttrSet<[u32; 1]>>() == 40);
 
 impl PartialEq for AttrSet {
     fn eq(&self, other: &AttrSet) -> bool {
-        self.numbers() == other.numbers() && self.words == other.words && self.rare == other.rare
+        let numbers = |a: &AttrSet| {
+            (
+                (a.med, a.local_pref, a.first_as, a.flags),
+                (a.path, a.hops),
+                (a.communities, a.ext_communities, a.large_communities),
+            )
+        };
+        numbers(self) == numbers(other) && self.words == other.words && self.rare == other.rare
     }
 }
 
@@ -77,58 +84,89 @@ struct Rare {
     signed: Option<Box<Signed>>,
 }
 
-/// What makes the attributes a route came with of those that policy made of them. Most
-/// policies add a community and set a preference: this is a fifth of a set, and says the
-/// same.
-#[derive(Debug, PartialEq, Eq)]
+/// What makes the attributes a route came with of those that policy made of them: what
+/// policy did to them, the other way round. It says nothing of what policy left alone, so
+/// that it is the same for most of the sets that one policy changed.
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Undo {
-    numbers: Numbers,
-    /// This many of the words, from the first on, are as they are, and as many at the
-    /// end as `last` says; `words` stand between.
-    first: u16,
-    last: u16,
-    words: Box<[u32]>,
-    /// Whether the rare attributes are as they are; if not, `rare` has them.
-    same_rare: bool,
-    rare: Option<Box<Rare>>,
+    /// The flags that differ.
+    flags: u16,
+    /// What was there, of what is not as it was.
+    med: Option<u32>,
+    local_pref: Option<u32>,
+    /// The words before the path.
+    front: Option<Box<[u32]>>,
+    path: Option<Box<[u32]>>,
+    /// The three kinds of communities.
+    lists: [Option<Box<ListUndo>>; 3],
+    rare: Option<RareUndo>,
 }
 
-/// All of an [`AttrSet`] that has a size known beforehand, but the rare ones.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Numbers {
-    med: u32,
-    local_pref: u32,
-    first_as: Asn,
-    path: u16,
-    hops: u16,
-    communities: u16,
-    ext_communities: u16,
-    large_communities: u16,
-    flags: Flags,
+/// The rare attributes there were, if there were any.
+#[derive(Debug, PartialEq, Eq)]
+struct RareUndo(Option<Box<Rare>>);
+
+/// What makes a sorted list of what policy made of it, in words.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ListUndo {
+    added: Box<[u32]>,
+    removed: Box<[u32]>,
 }
 
-const _: () = assert!(size_of::<Undo>() <= 64);
+/// The words of a community of each kind.
+const WIDTHS: [usize; 3] = [1, 2, 3];
+
+impl Hash for Undo {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // But for the rare attributes, which most have alike.
+        (self.flags, self.med, self.local_pref).hash(state);
+        (&self.front, &self.path, &self.lists).hash(state);
+    }
+}
+
+impl ListUndo {
+    /// What makes `received` of `after`, both of members `width` words long.
+    fn new(received: &[u32], after: &[u32], width: usize) -> Option<Box<ListUndo>> {
+        let without = |a: &[u32], b: &[u32]| -> Box<[u32]> {
+            let has = |m: &&[u32]| !b.chunks_exact(width).any(|n| n == *m);
+            (a.chunks_exact(width).filter(has).flatten().copied()).collect()
+        };
+        (received != after).then(|| {
+            Box::new(ListUndo {
+                added: without(after, received),
+                removed: without(received, after),
+            })
+        })
+    }
+
+    /// The members of the list received, in order.
+    fn members<'a>(&'a self, after: &'a [u32], width: usize) -> impl Iterator<Item = &'a [u32]> {
+        let was = move |m: &&[u32]| !self.added.chunks_exact(width).any(|a| a == *m);
+        let mut left = after.chunks_exact(width).filter(was).peekable();
+        let mut gone = self.removed.chunks_exact(width).peekable();
+        std::iter::from_fn(move || match (left.peek(), gone.peek()) {
+            (Some(a), Some(b)) if a <= b => left.next(),
+            (Some(_), None) => left.next(),
+            _ => gone.next(),
+        })
+    }
+}
 
 impl Undo {
     /// What makes `received` of `after`.
     ///
-    /// Time: O(a), a the size of the attributes.
+    /// Time: O(a c), a the size of the attributes and c the communities that differ.
     pub(crate) fn new(received: &AttrSet, after: &AttrSet) -> Undo {
-        let (here, there) = (received.used_words(), after.used_words());
-        let same = |(a, b): &(&u32, &u32)| a == b;
-        let first = here.iter().zip(there).take_while(same).count();
-        let (here_left, there_left) = (&here[first..], &there[first..]);
-        let last = (here_left.iter().rev().zip(there_left.iter().rev()))
-            .take_while(same)
-            .count();
-        let same_rare = received.rare == after.rare;
+        let unless_same = |a: &[u32], b: &[u32]| (a != b).then(|| a.into());
+        let (here, there) = (received.lists(), after.lists());
         Undo {
-            numbers: received.numbers(),
-            first: count(first),
-            last: count(last),
-            words: here_left[..here_left.len() - last].into(),
-            same_rare,
-            rare: received.rare.clone().filter(|_| !same_rare),
+            flags: received.flags.0 ^ after.flags.0,
+            med: Some(received.med).filter(|v| *v != after.med),
+            local_pref: Some(received.local_pref).filter(|v| *v != after.local_pref),
+            front: unless_same(received.front(), after.front()),
+            path: unless_same(received.path_words(), after.path_words()),
+            lists: std::array::from_fn(|i| ListUndo::new(here[i], there[i], WIDTHS[i])),
+            rare: (received.rare != after.rare).then(|| RareUndo(received.rare.clone())),
         }
     }
 
@@ -136,43 +174,74 @@ impl Undo {
     ///
     /// Time: O(a), a the size of the attributes.
     pub(crate) fn received(&self, after: &AttrSet) -> Arc<AttrSet> {
-        let words = after.used_words();
-        // invariant: `new` counted them in this set.
-        let last = &words[words.len() - usize::from(self.last)..];
-        let words = [&words[..self.first.into()], &self.words, last].concat();
-        let n = self.numbers;
+        let mut words = Vec::with_capacity(after.words.len() + 8);
+        words.extend_from_slice(self.front.as_deref().unwrap_or(after.front()));
+        let path = self.path.as_deref().unwrap_or(after.path_words());
+        words.extend_from_slice(path);
+        let mut counts = [0; 3];
+        for (i, list) in after.lists().into_iter().enumerate() {
+            let from = words.len();
+            match &self.lists[i] {
+                None => words.extend_from_slice(list),
+                Some(undo) => words.extend(undo.members(list, WIDTHS[i]).flatten()),
+            }
+            counts[i] = count((words.len() - from) / WIDTHS[i]);
+        }
+        let [communities, ext_communities, large_communities] = counts;
+        let (first_as, hops) = if self.path.is_none() {
+            (after.first_as, after.hops)
+        } else {
+            let path = PathRef::from_words(path);
+            (
+                path.outside_asns().next().unwrap_or(Asn(0)),
+                count(path.hop_count()),
+            )
+        };
         let head = AttrSet {
-            rare: if self.same_rare {
-                after.rare.clone()
-            } else {
-                self.rare.clone()
-            },
-            med: n.med,
-            local_pref: n.local_pref,
-            first_as: n.first_as,
-            path: n.path,
-            hops: n.hops,
-            communities: n.communities,
-            ext_communities: n.ext_communities,
-            large_communities: n.large_communities,
-            flags: n.flags,
+            rare: self.rare(after).cloned().map(Box::new),
+            med: self.med.unwrap_or(after.med),
+            local_pref: self.local_pref.unwrap_or(after.local_pref),
+            first_as,
+            path: count(path.len()),
+            hops,
+            communities,
+            ext_communities,
+            large_communities,
+            flags: Flags(after.flags.0 ^ self.flags),
             place: Place::default(),
             words: [],
         };
         head.sized(&words)
     }
 
+    fn rare<'a>(&'a self, after: &'a AttrSet) -> Option<&'a Rare> {
+        (self.rare.as_ref().map_or(&after.rare, |r| &r.0)).as_deref()
+    }
+
     /// Whether `received` is what it makes of `after`.
     ///
     /// Time: O(a), a the size of the attributes.
     pub(crate) fn makes(&self, received: &AttrSet, after: &AttrSet) -> bool {
-        self.numbers == received.numbers() && *self == Undo::new(received, after)
+        let (here, there) = (received.lists(), after.lists());
+        received.flags.0 == after.flags.0 ^ self.flags
+            && received.med == self.med.unwrap_or(after.med)
+            && received.local_pref == self.local_pref.unwrap_or(after.local_pref)
+            && received.front() == self.front.as_deref().unwrap_or(after.front())
+            && received.path_words() == self.path.as_deref().unwrap_or(after.path_words())
+            && (0..3).all(|i| match &self.lists[i] {
+                None => here[i] == there[i],
+                Some(undo) => (undo.members(there[i], WIDTHS[i]).flatten()).eq(here[i]),
+            })
+            && received.rare.as_deref() == self.rare(after)
     }
 
-    /// Heap octets.
-    #[cfg(any(test, feature = "profiling"))]
-    pub(crate) fn heap_bytes(&self) -> usize {
-        size_of::<Undo>() + size_of_val(&*self.words)
+    /// Whether export asks the same of the set received as of the one after policy: of
+    /// the path, whose origin it validates, of where the route is to go, and whether
+    /// there is an accumulated metric.
+    ///
+    /// Time: O(1).
+    pub(crate) fn is_alike(&self) -> bool {
+        self.path.is_none() && self.rare.is_none() && self.flags & Flags::FORWARD == 0
     }
 }
 
@@ -198,6 +267,8 @@ impl Flags {
     const NO_NEXT_HOP: u16 = 1 << 12;
     const OTC: u16 = 1 << 14;
     const AGGREGATOR: u16 = 1 << 15;
+    /// Those of [`AttrSet::forward`].
+    const FORWARD: u16 = Flags::DISCARD | Flags::KERNEL | Flags::NOWHERE;
 
     fn of(a: &PathAttrs) -> Flags {
         let (v6, link_local) = match a.next_hop {
@@ -429,29 +500,28 @@ impl AttrSet {
         self.flags.has(Flags::PREFERRED)
     }
 
-    fn numbers(&self) -> Numbers {
-        Numbers {
-            med: self.med,
-            local_pref: self.local_pref,
-            first_as: self.first_as,
-            path: self.path,
-            hops: self.hops,
-            communities: self.communities,
-            ext_communities: self.ext_communities,
-            large_communities: self.large_communities,
-            flags: self.flags,
-        }
+    /// The words before the path.
+    fn front(&self) -> &[u32] {
+        &self.words[..self.words_before_path()]
     }
 
-    /// Those of the words that mean something.
-    fn used_words(&self) -> &[u32] {
-        let n = self.words_before_path()
-            + usize::from(self.path)
-            + usize::from(self.communities)
-            + 2 * usize::from(self.ext_communities)
-            + 3 * usize::from(self.large_communities);
-        // invariant: the words are as many as the counts say.
-        &self.words[..n]
+    fn path_words(&self) -> &[u32] {
+        self.list(0, self.path.into())
+    }
+
+    /// The three kinds of communities, in words.
+    fn lists(&self) -> [&[u32]; 3] {
+        let mut from = usize::from(self.path);
+        let counts = [
+            self.communities,
+            self.ext_communities,
+            self.large_communities,
+        ];
+        std::array::from_fn(|i| {
+            let n = usize::from(counts[i]) * WIDTHS[i];
+            from += n;
+            self.list(from - n, n)
+        })
     }
 
     fn forward(&self) -> Forward {
@@ -548,10 +618,8 @@ impl AttrSet {
     }
 
     /// Whether export finds the same in `self`, a set received, as in `after`, which
-    /// policy made of it: the path, whose origin it validates, where the route is to
-    /// go, and whether there is an accumulated metric.
-    ///
-    /// Time: O(p), p the ASes of the path.
+    /// policy made of it ([`Undo::is_alike`]).
+    #[cfg(test)]
     pub(crate) fn exports_as(&self, after: &AttrSet) -> bool {
         self.as_path() == after.as_path()
             && self.forward() == after.forward()
