@@ -322,3 +322,70 @@ cd458fb miri-rest PASS 606s
 59d48ed miri-rest PASS 601s  
 dae4ec1 miri-wire PASS 437s  
 dae4ec1 miri-fib PASS 193s  
+e956ddc quick FAIL test test-profiling 89s  
+test-profiling
+    ---- a_user_namespace_weakens_the_owner_check stdout ----
+    
+    thread 'a_user_namespace_weakens_the_owner_check' (181736) panicked at crates/bgpfcd/tests/start.rs:510:5:
+    unshare: failed to execute /home/bench/checks/005/target-b/debug/bgpfcd: Permission denied
+    
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    --
+    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.85s
+    
+    
+    error: test failed: start (101)
+         Running bgpfc_config (/home/bench/checks/005/target-b/debug/deps/bgpfc_config-af1ef39dcf314ff3) in 0.1s
+    
+    running 87 tests
+    again by itself: a_user_namespace_weakens_the_owner_check FAIL
+test
+    ---- a_user_namespace_weakens_the_owner_check stdout ----
+    
+    thread 'a_user_namespace_weakens_the_owner_check' (180120) panicked at crates/bgpfcd/tests/start.rs:510:5:
+    unshare: failed to execute /home/bench/checks/005/target-a/debug/bgpfcd: Permission denied
+    
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    --
+    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.86s
+    
+    
+    error: test failed: start (101)
+         Running bgpfc_config (/home/bench/checks/005/target-a/debug/deps/bgpfc_config-15d1337d790f4232) in 0.1s
+    
+    running 87 tests
+    again by itself: a_user_namespace_weakens_the_owner_check FAIL
+dae4ec1 miri-bfd PASS 233s  
+907df54 quick FAIL test test-profiling 49s  
+test-profiling
+    ---- a_user_namespace_weakens_the_owner_check stdout ----
+    
+    thread 'a_user_namespace_weakens_the_owner_check' (189985) panicked at crates/bgpfcd/tests/start.rs:510:5:
+    unshare: failed to execute /home/bench/checks/005/target-b/debug/bgpfcd: Permission denied
+    
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    --
+    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.88s
+    
+    
+    error: test failed: start (101)
+         Running bgpfc_config (/home/bench/checks/005/target-b/debug/deps/bgpfc_config-af1ef39dcf314ff3) in 0.1s
+    
+    running 87 tests
+    again by itself: a_user_namespace_weakens_the_owner_check FAIL
+test
+    ---- a_user_namespace_weakens_the_owner_check stdout ----
+    
+    thread 'a_user_namespace_weakens_the_owner_check' (190145) panicked at crates/bgpfcd/tests/start.rs:510:5:
+    unshare: failed to execute /home/bench/checks/005/target-a/debug/bgpfcd: Permission denied
+    
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    --
+    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.85s
+    
+    
+    error: test failed: start (101)
+         Running bgpfc_config (/home/bench/checks/005/target-a/debug/deps/bgpfc_config-15d1337d790f4232) in 0.2s
+    
+    running 87 tests
+    again by itself: a_user_namespace_weakens_the_owner_check FAIL
