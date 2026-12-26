@@ -25,7 +25,7 @@ Config {
     threads: Some(
         4,
     ),
-    route_times: false,
+    route_times: true,
     originate: Some(
         Originate {
             pos: Pos {

@@ -204,15 +204,13 @@ came, so that they are not alike any more, and uses it alone.
 functions, filters, constants and attributes of the file. The answers have BIRD's lines, words and
 numbers. What differs:
 
-- The time of a route is when the session that it came in came up, unless bgpfcd is started with
-  `--route-times` (`bird --route-times`): then it is when the route last changed, as in BIRD, to 63 ms.
-  To keep it for each route takes four octets more.
+- The time of a route is when it last changed, as in BIRD, to 63 ms.
 - The networks of `show route` are in order, where BIRD has them as they lie in its table.
 - `show symbols` has the names of the file, and not those that BIRD's language comes with.
 - `show route table all` has no line for the tables `NAME!aux` that BIRD keeps beside those with ROAs.
 - `show route export table` has what a neighbor is sent without `export table on` too.
 - `mrtdump` is refused: `mrt` in a file of bgpfcd's own has every UPDATE written.
-- A route has its new time in `show route`, with `route-times`, when something of it changed. BIRD
+- A route has a new time in `show route` when something of it changed. BIRD
   3.4.1 gives it one as well the first time that the neighbor sends it again as it was, and never
   after that; BIRD 2.20.1 does not.
 - A filter that puts more than about 20,000 ASes or communities together in one value fails, and

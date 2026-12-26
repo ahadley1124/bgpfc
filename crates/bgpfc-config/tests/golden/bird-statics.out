@@ -19,7 +19,7 @@ Config {
     igp_cost: Learned,
     resolve_via_default: false,
     threads: None,
-    route_times: false,
+    route_times: true,
     originate: Some(
         Originate {
             pos: Pos {
