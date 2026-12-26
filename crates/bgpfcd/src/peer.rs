@@ -1359,7 +1359,13 @@ impl Peer {
             restart_limit_reached: !self.fsm.automatic_start_allowed(),
             restart_time: self.cfg.fsm.graceful_restart.map(|g| g.restart_time),
             reflector: self.cfg.settings.reflector,
-            timers: [TimerKind::Hold, TimerKind::Keepalive, TimerKind::SendHold].map(|k| {
+            timers: [
+                TimerKind::Hold,
+                TimerKind::Keepalive,
+                TimerKind::SendHold,
+                TimerKind::IdleHold,
+            ]
+            .map(|k| {
                 let deadline = self.fsm.timer(k).deadline()?;
                 Some(deadline.saturating_duration_since(now))
             }),

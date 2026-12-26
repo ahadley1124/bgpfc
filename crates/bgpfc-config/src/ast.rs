@@ -438,8 +438,9 @@ impl Config {
     pub fn adopt_dynamic(&mut self, running: &Config) {
         for n in running.neighbors.iter().filter(|n| n.range.is_some()) {
             if let Some(d) = self.dynamic_for(n.addr) {
-                let n = d.at(n.addr);
-                self.neighbors.push(n);
+                let mut its = d.at(n.addr);
+                its.name = n.name.clone().filter(|_| d.names.is_some());
+                self.neighbors.push(its);
             }
         }
     }
@@ -1762,6 +1763,8 @@ pub struct DynamicNeighbors {
     pub limit: u32,
     /// What each is, but for its address: `addr` is the network's.
     pub neighbor: Neighbor,
+    /// Of a file in BIRD's language, what they are called.
+    pub names: Option<crate::bird::Numbered>,
 }
 
 impl Neighbor {

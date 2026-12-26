@@ -4081,7 +4081,7 @@ mod tests {
             peer_capabilities: Vec::new(),
         };
         let mut report = PeerReport {
-            timers: [None; 3],
+            timers: [None; 4],
             send_hold_time: None,
             unsent: 0,
             opens: None,
@@ -4355,7 +4355,7 @@ mod tests {
             ..bgpfc_rib::PeerStats::default()
         };
         let report = PeerReport {
-            timers: [None; 3],
+            timers: [None; 4],
             send_hold_time: None,
             unsent: 0,
             opens: None,
@@ -4608,7 +4608,7 @@ mod tests {
     #[test]
     fn neighbor_detail_shows_the_local_address_ttl_and_last_error() {
         let mut report = PeerReport {
-            timers: [None; 3],
+            timers: [None; 4],
             send_hold_time: None,
             unsent: 0,
             opens: None,
@@ -4691,7 +4691,7 @@ mod tests {
     #[test]
     fn neighbor_detail_says_when_the_restart_limit_stopped_it() {
         let mut report = PeerReport {
-            timers: [None; 3],
+            timers: [None; 4],
             send_hold_time: None,
             unsent: 0,
             opens: None,
@@ -5426,7 +5426,7 @@ mod tests {
         use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
         let v4 = AddressFamily::IPV4_UNICAST;
         PeerReport {
-            timers: [None; 3],
+            timers: [None; 4],
             send_hold_time: None,
             unsent: 0,
             opens: None,
@@ -5611,7 +5611,7 @@ mod tests {
             peer_capabilities: vec![Capability::Role(Role::Provider)],
         };
         let mut report = PeerReport {
-            timers: [None; 3],
+            timers: [None; 4],
             send_hold_time: None,
             unsent: 0,
             opens: None,
@@ -5702,7 +5702,7 @@ mod tests {
             ..plain_session(&[v4, v6])
         };
         let report = PeerReport {
-            timers: [None; 3],
+            timers: [None; 4],
             send_hold_time: None,
             unsent: 0,
             opens: None,
@@ -5778,7 +5778,7 @@ mod tests {
         let v6 = AddressFamily::IPV6_UNICAST;
         let addr: IpAddr = "192.0.2.2".parse().unwrap();
         let mut report = PeerReport {
-            timers: [None; 3],
+            timers: [None; 4],
             send_hold_time: None,
             unsent: 0,
             opens: None,
@@ -6155,7 +6155,7 @@ mod tests {
             over: Vec::new(),
         };
         let report = PeerReport {
-            timers: [None; 3],
+            timers: [None; 4],
             send_hold_time: None,
             unsent: 0,
             opens: None,

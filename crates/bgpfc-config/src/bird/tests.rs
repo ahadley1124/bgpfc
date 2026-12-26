@@ -440,3 +440,24 @@ fn sessions_over_one_link_go_with_its_carrier() {
             .contains("link state")
     );
 }
+
+/// What the neighbors in a range are called, and which protocol they are of.
+#[test]
+fn neighbors_in_a_range_have_the_name_and_a_number() {
+    let text = "router id 192.0.2.1; ipv4 table one; protocol static { ipv4; }
+        protocol bgp far { local as 65000; neighbor range 192.0.2.0/24 as 65001;
+          dynamic name \"cust\"; dynamic name digits 3;
+          ipv4 { table one; import all; export all; }; }
+        protocol bgp { local as 65000; neighbor range 198.51.100.0/24 as 65001;
+          ipv4 { import all; export all; }; }";
+    let c = parsed(text).unwrap();
+    let names: Vec<String> = (c.dynamic.iter())
+        .map(|d| d.names.as_ref().unwrap().name(7))
+        .collect();
+    assert_eq!(names, ["cust007", "dynbgp7"]);
+    let bird = c.bird.unwrap();
+    assert_eq!(&*bird.protocol("cust012").unwrap().name, "far");
+    assert!(bird.has_table("cust012", "one") && !bird.has_table("cust012", "master4"));
+    assert_eq!(bird.protocol("cust01x"), None);
+    assert_eq!(&*bird.protocol("dynbgp1").unwrap().name, "bgp1");
+}

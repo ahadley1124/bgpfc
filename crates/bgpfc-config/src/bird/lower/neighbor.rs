@@ -1,8 +1,10 @@
 //! `bgp` protocols as neighbors.
 
+use crate::bird::Numbered;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::num::{NonZeroU8, NonZeroU32};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bgpfc_wire::capability::{Capability, GracefulRestart as RestartCapability};
@@ -63,11 +65,21 @@ impl Lower<'_> {
                 }
                 match b.range {
                     None => self.config.neighbors.push(n),
-                    Some(prefix) => self.config.dynamic.push(DynamicNeighbors {
-                        prefix,
-                        limit: 1000,
-                        neighbor: n,
-                    }),
+                    Some(prefix) => {
+                        let digits = b.number(Number::NameDigits).unwrap_or(0);
+                        let names = Numbered {
+                            protocol: Arc::clone(&p.name),
+                            name: b.dynamic_name.clone().unwrap_or_else(|| "dynbgp".into()),
+                            digits: usize::try_from(digits).unwrap_or(0),
+                        };
+                        self.bird.numbered.push(names.clone());
+                        self.config.dynamic.push(DynamicNeighbors {
+                            prefix,
+                            limit: 1000,
+                            neighbor: n,
+                            names: Some(names),
+                        });
+                    }
                 }
             }
         }
@@ -242,7 +254,8 @@ impl Lower<'_> {
             no_prepend: true,
             replace: true,
         });
-        n.passive = b.is_on(Switch::Passive);
+        // One in a range has come to us.
+        n.passive = b.is_on(Switch::Passive) || b.range.is_some();
         n.allow_as_set = b.is_on(Switch::AllowSets);
         let is_member = b.is_on(Switch::ConfederationMember);
         n.first_as = (is_internal || is_member || b.is_on(Switch::FirstAs)).into();

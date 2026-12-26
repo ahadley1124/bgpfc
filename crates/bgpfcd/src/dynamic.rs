@@ -11,8 +11,14 @@
 //! `AcceptConnectionsUnconfiguredPeers`, for the ranges configured; §8.1.1,
 //! `PassiveTcpEstablishment`, which every such neighbor has.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, TcpStream};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use bgpfc_config::Config;
+use bgpfc_config::ast::Neighbor;
+use bgpfc_config::bird::Numbered;
 
 use crate::peer::PeerHandle;
 use crate::{Coordinator, coordinator, prepare_peer};
@@ -29,6 +35,25 @@ pub(crate) struct Past {
     /// When the log last said that a range is at its limit.
     full_said: Option<Instant>,
     let_go: LetGo,
+    /// How many each protocol of a file in BIRD's language has had, by which the next is called.
+    numbers: HashMap<Arc<str>, u32>,
+}
+
+impl Past {
+    /// What the next neighbor in the range of a protocol is called: with a number that none has
+    /// had, as BIRD counts them.
+    fn next_name(&mut self, names: &Numbered, config: &Config) -> String {
+        let last = self.numbers.entry(Arc::clone(&names.protocol)).or_default();
+        loop {
+            *last = last.wrapping_add(1);
+            let name = names.name(*last);
+            let is_neighbor = |n: &Neighbor| n.name.as_ref() == Some(&name);
+            let mut protocols = config.bird.iter().flat_map(|b| &b.protocols);
+            if !config.neighbors.iter().any(is_neighbor) && !protocols.any(|p| *p.name == *name) {
+                return name;
+            }
+        }
+    }
 }
 
 /// The neighbors that were let go since their memory was returned to the
@@ -95,7 +120,8 @@ impl Coordinator<'_> {
             }
             return;
         }
-        let neighbor = range.at(from);
+        let mut neighbor = range.at(from);
+        neighbor.name = (range.names.as_ref()).map(|n| self.dynamic.next_name(n, &self.config));
         let auth = self.auths.get(&range.prefix);
         let peer = prepare_peer(
             &self.config,

@@ -789,6 +789,7 @@ Config {
                     pipe: None,
                 },
             ],
+            numbered: [],
             tables: [
                 (
                     "master4",
