@@ -124,93 +124,72 @@ Config {
                                     name: None,
                                     slots: 0,
                                     body: [
-                                        Statement {
-                                            line: 0,
-                                            does: If(
-                                                Two(
-                                                    Is,
-                                                    (
-                                                        Get(
-                                                            Known(
-                                                                Proto,
-                                                            ),
+                                        If(
+                                            Two(
+                                                Is,
+                                                (
+                                                    Get(
+                                                        Known(
+                                                            Proto,
                                                         ),
-                                                        Is(
-                                                            Text(
-                                                                "four",
-                                                            ),
+                                                    ),
+                                                    Is(
+                                                        Text(
+                                                            "four",
                                                         ),
                                                     ),
                                                 ),
-                                                [
-                                                    Statement {
-                                                        line: 0,
-                                                        does: Set(
-                                                            Known(
-                                                                Preference,
-                                                            ),
-                                                            Is(
-                                                                Int(
-                                                                    150,
-                                                                ),
-                                                            ),
-                                                        ),
-                                                    },
-                                                    Statement {
-                                                        line: 0,
-                                                        does: Accept,
-                                                    },
-                                                ],
-                                                [
-                                                    Statement {
-                                                        line: 0,
-                                                        does: Set(
-                                                            Known(
-                                                                Preference,
-                                                            ),
-                                                            Is(
-                                                                Int(
-                                                                    140,
-                                                                ),
-                                                            ),
-                                                        ),
-                                                    },
-                                                    Statement {
-                                                        line: 6,
-                                                        does: If(
-                                                            Two(
-                                                                Is,
-                                                                (
-                                                                    Get(
-                                                                        Known(
-                                                                            Net,
-                                                                        ),
-                                                                    ),
-                                                                    Is(
-                                                                        Net(
-                                                                            Ip(
-                                                                                10.9.9.0/24,
-                                                                            ),
-                                                                        ),
-                                                                    ),
-                                                                ),
-                                                            ),
-                                                            [
-                                                                Statement {
-                                                                    line: 6,
-                                                                    does: Reject,
-                                                                },
-                                                            ],
-                                                            [],
-                                                        ),
-                                                    },
-                                                    Statement {
-                                                        line: 6,
-                                                        does: Accept,
-                                                    },
-                                                ],
                                             ),
-                                        },
+                                            [
+                                                Set(
+                                                    Known(
+                                                        Preference,
+                                                    ),
+                                                    Is(
+                                                        Int(
+                                                            150,
+                                                        ),
+                                                    ),
+                                                ),
+                                                Accept,
+                                            ],
+                                            [
+                                                Set(
+                                                    Known(
+                                                        Preference,
+                                                    ),
+                                                    Is(
+                                                        Int(
+                                                            140,
+                                                        ),
+                                                    ),
+                                                ),
+                                                If(
+                                                    Two(
+                                                        Is,
+                                                        (
+                                                            Get(
+                                                                Known(
+                                                                    Net,
+                                                                ),
+                                                            ),
+                                                            Is(
+                                                                Net(
+                                                                    Ip(
+                                                                        10.9.9.0/24,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                    [
+                                                        Reject,
+                                                    ],
+                                                    [],
+                                                ),
+                                                Accept,
+                                            ],
+                                        ),
                                     ],
                                     uses: Uses(
                                         69,
@@ -529,39 +508,30 @@ Config {
                                 name: None,
                                 slots: 0,
                                 body: [
-                                    Statement {
-                                        line: 7,
-                                        does: If(
-                                            Two(
-                                                Is,
-                                                (
-                                                    Get(
-                                                        Known(
-                                                            Source,
-                                                        ),
+                                    If(
+                                        Two(
+                                            Is,
+                                            (
+                                                Get(
+                                                    Known(
+                                                        Source,
                                                     ),
-                                                    Is(
-                                                        Enum(
-                                                            49,
-                                                            1,
-                                                        ),
+                                                ),
+                                                Is(
+                                                    Enum(
+                                                        49,
+                                                        1,
                                                     ),
                                                 ),
                                             ),
-                                            [
-                                                Statement {
-                                                    line: 7,
-                                                    does: Accept,
-                                                },
-                                            ],
-                                            [
-                                                Statement {
-                                                    line: 7,
-                                                    does: Reject,
-                                                },
-                                            ],
                                         ),
-                                    },
+                                        [
+                                            Accept,
+                                        ],
+                                        [
+                                            Reject,
+                                        ],
+                                    ),
                                 ],
                                 uses: Uses(
                                     4,

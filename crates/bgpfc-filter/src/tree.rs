@@ -1,7 +1,8 @@
 //! What filters and functions are once they are read: checked, with every name looked up,
 //! so that running them looks up none.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
+use std::hash::{DefaultHasher, Hasher};
 use std::sync::Arc;
 
 use crate::uses::Uses;
@@ -354,12 +355,19 @@ pub enum Expr {
 pub type Block = Vec<Statement>;
 
 /// A statement. Two that differ only in where they stand are the same.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Statement {
     /// The line it stands on.
     pub line: u32,
     /// What it does.
     pub does: Does,
+}
+
+impl fmt::Debug for Statement {
+    /// Without the line, which makes no difference ([`Filter::outline`]).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.does.fmt(f)
+    }
 }
 
 impl Eq for Statement {}
@@ -455,6 +463,34 @@ pub struct Filter {
     pub body: Block,
     /// What that depends on.
     pub uses: Uses,
+}
+
+impl Filter {
+    /// A number that equal filters have in common, and others mostly not: of the beginning
+    /// of what they do.
+    ///
+    /// Time: O(1).
+    #[must_use]
+    pub fn outline(&self) -> u64 {
+        /// As much of it as counts.
+        const MOST: usize = 4096;
+        struct Beginning(DefaultHasher, usize);
+        impl fmt::Write for Beginning {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                self.0.write(s.as_bytes());
+                self.1 += s.len();
+                // Which ends it.
+                if self.1 > MOST {
+                    Err(fmt::Error)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let mut hash = Beginning(DefaultHasher::new(), 0);
+        let _ = write!(hash, "{:?} {} {:?}", self.name, self.slots, self.body);
+        hash.0.finish()
+    }
 }
 
 impl Eq for Filter {}

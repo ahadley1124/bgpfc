@@ -14,5 +14,8 @@ bgpfc-log.workspace = true
 bgpfc-rpki.workspace = true
 bgpfc-wire.workspace = true
 
+[dev-dependencies]
+proptest = "1.11"
+
 [lints]
 workspace = true

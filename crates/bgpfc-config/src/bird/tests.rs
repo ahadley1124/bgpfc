@@ -175,3 +175,30 @@ fn a_log_takes_the_classes_that_it_names() {
     };
     assert_eq!((&logs[1].to, logs[1].levels.len()), (&file, 5));
 }
+
+/// Neighbors whose filters say the same have one between them, wherever in the file each stands:
+/// what goes to them is worked out once.
+#[test]
+fn equal_filters_are_one() {
+    let one = |n: u8, export: &str| {
+        format!(
+            "protocol bgp {{ local as 65000; neighbor 192.0.2.{n} as 65001;\n\
+             ipv4 {{ import all;\n export {export}; }}; }}\n"
+        )
+    };
+    let same = "where source = RTS_BGP && bgp_path.len < 5";
+    let text = [
+        one(2, same),
+        one(3, same),
+        one(4, "where source = RTS_BGP && bgp_path.len < 6"),
+        one(
+            5,
+            "filter { if source = RTS_BGP && bgp_path.len < 5 then accept; reject; }",
+        ),
+    ];
+    let c = parsed(&format!("router id 192.0.2.1;\n{}", text.concat())).unwrap();
+    let of = |n: usize| c.neighbors[n].export.as_str();
+    assert_eq!(of(0), of(1));
+    assert!([2, 3].iter().all(|n| of(0) != of(*n)));
+    assert_ne!(of(2), of(3));
+}
