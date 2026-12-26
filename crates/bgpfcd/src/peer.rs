@@ -354,6 +354,10 @@ impl PeerHandle {
     /// wait: the UPDATEs are dropped and the session is reset. Whatever
     /// its size, a batch is taken when nothing waits.
     pub(crate) fn send_updates(&self, sending: Sending) -> Result<(), SendError> {
+        if self.state.overrun.load(Ordering::Relaxed) {
+            // Said already: the session is about to end, and these are of it.
+            return Ok(());
+        }
         let octets = sending.octets();
         // Only this thread adds and only the peer thread subtracts, so
         // the figure can only have dropped by the time it is added to.
@@ -385,8 +389,8 @@ struct Conn {
     /// The OPENs sent and received on it, framed.
     sent_open: Vec<u8>,
     received_open: Vec<u8>,
-    /// Whether nothing more can be written on it: the path failed in the
-    /// middle of a message.
+    /// Whether nothing more can be written on it: the path failed, or the
+    /// queue ran over, in the middle of a message.
     broken: bool,
     /// Whether BFD says that its path has failed: nothing waits long to be
     /// written then.
@@ -1187,6 +1191,9 @@ impl Peer {
         }
         self.write_outbox(now);
         self.check_path(now);
+        if std::mem::take(&mut self.write_failed) && self.conn.is_some() {
+            self.event(Event::TcpConnectionFails, now);
+        }
         if self.outbox_state.overrun.swap(false, Ordering::Relaxed)
             && self.fsm.state() == State::Established
         {
@@ -1680,11 +1687,19 @@ impl Peer {
         let Some(c) = self.conn.as_mut().filter(|c| !c.broken) else {
             return;
         };
+        if self.write_failed {
+            return;
+        }
         // Counted as attempted: a failed write ends the session anyway.
         #[cfg(feature = "profiling")]
         bgpfc_prof::metrics::BYTES_SENT.add(bytes.len());
         let (known, failure) = (c.path_failed, &self.path_failure);
-        let failed = || known || failure.lock().is_ok_and(|f| f.is_some());
+        // The same for a queue that ran over: the session ends for that, and at once.
+        let failed = || {
+            known
+                || failure.lock().is_ok_and(|f| f.is_some())
+                || self.outbox_state.overrun.load(Ordering::Relaxed)
+        };
         match write_whole(&mut c.stream, bytes, failed) {
             Ok(true) => {}
             Ok(false) => c.broken = true,
