@@ -41,6 +41,8 @@ pub struct Settings {
     pub filterings: Vec<Filtering>,
     /// Every protocol, in the order of the file.
     pub protocols: Vec<Protocol>,
+    /// What the neighbors in the ranges of some are called.
+    pub numbered: Vec<Numbered>,
     /// The routing tables that there are, in the order in which BIRD comes to have them, with
     /// their kinds.
     pub tables: Vec<(Arc<str>, u8)>,
@@ -123,12 +125,43 @@ pub enum TimeFormat {
     },
 }
 
+/// What the neighbors in the range of a protocol are called: as this, with a number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Numbered {
+    /// The protocol with the range.
+    pub protocol: Arc<str>,
+    /// `dynamic name`.
+    pub name: Arc<str>,
+    /// `dynamic name digits`: how many the number has at least.
+    pub digits: usize,
+}
+
+impl Numbered {
+    /// The `n`th.
+    #[must_use]
+    pub fn name(&self, n: u32) -> String {
+        format!("{}{n:0width$}", self.name, width = self.digits)
+    }
+
+    /// Whether `name` is of one of them.
+    fn has(&self, name: &str) -> bool {
+        let number = name.strip_prefix(&*self.name);
+        number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }
+}
+
 impl Settings {
+    /// The protocol `name`, or for a neighbor in the range of one that one.
+    #[must_use]
+    pub fn protocol(&self, name: &str) -> Option<&Protocol> {
+        let of = |name: &str| self.protocols.iter().find(|p| *p.name == *name);
+        of(name).or_else(|| of(&self.numbered.iter().find(|n| n.has(name))?.protocol))
+    }
+
     /// Whether the protocol `name` has the table `table`, or a `pipe` is at one of its ends.
     #[must_use]
     pub fn has_table(&self, name: &str, table: &str) -> bool {
-        let Some(p) = self.protocols.iter().find(|p| *p.name == *name) else {
-            // One of a range has the main ones, as far as is known here.
+        let Some(p) = self.protocol(name) else {
             return !self.planes.iter().any(|(t, _)| **t == *table);
         };
         let mut ends = p.pipe.iter().flat_map(|p| [&p.table, &p.peer]);

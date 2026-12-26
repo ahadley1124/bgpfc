@@ -10,7 +10,8 @@ use bgpfc_birdc::command::{Direction, Protocols};
 use bgpfc_birdc::reply::code;
 use bgpfc_config::Config;
 use bgpfc_config::ast::{
-    Also, FibMode, LimitAction, LimitOn, Neighbor, NextHopCheck, RouteServerClient, RpkiMode,
+    Also, DynamicNeighbors, FibMode, LimitAction, LimitOn, Neighbor, NextHopCheck,
+    RouteServerClient, RpkiMode,
 };
 use bgpfc_config::bird::{Protocol, Settings, ShownChannel, ShownPipe};
 use bgpfc_fsm::State;
@@ -121,9 +122,14 @@ fn doing(r: &Brief, passive: bool) -> String {
         State::Active if passive => "Passive".to_owned(),
         // It waits to try again.
         State::Idle if matches!(r.ended, Some(Ended::Limit(..))) => "Down".to_owned(),
-        State::Idle if r.last_error.is_some() => State::Active.to_string(),
+        State::Idle if is_refused(r.ended.as_ref()) => State::Active.to_string(),
         s => s.to_string(),
     }
+}
+
+/// Whether nothing is wrong but that there was no connection, which BIRD tries again before long.
+fn is_refused(ended: Option<&Ended>) -> bool {
+    matches!(ended, Some(Ended::Connection(_)))
 }
 
 /// `up`, `start` or `down`, and what the session does.
@@ -193,6 +199,7 @@ impl Session<'_> {
                         ("start", "Connecting")
                     }
                 }
+                ("BGP", _) => ("start", "Passive"),
                 ("OSPF", _) if self.ctx.igpd.is_running(&o.name) => ("up", "Running"),
                 ("OSPF", _) => ("up", "Alone"),
                 _ => ("up", ""),
@@ -474,7 +481,9 @@ struct Own {
 /// The protocols of a file in BIRD's language, but for neighbors.
 fn written(settings: &Settings) -> Vec<Other> {
     let all = settings.protocols.iter().enumerate();
-    all.filter(|(_, p)| p.kind != "BGP")
+    // One with a range waits for them.
+    let waits = |p: &Protocol| settings.numbered.iter().any(|n| n.protocol == p.name);
+    all.filter(|(_, p)| p.kind != "BGP" || waits(p))
         .map(|(i, p)| Other {
             name: Arc::clone(&p.name),
             kind: p.kind,
@@ -552,6 +561,15 @@ impl Session<'_> {
             let mut settings = settings.filter(|p| p.name == o.name && o.state == "up");
             let count = settings.next().map(|p| self.through(v, p)).transpose()?;
             return Ok(details_of_pipe(pipe, count, &mut say)?);
+        }
+        // One that waits for neighbors in its range.
+        let waits = |d: &&DynamicNeighbors| d.names.as_ref().is_some_and(|n| n.protocol == o.name);
+        if let Some(d) = v.config.dynamic.iter().find(waits) {
+            let local = d.neighbor.local_as.map_or(v.config.local_as, |l| l.asn);
+            say("  BGP state:          Passive")?;
+            say(&format!("    Neighbor range:   {}", d.prefix))?;
+            say(&format!("    Neighbor AS:      {}", d.neighbor.remote_as.0))?;
+            say(&format!("    Local AS:         {}", local.0))?;
         }
         for c in &o.channels {
             details_of_channel(o, c, own, v.plane_of(&c.table), &mut say)?;
@@ -727,8 +745,10 @@ fn details(
         doing(brief, n.passive)
     ))?;
     match r.range {
-        Some(range) => say(&format!("    Neighbor range:   {range}"))?,
-        None => say(&format!(
+        Some(range) if v.config.bird.is_none() => {
+            say(&format!("    Neighbor range:   {range}"))?;
+        }
+        _ => say(&format!(
             "    Neighbor address: {}",
             bgpfc_wire::scope::show(&r.addr.to_string())
         ))?,
@@ -738,6 +758,23 @@ fn details(
     }
     say(&format!("    Neighbor AS:      {}", r.remote_as.0))?;
     say(&format!("    Local AS:         {}", r.local_as.0))?;
+    if let (State::Idle, Some(left)) = (r.state, r.timers[3]) {
+        let words = if is_refused(r.ended.as_ref()) {
+            "    Connect delay:   "
+        } else {
+            "    Error wait:      "
+        };
+        // Ours is a bit shorter, by chance (RFC 4271 §10).
+        let waits = n.also.iter().find_map(|a| match a {
+            Also::Waits(w) => Some(w.after_errors),
+            _ => None,
+        });
+        let (mut all, most) = waits.unwrap_or((1, u32::MAX));
+        while Duration::from_secs(all.into()) < left && all < most {
+            all = all.saturating_mul(2).min(most);
+        }
+        say(&format!("{words} {:.3}/{all}", left.as_secs_f64()))?;
+    }
     if let Some(s) = &r.session {
         say(&format!("    Neighbor ID:      {}", s.peer_router_id))?;
         if let Some((ours, theirs)) = r.opens.as_deref() {
@@ -752,7 +789,7 @@ fn details(
         say(&format!("    Last error:       {}", e.text()))?;
     }
     let named = (n.name.as_deref()).zip(v.config.bird.as_ref());
-    let written = named.and_then(|(name, b)| b.protocols.iter().find(|p| *p.name == *name));
+    let written = named.and_then(|(name, b)| b.protocol(name));
     for family in &n.families {
         let up = r
             .session
@@ -822,7 +859,7 @@ fn session(
         let left = left.map_or_else(|| "0.000".to_owned(), seconds);
         format!("{left}/{whole}")
     };
-    let [hold, keepalive, send_hold] = r.timers;
+    let [hold, keepalive, send_hold, _] = r.timers;
     say(&format!(
         "    Hold timer:       {}",
         timer(hold, s.hold_time.secs().into())

@@ -223,9 +223,10 @@ pub(crate) struct PeerReport {
     /// are none, or the neighbor is external.
     pub(crate) reflector: Option<Reflector>,
     /// In how long the session ends unless something comes, in how long we send something,
-    /// and in how long it ends unless what we sent leaves (RFC 4271 §4.4, §6.5, RFC 9687);
-    /// `None` for one that does not run.
-    pub(crate) timers: [Option<Duration>; 3],
+    /// in how long it ends unless what we sent leaves (RFC 4271 §4.4, §6.5, RFC 9687),
+    /// and in how long another is tried (§8.1.1, `IdleHoldTimer`); `None` for one that does not
+    /// run.
+    pub(crate) timers: [Option<Duration>; 4],
     /// Octets that wait for the neighbor to take them.
     pub(crate) unsent: usize,
     /// What the last of them runs for.

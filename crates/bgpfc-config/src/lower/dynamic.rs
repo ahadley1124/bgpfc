@@ -51,6 +51,7 @@ impl Lowerer {
             prefix,
             limit: limit.value.unwrap_or(DEFAULT_DYNAMIC_LIMIT),
             neighbor,
+            names: None,
         })
     }
 

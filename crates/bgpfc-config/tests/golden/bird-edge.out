@@ -2961,6 +2961,7 @@ Config {
                     pipe: None,
                 },
             ],
+            numbered: [],
             tables: [
                 (
                     "r4",

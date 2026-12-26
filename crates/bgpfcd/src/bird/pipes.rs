@@ -19,7 +19,7 @@ use crate::messages::{PAGE, RouteReport, Which};
 
 /// The table that the protocol `name` has for `family`.
 pub(super) fn home<'a>(s: &'a Settings, name: &str, family: AddressFamily) -> Option<&'a Arc<str>> {
-    let p = s.protocols.iter().find(|p| *p.name == *name)?;
+    let p = s.protocol(name)?;
     let kind = channel(family).0;
     // A protocol for tables of any kind has one channel for each at the most.
     let c = p.channels.iter().find(|c| *c.name == *kind)?;
