@@ -179,13 +179,12 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-/// A refresh under way: none; one that marked nothing, so waits for
-/// nothing; or one whose stale routes go at the time given.
+/// A refresh under way: none, or one that is over at the time given, when the routes it left
+/// stale go.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Refresh {
     #[default]
     None,
-    Idle,
     Until(Duration),
 }
 
@@ -217,11 +216,7 @@ impl Model {
                 for r in self.routes.values_mut() {
                     r.1 = true;
                 }
-                self.refresh = if self.routes.is_empty() {
-                    Refresh::Idle
-                } else {
-                    Refresh::Until(self.now + STALE)
-                };
+                self.refresh = Refresh::Until(self.now + STALE);
             }
             Op::End => {
                 if std::mem::take(&mut self.refresh) != Refresh::None {
@@ -243,7 +238,7 @@ impl Model {
     fn deadline(&self) -> Option<Duration> {
         match self.refresh {
             Refresh::Until(at) => Some(at),
-            Refresh::None | Refresh::Idle => None,
+            Refresh::None => None,
         }
     }
 }
