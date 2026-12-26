@@ -791,8 +791,9 @@ impl<'f> Lower<'f> {
                      order of the file, and not of all together",
                 );
             }
-            if r.refresh.is_some_and(|i| i.1) || r.retry.is_some_and(|i| i.1) {
-                self.warn(&p.at, "bgpfcd asks a cache as often as the cache says");
+            // Of several caches, as for the first.
+            if rpki.caches.is_empty() {
+                rpki.polls = [r.refresh, r.retry];
             }
             if let Some((n, _)) = r.expire {
                 expire = Some(expire.unwrap_or(0).max(n));

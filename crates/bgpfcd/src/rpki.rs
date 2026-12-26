@@ -385,6 +385,10 @@ pub(crate) fn client_config(
         response_timeout: rpki.response_timeout,
         reply_timeout: rpki.reply_timeout,
         max_vrps: usize::try_from(rpki.max_vrps).unwrap_or(usize::MAX),
+        polls: session::Polls {
+            refresh: rpki.polls[0],
+            retry: rpki.polls[1],
+        },
     };
     Some(config)
 }
@@ -1229,6 +1233,7 @@ mod tests {
                 response_timeout: Duration::from_secs(30),
                 reply_timeout: Duration::from_secs(600),
                 max_vrps: 1_000,
+                polls: session::Polls::default(),
             }
         );
         // ASPA records come with version 2, so `aspa` asks for it.
@@ -2123,6 +2128,7 @@ mod tests {
                 response_timeout: Duration::from_secs(30),
                 reply_timeout: Duration::from_secs(600),
                 max_vrps: 1_000,
+                polls: session::Polls::default(),
             }
         );
         // RFC 8210 §9, §13: only a server of bgpfcd's own user is used,

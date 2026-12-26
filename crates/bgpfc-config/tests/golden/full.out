@@ -94,6 +94,10 @@ Config {
         connect_timeout: 5s,
         response_timeout: 30s,
         reply_timeout: 600s,
+        polls: [
+            None,
+            None,
+        ],
         max_expire: 3600s,
         max_vrps: 1000000,
         backoff_min: 2s,

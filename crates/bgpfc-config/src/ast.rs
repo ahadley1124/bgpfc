@@ -754,6 +754,8 @@ pub struct Rpki {
     /// `reply-timeout`: the longest a whole answer may take, from the
     /// query to its End of Data.
     pub reply_timeout: Duration,
+    /// `refresh` and `retry` of BIRD's language, in seconds, each with `keep`.
+    pub polls: [Option<(u32, bool)>; 2],
     /// `max-expire`: the longest VRPs that cannot be refreshed are kept.
     /// The cache's Expire Interval applies when it is shorter (RFC 8210
     /// §6), so this can only shorten it; between [`Rpki::MIN_EXPIRE`] and
@@ -849,6 +851,7 @@ impl Rpki {
             caches: Vec::new(),
             sidecar: RpkiSidecar::default(),
             version: 1,
+            polls: [None; 2],
             connect_timeout: Rpki::DEFAULT_CONNECT_TIMEOUT,
             response_timeout: Rpki::DEFAULT_RESPONSE_TIMEOUT,
             reply_timeout: Rpki::DEFAULT_REPLY_TIMEOUT,
@@ -912,6 +915,7 @@ impl Rpki {
             caches,
             sidecar,
             version,
+            polls,
             connect_timeout,
             response_timeout,
             reply_timeout,
@@ -928,6 +932,7 @@ impl Rpki {
                 .all(|(a, b)| a.preference == b.preference && a.is_at(&b.host, b.port))
             && sidecar.same_as(&other.sidecar)
             && *version == other.version
+            && *polls == other.polls
             && *connect_timeout == other.connect_timeout
             && *response_timeout == other.response_timeout
             && *reply_timeout == other.reply_timeout
