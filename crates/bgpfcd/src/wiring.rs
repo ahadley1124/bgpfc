@@ -509,6 +509,8 @@ pub(crate) fn rib_settings(config: &bgpfc_config::Config) -> RibSettings {
         intervals: advertisement_intervals(config),
         prefix_limits: prefix_limits(config),
         add_path_send: add_path_limits(config),
+        here: crate::planes::reach(config),
+        plane: 0,
     }
 }
 

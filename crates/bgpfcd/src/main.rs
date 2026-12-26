@@ -40,6 +40,7 @@ mod netns;
 mod outbox;
 mod owner;
 mod peer;
+mod planes;
 mod privileges;
 #[cfg(feature = "profiling")]
 mod profiling;
@@ -55,7 +56,7 @@ mod wiring;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::mpsc::{RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -73,6 +74,7 @@ use crate::coordinator::PeerTable;
 use crate::drain::{Drain, Drains};
 use crate::lifecycle::{Stage, Stopping, Systemd};
 use crate::messages::{ArrivalMsg, FibMsg, PeerInput, RibMsg};
+use crate::planes::Planes;
 use crate::restart::RestartState;
 
 /// docs/PROFILING.md: a profiling build counts every allocation.
@@ -95,6 +97,9 @@ fn override_with(opts: &args::Args, config: &mut bgpfc_config::Config) {
     }
     if let Some(mode) = opts.fib {
         config.fib.mode = mode;
+        for (_, plane) in config.bird.iter_mut().flat_map(|b| &mut b.planes) {
+            plane.fib.mode = mode;
+        }
     }
     if let Some(path) = &opts.netns {
         config.netns = Some(path.clone());
@@ -348,7 +353,7 @@ fn choose_router_id(
     let from = config.bird.as_ref().and_then(|b| b.router_id_from.as_ref());
     let Some(patterns) = from else { return Ok(()) };
     if let Some(id) = before {
-        config.router_id = id;
+        have_router_id(config, id);
         return Ok(());
     }
     let failed = |e: bgpfc_fib::FibError| format!("cannot read the interfaces: {e}");
@@ -369,7 +374,7 @@ fn choose_router_id(
     let lowest = addresses
         .min()
         .ok_or("Cannot determine router ID, please configure it")?;
-    config.router_id = lowest.into();
+    have_router_id(config, lowest.into());
     bgpfc_log::info!("router id from an interface", router_id = lowest);
     Ok(())
 }
@@ -406,6 +411,7 @@ fn run(
     // routes right away.
     let restart = Arc::new(RestartState::default());
     let (fib_tx, kept) = start_fib(&config, &restart);
+    let mut planes = or_exit(Planes::open(&config));
     place.open_to_vpn(&fib_tx);
     prepare_arrivals(&config, &fib_tx);
     let kernel = open_kernel(&config);
@@ -440,13 +446,15 @@ fn run(
             flows: flows.clone(),
             igpd: igpd.clone(),
             latest: latest.clone(),
+            fibs: planes.fibs(),
+            plane: 0,
             local_as: config.local_as,
             router_id: config.router_id,
             writes: config.control.http.as_ref().is_some_and(|h| h.writes),
             token: read_token(&config),
         },
     );
-    drop_root(opts, &fib_tx, &flows);
+    drop_root(opts, &fib_tx, &planes, &flows);
     mrt.configure(&config.mrt);
 
     // No validation source yet (issue #56): every route is `disabled`
@@ -461,18 +469,14 @@ fn run(
     // resolvable would install routes that fail. Then the kernel thread
     // follows it, before any peer starts; what changed since the table
     // was read waits on its socket.
+    or_exit(planes.start(&table, |rib| kernel.tell(rib)));
     let mut rib = wiring::rib(&config, Box::new(engine));
     let kernel = kernel.told(&mut rib);
     defer_selection(&config, &kept, &mut rib, &restart);
-    rib::spawn(
-        rib,
-        wiring::rib_settings(&config),
-        rib_rx,
-        Arc::clone(&table),
-        fib_tx.clone(),
-        Arc::clone(&restart),
-        bmp::Feed::new(wiring::ases(&config), config.router_id),
-    );
+    start_rib(&config, rib, (rib_rx, &table, &fib_tx), &restart);
+    if config.bird.is_some() {
+        let _ = rib_tx.send(planes.links());
+    }
     before_peers(&config, &rib_tx, &coord_tx, &flows, &signing);
     bmp.configure(&config.bmp_stations);
     kernel.spawn(&rib_tx);
@@ -510,6 +514,7 @@ fn run(
         listeners,
         rib_tx,
         fib_tx,
+        planes,
         rpki,
         restart,
         systemd,
@@ -520,10 +525,34 @@ fn run(
     coord.run(&coord_rx);
 }
 
+/// The RIB thread of the main tables.
+fn start_rib(
+    config: &bgpfc_config::Config,
+    rib: bgpfc_rib::Rib,
+    (rx, peers, fib): (Receiver<RibMsg>, &PeerTable, &SyncSender<FibMsg>),
+    restart: &Arc<RestartState>,
+) {
+    rib::spawn(
+        rib,
+        wiring::rib_settings(config),
+        rx,
+        Arc::clone(peers),
+        fib.clone(),
+        Arc::clone(restart),
+        bmp::Feed::new(wiring::ases(config), config.router_id),
+    );
+}
+
 /// Stop being root, if `--user` says who to be instead.
-fn drop_root(opts: &args::Args, fib: &SyncSender<FibMsg>, flows: &flowspec::Flows) {
+fn drop_root(
+    opts: &args::Args,
+    fib: &SyncSender<FibMsg>,
+    planes: &Planes,
+    flows: &flowspec::Flows,
+) {
     if let Some(user) = &opts.user {
-        fib::keep_net_admin_over(fib, flows, || {
+        let fibs: Vec<_> = std::iter::once(fib).chain(planes.each_fib()).collect();
+        fib::keep_net_admin_over(&fibs, flows, || {
             privileges::drop(user, opts.group.as_deref());
         });
     }
@@ -658,6 +687,10 @@ fn prepare_arrivals(config: &bgpfc_config::Config, fib: &SyncSender<FibMsg>) {
 /// be judged. In a VRF that is part of a VPN, the main table too, where the
 /// other routers of the VPN are found.
 fn open_kernel(config: &bgpfc_config::Config) -> kernel::Tables {
+    or_exit(kernel_of(config))
+}
+
+fn kernel_of(config: &bgpfc_config::Config) -> Result<kernel::Tables, String> {
     let of = |table| bgpfc_fib::kernel::Of {
         table,
         protocol: config.fib.protocol,
@@ -668,7 +701,7 @@ fn open_kernel(config: &bgpfc_config::Config) -> kernel::Tables {
         .map_or(RT_TABLE_MAIN, |_| config.fib.table);
     let in_vpn = config.vrf.as_ref().is_some_and(|v| v.vpn.is_some());
     let opened = kernel::Tables::open(of(own), in_vpn.then_some(of(RT_TABLE_MAIN)));
-    or_exit(opened.map_err(|e| format!("cannot read the kernel's routing table: {e}")))
+    opened.map_err(|e| format!("cannot read the kernel's routing table: {e}"))
 }
 
 /// Open the netlink socket, flush the routes of our protocol number that
@@ -682,6 +715,14 @@ fn start_fib(
     config: &bgpfc_config::Config,
     restart: &Arc<RestartState>,
 ) -> (SyncSender<FibMsg>, Vec<bgpfc_wire::types::AddressFamily>) {
+    or_exit(fib_of(config, restart).map_err(|e| format!("the fib: {e}")))
+}
+
+/// The FIB thread for the table of `config`, and what [`start_fib`] has.
+fn fib_of(
+    config: &bgpfc_config::Config,
+    restart: &Arc<RestartState>,
+) -> Result<(SyncSender<FibMsg>, Vec<bgpfc_wire::types::AddressFamily>), bgpfc_fib::FibError> {
     let keep = if config.fib.mode == bgpfc_config::ast::FibMode::Install {
         restart::keepable(config)
     } else {
@@ -693,13 +734,7 @@ fn start_fib(
         config.fib.protocol,
     )
     .with_metric(config.fib.metric);
-    match fib::start(fib, &keep, Arc::clone(restart)) {
-        Ok(started) => started,
-        Err(e) => {
-            bgpfc_log::error!("cannot start the fib", error = e);
-            std::process::exit(1);
-        }
-    }
+    fib::start(fib, &keep, Arc::clone(restart))
 }
 
 /// RFC 4724 §4.1: if we restarted with forwarding state kept (`kept` are
@@ -917,6 +952,7 @@ struct Coordinator<'a> {
     /// The BGP listeners, opened at startup and kept as they are.
     listeners: Vec<coordinator::Listener>,
     rib_tx: SyncSender<RibMsg>,
+    planes: Planes,
     fib_tx: SyncSender<FibMsg>,
     /// The `rpki` block at work: the RTR client and Routinator, if they
     /// run.
@@ -1192,17 +1228,35 @@ impl Coordinator<'_> {
     /// Apply a changed `fib` block: the mode at once, and what to say of the
     /// rest.
     fn fib_changed(&self, new: &bgpfc_config::Config) -> Option<String> {
-        if new.fib.mode != self.config.fib.mode {
+        // One of BIRD's without routes for the kernel has them out of it already (`leave`).
+        let is_out = new.bird.is_some() && new.fib.mode == bgpfc_config::ast::FibMode::DryRun;
+        if new.fib.mode != self.config.fib.mode && !is_out {
             let (tx, rx) = sync_channel(1);
             let mode = RibMsg::FibMode(fib::mode_of(new.fib.mode), tx);
             if self.rib_tx.send(mode).is_ok() {
                 let _ = rx.recv_timeout(std::time::Duration::from_secs(30));
             }
         }
-        let place = |c: &bgpfc_config::Config| (c.fib.table, c.fib.protocol, c.fib.metric);
-        (place(new) != place(&self.config)).then(|| {
-            "fib table, protocol or metric changed: takes effect at the next restart".to_owned()
-        })
+        let (old, same) = (
+            &self.config.fib,
+            new.fib.protocol == self.config.fib.protocol,
+        );
+        if same && (old.table, old.metric) == (new.fib.table, new.fib.metric) {
+            return None;
+        }
+        // Which routes are ours others go by as well, and what comes with labels or to a SID is
+        // led to the table.
+        if !same || new.vrf.is_some() || new.mpls.is_some() || new.srv6.is_some() {
+            let text = "fib table, protocol or metric changed: takes effect at the next restart";
+            return Some(text.to_owned());
+        }
+        let _ = (self.rib_tx).send(fib::move_to_place(new));
+        let (tx, rx) = sync_channel(1);
+        let mode = RibMsg::FibMode(fib::mode_of(new.fib.mode), tx);
+        if self.rib_tx.send(mode).is_ok() {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(30));
+        }
+        Some("fib table or metric changed".to_owned())
     }
 
     /// Have the kernel get what changed filters for it leave of the routes there are.
@@ -1248,10 +1302,8 @@ impl Coordinator<'_> {
         let auths = auth::load(&new)?;
         let (watched, links) = (bfd::load(&new)?, igpd::links(&new)?);
         let key = bgpsec::read_key(&new)?;
-        let mut diff = ConfigDiff::between(&self.config, &new);
-        if soft {
-            (diff.import_changed, diff.export_changed) = Default::default();
-        }
+        let planes = self.planes.next(&self.config, &new)?;
+        let mut diff = self.differs(&new, &planes, soft);
         let rekeyed = self.compare_keys(&new, &auths, &mut diff);
         // What the `rpki` block runs now: `mode disabled` if an earlier
         // reload could not start it, so that this one starts it, from an
@@ -1262,11 +1314,10 @@ impl Coordinator<'_> {
         // (issue #72), fails the reload before anything changes, as it
         // fails the start; a running Routinator goes on (m14 design §5.1).
         rpki::preflight(&rpki, &new.rpki)?;
+        is_same(&diff)?;
+        self.leave_kernel(&new, &planes);
         for g in &diff.global {
             match g {
-                GlobalChange::Identity => {
-                    return Err("router-id or local-as changed: restart the daemon".to_owned());
-                }
                 GlobalChange::Listen
                 | GlobalChange::Control
                 | GlobalChange::Mpls
@@ -1283,7 +1334,8 @@ impl Coordinator<'_> {
                 | GlobalChange::Netns
                 | GlobalChange::Vrf
                 // Which key it is counts, and not where it is.
-                | GlobalChange::SigningKey => {}
+                | GlobalChange::SigningKey
+                | GlobalChange::Identity => {}
                 GlobalChange::Convergence => notes.push("convergence changed".to_owned()),
                 GlobalChange::Flowspec => notes.push("flowspec changed".to_owned()),
                 GlobalChange::Mrt | GlobalChange::Bmp => notes.push(self.observers(*g, &new)),
@@ -1335,6 +1387,7 @@ impl Coordinator<'_> {
         notes.extend(changed.map(|(what, n)| format!("{what} {}", n.len())));
         self.reload_rib(&new, engine, &diff);
         notes.extend(self.kernel_filters(&new));
+        notes.extend(self.follow_planes(&new, planes, &diff, soft)?);
         secure_listeners(&new, &self.listeners);
         if !rekeyed.is_empty() {
             notes.push(format!("tcp-ao keys changed for {}", rekeyed.len()));
@@ -1364,6 +1417,47 @@ impl Coordinator<'_> {
         self.history
             .changed(std::mem::replace(&mut self.config, new));
         Ok(summary(&diff, &notes))
+    }
+
+    /// What `new`, with the planes `next`, changes.
+    fn differs(&self, new: &bgpfc_config::Config, next: &planes::Next, soft: bool) -> ConfigDiff {
+        let mut diff = ConfigDiff::between(&self.config, new);
+        for addr in self.planes.moved(&self.config, new, next) {
+            if !diff.reset.contains(&addr) {
+                diff.reset_too(addr);
+            }
+        }
+        if soft {
+            (diff.import_changed, diff.export_changed) = Default::default();
+        }
+        diff
+    }
+
+    fn leave_kernel(&self, new: &bgpfc_config::Config, next: &planes::Next) {
+        (self.planes).leave(&self.rib_tx, (&self.config, new), next);
+    }
+
+    /// Have the tables beside the main ones be as `new` has them.
+    fn follow_planes(
+        &mut self,
+        new: &bgpfc_config::Config,
+        next: planes::Next,
+        diff: &ConfigDiff,
+        soft: bool,
+    ) -> Result<Vec<String>, String> {
+        let here = RibMsg::SetHere(planes::reach(new));
+        let _ = self.rib_tx.send(here);
+        let table = &self.table;
+        let done = self.planes.follow(next, soft, &self.rib_tx, |planes| {
+            // Of what the kernel does from now on, the main RIB thread tells them.
+            let kernel = kernel_of(new)?;
+            planes.start(table, |rib| kernel.tell(rib))
+        });
+        let (was, here) = (planes::reach(&self.config), planes::reach(new));
+        let of = |here: planes::Reach| here.unwrap_or_default();
+        let again = planes::fed((&self.config, &of(was)), (new, &of(here)), diff);
+        let _ = self.rib_tx.send(RibMsg::FeedAgain(0, again));
+        done
     }
 
     /// Have OSPF run what `new` has of it.
@@ -1601,6 +1695,7 @@ impl Coordinator<'_> {
         } else if self.fib_tx.send(FibMsg::Shutdown(done_tx)).is_ok() {
             let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
         }
+        self.planes.stop();
         self.remove_sockets();
         if let Some(path) = self.opts.bird.as_ref().and_then(|b| b.pid_file.as_ref()) {
             let _ = std::fs::remove_file(path);
@@ -1611,6 +1706,25 @@ impl Coordinator<'_> {
         profiling::emit(&profiling::report("shutdown", |_| {}));
         bgpfc_log::info!("bgpfcd stopped");
     }
+}
+
+/// Have all tables of `config` go by the router ID `id`.
+fn have_router_id(config: &mut bgpfc_config::Config, id: bgpfc_wire::types::RouterId) {
+    config.router_id = id;
+    for (_, plane) in config.bird.iter_mut().flat_map(|b| &mut b.planes) {
+        plane.router_id = id;
+    }
+}
+
+/// Whether we are who we were.
+///
+/// # Errors
+/// We are not, which no reload changes.
+fn is_same(diff: &ConfigDiff) -> Result<(), String> {
+    if diff.global.contains(&GlobalChange::Identity) {
+        return Err("router-id or local-as changed: restart the daemon".to_owned());
+    }
+    Ok(())
 }
 
 /// [`load`] without exiting: for reload, where the running configuration

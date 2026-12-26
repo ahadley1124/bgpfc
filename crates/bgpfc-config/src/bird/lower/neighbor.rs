@@ -13,7 +13,7 @@ use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime};
 use super::super::bgp::{self, Bgp, For, Is, Number, PeerType, Restart, SWITCHES, Switch, UseBfd};
 use super::super::others::BfdOptions;
 use super::super::read::{Channel, Kind, Limit, LimitAction, Protocol, Through, takes};
-use super::super::{Before, ChannelFilter, NextHop};
+use super::super::{Before, ChannelFilter, Here, NextHop};
 use super::{Lower, family, same_kind};
 use crate::ast::{
     self, AddPathSend, Also, AoAlgorithm, AoChain, AoKey, Authentication, Bfd, BfdAuth,
@@ -58,6 +58,9 @@ impl Lower<'_> {
         self.comparisons(&all);
         for (p, b) in all {
             if let Some(n) = self.neighbor(p, b) {
+                if self.is_plane && !self.here(p, &n) {
+                    continue;
+                }
                 match b.range {
                     None => self.config.neighbors.push(n),
                     Some(prefix) => self.config.dynamic.push(DynamicNeighbors {
@@ -68,6 +71,22 @@ impl Lower<'_> {
                 }
             }
         }
+    }
+
+    /// Note what of `n` concerns the tables that this is for. Whether it is a neighbor here, which
+    /// one with nothing still is in the main configuration, for its session.
+    fn here(&mut self, p: &Protocol, n: &Neighbor) -> bool {
+        let of = |elsewhere: Option<bool>| -> Vec<AddressFamily> {
+            let of = p.channels.iter().filter(|c| c.elsewhere == elsewhere);
+            of.filter_map(|c| family(&c.name)).collect()
+        };
+        let here = Here {
+            neighbor: n.scope(),
+            own: of(None),
+            through: of(Some(true)),
+        };
+        self.bird.here.push(here);
+        !p.channels.is_empty()
     }
 
     /// Which AS is ours: that of most neighbors, and the confederation it is in.

@@ -78,9 +78,44 @@ fn what_cannot_be_done_is_refused_and_says_why() {
             "router advertisements",
         ),
         (
-            "ipv4 table u; protocol pipe { table master4; peer table u; }",
-            "one table",
+            "roa4 table r; roa4 table s; protocol static { roa4 { table r; }; } \
+             protocol static { roa4 { table s; }; }",
+            "one table for each kind",
         ),
+        (
+            "ipv4 table u; protocol pipe { table master4; peer table u; } \
+             protocol pipe { table u; peer table master4; } protocol static { ipv4; }",
+            "two ways through pipes",
+        ),
+        (
+            "ipv4 table u; protocol pipe { table master4; peer table u; import limit 5; }",
+            "no limits for a `pipe`",
+        ),
+        (
+            "ipv4 table u; protocol pipe { table master4; peer table u; } \
+             protocol kernel { learn; ipv4 { table u; }; }",
+            "`learn` for the main table alone",
+        ),
+        (
+            "ipv4 table u; protocol pipe { table master4; peer table u; } \
+             protocol mrt { table \"*\"; filename \"/x\"; period 5; }",
+            "dumps the main tables alone",
+        ),
+        (
+            "ipv4 table u; protocol kernel { ipv4 { export all; }; } \
+             protocol kernel { ipv4 { table u; export all; }; }",
+            "Kernel table 254 already registered",
+        ),
+        (
+            "protocol pipe { table master4; peer table master4; }",
+            "must be different",
+        ),
+        (
+            "protocol pipe { table master4; peer table master6; }",
+            "must have the same type",
+        ),
+        ("template pipe P { table master4; }", "Secondary routing"),
+        ("protocol pipe { peer table master4; }", "Primary routing"),
         (
             "roa4 table r; protocol static { roa4 { table r; }; route 192.0.2.0/24 blackhole; }",
             "incompatible with channel type",
@@ -201,4 +236,100 @@ fn equal_filters_are_one() {
     assert_eq!(of(0), of(1));
     assert!([2, 3].iter().all(|n| of(0) != of(*n)));
     assert_ne!(of(2), of(3));
+}
+
+/// Each table beside the main one has a configuration, of what is in it.
+#[test]
+fn tables_of_one_kind_are_a_configuration_each() {
+    let text = "router id 192.0.2.1; ipv4 table one; ipv4 table two; ipv4 table unused;
+        filter own { if net ~ 10.0.0.0/8 then accept; reject; }
+        protocol device { }
+        protocol static s { ipv4; route 10.1.0.0/16 blackhole; }
+        protocol static t { ipv4 { table two; }; route 10.2.0.0/16 blackhole; }
+        protocol kernel { ipv4 { export all; }; }
+        protocol kernel k2 { kernel table 100; ipv4 { table one; export all; }; }
+        protocol pipe p { table master4; peer table one; import none; export filter own; }
+        protocol pipe q { table one; peer table two; import none; export all; }
+        protocol pipe off { disabled; table two; peer table master4; }
+        protocol bgp a { local as 65000; neighbor 192.0.2.2 as 65001;
+          ipv4 { import where bgp_path.len < 5; export all; }; ipv6 { import all; export all; }; }
+        protocol bgp b { local as 65000; neighbor 192.0.2.3 as 65001;
+          ipv4 { table one; import all; import limit 9; export all; }; }
+        protocol bgp c { local as 65000; neighbor 192.0.2.4 as 65001;
+          ipv4 { table two; import none; export where proto = \"a\"; }; }";
+    let c = parsed(text).unwrap();
+    let all =
+        |c: &Config| -> Vec<String> { c.neighbors.iter().filter_map(|n| n.name.clone()).collect() };
+    let networks = |c: &Config| -> Vec<String> {
+        let own = c.originate.iter().flat_map(|o| &o.networks);
+        own.map(|n| n.prefix.to_string()).collect()
+    };
+    let bird = |c: &Config| c.bird.clone().unwrap();
+    let import = |c: &Config, n: usize| {
+        let bird = bird(c);
+        let named = |f: &&Filtering| f.name == c.neighbors[n].import;
+        bird.filterings.iter().find(named).unwrap().channels[0]
+            .through
+            .clone()
+    };
+    let (v4, v6) = (AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST);
+    let here = |c: &Config| -> Vec<(Vec<AddressFamily>, Vec<AddressFamily>)> {
+        bird(c)
+            .here
+            .into_iter()
+            .map(|h| (h.own, h.through))
+            .collect()
+    };
+    // All sessions are of the main one, whose tables these are.
+    assert_eq!(all(&c), ["a", "b", "c"]);
+    assert_eq!(networks(&c), ["10.1.0.0/16"]);
+    assert_eq!(c.fib.table, 254);
+    assert_eq!(
+        here(&c),
+        [(vec![v4, v6], vec![]), (vec![], vec![]), (vec![], vec![])]
+    );
+    assert_eq!(c.neighbors[1].families, [v4]);
+    assert_eq!(c.neighbors[1].maximum_prefix.len(), 1);
+    assert_eq!(import(&c, 1), Through::None);
+    // The others are what comes to them.
+    let planes = bird(&c).planes;
+    let names: Vec<&str> = planes.iter().map(|p| &*p.0).collect();
+    assert_eq!(names, ["one", "two"]);
+    let (one, two) = (&planes[0].1, &planes[1].1);
+    assert_eq!(all(one), ["a", "b"]);
+    assert_eq!(networks(one), ["10.1.0.0/16"]);
+    assert_eq!(
+        (one.fib.table, one.fib.mode),
+        (100, crate::ast::FibMode::Install)
+    );
+    assert_eq!(
+        here(one),
+        [(vec![], vec![v4]), (vec![v4], vec![]), (vec![], vec![])]
+    );
+    assert_eq!(import(one, 1), Through::All);
+    assert!(matches!(import(one, 0), Through::Filter(_)));
+    assert_eq!(all(two), ["a", "b", "c"]);
+    // That of the table itself is before the one that came to it.
+    assert_eq!(networks(two), ["10.2.0.0/16", "10.1.0.0/16"]);
+    assert_eq!(two.fib.mode, crate::ast::FibMode::DryRun);
+    assert!(matches!(import(two, 0), Through::Filter(_)));
+    // Every protocol has the same place in each, by which commands find its name.
+    let sources = |c: &Config| -> Vec<Option<u16>> {
+        let own = c.originate.iter().flat_map(|o| &o.networks);
+        own.map(|n| n.source).collect()
+    };
+    assert_eq!(
+        (sources(one), sources(two)),
+        (vec![Some(1)], vec![Some(2), Some(1)])
+    );
+    assert!(
+        planes
+            .iter()
+            .all(|p| bird(&p.1).protocols == bird(&c).protocols)
+    );
+    let pipe = bird(&c).protocols.into_iter().find_map(|p| p.pipe).unwrap();
+    assert_eq!((&*pipe.import, &*pipe.export), ("REJECT", "own"));
+    // With one table of a kind, whatever it is called, there is nothing of this.
+    let c = parsed("router id 192.0.2.1; ipv4 table one; protocol static { ipv4 { table one; }; }");
+    assert_eq!(bird(&c.unwrap()).planes, []);
 }

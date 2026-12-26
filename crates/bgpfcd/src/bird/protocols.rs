@@ -12,7 +12,7 @@ use bgpfc_config::Config;
 use bgpfc_config::ast::{
     FibMode, LimitAction, LimitOn, Neighbor, NextHopCheck, RouteServerClient, RpkiMode,
 };
-use bgpfc_config::bird::{Protocol, Settings, ShownChannel};
+use bgpfc_config::bird::{Protocol, Settings, ShownChannel, ShownPipe};
 use bgpfc_fsm::State;
 use bgpfc_rib::{Counted, LocalSource, PeerStats};
 use bgpfc_wire::capability::{AddPathMode, Capability};
@@ -39,6 +39,8 @@ pub(super) struct Other {
     pub(super) source: Option<u16>,
     description: Option<Arc<str>>,
     pub(super) channels: Vec<ShownChannel>,
+    /// The tables that a `pipe` is between.
+    pipe: Option<ShownPipe>,
 }
 
 impl Other {
@@ -55,6 +57,11 @@ impl Other {
 enum Row {
     Other(Other),
     Neighbor(IpAddr, String, Option<PeerHandle>),
+}
+
+/// `master4 <=> other`.
+fn ends(pipe: &ShownPipe) -> String {
+    format!("{} <=> {}", pipe.table, pipe.peer)
 }
 
 impl Row {
@@ -169,8 +176,13 @@ impl Session<'_> {
             if o.state == "down" {
                 continue;
             }
-            (o.state, o.info) = match (o.kind, v.config.fib.mode) {
-                ("Kernel", FibMode::DryRun) => ("down", "dry-run"),
+            let export = o.channels.first().map(|c| (&*c.table, &*c.export));
+            let is_dry = export.is_some_and(|(table, export)| {
+                v.fib_mode(table) == FibMode::DryRun
+                    && (export != "REJECT" || v.config.bird.is_none())
+            });
+            (o.state, o.info) = match (o.kind, is_dry) {
+                ("Kernel", true) => ("down", "dry-run"),
                 ("RPKI", _) => {
                     let synced = control::rpki_report(self.ctx).is_ok_and(|r| {
                         (r.status.as_ref()).is_some_and(|s| s.connected && s.synced_at.is_some())
@@ -225,19 +237,19 @@ impl Session<'_> {
                 Row::Other(_) => None,
             });
             let only = neighbors.next().filter(|_| neighbors.next().is_none());
-            let its = control::rib_peers(self.ctx, only);
-            let routes = control::rib_own(self.ctx);
             let all = control::peer_reports(self.ctx, only)?.all;
             reports.extend(all.into_iter().map(|r| (r.addr, r)));
-            stats.extend(its.get()?.into_iter().map(|(p, s)| (p.addr, s)));
+            stats = self.counted(&v, only)?;
             let igps = v.config.bird.iter().flat_map(|b| &b.ospf);
             let igps: Vec<u16> = igps.map(|o| o.source).collect();
             let told = control::rib_told(self.ctx, igps.len()).get()?;
-            own = Own {
-                told: igps.into_iter().zip(told).collect(),
-                routes: routes.get()?,
-                installed: control::fib_report(self.ctx, None)?.counts,
-            };
+            own.told = igps.into_iter().zip(told).collect();
+            for n in 0..=v.planes.len() {
+                let ctx = self.plane(n);
+                let routes = control::rib_own(&ctx).get()?;
+                own.tables
+                    .push((routes, control::fib_report(&ctx, None)?.counts));
+            }
         }
         let blocks: HashMap<IpAddr, &Neighbor> =
             v.config.neighbors.iter().map(|n| (n.addr, n)).collect();
@@ -245,10 +257,11 @@ impl Session<'_> {
         for r in rows {
             let (addr, name, handle) = match r {
                 Row::Other(o) => {
-                    let text = row(&o.name, o.kind, o.table(), o.state, &started, o.info);
+                    let info = o.pipe.as_ref().map_or_else(|| o.info.to_owned(), ends);
+                    let text = row(&o.name, o.kind, o.table(), o.state, &started, &info);
                     out.line(code::PROTOCOL, &text)?;
                     if verbose {
-                        details_of_other(&o, &started, &own, out)?;
+                        self.details_of_other(&v, &o, &started, &own, out)?;
                         out.line(code::PROTOCOL_DETAILS, "")?;
                     }
                     continue;
@@ -402,8 +415,8 @@ impl Session<'_> {
 /// The routes of our own, and how many of IPv4 and IPv6 the kernel has.
 #[derive(Default)]
 struct Own {
-    routes: Vec<RouteReport>,
-    installed: (usize, usize),
+    /// By the number of the plane, 0 for the main tables.
+    tables: Vec<(Vec<RouteReport>, (usize, usize))>,
     /// How many routes the OSPF protocol in each place tells others of.
     told: HashMap<u16, usize>,
 }
@@ -420,6 +433,7 @@ fn written(settings: &Settings) -> Vec<Other> {
             source: u16::try_from(i).ok(),
             description: p.description.clone(),
             channels: p.channels.clone(),
+            pipe: p.pipe.clone(),
         })
         .collect()
 }
@@ -444,6 +458,7 @@ fn assumed(c: &Config) -> Vec<Other> {
         source: None,
         description: None,
         channels,
+        pipe: None,
     };
     let (v4, v6) = (AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST);
     let kernel = |family| channel(family, 10, ["REJECT", "ACCEPT"]);
@@ -467,52 +482,113 @@ fn assumed(c: &Config) -> Vec<Other> {
     all
 }
 
-/// What `show protocols all` has of a protocol that is no neighbor after its line.
-fn details_of_other(o: &Other, created: &str, own: &Own, out: &mut dyn Out) -> io::Result<()> {
-    let mut say = |text: &str| out.line(code::PROTOCOL_DETAILS, text);
-    if let Some(d) = &o.description {
-        say(&format!("  Description:        {d}"))?;
+impl Session<'_> {
+    /// What `show protocols all` has of a protocol that is no neighbor after its line.
+    fn details_of_other(
+        &self,
+        v: &View,
+        o: &Other,
+        created: &str,
+        own: &Own,
+        out: &mut dyn Out,
+    ) -> Result<(), Failed> {
+        let mut say = |text: &str| out.line(code::PROTOCOL_DETAILS, text);
+        if let Some(d) = &o.description {
+            say(&format!("  Description:        {d}"))?;
+        }
+        say(&format!("  Created:            {created}"))?;
+        if let Some(pipe) = &o.pipe {
+            let settings = v.config.bird.iter().flat_map(|b| &b.protocols);
+            let mut settings = settings.filter(|p| p.name == o.name && o.state == "up");
+            let count = settings.next().map(|p| self.through(v, p)).transpose()?;
+            return Ok(details_of_pipe(pipe, count, &mut say)?);
+        }
+        for c in &o.channels {
+            details_of_channel(o, c, own, v.plane_of(&c.table), &mut say)?;
+        }
+        Ok(())
     }
-    say(&format!("  Created:            {created}"))?;
+}
+
+/// `count` is how many routes came from the second table, and how many went there; `None` if it
+/// is down.
+fn details_of_pipe(
+    pipe: &ShownPipe,
+    count: Option<[usize; 2]>,
+    say: &mut impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let state = if count.is_some() { "READY" } else { "DOWN" };
+    say("  Channel main")?;
+    say(&format!("    Table:          {}", pipe.table))?;
+    say(&format!("    Peer table:     {}", pipe.peer))?;
+    say(&format!("    Import state:   {state}"))?;
+    say(&format!("    Export state:   {state}"))?;
+    say(&format!("    Import filter:  {}", pipe.import))?;
+    say(&format!("    Export filter:  {}", pipe.export))?;
+    let Some([imported, exported]) = count else {
+        return Ok(());
+    };
+    say(&format!(
+        "  Routes:         {imported} imported, {exported} exported"
+    ))?;
+    say("  Route change stats:     received   rejected   filtered    ignored   accepted")?;
+    // Routes that go through a pipe are not counted one by one, only those that are there.
+    for (what, accepted) in [("Import", imported), ("Export", exported)] {
+        say(&format!(
+            "    {what} updates:             ---        ---        ---        --- {accepted:>10}"
+        ))?;
+        say(&format!(
+            "    {what} withdraws:           ---        ---        ---        ---        ---"
+        ))?;
+    }
+    Ok(())
+}
+
+/// The channel `c` of `o`, whose table is the plane `plane`.
+fn details_of_channel(
+    o: &Other,
+    c: &ShownChannel,
+    own: &Own,
+    plane: usize,
+    say: &mut impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
     let wanted = match o.kind {
         "Static" => Some(LocalSource::Originated),
         "Direct" | "Kernel" => Some(LocalSource::Redistributed),
         "OSPF" => Some(LocalSource::Learned),
         _ => None,
     };
-    for c in &o.channels {
-        let up = o.state == "up";
-        let v4 = &*c.name == "ipv4";
-        let of = |r: &&RouteReport| {
-            LocalSource::of(r.peer) == wanted
-                && (o.source.is_none() || r.attrs.extra().and_then(|e| e.source) == o.source)
-                && r.prefix.addr().is_ipv4() == v4
-        };
-        let its: Vec<&RouteReport> = own.routes.iter().filter(of).collect();
-        let exported = match (o.kind, v4) {
-            ("Kernel", true) => own.installed.0,
-            ("Kernel", false) => own.installed.1,
-            ("OSPF", _) => (o.source.and_then(|s| own.told.get(&s)))
-                .copied()
-                .unwrap_or(0),
-            _ => 0,
-        };
-        let exports = match () {
-            () if !up || &*c.export == "REJECT" => "DOWN",
-            () => "READY",
-        };
-        channel_head(c, [up, up], exports, &mut say)?;
-        if !up {
-            continue;
-        }
-        let best = its.iter().filter(|r| r.best).count();
-        say(&format!(
-            "    Routes:         {} imported, {exported} exported, {best} preferred",
-            its.len()
-        ))?;
-        changes([its.len() as u64, 0, 0, 0, 0], &mut say)?;
+    let up = o.state == "up";
+    let v4 = &*c.name == "ipv4";
+    let of = |r: &&RouteReport| {
+        LocalSource::of(r.peer) == wanted
+            && (o.source.is_none() || r.attrs.extra().and_then(|e| e.source) == o.source)
+            && r.prefix.addr().is_ipv4() == v4
+    };
+    let (routes, installed) = (own.tables.get(plane)).map_or((&[][..], (0, 0)), |t| (&t.0, t.1));
+    let its: Vec<&RouteReport> = routes.iter().filter(of).collect();
+    let exported = match (o.kind, v4) {
+        ("Kernel", true) => installed.0,
+        ("Kernel", false) => installed.1,
+        ("OSPF", _) => (o.source.and_then(|s| own.told.get(&s)))
+            .copied()
+            .unwrap_or(0),
+        _ => 0,
+    };
+    let exports = match () {
+        () if !up || &*c.export == "REJECT" => "DOWN",
+        () => "READY",
+    };
+    channel_head(c, [up, up], exports, say)?;
+    if !up {
+        return Ok(());
     }
-    Ok(())
+    let best = its.iter().filter(|r| r.best).count();
+    say(&format!(
+        "    Routes:         {} imported, {exported} exported, {best} preferred",
+        its.len()
+    ))?;
+    changes([its.len() as u64, 0, 0, 0, 0], say)
 }
 
 /// The first lines of a channel, which is up and takes routes in as the first two say.

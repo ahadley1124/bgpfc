@@ -83,6 +83,7 @@ use crate::messages::{
 use crate::messages::{PrefixLimitHit, Which};
 use crate::outbox::{Sending, Shared};
 use crate::peer::SendError;
+use crate::planes::{self, Links, Reach};
 use crate::restart::{self, RestartState};
 use crate::shrink::Shrink;
 
@@ -97,8 +98,12 @@ pub(crate) fn spawn(
     restart: Arc<RestartState>,
     feed: Feed,
 ) {
+    let name = match settings.plane {
+        0 => "rib".to_owned(),
+        n => format!("rib-{n}"),
+    };
     thread::Builder::new()
-        .name("rib".to_owned())
+        .name(name)
         .spawn(move || {
             let fib = FibQueue::new(fib);
             crate::vital::run("rib", || {
@@ -128,7 +133,7 @@ fn run(
     fib: &FibQueue,
     restart: &RestartState,
 ) {
-    let mut out = Deliver::new(peers, fib);
+    let mut out = Deliver::new(peers, fib, settings.here.clone());
     let mut inbox = Inbox::default();
     let mut pages = Pages {
         next: Instant::now(),
@@ -138,23 +143,15 @@ fn run(
     let mut shrink = Shrink::default();
     let mut bell: Option<crate::flowspec::Bell> = None;
     let mut checker: Option<crate::bgpsec::Checker> = None;
+    let mut planes = Links::default();
     #[cfg(feature = "profiling")]
     let mut loads = crate::profiling::Loads::from_env();
     loop {
         let msg = if let Some(msg) = inbox.take(rx) {
             Some(msg)
         } else {
-            let due = (start.as_ref()).and_then(|s| s.next_deadline(Instant::now()));
-            // A page of a table for each peer that has room for one goes out
-            // between the messages, and without waiting for one.
-            let page = out.next_page(&rib) || rib.is_importing();
-            let page = page.then(Instant::now);
-            let due = (rib.next_deadline().into_iter())
-                .chain(page)
-                .chain(due)
-                .chain(shrink.next_deadline())
-                .chain(fib.next_deadline(Instant::now()))
-                .min();
+            let start = start.as_deref();
+            let due = next_due((&rib, &planes), &out, start, &shrink, fib);
             #[cfg(not(feature = "profiling"))]
             let Ok(msg) = next(rx, due) else {
                 return;
@@ -168,6 +165,7 @@ fn run(
             }
             inbox.taken.pop_front()
         };
+        let msg = msg.and_then(|m| planes.pass_on(m));
         let now = Instant::now();
         let update = matches!(msg, Some(RibMsg::Update { .. }));
         let idle = msg.is_none();
@@ -184,14 +182,19 @@ fn run(
                 RibMsg::Converge(tracker) => start = Some(tracker),
                 RibMsg::TellFlows(b) => bell = Some(b),
                 RibMsg::CheckWith(c) => checker = Some(c),
+                RibMsg::SetPlanes(links) => planes.set(links, &rib),
+                RibMsg::FeedAgain(to, routes) => planes.feed(to, &routes, &settings.here),
+                RibMsg::SetHere(here) => {
+                    out.here.clone_from(&here);
+                    settings.here = here;
+                }
                 RibMsg::Checked(done) => {
                     if let Some(c) = &checker {
                         c.checked(&mut rib, done, now, &mut feed.tee(&mut out));
                     }
                 }
                 RibMsg::Query(RibQuery::Convergence, reply) => {
-                    let report = start.as_ref().map(|s| s.report(now));
-                    let _ = reply.send(RibReply::Convergence(report));
+                    let _ = reply.send(converged(start.as_deref(), now));
                 }
                 RibMsg::Igp(m) => (out.igps.take(m)).heed(&mut rib, now, &mut feed.tee(&mut out)),
                 msg => handle(
@@ -211,7 +214,7 @@ fn run(
         for peer in out.with_room(&rib) {
             rib.more(peer, now, &mut feed.tee(&mut out));
         }
-        pages.import(&mut rib, idle, now, &mut feed.tee(&mut out));
+        pages.go_on((&mut rib, &mut planes), idle, now, &mut feed.tee(&mut out));
         feed.after(&mut rib);
         if let Some(bell) = bell.as_ref().filter(|_| rib.flows_changed()) {
             bell.ring();
@@ -232,6 +235,30 @@ fn run(
     }
 }
 
+/// When something is to be done if no message comes before.
+fn next_due(
+    (rib, planes): (&Rib, &Links),
+    out: &Deliver<'_>,
+    start: Option<&Tracker>,
+    shrink: &Shrink,
+    fib: &FibQueue,
+) -> Option<Instant> {
+    // A page of a table for each peer that has room for one goes out
+    // between the messages, and without waiting for one.
+    let page = out.next_page(rib) || rib.is_importing() || planes.is_feeding();
+    let now = Instant::now();
+    (rib.next_deadline().into_iter())
+        .chain(page.then_some(now))
+        .chain(start.and_then(|s| s.next_deadline(now)))
+        .chain(shrink.next_deadline())
+        .chain(fib.next_deadline(now))
+        .min()
+}
+
+fn converged(start: Option<&Tracker>, now: Instant) -> RibReply {
+    RibReply::Convergence(start.map(|s| s.report(now)))
+}
+
 /// How long at least other messages are handled between two pages of routes that are
 /// imported again, while there are any.
 const IMPORT_PAUSE: Duration = Duration::from_millis(5);
@@ -244,7 +271,19 @@ struct Pages {
 }
 
 impl Pages {
-    fn import(&mut self, rib: &mut Rib, idle: bool, now: Instant, out: &mut impl Sink) {
+    fn go_on(
+        &mut self,
+        (rib, planes): (&mut Rib, &mut Links),
+        idle: bool,
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
+        if planes.is_feeding() && (idle || now >= self.next) {
+            for (peer, update) in planes.feed_more(rib) {
+                rib.update(peer, &update, now, out);
+            }
+            self.next = Instant::now() + IMPORT_PAUSE;
+        }
         if rib.is_importing() && (idle || now >= self.next) {
             rib.import_more(now, out);
             self.next = Instant::now() + IMPORT_PAUSE;
@@ -334,7 +373,7 @@ fn handle(
             settings: neighbor,
             transport: _,
         } => {
-            let info = session_up(
+            let mut info = session_up(
                 settings,
                 &SessionUp {
                     peer,
@@ -343,25 +382,23 @@ fn handle(
                     neighbor,
                 },
             );
+            planes::restrict(&mut info, &settings.here);
             rib.peer_up(info, now, out);
         }
         RibMsg::Update { peer, update, .. } => {
-            log_update(peer, &update);
-            rib.update(peer, &update, now, out);
-            if let Some(c) = checker {
-                c.taken(rib, peer, &update);
+            if planes::takes(&settings.here, peer, &update) {
+                update_from((rib, checker), peer, &update, now, out);
             }
         }
+        // One of another table.
+        RibMsg::RouteRefresh { peer, family } if !planes::sends(&settings.here, peer, family) => {}
         msg @ (RibMsg::RouteRefresh { .. }
         | RibMsg::Filter { .. }
         | RibMsg::RefreshBegin { .. }
-        | RibMsg::RefreshEnd { .. }) => route_refresh(rib, msg, now, out),
+        | RibMsg::RefreshEnd { .. }
+        | RibMsg::EndOfRib { .. }) => route_refresh(rib, msg, now, out),
         RibMsg::ClearDamping(peer, reply) => {
             let _ = reply.send(rib.clear_damping(peer, now, out));
-        }
-        RibMsg::EndOfRib { peer, family } => {
-            bgpfc_log::info!("rib: end-of-rib", peer = peer, family = family);
-            rib.end_of_rib(peer, family, now, out);
         }
         RibMsg::PeerDown { peer, retain, .. } => {
             peer_down(rib, peer, retain.as_ref(), now, out);
@@ -375,6 +412,10 @@ fn handle(
         | RibMsg::Checked(_)
         | RibMsg::SetAwaited(_)
         | RibMsg::Igp(_)
+        | RibMsg::Plane(..)
+        | RibMsg::SetPlanes(_)
+        | RibMsg::SetHere(_)
+        | RibMsg::FeedAgain(..)
         | RibMsg::Room => {}
         RibMsg::Query(q, reply) => {
             let _ = reply.send(answer(rib, transitions, &q));
@@ -423,10 +464,25 @@ fn handle(
         RibMsg::SetOrigination(config) => rib.set_origination(config, now, out),
         // The changes of earlier messages went to the FIB first: the loop
         // hands them on after each.
+        RibMsg::ToFib(msg) => drop(fib.send(*msg)),
         RibMsg::FibMode(mode, reply) => fib_mode(rib, fib, mode, reply),
         RibMsg::Kernel(table, update) => kernel(rib, table, update, now, out),
         // After the changes of the table it follows, which went first.
         RibMsg::VerifyFib => verify_fib(fib),
+    }
+}
+
+fn update_from(
+    (rib, checker): (&mut Rib, Option<&crate::bgpsec::Checker>),
+    peer: IpAddr,
+    update: &bgpfc_wire::update::DecodedUpdate,
+    now: Instant,
+    out: &mut impl Sink,
+) {
+    log_update(peer, update);
+    rib.update(peer, update, now, out);
+    if let Some(c) = checker {
+        c.taken(rib, peer, update);
     }
 }
 
@@ -435,7 +491,8 @@ fn set_startup(rib: &mut Rib, startup: bgpfc_rpki::Startup, now: Instant, out: &
     rib.set_startup(startup, now, out);
 }
 
-/// A ROUTE-REFRESH of a peer, of whichever kind (RFC 2918, RFC 5291, RFC 7313).
+/// A ROUTE-REFRESH of a peer, of whichever kind (RFC 2918, RFC 5291, RFC 7313), or the end of
+/// what it sends without being asked.
 fn route_refresh(rib: &mut Rib, msg: RibMsg, now: Instant, out: &mut impl Sink) {
     match msg {
         RibMsg::RouteRefresh { peer, family } => {
@@ -443,6 +500,10 @@ fn route_refresh(rib: &mut Rib, msg: RibMsg, now: Instant, out: &mut impl Sink) 
             rib.refresh(peer, family, now, out);
         }
         RibMsg::Filter { peer, message } => filter(rib, peer, &message, now, out),
+        RibMsg::EndOfRib { peer, family } => {
+            bgpfc_log::info!("rib: end-of-rib", peer = peer, family = family);
+            rib.end_of_rib(peer, family, now, out);
+        }
         RibMsg::RefreshBegin { peer, family } => {
             let stale = rib.refresh_begin(peer, family, now, out);
             bgpfc_log::info!(
@@ -1094,6 +1155,8 @@ const HOLD_TIMES: u32 = 8;
 /// FIB changes is marked as such for the FIB thread's log.
 struct Deliver<'a> {
     peers: &'a PeerTable,
+    /// What of each neighbor concerns the thread.
+    here: Reach,
     fib: &'a FibQueue,
     changes: Vec<FibChange>,
     /// UPDATEs for one peer each.
@@ -1121,9 +1184,10 @@ const NO_LABEL: &str =
     "rib: no label left, some routes do not go to neighbors that have them with labels";
 
 impl<'a> Deliver<'a> {
-    fn new(peers: &'a PeerTable, fib: &'a FibQueue) -> Deliver<'a> {
+    fn new(peers: &'a PeerTable, fib: &'a FibQueue, here: Reach) -> Deliver<'a> {
         Deliver {
             peers,
+            here,
             fib,
             changes: Vec::new(),
             updates: HashMap::new(),
@@ -1448,16 +1512,7 @@ impl Sink for Deliver<'_> {
                 // under the operator's new startup setting, in one line.
                 log_line(Level::Info, STARTUP_CHANGED, &startup_changed(&r));
             }
-            Output::Reimported(r) => {
-                // RFC 4271 §3 (a): a peer's routes put through its new
-                // import policy again, counted in one line however many;
-                // then what only the peer can send again and cannot be
-                // asked for, a line each.
-                log_line(Level::Info, REIMPORTED, &reimported(&r));
-                for (peer, family) in &r.missing {
-                    bgpfc_log::warn!(MISSING, peer = peer, family = family);
-                }
-            }
+            Output::Reimported(r) => self.reimported(&r),
             Output::RequestRoutes { peer, families } => self.request_routes(peer, families),
             Output::NextHops(r) => {
                 // RFC 4271 §9.1.2: a change of the kernel's routing table
@@ -1474,6 +1529,19 @@ impl Sink for Deliver<'_> {
 }
 
 impl Deliver<'_> {
+    fn reimported(&self, r: &Reimport) {
+        // RFC 4271 §3 (a): a peer's routes put through its new
+        // import policy again, counted in one line however many;
+        // then what only the peer can send again and cannot be
+        // asked for, a line each.
+        log_line(Level::Info, REIMPORTED, &reimported(r));
+        let own =
+            |(peer, family): &&(IpAddr, AddressFamily)| planes::sends(&self.here, *peer, *family);
+        for (peer, family) in r.missing.iter().filter(own) {
+            bgpfc_log::warn!(MISSING, peer = peer, family = family);
+        }
+    }
+
     /// The peers that are being sent a table and have room for more of it.
     fn with_room(&self, rib: &Rib) -> Vec<IpAddr> {
         let room = |peer: &IpAddr| self.handle(*peer).is_some_and(|h| h.has_room());
@@ -1489,7 +1557,12 @@ impl Deliver<'_> {
     /// ROUTE-REFRESH for each of `families`. A full queue means it is busy
     /// and reads the slot after its current input; the RIB never blocks on
     /// a peer (AGENTS.md §3).
-    fn request_routes(&self, peer: IpAddr, families: Vec<AddressFamily>) {
+    fn request_routes(&self, peer: IpAddr, mut families: Vec<AddressFamily>) {
+        // Those that come here through a pipe come again from the table before it.
+        families.retain(|f| planes::sends(&self.here, peer, *f));
+        if families.is_empty() {
+            return;
+        }
         let Some(handle) = self.handle(peer) else {
             return;
         };
@@ -2100,6 +2173,11 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
         }
         RibQuery::FlowRules => RibReply::FlowRules(crate::flowspec::rules(rib)),
         RibQuery::Transitions => RibReply::Transitions(transitions.report()),
+        RibQuery::Page {
+            family,
+            peers,
+            after,
+        } => RibReply::Page(planes::page(rib, *family, peers, *after)),
         RibQuery::NextHops => RibReply::NextHops(NextHopsReport {
             next_hops: rib.next_hops(),
             kernel_routes: rib.kernel_routes(),
@@ -2227,7 +2305,7 @@ mod tests {
 
     /// `outputs` through a [`Deliver`], as the thread hands them on.
     fn deliver(outputs: Vec<Output>, peers: &PeerTable, fib: &FibQueue) {
-        let mut out = Deliver::new(peers, fib);
+        let mut out = Deliver::new(peers, fib, None);
         for o in outputs {
             out.put(o);
         }
@@ -2301,7 +2379,7 @@ mod tests {
         let (fib_tx, _fib_rx) = sync_channel(1);
         let fib_tx = FibQueue::new(fib_tx);
         let peers = PeerTable::default();
-        let mut out = Deliver::new(&peers, &fib_tx);
+        let mut out = Deliver::new(&peers, &fib_tx, None);
         let start = Instant::now();
         assert!(out.may_hold(start));
         assert!(out.may_hold(start + HOLD / 2));
@@ -3643,7 +3721,7 @@ mod tests {
         let (fib_tx, fib_rx) = sync_channel(16);
         let fib_tx = FibQueue::new(fib_tx);
         let peers = PeerTable::default();
-        let mut out = Deliver::new(&peers, &fib_tx);
+        let mut out = Deliver::new(&peers, &fib_tx, None);
         let outputs = handle(
             &mut rib,
             &mut settings,
@@ -4265,7 +4343,7 @@ mod tests {
         let (fib_tx, fib_rx) = sync_channel(8);
         let fib_tx = FibQueue::new(fib_tx);
         let peers = PeerTable::default();
-        let mut out = Deliver::new(&peers, &fib_tx);
+        let mut out = Deliver::new(&peers, &fib_tx, None);
         for i in 0..FIB_BATCH {
             out.put(change(i));
         }

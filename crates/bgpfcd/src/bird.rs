@@ -26,6 +26,7 @@ use crate::control::{self, Clerks, CoordMsg, Ctx};
 use crate::messages::RestartReport;
 
 pub(crate) mod coordinator;
+mod pipes;
 mod protocols;
 mod route;
 mod show;

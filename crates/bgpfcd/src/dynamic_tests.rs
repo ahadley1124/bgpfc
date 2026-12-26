@@ -53,6 +53,7 @@ fn with_coordinator(
         history: crate::bird::coordinator::History::new(crate::bird::coordinator::Latest::default()),
         config,
         table,
+        planes: crate::planes::Planes::default(),
         rib_tx,
         fib_tx,
     };

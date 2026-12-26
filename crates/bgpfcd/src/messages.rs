@@ -279,6 +279,17 @@ pub(crate) enum FibMsg {
     /// (`RibMsg::FibMode`): going to install, a reconcile of its routes
     /// follows; either way `ReconcileEnd` ends the switch.
     SetMode(bgpfc_fib::Mode),
+    /// Remove every installed route, go on in dry-run and answer: another FIB thread may have
+    /// the table next.
+    Leave(SyncSender<()>),
+    /// Have the routes in this table, with this metric, from now on (`bgpfc_fib::Fib::move_to`).
+    /// Comes after `Leave`, and before a switch to install.
+    Move {
+        /// The table.
+        table: u32,
+        /// The metric.
+        metric: u32,
+    },
     /// Begin reconciling the routes of one family, or of all for `None`,
     /// against the RIB's, which follow as `Reconcile`; one in progress ends
     /// first. Sent for a switch to install, and when the RIB's route
@@ -365,6 +376,15 @@ pub(crate) enum Which {
 /// A question for the RIB thread.
 #[derive(Clone, Debug)]
 pub(crate) enum RibQuery {
+    /// The next routes of these neighbors as they came ([`crate::planes::page`]).
+    Page {
+        /// The family.
+        family: AddressFamily,
+        /// The neighbors.
+        peers: std::sync::Arc<[IpAddr]>,
+        /// After this destination.
+        after: Option<bgpfc_wire::prefix::Prefix>,
+    },
     /// Per-peer route counts and session facts.
     Peers(Option<IpAddr>),
     /// Loc-RIB routes of a family, a page after `after`; or one prefix
@@ -477,6 +497,8 @@ pub(crate) struct AdjRibsInRoute {
 /// The RIB's answer.
 #[derive(Clone, Debug)]
 pub(crate) enum RibReply {
+    /// Answers [`RibQuery::Page`].
+    Page(crate::planes::Page),
     /// Answer to [`RibQuery::Peers`].
     Peers(Vec<(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)>),
     /// Answer to [`RibQuery::Routes`].
@@ -632,6 +654,10 @@ pub(crate) struct RibSettings {
     pub(crate) prefix_limits: PrefixLimits,
     /// `add-path send` limits.
     pub(crate) add_path_send: AddPathLimits,
+    /// What of each neighbor concerns the thread.
+    pub(crate) here: crate::planes::Reach,
+    /// Which table it is for: 0 for the main ones, or the number of a plane.
+    pub(crate) plane: usize,
 }
 
 /// The settings of a neighbor that its peer thread hands the RIB with each
@@ -737,6 +763,16 @@ pub(crate) enum RibMsg {
     TellFlows(crate::flowspec::Bell),
     /// Who checks the paths of routes again.
     CheckWith(crate::bgpsec::Checker),
+    /// Something for the RIB thread of a plane, by its number: in this way it comes in its turn
+    /// among what all are told.
+    Plane(usize, Box<RibMsg>),
+    /// The planes there are from now on, which the main RIB thread hands on what concerns them.
+    SetPlanes(Vec<crate::planes::Link>),
+    /// What of each neighbor concerns the thread from now on.
+    SetHere(crate::planes::Reach),
+    /// Have the plane with this number, or the main tables for 0, take these again from where the
+    /// neighbors' channels are.
+    FeedAgain(usize, Vec<(IpAddr, AddressFamily)>),
     /// The paths of some were.
     Checked(crate::bgpsec::Checked),
     /// The neighbors there are to wait for, after a reload.
@@ -815,6 +851,8 @@ pub(crate) enum RibMsg {
     /// it on, with its routes for the reconcile going to install. The
     /// FIB replies with the number of operations it took.
     FibMode(bgpfc_fib::Mode, SyncSender<usize>),
+    /// Passed on to the FIB in its turn: `FibMsg::Leave` or `FibMsg::Move`.
+    ToFib(Box<FibMsg>),
     /// One of the kernel's routing tables, whole or what changed in it, from the
     /// kernel thread (`crate::kernel`): resolve again the next hops it may
     /// change, and decide again the destinations of those whose

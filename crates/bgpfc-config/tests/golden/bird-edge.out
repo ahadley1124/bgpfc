@@ -691,18 +691,37 @@ Config {
                                     slots: 0,
                                     body: [
                                         If(
-                                            Two(
-                                                Is,
+                                            And(
                                                 (
-                                                    Get(
-                                                        Known(
-                                                            Net,
+                                                    Two(
+                                                        Is,
+                                                        (
+                                                            Get(
+                                                                Known(
+                                                                    Net,
+                                                                ),
+                                                            ),
+                                                            Is(
+                                                                Net(
+                                                                    Ip(
+                                                                        2001:db8::/32,
+                                                                    ),
+                                                                ),
+                                                            ),
                                                         ),
                                                     ),
-                                                    Is(
-                                                        Net(
-                                                            Ip(
-                                                                2001:db8::/32,
+                                                    Two(
+                                                        Is,
+                                                        (
+                                                            Get(
+                                                                Known(
+                                                                    Proto,
+                                                                ),
+                                                            ),
+                                                            Is(
+                                                                Text(
+                                                                    "own6",
+                                                                ),
                                                             ),
                                                         ),
                                                     ),
@@ -735,7 +754,7 @@ Config {
                                         Accept,
                                     ],
                                     uses: Uses(
-                                        65,
+                                        69,
                                     ),
                                 },
                             ),
@@ -763,18 +782,37 @@ Config {
                                     slots: 0,
                                     body: [
                                         If(
-                                            Two(
-                                                Is,
+                                            And(
                                                 (
-                                                    Get(
-                                                        Known(
-                                                            Net,
+                                                    Two(
+                                                        Is,
+                                                        (
+                                                            Get(
+                                                                Known(
+                                                                    Net,
+                                                                ),
+                                                            ),
+                                                            Is(
+                                                                Net(
+                                                                    Ip(
+                                                                        2001:db8::/32,
+                                                                    ),
+                                                                ),
+                                                            ),
                                                         ),
                                                     ),
-                                                    Is(
-                                                        Net(
-                                                            Ip(
-                                                                2001:db8::/32,
+                                                    Two(
+                                                        Is,
+                                                        (
+                                                            Get(
+                                                                Known(
+                                                                    Proto,
+                                                                ),
+                                                            ),
+                                                            Is(
+                                                                Text(
+                                                                    "own6",
+                                                                ),
                                                             ),
                                                         ),
                                                     ),
@@ -807,7 +845,7 @@ Config {
                                         Accept,
                                     ],
                                     uses: Uses(
-                                        65,
+                                        69,
                                     ),
                                 },
                             ),
@@ -2791,6 +2829,7 @@ Config {
                     disabled: false,
                     description: None,
                     channels: [],
+                    pipe: None,
                 },
                 Protocol {
                     name: "direct1",
@@ -2813,6 +2852,7 @@ Config {
                             export: "REJECT",
                         },
                     ],
+                    pipe: None,
                 },
                 Protocol {
                     name: "kernel1",
@@ -2828,6 +2868,7 @@ Config {
                             export: "(unnamed)",
                         },
                     ],
+                    pipe: None,
                 },
                 Protocol {
                     name: "kernel2",
@@ -2843,6 +2884,7 @@ Config {
                             export: "ACCEPT",
                         },
                     ],
+                    pipe: None,
                 },
                 Protocol {
                     name: "own4",
@@ -2858,6 +2900,7 @@ Config {
                             export: "REJECT",
                         },
                     ],
+                    pipe: None,
                 },
                 Protocol {
                     name: "own6",
@@ -2873,6 +2916,7 @@ Config {
                             export: "REJECT",
                         },
                     ],
+                    pipe: None,
                 },
                 Protocol {
                     name: "routinator",
@@ -2895,6 +2939,7 @@ Config {
                             export: "REJECT",
                         },
                     ],
+                    pipe: None,
                 },
                 Protocol {
                     name: "up1_v4",
@@ -2919,6 +2964,7 @@ Config {
                             export: "(unnamed)",
                         },
                     ],
+                    pipe: None,
                 },
                 Protocol {
                     name: "up1_v6",
@@ -2941,6 +2987,7 @@ Config {
                             export: "(unnamed)",
                         },
                     ],
+                    pipe: None,
                 },
                 Protocol {
                     name: "core1",
@@ -2956,6 +3003,7 @@ Config {
                             export: "ACCEPT",
                         },
                     ],
+                    pipe: None,
                 },
                 Protocol {
                     name: "core2",
@@ -2971,6 +3019,7 @@ Config {
                             export: "ACCEPT",
                         },
                     ],
+                    pipe: None,
                 },
                 Protocol {
                     name: "bfd1",
@@ -2978,6 +3027,7 @@ Config {
                     disabled: false,
                     description: None,
                     channels: [],
+                    pipe: None,
                 },
             ],
             tables: [
@@ -3146,6 +3196,8 @@ Config {
             },
             bfd: [],
             roas: [],
+            planes: [],
+            here: [],
         },
     ),
     warnings: [

@@ -26,6 +26,7 @@ use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 
 use super::coordinator::View;
+use super::pipes;
 use super::protocols::Other;
 use super::tables::{self, Holds, Listed, roa};
 use super::{Done, Failed, Out, Session, nothing};
@@ -62,6 +63,8 @@ enum To {
     /// The neighbors of this OSPF protocol, by its place among those, for its family, and by
     /// that among all protocols.
     Igp(usize, AddressFamily, u16),
+    /// The other table of this `pipe`, by its place among the protocols.
+    Pipe(usize),
 }
 
 /// The attribute that has the number `n` among those that `symbols` declare, and its name.
@@ -112,6 +115,24 @@ struct Shown<'a> {
     vrps: Vec<Arc<VrpSet>>,
     /// The names of the tables for IPv4 and for IPv6.
     table_of: [String; 2],
+}
+
+/// Where packets for each next hop go.
+fn ways_of(all: NextHopsReport) -> HashMap<Target, Way> {
+    let ways = all.next_hops.into_iter().map(|n| {
+        let (hop, cost) = match n.resolution {
+            Resolution::Resolved { hop, cost, .. } => (Some(hop), cost),
+            _ => (None, 0),
+        };
+        let way = Way {
+            gateway: hop.map(|h| h.gateway),
+            interface: n.interface,
+            cost,
+            onlink: hop.is_some_and(|h| h.onlink),
+        };
+        (n.to, way)
+    });
+    ways.collect()
 }
 
 /// How many there were.
@@ -498,6 +519,12 @@ impl Session<'_> {
             None if c.protocol == "kernel2" => Some(false),
             None => None,
         };
+        let all = written.iter().flat_map(|b| &b.protocols);
+        let is_pipe =
+            |p: &&bgpfc_config::bird::Protocol| p.kind == "Pipe" && *p.name == *c.protocol;
+        if let Some(at) = all.clone().position(|p| is_pipe(&p)) {
+            return Ok(To::Pipe(at));
+        }
         let igps = written.map_or(&[][..], |b| &b.ospf);
         let is_it = |o: &Igp| o.run.name.as_deref() == Some(&*c.protocol);
         if let Some(at) = igps.iter().position(is_it) {
@@ -530,7 +557,7 @@ impl Session<'_> {
         }
         .map(|(p, which)| control::rib_routes(self.ctx, p.family(), Some(p), None, which));
         let v = v.get()?;
-        let mut tables = tables::asked(r, &v.config)?;
+        let mut tables = tables::asked(r, &v)?;
         let names = Session::names(&v);
         let exports = match &r.exports {
             Some((how, c)) => Some((*how, Session::receiver(c, &v, &names)?)),
@@ -540,26 +567,7 @@ impl Session<'_> {
             Some((_, c)) => Some(Session::neighbor(c, &names)?),
             None => None,
         };
-        if let Some((_, To::Kernel(family) | To::Igp(_, family, _))) = exports {
-            tables.retain(|t| t.holds == Holds::Routes(family));
-        }
-        if let Some((_, To::Neighbor(to))) = exports {
-            let up = |(a, b): &(IpAddr, Brief)| *a == to && b.state == State::Established;
-            if !control::briefs(self.ctx)?.iter().any(up) {
-                let text = "Requested 'show route export' to protocols which aren't accepting exports at all.";
-                return Err(Failed::Said(code::PARSE_ERROR, text.to_owned()));
-            }
-        }
-        if let Some(p) = &r.protocol {
-            let is_other = match &v.config.bird {
-                Some(b) => b.protocols.iter().any(|o| *o.name == **p),
-                None => ["static1", "kernel1", "aggregate1"].contains(&p.as_str()),
-            };
-            if !is_other && !names.values().any(|n| **n == **p) {
-                let text = format!("syntax error, unexpected CF_SYM_UNDEFINED: {p}");
-                return Err(Failed::Said(code::PARSE_ERROR, text));
-            }
-        }
+        self.fits(r, &v, exports, &names, &mut tables)?;
         // How many there are in all is known, and nothing of each need be looked at.
         let plain = r.to == Destination::All && r.filter.is_none() && r.protocol.is_none();
         if plain
@@ -568,7 +576,7 @@ impl Session<'_> {
             && r.stats == Stats::CountOnly
             && !r.filtered
         {
-            return self.count(r, &v.config, &tables, out);
+            return self.count(r, &v, &tables, out);
         }
         let started = self.time(v.started, self.usual.route.as_ref());
         let own = v.config.bird.as_deref();
@@ -584,6 +592,7 @@ impl Session<'_> {
             shown.recursive = far.map(|n| n.addr).collect();
         }
         let several = tables.len();
+        let mut plane = 0;
         let mut total = Counts::default();
         let mut any = false;
         for listed in tables {
@@ -592,8 +601,13 @@ impl Session<'_> {
                 is_written: false,
                 after_one: any,
             };
+            let ctx = self.plane(listed.plane);
+            if plane != listed.plane {
+                shown.ways = ways_of(control::rib_next_hops(&ctx).get()?);
+                plane = listed.plane;
+            }
             let of = (listed.holds, exports, of_channel, early.take());
-            let c = self.one_table(&v.config, &shown, &mut head, of, out)?;
+            let c = self.one_table((&v, &ctx), &shown, &mut head, of, out)?;
             if r.stats != Stats::No {
                 if r.stats == Stats::Yes {
                     head.write(out)?;
@@ -616,19 +630,58 @@ impl Session<'_> {
         Ok(nothing())
     }
 
-    /// `show route count` alone.
-    fn count(
+    /// Leave in `tables` those that `r` is about, whose protocols there are.
+    fn fits(
         &self,
         r: &ShowRoute,
-        config: &config::Config,
-        tables: &[Listed],
-        out: &mut dyn Out,
-    ) -> Done {
+        v: &View,
+        exports: Option<(Exports, To)>,
+        names: &HashMap<IpAddr, Arc<str>>,
+        tables: &mut Vec<Listed>,
+    ) -> Result<(), Failed> {
+        if let Some((_, To::Kernel(family) | To::Igp(_, family, _))) = exports {
+            tables.retain(|t| t.holds == Holds::Routes(family));
+        }
+        // The ones that its channels have.
+        let of = (r.exports.as_ref().map(|e| &e.1)).or(r.channel_table.as_ref().map(|t| &t.1));
+        if let (Some(settings), Some(Channel { protocol: name, .. })) = (&v.config.bird, of)
+            && r.tables == Tables::Usual
+        {
+            tables.retain(|t| settings.has_table(name, &t.name));
+            // The first one of a pipe comes first.
+            let mut its = settings.protocols.iter().filter(|p| *p.name == **name);
+            let first = its.find_map(|p| p.pipe.as_ref());
+            tables.sort_by_key(|t| first.is_some_and(|p| *p.table != *t.name));
+        }
+        if let Some((_, To::Neighbor(to))) = exports
+            && r.tables == Tables::Usual
+        {
+            let up = |(a, b): &(IpAddr, Brief)| *a == to && b.state == State::Established;
+            if !control::briefs(self.ctx)?.iter().any(up) {
+                let text = "Requested 'show route export' to protocols which aren't accepting exports at all.";
+                return Err(Failed::Said(code::PARSE_ERROR, text.to_owned()));
+            }
+        }
+        if let Some(p) = &r.protocol {
+            let is_other = match &v.config.bird {
+                Some(b) => b.protocols.iter().any(|o| *o.name == **p),
+                None => ["static1", "kernel1", "aggregate1"].contains(&p.as_str()),
+            };
+            if !is_other && !names.values().any(|n| **n == **p) {
+                let text = format!("syntax error, unexpected CF_SYM_UNDEFINED: {p}");
+                return Err(Failed::Said(code::PARSE_ERROR, text));
+            }
+        }
+        Ok(())
+    }
+
+    /// `show route count` alone.
+    fn count(&self, r: &ShowRoute, v: &View, tables: &[Listed], out: &mut dyn Out) -> Done {
         let mut total = Counts::default();
         for table in tables {
             let c = match table.holds {
                 Holds::Routes(family) => {
-                    let t = control::rib_totals(self.ctx, family).get()?;
+                    let t = control::rib_totals(&self.plane(table.plane), family).get()?;
                     let routes = if r.primary { t.chosen } else { t.candidates };
                     Counts {
                         shown: routes,
@@ -636,7 +689,7 @@ impl Session<'_> {
                         networks: t.chosen,
                     }
                 }
-                Holds::Roas(v6) => self.roa_table((r, config, v6), "", &mut |_| Ok(()), out)?,
+                Holds::Roas(v6) => self.roa_table((r, &v.config, v6), "", &mut |_| Ok(()), out)?,
                 Holds::Nothing => Counts::default(),
             };
             out.line(code::ROUTE, &counted(&c, &table.name))?;
@@ -669,19 +722,6 @@ impl Session<'_> {
         let ids = briefs
             .iter()
             .filter_map(|(addr, b)| Some((*addr, b.router_id?)));
-        let ways = ways.next_hops.into_iter().map(|n| {
-            let (hop, cost) = match n.resolution {
-                Resolution::Resolved { hop, cost, .. } => (Some(hop), cost),
-                _ => (None, 0),
-            };
-            let way = Way {
-                gateway: hop.map(|h| h.gateway),
-                interface: n.interface,
-                cost,
-                onlink: hop.is_some_and(|h| h.onlink),
-            };
-            (n.to, way)
-        });
         // Only a filter asks for it.
         let rpki = (r.filter.as_ref()).and_then(|_| control::rpki_report(self.ctx).ok());
         Ok(Shown {
@@ -693,7 +733,7 @@ impl Session<'_> {
             since: since.collect(),
             started,
             ids: ids.collect(),
-            ways: ways.collect(),
+            ways: ways_of(ways),
             recursive: HashSet::new(),
             vrps: rpki.map_or_else(Vec::new, |r| {
                 let own = r.config.own.iter().copied().collect();
@@ -707,7 +747,7 @@ impl Session<'_> {
     /// One table with its name, if that was asked for or there is anything in it.
     fn one_table(
         &self,
-        config: &config::Config,
+        (v, ctx): (&View, &control::Ctx),
         shown: &Shown<'_>,
         head: &mut Head<'_>,
         (holds, exports, of_channel, early): OfTable,
@@ -727,11 +767,15 @@ impl Session<'_> {
                     counts: &mut counts,
                     line: String::new(),
                 };
-                self.table(&mut table, (exports, of_channel), early, out)?;
+                if let Some((how, To::Pipe(at))) = exports {
+                    self.through_pipe(&mut table, (v, ctx), (how, at), out)?;
+                } else {
+                    Self::table(&mut table, ctx, (exports, of_channel), early, out)?;
+                }
             }
             Holds::Roas(v6) => {
                 let name = &mut |out: &mut dyn Out| head.write(out);
-                return self.roa_table((r, config, v6), &shown.started, name, out);
+                return self.roa_table((r, &v.config, v6), &shown.started, name, out);
             }
             Holds::Nothing => {}
         }
@@ -740,8 +784,8 @@ impl Session<'_> {
 
     /// The routes of one table.
     fn table(
-        &self,
         t: &mut Table<'_, '_>,
+        ctx: &control::Ctx,
         (exports, of_channel): (Option<(Exports, To)>, Option<IpAddr>),
         early: Option<control::Later<Vec<RouteReport>>>,
         out: &mut dyn Out,
@@ -752,7 +796,7 @@ impl Session<'_> {
                 Destination::For(_) => Which::Longest,
                 _ => Which::Used,
             };
-            let ask = || control::rib_routes(self.ctx, family, Some(p), None, which);
+            let ask = || control::rib_routes(ctx, family, Some(p), None, which);
             let routes = early.unwrap_or_else(ask).get()?;
             return t.network(&routes, exports, of_channel, out);
         }
@@ -771,11 +815,13 @@ impl Session<'_> {
             Some((_, To::Igp(at, ..))) => Which::Told(at),
             Some((Exports::NoExport, To::Kernel(_))) => Which::NotInstalled,
             Some((_, To::Kernel(_))) => Which::Installed,
+            // `through_pipe` is for those.
+            Some((_, To::Pipe(_))) => Which::Every,
             _ if r.filtered => Which::Held,
             _ if r.primary && of_channel.is_none() => Which::Used,
             _ => Which::Every,
         };
-        let ask = |after| control::rib_routes(self.ctx, family, None, after, which);
+        let ask = |after| control::rib_routes(ctx, family, None, after, which);
         let mut next = Some(ask(within.and_then(before)));
         while let Some(page) = next.take() {
             let page = page.get()?;
@@ -796,6 +842,87 @@ impl Session<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The routes of one of the tables of the pipe in the place `at` that go through it, or do
+    /// not: as they are in the other one.
+    fn through_pipe(
+        &self,
+        t: &mut Table<'_, '_>,
+        (v, ctx): (&View, &control::Ctx),
+        (how, at): (Exports, usize),
+        out: &mut dyn Out,
+    ) -> Result<(), Failed> {
+        let (r, family) = (t.shown.asked, t.family);
+        let Some(settings) = v.config.bird.as_deref() else {
+            return Ok(());
+        };
+        let (pipe, here) = (&settings.protocols[at], Arc::<str>::from(t.head.name));
+        let Some(other) = pipe.pipe.as_ref().and_then(|p| match () {
+            () if p.table == here => Some(&p.peer),
+            () if p.peer == here => Some(&p.table),
+            () => None,
+        }) else {
+            return Ok(());
+        };
+        // Those that came from there do not go back.
+        let mut came: HashMap<Arc<str>, bool> = HashMap::new();
+        let mut is_from_there = |r: &RouteReport| {
+            let name = t.shown.name(r.peer, r.attrs.extra());
+            *came.entry(name).or_insert_with_key(|name| {
+                let from = pipes::home(settings, name, family);
+                let last = from.and_then(|from| pipes::last(settings, from, &here));
+                last.is_some_and(|p| p.name == pipe.name)
+            })
+        };
+        let (one, start) = match r.to {
+            Destination::Net(p) => (Some((p, Which::Used)), None),
+            Destination::For(p) => (Some((p, Which::Longest)), None),
+            Destination::In(p) => (None, before(p)),
+            Destination::All => (None, None),
+        };
+        let mut there = pipes::Cursor::new(self.plane(v.plane_of(other)), family, start);
+        let mut after = start;
+        loop {
+            let (prefix, which) = one.map_or((None, Which::Every), |(p, w)| (Some(p), w));
+            let page = control::rib_routes(ctx, family, prefix, after, which).get()?;
+            for network in page.chunk_by(|a, b| a.prefix == b.prefix) {
+                let prefix = network[0].prefix;
+                if let Destination::In(p) = r.to {
+                    if prefix > p && !p.covers(prefix.addr()) {
+                        return Ok(());
+                    }
+                    if !p.contains(&prefix) {
+                        continue;
+                    }
+                }
+                let others = there.at(prefix)?;
+                let mut routes = Vec::with_capacity(network.len());
+                for r in network.iter().filter(|r| !is_from_there(r)) {
+                    let id = |r: &RouteReport| {
+                        (r.peer, r.path_id, r.attrs.extra().and_then(|e| e.source))
+                    };
+                    let copy = others.iter().find(|o| id(o) == id(r));
+                    match (how, copy) {
+                        (Exports::PreExport, _) | (Exports::NoExport, None) => {
+                            routes.push(r.clone());
+                        }
+                        (Exports::Export | Exports::Exported, Some(c)) => {
+                            routes.push(RouteReport {
+                                best: r.best,
+                                ..c.clone()
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                t.network(&routes, Some((how, To::Pipe(at))), None, out)?;
+            }
+            after = page.last().map(|l| l.prefix);
+            if one.is_some() || page.len() < PAGE {
+                return Ok(());
+            }
+        }
     }
 
     pub(super) fn own_routes(&self, name: Option<&str>, out: &mut dyn Out) -> Done {
@@ -819,11 +946,14 @@ impl Session<'_> {
             }
             return Ok(nothing());
         }
-        let there = control::rib_own(self.ctx).get()?;
+        let table = first.channels.first().map_or("", |c| &c.table);
+        let there = control::rib_own(&self.plane(v.plane_of(table))).get()?;
         let own = v.config.originate.iter().flat_map(|o| &o.networks);
         for p in own.filter(|p| first.source.is_none() || p.source == first.source) {
             let is_there = |r: &RouteReport| {
-                r.prefix == p.prefix && LocalSource::of(r.peer) == Some(LocalSource::Originated)
+                r.prefix == p.prefix
+                    && LocalSource::of(r.peer) == Some(LocalSource::Originated)
+                    && r.attrs.extra().and_then(|e| e.source) == p.source
             };
             let dormant = if there.iter().any(is_there) {
                 ""
@@ -966,7 +1096,10 @@ impl Table<'_, '_> {
             self.counts.networks += usize::from(!some);
             some = true;
             // Only the best goes to a neighbor, and never back to who it is from.
-            let goes = exports.is_none_or(|(_, to)| r.best && to != To::Neighbor(r.peer));
+            let goes = match exports {
+                None | Some((_, To::Pipe(_))) => true,
+                Some((_, to)) => r.best && to != To::Neighbor(r.peer),
+            };
             if !goes || !self.shown.wants(r) {
                 continue;
             }

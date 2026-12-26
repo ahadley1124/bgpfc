@@ -4,7 +4,9 @@
 //! default that bgpfcd's own language has another for, BIRD's counts.
 
 mod neighbor;
+mod planes;
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -21,7 +23,7 @@ use bgpfc_wire::types::{AddressFamily, Asn};
 
 use super::others::{Hop, Learn, Route, To};
 use super::read::{Channel, File, Kind, Log, LogTo, Protocol, Through, dotted};
-use super::{ChannelFilter, Direct, Filtering, Igp, Settings, ShownChannel};
+use super::{ChannelFilter, Direct, Filtering, Igp, Settings, ShownChannel, ShownPipe};
 use crate::ast::{
     BmpStation, BmpView, Config, FibMode, IgpCost, MrtFile, Multipath, Network, Originate,
     Redistribute, RpkiCache, RpkiMode, Way,
@@ -80,6 +82,8 @@ fn of_kernel(a: Attribute) -> bool {
 /// Makes the configuration.
 pub(super) struct Lower<'f> {
     file: &'f File,
+    /// It is what one of several tables sees.
+    is_plane: bool,
     config: Config,
     bird: Settings,
     pub(super) pos: &'f dyn Fn(&At) -> Pos,
@@ -97,14 +101,80 @@ pub(super) fn lower(
     symbols: Symbols,
     pos: &dyn Fn(&At) -> Pos,
 ) -> Result<Config, Vec<ConfigError>> {
+    let planes = planes::split(file).map_err(|wrong| {
+        let error = |(at, text)| ConfigError::new(pos(&at), text);
+        wrong.into_iter().map(error).collect::<Vec<_>>()
+    })?;
+    let symbols = Arc::new(symbols);
+    let Some(planes) = planes else {
+        return one(file, file, false, symbols, pos);
+    };
+    let mut errors: Vec<ConfigError> = Vec::new();
+    let mut all = Vec::new();
+    for plane in planes {
+        match one(&plane.file, file, true, Arc::clone(&symbols), pos) {
+            Ok(config) => all.push((plane.table, config)),
+            Err(more) => {
+                let new = |e: &ConfigError| !errors.contains(e);
+                let more: Vec<_> = more.into_iter().filter(new).collect();
+                errors.extend(more);
+            }
+        }
+    }
+    errors.extend(same_kernel_table(file, &all).map(|(at, text)| ConfigError::new(pos(&at), text)));
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    // invariant: that of the main tables is there, and is the first.
+    let (_, mut main) = all.remove(0);
+    if let Some(bird) = &mut main.bird {
+        bird.planes = all;
+    }
+    Ok(main)
+}
+
+/// A `kernel` protocol for a table of the kernel's that has the routes of another table of `all`.
+fn same_kernel_table(file: &File, all: &[(Arc<str>, Config)]) -> Option<(At, String)> {
+    let mut seen: Vec<u32> = Vec::new();
+    for (table, config) in all.iter().filter(|(_, c)| c.fib.mode == FibMode::Install) {
+        let number = config.fib.table;
+        if !seen.contains(&number) {
+            seen.push(number);
+            continue;
+        }
+        let is_its = |p: &&Protocol| {
+            matches!(p.kind, Kind::Kernel(_))
+                && p.channels.iter().any(|c| file.table_of(c) == *table)
+        };
+        // invariant: this is where the mode is from.
+        let p = file.protocols.iter().find(is_its)?;
+        let text = format!(
+            "{}: Kernel table {number} already registered by another protocol, whose table is \
+             not `{table}`",
+            p.name
+        );
+        return Some((p.at.clone(), text));
+    }
+    None
+}
+
+/// The configuration that `file` is, which is `whole` or what of it one of its tables sees.
+fn one(
+    file: &File,
+    whole: &File,
+    is_plane: bool,
+    symbols: Arc<Symbols>,
+    pos: &dyn Fn(&At) -> Pos,
+) -> Result<Config, Vec<ConfigError>> {
     // The defaults of whatever the file says nothing of are bgpfcd's own.
     let blank = "router-id 192.0.2.1; local-as 64512;";
     let config = crate::parse_str("", blank).map_err(|e| e.errors)?;
     let mut l = Lower {
         file,
+        is_plane,
         config,
         bird: Settings {
-            symbols: Arc::new(symbols),
+            symbols,
             tables: file
                 .tables
                 .iter()
@@ -118,14 +188,13 @@ pub(super) fn lower(
     };
     l.config.igp_cost = IgpCost::Learned;
     l.globals();
-    l.tables();
     l.kernels();
     l.own_routes();
     l.igps();
     l.rpki();
     l.stations_and_dumps();
     l.neighbors();
-    l.shown();
+    l.shown(whole);
     if l.errors.is_empty() {
         l.config.bird = Some(Box::new(l.bird));
         Ok(l.config)
@@ -296,44 +365,6 @@ impl<'f> Lower<'f> {
         });
     }
 
-    /// There is one table for each kind of routes, whatever it is called.
-    fn tables(&mut self) {
-        let file = self.file;
-        let mut used: Vec<(u8, Arc<str>)> = Vec::new();
-        for p in self.protocols() {
-            for c in &p.channels {
-                let name = self.table_of(c);
-                let kind = file
-                    .tables
-                    .iter()
-                    .find(|t| t.name == name)
-                    .map_or(0, |t| t.kind);
-                match used.iter().find(|u| u.0 == kind) {
-                    Some(u) if u.1 != name => {
-                        let text = format!(
-                            "bgpfcd has one table for each kind of routes, and here are `{}` and \
-                             `{name}`",
-                            u.1
-                        );
-                        self.wrong(&c.at, text);
-                    }
-                    Some(_) => {}
-                    None => used.push((kind, name)),
-                }
-            }
-        }
-    }
-
-    /// The table of a channel: without a name, the first of its kind.
-    fn table_of(&self, c: &Channel) -> Arc<str> {
-        if let Some(t) = &c.table {
-            return Arc::clone(t);
-        }
-        let kind = c.name.split(' ').next().and_then(super::read::net);
-        let found = self.file.tables.iter().find(|t| Some(t.kind) == kind);
-        found.map_or_else(|| "".into(), |t| Arc::clone(&t.name))
-    }
-
     /// The routes that go to the kernel.
     fn kernels(&mut self) {
         let fib = &mut self.config.fib;
@@ -359,7 +390,8 @@ impl<'f> Lower<'f> {
                     continue;
                 }
             };
-            if p.disabled {
+            // What comes from the kernel to another table comes here through a pipe.
+            if p.disabled || c.elsewhere.is_some() {
                 continue;
             }
             if self.bird.kernel.iter().any(|k| k.family == family) {
@@ -448,7 +480,9 @@ impl<'f> Lower<'f> {
 
     /// Those of `static`, and those that `direct` and `learn` take from the kernel.
     fn own_routes(&mut self) {
-        let mut networks: Vec<Network> = Vec::new();
+        // With what puts one before another to the same prefix: a higher preference, and then
+        // that it came through fewer pipes, as BIRD keeps the route that it had first.
+        let mut networks: Vec<((Reverse<u32>, usize), Network)> = Vec::new();
         let mut channels: Vec<ChannelFilter> = Vec::new();
         let mut settings: Vec<Statement> = Vec::new();
         let mut pos = Pos { line: 1, col: 1 };
@@ -465,6 +499,7 @@ impl<'f> Lower<'f> {
                 continue;
             }
             pos = (self.pos)(&p.at);
+            let own = c.preference.unwrap_or(preference(&p.kind));
             for r in &s.routes {
                 if let Net::Roa(..) | Net::Aspa(_) = r.net {
                     let text = format!("Route {} incompatible with channel type", r.net);
@@ -475,16 +510,17 @@ impl<'f> Lower<'f> {
                     continue;
                 };
                 network.source = self.place(p);
-                if networks.iter().any(|n| n.prefix == network.prefix) {
-                    let text = format!("bgpfcd has one static route to {}", network.prefix);
+                let same = networks.iter().filter(|(_, n)| n.prefix == network.prefix);
+                if same.clone().any(|(_, n)| n.source == network.source) {
+                    let text = format!("bgpfcd has one route to {} a protocol", network.prefix);
                     self.wrong(&r.at, text);
                     continue;
                 }
                 if let Some(f) = &r.with {
                     self.check(&r.at, Some(&Through::Filter(Arc::clone(f))), false);
-                    settings.push(only_for(network.prefix, f));
+                    settings.push(only_for(network.prefix, &p.name, f));
                 }
-                networks.push(network);
+                networks.push(((Reverse(own), c.pipes), network));
             }
             let Some(family) = family(&c.name) else {
                 self.wrong(&c.at, "bgpfcd has static routes to IP prefixes alone");
@@ -492,7 +528,6 @@ impl<'f> Lower<'f> {
             };
             self.check(&c.at, c.import.as_ref(), false);
             let import = c.import.clone().unwrap_or(Through::All);
-            let own = c.preference.unwrap_or(preference(&p.kind));
             into(&mut channels, family, (&p.name, import, own));
         }
         if networks.is_empty() {
@@ -508,6 +543,8 @@ impl<'f> Lower<'f> {
             }
         }
         let policy = self.filtering("static", channels);
+        networks.sort_by_key(|(first, _)| *first);
+        let networks = networks.into_iter().map(|(_, n)| n).collect();
         self.config.originate = Some(Originate {
             pos,
             policy: Some(policy),
@@ -732,11 +769,14 @@ impl<'f> Lower<'f> {
             self.check(at, given, false);
             let mut export = ChannelFilter::new(family, given.cloned().unwrap_or(Through::None));
             export.within = c.and_then(|c| c.export_in);
-            self.bird.ospf.push(Igp {
-                source,
-                run,
-                export,
-            });
+            // One whose routes only come here through a pipe is told of nothing here.
+            if c.is_none_or(|c| c.elsewhere.is_none()) {
+                self.bird.ospf.push(Igp {
+                    source,
+                    run,
+                    export,
+                });
+            }
             let given = c.and_then(|c| c.preference);
             let own = given.unwrap_or(preference(&p.kind));
             into(&mut channels, family, (&p.name, import, own));
@@ -886,9 +926,8 @@ impl<'f> Lower<'f> {
     }
 
     /// The protocols and their channels, for the commands.
-    fn shown(&mut self) {
-        let all: Vec<_> = self.protocols().collect();
-        for p in all {
+    fn shown(&mut self, whole: &File) {
+        for p in whole.protocols.iter().filter(|p| !p.is_template) {
             let is_bgp = matches!(p.kind, Kind::Bgp(_));
             let text = |t: Option<&Through>, default: &str| -> Arc<str> {
                 match t {
@@ -902,7 +941,7 @@ impl<'f> Lower<'f> {
             };
             let channels = p.channels.iter().map(|c| ShownChannel {
                 name: c.name.as_str().into(),
-                table: self.table_of(c),
+                table: whole.table_of(c),
                 preference: c.preference.unwrap_or(preference(&p.kind)),
                 import: text(c.import.as_ref(), "ACCEPT"),
                 export: text(c.export.as_ref(), "REJECT"),
@@ -921,12 +960,26 @@ impl<'f> Lower<'f> {
                 Kind::Ospf(_) => "OSPF",
                 _ => "Pipe",
             };
+            let pipe = match &p.kind {
+                Kind::Pipe(pipe) => pipe
+                    .table
+                    .clone()
+                    .zip(pipe.peer.clone())
+                    .map(|of| ShownPipe {
+                        table: of.0,
+                        peer: of.1,
+                        import: text(Some(&pipe.import), ""),
+                        export: text(Some(&pipe.export), ""),
+                    }),
+                _ => None,
+            };
             self.bird.protocols.push(super::Protocol {
                 name: Arc::clone(&p.name),
                 kind,
                 disabled: p.disabled,
                 description: p.description.clone(),
                 channels,
+                pipe,
             });
         }
     }
@@ -991,15 +1044,16 @@ fn one_if(e: Expr, then: Vec<Statement>, other: Vec<Statement>) -> Statement {
     }
 }
 
-/// What `f`, the settings of the static route to `prefix`, does, for that route.
-fn only_for(prefix: Prefix, f: &Filter) -> Statement {
-    let is = Expr::Two(
-        Op::Is,
-        Box::new((
-            Expr::Get(Attribute::Known(Known::Net)),
-            Expr::Is(Value::Net(Net::Ip(prefix))),
-        )),
-    );
+/// What `f`, the settings of the static route to `prefix` of `protocol`, does, for that route.
+fn only_for(prefix: Prefix, protocol: &Arc<str>, f: &Filter) -> Statement {
+    let has = |known, value| {
+        let pair = (Expr::Get(Attribute::Known(known)), Expr::Is(value));
+        Expr::Two(Op::Is, Box::new(pair))
+    };
+    let is = Expr::And(Box::new((
+        has(Known::Net, Value::Net(Net::Ip(prefix))),
+        has(Known::Proto, Value::Text(Arc::clone(protocol))),
+    )));
     let mut body = f.body.clone();
     // It goes on with the filter of the channel, and not with an `accept` of its own.
     body.pop();

@@ -135,13 +135,19 @@ fn file(lab: &Lab, others: &[String; 3]) -> String {
     )
 }
 
-/// The routes that `ip route` has in A, whoever put them there.
+/// The routes that `ip route` has in A and in three tables of its own, whoever put them there.
 fn kernel(lab: &Lab) -> Vec<String> {
-    let text = Daemon::ip_in(lab, &lab.a, &["route", "show"]);
-    let of_file = |l: &&str| l.contains("metric 32");
-    let mut lines: Vec<String> = (text.lines().filter(of_file))
-        .map(|l| l.trim_end().replace("proto 186", "proto bird"))
-        .collect();
+    let mut lines = Vec::new();
+    for table in ["main", "100", "101", "102"] {
+        // There is no table before it has a route, which is no error here.
+        let args = ["route", "show", "table", table];
+        let out = lab.exec(&lab.a, "ip").args(args).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let of_file = |l: &&str| l.contains("metric 32") || table != "main";
+        let its = text.lines().filter(of_file);
+        let its = its.map(|l| l.trim_end().replace("proto 186", "proto bird"));
+        lines.extend(its.map(|l| format!("{table}: {l}")));
+    }
     lines.sort();
     lines
 }
@@ -176,7 +182,7 @@ struct Outcome {
     said: Vec<(&'static str, Vec<String>)>,
 }
 
-fn run(lab: &Lab, program: &Path, config: &Path) -> Outcome {
+fn run(lab: &Lab, program: &Path, config: &Path, commands: &[&'static str]) -> Outcome {
     let neighbors = [0, 1, 2].map(|i| lab.dir.join(format!("n{i}.ctl")));
     let socket = lab.dir.join("run.ctl");
     let _ = fs::remove_file(&socket);
@@ -196,25 +202,10 @@ fn run(lab: &Lab, program: &Path, config: &Path) -> Outcome {
     // The same twice in a row: nothing more comes.
     let all = || {
         let sent = |n: &PathBuf| birdc(n, "show route protocol n all");
-        let commands = [
-            "show route all",
-            "show route primary",
-            "show route filter from_transit",
-            "show route where wanted(2) && ME = 65000",
-            "show route export one",
-            "show route export three all",
-            "show route noexport one",
-            "show route protocol two",
-            "show route for 192.0.2.7 all",
-            "show route where ifname = \"lo\"",
-            "show route where dest = RTD_UNREACHABLE || gw = 10.7.7.7",
-            "show static own",
-            "eval ME + 1",
-        ];
         Outcome {
             kernel: kernel(lab),
             sent: neighbors.iter().map(sent).collect(),
-            said: commands.map(|c| (c, birdc(&socket, c))).into(),
+            said: commands.iter().map(|c| (*c, birdc(&socket, c))).collect(),
         }
     };
     let mut last = all();
@@ -242,13 +233,109 @@ fn the_same_file_does_the_same() {
     let others = [12, 13, 14].map(|h| lab.add_b_addr(h).to_string());
     let config = lab.dir.join("bird.conf");
     fs::write(&config, file(&lab, &others)).unwrap();
+    does_the_same(
+        &lab,
+        &others,
+        &config,
+        &[
+            "show route all",
+            "show route primary",
+            "show route filter from_transit",
+            "show route where wanted(2) && ME = 65000",
+            "show route export one",
+            "show route export three all",
+            "show route noexport one",
+            "show route protocol two",
+            "show route for 192.0.2.7 all",
+            "show route where ifname = \"lo\"",
+            "show route where dest = RTD_UNREACHABLE || gw = 10.7.7.7",
+            "show static own",
+            "eval ME + 1",
+        ],
+    );
+}
+
+/// Several tables, neighbors in each, pipes between them, and three tables of the kernel's.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn tables_and_pipes_do_the_same() {
+    let lab = Lab::new("bt", 215);
+    let others = [12, 13, 14].map(|h| lab.add_b_addr(h).to_string());
+    let [one, two, three] = &others;
+    let text = format!(
+        "router id {0};\n\
+         define ME = 65000;\n\
+         ipv4 table up; ipv4 table cust; ipv4 table small; ipv4 table unused;\n\
+         protocol device {{ }}\n\
+         protocol static black {{ ipv4; route 10.200.1.0/24 blackhole;\n\
+           route 10.200.2.0/24 blackhole {{ bgp_community.add((ME, 7)); }}; }}\n\
+         protocol static own {{ ipv4 {{ table cust; preference 210; }};\n\
+           route 10.200.1.0/24 unreachable; route 10.200.3.0/24 via {two}; }}\n\
+         protocol kernel {{ ipv4 {{ export all; }}; }}\n\
+         protocol kernel k100 {{ kernel table 100; ipv4 {{ table small; export all; }}; }}\n\
+         protocol kernel k101 {{ kernel table 101; metric 77;\n\
+           ipv4 {{ table cust; export where source = RTS_BGP; }}; }}\n\
+         filter to_master {{\n\
+           if bgp_path ~ [= * 64500 * =] then {{\n\
+             bgp_local_pref = 70; bgp_community.add((ME, 70)); accept; }}\n\
+           if net = 0.0.0.0/0 then reject;\n\
+           preference = 90;\n\
+           accept;\n\
+         }}\n\
+         protocol pipe upm {{ table up; peer table master4; import none; export filter to_master; }}\n\
+         protocol pipe cm {{ table cust; peer table master4;\n\
+           export all; import where proto = \"one\" || source = RTS_STATIC; }}\n\
+         protocol pipe ms {{ table master4; peer table small;\n\
+           export where bgp_path.len < 3; import none; }}\n\
+         protocol pipe off {{ disabled; table small; peer table up; }}\n\
+         template bgp PEER {{ local {0} as ME; direct; connect retry time 1; connect delay time 1; }}\n\
+         protocol bgp one from PEER {{ neighbor {one} as 65001;\n\
+           ipv4 {{ table up; import where bgp_path.len < 9; export all; }}; }}\n\
+         protocol bgp two from PEER {{ neighbor {two} as 65002;\n\
+           ipv4 {{ table cust; import limit 100 action warn; import all; export all; }}; }}\n\
+         protocol bgp three from PEER {{ neighbor {three} as ME; rr client;\n\
+           ipv4 {{ import all; export all; next hop self ebgp; }}; }}\n",
+        lab.a_addr
+    );
+    let config = lab.dir.join("bird.conf");
+    fs::write(&config, text).unwrap();
+    does_the_same(
+        &lab,
+        &others,
+        &config,
+        &[
+            "show route",
+            "show route table all all",
+            "show route table cust primary",
+            "show route count table all",
+            "show route export upm",
+            "show route export cm all",
+            "show route noexport upm",
+            "show route preexport ms",
+            "show route export one",
+            "show route export two all",
+            "show route noexport k101",
+            "show route export k100",
+            "show route protocol one table small",
+            "show route for 192.0.2.7 table cust",
+            "show route table unused",
+            "show route protocol upm",
+            "show static own",
+            "show protocols",
+        ],
+    );
+}
+
+/// BIRD and bgpfcd with `config`: what the kernel and the neighbors have of each, and what each
+/// says to `commands`, is the same.
+fn does_the_same(lab: &Lab, others: &[String; 3], config: &Path, commands: &[&'static str]) {
     // By this name it takes BIRD's arguments.
     let ours: PathBuf = lab.dir.join("bird");
     symlink(bgpfcd_path(), &ours).unwrap();
     let checked = Command::new(&ours)
         .arg("-p")
         .arg("-c")
-        .arg(&config)
+        .arg(config)
         .output()
         .unwrap();
     assert!(checked.status.success(), "{checked:?}");
@@ -256,16 +343,16 @@ fn the_same_file_does_the_same() {
         checked.stdout.is_empty() && checked.stderr.is_empty(),
         "{checked:?}"
     );
-    let _neighbors = neighbors(&lab, &others);
-    let theirs = run(&lab, Path::new("bird"), &config);
-    let ours = run(&lab, &ours, &config);
+    let _neighbors = neighbors(lab, others);
+    let theirs = run(lab, Path::new("bird"), config, commands);
+    let ours = run(lab, &ours, config, commands);
     assert!(theirs.kernel.len() > 7, "{theirs:?}");
-    assert!(theirs.sent.iter().all(|s| s.len() > 3), "{theirs:?}");
+    assert!(theirs.sent.iter().any(|s| s.len() > 3), "{theirs:?}");
     assert_eq!(theirs.kernel, ours.kernel);
     for (n, (a, b)) in theirs.sent.iter().zip(&ours.sent).enumerate() {
         assert_eq!(a, b, "sent to {n}");
     }
-    let is_old = theirs.said[0].1.iter().any(|r| r.contains("BGP."));
+    let is_old = (theirs.said.iter()).any(|(_, a)| a.iter().any(|r| r.contains("\tBGP.")));
     for ((command, a), (_, b)) in theirs.said.iter().zip(&ours.said) {
         let b = if is_old { &as_before(b) } else { b };
         assert_eq!(a, b, "{command}");

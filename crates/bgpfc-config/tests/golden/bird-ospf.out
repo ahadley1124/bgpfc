@@ -236,6 +236,7 @@ Config {
                     disabled: false,
                     description: None,
                     channels: [],
+                    pipe: None,
                 },
                 Protocol {
                     name: "inside",
@@ -251,6 +252,7 @@ Config {
                             export: "(unnamed)",
                         },
                     ],
+                    pipe: None,
                 },
                 Protocol {
                     name: "six",
@@ -258,6 +260,7 @@ Config {
                     disabled: false,
                     description: None,
                     channels: [],
+                    pipe: None,
                 },
                 Protocol {
                     name: "four",
@@ -273,6 +276,7 @@ Config {
                             export: "REJECT",
                         },
                     ],
+                    pipe: None,
                 },
             ],
             tables: [
@@ -742,6 +746,8 @@ Config {
             },
             bfd: [],
             roas: [],
+            planes: [],
+            here: [],
         },
     ),
     warnings: [],
