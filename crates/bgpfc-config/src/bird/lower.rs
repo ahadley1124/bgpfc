@@ -415,10 +415,13 @@ impl<'f> Lower<'f> {
                     format!("filters cannot set `{}` with bgpfcd", Attribute::Known(k))
                 }
                 Act::Sets(a) if of_kernel(a) || to_kernel && !matches!(a, Attribute::Own(..)) => {
-                    if a == Attribute::Known(Known::KrtPrefsrc) {
+                    if let Attribute::Known(Known::KrtPrefsrc | Known::KrtMetric) = a {
                         return;
                     }
-                    format!("bgpfcd gives the kernel's routes no `{a}`: `krt_prefsrc` alone")
+                    format!(
+                        "bgpfcd gives the kernel's routes no `{a}`: `krt_prefsrc` and \
+                         `krt_metric` alone"
+                    )
                 }
                 Act::ChecksOther => "bgpfcd checks a route's own origin alone: \
                                      `roa_check(TABLE, net, bgp_path.last)`"

@@ -43,7 +43,7 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `ipv4 table`, `ipv6 table`, `roa4 table`, ... | one of each kind. `master4`, `master6` or others, but not two |
 | `protocol bgp` | yes: see below |
 | `protocol static` | `via` a router or an interface, `recursive`, `blackhole`, `unreachable`, `prohibit`, with attributes in braces, and several next hops with `weight`. Not two routes to one prefix, nor ROAs |
-| `protocol kernel` | `export`, `metric`, `kernel table`, `learn`, `persist`, `merge paths`; of its attributes `krt_prefsrc` alone |
+| `protocol kernel` | `export`, `metric`, `kernel table`, `learn`, `persist`, `merge paths`; of its attributes `krt_prefsrc`, and `krt_metric` with `metric 0`, as in BIRD |
 | `protocol direct`, `protocol device` | yes, with patterns of interfaces |
 | `protocol rpki` | over TCP, with `roa4`, `roa6` and `aspa` tables. Of several caches the first that answers is asked, not all |
 | `protocol static` with `roa4` or `roa6` | yes: its ROAs count beside those of a cache |

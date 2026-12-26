@@ -930,28 +930,33 @@ pub(crate) struct Kernel {
     /// By family; `None` where the configuration is not in BIRD's language, and says nothing.
     given: Option<Vec<ChannelFilter>>,
     directs: Vec<Direct>,
-    /// An import filter may have said which address packets go out with.
-    has_source: bool,
+    /// An import filter may have said which address packets go out with, or the metric.
+    says_how: bool,
+    /// A route may have a metric of its own: as with BIRD, without one for all.
+    has_metrics: bool,
     /// What the OSPF protocols tell others of, each with its place among all protocols.
     igps: Vec<(u16, ChannelFilter)>,
 }
 
 impl Kernel {
-    pub(crate) fn new(bird: Option<&Settings>) -> Kernel {
+    /// `metric` is that of all routes; 0 for none.
+    pub(crate) fn new(bird: Option<&Settings>, metric: u32) -> Kernel {
         let Some(b) = bird else {
             return Kernel::default();
         };
-        let mut has_source = false;
+        let mut says_how = false;
         for c in b.filterings.iter().flat_map(|f| &f.channels) {
             if let Through::Filter(f) = &c.through {
-                let source = Act::Sets(Attribute::Known(Known::KrtPrefsrc));
-                visit(&f.body, &mut |act, _| has_source |= act == source);
+                let how = [Known::KrtPrefsrc, Known::KrtMetric];
+                let how = how.map(|k| Act::Sets(Attribute::Known(k)));
+                visit(&f.body, &mut |act, _| says_how |= how.contains(&act));
             }
         }
         Kernel {
             given: Some(b.kernel.clone()),
             directs: b.directs.clone(),
-            has_source,
+            says_how,
+            has_metrics: metric == 0,
             igps: b
                 .ospf
                 .iter()
@@ -978,7 +983,7 @@ impl Kernel {
     pub(crate) fn filters(&self) -> bool {
         self.given.as_ref().is_some_and(|all| {
             let is_all = |c: &ChannelFilter| c.through == Through::All && c.within.is_none();
-            self.has_source || all.len() < 2 || !all.iter().all(is_all)
+            self.says_how || all.len() < 2 || !all.iter().all(is_all)
         })
     }
 
@@ -1068,9 +1073,17 @@ impl Kernel {
         if f.is_some_and(|f| !ran(f, &mut seen).accepts) {
             return ForKernel::Nothing;
         }
-        match seen.own(Attribute::Known(Known::KrtPrefsrc)) {
-            Value::Ip(a) => ForKernel::From(a),
-            _ => ForKernel::AsItIs,
+        let source = match seen.own(Attribute::Known(Known::KrtPrefsrc)) {
+            Value::Ip(a) => Some(a),
+            _ => None,
+        };
+        let metric = match seen.own(Attribute::Known(Known::KrtMetric)) {
+            Value::Int(n) if self.has_metrics => Some(n),
+            _ => None,
+        };
+        if source.is_none() && metric.is_none() {
+            return ForKernel::AsItIs;
         }
+        ForKernel::With { source, metric }
     }
 }

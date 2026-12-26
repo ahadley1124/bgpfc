@@ -118,7 +118,7 @@ fn file(lab: &Lab, others: &[String; 3]) -> String {
          }}\n\
          protocol kernel {{ ipv4 {{ export filter {{\n\
            if source = RTS_DEVICE then reject;\n\
-           krt_prefsrc = {0}; accept; }}; }}; }}\n\
+           krt_prefsrc = {0}; krt_metric = 5; accept; }}; }}; }}\n\
          template bgp PEER {{ local {0} as ME; direct; connect retry time 1; connect delay time 1; }}\n\
          protocol bgp one from PEER {{ neighbor {one} as 65001; description \"the first\";\n\
            ipv4 {{ import filter from_transit; export filter to_transit; }}; }}\n\
@@ -264,4 +264,56 @@ fn the_same_file_does_the_same() {
         let b = if is_old { &as_before(b) } else { b };
         assert_eq!(a, b, "{command}");
     }
+}
+
+/// `krt_metric` counts with `metric 0`. The kernel tells routes apart by their metrics, so that
+/// none of before may be left when one gets another.
+#[test]
+#[ignore = "needs root and iproute2"]
+fn a_route_may_have_a_metric_of_its_own() {
+    let lab = Lab::new("km", 213);
+    let config = lab.dir.join("bird.conf");
+    let write = |filter: &str| {
+        let text = format!(
+            "router id {0};\nprotocol device {{ }}\nprotocol static {{ ipv4;\n\
+             route 10.200.1.0/24 via {1};\n\
+             route 10.200.2.0/24 via {1} {{ krt_metric = 55; }};\n}}\n\
+             protocol kernel {{ metric 0; ipv4 {{ export filter {{ {filter} accept; }}; }}; }}\n",
+            lab.a_addr, lab.b_addr
+        );
+        fs::write(&config, text).unwrap();
+    };
+    write("if net = 10.200.1.0/24 then krt_metric = 100;");
+    let ours: PathBuf = lab.dir.join("bird");
+    symlink(bgpfcd_path(), &ours).unwrap();
+    let socket = lab.dir.join("run.ctl");
+    let mut cmd = lab.exec(&lab.a, ours.to_str().unwrap());
+    cmd.arg("-f").arg("-c").arg(&config).arg("-s").arg(&socket);
+    let mut daemon = Daemon::start(cmd, lab.dir.join("run.log"));
+    let metrics = || -> Vec<(String, String)> {
+        let text = Daemon::ip_in(&lab, &lab.a, &["route", "show"]);
+        let ours = text.lines().filter(|l| l.starts_with("10.200."));
+        let metric = |l: &str| {
+            let after = l.split("metric ").nth(1).unwrap_or("0");
+            after.split(' ').next().unwrap_or_default().to_owned()
+        };
+        ours.map(|l| (l[..12].to_owned(), metric(l))).collect()
+    };
+    let has = |first: &str| {
+        let one = |net: &str, metric: &str| (net.to_owned(), metric.to_owned());
+        let wanted = [one("10.200.1.0/2", first), one("10.200.2.0/2", "55")];
+        wait_for(Duration::from_secs(20), || metrics() == wanted)
+    };
+    assert!(has("100"), "{:?}\n{}", metrics(), daemon.log_text());
+    for (filter, metric) in [
+        ("if net = 10.200.1.0/24 then krt_metric = 7;", "7"),
+        ("", "0"),
+    ] {
+        write(filter);
+        let said = birdc(&socket, "configure");
+        assert!(said.iter().any(|l| l.contains("Reconfigured")), "{said:?}");
+        assert!(has(metric), "{:?}\n{}", metrics(), daemon.log_text());
+    }
+    assert!(daemon.terminate(Duration::from_secs(20)), "it goes on");
+    assert_eq!(metrics(), []);
 }

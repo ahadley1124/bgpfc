@@ -530,6 +530,7 @@ mod tests {
             onlink: false,
             encap: bgpfc_wire::encap::Encap::None,
             source: None,
+            metric: None,
         }
     }
 

@@ -36,7 +36,7 @@ pub mod nft;
 pub mod reconcile;
 pub mod route;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 
 use bgpfc_wire::prefix::Prefix;
@@ -184,8 +184,6 @@ pub struct Fib {
     /// What is done with packets that come with a label or to a SID of ours.
     #[cfg(not(miri))]
     arrivals: arrivals::Arrivals,
-    /// Those of the routes that have another.
-    metrics: HashMap<Prefix, u32>,
     /// The desired and the installed routes.
     routes: Routes,
     seq: u32,
@@ -213,7 +211,6 @@ impl Fib {
             metric: route::METRIC,
             #[cfg(not(miri))]
             arrivals: arrivals::Arrivals::default(),
-            metrics: HashMap::new(),
             routes: Routes::new(),
             seq: 1,
             #[cfg(not(miri))]
@@ -289,21 +286,15 @@ impl Fib {
     #[cfg(not(miri))]
     pub fn sync_keeping(&mut self, keep: &[Afi]) -> Result<Vec<Applied>, FibError> {
         let mut installed = Table::new();
-        self.metrics.clear();
         for afi in [Afi::Ipv4, Afi::Ipv6] {
             for r in self.dump(afi)? {
                 if r.protocol == self.protocol
                     && r.table == self.table
-                    && let Some(hops) = r.hops()
+                    && let Some(hops) = r.hops_but(self.metric)
                 {
                     // The kernel reports the interface, which a delete
                     // may name.
                     installed.insert(r.dst, hops);
-                    // Our routes of before may have had another metric.
-                    let metric = r.priority.unwrap_or(0);
-                    if metric != self.metric {
-                        self.metrics.insert(r.dst, metric);
-                    }
                 }
             }
         }
@@ -324,40 +315,49 @@ impl Fib {
         self.routes.count(afi)
     }
 
-    /// Apply one change of the RIB's route for a prefix: at most one
-    /// operation.
+    /// Apply one change of the RIB's route for a prefix; the last operation that took.
     pub fn set(&mut self, change: Change) -> Option<Applied> {
-        let op = self.plan_one(change)?;
-        self.run(&[op]).pop()
+        let mut out = Vec::new();
+        self.set_all([change], &mut out);
+        out.pop()
     }
 
     /// [`Fib::set_all`] for one change, whose route is to have `metric` instead of the
-    /// others'. The kernel tells routes apart by it, so one whose metric changes is
-    /// removed first.
-    pub fn set_with_metric(&mut self, change: Change, metric: u32, out: &mut Vec<Applied>) {
-        let prefix = change.prefix;
-        if self.metric_of(&prefix) != metric {
-            if let Some(hop) = self.routes.installed(&prefix) {
-                out.extend(self.run(&[Op::Delete { prefix, hop }]));
-            }
-            self.metrics.insert(prefix, metric);
-        }
-        let gone = change.hop.is_none();
-        out.extend(self.set(change));
-        if gone {
-            self.metrics.remove(&prefix);
-        }
+    /// others'.
+    pub fn set_with_metric(&mut self, mut change: Change, metric: u32, out: &mut Vec<Applied>) {
+        let metric = Some(metric).filter(|m| *m != self.metric);
+        change.hop = change.hop.map(|h| h.with_metric(metric));
+        self.set_all([change], out);
     }
 
-    fn metric_of(&self, prefix: &Prefix) -> u32 {
-        self.metrics.get(prefix).copied().unwrap_or(self.metric)
+    /// The kernel tells routes apart by their metrics, so one whose metric changes with
+    /// `op` is removed first, with this.
+    fn before(&self, op: &Op) -> Option<Op> {
+        let Op::Set { prefix, hop: new } = op else {
+            return None;
+        };
+        let hop = (self.routes.installed(prefix)).filter(|old| old.metric() != new.metric())?;
+        Some(Op::Delete {
+            prefix: *prefix,
+            hop,
+        })
+    }
+
+    /// `ops`, with what has to come before them ([`Fib::before`]).
+    fn in_order(&self, ops: &mut Vec<Op>) {
+        if ops.iter().any(|op| self.before(op).is_some()) {
+            let all = std::mem::take(ops);
+            *ops = (all.into_iter())
+                .flat_map(|op| self.before(&op).into_iter().chain([op]))
+                .collect();
+        }
     }
 
     /// The route to `prefix` through `hops`, as the kernel is told of it.
     #[cfg(not(miri))]
     fn message(&self, prefix: Prefix, hops: &Hops) -> RouteMsg {
         RouteMsg {
-            priority: Some(self.metric_of(&prefix)),
+            priority: Some(hops.metric().unwrap_or(self.metric)),
             ..RouteMsg::through(prefix, hops, self.table, self.protocol)
         }
     }
@@ -376,9 +376,10 @@ impl Fib {
                 self.touched.insert(change.prefix);
             }
             if let Some(op) = self.plan_one(change) {
+                self.pending.extend(self.before(&op));
                 self.pending.push(op);
             }
-            if self.pending.len() == BATCH {
+            if self.pending.len() >= BATCH {
                 self.flush(out);
             }
         }
@@ -434,6 +435,7 @@ impl Fib {
     ) {
         let mut ops = std::mem::take(&mut self.pending);
         self.routes.merge(merge, routes, &mut ops);
+        self.in_order(&mut ops);
         self.run_into(&ops, out);
         ops.clear();
         self.pending = ops;
@@ -659,7 +661,7 @@ impl Fib {
         if self.mode == Mode::DryRun {
             return Ok(Found::default());
         }
-        let (table, protocol) = (self.table, self.protocol);
+        let (table, protocol, metric) = (self.table, self.protocol, self.metric);
         let mut check = self.routes.check();
         for afi in [Afi::Ipv4, Afi::Ipv6] {
             self.seq = self.seq.wrapping_add(1).max(1);
@@ -669,14 +671,15 @@ impl Fib {
                 if r.protocol == protocol
                     && r.table == table
                     && r.dst.afi() == afi
-                    && let Some(hops) = r.hops()
+                    && let Some(hops) = r.hops_but(metric)
                 {
                     check.kernel_has(r.dst, hops);
                 }
             })?;
         }
         let found = check.finish();
-        let ops = self.routes.repair(found.clone());
+        let mut ops = self.routes.repair(found.clone());
+        self.in_order(&mut ops);
         self.run_into(&ops, out);
         Ok(found)
     }
@@ -768,6 +771,7 @@ mod tests {
             onlink: false,
             encap: bgpfc_wire::encap::Encap::None,
             source: None,
+            metric: None,
         }
     }
 
@@ -934,6 +938,7 @@ mod tests {
             onlink: false,
             encap: bgpfc_wire::encap::Encap::None,
             source: None,
+            metric: None,
         };
         fib.reconcile(&mut merge, &[(p("2001:db8::/32"), ll.into())], &mut out);
         fib.reconcile_end(merge, &mut out);

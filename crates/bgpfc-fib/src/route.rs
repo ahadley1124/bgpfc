@@ -201,7 +201,19 @@ impl RouteMsg {
             onlink: self.onlink(),
             encap: self.encap,
             source: self.source,
+            metric: None,
         }))
+    }
+
+    /// The same, with the route's metric if it is another than `usual`.
+    #[must_use]
+    pub fn hops_but(&self, usual: u32) -> Option<Hops> {
+        // An IPv6 route has this one instead of 0 (`IP6_RT_PRIO_USER`, `<linux/ipv6_route.h>`).
+        let is_usual =
+            |m: &u32| *m == usual || usual == 0 && self.dst.afi() == Afi::Ipv6 && *m == 1024;
+        // Without the attribute it is 0.
+        let metric = Some(self.priority.unwrap_or(0)).filter(|m| !is_usual(m));
+        self.hops().map(|h| h.with_metric(metric))
     }
 
     /// Whether the route's gateway is on its interface's link though no
@@ -585,6 +597,7 @@ fn hops_of(nexthops: &[RawNextHop]) -> Option<Hops> {
                     onlink: n.flags & RTNH_F_ONLINK != 0,
                     encap: n.encap,
                     source: None,
+                    metric: None,
                 },
                 weight: u16::from(n.hops) + 1,
             })
@@ -685,6 +698,7 @@ mod tests {
             onlink: false,
             encap: Encap::None,
             source: None,
+            metric: None,
         }
     }
 
@@ -994,6 +1008,7 @@ mod tests {
             onlink: false,
             encap: Encap::None,
             source: None,
+            metric: None,
         };
         let r = RouteMsg::through(p("192.0.2.0/24"), &hop.into(), RT_TABLE_MAIN, RTPROT_BGP);
         assert_eq!(r.oif, Some(3));
@@ -1099,6 +1114,7 @@ mod tests {
             onlink: true,
             encap: Encap::None,
             source: None,
+            metric: None,
         };
         let r = RouteMsg::through(p("203.0.113.0/24"), &hop.into(), RT_TABLE_MAIN, RTPROT_BGP);
         assert!(r.onlink());

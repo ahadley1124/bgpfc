@@ -282,6 +282,7 @@ mod tests {
             onlink: false,
             encap: Encap::None,
             source: None,
+            metric: None,
         };
         (n > 0).then(|| hop.into())
     }

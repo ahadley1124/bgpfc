@@ -84,6 +84,7 @@ fn hop(gateway: &str, oif: Option<u32>) -> Hop {
         onlink: false,
         encap: bgpfc_wire::encap::Encap::None,
         source: None,
+        metric: None,
     }
 }
 
