@@ -1013,7 +1013,9 @@ impl Pass<'_> {
         }
         let mut route = self.nexthops.pool.open(packed);
         let done = self.route(prefix, &mut route, path, dropped);
-        let now = self.nexthops.pack(&route);
+        // invariant: `route` left it as it was, whose slot is occupied.
+        let from = self.peers[route.peer.index()].as_ref().unwrap().neighbor;
+        let now = self.nexthops.pack(&route, &from);
         let was = (self.nexthops.pool).unpack(std::mem::replace(packed, now));
         self.scratch.released.push(was.attrs);
         self.scratch.released.extend(was.received);

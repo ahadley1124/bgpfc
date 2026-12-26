@@ -39,6 +39,7 @@ use bgpfc_wire::scope;
 use bgpfc_wire::vpn::Label;
 
 use crate::Held;
+use crate::decision::Neighbor;
 use crate::labels::Labels;
 use crate::peer::PeerInfo;
 use crate::pool::{AttrPool, Packed};
@@ -1005,12 +1006,13 @@ impl NextHops {
         }
     }
 
-    /// `route` as the tables hold it.
+    /// `route` as the tables hold it, one of the peer `from`.
     ///
-    /// Time: O(1).
-    pub(crate) fn pack(&mut self, route: &Route) -> Packed {
+    /// Time: O(1), or as [`Candidate::neighbor_as`](crate::decision::Candidate).
+    pub(crate) fn pack(&mut self, route: &Route, from: &Neighbor) -> Packed {
         let hop = self.find(route.next_hop());
-        self.pool.pack(route, hop)
+        self.pool
+            .pack(route, hop, from.is_neighbor_as(&route.attrs))
     }
 
     /// Take the route at `i` out of `dest`, the destination of `prefix`, and note
@@ -1025,8 +1027,8 @@ impl NextHops {
         removed
     }
 
-    /// [`NextHops::take`] for a route that nobody asks about any more: it is given
-    /// back only where it was the last with its attributes, which the caller is to
+    /// [`NextHops::take`] for a route that nobody asks about any more, from a
+    /// destination where a MED may make a difference if `meds`: it is given back only where it was the last with its attributes, which the caller is to
     /// release. The attributes of the others are not looked at.
     ///
     /// Time: O(k), k the routes to the destination.
@@ -1035,11 +1037,15 @@ impl NextHops {
         prefix: Prefix,
         dest: &mut Destination,
         i: usize,
+        meds: bool,
     ) -> Option<Route> {
         let (Some(hop), true) = self.pool.hop(dest.route(i)) else {
-            return Some(self.take(prefix, dest, i));
+            let ranked = dest.ranked() && i > 1 && !meds;
+            let route = self.take(prefix, dest, i);
+            dest.set_ranked(ranked || dest.ranked());
+            return Some(route);
         };
-        let gone = dest.remove(i);
+        let gone = dest.remove_where(i, meds);
         let last = !dest.shares_next_hop(&self.pool, &gone);
         self.pool.drop_one(gone);
         self.unlink_at(hop, prefix, last);

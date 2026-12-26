@@ -551,7 +551,7 @@ impl Rib {
                         *a = Arc::clone(new);
                     }
                 }
-                let marked = nexthops.pack(&r);
+                let marked = nexthops.pack(&r, decide.neighbor(id));
                 let was = (nexthops.pool).unpack(std::mem::replace(packed, marked));
                 scratch.released.push(was.attrs);
                 scratch.released.extend(was.received);

@@ -495,6 +495,20 @@ fn peer_down_deletes_a_retained_peers_routes_at_once() {
     assert_eq!(outputs(|o| l.rib.flush(l.t0 + RESTART, o)).len(), 0);
 }
 
+/// The routes kept are those of the AS that was there: another one has none, and
+/// its MED is not to be compared with theirs.
+#[test]
+fn a_peer_that_returns_as_another_as_has_no_stale_routes() {
+    let mut l = lab(&["192.0.2.0/24"]);
+    l.rib
+        .peer_retain(l.a.addr, &retention(true), l.t0, &mut Vec::new());
+    assert_eq!(stale_flags(&l.rib, "192.0.2.0/24"), [(l.a.addr, true)]);
+    let other = gr_peer("10.0.0.1", 65_009, 1);
+    let out = outputs(|o| l.rib.peer_up(other, l.t0, o));
+    assert_eq!(fib(&out).len(), 1);
+    assert_eq!(l.rib.loc_rib(V4).count(), 0);
+}
+
 #[test]
 fn the_prefix_limit_counts_stale_routes_as_held_and_replaced_ones_once() {
     let mut l = lab(&[]);

@@ -122,6 +122,39 @@ impl Neighbor {
             long_lived: info.options.long_lived,
         }
     }
+
+    /// What [`Candidate::neighbor_as`] is for a route of this peer with `attrs`.
+    ///
+    /// Time: as there.
+    fn neighbor_as(&self, attrs: &AttrSet) -> Asn {
+        let own = || match self.kind {
+            PeerKind::External => self.remote_as,
+            PeerKind::Internal | PeerKind::Confederation => THE_LOCAL_AS,
+        };
+        let first = attrs.first_as();
+        if first.is_some() && first == self.prepended {
+            let path = attrs.as_path();
+            return (path.outside_asns().find(|asn| Some(*asn) != first)).unwrap_or_else(own);
+        }
+        first.unwrap_or_else(own)
+    }
+
+    /// Whether that is the peer's own AS, as it is for nearly every route of an
+    /// external peer (RFC 4271 §6.3).
+    ///
+    /// Time: as [`Candidate::neighbor_as`].
+    pub(crate) fn is_neighbor_as(&self, attrs: &AttrSet) -> bool {
+        self.kind == PeerKind::External && self.neighbor_as(attrs) == self.remote_as
+    }
+
+    /// Whether a route of this peer has the neighboring AS that it would have as
+    /// one of `other`.
+    ///
+    /// Time: O(1).
+    pub(crate) fn is_alike(&self, other: &Neighbor) -> bool {
+        (self.kind, self.remote_as, self.prepended)
+            == (other.kind, other.remote_as, other.prepended)
+    }
 }
 
 /// One candidate route for a destination, as Phase 2 sees it.
@@ -215,16 +248,7 @@ impl Candidate<'_> {
     /// import put in front.
     #[must_use]
     pub fn neighbor_as(&self) -> Asn {
-        let own = || match self.from.kind {
-            PeerKind::External => self.from.remote_as,
-            PeerKind::Internal | PeerKind::Confederation => THE_LOCAL_AS,
-        };
-        let first = self.attrs.first_as();
-        if first.is_some() && first == self.from.prepended {
-            let path = self.attrs.as_path();
-            return (path.outside_asns().find(|asn| Some(*asn) != first)).unwrap_or_else(own);
-        }
-        first.unwrap_or_else(own)
+        self.from.neighbor_as(self.attrs)
     }
 }
 

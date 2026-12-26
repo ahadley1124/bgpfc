@@ -1422,6 +1422,13 @@ impl Rib {
             input: InputCounters::default(),
             limits: Limits::default(),
         };
+        // Those of a peer that is another AS now, or in our own, are not its routes.
+        if let Some(id) = self.s.id(addr)
+            && self.s.peer(id).leaving
+            && !self.s.peer(id).neighbor.is_alike(&state.neighbor)
+        {
+            self.peer_down(addr, now, out);
+        }
         // The routes the peer sent before stay in the tables under its
         // slot, which the new session takes over with their count.
         let retained = self.s.take_retained(addr);
@@ -2682,6 +2689,9 @@ impl Rib {
             for (prefix, dest) in table.iter() {
                 for (r, _) in dest.iter() {
                     self.s.nexthops.check_hop(r);
+                    let from = &self.s.peer(r.peer()).neighbor;
+                    let own = from.is_neighbor_as(self.s.pool().attrs(r));
+                    assert_eq!(own, r.has_own_as(), "{prefix}");
                     let key = self.s.pool().next_hop(r);
                     let uses = want.entry(key).or_default();
                     uses.0 += 1;
@@ -3162,15 +3172,14 @@ impl Sessions {
         };
         // A route that was not the best goes, and the best stays: nothing for
         // the FIB or for the peers, but those that are sent several.
-        if i > 0
-            && self.path_senders == 0
-            && !self.multipath.enabled()
-            && !self.decide().depends_on(&self.nexthops, dest, i)
-        {
-            if let Some(gone) = self.nexthops.forget(prefix, dest, i) {
-                self.release_route(gone);
+        if i > 0 && self.path_senders == 0 && !self.multipath.enabled() {
+            let meds = self.decide().meds_matter(&self.nexthops, dest);
+            if !self.decide().depends_on(&self.nexthops, dest, i, meds) {
+                if let Some(gone) = self.nexthops.forget(prefix, dest, i, meds) {
+                    self.release_route(gone);
+                }
+                return true;
             }
-            return true;
         }
         let old = self.best(dest);
         // The next one is the best then, and has been chosen already.
@@ -3972,6 +3981,11 @@ struct Decide<'a> {
 }
 
 impl Decide<'_> {
+    fn neighbor(&self, peer: PeerId) -> &Neighbor {
+        // invariant: a route's peer slot is occupied (Sessions::peer).
+        &self.peers[peer.index()].as_ref().unwrap().neighbor
+    }
+
     /// Phase 2: put the best of `dest`'s candidates first.
     fn run(self, hops: &NextHops, dest: &mut Destination) {
         let n = dest.candidates();
@@ -4003,11 +4017,10 @@ impl Decide<'_> {
     }
 
     /// As [`run`](Self::run), where the first route was the best and the one
-    /// at `i`, which was not, is new or another. O(1) where no route has a
-    /// MED: then the steps order all routes, and it is this one or the best.
+    /// at `i`, which was not, is new or another. O(1) where no MED matters:
+    /// then the steps order all routes, and it is this one or the best.
     fn run_for(self, hops: &NextHops, dest: &mut Destination, i: usize) {
-        let meds = (dest.iter().take_while(|(r, _)| !r.is_held())).any(|(r, _)| r.has_med());
-        if meds {
+        if self.meds_matter(hops, dest) {
             return self.run(hops, dest);
         }
         let beats = |a: usize, b: usize| {
@@ -4024,22 +4037,46 @@ impl Decide<'_> {
         }
     }
 
+    /// Whether a MED can make a difference among the candidates of `dest`: one has
+    /// one, and another came through the same neighboring AS. RFC 4271 §9.1.2.2
+    /// c): it is "only comparable between routes learned from the same neighboring
+    /// AS". Mostly without a look at their attributes.
+    ///
+    /// O(k), and O(k) more for each with a MED, k the routes to the destination.
+    fn meds_matter(self, hops: &NextHops, dest: &Destination) -> bool {
+        let candidates = || dest.iter().take_while(|(r, _)| !r.is_held()).enumerate();
+        let through = |r: &Packed| {
+            // invariant: a route's peer slot is occupied (Sessions::peer).
+            let peer = self.peers[r.peer().index()].as_ref().unwrap();
+            if r.has_own_as() {
+                peer.neighbor.remote_as
+            } else {
+                self.candidate(hops, r, 0).neighbor_as()
+            }
+        };
+        candidates().any(|(i, (r, _))| {
+            r.has_med() && {
+                let asn = through(r);
+                candidates().any(|(j, (other, _))| j != i && through(other) == asn)
+            }
+        })
+    }
+
     /// Whether the best of `dest` may be another without the route at `i`,
     /// which is not it, or whether its peer has more routes here. O(1): a
-    /// destination has at most a few routes from each peer.
-    fn depends_on(self, hops: &NextHops, dest: &Destination, i: usize) -> bool {
+    /// destination has at most a few routes from each peer. `meds` is
+    /// [`Decide::meds_matter`].
+    fn depends_on(self, hops: &NextHops, dest: &Destination, i: usize, meds: bool) -> bool {
         let gone = dest.route(i);
         let mut rest = dest.iter().enumerate().filter(|(j, _)| *j != i);
         if dest.id(i) != 0 || rest.any(|(_, (r, _))| r.peer() == gone.peer()) {
             return true;
         }
         // Without a MED it has the lowest there is, and nothing to lose to.
-        let mut candidates = (dest.iter().enumerate())
+        let candidates = (dest.iter().enumerate())
             .filter(|(j, (r, _))| *j != i && !r.is_held() && r.has_med())
-            .map(|(_, (r, id))| self.candidate(hops, r, id))
-            .peekable();
-        !gone.is_held()
-            && candidates.peek().is_some()
+            .map(|(_, (r, id))| self.candidate(hops, r, id));
+        meds && !gone.is_held()
             && decision::held_others_back(&self.candidate(hops, gone, 0), candidates)
     }
 
@@ -4472,7 +4509,8 @@ fn announce_in<K: Key>(
             nexthops.link(route.next_hop(), prefix, true);
             scratch.note_added(family, &route);
             scratch.touch((route.peer, path), (family, prefix), None, Some(&route));
-            map.insert_new(key, Destination::single(nexthops.pack(&route), path));
+            let packed = nexthops.pack(&route, decide.neighbor(route.peer));
+            map.insert_new(key, Destination::single(packed, path));
             (None, new)
         }
         Some(dest) => {
@@ -4504,7 +4542,7 @@ fn announce_in<K: Key>(
                     nexthops.unlink(was, prefix, last);
                 }
                 best_stays &= i > 0;
-                let packed = nexthops.pack(&route);
+                let packed = nexthops.pack(&route, decide.neighbor(route.peer));
                 let replaced = nexthops.pool.unpack(dest.replace(i, packed));
                 scratch.touch(from, (family, prefix), Some(&replaced), Some(&route));
                 scratch.note_removed(family, &replaced);
@@ -4516,7 +4554,8 @@ fn announce_in<K: Key>(
                 nexthops.link(key, prefix, first);
                 scratch.note_added(family, &route);
                 scratch.touch((route.peer, path), (family, prefix), None, Some(&route));
-                dest.push(nexthops.pack(&route), path);
+                let packed = nexthops.pack(&route, decide.neighbor(route.peer));
+                dest.push(packed, path);
             }
             match dest.position(from.0, from.1) {
                 Some(i) if best_stays => decide.run_for(nexthops, dest, i),

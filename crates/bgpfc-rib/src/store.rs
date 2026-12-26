@@ -130,7 +130,7 @@ impl Hint {
         Hint(Hint::tag(addr))
     }
 
-    /// Seven bits of a next hop.
+    /// Six bits of a next hop.
     fn tag(addr: IpAddr) -> u8 {
         let octets = match addr {
             IpAddr::V4(a) => a.octets(),
@@ -139,7 +139,7 @@ impl Hint {
                 [o[7], o[13], o[14], o[15]]
             }
         };
-        octets.iter().fold(0, |t: u8, o| t.rotate_left(3) ^ o) & !Hint::MED
+        octets.iter().fold(0, |t: u8, o| t.rotate_left(3) ^ o) & 0x3f
     }
 
     /// Whether the route has a MED that another route's can be lower than.
@@ -149,7 +149,7 @@ impl Hint {
         self.0 & Hint::MED != 0
     }
 
-    /// What it says of the next hop, in seven bits.
+    /// What it says of the next hop, in six bits.
     ///
     /// Time: O(1).
     pub(crate) fn next_hop(self) -> u8 {
@@ -587,6 +587,16 @@ impl Destination {
     ///
     /// Time: O(k), k the routes to the destination.
     pub(crate) fn remove(&mut self, i: usize) -> Packed {
+        // One further back that goes may have held another back, by its MED alone.
+        let meds = (self.iter().enumerate()).any(|(j, (r, _))| j != i && r.has_med());
+        self.remove_where(i, meds)
+    }
+
+    /// [`Destination::remove`] where it is known whether a MED may make a
+    /// difference here, `meds`.
+    ///
+    /// Time: O(k), k the routes to the destination.
+    pub(crate) fn remove_where(&mut self, i: usize, meds: bool) -> Packed {
         match mem::take(self) {
             Destination::One(r) => r,
             Destination::Many { routes, ranked, .. } => {
@@ -596,9 +606,7 @@ impl Destination {
                     // invariant: len is 1.
                     Destination::One(v.pop().unwrap())
                 } else {
-                    // One further back that goes may have held another back,
-                    // by its MED alone.
-                    let ranked = ranked && i > 1 && !v.iter().any(Packed::has_med);
+                    let ranked = ranked && i > 1 && !meds;
                     Destination::many(v, ranked)
                 };
                 r
@@ -857,7 +865,7 @@ mod tests {
 
     /// The route of `peer`, as tables hold it.
     fn kept(peer: u16) -> Packed {
-        AttrPool::default().pack(&route(peer), None)
+        AttrPool::default().pack(&route(peer), None, false)
     }
 
     fn held(peer: u16) -> Packed {
@@ -867,6 +875,7 @@ mod tests {
                 ..route(peer)
             },
             None,
+            false,
         )
     }
 
