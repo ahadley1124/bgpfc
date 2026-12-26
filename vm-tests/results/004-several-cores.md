@@ -3,7 +3,8 @@
 Commit `5ed4794` against `9700d6e`, both `cargo build --release --locked`, rustc 1.99.0. Middle of five runs,
 with the smallest and largest, in turns, 60 s of rest, nothing else running.
 
-**Part 1 is here. Parts 2 (the same routes) and 3 (the long run) follow in this file.**
+**Parts 1 and 2 are here. Part 4 (one command again) follows soon. Part 3, the long run, comes after 001 to 003, as
+nothing else can be measured while it goes.**
 
 **In short**
 
@@ -11,6 +12,7 @@ with the smallest and largest, in turns, 60 s of rest, nothing else running.
 - `threads 1` costs 2.5 % of the time and 3.4 % of the processor time against `9700d6e`, and no memory.
 - Each step helps less: two threads give most of it on four CPUs that the peers share.
 - No session was lost in 25 runs, and every count of routes was right.
+- **The routes are the same** with 1, 2 and 4 threads, to the octet, and those of BIRD 2.20.1 but for the next hop.
 
 The machine and the table are those of
 [the comparison with BIRD](2026-12-26-bird-3.4.1-against-0c565f9.md): 4 CPUs, 78 sessions, 4 receivers,
@@ -53,3 +55,26 @@ Until the last UPDATE at the receivers, in seconds. One after the other in the s
 The largest session lost and back, as asked, cannot be timed on this table: none of its routes is a best one, so no
 receiver is told anything. Processor time says what it cost: 1.1 s and 5.6 s with one thread, 1.2 s and 7.4 s
 with four. The peer with the most best routes was taken as well for that reason.
+
+## 2. The same routes
+
+One recorded run each, not timed: BIRD 2.20.1, and `5ed4794` with `threads 1`, `2` and `4`. What the receivers had been told
+was compared for each network (AS path, origin, next hop, MED, communities of all three kinds, unknown attributes),
+after five steps: the load, the peer with the most best routes lost, that peer back, a reload with another import
+filter (paths with one AS refused, local preference 200) and a reload back to the first one.
+
+| After | Networks, IPv4 / IPv6 | 1, 2 and 4 threads | Against BIRD 2.20.1, next hop aside |
+|---|---|---|---|
+| the load | 1,100,360 / 271,122 | identical | identical |
+| the loss | 1,100,360 / 271,122 | identical | 1 network differs, in attribute 39 |
+| the return | 1,100,360 / 271,122 | identical | identical |
+| the reload | 1,050,310 / 266,250 | identical | identical |
+| the reload back | 1,100,360 / 271,122 | identical | identical |
+
+- **Next hop:** it differs for every network, as bgpfcd names itself to a neighbor on a shared link and BIRD passes on the
+  router's address. By bgpfcd's own table (`show routes`, after the load) it chose the route of the same peer as BIRD 2.20.1
+  for all 1,371,482 networks. That table is identical for the three thread counts too.
+- **Attribute 39** is Next Hop-Dependent Characteristics. BIRD passes it on as an unknown attribute; bgpfcd takes it off, as it sends
+  another next hop (RFC 10093).
+- Routes with an empty AS_PATH are taken now: `5ed4794` has all 15,881,156 routes, where `0c565f9` refused three.
+- No session was lost at a reload; `reload` said `policy 82`, `reset 0`.
