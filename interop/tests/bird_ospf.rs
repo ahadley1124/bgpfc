@@ -189,11 +189,15 @@ impl Tested<'_> {
         };
         let is_up = wait_for(Duration::from_secs(60), up);
         assert!(is_up, "{}\n{:#?}", daemon.log_text(), all());
-        let mut last = all();
-        let settled = wait_for(Duration::from_secs(30), || {
-            std::thread::sleep(Duration::from_secs(3));
+        // A router may make its LSA anew 5 seconds after the last one at the earliest (RFC 2328
+        // §12.4, MinLSInterval), so that what goes with a neighbor is away for a while.
+        let (mut last, mut same) = (all(), 0);
+        let settled = wait_for(Duration::from_mins(1), || {
+            std::thread::sleep(Duration::from_secs(2));
             let now = all();
-            std::mem::replace(&mut last, now) == last
+            let is_same = std::mem::replace(&mut last, now) == last;
+            same = if is_same { same + 1 } else { 0 };
+            same == 5
         });
         assert!(settled, "{}", daemon.log_text());
         last
