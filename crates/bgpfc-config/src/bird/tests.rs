@@ -382,3 +382,28 @@ fn filters_for_the_kernel_may_set_attributes_of_bgp() {
     let refused = kernel("krt_mtu = 1400;").unwrap_err();
     assert!(refused.contains("no `krt_mtu`"), "{refused}");
 }
+
+/// What the session of a neighbor has is in the main configuration, whichever table is its own.
+#[test]
+fn a_session_with_another_table_keeps_what_filters_reject() {
+    let with = |keep: &str| {
+        let text = format!(
+            "router id 192.0.2.1; ipv4 table one; protocol static {{ ipv4; }}
+             protocol bgp a {{ local as 65000; neighbor 192.0.2.2 as 65001;
+               ipv4 {{ table one; import all; export all; {keep} }}; }}"
+        );
+        parsed(&text).unwrap()
+    };
+    let (without, keeps) = (with(""), with("import keep filtered;"));
+    let plane = |c: &Config| c.bird.as_ref().unwrap().planes[0].1.clone();
+    for (old, new) in [(&without, &keeps), (&plane(&without), &plane(&keeps))] {
+        assert!(
+            new.neighbors[0]
+                .also
+                .contains(&crate::ast::Also::KeepFiltered)
+        );
+        // It starts again for that, as in BIRD.
+        let diff = crate::ConfigDiff::between(old, new);
+        assert_eq!(diff.reset, [new.neighbors[0].addr]);
+    }
+}

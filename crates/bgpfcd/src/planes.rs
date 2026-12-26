@@ -18,7 +18,7 @@ use bgpfc_config::bird::Here;
 use bgpfc_config::diff::GlobalChange;
 use bgpfc_config::{Config, ConfigDiff};
 use bgpfc_policy::Engine;
-use bgpfc_rib::{PeerInfo, Rib};
+use bgpfc_rib::{PeerInfo, Rejected, Rib};
 use bgpfc_rpki::{AffectedPrefixes, ValidationChange};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
@@ -61,6 +61,10 @@ pub(crate) fn restrict(info: &mut PeerInfo, reach: &Reach) {
     info.receive_families.sort_unstable();
     info.receive_families.dedup();
     info.families.retain(own);
+    // What filters reject is kept where the session has its table, and not once more elsewhere.
+    if info.families.is_empty() {
+        info.options.rejected = Rejected::Dropped;
+    }
     info.add_path_send.retain(|(f, _)| own(f));
     info.filters.retain(|(f, _)| own(f));
 }

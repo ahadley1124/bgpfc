@@ -356,8 +356,9 @@ impl<'f> Tables<'f> {
             }
             c.export = Some(Through::None);
             c.export_in = None;
-            c.keep_filtered = false;
+            // The session is the main one's.
             if !is_main {
+                c.keep_filtered = false;
                 (c.receive_limit, c.import_limit, c.export_limit) = (None, None, None);
             }
             channels.push(c);
