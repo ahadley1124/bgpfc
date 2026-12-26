@@ -21,6 +21,12 @@ use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// A port of 127.0.0.7 that nobody has, not another run of these tests either.
+fn free_port() -> u16 {
+    let free = TcpListener::bind("127.0.0.7:0").unwrap();
+    free.local_addr().unwrap().port()
+}
+
 struct Daemon {
     child: Child,
     dir: PathBuf,
@@ -33,9 +39,7 @@ impl Daemon {
         let dir = std::env::temp_dir().join(format!("bgpfcd-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let free = TcpListener::bind("127.0.0.7:0").unwrap();
-        let listen = free.local_addr().unwrap().port();
-        drop(free);
+        let listen = free_port();
         let conf = format!(
             "router-id 192.0.2.1; local-as 65000; log {{ level warn; }}\n\
              listen {{ address 127.0.0.7; port {listen}; }}\n\
@@ -373,9 +377,9 @@ fn commands_switch_protocols_until_the_file_is_read_again() {
         protocol static s1 { ipv4; route 10.1.0.0/16 blackhole; }
         protocol static s2 { ipv4 { table t2; }; route 10.9.0.0/16 blackhole; }
         protocol pipe pp { table master4; peer table t2; import all; export all; }
-        protocol bgp far { passive; local 127.0.0.7 port 17999 as 65000;
+        protocol bgp far { passive; local 127.0.0.7 port PORT as 65000;
           neighbor 127.0.0.3 as 65003; strict bind; ipv4 { import all; export all; }; }";
-    let d = Daemon::as_bird("switch", conf);
+    let d = Daemon::as_bird("switch", &conf.replace("PORT", &free_port().to_string()));
     let mut c = Client::connect(&d.dir.join("bird.ctl"), None);
     // How many routes each table has, once it is so.
     let has = |c: &mut Client, master: usize, t2: usize| {
@@ -425,5 +429,10 @@ fn commands_switch_protocols_until_the_file_is_read_again() {
     assert_eq!(down(&mut c), 4);
     assert!(c.ask("configure").ends_with("0003 Reconfigured"));
     has(&mut c, 2, 2);
-    assert_eq!(down(&mut c), 0);
+    // The thread of the neighbor hears of it by itself.
+    let deadline = Instant::now() + TIMEOUT;
+    while down(&mut c) > 0 {
+        assert!(Instant::now() < deadline, "{}", d.log());
+        thread::sleep(Duration::from_millis(20));
+    }
 }
