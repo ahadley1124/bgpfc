@@ -64,7 +64,18 @@ proptest! {
         prop_assert_eq!(&undo.received(&after), &received);
         prop_assert!(undo.makes(&received, &after));
         prop_assert_eq!(undo.makes(&other, &after), other == received);
-        // Nothing of a set that policy left alone.
-        prop_assert_eq!(Undo::new(&received, &received).heap_bytes(), size_of::<Undo>());
+        // Nothing of a set that policy left alone, and the same for another that it did
+        // the same to.
+        prop_assert_eq!(Undo::new(&received, &received), Undo::default());
+        prop_assert!(!undo.is_alike() || received.exports_as(&after));
+        let changed = |a: &AttrSet, path: &[u32]| {
+            let mut a = a.unpack();
+            a.as_path = AsPath::sequence(&path.iter().map(|n| Asn(*n)).collect::<Vec<_>>());
+            let received = a.pack();
+            a.local_pref = Some(7);
+            a.communities = [&a.communities[..], &[Community(9)]].concat().into();
+            Undo::new(&received, &a.pack())
+        };
+        prop_assert_eq!(changed(&received, &[1, 2]), changed(&received, &[3]));
     }
 }
