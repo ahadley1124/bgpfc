@@ -165,7 +165,7 @@ impl Join for NextHopsChanged {
         let count = |s| all.iter().filter(|(_, o)| *o == s).count();
         self.resolved = count(Shift::Resolved);
         self.unresolved = count(Shift::Unresolved);
-        self.moved = count(Shift::Moved);
+        self.moved = count(Shift::Moved) + count(Shift::Rerouted);
         self.recosted = count(Shift::Recosted);
         (self.next_hops, self.shifts) = all.into_iter().unzip();
         self.held += other.held;

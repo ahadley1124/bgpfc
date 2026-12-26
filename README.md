@@ -332,8 +332,8 @@ TTL 1, and `multihop` raises it for neighbors further away, as BIRD and FRR
 do; `local-address` binds a session to an address of the host, typically a
 loopback, and a connection the neighbor opens to another address is
 refused. Next hops resolve in the kernel's main routing table, through
-connected, static and IGP routes but never through a default route or
-bgpfcd's own: a route whose next hop does not resolve is held, and comes
+connected, static and IGP routes, or a default route if there is no other
+(`resolve-via-default`), but never through bgpfcd's own: a route whose next hop does not resolve is held, and comes
 back with no UPDATE when it resolves, and routes are installed through the
 immediate gateway and interface. `netns` or `--netns` names the network
 namespace bgpfcd joins at startup ("Network namespace" under "Run").
@@ -565,7 +565,7 @@ loopback addresses as in the commented example above, needs `multihop`
 (TTL 255, or `multihop N;`), and usually `local-address`. Internal
 neighbors keep the system's TTL. A route is used only if its next hop
 resolves in the kernel's main routing table, through a connected, static or
-IGP route, never through a default route or a route of bgpfcd's own, and it
+IGP route or a default one, never through a route of bgpfcd's own, and it
 is installed through the gateway and interface of the route that resolves
 it ([`docs/config.md`](docs/config.md), "Next hops"). `bgpfcctl show
 nexthops` shows what each next hop resolves to.
@@ -577,8 +577,7 @@ used every route whatever its next hop:
   it the session no longer comes up: the log says `connect failed` with
   `hint="external neighbor: more than one hop away needs multihop"`, and
   `bgpfcctl show neighbor` shows `ttl 1` and the `last error`.
-- A route whose next hop the kernel's main table reaches only through a
-  default route, or not at all, is now held (`next hop unresolvable` in
+- A route whose next hop the kernel's main table does not reach is now held (`next hop unresolvable` in
   `bgpfcctl show routes`): add a route to the next hop.
 
 ### FIB dry-run

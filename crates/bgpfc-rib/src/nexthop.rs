@@ -392,6 +392,14 @@ impl Resolution {
         }
     }
 
+    /// How specific the route is that resolves it.
+    fn through_len(&self) -> Option<u8> {
+        match self {
+            Resolution::Resolved { through, .. } => through.map(|p| p.prefix_len()),
+            _ => None,
+        }
+    }
+
     /// Whether the next hop resolves.
     ///
     /// Time: O(1).
@@ -491,6 +499,9 @@ pub enum Shift {
     Moved,
     /// It resolves through the same hop at another cost.
     Recosted,
+    /// It resolves through the same hop as before, by a route that is more specific or less:
+    /// only for routes that cover the next hop does that matter ([`would_hide`]).
+    Rerouted,
 }
 
 /// The kernel routes of one family, by prefix, each prefix's routes in
@@ -538,13 +549,13 @@ impl Family {
     }
 
     /// The longest prefix that covers `addr`, with its lowest-metric
-    /// route.
+    /// route; not that of a default route, which covers all there is.
     fn lookup(&self, addr: IpAddr) -> Option<(Prefix, u32, Via)> {
         let max = match addr {
             IpAddr::V4(_) => 32,
             IpAddr::V6(_) => 128,
         };
-        (0..=max)
+        (1..=max)
             .rev()
             .filter(|&len| self.lengths[usize::from(len)] > 0)
             .find_map(|len| {
@@ -619,6 +630,29 @@ impl Ways {
     }
 }
 
+/// Whether the route to `prefix`, once installed, would be the longest match of its own next
+/// hop `to`, which resolves as `found` without it.
+///
+/// RFC 4271 §9.1.2: "if it would become unresolvable if the route was installed in the routing
+/// table, the BGP route MUST be excluded from the Phase 2 decision function"; §9.1.2.1:
+/// "Mutually recursive routes (routes resolving each other or themselves) also fail the
+/// resolvability check."
+///
+/// Time: O(1).
+pub(crate) fn would_hide(prefix: Prefix, to: Target, found: &Resolution) -> bool {
+    let Resolution::Resolved {
+        through: Some(through),
+        ..
+    } = found
+    else {
+        return false;
+    };
+    // What is put into a tunnel is looked up elsewhere.
+    prefix.prefix_len() > through.prefix_len()
+        && to.encap == Encap::None
+        && prefix.covers(to.addr.to_canonical())
+}
+
 /// Whether `addr` is the first or the last of `prefix`, an IPv4 network of more than two.
 fn stands_for_all(prefix: Prefix, addr: IpAddr) -> bool {
     let (IpAddr::V4(first), IpAddr::V4(addr)) = (prefix.addr(), addr) else {
@@ -664,6 +698,8 @@ pub(crate) struct Kernel {
     chosen: HashMap<(u32, bool), IpAddr>,
     /// Where the costs come from.
     igp_cost: IgpCost,
+    /// Whether a next hop may resolve through a default route.
+    through_default: bool,
 }
 
 impl Kernel {
@@ -675,16 +711,11 @@ impl Kernel {
         }
     }
 
-    /// Add `route`, or replace the one with its prefix and metric. A
-    /// default route is never kept: nothing resolves through one (FRR's
-    /// default, without `resolve-via-default`), whatever the caller's
-    /// filter let through.
+    /// Add `route`, or replace the one with its prefix and metric.
     ///
     /// Time: O(log n).
     pub(crate) fn insert(&mut self, route: KernelRoute) {
-        if route.prefix.prefix_len() > 0 {
-            self.family(route.prefix).insert(route);
-        }
+        self.family(route.prefix).insert(route);
     }
 
     /// Have the interfaces be on `networks` from now on; those that are new or gone.
@@ -750,7 +781,12 @@ impl Kernel {
     /// Time: O(w log n), w the prefix lengths in use, at most 33 or 129.
     pub(crate) fn lookup(&self, addr: IpAddr) -> Option<(Prefix, u32, Via)> {
         let own = [self.own.lookup(addr), self.learned.lookup(addr)];
-        let kernels = self.lookup_kernel(addr);
+        let default = || {
+            let prefix = Prefix::new(addr, 0).filter(|_| self.through_default)?;
+            let route = self.route(prefix)?;
+            Some((prefix, route.metric, route.via))
+        };
+        let kernels = self.lookup_kernel(addr).or_else(default);
         let kernels = kernels.map(|(p, metric, via)| (p, (via, self.cost(metric, &via))));
         let mut best: Option<(Prefix, (Via, u32))> = None;
         for found in own.into_iter().chain([kernels]).flatten() {
@@ -777,7 +813,20 @@ impl Kernel {
         }
     }
 
-    /// The kernel's route that `addr` matches, with its metric.
+    /// The route that the kernel uses to `prefix` itself.
+    ///
+    /// Time: O(log n).
+    fn route(&self, prefix: Prefix) -> Option<&KernelRoute> {
+        let family = match prefix {
+            Prefix::V4 { .. } => &self.v4,
+            Prefix::V6 { .. } => &self.v6,
+            Prefix::Object(_) => return None,
+        };
+        family.routes.get(&prefix)?.first()
+    }
+
+    /// The kernel's route that `addr` matches, with its metric; not a default route, which
+    /// matches everything.
     ///
     /// Time: O(w log n), w the prefix lengths in use.
     pub(crate) fn lookup_kernel(&self, addr: IpAddr) -> Option<(Prefix, u32, Via)> {
@@ -1062,6 +1111,8 @@ pub(crate) struct NextHops {
     core: Option<Kernel>,
     /// Where the costs come from, also before there is a table.
     igp_cost: IgpCost,
+    /// Whether a next hop may resolve through a default route.
+    through_default: bool,
     /// Interface names by index.
     names: HashMap<u32, String>,
     /// Our own static routes that go somewhere.
@@ -1386,8 +1437,12 @@ impl NextHops {
     /// NOTE(interop): any subnet of ours will do, as in the text and in
     /// BIRD, not only the one the session is on.
     ///
+    /// For others, a route that covers its own next hop is held where it is more specific than
+    /// the one that the next hop resolves through ([`would_hide`]). One from a neighbor one hop
+    /// away is as good as one that names the interface (§9.1.2.1 2)), as in BIRD.
+    ///
     /// Time: O(1), and as [`Kernel::lookup`] the first time.
-    pub(crate) fn holds(&mut self, to: Target, info: &PeerInfo) -> Option<Held> {
+    pub(crate) fn holds(&mut self, to: Target, prefix: Prefix, info: &PeerInfo) -> Option<Held> {
         let s = self.slot(to);
         let Tracked {
             resolution,
@@ -1401,15 +1456,23 @@ impl NextHops {
             return Some(Held::NextHop);
         }
         let on_link = is_near || to.addr.to_canonical() == info.addr.to_canonical();
-        (info.options.on_link_next_hops && !on_link).then_some(Held::OffLink)
+        if info.options.on_link_next_hops {
+            return (!on_link).then_some(Held::OffLink);
+        }
+        would_hide(prefix, to, &resolution).then_some(Held::NextHop)
     }
 
     /// [`NextHops::holds`] for a route with `attrs`: one that needs no way to its next hop is
     /// held for the want of one only where the peer has to be its next hop's neighbor.
     ///
     /// Time: as there.
-    pub(crate) fn holds_route(&mut self, attrs: &AttrSet, info: &PeerInfo) -> Option<Held> {
-        let held = self.holds(attrs.target(), info);
+    pub(crate) fn holds_route(
+        &mut self,
+        attrs: &AttrSet,
+        prefix: Prefix,
+        info: &PeerInfo,
+    ) -> Option<Held> {
+        let held = self.holds(attrs.target(), prefix, info);
         held.filter(|_| !attrs.forward().is_loose() || info.options.on_link_next_hops)
     }
 
@@ -1694,6 +1757,7 @@ impl NextHops {
         let first = copy.is_none();
         let kernel = copy.get_or_insert_default();
         kernel.igp_cost = self.igp_cost;
+        kernel.through_default = self.through_default;
         let mut touched: Option<Vec<Prefix>> = (!first).then(Vec::new);
         match update {
             KernelUpdate::Table {
@@ -1705,6 +1769,7 @@ impl NextHops {
             } => {
                 *kernel = Kernel {
                     igp_cost: self.igp_cost,
+                    through_default: self.through_default,
                     // Not the kernel's.
                     learned: std::mem::take(&mut kernel.learned),
                     ..Kernel::default()
@@ -1825,10 +1890,6 @@ impl NextHops {
         };
         let mut moved = Vec::new();
         for (prefix, way) in ways {
-            // Nothing resolves through a default route (`Kernel::insert`).
-            if prefix.prefix_len() == 0 {
-                continue;
-            }
             let way = way.and_then(|(hop, cost)| {
                 let via = Via::Unicast {
                     gateway: (!hop.is_link()).then_some(scope::raw(hop.gateway)),
@@ -1948,6 +2009,23 @@ impl NextHops {
         self.kernel.as_ref()?.interface(peer)
     }
 
+    /// Whether next hops may resolve through a default route from now on: those that resolve
+    /// otherwise by that, as [`NextHops::update`] gives them.
+    ///
+    /// Time: O(h w log n), h the next hops in use.
+    pub(crate) fn set_through_default(&mut self, on: bool) -> Vec<(Target, Shift)> {
+        self.through_default = on;
+        for kernel in self.kernel.iter_mut().chain(&mut self.core) {
+            kernel.through_default = on;
+        }
+        if self.kernel.is_none() {
+            return Vec::new();
+        }
+        let mut shifts = self.resolve_again(KernelTable::Own, None);
+        shifts.extend(self.resolve_again(KernelTable::Core, None));
+        shifts
+    }
+
     /// Take the costs from `source` from now on: the next hops whose cost
     /// that changes, as [`NextHops::update`] gives them.
     ///
@@ -2042,6 +2120,10 @@ impl NextHops {
                 (Some(_), None) => Shift::Unresolved,
                 (Some(a), Some(b)) if a != b || was_near != is_near => Shift::Moved,
                 (Some(_), Some(_)) if old.cost() != new.cost() => Shift::Recosted,
+                (Some(_), Some(_)) if old.through_len() != new.through_len() => {
+                    shifts.push((to, Shift::Rerouted));
+                    continue;
+                }
                 _ => continue,
             };
             if let Some(label) = t.label {
@@ -2057,7 +2139,8 @@ impl NextHops {
     }
 
     /// The destinations with a route through any of `shifts`' next hops,
-    /// in prefix order, each once.
+    /// in prefix order, each once; for one that is [`Shift::Rerouted`] those that cover it,
+    /// whether there is a route or not.
     ///
     /// Time: O(m), m the destinations through these next hops, and O(m log
     /// m) for several of them.
@@ -2067,7 +2150,19 @@ impl NextHops {
     ) -> (Vec<Ipv4Key>, Vec<Prefix>) {
         let (mut v4, mut v6) = (Vec::new(), Vec::new());
         let mut sets = 0;
-        for (to, _) in shifts {
+        for (to, how) in shifts {
+            if *how == Shift::Rerouted {
+                let addr = to.addr.to_canonical();
+                let most = Prefix::host(addr).prefix_len();
+                for p in (0..=most).filter_map(|len| Prefix::new(addr, len)) {
+                    match Ipv4Key::new(p) {
+                        Some(k) => v4.push(k),
+                        None => v6.push(p),
+                    }
+                }
+                sets += 2;
+                continue;
+            }
             let Some(s) = self.find(*to) else {
                 continue;
             };
@@ -2138,13 +2233,7 @@ impl NextHops {
     ///
     /// Time: O(log n).
     pub(crate) fn kernel_route(&self, prefix: Prefix) -> Option<&KernelRoute> {
-        let kernel = self.kernel.as_ref()?;
-        let family = match prefix {
-            Prefix::V4 { .. } => &kernel.v4,
-            Prefix::V6 { .. } => &kernel.v6,
-            Prefix::Object(_) => return None,
-        };
-        family.routes.get(&prefix)?.first()
+        self.kernel.as_ref()?.route(prefix)
     }
 
     /// The copy of the kernel's routes.
@@ -2158,11 +2247,11 @@ impl NextHops {
     }
 
     /// Whether the kernel has a route to `prefix` or to a prefix that covers
-    /// it. (Not a default route: the copy has none.)
+    /// it. A default route covers no other than itself here.
     ///
     /// Time: O(w log n), as [`Kernel::lookup`].
     pub(crate) fn kernel_covers(&self, prefix: Prefix) -> bool {
-        (0..=prefix.prefix_len()).any(|len| {
+        (prefix.prefix_len().min(1)..=prefix.prefix_len()).any(|len| {
             let covering = Prefix::new(prefix.addr(), len);
             covering.is_some_and(|p| self.kernel_route(p).is_some())
         })

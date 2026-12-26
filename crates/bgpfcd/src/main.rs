@@ -342,7 +342,6 @@ fn spelled(change: GlobalChange) -> &'static str {
         GlobalChange::Convergence => "convergence",
         GlobalChange::Flowspec => "flowspec",
         GlobalChange::Dynamic => "dynamic-neighbors",
-        GlobalChange::IgpCost => "igp-cost",
         _ => "our own routes",
     }
 }
@@ -1421,9 +1420,9 @@ impl Coordinator<'_> {
             GlobalChange::Convergence
             | GlobalChange::Flowspec
             | GlobalChange::Dynamic
-            | GlobalChange::Own
-            | GlobalChange::IgpCost => Some(format!("{} changed", spelled(change))),
+            | GlobalChange::Own => Some(format!("{} changed", spelled(change))),
             // So is the startup setting in effect, whatever changed.
+            GlobalChange::NextHops => Some("next hops resolve otherwise".to_owned()),
             GlobalChange::RpkiStartup => Some(rpki::startup_note(&new.rpki)),
             GlobalChange::Log => {
                 bgpfc_log::init(new.log_level);
@@ -1733,8 +1732,10 @@ impl Coordinator<'_> {
                 .rib_tx
                 .send(RibMsg::SetMultipath(wiring::multipath(new)));
         }
-        if diff.global.contains(&GlobalChange::IgpCost) {
-            let _ = self.rib_tx.send(RibMsg::SetIgpCost(wiring::igp_cost(new)));
+        if diff.global.contains(&GlobalChange::NextHops) {
+            let cost = wiring::igp_cost(new);
+            let set = RibMsg::SetResolving(cost, new.resolve_via_default);
+            let _ = self.rib_tx.send(set);
         }
         // Before those that get labels.
         if diff.global.contains(&GlobalChange::Own) {

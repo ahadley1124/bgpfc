@@ -205,6 +205,8 @@ fn one(
         filters: HashMap::new(),
     };
     l.config.igp_cost = IgpCost::Learned;
+    // Next hops are looked for in BIRD's own tables, in which the kernel's are with `learn`.
+    l.config.resolve_via_default = false;
     l.config.threads = file.threads;
     if whole.protocols.is_empty() {
         let text = "No protocol is specified in the config file";
@@ -851,6 +853,7 @@ impl<'f> Lower<'f> {
         }
         protocols.sort_unstable();
         protocols.dedup();
+        self.config.resolve_via_default = !protocols.is_empty();
         let policy = self.filtering("kernel", channels);
         self.config.redistribute = Some(Redistribute {
             pos,

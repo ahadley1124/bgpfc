@@ -877,7 +877,7 @@ impl Hub {
             }
             RibMsg::SetDraining(peers) => self.each(|_| RibMsg::SetDraining(peers.clone())),
             RibMsg::SetTimes(on) => self.each(|_| RibMsg::SetTimes(on)),
-            RibMsg::SetIgpCost(source) => self.each(|_| RibMsg::SetIgpCost(source)),
+            RibMsg::SetResolving(cost, on) => self.each(|_| RibMsg::SetResolving(cost, on)),
             RibMsg::SetOrigination(own) => self.each(|_| RibMsg::SetOrigination(own.clone())),
             RibMsg::Igp(msg) => self.each(|_| RibMsg::Igp(msg.clone())),
             RibMsg::Room => self.each(|_| RibMsg::Room),

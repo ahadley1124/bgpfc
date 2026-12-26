@@ -459,11 +459,10 @@ fn resolution_takes_the_longest_match_and_the_lowest_metric() {
 }
 
 #[test]
-fn default_routes_our_routes_and_blackholes_resolve_nothing() {
-    // What reaches the RIB is what the FIB's filter keeps: never a default
-    // route, never bgpfcd's own routes (`bgpfc_fib::kernel::relevant`);
-    // blackholes are kept. A default route given anyway is not used, and
-    // a more specific blackhole shadows a covering route, as in the kernel.
+fn our_routes_and_blackholes_resolve_nothing_and_default_routes_if_told_to() {
+    // What reaches the RIB is what the FIB's filter keeps: never bgpfcd's
+    // own routes (`bgpfc_fib::kernel::relevant`); blackholes are kept.
+    // A more specific blackhole shadows a covering route, as in the kernel.
     let mut rib = Rib::new(LOCAL_AS);
     kernel(
         &mut rib,
@@ -474,7 +473,7 @@ fn default_routes_our_routes_and_blackholes_resolve_nothing() {
             via("::/0", "fe80::1", 2, 0),
         ]),
     );
-    assert_eq!(rib.kernel_routes(), Some(2));
+    assert_eq!(rib.kernel_routes(), Some(4));
     let (e1, _) = two_peers(&mut rib);
     send(&mut rib, &e1, &["198.51.100.0/24"], &[65_001], "192.0.2.66");
     send(&mut rib, &e1, &["198.51.101.0/24"], &[65_001], "192.0.2.67");
@@ -496,8 +495,76 @@ fn default_routes_our_routes_and_blackholes_resolve_nothing() {
     assert!(resolution(&rib, "192.0.2.67").is_resolved());
     assert_eq!(resolution(&rib, "203.0.113.1"), Resolution::Unresolved);
     assert_eq!(resolution(&rib, "2001:db8::1"), Resolution::Unresolved);
-    let best: Vec<Prefix> = rib.loc_rib(V4).map(|(p, _)| p).collect();
-    assert_eq!(best, vec![p("198.51.101.0/24")]);
+    let best = |rib: &Rib| -> Vec<Prefix> {
+        let all = [V4, V6].map(|f| rib.loc_rib(f).map(|(p, _)| p).collect::<Vec<_>>());
+        all.concat()
+    };
+    assert_eq!(best(&rib), [p("198.51.101.0/24")]);
+    // RFC 4271 §9.1.2.1 1): a default route matches every next hop, where no other does.
+    let out = outputs(|o| rib.set_through_default(true, now(), o));
+    rib.check_next_hops();
+    let mut installed: Vec<_> = fib(&out)
+        .into_iter()
+        .map(|f| (f.prefix, f.next_hop))
+        .collect();
+    installed.sort_by_key(|(p, _)| *p);
+    assert_eq!(
+        installed,
+        [
+            (p("198.51.102.0/24"), Some(hops("192.0.2.254", Some(2)))),
+            (p("2001:db8:1::/48"), Some(hops("fe80::1", Some(2)))),
+        ]
+    );
+    assert_eq!(resolution(&rib, "192.0.2.66"), Resolution::Unresolved);
+    assert_eq!(best(&rib).len(), 3);
+    // It goes, and comes back.
+    let (prefix, metric) = (p("0.0.0.0/0"), 0);
+    change(&mut rib, &[KernelChange::Gone { prefix, metric }]);
+    assert_eq!(best(&rib), [p("198.51.101.0/24"), p("2001:db8:1::/48")]);
+    let back = via("0.0.0.0/0", "192.0.2.254", 2, 0);
+    change(&mut rib, &[KernelChange::Route(back)]);
+    assert_eq!(best(&rib).len(), 3);
+    outputs(|o| rib.set_through_default(false, now(), o));
+    rib.check_next_hops();
+    assert_eq!(best(&rib), [p("198.51.101.0/24")]);
+}
+
+/// RFC 4271 §9.1.2: "if it would become unresolvable if the route was installed in the routing
+/// table, the BGP route MUST be excluded": one that covers its own next hop, and is more
+/// specific than what leads there. From one hop away the next hop is on the link.
+#[test]
+fn a_route_does_not_lead_to_its_own_next_hop() {
+    let far = super::peer("10.1.0.9", LOCAL_AS.0, 9);
+    let mut near = super::peer("10.0.0.1", 65_001, 1);
+    near.options.on_link_next_hops = true;
+    let mut rib = Rib::new(LOCAL_AS);
+    outputs(|o| rib.set_through_default(true, now(), o));
+    let routes = [
+        connected("10.0.0.0/24", 2),
+        via("0.0.0.0/0", "10.0.0.254", 2, 0),
+    ];
+    kernel(&mut rib, table(&routes));
+    for p in [&near, &far] {
+        outputs(|o| rib.peer_up(p.clone(), now(), o));
+    }
+    let nets = ["10.8.0.0/16", "10.8.1.0/24", "10.9.0.0/16"];
+    let a = attrs(&[65_009], "10.8.1.1");
+    outputs(|o| rib.update(far.addr, &announce(&nets, &a), now(), o));
+    let used = |rib: &Rib| -> Vec<Prefix> { rib.loc_rib(V4).map(|(p, _)| p).collect() };
+    assert_eq!(used(&rib), [p("10.9.0.0/16")]);
+    rib.check_next_hops();
+    // A route to the next hop that is more specific than theirs, by the same way.
+    let more = via("10.8.1.0/25", "10.0.0.254", 2, 0);
+    change(&mut rib, &[KernelChange::Route(more)]);
+    assert_eq!(used(&rib).len(), 3);
+    let (prefix, metric) = (more.prefix, more.metric);
+    change(&mut rib, &[KernelChange::Gone { prefix, metric }]);
+    assert_eq!(used(&rib), [p("10.9.0.0/16")]);
+    // On a network of ours.
+    let a = attrs(&[65_001], "10.0.0.1");
+    outputs(|o| rib.update(near.addr, &announce(&["10.0.0.0/25"], &a), now(), o));
+    rib.check_next_hops();
+    assert_eq!(used(&rib), [p("10.0.0.0/25"), p("10.9.0.0/16")]);
 }
 
 #[test]

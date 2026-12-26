@@ -76,6 +76,7 @@ fn follow_routes(monitor: &mut Monitor, tx: &SyncSender<Msg>) -> Result<(), Stri
     let mut mirror = snapshot.mirror;
     let all = mirror
         .routes()
+        .filter(|(p, ..)| p.prefix_len() > 0)
         .map(|(p, metric, used)| ((p, metric), used.protocol));
     if tx.send(Msg::Table(all.collect())).is_err() {
         return Ok(());
@@ -90,6 +91,8 @@ fn follow_routes(monitor: &mut Monitor, tx: &SyncSender<Msg>) -> Result<(), Stri
                 return Err("an interface or address went".to_owned());
             }
             match mirror.apply(&event) {
+                // Whether a default route goes to the others is said apart.
+                Ok(Some((prefix, _))) if prefix.prefix_len() == 0 => {}
                 Ok(Some(key)) => {
                     changed.push((key, mirror.used(&key).map(|u| u.protocol)));
                 }

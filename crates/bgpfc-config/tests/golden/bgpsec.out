@@ -18,7 +18,8 @@ Config {
     signing_key: Some(
         "/etc/bgpfc/router.pem",
     ),
-    igp_cost: Off,
+    igp_cost: Learned,
+    resolve_via_default: true,
     threads: None,
     route_times: false,
     originate: None,
