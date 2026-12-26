@@ -402,7 +402,7 @@ fn external_only(n: &Neighbor, kind: PeerKind, err: &mut impl FnMut(Pos, String)
         );
     }
     // RFC 4271 §6.3 has the check for external peers alone.
-    if n.first_as == crate::ast::FirstAs::Any {
+    if kind == PeerKind::Internal && n.first_as == crate::ast::FirstAs::Enforced {
         err(
             n.pos,
             format!(

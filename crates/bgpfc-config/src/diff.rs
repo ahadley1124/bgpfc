@@ -768,13 +768,13 @@ mod tests {
         let off = with("remote-as 65002; next-hop-check no;");
         let diff = ConfigDiff::between(&old, &off);
         assert_eq!(diff.reset, vec![addr("192.0.2.3")]);
-        let any = with("remote-as 65002; enforce-first-as no;");
-        let diff = ConfigDiff::between(&old, &any);
+        let enforced = with("remote-as 65002; enforce-first-as yes;");
+        let diff = ConfigDiff::between(&old, &enforced);
         assert_eq!(diff.reset, vec![addr("192.0.2.3")]);
         let client = with("remote-as 65002; route-server-client yes;");
         let diff = ConfigDiff::between(&old, &client);
         assert_eq!(diff.reset, vec![addr("192.0.2.3")]);
-        let on = with("remote-as 65002; next-hop-check yes; enforce-first-as yes;");
+        let on = with("remote-as 65002; next-hop-check yes; enforce-first-as no;");
         assert!(ConfigDiff::between(&old, &on).is_empty());
     }
 

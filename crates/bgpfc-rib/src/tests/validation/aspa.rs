@@ -253,3 +253,60 @@ fn a_walk_verifies_each_path_once_however_many_routes_share_it() {
     });
     assert_eq!(n, 0);
 }
+
+/// draft-ietf-sidrops-aspa-verification-29 §5.1: a path that "has a mismatched neighbor ASN"
+/// "is evaluated as Invalid" where nothing else turns it away. Not a route server's.
+#[test]
+fn a_path_of_another_as_is_invalid() {
+    let sent = |role, path: &[u32]| {
+        let data = records(&[(1, &[65_001, 65_002])]);
+        let mut rib = Rib::new(LOCAL_AS);
+        outputs(|o| rib.set_aspa(AspaMode::Monitor, now(), o));
+        outputs(|o| rib.validation_changed(only_records(records(&[])), now(), o));
+        let mut e1 = peer("10.0.0.1", 65_001, 1);
+        e1.role = Some(role);
+        e1.options.any_first_as = true;
+        outputs(|o| rib.peer_up(e1.clone(), now(), o));
+        send(&mut rib, &e1, path);
+        let first = verdicts(&rib)[0].1;
+        // And when the records change.
+        outputs(|o| rib.validation_changed(only_records(data), now(), o));
+        (first, verdicts(&rib)[0].1)
+    };
+    let (invalid, unknown) = (AspaState::Invalid, AspaState::Unknown);
+    let valid = AspaState::Valid;
+    assert_eq!(sent(Role::Provider, &[65_001, 1]), (unknown, valid));
+    assert_eq!(sent(Role::Provider, &[65_002, 1]), (invalid, invalid));
+    assert_eq!(sent(Role::Provider, &[]), (invalid, invalid));
+    assert_eq!(
+        sent(Role::RouteServerClient, &[65_002, 1]),
+        (unknown, valid)
+    );
+}
+
+/// Two neighbors with the same attributes: what one gets is not the other's.
+#[test]
+fn a_verdict_shared_by_two_neighbors_heeds_the_as_of_each() {
+    let mut rib = Rib::new(LOCAL_AS);
+    outputs(|o| rib.set_aspa(AspaMode::Monitor, now(), o));
+    outputs(|o| rib.validation_changed(only_records(records(&[])), now(), o));
+    let peers = [peer("10.0.0.1", 65_001, 1), peer("10.0.0.2", 65_002, 2)].map(|mut p| {
+        p.role = Some(Role::Provider);
+        p.options.any_first_as = true;
+        outputs(|o| rib.peer_up(p.clone(), now(), o));
+        let a = attrs(&[65_002, 1], "10.0.0.9");
+        outputs(|o| rib.update(p.addr, &announce(&["192.0.2.0/24"], &a), now(), o));
+        p.addr
+    });
+    let data = records(&[(1, &[65_002])]);
+    outputs(|o| rib.validation_changed(only_records(data), now(), o));
+    let mut found = verdicts(&rib);
+    found.sort_by_key(|(peer, ..)| *peer);
+    let expected = [AspaState::Invalid, AspaState::Valid];
+    let expected: Vec<_> = peers
+        .into_iter()
+        .zip(expected)
+        .map(|(p, v)| (p, v, None))
+        .collect();
+    assert_eq!(found, expected);
+}

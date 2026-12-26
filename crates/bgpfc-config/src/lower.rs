@@ -2550,7 +2550,7 @@ impl NeighborBuilder {
             client: self.client.value.unwrap_or(false).into(),
             local_as: self.local_as.value,
             next_hop_check: self.next_hop_check.value.unwrap_or(true).into(),
-            first_as: self.first_as.value.unwrap_or(true).into(),
+            first_as: self.first_as.value.unwrap_or(false).into(),
             flow_validation: self.flow_validation.value.unwrap_or(true).into(),
             segment_routing: self.segment_routing.value,
             route_server_client: self.route_server_client.value.unwrap_or(false).into(),

@@ -7,9 +7,6 @@ confederation-validation.conf:5:1: neighbor 192.0.2.2: remote-as 65002 is our co
 confederation-validation.conf:6:1: neighbor 192.0.2.3: role peer needs an external session, but remote-as 65003 is in our confederation (RFC 9234 §4)
   neighbor 192.0.2.3 {
   ^
-confederation-validation.conf:6:1: neighbor 192.0.2.3: `enforce-first-as` is for external sessions, but remote-as 65003 is in our confederation
-  neighbor 192.0.2.3 {
-  ^
 confederation-validation.conf:6:1: neighbor 192.0.2.3: `graceful-shutdown yes` needs an external session, but remote-as 65003 is in our confederation (RFC 8326 §4)
   neighbor 192.0.2.3 {
   ^

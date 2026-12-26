@@ -51,7 +51,7 @@ use crate::store::{Destination, PeerId, Route, Table, Verdicts};
 use crate::walk::Before;
 use crate::{
     Acting, Checks, Decide, Dirty, Held, Judged, LocalSource, Output, PeerInfo, PeerState,
-    Policies, Rib, Scratch, Sink, To, bgpsec, judge, unused, verdict_on_path,
+    Policies, Rib, Scratch, Sink, To, bgpsec, from_neighbor, judge, unused, verdict_on_hops,
 };
 
 /// What became of a route a change of validation state moved, once the
@@ -1506,13 +1506,14 @@ impl Pass<'_> {
         let (Some(info), Some(direction), true) = (info, direction, mode.verifies()) else {
             return AspaState::Disabled;
         };
-        self.verdicts
+        let verdict = (self.verdicts)
             .entry((Arc::as_ptr(received).addr(), direction))
             .or_insert_with(|| {
-                let verdict = verdict_on_path(self.source, mode, info, received);
+                let verdict = verdict_on_hops(self.source, mode, info, received);
                 (Arc::clone(received), verdict)
             })
-            .1
+            .1;
+        from_neighbor(verdict, info, received)
     }
 
     /// Count a route judged again whose next hop went from `was` to

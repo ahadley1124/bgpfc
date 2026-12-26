@@ -259,7 +259,7 @@ neighbor-item
              | "bgpsec" ( yes-no | "required" ) ";"  (* default no; see "Signed paths" *)
              | "bgpsec-not-valid" ( "accept" | "drop" ) ";"
                                                      (* default accept; external neighbors with `bgpsec` *)
-             | "enforce-first-as" yes-no ";"         (* default yes; external neighbors only *)
+             | "enforce-first-as" yes-no ";"         (* default no; external neighbors only *)
              | "prefer-older" yes-no ";"             (* default no; see "Route selection" *)
              | "flowspec-validation" yes-no ";"      (* default yes; see "Flow specifications" *)
              | "segment-routing" yes-no ";"          (* default: yes for a neighbor of our AS or
@@ -1747,7 +1747,7 @@ policy TO-MEMBER {
 }
 template MEMBER {
   import FROM-MEMBER; export TO-MEMBER;
-  route-server-client yes; role rs;
+  route-server-client yes; role rs; enforce-first-as yes;
   maximum-prefix ipv4-unicast 50000;
 }
 neighbor 192.0.2.11 { template MEMBER; remote-as 64511; }
@@ -1756,7 +1756,7 @@ neighbor 192.0.2.11 { template MEMBER; remote-as 64511; }
 A member that wants a route kept from AS 64512 gives it the community `0:64512`.
 `role rs` adds the Only to Customer attribute, which RFC 9234 has a route server
 do, and `rpki` drops Invalid routes for every member at once. A path must still
-start with the member's own AS (RFC 7948 §4.5), unless `enforce-first-as no`.
+start with the member's own AS (RFC 7948 §4.5): `enforce-first-as yes` in the template.
 With `next-hop-check`, on by default, a next hop outside the exchange's network
 is refused; one that is another member's address is not, so an import policy that
 minds next-hop hijacking (§4.8) has to look at it. A route server wants `fib {
@@ -1769,14 +1769,14 @@ Customer: the neighbor is our transit provider (RFC 9234 §4). The names
 are those of RFC 9234 §4.1, and the Role is ours, the one the OPEN
 carries in the BGP Role capability, not the neighbor's. `provider` makes
 the neighbor our customer, `rs` and `rs-client` a route server and its
-client, `peer` a lateral peer. From a route server (`role rs-client;`) a
-route is taken although its AS_PATH does not start with the neighbor's AS,
-which the server leaves out (RFC 7947 §2.2.2.1). `enforce-first-as no;`
-says the same without a Role, for a route server that has none configured
-for us, and takes routes without any path as well, as BIRD does: from any other
-external neighbor such a route is taken for a withdrawal (RFC 4271 §6.3, RFC 7606
-§7.2), and it should stay so. A change
-of it resets the session. The neighbor must state the matching Role
+client, `peer` a lateral peer. With
+`enforce-first-as yes;` a route whose AS_PATH does not start with the
+neighbor's AS, or is empty, is taken for a withdrawal (RFC 4271 §6.3, RFC 7606
+§7.2), but not from a route server (`role rs-client;`), which leaves its AS out
+(RFC 7947 §2.2.2.1). It is `no` by default, as in BIRD: the RFC says that a
+router "MAY check" it. Say `yes` for every neighbor that is no route server
+([`hardening.md`](hardening.md)). Without it, ASPA verification finds such a path
+Invalid by itself. A change of it resets the session. The neighbor must state the matching Role
 (Provider with Customer, RS with RS-Client, Peer with Peer, RFC 9234
 §4.2, Table 2); if it states another, or several that differ, the
 session is refused with OPEN Message Error / Role Mismatch (subcode 11).
@@ -2076,8 +2076,8 @@ neighbor 198.51.100.1 { remote-as 64511; bgpsec yes; import IN; export OUT; }
   are. A `bgpsec` block that comes or goes starts the sessions concerned again.
 - Not with `confederation` or `local-as`, where a path would have more than one AS of
   ours (RFC 8205 §4.3, RFC 8206). A client of a route server (`route-server-client`)
-  gets our AS in the signed path with a count of 0, and only a neighbor with
-  `enforce-first-as no`, or a `role` of `rs-client`, may send us one.
+  gets our AS in the signed path with a count of 0, and only a neighbor with a
+  `role` of `rs-client` may send us one.
 
 **When caches disagree.** bgpfcd validates with the VRPs of exactly one
 cache at a time: the most preferred cache it is in sync with (RFC 8210 §4:
