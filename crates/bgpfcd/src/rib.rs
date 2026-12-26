@@ -107,6 +107,17 @@ pub(crate) fn spawn(
         .expect("spawning the rib thread");
 }
 
+/// Whether `msg` may be about all routes of a neighbor, or of the table.
+fn is_large(msg: &RibMsg) -> bool {
+    matches!(
+        msg,
+        RibMsg::PeerDown { .. }
+            | RibMsg::SetPolicies { .. }
+            | RibMsg::Validation(_)
+            | RibMsg::SetEnforcement(_)
+    )
+}
+
 fn run(
     mut rib: Rib,
     mut settings: RibSettings,
@@ -162,7 +173,7 @@ fn run(
         #[cfg(feature = "profiling")]
         let seen = msg.as_ref().map(|m| loads.before(m));
         if let Some(msg) = msg {
-            shrink.changed(now);
+            shrink.changed(now, is_large(&msg));
             feed.before(&rib, &msg);
             if let Some(start) = &mut start {
                 start.before(&msg, now);
