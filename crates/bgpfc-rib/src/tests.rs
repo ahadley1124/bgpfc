@@ -1402,6 +1402,62 @@ fn a_next_hop_that_is_our_own_address_is_ignored() {
     assert_eq!(fib(&out)[0].next_hop, Some(gw("10.0.0.1")));
 }
 
+/// RFC 4271 §6.3: "If a prefix in the NLRI field is semantically incorrect (e.g., an
+/// unexpected multicast IP address), an error SHOULD be logged locally, and the prefix SHOULD
+/// be ignored."
+#[test]
+fn bogus_prefixes_are_ignored_and_reported_once_a_part() {
+    let mut rib = Rib::new(LOCAL_AS);
+    let mut from = peer("10.0.0.1", 65_001, 1);
+    from.prefix_limits = vec![PrefixLimit {
+        family: V4,
+        counted: Counted::Received,
+        max: 2,
+        warn_at: None,
+        over: Over::End { restart: None },
+    }];
+    outputs(|o| rib.peer_up(from.clone(), now(), o));
+    let a = attrs(&[65_001], "10.0.0.1");
+    let mut d = announce(
+        &["127.0.0.0/8", "203.0.113.0/24", "224.0.0.0/4", "0.1.0.0/16"],
+        &a,
+    );
+    d.message.mp_reach = announce(&["ff00::/8", "2001:db8:1::/48"], &{
+        attrs(&[65_001], "2001:db8::1")
+    })
+    .message
+    .mp_reach;
+    let out = outputs(|o| rib.update(from.addr, &d, now(), o));
+    let reported: Vec<_> = (out.iter())
+        .filter_map(|o| match o {
+            Output::BogusPrefixes {
+                peer,
+                family,
+                routes,
+                first,
+            } => Some((*peer, *family, *routes, *first)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reported,
+        [
+            (from.addr, V4, 3, p("127.0.0.0/8")),
+            (from.addr, V6, 1, p("ff00::/8"))
+        ]
+    );
+    let sent: Vec<Prefix> = fib(&out).iter().map(|c| c.prefix).collect();
+    assert_eq!(sent, [p("203.0.113.0/24"), p("2001:db8:1::/48")]);
+    let input = rib.peer_stats(from.addr).unwrap().input;
+    assert_eq!((input.announced, input.refused, input.rejected), (6, 4, 0));
+    // They count towards no limit, and the session goes on.
+    assert!(rib.peer(from.addr).is_some());
+    // Nor does a default route or a private one have to do with them.
+    let d = announce(&["0.0.0.0/0"], &a);
+    outputs(|o| rib.update(from.addr, &d, now(), o));
+    assert_eq!(rib.routes(V4, p("0.0.0.0/0")).len(), 1);
+}
+
 #[test]
 fn own_address_next_hops_per_part_family_and_limit() {
     // RFC 4760 §3: the RFC 4271 §6.3 a) rule holds for MP_REACH_NLRI next

@@ -355,6 +355,13 @@ then its action: `accept` and `reject` decide the route, `next` continues
 with the following term keeping the modifications. If no term decides, the
 route is rejected (AGENTS.md §3, "Policy").
 
+An import policy does not see routes to what is no network of hosts: they are ignored,
+with a warning, whatever it says (RFC 4271 §6.3), as BIRD does. Those are `127.0.0.0/8`,
+`224.0.0.0/4`, `255.255.255.255/32` and `0.0.0.0/8` (but not `0.0.0.0/0`, nor any other
+prefix at that address), `::1`, `fe80::/10` and `ff00::/8`, and what is within them or
+holds such an IPv4 address in an IPv6 one. Private networks and others that should not be
+seen on the internet are for the policy to reject.
+
 `set community add` adds the values the route does not carry, `remove`
 takes the named values away, and `replace` leaves the route with the
 values it names and no others (RFC 8642 §6 asks that this be documented).

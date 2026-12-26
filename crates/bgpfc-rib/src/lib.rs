@@ -770,6 +770,19 @@ pub enum Output {
         /// The first of them.
         first: Prefix,
     },
+    /// Routes ignored because their prefixes are no networks of hosts
+    /// ([`Prefix::is_bogus`]). RFC 4271 §6.3: "an error SHOULD be logged locally, and the
+    /// prefix SHOULD be ignored". The caller logs them; the session stays up.
+    BogusPrefixes {
+        /// The peer that sent them.
+        peer: IpAddr,
+        /// Their family.
+        family: AddressFamily,
+        /// How many there were in a part of an UPDATE.
+        routes: usize,
+        /// The first of them.
+        first: Prefix,
+    },
     /// Routes in the Adj-RIBs-In changed RFC 6811 validation state with
     /// the validation source (see [`Rib::validation_changed`]): one report
     /// per change of the source, counted, with the routes that moved among
@@ -1544,7 +1557,7 @@ struct Scratch {
     /// The limits that a route was past, and was not kept for.
     discarded: Vec<PrefixLimit>,
     /// The parts of the UPDATE ignored for their next hop (RFC 4271
-    /// §6.3) or as route leaks (RFC 9234 §5), reported before what the
+    /// §6.3) or as route leaks (RFC 9234 §5), and the prefixes ignored, reported before what the
     /// UPDATE changed.
     ignored: Vec<Output>,
     batches: Batches,
@@ -1638,6 +1651,31 @@ impl Scratch {
         if !self.discarded.contains(&limit) {
             self.discarded.push(limit);
         }
+    }
+
+    /// Note that `prefix`, from the peer at `from`, is ignored. The routes of one part of an
+    /// UPDATE come one after the other, and are one report.
+    ///
+    /// Time: O(1).
+    fn note_bogus(&mut self, from: (IpAddr, AddressFamily), prefix: Prefix) {
+        self.input.refused += 1;
+        if let Some(Output::BogusPrefixes {
+            peer,
+            family,
+            routes,
+            ..
+        }) = self.ignored.last_mut()
+            && (*peer, *family) == from
+        {
+            *routes += 1;
+            return;
+        }
+        self.ignored.push(Output::BogusPrefixes {
+            peer: from.0,
+            family: from.1,
+            routes: 1,
+            first: prefix,
+        });
     }
 
     /// Note that import policy dropped a route of `family`.
@@ -2632,6 +2670,12 @@ impl Rib {
                     look_at(&self.tables, &nexthops.pool, family, next);
                 }
                 let path = path_at(path_ids, k);
+                // RFC 4271 §6.3: "the prefix SHOULD be ignored", whatever policy says. There is
+                // no route to it from before that would have to go: none is ever kept.
+                if family.is_unicast() && prefix.is_bogus() {
+                    scratch.note_bogus((info.addr, family), prefix);
+                    continue;
+                }
                 let before = limits.map(|l| l.map(|l| state.counted_with(&l, &scratch.counts)));
                 let kept = receive(
                     cx,
