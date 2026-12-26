@@ -73,6 +73,9 @@ use crate::text;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a thread may take to answer a query.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the RIB and the FIB thread may take. A question waits behind the updates that
+/// were there before it, and whoever asks waits better than hears that nobody is there.
+const TABLE_TIMEOUT: Duration = Duration::from_mins(1);
 /// Octets of a listing gathered before a write to the client.
 const LISTING_BUFFER: usize = 64 << 10;
 /// HTTP connections served at once; the rest are refused with 503.
@@ -1553,7 +1556,7 @@ impl<T> Later<T> {
     /// It does not come, or bgpfcd is still starting.
     pub(crate) fn get(self) -> Result<T, String> {
         let from = self.from.ok_or("rib thread gone")?;
-        let reply = from.recv_timeout(QUERY_TIMEOUT);
+        let reply = from.recv_timeout(TABLE_TIMEOUT);
         let reply = reply.map_err(|_| "rib did not answer".to_owned())?;
         (self.take)(reply).ok_or_else(|| "bgpfcd is starting".to_owned())
     }
@@ -1686,7 +1689,7 @@ fn clear_damping(ctx: &Ctx, peer: Option<IpAddr>) -> Result<Reply, String> {
     ctx.rib
         .send(RibMsg::ClearDamping(peer, tx))
         .map_err(|_| "rib thread gone".to_owned())?;
-    rx.recv_timeout(QUERY_TIMEOUT)
+    rx.recv_timeout(TABLE_TIMEOUT)
         .map(|n| ok_reply(&format!("{n} routes in use again")))
         .map_err(|_| "rib did not answer".to_owned())
 }
@@ -3411,7 +3414,7 @@ fn ask_fib(ctx: &Ctx, after: Option<Prefix>) -> Result<Receiver<FibReport>, Stri
 }
 
 fn fib_answer(from: &Receiver<FibReport>) -> Result<FibReport, String> {
-    let answer = from.recv_timeout(QUERY_TIMEOUT);
+    let answer = from.recv_timeout(TABLE_TIMEOUT);
     answer.map_err(|_| "fib did not answer".to_owned())
 }
 
