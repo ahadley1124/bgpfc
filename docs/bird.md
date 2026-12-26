@@ -138,7 +138,9 @@ numbers. What differs:
 - The communities of a route are in order, where BIRD has them as they came and were added.
 - `Internal route handling values` are BIRD's numbers for its routes, of which there are none here: they
   are 0.
-- `Route change stats` have `---` for what bgpfcd does not count, and those of a `pipe` the routes
-  that are there now.
+- `Route change stats` have `---` for what bgpfcd does not count: what was exported, and what a
+  limit that blocks has left out. Those of a `pipe` are the routes that are there now.
+- `exported` leaves out the routes that a neighbor is not told of since their next hop is that
+  neighbor (RFC 4271 §5.1.3), which BIRD does not tell of either, but counts.
 - `show memory` says what the process has, all together, and `show status` that it is bgpfc
   that answers for BIRD 3.4.1.

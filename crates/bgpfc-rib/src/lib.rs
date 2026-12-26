@@ -1168,6 +1168,8 @@ pub struct InputCounters {
     pub announced: u64,
     /// Routes withdrawn, whether there were any or not.
     pub withdrawn: u64,
+    /// Those that there were not.
+    pub withdrawn_in_vain: u64,
     /// Those announced that are kept from the Adj-RIB-In whatever policy says, such as
     /// looped ones.
     pub refused: u64,
@@ -1193,6 +1195,7 @@ impl InputCounters {
     fn add(&mut self, more: &InputCounters) {
         self.announced += more.announced;
         self.withdrawn += more.withdrawn;
+        self.withdrawn_in_vain += more.withdrawn_in_vain;
         self.refused += more.refused;
         self.rejected += more.rejected;
         self.duplicate_announcements += more.duplicate_announcements;
@@ -2480,17 +2483,11 @@ impl Rib {
             if let Some(rejected) = rejected.get_mut(family) {
                 rejected.remove(&(prefix, path.0));
             }
-            if let Some(table) = self.tables.get_mut(family) {
-                withdraw(
-                    decide,
-                    nexthops,
-                    table,
-                    family,
-                    prefix,
-                    (id, path.0),
-                    scratch,
-                );
-            }
+            let from = (id, path.0);
+            let was_there = self.tables.get_mut(family).is_some_and(|table| {
+                withdraw(decide, nexthops, table, family, prefix, from, scratch)
+            });
+            scratch.input.withdrawn_in_vain += u64::from(!was_there);
         }
         scratch.withdrawn = scratch.dirty.len();
         self.s.peer_mut(id).limits.rejected = rejected;
@@ -5058,9 +5055,14 @@ fn receive(
                 .off_link
                 .get_or_insert((family, prefix, route.next_hop().addr));
         }
+        let is_rejected = route.held == Some(Held::Policy);
+        let again = scratch.input.duplicate_announcements;
         let table = tables.or_default(family);
         let route = (route, path);
         announce(decide, nexthops, table, family, prefix, route, scratch);
+        if is_rejected && scratch.input.duplicate_announcements == again {
+            scratch.input.rejected += 1;
+        }
         true
     } else {
         // Not kept, and one the peer sent before for the prefix goes too:
@@ -5251,7 +5253,7 @@ fn withdraw(
     prefix: Prefix,
     from: (PeerId, u32),
     scratch: &mut Scratch,
-) {
+) -> bool {
     let at = (family, prefix, from);
     match Ipv4Key::new(prefix) {
         Some(k) => withdraw_in(decide, nexthops, &mut table.v4, k, at, scratch),
@@ -5285,12 +5287,12 @@ fn withdraw_in<K: Key>(
     key: K,
     (family, prefix, (id, path)): (AddressFamily, Prefix, (PeerId, u32)),
     scratch: &mut Scratch,
-) {
+) -> bool {
     let Some(dest) = map.get_mut(key) else {
-        return;
+        return false;
     };
     let Some(i) = dest.position(id, path) else {
-        return;
+        return false;
     };
     let old = nexthops.best(dest);
     let removed = nexthops.take(prefix, dest, i);
@@ -5314,6 +5316,7 @@ fn withdraw_in<K: Key>(
         new,
         merged: false,
     });
+    true
 }
 
 /// Add or replace the route `route`'s peer sent for `prefix` with Path

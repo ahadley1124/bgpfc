@@ -135,13 +135,11 @@ fn nothing_is_noted_unless_it_is_watched() {
     rib.changes(|_| n += 1);
     assert_eq!(n, 2);
     rib.changes(|c| panic!("{c:?}"));
-    assert_eq!(
-        rib.peer_stats(e1.addr)
-            .unwrap()
-            .input
-            .duplicate_announcements,
-        1
-    );
+    // Nor is there anything left to withdraw.
+    outputs(|o| rib.update(e1.addr, &withdraw(&["192.0.2.0/24"]), now(), o));
+    let input = rib.peer_stats(e1.addr).unwrap().input;
+    assert_eq!((input.announced, input.duplicate_announcements), (2, 1));
+    assert_eq!((input.withdrawn, input.withdrawn_in_vain), (2, 1));
 }
 
 #[test]
