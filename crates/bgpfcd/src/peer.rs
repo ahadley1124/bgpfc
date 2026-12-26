@@ -858,6 +858,22 @@ impl Peer {
             let Some(kind) = self.fsm.expired(now) else {
                 break;
             };
+            // RFC 4271 §6.5: the session ends "If a system does not receive successive
+            // KEEPALIVE, UPDATE, and/or NOTIFICATION messages within the period". This thread
+            // may have waited for the RIB thread that long, with what the neighbor sent
+            // meanwhile in the queue: that has been received, and starts the timer again.
+            if kind == TimerKind::Hold
+                && let Ok(input) = self.rx.try_recv()
+            {
+                // The neighbor has waited for ours as long.
+                if self.fsm.has_expired(TimerKind::Keepalive, now) {
+                    self.event(TimerKind::Keepalive.event(), now);
+                }
+                if !self.input(input) {
+                    return false;
+                }
+                continue;
+            }
             self.event(kind.event(), now);
         }
         true
@@ -3283,6 +3299,36 @@ mod tests {
                 "{case:?}"
             );
         }
+    }
+
+    /// RFC 4271 §6.5: what the neighbor has sent counts though nobody has looked at it yet, as
+    /// when this thread has waited for the RIB thread longer than the Hold Time.
+    #[test]
+    fn what_waits_in_the_queue_keeps_the_session() {
+        let (mut peer, _rib, _theirs) = established(&[], &[]);
+        let conn = peer.conn.as_ref().unwrap().id;
+        let heard_long_ago = |peer: &mut Peer| {
+            let then = Instant::now().checked_sub(Duration::from_secs(91)).unwrap();
+            peer.event(Event::KeepAliveMsg, then);
+            assert!(peer.fsm.has_expired(TimerKind::Hold, Instant::now()));
+        };
+        heard_long_ago(&mut peer);
+        for input in [
+            PeerInput::Updates,
+            PeerInput::Message {
+                conn,
+                message: Ok(Inbound::Keepalive),
+            },
+        ] {
+            peer.tx.send(input).unwrap();
+        }
+        assert!(peer.expire());
+        assert_eq!(peer.fsm.state(), State::Established);
+        assert!(!peer.fsm.has_expired(TimerKind::Hold, Instant::now()));
+        // Nothing has come: the session ends as ever.
+        heard_long_ago(&mut peer);
+        assert!(peer.expire());
+        assert_eq!(peer.fsm.state(), State::Idle);
     }
 
     /// A peer thread with its session Established, whatever `ours` and
