@@ -31,6 +31,8 @@ pub struct Config {
     pub netns: Option<PathBuf>,
     /// `control { socket PATH; }`.
     pub socket: Option<PathBuf>,
+    /// `control { bird-socket PATH; }`: the one for BIRD's `birdc`.
+    pub bird_socket: Option<PathBuf>,
     /// `fib { ... }`.
     pub fib: Fib,
     /// `prefix-list NAME { ... }`.

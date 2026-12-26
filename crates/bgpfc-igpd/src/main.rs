@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod args;
+mod bird;
 mod control;
 mod daemon;
 mod fib;

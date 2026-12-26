@@ -156,6 +156,64 @@ pub struct ShowBfd {
     pub verbose: bool,
 }
 
+/// What `show ospf` is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ospf {
+    /// The process.
+    Summary,
+    /// Its interfaces.
+    Interfaces,
+    /// Its neighbors.
+    Neighbors,
+    /// The routers and networks, and what each has: `state`, or without what is attached
+    /// to them `topology`.
+    Topology {
+        /// With what is attached.
+        state: bool,
+        /// Those that cannot be reached too.
+        all: bool,
+    },
+    /// The LSAs.
+    Lsas(Lsas),
+}
+
+/// Where LSAs are flooded to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flooded {
+    /// Everywhere.
+    Global,
+    /// In this area.
+    Area(u32),
+    /// On a link.
+    Link,
+}
+
+/// Which LSAs `show ospf lsadb` shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lsas {
+    /// Those that are flooded so far.
+    pub flooded: Option<Flooded>,
+    /// Those of this type.
+    pub kind: Option<u32>,
+    /// Those with this Link State ID.
+    pub id: Option<u32>,
+    /// Those of this router.
+    pub router: Option<u32>,
+    /// Those of our own.
+    pub ours: bool,
+}
+
+/// `show ospf`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShowOspf {
+    /// What of it.
+    pub what: Ospf,
+    /// Of this process.
+    pub name: Option<String>,
+    /// On the interfaces whose name matches.
+    pub interface: Option<String>,
+}
+
 /// How times are shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TimeFormat {
@@ -220,6 +278,8 @@ pub enum Command {
     ShowBfdSessions(ShowBfd),
     /// `show mpls ranges`.
     ShowMplsRanges,
+    /// `show ospf`.
+    ShowOspf(ShowOspf),
     /// Something of a protocol that has commands of its own.
     ShowOther {
         /// Which kind of protocol.
@@ -694,10 +754,17 @@ fn show(t: &mut Tokens) -> Result<Command, String> {
 
 /// What is shown of protocols that have a command of their own each.
 fn other(t: &mut Tokens) -> Result<Command, String> {
-    let found = if t.word("ospf") {
-        ospf(t)?;
-        Some("OSPF")
-    } else {
+    if t.word("ospf") {
+        let what = ospf(t)?;
+        let name = name(t);
+        let on_interfaces = matches!(what, Ospf::Interfaces | Ospf::Neighbors);
+        return Ok(Command::ShowOspf(ShowOspf {
+            what,
+            name,
+            interface: if on_interfaces { text(t) } else { None },
+        }));
+    }
+    let found = {
         let kinds: [(&str, &str, &[&str]); 3] = [
             ("rip", "RIP", &["interfaces", "neighbors"]),
             ("radv", "RAdv", &["interfaces"]),
@@ -725,28 +792,47 @@ fn other(t: &mut Tokens) -> Result<Command, String> {
     Ok(Command::ShowOther { kind, name: of })
 }
 
-fn ospf(t: &mut Tokens) -> Result<(), String> {
-    if t.word("interface") || t.word("neighbors") {
-        return Ok(());
+fn ospf(t: &mut Tokens) -> Result<Ospf, String> {
+    if t.word("interface") {
+        return Ok(Ospf::Interfaces);
     }
-    if t.word("state") || t.word("topology") {
-        t.word("all");
-        return Ok(());
+    if t.word("neighbors") {
+        return Ok(Ospf::Neighbors);
     }
-    if t.word("lsadb") {
-        let id = |t: &mut Tokens| match t.next() {
-            Some(Token::Number(_) | Token::Ip(IpAddr::V4(_))) => Ok(()),
-            _ => Err("Router ID expected".to_owned()),
-        };
-        loop {
-            if t.word("area") || t.word("type") || t.word("lsid") || t.word("router") {
-                id(t)?;
-            } else if !(t.word("global") || t.word("link") || t.word("self")) {
-                break;
-            }
+    for (word, state) in [("state", true), ("topology", false)] {
+        if t.word(word) {
+            let all = t.word("all");
+            return Ok(Ospf::Topology { state, all });
         }
     }
-    Ok(())
+    if !t.word("lsadb") {
+        return Ok(Ospf::Summary);
+    }
+    let mut lsas = Lsas::default();
+    let id = |t: &mut Tokens| match t.next() {
+        Some(Token::Number(n)) => Ok(n),
+        Some(Token::Ip(IpAddr::V4(a))) => Ok(a.to_bits()),
+        _ => Err("Router ID expected".to_owned()),
+    };
+    loop {
+        if t.word("area") {
+            lsas.flooded = Some(Flooded::Area(id(t)?));
+        } else if t.word("global") {
+            lsas.flooded = Some(Flooded::Global);
+        } else if t.word("link") {
+            lsas.flooded = Some(Flooded::Link);
+        } else if t.word("type") {
+            lsas.kind = Some(id(t)?);
+        } else if t.word("lsid") {
+            lsas.id = Some(id(t)?);
+        } else if t.word("router") {
+            lsas.router = Some(id(t)?);
+        } else if t.word("self") {
+            lsas.ours = true;
+        } else {
+            return Ok(Ospf::Lsas(lsas));
+        }
+    }
 }
 
 fn bfd(t: &mut Tokens) -> Result<ShowBfd, String> {
@@ -962,10 +1048,17 @@ mod tests {
         );
         assert_eq!(
             p("show ospf lsadb area 0 type 5 lsid 10.0.0.0 self ospf1"),
-            Command::ShowOther {
-                kind: "OSPF",
-                name: Some("ospf1".to_owned())
-            }
+            Command::ShowOspf(ShowOspf {
+                what: Ospf::Lsas(Lsas {
+                    flooded: Some(Flooded::Area(0)),
+                    kind: Some(5),
+                    id: Some(0x0a00_0000),
+                    router: None,
+                    ours: true,
+                }),
+                name: Some("ospf1".to_owned()),
+                interface: None,
+            })
         );
         assert_eq!(
             p("debug all { states, packets }"),

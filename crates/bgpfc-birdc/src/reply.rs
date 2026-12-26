@@ -2,7 +2,7 @@
 //! digits in answer. A minus sign after the number says that more lines follow, and a space
 //! in place of number and sign that the line has the number of the one before.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read as _, Write};
 
 /// The numbers of answers.
 pub mod code {
@@ -82,6 +82,16 @@ pub mod code {
     pub const BFD: u16 = 1020;
     /// A range of labels.
     pub const MPLS: u16 = 1026;
+    /// OSPF's neighbors.
+    pub const OSPF_NEIGHBORS: u16 = 1013;
+    /// OSPF.
+    pub const OSPF: u16 = 1014;
+    /// OSPF's interfaces.
+    pub const OSPF_INTERFACES: u16 = 1015;
+    /// OSPF's routers and networks.
+    pub const OSPF_TOPOLOGY: u16 = 1016;
+    /// OSPF's LSAs.
+    pub const OSPF_LSAS: u16 = 1017;
     /// The heading of the protocols.
     pub const PROTOCOLS: u16 = 2002;
     /// The heading of the summary of interfaces.
@@ -111,13 +121,72 @@ pub mod code {
 /// The request that has a connection to the socket of `bgpfcctl` go on as one of `birdc`'s.
 pub const SWITCH: &str = "bird";
 
+/// The version of BIRD whose commands and answers these are.
+pub const VERSION: &str = "2.20.1";
+
 /// The longest command.
 pub const LONGEST: usize = 4096;
+
+/// Where an answer goes.
+pub trait Out {
+    /// A line of it, with more to come.
+    ///
+    /// # Errors
+    /// Of writing.
+    fn line(&mut self, code: u16, text: &str) -> io::Result<()>;
+
+    /// The last line.
+    ///
+    /// # Errors
+    /// Of writing.
+    fn end(&mut self, code: u16, text: &str) -> io::Result<()>;
+}
+
+/// Answer the commands that come from `from`, one after the other, until the client goes:
+/// `answer` has one in full, and where its answer goes. `hello` greets the client.
+///
+/// # Errors
+/// Of reading and writing.
+pub fn serve(
+    from: &mut impl BufRead,
+    to: impl Write,
+    hello: &str,
+    mut answer: impl FnMut(&str, &mut dyn Out) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut reply = Reply::new(to);
+    reply.end(code::WELCOME, hello)?;
+    loop {
+        let mut raw = Vec::new();
+        let limit = u64::try_from(LONGEST).unwrap_or(u64::MAX);
+        if from.take(limit).read_until(b'\n', &mut raw)? == 0 {
+            return Ok(());
+        }
+        if raw.last() != Some(&b'\n') {
+            // What is left of it would be taken for the next one.
+            return reply.end(code::TOO_LONG, "Command too long");
+        }
+        let line = String::from_utf8_lossy(&raw);
+        match line.trim() {
+            "" => reply.end(code::OK, "")?,
+            line => answer(line, &mut reply)?,
+        }
+    }
+}
 
 /// Writes one answer after the other.
 pub struct Reply<W> {
     out: W,
     last: Option<u16>,
+}
+
+impl<W: Write> Out for Reply<W> {
+    fn line(&mut self, code: u16, text: &str) -> io::Result<()> {
+        Reply::line(self, code, text)
+    }
+
+    fn end(&mut self, code: u16, text: &str) -> io::Result<()> {
+        Reply::end(self, code, text)
+    }
 }
 
 impl<W: Write> Reply<W> {

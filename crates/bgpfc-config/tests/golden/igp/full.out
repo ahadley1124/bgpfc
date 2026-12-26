@@ -7,6 +7,9 @@ Config {
     socket: Some(
         "/run/bgpfc-igpd/igpd.sock",
     ),
+    bird_socket: Some(
+        "/run/bgpfc-igpd/bird.ctl",
+    ),
     fib: Fib {
         mode: Install,
         table: 254,

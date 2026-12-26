@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, sync_channel};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use bgpfc_birdc::command::{Command, TimeFormat};
 use bgpfc_config::ast::FibMode;
 use bgpfc_config::igp::{self, Config};
 use bgpfc_control::proto::Response;
@@ -16,7 +17,7 @@ use bgpfc_wire::prefix::Prefix;
 use crate::fib::{self, FibMsg, Wanted};
 use crate::kernel::{self, KernelRoute, spawn};
 use crate::speaker::{Between, Changed, Found, Speaker};
-use crate::{control, isis, ospf, show, show_isis};
+use crate::{bird, control, isis, ospf, show, show_isis};
 
 /// Messages that wait at most: a reader of packets waits then, and the kernel's queues
 /// fill.
@@ -49,6 +50,8 @@ pub(crate) enum Msg {
     Routes(Vec<KernelRoute>),
     /// A command, and where the answer goes.
     Command(Vec<String>, Sender<Response>),
+    /// One of BIRD's, with how the client wants times.
+    Bird(Box<Command>, Option<TimeFormat>, Sender<bird::Answer>),
     Signal(Signal),
 }
 
@@ -67,6 +70,9 @@ pub(crate) struct Daemon {
     pub(crate) fib: Sender<FibMsg>,
     /// Prefixes whose routes changed since the thread that installs them was told.
     changed: Changed,
+    /// When this one started, and when it read the configuration that it has.
+    pub(crate) started: SystemTime,
+    pub(crate) loaded: SystemTime,
     speeds_at: Instant,
     verify_at: Option<Instant>,
 }
@@ -98,7 +104,10 @@ pub(crate) fn run(config: Config, path: PathBuf) -> Result<(), String> {
     let fib = fib::start(config.fib)?;
     let interfaces = kernel::watch_interfaces(tx.clone())?;
     if let Some(socket) = &config.socket {
-        control::serve(socket, tx.clone())?;
+        control::serve(socket, false, tx.clone())?;
+    }
+    if let Some(socket) = &config.bird_socket {
+        control::serve(socket, true, tx.clone())?;
     }
     let now = Instant::now();
     let mut daemon = Daemon {
@@ -111,6 +120,8 @@ pub(crate) fn run(config: Config, path: PathBuf) -> Result<(), String> {
         tx,
         fib,
         changed: Changed::new(),
+        started: SystemTime::now(),
+        loaded: SystemTime::now(),
         speeds_at: now + SPEEDS,
         verify_at: None,
         config: Config {
@@ -135,6 +146,15 @@ fn lists(config: &Config) -> Vec<(String, PrefixList)> {
 }
 
 impl Daemon {
+    /// The file of the configuration.
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub(crate) fn router_id(&self) -> std::net::Ipv4Addr {
+        self.config.router_id
+    }
+
     fn run(&mut self, rx: &Receiver<Msg>) {
         loop {
             let deadlines = self.speakers().filter_map(Speaker::deadline);
@@ -204,6 +224,13 @@ impl Daemon {
             }
             Msg::Command(words, reply) => {
                 let _ = reply.send(self.command(&words));
+            }
+            Msg::Bird(command, time, reply) => {
+                let _ = reply.send(bird::answer(self, &command, time.as_ref()));
+                if *command == Command::Down {
+                    self.stop();
+                    return false;
+                }
             }
             Msg::Signal(Signal::Hup) => {
                 if let Err(e) = self.reload() {
@@ -302,7 +329,11 @@ impl Daemon {
         let config = igp::parse_file(&self.path).map_err(|e| e.to_string())?;
         for (what, same) in [
             ("netns", config.netns == self.config.netns),
-            ("control", config.socket == self.config.socket),
+            (
+                "control",
+                (&config.socket, &config.bird_socket)
+                    == (&self.config.socket, &self.config.bird_socket),
+            ),
             ("fib table", config.fib.table == self.config.fib.table),
             (
                 "fib metric",
@@ -315,6 +346,7 @@ impl Daemon {
             }
         }
         self.configure(config, Instant::now())?;
+        self.loaded = SystemTime::now();
         bgpfc_log::info!("configuration reloaded");
         Ok(())
     }
@@ -401,7 +433,8 @@ impl Daemon {
         let now = Instant::now();
         self.each(|p, changed| p.stop(now, changed));
         fib::clear(&self.fib);
-        if let Some(socket) = &self.config.socket {
+        let sockets = [&self.config.socket, &self.config.bird_socket];
+        for socket in sockets.into_iter().flatten() {
             let _ = std::fs::remove_file(socket);
         }
     }
@@ -451,7 +484,7 @@ impl Daemon {
                 done(Ok(()))
             }
             _ => Response::error(
-                "commands: show ospf|isis [interfaces|neighbors|database|routes [PREFIX]], \
+                "unknown command; there are: show ospf|isis [interfaces|neighbors|database|routes [PREFIX]], \
                  show fib, reload, fib mode dry-run|install, stub-router yes|no",
             ),
         }

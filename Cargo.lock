@@ -109,6 +109,7 @@ dependencies = [
 name = "bgpfc-igpd"
 version = "1.1.0"
 dependencies = [
+ "bgpfc-birdc",
  "bgpfc-config",
  "bgpfc-control",
  "bgpfc-crypto",

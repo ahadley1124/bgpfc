@@ -2,6 +2,7 @@
 //! `ospfd` on a link of two, each with routes of its own. Every test is `#[ignore]`: needs
 //! root, `iproute2`, BIRD and FRR, and those of version 3 a kernel with IPv6.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::time::Duration;
 
@@ -53,6 +54,30 @@ impl Net {
         let is = || kernel_route(&self.lab, ns, prefix).contains(what) == yes;
         let failed = || format!("{ns} {prefix} {what} {yes}\n{}", self.state());
         assert!(wait_for(WAIT * 2, is), "{}", failed());
+    }
+
+    /// Wait until `show ospf state` says the same of BIRD and of bgpfc-igpd: of each router and
+    /// network what is attached to it, wherever the two are.
+    fn same_state(&self) {
+        let nodes = |text: &str| {
+            let mut all: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut node = String::new();
+            for line in text.lines() {
+                match line.strip_prefix("\t\t") {
+                    Some(l) if l.starts_with("distance") => {}
+                    Some(l) => drop(all.entry(node.clone()).or_default().insert(l.to_owned())),
+                    None => line.trim().clone_into(&mut node),
+                }
+            }
+            all
+        };
+        let ours = || bgpfcctl(&self.igpd.socket, &["bird", "show", "ospf", "state", "all"]).0;
+        let same = || {
+            let (ours, theirs) = (nodes(&ours()), nodes(&self.bird.show("ospf state all")));
+            // Three routers and the network between two of them.
+            theirs.len() == 4 && ours == theirs
+        };
+        assert!(wait_for(WAIT, same), "{}\n{}", ours(), self.state());
     }
 
     /// Wait until B reaches C's loopback `to` from its own, through A.
@@ -124,6 +149,7 @@ fn ospfv2_with_bird_and_frr() {
     let config = config_v2(&lab, 10);
     let mut net = start_v2((lab, c), &config, &bird, frr);
     net.full(2);
+    net.same_state();
     let (a, b, c) = (net.lab.a.clone(), net.lab.b.clone(), net.c.clone());
     let (b_addr, c_addr) = (net.lab.b_addr, net.lab.c_addr);
     let by = |addr, dev: &str| format!("via {addr} dev {dev} proto ospf metric 110");

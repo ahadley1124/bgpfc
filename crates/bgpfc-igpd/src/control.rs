@@ -9,17 +9,18 @@ use std::time::Duration;
 
 use bgpfc_control::proto::{Request, Response};
 
+use crate::bird;
 use crate::daemon::Msg;
 use crate::kernel::spawn;
 
 /// How long a request may take to come, and an answer to be taken.
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Listen on `path`.
+/// Listen on `path`, for BIRD's commands alone if `bird`.
 ///
 /// # Errors
 /// The socket's.
-pub(crate) fn serve(path: &Path, tx: SyncSender<Msg>) -> Result<(), String> {
+pub(crate) fn serve(path: &Path, bird: bool, tx: SyncSender<Msg>) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("control socket {}: {e}", path.display());
     if path.exists() {
         // Of a run before: one that is still there would have our sockets.
@@ -30,17 +31,24 @@ pub(crate) fn serve(path: &Path, tx: SyncSender<Msg>) -> Result<(), String> {
     spawn("control", move || {
         for stream in listener.incoming().flatten() {
             let tx = tx.clone();
-            let _ = spawn("control-conn", move || answer(&stream, &tx));
+            let _ = spawn("control-conn", move || answer(&stream, bird, &tx));
         }
     })
 }
 
-fn answer(stream: &UnixStream, tx: &SyncSender<Msg>) {
+fn answer(stream: &UnixStream, bird: bool, tx: &SyncSender<Msg>) {
+    let mut from = BufReader::new(stream);
+    if bird {
+        return bird::client(&mut from, stream, tx);
+    }
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
     let mut line = String::new();
-    if BufReader::new(stream).read_line(&mut line).is_err() {
+    if from.read_line(&mut line).is_err() {
         return;
+    }
+    if line.trim() == bgpfc_birdc::reply::SWITCH {
+        return bird::client(&mut from, stream, tx);
     }
     let response = match Request::parse(line.trim_end_matches(['\r', '\n'])) {
         Err(e) => Response::error(e.to_string()),
