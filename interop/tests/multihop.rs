@@ -820,10 +820,13 @@ fn next_hops_a_hop_away() {
     // The address goes, and 192.0.2.0/25 is on the link.
     ip(&format!("addr del {ours}/24 dev {}", lab.a_link()));
     settled(&[1, 2, 4]);
-    ip(&format!("route add 192.0.2.0/25 dev {}", lab.a_link()));
+    // A route to the link alone makes no network of ours; an address there does.
+    ip(&format!("route add 192.0.2.0/26 dev {}", lab.a_link()));
+    ip(&format!("addr add 192.0.2.99/25 dev {}", lab.a_link()));
     settled(&[1, 2, 3, 4]);
-    ip("route del 192.0.2.0/25");
+    ip(&format!("addr del 192.0.2.99/25 dev {}", lab.a_link()));
     settled(&[1, 2, 4]);
+    ip("route del 192.0.2.0/26");
     // The address back, and the check off.
     let _ = lab.add_a_addr(77);
     settled(&[1, 2]);
