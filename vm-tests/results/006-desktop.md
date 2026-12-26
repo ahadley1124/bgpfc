@@ -11,3 +11,4 @@ c5895f6 miri-fib PASS 177s
 88124a8 miri-fib PASS 217s  
 c979797 miri-fib PASS 218s  
 3d8a67a miri-fib PASS 221s  
+c5895f6 miri-rest PASS 714s  
