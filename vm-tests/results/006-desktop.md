@@ -1,0 +1,8 @@
+# 006: results from the desktop
+
+Ryzen 7 5700X, WSL 2 (kernel 6.18.58.1), Ubuntu 22.04, 12 threads, 12 GB. Toolchain of `rust-toolchain.toml`; miri with nightly.
+Quick checks, the two test runs at once, with four miri runs beside them. Since 2026-12-26 about 17:40 local, each test program has a network of its own (`side_by_side.py`, changed here so that the programs run as an ordinary user with CAP_NET_BIND_SERVICE).
+
+The commits of branch `checks-2`, numbered as in the request.
+
+c5895f6 miri-fib PASS 177s  
