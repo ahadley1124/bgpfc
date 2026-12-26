@@ -33,3 +33,6 @@ cf82152 miri-rest PASS 747s
 be3656e miri-rtr PASS 1261s  
 633ecf2 miri-rest PASS 725s  
 59aa3fa miri-rtr PASS 1142s  
+9a977da miri-rest PASS 659s  
+cf82152 miri-rtr PASS 1032s  
+f283403 miri-rest PASS 676s  
