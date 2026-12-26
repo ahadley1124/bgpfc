@@ -745,20 +745,20 @@ Config {
             ],
             tables: [
                 (
-                    "master4",
-                    1,
-                ),
-                (
-                    "master6",
-                    2,
-                ),
-                (
                     "their_roa",
                     5,
                 ),
                 (
                     "their_roa_v6",
                     6,
+                ),
+                (
+                    "master4",
+                    1,
+                ),
+                (
+                    "master6",
+                    2,
                 ),
             ],
             symbols: {

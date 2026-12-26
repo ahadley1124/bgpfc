@@ -2960,20 +2960,20 @@ Config {
             ],
             tables: [
                 (
-                    "master4",
-                    1,
-                ),
-                (
-                    "master6",
-                    2,
-                ),
-                (
                     "r4",
                     5,
                 ),
                 (
                     "r6",
                     6,
+                ),
+                (
+                    "master4",
+                    1,
+                ),
+                (
+                    "master6",
+                    2,
                 ),
             ],
             symbols: {
