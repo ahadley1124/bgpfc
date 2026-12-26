@@ -269,7 +269,7 @@ impl Session<'_> {
             let Some((s, since)) = b.session.as_ref().filter(|_| wanted) else {
                 continue;
             };
-            let since = self.ago(*since);
+            let since = self.ago(*since, self.usual.protocol.as_ref());
             let detect = s.detection_time.unwrap_or_default();
             let on = on.unwrap_or("---");
             if !args.verbose {

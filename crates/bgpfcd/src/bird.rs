@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime};
 
 use bgpfc_birdc::command::{Command, Mask, Protocols, TimeFormat};
 use bgpfc_birdc::reply::{self, Out, VERSION, code};
+use bgpfc_config::bird::{self as config, Times};
 use bgpfc_filter::Symbols;
 use bgpfc_filter::run::{Nothing, evaluate};
 
@@ -57,6 +58,26 @@ impl From<io::Error> for Failed {
     }
 }
 
+/// How times of bgpfcd itself are shown.
+const LONG: config::TimeFormat = config::TimeFormat::Iso {
+    long: true,
+    digits: 3,
+};
+
+/// `format` of a configuration as a command has it.
+fn time_format(format: &config::TimeFormat) -> TimeFormat {
+    match format {
+        config::TimeFormat::Iso { long, digits } => TimeFormat::Iso {
+            long: *long,
+            digits: *digits,
+        },
+        config::TimeFormat::Own { format, limit } => TimeFormat::Own {
+            format: format.as_ref().to_owned(),
+            limit: (limit.as_ref()).map(|(after, other)| (*after, other.as_ref().to_owned())),
+        },
+    }
+}
+
 impl From<String> for Failed {
     /// A thread of bgpfcd did not answer.
     fn from(e: String) -> Failed {
@@ -80,6 +101,8 @@ struct Session<'a> {
     restricted: bool,
     /// After `timeformat`.
     time: Option<TimeFormat>,
+    /// How the configuration has them.
+    usual: Times,
     /// To ask of the coordinator once the command is answered.
     last: Option<Ask>,
 }
@@ -119,6 +142,7 @@ pub(crate) fn client(reader: &mut BufReader<&UnixStream>, stream: &UnixStream, c
         ctx,
         restricted: false,
         time: None,
+        usual: Times::default(),
         last: None,
     };
     let to = BufWriter::with_capacity(1 << 16, stream);
@@ -133,6 +157,18 @@ impl Session<'_> {
         };
         if self.restricted && command.is_restricted() {
             return out.end(code::DENIED, "Access denied");
+        }
+        let has_times = matches!(
+            command,
+            Command::ShowStatus
+                | Command::ShowProtocols { .. }
+                | Command::ShowRoute(_)
+                | Command::ShowBfdSessions(_)
+        );
+        if has_times && self.time.is_none() {
+            let view = self.view().ok();
+            let times = view.and_then(|v| v.config.bird.as_ref().map(|b| b.times.clone()));
+            self.usual = times.unwrap_or_default();
         }
         if matches!(command, Command::ShowOspf(_))
             && self
@@ -277,29 +313,39 @@ impl Session<'_> {
         Ok(rx)
     }
 
-    /// `time` as the session has it, or as `usual`.
-    fn time(&self, time: SystemTime, usual: &TimeFormat) -> String {
-        let format = self.time.as_ref().unwrap_or(usual);
-        format.show(time, SystemTime::now())
+    /// `time` as the session has it, or as the configuration has `usual`, or else as BIRD
+    /// shows it.
+    fn time(&self, time: SystemTime, usual: Option<&config::TimeFormat>) -> String {
+        let now = SystemTime::now();
+        match (&self.time, usual) {
+            (Some(format), _) => format.show(time, now),
+            (None, Some(usual)) => time_format(usual).show(time, now),
+            (None, None) => TimeFormat::SHORT.show(time, now),
+        }
     }
 
     /// The time that was so long ago.
-    fn ago(&self, ago: Duration) -> String {
+    fn ago(&self, ago: Duration, usual: Option<&config::TimeFormat>) -> String {
         let time = SystemTime::now()
             .checked_sub(ago)
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        self.time(time, &TimeFormat::SHORT)
+        self.time(time, usual)
     }
 
     fn status(&self, out: &mut dyn Out) -> Done {
         let (v, restart) = (self.ask_view()?, control::rib_restart(self.ctx, None));
         let v = v.recv_timeout(COORDINATOR).map_err(|_| silent())?;
-        let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+        let named = v.config.bird.as_ref().and_then(|b| b.hostname.as_deref());
+        let host = named.map_or_else(
+            || std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default(),
+            str::to_owned,
+        );
         out.line(
             code::VERSION,
             &format!("BIRD {VERSION} (bgpfc {})", env!("CARGO_PKG_VERSION")),
         )?;
-        let time = |t| self.time(t, &TimeFormat::LONG);
+        let usual = self.usual.base.as_ref().unwrap_or(&LONG);
+        let time = |t| self.time(t, Some(usual));
         for text in [
             format!("Router ID is {}", v.config.router_id),
             format!("Hostname is {}", host.trim()),

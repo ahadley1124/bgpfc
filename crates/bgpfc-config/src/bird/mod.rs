@@ -57,6 +57,40 @@ pub struct Settings {
     pub restricted: bool,
     /// The router ID is the lowest address of these interfaces, none being all of them.
     pub router_id_from: Option<Vec<Interface>>,
+    /// What the host is called, if not as the kernel says.
+    pub hostname: Option<Arc<str>>,
+    /// How commands show times.
+    pub times: Times,
+}
+
+/// `timeformat base`, `protocol` and `route`, where the file has them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Times {
+    /// Those of bgpfcd itself.
+    pub base: Option<TimeFormat>,
+    /// Since when a protocol is as it is.
+    pub protocol: Option<TimeFormat>,
+    /// Since when a route is there.
+    pub route: Option<TimeFormat>,
+}
+
+/// How a time is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TimeFormat {
+    /// `iso long` or `iso short`.
+    Iso {
+        /// With the date.
+        long: bool,
+        /// How many digits of a second.
+        digits: u8,
+    },
+    /// As `strftime(3)` has it.
+    Own {
+        /// The format.
+        format: Arc<str>,
+        /// After so many seconds, another one.
+        limit: Option<(u32, Arc<str>)>,
+    },
 }
 
 impl Settings {

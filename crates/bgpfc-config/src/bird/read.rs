@@ -11,10 +11,10 @@ use bgpfc_filter::parse::{Read, Symbol};
 use bgpfc_filter::{At, Filter, Net, Parser, Token, Value};
 use bgpfc_wire::prefix::Prefix;
 
-use super::Interface;
 use super::bgp::Bgp;
 use super::ospf::Ospf;
 use super::others::{Bfd, Bmp, Direct, Kernel, Mrt, Pipe, Rpki, Static};
+use super::{Interface, TimeFormat, Times};
 
 /// What is said to be so more than once, and what of it counts, is as in the file: the last.
 #[derive(Clone, Debug, Default)]
@@ -23,6 +23,7 @@ pub(super) struct File {
     pub(super) router_id: Option<u32>,
     /// `router id from`.
     pub(super) router_id_from: Option<(At, Vec<Interface>)>,
+    pub(super) times: Times,
     /// `hostname`.
     pub(super) hostname: Option<Arc<str>>,
     /// `graceful restart wait`, in seconds.
@@ -581,29 +582,44 @@ impl<'p, 'a> Reader<'p, 'a> {
     }
 
     fn time_format(&mut self) -> Read<()> {
-        let which = [("route", ()), ("protocol", ()), ("base", ()), ("log", ())];
-        if self.one_of(&which)?.is_none() {
+        let which = [
+            ("route", 'r'),
+            ("protocol", 'p'),
+            ("base", 'b'),
+            ("log", 'l'),
+        ];
+        let Some(which) = self.one_of(&which)? else {
             return Err(self
                 .p
                 .words
                 .unexpected("ROUTE or PROTOCOL or BASE or LOG")?);
-        }
+        };
         let isos = [
-            ("iso short ms", ()),
-            ("iso short us", ()),
-            ("iso short", ()),
-            ("iso long ms", ()),
-            ("iso long us", ()),
-            ("iso long", ()),
+            ("iso short ms", (false, 3)),
+            ("iso short us", (false, 6)),
+            ("iso short", (false, 0)),
+            ("iso long ms", (true, 3)),
+            ("iso long us", (true, 6)),
+            ("iso long", (true, 0)),
         ];
-        if self.one_of(&isos)?.is_none() {
-            self.p.text()?;
-            if matches!(self.p.words.peek()?, Token::Number(_)) {
-                self.p.number()?;
-                self.p.text()?;
-            }
+        let format = if let Some((long, digits)) = self.one_of(&isos)? {
+            TimeFormat::Iso { long, digits }
+        } else {
+            let format = self.p.text()?;
+            let limit = match self.p.words.peek()? {
+                Token::Number(_) => Some((self.p.number()?, self.p.text()?)),
+                _ => None,
+            };
+            TimeFormat::Own { format, limit }
+        };
+        let times = &mut self.file.times;
+        match which {
+            'r' => times.route = Some(format),
+            'p' => times.protocol = Some(format),
+            'b' => times.base = Some(format),
+            _ => return self.idle("bgpfcd's log has times in its own way"),
         }
-        self.idle("times are as BIRD has them without `timeformat`; the command `timeformat` changes them for a session")
+        self.p.words.expect(";")
     }
 
     fn socket(&mut self) -> Read<()> {

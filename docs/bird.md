@@ -38,7 +38,7 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `include`, `define`, `function`, `filter`, `attribute`, `template`, `protocol ... from` | yes, `include` with patterns |
 | `router id`, also `from` interfaces, or none | yes: without one the lowest address |
 | `log` to `stderr`, `syslog` or a file, with a limit and classes | yes, in the form that bgpfcd's log has. Not `udp`, nor `fixed` |
-| `hostname`, `cli`, `graceful restart wait`, `timeformat` | yes; times are as without `timeformat` |
+| `hostname`, `cli`, `graceful restart wait`, `timeformat` | yes; `timeformat log` changes nothing, as bgpfcd's log has a form of its own |
 | `threads`, `debug`, `watchdog`, the options of tables | nothing that they would change |
 | `ipv4 table`, `ipv6 table`, `roa4 table`, ... | one of each kind. `master4`, `master6` or others, but not two |
 | `protocol bgp` | yes: see below |

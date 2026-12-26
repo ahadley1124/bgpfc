@@ -754,6 +754,12 @@ Config {
             ),
             restricted: false,
             router_id_from: None,
+            hostname: None,
+            times: Times {
+                base: None,
+                protocol: None,
+                route: None,
+            },
         },
     ),
     warnings: [],

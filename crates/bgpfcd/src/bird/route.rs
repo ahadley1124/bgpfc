@@ -6,9 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Instant;
 
-use bgpfc_birdc::command::{
-    Channel, Destination, Exports, Protocols, ShowRoute, Stats, Tables, TimeFormat,
-};
+use bgpfc_birdc::command::{Channel, Destination, Exports, Protocols, ShowRoute, Stats, Tables};
 use bgpfc_birdc::reply::code;
 use bgpfc_config::ast as config;
 use bgpfc_config::bird::Igp;
@@ -573,7 +571,7 @@ impl Session<'_> {
         {
             return self.count(&families, r.primary, out);
         }
-        let started = self.time(v.started, &TimeFormat::SHORT);
+        let started = self.time(v.started, self.usual.route.as_ref());
         let own = v.config.bird.as_deref();
         let declared = |n| own.and_then(|b| attribute(&b.symbols, n));
         let mut shown = self.shown(r, names, started, ways.get()?, &declared)?;
@@ -652,8 +650,15 @@ impl Session<'_> {
         declared: &'a dyn Fn(u16) -> Option<(String, Attribute)>,
     ) -> Result<Shown<'a>, Failed> {
         let (now, briefs) = (Instant::now(), control::briefs(self.ctx)?);
-        let since = (briefs.iter())
-            .map(|(addr, b)| (*addr, self.ago(now.saturating_duration_since(b.since))));
+        let since = (briefs.iter()).map(|(addr, b)| {
+            (
+                *addr,
+                self.ago(
+                    now.saturating_duration_since(b.since),
+                    self.usual.route.as_ref(),
+                ),
+            )
+        });
         let ids = briefs
             .iter()
             .filter_map(|(addr, b)| Some((*addr, b.router_id?)));
