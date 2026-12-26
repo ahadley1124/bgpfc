@@ -110,6 +110,16 @@ impl From<Hop> for Hops {
 }
 
 impl Hops {
+    /// The only one, or the first of several.
+    #[must_use]
+    pub fn first(&self) -> Hop {
+        match self {
+            Hops::One(hop) => *hop,
+            // invariant: there are two at least.
+            Hops::Several(all) => all.first().map_or(Hop::DISCARD, |w| w.hop),
+        }
+    }
+
     /// The same, with `source` for the address that packets of our own go out with, of a
     /// route with `metric`.
     #[must_use]
@@ -194,6 +204,17 @@ fn gcd(a: u16, b: u16) -> u16 {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
+/// The hops that a route with `attrs` came with, if it did with any.
+///
+/// Time: O(1).
+pub(crate) fn came_with(attrs: &AttrSet) -> Option<Hops> {
+    let hops = attrs.extra()?.hops.as_ref()?;
+    Some(match &hops[..] {
+        [one] => Hops::One(one.hop),
+        _ => Hops::Several(Arc::clone(hops)),
+    })
+}
+
 /// Takes what comes out and drops it.
 pub(crate) struct Discard;
 
@@ -259,9 +280,9 @@ impl crate::Sessions {
     /// without a best route.
     pub(crate) fn hops(&self, prefix: Prefix, dest: &Destination) -> Option<Hops> {
         // Those that it came with say so.
-        let own = dest.best().and_then(|best| self.pool().attrs(best).extra());
-        if let Some(hops) = own.and_then(|e| e.hops.clone()) {
-            return Some(Hops::Several(hops));
+        let best = dest.best().map(|best| self.pool().attrs(best));
+        if let Some(hops) = best.and_then(|a| came_with(a)) {
+            return Some(hops);
         }
         let ways: Vec<(Hop, Option<f32>)> = self
             .in_use(prefix, dest)
@@ -295,9 +316,10 @@ impl crate::Sessions {
     pub(crate) fn given(&self, prefix: Prefix, best: &Route) -> Option<Hops> {
         let hops = match self.several.get(prefix) {
             Some(hops) => Some(hops.clone()),
-            None => self.nexthops.current_hop(best.next_hop()).map(Hops::One),
+            None => came_with(&best.attrs)
+                .or_else(|| self.nexthops.current_hop(best.next_hop()).map(Hops::One)),
         };
-        self.to_kernel((prefix.family(), prefix), best, hops)
+        self.to_kernel((self.cx.names.family(prefix), prefix), best, hops)
     }
 }
 

@@ -253,6 +253,7 @@ impl Shown<'_> {
             Some(LocalSource::Redistributed) => "kernel1".into(),
             Some(LocalSource::Aggregated) => "aggregate1".into(),
             Some(LocalSource::Learned) => "ospf1".into(),
+            Some(LocalSource::Crossed | LocalSource::Labeled) => "l3vpn1".into(),
             // Gone from the configuration, and its routes about to go.
             None => peer.to_string().into(),
         }
@@ -490,6 +491,7 @@ impl Shown<'_> {
             Some(LocalSource::Redistributed) => "inherit",
             Some(LocalSource::Aggregated) => "aggregated",
             Some(LocalSource::Learned) => a.extra().map_or("OSPF", bird::ospf_source),
+            Some(LocalSource::Crossed | LocalSource::Labeled) => "L3VPN",
         };
         if from.is_none() {
             say("from", &r.peer.to_string())?;

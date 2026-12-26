@@ -18,7 +18,7 @@ use bgpfc_wire::nlri::{Codec, Nlri, Objects};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::{DecodedUpdate, UpdateMessage};
-use bgpfc_wire::vpn;
+use bgpfc_wire::vpn::{self, Label};
 
 use crate::edge::{Distinguishers, Imported, Vrf};
 
@@ -56,6 +56,14 @@ impl Names {
             id
         };
         Prefix::Object(id.to_be_bytes())
+    }
+
+    /// The destination `key` of `family`.
+    ///
+    /// Time: O(1).
+    pub(crate) fn number_of(&mut self, family: AddressFamily, key: Box<[u8]>) -> Prefix {
+        let rest = Box::default();
+        self.number(family, &Nlri { key, rest })
     }
 
     /// The number that the destination `key` of `family` has.
@@ -157,6 +165,26 @@ impl Names {
         Some((*family, key))
     }
 
+    /// The family of the routes to `p`: of a prefix, unicast.
+    ///
+    /// Time: O(1).
+    #[must_use]
+    pub fn family(&self, p: Prefix) -> AddressFamily {
+        self.key(p).map_or(p.family(), |(family, _)| family)
+    }
+
+    /// The label that `p` is, if it is one of ours ([`AddressFamily::LABELS`]).
+    ///
+    /// Time: O(1).
+    #[must_use]
+    pub fn label(&self, p: Prefix) -> Option<Label> {
+        let (family, key) = self.key(p)?;
+        let key = key
+            .first_chunk()
+            .filter(|_| family == AddressFamily::LABELS)?;
+        Label::new(u32::from_be_bytes(*key))
+    }
+
     /// The same, to keep.
     #[must_use]
     pub fn name(&self, p: Prefix) -> Option<(AddressFamily, Arc<[u8]>)> {
@@ -169,7 +197,9 @@ impl Names {
     pub fn show(&self, p: Prefix) -> String {
         match self.key(p).and_then(|(f, key)| Some((Codec::of(f)?, key))) {
             Some((codec, key)) => codec.show(key).to_string(),
-            None => p.to_string(),
+            None => self
+                .label(p)
+                .map_or_else(|| p.to_string(), |l| l.to_string()),
         }
     }
 

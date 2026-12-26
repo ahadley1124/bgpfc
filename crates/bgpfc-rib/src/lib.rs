@@ -69,11 +69,13 @@ pub mod aggregate;
 pub mod attr_set;
 pub mod attrs;
 pub mod bgpsec;
+pub mod crossing;
 mod damping;
 pub mod decision;
 pub mod edge;
 pub mod export;
 mod extra;
+pub mod fec;
 mod flows;
 mod groups;
 pub mod igp;
@@ -120,13 +122,16 @@ use std::time::{Duration, Instant};
 use bgpfc_rpki::NullSource;
 use bgpfc_wire::as_path::PathRef;
 use bgpfc_wire::community::Community;
+use bgpfc_wire::encap::Encap;
 use bgpfc_wire::mp::NextHop;
+use bgpfc_wire::nlri::Codec;
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::role::Role;
 use bgpfc_wire::scope;
 use bgpfc_wire::tunnel;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
+use bgpfc_wire::vpn::Label;
 
 use crate::edge::Edge;
 use crate::export::Encoded;
@@ -150,7 +155,7 @@ pub use names::Names;
 pub use orf::{Cleared, Filtered};
 pub use peer::{
     Ases, Compares, EnhancedRefresh, Link, LocalAs, LongLived, Passes, PathLimit, PeerInfo,
-    Rejected, RouteServer, SessionOptions, SrDomain,
+    Rejected, RouteServer, ServiceNextHop, SessionOptions, SrDomain,
 };
 pub use pool::{AttrPool, Common};
 pub use reflection::{Reflection, Reflector};
@@ -438,6 +443,10 @@ pub trait Policies: Send + std::marker::Sync {
     /// `interface`, if it goes anywhere.
     fn goes(&self, _gateway: Option<IpAddr>, _interface: Option<&str>) {}
 
+    /// The route that comes next is to the destination that `key` names in `family`, which is no
+    /// IP prefix ([`Names`]): what policy is given as its prefix is only the one in it.
+    fn names(&self, _family: AddressFamily, _key: &[u8]) {}
+
     /// How many IGPs there are that tell others of routes which are not their own.
     fn igps(&self) -> usize {
         0
@@ -454,6 +463,20 @@ pub trait Policies: Send + std::marker::Sync {
         _rov: RovState,
     ) -> Option<igp::Told> {
         None
+    }
+
+    /// Whether and how the best route to a destination, which is `from` that peer and used with
+    /// the state `rov`, goes through the protocol with the number `source` to another table
+    /// ([`crossing::Crossing`]).
+    fn crosses(
+        &self,
+        _source: u16,
+        _from: IpAddr,
+        _to: (AddressFamily, Prefix),
+        _attrs: &AttrSet,
+        _rov: RovState,
+    ) -> Verdict {
+        Verdict::Accept
     }
 
     /// Of a configuration that announces the networks of interfaces: which of its sources
@@ -681,6 +704,8 @@ pub enum Output {
         /// Where to.
         hop: Option<Hop>,
     },
+    /// A route for the table of another RIB, or the end of one there ([`crossing`]).
+    Crossed(Box<crossing::Crossed>),
     /// There is no label left to give: routes with next hops that have none do not go to
     /// neighbors that have routes with labels. The caller logs it.
     OutOfLabels,
@@ -1319,6 +1344,8 @@ struct Sessions {
     hops_given: bool,
     /// What the IGPs tell others of.
     telling: igp::Telling,
+    /// What goes to the tables of other RIBs.
+    crossings: crossing::Crossings,
     /// Pending wake-ups, earliest first. Each `Pacing` knows the one live
     /// entry per destination; an entry an earlier one replaced stays
     /// until due and is then ignored, and those of a peer that went down
@@ -1429,7 +1456,11 @@ fn verdict_on_path(
     attrs: &AttrSet,
 ) -> AspaState {
     // §5: for routes to IPv4 and IPv6 prefixes.
-    let verifies = mode.verifies() && attrs.marks().forward != Forward::Nowhere;
+    let verifies = mode.verifies()
+        && !matches!(
+            attrs.marks().forward,
+            Forward::Nowhere | Forward::Loose | Forward::Overlay
+        );
     match from.role.and_then(PathDirection::for_local_role) {
         Some(direction) if verifies => source.aspa(attrs.as_path(), direction),
         _ => AspaState::Disabled,
@@ -1807,6 +1838,7 @@ impl Rib {
                 multipath: Multipath::default(),
                 several: PrefixMap::default(),
                 hops_given: false,
+                crossings: crossing::Crossings::default(),
                 telling: igp::Telling::new(),
                 deadlines: BinaryHeap::new(),
                 sweeps: BinaryHeap::new(),
@@ -2487,12 +2519,17 @@ impl Rib {
 
     /// `update` with its destinations numbered, if they are no IP prefixes.
     fn numbered(&mut self, update: &DecodedUpdate) -> Option<DecodedUpdate> {
-        let Rib { tables, s, .. } = self;
+        let Rib {
+            tables, s, locals, ..
+        } = self;
         if s.cx.names.is_untidy() {
             let peers = s.peers.iter().flatten();
             let minded: HashSet<Prefix> = peers.flat_map(PeerState::minded).collect();
+            let own = &locals.objects();
             s.cx.names.sweep(|family, p| {
-                minded.contains(&p) || tables.get(family).is_some_and(|t| t.get(p).is_some())
+                minded.contains(&p)
+                    || own.contains(&p)
+                    || tables.get(family).is_some_and(|t| t.get(p).is_some())
             });
             let names = &s.cx.names;
             s.cx.flows.sweep(|p| names.key(p).is_some());
@@ -2947,6 +2984,12 @@ impl Rib {
             if let Some(hops) = self.s.several.get(p) {
                 return asked(hops.clone());
             }
+            if let Some(hops) = d
+                .best()
+                .and_then(|b| multipath::came_with(self.s.pool().attrs(b)))
+            {
+                return asked(hops);
+            }
             let key = self.s.pool().next_hop(d.best()?);
             let hop = match last {
                 Some((k, hop)) if k == key => hop,
@@ -2976,9 +3019,45 @@ impl Rib {
         for (label, hop) in changes {
             out.put(Output::Label { label, hop });
         }
-        if wanting {
+        if wanting | std::mem::take(&mut self.s.nexthops.fecs.wanting) {
             out.put(Output::OutOfLabels);
         }
+        self.follow_labels(now, out);
+    }
+
+    /// Give the routes of `labelers` labels, as each asks for. Before any of them comes, or
+    /// with nothing changed but which there are.
+    ///
+    /// Time: O(1).
+    pub fn set_labelers(&mut self, labelers: Vec<fec::Labeler>) {
+        self.s.nexthops.fecs.set(labelers);
+    }
+
+    /// How many labels are given of those from the first to before the second of `range`, and
+    /// the last one.
+    ///
+    /// Time: O(n), n the labels of the range.
+    #[must_use]
+    pub fn labels_given(&self, range: (u32, u32)) -> (usize, Option<u32>) {
+        self.s.nexthops.fecs.taken(range)
+    }
+
+    /// Have the routes to our labels be as the routes are that have them.
+    ///
+    /// Time: O(n), n the labels that changed.
+    fn follow_labels(&mut self, now: Instant, out: &mut impl Sink) {
+        let labels = self.s.nexthops.fecs.take_changed();
+        if labels.is_empty() {
+            return;
+        }
+        let names = &mut self.s.cx.names;
+        let fecs = &self.s.nexthops.fecs;
+        let change = |label: u32| {
+            let to = names.number_of(AddressFamily::LABELS, label.to_be_bytes().into());
+            (LocalSource::Labeled, to, 0, fecs.route(label))
+        };
+        let changes = labels.into_iter().map(change).collect();
+        self.apply_own(changes, now, out);
     }
 
     /// The RIB is that of `vrf`, of a VPN. Before any neighbor comes.
@@ -3191,6 +3270,16 @@ impl Rib {
     pub fn goes_to_kernel(&self, family: AddressFamily, prefix: Prefix) -> bool {
         let best = (self.tables.get(family)).and_then(|t| self.s.best(t.get(prefix)?));
         best.is_some_and(|b| self.s.given(prefix, &b).is_some())
+    }
+
+    /// Where packets with each of our labels go that there is a route to, for the kernel
+    /// ([`Output::Label`]).
+    pub fn label_routes(&self) -> impl Iterator<Item = (Label, Hop)> {
+        let table = self.tables.get(AddressFamily::LABELS).into_iter();
+        table.flat_map(|t| t.after(None)).filter_map(|(p, dest)| {
+            let hop = self.s.given(p, &self.s.best(dest)?)?.first();
+            Some((self.s.cx.names.label(p)?, hop)).filter(|(_, h)| !h.is_discard())
+        })
     }
 
     /// Every next hop the routes in the Adj-RIBs-In use, in address order:
@@ -3426,7 +3515,7 @@ impl Rib {
                 };
                 let attrs = &best.attrs;
                 // RFC 9234 §5: nor is there anything for policy to say of these.
-                let marked = attrs.forward() != Forward::Nowhere && otc::blocks_egress(attrs, to);
+                let marked = export::has_roles(attrs) && otc::blocks_egress(attrs, to);
                 let from = &self.s.peer(best.peer).info;
                 let stale = peer::is_long_lived_stale(from.addr, attrs) && !to.takes_stale();
                 let been = reflection::reflected(source, to) && !reflection::is_for(attrs, to);
@@ -3955,10 +4044,20 @@ impl Sessions {
         if self.may_share() && family.is_unicast() {
             (previous, next_hop) = self.note_hops(prefix, dest);
         }
+        let next_hop = next_hop.or_else(|| new.and_then(|r| multipath::came_with(&r.attrs)));
+        let previous = previous.or_else(|| old.and_then(|r| multipath::came_with(&r.attrs)));
         let next_hop =
             next_hop.or_else(|| new.and_then(|r| self.nexthops.hop(r.next_hop()).map(Hops::One)));
         let previous = previous
             .or_else(|| old.and_then(|r| self.nexthops.hop_before(r.next_hop()).map(Hops::One)));
+        if self.crossings.has(family) && (route_changed || next_hop != previous) {
+            self.cross((family, prefix), new, out);
+        }
+        // The kernel has routes to IP prefixes and to labels.
+        if !family.is_unicast() && family != AddressFamily::LABELS {
+            self.note_change((family, prefix), (old, new));
+            return;
+        }
         let next_hop = new.and_then(|r| self.to_kernel((family, prefix), r, next_hop));
         let previous = old.and_then(|r| self.to_kernel((family, prefix), r, previous));
         // A route of our own that the kernel has is not installed.
@@ -3967,7 +4066,13 @@ impl Sessions {
         if (route_changed || moved) && family.is_unicast() && self.cx.policies.igps() > 0 {
             self.tell_igps((family, prefix), new, out);
         }
-        if hops && (route_changed || moved) {
+        if let Some(label) = self.cx.names.label(prefix) {
+            if moved {
+                let hop = next_hop.map(|h| h.first());
+                let hop = hop.filter(|h| !h.is_discard());
+                out.put(Output::Label { label, hop });
+            }
+        } else if hops && (route_changed || moved) {
             out.put(Output::Fib(FibChange {
                 family,
                 prefix,
@@ -3975,6 +4080,18 @@ impl Sessions {
                 previous,
             }));
         }
+        self.note_change((family, prefix), (old, new));
+    }
+
+    /// Note that the best route to `prefix` went from `old` to `new`, for those who follow that.
+    ///
+    /// Time: O(1).
+    fn note_change(
+        &mut self,
+        (family, prefix): (AddressFamily, Prefix),
+        (old, new): (Option<&Route>, Option<&Route>),
+    ) {
+        let route_changed = another(old, new);
         if route_changed && family.is_unicast() {
             self.cx.flows.note(prefix);
         } else if route_changed && self.cx.flows.knows(prefix) {
@@ -3990,13 +4107,17 @@ impl Sessions {
         }
     }
 
-    /// Say to `policies`, if they ask, where the route is going that they are given next.
+    /// Say to `policies`, if they ask, where the route is going that they are given next, and
+    /// what names its destination, if that is no IP prefix.
     ///
     /// Time: O(1), and as [`NextHops::way`] if they do.
     pub(crate) fn say_way(&self, policies: &dyn Policies, prefix: Prefix, attrs: &AttrSet) {
         if policies.asks_ways() {
             let (router, interface) = self.nexthops.way(prefix, attrs);
             policies.goes(router, interface);
+        }
+        if let Some((family, key)) = self.cx.names.key(prefix) {
+            policies.names(family, key);
         }
     }
 
@@ -4191,7 +4312,7 @@ impl Sessions {
             // One that shares its packets among several has none to tell of.
             gateway: (LocalSource::of(self.peer(best.peer).info.addr))
                 .filter(|_| !best.goes_several_ways())
-                .and_then(|_| self.nexthops.hop_to(best.next_hop()))
+                .and_then(|_| self.one_hop(best))
                 .filter(|h| !h.is_discard())
                 .map(|h| h.gateway),
             prefix,
@@ -4218,10 +4339,20 @@ impl Sessions {
         let from = &self.peer(best.peer).info;
         let on = match LocalSource::of(from.addr) {
             Some(_) if best.goes_several_ways() => None,
-            Some(_) => self.nexthops.hop_to(best.next_hop()).and_then(|h| h.oif),
+            Some(_) => self.one_hop(best).and_then(|h| h.oif),
             None => from.options.link.interface(),
         };
         on == Some(link)
+    }
+
+    /// The hop of `best`, which goes one way.
+    ///
+    /// Time: O(1).
+    fn one_hop(&self, best: &Route) -> Option<Hop> {
+        match multipath::came_with(&best.attrs) {
+            Some(Hops::One(hop)) => Some(hop),
+            _ => self.nexthops.hop_to(best.next_hop()),
+        }
     }
 
     /// [`peer::SessionOptions::link`] of `to` as things are now.
@@ -4355,9 +4486,8 @@ impl Sessions {
         let egress = self.egress(by, prefix, best, to);
         // A label goes with the destination, and an accumulated metric with more than the
         // attributes.
-        let plain = !to.options.edge.labels(family)
-            && self.services.is_none()
-            && best.attrs.aigp().is_none();
+        let has_label = to.options.edge.labels(family) || self.swaps_label(to, family);
+        let plain = !has_label && self.services.is_none() && best.attrs.aigp().is_none();
         *last = last.filter(|_| plain);
         let route = (to, family, self.cx.names.subject(prefix));
         self.say_way(by.policies, prefix, &best.attrs);
@@ -4373,7 +4503,7 @@ impl Sessions {
             Verdict::Reject => None,
             Verdict::Accept
                 if best.attrs.aigp().is_some() && to.options.aigp
-                    || to.options.edge.labels(family)
+                    || has_label
                     || (self.services).is_some_and(|s| s.concern(family, &best.attrs, to)) =>
             {
                 let mut a = best.attrs.unpack();
@@ -4431,6 +4561,9 @@ impl Sessions {
         attrs: &mut PathAttrs,
         to: &PeerInfo,
     ) -> Option<()> {
+        if self.swaps_label(to, family) {
+            return self.label_in_bird(family, best, attrs, to);
+        }
         if !to.options.edge.labels(family) {
             if let Some(services) = self.services {
                 services.offer(family, attrs, to);
@@ -4456,6 +4589,50 @@ impl Sessions {
         attrs.next_hop = next_hop;
         attrs.nlri_rest = label.octets().into();
         Some(())
+    }
+
+    /// Whether routes of `family`, as neighbors have it, go out with the label that goes with
+    /// their next hop as BIRD has it ([`Sessions::label_in_bird`]).
+    fn swaps_label(&self, to: &PeerInfo, family: AddressFamily) -> bool {
+        self.cx.policies.as_in_bird()
+            && matches!(
+                Codec::of(to.options.edge.outer(family)),
+                Some(Codec::Labeled { .. })
+            )
+    }
+
+    /// [`Sessions::label`] with policies that say which next hop a neighbor is told of, as in
+    /// BIRD: with our own the label that the route has here, or none (implicit null); with
+    /// another the one that belongs to that.
+    fn label_in_bird(
+        &self,
+        family: AddressFamily,
+        best: &Route,
+        attrs: &mut PathAttrs,
+        to: &PeerInfo,
+    ) -> Option<()> {
+        let is_ours = attrs.marks.next_hop
+            || attrs.next_hop_addr().to_canonical() == to.local_addr.to_canonical()
+            || !export::keeps_next_hop(family, attrs.marks.forward, to);
+        if is_ours {
+            let own = attrs.extra.as_ref().and_then(|e| e.label.given());
+            attrs.nlri_rest = own.unwrap_or(Label::IMPLICIT_NULL).octets().into();
+            return Some(());
+        }
+        let from = self.peer(best.peer).info.addr;
+        if LocalSource::of(from).is_some() {
+            // It is the router that the packets go to.
+            attrs.nlri_rest = match self.one_hop(best).map(|h| h.encap) {
+                Some(Encap::Mpls(labels)) => labels.iter().flat_map(Label::octets).collect(),
+                _ => Box::default(),
+            };
+        }
+        if attrs.nlri_rest.is_empty() {
+            attrs.nlri_rest = Label::IMPLICIT_NULL.octets().into();
+        }
+        // RFC 8277 §2.3: without the Multiple Labels Capability, which we have not, a route
+        // "MUST" go with one. NOTE(interop): BIRD sends them all.
+        (attrs.nlri_rest.len() == 3).then_some(())
     }
 
     /// Bring the accumulated IGP metric of `attrs`, made of the route `best`
@@ -5035,7 +5212,7 @@ impl Decide<'_> {
             rov: verdicts.used(),
             aspa: verdicts.aspa(),
             path_id,
-            cost: hops.cost(attrs.target()),
+            cost: hops.cost_of(attrs),
         }
     }
 
@@ -5195,7 +5372,13 @@ fn receive(
         cx.acting,
         &mut *nexthops,
         info,
-        (family, cx.names.subject(prefix)),
+        &To {
+            family,
+            subject: cx.names.subject(prefix),
+            key: cx.names.key(prefix).map(|(_, key)| key),
+            prefix,
+            path,
+        },
         part.attrs,
         (rov, part.aspa, unused),
     );
@@ -5245,6 +5428,18 @@ enum Refused {
     /// 4456 §8: a route a reflector sent back to where it came from. Routine
     /// on a network that works, so not reported.
     Looped(Arc<AttrSet>, Option<Loop>),
+}
+
+/// What a route is to.
+struct To<'a> {
+    family: AddressFamily,
+    /// What policy is asked about ([`Names::subject`]).
+    subject: Prefix,
+    /// What names the destination, if that is no IP prefix.
+    key: Option<&'a [u8]>,
+    /// The destination, and the number of the route to it.
+    prefix: Prefix,
+    path: u32,
 }
 
 /// What says that a route has been here before.
@@ -5330,7 +5525,7 @@ fn admit(
         // ("The operator MUST NOT have the ability to modify the procedures").
         otc::receive(info, &mut built).map_err(Refused::Leak)?;
     } else {
-        built.marks.forward = Forward::Nowhere;
+        built.marks.forward = Forward::of(family, cx.policies.as_in_bird());
         built.marks.preferred = members::echoes(family, info);
     }
     reflection::receive(info, &mut built);
@@ -5745,7 +5940,7 @@ fn judge(
     acting: Acting,
     nexthops: &mut NextHops,
     info: &PeerInfo,
-    (family, prefix): (AddressFamily, Prefix),
+    to: &To<'_>,
     attrs: &Arc<AttrSet>,
     (rov, aspa, unused): (RovState, AspaState, Option<Held>),
 ) -> Judged {
@@ -5754,6 +5949,7 @@ fn judge(
     // the UPDATE to an iBGP neighbor." The Adj-RIB-In keeps the path as
     // received, which is what validation and the checks of the leftmost AS
     // are about.
+    let (family, prefix) = (to.family, to.subject);
     let migrated = info.prepended_inbound().map(|asn| {
         let mut a = attrs.unpack();
         a.as_path = a.as_path.prepend(asn);
@@ -5762,16 +5958,7 @@ fn judge(
     let seen = migrated.as_ref().unwrap_or(attrs);
     // The other routes of an UPDATE have the same attributes, of which policy mostly makes
     // the same.
-    if policies.asks_ways() {
-        // As with BIRD, where a route with a next hop to be looked for goes is not known yet.
-        let known = info.options.on_link_next_hops || LocalSource::of(info.addr).is_some();
-        let way = if known {
-            nexthops.way(prefix, seen)
-        } else {
-            (None, None)
-        };
-        policies.goes(way.0, way.1);
-    }
+    say_to(policies, nexthops, info, to, seen);
     let before = made.as_ref().filter(|m| m.is_of(info.addr, family, attrs));
     let mut did = before.map(|m| m.did);
     let (verdict, rov_set, undamped) =
@@ -5798,7 +5985,7 @@ fn judge(
             // One of a route of our own is ours whoever set it.
             a.marks.med = ours && a.med.is_some() && !policies.as_in_bird();
             if !family.is_unicast() {
-                a.marks.forward = Forward::Nowhere;
+                a.marks.forward = attrs.forward();
             } else if ours
                 && a.marks.forward == Forward::NextHop
                 && attrs.forward() != Forward::NextHop
@@ -5863,7 +6050,11 @@ fn judge(
         if let Some(by) = unused.filter(|by| *by != Held::Damped || !undamped) {
             return Judged::Unresolved { by, attrs, rov_set };
         }
-        return match nexthops.holds(attrs.target(), info) {
+        let labeled = nexthops.labeled(info, (family, to.prefix, to.path), attrs);
+        let Some(attrs) = labeled else {
+            return Judged::Dropped;
+        };
+        return match nexthops.holds_route(&attrs, info) {
             None => Judged::Accepted { attrs, rov_set },
             Some(by) => Judged::Unresolved { by, attrs, rov_set },
         };
@@ -5872,6 +6063,30 @@ fn judge(
     // goes back to the interner.
     nexthops.pool.release(attrs);
     Judged::Held { by, rov_set }
+}
+
+/// Tell `policies` of the route from `info` to `to` with `attrs` what they may ask besides:
+/// where it goes, and what names the destination.
+fn say_to(
+    policies: &dyn Policies,
+    nexthops: &NextHops,
+    info: &PeerInfo,
+    to: &To<'_>,
+    attrs: &AttrSet,
+) {
+    if policies.asks_ways() {
+        // As with BIRD, where a route with a next hop to be looked for goes is not known yet.
+        let known = info.options.on_link_next_hops || LocalSource::of(info.addr).is_some();
+        let way = if known {
+            nexthops.way(to.prefix, attrs)
+        } else {
+            (None, None)
+        };
+        policies.goes(way.0, way.1);
+    }
+    if let Some(key) = to.key {
+        policies.names(to.family, key);
+    }
 }
 
 /// Why the route to `prefix` that `info` sent with `attrs` is not to be used

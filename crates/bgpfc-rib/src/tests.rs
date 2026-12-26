@@ -38,6 +38,7 @@ mod confederation;
 mod damping;
 mod edge;
 mod egress;
+mod fec;
 mod flows;
 mod groups;
 mod labels;

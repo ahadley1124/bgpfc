@@ -51,7 +51,7 @@ use crate::store::{Destination, PeerId, Route, Table, Verdicts};
 use crate::walk::Before;
 use crate::{
     Acting, Checks, Decide, Dirty, Held, Judged, LocalSource, Output, PeerInfo, PeerState,
-    Policies, Rib, Scratch, Sink, bgpsec, judge, unused, verdict_on_path,
+    Policies, Rib, Scratch, Sink, To, bgpsec, judge, unused, verdict_on_path,
 };
 
 /// What became of a route a change of validation state moved, once the
@@ -1117,7 +1117,9 @@ impl Pass<'_> {
         let moved = match self.rejudge {
             Rejudge::NextHop(shifts) => {
                 new.as_ref().is_some_and(|r| match shift(shifts, r.next_hop()) {
-                    Some(Shift::Moved) => true,
+                    // Resolved or not is news of the best route if it is that all the same
+                    // (`Forward::Loose`).
+                    Some(Shift::Moved | Shift::Resolved | Shift::Unresolved) => true,
                     // Its metric is sent with the cost (RFC 7311 §3.4.3).
                     Some(Shift::Recosted) => r.attrs.aigp().is_some(),
                     _ => false,
@@ -1379,7 +1381,13 @@ impl Pass<'_> {
             self.acting,
             &mut *self.nexthops,
             &peer.info,
-            (self.family, self.names.subject(prefix)),
+            &To {
+                family: self.family,
+                subject: self.names.subject(prefix),
+                key: self.names.key(prefix).map(|(_, key)| key),
+                prefix,
+                path,
+            },
             &received,
             (rov, aspa, unused),
         );
@@ -1538,7 +1546,8 @@ impl Pass<'_> {
         let Some(peer) = self.peers[route.peer().index()].as_mut() else {
             return Redone::default();
         };
-        let held = self.nexthops.holds(next_hop, &peer.info);
+        let attrs = Arc::clone(self.nexthops.pool.attrs(route));
+        let held = self.nexthops.holds_route(&attrs, &peer.info);
         let was = route.held();
         route.set_held(held);
         if was.is_some() == held.is_some() {
@@ -1546,9 +1555,9 @@ impl Pass<'_> {
             // of interest in a candidate.
             let recosted = held.is_none()
                 && match how {
-                    Shift::Recosted => true,
                     Shift::Moved => self.nexthops.has_costs(),
-                    Shift::Resolved | Shift::Unresolved => false,
+                    // Resolved or not, of one that is a candidate either way.
+                    Shift::Recosted | Shift::Resolved | Shift::Unresolved => true,
                 };
             return Redone {
                 restated: false,

@@ -37,15 +37,17 @@ use std::time::Instant;
 use bgpfc_wire::encap::{Encap, Stack};
 use bgpfc_wire::prefix::{Ipv4Key, Prefix};
 use bgpfc_wire::scope;
+use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::vpn::Label;
 
 use crate::Held;
 use crate::attr_set::AttrSet;
 use crate::attrs::Forward;
 use crate::decision::Neighbor;
+use crate::fec::{Fecs, LabelPolicy};
 use crate::labels::Labels;
 use crate::local::Way;
-use crate::multipath::Weighted;
+use crate::multipath::{Weighted, came_with};
 use crate::peer::PeerInfo;
 use crate::pool::{AttrPool, Packed};
 use crate::sorted::{Listed, Sorted};
@@ -96,6 +98,8 @@ pub struct Target {
     /// What the route's label or SID has packets put into; [`Encap::None`] for a route without
     /// one.
     pub encap: Encap,
+    /// The label of our own that the route has ([`crate::fec`]).
+    pub label: Option<Label>,
 }
 
 impl From<IpAddr> for Target {
@@ -103,6 +107,7 @@ impl From<IpAddr> for Target {
         Target {
             addr,
             encap: Encap::None,
+            label: None,
         }
     }
 }
@@ -164,6 +169,10 @@ pub enum IgpCost {
 ///
 /// NOTE(interop): BIRD has any next hop whose cost it knows before such a one.
 pub const UNKNOWN_COST: u32 = 0x8000_0000;
+
+/// What it costs to reach a next hop that there is no way to, for a route that counts all the
+/// same ([`Forward::Loose`]): more than any other.
+pub const UNREACHED: u32 = u32::MAX;
 
 /// What the kernel's table is, or what changed in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -349,6 +358,16 @@ pub enum Resolution {
 }
 
 impl Resolution {
+    /// What the next hop costs a route that counts whether there is a way there or not.
+    ///
+    /// Time: O(1).
+    pub(crate) const fn loose_cost(&self) -> u32 {
+        match self {
+            Resolution::Unresolved | Resolution::Ours => UNREACHED,
+            Resolution::Kernel | Resolution::Resolved { .. } => self.cost(),
+        }
+    }
+
     /// The hop, if resolved.
     ///
     /// Time: O(1).
@@ -730,6 +749,20 @@ impl Kernel {
                 Some(to(None, *oif))
             }
             Way::Drop(_) => Some(Via::Unreachable),
+            Way::Labeled(way, labels) => match self.via(way, names)? {
+                Via::Unicast {
+                    gateway,
+                    oif,
+                    onlink,
+                    labels: outer,
+                } => Some(Via::Unicast {
+                    gateway,
+                    oif,
+                    onlink,
+                    labels: labels.within(&outer)?,
+                }),
+                Via::Unreachable => None,
+            },
             Way::Several(all) => all.iter().find_map(|(way, _)| self.via(way, names)),
         }
     }
@@ -974,6 +1007,8 @@ pub(crate) struct NextHops {
     free: Vec<u32>,
     /// The labels to give; none unless the RIB has some of its own.
     labels: Labels,
+    /// Those that routes of the protocols of a file in BIRD's language have.
+    pub(crate) fecs: Fecs,
     /// The time of the input before, for them.
     at: Option<Instant>,
     /// The slots used last, by [`recent_at`] of their address: the routes of
@@ -1113,6 +1148,9 @@ impl NextHops {
         } else {
             let resolution = self.resolve(to);
             let label = self.label_for(to, &resolution);
+            if let Some(own) = to.label {
+                self.fecs.count(own, true);
+            }
             let tracked = Tracked {
                 to,
                 label,
@@ -1297,6 +1335,58 @@ impl NextHops {
         (info.options.on_link_next_hops && !on_link).then_some(Held::OffLink)
     }
 
+    /// [`NextHops::holds`] for a route with `attrs`: one that needs no way to its next hop is
+    /// held for the want of one only where the peer has to be its next hop's neighbor.
+    ///
+    /// Time: as there.
+    pub(crate) fn holds_route(&mut self, attrs: &AttrSet, info: &PeerInfo) -> Option<Held> {
+        let held = self.holds(attrs.target(), info);
+        held.filter(|_| !attrs.forward().is_loose() || info.options.on_link_next_hops)
+    }
+
+    /// The route from `info` to `to`, its destination and its number there, with `attrs` as
+    /// import policy leaves them, with its label, if it is to have one ([`crate::fec`]); `None`
+    /// if there is none for it.
+    ///
+    /// Time: O(1) amortized, and as interning.
+    pub(crate) fn labeled(
+        &mut self,
+        info: &PeerInfo,
+        to: (AddressFamily, Prefix, u32),
+        attrs: Arc<AttrSet>,
+    ) -> Option<Arc<AttrSet>> {
+        let says = attrs
+            .extra()
+            .and_then(|e| Some((e.label.policy?, e.source)));
+        let Some((policy, source)) = says.filter(|_| !self.fecs.is_empty()) else {
+            return Some(attrs);
+        };
+        let Some(by) = self.fecs.labeler(info.addr, source) else {
+            return Some(attrs);
+        };
+        let vrf = (policy == LabelPolicy::Vrf).then(|| self.vrf_of(by));
+        let mut with = attrs.unpack();
+        let given = self.fecs.give((by, to), vrf.flatten().as_ref(), &mut with);
+        self.pool.release(attrs);
+        given.then(|| self.pool.intern(with))
+    }
+
+    /// The hop into the VRF of the labeler `by`, if it has one and that is there.
+    ///
+    /// Time: O(i), i the interfaces.
+    fn vrf_of(&self, by: usize) -> Option<Arc<[Weighted]>> {
+        let hop = self.link_to(self.fecs.vrf(by)?)?;
+        Some([Weighted { hop, weight: 1 }].into())
+    }
+
+    /// The hop to the link of the interface called `name`, if there is one.
+    ///
+    /// Time: O(i), i the interfaces.
+    pub(crate) fn link_to(&self, name: &str) -> Option<Hop> {
+        let (oif, _) = self.names.iter().find(|(_, n)| *n == name)?;
+        Some(self.learned_hop(None, *oif))
+    }
+
     /// One route more, or fewer, with next hop `addr`.
     ///
     /// Time: O(1).
@@ -1404,7 +1494,7 @@ impl NextHops {
     /// lengths in use.
     pub(crate) fn way(&self, prefix: Prefix, attrs: &AttrSet) -> (Option<IpAddr>, Option<&str>) {
         let to = match attrs.forward() {
-            Forward::NextHop | Forward::Given => attrs.target(),
+            Forward::NextHop | Forward::Given | Forward::Loose | Forward::Overlay => attrs.target(),
             Forward::Kernel => {
                 let kernel = self.kernel.as_ref();
                 let found = kernel.and_then(|k| k.lookup_kernel(prefix.addr()));
@@ -1415,6 +1505,12 @@ impl NextHops {
                 }
                 let name = self.networks_of(prefix).next().map(|(_, name)| name);
                 return (None, name);
+            }
+            Forward::Hops => {
+                let hop = came_with(attrs).map(|h| h.first());
+                let name = hop.and_then(|h| self.names.get(&h.oif?));
+                let router = hop.filter(|h| !h.is_link()).map(|h| h.gateway);
+                return (router, name.map(String::as_str));
             }
             _ => return (None, None),
         };
@@ -1492,6 +1588,9 @@ impl NextHops {
             };
             if t.routes == 0 {
                 self.index.remove(&t.to);
+                if let Some(own) = t.to.label {
+                    self.fecs.count(own, false);
+                }
                 if let Some(label) = t.label {
                     self.labels.give_back(label, now);
                 }
@@ -1683,10 +1782,19 @@ impl NextHops {
             return None;
         };
         let hop = |(way, weight): &(Way, u16)| {
-            let Via::Unicast { gateway, oif, .. } = kernel.via(way, &self.names)? else {
+            let Via::Unicast {
+                gateway,
+                oif,
+                labels,
+                ..
+            } = kernel.via(way, &self.names)?
+            else {
                 return None;
             };
-            let hop = self.learned_hop(gateway, oif);
+            let mut hop = self.learned_hop(gateway, oif);
+            if !labels.is_empty() {
+                hop.encap = Encap::Mpls(labels);
+            }
             Some(Weighted {
                 hop,
                 weight: *weight,
@@ -1763,6 +1871,20 @@ impl NextHops {
     /// Time: O(1).
     pub(crate) fn has_costs(&self) -> bool {
         self.igp_cost != IgpCost::Off
+    }
+
+    /// The interior cost of the route with `attrs`, as route selection has it.
+    ///
+    /// Time: O(1).
+    pub(crate) fn cost_of(&self, attrs: &AttrSet) -> u32 {
+        let to = attrs.target();
+        if !attrs.forward().is_loose() {
+            return self.cost(to);
+        }
+        match self.tracked(to) {
+            Some(t) => t.resolution.loose_cost(),
+            None => self.resolve(to).loose_cost(),
+        }
     }
 
     /// The interior cost to `addr`.

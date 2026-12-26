@@ -48,7 +48,7 @@ use crate::attrs::{Forward, Marks, PathAttrs, add_paths};
 use crate::decision::DEFAULT_LOCAL_PREF;
 use crate::edge::{Edge, is_imported, labeled_next_hop};
 use crate::names::Names;
-use crate::peer::{Ases, Communities, PeerInfo, SrDomain};
+use crate::peer::{Ases, Communities, PeerInfo, ServiceNextHop, SrDomain};
 use crate::reflection;
 use crate::{bgpsec, members, otc};
 
@@ -140,11 +140,22 @@ pub fn end_of_rib(family: AddressFamily, to: &PeerInfo) -> Result<Vec<u8>, Encod
     )
 }
 
+/// Whether the procedures of BGP Roles are for a route with `attrs`: one to an IP prefix that
+/// packets go by (RFC 9234 §5, [`only_to_customer`]).
+///
+/// Time: O(1).
+pub(crate) fn has_roles(attrs: &AttrSet) -> bool {
+    !matches!(
+        attrs.marks().forward,
+        Forward::Nowhere | Forward::Loose | Forward::Overlay
+    )
+}
+
 /// The Only to Customer attribute that a route goes to `to` with. RFC 9234 §5:
 /// its procedures "are applicable only for the address families AFI 1 (IPv4) and
 /// AFI 2 (IPv6) with SAFI 1 (unicast)".
 fn only_to_customer(us: Ases, attrs: &AttrSet, to: &PeerInfo) -> Option<Asn> {
-    if attrs.marks().forward == Forward::Nowhere {
+    if !has_roles(attrs) {
         return attrs.otc();
     }
     otc::egress(us, attrs.otc(), to)
@@ -191,7 +202,7 @@ pub fn stays(attrs: &AttrSet, to: &PeerInfo) -> bool {
 /// Time: O(a), a the size of the attributes.
 #[must_use]
 pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool {
-    if attrs.marks().forward != Forward::Nowhere && otc::blocks_egress(attrs, to) {
+    if has_roles(attrs) && otc::blocks_egress(attrs, to) {
         return false;
     }
     if to.options.edge == Edge::Vpn && is_imported(attrs.nlri_rest()) {
@@ -208,7 +219,9 @@ pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool 
     if attrs.marks().forward == Forward::Nowhere {
         return true;
     }
-    if !matches!(attrs.marks().forward, Forward::NextHop | Forward::Given)
+    let forward = attrs.marks().forward;
+    if !matches!(forward, Forward::NextHop | Forward::Given)
+        && !forward.is_loose()
         && own_next_hop(family, to).is_none()
     {
         return false;
@@ -245,7 +258,8 @@ pub(crate) fn keeps_next_hop(family: AddressFamily, forward: Forward, to: &PeerI
     // RFC 7947 §2.2.1: "the NEXT_HOP attribute MUST be passed unmodified to the
     // route server clients".
     let ours = to.kind == PeerKind::External && !to.options.is_client();
-    let replaced = ours || !matches!(forward, Forward::NextHop | Forward::Nowhere);
+    let has_one = matches!(forward, Forward::NextHop | Forward::Nowhere) || forward.is_loose();
+    let replaced = ours || !has_one;
     !(replaced && own_next_hop(family, to).is_some())
 }
 
@@ -277,8 +291,13 @@ fn own_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextHop> {
     // left unchanged", and we have no label of our own to give with our address.
     // NOTE(interop): external neighbors get the next hop as it is too, as FRR's
     // and BIRD's do with `next-hop-unchanged` and `next hop keep`.
-    if let Some(Codec::Labeled { .. } | Codec::Evpn) = Codec::of(family) {
-        return None;
+    if let Some(codec @ (Codec::Labeled { .. } | Codec::Evpn)) = Codec::of(family) {
+        return match (to.options.services, codec, to.local_addr) {
+            (ServiceNextHop::Kept, ..) => None,
+            (ServiceNextHop::Ours, Codec::Labeled { .. }, _) => labeled_next_hop(family, to),
+            (ServiceNextHop::Ours, _, IpAddr::V4(a)) => Some(NextHop::Ipv4(a)),
+            (ServiceNextHop::Ours, _, IpAddr::V6(a)) => Some(v6(a)),
+        };
     }
     match (family, to.local_addr) {
         // Of whichever kind the session is (RFC 9552 §5.5 and others).

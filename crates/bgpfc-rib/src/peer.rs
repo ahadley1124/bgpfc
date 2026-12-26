@@ -167,6 +167,20 @@ pub struct SessionOptions {
     pub compares: Compares,
     /// What becomes of the routes that import policy rejects.
     pub rejected: Rejected,
+    /// The next hop of the routes with labels, of VPNs and of EVPN that an external neighbor is
+    /// sent.
+    pub services: ServiceNextHop,
+}
+
+/// What an external neighbor has as the next hop of a route with a label, of a VPN or of EVPN.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ServiceNextHop {
+    /// The one that it came with: we have no label of our own to give with our address.
+    #[default]
+    Kept,
+    /// Our address, as with any other route, and the label that we have for it
+    /// ([`crate::fec`]), or none (implicit null).
+    Ours,
 }
 
 /// Whether a neighbor one hop away is told of a next hop on the link to it as that is, as BIRD

@@ -18,7 +18,7 @@
 //! ours does not flap everywhere. A withdrawal goes at once, as with the
 //! advertisement interval ([`crate::pacing`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,12 +27,14 @@ use bgpfc_rpki::{AspaState, RouteOrigin, RovState};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, flags};
 use bgpfc_wire::community::{Community, LargeCommunity};
+use bgpfc_wire::encap::Stack;
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
 use bgpfc_wire::tunnel;
-use bgpfc_wire::types::RouterId;
+use bgpfc_wire::types::{AddressFamily, RouterId};
 use bgpfc_wire::update::PeerKind;
+use bgpfc_wire::vpn::Label;
 
 use crate::aggregate::Aggregation;
 use crate::attr_set::AttrSet;
@@ -42,6 +44,7 @@ use crate::multipath::Weighted;
 use crate::nexthop::{Hop, KernelChange, KernelUpdate, LINK};
 use crate::pacing::Jitter;
 use crate::peer::{PeerInfo, SessionOptions};
+use crate::store::Destination;
 use crate::{Counts, Decide, Output, Part, Policies as _, Rib, Sink, merge_all, receive, withdraw};
 
 /// `MinASOriginationInterval`, RFC 4271 §10: "The suggested default value".
@@ -58,15 +61,21 @@ pub enum LocalSource {
     Aggregated,
     /// Another protocol, which has found it ([`Rib::learn`]).
     Learned,
+    /// The table of another RIB ([`crate::crossing`]).
+    Crossed,
+    /// A label of ours, which some route has ([`crate::fec`]).
+    Labeled,
 }
 
 impl LocalSource {
     /// All of them.
-    pub const ALL: [LocalSource; 4] = [
+    pub const ALL: [LocalSource; 6] = [
         LocalSource::Originated,
         LocalSource::Redistributed,
         LocalSource::Aggregated,
         LocalSource::Learned,
+        LocalSource::Crossed,
+        LocalSource::Labeled,
     ];
 
     /// The address that stands for it where a route names its neighbor: one
@@ -78,6 +87,8 @@ impl LocalSource {
             LocalSource::Redistributed => Ipv4Addr::new(0, 0, 0, 2),
             LocalSource::Aggregated => Ipv4Addr::new(0, 0, 0, 3),
             LocalSource::Learned => Ipv4Addr::new(0, 0, 0, 4),
+            LocalSource::Crossed => Ipv4Addr::new(0, 0, 0, 5),
+            LocalSource::Labeled => Ipv4Addr::new(0, 0, 0, 6),
         })
     }
 
@@ -95,6 +106,8 @@ impl LocalSource {
             LocalSource::Redistributed => "redistributed",
             LocalSource::Aggregated => "aggregated",
             LocalSource::Learned => "learned",
+            LocalSource::Crossed => "crossed",
+            LocalSource::Labeled => "labeled",
         }
     }
 }
@@ -131,6 +144,8 @@ pub enum Way {
     Link(String),
     /// Nowhere, in one of the ways of [`Hop::DROPS`].
     Drop(Hop),
+    /// This way, with these labels on what goes there.
+    Labeled(Box<Way>, Stack),
     /// These ways, which share the traffic by the numbers, those of them that there are now.
     Several(Vec<(Way, u16)>),
 }
@@ -155,7 +170,16 @@ impl Way {
             Way::Recursive(a) => Some(*a),
             Way::Link(name) => scope::scoped(LINK, name).map(IpAddr::V6),
             Way::Drop(hop) => Some(hop.gateway),
+            Way::Labeled(way, _) => way.next_hop(on_link),
             Way::Several(all) => all.iter().find_map(|(way, _)| way.next_hop(on_link)),
+        }
+    }
+
+    /// Its labels, each as an NLRI has them.
+    fn labels(&self) -> Box<[u8]> {
+        match self {
+            Way::Labeled(_, labels) => labels.iter().flat_map(Label::octets).collect(),
+            _ => Box::default(),
         }
     }
 }
@@ -177,6 +201,9 @@ pub struct OwnMarks {
 pub struct Origination {
     /// The networks to originate.
     pub networks: BTreeMap<Prefix, Network>,
+    /// Those that are no IP prefixes, by the family and the octets that name them
+    /// ([`bgpfc_wire::nlri::Nlri::key`]).
+    pub objects: Vec<(AddressFamily, Box<[u8]>, Network)>,
     /// More routes to some of them, numbered from 1, for route selection to choose among. What
     /// next hops there resolve through is the one in `networks`.
     pub further: BTreeMap<(Prefix, u32), Network>,
@@ -219,6 +246,14 @@ impl Locals {
     fn found(&self, prefix: Prefix) -> Option<(u16, &Learned)> {
         let mut its = self.learned.range((prefix, 0)..=(prefix, u16::MAX));
         its.next().map(|((_, source), route)| (*source, route))
+    }
+
+    /// The destinations of ours that are no IP prefixes.
+    ///
+    /// Time: O(n), n our networks.
+    pub(crate) fn objects(&self) -> HashSet<Prefix> {
+        let all = self.config.networks.keys().copied();
+        all.filter(Prefix::is_object).collect()
     }
 
     /// When a prefix that had to wait may be announced.
@@ -320,7 +355,18 @@ impl Rib {
     /// To be called after a change of policy as well: each of our routes is
     /// judged again.
     pub fn set_origination(&mut self, config: Origination, now: Instant, out: &mut impl Sink) {
-        let ways = (config.networks.iter()).filter_map(|(p, n)| Some((*p, n.way.clone()?)));
+        let mut config = config;
+        for (family, key, network) in std::mem::take(&mut config.objects) {
+            let to = self.s.cx.names.number_of(family, key);
+            if let Some(first) = config.networks.insert(to, network) {
+                let mut its = config.further.range((to, 0)..=(to, u32::MAX));
+                let last = its.next_back().map_or(0, |(k, _)| k.1);
+                config.further.insert((to, last + 1), first);
+            }
+        }
+        let ways = (config.networks.iter())
+            .filter(|(p, _)| !p.is_object())
+            .filter_map(|(p, n)| Some((*p, n.way.clone()?)));
         let shifts = self.s.nexthops.set_ways(ways.collect());
         let old = std::mem::replace(&mut self.locals.config, config);
         self.next_hops_moved(&shifts, now, out);
@@ -459,13 +505,26 @@ impl Rib {
         } else {
             self.s.nexthops.kernel_prefixes().collect()
         };
+        // Nothing else says what has crossed, or what labels there are.
+        let from = [LocalSource::Crossed, LocalSource::Labeled].map(|s| self.s.id(s.addr()));
+        for (family, table) in self.tables.iter() {
+            let is_its = |d: &Destination| {
+                let ids = from.iter().flatten();
+                ids.copied().any(|id| d.position_of_peer(id).is_some())
+            };
+            if self.s.crossings.has(family) || !family.is_unicast() {
+                let its = table.iter().filter(|(_, d)| is_its(d));
+                prefixes.extend(its.map(|(p, _)| p));
+            }
+        }
         prefixes.extend(self.s.nexthops.networks().map(|(n, _)| n.prefix));
         prefixes.extend(c.networks.keys().chain(c.aggregates.keys()));
         prefixes.extend(self.locals.learned.keys().map(|(p, _)| *p));
         prefixes.sort_unstable();
         prefixes.dedup();
         prefixes.into_iter().flat_map(|prefix| {
-            let all = self.routes(prefix.family(), prefix).into_iter().enumerate();
+            let family = self.s.cx.names.family(prefix);
+            let all = self.routes(family, prefix).into_iter().enumerate();
             let own = all.filter(|(_, r)| LocalSource::of(r.peer).is_some());
             own.map(move |(i, r)| (prefix, r, i == 0 && r.held.is_none()))
         })
@@ -579,6 +638,7 @@ impl Rib {
                     Some(Way::Drop(_)) => Forward::Discard,
                     Some(_) => Forward::NextHop,
                     None if n.discard => Forward::Discard,
+                    None if prefix.is_object() => Forward::Nowhere,
                     None => Forward::Kernel,
                 };
                 // RFC 4271 §5.1.1: interior to the originating AS.
@@ -586,6 +646,7 @@ impl Rib {
                 if let Some(way) = &n.way {
                     let on_link = |a| self.s.nexthops.interface(a).is_some();
                     attrs.next_hop = next_hop(way.next_hop(on_link)?);
+                    attrs.nlri_rest = way.labels();
                 }
                 attrs.communities = n.communities.clone().into();
                 sort_unique(&mut attrs.communities);
@@ -609,6 +670,8 @@ impl Rib {
             }
             LocalSource::Aggregated => self.aggregated(prefix),
             LocalSource::Learned => self.learned(prefix),
+            // These are told what they are, and not asked.
+            LocalSource::Crossed | LocalSource::Labeled => None,
             LocalSource::Redistributed => {
                 if let Some(attrs) = self.direct(prefix) {
                     return Some(attrs);
@@ -750,7 +813,7 @@ impl Rib {
                     .range((prefix, 1)..=(prefix, u32::MAX))
                     .map(|(k, _)| k.1),
             );
-            let table = self.tables.get(prefix.family());
+            let table = self.tables.get(self.s.cx.names.family(prefix));
             if let (Some(id), Some(dest)) =
                 (self.s.id(source.addr()), table.and_then(|t| t.get(prefix)))
             {
@@ -771,7 +834,8 @@ impl Rib {
         path: u32,
     ) -> Option<Arc<AttrSet>> {
         let id = self.s.id(source.addr())?;
-        let dest = self.tables.get(prefix.family())?.get(prefix)?;
+        let family = self.s.cx.names.family(prefix);
+        let dest = self.tables.get(family)?.get(prefix)?;
         let i = dest.position(id, path)?;
         Some(self.s.pool().received(dest.route(i)))
     }
@@ -809,7 +873,7 @@ impl Rib {
             let id = of(source);
             // invariant: `of` found it there.
             let count = counts.iter_mut().find(|(i, _)| *i == Some(id)).unwrap();
-            let family = prefix.family();
+            let family = cx.names.family(prefix);
             let Some(attrs) = want else {
                 if let Some(table) = self.tables.get_mut(family) {
                     withdraw(
@@ -831,7 +895,10 @@ impl Rib {
             // RFC 8481 §4: validated like any route, with our AS as the
             // origin (RFC 6811 §2, an empty `AS_PATH`).
             let origin = RouteOrigin::from_as_path(&attrs.as_path(), cx.us.outside);
-            if cx.validation.rov(prefix, origin) == RovState::Invalid {
+            if family.is_unicast()
+                && source != LocalSource::Crossed
+                && cx.validation.rov(prefix, origin) == RovState::Invalid
+            {
                 scratch
                     .ignored
                     .push(Output::OwnRouteInvalid { source, prefix });

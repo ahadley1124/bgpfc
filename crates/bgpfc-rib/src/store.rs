@@ -216,7 +216,7 @@ impl Route {
     ///
     /// Time: O(1).
     pub(crate) fn goes_several_ways(&self) -> bool {
-        self.attrs.extra().is_some_and(|e| e.hops.is_some())
+        (self.attrs.extra()).is_some_and(|e| e.hops.as_ref().is_some_and(|h| h.len() > 1))
     }
 
     /// The attributes as the peer sent them.

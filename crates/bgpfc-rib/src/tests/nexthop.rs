@@ -34,7 +34,7 @@ pub(super) fn connected(prefix: &str, oif: u32) -> KernelRoute {
     }
 }
 
-fn via(prefix: &str, gateway: &str, oif: u32, metric: u32) -> KernelRoute {
+pub(super) fn via(prefix: &str, gateway: &str, oif: u32, metric: u32) -> KernelRoute {
     KernelRoute {
         protocol: 4,
         prefix: p(prefix),

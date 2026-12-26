@@ -307,15 +307,27 @@ impl Flags {
             (a.marks.med, Flags::OUR_MED),
             (a.marks.next_hop, Flags::OUR_NEXT_HOP),
             (
-                matches!(a.marks.forward, Forward::Discard | Forward::Given),
+                matches!(
+                    a.marks.forward,
+                    Forward::Discard | Forward::Given | Forward::Hops | Forward::Overlay
+                ),
                 Flags::DISCARD,
             ),
-            // Both at once are the bit that is left for one thing more.
+            // Two at once are what there is no bit of its own for.
             (
-                matches!(a.marks.forward, Forward::Kernel | Forward::Given),
+                matches!(
+                    a.marks.forward,
+                    Forward::Kernel | Forward::Given | Forward::Loose | Forward::Overlay
+                ),
                 Flags::KERNEL,
             ),
-            (a.marks.forward == Forward::Nowhere, Flags::NOWHERE),
+            (
+                matches!(
+                    a.marks.forward,
+                    Forward::Nowhere | Forward::Loose | Forward::Hops | Forward::Overlay
+                ),
+                Flags::NOWHERE,
+            ),
             (a.partial != Partial::NONE, Flags::PARTIAL),
             (a.marks.preferred, Flags::PREFERRED),
             (a.otc.is_some(), Flags::OTC),
@@ -576,16 +588,18 @@ impl AttrSet {
     /// Whether packets go by it, and how.
     #[must_use]
     pub fn forward(&self) -> Forward {
-        if self.flags.has(Flags::DISCARD) && self.flags.has(Flags::KERNEL) {
-            Forward::Given
-        } else if self.flags.has(Flags::DISCARD) {
-            Forward::Discard
-        } else if self.flags.has(Flags::KERNEL) {
-            Forward::Kernel
-        } else if self.flags.has(Flags::NOWHERE) {
-            Forward::Nowhere
-        } else {
-            Forward::NextHop
+        const GIVEN: u16 = Flags::DISCARD | Flags::KERNEL;
+        const LOOSE: u16 = Flags::NOWHERE | Flags::KERNEL;
+        const HOPS: u16 = Flags::NOWHERE | Flags::DISCARD;
+        match self.flags.0 & Flags::FORWARD {
+            GIVEN => Forward::Given,
+            LOOSE => Forward::Loose,
+            HOPS => Forward::Hops,
+            Flags::FORWARD => Forward::Overlay,
+            Flags::DISCARD => Forward::Discard,
+            Flags::KERNEL => Forward::Kernel,
+            Flags::NOWHERE => Forward::Nowhere,
+            _ => Forward::NextHop,
         }
     }
 
@@ -633,8 +647,8 @@ impl AttrSet {
     pub fn next_hop_addr(&self) -> IpAddr {
         match self.forward() {
             Forward::Discard => return drops(&self.next_hop()),
-            Forward::Kernel | Forward::Nowhere => return KERNELS,
-            Forward::NextHop | Forward::Given => {}
+            Forward::Kernel | Forward::Nowhere | Forward::Hops => return KERNELS,
+            Forward::NextHop | Forward::Given | Forward::Loose | Forward::Overlay => {}
         }
         if self.next_hop_words() == 0 {
             KERNELS
@@ -651,9 +665,10 @@ impl AttrSet {
         Target {
             addr: self.next_hop_addr(),
             encap: match self.forward() {
-                Forward::NextHop => Encap::read(self.nlri_rest()),
+                Forward::NextHop | Forward::Loose => Encap::read(self.nlri_rest()),
                 _ => Encap::None,
             },
+            label: self.extra().and_then(|e| e.label.given()),
         }
     }
 
@@ -894,7 +909,7 @@ impl Rare {
             w.put(&[s.verdict as u8]);
         }
         if let Some(e) = &self.extra {
-            for n in [e.preference, e.source.map(u32::from)] {
+            for n in [e.preference, e.source.map(u32::from), e.label.label] {
                 w.put(&n.unwrap_or(0).to_ne_bytes());
             }
             for h in e.hops.iter().flat_map(|h| h.iter()) {

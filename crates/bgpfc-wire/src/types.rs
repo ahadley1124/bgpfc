@@ -349,6 +349,13 @@ impl AddressFamily {
         safi: Safi::Unknown(crate::vpn::SR_POLICY),
     };
 
+    /// The labels of this router itself, each a destination: for tables alone, as no neighbor
+    /// speaks of them. AFI 0 is reserved (RFC 4760 §10, IANA).
+    pub const LABELS: AddressFamily = AddressFamily {
+        afi: Afi::Unknown(0),
+        safi: Safi::Unknown(1),
+    };
+
     /// The families there is code for, with their names.
     pub const KNOWN: [(AddressFamily, &str); 13] = [
         (AddressFamily::IPV4_UNICAST, "ipv4-unicast"),

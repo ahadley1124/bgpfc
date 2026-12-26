@@ -12,12 +12,12 @@ use crate::nexthop::{KernelChange, KernelUpdate};
 const LABELED: AddressFamily = AddressFamily::IPV4_LABELED;
 const LABELED6: AddressFamily = AddressFamily::IPV6_LABELED;
 
-fn label(n: u32) -> Label {
+pub(super) fn label(n: u32) -> Label {
     Label::new(n).unwrap()
 }
 
 /// A neighbor that has the routes of both families with labels.
-fn labeled(addr: &str, remote_as: u32, id: u32) -> PeerInfo {
+pub(super) fn labeled(addr: &str, remote_as: u32, id: u32) -> PeerInfo {
     let mut info = peer(addr, remote_as, id);
     info.families = vec![LABELED, LABELED6];
     info.receive_families = info.families.clone();
@@ -37,7 +37,7 @@ fn rib(peers: &[&PeerInfo]) -> Rib {
 }
 
 /// `prefix` with label `n` through `next_hop`.
-fn route(prefix: &str, n: u32, next_hop: &str, path: &[u32]) -> DecodedUpdate {
+pub(super) fn route(prefix: &str, n: u32, next_hop: &str, path: &[u32]) -> DecodedUpdate {
     let family = if prefix.contains(':') {
         LABELED6
     } else {
@@ -56,7 +56,7 @@ fn route(prefix: &str, n: u32, next_hop: &str, path: &[u32]) -> DecodedUpdate {
 }
 
 /// What `to` was told: `PREFIX label N via NEXT-HOP`, or `PREFIX -`.
-fn told(out: &[Output], to: &PeerInfo) -> Vec<String> {
+pub(super) fn told(out: &[Output], to: &PeerInfo) -> Vec<String> {
     let all = sends(out, to.addr)
         .into_iter()
         .flat_map(|m| decode_sent(m, to));
@@ -80,7 +80,7 @@ fn told(out: &[Output], to: &PeerInfo) -> Vec<String> {
 }
 
 /// What our labels are for from now on: `16 to 10.0.0.1 label 100`, or `16 -`.
-fn ours(out: &[Output]) -> Vec<String> {
+pub(super) fn ours(out: &[Output]) -> Vec<String> {
     let one = |o: &Output| match o {
         Output::Label { label, hop: None } => Some(format!("{label} -")),
         Output::Label {

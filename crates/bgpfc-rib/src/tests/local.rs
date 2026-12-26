@@ -29,6 +29,7 @@ fn networks(all: impl IntoIterator<Item = (Prefix, Network)>) -> Origination {
         networks: all.into_iter().collect(),
         protocols: Vec::new(),
         further: BTreeMap::new(),
+        objects: Vec::new(),
     }
 }
 
@@ -271,6 +272,7 @@ fn the_kernels_routes_are_redistributed() {
         networks: BTreeMap::new(),
         protocols: vec![OSPF],
         further: BTreeMap::new(),
+        objects: Vec::new(),
     };
     let out = outputs(|o| rib.set_origination(ospf.clone(), now(), o));
     assert_eq!(fib(&out), []);

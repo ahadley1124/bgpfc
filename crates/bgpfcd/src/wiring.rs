@@ -19,6 +19,7 @@ use bgpfc_rib::{
 };
 use bgpfc_rib::{
     Counted, Output, Over, PathLimit, Policies, PrefixLimit, Reflector, Rib, RouteServer,
+    ServiceNextHop,
 };
 use bgpfc_wire::bgpsec::Support;
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, FilterTuple, NextHopEncoding};
@@ -354,6 +355,12 @@ fn session_options(
         },
         // The session tells.
         long_lived: LongLived::default(),
+        // With BIRD's filters a next hop is ours unless they say another.
+        services: if config.bird.is_some() {
+            ServiceNextHop::Ours
+        } else {
+            ServiceNextHop::Kept
+        },
         edge,
         signing: path_signing(n),
         own_as: own_as.unwrap_or(0),
@@ -620,6 +627,7 @@ pub(crate) fn origination(config: &bgpfc_config::Config) -> Origination {
             sources: sources.collect(),
         },
         networks,
+        objects: Vec::new(),
         further,
         protocols: (config.redistribute.iter())
             .flat_map(|r| r.protocols.iter().copied())
