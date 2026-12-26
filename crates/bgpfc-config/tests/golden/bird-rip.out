@@ -771,6 +771,7 @@ Config {
                 },
             ],
             radv: [],
+            babel: [],
             igp_import: Some(
                 "igp",
             ),

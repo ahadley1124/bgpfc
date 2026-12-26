@@ -390,7 +390,6 @@ impl<'f> Tables<'f> {
                 None if is_bgp && !is_main => continue,
                 // The session has it all the same.
                 None => {
-                    p.disabled |= !is_bgp;
                     c.import = Some(Through::None);
                     c.elsewhere = Some(false);
                 }
@@ -404,6 +403,9 @@ impl<'f> Tables<'f> {
             }
             channels.push(c);
         }
+        // One of whose channels none leads here has nothing to do with it.
+        let is_far = |c: &Channel| c.elsewhere == Some(false);
+        p.disabled |= !is_bgp && !channels.is_empty() && channels.iter().all(is_far);
         p.channels = channels;
     }
 
@@ -428,6 +430,8 @@ impl<'f> Tables<'f> {
             "bgpfcd has RIP in the main table alone"
         } else if matches!(p.kind, Kind::Radv(_)) {
             "bgpfcd has RAdv in the main table alone"
+        } else if matches!(p.kind, Kind::Babel(_)) {
+            "bgpfcd has Babel in the main tables alone"
         } else if matches!(&p.kind, Kind::Kernel(k) if k.learn != Learn::None) {
             "bgpfcd has `learn` for the main table alone"
         } else {

@@ -19,7 +19,7 @@ use crate::fib::{self, FibMsg, Wanted};
 use crate::kernel::{self, KernelRoute, spawn};
 use crate::speaker::{Between, Changed, Found, Speaker};
 use crate::under::Link;
-use crate::{bird, control, isis, ospf, radv, rip, show, show_isis};
+use crate::{babel, bird, control, isis, ospf, radv, rip, show, show_isis};
 
 /// Messages that wait at most: a reader of packets waits then, and the kernel's queues
 /// fill.
@@ -89,6 +89,8 @@ pub(crate) struct Daemon {
     pub(crate) rip: Vec<rip::Process>,
     /// What sends router advertisements has none.
     pub(crate) radv: Vec<radv::Process>,
+    /// In the order of the file. Only bgpfcd has routes of these.
+    pub(crate) babel: Vec<babel::Process>,
     next_id: usize,
     interfaces: Interfaces,
     /// The kernel's routes, if anything is to be redistributed.
@@ -151,6 +153,7 @@ pub(crate) fn run(config: Config, path: PathBuf, under: bool) -> Result<(), Stri
         isis: None,
         rip: Vec::new(),
         radv: Vec::new(),
+        babel: Vec::new(),
         next_id: 0,
         interfaces,
         kernel: None,
@@ -168,6 +171,7 @@ pub(crate) fn run(config: Config, path: PathBuf, under: bool) -> Result<(), Stri
             isis: None,
             rip: Vec::new(),
             radv: Vec::new(),
+            babel: Vec::new(),
             ..config.clone()
         },
     };
@@ -323,7 +327,8 @@ impl Daemon {
         let isis = self.isis.iter().map(|p| p as &dyn Speaker);
         let rip = self.rip.iter().map(|p| p as &dyn Speaker);
         let radv = self.radv.iter().map(|p| p as &dyn Speaker);
-        ospf.chain(isis).chain(rip).chain(radv)
+        let babel = self.babel.iter().map(|p| p as &dyn Speaker);
+        ospf.chain(isis).chain(rip).chain(radv).chain(babel)
     }
 
     /// Have every process do something, and note which routes changed.
@@ -338,6 +343,9 @@ impl Daemon {
             what(p, &mut self.changed);
         }
         for p in &mut self.radv {
+            what(p, &mut self.changed);
+        }
+        for p in &mut self.babel {
             what(p, &mut self.changed);
         }
     }
@@ -379,6 +387,9 @@ impl Daemon {
             }
             for p in &self.radv {
                 link.neighbors(p.name(), p.has_neighbors());
+            }
+            for p in &mut self.babel {
+                p.news().for_each(|said| link.say(said));
             }
         } else if !changed.is_empty() {
             let routes = changed.into_iter().map(|p| (p, self.route(p))).collect();
@@ -523,6 +534,7 @@ impl Daemon {
         self.configure_isis(&config, isis, changed, now);
         self.configure_rip(&config, now);
         self.configure_radv(&config, now);
+        self.configure_babel(&config, now)?;
         self.config = config;
         self.apply_interfaces(now);
         let ospf = self.config.ospf.iter().map(|o| &o.redistribute);
@@ -535,6 +547,36 @@ impl Daemon {
         let routes: Vec<KernelRoute> = routes.collect();
         self.offer(&routes, now);
         self.install();
+        Ok(())
+    }
+
+    fn configure_babel(&mut self, config: &Config, now: Instant) -> Result<(), String> {
+        let its = |name: &str| config.babel.iter().find(|b| b.name == name);
+        let mut kept = Vec::new();
+        for mut p in std::mem::take(&mut self.babel) {
+            match its(&p.config.name) {
+                Some(new) if *new != p.config => p.reconfigure(new.clone(), now),
+                Some(_) => {}
+                // Nobody is left who wants to hear of its routes.
+                None => {
+                    p.stop(now, &mut self.changed);
+                    continue;
+                }
+            }
+            kept.push(p);
+        }
+        self.babel = kept;
+        for b in &config.babel {
+            if !self.babel.iter().any(|p| p.config.name == b.name) {
+                let tx = self.tx.clone();
+                let new = babel::Process::new(b.clone(), config.router_id, self.next_id, tx, now)?;
+                self.next_id += 1;
+                self.babel.push(new);
+            }
+        }
+        // As the file has them.
+        let place = |p: &babel::Process| config.babel.iter().position(|b| b.name == p.config.name);
+        self.babel.sort_by_key(place);
         Ok(())
     }
 

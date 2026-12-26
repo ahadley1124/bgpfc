@@ -126,6 +126,10 @@ wider list of BGP RFCs, with how far bgpfc implements each.
 - [RFC 5310 - IS-IS Generic Cryptographic Authentication](https://datatracker.ietf.org/doc/html/rfc5310)
 - [RFC 6232 - Purge Originator Identification TLV for IS-IS](https://datatracker.ietf.org/doc/html/rfc6232)
 - [RFC 6233 - IS-IS Registry Extension for Purges](https://datatracker.ietf.org/doc/html/rfc6233)
+- [RFC 8966 - The Babel Routing Protocol](https://datatracker.ietf.org/doc/html/rfc8966)
+- [RFC 8967 - MAC Authentication for the Babel Routing Protocol](https://datatracker.ietf.org/doc/html/rfc8967)
+- [RFC 9229 - IPv4 Routes with an IPv6 Next Hop in the Babel Routing Protocol](https://datatracker.ietf.org/doc/html/rfc9229)
+- [RFC 9616 - Delay-Based Metric Extension for the Babel Routing Protocol](https://datatracker.ietf.org/doc/html/rfc9616)
 
 ## Sessions: authentication and failure detection
 

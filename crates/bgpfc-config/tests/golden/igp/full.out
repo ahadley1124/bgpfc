@@ -546,4 +546,5 @@ Config {
     ),
     rip: [],
     radv: [],
+    babel: [],
 }

@@ -1,4 +1,4 @@
-//! Running under bgpfcd, for the `ospf` and `rip` protocols of a file in BIRD's language
+//! Running under bgpfcd, for the `ospf`, `rip`, `radv` and `babel` protocols of a file in BIRD's language
 //! (`docs/bird.md`): bgpfcd has the one table that there is, so that the routes go to it and
 //! not to the kernel, and it says what to tell others of. Standard input is the socket for
 //! both ([`bgpfc_control::igp`]), and standard output one for commands.

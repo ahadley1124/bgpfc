@@ -83,6 +83,7 @@ impl Lowerer {
             isis,
             rip: Vec::new(),
             radv: Vec::new(),
+            babel: Vec::new(),
         })
     }
 

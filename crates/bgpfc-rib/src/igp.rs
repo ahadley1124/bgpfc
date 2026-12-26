@@ -31,6 +31,9 @@ pub struct Told {
     /// The neighbor that the route goes to itself, and the number of the interface; what policy
     /// says of it does not count.
     pub via: Option<(IpAddr, u32)>,
+    /// Of a route that it has found itself, and that it tells others of only if it is told so
+    /// here, as Babel: the router that it is from and its sequence number there.
+    pub of: Option<(u64, u16)>,
 }
 
 /// What each IGP was asked to tell, by its place among [`crate::Policies::igps`].
@@ -84,18 +87,34 @@ impl Rib {
         self.s.telling.contains_key(&(igp, prefix))
     }
 
-    /// How many routes each IGP tells others of, of `igps`.
+    /// How many routes of IPv4 and of IPv6 each IGP tells others of, of `igps`.
     ///
     /// Time: O(n), n all of them.
     #[must_use]
-    pub fn told(&self, igps: usize) -> Vec<usize> {
-        let mut counts = vec![0; igps];
-        for (igp, _) in self.s.telling.keys() {
-            if let Some(n) = counts.get_mut(*igp) {
-                *n += 1;
+    pub fn told(&self, igps: usize) -> Vec<[usize; 2]> {
+        let mut counts = vec![[0; 2]; igps];
+        for (igp, prefix) in self.s.telling.keys() {
+            if let Some(of) = counts.get_mut(*igp) {
+                of[usize::from(prefix.addr().is_ipv6())] += 1;
             }
         }
         counts
+    }
+
+    /// Have the IGP in each place go by this one of `places` from now on, or be gone. One that is
+    /// in none of them has been told of nothing yet, which [`Rib::tell_igps`] makes good.
+    ///
+    /// Time: O(n), n what they were told.
+    pub fn move_igps(&mut self, places: &[Option<usize>]) {
+        if places.iter().enumerate().all(|(i, to)| *to == Some(i)) {
+            return;
+        }
+        let before = std::mem::take(&mut self.s.telling).into_iter();
+        let moved = before.filter_map(|((igp, prefix), told)| {
+            let to = places.get(igp).copied().flatten()?;
+            Some(((to, prefix), told))
+        });
+        self.s.telling = moved.collect();
     }
 
     /// Look at every route in use again for the IGPs, as after a change of policy. With

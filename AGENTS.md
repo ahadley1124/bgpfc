@@ -359,16 +359,16 @@ runtime and no hand-rolled epoll.
 
 **The IGP daemon** (`bgpfc-igpd`) is a process by itself, so that a fault in it
 leaves BGP alone. Its main thread owns every engine (`Ospf` of `bgpfc-ospf`, `Isis` of `bgpfc-isis`,
-`Rip` of `bgpfc-rip`, and `Radv` of `bgpfc-radv`, which has no routes to give),
+`Rip` of `bgpfc-rip`, `Babel` of `bgpfc-babel`, and `Radv` of `bgpfc-radv`, which has no routes to give),
 each behind the trait `Speaker` (`speaker.rs`), which
 is given packets, interfaces and the time, and gives back what to send, which
 routes changed and what to log. One thread reads the socket of each
 interface, a raw one or for RIP one of UDP, one follows the interfaces (`bgpfc-fib`, `interfaces.rs`), one the
 kernel's routes if some are redistributed, and one changes the kernel's routes,
 which carry protocol 188 or 187 and metric 110. bgpfcd knows it by those routes alone.
-For the `ospf`, `rip` and `radv` protocols of a file in BIRD's language bgpfcd starts one itself (`bgpfcd`, `igpd.rs`),
+For the `ospf`, `rip`, `radv` and `babel` protocols of a file in BIRD's language bgpfcd starts one itself (`bgpfcd`, `igpd.rs`),
 which then has no thread for the kernel's routes: what it finds goes to the RIB thread (`Rib::learn`), and
-what policy has it tell its neighbors of comes back (`Rib`, `igp.rs`), which for RIP are its own routes too, a line for each
+what policy has it tell its neighbors of comes back (`Rib`, `igp.rs`), which for RIP and Babel are their own routes too, a line for each
 (`bgpfc-control`, `igp.rs`; `bgpfc-igpd`, `under.rs`).
 
 **Address families.** Everything that is done with a route is written once, for

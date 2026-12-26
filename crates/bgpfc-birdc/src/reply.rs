@@ -98,6 +98,12 @@ pub mod code {
     pub const RADV_INTERFACES: u16 = 1028;
     /// OSPF's LSAs.
     pub const OSPF_LSAS: u16 = 1017;
+    /// Babel's interfaces.
+    pub const BABEL_INTERFACES: u16 = 1023;
+    /// Babel's neighbors.
+    pub const BABEL_NEIGHBORS: u16 = 1024;
+    /// What Babel knows of prefixes.
+    pub const BABEL_ENTRIES: u16 = 1025;
     /// The heading of the protocols.
     pub const PROTOCOLS: u16 = 2002;
     /// The heading of the summary of interfaces.

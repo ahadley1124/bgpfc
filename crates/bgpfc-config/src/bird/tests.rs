@@ -71,7 +71,10 @@ fn what_cannot_be_done_is_refused_and_says_why() {
         assert!(e.starts_with("t.conf:1:"), "{e}");
     }
     for (text, why) in [
-        ("protocol babel { ipv6; interface \"eth0\"; }", "no Babel"),
+        (
+            "ipv6 sadr table s; protocol babel { ipv6 sadr; interface \"eth0\"; }",
+            "no tables of routes by the source",
+        ),
         (
             "roa4 table r; roa4 table s; protocol static { roa4 { table r; }; } \
              protocol static { roa4 { table s; }; }",

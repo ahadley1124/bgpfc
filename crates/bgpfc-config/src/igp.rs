@@ -18,6 +18,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Afi;
 
 use crate::ast::{self, FibMode, PrefixList};
+use crate::babel::Babel;
 use crate::bird::Interface;
 use crate::error::Pos;
 use crate::files::Files;
@@ -48,6 +49,8 @@ pub struct Config {
     pub rip: Vec<Rip>,
     /// Its `radv` protocols.
     pub radv: Vec<Radv>,
+    /// `protocol babel` of BIRD's language.
+    pub babel: Vec<Babel>,
 }
 
 /// What becomes of the routes.
@@ -462,6 +465,9 @@ impl Config {
             isis: None,
             rip: rip.map(|r| r.run.clone()).collect(),
             radv: radv.map(|r| r.run.clone()).collect(),
+            babel: (config.bird.iter().flat_map(|b| &b.babel))
+                .map(|b| b.run.clone())
+                .collect(),
         }
     }
 }

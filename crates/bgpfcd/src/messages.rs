@@ -368,8 +368,9 @@ pub(crate) enum Which {
     NotInstalled,
     /// The routes in use that the IGP in this place among all tells others of.
     Told(usize),
-    /// Those that it does not, but for its own, which are of the source with this number.
-    NotTold(usize, u16),
+    /// Those that it does not, but for those of its own, which are of the source with this number,
+    /// that it could not: all, or with `true` those that lead nowhere.
+    NotTold(usize, u16, bool),
 }
 
 /// A question for the RIB thread.
@@ -516,7 +517,7 @@ pub(crate) enum RibReply {
     /// Answer to [`RibQuery::Totals`].
     Totals(bgpfc_rib::Totals),
     /// Answer to [`RibQuery::Told`].
-    Told(Vec<usize>),
+    Told(Vec<[usize; 2]>),
     /// Answer to [`RibQuery::Own`].
     Own(Vec<RouteReport>),
     /// Answer to [`RibQuery::Crossed`]: by the protocol and the family, and those of the kernel.
@@ -887,7 +888,7 @@ pub(crate) enum RibMsg {
     /// Where the interior cost to a next hop comes from from now on, and whether one may
     /// resolve through a default route.
     SetResolving(IgpCost, bool),
-    /// What is to be known of OSPF.
+    /// What is to be known of the protocols of `bgpfc-igpd`.
     Igp(crate::igpd::IgpMsg),
     /// The routes of our own from now on; sent after a change of the
     /// policies as well.

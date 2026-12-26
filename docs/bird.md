@@ -55,10 +55,11 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `protocol ospf` | both versions: see below |
 | `protocol rip`, `rip ng` | yes: see below |
 | `protocol radv` | yes: see below |
+| `protocol babel` | with authentication, costs by delay, and IPv4 through IPv6: see below |
 | `protocol pipe` | yes: see "Tables" |
 | `protocol l3vpn` | yes: see "Labels and VPNs" |
 | `evpn table`, `flow4 table`, `flow6 table`, and channels and static routes for them | yes: see "Ethernet VPNs and flow specifications" |
-| `protocol evpn`, `bridge`, `aggregator`, `babel` | no |
+| `protocol evpn`, `bridge`, `aggregator` | no |
 
 Routes to the kernel have the protocol number and the metric that BIRD gives them (12 and
 32), so that whichever of the two is started finds what the other left.
@@ -86,7 +87,7 @@ table that goes on to another takes its memory twice. These are refused:
   logs an error;
 - `import limit` and `export limit` of a `pipe`, and `action block` for a neighbor whose routes go
   on through one;
-- `ospf`, `rip`, `radv` and `learn` for another table than the first, `mrt` for any but the first ones, and `bmp`
+- `ospf`, `rip`, `radv`, `babel` and `learn` for another table than the first, `mrt` for any but the first ones, and `bmp`
   if neighbors have others.
 
 A reload may add tables and pipes, take them away and change their filters: sessions go on, and
@@ -197,6 +198,30 @@ The table of routes that hosts are told of is not one to have many in: there is 
 (RFC 4191 §4), and what there is no room for in 1024 octets is left out, which is logged.
 A `configure` with a `trigger` in the new file is taken as any other; BIRD 3.4.1 crashes at it.
 Without one what was the trigger is told of as any other route, by BIRD only from its next start.
+
+**Babel** (RFC 8966) is spoken by the same process. Every option of the manual is read, with BIRD's
+defaults: the types of links, `rxcost`, `limit`, the intervals, `check link`, the next hops and
+`extended next hop` (RFC 9229), what a delay costs (RFC 9616), `randomize router id`, and
+`authentication mac` with every algorithm that BIRD has (RFC 8967). Refused are `ipv6 sadr`, as
+bgpfcd has no tables of routes by the source of packets, times for a password, and a `vrf`. It needs a
+kernel with IPv6, for IPv4 as well. What its neighbors are told of is what is in the table and its
+export filter lets through, its own routes among them, so that `export none` makes a router
+that others do not go through. A prefix that is lost is unreachable for a while, with a preference of 1, as in
+BIRD. A change of the file leaves the neighbors and their routes alone, whatever option it is. As in
+BIRD another port, `tx dscp` or `tx priority` has the interface begin anew, and `randomize
+router id` counts from the next start.
+
+RFC 8966 decides where BIRD 3.4.1 does otherwise, which its neighbors notice only when something is
+wrong or changes at the wrong moment:
+
+- Whether a route may be used is judged by what others have been told since it came (§3.5.1), and
+  not only by what they had been told then, which can make a loop until the next update.
+- An update that carries our own router ID ends the route that this neighbor had told of before.
+- Who asks for a route that is known, and that nobody is told of, hears that there is none
+  (§3.8.1.1). BIRD is silent.
+- A malformed part of a packet is passed over, and the rest is taken, where BIRD drops the rest.
+- No packet is longer than the link takes, whatever `tx length` says (§4).
+- The answer to a challenge counts once (RFC 8967 §4.3.1.3).
 
 **What goes on the wire** is the same: the attributes of every route, the next hop among them,
 which a neighbor on the same link is told as it is, and which routes are kept back. Two things

@@ -556,6 +556,7 @@ Config {
                     },
                 },
             ],
+            babel: [],
             igp_import: None,
             labelers: [],
             domains: [],
