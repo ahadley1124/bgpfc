@@ -91,7 +91,8 @@ fn file(lab: &Lab, others: &[String; 3]) -> String {
          define ME = 65000;\n\
          define OURS = [ 10.200.0.0/16+ ];\n\
          protocol device {{ }}\n\
-         protocol direct {{ ipv4; interface \"lo\", \"v*\"; }}\n\
+         protocol direct {{ ipv4 {{ import filter {{\n\
+           if ifname = \"lo\" then preference = 241; accept; }}; }}; interface \"lo\", \"v*\"; }}\n\
          protocol static own {{ ipv4;\n\
            route 10.200.1.0/24 blackhole;\n\
            route 10.200.2.0/24 via {two};\n\
@@ -111,7 +112,10 @@ fn file(lab: &Lab, others: &[String; 3]) -> String {
            accept;\n\
          }}\n\
          filter to_transit {{\n\
-           if net ~ OURS && source = RTS_STATIC then {{ bgp_path.prepend(ME); accept; }}\n\
+           if net ~ OURS && source = RTS_STATIC then {{\n\
+             if gw = {two} then bgp_med = 9;\n\
+             if dest = RTD_PROHIBIT then bgp_med = 8;\n\
+             bgp_path.prepend(ME); accept; }}\n\
            if (65001, 1) ~ bgp_community then {{ bgp_community.add((65535, 65281)); accept; }}\n\
            if bgp_path ~ [= * 64500 =] then {{ bgp_next_hop = {0}; bgp_med = bgp_path.len; accept; }}\n\
            reject;\n\
@@ -202,6 +206,8 @@ fn run(lab: &Lab, program: &Path, config: &Path) -> Outcome {
             "show route noexport one",
             "show route protocol two",
             "show route for 192.0.2.7 all",
+            "show route where ifname = \"lo\"",
+            "show route where dest = RTD_UNREACHABLE || gw = 10.7.7.7",
             "show static own",
             "eval ME + 1",
         ];

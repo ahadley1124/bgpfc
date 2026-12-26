@@ -40,6 +40,8 @@ use bgpfc_wire::scope;
 use bgpfc_wire::vpn::Label;
 
 use crate::Held;
+use crate::attr_set::AttrSet;
+use crate::attrs::Forward;
 use crate::decision::Neighbor;
 use crate::labels::Labels;
 use crate::local::Way;
@@ -1391,6 +1393,39 @@ impl NextHops {
             Some(t) => t.resolution.hop(),
             None => self.resolve(to).hop(),
         }
+    }
+
+    /// Where a route to `prefix` with `attrs` goes: to which router, if there is one on the way,
+    /// and over which interface, if anywhere.
+    ///
+    /// Time: O(1), and for a next hop or a network that is new, O(w log n), w the prefix
+    /// lengths in use.
+    pub(crate) fn way(&self, prefix: Prefix, attrs: &AttrSet) -> (Option<IpAddr>, Option<&str>) {
+        let to = match attrs.forward() {
+            Forward::NextHop | Forward::Given => attrs.target(),
+            Forward::Kernel => {
+                let kernel = self.kernel.as_ref();
+                let found = kernel.and_then(|k| k.lookup_kernel(prefix.addr()));
+                if let Some((p, _, Via::Unicast { gateway, oif, .. })) = found
+                    && p == prefix
+                {
+                    return (gateway, self.names.get(&oif).map(String::as_str));
+                }
+                let name = self.networks_of(prefix).next().map(|(_, name)| name);
+                return (None, name);
+            }
+            _ => return (None, None),
+        };
+        let resolution = match self.tracked(to) {
+            Some(t) => t.resolution.hop(),
+            None => self.resolve(to).hop(),
+        };
+        let Some(hop) = resolution.filter(|h| !h.is_discard()) else {
+            return (None, None);
+        };
+        let name = hop.oif.and_then(|oif| self.names.get(&oif));
+        let router = (!hop.is_link()).then_some(hop.gateway);
+        (router, name.map(String::as_str))
     }
 
     /// [`NextHops::current_hop`], remembering the next hop as the one

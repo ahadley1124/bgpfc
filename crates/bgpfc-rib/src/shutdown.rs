@@ -162,6 +162,14 @@ impl Policies for Local {
         self.policies.import_reads_rov(peer)
     }
 
+    fn asks_ways(&self) -> bool {
+        self.policies.asks_ways()
+    }
+
+    fn goes(&self, gateway: Option<IpAddr>, interface: Option<&str>) {
+        self.policies.goes(gateway, interface);
+    }
+
     fn igps(&self) -> usize {
         self.policies.igps()
     }
