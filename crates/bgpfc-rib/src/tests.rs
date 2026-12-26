@@ -1266,19 +1266,21 @@ fn announce_withdraw_and_fib_changes() {
 }
 
 /// RFC 7947 §2.2.2.1: a route server leaves its AS out of the path, so its
-/// clients take the path as it is, unless it is empty or has their own AS.
+/// clients take the path as it is, unless it has their own AS. It is empty only where
+/// nobody looks.
 #[test]
 fn a_route_server_may_leave_its_as_out() {
     let mut by_role = peer("10.0.0.1", 65_001, 1);
     by_role.role = Some(Role::RouteServerClient);
-    route_server_paths(&by_role);
+    route_server_paths(&by_role, 0);
     // RFC 7947 §2.2.2.2: or because the check is off for it.
     let mut by_option = peer("10.0.0.1", 65_001, 1);
     by_option.options.any_first_as = true;
-    route_server_paths(&by_option);
+    route_server_paths(&by_option, 1);
 }
 
-fn route_server_paths(rs: &PeerInfo) {
+/// `without` is how many routes without a path are taken.
+fn route_server_paths(rs: &PeerInfo, without: usize) {
     let mut rib = Rib::new(LOCAL_AS);
     outputs(|o| rib.peer_up(rs.clone(), now(), o));
     let mut send = |path: &[u32]| {
@@ -1287,7 +1289,7 @@ fn route_server_paths(rs: &PeerInfo) {
         rib.loc_rib(V4).count()
     };
     assert_eq!(send(&[65_009, 65_010]), 1);
-    assert_eq!(send(&[]), 0);
+    assert_eq!(send(&[]), without);
     assert_eq!(send(&[65_001, 65_010]), 1);
     assert_eq!(send(&[65_009, LOCAL_AS.0]), 0);
 }

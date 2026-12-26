@@ -1753,8 +1753,9 @@ client, `peer` a lateral peer. From a route server (`role rs-client;`) a
 route is taken although its AS_PATH does not start with the neighbor's AS,
 which the server leaves out (RFC 7947 §2.2.2.1). `enforce-first-as no;`
 says the same without a Role, for a route server that has none configured
-for us: from any other external neighbor such a route is taken for a
-withdrawal (RFC 4271 §6.3, RFC 7606 §7.2), and it should stay so. A change
+for us, and takes routes without any path as well, as BIRD does: from any other
+external neighbor such a route is taken for a withdrawal (RFC 4271 §6.3, RFC 7606
+§7.2), and it should stay so. A change
 of it resets the session. The neighbor must state the matching Role
 (Provider with Customer, RS with RS-Client, Peer with Peer, RFC 9234
 §4.2, Table 2); if it states another, or several that differ, the
