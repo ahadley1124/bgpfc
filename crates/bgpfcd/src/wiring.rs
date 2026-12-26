@@ -314,7 +314,7 @@ fn session_options(
         Also::OwnAs(times) => Some(*times),
         _ => None,
     });
-    let link = if config.bird.is_some() && n.next_hop_check == ast::NextHopCheck::On {
+    let link = if n.also.contains(&Also::Direct) {
         Link::Shared(None)
     } else {
         Link::Apart
@@ -371,9 +371,10 @@ fn session_options(
         // The RIB finds it out.
         link_local: None,
         link,
+        // BIRD has its `gateway direct` hold for internal neighbors as well.
         on_link_next_hops: n.next_hop_check == ast::NextHopCheck::On
-            && external
-            && (ttls.single_hop || n.ttl_security == Some(NonZeroU8::MIN)),
+            && (config.bird.is_some()
+                || external && (ttls.single_hop || n.ttl_security == Some(NonZeroU8::MIN))),
     }
 }
 
