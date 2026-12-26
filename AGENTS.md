@@ -89,6 +89,9 @@ crates/
   bgpfc-log/            leveled logger to stderr.
   bgpfc-control/        Unix-socket line protocol, minimal HTTP/1.1 server,
                         JSON writer (and a minimal JSON reader if needed).
+  bgpfc-birdc/          the commands of BIRD's command line as version 2.20.1 has them, its
+                        filter expressions, and the protocol of its socket. Pure. From its
+                        documentation and what it answers: none of its code, which is GPL.
   bgpfc-rpki/           VRP set, RFC 6811 route origin validation, ASPA set and
                         path verification, the keys of routers and the signatures of
                         paths (RFC 8205), and the ValidationSource trait.
