@@ -299,6 +299,15 @@ fn a_session_has_the_families_of_its_tables() {
         unreachable!()
     };
     let mut info = rib::peer_info(a, a, &session, Duration::ZERO);
+    // What its filter rejects is held where its table is.
+    info.options.rejected = Rejected::Held;
+    let mut own = info.clone();
+    restrict(&mut own, &plane);
+    assert_eq!(
+        (own.families, own.options.rejected),
+        (vec![V4], Rejected::Held)
+    );
     restrict(&mut info, &main);
     assert_eq!((info.families, info.receive_families), (vec![], vec![V4]));
+    assert_eq!(info.options.rejected, Rejected::Dropped);
 }
