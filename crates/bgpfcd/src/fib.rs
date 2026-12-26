@@ -188,7 +188,7 @@ pub(crate) fn keep_net_admin_over(
 pub(crate) fn root_ends(step: RootEnds, reply: &SyncSender<()>) {
     let done = match step {
         RootEnds::Soon => bgpfc_sys::keep_capabilities(),
-        RootEnds::Now => bgpfc_sys::keep_only(bgpfc_sys::Capability::NetAdmin),
+        RootEnds::Now => bgpfc_sys::keep_only(&[bgpfc_sys::Capability::NetAdmin]),
     };
     if let Err(e) = done {
         bgpfc_log::error!("cannot keep CAP_NET_ADMIN without root", error = e);

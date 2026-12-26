@@ -136,7 +136,7 @@ fn leave_root((user, group): &(String, Option<String>)) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("cannot stop being root: {e}");
     bgpfc_sys::keep_capabilities().map_err(fail)?;
     bgpfc_sys::drop_to(id).map_err(|e| format!("cannot be {user}: {e}"))?;
-    bgpfc_sys::keep_only(Capability::NetRaw).map_err(fail)?;
+    bgpfc_sys::keep_only(&[Capability::NetRaw, Capability::NetBindService]).map_err(fail)?;
     bgpfc_log::info!("privileges dropped", uid = id.uid, gid = id.gid);
     Ok(())
 }
