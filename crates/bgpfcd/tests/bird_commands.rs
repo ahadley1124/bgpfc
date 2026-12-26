@@ -453,8 +453,11 @@ fn aspas_are_shown_and_asked_for() {
         protocol static as1 { aspa; route aspa 65002 providers 65009, 65001; route aspa 5 transit; }
         protocol static as2 { aspa; route aspa 65002 providers 65003; }
         protocol static { roa4; route 10.1.0.0/16 max 24 as 5; }
-        protocol static { ipv4; route 10.1.0.0/16 blackhole { bgp_path.prepend(5); }; }";
-    let d = Daemon::as_bird("aspas", conf);
+        protocol static { ipv4; route 10.1.0.0/16 blackhole { bgp_path.prepend(5); }; }
+        protocol bgp far { passive; local 127.0.0.7 port PORT as 65000;
+          neighbor 127.0.0.3 as 65003; strict bind; ipv4 { import none; export none; }; }";
+    // Without a neighbor it would listen on port 179, which another run of the tests may have.
+    let d = Daemon::as_bird("aspas", &conf.replace("PORT", &free_port().to_string()));
     let mut c = Client::connect(&d.dir.join("bird.ctl"), None);
     let answer = c.ask("show route table a all");
     let lines: Vec<&str> = answer.lines().collect();
