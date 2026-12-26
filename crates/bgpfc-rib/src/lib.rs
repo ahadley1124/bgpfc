@@ -105,6 +105,7 @@ mod sorted;
 mod store;
 #[cfg(test)]
 mod tests;
+mod times;
 mod validation;
 mod walk;
 
@@ -1173,6 +1174,8 @@ pub struct Rib {
 }
 
 struct Sessions {
+    /// When each route last changed, if that is kept.
+    times: Option<times::Times>,
     cx: Context,
     /// Peers that are up, by slot; `None` is a free slot.
     peers: Vec<Option<PeerState>>,
@@ -1450,6 +1453,8 @@ struct Scratch {
     /// The routes that look different after import policy, while someone
     /// wants to know ([`Rib::watch`]). Outlives the input.
     touched: Option<Vec<monitor::Touched>>,
+    /// The same, while the times of changes are kept ([`Rib::set_times`]).
+    timed: Option<Vec<times::Timed>>,
     /// What becomes of the UPDATE.
     input: InputCounters,
     /// The first route of the input held as [`Held::OffLink`].
@@ -1650,6 +1655,7 @@ impl Rib {
                 summaries: Arc::default(),
                 moved: Vec::new(),
                 validated_by: None,
+                times: None,
                 groups: None,
             },
             scratch: Scratch::default(),
@@ -2577,6 +2583,7 @@ impl Rib {
     /// then the UPDATEs that follow; release what the input let go of.
     fn finish(&mut self, scratch: &mut Scratch, now: Instant, out: &mut impl Sink) {
         self.s.tick(now);
+        self.note_times(scratch, now);
         // The destination as it is now, for the peers sent several paths of
         // it and the FIB, if it gets several; nothing to look up if neither
         // does.
@@ -3477,6 +3484,9 @@ impl Sessions {
         };
         if let Some(mut state) = self.peers[id.index()].take() {
             self.release_session(&mut state, id);
+        }
+        if let Some(times) = &mut self.times {
+            times.forget(id);
         }
         self.regroup();
         self.cancel_peer_timers(id);

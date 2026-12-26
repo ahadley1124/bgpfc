@@ -896,14 +896,15 @@ impl Pass<'_> {
         for i in first..dest.len() {
             let id = dest.id(i);
             let from = (dest.route(i).peer(), id);
-            let watched = self.scratch.touched.is_some();
+            let watched = self.scratch.touched.is_some() || self.scratch.timed.is_some();
             let look = |pass: &Self, r: &Packed| crate::monitor::look(&pass.nexthops.pool, r);
             let was = watched.then(|| look(self, dest.route(i)));
             let r = self.packed(prefix, dest.route_mut(i), id, &mut dropped);
             // One no state admits any more is held until it goes, below.
             if was.is_some_and(|was| was != look(self, dest.route(i))) {
-                self.scratch
-                    .note_touched(from, (self.family, prefix), false);
+                let to = (self.family, prefix);
+                self.scratch.note_touched(from, to, false);
+                self.scratch.note_timed(from, to, false);
             }
             done.restated |= r.restated;
             done.changed |= r.changed;

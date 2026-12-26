@@ -478,6 +478,8 @@ pub(crate) struct RouteReport {
     pub(crate) held: Option<bgpfc_rib::Held>,
     /// Where the kernel's own route goes that it stands for, if it does for one.
     pub(crate) kernel: Option<bgpfc_rib::nexthop::Via>,
+    /// When it last changed, if that is kept.
+    pub(crate) changed: Option<Instant>,
 }
 
 /// A destination and every route the Adj-RIBs-In hold for it.
@@ -840,6 +842,8 @@ pub(crate) enum RibMsg {
     /// the FIB gets each destination whose routes in use change, and no
     /// peer hears of it.
     SetMultipath(bgpfc_rib::Multipath),
+    /// Whether it is kept from now on when each route last changed.
+    SetTimes(bool),
     /// Where the interior cost to a next hop comes from from now on.
     SetIgpCost(IgpCost),
     /// What is to be known of OSPF.

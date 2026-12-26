@@ -56,6 +56,7 @@ global       = "include" argument ";"            (* repeatable; see "Files" *)
                                                     either order; each 1 by default *)
              | "multipath-relax" yes-no ";"      (* default no *)
              | "igp-cost" ( "kernel-metric" | "off" ) ";"   (* default off *)
+             | "route-times" yes-no ";"          (* default no; see "Command line" *)
              | "originate" "{" { "policy" name ";" | prefix network } "}"   (* see "Our own routes" *)
              | "aggregate" prefix ( ";" | "{" { aggregate-item } "}" )   (* repeatable; see "Aggregates" *)
              | "redistribute" "kernel" "{" "protocol" protocol { protocol } ";" "policy" name ";" "}"
@@ -3336,7 +3337,7 @@ block alone: bgpfcd keeps retrying it at the back-off's cap.
 
 ```
 bgpfcd -c FILE [--check] [--log-level LEVEL] [--fib dry-run|install]
-       [--netns NAME|PATH] [--user USER [--group GROUP]]
+       [--netns NAME|PATH] [--route-times] [--user USER [--group GROUP]]
 ```
 
 `--check` parses and validates the file (policies included), prints any
@@ -3345,8 +3346,12 @@ look up the names of `rpki` caches or run Routinator. With a network
 namespace, from `netns` or `--netns`, it also opens the namespace's file
 and checks that it is one, which needs no privilege, and says `netns PATH`
 after the counts; it does not join it.
-`--log-level`, `--fib` and `--netns` override the corresponding settings in
-the file for this run, and at every reload. `--netns` takes what `netns`
+`--log-level`, `--fib`, `--route-times` and `--netns` override the corresponding settings in
+the file for this run, and at every reload. `--route-times` is `route-times
+yes;`, also for a file in BIRD's language, which has no word for it: bgpfcd keeps
+when each route last changed, for `show route` of BIRD's commands, in some 16
+octets a route. Without it a route has the time at which the session that it came
+in came up. `--netns` takes what `netns`
 takes: a name in `/run/netns` or an absolute path (see **Network
 namespace**). `--user` is for a daemon started as root: the listeners and
 the netlink socket are opened first, then the process drops to that user

@@ -5391,6 +5391,7 @@ mod tests {
             attrs,
             path_id: None,
             kernel: None,
+            changed: None,
             best: false,
             multipath: false,
             stale: false,

@@ -400,9 +400,7 @@ fn handle(
         RibMsg::ClearDamping(peer, reply) => {
             let _ = reply.send(rib.clear_damping(peer, now, out));
         }
-        RibMsg::PeerDown { peer, retain, .. } => {
-            peer_down(rib, peer, retain.as_ref(), now, out);
-        }
+        RibMsg::PeerDown { peer, retain, .. } => peer_down(rib, peer, retain.as_ref(), now, out),
         // `Inbox` takes the first apart, and `run` hands the others to the feed.
         RibMsg::Updates(_)
         | RibMsg::Bmp(_)
@@ -461,6 +459,7 @@ fn handle(
         RibMsg::SetStartup(startup) => set_startup(rib, startup, now, out),
         RibMsg::SetMultipath(multipath) => set_multipath(rib, multipath, out),
         RibMsg::SetIgpCost(source) => rib.set_igp_cost(source, now, out),
+        RibMsg::SetTimes(on) => rib.set_times(on, now),
         RibMsg::SetOrigination(config) => rib.set_origination(config, now, out),
         // The changes of earlier messages went to the FIB first: the loop
         // hands them on after each.
@@ -2046,7 +2045,12 @@ fn log_update(peer: IpAddr, update: &bgpfc_wire::update::DecodedUpdate) {
 }
 
 /// `r`, a route to `prefix`, for the control plane.
-fn route_report(rib: &Rib, prefix: Prefix, r: &bgpfc_rib::RouteRef<'_>, best: bool) -> RouteReport {
+fn route_report(
+    rib: &Rib,
+    (family, prefix): (AddressFamily, Prefix),
+    r: &bgpfc_rib::RouteRef<'_>,
+    best: bool,
+) -> RouteReport {
     RouteReport {
         prefix,
         name: rib.names().name(prefix),
@@ -2064,6 +2068,7 @@ fn route_report(rib: &Rib, prefix: Prefix, r: &bgpfc_rib::RouteRef<'_>, best: bo
         kernel: (r.attrs.forward() == bgpfc_rib::Forward::Kernel)
             .then(|| rib.kernel_way(prefix))
             .flatten(),
+        changed: rib.changed_at(family, prefix, (r.peer, r.path_id)),
     }
 }
 
@@ -2073,7 +2078,7 @@ fn routes_to(rib: &Rib, family: AddressFamily, prefix: Prefix) -> Vec<RouteRepor
     let routes = rib.routes(family, prefix);
     let routes = routes.iter().enumerate();
     routes
-        .map(|(i, r)| route_report(rib, prefix, r, i == 0 && r.held.is_none()))
+        .map(|(i, r)| route_report(rib, (family, prefix), r, i == 0 && r.held.is_none()))
         .collect()
 }
 
@@ -2095,7 +2100,7 @@ fn routes(
     }
     match which {
         Which::Used => (rib.loc_rib_after(family, after).take(PAGE))
-            .map(|(prefix, b)| route_report(rib, prefix, &b, true))
+            .map(|(prefix, b)| route_report(rib, (family, prefix), &b, true))
             .collect(),
         Which::Held => {
             let mut page: Vec<RouteReport> = Vec::new();
@@ -2105,7 +2110,7 @@ fn routes(
                 if page.len() >= PAGE && page.last().is_some_and(|l| l.prefix != prefix) {
                     break;
                 }
-                page.push(route_report(rib, prefix, &r, false));
+                page.push(route_report(rib, (family, prefix), &r, false));
             }
             page
         }
@@ -2117,14 +2122,14 @@ fn routes(
                 }
                 page.extend(routes.enumerate().map(|(i, r)| {
                     let best = i == 0 && r.held.is_none();
-                    route_report(rib, prefix, &r, best)
+                    route_report(rib, (family, prefix), &r, best)
                 }));
             }
             page
         }
         Which::Refused(addr) => (rib.refused_after(addr, family, after).take(PAGE))
             .map(|(prefix, r, leaves)| {
-                let mut report = route_report(rib, prefix, &r, true);
+                let mut report = route_report(rib, (family, prefix), &r, true);
                 report.rov_set = Some(leaves).filter(|s| *s != report.rov);
                 report
             })
@@ -2134,12 +2139,12 @@ fn routes(
                 rib.goes_to_kernel(family, *prefix) == (which == Which::Installed)
             })
             .take(PAGE)
-            .map(|(prefix, b)| route_report(rib, prefix, &b, true))
+            .map(|(prefix, b)| route_report(rib, (family, prefix), &b, true))
             .collect(),
         Which::Told(igp) => (rib.loc_rib_after(family, after))
             .filter(|(prefix, _)| rib.tells(igp, *prefix))
             .take(PAGE)
-            .map(|(prefix, b)| route_report(rib, prefix, &b, true))
+            .map(|(prefix, b)| route_report(rib, (family, prefix), &b, true))
             .collect(),
         Which::NotTold(igp, own) => (rib.loc_rib_after(family, after))
             .filter(|(prefix, b)| {
@@ -2147,14 +2152,14 @@ fn routes(
                 !rib.tells(igp, *prefix) && source != Some(own)
             })
             .take(PAGE)
-            .map(|(prefix, b)| route_report(rib, prefix, &b, true))
+            .map(|(prefix, b)| route_report(rib, (family, prefix), &b, true))
             .collect(),
         Which::Offered(addr) => (rib.offered_after(addr, family, after).take(PAGE))
-            .map(|o| route_report(rib, o.prefix, &o.route, true))
+            .map(|o| route_report(rib, (family, o.prefix), &o.route, true))
             .collect(),
         Which::Exported(addr) => (rib.offered_after(addr, family, after))
             .filter_map(|o| {
-                let mut report = route_report(rib, o.prefix, &o.route, true);
+                let mut report = route_report(rib, (family, o.prefix), &o.route, true);
                 report.attrs = o.accepted?;
                 Some(report)
             })
@@ -2194,7 +2199,7 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
         RibQuery::Own => {
             let own = rib.own_routes();
             RibReply::Own(
-                own.map(|(p, r, best)| route_report(rib, p, &r, best))
+                own.map(|(p, r, best)| route_report(rib, (p.family(), p), &r, best))
                     .collect(),
             )
         }

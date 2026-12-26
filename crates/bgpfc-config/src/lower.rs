@@ -162,6 +162,7 @@ struct RoutingBuilder {
     maximum_paths: Once<Multipath>,
     multipath_relax: Once<bool>,
     igp_cost: Once<IgpCost>,
+    route_times: Once<bool>,
     confederation: Once<Confederation>,
     mpls: Once<Mpls>,
     srv6: Once<Srv6>,
@@ -170,7 +171,7 @@ struct RoutingBuilder {
 
 impl RoutingBuilder {
     /// The statements that are its.
-    const HAS: [&str; 9] = [
+    const HAS: [&str; 10] = [
         "bgpsec",
         "cluster-id",
         "client-to-client-reflection",
@@ -179,6 +180,7 @@ impl RoutingBuilder {
         "confederation",
         "mpls",
         "multipath-relax",
+        "route-times",
         "srv6",
     ];
 
@@ -189,6 +191,7 @@ impl RoutingBuilder {
             maximum_paths: Once::new("maximum-paths"),
             multipath_relax: Once::new("multipath-relax"),
             igp_cost: Once::new("igp-cost"),
+            route_times: Once::new("route-times"),
             confederation: Once::new("confederation"),
             mpls: Once::new("mpls"),
             srv6: Once::new("srv6"),
@@ -211,6 +214,7 @@ impl RoutingBuilder {
                 self.maximum_paths.set(l, s.pos, v);
             }
             "igp-cost" => self.igp_cost.read(l, s, Lowerer::igp_cost),
+            "route-times" => self.route_times.read(l, s, Lowerer::yes_no),
             "confederation" => self.confederation.read(l, s, Lowerer::confederation),
             "mpls" => self.mpls.read(l, s, Lowerer::mpls),
             "srv6" => self.srv6.read(l, s, Lowerer::srv6),
@@ -511,10 +515,7 @@ impl Lowerer {
         for s in statements {
             match s.keyword.as_str() {
                 "router-id" => router_id.read(self, s, Self::router_id),
-                "local-as" => {
-                    let v = self.arg(s).and_then(|a| self.speaker_asn(a));
-                    local_as.set(self, s.pos, v);
-                }
+                "local-as" => local_as.read(self, s, Self::own_as),
                 k if RoutingBuilder::HAS.contains(&k) => routing.statement(self, s),
                 "log" => log_level.read(self, s, Self::log),
                 "listen" => listen.extend(self.listen(s)),
@@ -563,6 +564,7 @@ impl Lowerer {
             srv6: routing.srv6.value.take(),
             signing_key: routing.bgpsec.value.take(),
             igp_cost: routing.igp_cost.value.unwrap_or_default(),
+            route_times: routing.route_times.value.unwrap_or(false),
             originate: originate.value,
             redistribute: redistribute.value,
             aggregates,
@@ -599,6 +601,12 @@ impl Lowerer {
                 None
             }
         }
+    }
+
+    /// `local-as ASN`.
+    fn own_as(&mut self, s: &Statement) -> Option<Asn> {
+        let a = self.arg(s)?;
+        self.speaker_asn(a)
     }
 
     /// `maximum-paths [external N] [internal N]`, at least one of them.

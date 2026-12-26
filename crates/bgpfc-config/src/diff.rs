@@ -78,6 +78,8 @@ pub enum GlobalChange {
     Multipath,
     /// `igp-cost`: route selection runs again, and no session notices.
     IgpCost,
+    /// `route-times`: from now on, and no session notices.
+    RouteTimes,
     /// `originate`, `redistribute` or `aggregate`, or a policy or prefix
     /// list one of them names.
     Own,
@@ -284,6 +286,7 @@ fn global_changes(old: &Config, new: &Config) -> Vec<GlobalChange> {
         (old.fib != new.fib, GlobalChange::Fib),
         (old.multipath != new.multipath, GlobalChange::Multipath),
         (old.igp_cost != new.igp_cost, GlobalChange::IgpCost),
+        (old.route_times != new.route_times, GlobalChange::RouteTimes),
         (own_differs(old, new), GlobalChange::Own),
         (
             old.log_level != new.log_level || old.logs != new.logs,
@@ -620,6 +623,13 @@ mod tests {
         let diff = ConfigDiff::between(&cfg(&text), &cfg(&text.replace("le 24", "le 25")));
         assert_eq!(diff.global, [GlobalChange::Own]);
         assert_eq!(diff.import_changed.len(), 2);
+    }
+
+    #[test]
+    fn keeping_times_of_routes_resets_no_session() {
+        let diff = ConfigDiff::between(&cfg(BASE), &cfg(&format!("route-times yes; {BASE}")));
+        assert_eq!(diff.global, [GlobalChange::RouteTimes]);
+        assert_eq!(diff.reset, Vec::<IpAddr>::new());
     }
 
     #[test]

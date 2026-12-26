@@ -126,6 +126,9 @@ network is unreachable.
 functions, filters, constants and attributes of the file. The answers have BIRD's lines, words and
 numbers. What differs:
 
+- The time of a route is when the session that it came in came up, unless bgpfcd is started with
+  `--route-times` (`bird --route-times`): then it is when the route last changed, as in BIRD, to 63 ms.
+  To keep it for each route takes some 16 octets more, a third of what bgpfcd has for one.
 - The networks of `show route` are in order, where BIRD has them as they lie in its table.
 - The communities of a route are in order, where BIRD has them as they came and were added.
 - `Internal route handling values` are BIRD's numbers for its routes, of which there are none here: they

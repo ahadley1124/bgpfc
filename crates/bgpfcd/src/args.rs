@@ -8,7 +8,8 @@ use bgpfc_config::ast::FibMode;
 /// Usage text, also printed on a bad argument.
 pub(crate) const USAGE: &str = "\
 usage: bgpfcd -c FILE [--check] [--log-level LEVEL] [--fib dry-run|install]
-              [--netns NAME|PATH] [--user USER [--group GROUP]]
+              [--netns NAME|PATH] [--route-times]
+              [--user USER [--group GROUP]]
 
   -c, --config FILE       configuration file (docs/config.md)
   --check                 parse and validate FILE, then exit
@@ -17,6 +18,8 @@ usage: bgpfcd -c FILE [--check] [--log-level LEVEL] [--fib dry-run|install]
   --netns NAME|PATH       override netns: join /run/netns/NAME, or the
                           namespace file PATH, at startup (CAP_SYS_ADMIN);
                           with --check, only open it
+  --route-times           override route-times: keep when each route last
+                          changed, also for a file in BIRD's language
   --user USER             when started as root: drop to this user after
                           opening the listeners and the netlink socket
   --group GROUP           the group to drop to (default: USER's primary group)
@@ -43,6 +46,8 @@ pub(crate) struct Args {
     /// `netns` override: the namespace's file, as
     /// [`bgpfc_config::netns_path`] resolves it.
     pub(crate) netns: Option<PathBuf>,
+    /// `route-times yes`, whatever the file says.
+    pub(crate) route_times: bool,
     /// User to drop to (README, "Option B").
     pub(crate) user: Option<String>,
     /// Group to drop to.
@@ -81,6 +86,7 @@ Options:
   -R                   Apply graceful restart recovery after start
   -s <control-socket>  Use given filename for a control socket
   -u <user>            Drop privileges and use given user ID
+  --route-times        Keep when each route last changed (bgpfc)
   --version            Display version of BIRD
 ";
 
@@ -95,6 +101,7 @@ pub(crate) fn parse_bird(args: &[String]) -> Result<Args, String> {
         log_level: None,
         fib: None,
         netns: None,
+        route_times: false,
         user: None,
         group: None,
         bird: None,
@@ -102,8 +109,14 @@ pub(crate) fn parse_bird(args: &[String]) -> Result<Args, String> {
     let mut bird = AsBird::default();
     let mut args = args.iter();
     while let Some(a) = args.next() {
-        if a == "--help" {
-            return Err(String::new());
+        match a.as_str() {
+            "--help" => return Err(String::new()),
+            // One of ours.
+            "--route-times" => {
+                out.route_times = true;
+                continue;
+            }
+            _ => {}
         }
         let flags = a
             .strip_prefix('-')
@@ -158,6 +171,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
     let mut check = false;
     let mut log_level = None;
     let mut fib = None;
+    let mut route_times = false;
     let mut netns = None;
     let mut user = None;
     let mut group = None;
@@ -190,6 +204,10 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
                 netns =
                     Some(bgpfc_config::netns_path(&value()?).map_err(|e| format!("--netns {e}"))?);
             }
+            "--route-times" => {
+                route_times = true;
+                used_value = false;
+            }
             "--user" => user = Some(value()?),
             "--group" => group = Some(value()?),
             "-h" | "--help" => return Err(String::new()),
@@ -206,6 +224,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         log_level,
         fib,
         netns,
+        route_times,
         user,
         group,
         bird: None,
@@ -257,6 +276,7 @@ mod tests {
                 log_level: Some(bgpfc_log::Level::Debug),
                 fib: Some(FibMode::Install),
                 netns: None,
+                route_times: false,
                 user: None,
                 group: None,
                 bird: None,

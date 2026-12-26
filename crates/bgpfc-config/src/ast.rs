@@ -192,6 +192,8 @@ pub struct Config {
     pub signing_key: Option<PathBuf>,
     /// `igp-cost`: where the interior cost to a next hop comes from.
     pub igp_cost: IgpCost,
+    /// `route-times`: whether it is kept when each route last changed.
+    pub route_times: bool,
     /// `originate`: the networks we announce of our own.
     pub originate: Option<Originate>,
     /// `redistribute kernel`: the kernel's routes we announce.
