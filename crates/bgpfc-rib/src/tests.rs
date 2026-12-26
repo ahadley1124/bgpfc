@@ -1957,6 +1957,55 @@ fn attributes_round_trip_through_an_update() {
     assert_eq!(a.next_hop_afi(), bgpfc_wire::types::Afi::Ipv4);
 }
 
+/// NOTE(interop): RFC 1997 and RFC 4360 §2 call each "a set" and say nothing of repeats, which
+/// BIRD keeps. RFC 8092 §3: duplicate large communities "MUST NOT be transmitted".
+#[test]
+fn a_community_goes_on_as_often_as_it_came() {
+    use bgpfc_wire::community::{ExtendedCommunity, LargeCommunity};
+    let mut rib = Rib::new(LOCAL_AS);
+    let (from, to) = (peer("10.0.0.1", 65_001, 1), peer("10.0.0.2", 65_002, 2));
+    for p in [&from, &to] {
+        outputs(|o| rib.peer_up(p.clone(), now(), o));
+    }
+    let ext = |n| ExtendedCommunity::two_octet_as(2, true, 1, n);
+    let large = |global| LargeCommunity {
+        global,
+        local1: 0,
+        local2: 0,
+    };
+    let mut d = announce(&["203.0.113.0/24"], &attrs(&[65_001], "10.0.0.1"));
+    d.message.attributes.extend([
+        PathAttribute::Communities([3, 1, 3, 2, 3].map(Community).into()),
+        PathAttribute::ExtendedCommunities([ext(2), ext(1), ext(2)].into()),
+        PathAttribute::LargeCommunities([large(2), large(1), large(2)].into()),
+    ]);
+    let out = outputs(|o| rib.update(from.addr, &d, now(), o));
+    let sent = &decode_sent(&sends(&out, to.addr).concat(), &to)[0];
+    assert_eq!(
+        sent.attribute(8),
+        Some(&PathAttribute::Communities(
+            [1, 2, 3, 3, 3].map(Community).into()
+        ))
+    );
+    assert_eq!(
+        sent.attribute(16),
+        Some(&PathAttribute::ExtendedCommunities(
+            [ext(1), ext(2), ext(2)].into()
+        ))
+    );
+    assert_eq!(
+        sent.attribute(32),
+        Some(&PathAttribute::LargeCommunities(
+            [large(1), large(2)].into()
+        ))
+    );
+    let mut a = rib.routes(V4, p("203.0.113.0/24"))[0].attrs.unpack();
+    a.add_community(Community(3));
+    assert_eq!(a.communities.len(), 5);
+    a.add_community(Community(4));
+    assert_eq!(a.communities.len(), 6);
+}
+
 /// RFC 10093 §2.2, §2.3: the Next Hop-Dependent Characteristics go with
 /// the next hop they name, and only with it.
 #[test]

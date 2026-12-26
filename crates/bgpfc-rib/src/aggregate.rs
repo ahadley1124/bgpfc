@@ -29,7 +29,7 @@ use bgpfc_wire::types::{Asn, RouterId};
 use bgpfc_wire::update::PeerKind;
 
 use crate::addpath::Sync;
-use crate::attrs::{Forward, PathAttrs};
+use crate::attrs::{Forward, PathAttrs, sort_unique};
 use crate::export::Batch;
 use crate::local::{LocalSource, attributes};
 use crate::peer::PeerInfo;
@@ -193,6 +193,7 @@ impl Aggregate {
             address: id.to_u32().into(),
         });
         attrs.communities = self.config.communities.clone().into();
+        sort_unique(&mut attrs.communities);
         attrs.large_communities = self.config.large_communities.clone().into();
         attrs.normalise();
         Some(attrs)

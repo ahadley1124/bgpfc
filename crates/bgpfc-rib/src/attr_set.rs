@@ -129,10 +129,12 @@ impl Hash for Undo {
 }
 
 impl ListUndo {
-    /// What makes `received` of `after`, both of members `width` words long.
+    /// What makes `received` of `after`, both of members `width` words long. Of one that is
+    /// there several times each counts.
     fn new(received: &[u32], after: &[u32], width: usize) -> Option<Box<ListUndo>> {
         let without = |a: &[u32], b: &[u32]| -> Box<[u32]> {
-            let has = |m: &&[u32]| !b.chunks_exact(width).any(|n| n == *m);
+            let mut taken = b.chunks_exact(width).peekable();
+            let has = |m: &&[u32]| !takes(&mut taken, m);
             (a.chunks_exact(width).filter(has).flatten().copied()).collect()
         };
         (received != after).then(|| {
@@ -145,7 +147,8 @@ impl ListUndo {
 
     /// The members of the list received, in order.
     fn members<'a>(&'a self, after: &'a [u32], width: usize) -> impl Iterator<Item = &'a [u32]> {
-        let was = move |m: &&[u32]| !self.added.chunks_exact(width).any(|a| a == *m);
+        let mut added = self.added.chunks_exact(width).peekable();
+        let was = move |m: &&[u32]| !takes(&mut added, m);
         let mut left = after.chunks_exact(width).filter(was).peekable();
         let mut gone = self.removed.chunks_exact(width).peekable();
         std::iter::from_fn(move || match (left.peek(), gone.peek()) {
@@ -156,10 +159,17 @@ impl ListUndo {
     }
 }
 
+/// Whether the next of `sorted` that is not before `m` is `m`, which it then takes. Asked of
+/// one after the other in order, it finds as many of each as there are.
+fn takes<'a>(sorted: &mut std::iter::Peekable<impl Iterator<Item = &'a [u32]>>, m: &[u32]) -> bool {
+    while sorted.next_if(|n| *n < m).is_some() {}
+    sorted.next_if(|n| *n == m).is_some()
+}
+
 impl Undo {
     /// What makes `received` of `after`.
     ///
-    /// Time: O(a c), a the size of the attributes and c the communities that differ.
+    /// Time: O(a), a the size of the attributes.
     pub(crate) fn new(received: &AttrSet, after: &AttrSet) -> Undo {
         let unless_same = |a: &[u32], b: &[u32]| (a != b).then(|| a.into());
         let (here, there) = (received.lists(), after.lists());
@@ -688,7 +698,7 @@ impl AttrSet {
         self.list(self.path.into(), self.communities.into())
     }
 
-    /// COMMUNITIES, sorted and unique.
+    /// COMMUNITIES, sorted.
     pub fn communities(&self) -> impl ExactSizeIterator<Item = Community> + '_ {
         self.community_words().iter().map(|c| Community(*c))
     }
@@ -699,7 +709,7 @@ impl AttrSet {
         self.community_words().binary_search(&c.0).is_ok()
     }
 
-    /// Extended Communities, sorted and unique.
+    /// Extended Communities, sorted.
     pub fn ext_communities(&self) -> impl ExactSizeIterator<Item = ExtendedCommunity> + '_ {
         let before = usize::from(self.path) + usize::from(self.communities);
         let words = self.list(before, 2 * usize::from(self.ext_communities));

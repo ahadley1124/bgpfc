@@ -414,9 +414,13 @@ impl Vrf {
         };
         // The targets are the provider's to give, not the customer's.
         let own = (attrs.ext_communities.iter().copied()).filter(|c| RouteTarget::of(*c).is_none());
-        let mut all: Vec<ExtendedCommunity> = own.chain(self.export.iter().map(|t| t.0)).collect();
+        let mut all: Vec<ExtendedCommunity> = own.collect();
+        for target in &self.export {
+            if !all.contains(&target.0) {
+                all.push(target.0);
+            }
+        }
         all.sort_unstable();
-        all.dedup();
         attrs.ext_communities = all.into();
         attrs.remove_unknown(PREFIX_SID);
         attrs.nlri_rest = match self.service {

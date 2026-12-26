@@ -363,7 +363,9 @@ holds such an IPv4 address in an IPv6 one. Private networks and others that shou
 seen on the internet are for the policy to reject.
 
 `set community add` adds the values the route does not carry, `remove`
-takes the named values away, and `replace` leaves the route with the
+takes the named values away, each as often as it is there (a neighbor may
+have sent a community or an extended community several times, and it goes on
+as often), and `replace` leaves the route with the
 values it names and no others (RFC 8642 §6 asks that this be documented).
 `replace` treats no community specially: it takes away the well-known ones
 as well, `no-export`, `no-advertise`, `no-export-subconfed` and

@@ -441,14 +441,20 @@ fn apply(set: &SetAction, a: &mut PathAttrs, route: &Route<'_>) {
     }
 }
 
+/// Add those of `vals` that `set` has not, or remove every one of them, however often it is
+/// there, or leave each of them once and nothing else.
 fn edit<T: Copy + Ord>(set: &mut Box<[T]>, op: CommunityOp, vals: &[T]) {
     let mut v = std::mem::take(set).into_vec();
-    match op {
-        CommunityOp::Add => v.extend_from_slice(vals),
-        CommunityOp::Remove => v.retain(|c| !vals.contains(c)),
-        CommunityOp::Replace => {
+    if op == CommunityOp::Remove {
+        v.retain(|c| !vals.contains(c));
+    } else {
+        if op == CommunityOp::Replace {
             v.clear();
-            v.extend_from_slice(vals);
+        }
+        for c in vals {
+            if !v.contains(c) {
+                v.push(*c);
+            }
         }
     }
     *set = v.into_boxed_slice();

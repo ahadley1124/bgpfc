@@ -135,12 +135,12 @@ pub struct PathAttrs {
     pub atomic_aggregate: bool,
     /// AGGREGATOR.
     pub aggregator: Option<Aggregator>,
-    /// COMMUNITIES, sorted and unique. The lists are boxed slices, not
+    /// COMMUNITIES, sorted. One that came several times is there as often. The lists are boxed slices, not
     /// `Vec`s: an interned set never grows, and a table has one set per
     /// path, so the capacity field would cost 32 octets a set (four
     /// lists) for nothing.
     pub communities: Box<[Community]>,
-    /// Extended Communities, sorted and unique.
+    /// Extended Communities, sorted, and as often as they came.
     pub ext_communities: Box<[ExtendedCommunity]>,
     /// Large Communities, sorted and unique.
     pub large_communities: Box<[LargeCommunity]>,
@@ -174,7 +174,7 @@ pub struct PathAttrs {
 
 /// Sort `list` and drop repeats; the common case, already so, allocates
 /// nothing.
-fn sort_unique<T: Ord + Copy>(list: &mut Box<[T]>) {
+pub(crate) fn sort_unique<T: Ord + Copy>(list: &mut Box<[T]>) {
     if list.is_sorted_by(|a, b| a < b) {
         return;
     }
@@ -352,11 +352,15 @@ impl PathAttrs {
         attrs
     }
 
-    /// Sort and deduplicate the sets so equal attribute sets compare
-    /// equal whatever order they arrived in.
+    /// Sort the lists so equal attribute sets compare
+    /// equal whatever order they arrived in. RFC 8092 §3: "duplicate" large
+    /// communities "MUST NOT be transmitted".
+    ///
+    /// NOTE(interop): nobody says so of the other two kinds, which are each "a set" (RFC 1997,
+    /// RFC 4360 §2). One that a neighbor sent several times is sent on as often, as BIRD does.
     pub fn normalise(&mut self) {
-        sort_unique(&mut self.communities);
-        sort_unique(&mut self.ext_communities);
+        self.communities.sort_unstable();
+        self.ext_communities.sort_unstable();
         sort_unique(&mut self.large_communities);
         self.unknown.sort_by_key(|u| u.code);
     }
