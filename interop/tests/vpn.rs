@@ -272,8 +272,8 @@ impl Provider {
     }
 
     /// Wait until each has the other's routes, with `encap` in ours, and the customers reach
-    /// each other.
-    fn works(&self, pe: &Bgpfcd, frr: &Frr, encap: &str) {
+    /// each other; those for IPv6 as well with `v6`.
+    fn works(&self, pe: &Bgpfcd, frr: &Frr, encap: &str, v6: bool) {
         let lab = &self.lab;
         let state = || {
             let mut all = vec![pe.daemon.log_text(), pe.show("show nexthops")];
@@ -298,7 +298,7 @@ impl Provider {
         assert!(wait_for(WAIT, there), "{}", state());
         assert!(ours("-4").contains(encap), "{}", state());
         assert!(
-            wait_for(WAIT, || ours("-6").contains("2001:db8:c::/64")),
+            !v6 || wait_for(WAIT, || ours("-6").contains("2001:db8:c::/64")),
             "{}",
             state()
         );
@@ -338,7 +338,7 @@ fn a_vpn_over_mpls_with_frr() {
     let to_us = format!("ip route 10.9.0.1/32 {} label 16\n", lab.a_addr);
     let source = " neighbor 10.9.0.1 update-source 10.9.0.2\n";
     let frr = p.frr("10.9.0.1", &to_us, source, "  label vpn export 2000\n");
-    p.works(&pe, &frr, "encap mpls  17/2000");
+    p.works(&pe, &frr, "encap mpls  17/2000", true);
     let wanted = hub.show("show routes route-target");
     assert!(wanted.contains("65000:100"), "{wanted}");
     let routes = pe.show("show routes");
@@ -346,39 +346,49 @@ fn a_vpn_over_mpls_with_frr() {
 }
 
 /// The provider edge of [`Provider`] in BIRD's language, with one more VRF that takes the
-/// routes of the first.
-fn in_birds_language(lab: &Lab) -> String {
+/// routes of the first; with IPv6 too if `v6`, which goes to a neighbor over IPv4 with bgpfcd alone.
+fn in_birds_language(lab: &Lab, v6: bool) -> String {
+    let (more, channel) = if v6 {
+        (
+            "vpn6 table vpns6; ipv6 table red6;
+             protocol kernel kred6 { vrf \"red\"; kernel table 101;
+                 ipv6 { table red6; export where source != RTS_DEVICE; }; }
+             protocol direct dred6 { vrf \"red\"; ipv6 { table red6; }; }
+             protocol l3vpn vred6 { vrf \"red\"; ipv6 { table red6; }; vpn6; mpls;
+                 rd 65000:1; route target (rt, 65000, 100); }",
+            "vpn6 mpls { table vpns6; import all; export all; next hop self; };",
+        )
+    } else {
+        ("", "")
+    };
     format!(
         "router id 10.9.0.1;
-         mpls domain labels {{ label range core {{ start 5000; length 100; }}; }};
-         mpls table mtab; vpn4 table vpns; vpn6 table vpns6;
-         ipv4 table red4; ipv6 table red6; ipv4 table blue4;
+         mpls domain labels {{ label range core {{ start 5000; length 100; }};
+             label range far {{ start 6000; length 100; }}; }};
+         mpls table mtab; vpn4 table vpns; ipv4 table red4; ipv4 table blue4;
          protocol device {{ }}
          protocol kernel {{ ipv4 {{ export where source = RTS_STATIC; }}; }}
          protocol kernel km {{ mpls {{ export all; }}; }}
          protocol kernel kred {{ vrf \"red\"; kernel table 101;
              ipv4 {{ table red4; export where source != RTS_DEVICE; }}; }}
-         protocol kernel kred6 {{ vrf \"red\"; kernel table 101;
-             ipv6 {{ table red6; export where source != RTS_DEVICE; }}; }}
          protocol kernel kblue {{ vrf \"blue\"; kernel table 102;
              ipv4 {{ table blue4; export where source != RTS_DEVICE; }}; }}
-         protocol static core {{ ipv4; route 10.9.0.2/32 via {} mpls 17; }}
+         protocol static way {{ ipv4; route 10.9.0.2/32 via {} mpls 17; }}
          protocol static sred {{ vrf \"red\"; ipv4 {{ table red4; }};
              route 192.0.2.0/24 via 10.1.0.2; }}
-         protocol direct dred {{ vrf \"red\"; ipv4 {{ table red4; }}; ipv6 {{ table red6; }}; }}
+         protocol direct dred {{ vrf \"red\"; ipv4 {{ table red4; }}; }}
          protocol direct dblue {{ vrf \"blue\"; ipv4 {{ table blue4; }}; }}
          protocol bgp ce {{ vrf \"red\"; local 10.1.0.1 as 65000; neighbor 10.1.0.2 as 65001;
              ipv4 {{ table red4; import all; export all; }}; }}
          protocol l3vpn vred {{ vrf \"red\"; ipv4 {{ table red4; }}; vpn4 {{ table vpns; }};
-             ipv6 {{ table red6; }}; vpn6 {{ table vpns6; }}; mpls {{ label policy vrf; }};
-             rd 65000:1; route target (rt, 65000, 100); }}
+             mpls {{ label policy vrf; }}; rd 65000:1; route target (rt, 65000, 100); }}
          protocol l3vpn vblue {{ vrf \"blue\"; ipv4 {{ table blue4; }}; vpn4 {{ table vpns; }};
-             mpls; rd 65000:3; import target [(rt, 65000, 100), (rt, 65000, 101)];
+             mpls {{ label range far; }}; rd 65000:3; import target [(rt, 65000, 100), (rt, 65000, 101)];
              export target (rt, 65000, 101); }}
-         protocol bgp pe {{ local 10.9.0.1 as 65000; neighbor 10.9.0.2 as 65000;
+         {more}
+         protocol bgp other {{ local 10.9.0.1 as 65000; neighbor 10.9.0.2 as 65000;
              connect delay time 1; connect retry time 2;
-             vpn4 mpls {{ table vpns; import all; export all; next hop self; }};
-             vpn6 mpls {{ table vpns6; import all; export all; next hop self; }};
+             vpn4 mpls {{ table vpns; import all; export all; next hop self; }}; {channel}
              mpls {{ label policy aggregate; label range core; }}; }}",
         lab.b_addr
     )
@@ -395,15 +405,43 @@ struct Seen {
     said: Vec<(&'static str, Vec<String>)>,
 }
 
+impl Seen {
+    /// The lines that are not the same in both, those of this one with `-`.
+    fn differs(&self, other: &Seen) -> Vec<(&'static str, Vec<String>)> {
+        let mut all = vec![
+            ("the kernel", &self.kernel, &other.kernel),
+            ("the other router", &self.told, &other.told),
+        ];
+        let said = self.said.iter().zip(&other.said);
+        all.extend(said.map(|((command, a), (_, b))| (*command, a, b)));
+        all.retain(|(_, a, b)| a != b);
+        let only = |a: &[String], b: &[String], sign: &str| -> Vec<String> {
+            let only = a.iter().filter(|l| !b.contains(l));
+            only.map(|l| format!("{sign} {l}")).collect()
+        };
+        all.into_iter()
+            .map(|(what, a, b)| (what, [only(a, b, "-"), only(b, a, "+")].concat()))
+            .collect()
+    }
+}
+
 /// The lines of `text` in order, without what no two runs have alike.
 fn lines(text: &str) -> Vec<String> {
     let is_time = |w: &str| w.contains(':') && w.starts_with(|c: char| c.is_ascii_digit());
     let is_clock = |w: &str| is_time(w) && w.trim_end_matches(']').split(['.', ':']).count() >= 3;
     let line = |l: &str| {
+        // FRR's groups of next hops have numbers that go up.
+        let l = match l.split_once(" nhid ") {
+            Some((to, rest)) => {
+                to.to_owned() + rest.trim_start_matches(|c: char| c.is_ascii_digit())
+            }
+            None => l.to_owned(),
+        };
         let words = l.split(' ').map(|w| if is_clock(w) { "TIME" } else { w });
         words.collect::<Vec<_>>().join(" ").trim_end().to_owned()
     };
-    let passes = |l: &&str| !l.contains("ready") && !l.contains("Internal route handling");
+    let changes = ["ready", "Internal route handling", "BGP table version"];
+    let passes = |l: &&str| !changes.iter().any(|c| l.contains(c));
     let mut all: Vec<String> = text.lines().filter(passes).map(line).collect();
     all.sort();
     all
@@ -432,7 +470,6 @@ fn a_provider_edge_in_birds_language() {
     let source = " neighbor 10.9.0.1 update-source 10.9.0.2\n";
     let frr = p.frr("10.9.0.1", &to_us, source, "  label vpn export 2000\n");
     let file = lab.dir.join("edge.conf");
-    fs::write(&file, in_birds_language(lab)).expect("config");
     let ours = lab.dir.join("bird");
     std::os::unix::fs::symlink(bgpfcd_path(), &ours).expect("link");
     // BIRD 2 has other words for much of what it says.
@@ -441,13 +478,14 @@ fn a_provider_edge_in_birds_language() {
         .output()
         .expect("bird");
     let is_new = String::from_utf8_lossy(&version.stderr).contains("version 3");
-    let run = |program: &str, tag: &str| {
+    let run = |program: &str, tag: &str, v6: bool| {
+        fs::write(&file, in_birds_language(lab, v6)).expect("config");
         let socket = lab.dir.join(format!("{tag}.ctl"));
         let mut cmd = lab.exec(&lab.a, program);
         cmd.arg("-f").arg("-c").arg(&file).arg("-s").arg(&socket);
         let daemon = Daemon::start(cmd, lab.dir.join(format!("{tag}.log")));
         let edge = Bgpfcd { daemon, socket };
-        p.works(&edge, &frr, "encap mpls  17/2000");
+        p.works(&edge, &frr, "encap mpls  17/2000", v6);
         let ask = |command: &str| {
             let words = command.split(' ');
             let out = Command::new("birdc")
@@ -462,7 +500,6 @@ fn a_provider_edge_in_birds_language() {
                           ip -6 route show table 101 proto bird";
             let commands = [
                 "show route table vpns all",
-                "show route table vpns6",
                 "show route table red4 all",
                 "show route table blue4 all",
                 "show route table mtab all",
@@ -503,13 +540,13 @@ fn a_provider_edge_in_birds_language() {
         assert_eq!(left, "", "{tag} took its routes away");
         last
     };
-    let theirs = run("bird", "theirs");
-    let its = run(ours.to_str().expect("path"), "ours");
-    assert_eq!(theirs.kernel, its.kernel);
-    assert_eq!(theirs.told, its.told);
-    for ((command, a), (_, b)) in theirs.said.iter().zip(&its.said) {
-        assert_eq!(a, b, "{command}");
-    }
+    let ours = ours.to_str().expect("path");
+    let theirs = run("bird", "theirs", false);
+    let its = run(ours, "ours", false);
+    let differs = theirs.differs(&its);
+    assert!(differs.is_empty(), "{differs:#?}");
+    // RFC 4659 §3.2.1.2: IPv6 as well over the same session.
+    let _ = run(ours, "both", true);
 }
 
 /// RFC 9252: the same, with a SID for each VRF.
@@ -545,7 +582,12 @@ fn a_vpn_over_srv6_with_frr() {
                neighbor 2001:db8:1::1 capability extended-nexthop\n \
                segment-routing srv6\n  locator main\n exit\n";
     let frr = p.frr("2001:db8:1::1", zebra, all, "  sid vpn export auto\n");
-    p.works(&pe, &frr, "encap seg6 mode encap segs 1 [ 2001:db8:2:2");
+    p.works(
+        &pe,
+        &frr,
+        "encap seg6 mode encap segs 1 [ 2001:db8:2:2",
+        true,
+    );
 }
 
 /// RFC 9252 §5.4: IPv6 in the default VRF, between two bgpfcd, each with a SID that goes with

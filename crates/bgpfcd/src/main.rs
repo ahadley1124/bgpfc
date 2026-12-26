@@ -813,7 +813,8 @@ fn fib_of(
         config.fib.table,
         config.fib.protocol,
     )
-    .with_metric(config.fib.metric);
+    .with_metric(config.fib.metric)
+    .leaving(fib::place(config).2);
     fib::start(fib, &keep, Arc::clone(restart))
 }
 
@@ -1331,11 +1332,14 @@ impl Coordinator<'_> {
                 let _ = rx.recv_timeout(std::time::Duration::from_secs(30));
             }
         }
-        let (old, same) = (
-            &self.config.fib,
-            new.fib.protocol == self.config.fib.protocol,
-        );
-        if same && (old.table, old.metric) == (new.fib.table, new.fib.metric) {
+        let same = new.fib.protocol == self.config.fib.protocol;
+        let (was, is) = (fib::place(&self.config), fib::place(new));
+        if same && was == is {
+            return None;
+        }
+        if same && (was.0, was.1) == (is.0, is.1) {
+            // Another table of the file takes over those of a family there, or gives them back.
+            let _ = (self.rib_tx).send(fib::move_to_place(new));
             return None;
         }
         // Which routes are ours others go by as well, and what comes with labels or to a SID is

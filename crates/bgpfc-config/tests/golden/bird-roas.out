@@ -879,6 +879,7 @@ Config {
                 ),
             ],
             aspas: [],
+            not_in_kernel: [],
             main: [
                 "master4",
                 "their_roa",

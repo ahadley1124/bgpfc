@@ -963,6 +963,7 @@ Config {
             bfd: [],
             roas: [],
             aspas: [],
+            not_in_kernel: [],
             main: [
                 "master6",
                 "master4",
