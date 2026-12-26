@@ -23,3 +23,7 @@ be3656e miri-wire PASS 569s
 59aa3fa miri-wire PASS 582s  
 cf82152 miri-fib PASS 226s  
 be3656e miri-rest PASS 800s  
+cf82152 miri-wire PASS 585s  
+3d8a67a miri-rtr PASS 1191s  
+9a977da miri-fib PASS 220s  
+59aa3fa miri-rest PASS 779s  
