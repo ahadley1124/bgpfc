@@ -48,6 +48,9 @@ fn file(lab: &Lab) -> String {
     let (ab, ac) = (lab.a_link(), lab.a2_link());
     format!(
         "router id 192.0.2.1;\n\
+         ipv4 table side;\n\
+         protocol pipe also {{ table master4; peer table side; import none;\n\
+           export where source ~ [ RTS_OSPF, RTS_OSPF_IA, RTS_OSPF_EXT2 ]; }}\n\
          protocol device {{ }}\n\
          protocol bfd watch {{ interface \"*\" {{ interval 100 ms; multiplier 3; }}; }}\n\
          protocol direct {{ ipv4; interface \"v*\"; }}\n\
@@ -168,6 +171,7 @@ impl Tested<'_> {
             }
             for command in [
                 "show route",
+                "show route table side",
                 "show route protocol inside",
                 "show route export inside",
                 "show route noexport inside",

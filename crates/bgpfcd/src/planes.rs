@@ -7,7 +7,7 @@
 //! thread is told everything, in the order it happens, and hands on what concerns a plane
 //! ([`Links::pass_on`]): it waits for a plane that has too much to do, and none waits for it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -17,6 +17,7 @@ use bgpfc_config::ast::FibMode;
 use bgpfc_config::bird::Here;
 use bgpfc_config::diff::GlobalChange;
 use bgpfc_config::{Config, ConfigDiff};
+use bgpfc_control::igp::Path;
 use bgpfc_policy::Engine;
 use bgpfc_rib::{PeerInfo, Rejected, Rib};
 use bgpfc_rpki::{AffectedPrefixes, ValidationChange};
@@ -25,6 +26,7 @@ use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::{DecodedUpdate, PathIds};
 
 use crate::coordinator::PeerTable;
+use crate::igpd::IgpMsg;
 use crate::messages::{FibMsg, RibMsg, RibQuery, RibReply};
 use crate::restart::RestartState;
 use crate::{RIB_QUEUE, bmp, rib, wiring};
@@ -98,7 +100,48 @@ pub(crate) struct Links {
     may_grow: bool,
     /// How each session came up that is up, for the planes that start later.
     up: HashMap<IpAddr, RibMsg>,
+    /// What OSPF is and has found, likewise.
+    igp: Igp,
     jobs: VecDeque<Job>,
+}
+
+/// What there is of OSPF, for planes that start later.
+#[derive(Default)]
+struct Igp {
+    /// The last [`IgpMsg::Protocols`].
+    protocols: Option<IgpMsg>,
+    /// Its routes, by protocol.
+    found: BTreeMap<(String, Prefix), Path>,
+}
+
+impl Igp {
+    /// Time: O(n log m), n the routes of `msg`, m those there are.
+    fn note(&mut self, msg: &IgpMsg) {
+        match msg {
+            IgpMsg::Protocols(..) => self.protocols = Some(msg.clone()),
+            IgpMsg::Found(all) => {
+                for (protocol, prefix, path) in all {
+                    let of = (protocol.clone(), *prefix);
+                    match path {
+                        Some(path) => drop(self.found.insert(of, path.clone())),
+                        None => drop(self.found.remove(&of)),
+                    }
+                }
+            }
+            IgpMsg::FoundNothing => self.found.clear(),
+            IgpMsg::TellAgain => {}
+        }
+    }
+
+    /// What a plane that has just started is told.
+    fn messages(&self) -> impl Iterator<Item = RibMsg> {
+        let one = |((protocol, prefix), path): (&(String, Prefix), &Path)| {
+            (protocol.clone(), *prefix, Some(path.clone()))
+        };
+        let found: Vec<_> = self.found.iter().map(one).collect();
+        let found = (!found.is_empty()).then_some(IgpMsg::Found(found));
+        (self.protocols.clone().into_iter().chain(found)).map(RibMsg::Igp)
+    }
 }
 
 /// Routes that a table is to have again from another, where the channels of their neighbors are.
@@ -234,6 +277,9 @@ impl Links {
             for up in self.up.values().filter_map(|up| new.copy(up)) {
                 let _ = new.rib.send(up);
             }
+            for msg in self.igp.messages() {
+                let _ = new.rib.send(msg);
+            }
         }
         self.all = links;
     }
@@ -244,6 +290,10 @@ impl Links {
     pub(crate) fn pass_on(&mut self, msg: RibMsg) -> Option<RibMsg> {
         if self.may_grow {
             self.note(&msg);
+        }
+        // It is there before the first plane is.
+        if let RibMsg::Igp(msg) = &msg {
+            self.igp.note(msg);
         }
         if let RibMsg::Plane(n, msg) = msg {
             if let Some(link) = n.checked_sub(1).and_then(|n| self.all.get(n)) {
