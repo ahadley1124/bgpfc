@@ -926,14 +926,17 @@ fn decode_one(raw: &RawAttribute<'_>, ctx: DecodeContext) -> Result<Outcome, Upd
         return unknown_attribute(raw);
     };
     if raw.category_bits() != expected {
-        // RFC 7606 §3 c): Optional/Transitive bits in conflict are
-        // treat-as-withdraw, unless the attribute's own rule is milder
-        // (§3 f: discard for ATOMIC_AGGREGATE and AGGREGATOR; RFC 6793 §6:
-        // discard for AS4_*), or it is an MP attribute (§5.3: incorrect).
+        // RFC 7606 §3 c): Optional/Transitive bits in conflict are "the
+        // "treat-as-withdraw" approach used, unless the specification for the
+        // attribute mandates different handling for incorrect Attribute Flags".
+        // No specification of ATOMIC_AGGREGATE or AGGREGATOR does: §3 f) and
+        // §7.6, §7.7 are about their lengths. A four-octet speaker sends no
+        // AS4_*: "MUST discard the path attribute and continue processing" (RFC
+        // 6793 §6), whatever its flags. An MP attribute is incorrect (§5.3).
         let e = DecodeError::update(UpdateSubcode::AttributeFlagsError, raw.raw.to_vec());
         return Ok(match raw.code {
-            code::ATOMIC_AGGREGATE | code::AGGREGATOR | code::AS4_PATH | code::AS4_AGGREGATOR => {
-                Outcome::Discard(DiscardReason::Malformed(e))
+            code::AS4_PATH | code::AS4_AGGREGATOR if ctx.four_octet_as => {
+                Outcome::Discard(DiscardReason::FromNewSpeaker)
             }
             code::MP_REACH_NLRI | code::MP_UNREACH_NLRI => mp_failure(raw, None)?,
             _ => Outcome::Withdraw(e),
@@ -1835,6 +1838,52 @@ mod tests {
         assert_eq!(d.discarded[0].code, code::ATOMIC_AGGREGATE);
         assert!(matches!(d.discarded[0].reason, DiscardReason::Malformed(_)));
         assert_eq!(d.message.attribute(code::ATOMIC_AGGREGATE), None);
+    }
+
+    #[test]
+    fn wrong_flags_of_the_aggregate_attributes_withdraw_the_routes() {
+        // RFC 7606 §3 c), with the attribute as data. Each has the length and the
+        // value that it is to have, on a session with four-octet AS numbers or two.
+        let aggregator4 = [0, 0, 0xfd, 0xe9, 192, 0, 2, 9];
+        let cases: [(u8, &[u8], &DecodeContext); 5] = [
+            (code::ATOMIC_AGGREGATE, &[], &EBGP4),
+            (code::AGGREGATOR, &aggregator4, &EBGP4),
+            (code::AGGREGATOR, &[0xfd, 0xe9, 192, 0, 2, 9], &EBGP2),
+            (code::AS4_AGGREGATOR, &aggregator4, &EBGP2),
+            (code::AS4_PATH, &[2, 1, 0, 0, 0xfd, 0xe9], &EBGP2),
+        ];
+        for (code, value, ctx) in cases {
+            let right = expected_flags(code).unwrap();
+            for flags in [0x00, 0x40, 0x80, 0xc0] {
+                let mut attr = Vec::new();
+                encode_attribute(flags, code, value, &mut attr).unwrap();
+                let mut wire = ANNOUNCE.to_vec();
+                if ctx.four_octet_as {
+                    wire = announce_with(&attr);
+                } else {
+                    wire.splice(24..24, attr.iter().copied());
+                    wire[3] += u8::try_from(attr.len()).unwrap();
+                }
+                let d = UpdateMessage::decode(&wire, ctx).unwrap();
+                assert_eq!(d.discarded, vec![], "{code} {flags:x}");
+                let e = d.treated_as_withdraw.map(|e| (e.subcode, e.data));
+                let wrong = (UpdateSubcode::AttributeFlagsError as u8, attr);
+                let expected = (flags != right).then_some(wrong);
+                assert_eq!(e, expected, "{code} {flags:x}");
+            }
+        }
+        // RFC 6793 §6: from a four-octet speaker the last two are left out, and
+        // the message is used.
+        for (code, value) in [(18, &aggregator4[..]), (17, &[2, 1, 0, 0, 0xfd, 0xe9])] {
+            for flags in [0x40, 0x80, 0xc0] {
+                let mut attr = Vec::new();
+                encode_attribute(flags, code, value, &mut attr).unwrap();
+                let d = UpdateMessage::decode(&announce_with(&attr), &EBGP4).unwrap();
+                assert_eq!(d.treated_as_withdraw, None);
+                let reason = DiscardReason::FromNewSpeaker;
+                assert_eq!(d.discarded, vec![DiscardedAttribute { code, reason }]);
+            }
+        }
     }
 
     #[test]
