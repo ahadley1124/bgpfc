@@ -86,6 +86,7 @@ Config {
     },
     control: Control {
         socket: None,
+        bird_socket: None,
         http: None,
     },
     rpki: Rpki {

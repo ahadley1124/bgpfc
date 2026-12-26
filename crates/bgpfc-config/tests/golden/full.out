@@ -34,6 +34,7 @@ Config {
         socket: Some(
             "/tmp/bgpfc.sock",
         ),
+        bird_socket: None,
         http: Some(
             Http {
                 listen: [::1]:8179,
@@ -305,6 +306,7 @@ Config {
             remote_as: Asn(
                 65001,
             ),
+            name: None,
             description: Some(
                 "v4 peer",
             ),
@@ -416,6 +418,7 @@ Config {
             remote_as: Asn(
                 65002,
             ),
+            name: None,
             description: None,
             port: 179,
             hold_time: HoldTime(
@@ -536,6 +539,7 @@ Config {
             remote_as: Asn(
                 65003,
             ),
+            name: None,
             description: None,
             port: 179,
             hold_time: HoldTime(

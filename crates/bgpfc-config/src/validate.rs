@@ -172,6 +172,7 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
     }
 
     let mut seen = HashSet::new();
+    let mut names = HashSet::new();
     confederation(cfg, &mut err);
     for n in cfg.neighbor_blocks() {
         if let Some(Authentication::Ao { chain }) = &n.authentication
@@ -184,6 +185,9 @@ pub(crate) fn validate(cfg: &Config) -> Vec<ConfigError> {
         }
         if n.range.is_none() && !seen.insert(n.addr) {
             err(n.pos, format!("neighbor {} is defined twice", n.addr));
+        }
+        if let Some(name) = n.name.as_ref().filter(|n| !names.insert(*n)) {
+            err(n.pos, format!("two neighbors have the name `{name}`"));
         }
         signed_twin(cfg, n, &mut err);
         for (what, name) in [("import", &n.import), ("export", &n.export)] {

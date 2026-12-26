@@ -33,6 +33,7 @@ Config {
     },
     control: Control {
         socket: None,
+        bird_socket: None,
         http: None,
     },
     rpki: Rpki {
@@ -217,6 +218,7 @@ Config {
             remote_as: Asn(
                 65001,
             ),
+            name: None,
             description: None,
             port: 179,
             hold_time: HoldTime(
@@ -292,6 +294,7 @@ Config {
             remote_as: Asn(
                 65002,
             ),
+            name: None,
             description: None,
             port: 179,
             hold_time: HoldTime(
@@ -367,6 +370,7 @@ Config {
             remote_as: Asn(
                 65000,
             ),
+            name: None,
             description: None,
             port: 179,
             hold_time: HoldTime(
@@ -442,6 +446,7 @@ Config {
             remote_as: Asn(
                 65003,
             ),
+            name: None,
             description: None,
             port: 179,
             hold_time: HoldTime(
