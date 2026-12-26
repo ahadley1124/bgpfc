@@ -2,8 +2,8 @@
 //! connection and hands them to the peer thread.
 //!
 //! Implements: RFC 4271 §4.1 framing via `bgpfc-wire`; RFC 8654 §4 (the
-//! message size limit follows the negotiated Extended Message flag, which
-//! the peer thread flips once the session is up).
+//! message size limit follows the Extended Message capability of our OPEN, which
+//! the peer thread says as it sends that).
 //!
 //! UPDATEs come many at a time. Those that one read of the socket brought go to the
 //! peer thread together: a system call and a thread to wake for each would take
