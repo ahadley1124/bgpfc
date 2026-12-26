@@ -42,7 +42,7 @@ use crate::attr_set::AttrSet;
 use crate::attrs::{Forward, Marks, OriginSaid, PathAttrs, UnknownAttribute, sort_unique};
 use crate::extra::Extra;
 use crate::multipath::Weighted;
-use crate::nexthop::{Hop, KernelChange, KernelUpdate, LINK};
+use crate::nexthop::{Hop, KernelChange, KernelUpdate, LINK, Via};
 use crate::pacing::Jitter;
 use crate::peer::{PeerInfo, SessionOptions};
 use crate::store::Destination;
@@ -316,7 +316,7 @@ pub(crate) fn attributes(prefix: Prefix, origin: Origin, forward: Forward) -> Pa
     }
 }
 
-fn next_hop(to: IpAddr) -> NextHop {
+pub(crate) fn next_hop(to: IpAddr) -> NextHop {
     match to {
         IpAddr::V4(a) => NextHop::Ipv4(a),
         IpAddr::V6(global) => NextHop::Ipv6 {
@@ -690,7 +690,8 @@ impl Rib {
                 if let Some(attrs) = self.direct(prefix) {
                     return Some(attrs);
                 }
-                let (metric, protocol) = self.s.nexthops.kernel_route(prefix)?;
+                let route = self.s.nexthops.kernel_route(prefix)?;
+                let (metric, protocol) = (route.metric, route.protocol);
                 if !self.locals.config.protocols.contains(&protocol) || !global(prefix) {
                     return None;
                 }
@@ -707,6 +708,18 @@ impl Rib {
                 // ASes; policy may drop it.
                 attrs.med = Some(metric);
                 attrs.marks.med = true;
+                // Who has the route, for those who may be told of that router. RFC 2545 §3: by
+                // a global address.
+                let is_global = |a: &IpAddr| match a {
+                    IpAddr::V4(_) => true,
+                    IpAddr::V6(a) => !a.is_unicast_link_local() && !scope::is_scoped((*a).into()),
+                };
+                if let Via::Unicast { gateway, .. } = route.via
+                    && let Some(gateway) = gateway.filter(is_global)
+                    && !route.is_shared
+                {
+                    attrs.next_hop = next_hop(gateway);
+                }
                 let marks = &self.locals.config.marks;
                 let source = marks.sources.iter().find(|s| s.0 == protocol);
                 if let Some(number) = marks.protocol {

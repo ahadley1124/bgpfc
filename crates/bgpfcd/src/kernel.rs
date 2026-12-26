@@ -74,7 +74,7 @@ use std::time::{Duration, Instant};
 
 use bgpfc_fib::FibError;
 use bgpfc_fib::kernel::{self, Address, Event, Of};
-use bgpfc_fib::mirror::{Key, Mirror};
+use bgpfc_fib::mirror::{self, Key, Mirror};
 use bgpfc_fib::monitor::{ENOBUFS, Monitor, Snapshot};
 use bgpfc_log::Level;
 use bgpfc_rib::nexthop::{KernelChange, KernelRoute, KernelTable, KernelUpdate, OnLink, Via};
@@ -649,16 +649,13 @@ fn table(snapshot: Snapshot) -> (KernelUpdate, Links, Mirror) {
 
 /// A kernel route as the RIB takes it (`bgpfc-fib` and `bgpfc-rib` are
 /// siblings, AGENTS.md §2, so their types meet here).
-pub(crate) fn kernel_route(
-    prefix: Prefix,
-    metric: u32,
-    (via, protocol): (kernel::Via, u8),
-) -> KernelRoute {
+pub(crate) fn kernel_route(prefix: Prefix, metric: u32, used: mirror::Used) -> KernelRoute {
     KernelRoute {
         prefix,
         metric,
-        protocol,
-        via: match via {
+        protocol: used.protocol,
+        is_shared: used.is_shared,
+        via: match used.via {
             kernel::Via::Unicast {
                 gateway,
                 oif,
@@ -700,7 +697,7 @@ pub(crate) fn classify(
     let mut reason = None;
     // What the kernel used at each destination and metric the batch
     // touched, before it.
-    let mut before: BTreeMap<Key, Option<(kernel::Via, u8)>> = BTreeMap::new();
+    let mut before: BTreeMap<Key, Option<mirror::Used>> = BTreeMap::new();
     let had = link_locals(addresses);
     let were_on = networks(addresses, links);
     for e in events {
@@ -977,6 +974,7 @@ mod tests {
     /// What the RIB takes of a route through `gateway` on interface 2.
     fn rib_route(dst: &str, metric: u32, gateway: Option<&str>) -> KernelRoute {
         KernelRoute {
+            is_shared: false,
             protocol: 4,
             prefix: p(dst),
             metric,
@@ -1011,8 +1009,17 @@ mod tests {
             labels: bgpfc_wire::encap::Stack::default(),
         };
         assert_eq!(
-            kernel_route(p("192.0.2.128/25"), 5, (via, 4)),
+            kernel_route(
+                p("192.0.2.128/25"),
+                5,
+                mirror::Used {
+                    via,
+                    protocol: 4,
+                    is_shared: false
+                }
+            ),
             KernelRoute {
+                is_shared: false,
                 protocol: 4,
                 prefix: p("192.0.2.128/25"),
                 metric: 5,
@@ -1025,7 +1032,16 @@ mod tests {
             }
         );
         assert_eq!(
-            kernel_route(p("203.0.113.0/24"), 0, (kernel::Via::Unreachable, 4)).via,
+            kernel_route(
+                p("203.0.113.0/24"),
+                0,
+                mirror::Used {
+                    via: kernel::Via::Unreachable,
+                    protocol: 4,
+                    is_shared: false
+                }
+            )
+            .via,
             Via::Unreachable
         );
     }
@@ -1250,6 +1266,7 @@ mod tests {
             link_locals: Vec::new(),
             addresses: Vec::new(),
             routes: vec![KernelRoute {
+                is_shared: false,
                 protocol: 4,
                 prefix: p("10.1.0.0/24"),
                 metric: 0,

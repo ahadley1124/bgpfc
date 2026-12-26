@@ -200,6 +200,7 @@ Config {
             graceful_shutdown: Off,
             client: No,
             local_as: None,
+            next_hop_self: No,
             next_hop_check: On,
             first_as: Any,
             flow_validation: On,

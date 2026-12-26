@@ -9,6 +9,7 @@ use crate::{Imported, Policies, Verdict};
 /// A route of the kernel to host `n` of 192.0.2.0/24 with `metric`.
 fn igp(n: u8, metric: u32) -> KernelRoute {
     KernelRoute {
+        is_shared: false,
         protocol: 188,
         prefix: p(&format!("192.0.2.{n}/32")),
         metric,

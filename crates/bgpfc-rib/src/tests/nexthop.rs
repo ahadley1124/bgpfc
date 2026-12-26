@@ -22,6 +22,7 @@ use crate::{Forward, Held, Hops, Imported, Multipath, PathLimit, Policies, Verdi
 
 pub(super) fn connected(prefix: &str, oif: u32) -> KernelRoute {
     KernelRoute {
+        is_shared: false,
         protocol: 4,
         prefix: p(prefix),
         metric: 0,
@@ -36,6 +37,7 @@ pub(super) fn connected(prefix: &str, oif: u32) -> KernelRoute {
 
 pub(super) fn via(prefix: &str, gateway: &str, oif: u32, metric: u32) -> KernelRoute {
     KernelRoute {
+        is_shared: false,
         protocol: 4,
         prefix: p(prefix),
         metric,
@@ -50,6 +52,7 @@ pub(super) fn via(prefix: &str, gateway: &str, oif: u32, metric: u32) -> KernelR
 
 fn blackhole(prefix: &str) -> KernelRoute {
     KernelRoute {
+        is_shared: false,
         protocol: 4,
         prefix: p(prefix),
         metric: 0,
@@ -510,6 +513,7 @@ fn an_onlink_gateway_is_installed_onlink() {
     // itself, as a device route's, is on the link by that route.
     let mut rib = Rib::new(LOCAL_AS);
     let onlink = |prefix: &str, gateway: Option<&str>| KernelRoute {
+        is_shared: false,
         protocol: 4,
         prefix: p(prefix),
         metric: 20,
@@ -1050,6 +1054,7 @@ fn held_counts_follow_next_hop_holds() {
 fn kernel_route() -> impl Strategy<Value = KernelRoute> {
     (any::<u8>(), 1u8..=12, 0u32..3, prop::option::of(0u32..3)).prop_map(
         |(bits, len, metric, gateway)| KernelRoute {
+            is_shared: false,
             protocol: 4,
             prefix: Prefix::new(IpAddr::from([bits & 0xf0, 0, 0, 0]), len).unwrap(),
             metric,

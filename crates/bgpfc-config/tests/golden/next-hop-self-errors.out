@@ -1,0 +1,6 @@
+next-hop-self-errors.conf:4:73: `always` is not `yes`, `no`, `ebgp` or `ibgp`
+  neighbor 192.0.2.2 { remote-as 65001; import A; export A; next-hop-self always; }
+                                                                          ^
+next-hop-self-errors.conf:5:78: `next-hop-self` is given more than once
+  neighbor 192.0.2.3 { remote-as 65001; import A; export A; next-hop-self yes; next-hop-self no; }
+                                                                               ^

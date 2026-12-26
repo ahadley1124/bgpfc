@@ -19,7 +19,8 @@ use bgpfc_rib::nexthop::{Hop, IgpCost};
 use bgpfc_rib::peer::{AmongEquals, Communities, Compares, Link, Passes, Rejected};
 use bgpfc_rib::services::Services;
 use bgpfc_rib::{
-    Aggregation, Ases, LocalAs, LongLived, Network, Origination, OwnMarks, SessionOptions,
+    Aggregation, Ases, LocalAs, LongLived, Network, NextHopSelf, Origination, OwnMarks,
+    SessionOptions,
 };
 use bgpfc_rib::{
     Counted, Output, Over, PathLimit, Policies, PrefixLimit, Reflector, Rib, RouteServer,
@@ -334,7 +335,9 @@ fn session_options(
         Also::OwnAs(times) => Some(*times),
         _ => None,
     });
-    let link = if n.also.contains(&Also::Direct) {
+    // BIRD takes any neighbor to be on a link of ours that the file says is.
+    let near = n.also.contains(&Also::Direct) || config.bird.is_none() && ttls.is_near(n);
+    let link = if near {
         Link::Shared(None)
     } else {
         Link::Apart
@@ -402,10 +405,15 @@ fn session_options(
         // The RIB finds it out.
         link_local: None,
         link,
+        next_hop_self: match n.next_hop_self {
+            ast::NextHopSelf::No => NextHopSelf::No,
+            ast::NextHopSelf::Yes => NextHopSelf::All,
+            ast::NextHopSelf::External => NextHopSelf::External,
+            ast::NextHopSelf::Internal => NextHopSelf::Internal,
+        },
         // BIRD has its `gateway direct` hold for internal neighbors as well.
         on_link_next_hops: n.next_hop_check == ast::NextHopCheck::On
-            && (config.bird.is_some()
-                || external && (ttls.single_hop || n.ttl_security == Some(NonZeroU8::MIN))),
+            && (config.bird.is_some() || external && ttls.is_near(n)),
     }
 }
 
@@ -417,6 +425,13 @@ struct Ttls {
     least: Option<NonZeroU8>,
     /// Whether it is an external neighbor held to one hop.
     single_hop: bool,
+}
+
+impl Ttls {
+    /// Whether they hold `n` to one hop, as TTL 1 or `ttl-security 1` does.
+    fn is_near(&self, n: &Neighbor) -> bool {
+        self.single_hop || n.ttl_security == Some(NonZeroU8::MIN)
+    }
 }
 
 /// The TTLs for `n`. As FRR and BIRD do: an external neighbor is taken to
@@ -1312,6 +1327,7 @@ mod tests {
         let mut rib = rib(&cfg, Box::new(engine));
         let route = |prefix: &str| {
             bgpfc_rib::nexthop::KernelChange::Route(bgpfc_rib::nexthop::KernelRoute {
+                is_shared: false,
                 prefix: prefix.parse().unwrap(),
                 metric: 20,
                 via: bgpfc_rib::nexthop::Via::Unreachable,
@@ -1359,6 +1375,10 @@ mod tests {
                 p.settings.options.on_link_next_hops, checked,
                 "{statements}"
             );
+            // §5.1.3 2): so are those that may be told of each other.
+            let near = checked || statements.contains("next-hop-check no");
+            let link = p.settings.options.link;
+            assert_eq!(link == Link::Shared(None), near, "{statements}");
         }
     }
 

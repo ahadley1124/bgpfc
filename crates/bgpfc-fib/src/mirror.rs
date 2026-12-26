@@ -112,6 +112,17 @@ pub struct Mirror {
     own_listed: Option<Key>,
 }
 
+/// The route that the kernel uses at a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Used {
+    /// Where it sends what matches it.
+    pub via: Via,
+    /// Who installed it (`rtm_protocol`).
+    pub protocol: u8,
+    /// Whether it shares that among several next hops, of which `via` is the first.
+    pub is_shared: bool,
+}
+
 impl Mirror {
     /// An empty copy.
     #[must_use]
@@ -313,21 +324,25 @@ impl Mirror {
     /// only dead next hops. `None` when there is no route at `key`.
     #[must_use]
     pub fn via(&self, key: &Key) -> Option<Via> {
-        self.used(key).map(|(via, _)| via)
+        self.used(key).map(|used| used.via)
     }
 
-    /// [`Mirror::via`], and the protocol of the route that says so.
+    /// [`Mirror::via`], and what the route that says so is.
     #[must_use]
-    pub fn used(&self, key: &Key) -> Option<(Via, u8)> {
+    pub fn used(&self, key: &Key) -> Option<Used> {
         let slot = self.keys.get(key)?;
         let first = slot.routes.first()?;
         let decides = slot.routes.iter().find(|r| r.decides());
-        Some(decides.map_or((Via::Unreachable, first.protocol), |r| (r.via, r.protocol)))
+        Some(Used {
+            via: decides.map_or(Via::Unreachable, |r| r.via),
+            protocol: decides.unwrap_or(first).protocol,
+            is_shared: decides.is_some_and(|r| r.next_hops.len() > 1),
+        })
     }
 
     /// Every key with a route, and where the kernel sends what matches
     /// it ([`Mirror::used`]), by destination, then metric.
-    pub fn routes(&self) -> impl Iterator<Item = (Prefix, u32, (Via, u8))> + '_ {
+    pub fn routes(&self) -> impl Iterator<Item = (Prefix, u32, Used)> + '_ {
         self.keys
             .keys()
             .filter_map(|k| self.used(k).map(|used| (k.0, k.1, used)))
@@ -581,7 +596,15 @@ mod tests {
         assert_eq!(copy.via(&at), Some(via("10.1.0.4", 5)));
         assert_eq!(
             copy.routes().collect::<Vec<_>>(),
-            vec![(p("198.18.0.0/24"), 0, (via("10.1.0.4", 5), 4))]
+            vec![(
+                p("198.18.0.0/24"),
+                0,
+                Used {
+                    via: via("10.1.0.4", 5),
+                    protocol: 4,
+                    is_shared: false
+                }
+            )]
         );
     }
 }
