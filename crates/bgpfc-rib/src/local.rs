@@ -36,7 +36,7 @@ use bgpfc_wire::update::PeerKind;
 
 use crate::aggregate::Aggregation;
 use crate::attr_set::AttrSet;
-use crate::attrs::{Forward, Marks, OriginSaid, PathAttrs, UnknownAttribute};
+use crate::attrs::{Forward, Marks, OriginSaid, PathAttrs, UnknownAttribute, sort_unique};
 use crate::extra::Extra;
 use crate::multipath::Weighted;
 use crate::nexthop::{Hop, KernelChange, KernelUpdate, LINK};
@@ -588,6 +588,7 @@ impl Rib {
                     attrs.next_hop = next_hop(way.next_hop(on_link)?);
                 }
                 attrs.communities = n.communities.clone().into();
+                sort_unique(&mut attrs.communities);
                 attrs.large_communities = n.large_communities.clone().into();
                 let sid = n.prefix_sid.clone().map(|value| UnknownAttribute {
                     flags: flags::OPTIONAL | flags::TRANSITIVE,

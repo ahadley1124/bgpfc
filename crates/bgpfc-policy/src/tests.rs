@@ -364,6 +364,34 @@ fn community_sets_match_remove_and_keep() {
     );
 }
 
+/// A list may have a community twice, as its neighbor sent it. To add one that is there adds
+/// none, and to remove it takes each; what we name twice is there once.
+#[test]
+fn repeated_communities_are_removed_together() {
+    let s = set("community-set OWN { 65000:*; }
+        policy ADD { term t { set community add 1:1 2:2 2:2; action accept; } }
+        policy REMOVE { term t { set community remove 1:1; action accept; } }
+        policy FILTER { term t { set community remove set OWN; action accept; } }
+        policy REPLACE { term t { set community replace 3:3 3:3; action accept; } }");
+    let list =
+        |all: &[&str]| -> Vec<Community> { all.iter().map(|c| c.parse().unwrap()).collect() };
+    let a = PathAttrs {
+        communities: list(&["1:1", "1:1", "65000:1", "65000:1"]).into(),
+        ..attrs(&[65_001])
+    };
+    for (policy, left) in [
+        ("ADD", &["1:1", "1:1", "2:2", "65000:1", "65000:1"][..]),
+        ("REMOVE", &["65000:1", "65000:1"]),
+        ("FILTER", &["1:1", "1:1"]),
+        ("REPLACE", &["3:3"]),
+    ] {
+        let Verdict::Modified(m) = s.evaluate(policy, &route("203.0.113.0/24", &a.pack())) else {
+            panic!("expected a modification");
+        };
+        assert_eq!(m.communities.to_vec(), list(left), "{policy}");
+    }
+}
+
 #[test]
 fn set_actions_modify_a_copy() {
     let s = set("policy P {

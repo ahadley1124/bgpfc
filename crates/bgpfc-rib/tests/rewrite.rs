@@ -29,6 +29,16 @@ fn list<T: Ord + Clone + std::fmt::Debug>(
     proptest::collection::btree_set(items, 0..3).prop_map(|s| s.into_iter().collect())
 }
 
+/// Sorted, with some there twice.
+fn repeated<T: Ord + Clone + std::fmt::Debug>(
+    items: impl Strategy<Value = T>,
+) -> impl Strategy<Value = Box<[T]>> {
+    proptest::collection::vec(items, 0..4).prop_map(|mut all| {
+        all.sort();
+        all.into()
+    })
+}
+
 fn as_path() -> impl Strategy<Value = AsPath> {
     // Segments are never empty on the wire.
     let segment =
@@ -99,8 +109,8 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
             any::<u8>().prop_map(Partial::from_bits),
         ),
         (
-            list((1u32..3).prop_map(Community)),
-            list(ext),
+            repeated((1u32..3).prop_map(Community)),
+            repeated(ext),
             list(large),
             unknown,
             // RFC 9234 §5: passed on unchanged, or replaced by ours where

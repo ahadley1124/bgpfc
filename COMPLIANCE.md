@@ -415,7 +415,7 @@ initial update of a session is no route refresh and has no brackets.
 
 | RFC § | Requirement (short) | Level | Status | Code | Test |
 |---|---|---|---|---|---|
-| 1997 | COMMUNITIES type 8, optional transitive, set of four-octet values | MUST | done | wire/community.rs, wire/attribute.rs | community.rs `standard_communities` |
+| 1997 | COMMUNITIES type 8, optional transitive, set of four-octet values | MUST | done (sent in order; one that came several times goes on as often, as with BIRD (NOTE(interop)), and so do extended ones) | wire/community.rs, wire/attribute.rs | community.rs `standard_communities` |
 | 8642 §6 | Document what the `set` directive does to well-known communities | MUST | done (docs/config.md, "Policies": `replace` removes them all) | docs/config.md | |
 | 8642 §6 | It does not change for a community that becomes well-known | MUST | done (`replace` treats none specially) | policy/lib.rs | policy tests `replacing_communities_spares_no_well_known_one` |
 | 1997 | `NO_EXPORT`, `NO_ADVERTISE`, `NO_EXPORT_SUBCONFED` recognised | MUST | done (values; export rules are the RIB's) | wire/community.rs `Community` consts | community.rs `standard_communities` |
