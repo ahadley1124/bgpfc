@@ -91,7 +91,9 @@ which are refused. `gw` and
 change; it cannot set them. It cannot read or set what bgpfcd does not tell filters of a route:
 `ifindex`, `weight`, `onlink`, `igp_metric`, `local_metric` and what is about MPLS.
 `roa_check()` takes the route's own prefix and the last AS of its path, given or not, and there
-is no `aspa_check()`: `local role` has bgpfcd verify paths by itself.
+is no `aspa_check()`: `local role` has bgpfcd verify paths by itself. New ROAs have the routes
+that they are about go through the filters again, whatever the session: BIRD does that with `import
+table` or a neighbor with enhanced route refresh alone, and logs that it does not otherwise.
 
 **OSPF** is spoken by a process of its own, `bgpfc-igpd`, which bgpfcd starts for it, and starts
 again should it end: it has to lie beside bgpfcd or on the `PATH`. With `-u` it is that user as
