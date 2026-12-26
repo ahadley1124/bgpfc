@@ -4977,12 +4977,15 @@ struct Part<'a> {
 /// Destinations looked at together before an UPDATE changes them.
 const AT_ONCE: usize = 32;
 
-/// Have the best routes to `prefixes` at hand, as `Rib::glance` does.
+/// Have the best routes to `prefixes` at hand, as `Rib::glance` does. Where there is none to
+/// the first, as with all that the first neighbor to send a table has, there is mostly none to
+/// the others either, and nothing to wait for that a look would spare.
 ///
 /// Time: O(n), n the prefixes.
 fn look_at(tables: &FamilyMap<Table>, pool: &AttrPool, family: AddressFamily, prefixes: &[Prefix]) {
     if prefixes.len() > 1
         && let Some(table) = tables.get(family)
+        && table.get(prefixes[0]).is_some()
     {
         table.glance(prefixes, |dest| {
             let first = dest.iter().next();
