@@ -662,3 +662,52 @@ test
     again by itself: a_missing_routinator_stops_the_start FAIL
 59d48ed miri-rest PASS 601s  
 dae4ec1 miri-wire PASS 437s  
+4836f6e quick FAIL test test-profiling 88s  
+test-profiling
+    ---- a_missing_routinator_stops_the_start stdout ----
+    
+    thread 'a_missing_routinator_stops_the_start' (165464) panicked at crates/bgpfcd/tests/start.rs:372:28:
+    2026-12-26T22:50:50.714Z INFO  msg="profiling build" spans=true interval_secs=0
+    2026-12-26T22:50:50.714Z INFO  msg="bgpfcd starting" version=1.1.0 config=/tmp/bgpfcd-test-165363-missing-routinator/bgpfcd.conf netns=- vrf=- local_as=AS65000 router_id=192.0.2.1 fib_mode=dry-run rpki=sidecar enforcement=drop-invalid startup=accept
+    2026-12-26T22:50:50.718Z INFO  msg="kernel: table read" routes=2 links=3 reason=startup
+    --
+    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.87s
+    
+    
+    error: test failed: start (101)
+         Running bgpfc_config (/home/bench/checks/005/target-b/debug/deps/bgpfc_config-af1ef39dcf314ff3) in 0.2s
+    
+    running 87 tests
+    --
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (171092) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 87 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    
+    error: test failed: bgpfc_sys (101)
+         Running bgpfc_prof (/home/bench/checks/005/target-b/debug/deps/bgpfc_prof-e7c27e45e1b238ff) in 0.0s
+    
+    running 15 tests
+    again by itself: a_missing_routinator_stops_the_start FAIL
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+test
+    ---- a_missing_routinator_stops_the_start stdout ----
+    
+    thread 'a_missing_routinator_stops_the_start' (164753) panicked at crates/bgpfcd/tests/start.rs:372:28:
+    2026-12-26T22:50:50.229Z INFO  msg="bgpfcd starting" version=1.1.0 config=/tmp/bgpfcd-test-164703-missing-routinator/bgpfcd.conf netns=- vrf=- local_as=AS65000 router_id=192.0.2.1 fib_mode=dry-run rpki=sidecar enforcement=drop-invalid startup=accept
+    2026-12-26T22:50:50.230Z INFO  msg="kernel: table read" routes=2 links=3 reason=startup
+    2026-12-26T22:50:50.230Z INFO  msg="listening" address=127.0.0.1:38533
+    --
+    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.87s
+    
+    
+    error: test failed: start (101)
+         Running bgpfc_config (/home/bench/checks/005/target-a/debug/deps/bgpfc_config-15d1337d790f4232) in 0.1s
+    
+    running 87 tests
+    again by itself: a_missing_routinator_stops_the_start FAIL
