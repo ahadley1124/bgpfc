@@ -48,8 +48,8 @@ use crate::nexthop::{NextHops, Shift, Target};
 use crate::pool::Packed;
 use crate::store::{Destination, PeerId, Route, Table, Verdicts};
 use crate::{
-    Acting, Decide, Dirty, Held, Judged, LocalSource, Output, PeerInfo, PeerState, Policies, Rib,
-    Scratch, Sink, bgpsec, judge, unused, verdict_on_path,
+    Acting, Checks, Decide, Dirty, Held, Judged, LocalSource, Output, PeerInfo, PeerState,
+    Policies, Rib, Scratch, Sink, bgpsec, judge, unused, verdict_on_path,
 };
 
 /// What became of a route a change of validation state moved, once the
@@ -342,7 +342,8 @@ impl Rib {
     /// Where `change.aspa` says that ASPA verdicts may differ, and the
     /// ASPA mode has paths verified, every table is walked and every path
     /// verified again, once for each set of attributes; no index leads
-    /// from an AS to the paths through it.
+    /// from an AS to the paths through it. Likewise where policy has paths
+    /// verified itself ([`Policies::import_checks`]).
     pub fn validation_changed(
         &mut self,
         change: ValidationChange,
@@ -356,7 +357,9 @@ impl Rib {
             keys: _,
         } = change;
         self.s.validated_by = Some(std::mem::replace(&mut self.s.cx.validation, source));
-        let aspa = aspa && self.aspa().verifies();
+        self.s.cx.policies.checks_with(&self.s.cx.validation);
+        let paths = aspa;
+        let aspa = aspa && (self.aspa().verifies() || self.imports_check_paths());
         let rejudge = Rejudge::Restated {
             rov: !affected.is_empty(),
             aspa,
@@ -374,7 +377,7 @@ impl Rib {
         // Those the walk found another best route or state for are exported
         // again as they are.
         let done: HashSet<Prefix> = (scratch.dirty.iter())
-            .filter(|_| self.reads_egress_rov())
+            .filter(|_| self.exports_ask(paths))
             .filter(|d| match (&d.old, &d.new) {
                 (Some(a), Some(b)) => !a.same(b) || !a.same_state(b),
                 _ => true,
@@ -383,30 +386,43 @@ impl Rib {
             .collect();
         self.finish(&mut scratch, now, out);
         self.scratch = scratch;
-        self.reexport_validated(ranges.as_deref(), &done, now, out);
+        let policies = Arc::clone(&self.s.cx.policies);
+        let checks = |p: &PeerInfo| paths && policies.export_checks_paths(p);
+        let reads = |p: &PeerInfo| !checks(p) && policies.export_reads_rov(p);
+        self.reexport_validated(&reads, ranges.as_deref(), &done, now, out);
+        self.reexport_validated(&checks, None, &done, now, out);
         self.s.validated_by = None;
     }
 
-    /// Whether export policy to some peer reads the validation state.
-    fn reads_egress_rov(&self) -> bool {
-        self.peers().any(|p| self.s.cx.policies.export_reads_rov(p))
+    /// Whether import policy for some peer has paths verified. Our own routes have none to
+    /// speak of.
+    fn imports_check_paths(&self) -> bool {
+        self.peers()
+            .any(|p| self.s.cx.policies.import_checks(p).paths)
+    }
+
+    /// Whether export policy to some peer reads the validation state, or has paths verified
+    /// if `paths`.
+    fn exports_ask(&self, paths: bool) -> bool {
+        let policies = &self.s.cx.policies;
+        self.peers()
+            .any(|p| policies.export_reads_rov(p) || paths && policies.export_checks_paths(p))
     }
 
     /// Export the routes in `ranges`, or all, again, but for `done`, to the peers
-    /// whose export policy reads the state: that of a route as it leaves may
+    /// that `asks` is true for, whose export policy reads the state: that of
+    /// a route as it leaves may
     /// have changed though that of the route as it came has not (RFC 8893
     /// §3).
     fn reexport_validated(
         &mut self,
+        asks: &dyn Fn(&PeerInfo) -> bool,
         ranges: Option<&[RangeInclusive<Prefix>]>,
         done: &HashSet<Prefix>,
         now: Instant,
         out: &mut impl Sink,
     ) {
-        let peers: Vec<IpAddr> = (self.peers())
-            .filter(|p| self.s.cx.policies.export_reads_rov(p))
-            .map(|p| p.addr)
-            .collect();
+        let peers: Vec<IpAddr> = (self.peers()).filter(|p| asks(p)).map(|p| p.addr).collect();
         if peers.is_empty() {
             return;
         }
@@ -1025,6 +1041,10 @@ impl Pass<'_> {
         if !self.family.is_unicast() || packed.held().is_some() {
             return None;
         }
+        // Its own state is not all that counts.
+        if self.checks(packed.peer()).origins {
+            return None;
+        }
         let origin = self.nexthops.pool.origin(packed, self.local_as);
         let rov = match self.found {
             Some((of, rov)) if of == origin => rov,
@@ -1310,13 +1330,24 @@ impl Pass<'_> {
         if reverified {
             self.tally.aspa[aspa_slot(route.verdicts.aspa())][aspa_slot(aspa)] += 1;
         }
-        let same = !moved && !reverified;
+        let checks = self.checks(route.peer);
+        let asked = match self.rejudge {
+            Rejudge::Restated { rov, aspa } => rov && checks.origins || aspa && checks.paths,
+            _ => false,
+        };
+        let same = !moved && !reverified && !asked;
         (!same || !matches!(self.rejudge, Rejudge::Restated { .. })).then_some(Verdict {
             origin,
             rov,
             aspa,
             moved,
         })
+    }
+
+    /// What import policy for `peer` asks of the validation data itself.
+    fn checks(&self, peer: PeerId) -> Checks {
+        let peer = self.peers[peer.index()].as_ref();
+        peer.map_or_else(Checks::default, |p| self.policies.import_checks(&p.info))
     }
 
     /// The ASPA verdict for a route `peer` sent with `received`: the one

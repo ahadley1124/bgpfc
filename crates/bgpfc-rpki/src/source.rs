@@ -22,7 +22,7 @@ use bgpfc_wire::prefix::Prefix;
 
 use crate::RpkiError;
 use crate::affected::AffectedPrefixes;
-use crate::aspa::PathDirection;
+use crate::aspa::{AspaSet, PathDirection};
 use crate::keys::RouterKeys;
 use crate::origin::RouteOrigin;
 use crate::set::VrpSet;
@@ -54,6 +54,11 @@ pub trait ValidationSource: Send + Sync {
     fn aspa(&self, path: PathRef<'_>, direction: PathDirection) -> AspaState {
         let _ = (path, direction);
         AspaState::Disabled
+    }
+
+    /// The ASPA records that [`aspa`](Self::aspa) verifies with, if it has them as one set.
+    fn aspas(&self) -> Option<&AspaSet> {
+        None
     }
 
     /// The keys that signatures of paths are checked with (RFC 8205 §5.2); `None` for a source
@@ -92,17 +97,36 @@ impl ValidationSource for VrpSet {
     }
 }
 
-/// Another source with VRPs of the operator's own beside it. It judges as one set of all of
-/// them would.
+/// Another source with VRPs and ASPA records of the operator's own beside it. It judges as one
+/// set of all of them would.
 pub struct WithOwn {
     /// The other source, which may be none at all.
-    pub source: Arc<dyn ValidationSource>,
+    source: Arc<dyn ValidationSource>,
     /// The operator's.
-    pub own: Arc<VrpSet>,
+    own: Arc<VrpSet>,
+    /// The ASPA records of both, if the operator has any.
+    aspas: Option<AspaSet>,
+}
+
+impl WithOwn {
+    /// `source` with the VRPs `own` and the ASPA records `aspas`.
+    #[must_use]
+    pub fn new(source: Arc<dyn ValidationSource>, own: Arc<VrpSet>, aspas: &AspaSet) -> WithOwn {
+        let all = |theirs: Option<&AspaSet>| {
+            let mut all = theirs.cloned().unwrap_or_default();
+            aspas.iter().for_each(|a| all.add(&a));
+            all
+        };
+        let aspas = (!aspas.is_empty()).then(|| all(source.aspas()));
+        WithOwn { source, own, aspas }
+    }
 }
 
 impl ValidationSource for WithOwn {
     fn rov(&self, prefix: Prefix, origin: RouteOrigin) -> RovState {
+        if self.own.is_empty() {
+            return self.source.rov(prefix, origin);
+        }
         // RFC 6811 §2: Valid if a VRP of the set matches, else Invalid if one covers it.
         match (
             self.own.rov(prefix, origin),
@@ -115,7 +139,14 @@ impl ValidationSource for WithOwn {
     }
 
     fn aspa(&self, path: PathRef<'_>, direction: PathDirection) -> AspaState {
-        self.source.aspa(path, direction)
+        match &self.aspas {
+            Some(all) => all.verify(&path, direction),
+            None => self.source.aspa(path, direction),
+        }
+    }
+
+    fn aspas(&self) -> Option<&AspaSet> {
+        self.aspas.as_ref().or_else(|| self.source.aspas())
     }
 
     fn router_keys(&self) -> Option<Arc<RouterKeys>> {
@@ -258,15 +289,10 @@ mod tests {
         let own = [vrp("192.0.2.0/24", 24, 3), vrp("203.0.113.0/24", 24, 4)];
         let source: Arc<dyn ValidationSource> =
             Arc::new(theirs.iter().copied().collect::<VrpSet>());
-        let both = WithOwn {
-            source,
-            own: Arc::new(own.iter().copied().collect()),
-        };
+        let own_set = Arc::new(own.iter().copied().collect());
+        let both = WithOwn::new(source, own_set, &AspaSet::new());
         let one: VrpSet = theirs.iter().chain(&own).copied().collect();
-        let alone = WithOwn {
-            source: Arc::new(NullSource),
-            own: Arc::clone(&both.own),
-        };
+        let alone = WithOwn::new(Arc::new(NullSource), Arc::clone(&both.own), &AspaSet::new());
         for p in [
             "192.0.2.0/24",
             "198.51.100.0/24",
@@ -280,6 +306,32 @@ mod tests {
                 assert_eq!(alone.rov(p, origin), both.own.validate(p, origin));
             }
         }
+    }
+
+    #[test]
+    fn aspas_of_the_operator_are_put_together_with_those_of_the_source() {
+        let set = |all: &[(u32, &[u32])]| -> AspaSet {
+            let one = |(c, p): &(u32, &[u32])| {
+                crate::Aspa::new(Asn(*c), p.iter().copied().map(Asn).collect()).unwrap()
+            };
+            all.iter().map(one).collect()
+        };
+        let theirs = crate::ValidationData {
+            aspas: Some(Arc::new(set(&[(1, &[2]), (3, &[0])]))),
+            ..crate::ValidationData::default()
+        };
+        let own = set(&[(1, &[5]), (2, &[4]), (3, &[6])]);
+        let both = WithOwn::new(Arc::new(theirs), Arc::default(), &own);
+        let all = both.aspas().unwrap();
+        assert_eq!(*all, set(&[(1, &[2, 5]), (2, &[4]), (3, &[6])]));
+        let path = AsPath::sequence(&[Asn(4), Asn(2), Asn(1)]);
+        let up = PathDirection::Upstream;
+        assert_eq!(both.aspa(path.by_ref(), up), AspaState::Valid);
+        // Without VRPs what the source says of origins stands.
+        let p: Prefix = "192.0.2.0/24".parse().unwrap();
+        let alone = WithOwn::new(Arc::new(NullSource), Arc::default(), &own);
+        assert_eq!(alone.rov(p, RouteOrigin::As(Asn(1))), RovState::Disabled);
+        assert_eq!(alone.aspa(path.by_ref(), up), AspaState::Invalid);
     }
 
     #[test]

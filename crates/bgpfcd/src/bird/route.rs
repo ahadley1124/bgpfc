@@ -18,7 +18,7 @@ use bgpfc_fsm::State;
 use bgpfc_policy::bird;
 use bgpfc_rib::multipath::Weighted;
 use bgpfc_rib::nexthop::{Hop, Resolution, Target, UNKNOWN_COST, Via};
-use bgpfc_rib::{AttrSet, Extra, Forward, LocalSource, OriginSaid, RovState};
+use bgpfc_rib::{AttrSet, Extra, Forward, LocalSource, OriginSaid};
 use bgpfc_rpki::{Vrp, VrpSet};
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::prefix::Prefix;
@@ -119,8 +119,8 @@ struct Shown<'a> {
     ids: HashMap<IpAddr, RouterId>,
     ways: HashMap<Target, Way>,
     recursive: Recursive,
-    /// The VRPs of the cache and of the configuration.
-    vrps: Vec<Arc<VrpSet>>,
+    /// What a filter may validate with.
+    records: bird::Records,
     /// The names of the tables for IPv4 and for IPv6.
     table_of: [String; 2],
 }
@@ -237,16 +237,6 @@ impl Shown<'_> {
             return true;
         };
         let way = self.ways.get(&r.attrs.target());
-        let state = |prefix, asn| {
-            let origin = bgpfc_rpki::RouteOrigin::As(Asn(asn));
-            let states = self.vrps.iter().map(|v| v.validate(prefix, origin));
-            let better = |s: &RovState| match s {
-                RovState::Valid => 2,
-                RovState::Invalid => 1,
-                _ => 0,
-            };
-            states.max_by_key(better).unwrap_or(RovState::NotFound)
-        };
         let route = bgpfc_policy::Route {
             prefix: r.prefix,
             family: r.prefix.family(),
@@ -273,7 +263,7 @@ impl Shown<'_> {
             gateway: hop.map_or_else(|| way.and_then(|w| w.gateway), |h| h.0),
             interface: (interface.as_deref()).or_else(|| way.and_then(|w| w.interface.as_deref())),
             cost: way.map_or(0, |w| w.cost),
-            state: &state,
+            records: &self.records,
         };
         bird::shows(filter, &route, &|from, extra| self.name(from, extra), &more)
     }
@@ -605,6 +595,7 @@ impl Session<'_> {
         let v = self.ask_view()?;
         let ways = control::rib_next_hops(self.ctx);
         let mut early = match (&r.tables, &r.exports, &r.channel_table, &r.to) {
+            _ if r.protocol.is_some() => None,
             (Tables::Usual, None, None, Destination::Net(p)) => Some((*p, Which::Used)),
             (Tables::Usual, None, None, Destination::For(p)) => Some((*p, Which::Longest)),
             _ => None,
@@ -674,7 +665,10 @@ impl Session<'_> {
             any |= head.is_written;
             total.add(&c);
         }
-        let one = matches!(r.to, Destination::Net(_) | Destination::For(_));
+        let one = matches!(
+            r.to,
+            Destination::Net(_) | Destination::For(_) | Destination::Aspa(_)
+        );
         if one && total.routes == 0 {
             return Err(Failed::Said(code::NO_ROUTE, "Network not found".to_owned()));
         }
@@ -701,7 +695,8 @@ impl Session<'_> {
         }
         // The ones that its channels have.
         let of = (r.exports.as_ref().map(|e| &e.1)).or(r.channel_table.as_ref().map(|t| &t.1));
-        if let (Some(settings), Some(Channel { protocol: name, .. })) = (&v.config.bird, of)
+        let of = of.map(|c| &c.protocol).or(r.protocol.as_ref());
+        if let (Some(settings), Some(name)) = (&v.config.bird, of)
             && r.tables == Tables::Usual
         {
             tables.retain(|t| settings.has_table(name, &t.name));
@@ -709,6 +704,11 @@ impl Session<'_> {
             let mut its = settings.protocols.iter().filter(|p| *p.name == **name);
             let first = its.find_map(|p| p.pipe.as_ref());
             tables.sort_by_key(|t| first.is_some_and(|p| *p.table != *t.name));
+            // The others by the channels that they are of.
+            if let Some(p) = settings.protocol(name) {
+                let of = |t: &Listed| p.channels.iter().position(|c| *c.table == *t.name);
+                tables.sort_by_key(|t| of(t));
+            }
         }
         if let Some((_, To::Neighbor(to))) = exports
             && r.tables == Tables::Usual
@@ -746,7 +746,9 @@ impl Session<'_> {
                         networks: t.chosen,
                     }
                 }
-                Holds::Roas(v6) => self.roa_table((r, &v.config, v6), "", &mut |_| Ok(()), out)?,
+                holds @ (Holds::Roas(_) | Holds::Aspas) => {
+                    self.record_table((r, &v.config, holds), "", &mut |_| Ok(()), out)?
+                }
                 Holds::Nothing => Counts::default(),
             };
             out.line(code::ROUTE, &counted(&c, &table.name))?;
@@ -756,6 +758,23 @@ impl Session<'_> {
             return Ok((code::ROUTE_COUNT, in_all(&total, tables.len())));
         }
         Ok(nothing())
+    }
+
+    /// What there is to validate with.
+    pub(super) fn validity(&self) -> bird::Records {
+        let Ok(r) = control::rpki_report(self.ctx) else {
+            return bird::Records::default();
+        };
+        let own: VrpSet = r.config.own.iter().copied().collect();
+        let status = r.status.as_ref();
+        let theirs = status.and_then(|s| s.aspas.as_deref());
+        let mut aspas = theirs.cloned().unwrap_or_default();
+        r.config.own_aspas.iter().for_each(|a| aspas.add(a));
+        let cache = status.and_then(|s| s.vrps.clone());
+        bird::Records {
+            vrps: cache.into_iter().chain([Arc::new(own)]).collect(),
+            aspas,
+        }
     }
 
     fn shown<'a>(
@@ -780,7 +799,8 @@ impl Session<'_> {
             .iter()
             .filter_map(|(addr, b)| Some((*addr, b.router_id?)));
         // Only a filter asks for it.
-        let rpki = (r.filter.as_ref()).and_then(|_| control::rpki_report(self.ctx).ok());
+        let records = r.filter.as_ref().map(|_| self.validity());
+        let records = records.unwrap_or_default();
         Ok(Shown {
             asked: r,
             names,
@@ -793,11 +813,7 @@ impl Session<'_> {
             ids: ids.collect(),
             ways: ways_of(ways),
             recursive: Recursive::default(),
-            vrps: rpki.map_or_else(Vec::new, |r| {
-                let own = r.config.own.iter().copied().collect();
-                let cache = r.status.and_then(|s| s.vrps);
-                cache.into_iter().chain([Arc::new(own)]).collect()
-            }),
+            records,
             table_of: Default::default(),
         })
     }
@@ -831,9 +847,9 @@ impl Session<'_> {
                     Self::table(&mut table, ctx, (exports, of_channel), early, out)?;
                 }
             }
-            Holds::Roas(v6) => {
+            Holds::Roas(_) | Holds::Aspas => {
                 let name = &mut |out: &mut dyn Out| head.write(out);
-                return self.roa_table((r, &v.config, v6), &shown.started, name, out);
+                return self.record_table((r, &v.config, holds), &shown.started, name, out);
             }
             Holds::Nothing => {}
         }
@@ -937,7 +953,8 @@ impl Session<'_> {
             Destination::Net(p) => (Some((p, Which::Used)), None),
             Destination::For(p) => (Some((p, Which::Longest)), None),
             Destination::In(p) => (None, before(p)),
-            Destination::All => (None, None),
+            // No table with routes has any of the last.
+            Destination::All | Destination::Aspa(_) => (None, None),
         };
         let mut there = pipes::Cursor::new(self.plane(v.plane_of(other)), family, start);
         let mut after = start;
@@ -1001,6 +1018,13 @@ impl Session<'_> {
         if let Some((_, roas)) = settings.and_then(|s| s.roas.iter().find(is_it)) {
             for r in roas {
                 out.line(code::STATIC_ROUTE, &format!("{}\t", roa(*r)))?;
+            }
+            return Ok(nothing());
+        }
+        let aspas = settings.iter().flat_map(|s| &s.aspas);
+        if let Some((_, aspas)) = aspas.clone().find(|a| *a.0 == *first.name) {
+            for (customer, _) in aspas {
+                out.line(code::STATIC_ROUTE, &format!("{customer}\t"))?;
             }
             return Ok(nothing());
         }

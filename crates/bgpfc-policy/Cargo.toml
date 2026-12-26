@@ -15,6 +15,7 @@ bgpfc-rib.workspace = true
 bgpfc-wire.workspace = true
 
 [dev-dependencies]
+bgpfc-rpki.workspace = true
 criterion = "0.5"
 proptest = "1.11"
 

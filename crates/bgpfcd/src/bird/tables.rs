@@ -1,13 +1,16 @@
 //! The tables of `show route`, by the names that a file in BIRD's language gives them, and what
 //! those with the ROAs have in them.
 
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bgpfc_birdc::command::{Destination, ShowRoute, Stats, Tables};
 use bgpfc_birdc::reply::{Out, code};
 use bgpfc_config::Config;
-use bgpfc_config::bird::{Settings, net_word};
+use bgpfc_config::bird::{Providers, Settings, net_word};
 use bgpfc_rpki::Vrp;
+use bgpfc_rtr::client::Status as RtrStatus;
 use bgpfc_wire::types::AddressFamily;
 
 use super::coordinator::View;
@@ -23,6 +26,8 @@ pub(super) enum Holds {
     Routes(AddressFamily),
     /// ROAs, for IPv6 or for IPv4.
     Roas(bool),
+    /// ASPA records.
+    Aspas,
     /// Nothing: no protocol has a channel to it.
     Nothing,
 }
@@ -87,6 +92,7 @@ fn all(v: &View) -> Vec<Listed> {
         let holds = match (kind, family_of(kind)) {
             _ if !is_used => Holds::Nothing,
             ("roa4" | "roa6", _) => Holds::Roas(kind == "roa6"),
+            ("aspa", _) => Holds::Aspas,
             (_, Some(family)) => Holds::Routes(family),
             _ => Holds::Nothing,
         };
@@ -106,13 +112,14 @@ fn all(v: &View) -> Vec<Listed> {
 pub(super) fn asked(r: &ShowRoute, v: &View) -> Result<Vec<Listed>, Failed> {
     let all = all(v);
     let of = (r.exports.as_ref().map(|e| &e.1)).or(r.channel_table.as_ref().map(|t| &t.1));
+    let one = of.is_some() || r.protocol.is_some();
     let mut tables: Vec<Listed> = if let Some(kind) = of.and_then(|c| c.name.as_ref()) {
         let is = |t: &Listed| matches!(t.holds, Holds::Routes(f) if channel(f).0 == *kind);
         all.into_iter().filter(is).collect()
     } else {
         match &r.tables {
             // Those of the protocol, among which the caller chooses.
-            Tables::Usual if of.is_some() && v.config.bird.is_some() => all,
+            Tables::Usual if one && v.config.bird.is_some() => all,
             Tables::Usual => {
                 let mut usual: Vec<Listed> = all.into_iter().filter(|t| t.is_usual).collect();
                 // By kind, as BIRD numbers them.
@@ -136,7 +143,7 @@ pub(super) fn asked(r: &ShowRoute, v: &View) -> Result<Vec<Listed>, Failed> {
         let family = p.family();
         let fits = |t: &Listed| match t.holds {
             Holds::Routes(f) => f == family,
-            Holds::Roas(_) => false,
+            Holds::Roas(_) | Holds::Aspas => false,
             Holds::Nothing => t.kind == channel(family).0,
         };
         if matches!(r.tables, Tables::These(_))
@@ -147,6 +154,15 @@ pub(super) fn asked(r: &ShowRoute, v: &View) -> Result<Vec<Listed>, Failed> {
         }
         tables.retain(fits);
     }
+    if let Destination::Aspa(_) = r.to {
+        if matches!(r.tables, Tables::These(_))
+            && let Some(t) = tables.iter().find(|t| t.kind != "aspa")
+        {
+            let text = format!("Incompatible type of prefix/ip for table {}", t.name);
+            return Err(Failed::Said(code::PARSE_ERROR, text));
+        }
+        tables.retain(|t| t.kind == "aspa");
+    }
     if tables.is_empty() {
         let text = "No valid tables".to_owned();
         return Err(Failed::Said(code::PARSE_ERROR, text));
@@ -154,118 +170,253 @@ pub(super) fn asked(r: &ShowRoute, v: &View) -> Result<Vec<Listed>, Failed> {
     Ok(tables)
 }
 
-/// ROAs and the protocol that they are from.
-struct Source {
+/// Records of the RPKI and the protocol that they are from.
+struct Source<T> {
     protocol: Arc<str>,
     preference: u32,
     is_static: bool,
     since: String,
-    vrps: Vec<Vrp>,
+    records: Vec<T>,
 }
 
+/// How many records there are of a protocol and channel, and how many of them are the first of
+/// their network.
+pub(super) type RecordCounts = HashMap<(Arc<str>, &'static str), [usize; 2]>;
+
+/// How the records of a table are shown.
+struct Look<T> {
+    /// Whether two are of one network.
+    same: fn(&T, &T) -> bool,
+    net: fn(&T) -> String,
+    /// What it has with `all` besides what each has.
+    more: fn(&T) -> Option<String>,
+}
+
+const ROAS: Look<Vrp> = Look {
+    same: |a, b| a == b,
+    net: |v| roa(*v),
+    more: |_| None,
+};
+
+const ASPAS: Look<Providers> = Look {
+    same: |a, b| a.0 == b.0,
+    net: |a| a.0.to_string(),
+    more: |(_, providers)| {
+        let mut all: Vec<String> = providers.iter().map(ToString::to_string).collect();
+        if all.is_empty() {
+            all.push("0".to_owned());
+        }
+        Some(format!("\taspa_providers: {}", all.join(" ")))
+    },
+};
+
 impl Session<'_> {
-    /// The ROAs, for IPv6 or IPv4, of each protocol, or of one.
-    fn roas(&self, config: &Config, of_v6: bool, only: Option<&str>) -> Vec<Source> {
-        let Some(settings) = config.bird.as_deref() else {
-            return Vec::new();
-        };
+    /// The records of each protocol: `own` are those of the file, and `of_cache` has
+    /// those of a cache.
+    fn records<T: Ord + Clone>(
+        &self,
+        settings: &Settings,
+        own: impl Iterator<Item = (Arc<str>, Vec<T>)>,
+        of_cache: impl Fn(&RtrStatus) -> Option<Vec<T>>,
+    ) -> Vec<Source<T>> {
         let preference = |name: &str| {
             let p = settings.protocols.iter().find(|p| *p.name == *name);
             let c = p.and_then(|p| p.channels.first());
             c.map_or(100, |c| c.preference)
         };
-        let is_asked = |v: &Vrp| v.prefix().addr().is_ipv6() == of_v6;
-        let mut found = Vec::new();
-        for (name, vrps) in &settings.roas {
-            found.push(Source {
-                protocol: Arc::clone(name),
-                preference: preference(name),
-                is_static: true,
-                since: String::new(),
-                vrps: vrps.iter().copied().filter(is_asked).collect(),
-            });
-        }
+        let of_file = |(name, records): (Arc<str>, Vec<T>)| Source {
+            preference: preference(&name),
+            protocol: name,
+            is_static: true,
+            since: String::new(),
+            records,
+        };
+        let mut found: Vec<Source<T>> = own.map(of_file).collect();
         let status = control::rpki_report(self.ctx).ok().and_then(|r| r.status);
         if let Some(status) = status
-            && let Some(set) = &status.vrps
+            && let Some(records) = of_cache(&status)
         {
-            let mut caches = settings.protocols.iter().filter(|p| p.kind == "RPKI");
-            let at = usize::try_from(status.cache.preference).unwrap_or(0);
-            let name = caches
-                .nth(at)
-                .map_or_else(|| "rpki1".into(), |p| Arc::clone(&p.name));
+            let name = cache_name(settings, &status);
             let ago = status.last_commit.map(|t| t.elapsed()).unwrap_or_default();
             found.push(Source {
                 preference: preference(&name),
                 protocol: name,
                 is_static: false,
                 since: self.ago(ago, self.usual.route.as_ref()),
-                vrps: set.iter().filter(is_asked).collect(),
+                records,
             });
         }
-        found.retain(|s| only.is_none_or(|n| *s.protocol == *n));
         for s in &mut found {
-            s.vrps.sort_unstable();
-            s.vrps.dedup();
+            s.records.sort_unstable();
+            s.records.dedup();
         }
         found
     }
 
-    /// The table with the ROAs for IPv6 or IPv4. `name` writes the line with its name, if there
-    /// is to be one.
-    pub(super) fn roa_table(
+    /// How many records each protocol that has any has for each of its channels, and how many
+    /// that none before it has.
+    pub(super) fn record_counts(&self, config: &Config) -> RecordCounts {
+        let mut counts = RecordCounts::new();
+        let Some(settings) = config.bird.as_deref() else {
+            return counts;
+        };
+        let word = |v: &Vrp| {
+            let is_ipv6 = v.prefix().addr().is_ipv6();
+            if is_ipv6 { "roa6" } else { "roa4" }
+        };
+        let mut seen = HashSet::new();
+        for (name, vrps) in &settings.roas {
+            for v in vrps {
+                let n = counts.entry((Arc::clone(name), word(v))).or_default();
+                n[0] += 1;
+                n[1] += usize::from(seen.insert(*v));
+            }
+        }
+        let mut seen = HashSet::new();
+        for (name, aspas) in &settings.aspas {
+            let first = aspas.iter().filter(|a| seen.insert(a.0)).count();
+            counts.insert((Arc::clone(name), "aspa"), [aspas.len(), first]);
+        }
+        let status = control::rpki_report(self.ctx).ok().and_then(|r| r.status);
+        if let Some(status) = status.filter(|s| s.vrps.is_some()) {
+            let name = cache_name(settings, &status);
+            let aspas = status.aspas.as_ref().map_or(0, |a| a.len());
+            for (word, n) in [
+                ("roa4", status.vrps_ipv4),
+                ("roa6", status.vrps_ipv6),
+                ("aspa", aspas),
+            ] {
+                counts.insert((Arc::clone(&name), word), [n, n]);
+            }
+        }
+        counts
+    }
+
+    /// The table with the ROAs for IPv6 or IPv4, or with the ASPA records. `name` writes the
+    /// line with its name, if there is to be one.
+    pub(super) fn record_table(
         &self,
-        (r, config, of_v6): (&ShowRoute, &Config, bool),
+        (r, config, holds): (&ShowRoute, &Config, Holds),
         started: &str,
         name: &mut dyn FnMut(&mut dyn Out) -> std::io::Result<()>,
         out: &mut dyn Out,
     ) -> Result<Counts, Failed> {
-        let mut counts = Counts::default();
+        let Some(settings) = config.bird.as_deref() else {
+            return Ok(Counts::default());
+        };
         if r.exports.is_some() || r.channel_table.is_some() || r.filtered {
-            return Ok(counts);
+            return Ok(Counts::default());
         }
         if r.filter.is_some() {
+            // Among all tables these are only passed by.
+            if r.tables == Tables::Usual {
+                return Ok(Counts::default());
+            }
             let text = "bgpfcd has filters for routes to IP prefixes, and not for ROAs";
             return Err(Failed::Said(code::PARSE_ERROR, text.to_owned()));
         }
-        let sources = self.roas(config, of_v6, r.protocol.as_deref());
-        let one = |s: &'_ Source, at: usize| -> Vec<(Vrp, usize)> {
-            s.vrps.iter().map(|v| (*v, at)).collect()
-        };
-        let each = sources.iter().enumerate().flat_map(|(at, s)| one(s, at));
-        let mut all: Vec<(Vrp, usize)> = each.collect();
-        all.sort_unstable();
-        let mut last = None;
-        for (vrp, at) in all {
-            let s = &sources[at];
-            let is_new = last != Some(vrp);
-            last = Some(vrp);
-            if !is_new && r.primary {
-                continue;
+        if holds == Holds::Aspas {
+            let own = settings.aspas.iter().cloned();
+            let sources = self.records(settings, own, |s| {
+                let of = |a: bgpfc_rpki::Aspa| {
+                    let providers = a.providers().iter().map(|p| p.0).collect();
+                    (a.customer().0, providers)
+                };
+                Some(s.aspas.as_ref()?.iter().map(of).collect())
+            });
+            let mut sources = sources;
+            if let Destination::Aspa(n) = r.to {
+                for s in &mut sources {
+                    s.records.retain(|a| a.0 == n);
+                }
             }
-            counts.routes += 1;
-            counts.shown += 1;
-            counts.networks += usize::from(is_new);
-            if r.stats == Stats::CountOnly {
-                continue;
-            }
-            name(out)?;
-            let net = if is_new { roa(vrp) } else { String::new() };
-            let since = if s.is_static { started } else { &s.since };
-            let best = if is_new { " *" } else { "" };
-            let line = format!(
-                "{net:<20}  [{} {since}]{best} ({})",
-                s.protocol, s.preference
-            );
-            out.line(code::ROUTE, &line)?;
-            if r.verbose {
-                let source = if s.is_static { "static" } else { "RPKI" };
-                let more = format!("\tpreference: {}\n\tsource: {source}", s.preference);
-                out.line(code::ATTRIBUTE, &more)?;
-            }
+            return show_records(&sources, &ASPAS, r, started, name, out);
         }
-        Ok(counts)
+        let is_asked = |v: &Vrp| Holds::Roas(v.prefix().addr().is_ipv6()) == holds;
+        let own = settings.roas.iter().map(|(name, vrps)| {
+            let vrps = vrps.iter().copied().filter(is_asked).collect();
+            (Arc::clone(name), vrps)
+        });
+        let sources = self.records(settings, own, |s| {
+            Some(s.vrps.as_ref()?.iter().filter(is_asked).collect())
+        });
+        show_records(&sources, &ROAS, r, started, name, out)
     }
+}
+
+/// The protocol of the cache that is in use.
+fn cache_name(settings: &Settings, status: &RtrStatus) -> Arc<str> {
+    let mut caches = settings.protocols.iter().filter(|p| p.kind == "RPKI");
+    let at = usize::try_from(status.cache.preference).unwrap_or(0);
+    caches
+        .nth(at)
+        .map_or_else(|| "rpki1".into(), |p| Arc::clone(&p.name))
+}
+
+fn show_records<T: Ord>(
+    sources: &[Source<T>],
+    look: &Look<T>,
+    r: &ShowRoute,
+    started: &str,
+    name: &mut dyn FnMut(&mut dyn Out) -> std::io::Result<()>,
+    out: &mut dyn Out,
+) -> Result<Counts, Failed> {
+    let mut counts = Counts::default();
+    let each = sources
+        .iter()
+        .flat_map(|s| s.records.iter().map(move |v| (v, s)));
+    let mut all: Vec<(&T, &Source<T>)> = each.collect();
+    // Those of one network stay in the order of the protocols.
+    all.sort_by(|a, b| {
+        if (look.same)(a.0, b.0) {
+            Ordering::Equal
+        } else {
+            a.0.cmp(b.0)
+        }
+    });
+    let (mut last, mut shown) = (None, None);
+    for (record, s) in all {
+        let is_new = last.is_none_or(|l| !(look.same)(l, record));
+        last = Some(record);
+        if !is_new && r.primary {
+            continue;
+        }
+        counts.routes += 1;
+        counts.networks += usize::from(is_new);
+        if r.protocol.as_ref().is_some_and(|p| *s.protocol != **p) {
+            continue;
+        }
+        counts.shown += 1;
+        if r.stats == Stats::CountOnly {
+            continue;
+        }
+        name(out)?;
+        let is_first = shown.is_none_or(|l| !(look.same)(l, record));
+        shown = Some(record);
+        let net = if is_first {
+            (look.net)(record)
+        } else {
+            String::new()
+        };
+        let since = if s.is_static { started } else { &s.since };
+        let best = if is_new { " *" } else { "" };
+        let line = format!(
+            "{net:<20}  [{} {since}]{best} ({})",
+            s.protocol, s.preference
+        );
+        out.line(code::ROUTE, &line)?;
+        if r.verbose {
+            let source = if s.is_static { "static" } else { "RPKI" };
+            let mut more = format!("\tpreference: {}\n\tsource: {source}", s.preference);
+            if let Some(m) = (look.more)(record) {
+                more.push('\n');
+                more.push_str(&m);
+            }
+            more.push_str("\n\tInternal route handling values: 0L 0G 0S id 0");
+            out.line(code::ATTRIBUTE, &more)?;
+        }
+    }
+    Ok(counts)
 }
 
 /// As BIRD writes it.

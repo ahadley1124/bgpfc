@@ -177,6 +177,7 @@ dependencies = [
  "bgpfc-filter",
  "bgpfc-log",
  "bgpfc-rib",
+ "bgpfc-rpki",
  "bgpfc-wire",
  "criterion",
  "proptest",

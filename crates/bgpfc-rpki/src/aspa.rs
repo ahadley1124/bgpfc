@@ -200,6 +200,19 @@ impl AspaSet {
         true
     }
 
+    /// Add the providers of `aspa` to those that its customer has.
+    pub fn add(&mut self, aspa: &Aspa) {
+        let there = self.providers(aspa.customer).unwrap_or_default();
+        let mut all = [there, &aspa.providers].concat();
+        all.sort_unstable();
+        all.dedup();
+        // AS 0 stands by itself, for none.
+        if all.len() > 1 {
+            all.retain(|p| *p != Asn(0));
+        }
+        self.customers.insert(aspa.customer, all.into());
+    }
+
     /// Remove the record of `customer`; whether there was one.
     pub fn remove(&mut self, customer: Asn) -> bool {
         self.customers.remove(&customer).is_some()

@@ -40,6 +40,10 @@ impl ValidationSource for ValidationData {
             .map_or(AspaState::Disabled, |set| set.verify(&path, direction))
     }
 
+    fn aspas(&self) -> Option<&AspaSet> {
+        self.aspas.as_deref()
+    }
+
     fn router_keys(&self) -> Option<Arc<RouterKeys>> {
         Some(Arc::clone(&self.keys))
     }

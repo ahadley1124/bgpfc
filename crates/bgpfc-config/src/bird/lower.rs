@@ -15,7 +15,7 @@ use bgpfc_filter::tree::{Does, Expr, Op, Statement};
 use bgpfc_filter::visit::{Act, visit};
 use bgpfc_filter::{At, Attribute, Filter, Known, Net, Symbols, Uses, Value};
 use bgpfc_log::Level;
-use bgpfc_rpki::{AspaMode, Enforcement, Startup, Vrp};
+use bgpfc_rpki::{Aspa, AspaMode, AspaSet, Enforcement, Startup, Vrp};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
 use bgpfc_wire::types::{AddressFamily, Asn};
@@ -467,10 +467,12 @@ impl<'f> Lower<'f> {
                          `krt_metric` alone"
                     )
                 }
-                Act::ChecksOther => "bgpfcd checks a route's own origin alone: \
-                                     `roa_check(TABLE, net, bgp_path.last)`"
+                Act::ChecksPrefix => "bgpfcd checks a route's own prefix alone: \
+                                      `roa_check(TABLE, net, AS)`"
                     .to_owned(),
-                Act::ChecksPath => "bgpfcd has no `aspa_check` for filters".to_owned(),
+                Act::ChecksPath if to_kernel => {
+                    "bgpfcd has no `aspa_check` for the kernel's routes".to_owned()
+                }
                 _ => return,
             };
             if !found.contains(&(text.clone(), line)) {
@@ -503,6 +505,10 @@ impl<'f> Lower<'f> {
             }
             if c.name.starts_with("roa") {
                 self.own_roas(&p.name, c, &s.routes);
+                continue;
+            }
+            if c.name == "aspa" {
+                self.own_aspas(&p.name, c, &s.routes);
                 continue;
             }
             pos = (self.pos)(&p.at);
@@ -580,6 +586,40 @@ impl<'f> Lower<'f> {
         }
         self.config.rpki.own.extend(&own);
         self.bird.roas.push((Arc::clone(name), own));
+    }
+
+    fn own_aspas(&mut self, name: &Arc<str>, c: &Channel, routes: &[Route]) {
+        let mut own = Vec::with_capacity(routes.len());
+        let mut written = Vec::with_capacity(routes.len());
+        if c.import.as_ref().is_some_and(|i| *i != Through::All) {
+            self.wrong(&c.at, "bgpfcd takes every ASPA of a `static` protocol");
+        }
+        for r in routes {
+            let (Net::Aspa(customer), To::Providers(to)) = (&r.net, &r.to) else {
+                let text = format!("Route {} incompatible with channel type", r.net);
+                self.wrong(&r.at, text);
+                return;
+            };
+            written.push((*customer, to.clone()));
+            // Only what can be next to the customer in a path makes a difference.
+            let mut to: Vec<Asn> = to.iter().copied().map(Asn).collect();
+            to.retain(|p| *p != Asn(0) && *p != Asn(*customer));
+            to.sort_unstable();
+            to.dedup();
+            if to.is_empty() {
+                to.push(Asn(0));
+            }
+            match Aspa::new(Asn(*customer), to) {
+                Ok(aspa) => own.push(aspa),
+                Err(e) => self.wrong(&r.at, e.to_string()),
+            }
+        }
+        let mut all: AspaSet = AspaSet::new();
+        (self.config.rpki.own_aspas.iter().chain(&own)).for_each(|a| all.add(a));
+        self.config.rpki.own_aspas = all.iter().collect();
+        let by_customer = |a: &Aspa| a.customer();
+        self.config.rpki.own_aspas.sort_unstable_by_key(by_customer);
+        self.bird.aspas.push((Arc::clone(name), written));
     }
 
     /// The one channel of a protocol that has one.

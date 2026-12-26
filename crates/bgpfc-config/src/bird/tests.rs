@@ -485,3 +485,26 @@ fn nothing_is_passed_over_without_a_word() {
     let said = |a: &Also| matches!(a, Also::Advertise(c) if format!("{c:?}").contains("101, 100, 103, 101"));
     assert!(c.neighbors[0].also.iter().any(said));
 }
+
+/// The ASPA records of all `static` protocols are one set, as they are in BIRD's table.
+#[test]
+fn aspas_of_the_file() {
+    let of = |text: &str| parsed(&format!("router id 192.0.2.1; aspa table a; {text}"));
+    let c = of(
+        "protocol static one { aspa; route aspa 5 providers 9, 7, 5; route aspa 6 transit; }
+         protocol static two { aspa; route aspa 5 providers 8, 0; }
+         protocol bgp { local as 65000; neighbor 192.0.2.2 as 65001;
+           ipv4 { import where aspa_check_upstream(a) != ASPA_INVALID; export none; }; }",
+    )
+    .unwrap();
+    let all = c.rpki.own_aspas.iter().map(ToString::to_string);
+    let all: Vec<String> = all.collect();
+    assert_eq!(all, ["AS5 => AS7 AS8 AS9", "AS6 => AS0"]);
+    let bird = c.bird.unwrap();
+    assert_eq!(bird.aspas[0].1, [(5, vec![9, 7, 5]), (6, vec![])]);
+    let e = of("protocol static { aspa; route 192.0.2.0/24 blackhole; }").unwrap_err();
+    assert!(e.contains("incompatible with channel type"), "{e}");
+    // What goes to the kernel is not asked about again when the records change.
+    let e = of("protocol kernel { ipv4 { export where aspa_check_upstream(a) = ASPA_VALID; }; }");
+    assert!(e.unwrap_err().contains("no `aspa_check` for the kernel's"));
+}

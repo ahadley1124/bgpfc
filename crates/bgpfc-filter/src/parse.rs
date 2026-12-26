@@ -451,7 +451,7 @@ impl<'a> Parser<'a> {
     fn made(&mut self, name: Option<Arc<str>>, body: Block) -> Filter {
         let frame = std::mem::take(&mut self.frame);
         Filter {
-            uses: uses::of(&body, false),
+            uses: uses::Uses::of(&body),
             name,
             slots: frame.most,
             body,

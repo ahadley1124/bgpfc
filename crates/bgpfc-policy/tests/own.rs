@@ -9,7 +9,7 @@ use bgpfc_rib::local::Way;
 use bgpfc_rib::nexthop::{KernelChange, KernelRoute, KernelTable, KernelUpdate, Via};
 use bgpfc_rib::{
     AttrSet, Network, OriginSaid, Origination, PeerInfo, Policies, Rib, RovState, SessionOptions,
-    Verdict,
+    ValidationSource, Verdict, VrpSet,
 };
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::Origin;
@@ -224,6 +224,9 @@ fn a_route_without_a_path_is_of_no_as() {
           export none; }; }";
     let config = bgpfc_config::parse_str("test", text).unwrap_or_else(|e| panic!("{e}"));
     let engine = Engine::new(&config).unwrap();
+    let vrps: VrpSet = config.rpki.own.iter().copied().collect();
+    let source: Arc<dyn ValidationSource> = Arc::new(vrps);
+    engine.checks_with(&source);
     let peer = neighbor(65_000);
     let seen = |path: &[u32], state| {
         let path: Vec<Asn> = path.iter().map(|n| Asn(*n)).collect();

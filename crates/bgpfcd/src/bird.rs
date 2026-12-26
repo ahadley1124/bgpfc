@@ -20,7 +20,7 @@ use bgpfc_birdc::command::{Command, Mask, Protocols, TimeFormat};
 use bgpfc_birdc::reply::{self, Out, VERSION, code};
 use bgpfc_config::bird::{self as config, Times};
 use bgpfc_filter::Symbols;
-use bgpfc_filter::run::{Nothing, evaluate};
+use bgpfc_filter::run::evaluate;
 
 use crate::control::{self, Clerks, CoordMsg, Ctx};
 use crate::messages::RestartReport;
@@ -280,7 +280,7 @@ impl Session<'_> {
                 self.time = Some(format.clone());
                 Ok(nothing())
             }
-            Command::Eval(e) => match evaluate(e, &mut Nothing) {
+            Command::Eval(e) => match evaluate(e, &mut self.validity()) {
                 Ok(v) => Ok((code::VALUE, v.to_string())),
                 // BIRD works out what it can while it reads the command.
                 Err(e) => Err(Failed::Said(

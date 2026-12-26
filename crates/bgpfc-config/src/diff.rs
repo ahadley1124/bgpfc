@@ -307,7 +307,7 @@ fn global_changes(old: &Config, new: &Config) -> Vec<GlobalChange> {
         (old.srv6 != new.srv6, GlobalChange::Srv6),
         (old.signing_key != new.signing_key, GlobalChange::SigningKey),
         (
-            !old.rpki.same_as(&new.rpki) || old.rpki.own != new.rpki.own,
+            !old.rpki.same_as(&new.rpki) || !old.rpki.same_records(&new.rpki),
             GlobalChange::Rpki,
         ),
         (

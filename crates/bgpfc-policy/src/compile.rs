@@ -9,6 +9,7 @@ use crate::{
     AsPathRegex, Clause, CommunitySet, Policy, PolicyError, PolicySet, PrefixList, PrefixRule, Set,
     Term,
 };
+use bgpfc_rib::Checks;
 
 impl PolicySet {
     /// Compile every policy in `cfg`. The configuration has already been
@@ -36,6 +37,7 @@ impl PolicySet {
                 terms: Vec::new(),
                 reads_rov: channels.reads_rov(),
                 states: channels.states(),
+                checks: channels.checks(),
                 // What a filter sees of neighbors is whom a route is from.
                 reads_peer: false,
                 channels: Some(channels),
@@ -60,6 +62,7 @@ impl PolicySet {
                 terms,
                 reads_rov,
                 states,
+                checks: Checks::default(),
                 reads_peer,
                 channels: None,
             });

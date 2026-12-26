@@ -136,6 +136,7 @@ Config {
         startup: Accept,
         aspa: Off,
         own: [],
+        own_aspas: [],
         caches: [
             RpkiCache {
                 host: "127.0.0.1",
@@ -3129,6 +3130,7 @@ Config {
             },
             bfd: [],
             roas: [],
+            aspas: [],
             main: [
                 "master4",
                 "master6",

@@ -436,3 +436,51 @@ fn commands_switch_protocols_until_the_file_is_read_again() {
         thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// ASPA records of the file are in a table that commands show, and expressions may ask it.
+#[test]
+fn aspas_are_shown_and_asked_for() {
+    let conf = "router id 192.0.2.1; log stderr { warning }; roa4 table r; aspa table a;
+        protocol static as1 { aspa; route aspa 65002 providers 65009, 65001; route aspa 5 transit; }
+        protocol static as2 { aspa; route aspa 65002 providers 65003; }
+        protocol static { roa4; route 10.1.0.0/16 max 24 as 5; }
+        protocol static { ipv4; route 10.1.0.0/16 blackhole { bgp_path.prepend(5); }; }";
+    let d = Daemon::as_bird("aspas", conf);
+    let mut c = Client::connect(&d.dir.join("bird.ctl"), None);
+    let answer = c.ask("show route table a all");
+    let lines: Vec<&str> = answer.lines().collect();
+    assert_eq!(lines.len(), 1 + 3 * 5 + 1, "{answer}");
+    for (n, start, end) in [
+        (1, "1007-5                     [as1 ", " * (200)"),
+        (6, " 65002                 [as1 ", " * (200)"),
+        (11, "                       [as2 ", "] (200)"),
+    ] {
+        let line = lines[n];
+        let is_so = |l: &str| l.trim_start_matches("1007-").ends_with(end);
+        let start = start.trim_start_matches("1007-").trim_start();
+        assert!(line.contains(start) && is_so(line), "{line}\n{answer}");
+    }
+    for (n, providers) in [(4, "0"), (9, "65009 65001"), (14, "65003")] {
+        assert_eq!(lines[n].trim(), format!("aspa_providers: {providers}"));
+    }
+    let count = c.ask("show route protocol as2 count");
+    assert!(
+        count.contains("1 of 3 routes for 2 networks in table a"),
+        "{count}"
+    );
+    assert!(c.ask("show route aspa 5").contains("[as1 "));
+    assert!(
+        c.ask("show route aspa 6")
+            .contains("8001 Network not found")
+    );
+    assert!(c.ask("show static as1").starts_with("1009-65002\n 5"));
+    let of = |c: &mut Client, e: &str| c.ask(&format!("eval {e}"));
+    let path = "+empty+.prepend(65002).prepend(65003)";
+    let up = of(&mut c, &format!("aspa_check(a, {path}, true) = ASPA_VALID"));
+    assert!(up.contains("TRUE"), "{up}");
+    let origin = of(&mut c, "roa_check(r, 10.1.2.0/24, 6) = ROA_INVALID");
+    assert!(origin.contains("TRUE"), "{origin}");
+    // One of a path that the filter has made.
+    let valid = c.ask("show route where roa_check(r, net, 5) = ROA_VALID");
+    assert!(valid.contains("10.1.0.0/16"), "{valid}");
+}

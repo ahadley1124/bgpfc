@@ -251,6 +251,7 @@ impl Session<'_> {
             let igps: Vec<u16> = igps.map(|o| o.source).collect();
             let told = control::rib_told(self.ctx, igps.len()).get()?;
             own.told = igps.into_iter().zip(told).collect();
+            own.records = self.record_counts(&v.config);
             for n in 0..=v.planes.len() {
                 let ctx = self.plane(n);
                 let routes = control::rib_own(&ctx).get()?;
@@ -476,6 +477,8 @@ struct Own {
     tables: Vec<(Vec<RouteReport>, (usize, usize))>,
     /// How many routes the OSPF protocol in each place tells others of.
     told: HashMap<u16, usize>,
+    /// How many ROAs and ASPA records are from each protocol and channel.
+    records: super::tables::RecordCounts,
 }
 
 /// The protocols of a file in BIRD's language, but for neighbors.
@@ -651,12 +654,19 @@ fn details_of_channel(
     if !up {
         return Ok(());
     }
-    let best = its.iter().filter(|r| r.best).count();
+    let mut best = its.iter().filter(|r| r.best).count();
+    let mut all = its.len();
+    if let Some(n) = own
+        .records
+        .iter()
+        .find(|((p, of), _)| **p == *o.name && **of == *c.name)
+    {
+        [all, best] = *n.1;
+    }
     say(&format!(
-        "    Routes:         {} imported, {exported} exported, {best} preferred",
-        its.len()
+        "    Routes:         {all} imported, {exported} exported, {best} preferred",
     ))?;
-    changes([its.len() as u64, 0, 0, 0, 0], say)
+    changes([all as u64, 0, 0, 0, 0], say)
 }
 
 /// The first lines of a channel, which is up and takes routes in as the first two say.
