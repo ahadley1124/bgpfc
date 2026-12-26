@@ -1033,7 +1033,7 @@ impl Pass<'_> {
         let now = Verdicts::new(rov, was.aspa()).with_set(was.rov_set());
         let ours = LocalSource::of(info.addr).is_some();
         if !ours && self.acting.holds(now.used(), now.aspa()).is_some()
-            || self.policies.import_reads_rov(info)
+            || self.policies.import_tells_apart(info, was.rov(), rov)
         {
             return None;
         }

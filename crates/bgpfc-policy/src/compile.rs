@@ -35,6 +35,7 @@ impl PolicySet {
             set.policies.push(Policy {
                 terms: Vec::new(),
                 reads_rov: channels.reads_rov(),
+                states: channels.states(),
                 // What a filter sees of neighbors is whom a route is from.
                 reads_peer: false,
                 channels: Some(channels),
@@ -49,9 +50,16 @@ impl PolicySet {
                 .any(|t| t.clauses.iter().any(|c| matches!(c, Clause::Rpki(_))));
             set.names.insert(p.name.clone(), set.policies.len());
             let reads_peer = terms.iter().any(Term::reads_peer);
+            let clauses = terms.iter().flat_map(|t| &t.clauses);
+            let states = clauses.filter_map(|c| match c {
+                Clause::Rpki(state) => Some(vec![*state]),
+                _ => None,
+            });
+            let states = states.collect();
             set.policies.push(Policy {
                 terms,
                 reads_rov,
+                states,
                 reads_peer,
                 channels: None,
             });

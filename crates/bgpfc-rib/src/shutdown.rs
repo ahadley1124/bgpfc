@@ -162,6 +162,10 @@ impl Policies for Local {
         self.policies.import_reads_rov(peer)
     }
 
+    fn import_tells_apart(&self, peer: &PeerInfo, a: RovState, b: RovState) -> bool {
+        self.policies.import_tells_apart(peer, a, b)
+    }
+
     fn asks_ways(&self) -> bool {
         self.policies.asks_ways()
     }

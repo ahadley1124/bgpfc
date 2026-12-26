@@ -454,6 +454,12 @@ pub trait Policies: Send + std::marker::Sync {
         false
     }
 
+    /// Whether import policy for a neighbor may do something else with a route once its
+    /// validation state is `b` where it was `a`. `false` spares asking it again.
+    fn import_tells_apart(&self, peer: &PeerInfo, a: RovState, b: RovState) -> bool {
+        a != b && self.import_reads_rov(peer)
+    }
+
     /// Whether what [`Policies::import`] makes of a route from `peer` can
     /// depend on its `rov` argument. When it cannot, policy gives the same
     /// verdict and sets the same state whatever the route's state, so a
