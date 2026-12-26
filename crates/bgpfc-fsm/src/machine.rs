@@ -248,6 +248,12 @@ impl Fsm {
             .min_by_key(|k| self.timer(*k).deadline())
     }
 
+    /// Whether the timer `kind` runs and has expired.
+    #[must_use]
+    pub fn has_expired(&self, kind: TimerKind, now: Instant) -> bool {
+        self.timer(kind).has_expired(now)
+    }
+
     /// Tell the FSM whether what it has the caller send is only queued, as the peer takes
     /// nothing: the `SendHoldTimer`, which is to expire then, is not started again for a
     /// KEEPALIVE that nobody gets (RFC 9687 §4.3: it is for messages that are sent).
