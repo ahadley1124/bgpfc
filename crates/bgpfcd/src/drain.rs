@@ -109,8 +109,17 @@ impl Drains {
         drains
     }
 
+    /// Have the neighbors be as `config`, a file in BIRD's language that was read again, has them:
+    /// what commands did to them ends, as with BIRD.
+    pub(crate) fn as_in_file(&mut self, config: &Config) {
+        let all = config.neighbors.iter().map(|n| n.addr);
+        let (off, on): (Vec<IpAddr>, Vec<IpAddr>) = all.partition(|a| self.disabled.contains(a));
+        self.stop(&off, None, Instant::now());
+        self.start(&on);
+    }
+
     /// Stop the neighbors that are `disabled` in `config` and were not in the one before, and
-    /// start those that are so no more: what a command did to the others stays, as BIRD has it.
+    /// start those that are so no more.
     fn disable(&mut self, config: &Config) {
         let is = |n: &&bgpfc_config::ast::Neighbor| n.also.contains(&Also::Disabled);
         let now: BTreeSet<IpAddr> = (config.neighbors.iter().filter(is))

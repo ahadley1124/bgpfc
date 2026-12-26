@@ -1,6 +1,7 @@
 //! What the coordinator does for BIRD's commands: neighbors stopped and started, and the
 //! configuration changed, for a while if nobody confirms it.
 
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::SyncSender;
@@ -31,6 +32,8 @@ pub(crate) struct View {
     pub(crate) stopping: bool,
     /// The tables beside the main ones, in the order of their planes.
     pub(crate) planes: Arc<[Arc<str>]>,
+    /// Since when the protocols are as they are that are no neighbors, if not since the start.
+    pub(crate) since: Arc<HashMap<Arc<str>, SystemTime>>,
 }
 
 /// What the coordinator said last of what runs, until that may be another: nearly every command
@@ -60,6 +63,13 @@ pub(crate) enum Ask {
         stopped: bool,
         message: Option<String>,
         reply: SyncSender<Vec<IpAddr>>,
+    },
+    /// Have these protocols that are no neighbors be disabled, or not, or start again (`None`).
+    /// What is there of them before the next `Configure`.
+    Switched {
+        protocols: Vec<Arc<str>>,
+        disabled: Option<bool>,
+        reply: SyncSender<Result<(), String>>,
     },
     /// Run another configuration.
     Configure {
@@ -100,6 +110,12 @@ pub(crate) struct History {
     file: Option<PathBuf>,
     /// It is the one before that is being applied.
     undoing: bool,
+    /// What commands have switched since the file was read: whether it is disabled now.
+    switched: BTreeMap<Arc<str>, bool>,
+    /// They are switching something now.
+    switching: bool,
+    /// Since when protocols are as they are, if not since the start.
+    since: HashMap<Arc<str>, SystemTime>,
 }
 
 impl History {
@@ -115,6 +131,9 @@ impl History {
             undo_at: None,
             file: None,
             undoing: false,
+            switched: BTreeMap::new(),
+            switching: false,
+            since: HashMap::new(),
         }
     }
 
@@ -129,6 +148,11 @@ impl History {
         self.may_change();
     }
 
+    /// Whether a command is switching protocols, and no file is read.
+    pub(crate) fn is_switching(&self) -> bool {
+        self.switching
+    }
+
     /// Whether what is being applied ran before.
     pub(crate) fn is_undoing(&self) -> bool {
         self.undoing
@@ -140,9 +164,25 @@ impl History {
     }
 
     /// Another configuration runs in place of `before`.
-    pub(crate) fn changed(&mut self, before: Config) {
-        self.loaded = SystemTime::now();
+    pub(crate) fn changed(&mut self, before: Config, now: &Config) {
+        let time = SystemTime::now();
         self.now = None;
+        let disabled = |c: &Config| -> HashMap<Arc<str>, bool> {
+            let all = c.bird.iter().flat_map(|b| &b.protocols);
+            all.map(|p| (Arc::clone(&p.name), p.disabled)).collect()
+        };
+        let (was, is) = (disabled(&before), disabled(now));
+        self.since.retain(|name, _| is.contains_key(name));
+        for (name, disabled) in is {
+            if was.get(&name) != Some(&disabled) {
+                self.since.insert(name, time);
+            }
+        }
+        if self.switching {
+            return;
+        }
+        self.loaded = time;
+        self.switched.clear();
         self.before = Some(before);
         self.undo_at = None;
     }
@@ -179,6 +219,18 @@ impl Coordinator<'_> {
                     let _ = self.rib_tx.send(draining);
                     self.follow_drains(now);
                 }
+                let _ = reply.send(done);
+            }
+            Ask::Switched {
+                protocols,
+                disabled,
+                reply,
+            } => {
+                let done = match disabled {
+                    Some(disabled) => self.switch(&protocols, disabled),
+                    None => (self.switch(&protocols, true))
+                        .and_then(|()| self.switch(&protocols, false)),
+                };
                 let _ = reply.send(done);
             }
             Ask::Configure {
@@ -239,6 +291,7 @@ impl Coordinator<'_> {
             messages: self.drains.messages(),
             stopping: self.stopping.is_some(),
             planes: self.planes.tables(),
+            since: Arc::new(self.history.since.clone()),
         }
     }
 
@@ -256,6 +309,30 @@ impl Coordinator<'_> {
             }
         }
         done
+    }
+
+    /// Have `protocols` be disabled, or not, until the next configuration.
+    fn switch(&mut self, protocols: &[Arc<str>], disabled: bool) -> Result<(), String> {
+        let source = self.config.bird.as_ref().and_then(|b| b.source.clone());
+        let source = source.ok_or("only the configuration changes that")?;
+        let mut switched = self.history.switched.clone();
+        switched.extend(protocols.iter().map(|p| (Arc::clone(p), disabled)));
+        let new = source.switched(&switched, &crate::rpki::check_config);
+        let mut new = new.map_err(|e| e.to_string())?;
+        crate::override_with(self.opts, &mut new);
+        let engine = crate::planes::engine(&new)?;
+        self.history.switching = true;
+        let done = self.apply(new, engine, false);
+        self.history.switching = false;
+        done?;
+        self.history.switched = switched;
+        let word = if disabled { "disabled" } else { "enabled" };
+        bgpfc_log::info!(
+            "protocols switched",
+            protocols = protocols.join(","),
+            to = word
+        );
+        Ok(())
     }
 
     fn undo(&mut self) -> Option<Result<String, String>> {
@@ -313,6 +390,7 @@ mod tests {
             messages: Vec::new(),
             stopping: false,
             planes: Arc::default(),
+            since: Arc::default(),
         };
         for change in [History::may_change, |h: &mut History| h.config_differs()] {
             latest.set(Some(view.clone()));

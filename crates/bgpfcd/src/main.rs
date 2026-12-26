@@ -1374,7 +1374,7 @@ impl Coordinator<'_> {
         for addr in &diff.reset {
             self.stop_peer(*addr, CeaseSubcode::OtherConfigurationChange);
         }
-        self.drains.configure(&new);
+        self.follow_orders(&new);
         let changed = [
             (
                 "graceful-shutdown changed for",
@@ -1414,8 +1414,8 @@ impl Coordinator<'_> {
         }
         let awaited = convergence::awaited(&new);
         let _ = self.rib_tx.send(RibMsg::SetAwaited(awaited));
-        self.history
-            .changed(std::mem::replace(&mut self.config, new));
+        let before = std::mem::replace(&mut self.config, new);
+        self.history.changed(before, &self.config);
         Ok(summary(&diff, &notes))
     }
 
@@ -1431,6 +1431,14 @@ impl Coordinator<'_> {
             (diff.import_changed, diff.export_changed) = Default::default();
         }
         diff
+    }
+
+    /// Have the neighbors that are down or drained be so with `new`.
+    fn follow_orders(&mut self, new: &bgpfc_config::Config) {
+        self.drains.configure(new);
+        if new.bird.is_some() && !self.history.is_switching() {
+            self.drains.as_in_file(new);
+        }
     }
 
     fn leave_kernel(&self, new: &bgpfc_config::Config, next: &planes::Next) {

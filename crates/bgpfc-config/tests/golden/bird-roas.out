@@ -851,6 +851,9 @@ Config {
             ],
             planes: [],
             here: [],
+            source: Some(
+                Source,
+            ),
         },
     ),
     warnings: [
