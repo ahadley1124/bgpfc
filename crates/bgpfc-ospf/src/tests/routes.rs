@@ -11,7 +11,7 @@ use crate::auth::{Auth, Key};
 use crate::config::BACKBONE;
 use crate::interface::InterfaceState::{Backup, Designated, Other};
 use crate::neighbor::State;
-use crate::{Event, Kind, Version};
+use crate::{Event, InterfaceConfig, Kind, Version};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -54,6 +54,24 @@ fn two_routers_on_a_link_of_two() {
         );
         net.run(SECOND / 100);
         assert_eq!(net.state(1, 1, 2), Some(State::Full));
+    }
+}
+
+/// An address by itself is an address of the router's, whatever its interface costs.
+#[test]
+fn an_address_by_itself_costs_nothing_more() {
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        let links = [link(Kind::PointToPoint, &[(1, 10), (2, 20)])];
+        build(&mut net, 2, &links);
+        let host = super::net::loopback(afi, 9);
+        let config = InterfaceConfig {
+            addresses: vec![(host.addr(), host.prefix_len())],
+            ..net.interface(2, 7, BACKBONE, Kind::Passive, 50)
+        };
+        net.with(2, |o, now, out| o.interface_up(config, now, out));
+        net.run(SECOND * 10);
+        assert_eq!(net.told[&1][&host].cost, 10, "{version:?}");
     }
 }
 
