@@ -3302,6 +3302,34 @@ mod tests {
         }
     }
 
+    /// RFC 4271 §9.2: a session begins with the routes there are then. The RIB thread may not
+    /// know yet that the one before is over, and go on with that.
+    #[test]
+    fn what_was_for_the_session_before_is_not_sent() {
+        let (mut peer, _rib, mut theirs) = established(&[], &[]);
+        assert_eq!(peer.outbox_state.session.load(Ordering::SeqCst), 1);
+        // It ended, and the neighbor was back at once.
+        peer.outbox_state.session.store(2, Ordering::SeqCst);
+        let update = |n: u8| {
+            let body = [0, 4, 24, 192, 0, n, 0, 0];
+            frame(MessageType::Update, &body).unwrap()
+        };
+        let (outbox, waits) = channel();
+        peer.outbox = waits;
+        for (session, n) in [(1, 1), (2, 2), (1, 3), (2, 4)] {
+            let sending = Sending::Own(vec![update(n)]);
+            (peer.outbox_state.queued).fetch_add(sending.octets(), Ordering::SeqCst);
+            outbox.send((session, sending)).unwrap();
+        }
+        peer.write_outbox(Instant::now());
+        let updates: Vec<u8> = (received(&mut theirs).iter())
+            .filter(|(kind, _)| *kind == 2)
+            .map(|(_, body)| body[5])
+            .collect();
+        assert_eq!(updates, [2, 4]);
+        assert_eq!(peer.outbox_state.queued.load(Ordering::SeqCst), 0);
+    }
+
     /// RFC 4271 §6.5: what the neighbor has sent counts though nobody has looked at it yet, as
     /// when this thread has waited for the RIB thread longer than the Hold Time.
     #[test]
