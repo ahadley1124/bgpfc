@@ -810,7 +810,7 @@ attribute with the routes it passes on.
 | 3.4.3 | The value stays unless the next hop is changed | MUST NOT | done | rib/lib.rs `accumulate` | rib/tests/aigp.rs `the_metric_grows_with_the_next_hop` |
 | 3.4.3 | It is increased by the distance to the old next hop, not by zero, and capped | MUST | done | rib/lib.rs `accumulate`, wire/aigp.rs `plus` | the same; aigp.rs `a_metric_is_capped` |
 | 3.4.3 | Recursive next hops: each BGP route's metric is added | MUST | n/a (a next hop is not resolved through a BGP route) | rib/nexthop.rs | |
-| 4.1 | Before the other tie-breaks: routes without it go, then those without the lowest sum of value and distance | MUST | done | rib/decision.rs `Step::AccumulatedMetric` | rib/tests/aigp.rs `the_lowest_sum_wins` |
+| 4.1 | Before the other tie-breaks: routes without it go, then those without the lowest sum of value and distance | MUST | done (a distance of 0 counts as 1, and one not known as the greatest, as with BIRD: NOTE(interop)) | rib/decision.rs `Step::AccumulatedMetric`, `accumulated` | rib/tests/aigp.rs `the_lowest_sum_wins`, `a_distance_of_nothing_is_one_and_an_unknown_one_the_greatest` |
 | 4.2 | The interior cost includes the metric of a BGP route to the next hop | MUST | n/a (as 3.4.3) | | |
 
 ## RFC 7705 — AS migration

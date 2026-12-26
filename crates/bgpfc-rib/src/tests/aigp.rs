@@ -143,6 +143,32 @@ fn the_lowest_sum_wins() {
     assert_eq!(best(&rib), Some(ip("10.0.0.2")));
 }
 
+/// NOTE(interop): BIRD has a next hop on a network of ours be as far as one at a distance of 1,
+/// and one that nobody knows the distance of be farther than any.
+#[test]
+fn a_distance_of_nothing_is_one_and_an_unknown_one_the_greatest() {
+    let packed = |metric| with(1, &[], Some(metric)).pack();
+    let from = Neighbor::of(&peer(1, LOCAL_AS));
+    let compared = |a: (u64, u32), b: (u64, u32)| {
+        let sets = [packed(a.0), packed(b.0)];
+        let of = |i: usize, cost| Candidate {
+            cost,
+            from,
+            attrs: &sets[i],
+            rov: RovState::Disabled,
+            aspa: AspaState::Disabled,
+            path_id: 0,
+        };
+        Step::AccumulatedMetric.compare(&of(0, a.1), &of(1, b.1))
+    };
+    let unknown = crate::nexthop::UNKNOWN_COST;
+    assert!(compared((100, 0), (100, 1)).is_eq());
+    assert!(compared((100, 1), (100, 2)).is_gt());
+    assert!(compared((100, 0), (99, 3)).is_gt());
+    assert!(compared((1 << 40, 5), (1, unknown)).is_gt());
+    assert!(compared((7, unknown), (1, unknown)).is_eq());
+}
+
 /// RFC 7311 §3.4.3: the metric grows by the distance where we become the next
 /// hop, stays where we do not, is not sent where it is off (§3.3), and a
 /// change of the distance is one of the metric.
