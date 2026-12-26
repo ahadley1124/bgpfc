@@ -6,6 +6,10 @@
 //! comes and goes costs one call each time it goes, however large, and one
 //! that changes all the time and keeps its size costs none. And once more a
 //! little later: what the neighbors were yet to be sent of it goes after it.
+//!
+//! A table that keeps its size may leave holes all over the heap as well: while it was
+//! loaded, and when neighbors went and came back or policies changed. That is returned once
+//! things have calmed down, and once a minute at the most.
 
 use std::time::{Duration, Instant};
 
@@ -18,6 +22,18 @@ const SETTLE: Duration = Duration::from_secs(1);
 /// How long after memory was returned it is returned once more.
 const AFTERWARDS: Duration = Duration::from_secs(10);
 
+/// How long little has to happen for things to be calm.
+const CALM: Duration = Duration::from_secs(3);
+
+/// How many messages in that time are little: what a few full feeds send all day.
+const LITTLE: usize = 1000;
+
+/// How many messages leave enough holes to look for them.
+const MUCH: usize = 10_000;
+
+/// The least time between two calls for the sake of those.
+const APART: Duration = Duration::from_mins(1);
+
 /// The routes, as far as they matter here.
 #[derive(Debug, Default)]
 pub(crate) struct Shrink {
@@ -27,25 +43,40 @@ pub(crate) struct Shrink {
     due: Option<Instant>,
     /// When to return memory once more.
     again: Option<Instant>,
+    /// The messages since memory was returned.
+    since: usize,
+    /// When to see whether it is calm, and the messages there had been when that was set.
+    calm: Option<(Instant, usize)>,
+    /// When memory was returned last.
+    last: Option<Instant>,
 }
 
 impl Shrink {
     /// Fewer routes than this are not worth it.
     pub(crate) const WORTH: usize = 50_000;
 
-    /// Something may have changed at `now`.
-    pub(crate) fn changed(&mut self, now: Instant) {
+    /// Something may have changed at `now`: one message of a neighbor, or, if it is `large`,
+    /// the routes of a whole one.
+    pub(crate) fn changed(&mut self, now: Instant, large: bool) {
         self.due.get_or_insert(now + SETTLE);
+        self.since += if large { MUCH } else { 1 };
+        if self.since >= MUCH && self.calm.is_none() {
+            let earliest = self.last.map_or(now, |last| last + APART);
+            self.calm = Some(((now + CALM).max(earliest), self.since));
+        }
     }
 
     /// When to call [`Shrink::check`] though nothing happens.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
-        self.due.into_iter().chain(self.again).min()
+        let calm = self.calm.map(|(at, _)| at);
+        self.due.into_iter().chain(self.again).chain(calm).min()
     }
 
     /// Give back what is free, if it is time.
     pub(crate) fn go_on(&mut self, rib: &Rib, now: Instant) {
-        if self.check(|| rib.routes_held(), now) {
+        let holes = self.is_calm(now) && self.most.max(rib.routes_held()) >= Shrink::WORTH;
+        if self.check(|| rib.routes_held(), now) || holes {
+            (self.since, self.last) = (0, Some(now));
             let begun = Instant::now();
             bgpfc_sys::give_back_free_memory();
             bgpfc_log::debug!(
@@ -53,6 +84,18 @@ impl Shrink {
                 milliseconds = begun.elapsed().as_millis()
             );
         }
+    }
+
+    /// Whether it is time to look for holes, and little has happened lately.
+    fn is_calm(&mut self, now: Instant) -> bool {
+        let Some((_, before)) = self.calm.take_if(|(at, _)| *at <= now) else {
+            return false;
+        };
+        let calm = self.since - before.min(self.since) < LITTLE;
+        if !calm {
+            self.calm = Some((now + CALM, self.since));
+        }
+        calm
     }
 
     /// Whether memory is to be returned: once the count is due and `routes`
@@ -78,6 +121,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn looks_for_holes_once_it_is_calm() {
+        let t = Instant::now();
+        let mut s = Shrink::default();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        // A little does not count, however long it goes on.
+        for i in 0..u64::try_from(MUCH).unwrap() - 1 {
+            s.changed(at(i), false);
+            assert!(!s.is_calm(at(i)));
+        }
+        // Then a load goes on for ten seconds, two messages each millisecond.
+        for i in 10_000..20_000 {
+            s.changed(at(i), false);
+            s.changed(at(i), false);
+            assert!(!s.is_calm(at(i)), "{i}");
+        }
+        let looked: Vec<u64> = (20_000..60_000).filter(|i| s.is_calm(at(*i))).collect();
+        assert!(
+            matches!(looked[..], [once] if (22_000..26_000).contains(&once)),
+            "{looked:?}"
+        );
+        // The next time is a minute later at the earliest, and nothing is looked for if
+        // nothing has happened.
+        (s.since, s.last) = (0, Some(at(23_000)));
+        s.changed(at(30_000), true);
+        let looked: Vec<u64> = (30_000..200_000).filter(|i| s.is_calm(at(*i))).collect();
+        assert_eq!(looked, [83_000]);
+    }
+
+    #[test]
     fn returns_memory_when_half_is_gone() {
         let t = Instant::now();
         let mut s = Shrink::default();
@@ -85,7 +157,7 @@ mod tests {
         let mut count = |routes: usize| {
             at += 20;
             let now = t + Duration::from_secs(at);
-            s.changed(now);
+            s.changed(now, false);
             assert!(!s.check(|| unreachable!(), now), "too soon");
             let due = s.next_deadline().unwrap();
             let returned = s.check(|| routes, due);
