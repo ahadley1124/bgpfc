@@ -1326,6 +1326,9 @@ pub enum Match {
     Neighbor(IpAddr),
     /// `match attribute CODE`: a path attribute that is only passed on.
     Attribute(u8),
+    /// `match as-path-length N`, or `ge N`, `le N` or both: the least and the
+    /// most that the `AS_PATH` counts for in route selection.
+    AsPathLength(u16, u16),
     /// `match rpki valid|invalid|not-found|disabled`: the route's origin
     /// validation state (RFC 6811 §3: "the ability to match and set the
     /// validation state of routes"), as

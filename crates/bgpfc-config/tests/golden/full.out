@@ -196,6 +196,10 @@ Config {
                         Attribute(
                             99,
                         ),
+                        AsPathLength(
+                            2,
+                            64,
+                        ),
                         Rpki(
                             NotFound,
                         ),
@@ -255,7 +259,7 @@ Config {
                 },
                 Term {
                     pos: Pos {
-                        line: 39,
+                        line: 40,
                         col: 5,
                     },
                     name: "b",
@@ -271,14 +275,14 @@ Config {
         },
         Policy {
             pos: Pos {
-                line: 41,
+                line: 42,
                 col: 1,
             },
             name: "OUT",
             terms: [
                 Term {
                     pos: Pos {
-                        line: 41,
+                        line: 42,
                         col: 14,
                     },
                     name: "all",
@@ -293,7 +297,7 @@ Config {
     neighbors: [
         Neighbor {
             pos: Pos {
-                line: 42,
+                line: 43,
                 col: 1,
             },
             addr: 10.0.0.2,
@@ -404,7 +408,7 @@ Config {
         },
         Neighbor {
             pos: Pos {
-                line: 64,
+                line: 65,
                 col: 1,
             },
             addr: 2001:db8::2,
@@ -524,7 +528,7 @@ Config {
         },
         Neighbor {
             pos: Pos {
-                line: 82,
+                line: 83,
                 col: 1,
             },
             addr: 2001:db8::3,
@@ -602,7 +606,7 @@ Config {
     warnings: [
         ConfigError {
             pos: Pos {
-                line: 82,
+                line: 83,
                 col: 1,
             },
             message: "neighbor 2001:db8::3: import policy `IN` accepts every route, and there is no `maximum-prefix` (docs/hardening.md)",
