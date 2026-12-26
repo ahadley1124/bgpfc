@@ -626,3 +626,39 @@ test
     
     running 87 tests
     again by itself: a_missing_routinator_stops_the_start FAIL
+59d48ed miri-rtr PASS 680s  
+1ff33ae quick FAIL test test-profiling 87s  
+test-profiling
+    ---- a_missing_routinator_stops_the_start stdout ----
+    
+    thread 'a_missing_routinator_stops_the_start' (151861) panicked at crates/bgpfcd/tests/start.rs:372:28:
+    2026-12-26T22:49:22.937Z INFO  msg="profiling build" spans=true interval_secs=0
+    2026-12-26T22:49:22.937Z INFO  msg="bgpfcd starting" version=1.1.0 config=/tmp/bgpfcd-test-151834-missing-routinator/bgpfcd.conf netns=- vrf=- local_as=AS65000 router_id=192.0.2.1 fib_mode=dry-run rpki=sidecar enforcement=drop-invalid startup=accept
+    2026-12-26T22:49:22.939Z INFO  msg="kernel: table read" routes=2 links=3 reason=startup
+    --
+    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.87s
+    
+    
+    error: test failed: start (101)
+         Running bgpfc_config (/home/bench/checks/005/target-b/debug/deps/bgpfc_config-af1ef39dcf314ff3) in 0.1s
+    
+    running 87 tests
+    again by itself: a_missing_routinator_stops_the_start FAIL
+test
+    ---- a_missing_routinator_stops_the_start stdout ----
+    
+    thread 'a_missing_routinator_stops_the_start' (152467) panicked at crates/bgpfcd/tests/start.rs:372:28:
+    2026-12-26T22:49:23.157Z INFO  msg="bgpfcd starting" version=1.1.0 config=/tmp/bgpfcd-test-152419-missing-routinator/bgpfcd.conf netns=- vrf=- local_as=AS65000 router_id=192.0.2.1 fib_mode=dry-run rpki=sidecar enforcement=drop-invalid startup=accept
+    2026-12-26T22:49:23.168Z INFO  msg="kernel: table read" routes=2 links=3 reason=startup
+    2026-12-26T22:49:23.168Z INFO  msg="listening" address=127.0.0.1:38117
+    --
+    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.90s
+    
+    
+    error: test failed: start (101)
+         Running bgpfc_config (/home/bench/checks/005/target-a/debug/deps/bgpfc_config-15d1337d790f4232) in 0.2s
+    
+    running 87 tests
+    again by itself: a_missing_routinator_stops_the_start FAIL
+59d48ed miri-rest PASS 601s  
+dae4ec1 miri-wire PASS 437s  
