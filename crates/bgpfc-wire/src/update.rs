@@ -26,6 +26,7 @@
 //! Customer attribute is treat-as-withdraw); RFC 4724 §2 (the End-of-RIB
 //! marker, built and recognised).
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -34,11 +35,12 @@ use crate::aigp::Aigp;
 use crate::as_path::AsPath;
 use crate::attribute::{
     Aggregator, Origin, PathAttribute, RawAttribute, code, encode_attribute, expected_flags, flags,
-    parse_raw,
+    length, parse_raw, put_attribute,
 };
 use crate::bgpsec::{SecurePath, SignedFamilies};
 use crate::community::{decode_communities, decode_extended_communities, decode_large_communities};
 use crate::error::{DecodeError, EncodeError, UpdateSubcode};
+use crate::header::{HEADER_LEN, Header, MessageType};
 use crate::mp::{MpReach, MpUnreach, NextHop, family_of, is_host_ipv4};
 use crate::nhc::Nhc;
 use crate::nlri::Objects;
@@ -380,25 +382,48 @@ impl UpdateMessage {
     /// segment cannot be encoded, or IPv4 NLRI has an IPv6 next hop for a
     /// peer that did not advertise RFC 8950 Extended Next Hop Encoding.
     pub fn encode(&self, ctx: &EncodeContext) -> Result<Vec<u8>, EncodeError> {
+        let mut out = Vec::with_capacity(self.about());
+        self.put(*ctx, &mut out)?;
+        Ok(out)
+    }
+
+    /// The whole message, header included, ready to write to the socket.
+    ///
+    /// # Errors
+    /// As [`UpdateMessage::encode`], and [`EncodeError::TooLong`] if it exceeds
+    /// 65535 octets.
+    pub fn frame(&self, ctx: &EncodeContext) -> Result<Vec<u8>, EncodeError> {
+        let mut out = Vec::with_capacity(HEADER_LEN + self.about());
+        out.resize(HEADER_LEN, 0);
+        self.put(*ctx, &mut out)?;
+        set_header(&mut out)?;
+        Ok(out)
+    }
+
+    /// Octets that it takes, about.
+    fn about(&self) -> usize {
+        let nlri = self.mp_reach.as_ref().map_or(0, |r| r.nlri.len())
+            + self.mp_unreach.as_ref().map_or(0, |u| u.withdrawn.len());
+        96 + 5 * (self.nlri.len() + self.withdrawn.len()) + 9 * nlri
+    }
+
+    fn put(&self, ctx: EncodeContext, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         let v4 = AddressFamily::IPV4_UNICAST;
         // RFC 7911 §5: the extended encoding for the families negotiated
         // for it and the plain one for the rest, never a mixture.
         check_ids(ctx.add_path, v4, &self.withdrawn, self.withdrawn_ids())?;
         check_ids(ctx.add_path, v4, &self.nlri, self.nlri_ids())?;
-        let mut withdrawn = Vec::new();
-        encode_field(
-            ctx.add_path.contains(v4),
-            &self.withdrawn,
-            self.withdrawn_ids(),
-            &mut withdrawn,
-        );
-        let withdrawn_len = u16::try_from(withdrawn.len()).map_err(|_| EncodeError::TooLong {
-            what: "withdrawn routes",
-            len: withdrawn.len(),
-            max: usize::from(u16::MAX),
+        let with_ids = ctx.add_path.contains(v4);
+        put_field("withdrawn routes", out, |out| {
+            encode_field(with_ids, &self.withdrawn, self.withdrawn_ids(), out);
+            Ok(())
         })?;
+        put_field("path attributes", out, |out| self.put_attributes(ctx, out))?;
+        encode_field(with_ids, &self.nlri, self.nlri_ids(), out);
+        Ok(())
+    }
 
-        let mut encoded: Vec<(u8, Vec<u8>)> = Vec::with_capacity(self.attributes.len() + 4);
+    fn put_attributes(&self, ctx: EncodeContext, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         if let Some(m) = &self.mp_reach {
             // RFC 8950 §4: IPv4 NLRI goes with an IPv6 next hop only to a
             // peer that advertised Extended Next Hop Encoding for it.
@@ -409,57 +434,75 @@ impl UpdateMessage {
                 return Err(EncodeError::NextHopNotNegotiated(m.family));
             }
             check_ids(ctx.add_path, m.family, &m.nlri, self.mp_reach_ids())?;
-            let mut value = Vec::new();
-            m.encode_with(self.mp_reach_ids(), &mut value);
-            let mut buf = Vec::new();
-            encode_attribute(flags::OPTIONAL, code::MP_REACH_NLRI, &value, &mut buf)?;
-            encoded.push((0, buf));
+            put_attribute(flags::OPTIONAL, code::MP_REACH_NLRI, out, |out| {
+                m.encode_with(self.mp_reach_ids(), out);
+                Ok(())
+            })?;
         }
         if let Some(m) = &self.mp_unreach {
             check_ids(ctx.add_path, m.family, &m.withdrawn, self.mp_unreach_ids())?;
-            let mut value = Vec::new();
-            m.encode_with(self.mp_unreach_ids(), &mut value);
-            let mut buf = Vec::new();
-            encode_attribute(flags::OPTIONAL, code::MP_UNREACH_NLRI, &value, &mut buf)?;
-            encoded.push((0, buf));
+            put_attribute(flags::OPTIONAL, code::MP_UNREACH_NLRI, out, |out| {
+                m.encode_with(self.mp_unreach_ids(), out);
+                Ok(())
+            })?;
         }
         // RFC 8205 §4.1: "any UPDATE message containing the BGPsec_PATH attribute MUST NOT
         // contain the AS_PATH attribute".
         let is_signed = |a: &PathAttribute| matches!(a, PathAttribute::BgpsecPath(_));
         let signed = self.attributes.iter().any(is_signed);
         let sent = |a: &&PathAttribute| !(signed && matches!(a, PathAttribute::AsPath(_)));
-        for attr in self.attributes.iter().filter(sent) {
-            let mut buf = Vec::new();
-            attr.encode(ctx.four_octet_as, &mut buf)?;
-            encoded.push((attr.code(), buf));
-            if !ctx.four_octet_as
-                && let Some(extra) = as4_companion(attr)?
-            {
-                encoded.push(extra);
+        let mut attributes: Vec<&PathAttribute> = self.attributes.iter().filter(sent).collect();
+        attributes.sort_by_key(|a| a.code());
+        // The companions of an AS_PATH and an AGGREGATOR, whose types come after both.
+        let mut companions: VecDeque<(u8, Vec<u8>)> = VecDeque::new();
+        for attr in attributes {
+            while let Some((_, octets)) = companions.pop_front_if(|(c, _)| *c < attr.code()) {
+                out.put_bytes(&octets);
+            }
+            attr.encode(ctx.four_octet_as, out)?;
+            if !ctx.four_octet_as {
+                companions.extend(as4_companion(attr)?);
             }
         }
-        encoded.sort_by_key(|(code, _)| *code);
-        let attrs_len: usize = encoded.iter().map(|(_, b)| b.len()).sum();
-        let attrs_len = u16::try_from(attrs_len).map_err(|_| EncodeError::TooLong {
-            what: "path attributes",
-            len: attrs_len,
-            max: usize::from(u16::MAX),
-        })?;
-
-        let mut out = Vec::with_capacity(4 + withdrawn.len() + usize::from(attrs_len) + 32);
-        out.put_u16(withdrawn_len);
-        out.put_bytes(&withdrawn);
-        out.put_u16(attrs_len);
-        for (_, b) in &encoded {
-            out.put_bytes(b);
+        for (_, octets) in companions {
+            out.put_bytes(&octets);
         }
-        encode_field(
-            ctx.add_path.contains(v4),
-            &self.nlri,
-            self.nlri_ids(),
-            &mut out,
-        );
-        Ok(out)
+        Ok(())
+    }
+
+    /// The message without the prefixes it announces, to be put in many times
+    /// over. It is for IP prefixes that all have what else the message says, and
+    /// withdraws nothing.
+    ///
+    /// # Errors
+    /// As [`UpdateMessage::frame`].
+    pub fn template(mut self, ctx: &EncodeContext) -> Result<Template, EncodeError> {
+        self.nlri = Vec::new();
+        self.withdrawn = Vec::new();
+        self.path_ids = None;
+        let family = match &mut self.mp_reach {
+            Some(m) => {
+                m.nlri = Vec::new();
+                m.family
+            }
+            None => AddressFamily::IPV4_UNICAST,
+        };
+        let is_mp = self.mp_reach.is_some();
+        let message = self.frame(ctx)?;
+        // MP_REACH_NLRI goes first, and a next hop is far from 255 octets.
+        let nlri_at = if is_mp {
+            let length = MP_REACH_AT + 2;
+            length + 1 + usize::from(message[length])
+        } else {
+            message.len()
+        };
+        Ok(Template {
+            message,
+            nlri_at,
+            is_mp,
+            family,
+            add_path: ctx.add_path,
+        })
     }
 
     /// Whether the body has an attribute of type `code`, without decoding it.
@@ -541,6 +584,80 @@ impl UpdateMessage {
             disabled: st.disabled,
         })
     }
+}
+
+/// Where an UPDATE that withdraws nothing has its first path attribute.
+const MP_REACH_AT: usize = HEADER_LEN + 4;
+
+/// An UPDATE but for the prefixes that it announces ([`UpdateMessage::template`]).
+#[derive(Clone, Debug)]
+pub struct Template {
+    /// All of it, with none.
+    message: Vec<u8>,
+    /// Where they go.
+    nlri_at: usize,
+    /// They are at the end of an `MP_REACH_NLRI`.
+    is_mp: bool,
+    family: AddressFamily,
+    add_path: AddPathFamilies,
+}
+
+impl Template {
+    /// Octets of the body with no prefix in it.
+    #[must_use]
+    pub fn body_len(&self) -> usize {
+        self.message.len() - HEADER_LEN
+    }
+
+    /// The whole message, header included, that announces `prefixes`, each with
+    /// its Path Identifier in `ids` if the family has them (RFC 7911 §3).
+    ///
+    /// # Errors
+    /// [`EncodeError`] if it is too long, or `ids` are not what was negotiated.
+    pub fn announce(&self, prefixes: &[Prefix], ids: &[PathId]) -> Result<Vec<u8>, EncodeError> {
+        check_ids(self.add_path, self.family, prefixes, ids)?;
+        let with_ids = self.add_path.contains(self.family);
+        let each = if self.is_mp { 9 } else { 4 } + if with_ids { 4 } else { 0 };
+        let mut out = Vec::with_capacity(self.message.len() + 1 + each * prefixes.len());
+        if self.is_mp {
+            out.put_bytes(&self.message[..MP_REACH_AT - 2]);
+            put_field("path attributes", &mut out, |out| {
+                put_attribute(flags::OPTIONAL, code::MP_REACH_NLRI, out, |out| {
+                    out.put_bytes(&self.message[MP_REACH_AT + 3..self.nlri_at]);
+                    encode_field(with_ids, prefixes, ids, out);
+                    Ok(())
+                })?;
+                out.put_bytes(&self.message[self.nlri_at..]);
+                Ok(())
+            })?;
+        } else {
+            out.put_bytes(&self.message);
+            encode_field(with_ids, prefixes, ids, &mut out);
+        }
+        set_header(&mut out)?;
+        Ok(out)
+    }
+}
+
+/// Write the header of the message that `out` is, where there is room for it.
+fn set_header(out: &mut [u8]) -> Result<(), EncodeError> {
+    let header = Header::encode(MessageType::Update, out.len() - HEADER_LEN)?;
+    out[..HEADER_LEN].copy_from_slice(&header);
+    Ok(())
+}
+
+/// Append what `value` does after two octets that say how long it is.
+fn put_field(
+    what: &'static str,
+    out: &mut Vec<u8>,
+    value: impl FnOnce(&mut Vec<u8>) -> Result<(), EncodeError>,
+) -> Result<(), EncodeError> {
+    let at = out.len();
+    out.put_u16(0);
+    value(out)?;
+    let len = length(out.len() - at - 2, what)?;
+    out[at..at + 2].copy_from_slice(&len.to_be_bytes());
+    Ok(())
 }
 
 /// RFC 7911 §5: whether the Path Identifiers `ids` of a list of `family`

@@ -556,6 +556,44 @@ fn field_order(p: &Prefix) -> (u8, Vec<u8>, u8) {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2048))]
 
+    /// A template with prefixes put in is the message that has them, whichever
+    /// field they go in and however long they make it.
+    #[test]
+    fn templates_make_the_same_messages(
+        m in update_message(),
+        in_mp in any::<bool>(),
+        many in vec(prefix_v4(), 0..=80),
+        on in add_path_families(),
+        four_octet_as in any::<bool>(),
+        pool in vec(any::<u32>(), 1..=5),
+    ) {
+        let mut m = UpdateMessage { withdrawn: vec![], mp_unreach: None, ..m };
+        let prefixes = match &mut m.mp_reach {
+            Some(r) if in_mp => {
+                m.nlri = vec![];
+                if r.family.afi == Afi::Ipv4 {
+                    r.nlri = many;
+                }
+                r.nlri.clone()
+            }
+            _ => {
+                m.mp_reach = None;
+                m.nlri = many;
+                m.nlri.clone()
+            }
+        };
+        let ctx = EncodeContext { four_octet_as, extended_next_hop: true, add_path: on };
+        let m = with_path_ids(m, on, &pool);
+        let ids = [m.nlri_ids(), m.mp_reach_ids()].concat();
+        let whole = m.frame(&ctx).unwrap();
+        prop_assert_eq!(&whole[19..], &m.encode(&ctx).unwrap()[..]);
+        let template = m.clone().template(&ctx).unwrap();
+        prop_assert_eq!(template.announce(&prefixes, &ids).unwrap(), whole);
+        // One that is used again is as it was.
+        let none = template.announce(&[], &[]).unwrap();
+        prop_assert_eq!(none.len(), 19 + template.body_len());
+    }
+
     #[test]
     fn prefix_order_is_variant_then_address_then_length(
         a in prop_oneof![prefix_v4(), prefix_v6()],
