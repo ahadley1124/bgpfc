@@ -201,7 +201,7 @@ Config {
             client: No,
             local_as: None,
             next_hop_check: On,
-            first_as: Enforced,
+            first_as: Any,
             flow_validation: On,
             segment_routing: None,
             route_server_client: No,

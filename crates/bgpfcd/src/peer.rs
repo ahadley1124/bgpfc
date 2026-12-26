@@ -2391,8 +2391,8 @@ impl Peer {
     /// See to the signatures of the path of a route received.
     fn check_signatures(&self, decoded: &mut DecodedUpdate) {
         if let (Some(signing), Some(s)) = (&self.signing, &self.session) {
-            let transparent =
-                self.cfg.settings.options.any_first_as || s.role == Some(Role::RouteServerClient);
+            // RFC 8205 §7.2: a count of 0 is an error unless a route server is expected.
+            let transparent = s.role == Some(Role::RouteServerClient);
             signing.received(decoded, s, self.fsm.local_as(), transparent);
         }
     }

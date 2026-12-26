@@ -1455,6 +1455,16 @@ fn verdict_on_path(
     from: &PeerInfo,
     attrs: &AttrSet,
 ) -> AspaState {
+    from_neighbor(verdict_on_hops(source, mode, from, attrs), from, attrs)
+}
+
+/// [`verdict_on_path`] but for whether the path starts with the AS of `from`.
+fn verdict_on_hops(
+    source: &dyn ValidationSource,
+    mode: AspaMode,
+    from: &PeerInfo,
+    attrs: &AttrSet,
+) -> AspaState {
     // §5: for routes to IPv4 and IPv6 prefixes.
     let verifies = mode.verifies()
         && !matches!(
@@ -1464,6 +1474,22 @@ fn verdict_on_path(
     match from.role.and_then(PathDirection::for_local_role) {
         Some(direction) if verifies => source.aspa(attrs.as_path(), direction),
         _ => AspaState::Disabled,
+    }
+}
+
+/// `verdict`, that on the hops of a path, for one that `from` sent: Invalid where the path does
+/// not start with its AS, which is accepted without `enforce-first-as`.
+///
+/// draft-ietf-sidrops-aspa-verification-29 §5.5, §5.6: "If the receiving AS is not an
+/// RS-client and the most recently added AS in the `AS_PATH` does not match the neighbor AS,
+/// then the procedure halts with the outcome "Invalid"."
+fn from_neighbor(verdict: AspaState, from: &PeerInfo, attrs: &AttrSet) -> AspaState {
+    let its_own = from.role == Some(Role::RouteServerClient)
+        || attrs.as_path().first_asn() == Some(from.remote_as);
+    if its_own || verdict == AspaState::Disabled {
+        verdict
+    } else {
+        AspaState::Invalid
     }
 }
 

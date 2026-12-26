@@ -97,8 +97,9 @@ order:
 3. **Too-specific prefixes**: longer than /24 and /48 (§6.1.3).
 4. **Your own prefixes** (§6.1.4), and those of exchange LANs you are on.
 5. **Paths with private or reserved AS numbers** (§9): `match as-path
-   "<private>|<reserved>"`. That the first AS is the neighbor's is checked
-   unless you turn it off.
+   "<private>|<reserved>"`. And `enforce-first-as yes` for every external
+   neighbor but route servers: a path has to start with the neighbor's own AS
+   (RFC 7454 §9), which bgpfcd, as BIRD, checks only if told to.
 6. **RPKI-invalid routes**: `rpki { mode external; }` drops them by itself.
 
 A customer is the other way round: list what it may announce, and its AS, and
