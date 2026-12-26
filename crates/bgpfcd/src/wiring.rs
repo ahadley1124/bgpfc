@@ -16,7 +16,9 @@ use bgpfc_rib::edge::{Edge, Service, Vrf};
 use bgpfc_rib::fec::Labeler;
 use bgpfc_rib::local::Way;
 use bgpfc_rib::nexthop::{Hop, IgpCost};
-use bgpfc_rib::peer::{AmongEquals, Communities, Compares, Link, Passes, Rejected};
+use bgpfc_rib::peer::{
+    AmongEquals, Communities, Compares, Link, LinkLocalFormat, Passes, Rejected,
+};
 use bgpfc_rib::services::Services;
 use bgpfc_rib::{
     Aggregation, Ases, LocalAs, LongLived, Network, NextHopSelf, Origination, OwnMarks,
@@ -339,6 +341,8 @@ fn session_options(
     let near = n.also.contains(&Also::Direct) || config.bird.is_none() && ttls.is_near(n);
     let link = if near {
         Link::Shared(None)
+    } else if !external {
+        Link::Near(None)
     } else {
         Link::Apart
     };
@@ -404,7 +408,23 @@ fn session_options(
         },
         // The RIB finds it out.
         link_local: None,
+        other_addr: None,
         link,
+        scope: None,
+        link_local_format: (n.also.iter())
+            .find_map(|a| match a {
+                Also::LinkLocalFormat(f) => Some(match f {
+                    ast::LinkLocalFormat::Native => LinkLocalFormat::Native,
+                    ast::LinkLocalFormat::Single => LinkLocalFormat::Single,
+                    ast::LinkLocalFormat::Double => LinkLocalFormat::Double,
+                }),
+                _ => None,
+            })
+            .unwrap_or(if config.bird.is_some() {
+                LinkLocalFormat::Native
+            } else {
+                LinkLocalFormat::Double
+            }),
         next_hop_self: match n.next_hop_self {
             ast::NextHopSelf::No => NextHopSelf::No,
             ast::NextHopSelf::Yes => NextHopSelf::All,

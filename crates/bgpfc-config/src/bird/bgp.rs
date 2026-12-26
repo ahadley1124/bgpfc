@@ -9,6 +9,7 @@ use bgpfc_wire::prefix::Prefix;
 
 use super::others::BfdOptions;
 use super::read::{Channel, Reader};
+use crate::ast::LinkLocalFormat;
 
 /// An option with more than on and off: whom it is for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -314,6 +315,8 @@ pub(super) struct OfChannel {
     pub(super) next_hop_address: Option<IpAddr>,
     pub(super) import_table: bool,
     pub(super) next_hop_self: Option<For>,
+    /// `link local next hop format`.
+    pub(super) link_local_format: Option<LinkLocalFormat>,
     pub(super) next_hop_keep: Option<For>,
     /// `gateway recursive`.
     pub(super) recursive: Option<bool>,
@@ -746,12 +749,16 @@ impl Reader<'_, '_> {
             }
             self.note("a next hop with both addresses is resolved by its link-local one");
         } else if self.phrase("link local next hop format")? {
-            let at = self.p.words.last().clone();
-            match self.one_of(&[("native", false), ("single", true), ("double", true)])? {
-                Some(true) => b.not_here.push(("link local next hop format", at)),
-                Some(false) => {}
-                None => return Err(self.p.words.unexpected("NATIVE or SINGLE or DOUBLE")?),
+            let formats = [
+                ("native", LinkLocalFormat::Native),
+                ("single", LinkLocalFormat::Single),
+                ("double", LinkLocalFormat::Double),
+            ];
+            let format = self.one_of(&formats)?;
+            if format.is_none() {
+                return Err(self.p.words.unexpected("NATIVE or SINGLE or DOUBLE")?);
             }
+            b.link_local_format = format;
         } else if self.phrase("missing lladdr")? {
             if self
                 .one_of(&[("self", ()), ("drop", ()), ("ignore", ())])?

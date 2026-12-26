@@ -176,7 +176,8 @@ pub struct Route<'a> {
     pub remote_as: Asn,
     /// Our AS; what `set as-path remove-private ... replace` puts in.
     pub local_as: Asn,
-    /// Our address on that peer's session; what `set next-hop self` uses.
+    /// Our address towards that peer, of the kind that the route wants if there is one; what
+    /// `set next-hop self` uses.
     pub local_addr: IpAddr,
     /// Routes of the route's family may go to the peer with an IPv6 next
     /// hop, since it advertised Extended Next Hop Encoding for the family,
@@ -576,7 +577,7 @@ impl Engine {
             kind: peer.kind,
             remote_as: peer.remote_as,
             local_as: self.local_as,
-            local_addr: peer.local_addr,
+            local_addr: peer.our_addr(family),
             extended_next_hop: peer.extended_next_hop.contains(&family),
             rov,
             egress,
