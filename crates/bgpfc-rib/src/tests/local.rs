@@ -28,6 +28,7 @@ fn networks(all: impl IntoIterator<Item = (Prefix, Network)>) -> Origination {
         aggregates: BTreeMap::new(),
         networks: all.into_iter().collect(),
         protocols: Vec::new(),
+        further: BTreeMap::new(),
     }
 }
 
@@ -269,6 +270,7 @@ fn the_kernels_routes_are_redistributed() {
         aggregates: BTreeMap::new(),
         networks: BTreeMap::new(),
         protocols: vec![OSPF],
+        further: BTreeMap::new(),
     };
     let out = outputs(|o| rib.set_origination(ospf.clone(), now(), o));
     assert_eq!(fib(&out), []);
@@ -528,6 +530,45 @@ fn the_networks_of_interfaces_are_announced() {
     let out = outputs(|o| rib.kernel(networks(vec![]), now(), o));
     let both = vec![p("192.0.2.1/32"), p("198.51.100.0/24")];
     assert_eq!(told(&out, &i2), (vec![], both));
+}
+
+/// Several sources of ours may have a route to one destination: route selection has all.
+#[test]
+fn a_network_may_be_there_more_than_once() {
+    let (mut rib, _, i2) = rib();
+    let of = |source: u16, community: u32| Network {
+        source: Some(source),
+        communities: vec![Community(community)],
+        ..Network::default()
+    };
+    let net = p("192.0.2.0/24");
+    let config = |all: &[Network]| {
+        let mut own = networks([(net, all[0].clone())]);
+        let further = (1u32..).zip(&all[1..]);
+        own.further = further.map(|(i, n)| ((net, i), n.clone())).collect();
+        own
+    };
+    let sources = |rib: &Rib| -> Vec<Option<u16>> {
+        let all = rib
+            .own_routes()
+            .map(|(_, r, _)| r.attrs.extra().unwrap().source);
+        all.collect()
+    };
+    let three = [of(1, 1), of(2, 2), of(3, 3)];
+    let out = outputs(|o| rib.set_origination(config(&three), now(), o));
+    // One of them is the best, whichever came first, and it alone is sent.
+    assert_eq!(told(&out, &i2), (vec![net], vec![]));
+    assert_eq!(sources(&rib), [Some(1), Some(2), Some(3)]);
+    assert_eq!(rib.own_routes().filter(|(_, _, best)| *best).count(), 1);
+    // The best goes, and another one is.
+    let later = now() + 2 * ORIGINATION_INTERVAL;
+    let out = outputs(|o| rib.set_origination(config(&three[1..]), later, o));
+    assert_eq!(told(&out, &i2), (vec![net], vec![]));
+    assert_eq!(sources(&rib), [Some(2), Some(3)]);
+    let later = later + 2 * ORIGINATION_INTERVAL;
+    let out = outputs(|o| rib.set_origination(networks([]), later, o));
+    assert_eq!(told(&out, &i2), (vec![], vec![net]));
+    assert_eq!(rib.own_routes().count(), 0);
 }
 
 /// A policy that has one IGP tell of the routes of our own that are static.

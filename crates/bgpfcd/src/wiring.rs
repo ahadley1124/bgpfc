@@ -1,5 +1,7 @@
 //! From the validated configuration to what the threads need.
 
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::num::NonZeroU8;
 use std::time::{Duration, Instant};
 
@@ -21,6 +23,7 @@ use bgpfc_rib::{
 use bgpfc_wire::bgpsec::Support;
 use bgpfc_wire::capability::{AddPathMode, AddPathTuple, Capability, FilterTuple, NextHopEncoding};
 use bgpfc_wire::orf::ADDRESS_PREFIX;
+use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::tunnel;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::{Confederation, PeerKind};
@@ -571,15 +574,23 @@ pub(crate) fn origination(config: &bgpfc_config::Config) -> Origination {
     // What filters know a route of the kernel's by.
     let mark = (config.bird.is_some()).then(|| bgpfc_policy::number_of(Known::KrtSource));
     let sources = (config.redistribute.iter()).flat_map(|r| r.sources.iter().copied());
+    let (mut networks, mut further) = (BTreeMap::new(), BTreeMap::new());
+    for n in config.originate.iter().flat_map(|o| &o.networks) {
+        if let Entry::Vacant(first) = networks.entry(n.prefix) {
+            first.insert(network(n));
+            continue;
+        }
+        let mut its = further.range((n.prefix, 0)..=(n.prefix, u32::MAX));
+        let last = its.next_back().map_or(0, |(k, _): (&(Prefix, u32), _)| k.1);
+        further.insert((n.prefix, last + 1), network(n));
+    }
     Origination {
         marks: OwnMarks {
             protocol: mark.flatten(),
             sources: sources.collect(),
         },
-        networks: (config.originate.iter())
-            .flat_map(|o| &o.networks)
-            .map(|n| (n.prefix, network(n)))
-            .collect(),
+        networks,
+        further,
         protocols: (config.redistribute.iter())
             .flat_map(|r| r.protocols.iter().copied())
             .collect(),

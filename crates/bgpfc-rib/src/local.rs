@@ -177,6 +177,9 @@ pub struct OwnMarks {
 pub struct Origination {
     /// The networks to originate.
     pub networks: BTreeMap<Prefix, Network>,
+    /// More routes to some of them, numbered from 1, for route selection to choose among. What
+    /// next hops there resolve through is the one in `networks`.
+    pub further: BTreeMap<(Prefix, u32), Network>,
     /// The `rtm_protocol`s of the kernel routes to redistribute.
     pub protocols: Vec<u8>,
     /// The prefixes to aggregate.
@@ -198,7 +201,7 @@ struct Recent {
 #[derive(Debug, Default)]
 pub(crate) struct Locals {
     config: Origination,
-    recent: BTreeMap<(LocalSource, Prefix), Recent>,
+    recent: BTreeMap<(LocalSource, Prefix, u32), Recent>,
     jitter: Jitter,
     /// What other protocols have found, each by its number ([`Extra::source`]); of several
     /// routes to a prefix the first is there.
@@ -292,8 +295,19 @@ pub(crate) fn several(mut hops: Vec<Weighted>) -> Option<Arc<[Weighted]>> {
     (hops.len() > 1).then(|| hops.into())
 }
 
-/// A route of our own to announce, or to withdraw.
-type OwnChange = (LocalSource, Prefix, Option<PathAttrs>);
+/// A route of our own to announce, or to withdraw, with its number among those of the source to
+/// the destination.
+type OwnChange = (LocalSource, Prefix, u32, Option<PathAttrs>);
+
+impl Origination {
+    /// What route `n` to `prefix` is to be.
+    fn network(&self, prefix: Prefix, n: u32) -> Option<&Network> {
+        match n {
+            0 => self.networks.get(&prefix),
+            n => self.further.get(&(prefix, n)),
+        }
+    }
+}
 
 impl Rib {
     /// Announce what `config` says of our own from now on.
@@ -488,6 +502,7 @@ impl Rib {
             .filter(|(p, n)| {
                 let covered = |by: &Prefix| by.contains(p);
                 n.way.is_some()
+                    || config.further.contains_key(&(**p, 1))
                     || n.if_route && prefixes.as_ref().is_none_or(|c| c.iter().any(covered))
             })
             .map(|(p, _)| *p)
@@ -505,8 +520,8 @@ impl Rib {
         let mut changes = Vec::new();
         for source in LocalSource::ALL {
             let due = (self.locals.recent.iter())
-                .filter(|((s, _), r)| *s == source && r.pending && r.until <= now)
-                .map(|((_, p), _)| *p);
+                .filter(|((s, ..), r)| *s == source && r.pending && r.until <= now)
+                .map(|((_, p, _), _)| *p);
             if source == LocalSource::Aggregated {
                 let due = due.collect();
                 self.apply_own(std::mem::take(&mut changes), now, out);
@@ -519,11 +534,12 @@ impl Rib {
         self.apply_own(changes, now, out);
     }
 
-    /// What we announce of `prefix` from `source` as things stand.
-    fn wanted(&self, source: LocalSource, prefix: Prefix) -> Option<PathAttrs> {
+    /// What we announce of `prefix` from `source` as things stand, as its route with the number
+    /// `path`.
+    fn wanted(&self, source: LocalSource, prefix: Prefix, path: u32) -> Option<PathAttrs> {
         match source {
             LocalSource::Originated => {
-                let n = self.locals.config.networks.get(&prefix)?;
+                let n = self.locals.config.network(prefix, path)?;
                 if n.if_route && !self.s.nexthops.kernel_covers(prefix) {
                     return None;
                 }
@@ -632,16 +648,23 @@ impl Rib {
         now: Instant,
     ) -> Vec<OwnChange> {
         self.locals.recent.retain(|_, r| r.pending || r.until > now);
+        // NOTE(interop): RFC 4271 §9.2.1.2 has us wait; BIRD, whose configuration this is then,
+        // tells of its own routes as they are.
+        let unpaced = self.s.cx.policies.as_in_bird();
         let mut changes = Vec::new();
-        for prefix in prefixes {
-            let want = self.wanted(source, prefix);
-            let has = self.own_route(source, prefix);
+        let each = (prefixes.into_iter()).flat_map(|p| {
+            let paths = self.own_paths(source, p);
+            paths.into_iter().map(move |n| (p, n))
+        });
+        for (prefix, path) in each.collect::<Vec<_>>() {
+            let want = self.wanted(source, prefix, path);
+            let has = self.own_route(source, prefix, path);
             let same = match (&has, &want) {
                 (None, None) => true,
                 (Some(has), Some(want)) => *has == want.pack(),
                 _ => false,
             };
-            let key = (source, prefix);
+            let key = (source, prefix, path);
             if same {
                 self.locals
                     .recent
@@ -650,7 +673,7 @@ impl Rib {
                 if !(judge && want.is_some()) {
                     continue;
                 }
-            } else if want.is_some() && source != LocalSource::Learned {
+            } else if want.is_some() && source != LocalSource::Learned && !unpaced {
                 if let Some(recent) = self.locals.recent.get_mut(&key)
                     && recent.until > now
                 {
@@ -669,17 +692,46 @@ impl Rib {
                     .entry(key)
                     .and_modify(|r| r.pending = false);
             }
-            changes.push((source, prefix, want));
+            changes.push((source, prefix, path, want));
         }
         changes
     }
 
-    /// The attributes our route to `prefix` from `source` has before import
-    /// policy, if there is one.
-    pub(crate) fn own_route(&self, source: LocalSource, prefix: Prefix) -> Option<Arc<AttrSet>> {
+    /// The numbers of the routes to `prefix` from `source` that there are or are to be.
+    ///
+    /// Time: O(k), k the routes to the destination.
+    fn own_paths(&self, source: LocalSource, prefix: Prefix) -> Vec<u32> {
+        let mut paths = vec![0];
+        if source == LocalSource::Originated {
+            let further = &self.locals.config.further;
+            paths.extend(
+                further
+                    .range((prefix, 1)..=(prefix, u32::MAX))
+                    .map(|(k, _)| k.1),
+            );
+            let table = self.tables.get(prefix.family());
+            if let (Some(id), Some(dest)) =
+                (self.s.id(source.addr()), table.and_then(|t| t.get(prefix)))
+            {
+                paths.extend(dest.ids_of(id));
+            }
+            paths.sort_unstable();
+            paths.dedup();
+        }
+        paths
+    }
+
+    /// The attributes our route to `prefix` from `source` with the number `path` has before
+    /// import policy, if there is one.
+    pub(crate) fn own_route(
+        &self,
+        source: LocalSource,
+        prefix: Prefix,
+        path: u32,
+    ) -> Option<Arc<AttrSet>> {
         let id = self.s.id(source.addr())?;
         let dest = self.tables.get(prefix.family())?.get(prefix)?;
-        let i = dest.position(id, 0)?;
+        let i = dest.position(id, path)?;
         Some(self.s.pool().received(dest.route(i)))
     }
 
@@ -712,7 +764,7 @@ impl Rib {
         let nexthops = &mut self.s.nexthops;
         // What the changes come to for each source.
         let mut counts = ids.map(|(_, id)| (id, Counts::default()));
-        for (source, prefix, want) in changes {
+        for (source, prefix, path, want) in changes {
             let id = of(source);
             // invariant: `of` found it there.
             let count = counts.iter_mut().find(|(i, _)| *i == Some(id)).unwrap();
@@ -725,7 +777,7 @@ impl Rib {
                         table,
                         family,
                         prefix,
-                        (id, 0),
+                        (id, path),
                         &mut scratch,
                     );
                     scratch.move_counts(&mut count.1);
@@ -753,7 +805,7 @@ impl Rib {
             };
             // invariant: `id` is that of a peer.
             let info = &self.s.peers[id.index()].as_ref().unwrap().info;
-            let target = (prefix, 0);
+            let target = (prefix, path);
             receive(
                 cx,
                 (decide, &mut *nexthops),

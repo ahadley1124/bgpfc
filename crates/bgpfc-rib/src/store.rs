@@ -485,6 +485,13 @@ impl Destination {
         slots!(self, s => s.iter().position(|r| r.route().peer() == peer && r.id() == id))
     }
 
+    /// The identifiers of the routes `peer` sent.
+    ///
+    /// Time: O(k), k the routes to the destination.
+    pub(crate) fn ids_of(&self, peer: PeerId) -> Vec<u32> {
+        slots!(self, s => s.iter().filter(|r| r.route().peer() == peer).map(Member::id).collect())
+    }
+
     /// The index of a route `peer` sent, whichever its identifier.
     ///
     /// Time: O(k), k the routes to the destination.
