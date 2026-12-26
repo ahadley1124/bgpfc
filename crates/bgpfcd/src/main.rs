@@ -19,6 +19,7 @@ mod args;
 mod auth;
 mod bfd;
 mod bgpsec;
+mod bird;
 mod bmp;
 mod control;
 mod convergence;
@@ -354,17 +355,12 @@ fn run(
     // After the privilege drop, so that Routinator, with `mode sidecar`,
     // is born with the service user's credentials and no capabilities
     // (m14 design §4.1); its version check may take up to ten seconds,
-    // which delays only the peers. Before the peers, so that the VRPs
-    // often arrive before the routes and most routes are validated once,
-    // on arrival.
+    // which delays only the peers. Before the peers, so that most routes
+    // are validated once, on arrival.
     let rpki = start_rpki(&config, &rib_tx);
-    // Its ports are above 1023: opened after the privilege drop, once a BGP
-    // session needs them.
-    let bfd = bfd::Bfd::start(
-        bfd::settings(&config, &watched),
-        config.device(),
-        Arc::clone(&table),
-    );
+    // Its ports are above 1023: opened once a BGP session needs them.
+    let settings = bfd::settings(&config, &watched);
+    let bfd = bfd::Bfd::start(settings, config.device(), Arc::clone(&table));
     let bfd = or_exit(bfd.map_err(|e| format!("bfd: {e}")));
     for peer in peers {
         peer.equipped(&bfd, &mrt, &signing).start();
@@ -396,6 +392,7 @@ fn run(
         systemd,
         inbox: coord_tx,
         stopping: None,
+        history: bird::coordinator::History::new(),
     };
     coord.run(&coord_rx);
 }
@@ -618,6 +615,16 @@ fn start_control(config: &bgpfc_config::Config, ctx: control::Ctx) {
         );
         std::process::exit(1);
     }
+    if let Some(path) = &config.control.bird_socket
+        && let Err(e) = bird::serve(path, ctx.clone())
+    {
+        bgpfc_log::error!(
+            "cannot bind the socket for bird's commands",
+            path = path.display(),
+            error = e
+        );
+        std::process::exit(1);
+    }
     if let Some(h) = &config.control.http
         && let Err(e) = control::serve_http(h.listen, ctx)
     {
@@ -765,6 +772,8 @@ struct Coordinator<'a> {
     inbox: SyncSender<CoordMsg>,
     /// The stop that is on its way.
     stopping: Option<Stopping>,
+    /// The configurations before.
+    history: bird::coordinator::History,
 }
 
 impl Coordinator<'_> {
@@ -772,6 +781,7 @@ impl Coordinator<'_> {
     fn run(&mut self, inbox: &std::sync::mpsc::Receiver<CoordMsg>) {
         loop {
             self.follow_drains(Instant::now());
+            self.undo_due(Instant::now());
             self.retire(Instant::now());
             if self.follow_stop(false, Instant::now()) {
                 return;
@@ -810,6 +820,11 @@ impl Coordinator<'_> {
                     CoordMsg::Rpki(reply) => {
                         let _ = reply.send(self.rpki_report());
                     }
+                    CoordMsg::Bird(ask) => {
+                        if self.for_bird(ask) {
+                            return;
+                        }
+                    }
                     CoordMsg::Reload(reply) => {
                         let r = self.reload();
                         match &r {
@@ -844,6 +859,7 @@ impl Coordinator<'_> {
         };
         (self.drains.next_deadline().into_iter())
             .chain(self.stopping.map(|s| s.until()))
+            .chain(self.history.next_deadline())
             .min()
             .map_or(idle, |at| at.saturating_duration_since(now).min(idle))
     }
@@ -1021,7 +1037,18 @@ impl Coordinator<'_> {
     /// Re-read the configuration file and apply the difference
     /// (`docs/config.md`, "Reload"). On any error nothing changes.
     fn reload(&mut self) -> Result<String, String> {
-        let (mut new, engine) = load_checked(self.opts)?;
+        let (new, engine) = load_checked(self.opts)?;
+        self.apply(new, engine, false)
+    }
+
+    /// Run `new` with the policies of `engine` from now on. With `soft`, routes that are
+    /// there are not imported or exported again for policies that changed.
+    fn apply(
+        &mut self,
+        mut new: bgpfc_config::Config,
+        engine: bgpfc_policy::Engine,
+        soft: bool,
+    ) -> Result<String, String> {
         let mut notes: Vec<String> = self.place.hold(&mut new).into_iter().collect();
         new.adopt_dynamic(&self.config);
         log_warnings(&new);
@@ -1029,6 +1056,9 @@ impl Coordinator<'_> {
         let watched = bfd::load(&new)?;
         let key = bgpsec::read_key(&new)?;
         let mut diff = ConfigDiff::between(&self.config, &new);
+        if soft {
+            (diff.import_changed, diff.export_changed) = Default::default();
+        }
         let rekeyed = self.compare_keys(&new, &auths, &mut diff);
         // What the `rpki` block runs now: `mode disabled` if an earlier
         // reload could not start it, so that this one starts it, from an
@@ -1087,8 +1117,7 @@ impl Coordinator<'_> {
             let done = self.rpki.reconfigure(&rpki, &new.rpki);
             notes.push(done.map_or_else(|e| e, str::to_owned));
         }
-        // RFC 8210 §9: the new keep-alive reaches the connection in use,
-        // with no new connection; a client just restarted has it already.
+        // RFC 8210 §9: the connection in use gets it, with no new one.
         if diff.global.contains(&GlobalChange::RpkiKeepalive) {
             notes.push(self.rpki.set_tcp_keepalive(&new.rpki));
         }
@@ -1101,12 +1130,16 @@ impl Coordinator<'_> {
             self.stop_peer(*addr, CeaseSubcode::OtherConfigurationChange);
         }
         self.drains.configure(&new);
-        if !diff.graceful_shutdown_changed.is_empty() {
-            notes.push(format!(
-                "graceful-shutdown changed for {}",
-                diff.graceful_shutdown_changed.len()
-            ));
-        }
+        let changed = [
+            (
+                "graceful-shutdown changed for",
+                &diff.graceful_shutdown_changed,
+            ),
+            ("filters sent to", &diff.filters_changed),
+            ("bfd changed for", &diff.bfd_changed),
+        ];
+        let changed = changed.into_iter().filter(|(_, n)| !n.is_empty());
+        notes.extend(changed.map(|(what, n)| format!("{what} {}", n.len())));
         self.reload_rib(&new, engine, &diff);
         secure_listeners(&new, &self.listeners);
         if !rekeyed.is_empty() {
@@ -1115,12 +1148,6 @@ impl Coordinator<'_> {
         self.change_keys(auths, &rekeyed);
         self.sign_with(key, &new, &diff);
         self.send_filters(&new, &diff.filters_changed);
-        if !diff.filters_changed.is_empty() {
-            notes.push(format!("filters sent to {}", diff.filters_changed.len()));
-        }
-        if !diff.bfd_changed.is_empty() {
-            notes.push(format!("bfd changed for {}", diff.bfd_changed.len()));
-        }
         // Always: a key file may have changed.
         self.bfd.configure(bfd::settings(&new, &watched));
         self.watched = watched;
@@ -1142,7 +1169,8 @@ impl Coordinator<'_> {
         }
         let awaited = convergence::awaited(&new);
         let _ = self.rib_tx.send(RibMsg::SetAwaited(awaited));
-        self.config = new;
+        self.history
+            .changed(std::mem::replace(&mut self.config, new));
         Ok(summary(&diff, &notes))
     }
 
@@ -1355,9 +1383,7 @@ impl Coordinator<'_> {
         if self.fib_tx.send(FibMsg::Shutdown(done_tx)).is_ok() {
             let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
         }
-        if let Some(path) = &self.config.control.socket {
-            let _ = std::fs::remove_file(path);
-        }
+        self.remove_sockets();
         // Routinator is gone before bgpfcd says it stopped.
         rpki.finish();
         #[cfg(feature = "profiling")]

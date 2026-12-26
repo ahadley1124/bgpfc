@@ -97,6 +97,8 @@ pub(crate) enum CoordMsg {
     HookEnded,
     /// Report the `rpki` block and its RTR client.
     Rpki(SyncSender<RpkiReport>),
+    /// For one of BIRD's commands.
+    Bird(crate::bird::coordinator::Ask),
 }
 
 /// Everything a command needs.
@@ -932,7 +934,7 @@ fn ok_reply(message: &str) -> Reply {
 /// that would wait, holding one of the HTTP server's few connections. A
 /// full queue is answered at once instead, as a coordinator that did not
 /// answer is.
-fn rpki_report(ctx: &Ctx) -> Result<RpkiReport, String> {
+pub(crate) fn rpki_report(ctx: &Ctx) -> Result<RpkiReport, String> {
     let (tx, rx) = sync_channel(1);
     ctx.coord
         .try_send(CoordMsg::Rpki(tx))
@@ -1518,15 +1520,15 @@ fn render_aspa(r: &RpkiReport, customer: Asn) -> Reply {
 
 /// How the neighbors do, as their threads say.
 #[derive(Default)]
-struct Reports {
-    all: Vec<PeerReport>,
+pub(crate) struct Reports {
+    pub(crate) all: Vec<PeerReport>,
     /// Those whose threads did not answer in time.
-    silent: Vec<IpAddr>,
+    pub(crate) silent: Vec<IpAddr>,
 }
 
 /// Ask every peer thread (or one) for its state: all at once, so that one that is busy keeps
 /// nobody waiting for longer than [`QUERY_TIMEOUT`].
-fn peer_reports(ctx: &Ctx, only: Option<IpAddr>) -> Result<Reports, String> {
+pub(crate) fn peer_reports(ctx: &Ctx, only: Option<IpAddr>) -> Result<Reports, String> {
     let mut handles: Vec<_> = {
         let table = ctx
             .peers
@@ -1560,7 +1562,7 @@ fn peer_reports(ctx: &Ctx, only: Option<IpAddr>) -> Result<Reports, String> {
 }
 
 /// The neighbors that the RIB has, or `only` one, with their counts.
-fn rib_peers(
+pub(crate) fn rib_peers(
     ctx: &Ctx,
     only: Option<IpAddr>,
 ) -> Result<Vec<(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)>, String> {
@@ -1721,7 +1723,7 @@ fn write_convergence(j: &mut Json, c: &Convergence) {
     j.end_array().end_object();
 }
 
-fn rib_restart(ctx: &Ctx, only: Option<IpAddr>) -> Result<RestartReport, String> {
+pub(crate) fn rib_restart(ctx: &Ctx, only: Option<IpAddr>) -> Result<RestartReport, String> {
     let (tx, rx) = sync_channel(1);
     ctx.rib
         .send(RibMsg::Query(RibQuery::Restart(only), tx))
@@ -3006,7 +3008,7 @@ fn next_hop_text(a: &bgpfc_rib::AttrSet) -> String {
 }
 
 /// Where the route goes: a prefix, or what else its family names.
-fn destination(r: &RouteReport) -> String {
+pub(crate) fn destination(r: &RouteReport) -> String {
     let named = r.name.as_ref();
     match named.and_then(|(family, key)| Some((Codec::of(*family)?, key))) {
         Some((codec, key)) => codec.show(key).to_string(),
@@ -3235,7 +3237,7 @@ fn route_json(j: &mut Json, r: &RouteReport) {
 /// A page of the Loc-RIB of `family` after `after`, or every route the
 /// Adj-RIBs-In hold for `prefix`; with `held`, only those held for their
 /// validation state.
-fn rib_routes(
+pub(crate) fn rib_routes(
     ctx: &Ctx,
     family: AddressFamily,
     prefix: Option<Prefix>,
@@ -3261,8 +3263,21 @@ fn rib_routes(
     }
 }
 
+/// How many routes of `family` there are.
+pub(crate) fn rib_totals(ctx: &Ctx, family: AddressFamily) -> Result<bgpfc_rib::Totals, String> {
+    let (tx, rx) = sync_channel(1);
+    ctx.rib
+        .send(RibMsg::Query(RibQuery::Totals(family), tx))
+        .map_err(|_| "rib thread gone".to_owned())?;
+    match rx.recv_timeout(QUERY_TIMEOUT) {
+        Ok(RibReply::Totals(totals)) => Ok(totals),
+        Ok(_) => Err("unexpected reply".to_owned()),
+        Err(_) => Err("rib did not answer".to_owned()),
+    }
+}
+
 /// The next hops the RIB's routes use.
-fn rib_next_hops(ctx: &Ctx) -> Result<NextHopsReport, String> {
+pub(crate) fn rib_next_hops(ctx: &Ctx) -> Result<NextHopsReport, String> {
     let (tx, rx) = sync_channel(1);
     ctx.rib
         .send(RibMsg::Query(RibQuery::NextHops, tx))
@@ -3586,6 +3601,10 @@ fn unix_connection(stream: &UnixStream, ctx: &Ctx) {
     if reader.read_line(&mut line).is_err() {
         return;
     }
+    if line.trim() == bgpfc_birdc::reply::SWITCH {
+        crate::bird::client(&mut reader, stream, ctx);
+        return;
+    }
     let mut w = stream;
     let answer = proto::Request::parse(line.trim_end_matches(['\r', '\n']))
         .map_err(|e| e.to_string())
@@ -3847,6 +3866,9 @@ mod tests {
             peer_capabilities: Vec::new(),
         };
         let mut report = PeerReport {
+            timers: [None; 3],
+            send_hold_time: None,
+            opens: None,
             local_as: Asn(65_000),
             addr: "2001:db8::2".parse().unwrap(),
             remote_as: Asn(65_001),
@@ -3994,6 +4016,7 @@ mod tests {
         let stats = bgpfc_rib::PeerStats {
             filters: Vec::new(),
             received: vec![(v4, 2), (v6, 0)],
+            chosen: Vec::new(),
             held: Vec::new(),
             advertised: vec![(v4, 5), (v6, 3)],
             input: bgpfc_rib::InputCounters::default(),
@@ -4114,6 +4137,9 @@ mod tests {
             ..bgpfc_rib::PeerStats::default()
         };
         let report = PeerReport {
+            timers: [None; 3],
+            send_hold_time: None,
+            opens: None,
             local_as: Asn(65_000),
             addr,
             remote_as: Asn(65_001),
@@ -4350,6 +4376,9 @@ mod tests {
     #[test]
     fn neighbor_detail_shows_the_local_address_ttl_and_last_error() {
         let mut report = PeerReport {
+            timers: [None; 3],
+            send_hold_time: None,
+            opens: None,
             local_as: Asn(65_000),
             addr: "10.255.7.3".parse().unwrap(),
             remote_as: Asn(65_003),
@@ -4427,6 +4456,9 @@ mod tests {
     #[test]
     fn neighbor_detail_says_when_the_restart_limit_stopped_it() {
         let mut report = PeerReport {
+            timers: [None; 3],
+            send_hold_time: None,
+            opens: None,
             local_as: Asn(65_000),
             addr: "192.0.2.2".parse().unwrap(),
             remote_as: Asn(65_001),
@@ -4476,6 +4508,9 @@ mod tests {
     #[test]
     fn neighbors_and_fib_render_in_columns() {
         let report = PeerReport {
+            timers: [None; 3],
+            send_hold_time: None,
+            opens: None,
             local_as: Asn(65_000),
             addr: "192.0.2.2".parse().unwrap(),
             remote_as: Asn(65_001),
@@ -5169,6 +5204,9 @@ mod tests {
         use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
         let v4 = AddressFamily::IPV4_UNICAST;
         PeerReport {
+            timers: [None; 3],
+            send_hold_time: None,
+            opens: None,
             local_as: Asn(65_000),
             addr,
             remote_as: Asn(65_001),
@@ -5348,6 +5386,9 @@ mod tests {
             peer_capabilities: vec![Capability::Role(Role::Provider)],
         };
         let mut report = PeerReport {
+            timers: [None; 3],
+            send_hold_time: None,
+            opens: None,
             local_as: Asn(65_000),
             addr: "192.0.2.2".parse().unwrap(),
             remote_as: Asn(65_001),
@@ -5452,6 +5493,9 @@ mod tests {
             peer_capabilities: Vec::new(),
         };
         let report = PeerReport {
+            timers: [None; 3],
+            send_hold_time: None,
+            opens: None,
             local_as: Asn(65_000),
             addr,
             remote_as: Asn(65_001),
@@ -5522,6 +5566,9 @@ mod tests {
         let v6 = AddressFamily::IPV6_UNICAST;
         let addr: IpAddr = "192.0.2.2".parse().unwrap();
         let mut report = PeerReport {
+            timers: [None; 3],
+            send_hold_time: None,
+            opens: None,
             local_as: Asn(65_000),
             addr,
             remote_as: Asn(65_001),
@@ -5888,6 +5935,7 @@ mod tests {
             reflector: None,
         };
         let stats = bgpfc_rib::PeerStats {
+            chosen: Vec::new(),
             filters: Vec::new(),
             received: vec![(v4, 7)],
             held: vec![(v4, 3)],
@@ -5896,6 +5944,9 @@ mod tests {
             over: Vec::new(),
         };
         let report = PeerReport {
+            timers: [None; 3],
+            send_hold_time: None,
+            opens: None,
             local_as: Asn(65_000),
             addr,
             remote_as: Asn(65_001),

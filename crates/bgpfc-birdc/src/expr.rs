@@ -24,6 +24,38 @@ pub trait Subject {
     }
 }
 
+/// The attributes a route may have.
+pub const ATTRIBUTES: [&str; 28] = [
+    "net",
+    "proto",
+    "source",
+    "scope",
+    "dest",
+    "preference",
+    "from",
+    "gw",
+    "ifname",
+    "ifindex",
+    "igp_metric",
+    "weight",
+    "onlink",
+    "bgp_origin",
+    "bgp_path",
+    "bgp_next_hop",
+    "bgp_med",
+    "bgp_local_pref",
+    "bgp_atomic_aggr",
+    "bgp_aggregator",
+    "bgp_community",
+    "bgp_ext_community",
+    "bgp_large_community",
+    "bgp_originator_id",
+    "bgp_cluster_list",
+    "bgp_otc",
+    "bgp_aigp",
+    "bgp_mpls_label_stack",
+];
+
 /// No route: `eval` has none.
 #[derive(Clone, Copy, Debug)]
 pub struct Nothing;
@@ -186,7 +218,8 @@ fn word(t: &mut Tokens, w: &str, depth: usize) -> Result<Expr, String> {
             t.expect(")")?;
             Expr::RoaCheck(of)
         }
-        w => Expr::Attribute(w.to_owned()),
+        w if ATTRIBUTES.contains(&w) => Expr::Attribute(w.to_owned()),
+        w => return Err(format!("syntax error, unexpected CF_SYM_UNDEFINED: {w}")),
     })
 }
 
@@ -505,9 +538,7 @@ fn apply(op: &str, a: &Value, b: &Value) -> Result<Value, String> {
                 "+" => a.wrapping_add(*b),
                 "-" => a.wrapping_sub(*b),
                 "*" => a.wrapping_mul(*b),
-                _ => a
-                    .checked_div(*b)
-                    .ok_or("Mother told me not to divide by 0")?,
+                _ => a.checked_div(*b).ok_or("Division by zero")?,
             }));
         }
     };

@@ -108,6 +108,9 @@ pub mod code {
     pub const WRONG_SYMBOL: u16 = 9002;
 }
 
+/// The request that has a connection to the socket of `bgpfcctl` go on as one of `birdc`'s.
+pub const SWITCH: &str = "bird";
+
 /// The longest command.
 pub const LONGEST: usize = 4096;
 

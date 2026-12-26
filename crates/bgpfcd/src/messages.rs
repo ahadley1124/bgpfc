@@ -218,7 +218,18 @@ pub(crate) struct PeerReport {
     /// What we are to it as a route reflector (RFC 4456 §6); `None` if we
     /// are none, or the neighbor is external.
     pub(crate) reflector: Option<Reflector>,
+    /// In how long the session ends unless something comes, in how long we send something,
+    /// and in how long it ends unless what we sent leaves (RFC 4271 §4.4, §6.5, RFC 9687);
+    /// `None` for one that does not run.
+    pub(crate) timers: [Option<Duration>; 3],
+    /// What the last of them runs for.
+    pub(crate) send_hold_time: Option<Duration>,
+    /// The OPENs of the session, ours and the neighbor's.
+    pub(crate) opens: Option<Box<Opens>>,
 }
+
+/// The two OPENs of a session.
+pub(crate) type Opens = (bgpfc_wire::open::OpenMessage, bgpfc_wire::open::OpenMessage);
 
 /// How far the end of root is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,6 +335,15 @@ pub(crate) enum Which {
     /// The routes in use that export policy keeps from this neighbor, with
     /// the state they would leave with (RFC 8893 §4). Only without `prefix`.
     Refused(IpAddr),
+    /// Every route, held ones after the candidates of their destination, as [`Which::Held`]
+    /// pages them.
+    Every,
+    /// Every route to the longest prefix that covers `prefix`.
+    Longest,
+    /// The routes in use that may go to this neighbor, but for export policy.
+    Offered(IpAddr),
+    /// Those of them that export policy accepts, with the attributes it gives them.
+    Exported(IpAddr),
 }
 
 /// A question for the RIB thread.
@@ -343,6 +363,8 @@ pub(crate) enum RibQuery {
         /// Which of them.
         which: Which,
     },
+    /// How many routes of a family there are.
+    Totals(AddressFamily),
     /// Whether BGP has converged since the start.
     Convergence,
     /// The routes that flapped lately, of a neighbor or of all.
@@ -435,6 +457,8 @@ pub(crate) enum RibReply {
     Peers(Vec<(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)>),
     /// Answer to [`RibQuery::Routes`].
     Routes(Vec<RouteReport>),
+    /// Answer to [`RibQuery::Totals`].
+    Totals(bgpfc_rib::Totals),
     /// Answer to [`RibQuery::Sources`].
     Sources(Vec<bgpfc_rib::PeerInfo>),
     /// Answer to [`RibQuery::AdjRibsIn`].

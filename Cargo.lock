@@ -224,6 +224,7 @@ dependencies = [
 name = "bgpfcctl"
 version = "1.1.0"
 dependencies = [
+ "bgpfc-birdc",
  "bgpfc-control",
 ]
 
@@ -233,6 +234,7 @@ version = "1.1.0"
 dependencies = [
  "bgpfc-bench",
  "bgpfc-bfd",
+ "bgpfc-birdc",
  "bgpfc-bmp",
  "bgpfc-config",
  "bgpfc-control",

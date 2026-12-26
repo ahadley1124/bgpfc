@@ -17,6 +17,7 @@ bgpfc-fib.workspace = true
 bgpfc-fsm.workspace = true
 bgpfc-log.workspace = true
 bgpfc-bmp.workspace = true
+bgpfc-birdc = { workspace = true }
 bgpfc-mrt.workspace = true
 bgpfc-policy.workspace = true
 bgpfc-rib.workspace = true

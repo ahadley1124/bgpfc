@@ -148,8 +148,8 @@ spells them; `bgpfcd` may depend on all three. BFD adds `bgpfcd → bfd → cryp
 both without `wire`, the IGP
 `igpd → {ospf, isis, config, control, fib, policy, sys, log}` and `{ospf, isis} → {igp, crypto,
 wire}` with `config → isis` for its system IDs, areas and levels, MRT files `{bgpfcd, bench} → mrt → wire`, and BMP
-`bgpfcd → bmp → wire`.
-`wire`, `fsm`, `policy`, `config`, `rpki`, `rtr`, `bfd`, `mrt`, and `bmp` must not
+`bgpfcd → bmp → wire`, and BIRD's commands `{bgpfcd, bgpfcctl} → birdc → wire`.
+`wire`, `fsm`, `policy`, `config`, `rpki`, `rtr`, `bfd`, `mrt`, `bmp`, and `birdc` must not
 depend on `sys`. Keep protocol logic pure so it can be tested without sockets or time.
 `bgpfc-prof` is a leaf below `wire`; `wire`, `rib` and `bgpfcd` reach it only
 through their `profiling` feature, so a default build does not link it.
@@ -394,6 +394,10 @@ Ship `contrib/bgpfcd.service` with the ambient-capabilities setup.
 **Control plane.**
 - `bgpfcctl` speaks a line-oriented request/response protocol over a Unix
   socket. Document it in `docs/control.md`.
+- BIRD's commands (`bird.rs`, on `bgpfc-birdc`), for `birdc` over a socket of its own and
+  for `bgpfcctl`: the words, the numbers and the layout of BIRD 2.20.1, put together from
+  the reports that bgpfcctl's own commands show. BIRD is under the GPL: nothing of its
+  code or its help is copied.
 - The HTTP server is hand-written HTTP/1.1 and JSON-only:
   - Bind to loopback only. Reject a non-loopback `listen` address at config
     validation.
@@ -530,6 +534,7 @@ Ship `contrib/bgpfcd.service` with the ambient-capabilities setup.
 | `bgpfc-crypto` | The vectors of the RFCs, and every length about the edges of a block against digests of another implementation. For signatures: RFC 6979 §A.2.5, RFC 8608 §A.2, keys and signatures of OpenSSL, and each octet of a signature or a key changed. Miri, but not for signatures. |
 | `bgpfc-sidecar` | Supervisor state-machine tests with injected time (start, exit, restart backoff, shutdown). Process tests against stub executables that exit, hang, or ignore `SIGTERM`, never against a real Routinator. Its log lines: the level each names, and the validation runs they report. |
 | `bgpfc-mrt` | Records laid out as in the figures of RFC 6396 §4 and RFC 8050 §4, read back by the reader, and a proptest that no record makes the reader panic. What bgpfcd writes, its files and their failures are tested in `bgpfcd`, and by `bgpdump` in `interop/`. |
+| `bgpfc-birdc` | Every short form and expression against what `birdc` 2.20.1 made of it; a proptest that no line makes the parser panic. In `bgpfcd`: the answers over both sockets, a configuration undone and one confirmed; and `birdc` itself in `interop/tests/birdc.rs`, whose answers from BIRD and from bgpfcd are compared. |
 | `bgpfc-bmp` | Messages laid out as in the figures of RFC 7854 §4, read back by the reader, and a proptest that no octets make the reader panic. In `bgpfcd`: that the tables and the changes sent to a station that was there from the start give what one that connects later is sent, in every view; the order of a session, a slow station, one that goes; and `pmbmpd` in `interop/`. |
 | `bgpfc-isis` | PDUs as in the figures of RFC 1142 §9 and of the RFCs of their TLVs, under Miri, and digests that another program computed. Simulated networks as those of `bgpfc-ospf`: LANs whose speaker changes, links cut, routers that start again or stop, keys, overload, two levels with leaking, two topologies, thousands of prefixes in many LSPs, an hour of renewals, and the proptest of random networks. What others say in our name, purges, and numbers that are used up. A fuzz target for PDUs and the engine, whose seeds `cargo test` replays. |
 | `bgpfc-igpd` | Secrets, arguments; the rest in `interop/tests/ospf.rs`: OSPF version 2 and 3 with BIRD and FRR, signed, areas, redistribution, costs by link speed, and BGP that takes the exit which OSPF has nearer; and in `interop/tests/isis.rs`: IS-IS with FRR on a LAN and a link of two, signed, a link that goes and comes back, a stop, two levels with leaking, and two topologies. |

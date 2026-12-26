@@ -112,7 +112,9 @@ impl Drains {
         self.untold
             .extend(before.symmetric_difference(&self.configured));
         let external: BTreeSet<IpAddr> = external(config).collect();
-        self.ordered.retain(|addr, _| external.contains(addr));
+        let there: BTreeSet<IpAddr> = config.neighbors.iter().map(|n| n.addr).collect();
+        // One that is only to be down may be internal.
+        (self.ordered).retain(|addr, o| external.contains(addr) || o.down && there.contains(addr));
     }
 
     /// Carry out `order` for the neighbors of `config`, and say what was
@@ -187,6 +189,39 @@ impl Drains {
         }
     }
 
+    /// Close the sessions with `neighbors` now and keep them closed, with `message` for
+    /// the neighbors (RFC 9003), as BIRD's `disable` does. Those that were not closed.
+    pub(crate) fn stop(
+        &mut self,
+        neighbors: &[IpAddr],
+        message: Option<&str>,
+        now: Instant,
+    ) -> Vec<IpAddr> {
+        let mut named = neighbors.to_vec();
+        named.retain(|a| self.state(*a) != Drain::Down);
+        for addr in &named {
+            let order = Ordered {
+                closes: now,
+                message: message.map(str::to_owned),
+                down: true,
+            };
+            self.ordered.insert(*addr, order);
+        }
+        self.untold.extend(&named);
+        named
+    }
+
+    /// Let the sessions with `neighbors` come up again that an order closed. Those.
+    pub(crate) fn start(&mut self, neighbors: &[IpAddr]) -> Vec<IpAddr> {
+        let mut named = neighbors.to_vec();
+        named.retain(|a| self.state(*a) == Drain::Down);
+        for addr in &named {
+            self.ordered.remove(addr);
+        }
+        self.untold.extend(&named);
+        named
+    }
+
     /// Where the shutdown of `addr` stands.
     pub(crate) fn state(&self, addr: IpAddr) -> Drain {
         match self.ordered.get(&addr) {
@@ -206,6 +241,14 @@ impl Drains {
     /// The Shutdown Communication the session with `addr` closes with.
     pub(crate) fn message(&self, addr: IpAddr) -> Option<String> {
         self.ordered.get(&addr).and_then(|o| o.message.clone())
+    }
+
+    /// The messages of all orders.
+    pub(crate) fn messages(&self) -> Vec<(IpAddr, String)> {
+        let ordered = self.ordered.iter();
+        ordered
+            .filter_map(|(a, o)| Some((*a, o.message.clone()?)))
+            .collect()
     }
 
     /// The neighbors whose routes are to be marked.

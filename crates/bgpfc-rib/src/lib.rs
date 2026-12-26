@@ -852,6 +852,8 @@ struct PeerState {
     adj_in_held: FamilyMap<usize>,
     /// How many of them are stale ones ([`Rib::stale_routes`]), kept likewise.
     adj_in_stale: FamilyMap<usize>,
+    /// How many of them are the best of their destination, kept likewise.
+    chosen: FamilyMap<usize>,
     /// The RFC 4271 §9.2.1.1 pacing state per family.
     pacing: FamilyMap<Pacing>,
     /// Families in which import policy dropped a route this session (see
@@ -945,6 +947,30 @@ impl PeerState {
     }
 }
 
+/// A route that may go to a peer ([`Rib::offered_after`]).
+#[derive(Debug)]
+pub struct Offered<'a> {
+    /// The destination.
+    pub prefix: Prefix,
+    /// Its best route.
+    pub route: RouteRef<'a>,
+    /// The validation state it leaves with.
+    pub leaves: RovState,
+    /// What export policy makes of its attributes; `None` if it rejects the route.
+    pub accepted: Option<Arc<AttrSet>>,
+}
+
+/// The routes of a family ([`Rib::totals`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Totals {
+    /// Those that take part in route selection.
+    pub candidates: usize,
+    /// Those that are held.
+    pub held: usize,
+    /// The chosen ones, one for each destination that has any.
+    pub chosen: usize,
+}
+
 /// Counters about one peer, for the control plane.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PeerStats {
@@ -956,6 +982,8 @@ pub struct PeerStats {
     /// How many of `received` are held and no candidate ([`Held`]), in
     /// the same families and order.
     pub held: Vec<(AddressFamily, usize)>,
+    /// How many of `received` are the best of their destination, likewise.
+    pub chosen: Vec<(AddressFamily, usize)>,
     /// Routes advertised to the peer, per negotiated family.
     pub advertised: Vec<(AddressFamily, usize)>,
     /// The entries of the peer's filters, for each family that it may send some
@@ -970,6 +998,13 @@ pub struct PeerStats {
 /// What became of the UPDATEs of one session, as RFC 7854 §4.8 counts it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InputCounters {
+    /// Routes announced.
+    pub announced: u64,
+    /// Routes withdrawn, whether there were any or not.
+    pub withdrawn: u64,
+    /// Those announced that are kept from the Adj-RIB-In whatever policy says, such as
+    /// looped ones.
+    pub refused: u64,
     /// Routes import policy rejected.
     pub rejected: u64,
     /// Announcements of a route the RIB had, with nothing changed.
@@ -990,6 +1025,9 @@ pub struct InputCounters {
 impl InputCounters {
     /// Add `more` to them.
     fn add(&mut self, more: &InputCounters) {
+        self.announced += more.announced;
+        self.withdrawn += more.withdrawn;
+        self.refused += more.refused;
         self.rejected += more.rejected;
         self.duplicate_announcements += more.duplicate_announcements;
         self.cluster_loops += more.cluster_loops;
@@ -1610,6 +1648,7 @@ impl Rib {
             adj_in_count: FamilyMap::default(),
             adj_in_held: FamilyMap::default(),
             adj_in_stale: FamilyMap::default(),
+            chosen: FamilyMap::default(),
             pacing: FamilyMap::default(),
             filtered: Vec::new(),
             sent: FamilyMap::default(),
@@ -1639,6 +1678,7 @@ impl Rib {
             state.adj_in_count = old.adj_in_count;
             state.adj_in_held = old.adj_in_held;
             state.adj_in_stale = old.adj_in_stale;
+            state.chosen = old.chosen;
             state.stale = old.stale;
         }
         self.s.add(state);
@@ -2241,6 +2281,7 @@ impl Rib {
             if unused(family) {
                 continue;
             }
+            scratch.input.withdrawn += 1;
             if let Some(rejected) = rejected.get_mut(family) {
                 rejected.remove(&(prefix, path.0));
             }
@@ -2290,6 +2331,9 @@ impl Rib {
             if unused(family) {
                 continue;
             }
+            // invariant: an UPDATE has no more than 65535 octets.
+            let count = prefixes.len() as u64;
+            scratch.input.announced += count;
             let paths = (prefixes, path_ids);
             let attrs = match admit(cx, &mut nexthops.pool, info, &update.message, part) {
                 Ok(attrs) => attrs,
@@ -2298,6 +2342,7 @@ impl Rib {
                 // it, and keeping it would keep what the peer no longer
                 // advertises (RFC 7606 §6 on discarding UPDATEs).
                 Err(refused) => {
+                    scratch.input.refused += count;
                     let table = self.tables.get_mut(family);
                     withdraw_each(decide, nexthops, table, family, paths, id, scratch);
                     refused.note(info, family, prefixes, scratch);
@@ -2432,6 +2477,7 @@ impl Rib {
         // Traffic first: what the peers are told, each of them, takes many
         // times as long.
         for d in scratch.dirty.iter().filter(|d| !d.merged) {
+            self.s.note_chosen(d.family, d.old.as_ref(), d.new.as_ref());
             // RFC 4724 §4.1: while route selection is deferred, the speaker
             // "has no routes to advertise to its peers and no routes to
             // update the forwarding state"; the end of the deferral brings
@@ -3026,6 +3072,21 @@ impl Rib {
         family: AddressFamily,
         from: Option<Prefix>,
     ) -> impl Iterator<Item = (Prefix, RouteRef<'_>, RovState)> {
+        let all = self.offered_after(addr, family, from);
+        all.filter(|o| o.accepted.is_none())
+            .map(|o| (o.prefix, o.route, o.leaves))
+    }
+
+    /// The best routes of `family` after `from` that may go to `addr` but for export policy,
+    /// with what that says of them.
+    ///
+    /// Time: O(1) for each destination passed by.
+    pub fn offered_after(
+        &self,
+        addr: IpAddr,
+        family: AddressFamily,
+        from: Option<Prefix>,
+    ) -> impl Iterator<Item = Offered<'_>> {
         let to = (self.s.up_id(addr)).map(|id| &self.s.peer(id).info);
         let table = to.and_then(|to| Some((to, self.tables.get(family)?)));
         table.into_iter().flat_map(move |(to, table)| {
@@ -3039,21 +3100,54 @@ impl Rib {
                 let best = self.s.pool().open(packed);
                 let egress = self.s.egress(by, prefix, &best, to);
                 let attrs = &best.attrs;
-                match (by.policies).export_validated(
-                    to,
-                    family,
-                    self.s.cx.names.subject(prefix),
-                    attrs,
-                    &egress,
-                ) {
-                    Verdict::Reject => {
-                        let route = self.s.route_ref(family, packed, dest.id(0));
-                        Some((prefix, route, egress.state(attrs.as_path())))
-                    }
-                    Verdict::Accept | Verdict::Modified(_) => None,
+                let names = self.s.cx.names.subject(prefix);
+                let verdict = (by.policies).export_validated(to, family, names, attrs, &egress);
+                let accepted = match verdict {
+                    Verdict::Accept => Some(Arc::clone(attrs)),
+                    Verdict::Modified(a) => Some(a.pack()),
+                    Verdict::Reject => None,
+                };
+                // No policy can have those go there that say themselves where they stay.
+                let goes = |a: &Arc<AttrSet>| export::permitted(family, a, to);
+                if !accepted.as_ref().is_none_or(goes) {
+                    return None;
                 }
+                Some(Offered {
+                    prefix,
+                    route: self.s.route_ref(family, packed, dest.id(0)),
+                    leaves: egress.state(attrs.as_path()),
+                    accepted,
+                })
             })
         })
+    }
+
+    /// The longest prefix that covers `prefix` and has a route in use.
+    ///
+    /// Time: O(1), a lookup for each length there may be.
+    #[must_use]
+    pub fn longest_match(&self, family: AddressFamily, prefix: Prefix) -> Option<Prefix> {
+        let table = self.tables.get(family)?;
+        (0..=prefix.prefix_len())
+            .rev()
+            .filter_map(|len| Prefix::new(prefix.addr(), len))
+            .find(|p| table.get(*p).is_some_and(|d| d.best().is_some()))
+    }
+
+    /// How many routes of `family` are candidates, how many are held, and how many
+    /// destinations have a chosen one.
+    ///
+    /// Time: O(the peers).
+    #[must_use]
+    pub fn totals(&self, family: AddressFamily) -> Totals {
+        let mut all = Totals::default();
+        for p in self.s.peers.iter().flatten() {
+            let held = p.held(family);
+            all.held += held;
+            all.candidates += p.received(family).saturating_sub(held);
+            all.chosen += p.chosen.get(family).copied().unwrap_or(0);
+        }
+        all
     }
 
     /// Whether an incorrect multiprotocol attribute disabled `family` for
@@ -3111,6 +3205,8 @@ impl Rib {
         for family in taken {
             stats.received.push((family, p.received(family)));
             stats.held.push((family, p.held(family)));
+            let chosen = p.chosen.get(family).copied().unwrap_or(0);
+            stats.chosen.push((family, chosen));
         }
         for family in &p.info.families {
             let offered = p.advertised.get(*family).copied().unwrap_or(0);
@@ -3411,6 +3507,7 @@ impl Sessions {
             self.decide().run(&self.nexthops, dest);
         }
         let new = self.best(dest);
+        self.note_chosen(family, old.as_ref(), new.as_ref());
         if self.path_senders > 0 {
             // They are told of the destination as a whole.
             let best = (old.as_ref(), new.as_ref());
@@ -3475,6 +3572,24 @@ impl Sessions {
         }
         self.forward(family, prefix, (old, new), dest, out);
         self.tell(family, prefix, (old, new), dest, batches);
+    }
+
+    /// The best route to a destination of `family` went from `old` to `new`: count it for
+    /// the peer it is from now, and no longer for that before.
+    ///
+    /// Time: O(1).
+    fn note_chosen(&mut self, family: AddressFamily, old: Option<&Route>, new: Option<&Route>) {
+        let (was, is) = (old.map(|r| r.peer), new.map(|r| r.peer));
+        if was == is {
+            return;
+        }
+        for (id, more) in [(was, -1), (is, 1)] {
+            let state = id.and_then(|id| self.peers.get_mut(id.index())?.as_mut());
+            if let Some(state) = state {
+                let n = state.chosen.or_default(family);
+                *n = n.saturating_add_signed(more);
+            }
+        }
     }
 
     /// The FIB change when the best route went from `old` to `new`: when
