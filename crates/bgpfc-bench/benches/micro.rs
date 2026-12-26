@@ -296,7 +296,6 @@ fn decision(filter: Option<&str>, update: &DecodedUpdate) {
         let neighbors: Vec<Neighbor> = (1..=n)
             .map(|i| Neighbor {
                 compares: bgpfc_rib::peer::Compares::default(),
-                long_lived: bgpfc_rib::LongLived::default(),
                 prepended: None,
                 addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)),
                 kind: PeerKind::External,

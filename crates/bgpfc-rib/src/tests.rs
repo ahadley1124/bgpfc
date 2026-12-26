@@ -522,7 +522,6 @@ fn preferred_by(
 ) {
     match step {
         Step::LongLivedStale => {
-            info.options.long_lived.ours = true;
             if !preferred {
                 a.add_community(Community::LLGR_STALE);
             }

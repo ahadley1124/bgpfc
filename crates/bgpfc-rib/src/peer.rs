@@ -25,6 +25,7 @@ use crate::bgpsec::PathSigning;
 use crate::edge::Edge;
 use crate::flows::FlowValidation;
 use crate::limits::{Counted, PrefixLimit};
+use crate::local::LocalSource;
 use crate::reflection::Reflector;
 use crate::restart::Restart;
 
@@ -282,20 +283,20 @@ impl SessionOptions {
 /// (RFC 9494 §3.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LongLived {
-    /// We did: its routes with the `LLGR_STALE` community are the least
-    /// preferred, go only where the capability came from, and keep the
-    /// community (§4.3).
-    pub ours: bool,
-    /// The neighbor did: it may be sent such routes (§4.3).
+    /// The neighbor did: it may be sent routes with the `LLGR_STALE` community (§4.3).
     pub theirs: bool,
 }
 
-impl LongLived {
-    /// Whether §4.3 is about a route with `attrs` that came over a session
-    /// of these.
-    pub(crate) fn stale(self, attrs: &AttrSet) -> bool {
-        self.ours && attrs.has_community(Community::LLGR_STALE)
-    }
+/// Whether RFC 9494 §4.3 is about a route with `attrs` that came from `from`: it has the
+/// `LLGR_STALE` community, and so is the least preferred, goes only where the capability came
+/// from, and keeps the community. Not one of our own, whose session cannot have ended.
+///
+/// NOTE(interop): §4.3 binds a speaker that has advertised the capability to the neighbor. BIRD
+/// goes by the community alone, and so do we.
+///
+/// Time: O(log c), c the communities.
+pub(crate) fn is_long_lived_stale(from: IpAddr, attrs: &AttrSet) -> bool {
+    attrs.has_community(Community::LLGR_STALE) && LocalSource::of(from).is_none()
 }
 
 /// The ASes that we are in. Without a confederation both are the same one.

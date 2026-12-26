@@ -331,7 +331,7 @@ Value syntax:
 | `ipv4`, `ip` | dotted quad; `ip` also accepts an IPv6 address |
 | `host` | an `ip` (IPv6 without brackets), or a host name: dot-separated labels of letters, digits and hyphens, none starting or ending with a hyphen, the last not all digits (RFC 1123 §2.1), optionally ending in `.` |
 | `prefix` | `address/length`; host bits are zeroed |
-| `community` | `asn:value` with 16-bit halves, or a well-known one by name: `no-export`, `no-advertise`, `no-export-subconfed` (RFC 1997), `no-peer` (RFC 3765), `accept-own` (RFC 7611), `blackhole` (RFC 7999), `graceful-shutdown` (RFC 8326), `llgr-stale`, `no-llgr` (RFC 9494). Output uses the names too; bgpfcd acts by itself on the first three only |
+| `community` | `asn:value` with 16-bit halves, or a well-known one by name: `no-export`, `no-advertise`, `no-export-subconfed` (RFC 1997), `no-peer` (RFC 3765), `accept-own` (RFC 7611), `blackhole` (RFC 7999), `graceful-shutdown` (RFC 8326), `llgr-stale`, `no-llgr` (RFC 9494). Output uses the names too; bgpfcd acts by itself on the first three and on `llgr-stale` (see **Long-Lived Graceful Restart**) |
 | `ext-community` | `as2:SUB:ASN:LOCAL`, `as4:SUB:ASN:LOCAL`, `ipv4:SUB:ADDR:LOCAL` (prefix the kind with `nt-` for non-transitive), or `0x` and 16 hex digits |
 | `large-community` | `global:local1:local2`, each 32-bit |
 | `community-pattern` | a `community`, `ext-community` or `large-community`, whichever the set is of, in which `*` (any) or `A-B` (from A to B) may stand for a number; not for the form of an extended community (`as2`), nor `A-B` for its address |
@@ -1530,9 +1530,10 @@ Once the neighbor's Restart Time is over, or at once if that is 0:
   not, or before that as other stale routes do: at its End-of-RIB, or when it
   comes back without the capability or without the F bit in it.
 
-A route that comes from such a neighbor with `llgr-stale` is stale elsewhere
-and is treated the same. Policy sees the community and cannot take it off. From
-a neighbor without the statement it is a community like any other.
+A route that comes with `llgr-stale` is stale elsewhere and is treated the same,
+from any neighbor, with this statement or without, as BIRD does: it is the last to
+be used, and goes only to neighbors that advertised the capability. Policy sees the
+community and cannot take it off.
 
 It is off by default, and for routes that packets follow hop by hop think twice:
 RFC 9494 §5 warns that "the use of a long-lived stale route could result in a

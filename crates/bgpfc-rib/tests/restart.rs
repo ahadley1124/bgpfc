@@ -79,7 +79,6 @@ fn gr(last: u8, forwarding: bool, long: bool) -> PeerInfo {
             stale_time: STALE,
         }),
     );
-    info.options.long_lived.ours = long;
     info.options.long_lived.theirs = long;
     info
 }

@@ -987,7 +987,8 @@ are marked NOTE(interop) in the rows of RFC 4724 §4, RFC 8538 §4 and RFC 8538
 
 ## RFC 9494 — Long-Lived Graceful Restart
 
-With `long-lived-graceful-restart` (`docs/config.md`); off by default.
+With `long-lived-graceful-restart` (`docs/config.md`); off by default, but for what is done
+with a route that comes with `LLGR_STALE` (§4.3, §4.4).
 
 | RFC § | Requirement (short) | Level | Status | Code | Test |
 |---|---|---|---|---|---|
@@ -1006,7 +1007,7 @@ With `long-lived-graceful-restart` (`docs/config.md`); off by default.
 | 4.2 | The new session has no F bit for the family, no such family or no such capability: the routes go at once | MUST | done | rib/restart.rs `resume_stale`, `keeps_long_lived` | the same |
 | 4.2 | The timer is not changed until the End-of-RIB, and its end during synchronization removes what was not refreshed | MUST NOT | done | rib/restart.rs `Long::until`, `end_of_rib`, `long_lived_expired` | the same |
 | 4.2 | The timer is stopped by the Selection_Deferral_Timer too | MUST NOT | n/a (a speaker that restarted has no stale routes) | | |
-| 4.3, 4.4 | A route with `LLGR_STALE`, received from a neighbor we advertised the capability to or marked by us, is the least preferred | MUST | done | rib/decision.rs `Step::LongLivedStale`, rib/peer.rs `LongLived::stale` | rib tests `each_step_decides_what_the_earlier_ones_leave_tied`, long_lived tests `a_route_that_is_stale_elsewhere_is_stale_here` |
+| 4.3, 4.4 | A route with `LLGR_STALE`, received from a neighbor we advertised the capability to or marked by us, is the least preferred | MUST | done (from any neighbor, as with BIRD (NOTE(interop))) | rib/decision.rs `Step::LongLivedStale`, rib/peer.rs `is_long_lived_stale` | rib tests `each_step_decides_what_the_earlier_ones_leave_tied`, long_lived tests `a_route_that_is_stale_elsewhere_is_stale_here` |
 | 4.3 | Such a route goes only to neighbors that sent the capability | SHOULD NOT | done | rib/lib.rs `exported` | rib long_lived tests, interop long_lived |
 | 4.3 | The community is not removed when the route is advertised | MUST NOT | done (whatever policy says) | rib/lib.rs `exported`, `judge` | rib long_lived tests `a_route_that_is_stale_elsewhere_is_stale_here` |
 | 4.6 | Stale routes to internal neighbors without the capability, with NO_EXPORT and LOCAL_PREF 0 | MAY | todo | | |
