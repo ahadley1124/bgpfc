@@ -155,6 +155,8 @@ numbers. What differs:
 - `show route table all` has no line for the tables `NAME!aux` that BIRD keeps beside those with ROAs.
 - `show route export table` has what a neighbor is sent without `export table on` too.
 - `mrtdump` is refused: `mrt` in a file of bgpfcd's own has every UPDATE written.
+- A list of communities that a filter has left empty is not among the attributes of `show route all`,
+  where BIRD has its name with nothing after it. Neither sends one.
 - The communities of a route are in order, where BIRD has them as they came and were added.
 - `Internal route handling values` are BIRD's numbers for its routes, of which there are none here: they
   are 0.
