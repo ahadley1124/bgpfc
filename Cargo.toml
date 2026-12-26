@@ -21,6 +21,7 @@ bgpfc-bench = { path = "crates/bgpfc-bench" }
 bgpfc-config = { path = "crates/bgpfc-config" }
 bgpfc-control = { path = "crates/bgpfc-control" }
 bgpfc-crypto = { path = "crates/bgpfc-crypto" }
+bgpfc-filter = { path = "crates/bgpfc-filter" }
 bgpfc-fib = { path = "crates/bgpfc-fib" }
 bgpfc-fsm = { path = "crates/bgpfc-fsm" }
 bgpfc-igp = { path = "crates/bgpfc-igp" }

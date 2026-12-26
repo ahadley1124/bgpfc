@@ -1,0 +1,205 @@
+//! What the outcome of a filter depends on, so that it need not run again for a route it
+//! must do the same with.
+
+use crate::tree::{Attribute, Block, Does, Expr, Function, Known, Piece};
+
+/// What a filter or a function looks at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Uses(u8);
+
+impl Uses {
+    /// What the route is to.
+    pub const NET: Uses = Uses(1);
+    /// Its validation state, of the origin or of the path.
+    pub const VALIDITY: Uses = Uses(2);
+    /// Who it came from.
+    pub const PEER: Uses = Uses(4);
+    /// Where the kernel sends packets to its next hop.
+    pub const WAY: Uses = Uses(8);
+    /// It sets something of the route from what of it is not an attribute: which way it
+    /// went does not say what it did.
+    pub const CARRIES: Uses = Uses(16);
+    /// What a function returns comes from what of the route is not an attribute.
+    const RETURNS: Uses = Uses(32);
+    /// It sets something of the route.
+    pub const SETS: Uses = Uses(64);
+    /// It prints.
+    pub const PRINTS: Uses = Uses(128);
+
+    /// Whether it does all of `what`.
+    #[must_use]
+    pub fn has(self, what: Uses) -> bool {
+        self.0 & what.0 == what.0
+    }
+
+    fn add(&mut self, what: Uses) {
+        self.0 |= what.0;
+    }
+}
+
+/// What is looked at while going through one body.
+struct Walk {
+    all: Uses,
+    /// Whether a variable may have come from what is not an attribute.
+    vars: bool,
+}
+
+/// What `body` depends on. `given` says whether what a function is given may be from what
+/// of the route is not an attribute, which it has to take as so.
+pub(crate) fn of(body: &Block, given: bool) -> Uses {
+    // A variable set after it is read in a loop, or before, counts all the same.
+    let mut vars = given;
+    loop {
+        let mut walk = Walk {
+            all: Uses::default(),
+            vars,
+        };
+        walk.block(body);
+        if walk.vars == vars {
+            return walk.all;
+        }
+        vars = walk.vars;
+    }
+}
+
+impl Walk {
+    fn block(&mut self, block: &Block) {
+        for s in block {
+            self.statement(&s.does);
+        }
+    }
+
+    fn statement(&mut self, does: &Does) {
+        match does {
+            Does::Let(_, e) => {
+                let from = self.expr(e);
+                self.vars |= from;
+            }
+            Does::Set(_, e) => {
+                self.all.add(Uses::SETS);
+                if self.expr(e) {
+                    self.all.add(Uses::CARRIES);
+                }
+            }
+            Does::Unset(_) => self.all.add(Uses::SETS),
+            Does::If(e, a, b) => {
+                self.expr(e);
+                self.block(a);
+                self.block(b);
+            }
+            Does::Case(e, _, blocks, other) => {
+                self.expr(e);
+                for b in blocks {
+                    self.block(b);
+                }
+                self.block(other);
+            }
+            Does::For(_, e, b) => {
+                let from = self.expr(e);
+                self.vars |= from;
+                self.block(b);
+            }
+            Does::Return(e) => {
+                if self.expr(e) {
+                    self.all.add(Uses::RETURNS);
+                }
+            }
+            Does::Accept | Does::Reject => {}
+            Does::Print(all, _) => {
+                self.all.add(Uses::PRINTS);
+                for e in all {
+                    self.expr(e);
+                }
+            }
+            Does::Call(e) => {
+                self.expr(e);
+            }
+        }
+    }
+
+    /// Whether the value of `e` may be from what of the route is not an attribute.
+    fn expr(&mut self, e: &Expr) -> bool {
+        match e {
+            Expr::Is(_) => false,
+            Expr::Var(_) => self.vars,
+            Expr::Get(a) => self.attribute(*a),
+            Expr::Two(_, two)
+            | Expr::And(two)
+            | Expr::Or(two)
+            | Expr::Pair(two)
+            | Expr::Ec(_, two) => {
+                let a = self.expr(&two.0);
+                self.expr(&two.1) || a
+            }
+            Expr::Not(e) | Expr::Defined(e) | Expr::Format(e) | Expr::FromHex(e) => self.expr(e),
+            Expr::Of(_, e, given) => {
+                let a = self.expr(e);
+                given.as_ref().is_some_and(|g| self.expr(g)) || a
+            }
+            Expr::Lc(three) => self.each(&**three),
+            Expr::Mask(pieces) => pieces.iter().fold(false, |a, p| match p {
+                Piece::Step(_) => a,
+                Piece::Value(e) => self.expr(e) || a,
+            }),
+            Expr::Call(f, given) => self.call(f, given),
+            Expr::Again(given) => {
+                let from = self.each(given);
+                self.vars |= from;
+                // What it returns may be from there.
+                true
+            }
+            Expr::Roa(_, of) => {
+                self.all.add(Uses::VALIDITY);
+                if let Some(of) = of {
+                    self.expr(&of.0);
+                    self.expr(&of.1);
+                }
+                true
+            }
+            Expr::Aspa(_, two) => {
+                self.all.add(Uses::VALIDITY);
+                self.expr(&two.0);
+                self.expr(&two.1);
+                true
+            }
+        }
+    }
+
+    /// Every one of `all`, and whether one is from there.
+    fn each(&mut self, all: &[Expr]) -> bool {
+        let mut from = false;
+        for e in all {
+            from |= self.expr(e);
+        }
+        from
+    }
+
+    fn call(&mut self, f: &Function, given: &[Expr]) -> bool {
+        let from = self.each(given);
+        let own = f.uses[usize::from(from)];
+        self.all.add(Uses(own.0 & !Uses::RETURNS.0));
+        own.has(Uses::RETURNS)
+    }
+
+    fn attribute(&mut self, a: Attribute) -> bool {
+        let Attribute::Known(k) = a else {
+            return false;
+        };
+        let what = match k {
+            Known::Net => Uses::NET,
+            Known::Proto | Known::From | Known::Source => Uses::PEER,
+            Known::Gw
+            | Known::Ifname
+            | Known::Ifindex
+            | Known::Weight
+            | Known::Onlink
+            | Known::GwMpls
+            | Known::IgpMetric
+            | Known::LocalMetric => Uses::WAY,
+            _ => return false,
+        };
+        self.all.add(what);
+        // All routes of one UPDATE are from one neighbor.
+        what != Uses::PEER
+    }
+}
