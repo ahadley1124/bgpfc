@@ -517,6 +517,7 @@ fn the_networks_of_interfaces_are_announced() {
         addr: p(prefix).addr(),
     };
     let networks = |all: Vec<OnLink>| KernelUpdate::Changes(vec![KernelChange::Networks(all)]);
+    outputs(|o| rib.kernel(networks(Vec::new()), now(), o));
     let link = on("127.0.0.0/8", 2);
     let there = vec![on("192.0.2.1/32", 2), on("198.51.100.0/24", 3), link];
     let out = outputs(|o| rib.kernel(networks(there), now(), o));

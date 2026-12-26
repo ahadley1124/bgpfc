@@ -2697,7 +2697,9 @@ Two more next hops are not used (RFC 4271 §6.3), whatever they resolve to:
   is not even kept, and logged.
 - From an external neighbor a hop away, without `multihop` and with no
   `ttl-security` above 1, one that is neither the neighbor's address nor on
-  a network of ours, so that it resolves only through a gateway. A third
+  a network that an interface of ours has an address in. A route of the
+  kernel's to the interface alone does not make it one, nor may it be the
+  first or the last address of an IPv4 network, which no host has. A third
   party's address on the shared network of an exchange is fine. `show
   routes` says `next hop not on a shared network`, and the first such route
   of a session is logged. `next-hop-check no;` turns this off for a neighbor
