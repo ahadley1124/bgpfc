@@ -284,10 +284,6 @@ Config {
                     "master4",
                     1,
                 ),
-                (
-                    "master6",
-                    2,
-                ),
             ],
             symbols: {
                 "SECRET",

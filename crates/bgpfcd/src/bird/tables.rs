@@ -57,7 +57,7 @@ fn used<'a>(settings: &'a Settings, kind: &str) -> Option<&'a str> {
     settings.main.iter().find(of_kind).map(|t| &**t)
 }
 
-/// All tables: those that the file declares, and then those that are always there.
+/// All tables that there are.
 fn all(v: &View) -> Vec<Listed> {
     let config = &*v.config;
     let family_of = |kind: &str| {
@@ -80,9 +80,7 @@ fn all(v: &View) -> Vec<Listed> {
     };
     let mut found: Vec<Listed> = Vec::new();
     let always = |name: &str| name == "master4" || name == "master6";
-    let mut listed: Vec<&(Arc<str>, u8)> = settings.tables.iter().collect();
-    listed.sort_by_key(|t| always(&t.0));
-    for (name, kind) in listed {
+    for (name, kind) in &settings.tables {
         let kind = net_word(*kind);
         let plane = v.plane_of(name);
         let is_used = plane > 0 || used(settings, kind) == Some(&**name);

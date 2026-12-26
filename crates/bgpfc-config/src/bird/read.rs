@@ -38,6 +38,9 @@ pub(super) struct File {
     pub(super) mrtdump_all: bool,
     /// The tables, by name, with their kind.
     pub(super) tables: Vec<Table>,
+    /// Those that there are, in the order in which BIRD comes to have them: `master4` and
+    /// `master6` once something is about routes of their kind.
+    pub(super) created: Vec<Arc<str>>,
     /// The protocols, templates among them.
     pub(super) protocols: Vec<Protocol>,
     /// `cli "path" { ... }`.
@@ -234,11 +237,33 @@ const NOT_HERE: [(&str, &str); 9] = [
     ("snmp", "bgpfc has no `snmp` protocol"),
 ];
 
+impl File {
+    /// The tables that there are, in the order in which BIRD comes to have them, with their
+    /// kinds.
+    pub(super) fn created(&self) -> impl Iterator<Item = (Arc<str>, u8)> {
+        // A `static` protocol looks for next hops of both kinds.
+        let all = self.protocols.iter().filter(|p| !p.is_template);
+        let is_static = all.clone().any(|p| matches!(p.kind, Kind::Static(_)));
+        let more = USUAL
+            .map(|t| t.0)
+            .into_iter()
+            .filter(move |t| is_static && !self.created.iter().any(|c| **c == **t));
+        let names = self.created.iter().cloned().chain(more.map(Arc::from));
+        names.filter_map(|name| {
+            let kind = self.tables.iter().find(|t| t.name == name)?.kind;
+            Some((name, kind))
+        })
+    }
+}
+
+/// The tables that are there without being defined, with their kind.
+const USUAL: [(&str, u8); 2] = [("master4", 1), ("master6", 2)];
+
 impl<'p, 'a> Reader<'p, 'a> {
     pub(super) fn new(p: &'p mut Parser<'a>) -> Reader<'p, 'a> {
         let mut file = File::default();
         // They are there without being defined.
-        for (name, kind) in [("master4", 1), ("master6", 2)] {
+        for (name, kind) in USUAL {
             p.symbols.define(name, Symbol::Table(kind));
             file.tables.push(Table {
                 name: name.into(),
@@ -706,8 +731,23 @@ impl<'p, 'a> Reader<'p, 'a> {
             }
         }
         self.file.tables.retain(|t| t.name != name);
+        self.created(&name);
         self.file.tables.push(Table { name, kind });
         Ok(())
+    }
+
+    /// There is a table `name` now.
+    fn created(&mut self, name: &str) {
+        if !self.file.created.iter().any(|t| **t == *name) {
+            self.file.created.push(name.into());
+        }
+    }
+
+    /// The table that is there for each kind without being defined, if it is of any use.
+    fn created_for(&mut self, kind: u8) {
+        if let Some((name, _)) = USUAL.iter().find(|t| t.1 == kind) {
+            self.created(name);
+        }
     }
 
     fn table_option(&mut self) -> Read<()> {
@@ -927,6 +967,7 @@ impl<'p, 'a> Reader<'p, 'a> {
         channels: &mut Vec<Channel>,
         is_bgp: bool,
     ) -> Read<()> {
+        self.created_for(kind);
         let at = self.p.words.last().clone();
         let found = channels.iter().position(|c| c.name == name);
         if found.is_some_and(|n| !channels[n].inherited) {
@@ -958,7 +999,10 @@ impl<'p, 'a> Reader<'p, 'a> {
     pub(super) fn table_name(&mut self, kind: u8) -> Read<Arc<str>> {
         let name = self.p.name()?;
         match self.p.symbols.get(&name) {
-            Some(Symbol::Table(k)) if kind == 0 || *k == kind => Ok(name.into()),
+            Some(Symbol::Table(k)) if kind == 0 || *k == kind => {
+                self.created(&name);
+                Ok(name.into())
+            }
             Some(Symbol::Table(_)) => Err(self.p.wrong("Incompatible table type")),
             _ => Err(self.p.wrong(format!("{name}: no such table"))),
         }

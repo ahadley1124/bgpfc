@@ -179,11 +179,7 @@ fn one(
         config,
         bird: Settings {
             symbols,
-            tables: file
-                .tables
-                .iter()
-                .map(|t| (Arc::clone(&t.name), t.kind))
-                .collect(),
+            tables: file.created().collect(),
             ..Settings::default()
         },
         pos,
