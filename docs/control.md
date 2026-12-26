@@ -1,13 +1,15 @@
 # Control plane
 
-`bgpfcd` answers operators two ways (AGENTS.md §3, "Control plane"): a
-line protocol on a Unix socket, spoken by `bgpfcctl`, and an HTTP/1.1 JSON
-API on a loopback address. Both run the same commands; the data comes from
+`bgpfcd` answers operators three ways (AGENTS.md §3, "Control plane"): a
+line protocol on a Unix socket, spoken by `bgpfcctl`, BIRD's commands on
+another for `birdc` ([BIRD's commands](#birds-commands)), and an HTTP/1.1 JSON
+API on a loopback address. The data comes from
 the daemon's threads over request/response channels. Configuration:
 
 ```
 control {
     socket /run/bgpfc/bgpfc.sock;
+    bird-socket /run/bgpfc/bird.ctl;    # for BIRD's birdc
     http {
         listen 127.0.0.1:8179;    # loopback only; validation rejects anything else
         writes no;                # yes enables the write endpoints
@@ -102,6 +104,57 @@ writes each part as it comes, so the listing is not one snapshot: a
 route that changes meanwhile may show either way. If the daemon cannot
 finish a listing, the response ends without its `.` line, which the client
 reports as an error.
+
+## BIRD's commands
+
+Who knows BIRD can go on with what they know. bgpfcd takes the commands of BIRD
+2.20.1, with their options, and answers in the lines that BIRD has for them, with
+their numbers. There are three ways to them:
+
+```
+birdc -s /run/bgpfc/bird.ctl show protocols    # BIRD's own client: `bird-socket` in the configuration
+bgpfcctl show protocols                        # what is no command of bgpfcctl's own is taken for one of BIRD's
+bgpfcctl bird show status                      # always BIRD's; `bgpfcctl bird` alone reads one after the other
+```
+
+`birdc` and `bgpfcctl` take short forms, such as `sh ro for 192.0.2.1`, and list with `?`
+what may come next. Programs that read `birdc`'s output or talk to BIRD's socket themselves
+can do so with bgpfcd's. Whoever may open the socket may do everything, as with BIRD:
+`restrict` leaves a client only what changes nothing, for the rest of its session.
+
+A neighbor is a protocol, by the `name` in its block, or else `bgp1`, `bgp2` and so on in
+the order of the configuration; its address is taken for a name too. Beside them there are
+`device1`, `kernel1` and `kernel2` (the FIB, `down` in dry-run mode), `static1` with `originate`, `rpki1`
+and `bfd1`, which only the configuration turns on and off. The tables are `master4` and `master6`, and
+for the other families `vpn4tab`, `flow4tab` and so on.
+
+| Command | In bgpfcd |
+|---|---|
+| `show status`, `show protocols [all] [NAME\|"PATTERN"]`, `show interfaces [summary]`, `show symbols`, `show static`, `show bfd sessions`, `show mpls ranges` | as in BIRD |
+| `show route [[for\|in] NET\|IP] [table T\|all] [filter { ... }\|where EXPRESSION] [all] [primary] [filtered] [export\|preexport\|noexport\|exported P] [protocol P] [stats\|count]` | as in BIRD. The networks are in order. The time of a route is when the session it came in came up: when each last changed would take a quarter more memory. `filtered` lists the held routes: those an import policy rejects are not kept |
+| `disable`, `enable`, `restart`, `reload [in\|out]` `NAME\|"PATTERN"\|all ["MESSAGE"]` | as in BIRD, MESSAGE for the neighbor (RFC 9003). `disable` lasts until `enable` or the next start, and over reloads |
+| `configure [soft] ["FILE"] [timeout [N]]`, `configure check\|confirm\|undo\|status` | as in BIRD. FILE is in bgpfcd's language. `soft` leaves the routes that are there as they are where only policies changed |
+| `down`, `graceful restart` | as in BIRD. The second leaves without a word to the neighbors, and the kernel's routes in place, for a start with `graceful-restart yes` to go on from |
+| `eval EXPRESSION` | constants, sets, paths, communities and their operators; no functions of a configuration |
+| `show memory` | what the process has, all together |
+| `mrt dump table T to "FILE"` | the Adj-RIBs-In of all families, as `dump mrt`; no `where` |
+| `dump routes\|protocols\|interfaces\|resources "FILE"` | what `show` says of them, in a file that must not be there yet |
+| `debug NAME all\|off` | bgpfcd has one log for all, whose level this raises to `debug` and puts back |
+| `timeformat`, `restrict`, `echo off`, `mrtdump off` | as in BIRD; there is nothing to echo |
+| `show ospf ...`, `show rip ...`, `show babel ...`, `show radv ...` | that there is none running, as BIRD without it says. OSPF and IS-IS are bgpfc-igpd's, with commands of its own (`docs/igp.md`) |
+
+In a filter there are all attributes of BGP, `net`, `proto`, `source`, `from`, `gw`, `ifname`,
+`preference` and the others of a route, `~`, `defined()`, `roa_check(T)`, the methods of
+paths and lists that tell something of them, and the statements `if`, `accept` and
+`reject`. There are no variables, no `case` and no functions, and a filter changes nothing
+of a route. The names of bgpfcd's policies are no filters of BIRD's.
+
+`Route change stats` count what came since the session came up, in all families together, and have
+`---` for what bgpfcd does not count. The errors for commands that are wrong have the same number, and the
+same words where there is one way to be wrong.
+
+`show route count` is O(p), p the neighbors, and `show route NET` and `show route for IP` are O(1). A
+listing is O(n), 4096 routes at a time.
 
 ## HTTP API
 

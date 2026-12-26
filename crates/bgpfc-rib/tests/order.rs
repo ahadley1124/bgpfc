@@ -438,6 +438,8 @@ fn check_counts(rib: &Rib, infos: &[PeerInfo]) {
             .collect();
         let held = routes.iter().filter(|r| r.held.is_some()).count();
         let stats = rib.peer_stats(info.addr).unwrap();
+        let chosen = rib.loc_rib(V4).filter(|(_, r)| r.peer == info.addr);
+        assert_eq!(stats.chosen, [(V4, chosen.count())], "{}", info.addr);
         assert_eq!(stats.received, vec![(V4, routes.len())], "{}", info.addr);
         assert_eq!(stats.held, vec![(V4, held)], "{}", info.addr);
         let listed = rib.held(V4).filter(|(_, r)| r.peer == info.addr).count();

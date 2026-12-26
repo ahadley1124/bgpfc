@@ -30,7 +30,7 @@ pub(crate) const PROFILING_USAGE: &str =
 ";
 
 /// Parsed arguments.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Args {
     /// The configuration file.
     pub(crate) config: PathBuf,

@@ -2320,6 +2320,7 @@ mod tests {
             systemd: crate::lifecycle::Systemd::default(),
             inbox: sync_channel(1).0,
             stopping: None,
+            history: crate::bird::coordinator::History::new(),
         };
         coordinator.shutdown();
         fib.join().unwrap();

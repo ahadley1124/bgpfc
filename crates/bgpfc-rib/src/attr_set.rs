@@ -524,7 +524,9 @@ impl AttrSet {
         })
     }
 
-    fn forward(&self) -> Forward {
+    /// Whether packets go by it, and how.
+    #[must_use]
+    pub fn forward(&self) -> Forward {
         if self.flags.has(Flags::DISCARD) {
             Forward::Discard
         } else if self.flags.has(Flags::KERNEL) {

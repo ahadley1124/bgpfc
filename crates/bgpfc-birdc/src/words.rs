@@ -86,7 +86,7 @@ fn next(rest: &str, first: char) -> Result<(Token, &str), String> {
         };
         return Ok((token, left));
     }
-    if let Some(found) = address(rest) {
+    if let Some(found) = address(rest)? {
         return Ok(found);
     }
     if let Some(empty) = EMPTY.into_iter().find(|e| rest.starts_with(e)) {
@@ -110,7 +110,10 @@ fn next(rest: &str, first: char) -> Result<(Token, &str), String> {
 }
 
 /// An address or a prefix at the beginning of `rest`.
-fn address(rest: &str) -> Option<(Token, &str)> {
+///
+/// # Errors
+/// It is a prefix with bits set after its length.
+fn address(rest: &str) -> Result<Option<(Token, &str)>, String> {
     let text = run(rest, |c| c.is_ascii_hexdigit() || c == ':' || c == '.');
     // An IPv4 one ends with its fourth number, whatever follows: `10.0.0.1..10.0.0.9`, or
     // `10.0.0.1.is_v4`.
@@ -124,20 +127,27 @@ fn address(rest: &str) -> Option<(Token, &str)> {
     let text = v4.filter(|_| !text.contains(':')).unwrap_or(text);
     // A range of numbers has two dots, and a word may be of these letters.
     if !text.contains(':') && text.matches('.').count() < 3 {
-        return None;
+        return Ok(None);
     }
-    let addr: IpAddr = text.parse().ok()?;
+    let Ok(addr) = text.parse::<IpAddr>() else {
+        return Ok(None);
+    };
     let left = after(rest, text);
     if let Some(rest) = left.strip_prefix('/') {
         let digits = run(rest, |c| c.is_ascii_digit());
         if let Ok(len) = digits.parse()
             && let Some(prefix) = Prefix::new(addr, len)
-            && prefix.addr() == addr
         {
-            return Some((Token::Net(prefix), after(rest, digits)));
+            if prefix.addr() != addr {
+                let v = if addr.is_ipv4() { 4 } else { 6 };
+                return Err(format!(
+                    "Invalid IPv{v} prefix {addr}/{len}, maybe you wanted {prefix}"
+                ));
+            }
+            return Ok(Some((Token::Net(prefix), after(rest, digits))));
         }
     }
-    Some((Token::Ip(addr), left))
+    Ok(Some((Token::Ip(addr), left)))
 }
 
 /// The tokens of a command, taken one after the other.
@@ -208,7 +218,7 @@ impl Tokens {
     pub fn unexpected(&self) -> String {
         match self.peek() {
             Some(t) => format!("syntax error, unexpected {t}"),
-            None => "syntax error, unexpected end of command".to_owned(),
+            None => "syntax error, unexpected END".to_owned(),
         }
     }
 }
@@ -299,7 +309,7 @@ mod tests {
         assert!(split("show \"route").is_err());
         assert!(split("4294967296").is_err());
         assert!(split("show %").unwrap_err().contains('%'));
-        // A prefix with bits after its length is an address, and then something else.
-        assert_eq!(shown("10.0.0.1/8"), ["10.0.0.1", "/", "8"]);
+        let e = split("10.0.0.1/8").unwrap_err();
+        assert!(e.contains("10.0.0.0/8"), "{e}");
     }
 }

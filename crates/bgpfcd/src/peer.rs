@@ -38,13 +38,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bgpfc_bmp::Down;
-use bgpfc_fsm::{Action, Event, Fsm, Session, State};
+use bgpfc_fsm::{Action, Event, Fsm, SendHoldTime, Session, State, TimerKind};
 use bgpfc_log::Level;
 use bgpfc_wire::attribute::PathAttribute;
 use bgpfc_wire::bgpsec::SignedFamilies;
 use bgpfc_wire::capability::Capability;
 use bgpfc_wire::error::{CeaseSubcode, DecodeError, ErrorCode, OpenSubcode};
-use bgpfc_wire::header::{MAX_EXTENDED_MESSAGE_LEN, MAX_MESSAGE_LEN, MessageType, frame};
+use bgpfc_wire::header::{
+    HEADER_LEN, MAX_EXTENDED_MESSAGE_LEN, MAX_MESSAGE_LEN, MessageType, frame,
+};
 use bgpfc_wire::keepalive::KEEPALIVE;
 use bgpfc_wire::notification::{NotificationMessage, max_data_len};
 use bgpfc_wire::open::OpenMessage;
@@ -1155,7 +1157,32 @@ impl Peer {
             restart_limit_reached: !self.fsm.automatic_start_allowed(),
             restart_time: self.cfg.fsm.graceful_restart.map(|g| g.restart_time),
             reflector: self.cfg.settings.reflector,
+            timers: [TimerKind::Hold, TimerKind::Keepalive, TimerKind::SendHold].map(|k| {
+                let deadline = self.fsm.timer(k).deadline()?;
+                Some(deadline.saturating_duration_since(now))
+            }),
+            send_hold_time: self
+                .session
+                .as_ref()
+                .and_then(|s| match self.cfg.fsm.send_hold_time {
+                    // RFC 9687 §6.
+                    SendHoldTime::Default => {
+                        let twice = Duration::from_secs(2 * u64::from(s.hold_time.secs()));
+                        Some(twice.max(Duration::from_secs(480)))
+                    }
+                    SendHoldTime::Fixed(d) => Some(d),
+                    SendHoldTime::Disabled => None,
+                }),
+            opens: self.opens(),
         }
+    }
+
+    /// The OPENs of the session that is up.
+    fn opens(&self) -> Option<Box<crate::messages::Opens>> {
+        let c = self.conn.as_ref().filter(|_| self.session.is_some())?;
+        // Both begin with the header (RFC 4271 §4.1).
+        let read = |m: &[u8]| OpenMessage::decode(m.get(HEADER_LEN..)?).ok();
+        Some(Box::new((read(&c.sent_open)?, read(&c.received_open)?)))
     }
 
     /// What the RIB thread flagged because the queue was full when it had

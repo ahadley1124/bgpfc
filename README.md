@@ -99,6 +99,9 @@ client, a small localhost HTTP/JSON API for inspecting the running daemon, and
 - Graceful shutdown (RFC 8326): `bgpfcctl graceful-shutdown ADDR` marks the
   routes of a session, both ways, so that traffic moves to other paths while
   it still works, then closes it and keeps it down until told otherwise.
+- The commands of BIRD 2.20.1, with its options and its output: BIRD's own `birdc`
+  connects to bgpfcd (`bird-socket`), and `bgpfcctl show protocols` or `show route for
+  ADDR` works as well ([`docs/control.md`](docs/control.md), "BIRD's commands").
 - `bgpfcctl` over a Unix socket and a loopback HTTP/JSON API, including reload
   with a configuration diff ([`docs/control.md`](docs/control.md)); a changed
   import policy applies at once to the routes already received. Routes an
@@ -462,6 +465,7 @@ fib {
 
 control {
     socket /run/bgpfc/bgpfc.sock;
+    bird-socket /run/bgpfc/bird.ctl;    # birdc -s /run/bgpfc/bird.ctl
     http {
         listen 127.0.0.1:8179;
         writes no;       # reload/clear via HTTP are disabled by default

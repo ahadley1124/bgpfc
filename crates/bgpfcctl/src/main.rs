@@ -1,7 +1,10 @@
 //! `bgpfcctl`: command-line client for `bgpfcd` over its Unix socket
 //! (`docs/control.md`). The words on the command line are the request;
-//! the daemon's body lines are printed as they are.
+//! the daemon's body lines are printed as they are. What is no command of its own is taken
+//! for one of BIRD's ([`bird`]).
 #![forbid(unsafe_code)]
+
+mod bird;
 
 use std::io::{BufReader, BufWriter, Write};
 use std::os::unix::net::UnixStream;
@@ -44,6 +47,11 @@ commands:
   reload
   fib mode dry-run|install
   stats                     (bgpfcd built with --features profiling)
+
+BIRD's commands, as birdc takes them, in full or in short:
+  show protocols [all]      and all others: `bgpfcctl show route for ADDR`
+  bird COMMAND              for one that bgpfcctl has too, as `show status`
+  bird                      to type them one after the other; `?` lists them
 ";
 
 fn main() {
@@ -70,7 +78,14 @@ fn main() {
         eprint!("{USAGE}");
         std::process::exit(2);
     }
+    if args[0] == "bird" {
+        std::process::exit(bird::run(&socket, &args[1..]));
+    }
     match talk(&socket, &args) {
+        // `docs/control.md`, "BIRD's commands".
+        Ok(Err(m)) if m.starts_with("unknown command") && bird::knows(&args) => {
+            std::process::exit(bird::run(&socket, &args));
+        }
         Ok(Ok(())) => {}
         Ok(Err(m)) => {
             eprintln!("bgpfcctl: {m}");

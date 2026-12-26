@@ -1965,6 +1965,82 @@ fn route_report(rib: &Rib, prefix: Prefix, r: &bgpfc_rib::RouteRef<'_>, best: bo
     }
 }
 
+/// Every route to `prefix`. RFC 6811 §2: the Adj-RIBs-In keep a route held for its state; it
+/// comes after the candidates, of which the first is the best.
+fn routes_to(rib: &Rib, family: AddressFamily, prefix: Prefix) -> Vec<RouteReport> {
+    let routes = rib.routes(family, prefix);
+    let routes = routes.iter().enumerate();
+    routes
+        .map(|(i, r)| route_report(rib, prefix, r, i == 0 && r.held.is_none()))
+        .collect()
+}
+
+/// Answers [`RibQuery::Routes`].
+fn routes(
+    rib: &Rib,
+    family: AddressFamily,
+    (prefix, after): (Option<Prefix>, Option<Prefix>),
+    which: Which,
+) -> Vec<RouteReport> {
+    if let Some(prefix) = prefix {
+        return match which {
+            Which::Longest => (rib.longest_match(family, prefix))
+                .map_or_else(Vec::new, |p| routes_to(rib, family, p)),
+            _ => (routes_to(rib, family, prefix).into_iter())
+                .filter(|r| which != Which::Held || r.held.is_some())
+                .collect(),
+        };
+    }
+    match which {
+        Which::Used => (rib.loc_rib_after(family, after).take(PAGE))
+            .map(|(prefix, b)| route_report(rib, prefix, &b, true))
+            .collect(),
+        Which::Held => {
+            let mut page: Vec<RouteReport> = Vec::new();
+            for (prefix, r) in rib.held_after(family, after) {
+                // A page ends between two destinations, so that the next,
+                // after the last prefix, misses none of their routes.
+                if page.len() >= PAGE && page.last().is_some_and(|l| l.prefix != prefix) {
+                    break;
+                }
+                page.push(route_report(rib, prefix, &r, false));
+            }
+            page
+        }
+        Which::Every | Which::Longest => {
+            let mut page: Vec<RouteReport> = Vec::new();
+            for (prefix, routes) in rib.adj_ribs_in_after(family, after) {
+                if page.len() >= PAGE {
+                    break;
+                }
+                page.extend(routes.enumerate().map(|(i, r)| {
+                    let best = i == 0 && r.held.is_none();
+                    route_report(rib, prefix, &r, best)
+                }));
+            }
+            page
+        }
+        Which::Refused(addr) => (rib.refused_after(addr, family, after).take(PAGE))
+            .map(|(prefix, r, leaves)| {
+                let mut report = route_report(rib, prefix, &r, true);
+                report.rov_set = Some(leaves).filter(|s| *s != report.rov);
+                report
+            })
+            .collect(),
+        Which::Offered(addr) => (rib.offered_after(addr, family, after).take(PAGE))
+            .map(|o| route_report(rib, o.prefix, &o.route, true))
+            .collect(),
+        Which::Exported(addr) => (rib.offered_after(addr, family, after))
+            .filter_map(|o| {
+                let mut report = route_report(rib, o.prefix, &o.route, true);
+                report.attrs = o.accepted?;
+                Some(report)
+            })
+            .take(PAGE)
+            .collect(),
+    }
+}
+
 fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
     match q {
         // The loop answers it.
@@ -1986,65 +2062,13 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
                 None => rib.peers().map(of).collect(),
             })
         }
+        RibQuery::Totals(family) => RibReply::Totals(rib.totals(*family)),
         RibQuery::Routes {
             family,
-            prefix: Some(prefix),
+            prefix,
+            after,
             which,
-            ..
-        } => RibReply::Routes(
-            // RFC 6811 §2: the Adj-RIBs-In keep a route held for its
-            // state; it comes after the candidates, of which the first is
-            // the best.
-            rib.routes(*family, *prefix)
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| *which != Which::Held || r.held.is_some())
-                .map(|(i, r)| route_report(rib, *prefix, r, i == 0 && r.held.is_none()))
-                .collect(),
-        ),
-        RibQuery::Routes {
-            family,
-            prefix: None,
-            after,
-            which: Which::Used,
-        } => RibReply::Routes(
-            rib.loc_rib_after(*family, *after)
-                .take(PAGE)
-                .map(|(prefix, b)| route_report(rib, prefix, &b, true))
-                .collect(),
-        ),
-        RibQuery::Routes {
-            family,
-            prefix: None,
-            after,
-            which: Which::Held,
-        } => {
-            let mut page: Vec<RouteReport> = Vec::new();
-            for (prefix, r) in rib.held_after(*family, *after) {
-                // A page ends between two destinations, so that the next,
-                // after the last prefix, misses none of their routes.
-                if page.len() >= PAGE && page.last().is_some_and(|l| l.prefix != prefix) {
-                    break;
-                }
-                page.push(route_report(rib, prefix, &r, false));
-            }
-            RibReply::Routes(page)
-        }
-        RibQuery::Routes {
-            family,
-            prefix: None,
-            after,
-            which: Which::Refused(addr),
-        } => RibReply::Routes(
-            rib.refused_after(*addr, *family, *after)
-                .take(PAGE)
-                .map(|(prefix, r, leaves)| {
-                    let mut report = route_report(rib, prefix, &r, true);
-                    report.rov_set = Some(leaves).filter(|s| *s != report.rov);
-                    report
-                })
-                .collect(),
-        ),
+        } => RibReply::Routes(routes(rib, *family, (*prefix, *after), *which)),
         RibQuery::Sources => RibReply::Sources(rib.sources().cloned().collect()),
         RibQuery::AdjRibsIn { family, after } => {
             let mut received = bgpfc_rib::ReceivedSets::default();
