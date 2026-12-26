@@ -60,7 +60,8 @@ Routes to the kernel have the protocol number and the metric that BIRD gives the
 as4 off`, `default bgp_med` other than 0, `prefer older`, `interface range`, `onlink`, `cost`
 and `aigp originate` for a channel, `strict bind` together with `free bind`, and the
 limits of restart and stale times. `path metric`, `med metric` and `igp metric` have to be the
-same for all neighbors, as have `rr cluster id` and the confederation. The first
+same for all neighbors, as have `rr cluster id` and the confederation. `secondary`, for the clients
+of a route server, is for all channels of one or for none. The first
 connection does not wait for the `connect delay time`; every other does.
 
 **Tables.** A file may have many tables for IPv4 and for IPv6, with neighbors, static routes and a

@@ -807,7 +807,7 @@ fn session(
         ),
         (r.reflector.is_some_and(|r| r.client), " route-reflector"),
         (
-            n.route_server_client == RouteServerClient::Yes,
+            n.route_server_client != RouteServerClient::No,
             " route-server",
         ),
         (s.four_octet_as, " AS4"),

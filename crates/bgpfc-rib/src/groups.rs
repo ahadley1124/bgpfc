@@ -177,7 +177,7 @@ impl Sessions {
             && p.wanted.is_empty()
             && i.path_limit(family).is_none()
             && i.limit(Counted::Sent, family).is_none()
-            && !i.options.is_client()
+            && !i.options.chooses()
             && i.options.edge == Edge::None
             && !i.options.aigp
             && !bgpsec::sends(family, i)

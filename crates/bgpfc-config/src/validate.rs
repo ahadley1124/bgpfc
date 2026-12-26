@@ -327,7 +327,7 @@ fn unfiltered(cfg: &Config, warnings: &mut Vec<ConfigError>) {
             ));
         }
         // Which is what a route server is for.
-        let client = n.route_server_client == crate::ast::RouteServerClient::Yes;
+        let client = n.route_server_client != crate::ast::RouteServerClient::No;
         if client && cfg.fib.mode == FibMode::Install {
             warnings.push(ConfigError::new(
                 n.pos,
@@ -423,7 +423,7 @@ fn external_only(n: &Neighbor, kind: PeerKind, err: &mut impl FnMut(Pos, String)
             ),
         );
     }
-    if n.route_server_client == crate::ast::RouteServerClient::Yes {
+    if n.route_server_client != crate::ast::RouteServerClient::No {
         err(
             n.pos,
             format!(

@@ -146,3 +146,29 @@ fn no_path_is_hidden_from_a_client() {
     }
     assert_eq!(rib.s.nexthops.pool.len(), 0);
 }
+
+/// BIRD without `secondary`: a client that the best route is kept from has nothing.
+#[test]
+fn a_client_may_be_for_the_best_route_alone() {
+    let clients: Vec<PeerInfo> = (1..=4)
+        .map(|n| {
+            let mut p = peer(n, true);
+            p.options.route_server = crate::peer::RouteServer::BestOnly;
+            p
+        })
+        .collect();
+    let mut rib = server(&clients);
+    let told = |rib: &Rib, n: usize| -> Option<Asn> {
+        let mut has = rib.adj_rib_out(clients[n - 1].addr, V4);
+        has.next().map(|(_, a)| a.as_path().first_asn().unwrap())
+    };
+    let mut best = route(1, &[]);
+    best.communities = vec![Community::new(0, 65_004)].into();
+    for (n, a) in [(2, &route(2, &[64_511])), (1, &best)] {
+        let u = announce(&[NET], a);
+        outputs(|o| rib.update(clients[n - 1].addr, &u, now(), o));
+    }
+    // It is 1's own, for 2 and 3, and not for 4. Our AS is on no path all the same.
+    let has: Vec<_> = (1..=4).map(|n| told(&rib, n)).collect();
+    assert_eq!(has, [None, Some(Asn(65_001)), Some(Asn(65_001)), None]);
+}

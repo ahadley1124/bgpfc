@@ -3904,7 +3904,7 @@ impl Sessions {
             if to.leaving
                 || !to.info.speaks(family)
                 || to.info.path_limit(family).is_some()
-                || to.info.options.is_client()
+                || to.info.options.chooses()
             {
                 continue;
             }
