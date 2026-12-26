@@ -1,6 +1,6 @@
 # 005: quick checks on the cloud machine
 
-Four cores, each run of the tests in a network of its own (`vm-tests/tools/quick.sh`), as root. What has a PASS here needs no other run: go on after the last of them.
+Four cores, each run of the tests in a network of its own (`vm-tests/tools/quick.sh`).
 
 e956ddc quick PASS 115s
 e956ddc quick PASS 39s
@@ -12,3 +12,4 @@ c4d4524 quick PASS 48s
 5d8864a quick PASS 95s
 1ff33ae quick PASS 88s
 4836f6e quick PASS 85s
+9082cb2 quick PASS 136s
