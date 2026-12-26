@@ -16,6 +16,7 @@ rust-version = "1.99"
 # cargo can warn about unused entries.
 [workspace.dependencies]
 bgpfc-bfd = { path = "crates/bgpfc-bfd" }
+bgpfc-birdc = { path = "crates/bgpfc-birdc" }
 bgpfc-bench = { path = "crates/bgpfc-bench" }
 bgpfc-config = { path = "crates/bgpfc-config" }
 bgpfc-control = { path = "crates/bgpfc-control" }
