@@ -616,6 +616,7 @@ impl Seen<'_> {
             None => "RTS_BGP",
             Some(LocalSource::Originated) => "RTS_STATIC",
             Some(LocalSource::Aggregated) => "RTS_AGGREGATED",
+            Some(LocalSource::Crossed | LocalSource::Labeled) => "RTS_L3VPN",
             // The kernel's own, `RTPROT_KERNEL`, are those of interfaces.
             Some(LocalSource::Redistributed) => match self.own(Attribute::Known(krt)) {
                 Value::Int(2) => "RTS_DEVICE",

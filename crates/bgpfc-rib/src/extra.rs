@@ -2,8 +2,10 @@
 //! BGP compares, and attributes of the operator's own, for export policy to see. None of it
 //! is ever sent.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
+use crate::fec::Labeling;
 use crate::multipath::Weighted;
 
 /// What a route has besides its attributes.
@@ -15,8 +17,15 @@ pub struct Extra {
     /// Which of several sources of our own routes it is from, by a number that the
     /// configuration gives them.
     pub source: Option<u16>,
-    /// Where it goes, if that is several ways at once; its next hop is the first of them.
+    /// Where it goes, if that is several ways at once, its next hop being the first of them; or
+    /// all there is to know of that ([`Forward::Hops`](crate::Forward::Hops)).
     pub hops: Option<Arc<[Weighted]>>,
+    /// Of one that has come from another table: the neighbor it was from there.
+    pub from: Option<IpAddr>,
+    /// Of one likewise, what its next hop costs, if that is known.
+    pub cost: Option<u32>,
+    /// Its label here.
+    pub label: Labeling,
     /// The operator's own attributes, each by a number and in octets that policy alone knows
     /// the meaning of; in the order of the numbers.
     pub own: Vec<(u32, Box<[u8]>)>,

@@ -21,6 +21,7 @@ use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Aggregator, Origin, Partial, PathAttribute, code, flags};
 use bgpfc_wire::bgpsec::Signed;
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
+use bgpfc_wire::encap::Encap;
 use bgpfc_wire::link_state;
 use bgpfc_wire::mp::{MpReach, NextHop};
 use bgpfc_wire::nhc::Nhc;
@@ -32,7 +33,7 @@ use bgpfc_wire::update::{DecodedUpdate, PathIds, UpdateMessage};
 
 use crate::attr_set::AttrSet;
 use crate::extra::Extra;
-use crate::nexthop::{Hop, KERNELS};
+use crate::nexthop::{Hop, KERNELS, Target};
 use crate::reflection::Reflection;
 
 /// An optional transitive attribute this implementation does not know,
@@ -102,6 +103,16 @@ pub enum Forward {
     /// Nowhere: a route of a family that is not for forwarding. Its next hop, if
     /// it has one, only says who had the route first, and need not resolve.
     Nowhere,
+    /// To its next hop, if there is a way there; without one the route counts all the same,
+    /// after those with one. A route of a VPN, or to a label, in the tables of a file in
+    /// BIRD's language: whoever is sent it, or takes it into a VRF, is to know of it.
+    Loose,
+    /// The same for a route of EVPN: what its NLRI has besides, no router on the way there is
+    /// to put packets into.
+    Overlay,
+    /// The way that it came with ([`Extra::hops`]), without which it goes nowhere. There is no
+    /// next hop to look for: another table has found it.
+    Hops,
 }
 
 /// Where a route with `next_hop` goes whose traffic is dropped: a route of our own has the way
@@ -261,6 +272,24 @@ pub(crate) fn add_paths(mut m: UpdateMessage, ids: Vec<PathId>) -> UpdateMessage
     }
     m.path_ids = Some(Box::new(path_ids));
     m
+}
+
+impl Forward {
+    /// Whether a route that goes there counts though there is no way to its next hop.
+    pub(crate) const fn is_loose(self) -> bool {
+        matches!(self, Forward::Loose | Forward::Overlay)
+    }
+
+    /// Where a route of `family` from a neighbor goes: with tables as those `in_bird`, a route
+    /// of a VPN goes to its next hop too.
+    pub(crate) const fn of(family: AddressFamily, in_bird: bool) -> Forward {
+        match Codec::of(family) {
+            _ if family.is_unicast() => Forward::NextHop,
+            Some(Codec::Labeled { .. }) if in_bird => Forward::Loose,
+            Some(Codec::Evpn) if in_bird => Forward::Overlay,
+            _ => Forward::Nowhere,
+        }
+    }
 }
 
 impl PathAttrs {
@@ -503,14 +532,27 @@ impl PathAttrs {
     #[must_use]
     pub fn next_hop_addr(&self) -> IpAddr {
         match self.marks.forward {
-            Forward::NextHop | Forward::Given => {}
+            Forward::NextHop | Forward::Given | Forward::Loose | Forward::Overlay => {}
             Forward::Discard => return drops(&self.next_hop),
-            Forward::Kernel | Forward::Nowhere => return KERNELS,
+            Forward::Kernel | Forward::Nowhere | Forward::Hops => return KERNELS,
         }
         match &self.next_hop {
             NextHop::None => KERNELS,
             NextHop::Ipv4(a) => IpAddr::V4(*a),
             NextHop::Ipv6 { global, .. } => IpAddr::V6(*global),
+        }
+    }
+
+    /// The next hop to resolve, as [`AttrSet::target`] has it.
+    #[must_use]
+    pub fn target(&self) -> Target {
+        Target {
+            addr: self.next_hop_addr(),
+            encap: match self.marks.forward {
+                Forward::NextHop | Forward::Loose => Encap::read(&self.nlri_rest),
+                _ => Encap::None,
+            },
+            label: self.extra.as_ref().and_then(|e| e.label.given()),
         }
     }
 
