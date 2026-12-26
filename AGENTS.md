@@ -185,6 +185,11 @@ runtime and no hand-rolled epoll.
     are executed (send, close, connect, notify the RIB).
   - It sends `RibMsg::{PeerUp, Update, PeerDown, RouteRefresh}` to the RIB
     thread and receives `PeerCmd::{Send(Vec<u8>), Stop, Clear}`.
+  - It never waits in a write. What the neighbor does not take at once stays with
+    the connection (`peer.rs`, `Unsent`) and is tried again, while the thread goes on
+    with what comes in: two routers that send each other a table and read nothing
+    meanwhile would wait for each other for ever. The `SendHoldTimer` (RFC 9687) ends the session of a neighbor
+    that takes nothing.
   - A panic in it is contained: the session ends with a Cease (RFC 4486 §4,
     Administrative Reset) and a `PeerDown`, and the thread starts again as new
     after a minute (`peer.rs`, `recover`). §1.6 stands all the same: input

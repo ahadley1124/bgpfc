@@ -84,5 +84,5 @@ pub use process::wait_for_exit;
 pub use process::{ChildSignal, send_signal, set_parent_death_signal};
 pub use raw::{Packet, RawOptions, RawSocket};
 pub use signal::{Signal, Signals};
-pub use tcp::{TcpKeepalive, set_tcp_keepalive, tcp_keepalive};
+pub use tcp::{TcpKeepalive, send_at_once, set_tcp_keepalive, tcp_keepalive};
 pub use udp::{Datagram, UdpReceiver, udp_sender};
