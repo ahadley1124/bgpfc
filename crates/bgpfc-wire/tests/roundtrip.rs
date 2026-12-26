@@ -178,7 +178,7 @@ fn capability() -> impl Strategy<Value = Capability> {
         (
             any::<u8>().prop_filter("known code", |c| !matches!(
                 c,
-                1 | 2 | 5 | 6 | 7 | 9 | 64 | 65 | 69 | 70 | 71
+                1 | 2 | 3 | 5 | 6 | 7 | 9 | 64 | 65 | 69 | 70 | 71
             )),
             vec(any::<u8>(), 0..=255)
         )
