@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::Instant;
 
 use bgpfc_birdc::command::{
     Channel, Destination, Exports, Filter, ShowRoute, Stats, Tables, TimeFormat,
@@ -10,6 +11,7 @@ use bgpfc_birdc::command::{
 use bgpfc_birdc::expr::{self, Subject};
 use bgpfc_birdc::reply::code;
 use bgpfc_birdc::value::{Segment, Value, constant};
+use bgpfc_fsm::State;
 use bgpfc_rib::nexthop::{Resolution, Target};
 use bgpfc_rib::{AttrSet, Forward, LocalSource, RovState};
 use bgpfc_wire::as_path::{AsPathSegment, SegmentType};
@@ -20,9 +22,11 @@ use bgpfc_wire::types::{AddressFamily, RouterId};
 
 use super::coordinator::View;
 use super::protocols::channel;
-use super::{Done, Failed, Out, Session, nothing};
+use super::{COORDINATOR, Done, Failed, Out, Session, nothing, silent};
 use crate::control;
-use crate::messages::{PAGE, RouteReport, Which};
+use crate::messages::{NextHopsReport, PAGE, RouteReport, Which};
+use crate::peer::Brief;
+use crate::text;
 
 /// The preference that BIRD has for a route, by where it comes from. bgpfcd has none: a route
 /// of its own wins by its weight (`docs/config.md`, "Routes of our own").
@@ -236,47 +240,64 @@ impl Shown<'_> {
             }
     }
 
-    /// The lines of a route, `first` being the first of its network that is shown.
-    fn write(&self, r: &RouteReport, first: bool, out: &mut dyn Out) -> io::Result<()> {
+    /// The lines of a route, `first` being the first of its network that is shown. `line` is
+    /// there to put them together in: a listing has millions.
+    fn write(
+        &self,
+        r: &RouteReport,
+        first: bool,
+        line: &mut String,
+        out: &mut dyn Out,
+    ) -> io::Result<()> {
         let a = &*r.attrs;
         let own = LocalSource::of(r.peer);
         let way = self.ways.get(&a.target());
-        let net = if first {
-            control::destination(r)
-        } else {
-            String::new()
-        };
+        line.clear();
+        if first {
+            control::write_destination(line, r);
+        }
+        text::left(line, 0, 20);
         let discards = a.forward() == Forward::Discard;
-        let to = if discards { "blackhole" } else { "unicast" };
-        let since = self.since.get(&r.peer).unwrap_or(&self.started);
-        let gateway = way.and_then(|w| w.gateway);
-        let from = if own.is_none() && gateway != Some(r.peer) {
-            format!(" from {}", r.peer)
+        line.push_str(if discards {
+            " blackhole ["
         } else {
-            String::new()
-        };
-        let best = if r.best { " *" } else { "" };
-        let stale = if r.stale { "s" } else { "" };
-        let cost = way.map(|w| w.cost).filter(|c| *c > 0);
-        let cost = cost.map_or_else(String::new, |c| format!("/{c}"));
-        let preference = preference(r.peer);
-        let info = if own.is_some() {
-            format!(" ({preference})")
+            " unicast ["
+        });
+        match self.names.get(&r.peer) {
+            Some(name) => line.push_str(name),
+            None => line.push_str(&self.name(r.peer)),
+        }
+        line.push(' ');
+        line.push_str(self.since.get(&r.peer).unwrap_or(&self.started));
+        if own.is_none() && way.and_then(|w| w.gateway) != Some(r.peer) {
+            line.push_str(" from ");
+            text::address(line, r.peer);
+        }
+        line.push_str(if r.best { "] * (" } else { "] (" });
+        text::number(line, preference(r.peer));
+        if own.is_none() {
+            if r.stale {
+                line.push('s');
+            }
+            if let Some(cost) = way.map(|w| w.cost).filter(|c| *c > 0) {
+                line.push('/');
+                text::number(line, cost);
+            }
+            line.push_str(") [");
+            if let Some(last) = a.as_path().outside_asns().last() {
+                line.push_str("AS");
+                text::number(line, last.0);
+            }
+            line.push(origin(a.origin()).1);
+            line.push(']');
         } else {
-            let last = a.as_path().outside_asns().last();
-            let last = last.map_or_else(String::new, |n| format!("AS{}", n.0));
-            format!(
-                " ({preference}{stale}{cost}) [{last}{}]",
-                origin(a.origin()).1
-            )
-        };
-        let name = self.name(r.peer);
-        out.line(
-            code::ROUTE,
-            &format!("{net:<20} {to} [{name} {since}{from}]{best}{info}"),
-        )?;
+            line.push(')');
+        }
+        out.line(code::ROUTE, line)?;
         if !discards {
-            out.line(code::ROUTE, &hop(way, a))?;
+            line.clear();
+            write_hop(line, way, a);
+            out.line(code::ROUTE, line)?;
         }
         if self.asked.verbose {
             attributes(r, self.ids.get(&r.peer), out)?;
@@ -285,15 +306,15 @@ impl Shown<'_> {
     }
 }
 
-fn hop(way: Option<&Way>, a: &AttrSet) -> String {
-    let on = way.and_then(|w| w.interface.as_deref()).unwrap_or("---");
-    let onlink = if way.is_some_and(|w| w.onlink) {
-        " onlink"
-    } else {
-        ""
-    };
-    let gateway = way.and_then(|w| w.gateway).unwrap_or(a.next_hop_addr());
-    format!("\tvia {gateway} on {on}{onlink}")
+fn write_hop(line: &mut String, way: Option<&Way>, a: &AttrSet) {
+    line.push_str("\tvia ");
+    let gateway = way.and_then(|w| w.gateway);
+    text::address(line, gateway.unwrap_or(a.next_hop_addr()));
+    line.push_str(" on ");
+    line.push_str(way.and_then(|w| w.interface.as_deref()).unwrap_or("---"));
+    if way.is_some_and(|w| w.onlink) {
+        line.push_str(" onlink");
+    }
 }
 
 /// `name: ` and the members of a list.
@@ -451,7 +472,16 @@ impl Session<'_> {
                 format!("Not in bgpfc: `{n}` would be a policy; use `where` or `filter {{ ... }}`");
             return Err(Failed::Said(code::DENIED, text));
         }
-        let v = self.view()?;
+        // The coordinator and the RIB thread at the same time.
+        let v = self.ask_view()?;
+        let ways = control::rib_next_hops(self.ctx);
+        let mut early = match (&r.tables, &r.exports, &r.channel_table, &r.to) {
+            (Tables::Usual, None, None, Destination::Net(p)) => Some((*p, Which::Used)),
+            (Tables::Usual, None, None, Destination::For(p)) => Some((*p, Which::Longest)),
+            _ => None,
+        }
+        .map(|(p, which)| control::rib_routes(self.ctx, p.family(), Some(p), None, which));
+        let v = v.recv_timeout(COORDINATOR).map_err(|_| silent())?;
         let families = Session::tables(r, &v)?;
         let names = Session::names(&v);
         let exports = match &r.exports {
@@ -463,8 +493,8 @@ impl Session<'_> {
             None => None,
         };
         if let Some((_, to)) = exports {
-            let up = control::peer_reports(self.ctx, Some(to))?.all;
-            if up.iter().all(|p| p.session.is_none()) {
+            let up = |(a, b): &(IpAddr, Brief)| *a == to && b.state == State::Established;
+            if !control::briefs(self.ctx)?.iter().any(up) {
                 let text = "No valid tables".to_owned();
                 return Err(Failed::Said(code::PARSE_ERROR, text));
             }
@@ -486,7 +516,8 @@ impl Session<'_> {
         {
             return self.count(&families, r.primary, out);
         }
-        let shown = self.shown(r, names, self.time(v.started, &TimeFormat::SHORT))?;
+        let started = self.time(v.started, &TimeFormat::SHORT);
+        let shown = self.shown(r, names, started, ways.get()?)?;
         let several = families.len() > 1;
         let mut total = Counts::default();
         let mut any = false;
@@ -498,8 +529,9 @@ impl Session<'_> {
                 named: false,
                 after_one: any,
                 counts: &mut c,
+                line: String::new(),
             };
-            self.table(&mut table, exports, of_channel, out)?;
+            self.table(&mut table, (exports, of_channel), early.take(), out)?;
             if r.stats != Stats::No {
                 if r.stats == Stats::Yes {
                     table.name(out)?;
@@ -528,7 +560,7 @@ impl Session<'_> {
     fn count(&self, families: &[AddressFamily], primary: bool, out: &mut dyn Out) -> Done {
         let mut total = Counts::default();
         for family in families {
-            let t = control::rib_totals(self.ctx, *family)?;
+            let t = control::rib_totals(self.ctx, *family).get()?;
             let c = Counts {
                 shown: if primary { t.chosen } else { t.candidates },
                 routes: if primary { t.chosen } else { t.candidates },
@@ -550,30 +582,29 @@ impl Session<'_> {
         r: &'a ShowRoute,
         names: HashMap<IpAddr, String>,
         started: String,
+        ways: NextHopsReport,
     ) -> Result<Shown<'a>, Failed> {
-        let reports = control::peer_reports(self.ctx, None)?;
-        let since = reports.all.iter().map(|p| (p.addr, self.ago(p.since)));
-        let ids = reports.all.iter().filter_map(|p| {
-            let session = p.session.as_ref()?;
-            Some((p.addr, session.peer_router_id))
+        let (now, briefs) = (Instant::now(), control::briefs(self.ctx)?);
+        let since = (briefs.iter())
+            .map(|(addr, b)| (*addr, self.ago(now.saturating_duration_since(b.since))));
+        let ids = briefs
+            .iter()
+            .filter_map(|(addr, b)| Some((*addr, b.router_id?)));
+        let ways = ways.next_hops.into_iter().map(|n| {
+            let (hop, cost) = match n.resolution {
+                Resolution::Resolved { hop, cost, .. } => (Some(hop), cost),
+                _ => (None, 0),
+            };
+            let way = Way {
+                gateway: hop.map(|h| h.gateway),
+                interface: n.interface,
+                cost,
+                onlink: hop.is_some_and(|h| h.onlink),
+            };
+            (n.to, way)
         });
-        let ways = control::rib_next_hops(self.ctx)?
-            .next_hops
-            .into_iter()
-            .map(|n| {
-                let (hop, cost) = match n.resolution {
-                    Resolution::Resolved { hop, cost, .. } => (Some(hop), cost),
-                    _ => (None, 0),
-                };
-                let way = Way {
-                    gateway: hop.map(|h| h.gateway),
-                    interface: n.interface,
-                    cost,
-                    onlink: hop.is_some_and(|h| h.onlink),
-                };
-                (n.to, way)
-            });
-        let rpki = control::rpki_report(self.ctx).ok();
+        // Only a filter asks for it.
+        let rpki = (r.filter.as_ref()).and_then(|_| control::rpki_report(self.ctx).ok());
         Ok(Shown {
             asked: r,
             names,
@@ -589,20 +620,21 @@ impl Session<'_> {
     fn table(
         &self,
         t: &mut Table<'_>,
-        exports: Option<(Exports, IpAddr)>,
-        of_channel: Option<IpAddr>,
+        (exports, of_channel): (Option<(Exports, IpAddr)>, Option<IpAddr>),
+        early: Option<control::Later<Vec<RouteReport>>>,
         out: &mut dyn Out,
     ) -> Result<(), Failed> {
         let (r, family) = (t.shown.asked, t.family);
         if r.tables != Tables::Usual {
             t.name(out)?;
         }
-        if let Destination::Net(p) = r.to {
-            let routes = control::rib_routes(self.ctx, family, Some(p), None, Which::Used)?;
-            return t.network(&routes, exports, of_channel, out);
-        }
-        if let Destination::For(p) = r.to {
-            let routes = control::rib_routes(self.ctx, family, Some(p), None, Which::Longest)?;
+        if let Destination::Net(p) | Destination::For(p) = r.to {
+            let which = match r.to {
+                Destination::For(_) => Which::Longest,
+                _ => Which::Used,
+            };
+            let ask = || control::rib_routes(self.ctx, family, Some(p), None, which);
+            let routes = early.unwrap_or_else(ask).get()?;
             return t.network(&routes, exports, of_channel, out);
         }
         let within = match r.to {
@@ -614,16 +646,16 @@ impl Session<'_> {
             Some((Exports::Export | Exports::Exported, peer)) => Which::Exported(peer),
             Some((Exports::PreExport, peer)) => Which::Offered(peer),
             _ if r.filtered => Which::Held,
+            _ if r.primary && of_channel.is_none() => Which::Used,
             _ => Which::Every,
         };
-        let mut after = within.and_then(before);
-        loop {
-            let page = control::rib_routes(self.ctx, family, None, after, which)?;
-            let Some(last) = page.last() else {
-                return Ok(());
-            };
-            after = Some(last.prefix);
-            let is_last = page.len() < PAGE;
+        let ask = |after| control::rib_routes(self.ctx, family, None, after, which);
+        let mut next = Some(ask(within.and_then(before)));
+        while let Some(page) = next.take() {
+            let page = page.get()?;
+            // Asked for now, to be there once this one is written.
+            let last = page.last().filter(|_| page.len() >= PAGE);
+            next = last.map(|l| ask(Some(l.prefix)));
             for network in page.chunk_by(|a, b| a.prefix == b.prefix) {
                 let prefix = network[0].prefix;
                 if let Some(p) = within {
@@ -636,10 +668,8 @@ impl Session<'_> {
                 }
                 t.network(network, exports, of_channel, out)?;
             }
-            if is_last {
-                return Ok(());
-            }
         }
+        Ok(())
     }
 
     pub(super) fn own_routes(&self, name: Option<&str>, out: &mut dyn Out) -> Done {
@@ -655,7 +685,8 @@ impl Session<'_> {
                 Some(p.prefix),
                 None,
                 Which::Used,
-            )?;
+            )
+            .get()?;
             let there = state.iter().any(|r| LocalSource::of(r.peer).is_some());
             let dormant = if there { "" } else { " (dormant)" };
             let to = if p.discard {
@@ -707,6 +738,8 @@ struct Table<'a> {
     /// Whether another one was shown before.
     after_one: bool,
     counts: &'a mut Counts,
+    /// See [`Shown::write`].
+    line: String,
 }
 
 impl Table<'_> {
@@ -749,7 +782,7 @@ impl Table<'_> {
             self.counts.shown += 1;
             if asked.stats != Stats::CountOnly {
                 self.name(out)?;
-                self.shown.write(r, first, out)?;
+                self.shown.write(r, first, &mut self.line, out)?;
             }
             first = false;
         }

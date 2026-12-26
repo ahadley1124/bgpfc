@@ -207,6 +207,43 @@ pub(crate) struct PeerHandle {
     path_failure: Arc<Mutex<Option<String>>>,
     /// See [`PeerHandle::ask`].
     asked: Asked,
+    /// See [`PeerHandle::brief`].
+    brief: Arc<Mutex<Brief>>,
+}
+
+/// What a list of all neighbors says of one, which its thread leaves here whenever it
+/// changes: with thousands of them, asking each would take longer than all else.
+#[derive(Clone, Debug)]
+pub(crate) struct Brief {
+    /// The FSM's state, and since when.
+    pub(crate) state: State,
+    pub(crate) since: Instant,
+    /// Where its graceful shutdown stands.
+    pub(crate) drain: Drain,
+    /// As in [`PeerReport`].
+    pub(crate) admin_down: bool,
+    pub(crate) restart_limit_reached: bool,
+    /// The neighbor's AS.
+    pub(crate) remote_as: Asn,
+    /// The neighbor's BGP Identifier, with a session.
+    pub(crate) router_id: Option<RouterId>,
+    /// The last error of a connection, and when it was.
+    pub(crate) last_error: Option<(String, Instant)>,
+}
+
+impl Brief {
+    fn new(remote_as: Asn, now: Instant) -> Brief {
+        Brief {
+            state: State::Idle,
+            since: now,
+            drain: Drain::Off,
+            admin_down: false,
+            restart_limit_reached: false,
+            remote_as,
+            router_id: None,
+            last_error: None,
+        }
+    }
 }
 
 /// UPDATEs the RIB thread has encoded and the peer thread has not written
@@ -259,7 +296,17 @@ impl PeerHandle {
             refresh: Arc::default(),
             path_failure: Arc::default(),
             asked: Arc::default(),
+            brief: Arc::new(Mutex::new(Brief::new(Asn(0), Instant::now()))),
         }
+    }
+
+    /// How the neighbor does, without waiting for its thread, which may be busy: as it was
+    /// when that last had nothing to do.
+    pub(crate) fn brief(&self) -> Brief {
+        let brief = self.brief.lock();
+        brief
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Have the peer thread say how it does. Asked for here if the queue is
@@ -460,6 +507,8 @@ pub(crate) struct Peer {
     path_failure: Arc<Mutex<Option<String>>>,
     /// See [`PeerHandle::ask`].
     asked: Asked,
+    /// See [`PeerHandle::brief`].
+    brief: Arc<Mutex<Brief>>,
     /// The BFD thread, to be told of each session.
     bfd: Option<Bfd>,
     /// The log of the `mrt` block.
@@ -518,6 +567,8 @@ pub(crate) fn prepare(
     let path_failure = Arc::default();
     let asked = Asked::default();
     let unused = Arc::default();
+    let brief = Brief::new(cfg.fsm.remote_as, Instant::now());
+    let brief = Arc::new(Mutex::new(brief));
     let handle = PeerHandle {
         addr: cfg.addr,
         tx: tx.clone(),
@@ -535,6 +586,7 @@ pub(crate) fn prepare(
         refresh: Arc::clone(&refresh),
         path_failure: Arc::clone(&path_failure),
         asked: Arc::clone(&asked),
+        brief: Arc::clone(&brief),
     };
     let fsm = Fsm::new(cfg.fsm.clone());
     let peer = Peer {
@@ -557,6 +609,7 @@ pub(crate) fn prepare(
         refresh,
         path_failure,
         asked,
+        brief,
         bfd: None,
         mrt: None,
         signing: None,
@@ -679,6 +732,7 @@ impl Peer {
             let timeout = deadline.map_or(Duration::from_secs(60), |d| {
                 d.saturating_duration_since(now)
             });
+            self.leave_brief();
             match self.rx.recv_timeout(timeout) {
                 Ok(input) => {
                     if !self.input(input) {
@@ -699,6 +753,36 @@ impl Peer {
                 self.event(kind.event(), now);
             }
         }
+    }
+
+    /// Leave how the neighbor does for [`PeerHandle::brief`], if that has changed.
+    ///
+    /// Time: O(1).
+    fn leave_brief(&self) {
+        let (state, admin_down) = (self.fsm.state(), self.fsm.is_admin_down());
+        let restart_limit_reached = !self.fsm.automatic_start_allowed();
+        let failed = |e: &Option<(String, Instant)>| e.as_ref().map(|(_, at)| *at);
+        let brief = self.brief.lock();
+        let mut b = brief.unwrap_or_else(std::sync::PoisonError::into_inner);
+        if b.since == self.state_since
+            && b.state == state
+            && b.drain == self.drain
+            && b.admin_down == admin_down
+            && b.restart_limit_reached == restart_limit_reached
+            && failed(&b.last_error) == failed(&self.last_error)
+        {
+            return;
+        }
+        *b = Brief {
+            state,
+            since: self.state_since,
+            drain: self.drain,
+            admin_down,
+            restart_limit_reached,
+            remote_as: self.cfg.fsm.remote_as,
+            router_id: self.session.as_ref().map(|s| s.peer_router_id),
+            last_error: self.last_error.clone(),
+        };
     }
 
     /// Feed one event to the FSM and execute what it asks for.

@@ -12,14 +12,14 @@ use std::io::{self, BufRead as _, BufReader, BufWriter, Read as _, Write};
 use std::net::IpAddr;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::mpsc::{SyncSender, sync_channel};
-use std::thread;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, SystemTime};
 
 use bgpfc_birdc::command::{Command, Mask, Protocols, TimeFormat};
 use bgpfc_birdc::reply::{LONGEST, Reply, code};
 
-use crate::control::{CoordMsg, Ctx};
+use crate::control::{self, Clerks, CoordMsg, Ctx};
+use crate::messages::RestartReport;
 
 pub(crate) mod coordinator;
 mod protocols;
@@ -87,6 +87,10 @@ fn nothing() -> (u16, String) {
     (code::OK, String::new())
 }
 
+fn silent() -> Failed {
+    "the coordinator did not answer".to_owned().into()
+}
+
 /// A client's session.
 struct Session<'a> {
     ctx: &'a Ctx,
@@ -107,17 +111,9 @@ pub(crate) fn serve(path: &Path, ctx: Ctx) -> io::Result<()> {
     }
     let listener = UnixListener::bind(path)?;
     bgpfc_log::info!("socket for bird's commands", path = path.display());
-    thread::Builder::new()
-        .name("control-bird".to_owned())
-        .spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let ctx = ctx.clone();
-                let _ = thread::Builder::new()
-                    .name("bird-conn".to_owned())
-                    .spawn(move || client(&mut BufReader::new(&stream), &stream, &ctx));
-            }
-        })?;
-    Ok(())
+    Clerks::start("control-bird", listener, move |stream| {
+        client(&mut BufReader::new(stream), stream, &ctx);
+    })
 }
 
 /// Answer the commands that come from `reader`, one after the other, until the client goes.
@@ -255,12 +251,21 @@ impl Session<'_> {
         let (tx, rx) = sync_channel(1);
         (self.ctx.coord.send(CoordMsg::Bird(ask(tx))))
             .map_err(|_| "bgpfcd is stopping".to_owned())?;
-        let answer = rx.recv_timeout(COORDINATOR);
-        answer.map_err(|_| "the coordinator did not answer".to_owned().into())
+        rx.recv_timeout(COORDINATOR).map_err(|_| silent())
     }
 
     fn view(&self) -> Result<View, Failed> {
-        self.ask(Ask::View)
+        self.ask_view()?
+            .recv_timeout(COORDINATOR)
+            .map_err(|_| silent())
+    }
+
+    /// Ask for it, to ask others as well before it is there.
+    fn ask_view(&self) -> Result<Receiver<View>, Failed> {
+        let (tx, rx) = sync_channel(1);
+        let sent = self.ctx.coord.send(CoordMsg::Bird(Ask::View(tx)));
+        sent.map_err(|_| "bgpfcd is stopping".to_owned())?;
+        Ok(rx)
     }
 
     /// `time` as the session has it, or as `usual`.
@@ -278,7 +283,8 @@ impl Session<'_> {
     }
 
     fn status(&self, out: &mut dyn Out) -> Done {
-        let v = self.view()?;
+        let (v, restart) = (self.ask_view()?, control::rib_restart(self.ctx, None));
+        let v = v.recv_timeout(COORDINATOR).map_err(|_| silent())?;
         let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
         out.line(
             code::VERSION,
@@ -294,30 +300,13 @@ impl Session<'_> {
         ] {
             out.line(code::UPTIME, &text)?;
         }
-        self.waiting_for_routes(out)?;
+        waiting_for_routes(&restart.get()?, out)?;
         let how = if v.stopping {
             "Shutdown in progress"
         } else {
             "Daemon is up and running"
         };
         Ok((code::STATUS, how.to_owned()))
-    }
-
-    /// The families whose routes are not chosen yet after a restart (RFC 4724 §4.1).
-    fn waiting_for_routes(&self, out: &mut dyn Out) -> Result<(), Failed> {
-        let restart = crate::control::rib_restart(self.ctx, None)?;
-        let Some(left) = restart.deferred.iter().map(|(.., left)| *left).max() else {
-            return Ok(());
-        };
-        let peers: usize = restart.deferred.iter().map(|(_, peers, _)| *peers).sum();
-        for text in [
-            "Graceful restart recovery in progress".to_owned(),
-            format!("  Waiting for {peers} channels to recover"),
-            format!("  Wait timer is {}", protocols::seconds(left)),
-        ] {
-            out.line(code::RESTART_STATUS, &text)?;
-        }
-        Ok(())
     }
 
     fn stop(&self, restart: bool) -> Done {
@@ -471,6 +460,22 @@ impl Session<'_> {
     fn names(v: &View) -> HashMap<IpAddr, String> {
         v.config.protocol_names().into_iter().collect()
     }
+}
+
+/// The families whose routes are not chosen yet after a restart (RFC 4724 §4.1).
+fn waiting_for_routes(restart: &RestartReport, out: &mut dyn Out) -> io::Result<()> {
+    let Some(left) = restart.deferred.iter().map(|(.., left)| *left).max() else {
+        return Ok(());
+    };
+    let peers: usize = restart.deferred.iter().map(|(_, peers, _)| *peers).sum();
+    for text in [
+        "Graceful restart recovery in progress".to_owned(),
+        format!("  Waiting for {peers} channels to recover"),
+        format!("  Wait timer is {}", protocols::seconds(left)),
+    ] {
+        out.line(code::RESTART_STATUS, &text)?;
+    }
+    Ok(())
 }
 
 /// Lines without numbers, for a file.

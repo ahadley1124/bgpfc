@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bgpfc_birdc::command::{Direction, Protocols, TimeFormat};
 use bgpfc_birdc::reply::code;
@@ -21,6 +21,7 @@ use super::{Done, Failed, Out, Session, nothing};
 use crate::control;
 use crate::drain::Drain;
 use crate::messages::{PeerInput, PeerReport, RibMsg};
+use crate::peer::Brief;
 
 /// A protocol that is no neighbor.
 pub(super) struct Other {
@@ -71,7 +72,7 @@ fn row(name: &str, kind: &str, table: &str, state: &str, since: &str, info: &str
 }
 
 /// What the session does. BIRD has a word of its own for waiting to be connected to.
-fn doing(r: &PeerReport, passive: bool) -> String {
+fn doing(r: &Brief, passive: bool) -> String {
     if r.admin_down || r.drain == Drain::Down {
         return "Down".to_owned();
     }
@@ -82,7 +83,7 @@ fn doing(r: &PeerReport, passive: bool) -> String {
 }
 
 /// `up`, `start` or `down`, and what the session does.
-fn state_of(r: &PeerReport, passive: bool) -> (&'static str, String) {
+fn state_of(r: &Brief, passive: bool) -> (&'static str, String) {
     let error = match &r.last_error {
         Some((e, _)) => format!("Socket: {e}"),
         None if r.restart_limit_reached => "Automatic shutdown: Too many restarts".to_owned(),
@@ -106,8 +107,7 @@ impl Session<'_> {
         let mut neighbors = v.config.protocol_names();
         // By address as well: that is what bgpfc's own commands know them by.
         neighbors.retain(|(a, n)| which.has(n) || which.has(&a.to_string()));
-        let mut others = self.others(v);
-        others.retain(|o| which.has(o.name));
+        let others = self.others(v, which);
         if neighbors.is_empty() && others.is_empty() {
             return Err(match which {
                 Protocols::Named(n) => Failed::Said(
@@ -121,7 +121,8 @@ impl Session<'_> {
     }
 
     /// What BIRD has as protocols beside the neighbors.
-    pub(super) fn others(&self, v: &View) -> Vec<Other> {
+    /// Those that `which` names.
+    pub(super) fn others(&self, v: &View, which: &Protocols) -> Vec<Other> {
         let c = &v.config;
         let one = |name, kind, table, state, info: &str| Other {
             name,
@@ -140,7 +141,7 @@ impl Session<'_> {
         if c.originate.is_some() {
             all.push(one("static1", "Static", "master4", "up", ""));
         }
-        if c.rpki.mode != RpkiMode::Disabled {
+        if c.rpki.mode != RpkiMode::Disabled && which.has("rpki1") {
             let synced = control::rpki_report(self.ctx).is_ok_and(|r| {
                 (r.status.as_ref()).is_some_and(|s| s.connected && s.synced_at.is_some())
             });
@@ -154,6 +155,7 @@ impl Session<'_> {
         if c.neighbor_blocks().any(|n| n.bfd.is_some()) {
             all.push(one("bfd1", "BFD", "---", "up", ""));
         }
+        all.retain(|o| which.has(o.name));
         all
     }
 
@@ -179,31 +181,37 @@ impl Session<'_> {
         if neighbors.is_empty() {
             return Ok(nothing());
         }
-        let reports = control::peer_reports(self.ctx, only)?;
-        let mut reports: HashMap<IpAddr, PeerReport> =
-            reports.all.into_iter().map(|r| (r.addr, r)).collect();
-        let stats: HashMap<IpAddr, PeerStats> = if verbose {
-            let all = control::rib_peers(self.ctx, only)?;
-            all.into_iter().map(|(p, s)| (p.addr, s)).collect()
-        } else {
-            HashMap::new()
-        };
+        // The threads are asked for the details alone.
+        let mut reports: HashMap<IpAddr, PeerReport> = HashMap::new();
+        let mut stats: HashMap<IpAddr, PeerStats> = HashMap::new();
+        if verbose {
+            let its = control::rib_peers(self.ctx, only);
+            let all = control::peer_reports(self.ctx, only)?.all;
+            reports.extend(all.into_iter().map(|r| (r.addr, r)));
+            stats.extend(its.get()?.into_iter().map(|(p, s)| (p.addr, s)));
+        }
+        let handles = self.handles(&neighbors)?;
         let blocks: HashMap<IpAddr, &Neighbor> =
             v.config.neighbors.iter().map(|n| (n.addr, n)).collect();
-        for (addr, name) in neighbors {
-            let Some(r) = reports.remove(&addr) else {
-                let text = row(&name, "BGP", "---", "---", "---", "busy, did not answer");
-                out.line(code::PROTOCOL, &text)?;
+        let now = Instant::now();
+        for ((addr, name), handle) in neighbors.into_iter().zip(handles) {
+            // It went as this was put together.
+            let Some(brief) = handle.map(|h| h.brief()) else {
                 continue;
             };
             let block = blocks.get(&addr);
-            let (up, info) = state_of(&r, block.is_some_and(|n| n.passive));
-            let text = row(&name, "BGP", "---", up, &self.ago(r.since), &info);
+            let (up, info) = state_of(&brief, block.is_some_and(|n| n.passive));
+            let since = self.ago(now.saturating_duration_since(brief.since));
+            let text = row(&name, "BGP", "---", up, &since, &info);
             out.line(code::PROTOCOL, &text)?;
-            if let (true, Some(n)) = (verbose, block) {
-                details((&v, n), &r, stats.get(&addr), out)?;
-                out.line(code::PROTOCOL_DETAILS, "")?;
+            if !verbose {
+                continue;
             }
+            match (reports.get(&addr), block) {
+                (Some(r), Some(n)) => details((&v, n), (r, &brief), stats.get(&addr), out)?,
+                _ => out.line(code::PROTOCOL_DETAILS, "  Busy, did not answer")?,
+            }
+            out.line(code::PROTOCOL_DETAILS, "")?;
         }
         Ok(nothing())
     }
@@ -238,12 +246,17 @@ impl Session<'_> {
         stopped: bool,
         message: Option<&str>,
     ) -> Result<Vec<IpAddr>, Failed> {
-        self.ask(|reply| Ask::Stopped {
+        let changed: Vec<IpAddr> = self.ask(|reply| Ask::Stopped {
             neighbors: neighbors.iter().map(|(a, _)| *a).collect(),
             stopped,
             message: message.map(str::to_owned),
             reply,
-        })
+        })?;
+        // Whoever asks next finds it done.
+        for addr in &changed {
+            control::peer_reports(self.ctx, Some(*addr))?;
+        }
+        Ok(changed)
     }
 
     pub(super) fn restart(
@@ -255,9 +268,8 @@ impl Session<'_> {
         let v = self.view()?;
         let (neighbors, others) = self.named(&v, which)?;
         let table = self.handles(&neighbors)?;
-        for ((addr, name), handle) in neighbors.iter().zip(table) {
-            let down = control::peer_reports(self.ctx, Some(*addr))?;
-            let down = down.all.iter().any(|r| r.drain == Drain::Down);
+        for ((_, name), handle) in neighbors.iter().zip(table) {
+            let down = (handle.as_ref()).is_some_and(|h| h.brief().drain == Drain::Down);
             let input = PeerInput::Reset {
                 message: message.map(str::to_owned),
                 hard: false,
@@ -281,8 +293,7 @@ impl Session<'_> {
         let table = self.handles(&neighbors)?;
         for ((addr, name), handle) in neighbors.iter().zip(table) {
             let Some(handle) = handle else { continue };
-            let up = control::peer_reports(self.ctx, Some(*addr))?;
-            if up.all.iter().all(|r| r.session.is_none()) {
+            if handle.brief().state != State::Established {
                 out.line(code::WAS_DISABLED, &format!("{name}: is not UP"))?;
                 continue;
             }
@@ -331,7 +342,7 @@ fn only_by_configuration(others: &[Other], out: &mut dyn Out) -> io::Result<()> 
 /// What `show protocols all` has of a neighbor after its line.
 fn details(
     (v, n): (&View, &Neighbor),
-    r: &PeerReport,
+    (r, brief): (&PeerReport, &Brief),
     stats: Option<&PeerStats>,
     out: &mut dyn Out,
 ) -> io::Result<()> {
@@ -342,7 +353,10 @@ fn details(
     if let Some((_, m)) = v.messages.iter().find(|(a, _)| *a == r.addr) {
         say(&format!("  Message:        {m}"))?;
     }
-    say(&format!("  BGP state:          {}", doing(r, n.passive)))?;
+    say(&format!(
+        "  BGP state:          {}",
+        doing(brief, n.passive)
+    ))?;
     match r.range {
         Some(range) => say(&format!("    Neighbor range:   {range}"))?,
         None => say(&format!(

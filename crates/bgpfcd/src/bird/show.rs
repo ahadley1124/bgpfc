@@ -3,7 +3,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use bgpfc_birdc::command::ShowBfd;
+use bgpfc_birdc::command::{Protocols, ShowBfd};
 use bgpfc_birdc::reply::code;
 use bgpfc_fib::interfaces::{Interface, Watch};
 
@@ -145,7 +145,7 @@ impl Session<'_> {
         let v = self.view()?;
         let c = &v.config;
         let mut all: Vec<(String, &str, &str)> = Vec::new();
-        let others = self.others(&v);
+        let others = self.others(&v, &Protocols::All);
         let names = c.protocol_names().into_iter().map(|(_, n)| n);
         for n in names.chain(others.into_iter().map(|o| o.name.to_owned())) {
             all.push((n, "protocol", "protocol"));
@@ -263,7 +263,7 @@ impl Session<'_> {
         )?;
         if let Some(m) = &v.config.mpls {
             let (first, last) = (m.first.to_u32(), m.last.to_u32());
-            let next_hops = control::rib_next_hops(self.ctx)?;
+            let next_hops = control::rib_next_hops(self.ctx).get()?;
             let used = next_hops.next_hops.iter().filter(|n| n.label.is_some());
             let text = format!(
                 "{:<11} {first:>8} {:>8} {:>8} {:>8}",
