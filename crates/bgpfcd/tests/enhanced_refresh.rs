@@ -77,7 +77,7 @@ impl Daemon {
              neighbor 127.0.0.1 {{ remote-as 65001; port {port_a}; families ipv4-unicast;\n\
                import ANY; export ANY; advertisement-interval 0; {a_extra} }}\n\
              neighbor 127.0.0.3 {{ remote-as 65002; port {port_b}; families ipv4-unicast;\n\
-               import ANY; export ANY; advertisement-interval 0; }}\n",
+               import ANY; export ANY; advertisement-interval 0; graceful-restart no; }}\n",
             dir.join("ctl.sock").display()
         )
     }
@@ -484,7 +484,7 @@ fn a_refresh_that_is_never_ended_is_cut_off_by_the_stale_time() {
 
 #[test]
 fn a_refresh_the_peer_asks_for_is_a_borr_the_table_and_an_eorr() {
-    let (d, la, lb) = lab("err-our-refresh", "");
+    let (d, la, lb) = lab("err-our-refresh", "graceful-restart no;");
     let mut b = Stub::accept(&lb, 65_002, 0xc000_0202, vec![], &d);
     b.announce(&ROUTES, &[65_002]);
     d.wait_for("show routes", |r| r.contains(ROUTES[2]));

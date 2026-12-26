@@ -279,7 +279,7 @@ neighbor-item
              | "bfd" "{" { bfd-option } "}"          (* on, with these *)
              | "add-path" "receive" family yes-no ";"                  (* once per family; default no *)
              | "add-path" "send" family ( u32 | "all" | "off" ) ";"    (* once per family; u32 is 1-4294967295; default off *)
-             | "graceful-restart" yes-no ";"         (* default no *)
+             | "graceful-restart" ( "yes" | "aware" | "no" ) ";"   (* default aware *)
              | "restart-time" u16 ";"                (* 0-4095; default 120; needs graceful-restart yes *)
              | "stale-time" u16 ";"                  (* 1-65535; default 360; needs graceful-restart yes *)
              | "long-lived-graceful-restart" family u32 ";"   (* once per family; 0-16777215 seconds;
@@ -1433,8 +1433,13 @@ policy FROM-65010 {
 in Graceful Restart (RFC 4724) with the Graceful Notification of RFC 8538:
 bgpfcd advertises the capability with the N bit, a Restart Time and a
 tuple for each of the neighbor's `families`, and follows the Receiving
-Speaker procedures for a neighbor that advertised it too. It is off by
-default, and a neighbor without it is treated as RFC 4271 has it: no
+Speaker procedures for a neighbor that advertised it too. `graceful-restart
+aware;`, the default as in BIRD, is the second half alone: the capability names no
+families, so that the neighbor does not keep our routes while we restart
+(RFC 4724 §3), and bgpfcd keeps those of a neighbor that restarts. It says as
+well that bgpfcd knows what long-lived stale routes are (RFC 9494 §3.1,
+with no families), so that neighbors pass them on to it, which it ranks last.
+With `graceful-restart no;` a neighbor is treated as RFC 4271 has it: no
 capability, no End-of-RIB, and the routes of a session that ended are
 deleted. `restart-time` is the Restart Time advertised, the time in
 seconds the neighbor should allow our session to come back in after we
@@ -1443,7 +1448,7 @@ default as BIRD and FRR have it. `stale-time` is how long the stale
 routes of a neighbor that restarted are kept once its session is back,
 waiting for its End-of-RIB (RFC 8538 §4.1): 1 to 65535 seconds, 360 by
 default as FRR has it (`bgp graceful-restart stalepath-time`). Both need
-`graceful-restart yes`; stating `graceful-restart no` is the default.
+`graceful-restart yes`; stating `graceful-restart aware` is the default.
 
 As a Receiving Speaker bgpfcd keeps the routes of the neighbor as stale
 ones when its session ends by a TCP failure (RFC 4724 §4.2), by a Hold
@@ -1467,8 +1472,7 @@ own Path Identifier, which need not be the same after the neighbor restarts
 (RFC 7911 §5).
 
 The End-of-RIB marker (RFC 4724 §2) follows the initial update of each
-family sent to a neighbor with `graceful-restart yes`; one received from
-any neighbor is recognised.
+family sent to a neighbor with `graceful-restart yes` or `aware`; one received from any neighbor is recognised.
 
 As a Restarting Speaker bgpfcd acts in install mode only. At the start, the
 routes of the `fib` protocol number it finds in the kernel, for the families

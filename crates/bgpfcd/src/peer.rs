@@ -487,6 +487,13 @@ struct Conn {
     up: bool,
 }
 
+/// Whether the connection of `session`, which ends with our NOTIFICATION, waits for the neighbor
+/// to close it. Only for a neighbor with Graceful Restart, on both sides, is there a difference
+/// between the NOTIFICATION and a failure of the transport (RFC 4724 §4.2).
+fn lingers_after_notification(session: &Session) -> bool {
+    (session.restart.as_ref()).is_some_and(|r| r.peer.is_some())
+}
+
 /// What a neighbor has not taken yet.
 #[derive(Default)]
 struct Unsent {
@@ -970,7 +977,10 @@ impl Peer {
         // The session is over by the time the connection is dropped (the
         // `SessionDown` action comes first), so whether the NOTIFICATION
         // ends an Established session is settled here.
-        let was_up = self.session.is_some();
+        let lingers = self
+            .session
+            .as_ref()
+            .is_some_and(lingers_after_notification);
         let mut notified = false;
         let mut why = down_reason(&actions, why);
         for action in actions {
@@ -978,7 +988,7 @@ impl Peer {
                 Action::Connect if self.lingering.is_some() => self.connect_waits = true,
                 Action::Connect => self.start_connect(),
                 Action::DropConnection => {
-                    self.drop_conn(notified && was_up && self.lingers_after_notification());
+                    self.drop_conn(notified && lingers);
                     notified = false;
                 }
                 Action::RejectConnection => {}
@@ -1857,15 +1867,6 @@ impl Peer {
         crate::rib::log_line(level, msg, &fields);
         self.ended = Some(Ended::Connection(text.clone()));
         self.last_error = Some((text, now));
-    }
-
-    /// Whether the connection of a session that ends with our NOTIFICATION
-    /// waits for the neighbor to close it. Only a neighbor with Graceful
-    /// Restart on can tell the NOTIFICATION from a failure of the
-    /// transport (RFC 4724 §4.2), and for the others the close is as
-    /// before.
-    fn lingers_after_notification(&self) -> bool {
-        self.cfg.fsm.graceful_restart.is_some()
     }
 
     /// Close the connection that waited for the neighbor, and make the
@@ -3237,7 +3238,20 @@ mod tests {
         ] {
             let (mut peer, listener) = idle_peer(gr);
             let (_, mut theirs) = connect(&mut peer, &listener);
-            peer.session = up.then(|| session.clone());
+            let restart = bgpfc_fsm::PeerRestart {
+                restart_time: bgpfc_wire::types::RestartTime::MAX,
+                restarting: false,
+                notification: true,
+                families: Vec::new(),
+                takes_long_lived: false,
+                long_lived: Vec::new(),
+            };
+            peer.session = up.then(|| Session {
+                restart: Some(Box::new(bgpfc_fsm::Restart {
+                    peer: gr.then_some(restart),
+                })),
+                ..session.clone()
+            });
             let mut actions = Vec::new();
             if notified {
                 actions.push(Action::SendNotification(stop()));

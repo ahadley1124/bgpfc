@@ -1,4 +1,4 @@
-graceful-restart-errors.conf:8:22: `maybe` is not `yes` or `no`
+graceful-restart-errors.conf:8:22: `maybe` is not `yes`, `aware` or `no`
       graceful-restart maybe;
                        ^
 graceful-restart-errors.conf:9:5: `graceful-restart` is given more than once
