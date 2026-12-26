@@ -282,8 +282,7 @@ impl Lower<'_> {
         // One in a range has come to us.
         n.passive = b.is_on(Switch::Passive) || b.range.is_some();
         n.allow_as_set = b.is_on(Switch::AllowSets);
-        let is_member = b.is_on(Switch::ConfederationMember);
-        n.first_as = (is_internal || is_member || b.is_on(Switch::FirstAs)).into();
+        n.first_as = b.is_on(Switch::FirstAs).into();
         n.client = b.is_on(Switch::ReflectorClient).into();
         n.route_server_client = self.route_server_client(p, b);
         n.restart_limit = b.is_on(Switch::DisableAfterError).then_some(0);

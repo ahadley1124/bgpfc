@@ -1381,13 +1381,13 @@ fn a_route_server_leaves_its_as_out() {
         opts.extra = format!("control {{ socket {}; }}\n", socket.display());
         opts
     };
-    let bgpfcd = start_bgpfcd(&lab, &lab.a.clone(), &opts(""));
+    let bgpfcd = start_bgpfcd(&lab, &lab.a.clone(), &opts("enforce-first-as yes;"));
     let wait = Duration::from_secs(40);
     let ok = wait_for(wait, || bgpfcd.log_text().contains("rib: end-of-rib"));
     assert!(ok, "{}\n{}", bird.peer_status(&lab), bgpfcd.log_text());
     let routes = || interop::bgpfcctl(&socket, &["show", "routes", "ipv4"]).0;
     assert!(!routes().contains("192.0.2.0/24"), "{}", routes());
-    let _ = interop::bgpfcd_config(&lab, &lab.a, &opts("enforce-first-as no;"));
+    let _ = interop::bgpfcd_config(&lab, &lab.a, &opts(""));
     bgpfcd.reload();
     let ok = wait_for(wait, || routes().contains("192.0.2.0/24"));
     assert!(ok, "{}\n{}", routes(), bgpfcd.log_text());

@@ -1985,9 +1985,9 @@ pub struct Neighbor {
     /// sends no next hop but itself and what is on a network of ours (RFC
     /// 4271 §6.3 b)).
     pub next_hop_check: NextHopCheck,
-    /// `enforce-first-as yes`, the default: the `AS_PATH` of an external
-    /// neighbor's routes starts with its AS (RFC 4271 §6.3), unless it is a
-    /// route server by its `role`.
+    /// `enforce-first-as yes`: the `AS_PATH` of an external neighbor's routes
+    /// starts with its AS (RFC 4271 §6.3), unless it is a route server by its
+    /// `role`. No by default.
     pub first_as: FirstAs,
     /// `flowspec-validation yes`, the default: the neighbor's flow
     /// specifications are for traffic it would get (RFC 8955 §6).
@@ -2147,10 +2147,11 @@ impl From<bool> for RouteServerClient {
 /// `enforce-first-as yes-no` of a neighbor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FirstAs {
-    /// Any AS will do, as from a route server (RFC 7947 §2.2.2.2).
+    /// Any AS will do, as from a route server (RFC 7947 §2.2.2.2). RFC 4271 §6.3: "MAY
+    /// check".
+    #[default]
     Any,
     /// It is the neighbor's.
-    #[default]
     Enforced,
 }
 

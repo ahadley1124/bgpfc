@@ -534,6 +534,8 @@ neighbor 198.51.100.1 {
     families ipv4-unicast ipv6-unicast;
     import UPSTREAM-IN;
     export UPSTREAM-OUT;
+    # Its paths start with its AS (RFC 4271 §6.3). Not for a route server.
+    enforce-first-as yes;
 }
 
 # A neighbor two hops away, peered between loopback addresses. bgpfcd
