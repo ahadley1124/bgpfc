@@ -110,7 +110,7 @@ fn main() {
 /// what it was asked.
 fn talk(socket: &str, words: &[String]) -> std::io::Result<Result<(), String>> {
     let mut stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(90)))?;
     // Of another kind than when nobody reads what is printed.
     (stream.write_all(Request::format(words).as_bytes())).map_err(std::io::Error::other)?;
     let mut reader = BufReader::new(stream);
