@@ -142,7 +142,8 @@ impl Rib {
         for (family, table) in self.tables.iter() {
             for (prefix, dest) in table.iter() {
                 for (route, id) in dest.iter() {
-                    let Some(signed) = self.s.pool().received(route).signed() else {
+                    let received = self.s.pool().received(route);
+                    let Some(signed) = received.signed() else {
                         continue;
                     };
                     let named = |b: &bgpfc_wire::bgpsec::SignatureBlock| {

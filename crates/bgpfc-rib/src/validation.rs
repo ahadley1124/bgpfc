@@ -1016,8 +1016,7 @@ impl Pass<'_> {
         if !self.family.is_unicast() || packed.held().is_some() {
             return None;
         }
-        let received = self.nexthops.pool.received(packed);
-        let origin = RouteOrigin::from_as_path(&received.as_path(), self.local_as);
+        let origin = self.nexthops.pool.origin(packed, self.local_as);
         let rov = match self.found {
             Some((of, rov)) if of == origin => rov,
             _ => self.source.rov(prefix, origin),
@@ -1133,13 +1132,16 @@ impl Pass<'_> {
             return Redone::default();
         }
         let mut route = self.nexthops.pool.open(packed);
+        // Made anew, it may be used as it is now: as the instance others have.
+        let received = (route.received.take()).map(|a| self.nexthops.pool.intern(a));
+        route.received.clone_from(&received);
         let done = self.route(prefix, &mut route, path, dropped);
         // invariant: `route` left it as it was, whose slot is occupied.
         let from = self.peers[route.peer.index()].as_ref().unwrap().neighbor;
         let now = self.nexthops.pack(&route, &from);
         let was = (self.nexthops.pool).unpack(std::mem::replace(packed, now));
         self.scratch.released.push(was.attrs);
-        self.scratch.released.extend(was.received);
+        self.scratch.released.extend(received);
         done
     }
 

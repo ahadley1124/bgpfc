@@ -534,8 +534,8 @@ fn the_adj_ribs_in_are_listed_as_received() {
                 let mut peers: Vec<IpAddr> = routes
                     .map(|r| {
                         assert_eq!(r.attrs.local_pref(), Some(200));
-                        assert_eq!(r.received.local_pref(), None);
-                        assert_eq!(r.received.as_path(), from_as(r.peer));
+                        assert_eq!(r.received.get().local_pref(), None);
+                        assert_eq!(r.received.get().as_path(), from_as(r.peer));
                         r.peer
                     })
                     .collect();

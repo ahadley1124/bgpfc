@@ -367,7 +367,7 @@ impl Rib {
             let has = self.own_route(source, prefix);
             let same = match (&has, &want) {
                 (None, None) => true,
-                (Some(has), Some(want)) => **has == want.pack(),
+                (Some(has), Some(want)) => *has == want.pack(),
                 _ => false,
             };
             let key = (source, prefix);
@@ -405,7 +405,7 @@ impl Rib {
 
     /// The attributes our route to `prefix` from `source` has before import
     /// policy, if there is one.
-    pub(crate) fn own_route(&self, source: LocalSource, prefix: Prefix) -> Option<&Arc<AttrSet>> {
+    pub(crate) fn own_route(&self, source: LocalSource, prefix: Prefix) -> Option<Arc<AttrSet>> {
         let id = self.s.id(source.addr())?;
         let dest = self.tables.get(prefix.family())?.get(prefix)?;
         let i = dest.position(id, 0)?;

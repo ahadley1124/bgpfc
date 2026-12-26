@@ -2033,19 +2033,22 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
                 .collect(),
         ),
         RibQuery::Sources => RibReply::Sources(rib.sources().cloned().collect()),
-        RibQuery::AdjRibsIn { family, after } => RibReply::AdjRibsIn(
-            rib.adj_ribs_in_after(*family, *after)
-                .take(PAGE)
-                .map(|(prefix, routes)| {
-                    let routes = routes.map(|r| AdjRibsInRoute {
-                        peer: r.peer,
-                        path_id: r.path_id,
-                        received: Arc::clone(r.received),
-                    });
-                    (prefix, routes.collect())
-                })
-                .collect(),
-        ),
+        RibQuery::AdjRibsIn { family, after } => {
+            let mut received = bgpfc_rib::ReceivedSets::default();
+            RibReply::AdjRibsIn(
+                rib.adj_ribs_in_after(*family, *after)
+                    .take(PAGE)
+                    .map(|(prefix, routes)| {
+                        let routes = routes.map(|r| AdjRibsInRoute {
+                            peer: r.peer,
+                            path_id: r.path_id,
+                            received: received.get(r.received),
+                        });
+                        (prefix, routes.collect())
+                    })
+                    .collect(),
+            )
+        }
         RibQuery::FibRoutes { after } => RibReply::FibRoutes(
             rib.fib_routes_after(*after)
                 .take(PAGE)

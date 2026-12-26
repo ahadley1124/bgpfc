@@ -586,6 +586,7 @@ impl Feed {
         match &job.table {
             Table::AdjRibsIn(peers) => {
                 let mut last = None;
+                let mut received = bgpfc_rib::ReceivedSets::default();
                 for (n, (prefix, routes)) in rib.adj_ribs_in_after(family, job.from).enumerate() {
                     if n == PAGE {
                         next = last;
@@ -593,14 +594,16 @@ impl Feed {
                     }
                     last = Some(prefix);
                     for r in routes.filter(|r| peers.contains(&r.peer)) {
-                        for (view, attrs) in [
-                            (View::PrePolicy, Some(r.received)),
-                            (View::PostPolicy, r.post_policy()),
-                        ] {
-                            if let Some(a) = attrs.filter(|_| s.wants(wanted(view))) {
-                                let batch = batches.entry((Some(r.peer), view)).or_default();
-                                announce(batch, a, prefix, r.path_id);
-                            }
+                        let mut add = |view, attrs: &Arc<AttrSet>| {
+                            let batch = batches.entry((Some(r.peer), view)).or_default();
+                            announce(batch, attrs, prefix, r.path_id);
+                        };
+                        if s.wants(wanted(View::PrePolicy)) {
+                            add(View::PrePolicy, &received.get(r.received));
+                        }
+                        let after = r.post_policy();
+                        if let Some(a) = after.filter(|_| s.wants(wanted(View::PostPolicy))) {
+                            add(View::PostPolicy, a);
                         }
                     }
                 }

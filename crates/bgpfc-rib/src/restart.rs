@@ -519,14 +519,9 @@ impl Rib {
         for (_, dest) in table.after(None) {
             for (r, _) in dest.iter().filter(|(r, _)| r.is_stale() && r.peer() == id) {
                 let pool = &self.s.nexthops.pool;
-                for a in [pool.attrs(r), pool.received(r)] {
-                    if !a.has_community(Community::LLGR_STALE) {
-                        marked.entry(Arc::as_ptr(a)).or_insert_with(|| {
-                            let mut a = a.unpack();
-                            a.add_community(Community::LLGR_STALE);
-                            a.into()
-                        });
-                    }
+                let a = pool.attrs(r);
+                if let Some(new) = with_llgr_stale(a) {
+                    marked.entry(Arc::as_ptr(a)).or_insert(new);
                 }
             }
         }
@@ -547,11 +542,10 @@ impl Rib {
                 }
                 routes += 1;
                 let mut r = nexthops.pool.open(packed);
-                for a in std::iter::once(&mut r.attrs).chain(&mut r.received) {
-                    if let Some(new) = marked.get(&Arc::as_ptr(a)) {
-                        *a = Arc::clone(new);
-                    }
+                if let Some(new) = marked.get(&Arc::as_ptr(&r.attrs)) {
+                    r.attrs = Arc::clone(new);
                 }
+                r.received = r.received.map(|a| with_llgr_stale(&a).unwrap_or(a));
                 let marked = nexthops.pack(&r, decide.neighbor(id));
                 let was = (nexthops.pool).unpack(std::mem::replace(packed, marked));
                 scratch.released.push(was.attrs);
@@ -1165,10 +1159,18 @@ fn drop_stale(
     });
 }
 
+/// `a` with the `LLGR_STALE` community, if it is without.
+fn with_llgr_stale(a: &AttrSet) -> Option<Arc<AttrSet>> {
+    (!a.has_community(Community::LLGR_STALE)).then(|| {
+        let mut a = a.unpack();
+        a.add_community(Community::LLGR_STALE);
+        a.into()
+    })
+}
+
 /// Whether a route is not to be kept as a long-lived one, by the word of its
 /// peer or of policy (RFC 9494 §4.2).
 fn unwilling(pool: &AttrPool, r: &Packed) -> bool {
-    [pool.attrs(r), pool.received(r)]
-        .iter()
-        .any(|a| a.has_community(Community::NO_LLGR))
+    pool.attrs(r).has_community(Community::NO_LLGR)
+        || pool.received(r).has_community(Community::NO_LLGR)
 }
