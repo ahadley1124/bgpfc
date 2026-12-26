@@ -104,6 +104,7 @@ fn override_with(opts: &args::Args, config: &mut bgpfc_config::Config) {
     if let Some(path) = &opts.netns {
         config.netns = Some(path.clone());
     }
+    config.route_times |= opts.route_times;
     if let Some(path) = opts.bird.as_ref().and_then(|b| b.socket.as_ref()) {
         config.control.bird_socket = Some(path.clone());
     }
@@ -329,6 +330,18 @@ fn load(opts: &args::Args) -> (bgpfc_config::Config, bgpfc_policy::Engine) {
     };
     override_with(opts, &mut config);
     (config, engine)
+}
+
+/// What a file calls what `change` is about, for those that are only said to have changed: they
+/// are followed further on, and neighbors of a changed range like any other.
+fn spelled(change: GlobalChange) -> &'static str {
+    match change {
+        GlobalChange::Convergence => "convergence",
+        GlobalChange::Flowspec => "flowspec",
+        GlobalChange::Dynamic => "dynamic-neighbors",
+        GlobalChange::IgpCost => "igp-cost",
+        _ => "our own routes",
+    }
 }
 
 /// One line for each thing in the file that is allowed and probably not
@@ -1206,15 +1219,22 @@ impl Coordinator<'_> {
         });
     }
 
-    /// The MRT files or the monitoring stations changed, neither of which
+    /// The MRT files, the monitoring stations or `route-times` changed, none of which
     /// touches a session.
     fn observers(&self, change: GlobalChange, new: &bgpfc_config::Config) -> String {
-        if change == GlobalChange::Mrt {
-            self.mrt.configure(&new.mrt);
-            "mrt files changed".to_owned()
-        } else {
-            self.bmp.configure(&new.bmp_stations);
-            "bmp stations changed".to_owned()
+        match change {
+            GlobalChange::Mrt => {
+                self.mrt.configure(&new.mrt);
+                "mrt files changed".to_owned()
+            }
+            GlobalChange::RouteTimes => {
+                let _ = self.rib_tx.send(RibMsg::SetTimes(new.route_times));
+                "route-times changed".to_owned()
+            }
+            _ => {
+                self.bmp.configure(&new.bmp_stations);
+                "bmp stations changed".to_owned()
+            }
         }
     }
 
@@ -1289,6 +1309,51 @@ impl Coordinator<'_> {
         Ok(notes)
     }
 
+    /// `change` came with `new`: do what is done of it at once. What there is to say of it.
+    fn global_changed(&self, change: GlobalChange, new: &bgpfc_config::Config) -> Option<String> {
+        match change {
+            GlobalChange::Listen
+            | GlobalChange::Control
+            | GlobalChange::Mpls
+            | GlobalChange::Srv6 => {
+                Some(format!("{change:?} changed: takes effect at the next restart"))
+            }
+            // Applied by `apply` itself: the block from the one in effect, then the
+            // keep-alive, once the client the block runs is known. And
+            // `netns` is said there, against the namespace bgpfcd is
+            // in rather than the file's last value, which no reload
+            // applied.
+            GlobalChange::Rpki
+            | GlobalChange::RpkiKeepalive
+            | GlobalChange::Netns
+            | GlobalChange::Vrf
+            // Which key it is counts, and not where it is.
+            | GlobalChange::SigningKey
+            | GlobalChange::Identity => None,
+            GlobalChange::Mrt | GlobalChange::Bmp | GlobalChange::RouteTimes => {
+                Some(self.observers(change, new))
+            }
+            // Sent to the RIB thread after the policies.
+            GlobalChange::RpkiEnforcement => {
+                Some(format!("rpki enforcement {}", new.rpki.enforcement))
+            }
+            GlobalChange::RpkiAspa => Some(format!("rpki aspa {}", new.rpki.aspa)),
+            GlobalChange::Multipath => Some(wiring::multipath_note(new)),
+            GlobalChange::Convergence
+            | GlobalChange::Flowspec
+            | GlobalChange::Dynamic
+            | GlobalChange::Own
+            | GlobalChange::IgpCost => Some(format!("{} changed", spelled(change))),
+            // So is the startup setting in effect, whatever changed.
+            GlobalChange::RpkiStartup => Some(rpki::startup_note(&new.rpki)),
+            GlobalChange::Log => {
+                bgpfc_log::init(new.log_level);
+                None
+            }
+            GlobalChange::Fib => self.fib_changed(new),
+        }
+    }
+
     /// Run `new` with the policies of `engine` from now on. With `soft`, routes that are
     /// there are not imported or exported again for policies that changed.
     fn apply(
@@ -1317,43 +1382,7 @@ impl Coordinator<'_> {
         is_same(&diff)?;
         self.leave_kernel(&new, &planes);
         for g in &diff.global {
-            match g {
-                GlobalChange::Listen
-                | GlobalChange::Control
-                | GlobalChange::Mpls
-                | GlobalChange::Srv6 => {
-                    notes.push(format!("{g:?} changed: takes effect at the next restart"));
-                }
-                // Applied below: the block from the one in effect, then the
-                // keep-alive, once the client the block runs is known. And
-                // `netns` is said below, against the namespace bgpfcd is
-                // in rather than the file's last value, which no reload
-                // applied.
-                GlobalChange::Rpki
-                | GlobalChange::RpkiKeepalive
-                | GlobalChange::Netns
-                | GlobalChange::Vrf
-                // Which key it is counts, and not where it is.
-                | GlobalChange::SigningKey
-                | GlobalChange::Identity => {}
-                GlobalChange::Convergence => notes.push("convergence changed".to_owned()),
-                GlobalChange::Flowspec => notes.push("flowspec changed".to_owned()),
-                GlobalChange::Mrt | GlobalChange::Bmp => notes.push(self.observers(*g, &new)),
-                // Sent to the RIB thread below, after the policies.
-                GlobalChange::RpkiEnforcement => {
-                    notes.push(format!("rpki enforcement {}", new.rpki.enforcement));
-                }
-                GlobalChange::RpkiAspa => notes.push(format!("rpki aspa {}", new.rpki.aspa)),
-                // Those there are were compared like any other neighbor.
-                GlobalChange::Dynamic => notes.push("dynamic-neighbors changed".to_owned()),
-                GlobalChange::Multipath => notes.push(wiring::multipath_note(&new)),
-                GlobalChange::IgpCost => notes.push("igp-cost changed".to_owned()),
-                GlobalChange::Own => notes.push("our own routes changed".to_owned()),
-                // So is the startup setting in effect, whatever changed.
-                GlobalChange::RpkiStartup => notes.push(rpki::startup_note(&new.rpki)),
-                GlobalChange::Log => bgpfc_log::init(new.log_level),
-                GlobalChange::Fib => notes.extend(self.fib_changed(&new)),
-            }
+            notes.extend(self.global_changed(*g, &new));
         }
         notes.extend(self.joined.note(&new));
         // A changed block, or an unchanged one an earlier reload could not

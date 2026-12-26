@@ -21,6 +21,7 @@ Config {
     srv6: None,
     signing_key: None,
     igp_cost: Learned,
+    route_times: false,
     originate: Some(
         Originate {
             pos: Pos {

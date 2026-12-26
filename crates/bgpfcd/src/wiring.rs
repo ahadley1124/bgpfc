@@ -640,6 +640,7 @@ pub(crate) fn multipath(config: &bgpfc_config::Config) -> bgpfc_rib::Multipath {
 pub(crate) fn rib(config: &bgpfc_config::Config, policies: Box<dyn Policies>) -> Rib {
     let mut rib = Rib::with_policies(ases(config), policies);
     rib.set_page(TABLE_PAGE);
+    rib.set_times(config.route_times, Instant::now());
     rib.set_jitter_seed(jitter_seed(&"rib"));
     // RFC 4456 §8: the ORIGINATOR_ID our own routes come back with.
     rib.set_router_id(config.router_id);

@@ -125,7 +125,7 @@ impl Scratch {
         before: Option<&Route>,
         after: Option<&Route>,
     ) {
-        if self.touched.is_none() {
+        if self.touched.is_none() && self.timed.is_none() {
             return;
         }
         let (a, b) = (
@@ -134,6 +134,22 @@ impl Scratch {
         );
         if a != b {
             self.note_touched((peer, path), (family, prefix), false);
+            self.note_timed((peer, path), (family, prefix), after.is_none());
+        }
+    }
+
+    /// Note that a route looks different from now on, or is `gone`, if somebody wants to know
+    /// when.
+    ///
+    /// Time: O(1).
+    pub(crate) fn note_timed(
+        &mut self,
+        from: (PeerId, u32),
+        to: (AddressFamily, Prefix),
+        gone: bool,
+    ) {
+        if let Some(t) = &mut self.timed {
+            t.push(crate::times::Timed { from, to, gone });
         }
     }
 

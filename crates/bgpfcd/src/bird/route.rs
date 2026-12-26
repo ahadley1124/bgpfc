@@ -91,6 +91,14 @@ impl Links {
     }
 }
 
+/// How some things of a route are told.
+struct Told<'a> {
+    /// The name and the kind of an attribute that the file declares, by its number.
+    declared: &'a dyn Fn(u16) -> Option<(String, Attribute)>,
+    /// The time that something happened at.
+    changed: &'a dyn Fn(Instant) -> String,
+}
+
 /// What the lines of routes need beside the routes.
 struct Shown<'a> {
     asked: &'a ShowRoute,
@@ -101,8 +109,9 @@ struct Shown<'a> {
     named: &'a dyn Fn(u16) -> Option<(String, Attribute)>,
     /// The names of the interfaces.
     links: Links,
-    /// Since when each neighbor's session is up. When a route last changed is not kept: it
-    /// would take a quarter more memory.
+    /// The time of a route that changed then, where it is kept (`route-times`).
+    changed: &'a dyn Fn(Instant) -> String,
+    /// Since when each neighbor's session is up, for the routes of which it is not.
     since: HashMap<IpAddr, String>,
     /// Since when bgpfcd runs, and with it our own routes.
     started: String,
@@ -257,7 +266,10 @@ impl Shown<'_> {
             None => line.push_str(&self.name(r.peer, a.extra())),
         }
         line.push(' ');
-        line.push_str(self.since.get(&r.peer).unwrap_or(&self.started));
+        match r.changed {
+            Some(at) => line.push_str(&(self.changed)(at)),
+            None => line.push_str(self.since.get(&r.peer).unwrap_or(&self.started)),
+        }
         if own.is_none() && way.and_then(|w| w.gateway) != Some(r.peer) {
             line.push_str(" from ");
             text::address(line, r.peer);
@@ -581,7 +593,12 @@ impl Session<'_> {
         let started = self.time(v.started, self.usual.route.as_ref());
         let own = v.config.bird.as_deref();
         let declared = |n| own.and_then(|b| attribute(&b.symbols, n));
-        let mut shown = self.shown(r, names, started, ways.get()?, &declared)?;
+        let changed = |at: Instant| self.ago(at.elapsed(), self.usual.route.as_ref());
+        let how = Told {
+            declared: &declared,
+            changed: &changed,
+        };
+        let mut shown = self.shown(r, names, started, ways.get()?, &how)?;
         let written = own.into_iter().flat_map(|b| &b.protocols);
         shown.table_of = [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST]
             .map(|f| tables::name_of(&v.config, f));
@@ -707,7 +724,7 @@ impl Session<'_> {
         names: HashMap<IpAddr, Arc<str>>,
         started: String,
         ways: NextHopsReport,
-        declared: &'a dyn Fn(u16) -> Option<(String, Attribute)>,
+        how: &Told<'a>,
     ) -> Result<Shown<'a>, Failed> {
         let (now, briefs) = (Instant::now(), control::briefs(self.ctx)?);
         let since = (briefs.iter()).map(|(addr, b)| {
@@ -728,7 +745,8 @@ impl Session<'_> {
             asked: r,
             names,
             own: Vec::new(),
-            named: declared,
+            named: how.declared,
+            changed: how.changed,
             links: Links::default(),
             since: since.collect(),
             started,
