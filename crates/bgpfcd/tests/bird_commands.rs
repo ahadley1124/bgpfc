@@ -167,6 +167,11 @@ impl Client {
 
 /// The session of `bgp1`, which the daemon connects to.
 fn establish(listener: &TcpListener, d: &Daemon) -> TcpStream {
+    session(listener, d, 0xc000_0202, 50)
+}
+
+/// One of the neighbor with the BGP Identifier `id`, whose routes have the MED `med`.
+fn session(listener: &TcpListener, d: &Daemon, id: u32, med: u8) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + TIMEOUT;
     let mut stream = loop {
@@ -181,7 +186,7 @@ fn establish(listener: &TcpListener, d: &Daemon) -> TcpStream {
     let open = OpenMessage::new(
         Asn(65_001),
         HoldTime::new(90).unwrap(),
-        RouterId::new(0xc000_0202).unwrap(),
+        RouterId::new(id).unwrap(),
         vec![Capability::Multiprotocol(AddressFamily::IPV4_UNICAST)],
     );
     let open = frame(MessageType::Open, &open.encode().unwrap()).unwrap();
@@ -196,7 +201,7 @@ fn establish(listener: &TcpListener, d: &Daemon) -> TcpStream {
         &[2, 2, 0, 0, 0xfb, 0xf5, 0, 0, 0xfb, 0xf6],
         &[0x40, 3, 4],
         &connected_next_hop().octets(),
-        &[0x80, 4, 4, 0, 0, 0, 50],
+        &[0x80, 4, 4, 0, 0, 0, med],
         &[0xc0, 8, 4, 0xfd, 0xe9, 0, 1],
         &[0xc0, 16, 8, 0, 2, 0xfd, 0xe9, 0, 0, 0, 7],
         &[0xc0, 32, 12, 0, 0, 0xfd, 0xe9, 0, 0, 0, 2, 0, 0, 0, 3],
@@ -483,4 +488,49 @@ fn aspas_are_shown_and_asked_for() {
     // One of a path that the filter has made.
     let valid = c.ask("show route where roa_check(r, net, 5) = ROA_VALID");
     assert!(valid.contains("10.1.0.0/16"), "{valid}");
+}
+
+/// With `deterministic med on` the routes of one neighboring AS are compared first, and one
+/// that is worse than the best of them has a mark.
+#[test]
+fn routes_that_their_neighbors_beat_have_a_mark() {
+    let listeners =
+        ["127.0.0.1", "127.0.0.2", "127.0.0.3"].map(|a| TcpListener::bind((a, 0)).unwrap());
+    let ours = free_port();
+    let one = |(n, l): (usize, &TcpListener)| {
+        let addr = l.local_addr().unwrap();
+        format!(
+            "protocol bgp b{n} {{ local 127.0.0.7 port {ours} as 65000; multihop;
+               neighbor {} port {} as 65001; deterministic med on;
+               ipv4 {{ import all; export none; }}; }}\n",
+            addr.ip(),
+            addr.port()
+        )
+    };
+    let conf = listeners.iter().enumerate().map(one).collect::<String>();
+    let conf = format!("router id 192.0.2.1; log stderr {{ warning }}; {conf}");
+    let d = Daemon::as_bird("marks", &conf);
+    let meds = (1..).zip([50, 50, 60]);
+    let sessions = listeners.iter().zip(meds);
+    let _open: Vec<TcpStream> = sessions
+        .map(|(l, (id, med))| session(l, &d, id, med))
+        .collect();
+    let mut c = Client::connect(&d.dir.join("bird.ctl"), None);
+    let deadline = Instant::now() + TIMEOUT;
+    let answer = loop {
+        let answer = c.ask("show route 100.65.0.0/16");
+        if answer.matches("AS64502i").count() == 3 {
+            break answer;
+        }
+        assert!(Instant::now() < deadline, "{answer}\n{}", d.log());
+        thread::sleep(Duration::from_millis(20));
+    };
+    for (name, mark) in [
+        ("b0", "] * (100) ["),
+        ("b1", "] (100) ["),
+        ("b2", "] (100-) ["),
+    ] {
+        let line = answer.lines().find(|l| l.contains(&format!("[{name} ")));
+        assert!(line.unwrap().contains(mark), "{answer}");
+    }
 }

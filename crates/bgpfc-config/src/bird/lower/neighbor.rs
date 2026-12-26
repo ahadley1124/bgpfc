@@ -347,6 +347,7 @@ impl Lower<'_> {
             (Switch::PathMetric, false, Also::AnyLength),
             (Switch::IgpMetric, false, Also::AnyCost),
             (Switch::MedMetric, true, Also::AllMeds),
+            (Switch::DeterministicMed, true, Also::DeterministicMed),
             (Switch::RouteRefresh, false, Also::NoRefresh),
         ] {
             if b.is_on(switch) == on {
