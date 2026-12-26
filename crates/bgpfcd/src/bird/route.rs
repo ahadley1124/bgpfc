@@ -18,7 +18,7 @@ use bgpfc_fsm::State;
 use bgpfc_policy::bird;
 use bgpfc_rib::multipath::Weighted;
 use bgpfc_rib::nexthop::{Hop, Resolution, Target, UNKNOWN_COST, Via};
-use bgpfc_rib::{AttrSet, Extra, Forward, LocalSource, RovState};
+use bgpfc_rib::{AttrSet, Extra, Forward, LocalSource, OriginSaid, RovState};
 use bgpfc_rpki::{Vrp, VrpSet};
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::prefix::Prefix;
@@ -445,7 +445,7 @@ fn bgp_attributes(
     from: Option<&RouterId>,
     say: &mut impl FnMut(&str, &str) -> io::Result<()>,
 ) -> io::Result<()> {
-    if !ours {
+    if a.marks().origin == OriginSaid::Somebody {
         say("bgp_origin", origin(a.origin()).0)?;
     }
     if !ours || a.as_path().segments().next().is_some() {

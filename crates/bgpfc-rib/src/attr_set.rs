@@ -22,7 +22,7 @@ use bgpfc_wire::encap::Encap;
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::types::{Asn, RouterId};
 
-use crate::attrs::{Chunks, Forward, Marks, PathAttrs, UnknownAttribute, drops};
+use crate::attrs::{Chunks, Forward, Marks, OriginSaid, PathAttrs, UnknownAttribute, drops};
 use crate::extra::Extra;
 use crate::nexthop::{KERNELS, Target};
 use crate::pool::Place;
@@ -253,6 +253,9 @@ struct Flags(u16);
 
 impl Flags {
     const ORIGIN: u16 = 0x3;
+    /// The value of ORIGIN that no origin has: IGP, and nobody said so
+    /// ([`OriginSaid::Nobody`]).
+    const NO_ORIGIN: u16 = 0x3;
     const MED: u16 = 1 << 2;
     const LOCAL_PREF: u16 = 1 << 3;
     const ATOMIC: u16 = 1 << 4;
@@ -300,7 +303,10 @@ impl Flags {
             (a.otc.is_some(), Flags::OTC),
             (a.aggregator.is_some(), Flags::AGGREGATOR),
         ];
-        let origin = u16::from(a.origin as u8);
+        let origin = match (a.origin, a.marks.origin) {
+            (Origin::Igp, OriginSaid::Nobody) => Flags::NO_ORIGIN,
+            (origin, _) => u16::from(origin as u8),
+        };
         Flags(
             bits.iter()
                 .filter(|(on, _)| *on)
@@ -465,11 +471,11 @@ impl AttrSet {
     /// ORIGIN.
     #[must_use]
     pub fn origin(&self) -> Origin {
-        // invariant: made of one.
+        // The fourth value is `NO_ORIGIN`.
         u8::try_from(self.flags.0 & Flags::ORIGIN)
             .ok()
             .and_then(Origin::from_u8)
-            .unwrap_or(Origin::Incomplete)
+            .unwrap_or(Origin::Igp)
     }
 
     /// `MULTI_EXIT_DISC`.
@@ -503,6 +509,11 @@ impl AttrSet {
             next_hop: self.flags.has(Flags::OUR_NEXT_HOP),
             forward: self.forward(),
             preferred: self.is_preferred(),
+            origin: if self.flags.0 & Flags::ORIGIN == Flags::NO_ORIGIN {
+                OriginSaid::Nobody
+            } else {
+                OriginSaid::Somebody
+            },
         }
     }
 

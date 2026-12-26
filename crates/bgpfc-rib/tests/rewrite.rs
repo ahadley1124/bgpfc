@@ -132,10 +132,10 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
                     local_pref,
                     atomic_aggregate: atomic,
                     marks: Marks {
-                        preferred: false,
                         med: policy_med,
                         next_hop: med.is_some(),
                         forward,
+                        ..Marks::default()
                     },
                     aggregator,
                     communities: c,
