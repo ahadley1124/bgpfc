@@ -674,7 +674,10 @@ fn pass_on(attributes: &mut [PathAttribute]) {
         if let PathAttribute::Unknown { flags, code, .. } = a
             && !matches!(
                 *code,
-                code::NEXT_HOP_CHARACTERISTICS | tunnel::PREFIX_SID | tunnel::TUNNEL_ENCAPSULATION
+                code::NEXT_HOP_CHARACTERISTICS
+                    | code::PMSI_TUNNEL
+                    | tunnel::PREFIX_SID
+                    | tunnel::TUNNEL_ENCAPSULATION
             )
             && *flags & flags::TRANSITIVE != 0
         {
