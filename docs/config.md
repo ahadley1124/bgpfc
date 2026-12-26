@@ -3446,10 +3446,10 @@ and checks that it is one, which needs no privilege, and says `netns PATH`
 after the counts; it does not join it.
 `--log-level`, `--fib`, `--route-times` and `--netns` override the corresponding settings in
 the file for this run, and at every reload. `--route-times` is `route-times
-yes;`, also for a file in BIRD's language, which has no word for it: bgpfcd keeps
-when each route last changed, for `show route` of BIRD's commands, in four
-octets a route. Without it a route has the time at which the session that it came
-in came up. `--netns` takes what `netns`
+yes;`: bgpfcd keeps when each route last changed, for `show route` of BIRD's
+commands, in four octets a route. Without it a route has the time at which the
+session that it came in came up. With a file in BIRD's language they are kept
+in any case. `--netns` takes what `netns`
 takes: a name in `/run/netns` or an absolute path (see **Network
 namespace**). `--user` is for a daemon started as root: the listeners and
 the netlink socket are opened first, then the process drops to that user
