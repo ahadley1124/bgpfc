@@ -37,3 +37,8 @@ lost, and at the end the routes again as in 2 against a daemon freshly started.
 
 If something is odd, please give the lines of the log with the times, and `top -H` of the daemon if it
 uses processor time with nothing to do: that was a bug of this work that is fixed.
+
+**4. One command again.** "Five public tables" has `bgpfcctl show route NET all` at 13.6 ms against 3.1 ms of
+BIRD's. `bb054c4`, which `5ed4794` has and `de88fc0` has not, answers such commands without waking other
+threads; here it takes 1.4 ms, the start of the program included. Please time it again as you did, and with
+`bgpfcctl bird show route NET all`, which asks once instead of twice.
