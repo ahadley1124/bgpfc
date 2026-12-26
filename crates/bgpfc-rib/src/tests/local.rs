@@ -534,6 +534,47 @@ fn the_networks_of_interfaces_are_announced() {
     assert_eq!(told(&out, &e1), (vec![], both));
 }
 
+/// A next hop on a network of ours that is a route by itself costs nothing, whatever an IGP over
+/// the same link says; where it is none, that says what it costs.
+#[test]
+fn a_network_of_ours_is_nearer_than_an_igp_says() {
+    let (mut rib, _, i2) = rib();
+    outputs(|o| rib.set_policies(Box::new(Direct), &[], now(), o));
+    outputs(|o| rib.set_igp_cost(IgpCost::Learned, now(), o));
+    let marks = crate::OwnMarks {
+        protocol: Some(5),
+        sources: Vec::new(),
+    };
+    let own = Origination {
+        marks,
+        ..Origination::default()
+    };
+    outputs(|o| rib.set_origination(own, now(), o));
+    let on = |prefix: &str, index| OnLink {
+        prefix: p(prefix),
+        index,
+        addr: p(prefix).addr(),
+    };
+    let there = vec![on("192.0.2.0/24", 2), on("198.51.100.0/24", 3)];
+    let networks = KernelUpdate::Changes(vec![KernelChange::Networks(there)]);
+    outputs(|o| rib.kernel(networks, now(), o));
+    for (prefix, oif, hop) in [
+        ("192.0.2.0/24", 2, "192.0.2.9"),
+        ("198.51.100.0/24", 3, "198.51.100.9"),
+    ] {
+        let found = vec![(p(prefix), Some(learned(&[(None, oif)], 10)))];
+        outputs(|o| rib.learn(4, found, now(), o));
+        let to = format!("203.0.113.{oif}/32");
+        let route = announce(&[&to], &attrs(&[], hop));
+        outputs(|o| rib.update(i2.addr, &route, now(), o));
+    }
+    let costs: Vec<u32> = (rib.next_hops().iter())
+        .filter(|n| n.routes > 0 && n.to.addr.to_string().ends_with(".9"))
+        .map(|n| n.resolution.cost())
+        .collect();
+    assert_eq!(costs, [0, 10]);
+}
+
 /// Several sources of ours may have a route to one destination: route selection has all.
 #[test]
 fn a_network_may_be_there_more_than_once() {
