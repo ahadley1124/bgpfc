@@ -38,7 +38,9 @@ use bgpfc_wire::scope;
 use bgpfc_wire::srv6;
 use bgpfc_wire::tunnel;
 use bgpfc_wire::types::{AddressFamily, Asn, PathId};
-use bgpfc_wire::update::{AddPathFamilies, EncodeContext, PathIds, PeerKind, UpdateMessage};
+use bgpfc_wire::update::{
+    AddPathFamilies, EncodeContext, PathIds, PeerKind, Template, UpdateMessage,
+};
 
 use crate::attr_set::AttrSet;
 use crate::attrs::{Forward, Marks, PathAttrs, add_paths};
@@ -672,7 +674,7 @@ impl Batch {
                 }
                 attrs
             },
-            PathAttrs::to_update,
+            PathAttrs::into_update,
         )
     }
 
@@ -703,7 +705,7 @@ impl Batch {
             (4096, 65_535),
             names,
             AttrSet::unpack,
-            PathAttrs::describe,
+            PathAttrs::into_description,
         )
     }
 
@@ -718,7 +720,7 @@ impl Batch {
         max: (usize, usize),
         names: &Names,
         prepare: impl Fn(&AttrSet) -> PathAttrs,
-        build: impl Fn(&PathAttrs, AddressFamily, Vec<Prefix>) -> UpdateMessage,
+        build: impl Fn(PathAttrs, AddressFamily, Vec<Prefix>) -> UpdateMessage,
     ) -> Result<Vec<Vec<u8>>, EncodeError> {
         let with_ids = ctx.add_path.contains(family);
         // RFC 7911 §3: four octets more per prefix.
@@ -734,77 +736,63 @@ impl Batch {
         ) {
             let withdrawn = self.withdraw[range.clone()].to_vec();
             let ids = if with_ids {
-                self.withdraw_ids
-                    .get(range)
-                    .ok_or(EncodeError::PathIdsMissing(family))?
-                    .to_vec()
+                let ids = self.withdraw_ids.get(range);
+                Some(ids.ok_or(EncodeError::PathIdsMissing(family))?.to_vec())
             } else {
-                Vec::new()
+                None
             };
-            let mut m = match family {
-                AddressFamily::IPV4_UNICAST => UpdateMessage {
-                    withdrawn,
-                    path_ids: with_ids.then(|| {
-                        Box::new(PathIds {
-                            withdrawn: ids,
-                            ..PathIds::default()
-                        })
-                    }),
-                    ..UpdateMessage::default()
-                },
-                _ => UpdateMessage {
-                    mp_unreach: Some(MpUnreach {
-                        family,
-                        withdrawn,
-                        objects: Objects::default(),
-                    }),
-                    path_ids: with_ids.then(|| {
-                        Box::new(PathIds {
-                            mp_unreach: ids,
-                            ..PathIds::default()
-                        })
-                    }),
-                    ..UpdateMessage::default()
-                },
-            };
+            let mut m = withdrawal(family, withdrawn, ids);
             names.write(&mut m, &[]);
-            out.push(frame(MessageType::Update, &m.encode(&ctx)?)?);
+            out.push(m.frame(&ctx)?);
         }
         for (n, (attrs, prefixes)) in self.announce.iter().enumerate() {
             // Size the attributes once, then fill each message with as
             // many prefixes as fit.
             let mut attrs = prepare(attrs);
-            let mut empty = build(&attrs, family, Vec::new()).encode(&ctx)?;
             // An IPv6 prefix with a Path Identifier, or what the family has.
             let longest = prefixes
                 .iter()
                 .map(|p| names.wire_len(*p, attrs.nlri_rest.len()));
             let longest = longest.max();
             let least = extra.max(PATH_ID_OCTETS) + longest.unwrap_or(0).max(17);
-            let room = |empty: &[u8], signed: bool| {
+            let room = |empty: usize, signed: bool| {
                 // The signature that is still to be made.
                 let more = if signed { LONGEST_SIGNATURE } else { 0 };
                 [max_body, largest]
                     .into_iter()
-                    .filter_map(|max| max.checked_sub(empty.len() + ANNOUNCE_OVERHEAD + more))
+                    .filter_map(|max| max.checked_sub(empty + ANNOUNCE_OVERHEAD + more))
                     .find(|room| *room >= least)
             };
+            let too_long = |len| EncodeError::TooLong {
+                what: "path attributes",
+                len,
+                max: largest,
+            };
+            // Nearly every route: nothing differs but the prefixes, and no attribute is
+            // one to be left out.
+            let plain = Codec::of(family).is_none()
+                && attrs.signed.is_none()
+                && attrs.unknown_value(link_state::ATTRIBUTE).is_none();
+            if plain {
+                let template = build(attrs, family, Vec::new()).template(&ctx)?;
+                let len = template.body_len();
+                let room = room(len, false).ok_or_else(|| too_long(len))?;
+                self.fill(n, &template, room, (family, with_ids), names, &mut out)?;
+                continue;
+            }
+            let mut empty = build(attrs.clone(), family, Vec::new()).encode(&ctx)?.len();
             // RFC 9552 §5.3: a Propagator that finds a message too long "MUST
             // first discard the BGP-LS Attribute".
             // RFC 8205 §4.1 has RFC 4271 §9.2 followed; the route without signatures is
             // better than none.
             let signed = attrs.signed.is_some();
-            if room(&empty, signed).is_none()
+            if room(empty, signed).is_none()
                 && (attrs.remove_unknown(link_state::ATTRIBUTE) || attrs.signed.take().is_some())
             {
-                empty = build(&attrs, family, Vec::new()).encode(&ctx)?;
+                empty = build(attrs.clone(), family, Vec::new()).encode(&ctx)?.len();
             }
             let signed = attrs.signed.is_some();
-            let room = room(&empty, signed).ok_or(EncodeError::TooLong {
-                what: "path attributes",
-                len: empty.len(),
-                max: largest,
-            })?;
+            let room = room(empty, signed).ok_or_else(|| too_long(empty))?;
             // RFC 8205 §4.1: "A BGPsec UPDATE message MUST advertise a route to only a single
             // prefix."
             let ranges = if signed {
@@ -815,21 +803,77 @@ impl Batch {
             for range in ranges {
                 let chunk = prefixes[range.clone()].to_vec();
                 let mut m = if with_ids {
-                    let ids = self
-                        .announce_ids
-                        .get(n)
-                        .and_then(|v| v.get(range))
-                        .ok_or(EncodeError::PathIdsMissing(family))?;
-                    add_paths(build(&attrs, family, chunk), ids.to_vec())
+                    let ids = self.ids(n, range, family)?;
+                    add_paths(build(attrs.clone(), family, chunk), ids.to_vec())
                 } else {
-                    build(&attrs, family, chunk)
+                    build(attrs.clone(), family, chunk)
                 };
                 names.write(&mut m, &attrs.nlri_rest);
-                out.push(frame(MessageType::Update, &m.encode(&ctx)?)?);
+                out.push(m.frame(&ctx)?);
             }
         }
         Ok(out)
     }
+
+    /// The messages for the prefixes of entry `n`, IP prefixes of `family`, with
+    /// `room` for them in each.
+    fn fill(
+        &self,
+        n: usize,
+        template: &Template,
+        room: usize,
+        (family, with_ids): (AddressFamily, bool),
+        names: &Names,
+        out: &mut Vec<Vec<u8>>,
+    ) -> Result<(), EncodeError> {
+        let prefixes = &self.announce[n].1;
+        let extra = if with_ids { PATH_ID_OCTETS } else { 0 };
+        for range in chunks(prefixes, room, extra, 0, names) {
+            let ids = if with_ids {
+                self.ids(n, range.clone(), family)?
+            } else {
+                &[]
+            };
+            out.push(template.announce(&prefixes[range], ids)?);
+        }
+        Ok(())
+    }
+
+    /// The Path Identifiers of the prefixes at `range` of entry `n`.
+    fn ids(
+        &self,
+        n: usize,
+        range: Range<usize>,
+        family: AddressFamily,
+    ) -> Result<&[PathId], EncodeError> {
+        let ids = self.announce_ids.get(n).and_then(|v| v.get(range));
+        ids.ok_or(EncodeError::PathIdsMissing(family))
+    }
+}
+
+/// The UPDATE that withdraws the routes of `family` to `withdrawn`, with the
+/// Path Identifiers `ids` if it has them.
+fn withdrawal(
+    family: AddressFamily,
+    withdrawn: Vec<Prefix>,
+    ids: Option<Vec<PathId>>,
+) -> UpdateMessage {
+    let with_ids = ids.is_some();
+    let mut m = UpdateMessage::default();
+    let mut path_ids = PathIds::default();
+    if family == AddressFamily::IPV4_UNICAST {
+        m.withdrawn = withdrawn;
+        path_ids.withdrawn = ids.unwrap_or_default();
+    } else {
+        m.mp_unreach = Some(MpUnreach {
+            family,
+            withdrawn,
+            objects: Objects::default(),
+        });
+        path_ids.mp_unreach = ids.unwrap_or_default();
+    }
+    m.path_ids = with_ids.then(|| Box::new(path_ids));
+    m
 }
 
 /// The families with Path Identifiers: `family` if `with_ids`, or none.
