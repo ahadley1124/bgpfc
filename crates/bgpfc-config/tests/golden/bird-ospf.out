@@ -746,6 +746,9 @@ Config {
             },
             bfd: [],
             roas: [],
+            main: [
+                "master4",
+            ],
             planes: [],
             here: [],
             source: Some(

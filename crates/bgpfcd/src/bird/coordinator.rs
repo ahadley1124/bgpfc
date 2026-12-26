@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use bgpfc_config::Config;
+use bgpfc_policy::Engine;
 
 use crate::Coordinator;
 use crate::messages::RibMsg;
@@ -298,7 +299,7 @@ impl Coordinator<'_> {
     fn configure(&mut self, file: Option<PathBuf>, soft: bool) -> Result<String, String> {
         let mut opts = self.opts.clone();
         opts.config = file.clone().unwrap_or(opts.config);
-        let (new, engine) = crate::load_checked(&opts)?;
+        let (new, engine) = self.steady(crate::load_checked(&opts)?);
         self.history.file = file;
         let done = self.apply(new, engine, soft);
         self.history.file = None;
@@ -311,13 +312,32 @@ impl Coordinator<'_> {
         done
     }
 
+    /// `new` with the main tables that there are now, if its file still has them, although it
+    /// would choose others by itself: a neighbor's session is not to end because nobody else has
+    /// a table any more.
+    pub(crate) fn steady(&self, new: (Config, Engine)) -> (Config, Engine) {
+        let (Some(old), Some(bird)) = (&self.config.bird, &new.0.bird) else {
+            return new;
+        };
+        let source = bird.source.as_ref().filter(|_| old.main != bird.main);
+        let check = &crate::rpki::check_config;
+        let same = source.and_then(|s| s.switched(&BTreeMap::new(), &old.main, check).ok());
+        let same = same.and_then(|mut config| {
+            crate::override_with(self.opts, &mut config);
+            let engine = crate::planes::engine(&config).ok()?;
+            Some((config, engine))
+        });
+        same.unwrap_or(new)
+    }
+
     /// Have `protocols` be disabled, or not, until the next configuration.
     fn switch(&mut self, protocols: &[Arc<str>], disabled: bool) -> Result<(), String> {
         let source = self.config.bird.as_ref().and_then(|b| b.source.clone());
         let source = source.ok_or("only the configuration changes that")?;
         let mut switched = self.history.switched.clone();
         switched.extend(protocols.iter().map(|p| (Arc::clone(p), disabled)));
-        let new = source.switched(&switched, &crate::rpki::check_config);
+        let main = self.config.bird.as_ref().map_or(&[][..], |b| &b.main);
+        let new = source.switched(&switched, main, &crate::rpki::check_config);
         let mut new = new.map_err(|e| e.to_string())?;
         crate::override_with(self.opts, &mut new);
         let engine = crate::planes::engine(&new)?;

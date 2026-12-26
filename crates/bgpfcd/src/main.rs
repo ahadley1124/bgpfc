@@ -1277,7 +1277,7 @@ impl Coordinator<'_> {
     /// Re-read the configuration file and apply the difference
     /// (`docs/config.md`, "Reload"). On any error nothing changes.
     fn reload(&mut self) -> Result<String, String> {
-        let (new, engine) = load_checked(self.opts)?;
+        let (new, engine) = self.steady(load_checked(self.opts)?);
         self.apply(new, engine, false)
     }
 

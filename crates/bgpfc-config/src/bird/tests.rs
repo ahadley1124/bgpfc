@@ -334,6 +334,39 @@ fn tables_of_one_kind_are_a_configuration_each() {
     assert_eq!(bird(&c.unwrap()).planes, []);
 }
 
+/// The main tables that there are stay so, used or not, as the sessions of the others would start
+/// again otherwise.
+#[test]
+fn the_main_table_stays_while_the_file_has_it() {
+    let text = "router id 192.0.2.1; ipv4 table one; ipv4 table two;
+        protocol static s { ipv4 { table two; }; route 10.2.0.0/16 blackhole; }
+        protocol bgp a { local as 65000; neighbor 192.0.2.2 as 65001;
+          ipv4 { table one; import all; export all; }; }";
+    let bird = parsed(text).unwrap().bird.unwrap();
+    let names = |b: &Settings| -> (Vec<String>, Vec<String>) {
+        let others = b.planes.iter().map(|p| p.0.to_string());
+        (
+            b.main.iter().map(ToString::to_string).collect(),
+            others.collect(),
+        )
+    };
+    let of = |main: &str, others: &[&str]| {
+        let others = others.iter().map(ToString::to_string).collect();
+        (vec![main.to_owned()], others)
+    };
+    assert_eq!(names(&bird), of("one", &["two"]));
+    let with = |running: &str| {
+        let main = [Arc::from(running)];
+        let source = bird.source.as_ref().unwrap();
+        let config = source.switched(&BTreeMap::new(), &main, &|_| Vec::new());
+        names(&config.unwrap().bird.unwrap())
+    };
+    assert_eq!(with("two"), of("two", &["one"]));
+    assert_eq!(with("master4"), of("master4", &["one", "two"]));
+    // One that the file no longer has.
+    assert_eq!(with("three"), of("one", &["two"]));
+}
+
 /// A filter for the kernel may set what its routes have no place for, and ask for it later.
 #[test]
 fn filters_for_the_kernel_may_set_attributes_of_bgp() {
