@@ -258,7 +258,12 @@ impl Session<'_> {
             let (addr, name, handle) = match r {
                 Row::Other(o) => {
                     let info = o.pipe.as_ref().map_or_else(|| o.info.to_owned(), ends);
-                    let text = row(&o.name, o.kind, o.table(), o.state, &started, &info);
+                    let since = v
+                        .since
+                        .get(&o.name)
+                        .map(|t| self.time(*t, self.usual.protocol.as_ref()));
+                    let since = since.as_ref().unwrap_or(&started);
+                    let text = row(&o.name, o.kind, o.table(), o.state, since, &info);
                     out.line(code::PROTOCOL, &text)?;
                     if verbose {
                         self.details_of_other(&v, &o, &started, &own, out)?;
@@ -305,17 +310,49 @@ impl Session<'_> {
         let v = self.view()?;
         let (neighbors, others) = self.named(&v, which)?;
         let changed = self.stopped(&neighbors, off, message)?;
+        let is_off = |o: &Other| o.state == "down" && o.info.is_empty();
+        let turned = others.iter().filter(|o| is_off(o) != off);
+        let turned: Vec<Arc<str>> = turned.map(|o| Arc::clone(&o.name)).collect();
+        let done = self.switched(&v, &turned, Some(off));
+        let mut lines = Vec::new();
         for (addr, name) in &neighbors {
-            let (code, text) = match (changed.contains(addr), off) {
-                (true, true) => (code::DISABLED, "disabled"),
-                (false, true) => (code::WAS_DISABLED, "already disabled"),
-                (true, false) => (code::ENABLED, "enabled"),
-                (false, false) => (code::WAS_ENABLED, "already enabled"),
-            };
-            out.line(code, &format!("{name}: {text}"))?;
+            lines.push((name.clone(), said(off, changed.contains(addr))));
         }
-        only_by_configuration(&others, out)?;
+        for o in &others {
+            let line = match &done {
+                Err(e) if turned.contains(&o.name) => (code::RELOAD_FAILED, e.as_str()),
+                _ => said(off, turned.contains(&o.name)),
+            };
+            lines.push((o.name.to_string(), line));
+        }
+        listed(&v, lines, out)?;
         Ok(nothing())
+    }
+
+    /// Have protocols of a file in BIRD's language that are no neighbors be disabled, or not, or
+    /// start again.
+    fn switched(
+        &self,
+        v: &View,
+        protocols: &[Arc<str>],
+        disabled: Option<bool>,
+    ) -> Result<(), String> {
+        if v.config.bird.is_none() {
+            return Err("only the configuration changes that".to_owned());
+        }
+        if protocols.is_empty() {
+            return Ok(());
+        }
+        let ask = |reply| Ask::Switched {
+            protocols: protocols.to_vec(),
+            disabled,
+            reply,
+        };
+        match self.ask(ask) {
+            Ok(done) => done,
+            Err(Failed::Said(_, e)) => Err(e),
+            Err(Failed::Io(e)) => Err(e.to_string()),
+        }
     }
 
     fn stopped(
@@ -346,6 +383,7 @@ impl Session<'_> {
         let v = self.view()?;
         let (neighbors, others) = self.named(&v, which)?;
         let table = self.handles(&neighbors)?;
+        let mut lines = Vec::new();
         for ((_, name), handle) in neighbors.iter().zip(table) {
             let down = (handle.as_ref()).is_some_and(|h| h.brief().drain == Drain::Down);
             let input = PeerInput::Reset {
@@ -359,9 +397,21 @@ impl Session<'_> {
             } else {
                 (code::RELOAD_FAILED, "busy, not restarted")
             };
-            out.line(code, &format!("{name}: {text}"))?;
+            lines.push((name.clone(), (code, text)));
         }
-        only_by_configuration(&others, out)?;
+        let is_off = |o: &Other| o.state == "down" && o.info.is_empty();
+        let on = others.iter().filter(|o| !is_off(o));
+        let on: Vec<Arc<str>> = on.map(|o| Arc::clone(&o.name)).collect();
+        let done = self.switched(&v, &on, None);
+        for o in &others {
+            let line = match &done {
+                _ if is_off(o) => (code::WAS_DISABLED, "already disabled"),
+                Err(e) => (code::RELOAD_FAILED, e.as_str()),
+                Ok(()) => (code::RESTARTED, "restarted"),
+            };
+            lines.push((o.name.to_string(), line));
+        }
+        listed(&v, lines, out)?;
         Ok(nothing())
     }
 
@@ -633,11 +683,25 @@ fn changes(
     )
 }
 
-/// What the configuration alone turns on and off.
-fn only_by_configuration(others: &[Other], out: &mut dyn Out) -> io::Result<()> {
-    for o in others {
-        let text = format!("{}: only the configuration changes that", o.name);
-        out.line(code::RELOAD_FAILED, &text)?;
+/// What is said of a protocol that is to be `off`, or not, and was not if it `changed`.
+fn said(off: bool, changed: bool) -> (u16, &'static str) {
+    match (changed, off) {
+        (true, true) => (code::DISABLED, "disabled"),
+        (false, true) => (code::WAS_DISABLED, "already disabled"),
+        (true, false) => (code::ENABLED, "enabled"),
+        (false, false) => (code::WAS_ENABLED, "already enabled"),
+    }
+}
+
+/// `lines`, each of a protocol, in the order that `show protocols` has.
+fn listed(v: &View, mut lines: Vec<(String, (u16, &str))>, out: &mut dyn Out) -> io::Result<()> {
+    if let Some(settings) = &v.config.bird {
+        let order = settings.listed();
+        let place = |name: &str| order.iter().position(|p| *p.name == *name);
+        lines.sort_by_cached_key(|(name, _)| place(name).unwrap_or(usize::MAX));
+    }
+    for (name, (code, text)) in lines {
+        out.line(code, &format!("{name}: {text}"))?;
     }
     Ok(())
 }

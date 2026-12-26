@@ -49,6 +49,20 @@ impl Daemon {
              export OUT; families ipv4-unicast; description \"over the hill\"; }}\n",
             dir.display()
         );
+        Daemon::run(dir, &conf)
+    }
+
+    /// With `conf`, a file in BIRD's language without a `cli`.
+    fn as_bird(name: &str, conf: &str) -> Daemon {
+        let dir = std::env::temp_dir().join(format!("bgpfcd-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("bird.ctl");
+        let conf = format!("{conf}\ncli \"{}\";\n", socket.display());
+        Daemon::run(dir, &conf)
+    }
+
+    fn run(dir: PathBuf, conf: &str) -> Daemon {
         fs::write(dir.join("bgpfcd.conf"), conf).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_bgpfcd"))
             .arg("-c")
@@ -349,4 +363,67 @@ fn a_configuration_nobody_confirms_is_undone() {
     assert_eq!(c.ask("graceful restart"), "0025 Graceful restart ordered");
     assert!(d.ended(), "{}", d.log());
     assert!(!d.dir.join("bird.ctl").exists());
+}
+
+/// Commands switch every protocol of a file in BIRD's language, until it is read again.
+#[test]
+fn commands_switch_protocols_until_the_file_is_read_again() {
+    let conf = "router id 192.0.2.1; log stderr { warning }; ipv4 table t2;
+        protocol device { }
+        protocol static s1 { ipv4; route 10.1.0.0/16 blackhole; }
+        protocol static s2 { ipv4 { table t2; }; route 10.9.0.0/16 blackhole; }
+        protocol pipe pp { table master4; peer table t2; import all; export all; }
+        protocol bgp far { passive; local 127.0.0.7 port 17999 as 65000;
+          neighbor 127.0.0.3 as 65003; strict bind; ipv4 { import all; export all; }; }";
+    let d = Daemon::as_bird("switch", conf);
+    let mut c = Client::connect(&d.dir.join("bird.ctl"), None);
+    // How many routes each table has, once it is so.
+    let has = |c: &mut Client, master: usize, t2: usize| {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let answer = c.ask("show route count table all");
+            let line = |n: usize, table: &str| {
+                answer.contains(&format!(
+                    "{n} of {n} routes for {n} networks in table {table}"
+                ))
+            };
+            if line(master, "master4") && line(t2, "t2") {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{master} {t2}: {answer}\n{}",
+                d.log()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    has(&mut c, 2, 2);
+    for (command, answer, master, t2) in [
+        ("disable s1", "0009-s1: disabled\n0000 ", 1, 1),
+        ("disable s1", "0008-s1: already disabled\n0000 ", 1, 1),
+        ("enable s1", "0011-s1: enabled\n0000 ", 2, 2),
+        ("enable s1", "0010-s1: already enabled\n0000 ", 2, 2),
+        ("disable pp", "0009-pp: disabled\n0000 ", 1, 1),
+        ("restart s2", "0012-s2: restarted\n0000 ", 1, 1),
+        ("disable far", "0009-far: disabled\n0000 ", 1, 1),
+        // The order is that of `show protocols`, and one command leaves what others did.
+        (
+            "disable \"s*\"",
+            "0009-s1: disabled\n s2: disabled\n0000 ",
+            0,
+            0,
+        ),
+    ] {
+        assert_eq!(c.ask(command), answer, "{command}");
+        has(&mut c, master, t2);
+    }
+    let down = |c: &mut Client| {
+        let answer = c.ask("show protocols");
+        answer.lines().filter(|l| l.contains(" down ")).count()
+    };
+    assert_eq!(down(&mut c), 4);
+    assert!(c.ask("configure").ends_with("0003 Reconfigured"));
+    has(&mut c, 2, 2);
+    assert_eq!(down(&mut c), 0);
 }

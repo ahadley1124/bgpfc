@@ -683,7 +683,7 @@ pub(crate) fn fed(
         .collect()
 }
 
-fn engine(config: &Config) -> Result<Engine, String> {
+pub(crate) fn engine(config: &Config) -> Result<Engine, String> {
     Engine::new(config).map_err(|all| {
         let all: Vec<String> = all.iter().map(ToString::to_string).collect();
         all.join("\n")

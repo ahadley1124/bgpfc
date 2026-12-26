@@ -98,14 +98,13 @@ pub(super) struct Lower<'f> {
 /// Everything in it that bgpfcd does not do.
 pub(super) fn lower(
     file: &File,
-    symbols: Symbols,
+    symbols: Arc<Symbols>,
     pos: &dyn Fn(&At) -> Pos,
 ) -> Result<Config, Vec<ConfigError>> {
     let planes = planes::split(file).map_err(|wrong| {
         let error = |(at, text)| ConfigError::new(pos(&at), text);
         wrong.into_iter().map(error).collect::<Vec<_>>()
     })?;
-    let symbols = Arc::new(symbols);
     let Some(planes) = planes else {
         return one(file, file, false, symbols, pos);
     };

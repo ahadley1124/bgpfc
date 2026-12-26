@@ -15,6 +15,7 @@ mod others;
 mod read;
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -74,6 +75,8 @@ pub struct Settings {
     /// With several tables of a kind, what of each neighbor concerns the ones that this is for.
     /// Empty with one of each kind, which are for everything.
     pub here: Vec<Here>,
+    /// The file, for what commands switch on and off.
+    pub source: Option<Source>,
 }
 
 /// What of a neighbor concerns a table.
@@ -434,17 +437,87 @@ pub(crate) fn parse(
         done.map(|f| (f, parser.symbols))
     };
     let files = Files::of(read);
-    let pos = |at: &bgpfc_filter::At| {
-        files.pos(
-            &at.file,
-            Pos {
-                line: at.line,
-                col: at.col,
-            },
-        )
+    match done {
+        Ok((file, symbols)) => Source(Arc::new(Whole {
+            file,
+            symbols: Arc::new(symbols),
+            files,
+        }))
+        .run(check),
+        Err(e) => {
+            let at = e.at.as_ref();
+            let at = at.map_or(Pos { line: 1, col: 1 }, |at| place(&files, at));
+            let error = ConfigError::new(at, e.message);
+            Err(ConfigErrors::new(files, vec![error]))
+        }
+    }
+}
+
+/// Where `at` is in `files`.
+fn place(files: &Files, at: &bgpfc_filter::At) -> Pos {
+    let pos = Pos {
+        line: at.line,
+        col: at.col,
     };
-    let errors = match done {
-        Ok((read, symbols)) => match lower::lower(&read, symbols, &pos) {
+    files.pos(&at.file, pos)
+}
+
+/// The file as it was read, to make a configuration of again. It is no part of what that says.
+#[derive(Clone)]
+pub struct Source(Arc<Whole>);
+
+struct Whole {
+    file: read::File,
+    symbols: Arc<Symbols>,
+    files: Files,
+}
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Source")
+    }
+}
+
+impl PartialEq for Source {
+    fn eq(&self, _: &Source) -> bool {
+        true
+    }
+}
+
+impl Eq for Source {}
+
+impl Source {
+    /// The configuration that it is with the protocols of `switched` disabled, or not, as it says
+    /// there.
+    ///
+    /// # Errors
+    /// Why there is none.
+    pub fn switched(
+        &self,
+        switched: &BTreeMap<Arc<str>, bool>,
+        check: &dyn Fn(&Config) -> Vec<ConfigError>,
+    ) -> Result<Config, ConfigErrors> {
+        let mut file = self.0.file.clone();
+        for p in file.protocols.iter_mut().filter(|p| !p.is_template) {
+            if let Some(disabled) = switched.get(&p.name) {
+                p.disabled = *disabled;
+            }
+        }
+        self.lowered(&file, check)
+    }
+
+    fn run(&self, check: &dyn Fn(&Config) -> Vec<ConfigError>) -> Result<Config, ConfigErrors> {
+        self.lowered(&self.0.file, check)
+    }
+
+    fn lowered(
+        &self,
+        file: &read::File,
+        check: &dyn Fn(&Config) -> Vec<ConfigError>,
+    ) -> Result<Config, ConfigErrors> {
+        let Whole { symbols, files, .. } = &*self.0;
+        let pos = |at: &bgpfc_filter::At| place(files, at);
+        let errors = match lower::lower(file, Arc::clone(symbols), &pos) {
             Ok(mut config) => {
                 let mut errors = Vec::new();
                 let planes = config.bird.iter().flat_map(|b| &b.planes);
@@ -455,18 +528,17 @@ pub(crate) fn parse(
                 }
                 if errors.is_empty() {
                     config.warnings.sort_by_key(|w| w.pos);
+                    if let Some(bird) = &mut config.bird {
+                        bird.source = Some(self.clone());
+                    }
                     return Ok(config);
                 }
                 errors
             }
             Err(errors) => errors,
-        },
-        Err(e) => {
-            let at = e.at.as_ref().map_or(Pos { line: 1, col: 1 }, pos);
-            vec![ConfigError::new(at, e.message)]
-        }
-    };
-    Err(ConfigErrors::new(files, errors))
+        };
+        Err(ConfigErrors::new(files.clone(), errors))
+    }
 }
 
 #[cfg(test)]
