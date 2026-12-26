@@ -2,8 +2,10 @@
 //! is what `eval` of BIRD 3.4.1 answers.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bgpfc_filter::run::evaluate;
+use bgpfc_filter::tree::{Does, Statement};
 use bgpfc_filter::{
     Attribute, Error, Filter, Known, Lexer, Net, Outcome, Parser, Route, Symbol, Symbols, Token,
     Uses, Value, run, value,
@@ -371,6 +373,45 @@ fn the_way_it_went_has_a_number() {
     // More turns than there are bits.
     let (o, _) = ran("function g(int n) { if n > 0 then g(n - 1); } filter f { g(80); accept; }");
     assert_eq!((o.accepts, o.way), (true, None));
+}
+
+/// What a `pipe` makes of routes: the filters of the way, one after the other.
+#[test]
+fn a_filter_goes_through_others() {
+    let through = |filters: &[(&str, bool)]| {
+        let steps = filters
+            .iter()
+            .map(|(text, again)| Does::Through(Arc::new(filter(text)), *again));
+        let steps = steps.chain([Does::Accept]);
+        let body: Vec<Statement> = steps.map(|does| Statement { line: 0, does }).collect();
+        let f = Filter {
+            name: None,
+            slots: 0,
+            uses: Uses::of(&body),
+            body,
+        };
+        let mut r = route();
+        (f.uses, run(&f, &mut r), r)
+    };
+    let set = |n: u32| {
+        format!(
+            "function g(int a) {{ return a + 1; }} filter f {{ int i = {n}; \
+             if net.len > 4 then {{ bgp_med = g(i); print i; accept; }} reject; }}"
+        )
+    };
+    let (uses, o, r) = through(&[(&set(1), true), (&set(5), false)]);
+    assert!(o.accepts && o.error.is_none());
+    assert_eq!(r.printed, "5\n");
+    assert_eq!(r.all[&Attribute::Known(Known::Med)], Value::Int(6));
+    assert!(uses.has(Uses::NET) && uses.has(Uses::SETS) && uses.has(Uses::PRINTS));
+    assert!(!through(&[(&set(1), true)]).0.has(Uses::PRINTS));
+    // Those after it do not see what one rejects, or goes wrong with.
+    let last = "filter f { print \"here\"; accept; }";
+    for first in ["filter f { reject; }", "filter f { bgp_med = 1; }"] {
+        let (_, o, r) = through(&[(first, false), (last, false)]);
+        assert!(!o.accepts && r.printed.is_empty(), "{first}");
+        assert_eq!(o.error.is_some(), first.contains("med"));
+    }
 }
 
 #[test]

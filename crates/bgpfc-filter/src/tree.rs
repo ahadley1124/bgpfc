@@ -404,6 +404,10 @@ pub enum Does {
     Print(Vec<Expr>, bool),
     /// A function whose value is of no use.
     Call(Expr),
+    /// Another filter, with variables of its own: a route that it rejects is rejected, and one
+    /// that it accepts goes on. No file says this: routes on their way through a `pipe` do it,
+    /// and what one prints that ran before for another table (`true`) is not printed again.
+    Through(Arc<Filter>, bool),
 }
 
 /// One range of a `case`.

@@ -115,6 +115,10 @@ impl Walk {
                 }
             }
             Does::Accept | Does::Reject => {}
+            Does::Through(f, again) => {
+                let silent = if *again { Uses::PRINTS.0 } else { 0 };
+                self.all.add(Uses(f.uses.0 & !Uses::RETURNS.0 & !silent));
+            }
             Does::Print(all, _) => {
                 self.all.add(Uses::PRINTS);
                 for e in all {

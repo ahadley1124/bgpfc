@@ -133,6 +133,8 @@ struct Runner<'r, R> {
     function: Option<Arc<Function>>,
     /// The way so far, below a bit that is set, and whether there is room for more.
     way: Option<u64>,
+    /// It has printed all this before.
+    silent: bool,
 }
 
 impl<'r, R: Route> Runner<'r, R> {
@@ -146,9 +148,12 @@ impl<'r, R: Route> Runner<'r, R> {
             line: 0,
             function: None,
             way: Some(1),
+            silent: false,
         }
     }
 }
+
+const UNDECIDED: &str = "Filter did not return accept nor reject. Make up your mind";
 
 /// Run `filter` on `route`.
 ///
@@ -161,13 +166,7 @@ pub fn run<R: Route>(filter: &Filter, route: &mut R) -> Outcome {
         Err(Stop::Accept) => (true, None),
         Err(Stop::Reject | Stop::Return(_)) => (false, None),
         // BIRD rejects it too, and says so in its log.
-        Ok(()) => (
-            false,
-            Some((
-                r.line,
-                "Filter did not return accept nor reject. Make up your mind".to_owned(),
-            )),
-        ),
+        Ok(()) => (false, Some((r.line, UNDECIDED.to_owned()))),
         Err(Stop::Wrong(e)) => (false, Some((r.line, e))),
     };
     Outcome {
@@ -256,13 +255,34 @@ impl<R: Route> Runner<'_, R> {
                 for e in all {
                     text += &self.look(e)?.to_string();
                 }
-                self.route.print(&text, *ends);
+                if !self.silent {
+                    self.route.print(&text, *ends);
+                }
             }
             Does::Call(e) => {
                 self.expr(e)?;
             }
+            Does::Through(f, again) => self.through(f, *again)?,
         }
         Ok(())
+    }
+
+    fn through(&mut self, f: &Filter, again: bool) -> Step1<()> {
+        let (start, base) = (self.vars.len(), self.base);
+        let silent = self.silent;
+        self.silent |= again;
+        self.vars.resize(start + usize::from(f.slots), Value::Void);
+        self.base = start;
+        let done = self.block(&f.body);
+        self.base = base;
+        self.silent = silent;
+        self.vars.truncate(start);
+        match done {
+            Err(Stop::Accept) => Ok(()),
+            Ok(()) => wrong(UNDECIDED),
+            Err(Stop::Return(_)) => Err(Stop::Reject),
+            Err(stop) => Err(stop),
+        }
     }
 
     fn each(&mut self, at: u16, list: &Value, body: &Block) -> Step1<()> {

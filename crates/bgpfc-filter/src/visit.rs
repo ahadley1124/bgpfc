@@ -92,6 +92,7 @@ impl Visitor<'_> {
                     }
                 }
                 Does::Accept | Does::Reject => {}
+                Does::Through(f, _) => self.block(&f.body, &[]),
             }
         }
     }
