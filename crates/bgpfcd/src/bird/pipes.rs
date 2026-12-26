@@ -193,12 +193,18 @@ impl Session<'_> {
             let (peers, own) = (control::rib_peers(&ctx, None), control::rib_own(&ctx));
             for (p, s) in peers.get()? {
                 if names.get(&p.addr).is_some_and(|n| came(n)) {
-                    let its = s.received.iter().filter(|(f, _)| *f == family);
-                    *count += its.map(|(_, n)| n).sum::<usize>();
+                    let of = |all: &[(AddressFamily, usize)]| {
+                        let its = all.iter().filter(|(f, _)| *f == family);
+                        its.map(|(_, n)| n).sum::<usize>()
+                    };
+                    // Those that its filter rejects may be kept, to be asked for again.
+                    *count += of(&s.received).saturating_sub(of(&s.held));
                 }
             }
             let own = own.get()?;
-            let own = own.iter().filter(|r| r.prefix.family() == family);
+            let own = own
+                .iter()
+                .filter(|r| r.prefix.family() == family && r.held.is_none());
             let places = own.filter_map(|r| r.attrs.extra()?.source);
             let names = places.filter_map(|n| settings.protocols.get(usize::from(n)));
             *count += names.filter(|p| came(&p.name)).count();

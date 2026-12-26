@@ -1254,7 +1254,9 @@ impl Table<'_, '_> {
             self.counts.shown += 1;
             if asked.stats != Stats::CountOnly {
                 self.head.write(out)?;
-                let aside = self.shown.sets_aside(r, routes);
+                // What a pipe takes is a route anew.
+                let is_there = !matches!(exports, Some((_, To::Pipe(_))));
+                let aside = is_there && self.shown.sets_aside(r, routes);
                 self.shown.write(r, (first, aside), &mut self.line, out)?;
             }
             first = false;

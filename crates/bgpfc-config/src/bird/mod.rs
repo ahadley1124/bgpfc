@@ -358,6 +358,10 @@ pub struct ShownChannel {
     pub import: Arc<str>,
     /// The same of the export filter.
     pub export: Arc<str>,
+    /// `import table` or `import keep filtered`: how many it filtered is told.
+    pub keeps: bool,
+    /// `next hop address`.
+    pub next_hop: Option<IpAddr>,
 }
 
 /// The word for a kind of tables, by its number in [`Settings::tables`].

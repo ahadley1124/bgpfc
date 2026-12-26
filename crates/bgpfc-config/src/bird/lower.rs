@@ -997,6 +997,8 @@ impl<'f> Lower<'f> {
                 preference: c.preference.unwrap_or(preference(&p.kind)),
                 import: text(c.import.as_ref(), "ACCEPT"),
                 export: text(c.export.as_ref(), "REJECT"),
+                keeps: c.keep_filtered || c.bgp.import_table,
+                next_hop: c.bgp.next_hop_address,
             });
             let channels = channels.collect();
             let kind = match &p.kind {
