@@ -389,8 +389,10 @@ and stop the daemon with Ctrl-C (SIGINT is a clean shutdown).
   either. What a second session adds is its queues: add one to see.
 - **Live bytes after `withdraw-all` or `flap`** (`residual_bytes`): an
   attribute set goes with its last route, so `interned` drops to zero
-  with the routes and what stays is the maps' own capacity, under a
-  megabyte. The same figure after every flap cycle means nothing leaks.
+  with the routes and what stays is the maps' own capacity, which goes
+  back by halves: 0.4 to 3.2 MB after tables of 1000 to 2 million routes,
+  more after some small ones than after the largest. The same figure after
+  every flap cycle means nothing leaks.
 - **`rss_kb` after routes went.** The C library keeps freed memory; bgpfcd has
   it return it a second after half of the routes have gone, so `rss_kb` falls
   then and not before.
