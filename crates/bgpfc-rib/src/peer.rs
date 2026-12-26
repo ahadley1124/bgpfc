@@ -237,6 +237,20 @@ pub struct Compares {
     pub any_cost: bool,
     /// MEDs count among the routes of all neighboring ASes (c)).
     pub all_meds: bool,
+    /// What tells external routes apart that are alike through step e).
+    pub among_equals: AmongEquals,
+}
+
+/// Which of two external routes of different neighbors is used that are alike but for the BGP
+/// Identifier of who sent them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AmongEquals {
+    /// That of the lowest one (RFC 4271 §9.1.2.2 f)).
+    #[default]
+    Lowest,
+    /// The one that is used already (RFC 5004): fewer changes, but what is used depends on
+    /// what came first.
+    Older,
 }
 
 /// Whether a neighbor is in our segment routing domain, "a set of ASes that

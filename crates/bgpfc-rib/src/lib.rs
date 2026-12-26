@@ -4899,10 +4899,23 @@ impl Decide<'_> {
     /// Phase 2: put the best of `dest`'s candidates first.
     fn run(self, hops: &NextHops, dest: &mut Destination) {
         let n = dest.candidates();
-        if let Some(i) = self.pick(hops, dest, 0, n) {
+        if let Some(i) = self.pick(hops, dest, 0, n)
+            && !self.first_stays(hops, dest, i)
+        {
             dest.promote(i);
         }
         self.rank(hops, dest);
+    }
+
+    /// Whether the first candidate, the best until now if there was one, stays it though the
+    /// one at `i` beats it ([`decision::stays`]).
+    ///
+    /// Time: O(1).
+    fn first_stays(self, hops: &NextHops, dest: &Destination, i: usize) -> bool {
+        let candidate = |i| (dest.candidate(i)).map(|(r, id)| self.candidate(hops, r, id));
+        i != 0
+            && (candidate(0).zip(candidate(i)))
+                .is_some_and(|(used, other)| decision::stays(&used, &other, self.ranking))
     }
 
     /// Put the best of the candidates but the first second, where the
@@ -4938,7 +4951,7 @@ impl Decide<'_> {
             (candidate(a).zip(candidate(b)))
                 .is_some_and(|(a, b)| decision::beats(&a, &b, self.ranking))
         };
-        if !dest.route(i).is_held() && beats(i, 0) {
+        if !dest.route(i).is_held() && beats(i, 0) && !self.first_stays(hops, dest, i) {
             dest.overtake(i);
         } else if !dest.ranked() {
             self.rank(hops, dest);

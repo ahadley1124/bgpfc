@@ -791,6 +791,14 @@ attribute with the routes it passes on.
 | 7300 §5 | A warning for one configured as the local AS | MAY | done | config/lower.rs `speaker_asn` | config golden `warnings` |
 | 7300 §5 | Tools that filter private ASNs include the last ones | MAY | done | wire/as_path.rs `without_private` | as_path.rs `private_asns_are_taken_out` |
 
+## RFC 5004 — Avoid BGP Best Path Transitions from One External to Another
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 3 | The best path stays where only the BGP Identifier prefers another external one | — | done (`prefer-older yes`; off by default) | rib/decision.rs `stays`, rib/lib.rs `first_stays` | tests/older.rs `a_route_that_is_used_gives_way_to_a_better_one_alone` |
+| 3 | Not applied when either path is from a confederation peer | SHOULD NOT | done | rib/decision.rs `stays` (external peers alone) | tests/older.rs `neither_internal_routes_nor_those_of_one_router_stay` |
+| 3 | Nor when both are from peers with an identical BGP Identifier | SHOULD NOT | done | rib/decision.rs `stays` | the same |
+
 ## RFC 7311 — Accumulated IGP Metric Attribute
 
 | RFC § | Requirement (short) | Level | Status | Code | Test |

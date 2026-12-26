@@ -189,6 +189,7 @@ Config {
             long_lived: [],
             also: [
                 LongLivedAware,
+                PreferOlder,
             ],
             enhanced_refresh: Some(
                 EnhancedRefresh {

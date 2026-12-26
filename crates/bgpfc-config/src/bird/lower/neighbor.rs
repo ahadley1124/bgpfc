@@ -27,16 +27,11 @@ use crate::ast::{
 const PORT: u16 = 179;
 
 /// What the switches that bgpfcd has nothing for would have to be, and why.
-const FIXED: [(Switch, bool, &str); 4] = [
+const FIXED: [(Switch, bool, &str); 3] = [
     (
         Switch::DisableRx,
         false,
         "bgpfcd reads what its neighbors send",
-    ),
-    (
-        Switch::PreferOlder,
-        false,
-        "bgpfcd compares router IDs (RFC 4271 §9.1.2.2)",
     ),
     (
         Switch::FourOctets,
@@ -726,6 +721,9 @@ impl Lower<'_> {
             .then_some(ast::EnhancedRefresh {
                 stale_time: Duration::from_secs(ast::DEFAULT_REFRESH_STALE_TIME.into()),
             });
+        if b.is_on(Switch::PreferOlder) {
+            n.also.push(Also::PreferOlder);
+        }
         if !b.is_on(Switch::ExtendedMessages) {
             n.also.push(Also::NoExtendedMessages);
         }
