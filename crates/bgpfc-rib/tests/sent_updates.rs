@@ -209,7 +209,7 @@ proptest! {
             all.extend(outputs(|o| rib.update(info.addr, &update(s, info), now, o)));
         }
         for out in all {
-            let Output::Send { messages, .. } = out else {
+            let Some((_, messages)) = out.updates() else {
                 continue;
             };
             for m in messages {

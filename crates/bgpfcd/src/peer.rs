@@ -66,6 +66,7 @@ use crate::messages::PrefixLimitHit;
 use crate::messages::{
     ConnId, Inbound, Initiator, NeighborSettings, PeerInput, PeerReport, RibMsg,
 };
+use crate::outbox::Sending;
 use crate::reader;
 use crate::restart::RestartState;
 
@@ -110,6 +111,10 @@ const OUTBOX_BYTES: usize = 32 << 20;
 /// table, so that there is always something to write and most of the room is
 /// left for what changes meanwhile.
 const ROOM_BELOW: usize = 1 << 20;
+
+/// How many octets of UPDATEs are written at once, about: a system call takes longer
+/// than copying a few of them.
+const WRITE_AT_ONCE: usize = 1 << 16;
 
 /// Address Prefix filters by family (RFC 5292).
 pub(crate) type Filters = Vec<(AddressFamily, Vec<PrefixEntry>)>;
@@ -181,7 +186,7 @@ pub(crate) struct PeerHandle {
     /// Filters to send from now on ([`PeerHandle::set_filters`]), likewise.
     new_filters: Arc<Mutex<Option<Filters>>>,
     /// UPDATEs for the peer, from the RIB thread: see [`Outbox`].
-    outbox: Sender<Vec<Vec<u8>>>,
+    outbox: Sender<Sending>,
     /// Shared with the peer thread.
     state: Arc<Outbox>,
     /// Set by the RIB thread when the peer exceeded a prefix limit and
@@ -347,8 +352,8 @@ impl PeerHandle {
     /// [`SendError::Overrun`] when more than [`OUTBOX_BYTES`] already
     /// wait: the UPDATEs are dropped and the session is reset. Whatever
     /// its size, a batch is taken when nothing waits.
-    pub(crate) fn send_updates(&self, messages: Vec<Vec<u8>>) -> Result<(), SendError> {
-        let octets: usize = messages.iter().map(Vec::len).sum();
+    pub(crate) fn send_updates(&self, sending: Sending) -> Result<(), SendError> {
+        let octets = sending.octets();
         // Only this thread adds and only the peer thread subtracts, so
         // the figure can only have dropped by the time it is added to.
         let queued = self.state.queued.load(Ordering::Relaxed);
@@ -357,7 +362,7 @@ impl PeerHandle {
             Err(SendError::Overrun)
         } else {
             self.state.queued.fetch_add(octets, Ordering::Relaxed);
-            self.outbox.send(messages).map_err(|_| SendError::Gone)
+            self.outbox.send(sending).map_err(|_| SendError::Gone)
         };
         // A wake-up for a thread waiting on its input queue. When the
         // queue is full the thread is busy, and it looks at the outbox
@@ -440,7 +445,7 @@ pub(crate) struct Peer {
     attempt: u64,
     session: Option<Session>,
     write_failed: bool,
-    outbox: Receiver<Vec<Vec<u8>>>,
+    outbox: Receiver<Sending>,
     outbox_state: Arc<Outbox>,
     prefix_limit: Arc<Mutex<Option<PrefixLimitHit>>>,
     refresh: Arc<Mutex<Vec<AddressFamily>>>,
@@ -1584,23 +1589,50 @@ impl Peer {
     /// Established (RFC 4271 §9.2: UPDATEs go out only then; a new
     /// session starts from a full Adj-RIB-Out).
     fn write_outbox(&mut self, now: Instant) {
-        while let Ok(messages) = self.outbox.try_recv() {
+        while let Ok(sending) = self.outbox.try_recv() {
+            let octets = sending.octets();
             if self.fsm.state() == State::Established {
-                #[cfg(feature = "profiling")]
-                bgpfc_prof::metrics::UPDATES_SENT.add(messages.len());
-                for m in &messages {
-                    let signed = self.signed(m);
-                    self.write_raw(signed.as_deref().unwrap_or(m));
-                }
+                self.write_updates(sending);
                 self.updates_out += 1;
                 self.fsm.message_sent(now);
             }
-            let octets: usize = messages.iter().map(Vec::len).sum();
             let before = self.outbox_state.queued.fetch_sub(octets, Ordering::SeqCst);
             if before - octets < ROOM_BELOW
                 && self.outbox_state.awaited.swap(false, Ordering::SeqCst)
             {
                 self.rib_send(RibMsg::Room);
+            }
+        }
+    }
+
+    /// Write UPDATEs, as many as fit in [`WRITE_AT_ONCE`] at a time.
+    fn write_updates(&mut self, sending: Sending) {
+        let shared = match sending {
+            Sending::Own(messages) => {
+                #[cfg(feature = "profiling")]
+                bgpfc_prof::metrics::UPDATES_SENT.add(messages.len());
+                let mut some = Vec::new();
+                for m in messages {
+                    let m = self.signed(&m).unwrap_or(m);
+                    if some.is_empty() {
+                        some = m;
+                    } else {
+                        some.extend_from_slice(&m);
+                    }
+                    if some.len() >= WRITE_AT_ONCE {
+                        self.write_raw(&std::mem::take(&mut some));
+                    }
+                }
+                self.write_raw(&some);
+                return;
+            }
+            Sending::Shared(shared) => shared,
+        };
+        #[cfg(feature = "profiling")]
+        bgpfc_prof::metrics::UPDATES_SENT.add(shared.messages(self.cfg.addr));
+        for piece in shared.pieces(self.cfg.addr) {
+            for some in piece.chunks(WRITE_AT_ONCE) {
+                self.write_raw(some);
             }
         }
     }

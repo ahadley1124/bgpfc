@@ -209,11 +209,12 @@ fn egress(theirs: Role, otc: Option<Asn>) -> Fate {
 }
 
 /// Apply what the RIB asked to send to each peer to that peer's table.
-fn deliver(out: Vec<Output>, infos: &[PeerInfo], views: &mut [BTreeMap<Prefix, PathAttrs>]) {
-    for o in out {
-        let Output::Send { peer, messages } = o else {
-            continue;
-        };
+fn deliver(out: &[Output], infos: &[PeerInfo], views: &mut [BTreeMap<Prefix, PathAttrs>]) {
+    let each = |(peers, messages): (Vec<IpAddr>, &[Vec<u8>])| {
+        let messages = messages.to_vec();
+        peers.into_iter().map(move |peer| (peer, messages.clone()))
+    };
+    for (peer, messages) in out.iter().filter_map(Output::updates).flat_map(each) {
         let i = infos.iter().position(|p| p.addr == peer).unwrap();
         let ctx = DecodeContext {
             signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
@@ -255,7 +256,7 @@ proptest! {
         for info in &infos {
             let mut out = Vec::new();
             rib.peer_up(info.clone(), now, &mut out);
-            deliver(out, &infos, &mut views);
+            deliver(&out, &infos, &mut views);
         }
         // What each neighbor last said about each prefix.
         let mut said: BTreeMap<(u8, u8), Option<Asn>> = BTreeMap::new();
@@ -299,13 +300,13 @@ proptest! {
                     let i = usize::from(*peer);
                     rib.peer_down(infos[i].addr, now, &mut out);
                     views[i].clear();
-                    deliver(std::mem::take(&mut out), &infos, &mut views);
+                    deliver(&std::mem::take(&mut out), &infos, &mut views);
                     views[i].clear();
                     said.retain(|(p, _), _| p != peer);
                     rib.peer_up(infos[i].clone(), now, &mut out);
                 }
             }
-            deliver(out, &infos, &mut views);
+            deliver(&out, &infos, &mut views);
         }
 
         for n in 0..3u8 {

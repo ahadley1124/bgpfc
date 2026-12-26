@@ -65,10 +65,9 @@ fn sent(out: &[Output], to: &PeerInfo) -> Vec<UpdateMessage> {
         add_path: bgpfc_wire::update::AddPathFamilies::NONE,
         signed_paths: to.options.signing.sends,
     };
-    let to_it = out.iter().filter_map(|o| match o {
-        Output::Send { peer, messages, .. } if *peer == to.addr => Some(messages),
-        _ => None,
-    });
+    let to_it = (out.iter().filter_map(Output::updates))
+        .filter(|(peers, _)| peers.contains(&to.addr))
+        .map(|(_, messages)| messages);
     let read = |m: &Vec<u8>| {
         let d = UpdateMessage::decode(&m[HEADER_LEN..], &ctx).unwrap();
         assert_eq!(d.treated_as_withdraw, None);

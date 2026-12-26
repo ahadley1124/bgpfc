@@ -144,11 +144,11 @@ fn step() -> impl Strategy<Value = Step> {
 type Log = HashMap<(IpAddr, Prefix), Vec<Instant>>;
 
 fn note(log: &mut Log, out: &[Output], infos: &[PeerInfo], at: Instant) {
-    for o in out {
-        let Output::Send { peer, messages } = o else {
-            continue;
-        };
-        let info = infos.iter().find(|i| i.addr == *peer).unwrap();
+    let sent = out.iter().filter_map(Output::updates);
+    for (peer, messages) in
+        sent.flat_map(|(peers, messages)| peers.into_iter().map(move |peer| (peer, messages)))
+    {
+        let info = infos.iter().find(|i| i.addr == peer).unwrap();
         let ctx = DecodeContext {
             signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
             confederation: bgpfc_wire::update::Confederation::Outside,
@@ -165,7 +165,7 @@ fn note(log: &mut Log, out: &[Output], infos: &[PeerInfo], at: Instant) {
                 .unwrap()
                 .message;
             for p in u.nlri {
-                log.entry((*peer, p)).or_default().push(at);
+                log.entry((peer, p)).or_default().push(at);
             }
         }
     }

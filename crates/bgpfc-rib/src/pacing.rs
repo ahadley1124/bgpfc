@@ -288,6 +288,11 @@ impl Pacing {
         self.bulk = Some(now.ceil);
     }
 
+    /// Whether nothing is held back.
+    pub(crate) fn holds_none(&self) -> bool {
+        self.held.is_empty()
+    }
+
     /// Whether `prefix` is held back, and what the peer has meanwhile.
     pub(crate) fn held(&self, prefix: Prefix) -> Option<&Held> {
         if self.held.is_empty() {

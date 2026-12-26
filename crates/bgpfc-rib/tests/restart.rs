@@ -155,19 +155,16 @@ struct Watch {
 
 impl Sink for Watch {
     fn put(&mut self, output: Output) {
-        match output {
-            Output::Fib(c) => {
-                match c.next_hop {
-                    Some(hop) => self.fib.insert(c.prefix, gateway(&hop)),
-                    None => self.fib.remove(&c.prefix),
-                };
-            }
-            Output::Send { messages, .. } => {
-                // Every message of a RIB with one family is a table's
-                // UPDATE or a marker; count the markers (23 octets).
-                self.markers += messages.iter().filter(|m| m.len() == 23).count();
-            }
-            _ => {}
+        if let Some((peers, messages)) = output.updates() {
+            // Every message of a RIB with one family is a table's
+            // UPDATE or a marker; count the markers (23 octets).
+            self.markers += peers.len() * messages.iter().filter(|m| m.len() == 23).count();
+        }
+        if let Output::Fib(c) = output {
+            match c.next_hop {
+                Some(hop) => self.fib.insert(c.prefix, gateway(&hop)),
+                None => self.fib.remove(&c.prefix),
+            };
         }
     }
 }

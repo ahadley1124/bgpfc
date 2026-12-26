@@ -33,6 +33,7 @@ mod malformed;
 mod messages;
 mod mrt;
 mod netns;
+mod outbox;
 mod owner;
 mod peer;
 mod privileges;

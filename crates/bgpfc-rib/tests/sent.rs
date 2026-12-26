@@ -224,11 +224,12 @@ fn update(info: &PeerInfo, prefix: Prefix, path: &[u16], med: Option<u32>) -> De
 type Announced = BTreeMap<u8, (Vec<u16>, Option<u32>)>;
 
 /// Apply what the RIB asked to send to each peer to that peer's table.
-fn deliver(out: Vec<Output>, infos: &[PeerInfo], views: &mut [BTreeMap<Prefix, PathAttrs>]) {
-    for o in out {
-        let Output::Send { peer, messages } = o else {
-            continue;
-        };
+fn deliver(out: &[Output], infos: &[PeerInfo], views: &mut [BTreeMap<Prefix, PathAttrs>]) {
+    let each = |(peers, messages): (Vec<IpAddr>, &[Vec<u8>])| {
+        let messages = messages.to_vec();
+        peers.into_iter().map(move |peer| (peer, messages.clone()))
+    };
+    for (peer, messages) in out.iter().filter_map(Output::updates).flat_map(each) {
         let i = infos.iter().position(|p| p.addr == peer).unwrap();
         let ctx = DecodeContext {
             signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
@@ -322,7 +323,7 @@ proptest! {
             let mut out = Vec::new();
             rib.peer_up(info.clone(), now, &mut out);
             views[i].clear();
-            deliver(out, &infos, &mut views);
+            deliver(&out, &infos, &mut views);
         }
         let everyone: Vec<IpAddr> = infos.iter().map(|p| p.addr).collect();
         // What each peer has announced to us, for a ROUTE-REFRESH to send
@@ -356,7 +357,7 @@ proptest! {
                     rib.peer_down(infos[i].addr, now, &mut out);
                     theirs[i].clear();
                     views[i].clear();
-                    deliver(std::mem::take(&mut out), &infos, &mut views);
+                    deliver(&std::mem::take(&mut out), &infos, &mut views);
                     views[i].clear();
                     rib.peer_up(infos[i].clone(), now, &mut out);
                 }
@@ -391,7 +392,7 @@ proptest! {
                     }
                 }
             }
-            deliver(out, &infos, &mut views);
+            deliver(&out, &infos, &mut views);
             // Of a table on its way too: what of it the peer has so far.
             for (i, info) in infos.iter().enumerate() {
                 prop_assert_eq!(&views[i], &has(&rib, info), "peer {} after {:?}", info.addr, s);
@@ -405,13 +406,13 @@ proptest! {
         for info in &infos {
             rib.refresh(info.addr, V4, later, &mut out);
         }
-        deliver(out, &infos, &mut views);
+        deliver(&out, &infos, &mut views);
         // The routes at rest are used again, and what they did forgotten: it is
         // as if there were no damping.
         while let Some(at) = rib.next_deadline() {
             let mut out = Vec::new();
             rib.flush(at, &mut out);
-            deliver(out, &infos, &mut views);
+            deliver(&out, &infos, &mut views);
         }
         prop_assert_eq!(rib.damped(None, later), vec![]);
         let policy = steps.iter().rev().find_map(|s| match s {
@@ -436,7 +437,7 @@ proptest! {
             let Some(addr) = next else { break };
             let mut out = Vec::new();
             rib.more(addr, now, &mut out);
-            deliver(out, &infos, &mut views);
+            deliver(&out, &infos, &mut views);
         }
         for (i, info) in infos.iter().enumerate() {
             let expected = has(&rib, info);
@@ -460,7 +461,7 @@ proptest! {
             rib.set_page(usize::MAX);
             rib.refresh(info.addr, V4, now, &mut fresh);
             let mut again = vec![BTreeMap::new(); infos.len()];
-            deliver(fresh, &infos, &mut again);
+            deliver(&fresh, &infos, &mut again);
             prop_assert_eq!(&again[i], &expected);
             prop_assert_eq!(&views[i], &expected, "peer {}", info.addr);
             let advertised = rib.peer_stats(info.addr).unwrap().advertised;

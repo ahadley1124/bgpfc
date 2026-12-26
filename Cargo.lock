@@ -241,6 +241,7 @@ dependencies = [
  "bgpfc-sidecar",
  "bgpfc-sys",
  "bgpfc-wire",
+ "proptest",
 ]
 
 [[package]]

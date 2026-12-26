@@ -115,6 +115,11 @@ impl<S: Sink> Sink for Tee<'_, S> {
                     sent.push((*peer, messages.clone()));
                 }
             }
+            Output::SendAll { messages, .. } => {
+                if let (Some(sent), Some((peers, _))) = (&mut self.sent, output.updates()) {
+                    sent.extend(peers.into_iter().map(|p| (p, messages.clone())));
+                }
+            }
             Output::SelectionDone { family } => self.selected.push(*family),
             _ => {}
         }

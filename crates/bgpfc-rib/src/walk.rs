@@ -99,6 +99,7 @@ impl Rib {
             return;
         }
         walks.push(walk);
+        self.s.regroup();
         if !busy {
             self.page(id, now, out);
         }
@@ -165,6 +166,7 @@ impl Rib {
     /// The first of `id`'s walks is at its end: say so.
     fn finish_walk(&mut self, id: PeerId, out: &mut impl Sink) {
         let walk = self.s.peer_mut(id).walks.remove(0);
+        self.s.regroup();
         let info = &self.s.peer(id).info;
         match walk.why {
             Why::Again { marked: true } => {

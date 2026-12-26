@@ -37,6 +37,7 @@ mod damping;
 mod edge;
 mod egress;
 mod flows;
+mod groups;
 mod labels;
 mod limits;
 mod local;
@@ -276,12 +277,11 @@ fn first_attribute_type(message: &[u8]) -> Option<u8> {
     body[2 + withdrawn..].get(3).copied()
 }
 
-fn sends(out: &[Output], to: IpAddr) -> Vec<&Vec<Vec<u8>>> {
+fn sends(out: &[Output], to: IpAddr) -> Vec<&[Vec<u8>]> {
     out.iter()
-        .filter_map(|o| match o {
-            Output::Send { peer, messages } if *peer == to => Some(messages),
-            _ => None,
-        })
+        .filter_map(Output::updates)
+        .filter(|(peers, _)| peers.contains(&to))
+        .map(|(_, messages)| messages)
         .collect()
 }
 

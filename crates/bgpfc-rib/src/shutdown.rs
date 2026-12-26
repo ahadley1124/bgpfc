@@ -128,6 +128,10 @@ impl Policies for Local {
     fn import_reads_rov(&self, peer: &PeerInfo) -> bool {
         self.policies.import_reads_rov(peer)
     }
+
+    fn exports_alike(&self, a: &PeerInfo, b: &PeerInfo) -> bool {
+        self.drains(a) == self.drains(b) && self.policies.exports_alike(a, b)
+    }
 }
 
 impl Rib {
@@ -154,6 +158,7 @@ impl Rib {
             draining: peers,
         });
         let old = std::mem::replace(&mut self.s.cx.policies, new);
+        self.s.regroup();
         self.reexport_all(&*old, &changed, now, out);
         self.import_again(&changed, false, now, out);
     }

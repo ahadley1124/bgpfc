@@ -74,6 +74,7 @@ pub mod decision;
 pub mod edge;
 pub mod export;
 mod flows;
+mod groups;
 mod labels;
 pub mod limits;
 pub mod local;
@@ -347,6 +348,14 @@ pub trait Policies: Send + std::marker::Sync {
         false
     }
 
+    /// Whether export policy makes the same of every route for `a` as for `b`, two
+    /// peers whose sessions differ in the address and the AS of the peer alone, so
+    /// that it needs to be asked once for both. `false`, the default, is always
+    /// correct.
+    fn exports_alike(&self, _a: &PeerInfo, _b: &PeerInfo) -> bool {
+        false
+    }
+
     /// Whether what [`Policies::import`] makes of a route from `peer` can
     /// depend on its `rov` argument. When it cannot, policy gives the same
     /// verdict and sets the same state whatever the route's state, so a
@@ -430,6 +439,10 @@ impl Policies for AcceptAll {
     ) -> Verdict {
         Verdict::Accept
     }
+
+    fn exports_alike(&self, _: &PeerInfo, _: &PeerInfo) -> bool {
+        true
+    }
 }
 
 /// A Loc-RIB change the FIB must follow (RFC 4271 §9.3): another best
@@ -459,6 +472,17 @@ pub enum Output {
     Send {
         /// The peer.
         peer: IpAddr,
+        /// Framed messages.
+        messages: Vec<Vec<u8>>,
+    },
+    /// Write framed UPDATE messages to several peers, in order with those of
+    /// [`Output::Send`] for each. The peers are the same list, and not only equal
+    /// ones, as long as they are the same peers.
+    SendAll {
+        /// The peers.
+        peers: Arc<[IpAddr]>,
+        /// The one of them that they do not go to.
+        but: Option<IpAddr>,
         /// Framed messages.
         messages: Vec<Vec<u8>>,
     },
@@ -651,6 +675,25 @@ pub enum Output {
         /// The family.
         family: AddressFamily,
     },
+}
+
+impl Output {
+    /// The UPDATE messages this has for peers, and who they are for.
+    #[must_use]
+    pub fn updates(&self) -> Option<(Vec<IpAddr>, &[Vec<u8>])> {
+        match self {
+            Output::Send { peer, messages } => Some((vec![*peer], messages)),
+            Output::SendAll {
+                peers,
+                but,
+                messages,
+            } => {
+                let peers = peers.iter().filter(|p| Some(**p) != *but);
+                Some((peers.copied().collect(), messages))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Where the RIB puts what an input produces, in order. A `Vec` collects
@@ -976,6 +1019,9 @@ struct Sessions {
     /// The validation source before the change being applied: what the peers
     /// have was exported by it.
     validated_by: Option<Arc<dyn ValidationSource>>,
+    /// The peers that are told the same ([`Sessions::groups`]), if nothing that
+    /// decides on it has changed since they were last asked for.
+    groups: Option<Arc<groups::Groups>>,
 }
 
 /// What import and export apply to a route.
@@ -1068,21 +1114,26 @@ const UNSENT: usize = 1 << 17;
 /// UPDATEs being built during one input, per peer and family. A short
 /// list: an input reaches a handful of peers.
 #[derive(Default)]
-struct Batches(Vec<(PeerId, AddressFamily, Batch)>);
+struct Batches {
+    own: Vec<(PeerId, AddressFamily, Batch)>,
+    /// For those of `groups` that are told together.
+    shared: Vec<groups::Shared>,
+    groups: Arc<groups::Groups>,
+}
 
 impl Batches {
     fn get(&mut self, peer: PeerId, family: AddressFamily) -> &mut Batch {
         let i = if let Some(i) = self
-            .0
+            .own
             .iter()
             .position(|(p, f, _)| *p == peer && *f == family)
         {
             i
         } else {
-            self.0.push((peer, family, Batch::default()));
-            self.0.len() - 1
+            self.own.push((peer, family, Batch::default()));
+            self.own.len() - 1
         };
-        &mut self.0[i].2
+        &mut self.own[i].2
     }
 }
 
@@ -1306,6 +1357,7 @@ impl Rib {
                 summaries: Arc::default(),
                 moved: Vec::new(),
                 validated_by: None,
+                groups: None,
             },
             scratch: Scratch::default(),
         }
@@ -1341,6 +1393,7 @@ impl Rib {
     ) {
         let new = Arc::new(self.s.cx.policies.with_policies(policies));
         let old = std::mem::replace(&mut self.s.cx.policies, new);
+        self.s.regroup();
         self.reexport_all(&*old, reexport, now, out);
     }
 
@@ -1470,6 +1523,7 @@ impl Rib {
         self.s.tick(now);
         // Kept while its routes go, which export needs to tell apart.
         self.s.peer_mut(id).leaving = true;
+        self.s.regroup();
         let mut leaving = Leaving::default();
         // The FIB first, and the other peers some destinations later: until
         // it has another route, the traffic is lost. The kernel takes longer to
@@ -1535,6 +1589,7 @@ impl Rib {
         for l in &mut limits {
             l.family = edge.inner(l.family);
         }
+        self.s.regroup();
         let state = self.s.peer_mut(id);
         let old = std::mem::replace(&mut state.info.prefix_limits, limits);
         let ends = |l: &&PrefixLimit| {
@@ -1564,6 +1619,7 @@ impl Rib {
     ) {
         let addr = self.s.peer(id).info.addr;
         self.s.peer_mut(id).leaving = true;
+        self.s.regroup();
         for (f, table) in self.tables.iter_mut() {
             let (decide, nexthops) = self.s.split();
             drop_routes(decide, nexthops, table, f, id, scratch);
@@ -1741,6 +1797,7 @@ impl Rib {
         let Some(id) = self.s.up_id(addr) else {
             return;
         };
+        self.s.regroup();
         let pace_now = self.s.tick(now);
         let Sessions {
             peers,
@@ -2540,6 +2597,7 @@ impl Rib {
                 continue;
             };
             let link_local = self.s.link_local(&self.s.peer(id).info);
+            self.s.regroup();
             let info = &mut self.s.peer_mut(id).info;
             info.options.link_local = link_local;
             for family in info.families.clone() {
@@ -3003,6 +3061,7 @@ impl Sessions {
         };
         self.path_senders += usize::from(state.info.by_destination());
         self.peers[id.index()] = Some(state);
+        self.regroup();
     }
 
     /// Forget `addr`, whose routes are gone; its slot is free, and its
@@ -3014,6 +3073,7 @@ impl Sessions {
         if let Some(mut state) = self.peers[id.index()].take() {
             self.release_session(&mut state, id);
         }
+        self.regroup();
         self.cancel_peer_timers(id);
     }
 
@@ -3367,8 +3427,11 @@ impl Sessions {
         new: Option<&Route>,
         batches: &mut Batches,
     ) {
-        for i in 0..self.peers.len() {
-            let Some(to) = &self.peers[i] else {
+        let groups = self.tell_groups((family, prefix), (old, new), batches);
+        let alone = groups.alone(family);
+        for i in 0..alone.map_or(self.peers.len(), <[_]>::len) {
+            let id = alone.map_or_else(|| PeerId::at(i), |ids| ids[i]);
+            let Some(to) = &self.peers[id.index()] else {
                 continue;
             };
             // A peer sent several paths is brought up to date with the
@@ -3382,24 +3445,29 @@ impl Sessions {
             {
                 continue;
             }
-            let id = PeerId::at(i);
-            // A peer is never sent its own routes (export::eligible): from
-            // it before and after, there is nothing to do. With one peer
-            // up, that is every route.
-            let theirs = old.is_none_or(|r| r.peer == id) && new.is_none_or(|r| r.peer == id);
-            if theirs && !members::echoes(family, &self.peer(id).info) {
-                continue;
-            }
-            let before = Exporting {
-                past: true,
-                validation: (self.validated_by.as_deref()).unwrap_or(&*self.cx.validation),
-                ..self.exporting()
-            };
-            let before = self.exported(before, family, prefix, old, id);
-            let after = self.exported(self.exporting(), family, prefix, new, id);
-            let batch = batches.get(id, family);
-            self.offer(id, (family, prefix), (before, after), None, batch);
+            self.tell_one(id, (family, prefix), (old, new), batches);
         }
+    }
+
+    /// [`disseminate`](Self::disseminate) for peer `id`.
+    fn tell_one(
+        &mut self,
+        id: PeerId,
+        (family, prefix): (AddressFamily, Prefix),
+        (old, new): (Option<&Route>, Option<&Route>),
+        batches: &mut Batches,
+    ) {
+        // A peer is never sent its own routes (export::eligible): from
+        // it before and after, there is nothing to do. With one peer
+        // up, that is every route.
+        let theirs = old.is_none_or(|r| r.peer == id) && new.is_none_or(|r| r.peer == id);
+        if theirs && !members::echoes(family, &self.peer(id).info) {
+            return;
+        }
+        let before = self.exported(self.exporting_before(), family, prefix, old, id);
+        let after = self.exported(self.exporting(), family, prefix, new, id);
+        let batch = batches.get(id, family);
+        self.offer(id, (family, prefix), (before, after), None, batch);
     }
 
     /// How the route `best` to `prefix` is validated on its way to `to`.
@@ -3742,6 +3810,10 @@ impl Sessions {
         at: Tick,
     ) -> Option<pacing::Held> {
         let now = self.at;
+        if self.peer(id).info.advertisement_interval.is_zero() {
+            // The last that is held back may go.
+            self.regroup();
+        }
         let pacing = self.peer_mut(id).pacing.get_mut(family)?;
         // One that an earlier wake-up replaced: nothing to do.
         if !pacing.fired(prefix, at) {
@@ -3864,10 +3936,11 @@ impl Sessions {
     /// Encode the batches, in peer address and family order, and empty
     /// them.
     fn emit(&mut self, batches: &mut Batches, out: &mut impl Sink) {
+        self.emit_shared(batches, out);
         batches
-            .0
+            .own
             .sort_by_key(|(id, family, _)| (self.peer(*id).info.addr, *family));
-        for (id, family, batch) in &mut batches.0 {
+        for (id, family, batch) in &mut batches.own {
             self.hold_to_limit(*id, *family, batch, out);
             if !batch.is_empty() {
                 self.queue_sweep(*id, *family);
@@ -3878,7 +3951,7 @@ impl Sessions {
                 self.nexthops.pool.release(a);
             }
         }
-        batches.0.clear();
+        batches.own.clear();
     }
 
     fn encode(

@@ -107,7 +107,9 @@ impl Sink for Told {
                 self.fib += 1;
                 self.at = Some(Instant::now());
             }
-            Output::Send { messages, .. } => self.messages += messages.len(),
+            Output::Send { messages, .. } | Output::SendAll { messages, .. } => {
+                self.messages += messages.len();
+            }
             _ => {}
         }
     }

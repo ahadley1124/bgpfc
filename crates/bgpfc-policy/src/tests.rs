@@ -803,6 +803,41 @@ fn engine_import_matches_the_looked_up_state_and_returns_the_set_one() {
     }
 }
 
+/// One policy makes the same of a route for any neighbor, unless it asks who that is.
+#[test]
+fn neighbors_with_one_policy_are_exported_to_alike_unless_it_reads_them() {
+    let cfg = bgpfc_config::parse_str(
+        "t",
+        "router-id 1.1.1.1; local-as 65000;
+         policy ALL { term a { set community add 65000:1; action accept; } }
+         policy SAME { term a { set community add 65000:1; action accept; } }
+         policy WHO { term a { match neighbor 10.0.0.1; action accept; } }
+         policy AS { term a { match community 65000:peer-as; action reject; }
+                     term b { action accept; } }
+         policy PRIVATE { term a { set as-path remove-private all; action accept; } }
+         neighbor 10.0.0.1 { remote-as 65001; import ALL; export ALL; }
+         neighbor 10.0.0.2 { remote-as 65002; import WHO; export ALL; }
+         neighbor 10.0.0.3 { remote-as 65003; import ALL; export SAME; }
+         neighbor 10.0.0.4 { remote-as 65004; import ALL; export WHO; }
+         neighbor 10.0.0.5 { remote-as 65005; import ALL; export WHO; }
+         neighbor 10.0.0.6 { remote-as 65006; import ALL; export AS; }
+         neighbor 10.0.0.7 { remote-as 65007; import ALL; export AS; }
+         neighbor 10.0.0.8 { remote-as 65008; import ALL; export PRIVATE; }
+         neighbor 10.0.0.9 { remote-as 65009; import ALL; export PRIVATE; }",
+    )
+    .unwrap();
+    let engine = Engine::new(&cfg).unwrap();
+    let alike = |a: &str, b: &str| engine.exports_alike(&peer_at(a), &peer_at(b));
+    assert!(alike("10.0.0.1", "10.0.0.2"));
+    assert!(!alike("10.0.0.1", "10.0.0.3"));
+    for (a, b) in [("4", "5"), ("6", "7"), ("8", "9")] {
+        assert!(
+            !alike(&format!("10.0.0.{a}"), &format!("10.0.0.{b}")),
+            "{a}"
+        );
+    }
+}
+
 #[test]
 fn engine_reads_rov_only_with_a_match_rpki_clause() {
     let cfg = bgpfc_config::parse_str(

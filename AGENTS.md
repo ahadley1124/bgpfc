@@ -197,7 +197,10 @@ runtime and no hand-rolled epoll.
   `Mutex` around RIB data.** It also keeps the copy of the kernel's table
   that next hops resolve in (RFC 4271 §9.1.2), and an index from each next
   hop to the destinations with a route through it, so that a change of the
-  table decides again only those destinations.
+  table decides again only those destinations. Peers with a session alike and one
+  export policy that does not ask who they are, whose updates are not paced, are
+  told the same but for their own routes: `bgpfc-rib` (`groups.rs`) works that out
+  and encodes it once, and their threads share the octets (`outbox.rs`).
 - **FIB thread**: owns the netlink socket. It reconciles the desired routes
   from the RIB against the routes actually installed. In dry-run mode it logs
   the netlink operations it would perform and stops there. In install mode,
