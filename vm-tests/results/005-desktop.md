@@ -1,13 +1,13 @@
 # 005: results from the desktop
 
 Ryzen 7 5700X, WSL 2 (kernel 6.18.58.1), Ubuntu 22.04, 12 threads, 12 GB. Toolchain of `rust-toolchain.toml`; miri with nightly.
-Quick checks, the two test runs at once, with four miri runs beside them. Since 2026-12-26 about 17:40 local, each test program has a network of its own (`side_by_side.py`).
+Quick checks, the two test runs at once, with four miri runs beside them. Since 2026-12-26 about 17:40 local, each test program has a network of its own (`side_by_side.py`, changed here so that the programs run as an ordinary user with CAP_NET_BIND_SERVICE).
 
 Numbers 60 on are those of request 006: see `006-desktop.md`.
 
 Known here up to number 59: `auth::socket_tests::a_connection_older_than_the_key_goes_no_further` fails under load with `Interrupted system call`, also on `main` at c9a9978, where it passed 8 of 8 runs by itself. A `quick FAIL` whose only failures are this test with `again by itself: PASS` is that.
 
-note: the earlier quick FAIL lines of e956ddc, 907df54, c4d4524, 6c64ab9, 5d8864a, 1ff33ae, 4836f6e were taken out and are being run again. Their failures of aspas_are_shown_and_asked_for and a_missing_routinator_stops_the_start came from this machine: an ordinary user cannot open port 179 here, and in an unprivileged network namespace the daemon cannot give up root. The quick checks run as root from now on.
+note: quick FAIL lines published earlier for e956ddc, 907df54, c4d4524, 6c64ab9, 5d8864a, 1ff33ae, 4836f6e were wrong: aspas_are_shown_and_asked_for, a_missing_routinator_stops_the_start and a_user_namespace_weakens_the_owner_check failed because of how this machine ran them. They were taken out. The cloud machine has since run these commits: see 005-cloud.md. The test programs now run as an ordinary user with CAP_NET_BIND_SERVICE.
 9ca4d7d quick FAIL test test-profiling 172s  
 test-profiling
     ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
@@ -322,103 +322,107 @@ cd458fb miri-rest PASS 606s
 59d48ed miri-rest PASS 601s  
 dae4ec1 miri-wire PASS 437s  
 dae4ec1 miri-fib PASS 193s  
-e956ddc quick FAIL test test-profiling 89s  
-test-profiling
-    ---- a_user_namespace_weakens_the_owner_check stdout ----
-    
-    thread 'a_user_namespace_weakens_the_owner_check' (181736) panicked at crates/bgpfcd/tests/start.rs:510:5:
-    unshare: failed to execute /home/bench/checks/005/target-b/debug/bgpfcd: Permission denied
-    
-    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
-    --
-    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.85s
-    
-    
-    error: test failed: start (101)
-         Running bgpfc_config (/home/bench/checks/005/target-b/debug/deps/bgpfc_config-af1ef39dcf314ff3) in 0.1s
-    
-    running 87 tests
-    again by itself: a_user_namespace_weakens_the_owner_check FAIL
-test
-    ---- a_user_namespace_weakens_the_owner_check stdout ----
-    
-    thread 'a_user_namespace_weakens_the_owner_check' (180120) panicked at crates/bgpfcd/tests/start.rs:510:5:
-    unshare: failed to execute /home/bench/checks/005/target-a/debug/bgpfcd: Permission denied
-    
-    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
-    --
-    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.86s
-    
-    
-    error: test failed: start (101)
-         Running bgpfc_config (/home/bench/checks/005/target-a/debug/deps/bgpfc_config-15d1337d790f4232) in 0.1s
-    
-    running 87 tests
-    again by itself: a_user_namespace_weakens_the_owner_check FAIL
 dae4ec1 miri-bfd PASS 233s  
-907df54 quick FAIL test test-profiling 49s  
+dae4ec1 miri-rtr PASS 793s  
+dae4ec1 miri-rest PASS 681s  
+811de5a miri-wire PASS 488s  
+a72c3bf quick FAIL test test-profiling 90s  
 test-profiling
-    ---- a_user_namespace_weakens_the_owner_check stdout ----
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
     
-    thread 'a_user_namespace_weakens_the_owner_check' (189985) panicked at crates/bgpfcd/tests/start.rs:510:5:
-    unshare: failed to execute /home/bench/checks/005/target-b/debug/bgpfcd: Permission denied
-    
-    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (257650) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
     --
-    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.88s
+    test result: FAILED. 87 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
     
     
-    error: test failed: start (101)
-         Running bgpfc_config (/home/bench/checks/005/target-b/debug/deps/bgpfc_config-af1ef39dcf314ff3) in 0.1s
+    error: test failed: bgpfc_sys (101)
+         Running bgpfc_prof (/home/bench/checks/005/target-b/debug/deps/bgpfc_prof-e7c27e45e1b238ff) in 0.0s
     
-    running 87 tests
-    again by itself: a_user_namespace_weakens_the_owner_check FAIL
+    running 15 tests
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
 test
-    ---- a_user_namespace_weakens_the_owner_check stdout ----
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
     
-    thread 'a_user_namespace_weakens_the_owner_check' (190145) panicked at crates/bgpfcd/tests/start.rs:510:5:
-    unshare: failed to execute /home/bench/checks/005/target-a/debug/bgpfcd: Permission denied
-    
-    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (256354) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
     --
-    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.85s
+    test result: FAILED. 82 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.02s
     
     
-    error: test failed: start (101)
-         Running bgpfc_config (/home/bench/checks/005/target-a/debug/deps/bgpfc_config-15d1337d790f4232) in 0.2s
+    error: test failed: bgpfc_sys (101)
+         Running bgpfc_prof (/home/bench/checks/005/target-a/debug/deps/bgpfc_prof-e7c27e45e1b238ff) in 0.0s
     
-    running 87 tests
-    again by itself: a_user_namespace_weakens_the_owner_check FAIL
-c4d4524 quick FAIL test test-profiling 88s  
+    running 15 tests
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+811de5a miri-fib PASS 192s  
+6f02287 quick FAIL test test-profiling 91s  
 test-profiling
-    ---- a_user_namespace_weakens_the_owner_check stdout ----
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
     
-    thread 'a_user_namespace_weakens_the_owner_check' (203782) panicked at crates/bgpfcd/tests/start.rs:510:5:
-    unshare: failed to execute /home/bench/checks/005/target-b/debug/bgpfcd: Permission denied
-    
-    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (270577) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
     --
-    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.87s
+    test result: FAILED. 87 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.02s
     
     
-    error: test failed: start (101)
-         Running bgpfc_config (/home/bench/checks/005/target-b/debug/deps/bgpfc_config-af1ef39dcf314ff3) in 0.1s
+    error: test failed: bgpfc_sys (101)
+         Running bgpfc_prof (/home/bench/checks/005/target-b/debug/deps/bgpfc_prof-e7c27e45e1b238ff) in 0.0s
     
-    running 87 tests
-    again by itself: a_user_namespace_weakens_the_owner_check FAIL
+    running 15 tests
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
 test
-    ---- a_user_namespace_weakens_the_owner_check stdout ----
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
     
-    thread 'a_user_namespace_weakens_the_owner_check' (202350) panicked at crates/bgpfcd/tests/start.rs:510:5:
-    unshare: failed to execute /home/bench/checks/005/target-a/debug/bgpfcd: Permission denied
-    
-    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (270430) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
     --
-    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.87s
+    test result: FAILED. 82 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
     
     
-    error: test failed: start (101)
-         Running bgpfc_config (/home/bench/checks/005/target-a/debug/deps/bgpfc_config-15d1337d790f4232) in 0.1s
+    error: test failed: bgpfc_sys (101)
+         Running bgpfc_prof (/home/bench/checks/005/target-a/debug/deps/bgpfc_prof-e7c27e45e1b238ff) in 0.0s
     
-    running 87 tests
-    again by itself: a_user_namespace_weakens_the_owner_check FAIL
+    running 15 tests
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+cd458fb quick FAIL test test-profiling 54s  
+test-profiling
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (282854) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 87 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.02s
+    
+    
+    error: test failed: bgpfc_sys (101)
+         Running seeds (/home/bench/checks/005/target-b/debug/deps/seeds-63bafba9531c1096) in 0.0s
+    
+    running 1 test
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+test
+    ---- auth::socket_tests::a_connection_older_than_the_key_goes_no_further stdout ----
+    
+    thread 'auth::socket_tests::a_connection_older_than_the_key_goes_no_further' (282100) panicked at crates/bgpfc-sys/src/auth.rs:728:13:
+    assertion `left == right` failed: Interrupted system call (os error 4)
+      left: Interrupted
+     right: WouldBlock
+    --
+    test result: FAILED. 82 passed; 1 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.01s
+    
+    
+    error: test failed: bgpfc_sys (101)
+         Running bgpfc_prof (/home/bench/checks/005/target-a/debug/deps/bgpfc_prof-e7c27e45e1b238ff) in 0.0s
+    
+    running 15 tests
+    again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
