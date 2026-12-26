@@ -226,6 +226,8 @@ struct Shared {
     /// bgpfcd is privileged no longer, so that none can be started.
     dropped: bool,
     user: User,
+    /// When the process that ran was told to end, if it was.
+    told: Option<Instant>,
     /// Where to write to it.
     words: Option<UnixStream>,
     /// The connection for commands, past its greeting.
@@ -458,6 +460,7 @@ fn answer(from: &mut BufReader<UnixStream>) -> Result<Vec<(u16, String)>, String
 /// Have the process find that we are gone.
 fn end(shared: &mut Shared) {
     if let Some(words) = shared.words.take() {
+        shared.told = Some(Instant::now());
         let _ = words.shutdown(Shutdown::Both);
     }
 }
@@ -544,22 +547,29 @@ fn watch(shared: &Mutex<Shared>, rib: &SyncSender<RibMsg>, asked: &Sender<Asked>
             }
             Err(e) => bgpfc_log::error!("cannot start bgpfc-igpd", program = PROGRAM, error = e),
         }
-        {
+        let is_told = {
             let mut s = lock(shared);
             (s.words, s.commands) = (None, None);
             s.running.clear();
             s.watched.clear();
             watch_neighbors(&s, asked);
+            let is_told = s.told.take().is_some();
             if s.run.is_none() {
                 continue;
             }
-        }
+            is_told
+        };
         // Its neighbors have lost it too.
         let _ = rib.send(RibMsg::Igp(IgpMsg::FoundNothing));
         if lock(shared).dropped {
             bgpfc_log::error!("bgpfc-igpd is gone until bgpfcd is started again");
             lock(shared).is_watched = false;
             return;
+        }
+        if is_told {
+            // There is something to run again, as after `restart` of the one protocol.
+            pause = PAUSE;
+            continue;
         }
         if began.elapsed() > LONG {
             pause = PAUSE;
