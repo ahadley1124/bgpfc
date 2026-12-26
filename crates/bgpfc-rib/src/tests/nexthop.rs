@@ -16,7 +16,7 @@ use super::add_path::{Wire, add_path_peer, announce_paths, path_sender, wire, wi
 use super::*;
 use crate::nexthop::{
     Hop, IgpCost, Kernel, KernelChange, KernelRoute, KernelUpdate, NextHopReport, NextHops,
-    NextHopsChanged, Resolution, Via,
+    NextHopsChanged, OnLink, Resolution, Via,
 };
 use crate::{Forward, Held, Hops, Imported, Multipath, PathLimit, Policies, Verdict};
 
@@ -63,12 +63,28 @@ fn blackhole(prefix: &str) -> KernelRoute {
 /// A whole table, with interfaces 2 (`eth0`) and 3 (`eth1`).
 pub(super) fn table(routes: &[KernelRoute]) -> KernelUpdate {
     KernelUpdate::Table {
-        networks: Vec::new(),
+        networks: networks(routes),
         link_locals: Vec::new(),
         addresses: Vec::new(),
         routes: routes.to_vec(),
         links: vec![(2, "eth0".to_owned()), (3, "eth1".to_owned())],
     }
+}
+
+/// The networks that interfaces have addresses in where `routes` are those that the kernel
+/// has made for them.
+fn networks(routes: &[KernelRoute]) -> Vec<OnLink> {
+    let of = |r: &KernelRoute| match r.via {
+        Via::Unicast {
+            gateway: None, oif, ..
+        } => Some(OnLink {
+            prefix: r.prefix,
+            index: oif,
+            addr: r.prefix.addr(),
+        }),
+        _ => None,
+    };
+    routes.iter().filter_map(of).collect()
 }
 
 /// [`table`] on a host with the addresses `ours`.
@@ -103,7 +119,27 @@ fn kernel(rib: &mut Rib, update: KernelUpdate) -> Vec<Output> {
 }
 
 fn change(rib: &mut Rib, changes: &[KernelChange]) -> Vec<Output> {
-    kernel(rib, KernelUpdate::Changes(changes.to_vec()))
+    let changes = with_networks(rib, changes);
+    kernel(rib, KernelUpdate::Changes(changes))
+}
+
+/// `changes` with those of the networks that go with the routes.
+fn with_networks(rib: &Rib, changes: &[KernelChange]) -> Vec<KernelChange> {
+    let mut now = rib.s.nexthops.kernel_table();
+    let is_at = |r: &KernelRoute, p: Prefix, metric: u32| (r.prefix, r.metric) == (p, metric);
+    for c in changes {
+        match c {
+            KernelChange::Route(r) => {
+                now.retain(|o| !is_at(o, r.prefix, r.metric));
+                now.push(*r);
+            }
+            KernelChange::Gone { prefix, metric } => now.retain(|o| !is_at(o, *prefix, *metric)),
+            _ => {}
+        }
+    }
+    let mut changes = changes.to_vec();
+    changes.push(KernelChange::Networks(networks(&now)));
+    changes
 }
 
 /// The one report of a kernel change, which comes first.
@@ -1317,7 +1353,8 @@ fn run_inputs(inputs: &[Input], first: Option<KernelUpdate>) -> Ending {
                     None if *add => KernelChange::Address(ip(OURS[route - routes.len()])),
                     None => KernelChange::AddressGone(ip(OURS[route - routes.len()])),
                 };
-                outputs(|o| rib.kernel(KernelUpdate::Changes(vec![c]), t, o))
+                let changes = with_networks(&rib, &[c]);
+                outputs(|o| rib.kernel(KernelUpdate::Changes(changes), t, o))
             }
             Input::Table(mask) => {
                 let table = kernel_state(|i| mask & (1 << i) != 0);
@@ -1995,4 +2032,65 @@ pub(super) fn decode_link_local(out: &[Output], to: &PeerInfo) -> Vec<NextHop> {
         d.message.mp_reach.map(|r| r.next_hop)
     }))
     .collect()
+}
+
+/// RFC 4271 §6.3 b): the next hop of a neighbor one hop away is on a network that an interface
+/// has an address in, and is a host's. A route to an interface alone makes no such network.
+#[test]
+fn a_neighbor_one_hop_away_sends_hosts_on_our_networks() {
+    let mut near = super::peer("10.0.0.1", 65_001, 1);
+    near.options.on_link_next_hops = true;
+    let far = super::peer("10.1.0.9", 65_009, 9);
+    let mut rib = Rib::new(LOCAL_AS);
+    let own = [
+        connected("10.0.0.0/24", 2),
+        connected("10.0.1.0/31", 2),
+        connected("10.0.2.0/24", 2),
+        connected("10.0.2.0/25", 3),
+    ];
+    let mut all = own.to_vec();
+    all.push(connected("10.7.0.0/24", 2));
+    let mut update = table(&all);
+    if let KernelUpdate::Table { networks: n, .. } = &mut update {
+        *n = networks(&own);
+    }
+    kernel(&mut rib, update);
+    for p in [&near, &far] {
+        outputs(|o| rib.peer_up(p.clone(), now(), o));
+    }
+    let mut held = |from: &PeerInfo, next_hop: &str| {
+        let a = attrs(&[from.remote_as.0], next_hop);
+        outputs(|o| rib.update(from.addr, &announce(&["192.0.2.0/24"], &a), now(), o));
+        rib.check_next_hops();
+        let routes = rib.routes(V4, p("192.0.2.0/24"));
+        routes.iter().find(|r| r.peer == from.addr).unwrap().held
+    };
+    for (next_hop, near_by) in [
+        ("10.0.0.9", None),
+        ("10.0.0.0", Some(Held::OffLink)),
+        ("10.0.0.255", Some(Held::OffLink)),
+        ("10.0.1.0", None),
+        ("10.0.1.1", None),
+        // Of one network on another interface, where it is a host's.
+        ("10.0.2.127", None),
+        ("10.7.0.9", Some(Held::OffLink)),
+    ] {
+        assert_eq!(held(&near, next_hop), near_by, "{next_hop}");
+        // NOTE(interop): one that may be anywhere is only resolved, as in BIRD.
+        assert_eq!(held(&far, next_hop), None, "{next_hop}");
+    }
+    // The interface gets an address there, and loses it.
+    assert_eq!(held(&near, "10.7.0.9"), Some(Held::OffLink));
+    let now_on = |all: &[KernelRoute]| {
+        let change = KernelChange::Networks(networks(all));
+        KernelUpdate::Changes(vec![change])
+    };
+    for (on, how) in [(&all[..], None), (&own[..], Some(Held::OffLink))] {
+        kernel(&mut rib, now_on(on));
+        let routes = rib.routes(V4, p("192.0.2.0/24"));
+        assert_eq!(
+            routes.iter().find(|r| r.peer == near.addr).unwrap().held,
+            how
+        );
+    }
 }
