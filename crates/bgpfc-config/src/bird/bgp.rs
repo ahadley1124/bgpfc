@@ -819,7 +819,7 @@ impl Reader<'_, '_> {
             }
         }
         if self.phrase("import table")? {
-            // The routes are there as they came anyway.
+            // The routes that a filter accepts are there as they came anyway.
             b.import_table = self.switch()?;
         } else if self.phrase("export table")? {
             self.switch()?;
