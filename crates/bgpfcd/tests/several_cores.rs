@@ -361,7 +361,9 @@ fn run(threads: usize) -> Seen {
     c.told.clear();
     // Some go, and one neighbor is over its limit: its session ends, and its routes go.
     a.withdraw(half);
-    let left = |c: &Stub| c.routes.keys().filter(|p| half.contains(p)).count();
+    // They are the first ones.
+    let last = half[half.len() - 1];
+    let left = |c: &Stub| c.routes.range(..=last).count();
     c.read_until(&d, |c| left(c) == some.len());
     b.announce(&all[..2100], &[65_002, 64_501]);
     c.read_until(&d, |c| {
@@ -404,7 +406,7 @@ fn run(threads: usize) -> Seen {
 #[test]
 fn any_number_of_threads_is_as_one() {
     let one = run(1);
-    for threads in [2, 3, 8] {
+    for threads in [2, 3, 8, 200] {
         let several = run(threads);
         for (a, b) in one.0.iter().zip(&several.0) {
             assert_eq!(a, b, "{threads} threads");
