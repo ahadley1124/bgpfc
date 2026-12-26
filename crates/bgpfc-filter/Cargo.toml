@@ -1,0 +1,17 @@
+[package]
+name = "bgpfc-filter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "The filter language of BIRD: read, checked and run on routes"
+
+[dependencies]
+bgpfc-wire.workspace = true
+
+[dev-dependencies]
+proptest = "1.11"
+
+[lints]
+workspace = true

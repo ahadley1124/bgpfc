@@ -92,6 +92,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bgpfc-filter"
+version = "1.1.0"
+dependencies = [
+ "bgpfc-wire",
+ "proptest",
+]
+
+[[package]]
 name = "bgpfc-fsm"
 version = "1.1.0"
 dependencies = [
