@@ -1,6 +1,7 @@
 //! Other routers that speak an IGP, for the tests of `bgpfc-igpd`: BIRD, and the daemons of
 //! FRR, each with nothing but the lines that a test gives it.
 
+use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -96,7 +97,7 @@ impl Frr {
             let log = lab.dir.join(format!("frr-{ns}-{name}.log"));
             let daemon = Daemon::start(cmd, log);
             let vty = dir.join(format!("{name}.vty"));
-            let up = wait_for(Duration::from_secs(60), || vty.exists());
+            let up = wait_for(Duration::from_mins(3), || vty.exists());
             assert!(up, "{name}: {}", daemon.log_text());
             daemon
         });
@@ -126,6 +127,62 @@ impl Frr {
         let words = format!("vtysh --vty_socket {dir} -d {daemon} -c '{command}'");
         sh(lab, &self.ns, &words)
     }
+}
+
+/// What was found under each name, in order.
+pub type Found = Vec<(String, Vec<String>)>;
+
+/// Where what we did is not what BIRD did, with both; empty if nowhere.
+#[must_use]
+pub fn differences(theirs: &Found, own: &Found) -> String {
+    let mut all = String::new();
+    // What was done stands before what was found after it.
+    let mut last = "the start";
+    for ((what, a), (_, b)) in theirs.iter().zip(own) {
+        if a != b {
+            let (a, b) = (a.join("\n"), b.join("\n"));
+            let _ = write!(
+                all,
+                "=== {what}, after {last}\n--- BIRD\n{a}\n--- we\n{b}\n"
+            );
+        }
+        let is_found = ["show", "the kernel", "the routes", "sent on"];
+        if !is_found.iter().any(|w| what.starts_with(w)) {
+            last = what;
+        }
+    }
+    all
+}
+
+/// The IP packets that A sends on `dev`, which is an Ethernet, and `filter` of `tcpdump` takes,
+/// while `what` is done and for `seconds` after it.
+///
+/// # Panics
+/// If `tcpdump` does not run.
+#[must_use]
+pub fn sent(lab: &Lab, dev: &str, filter: &str, seconds: u64, what: impl FnOnce()) -> Vec<Vec<u8>> {
+    let file = lab.dir.join("sent.pcap");
+    let mut cmd = lab.exec(&lab.a, "tcpdump");
+    cmd.args(["-i", dev, "-Q", "out", "-Z", "root", "--immediate-mode"]);
+    cmd.args(["-U", "-w", file.to_str().expect("path"), filter]);
+    let mut capture = Daemon::start(cmd, lab.dir.join("tcpdump.log"));
+    let is_there = || capture.log_text().contains("listening on");
+    let is_there = wait_for(Duration::from_mins(3), is_there);
+    assert!(is_there, "{}", capture.log_text());
+    what();
+    std::thread::sleep(Duration::from_secs(seconds));
+    assert!(capture.terminate(Duration::from_mins(1)), "tcpdump goes on");
+    let octets = fs::read(&file).expect("what tcpdump wrote");
+    let mut found = Vec::new();
+    // The file header, then for each packet the times and lengths, and an Ethernet header.
+    let mut rest = octets.get(24..).unwrap_or_default();
+    while let Some((head, more)) = rest.split_first_chunk::<16>() {
+        let len = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
+        let (packet, after) = more.split_at(usize::try_from(len).expect("a packet"));
+        rest = after;
+        found.push(packet[14..].to_vec());
+    }
+    found
 }
 
 /// What `birdc` says at `socket`, but for its greeting, the times, BIRD's own numbers, and the
