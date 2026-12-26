@@ -131,6 +131,11 @@ next hop leads nowhere is not used here (RFC 4271 §9.1.2), and `show route filt
 uses one if there is no other, tells its neighbors of it, and has the kernel answer that the
 network is unreachable.
 
+**`merge paths`** shares traffic among the routes that BIRD does, but for one case: a filter to the
+kernel that changes the attributes which routes are compared by, such as `bgp_origin` or
+`bgp_local_pref`. BIRD compares the best route as the filter has made it with the others as they
+came, so that they are not alike any more, and uses it alone.
+
 ## The commands
 
 [`control.md`](control.md), "BIRD's commands", lists them. `eval`, `where` and `filter` know the

@@ -1867,6 +1867,12 @@ impl Rib {
         let new = Arc::new(self.s.cx.policies.with_policies(policies));
         let old = std::mem::replace(&mut self.s.cx.policies, new);
         self.s.regroup();
+        // Which routes share the traffic is up to what the kernel is to have.
+        if self.s.multipath.enabled()
+            && (old.filters_kernel() || self.s.cx.policies.filters_kernel())
+        {
+            self.share_all_again(out);
+        }
         self.reexport_all(&*old, reexport, now, out);
     }
 
@@ -2857,7 +2863,7 @@ impl Rib {
         let Some(dest) = self.tables.get(family).and_then(|t| t.get(prefix)) else {
             return Vec::new();
         };
-        let mut in_use = self.s.in_use(dest);
+        let mut in_use = self.s.in_use(prefix, dest);
         if in_use.len() < 2 {
             in_use.clear();
         }
@@ -3243,7 +3249,7 @@ impl Rib {
             for (prefix, dest) in table.iter() {
                 let best = self.s.best(dest);
                 let given = best.and_then(|b| self.s.given(prefix, &b));
-                assert_eq!(given, self.s.hops(dest), "{prefix}");
+                assert_eq!(given, self.s.hops(prefix, dest), "{prefix}");
             }
         }
     }
