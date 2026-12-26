@@ -94,7 +94,7 @@ impl Frr {
             let log = lab.dir.join(format!("frr-{ns}-{name}.log"));
             let daemon = Daemon::start(cmd, log);
             let vty = dir.join(format!("{name}.vty"));
-            let up = wait_for(Duration::from_secs(10), || vty.exists());
+            let up = wait_for(Duration::from_secs(60), || vty.exists());
             assert!(up, "{name}: {}", daemon.log_text());
             daemon
         });

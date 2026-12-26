@@ -664,7 +664,9 @@ impl Lines<'_> {
                 }
                 Destination::Net(net) => table.get(&net).map(|x| (net, x)).into_iter().collect(),
                 Destination::For(of) => longest(of).into_iter().collect(),
-                Destination::Aspa(_) => Vec::new(),
+                Destination::Aspa(_) | Destination::Other(_) | Destination::ForOther(_) => {
+                    Vec::new()
+                }
             };
             let in_table = count.entry(self::table(p)).or_default();
             in_table.0 += routes.len();

@@ -17,13 +17,16 @@ use bgpfc_filter::value::glob;
 
 use super::super::others::Learn;
 use super::super::read::{Channel, File, Kind, LimitAction, Protocol, Through};
-use super::made;
+use super::{labels, made};
 
 /// How many further tables there may be: each has threads of its own.
 const MOST: usize = 999;
 
 /// The kinds of tables that there may be more than one of: `ipv4` and `ipv6`.
 const KINDS: [u8; 2] = [1, 2];
+
+/// Those that every table goes by: `roa4`, `roa6` and `aspa`.
+const EVERYWHERE: [u8; 3] = [5, 6, 12];
 
 /// A file as one of its tables sees it.
 pub(super) struct Plane {
@@ -313,6 +316,7 @@ impl<'f> Tables<'f> {
         is_main: bool,
     ) {
         let is_bgp = matches!(p.kind, Kind::Bgp(_));
+        let is_l3vpn = matches!(p.kind, Kind::L3vpn(_));
         match &p.kind {
             Kind::Pipe(_) => p.disabled = true,
             Kind::Mrt(_) | Kind::Bmp(_) if !is_main => p.disabled = true,
@@ -325,9 +329,18 @@ impl<'f> Tables<'f> {
                 channels.push(c);
                 continue;
             }
+            if is_l3vpn {
+                // Each end is for its table, but where its routes go on.
+                if self.way(&from, routes, &c.at.clone()).is_some() {
+                    c.elsewhere = Some(true);
+                    channels.push(c);
+                }
+                continue;
+            }
             if !KINDS.contains(&self.kind_of(&from)) {
                 // The caches and their ROAs are the same for all; other routes are in the main
                 // tables.
+                p.disabled |= !is_bgp && !EVERYWHERE.contains(&self.kind_of(&from));
                 if !is_bgp {
                     channels.push(c);
                 }
@@ -377,6 +390,10 @@ impl<'f> Tables<'f> {
             "bgpfcd has no `action block` for routes that go on through a `pipe`"
         } else if self.main.contains(&from) {
             return;
+        } else if labels::giving(p).is_some() && c.name != "ipv4" && c.name != "ipv6"
+            || matches!(p.kind, Kind::Static(_)) && labels::giving(p).is_some()
+        {
+            "bgpfcd gives the routes of the main tables labels alone"
         } else if matches!(p.kind, Kind::Ospf(_)) {
             "bgpfcd has OSPF in the main table alone"
         } else if matches!(&p.kind, Kind::Kernel(k) if k.learn != Learn::None) {

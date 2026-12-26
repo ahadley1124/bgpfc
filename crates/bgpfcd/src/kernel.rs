@@ -200,6 +200,52 @@ pub(crate) struct Tracker {
     /// Whether the FIB is to check its routes once the RIB has the table
     /// just read.
     verify_now: bool,
+    /// Of the table of a VRF among others.
+    vrf: Option<Within>,
+}
+
+/// The VRF that a table is of. The addresses of other interfaces are none in it.
+#[derive(Debug)]
+struct Within {
+    /// The interface that stands for it.
+    index: u32,
+    /// Its name.
+    name: String,
+    /// Those that are part of it.
+    members: BTreeSet<u32>,
+}
+
+impl Within {
+    fn has(&self, index: u32) -> bool {
+        index == self.index || self.members.contains(&index)
+    }
+
+    /// Take out of `snapshot` the addresses that are not there, and note whose are.
+    fn narrow(&mut self, snapshot: &mut Snapshot) {
+        let its = snapshot
+            .links
+            .iter()
+            .filter(|l| l.master == Some(self.index));
+        self.members = its.map(|l| l.index).collect();
+        snapshot.addresses.retain(|a| self.has(a.index));
+    }
+
+    /// Leave out of `events` what is about addresses that are not there; whether an interface
+    /// has come to it or left it, whose addresses only a read of all of them tells.
+    fn keep(&self, events: &mut Vec<Event>) -> bool {
+        let moved = events.iter().any(|e| match e {
+            Event::Link(l) => {
+                l.index != self.index
+                    && (l.master == Some(self.index)) != self.members.contains(&l.index)
+            }
+            _ => false,
+        });
+        events.retain(|e| match e {
+            Event::Address(a) | Event::AddressGone(a) => self.has(a.index),
+            _ => true,
+        });
+        moved
+    }
 }
 
 /// A read of the whole table to come.
@@ -342,7 +388,7 @@ pub(crate) fn gather(
 ///
 /// # Errors
 /// The socket's, or a dump the kernel refuses.
-fn open(of: Of) -> Result<(Tracker, KernelUpdate), FibError> {
+fn open(of: Of, vrf: Option<(u32, &str)>) -> Result<(Tracker, KernelUpdate), FibError> {
     let mut tracker = Tracker {
         monitor: Monitor::open(of)?,
         of,
@@ -352,6 +398,11 @@ fn open(of: Of) -> Result<(Tracker, KernelUpdate), FibError> {
         mirror: Mirror::new(of),
         due: Due::default(),
         verify_now: false,
+        vrf: vrf.map(|(index, name)| Within {
+            index,
+            name: name.to_owned(),
+            members: BTreeSet::new(),
+        }),
     };
     let update = tracker.read(Reason::Startup)?;
     Ok((tracker, update))
@@ -372,11 +423,22 @@ impl Tables {
         let mut all = Vec::new();
         for (table, of) in [(KernelTable::Own, Some(own)), (KernelTable::Core, core)] {
             if let Some(of) = of {
-                let (tracker, update) = open(of)?;
+                let (tracker, update) = open(of, None)?;
                 all.push((table, tracker, Some(update)));
             }
         }
         Ok(Tables { all })
+    }
+
+    /// Read that of the VRF whose interface has this number and name.
+    ///
+    /// # Errors
+    /// As [`open`].
+    pub(crate) fn of_vrf(of: Of, vrf: (u32, &str)) -> Result<Tables, FibError> {
+        let (tracker, update) = open(of, Some(vrf))?;
+        Ok(Tables {
+            all: vec![(KernelTable::Own, tracker, Some(update))],
+        })
     }
 
     /// Tell `rib`, which has no route yet, what they had.
@@ -431,7 +493,12 @@ fn run(mut t: Tracker, table: KernelTable, rib: &SyncSender<RibMsg>, peers: &Pee
                 .at()
                 .map(|at| at.saturating_duration_since(Instant::now()));
             match gather(&mut t.monitor, until, GATHER) {
-                Ok(batch) => {
+                Ok(mut batch) => {
+                    if let Some(vrf) = &t.vrf
+                        && vrf.keep(&mut batch.events)
+                    {
+                        t.due.ask(Reason::Unclear, Instant::now());
+                    }
                     if batch.lost {
                         if let Some(times) = lost.note(Instant::now()) {
                             bgpfc_log::warn!(LOST, times = times);
@@ -504,7 +571,8 @@ impl Tracker {
     /// Tell `peers` whose link is not as it was `before`, which becomes what it is.
     fn tell(&self, peers: &PeerTable, before: &mut link::Networks) {
         let now = self.networks();
-        link::changed(peers, before, &now);
+        let device = self.vrf.as_ref().map(|v| v.name.as_str());
+        link::changed((peers, device), before, &now);
         *before = now;
     }
 
@@ -512,7 +580,10 @@ impl Tracker {
     /// whole asks for another, and a whole one says whether the FIB is to
     /// check its routes ([`Due::ended`]).
     fn read(&mut self, reason: Reason) -> Result<KernelUpdate, FibError> {
-        let snapshot = self.monitor.snapshot()?;
+        let mut snapshot = self.monitor.snapshot()?;
+        if let Some(vrf) = &mut self.vrf {
+            vrf.narrow(&mut snapshot);
+        }
         let complete = snapshot.complete;
         self.addresses.clone_from(&snapshot.addresses);
         let dark = snapshot.links.iter().filter(|l| !l.carrier);
@@ -924,6 +995,7 @@ mod tests {
             name: name.to_owned(),
             up,
             carrier: up,
+            master: None,
         })
     }
 
@@ -976,12 +1048,14 @@ mod tests {
                     name: "lo".to_owned(),
                     up: true,
                     carrier: true,
+                    master: None,
                 },
                 Link {
                     index: 2,
                     name: "ar".to_owned(),
                     up: false,
                     carrier: false,
+                    master: None,
                 },
             ],
             complete: true,
@@ -1418,7 +1492,7 @@ mod tests {
     /// process may, never keeping a route of bgpfcd's protocol.
     #[test]
     fn open_reads_the_real_table() {
-        let (tracker, update) = open(Of::main(RTPROT_BGP)).expect("the kernel's table");
+        let (tracker, update) = open(Of::main(RTPROT_BGP), None).expect("the kernel's table");
         let KernelUpdate::Table { links, .. } = &update else {
             panic!("{update:?}");
         };

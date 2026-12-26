@@ -276,7 +276,8 @@ pub(crate) fn add_paths(mut m: UpdateMessage, ids: Vec<PathId>) -> UpdateMessage
 
 impl Forward {
     /// Whether a route that goes there counts though there is no way to its next hop.
-    pub(crate) const fn is_loose(self) -> bool {
+    #[must_use]
+    pub const fn is_loose(self) -> bool {
         matches!(self, Forward::Loose | Forward::Overlay)
     }
 

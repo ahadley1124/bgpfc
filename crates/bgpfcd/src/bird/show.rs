@@ -277,6 +277,8 @@ impl Session<'_> {
                     Symbol::Attribute(_) => ("attribute", "custom attribute"),
                     Symbol::Table(_) => ("table", "routing table"),
                     Symbol::Template => ("template", "protocol template"),
+                    Symbol::Other(what @ "mpls domain") => (*what, "MPLS domain"),
+                    Symbol::Other(what @ "mpls range") => (*what, "MPLS label range"),
                     Symbol::Protocol | Symbol::Other(_) => return None,
                 };
                 Some((n.to_owned(), class, what))
@@ -378,35 +380,6 @@ impl Session<'_> {
             }
             in_full((&shown, on, &since), (b.multihop, s), out)?;
             out.line(code::BFD, "")?;
-        }
-        Ok(nothing())
-    }
-
-    pub(super) fn labels(&self, out: &mut dyn Out) -> Done {
-        let v = self.view()?;
-        if v.config.mpls.is_none() {
-            let text = "No MPLS domain defined".to_owned();
-            return Err(Failed::Said(code::PARSE_ERROR, text));
-        }
-        out.line(
-            code::MPLS,
-            &format!(
-                "{:<11} {:>8} {:>8} {:>8} {:>8}",
-                "MPLS range", "Start", "Length", "Pools", "Labels"
-            ),
-        )?;
-        if let Some(m) = &v.config.mpls {
-            let (first, last) = (m.first.to_u32(), m.last.to_u32());
-            let next_hops = control::rib_next_hops(self.ctx).get()?;
-            let used = next_hops.next_hops.iter().filter(|n| n.label.is_some());
-            let text = format!(
-                "{:<11} {first:>8} {:>8} {:>8} {:>8}",
-                "dynamic",
-                last - first + 1,
-                1,
-                used.count()
-            );
-            out.line(code::MPLS, &text)?;
         }
         Ok(nothing())
     }

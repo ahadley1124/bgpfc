@@ -489,6 +489,7 @@ mod tests {
             name: format!("if{index}"),
             up,
             carrier: up,
+            master: None,
         }
     }
 
@@ -736,7 +737,8 @@ mod root_tests {
                     index: oif,
                     name: "mo0".to_owned(),
                     up: false,
-                    carrier: false
+                    carrier: false,
+                    master: None,
                 })
             );
             // IPv4 removed the connected route and 198.51.100.0/24, the

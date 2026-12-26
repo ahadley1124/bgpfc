@@ -39,6 +39,7 @@ pub(super) struct Other {
     /// The number that routes from it have ([`bgpfc_rib::Extra::source`]).
     pub(super) source: Option<u16>,
     description: Option<Arc<str>>,
+    vrf: Option<Arc<str>>,
     pub(super) channels: Vec<ShownChannel>,
     /// The tables that a `pipe` is between.
     pipe: Option<ShownPipe>,
@@ -48,7 +49,9 @@ impl Other {
     /// The one table that it is of, as its line has it.
     fn table(&self) -> &str {
         match self.channels.as_slice() {
-            [one] if matches!(self.kind, "Static" | "Kernel" | "OSPF") => &one.table,
+            // The first is what its routes are of, and there may be one for their labels.
+            [one, ..] if self.kind == "Static" => &one.table,
+            [one] if matches!(self.kind, "Kernel" | "OSPF") => &one.table,
             _ => "---",
         }
     }
@@ -84,28 +87,54 @@ pub(super) fn seconds(d: Duration) -> String {
 
 /// The names of the channel and of the table of `family`.
 pub(super) fn channel(family: AddressFamily) -> (String, String) {
-    let known = [
-        (AddressFamily::IPV4_UNICAST, "ipv4", "master4"),
-        (AddressFamily::IPV6_UNICAST, "ipv6", "master6"),
-    ];
-    let known = known.into_iter().find(|(f, ..)| *f == family);
-    if let Some((_, channel, table)) = known {
-        return (channel.to_owned(), table.to_owned());
+    match family {
+        AddressFamily::IPV4_UNICAST => return ("ipv4".to_owned(), "master4".to_owned()),
+        AddressFamily::IPV6_UNICAST => return ("ipv6".to_owned(), "master6".to_owned()),
+        _ => {}
     }
-    let name = family.to_string();
-    let short = match name.as_str() {
-        "ipv4-labeled-unicast" => "ipv4-mpls",
-        "ipv6-labeled-unicast" => "ipv6-mpls",
-        "ipv4-vpn" => "vpn4-mpls",
-        "ipv6-vpn" => "vpn6-mpls",
-        "ipv4-flowspec" => "flow4",
-        "ipv6-flowspec" => "flow6",
-        other => other,
+    let word = word(family);
+    let labeled = matches!(
+        family,
+        AddressFamily::IPV4_LABELED
+            | AddressFamily::IPV6_LABELED
+            | AddressFamily::IPV4_VPN
+            | AddressFamily::IPV6_VPN
+    );
+    let labels = if labeled { "-mpls" } else { "" };
+    (format!("{word}{labels}"), format!("{word}tab"))
+}
+
+/// The word for the tables with routes of `family`.
+pub(super) fn word(family: AddressFamily) -> String {
+    let word = match family {
+        AddressFamily::IPV4_UNICAST | AddressFamily::IPV4_LABELED => "ipv4",
+        AddressFamily::IPV6_UNICAST | AddressFamily::IPV6_LABELED => "ipv6",
+        AddressFamily::IPV4_VPN => "vpn4",
+        AddressFamily::IPV6_VPN => "vpn6",
+        AddressFamily::IPV4_FLOW => "flow4",
+        AddressFamily::IPV6_FLOW => "flow6",
+        AddressFamily::EVPN => "evpn",
+        AddressFamily::LABELS => "mpls",
+        other => return other.to_string(),
     };
-    (
-        short.to_owned(),
-        format!("{}tab", short.replace("-mpls", "")),
-    )
+    word.to_owned()
+}
+
+/// The family of the routes of a channel called `name`, in the table or on the wire.
+fn family_of(name: &str) -> Option<AddressFamily> {
+    let known = [
+        AddressFamily::LABELS,
+        AddressFamily::IPV4_LABELED,
+        AddressFamily::IPV6_LABELED,
+    ];
+    let all = known.into_iter();
+    let mut all = all.chain(AddressFamily::KNOWN.iter().map(|(f, _)| *f));
+    match name {
+        // The channels of `l3vpn` have the name of their table.
+        "vpn4" => Some(AddressFamily::IPV4_VPN),
+        "vpn6" => Some(AddressFamily::IPV6_VPN),
+        _ => all.find(|f| channel(*f).0 == name),
+    }
 }
 
 /// The line of a protocol.
@@ -257,6 +286,9 @@ impl Session<'_> {
                 let routes = control::rib_own(&ctx).get()?;
                 own.tables
                     .push((routes, control::fib_report(&ctx, None)?.counts));
+                let (crossed, labels) = control::rib_crossed(&ctx).get()?;
+                own.crossed.extend(crossed);
+                own.labels += labels;
             }
         }
         let blocks: HashMap<IpAddr, &Neighbor> =
@@ -298,7 +330,8 @@ impl Session<'_> {
             }
             match (reports.get(&addr), block) {
                 (Some(r), Some(n)) => {
-                    details((&v, n, &started), (r, &brief), stats.get(&addr), out)?;
+                    let counts = (stats.get(&addr), &own);
+                    details((&v, n, &started), (r, &brief), counts, out)?;
                 }
                 _ => out.line(code::PROTOCOL_DETAILS, "  Busy, did not answer")?,
             }
@@ -527,6 +560,33 @@ struct Own {
     told: HashMap<u16, usize>,
     /// How many ROAs and ASPA records are from each protocol and channel.
     records: super::tables::RecordCounts,
+    /// How many routes of a table each `l3vpn` protocol has in the other one.
+    crossed: Vec<(u16, AddressFamily, usize)>,
+    /// How many labels the kernel has something for.
+    labels: usize,
+}
+
+impl Own {
+    /// How many routes of `family` that are from the protocol `source` by way of `from` there are
+    /// in the plane `plane`, and how many of them are the best ones.
+    fn count(
+        &self,
+        plane: usize,
+        family: AddressFamily,
+        (from, source): (LocalSource, Option<u16>),
+    ) -> [usize; 2] {
+        let is_its = |r: &&RouteReport| {
+            r.held.is_none()
+                && LocalSource::of(r.peer) == Some(from)
+                && (source.is_none() || r.attrs.extra().and_then(|e| e.source) == source)
+                && r.name.as_ref().map_or(r.prefix.family(), |n| n.0) == family
+        };
+        let routes = self.tables.get(plane).map_or(&[][..], |t| &t.0);
+        let its = routes.iter().filter(is_its);
+        its.fold([0, 0], |[all, best], r| {
+            [all + 1, best + usize::from(r.best)]
+        })
+    }
 }
 
 /// The protocols of a file in BIRD's language, but for neighbors.
@@ -542,6 +602,7 @@ fn written(settings: &Settings) -> Vec<Other> {
             info: "",
             source: u16::try_from(i).ok(),
             description: p.description.clone(),
+            vrf: p.vrf.clone(),
             channels: p.channels.clone(),
             pipe: p.pipe.clone(),
         })
@@ -569,6 +630,7 @@ fn assumed(c: &Config) -> Vec<Other> {
         info: "",
         source: None,
         description: None,
+        vrf: None,
         channels,
         pipe: None,
     };
@@ -609,6 +671,9 @@ impl Session<'_> {
             say(&format!("  Description:        {d}"))?;
         }
         say(&format!("  Created:            {created}"))?;
+        if let Some(vrf) = &o.vrf {
+            say(&format!("  VRF:                {vrf}"))?;
+        }
         if let Some(pipe) = &o.pipe {
             let settings = v.config.bird.iter().flat_map(|b| &b.protocols);
             let mut settings = settings.filter(|p| p.name == o.name && o.state == "up");
@@ -673,25 +738,30 @@ fn details_of_channel(
     plane: usize,
     say: &mut impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<()> {
+    // The routes to labels are from the protocol that gave these, but for static ones.
+    let is_giving = &*c.name == "mpls" && c.table != o.channels[0].table;
     let wanted = match o.kind {
+        "Static" | "L3VPN" if is_giving => Some(LocalSource::Labeled),
         "Static" => Some(LocalSource::Originated),
+        "L3VPN" => Some(LocalSource::Crossed),
         "Direct" | "Kernel" => Some(LocalSource::Redistributed),
         "OSPF" => Some(LocalSource::Learned),
         _ => None,
     };
     let up = o.state == "up";
-    let v4 = &*c.name == "ipv4";
-    let of = |r: &&RouteReport| {
-        r.held.is_none()
-            && LocalSource::of(r.peer) == wanted
-            && (o.source.is_none() || r.attrs.extra().and_then(|e| e.source) == o.source)
-            && r.prefix.addr().is_ipv4() == v4
+    let family = family_of(&c.name);
+    let installed = own.tables.get(plane).map_or((0, 0), |t| t.1);
+    let crossed = || {
+        let is_its = |(source, f, _): &&(u16, AddressFamily, usize)| {
+            Some(*source) == o.source && Some(*f) == family
+        };
+        own.crossed.iter().find(is_its).map_or(0, |c| c.2)
     };
-    let (routes, installed) = (own.tables.get(plane)).map_or((&[][..], (0, 0)), |t| (&t.0, t.1));
-    let its: Vec<&RouteReport> = routes.iter().filter(of).collect();
-    let exported = match (o.kind, v4) {
-        ("Kernel", true) => installed.0,
-        ("Kernel", false) => installed.1,
+    let exported = match (o.kind, family) {
+        ("Kernel", Some(AddressFamily::IPV4_UNICAST)) => installed.0,
+        ("Kernel", Some(AddressFamily::IPV6_UNICAST)) => installed.1,
+        ("Kernel", _) => own.labels,
+        ("L3VPN", _) => crossed(),
         ("OSPF", _) => (o.source.and_then(|s| own.told.get(&s)))
             .copied()
             .unwrap_or(0),
@@ -706,8 +776,10 @@ fn details_of_channel(
     if !up {
         return Ok(());
     }
-    let mut best = its.iter().filter(|r| r.best).count();
-    let mut all = its.len();
+    let [mut all, mut best] = match (wanted, family) {
+        (Some(from), Some(family)) => own.count(plane, family, (from, o.source)),
+        _ => [0, 0],
+    };
     if let Some(n) = own
         .records
         .iter()
@@ -718,16 +790,7 @@ fn details_of_channel(
     say(&format!(
         "    Routes:         {all} imported, {exported} exported, {best} preferred",
     ))?;
-    let own = Changes {
-        announced: all as u64,
-        refused: 0,
-        rejected: 0,
-        ignored: 0,
-        withdrawn: 0,
-        in_vain: 0,
-        is_limited: false,
-    };
-    own.write(say)
+    Changes::of(all).write(say)
 }
 
 /// The first lines of a channel, which is up and takes routes in as the first two say.
@@ -762,6 +825,19 @@ struct Changes {
 }
 
 impl Changes {
+    /// Of a protocol of which nothing is counted but the routes that there are.
+    fn of(routes: usize) -> Changes {
+        Changes {
+            announced: routes as u64,
+            refused: 0,
+            rejected: 0,
+            ignored: 0,
+            withdrawn: 0,
+            in_vain: 0,
+            is_limited: false,
+        }
+    }
+
     fn write(&self, say: &mut impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
         let left_out = self.refused + self.rejected + self.ignored;
         let limit = if self.is_limited { "---" } else { "0" };
@@ -823,11 +899,17 @@ fn listed(v: &View, mut lines: Vec<(String, (u16, &str))>, out: &mut dyn Out) ->
     Ok(())
 }
 
+/// The families of `n`, whose protocol `written` is, in the order of the file.
+fn in_file(n: &Neighbor, written: Option<&Protocol>) -> Vec<AddressFamily> {
+    let channels = written.map(|p| p.channels.iter().filter_map(|c| family_of(&c.name)));
+    channels.map_or_else(|| n.families.clone(), Iterator::collect)
+}
+
 /// What `show protocols all` has of a neighbor after its line.
 fn details(
     (v, n, created): (&View, &Neighbor, &str),
     (r, brief): (&PeerReport, &Brief),
-    stats: Option<&PeerStats>,
+    (stats, own): (Option<&PeerStats>, &Own),
     out: &mut dyn Out,
 ) -> io::Result<()> {
     let mut say = |text: &str| out.line(code::PROTOCOL_DETAILS, text);
@@ -838,8 +920,10 @@ fn details(
     if let Some(m) = of_a_command.map(|(_, m)| m).or(r.message.as_ref()) {
         say(&format!("  Message:            {m}"))?;
     }
+    let vrf = v.config.device_of(n).filter(|_| v.config.bird.is_some());
+    let vrf = vrf.map_or_else(String::new, |vrf| format!("\n  VRF:                {vrf}"));
     say(&format!(
-        "  Created:            {}\n  BGP state:          {}",
+        "  Created:            {}{vrf}\n  BGP state:          {}",
         created,
         doing(brief, n.passive)
     ))?;
@@ -889,7 +973,12 @@ fn details(
     }
     let named = (n.name.as_deref()).zip(v.config.bird.as_ref());
     let written = named.and_then(|(name, b)| b.protocol(name));
-    for family in &n.families {
+    for family in &in_file(n, written) {
+        if *family == AddressFamily::LABELS {
+            let up = r.session.is_some();
+            label_channel(v, written, up, own, &mut say)?;
+            continue;
+        }
         let up = r
             .session
             .as_ref()
@@ -1087,8 +1176,43 @@ fn more_capabilities(
     Ok(())
 }
 
+/// The channel of a neighbor, whose protocol `written` is, for the routes to the labels that its
+/// routes got.
+fn label_channel(
+    v: &View,
+    written: Option<&Protocol>,
+    up: bool,
+    own: &Own,
+    say: &mut impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(p) = written else { return Ok(()) };
+    let Some(c) = p.channels.iter().find(|c| &*c.name == "mpls") else {
+        return Ok(());
+    };
+    let exports = if up { "READY" } else { "DOWN" };
+    channel_head(c, [up, up], exports, say)?;
+    if !up {
+        return Ok(());
+    }
+    let mut all = v.config.bird.iter().flat_map(|b| &b.protocols);
+    let source = all.position(|o| o.name == p.name);
+    let source = source.and_then(|n| u16::try_from(n).ok());
+    let [all, best] = own.count(0, AddressFamily::LABELS, (LocalSource::Labeled, source));
+    say(&format!(
+        "    Routes:         {all} imported, 0 exported, {best} preferred"
+    ))?;
+    Changes::of(all).write(say)
+}
+
 /// What the numbers of one family come to in `of`.
+///
+/// Those that a neighbor has labels for are counted as what they are in the table.
 fn number(of: &[(AddressFamily, usize)], family: AddressFamily) -> usize {
+    let family = match family {
+        AddressFamily::IPV4_LABELED => AddressFamily::IPV4_UNICAST,
+        AddressFamily::IPV6_LABELED => AddressFamily::IPV6_UNICAST,
+        other => other,
+    };
     of.iter().find(|(f, _)| *f == family).map_or(0, |(_, n)| *n)
 }
 

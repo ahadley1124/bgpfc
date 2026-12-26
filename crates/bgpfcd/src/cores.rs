@@ -61,6 +61,14 @@ pub(crate) fn alone(config: &Config) -> Option<&'static str> {
         }
         () if !config.aggregates.is_empty() => Some("there are aggregates"),
         () if !config.bmp_stations.is_empty() => Some("there are monitoring stations"),
+        () if (config.bird.as_ref())
+            .is_some_and(|b| !b.labelers.is_empty() || !b.crossings.is_empty()) =>
+        {
+            Some("there are protocols that give labels")
+        }
+        () if config.bird.as_ref().is_some_and(|b| !b.objects.is_empty()) => {
+            Some("there are static routes to other than IP prefixes")
+        }
         () if config.mpls.is_some() || config.srv6.is_some() || config.vrf.is_some() => {
             Some("there are labels, SRv6 or a VRF")
         }
@@ -546,6 +554,10 @@ fn answer(query: &RibQuery, answers: Vec<RibReply>) -> Option<RibReply> {
         RibQuery::Sources => RibReply::Sources(joined(lists!(Sources), |all, other| {
             keyed(all, other, |p| p.addr, |_, _| {});
         })?),
+        RibQuery::Find(..) => RibReply::Found(joined(lists!(Found), |_, _| {})?),
+        // There is one part alone where routes get labels.
+        RibQuery::Crossed => RibReply::Crossed(Vec::new(), 0),
+        RibQuery::LabelsGiven(_) => RibReply::LabelsGiven(joined(lists!(LabelsGiven), |_, _| {})?),
         RibQuery::Told(_) => RibReply::Told(joined(lists!(Told), |all, other| {
             all.iter_mut().zip(other).for_each(|(a, b)| *a += b);
         })?),

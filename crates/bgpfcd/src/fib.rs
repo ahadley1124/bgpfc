@@ -203,7 +203,8 @@ pub(crate) fn root_ends(step: RootEnds, reply: &SyncSender<()>) {
 /// meet here).
 pub(crate) fn fib_hop(hop: bgpfc_rib::nexthop::Hop) -> Hop {
     Hop {
-        gateway: hop.gateway,
+        // The interface is beside it.
+        gateway: bgpfc_wire::scope::raw(hop.gateway),
         oif: hop.oif,
         onlink: hop.onlink,
         encap: hop.encap,
@@ -317,6 +318,7 @@ fn serve(
                 fold.add(&fib.clear(), debug(), now(), out);
                 fold.end_change();
                 fold.flush(now(), out);
+                lead(&mut fib, false, out);
                 fib.set_mode(Mode::DryRun);
                 let _ = done.send(());
             }
@@ -431,6 +433,16 @@ fn switch(fib: &mut Fib, mode: Mode, out: &mut impl FnMut(Line)) {
 /// Do what `message` says of packets that come with labels and to SIDs of ours.
 fn arrive(fib: &mut Fib, message: ArrivalMsg, out: &mut impl FnMut(Line)) {
     let (arrival, done) = match message {
+        ArrivalMsg::Only(wanted) => {
+            let has = |a: Arrival| wanted.iter().any(|(label, _)| a == Arrival::Label(*label));
+            let is_label = |a: &Arrival| matches!(a, Arrival::Label(_));
+            let gone: Vec<Arrival> = fib.led().filter(|a| is_label(a) && !has(*a)).collect();
+            let gone = gone.into_iter().map(|a| ArrivalMsg::Lead(a, None));
+            let wanted = wanted.iter();
+            let wanted = wanted.map(|(l, w)| ArrivalMsg::Lead(Arrival::Label(*l), Some(*w)));
+            gone.chain(wanted).for_each(|m| arrive(fib, m, out));
+            return;
+        }
         ArrivalMsg::Lead(arrival, way) => (arrival, fib.set_arrival(arrival, way)),
         ArrivalMsg::Forget(range) => (Arrival::Label(*range.end()), fib.forget_labels(&range)),
     };

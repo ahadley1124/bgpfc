@@ -251,6 +251,8 @@ pub(crate) enum RootEnds {
 /// What the FIB thread is told of packets that come with labels and to SIDs of ours.
 #[derive(Debug)]
 pub(crate) enum ArrivalMsg {
+    /// Have what comes with these labels go there, and nothing that comes with any other.
+    Only(Vec<(bgpfc_wire::vpn::Label, bgpfc_fib::arrivals::Way)>),
     /// Remove what an earlier run left in the kernel for the labels of this range, which are
     /// ours.
     Forget(std::ops::RangeInclusive<bgpfc_wire::vpn::Label>),
@@ -401,6 +403,9 @@ pub(crate) enum RibQuery {
         /// Which of them.
         which: Which,
     },
+    /// The number of the destination that the octets name, or of the longest one with it in
+    /// it if so asked, of a VPN.
+    Find(AddressFamily, Box<[u8]>, bool),
     /// How many routes of a family there are.
     Totals(AddressFamily),
     /// Whether BGP has converged since the start.
@@ -411,6 +416,10 @@ pub(crate) enum RibQuery {
     FlowRules,
     /// Every route of our own.
     Own,
+    /// How many routes go to other tables, and to labels in the kernel's.
+    Crossed,
+    /// How many labels there are of each of these ranges, and the last one.
+    LabelsGiven(Vec<(u32, u32)>),
     /// How many routes each of so many IGPs tells others of.
     Told(usize),
     /// The peers with routes in the Adj-RIBs-In.
@@ -507,12 +516,18 @@ pub(crate) enum RibReply {
     Peers(Vec<(bgpfc_rib::PeerInfo, bgpfc_rib::PeerStats)>),
     /// Answer to [`RibQuery::Routes`].
     Routes(Vec<RouteReport>),
+    /// Answer to [`RibQuery::Find`].
+    Found(Option<Prefix>),
     /// Answer to [`RibQuery::Totals`].
     Totals(bgpfc_rib::Totals),
     /// Answer to [`RibQuery::Told`].
     Told(Vec<usize>),
     /// Answer to [`RibQuery::Own`].
     Own(Vec<RouteReport>),
+    /// Answer to [`RibQuery::Crossed`]: by the protocol and the family, and those of the kernel.
+    Crossed(Vec<(u16, AddressFamily, usize)>, usize),
+    /// Answer to [`RibQuery::LabelsGiven`].
+    LabelsGiven(Vec<(usize, Option<u32>)>),
     /// Answer to [`RibQuery::Sources`].
     Sources(Vec<bgpfc_rib::PeerInfo>),
     /// Answer to [`RibQuery::AdjRibsIn`].
@@ -662,6 +677,8 @@ pub(crate) struct RibSettings {
     pub(crate) here: crate::planes::Reach,
     /// Which table it is for: 0 for the main ones, or the number of a plane.
     pub(crate) plane: usize,
+    /// The ways to the tables of the other threads.
+    pub(crate) roads: crate::crossroads::Crossroads,
     /// Which part of the table, if it is over several cores.
     pub(crate) part: Option<crate::cores::Part>,
 }
@@ -794,6 +811,12 @@ pub(crate) enum RibMsg {
     SetPlanes(Vec<crate::planes::Link>),
     /// What of each neighbor concerns the thread from now on.
     SetHere(crate::planes::Reach),
+    /// Something has crossed from the table of another thread ([`crate::crossroads`]).
+    Crossed,
+    /// Who gives labels from now on.
+    SetLabelers(Vec<bgpfc_rib::fec::Labeler>),
+    /// What goes to the tables of others from now on, all of it once more.
+    SetCrossings(Vec<bgpfc_rib::crossing::Crossing>),
     /// Have the plane with this number, or the main tables for 0, take these again from where the
     /// neighbors' channels are.
     FeedAgain(usize, Vec<(IpAddr, AddressFamily)>),

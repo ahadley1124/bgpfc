@@ -515,6 +515,10 @@ impl Engine {
                 LocalSource::Learned,
                 cfg.bird.as_ref().and_then(|b| b.igp_import.as_ref()),
             ),
+            (
+                LocalSource::Crossed,
+                cfg.bird.as_ref().and_then(|b| b.crossing_import.as_ref()),
+            ),
         ];
         let own = (own.into_iter())
             .filter_map(|(source, name)| Some((source, index(name?)?)))
@@ -726,6 +730,22 @@ impl Policies for Engine {
 
     fn goes(&self, gateway: Option<IpAddr>, interface: Option<&str>) {
         self.set.protocols.goes(gateway, interface);
+    }
+
+    fn names(&self, family: AddressFamily, key: &[u8]) {
+        self.set.protocols.names(family, key);
+    }
+
+    fn crosses(
+        &self,
+        source: u16,
+        from: IpAddr,
+        (family, prefix): (AddressFamily, Prefix),
+        attrs: &AttrSet,
+        rov: RovState,
+    ) -> Verdict {
+        let route = self.own_look((family, prefix), from, attrs, rov);
+        self.set.kernel.crosses(source, &self.set.protocols, &route)
     }
 
     fn igps(&self) -> usize {

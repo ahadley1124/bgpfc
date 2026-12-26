@@ -516,3 +516,5 @@ fn a_file_without_a_protocol_is_refused() {
     let e = parsed("router id 192.0.2.1; ipv4 table one;").unwrap_err();
     assert!(e.starts_with("t.conf:1:1: No protocol"), "{e}");
 }
+
+mod labels;

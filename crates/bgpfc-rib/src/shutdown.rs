@@ -188,6 +188,21 @@ impl Policies for Local {
         self.policies.goes(gateway, interface);
     }
 
+    fn names(&self, family: AddressFamily, key: &[u8]) {
+        self.policies.names(family, key);
+    }
+
+    fn crosses(
+        &self,
+        source: u16,
+        from: IpAddr,
+        to: (AddressFamily, Prefix),
+        attrs: &AttrSet,
+        rov: RovState,
+    ) -> Verdict {
+        self.policies.crosses(source, from, to, attrs, rov)
+    }
+
     fn igps(&self) -> usize {
         self.policies.igps()
     }

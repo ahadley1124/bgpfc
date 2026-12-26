@@ -83,6 +83,8 @@ impl Labeling {
 /// A protocol whose routes get labels.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Labeler {
+    /// What it is called, by which it is known when others come and go.
+    pub name: String,
     /// Its number among the sources of the configuration ([`Extra::source`](crate::Extra)).
     pub source: u16,
     /// The neighbors that it is, if it is of BGP.
@@ -188,10 +190,9 @@ impl Numbers {
         found
     }
 
-    /// How many are taken of those from `first` to before `end`, and the last of them.
-    fn count(&self, (first, end): (u32, u32)) -> (usize, Option<u32>) {
-        let taken = (first..end).filter(|n| self.has(*n));
-        taken.fold((0, None), |(count, _), n| (count + 1, Some(n)))
+    /// The last that is taken of those from `first` to before `end`.
+    fn last(&self, (first, end): (u32, u32)) -> Option<u32> {
+        (first..end).rev().find(|n| self.has(*n))
     }
 }
 
@@ -219,9 +220,28 @@ pub(crate) struct Fecs {
 pub(crate) type Wants = (usize, (AddressFamily, Prefix, u32));
 
 impl Fecs {
-    /// Give labels to the routes of `labelers`.
+    /// Give labels to the routes of `labelers`. Those that have one keep it, until they come
+    /// anew where the range is another.
+    ///
+    /// Time: O(n p), n the labels, p the labelers.
     pub(crate) fn set(&mut self, labelers: Vec<Labeler>) {
-        self.labelers = labelers;
+        let old = std::mem::replace(&mut self.labelers, labelers);
+        let now = |by: usize| {
+            let was = old.get(by)?;
+            let at = self.labelers.iter().position(|l| l.name == was.name)?;
+            Some((at, self.labelers[at].range == was.range))
+        };
+        for (label, fec) in &mut self.all {
+            // What is there no longer has no label more to give, but takes back those it gave.
+            fec.by = now(fec.by).map_or(usize::MAX, |(at, _)| at);
+            self.changed.push(*label);
+        }
+        let index = std::mem::take(&mut self.index).into_iter();
+        let kept = index.filter_map(|((by, key), label)| {
+            let (at, _) = now(by).filter(|(_, same)| *same)?;
+            Some(((at, key), label))
+        });
+        self.index = kept.collect();
     }
 
     /// Whether any protocol gives labels.
@@ -365,7 +385,11 @@ impl Fecs {
             return;
         }
         if let Some(key) = fec.key.take() {
-            self.index.remove(&(fec.by, key));
+            let id = (fec.by, key);
+            // One from before a change of the range has made room for another.
+            if self.index.get(&id) == Some(&label) {
+                self.index.remove(&id);
+            }
         }
         self.all.remove(&label);
         self.taken.give_back(label);
@@ -398,12 +422,17 @@ impl Fecs {
         Some(attrs)
     }
 
-    /// How many labels there are of those from the first to before the second of `range`, and
-    /// the last of them.
+    /// How many labels were given out of the range from the first to before the second of
+    /// `range`, and the last one that is taken of those there, out of whichever range.
     ///
-    /// Time: O(n), n the labels of the range.
+    /// Time: O(n), n the labels.
     pub(crate) fn taken(&self, range: (u32, u32)) -> (usize, Option<u32>) {
-        self.taken.count(range)
+        let is_from_there = |fec: &&Fec| {
+            let by = self.labelers.get(fec.by);
+            by.is_some_and(|l| range == if fec.key.is_some() { l.range } else { l.fixed })
+        };
+        let count = self.all.values().filter(is_from_there).count();
+        (count, self.taken.last(range))
     }
 }
 
@@ -413,6 +442,7 @@ mod tests {
 
     fn labeler(source: u16) -> Labeler {
         Labeler {
+            name: format!("p{source}"),
             source,
             neighbor: None,
             range: (1000, 1003),

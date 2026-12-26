@@ -26,10 +26,11 @@ use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::{DecodedUpdate, PathIds};
 
 use crate::coordinator::PeerTable;
+use crate::crossroads::Crossroads;
 use crate::igpd::IgpMsg;
 use crate::messages::{FibMsg, RibMsg, RibQuery, RibReply};
 use crate::restart::RestartState;
-use crate::{RIB_QUEUE, bmp, rib, wiring};
+use crate::{RIB_QUEUE, bmp, kernel, rib, wiring};
 
 /// What of each neighbor concerns a RIB thread; `None` for everything.
 pub(crate) type Reach = Option<Arc<[Here]>>;
@@ -90,6 +91,8 @@ pub(crate) fn sends(reach: &Reach, peer: IpAddr, family: AddressFamily) -> bool 
 pub(crate) struct Link {
     rib: SyncSender<RibMsg>,
     here: Arc<[Here]>,
+    /// It is the table of a VRF, whose kernel thread tells it of the kernel's.
+    in_vrf: bool,
 }
 
 /// Those of the main RIB thread.
@@ -416,6 +419,7 @@ impl Link {
             RibMsg::Validation(change) => RibMsg::Validation(change.clone()),
             RibMsg::SetStartup(startup) => RibMsg::SetStartup(*startup),
             RibMsg::Igp(msg) => RibMsg::Igp(msg.clone()),
+            RibMsg::Kernel(..) | RibMsg::VerifyFib if self.in_vrf => return None,
             RibMsg::Kernel(table, update) => RibMsg::Kernel(*table, update.clone()),
             RibMsg::VerifyFib => RibMsg::VerifyFib,
             RibMsg::Room => RibMsg::Room,
@@ -448,6 +452,8 @@ struct Running {
     fib: SyncSender<FibMsg>,
     /// Until its RIB thread starts, which takes it.
     waiting: Option<Receiver<RibMsg>>,
+    /// That of the VRF that it is of, likewise.
+    kernel: Option<kernel::Tables>,
 }
 
 /// Those there are, for the coordinator. None ever goes: one whose table the configuration has no
@@ -457,6 +463,8 @@ struct Running {
 pub(crate) struct Planes {
     all: Vec<Running>,
     fibs: Fibs,
+    /// From one table to another, the main ones among them.
+    roads: Crossroads,
 }
 
 /// The configurations of planes after a reload, checked and not in effect.
@@ -478,6 +486,8 @@ impl Planes {
     fn add(&mut self, table: &Arc<str>, config: &Config) -> Result<(), String> {
         let started = crate::fib_of(config, &Arc::new(RestartState::default()));
         let (fib, _) = started.map_err(|e| format!("cannot start the fib of {table}: {e}"))?;
+        let kernel = config.vrf.as_ref();
+        let kernel = kernel.map(|_| crate::kernel_of(config)).transpose()?;
         let (rib, waiting) = sync_channel(RIB_QUEUE);
         let mut fibs = self.fibs.write().unwrap_or_else(PoisonError::into_inner);
         fibs.push(fib.clone());
@@ -487,6 +497,7 @@ impl Planes {
             rib,
             fib,
             waiting: Some(waiting),
+            kernel,
         });
         Ok(())
     }
@@ -507,10 +518,15 @@ impl Planes {
             };
             let config = &plane.config;
             let mut rib = wiring::rib(config, Box::new(engine(config)?));
-            kernel(&mut rib);
+            let own = plane.kernel.take();
+            let own = own.map(|k| k.told(std::slice::from_mut(&mut rib)));
+            if own.is_none() {
+                kernel(&mut rib);
+            }
             let mut settings = wiring::rib_settings(config);
             settings.here = Some(reach_of_plane(config));
             settings.plane = i + 1;
+            settings.roads = self.roads.clone();
             rib::spawn(
                 rib,
                 settings,
@@ -520,6 +536,9 @@ impl Planes {
                 Arc::new(RestartState::default()),
                 bmp::Feed::new(wiring::ases(config), config.router_id),
             );
+            if let Some(own) = own {
+                own.spawn(&plane.rib, peers);
+            }
             let _ = plane
                 .rib
                 .send(RibMsg::SetOrigination(wiring::origination(config)));
@@ -532,8 +551,18 @@ impl Planes {
         let link = |p: &Running| Link {
             rib: p.rib.clone(),
             here: reach_of_plane(&p.config),
+            in_vrf: p.config.vrf.is_some(),
         };
         RibMsg::SetPlanes(self.all.iter().map(link).collect())
+    }
+
+    /// The ways between the tables, with what `config` has go over them, `main` being heard by
+    /// the main RIB thread.
+    pub(crate) fn roads(&self, config: &Config, main: &SyncSender<RibMsg>) -> Crossroads {
+        let its = |p: &Running| (Arc::clone(&p.table), p.rib.clone());
+        let planes: Vec<_> = self.all.iter().map(its).collect();
+        self.roads.follow(config, main, &planes);
+        self.roads.clone()
     }
 
     pub(crate) fn fibs(&self) -> Fibs {
@@ -563,6 +592,11 @@ impl Planes {
         }
         for p in &self.all {
             let found = wanted().find(|(table, _)| *table == p.table);
+            if let Some((table, new)) = found
+                && new.vrf != p.config.vrf
+            {
+                return Err(format!("{table} is of another VRF: restart the daemon"));
+            }
             let config = found.map_or_else(|| emptied(&p.config, new), |f| f.1.clone());
             next.push((Arc::clone(&p.table), config));
         }
@@ -690,6 +724,38 @@ impl Planes {
         Ok(notes)
     }
 
+    /// Wait until every RIB thread has done what it was told before.
+    fn wait_for_all(&self, main: &SyncSender<RibMsg>) {
+        let ask = |n: usize| {
+            let (tx, rx) = sync_channel(1);
+            let msg = RibMsg::Query(RibQuery::Crossed, tx);
+            let msg = match n {
+                0 => msg,
+                n => RibMsg::Plane(n, Box::new(msg)),
+            };
+            main.send(msg).ok().map(|()| rx)
+        };
+        let answers: Vec<_> = (0..=self.all.len()).filter_map(ask).collect();
+        for answer in answers {
+            let _ = answer.recv_timeout(Duration::from_secs(30));
+        }
+    }
+
+    /// Have routes go from table to table as `new` says and no longer `old`, once all have their
+    /// policies.
+    pub(crate) fn cross(&self, main: &SyncSender<RibMsg>, (old, new): (&Config, &Config)) {
+        if !crosses_anew(old, new) {
+            return;
+        }
+        self.wait_for_all(main);
+        let of = |c: &Config| RibMsg::SetCrossings(wiring::crossings(c));
+        self.roads(new, main);
+        let _ = main.send(of(new));
+        for (i, plane) in self.all.iter().enumerate() {
+            let _ = main.send(RibMsg::Plane(i + 1, Box::new(of(&plane.config))));
+        }
+    }
+
     /// Have the routes of the planes out of the kernel, but for those that are to stay.
     pub(crate) fn stop(&self) {
         let ends = (self.all.iter().filter(|p| !p.config.fib.persist)).filter_map(|p| {
@@ -700,6 +766,24 @@ impl Planes {
             let _ = end.recv_timeout(Duration::from_secs(10));
         }
     }
+}
+
+/// Whether what goes from a table to another through `l3vpn` protocols is not the same with `new`
+/// as with `old`, or what it goes through where it comes in, or who gives labels: all of it is to
+/// go there once more, as the table that it comes to does not keep what its filter rejects.
+fn crosses_anew(old: &Config, new: &Config) -> bool {
+    let all = |c: &Config| {
+        let of = |c: &Config| {
+            let b = c.bird.as_deref()?;
+            let import = b.crossing_import.as_deref().and_then(|n| c.filtering(n));
+            let import = import.map(|f| f.channels.clone());
+            Some((b.crossings.clone(), b.labelers.clone(), import))
+        };
+        let planes = c.bird.iter().flat_map(|b| &b.planes);
+        let each = std::iter::once(c).chain(planes.map(|p| &p.1));
+        each.map(of).collect::<Vec<_>>()
+    };
+    all(old) != all(new)
 }
 
 /// Whether the kernel's routes there are with `old` go with `new`, for it has them elsewhere or, in
@@ -757,7 +841,12 @@ fn emptied(old: &Config, new: &Config) -> Config {
         bird.kernel.clear();
         bird.ospf.clear();
         bird.igp_import = None;
+        bird.labelers.clear();
+        bird.objects.clear();
+        bird.crossings.clear();
+        bird.crossing_import = None;
     }
+    config.vrf.clone_from(&old.vrf);
     config
 }
 
@@ -797,6 +886,7 @@ impl Plane<'_> {
             self.send(RibMsg::SetMultipath(wiring::multipath(new)));
         }
         if diff.global.contains(&GlobalChange::Own) {
+            self.send(RibMsg::SetLabelers(wiring::labelers(new)));
             self.send(RibMsg::SetOrigination(wiring::origination(new)));
         }
         self.send(RibMsg::SetPrefixLimits(wiring::prefix_limits(new)));

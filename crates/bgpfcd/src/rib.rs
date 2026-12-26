@@ -68,12 +68,13 @@ use bgpfc_wire::orf::FilterMessage;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::update::PeerKind;
-use bgpfc_wire::vpn::Label;
+use bgpfc_wire::vpn::{Label, labeled_key, labeled_parts};
 
 use crate::bmp::Feed;
 use crate::convergence::Tracker;
 use crate::coordinator::PeerTable;
 use crate::cores::{Joint, Part, Said};
+use crate::crossroads::Crossroads;
 use crate::fib_queue::FibQueue;
 use crate::igpd::Igps;
 use crate::messages::{
@@ -189,11 +190,6 @@ fn run(
                 RibMsg::SetPlanes(links) => planes.set(links, &rib),
                 RibMsg::FeedAgain(to, routes) => planes.feed(to, &routes, &settings.here),
                 RibMsg::SetHere(here) => (out.here, settings.here) = (here.clone(), here),
-                RibMsg::Checked(done) => {
-                    if let Some(c) = &checker {
-                        c.checked(&mut rib, done, now, &mut feed.tee(&mut out));
-                    }
-                }
                 RibMsg::Query(RibQuery::Convergence, reply) => {
                     let _ = reply.send(converged(start.as_deref(), now));
                 }
@@ -212,6 +208,7 @@ fn run(
                 }
             }
         }
+        take_crossed(&mut rib, &settings, now, &mut feed.tee(&mut out));
         // RFC 4271 §9.2.1.1: release what is due. After a message too, so
         // that a busy channel cannot starve the deadlines.
         rib.flush(now, &mut feed.tee(&mut out));
@@ -234,6 +231,36 @@ fn run(
         if let Some(seen) = seen {
             loads.after(seen, &rib);
         }
+    }
+}
+
+/// Do as `msg` says about labels and what goes to other tables.
+fn relabel(rib: &mut Rib, msg: RibMsg, now: Instant, out: &mut impl Sink) {
+    match msg {
+        RibMsg::SetLabelers(all) => rib.set_labelers(all, now, out),
+        RibMsg::SetCrossings(all) => rib.set_crossings(all, out),
+        // What there is, is taken after each message ([`take_crossed`]).
+        _ => {}
+    }
+}
+
+/// Take what has come from other tables.
+fn take_crossed(rib: &mut Rib, settings: &RibSettings, now: Instant, out: &mut impl Sink) {
+    let crossed = settings.roads.take(settings.plane);
+    if !crossed.is_empty() {
+        rib.take_crossed(crossed, now, out);
+    }
+}
+
+/// Paths were checked again.
+fn checked(
+    (rib, checker): (&mut Rib, Option<&crate::bgpsec::Checker>),
+    done: crate::bgpsec::Checked,
+    now: Instant,
+    out: &mut impl Sink,
+) {
+    if let Some(c) = checker {
+        c.checked(rib, done, now, out);
     }
 }
 
@@ -461,7 +488,6 @@ fn handle(
         | RibMsg::Converge(_)
         | RibMsg::TellFlows(_)
         | RibMsg::CheckWith(_)
-        | RibMsg::Checked(_)
         | RibMsg::SetAwaited(_)
         | RibMsg::Igp(_)
         | RibMsg::Plane(..)
@@ -469,6 +495,10 @@ fn handle(
         | RibMsg::SetHere(_)
         | RibMsg::FeedAgain(..)
         | RibMsg::Room => {}
+        RibMsg::Checked(done) => checked((rib, checker), done, now, out),
+        msg @ (RibMsg::Crossed | RibMsg::SetLabelers(_) | RibMsg::SetCrossings(_)) => {
+            relabel(rib, msg, now, out);
+        }
         RibMsg::Query(q, reply) => {
             let _ = reply.send(answer(rib, transitions, &q));
         }
@@ -477,10 +507,7 @@ fn handle(
             reimport,
             reexport,
         } => {
-            for peer in reexport.iter().filter(|_| speaks) {
-                bgpfc_log::info!("rib: re-export", peer = peer);
-            }
-            set_policies(rib, policies, (&reimport, &reexport), now, out);
+            set_policies((rib, speaks), policies, (&reimport, &reexport), now, out);
         }
         msg @ (RibMsg::SetIntervals(_)
         | RibMsg::SetPrefixLimits(_)
@@ -860,12 +887,15 @@ fn kernel_update(update: &KernelUpdate) -> Vec<(&'static str, String)> {
 /// ROUTE-REFRESH but for the families of what the RIB did not keep (RFC
 /// 2918), each of which the peer then sends again whole.
 fn set_policies(
-    rib: &mut Rib,
+    (rib, speaks): (&mut Rib, bool),
     policies: NewPolicies,
     (reimport, reexport): (&[IpAddr], &[IpAddr]),
     now: Instant,
     out: &mut impl Sink,
 ) {
+    for peer in reexport.iter().filter(|_| speaks) {
+        bgpfc_log::info!("rib: re-export", peer = peer);
+    }
     // One for this part of the table.
     if let Some(policies) = policies.0.into_iter().next() {
         rib.set_policies(policies, reexport, now, out);
@@ -952,6 +982,10 @@ fn fib_mode(rib: &Rib, fib: &FibQueue, mode: bgpfc_fib::Mode, reply: SyncSender<
     let (send, part) = (|msg| fib.send(msg).is_ok(), rib.shard());
     // The hub has said so for several.
     let mut ok = part.of > 1 || send(FibMsg::SetMode(mode));
+    if rib.gives_labels() {
+        let ways = rib.label_routes().map(|(label, hop)| (label, way_of(hop)));
+        ok &= send(FibMsg::Arrival(ArrivalMsg::Only(ways.collect())));
+    }
     if mode == bgpfc_fib::Mode::Install {
         let deferred = rib.deferred();
         if deferred.is_empty() {
@@ -1350,12 +1384,24 @@ struct Deliver<'a> {
     selected: Vec<AddressFamily>,
     /// The OSPF protocols.
     igps: Igps,
+    /// The ways to other tables.
+    roads: Crossroads,
     /// Which part of the table it is of, if there are several.
     part: Option<Part>,
     /// What the thread has in common with others of each session that is up.
     joints: HashMap<IpAddr, Arc<Joint>>,
     /// What there is to say of the input, for all parts together.
     said: Vec<Said>,
+}
+
+/// Where what comes with a label goes that leads to `hop`: to a link, as that is into a VRF,
+/// where the kernel looks for the neighbor by itself.
+fn way_of(hop: bgpfc_rib::nexthop::Hop) -> Way {
+    match hop.oif.filter(|_| hop.is_link()) {
+        // Its table is of interest for SIDs alone.
+        Some(oif) => Way::Vrf { oif, table: 0 },
+        None => Way::Hop(crate::fib::fib_hop(hop)),
+    }
 }
 
 /// The message of the line for [`Output::OutOfLabels`].
@@ -1379,6 +1425,7 @@ impl<'a> Deliver<'a> {
             open: false,
             selected: Vec::new(),
             igps: Igps::default(),
+            roads: settings.roads.clone(),
         }
     }
 
@@ -1463,7 +1510,7 @@ impl<'a> Deliver<'a> {
     /// before.
     fn lead(&mut self, label: Label, hop: Option<bgpfc_rib::nexthop::Hop>) {
         self.send(true);
-        let way = hop.map(|h| Way::Hop(crate::fib::fib_hop(h)));
+        let way = hop.map(way_of);
         let message = FibMsg::Arrival(ArrivalMsg::Lead(Arrival::Label(label), way));
         if self.fib.post(message).is_err() {
             bgpfc_log::error!("fib thread gone");
@@ -1749,6 +1796,7 @@ impl Sink for Deliver<'_> {
             }
             Output::Igp { igp, prefix, told } => self.igps.tell(igp, prefix, told),
             Output::Label { label, hop } => self.lead(label, hop),
+            Output::Crossed(route) => self.roads.put(&route),
             Output::OutOfLabels => bgpfc_log::error!(NO_LABEL),
             Output::Send { peer, messages } => self.hold(peer, messages),
             Output::SendAll {
@@ -2386,6 +2434,20 @@ fn routes_to(rib: &Rib, family: AddressFamily, prefix: Prefix) -> Vec<RouteRepor
         .collect()
 }
 
+/// Answers [`RibQuery::Find`].
+///
+/// Time: O(1), and O(b) for the longest, b the bits of an address.
+fn find(rib: &Rib, family: AddressFamily, key: &[u8], longest: bool) -> Option<Prefix> {
+    let has = |p: &Prefix| !rib.routes(family, *p).is_empty();
+    let there = |key: &[u8]| rib.names().find(family, key).filter(has);
+    if !longest {
+        return there(key);
+    }
+    let (rd, prefix) = labeled_parts(key, family.afi, true)?;
+    let mut shorter = (0..=prefix.prefix_len()).rev();
+    shorter.find_map(|len| there(&labeled_key(rd, Prefix::new(prefix.addr(), len)?)))
+}
+
 /// Answers [`RibQuery::Routes`].
 fn routes(
     rib: &Rib,
@@ -2499,6 +2561,11 @@ fn answer(rib: &Rib, transitions: &Transitions, q: &RibQuery) -> RibReply {
             })
         }
         RibQuery::Totals(family) => RibReply::Totals(rib.totals(*family)),
+        RibQuery::Find(family, key, longest) => RibReply::Found(find(rib, *family, key, *longest)),
+        RibQuery::Crossed => RibReply::Crossed(rib.crossed(), rib.label_routes().count()),
+        RibQuery::LabelsGiven(ranges) => {
+            RibReply::LabelsGiven(ranges.iter().map(|r| rib.labels_given(*r)).collect())
+        }
         RibQuery::Told(igps) => RibReply::Told(rib.told(*igps)),
         RibQuery::Own => {
             let own = rib.own_routes();
