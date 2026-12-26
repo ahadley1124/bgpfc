@@ -105,6 +105,7 @@ fn gw(gateway: &str) -> Hops {
         oif: None,
         onlink: false,
         encap: bgpfc_wire::encap::Encap::None,
+        source: None,
     }
     .into()
 }
@@ -119,6 +120,7 @@ pub(crate) fn attrs(path: &[u32], next_hop: &str) -> PathAttrs {
     };
     PathAttrs {
         signed: None,
+        extra: None,
         nlri_rest: Box::default(),
         aigp: None,
         marks: crate::Marks::default(),
@@ -251,6 +253,7 @@ fn withdraw(prefixes: &[&str]) -> DecodedUpdate {
 /// Decode what the RIB asked us to send to `to`.
 fn decode_sent(messages: &[Vec<u8>], to: &PeerInfo) -> Vec<UpdateMessage> {
     let ctx = DecodeContext {
+        local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
         signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
@@ -842,7 +845,7 @@ fn communities_of_export_policy_do_not_keep_a_route_back() {
             } else {
                 [Community::NO_EXPORT].into()
             };
-            Verdict::Modified(a)
+            Verdict::Modified(a.into())
         }
     }
     let mut rib = Rib::with_policies(LOCAL_AS, Box::new(Swap));
@@ -862,6 +865,58 @@ fn communities_of_export_policy_do_not_keep_a_route_back() {
     };
     assert_eq!(sent("192.0.2.0/25", plain), 1);
     assert_eq!(sent("192.0.2.128/25", stays), 0);
+}
+
+/// What the operator lets over an external session, and what of a route counts.
+#[test]
+fn sessions_may_pass_more_and_compare_less() {
+    let from = peer("10.0.0.1", 65_001, 1);
+    let src = Source::of(&from);
+    let mut to = peer("10.0.0.2", 65_002, 2);
+    let mut a = attrs(&[65_001], "10.0.0.1");
+    (a.med, a.local_pref) = (Some(7), Some(250));
+    a.communities = [Community::NO_EXPORT].into();
+    let a = a.pack();
+    assert!(export(LOCAL_AS, V4, src, &a, &to).is_none());
+    to.options.passes.communities = true;
+    let e = export(LOCAL_AS, V4, src, &a, &to).unwrap();
+    assert_eq!((e.med, e.local_pref), (None, None));
+    (to.options.passes.med, to.options.passes.local_pref) = (true, true);
+    let e = export(LOCAL_AS, V4, src, &a, &to).unwrap();
+    assert_eq!((e.med, e.local_pref), (Some(7), Some(250)));
+
+    let better = |set: fn(&mut crate::peer::Compares), a: PathAttrs, b: PathAttrs| {
+        let [mut one, mut two] = [peer("10.0.0.1", 65_001, 1), peer("10.0.0.2", 65_002, 2)];
+        set(&mut one.options.compares);
+        set(&mut two.options.compares);
+        let sets = [a.pack(), b.pack()];
+        let peers = [Neighbor::of(&one), Neighbor::of(&two)];
+        let candidate = |i: usize| Candidate {
+            from: peers[i],
+            attrs: &sets[i],
+            rov: RovState::Disabled,
+            aspa: AspaState::Disabled,
+            path_id: 0,
+            cost: if i == 0 { 9 } else { 0 },
+        };
+        best(2, candidate, Enforcement::Off.into()).unwrap()
+    };
+    let long = attrs(&[65_001, 1, 2], "10.0.0.1");
+    let short = attrs(&[65_002, 1], "10.0.0.2");
+    let same = |c: &mut crate::peer::Compares| c.any_cost = true;
+    assert_eq!(better(same, long.clone(), short.clone()), 1);
+    let any = |c: &mut crate::peer::Compares| (c.any_cost, c.any_length) = (true, true);
+    // Level but for the BGP Identifiers.
+    assert_eq!(better(any, long.clone(), short.clone()), 0);
+    let near = |c: &mut crate::peer::Compares| c.any_length = true;
+    assert_eq!(better(near, long.clone(), short.clone()), 1);
+    let (mut high, mut low) = (long, short);
+    (high.med, low.med) = (Some(20), Some(10));
+    assert_eq!(better(any, high.clone(), low.clone()), 0);
+    let meds = |c: &mut crate::peer::Compares| {
+        (c.any_cost, c.any_length, c.all_meds) = (true, true, true);
+    };
+    assert_eq!(better(meds, high, low), 1);
 }
 
 #[test]
@@ -2044,7 +2099,7 @@ impl Med {
         let mut m = a.unpack();
         m.med = med;
         m.marks.med = med.is_some();
-        crate::Verdict::Modified(m)
+        crate::Verdict::Modified(m.into())
     }
 }
 
@@ -2193,6 +2248,7 @@ fn a_path_with_confederation_segments_enters_no_table() {
         })
         .unwrap();
     let ctx = DecodeContext {
+        local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
         signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,
@@ -2794,7 +2850,7 @@ fn mrai_route_refresh_and_policy_changes_go_through_the_pacing() {
         ) -> Verdict {
             let mut m = a.unpack();
             m.communities = vec![Community::new(65_000, 42)].into();
-            Verdict::Modified(m)
+            Verdict::Modified(m.into())
         }
     }
     let t0 = Instant::now();

@@ -33,6 +33,7 @@ fn hex(s: &str) -> Vec<u8> {
 }
 
 const CTX: DecodeContext = DecodeContext {
+    local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
     four_octet_as: true,
     peer: PeerKind::External,
     confederation: Confederation::Outside,

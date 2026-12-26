@@ -21,6 +21,7 @@ Config {
     redistribute: None,
     aggregates: [],
     log_level: Info,
+    logs: [],
     listen: [
         [::]:179,
     ],
@@ -28,6 +29,8 @@ Config {
         mode: DryRun,
         table: 254,
         protocol: 186,
+        metric: 20,
+        persist: false,
     },
     control: Control {
         socket: None,
@@ -173,6 +176,7 @@ Config {
             add_path_send: [],
             graceful_restart: None,
             long_lived: [],
+            also: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -244,6 +248,7 @@ Config {
             add_path_send: [],
             graceful_restart: None,
             long_lived: [],
+            also: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -320,6 +325,7 @@ Config {
                     auth: Some(
                         BfdAuth {
                             file: "/etc/bgpfc/bfd.key",
+                            key: None,
                             key_id: 7,
                             meticulous: false,
                         },
@@ -330,6 +336,7 @@ Config {
             add_path_send: [],
             graceful_restart: None,
             long_lived: [],
+            also: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -404,6 +411,7 @@ Config {
                     auth: Some(
                         BfdAuth {
                             file: "k",
+                            key: None,
                             key_id: 1,
                             meticulous: true,
                         },
@@ -414,6 +422,7 @@ Config {
             add_path_send: [],
             graceful_restart: None,
             long_lived: [],
+            also: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -438,6 +447,7 @@ Config {
         },
     ],
     dynamic: [],
+    bird: None,
     warnings: [
         ConfigError {
             pos: Pos {

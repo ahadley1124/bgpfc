@@ -73,6 +73,7 @@ fn ns(ps: u64) -> String {
 }
 
 const CTX: DecodeContext = DecodeContext {
+    local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
     signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
     confederation: bgpfc_wire::update::Confederation::Outside,
     next_hops: bgpfc_wire::update::NextHops::Global,
@@ -294,6 +295,7 @@ fn decision(filter: Option<&str>, update: &DecodedUpdate) {
         let set = attrs.pack();
         let neighbors: Vec<Neighbor> = (1..=n)
             .map(|i| Neighbor {
+                compares: bgpfc_rib::peer::Compares::default(),
                 long_lived: bgpfc_rib::LongLived::default(),
                 prepended: None,
                 addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)),

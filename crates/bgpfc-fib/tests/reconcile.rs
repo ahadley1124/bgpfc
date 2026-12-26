@@ -37,6 +37,7 @@ fn hop() -> impl Strategy<Value = Hop> {
             oif,
             onlink,
             encap: Encap::None,
+            source: None,
         }
     })
 }
@@ -110,7 +111,7 @@ proptest! {
         table in prop_oneof![Just(RT_TABLE_MAIN), 1u32..=u32::MAX],
     ) {
         let dst = Prefix::new(IpAddr::V4(Ipv4Addr::from(addr)), len).unwrap();
-        let r = RouteMsg::through(dst, &Hop { gateway: gw, oif, onlink, encap }.into(), table, RTPROT_BGP);
+        let r = RouteMsg::through(dst, &Hop { gateway: gw, oif, onlink, encap, source: None, }.into(), table, RTPROT_BGP);
         let m = r.encode_set(7);
         prop_assert_eq!(RouteMsg::decode(&m[HEADER_LEN..]).unwrap(), Some(r));
     }

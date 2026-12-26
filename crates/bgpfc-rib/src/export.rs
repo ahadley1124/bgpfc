@@ -162,7 +162,7 @@ fn only_to_customer(us: Ases, attrs: &AttrSet, to: &PeerInfo) -> Option<Asn> {
 pub fn stays(attrs: &AttrSet, to: &PeerInfo) -> bool {
     // RFC 7947 §2.2.4: what a client of a route server sends "SHOULD NOT be
     // modified, processed, or removed": they are for the other clients.
-    if to.options.is_client() {
+    if to.options.is_client() || to.options.passes.communities {
         return false;
     }
     let has = |c| attrs.has_community(c);
@@ -205,7 +205,9 @@ pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool 
     if attrs.marks().forward == Forward::Nowhere {
         return true;
     }
-    if attrs.marks().forward != Forward::NextHop && own_next_hop(family, to).is_none() {
+    if !matches!(attrs.marks().forward, Forward::NextHop | Forward::Given)
+        && own_next_hop(family, to).is_none()
+    {
         return false;
     }
     // A link-local next hop is of use on its own link alone.
@@ -233,6 +235,9 @@ pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool 
 pub(crate) fn keeps_next_hop(family: AddressFamily, forward: Forward, to: &PeerInfo) -> bool {
     if to.options.edge == Edge::Vpn {
         return false;
+    }
+    if forward == Forward::Given {
+        return true;
     }
     // RFC 7947 §2.2.1: "the NEXT_HOP attribute MUST be passed unmodified to the
     // route server clients".
@@ -332,7 +337,8 @@ pub fn rewrite(
             // discriminate among multiple exit or entry points".
             out.med = sent_med(attrs, to);
             // RFC 4271 §5.1.5: LOCAL_PREF is never sent to external peers.
-            out.local_pref = None;
+            out.local_pref = (to.options.passes.local_pref)
+                .then(|| attrs.local_pref().unwrap_or(DEFAULT_LOCAL_PREF));
             // RFC 4360 §6: non-transitive extended communities stay in
             // the AS.
             if !to.options.is_client() && out.ext_communities.iter().any(|c| !c.is_transitive()) {
@@ -397,7 +403,8 @@ pub fn rewrite(
 /// received one (RFC 4271 §5.1.4); but for a client of a route server, to which
 /// "this attribute SHOULD be propagated" (RFC 7947 §2.2.3).
 fn sent_med(attrs: &AttrSet, to: &PeerInfo) -> Option<u32> {
-    (attrs.med()).filter(|_| attrs.marks().med || to.options.is_client())
+    let passes = to.options.is_client() || to.options.passes.med;
+    (attrs.med()).filter(|_| attrs.marks().med || passes)
 }
 
 /// `next_hop` with the link-local address that goes with it to `to`. RFC 2545

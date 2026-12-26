@@ -66,6 +66,10 @@ pub(crate) fn load(config: &Config) -> Result<Auths, String> {
                 chain: None,
                 keys: TcpAuth::Md5(read.secret(file, false)?),
             },
+            Some(Authentication::Md5Key(key)) => PeerAuth {
+                chain: None,
+                keys: TcpAuth::Md5(given(key)?),
+            },
             Some(Authentication::Ao { chain }) => {
                 // invariant: validation found the chain.
                 let keys = config.ao_chain(chain).map_or(&[][..], |c| &c.keys);
@@ -84,7 +88,10 @@ pub(crate) fn load(config: &Config) -> Result<Auths, String> {
                                         }
                                     },
                                     include_options: k.include_options,
-                                    secret: read.secret(&k.secret_file, k.hex)?,
+                                    secret: match &k.secret {
+                                        Some(key) => given(key)?,
+                                        None => read.secret(&k.secret_file, k.hex)?,
+                                    },
                                 })
                             })
                             .collect::<Result<_, String>>()?,
@@ -96,6 +103,11 @@ pub(crate) fn load(config: &Config) -> Result<Auths, String> {
         out.insert(n.scope(), auth);
     }
     Ok(out)
+}
+
+/// A key that stands in the configuration.
+fn given(key: &bgpfc_config::ast::Key) -> Result<Secret, String> {
+    Secret::new(key.0.to_vec()).ok_or_else(|| "a key has at most 80 octets".to_owned())
 }
 
 /// Why the kernel did not take a neighbor's keys.

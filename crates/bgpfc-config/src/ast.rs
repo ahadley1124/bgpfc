@@ -13,6 +13,7 @@ use std::time::Duration;
 use bgpfc_rpki::{AspaMode, Enforcement, RovState, Startup};
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::bgpsec::Verdict;
+use bgpfc_wire::capability::Capability;
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::orf;
 use bgpfc_wire::prefix::Prefix;
@@ -47,6 +48,8 @@ pub struct Network {
     /// `discard yes`: with a kernel route that drops what no more specific
     /// one takes.
     pub discard: bool,
+    /// Of a file in BIRD's language: where a static route goes, if somewhere.
+    pub way: Option<Way>,
     /// `label-index N`: its place in the block of labels, for a route with labels (RFC
     /// 8669 §3.1).
     pub label_index: Option<u32>,
@@ -54,6 +57,24 @@ pub struct Network {
     pub communities: Vec<Community>,
     /// `large-community`.
     pub large_communities: Vec<LargeCommunity>,
+    /// Of a file in BIRD's language, its protocol, by its place among
+    /// [`Settings::protocols`](crate::bird::Settings::protocols).
+    pub source: Option<u16>,
+}
+
+/// Where a static route goes, but for `blackhole`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// `via` an address on one of our networks.
+    Gateway(IpAddr),
+    /// `recursive`.
+    Recursive(IpAddr),
+    /// `via` an interface.
+    Link(String),
+    /// `unreachable`.
+    Unreachable,
+    /// `prohibit`.
+    Prohibit,
 }
 
 /// An `aggregate` block (RFC 4271 §9.2.2.2, RFC 9774 §5).
@@ -86,6 +107,9 @@ pub struct Redistribute {
     pub protocols: Vec<u8>,
     /// The policy that says which of them, as an import policy.
     pub policy: String,
+    /// Of a file in BIRD's language, the protocol that those of each `rtm_protocol` are of,
+    /// as [`Network::source`] has it.
+    pub sources: Vec<(u8, u16)>,
 }
 
 /// `igp-cost kernel-metric|off`: the interior cost to a next hop in route
@@ -171,6 +195,8 @@ pub struct Config {
     pub aggregates: Vec<Aggregate>,
     /// `log { level ...; }`.
     pub log_level: bgpfc_log::Level,
+    /// Where the log goes; none is stderr.
+    pub logs: Vec<bgpfc_log::Target>,
     /// `listen { ... }` blocks; `[::]:179` when none is given.
     pub listen: Vec<SocketAddr>,
     /// `fib { ... }`.
@@ -207,6 +233,8 @@ pub struct Config {
     pub neighbors: Vec<Neighbor>,
     /// `dynamic-neighbors PREFIX { ... }` blocks, in file order.
     pub dynamic: Vec<DynamicNeighbors>,
+    /// What a file in BIRD's language has besides; `None` for one in our own.
+    pub bird: Option<Box<crate::bird::Settings>>,
     /// What the file says that is allowed and probably not meant, in the
     /// order of the file (`docs/config.md`, "Validation").
     pub warnings: Vec<ConfigError>,
@@ -238,6 +266,19 @@ impl Config {
     #[must_use]
     pub fn ao_chain(&self, name: &str) -> Option<&AoChain> {
         self.ao_chains.iter().find(|c| c.name == name)
+    }
+
+    /// Whether there is a policy called `name`, or a filter of a file in BIRD's language.
+    #[must_use]
+    pub fn has_policy(&self, name: &str) -> bool {
+        self.policy(name).is_some() || self.filtering(name).is_some()
+    }
+
+    /// The filters called `name` of a file in BIRD's language.
+    #[must_use]
+    pub fn filtering(&self, name: &str) -> Option<&crate::bird::Filtering> {
+        let bird = self.bird.as_ref()?;
+        bird.filterings.iter().find(|f| f.name == name)
     }
 
     /// The policy called `name`.
@@ -606,6 +647,17 @@ pub struct Fib {
     /// `protocol`: the rtnetlink protocol number our routes carry
     /// (`RTPROT_BGP`, 186, by default).
     pub protocol: u8,
+    /// The metric that they have there: 20, or `metric` of BIRD's `kernel` protocol.
+    pub metric: u32,
+    /// `persist` of that: they stay when bgpfcd stops.
+    pub persist: bool,
+}
+
+impl Fib {
+    /// The metric of the routes in the kernel.
+    ///
+    /// NOTE(interop): FRR's zebra gives its routes 20 too.
+    pub const DEFAULT_METRIC: u32 = 20;
 }
 
 impl Default for Fib {
@@ -614,6 +666,8 @@ impl Default for Fib {
             mode: FibMode::DryRun,
             table: 254,
             protocol: 186,
+            metric: Fib::DEFAULT_METRIC,
+            persist: false,
         }
     }
 }
@@ -1463,11 +1517,54 @@ pub enum Action {
     Next,
 }
 
+/// What a neighbor in BIRD's language may have that one in bgpfcd's own has no word for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Also {
+    /// `disabled`: down until a command starts it.
+    Disabled,
+    /// `min hold time`: no session with one that wants less, unless it wants none.
+    MinHoldTime(u16),
+    /// `min keepalive time`: nor with one that wants so little that it would have to be told
+    /// more often that we are here.
+    MinKeepaliveTime(u16),
+    /// `require ...` and `mandatory`: no session with one that does not advertise it.
+    Require(Capability),
+    /// `allow local as`: how often our AS may be in its paths.
+    OwnAs(u8),
+    /// `allow bgp_local_pref`: `LOCAL_PREF` goes over the external session, both ways.
+    LocalPref,
+    /// `allow bgp_med`: received MEDs are sent on to it.
+    Med,
+    /// `interpret communities off`: the well-known ones are for it alone.
+    AnyCommunities,
+    /// `path metric off`: the lengths of paths do not count.
+    AnyLength,
+    /// `igp metric off`: nor how far away the next hops are.
+    AnyCost,
+    /// `med metric on`: MEDs count between any two neighbors.
+    AllMeds,
+    /// `import keep filtered`.
+    KeepFiltered,
+    /// `enable route refresh off`.
+    NoRefresh,
+    /// No `enable extended messages`, which bgpfcd's own neighbors always have (RFC 8654 §3).
+    NoExtendedMessages,
+    /// `long lived graceful restart aware`: the capability is advertised for no family, which
+    /// says that we know what stale routes are (RFC 9494 §3.1).
+    LongLivedAware,
+    /// `disable after cease`: for which subcodes; none is any.
+    DisableAfterCease(Vec<u8>),
+    /// `advertise hostname`: the capability as it goes into the OPEN.
+    Advertise(Capability),
+}
+
 /// `send-hold-time` (RFC 9687 §4.4, §6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendHoldTime {
     /// The RFC 9687 §6 recommendation: max(8 minutes, 2 × Hold Time).
     Default,
+    /// 2 × Hold Time, whatever that is, as BIRD has it.
+    Twice,
     /// `send-hold-time off`.
     Off,
     /// `send-hold-time N` seconds; validation requires it to exceed the
@@ -1522,6 +1619,8 @@ pub enum LimitAction {
     Discard,
     /// `log`: nothing but a line in the log.
     Log,
+    /// `disable`: the session ends and stays down until it is started by a command.
+    Disable,
 }
 
 /// The share of a `maximum-prefix`, in percent, at which it is worth a
@@ -1559,6 +1658,10 @@ pub struct GracefulRestart {
     /// End-of-RIB (RFC 4724 §4.2, RFC 8538 §4.1).
     /// [`DEFAULT_STALE_TIME`] seconds when not given.
     pub stale_time: Duration,
+    /// Only the neighbor's routes are kept over a restart, and ours are not said to be:
+    /// the capability names no families (RFC 4724 §3). `graceful restart aware` of BIRD's
+    /// language.
+    pub aware: bool,
 }
 
 /// The `restart-time` of a neighbor that sets none, in seconds: 120.
@@ -1755,6 +1858,8 @@ pub struct Neighbor {
     /// that we advertise, which is also the most we keep the neighbor's for
     /// (RFC 9494 §4.2). By family.
     pub long_lived: Vec<(AddressFamily, u32)>,
+    /// What else a file in BIRD's language says of it.
+    pub also: Vec<Also>,
     /// `enhanced-refresh`, with `refresh-stale-time`: the Enhanced Route
     /// Refresh capability is advertised, and where the neighbor advertised
     /// it too a route refresh is bracketed by `BoRR` and `EoRR` and the routes
@@ -2049,6 +2154,8 @@ impl Default for Bfd {
 pub struct BfdAuth {
     /// `password-file`: the file that holds the key.
     pub file: PathBuf,
+    /// The key, if it stands in the configuration and in no file.
+    pub key: Option<Key>,
     /// `password-id`: the Auth Key ID; 1 by default.
     pub key_id: u8,
     /// `meticulous`: Meticulous Keyed SHA1, the default, or Keyed SHA1.
@@ -2065,12 +2172,25 @@ pub enum Authentication {
         /// The file.
         file: PathBuf,
     },
+    /// The same, with a key that stands in the configuration (`password` of BIRD's
+    /// language).
+    Md5Key(Key),
     /// `tcp-ao NAME`: the TCP Authentication Option (RFC 5925), with the
     /// keys of a chain.
     Ao {
         /// The name of the [`AoChain`].
         chain: String,
     },
+}
+
+/// A key that stands in the configuration, which no message shows.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Key(pub Box<[u8]>);
+
+impl std::fmt::Debug for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Key({} octets)", self.0.len())
+    }
 }
 
 /// `tcp-ao NAME { key ... }`: the keys sessions are signed with (RFC 5925),
@@ -2100,6 +2220,8 @@ pub struct AoKey {
     pub secret_file: PathBuf,
     /// `secret-format hex`: the file has it in hexadecimal (RFC 5926 §3.1.1).
     pub hex: bool,
+    /// The master key, if it stands in the configuration and in no file.
+    pub secret: Option<Key>,
 }
 
 /// `algorithm` of a TCP-AO key, by the names RFC 5926 §3.1.1.3 has user

@@ -21,6 +21,7 @@ Config {
     redistribute: None,
     aggregates: [],
     log_level: Info,
+    logs: [],
     listen: [
         [::]:179,
     ],
@@ -28,6 +29,8 @@ Config {
         mode: DryRun,
         table: 254,
         protocol: 186,
+        metric: 20,
+        persist: false,
     },
     control: Control {
         socket: None,
@@ -130,6 +133,7 @@ Config {
                     include_options: true,
                     secret_file: "/etc/bgpfc/ao-2.key",
                     hex: false,
+                    secret: None,
                 },
                 AoKey {
                     send_id: 10,
@@ -138,6 +142,7 @@ Config {
                     include_options: false,
                     secret_file: "/etc/bgpfc/ao-1.key",
                     hex: true,
+                    secret: None,
                 },
             ],
         },
@@ -196,6 +201,7 @@ Config {
             add_path_send: [],
             graceful_restart: None,
             long_lived: [],
+            also: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -271,6 +277,7 @@ Config {
             add_path_send: [],
             graceful_restart: None,
             long_lived: [],
+            also: [],
             enhanced_refresh: Some(
                 EnhancedRefresh {
                     stale_time: 360s,
@@ -295,6 +302,7 @@ Config {
         },
     ],
     dynamic: [],
+    bird: None,
     warnings: [
         ConfigError {
             pos: Pos {

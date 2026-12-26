@@ -69,6 +69,7 @@ enum Sent {
 /// sorted.
 fn sent(out: &[Output], to: &PeerInfo) -> Vec<Sent> {
     let ctx = DecodeContext {
+        local_pref: bgpfc_wire::update::ExternalLocalPref::Discarded,
         signed_paths: bgpfc_wire::bgpsec::SignedFamilies::NONE,
         confederation: bgpfc_wire::update::Confederation::Outside,
         next_hops: bgpfc_wire::update::NextHops::Global,

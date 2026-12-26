@@ -22,8 +22,9 @@ use bgpfc_wire::encap::Encap;
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::types::{Asn, RouterId};
 
-use crate::attrs::{Chunks, Forward, Marks, PathAttrs, UnknownAttribute};
-use crate::nexthop::{Hop, KERNELS, Target};
+use crate::attrs::{Chunks, Forward, Marks, PathAttrs, UnknownAttribute, drops};
+use crate::extra::Extra;
+use crate::nexthop::{KERNELS, Target};
 use crate::pool::Place;
 use crate::reflection::Reflection;
 
@@ -82,6 +83,7 @@ struct Rare {
     aigp: Option<Box<Aigp>>,
     nlri_rest: Box<[u8]>,
     signed: Option<Box<Signed>>,
+    extra: Option<Box<Extra>>,
 }
 
 /// What makes the attributes a route came with of those that policy made of them: what
@@ -283,8 +285,15 @@ impl Flags {
             (link_local, Flags::LINK_LOCAL),
             (a.marks.med, Flags::OUR_MED),
             (a.marks.next_hop, Flags::OUR_NEXT_HOP),
-            (a.marks.forward == Forward::Discard, Flags::DISCARD),
-            (a.marks.forward == Forward::Kernel, Flags::KERNEL),
+            (
+                matches!(a.marks.forward, Forward::Discard | Forward::Given),
+                Flags::DISCARD,
+            ),
+            // Both at once are the bit that is left for one thing more.
+            (
+                matches!(a.marks.forward, Forward::Kernel | Forward::Given),
+                Flags::KERNEL,
+            ),
             (a.marks.forward == Forward::Nowhere, Flags::NOWHERE),
             (a.next_hop == NextHop::None, Flags::NO_NEXT_HOP),
             (a.marks.preferred, Flags::PREFERRED),
@@ -360,6 +369,7 @@ impl From<PathAttrs> for Arc<AttrSet> {
             aigp: a.aigp,
             nlri_rest: a.nlri_rest,
             signed: a.signed,
+            extra: a.extra.filter(|e| **e != Extra::default()),
         };
         let head = AttrSet {
             rare: (rare != Rare::default()).then(|| Box::new(rare)),
@@ -448,6 +458,7 @@ impl AttrSet {
             aigp: self.aigp().map(|a| Box::new(a.clone())),
             nlri_rest: self.nlri_rest().into(),
             signed: self.signed().map(|s| Box::new(s.clone())),
+            extra: self.extra().map(|e| Box::new(e.clone())),
         }
     }
 
@@ -527,7 +538,9 @@ impl AttrSet {
     /// Whether packets go by it, and how.
     #[must_use]
     pub fn forward(&self) -> Forward {
-        if self.flags.has(Flags::DISCARD) {
+        if self.flags.has(Flags::DISCARD) && self.flags.has(Flags::KERNEL) {
+            Forward::Given
+        } else if self.flags.has(Flags::DISCARD) {
             Forward::Discard
         } else if self.flags.has(Flags::KERNEL) {
             Forward::Kernel
@@ -581,9 +594,9 @@ impl AttrSet {
     #[must_use]
     pub fn next_hop_addr(&self) -> IpAddr {
         match self.forward() {
-            Forward::Discard => return Hop::DISCARD.gateway,
+            Forward::Discard => return drops(&self.next_hop()),
             Forward::Kernel | Forward::Nowhere => return KERNELS,
-            Forward::NextHop => {}
+            Forward::NextHop | Forward::Given => {}
         }
         if self.flags.has(Flags::NO_NEXT_HOP) {
             KERNELS
@@ -734,6 +747,14 @@ impl AttrSet {
         self.rare.as_ref()?.signed.as_deref()
     }
 
+    /// What policy keeps with the route besides its attributes.
+    ///
+    /// Time: O(1).
+    #[must_use]
+    pub fn extra(&self) -> Option<&Extra> {
+        self.rare.as_ref()?.extra.as_deref()
+    }
+
     /// Octets it takes, with those apart, for memory accounting.
     #[must_use]
     pub fn heap_size(&self) -> usize {
@@ -744,6 +765,10 @@ impl AttrSet {
                         .map(|u| size_of::<UnknownAttribute>() + u.value.len())
                         .sum::<usize>()
                     + (r.signed.as_ref()).map_or(0, |s| s.path.encoded_len())
+                    + (r.extra.as_ref()).map_or(0, |e| {
+                        let own = e.own.iter().map(|o| size_of_val(o) + o.1.len());
+                        size_of::<Extra>() + own.sum::<usize>()
+                    })
             })
     }
 }
@@ -801,6 +826,16 @@ impl Rare {
                 w.put(&signature.octets);
             }
             w.put(&[s.verdict as u8]);
+        }
+        if let Some(e) = &self.extra {
+            for n in [e.preference, e.source.map(u32::from)] {
+                w.put(&n.unwrap_or(0).to_ne_bytes());
+            }
+            for (number, value) in &e.own {
+                w.put(&number.to_ne_bytes());
+                w.len(value.len());
+                w.put(value);
+            }
         }
         w.len(self.nlri_rest.len());
         w.put(&self.nlri_rest);

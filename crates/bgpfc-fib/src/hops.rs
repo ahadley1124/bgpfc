@@ -2,7 +2,7 @@
 //! ([`Hops`], multipath).
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use bgpfc_wire::encap::Encap;
@@ -29,6 +29,9 @@ pub struct Hop {
     pub onlink: bool,
     /// What packets are put into (`RTA_ENCAP`).
     pub encap: Encap,
+    /// The address that packets of our own go out with (`RTA_PREFSRC`). A route with
+    /// several hops has that of its first.
+    pub source: Option<IpAddr>,
 }
 
 impl Hop {
@@ -40,20 +43,46 @@ impl Hop {
         oif: None,
         onlink: false,
         encap: Encap::None,
+        source: None,
     };
 
-    /// Whether it is [`Hop::DISCARD`].
+    /// The same, and who sent a packet is told that the destination is unreachable
+    /// (`RTN_UNREACHABLE`). No host has an address in 0.0.0.0/8 either; these have the numbers
+    /// of the kinds.
+    pub const UNREACHABLE: Hop = Hop {
+        gateway: IpAddr::V4(Ipv4Addr::new(0, 0, 0, 7)),
+        ..Hop::DISCARD
+    };
+
+    /// The same, and who sent it is told that it is not allowed (`RTN_PROHIBIT`).
+    pub const PROHIBIT: Hop = Hop {
+        gateway: IpAddr::V4(Ipv4Addr::new(0, 0, 0, 8)),
+        ..Hop::DISCARD
+    };
+
+    /// Those that go nowhere, each with its name.
+    const DROPS: [(Hop, &'static str); 3] = [
+        (Hop::DISCARD, "blackhole"),
+        (Hop::UNREACHABLE, "unreachable"),
+        (Hop::PROHIBIT, "prohibit"),
+    ];
+
+    /// What stands for the gateway of a route that goes to the link of its interface, with
+    /// none: no host has this address (RFC 4291 §2.6.1).
+    pub const NO_GATEWAY: IpAddr = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0));
+
+    /// Whether it goes nowhere.
     #[must_use]
     pub fn is_discard(&self) -> bool {
-        *self == Hop::DISCARD
+        Hop::DROPS.iter().any(|(h, _)| h.gateway == self.gateway)
     }
 }
 
 impl fmt::Display for Hop {
     /// `blackhole`, `GATEWAY`, or `GATEWAY dev OIF`, then ` onlink` if so.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.is_discard() {
-            return f.write_str("blackhole");
+        if let Some((_, name)) = Hop::DROPS.iter().find(|(h, _)| h.gateway == self.gateway) {
+            return f.write_str(name);
         }
         match self.oif {
             Some(oif) => write!(f, "{} dev {oif}", self.gateway)?,
@@ -64,6 +93,9 @@ impl fmt::Display for Hop {
         }
         if !self.encap.is_nothing() {
             write!(f, " {}", self.encap)?;
+        }
+        if let Some(source) = self.source {
+            write!(f, " src {source}")?;
         }
         Ok(())
     }
@@ -150,9 +182,25 @@ impl Hops {
                 && a.hop.gateway == b.hop.gateway
                 && a.hop.onlink == b.hop.onlink
                 && a.hop.encap == b.hop.encap
+                && a.hop.source == b.hop.source
                 && a.hop.oif.is_none_or(|oif| Some(oif) == b.hop.oif)
         };
         self.count() == kernel.count() && self.iter().zip(kernel.iter()).all(|(a, b)| same(a, b))
+    }
+
+    /// The same hops, with `source` for the address that packets of our own go out with.
+    #[must_use]
+    pub fn with_source(self, source: Option<IpAddr>) -> Hops {
+        match self {
+            Hops::One(hop) => Hops::One(Hop { source, ..hop }),
+            Hops::Several(hops) => {
+                let with = |w: &Weighted| Weighted {
+                    hop: Hop { source, ..w.hop },
+                    weight: w.weight,
+                };
+                Hops::Several(hops.iter().map(with).collect())
+            }
+        }
     }
 
     /// How many hops, one at least.
@@ -198,6 +246,7 @@ mod tests {
                 oif,
                 onlink: false,
                 encap: Encap::None,
+                source: None,
             },
             weight,
         }

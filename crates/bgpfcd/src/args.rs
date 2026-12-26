@@ -47,6 +47,105 @@ pub(crate) struct Args {
     pub(crate) user: Option<String>,
     /// Group to drop to.
     pub(crate) group: Option<String>,
+    /// What only `bird` has.
+    pub(crate) bird: Option<AsBird>,
+}
+
+/// The arguments of `bird` that `bgpfcd` has none for, where it is started by that name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AsBird {
+    /// `-s`: the socket for `birdc`.
+    pub(crate) socket: Option<PathBuf>,
+    /// `-P`: the file to write the number of the process to.
+    pub(crate) pid_file: Option<PathBuf>,
+    /// `-f` and `-d`: stay in the foreground.
+    pub(crate) foreground: bool,
+}
+
+/// Usage text of `bird`.
+pub(crate) const BIRD_USAGE: &str = "\
+Usage: bird [--version] [--help] [-c <config-file>] [OPTIONS]
+
+Options:
+  -c <config-file>     Use given configuration file instead of
+                       /etc/bird/bird.conf
+  -d                   Enable debug messages and run bird in foreground
+  -D <debug-file>      Log debug messages to given file instead of stderr
+  -f                   Run bird in foreground
+  -g <group>           Use given group ID
+  -h, --help           Display this information
+  -l                   Look for a configuration file and a control socket
+                       in the current working directory
+  -p                   Test configuration file and exit without start
+  -P <pid-file>        Create a PID file with given filename
+  -R                   Apply graceful restart recovery after start
+  -s <control-socket>  Use given filename for a control socket
+  -u <user>            Drop privileges and use given user ID
+  --version            Display version of BIRD
+";
+
+/// Parse the arguments of `bird`.
+///
+/// # Errors
+/// A message to print, followed by [`BIRD_USAGE`]; an empty message for `--help`.
+pub(crate) fn parse_bird(args: &[String]) -> Result<Args, String> {
+    let mut out = Args {
+        config: "/etc/bird/bird.conf".into(),
+        check: false,
+        log_level: None,
+        fib: None,
+        netns: None,
+        user: None,
+        group: None,
+        bird: None,
+    };
+    let mut bird = AsBird::default();
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        if a == "--help" {
+            return Err(String::new());
+        }
+        let flags = a
+            .strip_prefix('-')
+            .filter(|f| !f.is_empty() && !f.starts_with('-'));
+        let mut flags = flags
+            .ok_or_else(|| format!("unknown argument {a}"))?
+            .chars();
+        while let Some(f) = flags.next() {
+            match f {
+                'h' => return Err(String::new()),
+                'd' => (out.log_level, bird.foreground) = (Some(bgpfc_log::Level::Debug), true),
+                'f' => bird.foreground = true,
+                'l' => {
+                    out.config = "bird.conf".into();
+                    bird.socket = Some("bird.ctl".into());
+                }
+                'p' => out.check = true,
+                // The neighbors' blocks say what is kept, and it always is.
+                'R' => {}
+                'c' | 'D' | 'g' | 'P' | 's' | 'u' => {
+                    let rest = flags.as_str();
+                    let value = if rest.is_empty() {
+                        (args.next().cloned()).ok_or_else(|| format!("-{f} needs a value"))?
+                    } else {
+                        rest.to_owned()
+                    };
+                    match f {
+                        'c' => out.config = value.into(),
+                        'g' => out.group = Some(value),
+                        'P' => bird.pid_file = Some(value.into()),
+                        's' => bird.socket = Some(value.into()),
+                        'u' => out.user = Some(value),
+                        _ => return Err("bgpfcd has no -D: use `log` in the file".to_owned()),
+                    }
+                    break;
+                }
+                _ => return Err(format!("unknown argument -{f}")),
+            }
+        }
+    }
+    out.bird = Some(bird);
+    Ok(out)
 }
 
 /// Parse `argv[1..]`.
@@ -109,6 +208,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, String> {
         netns,
         user,
         group,
+        bird: None,
     })
 }
 
@@ -118,6 +218,29 @@ mod tests {
 
     fn argv(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn takes_the_arguments_of_bird() {
+        let a = parse_bird(&argv("-f -u bird -g bird")).unwrap();
+        assert_eq!(a.config, PathBuf::from("/etc/bird/bird.conf"));
+        assert_eq!(
+            (a.user.as_deref(), a.group.as_deref()),
+            (Some("bird"), Some("bird"))
+        );
+        assert!(a.bird.unwrap().foreground && !a.check);
+        let a = parse_bird(&argv("-Rpc /x/b.conf -s/x/b.ctl -P /x/pid -d")).unwrap();
+        assert!(a.check && a.config == *"/x/b.conf");
+        assert_eq!(a.log_level, Some(bgpfc_log::Level::Debug));
+        let bird = a.bird.unwrap();
+        assert_eq!(
+            (bird.socket, bird.pid_file),
+            (Some("/x/b.ctl".into()), Some("/x/pid".into()))
+        );
+        for bad in ["-x", "-c", "--check", "file", "-D /x"] {
+            assert!(parse_bird(&argv(bad)).is_err(), "{bad}");
+        }
+        assert_eq!(parse_bird(&argv("--help")), Err(String::new()));
     }
 
     #[test]
@@ -136,6 +259,7 @@ mod tests {
                 netns: None,
                 user: None,
                 group: None,
+                bird: None,
             }
         );
         let a = parse(&argv("-c x --user bgpfc --group net")).unwrap();

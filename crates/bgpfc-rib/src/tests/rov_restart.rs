@@ -304,6 +304,7 @@ fn a_stale_route_is_held_while_its_next_hop_does_not_resolve() {
         oif: Some(2),
         onlink: false,
         encap: bgpfc_wire::encap::Encap::None,
+        source: None,
     };
     assert_eq!(next_hops(&out), vec![Some(through.into())]);
     assert_eq!(a_route(&l), vec![(Valid, false, true)]);

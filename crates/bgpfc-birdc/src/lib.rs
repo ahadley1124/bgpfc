@@ -6,9 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod command;
-pub mod expr;
 pub mod reply;
 pub mod table;
 pub mod time;
-pub mod value;
 pub mod words;

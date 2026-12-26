@@ -56,7 +56,7 @@ is `done`.
 | 4.1 | Type is OPEN/UPDATE/NOTIFICATION/KEEPALIVE (+ROUTE-REFRESH) | MUST | done | wire/header.rs `MessageType` | header.rs `message_type_table` |
 | 4.2 | Hold Timer = min(configured, received) | MUST | done | fsm/machine.rs `accept_open` | fsm tests `open_negotiation` |
 | 4.2 | Hold Time is zero or at least three seconds | MUST | done | wire/types.rs `HoldTime::new` | types.rs `hold_time_rejects_one_and_two` |
-| 4.2 | May reject connections on the basis of Hold Time | MAY | n/a (not exercised; one and two seconds are rejected by the codec) | | |
+| 4.2 | May reject connections on the basis of Hold Time | MAY | done (`min hold time` and `min keepalive time` of a file in BIRD's language; one and two seconds are rejected by the codec) | fsm/machine.rs `accept_open` | fsm tests `a_hold_time_that_is_too_short_is_refused` |
 | 4.2 | Minimum OPEN length is 29 octets | MUST | done | wire/header.rs `MessageType::min_len` | header.rs `length_bounds_carry_the_length_field_as_data` |
 | 6.1 | Header errors use Error Code Message Header Error | MUST | done | wire/error.rs `DecodeError::header` | header.rs tests |
 | 6.1 | Bad marker → Connection Not Synchronized | MUST | done | wire/header.rs `Header::decode` | header.rs `bad_marker_is_connection_not_synchronized` |
@@ -66,7 +66,7 @@ is `done`.
 | 6.2 | Unsupported version → Unsupported Version Number, Data = 2-octet supported version | MUST | done | wire/open.rs `OpenMessage::decode` | open.rs `fixed_field_errors` |
 | 6.2 | Unacceptable AS → Bad Peer AS | MUST | done (AS 0 in the codec, configured AS in the FSM) | wire/open.rs `OpenMessage::decode`, fsm/machine.rs `accept_open` | open.rs `fixed_field_errors`, fsm tests `bad_peer_as_and_unsupported_capability` |
 | 6.2 | Hold Time 1 or 2 → Unacceptable Hold Time | MUST | done | wire/open.rs, wire/types.rs `HoldTime::new` | open.rs `fixed_field_errors` |
-| 6.2 | May reject any Hold Time | MAY | n/a | | |
+| 6.2 | May reject any Hold Time | MAY | done (as §4.2) | fsm/machine.rs `accept_open` | fsm tests `a_hold_time_that_is_too_short_is_refused` |
 | 6.2 | Use the negotiated Hold Time | MUST | done | fsm/machine.rs `start_session_timers` | fsm tests `open_negotiation`, `established_timers_and_send_hold` |
 | 6.2 | Syntactically bad BGP Identifier → Bad BGP Identifier | MUST | done (RFC 6286 §2.1: non-zero) | wire/open.rs, wire/types.rs `RouterId::new` | open.rs `fixed_field_errors`, types.rs `router_id_rejects_zero_only` |
 | 6.2 | Unrecognised optional parameter → Unsupported Optional Parameters | MUST | done | wire/open.rs `decode_parameters` | open.rs `parameter_errors` |
@@ -110,7 +110,7 @@ is `done`.
 | 5.1.2 | `AS_PATH` to an internal peer unchanged; to an external peer with the local AS prepended | MUST | done | rib/export.rs `export`, `prepend` | rib tests `export_to_external_peer_prepends_and_rewrites`, `export_to_internal_peer_keeps_attributes_and_sets_local_pref` |
 | 5.1.2 | Prepend as `AS_SEQUENCE`; a segment holds at most 255 ASes | MUST | done | rib/export.rs `prepend` | rib tests `prepend_respects_segment_limit_and_sets` |
 | 5.1.3 | `NEXT_HOP` to an internal peer unchanged | SHOULD | done | rib/export.rs `export` | rib tests `export_to_internal_peer_keeps_attributes_and_sets_local_pref` |
-| 5.1.3 | `NEXT_HOP` to an external peer: the local address of the session (next-hop-self) | MUST (the "shall" cases) | done; third-party next hops on a shared subnet (MAY) are not used | rib/export.rs `export` | rib tests `export_to_external_peer_prepends_and_rewrites`, `ipv6_next_hop_self_and_v4_over_v6_session`, interop `routes_are_relayed_withdrawn_and_refreshed` |
+| 5.1.3 | `NEXT_HOP` to an external peer: the local address of the session (next-hop-self) | MUST (the "shall" cases) | done; third-party next hops on a shared subnet (MAY) are used with a file in BIRD's language alone, as BIRD does | rib/export.rs `export` | rib tests `export_to_external_peer_prepends_and_rewrites`, `ipv6_next_hop_self_and_v4_over_v6_session`, interop `routes_are_relayed_withdrawn_and_refreshed` |
 | 5.1.3 | Never use the peer's own address or an address of the sending speaker's peer as `NEXT_HOP` (MUST NOT) | MUST | done (our own address to external peers; a route through an internal peer's address is not sent to it) | rib/export.rs `export`, `permitted` | rib tests `export_to_external_peer_prepends_and_rewrites`, `a_route_through_a_neighbor_is_not_sent_to_it` |
 | 5.1.4 | A MED received from a neighboring AS not propagated to other neighboring ASes; passed on to internal peers. One that export policy set is sent to either | MUST / SHOULD | done (`PathAttrs::policy_med` marks a MED of export policy; no other goes to an external peer) | rib/export.rs `sent_med`, `rewrite`, `same_rewrite` | rib tests `export_to_external_peer_prepends_and_rewrites`, `export_to_internal_peer_keeps_attributes_and_sets_local_pref`, `a_med_goes_to_an_external_peer_only_when_export_policy_set_it`, `a_reload_that_changes_only_the_exported_med_sends_one_update`; interop bird `export_policy_filters_and_sets` |
 | 5.1.4 | A mechanism, by local configuration, to remove the MED from a route, before the degree of preference and route selection | MUST | done (`set med none` in an import policy) | config/lower.rs `med`, policy/lib.rs `SetAction::Med` | config golden `full.conf`, policy tests `set_actions_modify_a_copy`, rib tests `a_med_removed_on_import_takes_no_part_in_route_selection` |
@@ -215,6 +215,7 @@ is `done`.
 | 4 | Accept several Capabilities parameters and merge them | MUST | done | wire/open.rs `decode_parameters` | open.rs `several_capabilities_parameters_are_merged` |
 | 5 | Unsupported Capability subcode 7, Data lists the capabilities | MUST | done (sent when no address family is shared) | fsm/machine.rs `accept_open` | fsm tests `bad_peer_as_and_unsupported_capability` |
 | 5 | Never send Unsupported Capability for a capability not understood; ignore it | MUST | done (decoder keeps it as `Unknown`) | wire/capability.rs `Capability::decode` | capability.rs `unknown_capabilities_are_kept_not_rejected` |
+| 3 | May end a session with a peer that lacks a capability we need | MAY | done (`require ...` and `mandatory` of a file in BIRD's language; signed paths with `bgpsec required`) | fsm/machine.rs `accept_open` | fsm tests `a_peer_without_what_is_demanded_is_refused` |
 
 ## RFC 6793 — Four-Octet AS Numbers
 

@@ -361,6 +361,7 @@ mod tests {
             oif: Some(3),
             onlink: false,
             encap: Encap::Mpls(Stack::new(&[Label::new(200).unwrap()]).unwrap()),
+            source: None,
         };
         let swap = add(1, 186, label(100), Way::Hop(hop));
         assert_eq!(

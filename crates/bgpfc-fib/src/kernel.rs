@@ -95,6 +95,11 @@ pub(crate) const IFADDRMSG_LEN: usize = 8;
 /// `IFA_ADDRESS` and `IFA_LOCAL`, `<linux/if_addr.h>`.
 const IFA_ADDRESS: u16 = 1;
 const IFA_LOCAL: u16 = 2;
+/// `IFA_FLAGS`: all of the flags, of which `ifa_flags` has the first eight.
+const IFA_FLAGS: u16 = 8;
+/// `IFA_F_SECONDARY` and `IFA_F_TENTATIVE`, `<linux/if_addr.h>`.
+const IFA_F_SECONDARY: u32 = 0x01;
+const IFA_F_TENTATIVE: u32 = 0x40;
 
 /// Where a kernel route sends what it matches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,6 +233,10 @@ pub struct Address {
     pub index: u32,
     /// The address itself, not that of the other end of the link.
     pub addr: IpAddr,
+    /// The network that it is in or, of a link between two, the other end; `None` if the
+    /// interface has another address there before it (`IFA_F_SECONDARY`), or may not use
+    /// this one yet (`IFA_F_TENTATIVE`).
+    pub network: Option<Prefix>,
 }
 
 impl fmt::Display for Via {
@@ -538,16 +547,17 @@ pub fn decode_vrf_table(payload: &[u8]) -> Result<Option<u32>, NetlinkError> {
 /// # Errors
 /// [`NetlinkError`] on malformed bytes.
 pub fn decode_address(payload: &[u8]) -> Result<Option<Address>, NetlinkError> {
-    let Some((&[family, _, _, _, i0, i1, i2, i3], rest)) =
+    let Some((&[family, len, flags, _, i0, i1, i2, i3], rest)) =
         payload.split_first_chunk::<IFADDRMSG_LEN>()
     else {
         return Err(NetlinkError::ShortAddress);
     };
-    let (mut address, mut local) = (None, None);
+    let (mut address, mut local, mut flags) = (None, None, u32::from(flags));
     for Attr { ty, value } in netlink::parse_attrs(rest)? {
         match ty {
             IFA_ADDRESS => address = ip(family, value),
             IFA_LOCAL => local = ip(family, value),
+            IFA_FLAGS => flags = route::parse_u32(value).unwrap_or(flags),
             _ => {}
         }
     }
@@ -556,9 +566,12 @@ pub fn decode_address(payload: &[u8]) -> Result<Option<Address>, NetlinkError> {
     // broadcast interfaces, but for point-to-point IFA_ADDRESS is DESTINATION
     // address, local address is supplied in IFA_LOCAL attribute." IPv6 has
     // IFA_LOCAL only on such an interface.
+    let usable = flags & (IFA_F_SECONDARY | IFA_F_TENTATIVE) == 0;
+    let network = address.or(local).filter(|_| usable);
     Ok(local.or(address).map(|addr| Address {
         index: u32::from_ne_bytes([i0, i1, i2, i3]),
         addr,
+        network: network.and_then(|a| Prefix::new(a, len)),
     }))
 }
 
@@ -911,6 +924,7 @@ mod tests {
         let v4 = Address {
             index: 2,
             addr: "10.1.0.1".parse().unwrap(),
+            network: "10.1.0.0/24".parse().ok(),
         };
         assert_eq!(event_of(DELADDR), Some(Event::AddressGone(v4)));
         let mut new = hex(DELADDR);
@@ -936,16 +950,24 @@ mod tests {
             }
             decode_address(&payload).unwrap()
         };
-        let on_7 = |addr: &str| {
+        let on_7 = |addr: &str, network: &str| {
             Some(Address {
                 index: 7,
                 addr: addr.parse().unwrap(),
+                network: network.parse().ok(),
             })
         };
         let ptp = [(IFA_ADDRESS, "10.0.0.2"), (IFA_LOCAL, "10.0.0.1")];
-        assert_eq!(message(AF_INET, &ptp), on_7("10.0.0.1"));
+        assert_eq!(message(AF_INET, &ptp), on_7("10.0.0.1", "10.0.0.2/32"));
         let v6 = [(IFA_ADDRESS, "2001:db8::1")];
-        assert_eq!(message(AF_INET6, &v6), on_7("2001:db8::1"));
+        assert_eq!(message(AF_INET6, &v6), on_7("2001:db8::1", "2001:db8::/32"));
+        let flags = |f: u8| {
+            let mut payload = vec![AF_INET, 24, f, 0, 7, 0, 0, 0];
+            netlink::push_attr(&mut payload, IFA_LOCAL, &[10, 0, 0, 1]);
+            decode_address(&payload).unwrap().unwrap().network
+        };
+        assert_eq!(flags(0), "10.0.0.0/24".parse().ok());
+        assert_eq!([flags(0x01), flags(0x40)], [None, None]);
         assert_eq!(message(AF_INET, &[]), None);
         // An address of the wrong length, and a family bgpfc does not know.
         assert_eq!(message(AF_INET, &v6), None);

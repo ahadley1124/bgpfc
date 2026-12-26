@@ -30,6 +30,7 @@ use bgpfc_wire::types::{AddressFamily, Afi, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PathIds, UpdateMessage};
 
 use crate::attr_set::AttrSet;
+use crate::extra::Extra;
 use crate::nexthop::{Hop, KERNELS};
 use crate::reflection::Reflection;
 
@@ -74,6 +75,9 @@ pub enum Forward {
     /// To its next hop.
     #[default]
     NextHop,
+    /// The same, and whoever is sent the route is told of that next hop, whatever the session
+    /// would have put there. Export policy alone says so.
+    Given,
     /// Nowhere: import policy, or a statement of our own, has it dropped
     /// here (`set next-hop blackhole`, RFC 7999 §3.3). The next hop is then
     /// as received, and used for nothing.
@@ -84,6 +88,16 @@ pub enum Forward {
     /// Nowhere: a route of a family that is not for forwarding. Its next hop, if
     /// it has one, only says who had the route first, and need not resolve.
     Nowhere,
+}
+
+/// Where a route with `next_hop` goes whose traffic is dropped: a route of our own has the way
+/// it is dropped there, of [`Hop::DROPS`].
+pub(crate) fn drops(next_hop: &NextHop) -> IpAddr {
+    let how = match next_hop {
+        NextHop::Ipv4(a) => Hop::DROPS.iter().find(|h| h.gateway == IpAddr::V4(*a)),
+        _ => None,
+    };
+    how.unwrap_or(&Hop::DISCARD).gateway
 }
 
 /// The path attributes of one route, in canonical form.
@@ -137,6 +151,8 @@ pub struct PathAttrs {
     /// The path with its signatures (RFC 8205), and what came of checking them.
     /// [`PathAttrs::as_path`] is what counts of the path.
     pub signed: Option<Box<Signed>>,
+    /// What policy keeps with the route besides: no part of what is received or sent.
+    pub extra: Option<Box<Extra>>,
 }
 
 /// Sort `list` and drop repeats; the common case, already so, allocates
@@ -259,6 +275,7 @@ impl PathAttrs {
             nlri_rest: Box::default(),
             reflection: None,
             signed: None,
+            extra: None,
         };
         let mut unknown = Vec::new();
         let (mut originator, mut clusters) = (None, None);
@@ -411,8 +428,8 @@ impl PathAttrs {
     #[must_use]
     pub fn next_hop_addr(&self) -> IpAddr {
         match self.marks.forward {
-            Forward::NextHop => {}
-            Forward::Discard => return Hop::DISCARD.gateway,
+            Forward::NextHop | Forward::Given => {}
+            Forward::Discard => return drops(&self.next_hop),
             Forward::Kernel | Forward::Nowhere => return KERNELS,
         }
         match &self.next_hop {

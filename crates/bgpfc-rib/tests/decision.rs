@@ -120,6 +120,7 @@ fn addr(i: usize) -> IpAddr {
 fn build(i: usize, d: &Drawn) -> Built {
     let neighbor = NEIGHBORS[d.neighbor];
     let from = Neighbor {
+        compares: bgpfc_rib::peer::Compares::default(),
         long_lived: bgpfc_rib::LongLived::default(),
         prepended: None,
         addr: addr(i),
@@ -137,6 +138,7 @@ fn build(i: usize, d: &Drawn) -> Built {
         .collect();
     let attrs = PathAttrs {
         signed: None,
+        extra: None,
         nlri_rest: Box::default(),
         aigp: None,
         marks: bgpfc_rib::Marks::default(),

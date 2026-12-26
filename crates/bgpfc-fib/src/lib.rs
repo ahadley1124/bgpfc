@@ -767,6 +767,7 @@ mod tests {
             oif: None,
             onlink: false,
             encap: bgpfc_wire::encap::Encap::None,
+            source: None,
         }
     }
 
@@ -932,6 +933,7 @@ mod tests {
             oif: Some(2),
             onlink: false,
             encap: bgpfc_wire::encap::Encap::None,
+            source: None,
         };
         fib.reconcile(&mut merge, &[(p("2001:db8::/32"), ll.into())], &mut out);
         fib.reconcile_end(merge, &mut out);

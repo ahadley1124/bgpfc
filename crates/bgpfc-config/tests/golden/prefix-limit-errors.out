@@ -16,7 +16,7 @@ prefix-limit-errors.conf:10:35: `warn` is not `warn PERCENT` or `action ACTION`
 prefix-limit-errors.conf:11:42: `warn` is given more than once
       maximum-prefix ipv4-unicast 9 warn 5 warn 6;
                                            ^
-prefix-limit-errors.conf:12:42: `stop` is not `shutdown`, `restart SECONDS`, `discard` or `log`
+prefix-limit-errors.conf:12:42: `stop` is not `shutdown`, `restart SECONDS`, `disable`, `discard` or `log`
       maximum-prefix ipv4-unicast 9 action stop;
                                            ^
 prefix-limit-errors.conf:13:42: `action restart` needs a number of seconds

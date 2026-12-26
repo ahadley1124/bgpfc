@@ -2666,8 +2666,8 @@ fn gateway_text(gateway: std::net::IpAddr, onlink: bool) -> String {
     if gateway == KERNELS {
         return "-".to_owned();
     }
-    if gateway == Hop::DISCARD.gateway {
-        "blackhole".to_owned()
+    if let Some(name) = Hop::drops(gateway) {
+        name.to_owned()
     } else if onlink {
         format!("{gateway} onlink")
     } else {
@@ -3359,6 +3359,14 @@ pub(crate) fn rib_routes(
 }
 
 /// How many routes of `family` there are.
+pub(crate) fn rib_own(ctx: &Ctx) -> Later<Vec<RouteReport>> {
+    Later::ask(ctx, RibQuery::Own, |r| match r {
+        RibReply::Own(all) => Some(all),
+        _ => None,
+    })
+}
+
+/// How many routes of a family there are.
 pub(crate) fn rib_totals(ctx: &Ctx, family: AddressFamily) -> Later<bgpfc_rib::Totals> {
     Later::ask(ctx, RibQuery::Totals(family), |r| match r {
         RibReply::Totals(t) => Some(t),
@@ -3383,7 +3391,7 @@ fn rib_fib_routes(ctx: &Ctx, after: Option<Prefix>) -> Later<Vec<(Prefix, Hops)>
 }
 
 /// The FIB's mode and a page of its installed routes.
-fn fib_report(ctx: &Ctx, after: Option<Prefix>) -> Result<FibReport, String> {
+pub(crate) fn fib_report(ctx: &Ctx, after: Option<Prefix>) -> Result<FibReport, String> {
     fib_answer(&ask_fib(ctx, after)?)
 }
 
@@ -3940,6 +3948,7 @@ mod tests {
             oif,
             onlink: false,
             encap: bgpfc_wire::encap::Encap::None,
+            source: None,
         };
         (prefix.parse().unwrap(), hop.into())
     }
@@ -4756,6 +4765,7 @@ mod tests {
                 oif: Some(3),
                 onlink: true,
                 encap: bgpfc_wire::encap::Encap::None,
+                source: None,
             };
             ("198.51.100.0/24".parse().unwrap(), Hops::One(hop))
         };
@@ -4824,6 +4834,7 @@ mod tests {
                 oif: Some(2),
                 onlink: last == 9,
                 encap: bgpfc_wire::encap::Encap::None,
+                source: None,
             },
             weight,
         };
@@ -5105,6 +5116,7 @@ mod tests {
                             oif: Some(3),
                             onlink: false,
                             encap: bgpfc_wire::encap::Encap::None,
+                            source: None,
                         },
                         through: Some("10.255.7.30/32".parse().unwrap()),
                     },
@@ -5121,6 +5133,7 @@ mod tests {
                             oif: Some(5),
                             onlink: false,
                             encap: bgpfc_wire::encap::Encap::None,
+                            source: None,
                         },
                         through: Some("10.99.7.0/24".parse().unwrap()),
                     },
@@ -5202,6 +5215,7 @@ mod tests {
                         oif: Some(3),
                         onlink: true,
                         encap: bgpfc_wire::encap::Encap::None,
+                        source: None,
                     },
                     through: Some("10.255.0.30/32".parse().unwrap()),
                 },
@@ -5302,30 +5316,34 @@ mod tests {
         use bgpfc_wire::mp::NextHop;
         let peer: std::net::Ipv4Addr = peer.parse().unwrap();
         let path: Vec<Asn> = path.iter().map(|&a| Asn(a)).collect();
+        let attrs: Arc<bgpfc_rib::AttrSet> = Arc::from(bgpfc_rib::PathAttrs {
+            signed: None,
+            extra: None,
+            nlri_rest: Box::default(),
+            aigp: None,
+            marks: bgpfc_rib::Marks::default(),
+            origin: Origin::Igp,
+            as_path: AsPath::sequence(&path),
+            next_hop: NextHop::Ipv4(peer),
+            med,
+            local_pref,
+            atomic_aggregate: false,
+            aggregator: None,
+            communities: vec![Community(0xFBFF_0064)].into(),
+            ext_communities: Box::default(),
+            large_communities: Box::default(),
+            unknown: Box::default(),
+            otc: None,
+            reflection: None,
+        });
         RouteReport {
             name: None,
             prefix: prefix.parse().unwrap(),
             peer: IpAddr::V4(peer),
-            attrs: Arc::from(bgpfc_rib::PathAttrs {
-                signed: None,
-                nlri_rest: Box::default(),
-                aigp: None,
-                marks: bgpfc_rib::Marks::default(),
-                origin: Origin::Igp,
-                as_path: AsPath::sequence(&path),
-                next_hop: NextHop::Ipv4(peer),
-                med,
-                local_pref,
-                atomic_aggregate: false,
-                aggregator: None,
-                communities: vec![Community(0xFBFF_0064)].into(),
-                ext_communities: Box::default(),
-                large_communities: Box::default(),
-                unknown: Box::default(),
-                otc: None,
-                reflection: None,
-            }),
+            used: Arc::clone(&attrs),
+            attrs,
             path_id: None,
+            kernel: None,
             best: false,
             multipath: false,
             stale: false,

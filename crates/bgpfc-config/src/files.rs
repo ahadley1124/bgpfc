@@ -63,6 +63,32 @@ impl Files {
         }
     }
 
+    /// The files `read`, in the order they were read, each with its text.
+    pub(crate) fn of(read: Vec<(String, String)>) -> Files {
+        let mut before = 0;
+        let file = |(name, text): (String, String)| {
+            let lines = u32::try_from(text.lines().count()).unwrap_or(u32::MAX);
+            let file = File {
+                name,
+                text,
+                before,
+                included: None,
+            };
+            before = before.saturating_add(lines.max(1));
+            file
+        };
+        Files(read.into_iter().map(file).collect())
+    }
+
+    /// The position in all of them of `pos` in the file `name`.
+    pub(crate) fn pos(&self, name: &str, pos: Pos) -> Pos {
+        let file = self.0.iter().find(|f| f.name == name);
+        Pos {
+            line: pos.line + file.map_or(0, |f| f.before),
+            ..pos
+        }
+    }
+
     /// `warning` as one of the first file, which is the one its reader
     /// knows: that of an included file says where it is.
     pub(crate) fn of_the_first(&self, warning: ConfigError) -> ConfigError {

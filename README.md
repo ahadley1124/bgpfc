@@ -48,6 +48,10 @@ client, a small localhost HTTP/JSON API for inspecting the running daemon, and
 
 ### What works
 
+- **In the place of BIRD** ([`docs/bird.md`](docs/bird.md)): bgpfcd runs a configuration written for
+  BIRD 3, filters, functions and templates included, and answers `birdc`. What it cannot
+  do as BIRD does it refuses with the line and the reason.
+
 - Sessions with 2- and 4-octet AS peers over IPv4 and IPv6, with route refresh,
   extended messages, send hold timer, collision detection, RFC 8950 IPv6 next
   hops for IPv4 routes (per neighbor, `extended-next-hop yes`) and RFC 7606

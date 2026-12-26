@@ -8,6 +8,7 @@ rust-version.workspace = true
 description = "The commands of BIRD's command line, its filter expressions and the protocol of its socket"
 
 [dependencies]
+bgpfc-filter.workspace = true
 bgpfc-wire.workspace = true
 
 [dev-dependencies]

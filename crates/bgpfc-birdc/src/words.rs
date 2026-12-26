@@ -2,7 +2,9 @@
 
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::Arc;
 
+use bgpfc_filter::{Lexer, Parser, Symbols};
 use bgpfc_wire::prefix::Prefix;
 
 /// One of them.
@@ -47,22 +49,24 @@ const SIGNS: [&str; 33] = [
 /// Lists with nothing in them, of ASes and of the three kinds of communities.
 const EMPTY: [&str; 4] = ["+empty+", "---empty---", "--empty--", "-empty-"];
 
-/// Split `line`.
-///
-/// # Errors
-/// What cannot be read of it.
-pub fn split(line: &str) -> Result<Vec<Token>, String> {
+/// Those of `line`, each with where it starts, up to what cannot be read, and what is wrong
+/// with that.
+fn split(line: &str) -> (Vec<(Token, usize)>, Option<String>) {
     let mut tokens = Vec::new();
     let mut rest = line.trim_start();
     while let Some(first) = rest.chars().next() {
         if first == '#' {
             break;
         }
-        let (token, after) = next(rest, first)?;
-        tokens.push(token);
-        rest = after.trim_start();
+        match next(rest, first) {
+            Ok((token, after)) => {
+                tokens.push((token, line.len() - rest.len()));
+                rest = after.trim_start();
+            }
+            Err(e) => return (tokens, Some(e)),
+        }
     }
-    Ok(tokens)
+    (tokens, None)
 }
 
 /// The octets at the beginning of `s` of characters for which `is`.
@@ -153,38 +157,81 @@ fn address(rest: &str) -> Result<Option<(Token, &str)>, String> {
 /// The tokens of a command, taken one after the other.
 #[derive(Clone, Debug)]
 pub struct Tokens {
-    all: Vec<Token>,
+    line: String,
+    all: Vec<(Token, usize)>,
     at: usize,
+    /// What is wrong with what comes after them.
+    wrong: Option<String>,
+    /// What names stand for in filters.
+    symbols: Arc<Symbols>,
 }
 
 impl Tokens {
-    /// Those of `line`.
+    /// Those of `line`, with what names stand for in the filters in it.
+    #[must_use]
+    pub fn new(line: &str, symbols: &Arc<Symbols>) -> Tokens {
+        let (all, wrong) = split(line);
+        Tokens {
+            line: line.to_owned(),
+            all,
+            at: 0,
+            wrong,
+            symbols: Arc::clone(symbols),
+        }
+    }
+
+    /// Have `read` read what comes next as a configuration has it, and go on after that.
     ///
     /// # Errors
-    /// What cannot be read of it.
-    pub fn new(line: &str) -> Result<Tokens, String> {
-        Ok(Tokens {
-            all: split(line)?,
-            at: 0,
-        })
+    /// What is wrong with it.
+    pub fn filter<T>(
+        &mut self,
+        read: impl FnOnce(&mut Parser<'static>) -> Result<T, bgpfc_filter::Error>,
+    ) -> Result<T, String> {
+        let start = match self.all.get(self.at) {
+            Some((_, start)) => *start,
+            None => match self.wrong.take() {
+                // What this has no word for may be one of filters.
+                Some(_) => (self.all.last()).map_or(0, |(t, at)| at + self.length_of(t, *at)),
+                None => return Err(self.unexpected()),
+            },
+        };
+        let text = self.line.get(start..).unwrap_or_default().to_owned();
+        let symbols = Symbols::clone(&self.symbols);
+        let mut parser = Parser::new(Lexer::new("", text, None), symbols);
+        let done = read(&mut parser).map_err(|e| e.message)?;
+        let end = parser.words.next_at().map_err(|e| e.message)?;
+        let after = start + usize::try_from(end.col).unwrap_or(1) - 1;
+        // The line without what was read, so that where words start stays true.
+        let (rest, wrong) = split(self.line.get(after..).unwrap_or_default());
+        self.all = rest.into_iter().map(|(t, at)| (t, at + after)).collect();
+        (self.at, self.wrong) = (0, wrong);
+        Ok(done)
+    }
+
+    /// How much of the line the token `t` takes that starts `at`.
+    fn length_of(&self, _: &Token, at: usize) -> usize {
+        let rest = self.line.get(at..).unwrap_or_default();
+        let first = rest.chars().next().unwrap_or_default();
+        next(rest, first).map_or(0, |(_, after)| rest.len() - after.len())
     }
 
     /// The next, left in place.
     #[must_use]
     pub fn peek(&self) -> Option<&Token> {
-        self.all.get(self.at)
+        self.peek_at(0)
     }
 
     /// The one after `n` more, likewise.
     #[must_use]
     pub fn peek_at(&self, n: usize) -> Option<&Token> {
-        self.all.get(self.at + n)
+        self.all.get(self.at + n).map(|t| &t.0)
     }
 
     /// Whether there are none left.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.peek().is_none()
+        self.peek().is_none() && self.wrong.is_none()
     }
 
     /// Take the next one if it is the keyword `word`.
@@ -218,7 +265,9 @@ impl Tokens {
     pub fn unexpected(&self) -> String {
         match self.peek() {
             Some(t) => format!("syntax error, unexpected {t}"),
-            None => "syntax error, unexpected END".to_owned(),
+            None => {
+                (self.wrong.clone()).unwrap_or_else(|| "syntax error, unexpected END".to_owned())
+            }
         }
     }
 }
@@ -227,7 +276,7 @@ impl Iterator for Tokens {
     type Item = Token;
 
     fn next(&mut self) -> Option<Token> {
-        let token = self.all.get(self.at).cloned();
+        let token = self.peek().cloned();
         self.at += usize::from(token.is_some());
         token
     }
@@ -237,8 +286,13 @@ impl Iterator for Tokens {
 mod tests {
     use super::*;
 
+    fn words(line: &str) -> Result<Vec<Token>, String> {
+        let (all, wrong) = split(line);
+        wrong.map_or(Ok(all.into_iter().map(|t| t.0).collect()), Err)
+    }
+
     fn shown(line: &str) -> Vec<String> {
-        split(line).unwrap().iter().map(Token::to_string).collect()
+        words(line).unwrap().iter().map(Token::to_string).collect()
     }
 
     #[test]
@@ -293,23 +347,23 @@ mod tests {
             ["31", "(", "rt", ",", "1", ",", "2", ")"]
         );
         // Hexadecimal letters alone are a word, and so is what begins with them.
-        assert_eq!(split("add").unwrap(), [Token::Word("add".to_owned())]);
+        assert_eq!(words("add").unwrap(), [Token::Word("add".to_owned())]);
         assert_eq!(
-            split("bed::1").unwrap(),
+            words("bed::1").unwrap(),
             [Token::Ip("bed::1".parse().unwrap())]
         );
         assert_eq!(
-            split("'my-peer.1'").unwrap(),
+            words("'my-peer.1'").unwrap(),
             [Token::Name("my-peer.1".to_owned())]
         );
     }
 
     #[test]
     fn what_cannot_be_read_is_an_error() {
-        assert!(split("show \"route").is_err());
-        assert!(split("4294967296").is_err());
-        assert!(split("show %").unwrap_err().contains('%'));
-        let e = split("10.0.0.1/8").unwrap_err();
+        assert!(words("show \"route").is_err());
+        assert!(words("4294967296").is_err());
+        assert!(words("show %").unwrap_err().contains('%'));
+        let e = words("10.0.0.1/8").unwrap_err();
         assert!(e.contains("10.0.0.0/8"), "{e}");
     }
 }

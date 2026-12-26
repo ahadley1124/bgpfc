@@ -23,6 +23,7 @@
 //! Extended Community, equal load-balancing SHOULD be used").
 
 use std::collections::{BTreeMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use bgpfc_wire::prefix::Prefix;
@@ -104,6 +105,27 @@ pub enum Hops {
 impl From<Hop> for Hops {
     fn from(hop: Hop) -> Hops {
         Hops::One(hop)
+    }
+}
+
+impl Hops {
+    /// The same, with `source` for the address that packets of our own go out with.
+    #[must_use]
+    pub(crate) fn with_source(self, source: IpAddr) -> Hops {
+        let with = |hop: Hop| Hop {
+            source: Some(source),
+            ..hop
+        };
+        match self {
+            Hops::One(hop) => Hops::One(with(hop)),
+            Hops::Several(hops) => {
+                let all = hops.iter().map(|w| Weighted {
+                    hop: with(w.hop),
+                    weight: w.weight,
+                });
+                Hops::Several(all.collect())
+            }
+        }
     }
 }
 
@@ -238,10 +260,11 @@ impl crate::Sessions {
 
     /// What the FIB was given for `prefix`, whose best route is `best`.
     pub(crate) fn given(&self, prefix: Prefix, best: &Route) -> Option<Hops> {
-        if let Some(hops) = self.several.get(prefix) {
-            return Some(hops.clone());
-        }
-        self.nexthops.current_hop(best.next_hop()).map(Hops::One)
+        let hops = match self.several.get(prefix) {
+            Some(hops) => Some(hops.clone()),
+            None => self.nexthops.current_hop(best.next_hop()).map(Hops::One),
+        };
+        self.to_kernel((prefix.family(), prefix), best, hops)
     }
 }
 
@@ -286,6 +309,9 @@ impl Rib {
             let best = self.s.best(dest);
             let previous = best.and_then(|b| self.s.given(prefix, &b));
             let (_, next_hop) = self.s.note_hops(prefix, Some(dest));
+            let of = (family, prefix);
+            let best = self.s.best(dest);
+            let next_hop = best.and_then(|b| self.s.to_kernel(of, &b, next_hop));
             if next_hop != previous {
                 changed += 1;
                 out.put(Output::Fib(FibChange {

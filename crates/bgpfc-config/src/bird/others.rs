@@ -1,0 +1,607 @@
+//! The options of every protocol but `bgp`.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bgpfc_filter::parse::Read;
+use bgpfc_filter::{At, Filter, Net, Token, Value};
+
+use super::Interface;
+use super::read::{Channel, Reader, Through};
+
+/// A route of a `static` protocol.
+#[derive(Clone, Debug)]
+pub(super) struct Route {
+    pub(super) at: At,
+    pub(super) net: Net,
+    pub(super) to: To,
+    /// What stands in braces after it.
+    pub(super) with: Option<Arc<Filter>>,
+}
+
+/// Where a static route goes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum To {
+    /// Nowhere: the table alone has it.
+    Nothing,
+    Blackhole,
+    Unreachable,
+    Prohibit,
+    Via(Vec<Hop>),
+    Recursive(IpAddr),
+    /// The providers of an ASPA; none for `transit`.
+    Providers(Vec<u32>),
+}
+
+/// A next hop of a static route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Hop {
+    pub(super) gateway: Option<IpAddr>,
+    pub(super) interface: Option<Arc<str>>,
+    pub(super) weight: u32,
+    /// `onlink`, `bfd` or `mpls`: what there is nothing for here.
+    pub(super) not_here: Option<&'static str>,
+}
+
+/// `static`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Static {
+    pub(super) routes: Vec<Route>,
+}
+
+/// `learn` of `kernel`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Learn {
+    #[default]
+    None,
+    /// Those of other programs.
+    Alien,
+    /// The kernel's own too.
+    All,
+}
+
+/// `kernel`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Kernel {
+    pub(super) table: Option<u32>,
+    pub(super) metric: Option<u32>,
+    pub(super) persist: bool,
+    pub(super) learn: Learn,
+    /// `merge paths`: how many next hops at most.
+    pub(super) paths: Option<u8>,
+}
+
+/// `direct`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Direct {
+    pub(super) interfaces: Vec<Interface>,
+    /// Options that there is nothing for here: their words and where.
+    pub(super) not_here: Vec<(&'static str, At)>,
+}
+
+/// `rpki`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Rpki {
+    pub(super) remote: Option<Arc<str>>,
+    pub(super) port: Option<u16>,
+    pub(super) local: Option<IpAddr>,
+    /// Each with whether it is kept against what the cache says.
+    pub(super) refresh: Option<(u32, bool)>,
+    pub(super) retry: Option<(u32, bool)>,
+    pub(super) expire: Option<(u32, bool)>,
+    pub(super) least_version: Option<u32>,
+    pub(super) most_version: Option<u32>,
+    pub(super) not_here: Vec<(&'static str, At)>,
+}
+
+/// The options of a BFD session.
+#[derive(Clone, Debug, Default)]
+pub(super) struct BfdOptions {
+    pub(super) receive: Option<Duration>,
+    pub(super) send: Option<Duration>,
+    pub(super) multiplier: Option<u32>,
+    /// `keyed sha1` or `meticulous keyed sha1`, and which.
+    pub(super) meticulous: Option<bool>,
+    pub(super) password: Option<(Vec<u8>, u8)>,
+    pub(super) not_here: Vec<(&'static str, At)>,
+}
+
+/// `bfd`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Bfd {
+    pub(super) interfaces: Vec<(Vec<Interface>, BfdOptions)>,
+    pub(super) multihop: Option<BfdOptions>,
+    /// Sessions that no protocol asks for.
+    pub(super) neighbors: Option<At>,
+}
+
+/// `mrt`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Mrt {
+    pub(super) table: Option<Arc<str>>,
+    pub(super) filter: Option<Through>,
+    pub(super) file: Option<Arc<str>>,
+    pub(super) period: Option<u32>,
+}
+
+/// `bmp`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Bmp {
+    pub(super) station: Option<IpAddr>,
+    pub(super) port: Option<u16>,
+    pub(super) before: bool,
+    pub(super) after: bool,
+    pub(super) local: Option<At>,
+}
+
+/// `pipe`.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Pipe {}
+
+impl Reader<'_, '_> {
+    pub(super) fn static_option(
+        &mut self,
+        s: &mut Static,
+        channels: &mut Vec<Channel>,
+    ) -> Read<()> {
+        if self.phrase("route")? {
+            s.routes.push(self.route()?);
+        } else if self.phrase("check link")? {
+            self.switch()?;
+        } else if self.phrase("igp table")? {
+            self.table_name(0)?;
+        } else if !self.channel(channels)? {
+            return Err(self.p.words.unexpected("an option of a static protocol")?);
+        }
+        Ok(())
+    }
+
+    fn route(&mut self) -> Read<Route> {
+        let at = self.p.words.last().clone();
+        let Value::Net(net) = self.p.constant_term()? else {
+            return Err(self.p.wrong("Prefix expected"));
+        };
+        if self.phrase("mpls")? {
+            return Err(self.p.wrong("bgpfc has no static routes with labels"));
+        }
+        let ends = [
+            ("drop", To::Blackhole),
+            ("blackhole", To::Blackhole),
+            ("reject", To::Unreachable),
+            ("unreachable", To::Unreachable),
+            ("prohibit", To::Prohibit),
+            ("transit", To::Providers(Vec::new())),
+        ];
+        let mut to = None;
+        for (word, end) in ends {
+            if self.phrase(word)? {
+                to = Some(end);
+                break;
+            }
+        }
+        let to = match to {
+            Some(to) => to,
+            None if self.phrase("recursive")? => To::Recursive(self.address()?),
+            None if self.phrase("providers")? => {
+                let mut all = vec![self.p.number()?];
+                while self.p.words.sign(",")? {
+                    all.push(self.p.number()?);
+                }
+                To::Providers(all)
+            }
+            None => match self.hops()? {
+                hops if hops.is_empty() => To::Nothing,
+                hops => To::Via(hops),
+            },
+        };
+        if matches!(to, To::Providers(_)) != matches!(net, Net::Aspa(_)) && to != To::Nothing {
+            return Err(self.p.wrong("Provider settings available only for ASPA"));
+        }
+        let with = if self.p.words.sign("{")? {
+            Some(self.p.settings()?)
+        } else {
+            None
+        };
+        Ok(Route { at, net, to, with })
+    }
+
+    fn hops(&mut self) -> Read<Vec<Hop>> {
+        let mut all: Vec<Hop> = Vec::new();
+        loop {
+            if self.phrase("via")? {
+                let mut hop = Hop {
+                    gateway: None,
+                    interface: None,
+                    weight: 1,
+                    not_here: None,
+                };
+                match self.p.value()? {
+                    Value::Text(t) => hop.interface = Some(t),
+                    Value::Ip(a) => {
+                        hop.gateway = Some(a);
+                        if self.p.words.sign("%")? {
+                            hop.interface = Some(self.p.name()?.into());
+                        }
+                    }
+                    _ => return Err(self.p.wrong("String or IP address constant expected")),
+                }
+                all.push(hop);
+                continue;
+            }
+            let Some(hop) = all.last_mut() else {
+                return Ok(all);
+            };
+            if self.phrase("dev")? {
+                hop.interface = Some(self.p.text()?);
+            } else if self.phrase("weight")? {
+                hop.weight = self.bounded(1, 256)?;
+            } else if self.phrase("onlink")? {
+                if self.hop_switch()? {
+                    hop.not_here = Some("onlink");
+                }
+            } else if self.phrase("bfd")? {
+                if self.hop_switch()? {
+                    hop.not_here = Some("bfd");
+                }
+            } else if self.phrase("mpls")? {
+                hop.not_here = Some("mpls");
+                self.p.number()?;
+                while self.p.words.sign("/")? {
+                    self.p.number()?;
+                }
+            } else {
+                return Ok(all);
+            }
+        }
+    }
+
+    /// A switch of a next hop, after which more of them may come.
+    fn hop_switch(&mut self) -> Read<bool> {
+        let ends = match self.p.words.peek()? {
+            Token::Word(w) => matches!(
+                w.as_str(),
+                "via" | "dev" | "weight" | "onlink" | "bfd" | "mpls"
+            ),
+            Token::Sign(s) => *s == "{" || *s == ";",
+            _ => false,
+        };
+        if ends { Ok(true) } else { self.switch() }
+    }
+
+    pub(super) fn kernel_option(
+        &mut self,
+        k: &mut Kernel,
+        channels: &mut Vec<Channel>,
+    ) -> Read<()> {
+        if self.phrase("kernel table")? {
+            k.table = Some(self.p.number()?);
+        } else if self.phrase("metric")? {
+            k.metric = Some(self.p.number()?);
+        } else if self.phrase("netlink rx buffer")? {
+            self.p.number()?;
+        } else if self.phrase("persist")? {
+            k.persist = self.switch()?;
+        } else if self.phrase("scan time")? {
+            self.p.number()?;
+            self.note("bgpfcd follows the kernel's notifications and needs no scans");
+        } else if self.phrase("learn all")? {
+            k.learn = Learn::All;
+        } else if self.phrase("learn")? {
+            k.learn = if self.switch()? {
+                Learn::Alien
+            } else {
+                Learn::None
+            };
+        } else if self.phrase("graceful restart")? {
+            self.switch()?;
+            self.note("routes stay in the kernel for the neighbors with graceful restart");
+        } else if self.phrase("merge paths")? {
+            let on = if matches!(self.p.words.peek()?, Token::Word(w) if w == "limit") {
+                true
+            } else {
+                self.switch()?
+            };
+            let most = if self.phrase("limit")? {
+                self.bounded(1, 255)?
+            } else {
+                16
+            };
+            k.paths = on.then(|| u8::try_from(most).unwrap_or(u8::MAX));
+        } else if !self.channel(channels)? {
+            return Err(self.p.words.unexpected("an option of a kernel protocol")?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn device_option(&mut self) -> Read<()> {
+        if self.phrase("scan time")? {
+            self.p.number()?;
+            self.note("bgpfcd follows the kernel's notifications and needs no scans");
+            return Ok(());
+        }
+        if !self.phrase("interface")? {
+            return Err(self.p.words.unexpected("an option of a device protocol")?);
+        }
+        self.interfaces()?;
+        if self.p.words.sign("{")? {
+            while !self.p.words.sign("}")? {
+                if !self.phrase("preferred")? {
+                    return Err(self.p.words.unexpected("PREFERRED")?);
+                }
+                self.address()?;
+                self.p.words.expect(";")?;
+            }
+        }
+        self.note("the address of a session is the one the kernel chooses, or `source address`");
+        Ok(())
+    }
+
+    pub(super) fn direct_option(
+        &mut self,
+        d: &mut Direct,
+        channels: &mut Vec<Channel>,
+    ) -> Read<()> {
+        if self.phrase("interface")? {
+            d.interfaces.extend(self.interfaces()?);
+        } else if self.phrase("check link")? {
+            self.switch()?;
+        } else if self.phrase("host")? {
+            let at = self.p.words.last().clone();
+            if self.switch()? {
+                d.not_here.push(("host", at));
+            }
+        } else if self.phrase("prefix")? {
+            let at = self.p.words.last().clone();
+            if !self.switch()? {
+                d.not_here.push(("prefix no", at));
+            }
+        } else if !self.channel(channels)? {
+            return Err(self.p.words.unexpected("an option of a direct protocol")?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn rpki_option(&mut self, r: &mut Rpki, channels: &mut Vec<Channel>) -> Read<()> {
+        if self.phrase("remote")? {
+            if r.remote.is_some() {
+                return Err(self.p.wrong("Only one cache server per protocol allowed"));
+            }
+            r.remote = Some(match self.p.value()? {
+                Value::Text(t) => t,
+                Value::Ip(a) => a.to_string().into(),
+                _ => return Err(self.p.wrong("String or IP address constant expected")),
+            });
+            if self.phrase("port")? {
+                r.port = u16::try_from(self.bounded(0, 65535)?).ok();
+            }
+        } else if self.phrase("port")? {
+            r.port = u16::try_from(self.bounded(0, 65535)?).ok();
+        } else if self.phrase("local address")? {
+            let at = self.p.words.last().clone();
+            r.local = Some(self.address()?);
+            r.not_here.push(("local address", at));
+        } else if self.phrase("refresh")? {
+            r.refresh = Some(self.interval(1, 86400)?);
+        } else if self.phrase("retry")? {
+            r.retry = Some(self.interval(1, 7200)?);
+        } else if self.phrase("expire")? {
+            r.expire = Some(self.interval(600, 172_800)?);
+        } else if self.phrase("ignore max length")? {
+            let at = self.p.words.last().clone();
+            if self.switch()? {
+                r.not_here.push(("ignore max length", at));
+            }
+        } else if self.phrase("min version")? {
+            r.least_version = Some(self.bounded(0, 2)?);
+        } else if self.phrase("max version")? {
+            r.most_version = Some(self.bounded(0, 2)?);
+        } else if self.phrase("transport")? {
+            self.transport(r)?;
+        } else if !self.channel(channels)? {
+            return Err(self.p.words.unexpected("an option of an rpki protocol")?);
+        }
+        Ok(())
+    }
+
+    fn interval(&mut self, least: u32, most: u32) -> Read<(u32, bool)> {
+        let keep = self.phrase("keep")?;
+        Ok((self.bounded(least, most)?, keep))
+    }
+
+    fn transport(&mut self, r: &mut Rpki) -> Read<()> {
+        let at = self.p.words.last().clone();
+        if !self.phrase("tcp")? {
+            return Err(self
+                .p
+                .wrong("bgpfc talks to caches over plain TCP alone (docs/config.md, `rpki`)"));
+        }
+        if !self.p.words.sign("{")? {
+            return Ok(());
+        }
+        while !self.p.words.sign("}")? {
+            if self.phrase("authentication none")? {
+            } else if self.phrase("authentication md5")? {
+                r.not_here.push(("authentication md5", at.clone()));
+            } else if self.phrase("password")? {
+                self.p.text()?;
+            } else {
+                return Err(self.p.words.unexpected("AUTHENTICATION or PASSWORD")?);
+            }
+            self.p.words.expect(";")?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn bfd_option(&mut self, b: &mut Bfd) -> Read<()> {
+        if self.phrase("interface")? {
+            let of = self.interfaces()?;
+            let with = if self.p.words.sign("{")? {
+                self.bfd_options()?
+            } else {
+                BfdOptions::default()
+            };
+            b.interfaces.push((of, with));
+        } else if self.phrase("multihop")? {
+            b.multihop = Some(if self.p.words.sign("{")? {
+                self.bfd_options()?
+            } else {
+                BfdOptions::default()
+            });
+        } else if self.phrase("neighbor")? {
+            b.neighbors = Some(self.p.words.last().clone());
+            self.address()?;
+            if self.p.words.sign("%")? {
+                self.p.name()?;
+            } else if self.phrase("dev")? {
+                self.p.text()?;
+            }
+            if self.phrase("local")? {
+                self.address()?;
+            }
+            if self.phrase("multihop")? {
+                self.switch()?;
+            }
+        } else if self.phrase("strict bind")? || self.phrase("zero udp6 checksum rx")? {
+            self.switch()?;
+        } else if self.phrase("express thread group")? {
+            self.p.name()?;
+        } else if self.phrase("accept")? {
+            let kinds = ["ipv4", "ipv6", "direct", "multihop"].map(|k| (k, ()));
+            while self.one_of(&kinds)?.is_some() {}
+            self.note("only packets of the sessions there are, are taken");
+        } else {
+            return Err(self.p.words.unexpected("an option of a bfd protocol")?);
+        }
+        Ok(())
+    }
+
+    /// After `{`: the options of a session.
+    pub(super) fn bfd_options(&mut self) -> Read<BfdOptions> {
+        let mut o = BfdOptions::default();
+        while !self.p.words.sign("}")? {
+            if self.phrase("interval")? {
+                o.receive = Some(self.time()?);
+                o.send = o.receive;
+            } else if self.phrase("min rx interval")? {
+                o.receive = Some(self.time()?);
+            } else if self.phrase("min tx interval")? {
+                o.send = Some(self.time()?);
+            } else if self.phrase("idle tx interval")? {
+                self.time()?;
+            } else if self.phrase("multiplier")? {
+                o.multiplier = Some(self.bounded(1, 255)?);
+            } else if self.phrase("passive")? {
+                let at = self.p.words.last().clone();
+                if self.switch()? {
+                    o.not_here.push(("passive", at));
+                }
+            } else if self.phrase("graceful")? {
+            } else if self.phrase("authentication")? {
+                let at = self.p.words.last().clone();
+                let kinds = [
+                    ("none", None),
+                    ("keyed sha1", Some(false)),
+                    ("meticulous keyed sha1", Some(true)),
+                ];
+                if let Some(kind) = self.one_of(&kinds)? {
+                    o.meticulous = kind;
+                } else {
+                    let others = ["simple", "keyed md5", "meticulous keyed md5"];
+                    match self.one_of(&others.map(|w| (w, w)))? {
+                        Some(w) => o.not_here.push((w, at)),
+                        None => return Err(self.p.words.unexpected("a kind of authentication")?),
+                    }
+                }
+            } else if self.phrase("password")? || self.phrase("key")? {
+                self.bfd_password(&mut o)?;
+            } else {
+                return Err(self.p.words.unexpected("an option of a BFD session")?);
+            }
+            self.p.words.expect(";")?;
+        }
+        Ok(o)
+    }
+
+    fn bfd_password(&mut self, o: &mut BfdOptions) -> Read<()> {
+        let at = self.p.words.last().clone();
+        let secret = self.secret()?;
+        let mut id = 1;
+        if self.p.words.sign("{")? {
+            while !self.p.words.sign("}")? {
+                if self.phrase("id")? {
+                    id = u8::try_from(self.bounded(0, 255)?).unwrap_or(u8::MAX);
+                } else {
+                    // When it is to be used, and with what.
+                    o.not_here.push(("password with times", at.clone()));
+                    while !matches!(self.p.words.peek()?, Token::Sign(";") | Token::End) {
+                        self.p.words.take()?;
+                    }
+                }
+                self.p.words.expect(";")?;
+            }
+        }
+        if o.password.is_some() {
+            o.not_here.push(("more than one password", at));
+        }
+        o.password = Some((secret, id));
+        Ok(())
+    }
+
+    pub(super) fn mrt_option(&mut self, m: &mut Mrt) -> Read<()> {
+        if self.phrase("table")? {
+            m.table = Some(if matches!(self.p.words.peek()?, Token::Text(_)) {
+                self.p.text()?
+            } else {
+                self.table_name(0)?
+            });
+        } else if matches!(self.p.words.peek()?, Token::Word(w) if w == "filter" || w == "where") {
+            m.filter = self.through()?;
+        } else if self.phrase("filename")? {
+            m.file = Some(self.p.text()?);
+        } else if self.phrase("period")? {
+            m.period = Some(self.p.number()?);
+        } else if self.phrase("always add path")? {
+            self.switch()?;
+        } else {
+            return Err(self.p.words.unexpected("an option of an mrt protocol")?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn bmp_option(&mut self, b: &mut Bmp) -> Read<()> {
+        if self.phrase("station address")? {
+            loop {
+                if self.phrase("ip")? {
+                    b.station = Some(self.address()?);
+                } else if self.phrase("port")? {
+                    b.port = u16::try_from(self.bounded(1, 65535)?).ok();
+                } else {
+                    break;
+                }
+            }
+        } else if self.phrase("local address")? {
+            b.local = Some(self.p.words.last().clone());
+            self.address()?;
+        } else if self.phrase("system description")? || self.phrase("system name")? {
+            self.p.text()?;
+            self.note("the station is told the host name and the version of bgpfcd");
+        } else if self.phrase("monitoring rib in pre_policy")? {
+            b.before = self.switch()?;
+        } else if self.phrase("monitoring rib in post_policy")? {
+            b.after = self.switch()?;
+        } else if self.phrase("tx buffer limit")? {
+            self.p.number()?;
+            self.note("the queue to a station has a size of its own");
+        } else {
+            return Err(self.p.words.unexpected("an option of a bmp protocol")?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn pipe_option(&mut self, _: &mut Pipe) -> Read<()> {
+        Err(self
+            .p
+            .wrong("bgpfc has one table for each kind of routes, which a `pipe` has no use for"))
+    }
+}

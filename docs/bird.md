@@ -1,0 +1,95 @@
+# In the place of BIRD
+
+bgpfcd runs a configuration that is written for BIRD 3 as it stands, and answers BIRD's
+commands. What it cannot do as BIRD does it refuses, with the line and the reason: it never
+passes over anything without a word. This page says how to use that, what is there and what
+is not. It was written against BIRD 3.4.1, and the comparisons it speaks of are with that.
+
+BIRD's source and its help texts were read to find out how it behaves; none of either is in
+bgpfc.
+
+## Use
+
+```
+ln -s /usr/local/bin/bgpfcd   /usr/local/sbin/bird
+ln -s /usr/local/bin/bgpfcctl /usr/local/sbin/birdc
+bird -p -c /etc/bird/bird.conf          # can it run? says what not, or nothing
+bird -f -u bird -g bird                 # as the unit of the distribution starts it
+birdc show protocols
+```
+
+By the name `bird` bgpfcd takes the arguments that BIRD has (`bird --help`), with
+`/etc/bird/bird.conf` for the file without `-c`. By the name `birdc` or `birdcl`, bgpfcctl is
+BIRD's client, with `-s`, `-r`, `-v` and `-l`. Both look for the socket at `/run/bird/bird.ctl`,
+where Debian and Ubuntu have it.
+
+By its own name bgpfcd does the same with `-c FILE`: a file is taken to be in BIRD's language
+or in bgpfcd's own ([`config.md`](config.md)) by the first statement that only one of the two
+has. `birdc` of BIRD itself works with it as well.
+
+What `bird -p` says of a file is the way to find out whether bgpfcd can take the place of BIRD
+on a router. A line that begins with the file and a place is an error. `warning:` stands before
+what the file asks for that makes no difference here, such as `scan time`.
+
+## The configuration
+
+| Statement | |
+|---|---|
+| `include`, `define`, `function`, `filter`, `attribute`, `template`, `protocol ... from` | yes, `include` with patterns |
+| `router id`, also `from` interfaces, or none | yes: without one the lowest address |
+| `log` to `stderr`, `syslog` or a file, with a limit and classes | yes, in the form that bgpfcd's log has. Not `udp`, nor `fixed` |
+| `hostname`, `cli`, `graceful restart wait`, `timeformat` | yes; times are as without `timeformat` |
+| `threads`, `debug`, `watchdog`, the options of tables | nothing that they would change |
+| `ipv4 table`, `ipv6 table`, `roa4 table`, ... | one of each kind. `master4`, `master6` or others, but not two |
+| `protocol bgp` | yes: see below |
+| `protocol static` | `via` a router or an interface, `recursive`, `blackhole`, `unreachable`, `prohibit`, with attributes in braces. Not several next hops for a route, nor two routes to one prefix, nor ROAs |
+| `protocol kernel` | `export`, `metric`, `kernel table`, `learn`, `persist`, `merge paths`; of its attributes `krt_prefsrc` alone |
+| `protocol direct`, `protocol device` | yes, with patterns of interfaces |
+| `protocol rpki` | over TCP, with `roa4`, `roa6` and `aspa` tables. Of several caches the first that answers is asked, not all |
+| `protocol bfd` | `interface` and `neighbor` options that hold for the neighbors of BGP |
+| `protocol mrt`, `protocol bmp` | yes |
+| `protocol ospf` | not in the same file: bgpfc-igpd has one of its own ([`igp.md`](igp.md)) |
+| `protocol pipe`, `l3vpn`, `evpn`, `aggregator`, `rip`, `babel`, `radv`, `mpls` | no |
+
+Routes to the kernel have the protocol number and the metric that BIRD gives them (12 and
+32), so that whichever of the two is started finds what the other left.
+
+**BGP.** Every option of the manual is read. These are refused: `capabilities off`, `enable
+as4 off`, `default bgp_med` other than 0, `prefer older`, `interface range`, `onlink`, `cost`
+and `aigp originate` for a channel, `strict bind` together with `free bind`, and the
+limits of restart and stale times. `path metric`, `med metric` and `igp metric` have to be the
+same for all neighbors, as have `rr cluster id` and the confederation. The time that BIRD waits
+after errors (`error wait time`, `connect delay time`) is bgpfcd's own.
+
+**Filters.** The language is whole: variables, functions, `case`, `for`, sets, path masks, all
+types and their methods, custom attributes. The outcomes of its expressions and those of
+BIRD's own test file agree with BIRD, but for values of the types `flow4`, `flow6` and `evpn`,
+which are refused. A filter cannot
+read or set what bgpfcd does not tell filters of a route: `gw`, `ifname`, `ifindex`, `weight`,
+`onlink`, `igp_metric`, `local_metric` and what is about MPLS. `roa_check()` takes the route's own prefix and
+the last AS of its path, given or not, and there is no `aspa_check()`: `local role` has bgpfcd
+verify paths by itself.
+
+**What goes on the wire** is the same: the attributes of every route, the next hop among them,
+which a neighbor on the same link is told as it is, and which routes are kept back. Two things
+nobody acts on differ: the order of the capabilities in an OPEN, and the Partial bit (RFC 4271
+§4.3), which BIRD sets on communities that a filter adds to a route that had none.
+
+**Next hops** resolve in the kernel's routing table, in which bgpfcd sees all routes but its
+own, and through the static routes of the file. In BIRD they resolve in a table of its own, in
+which the kernel's routes are only with `learn`, and routes of BGP as well.
+
+## The commands
+
+[`control.md`](control.md), "BIRD's commands", lists them. `eval`, `where` and `filter` know the
+functions, filters, constants and attributes of the file. The answers have BIRD's lines, words and
+numbers. What differs:
+
+- The networks of `show route` are in order, where BIRD has them as they lie in its table.
+- The communities of a route are in order, where BIRD has them as they came and were added.
+- `Internal route handling values` are BIRD's numbers for its routes, of which there are none here: they
+  are 0.
+- `Route change stats` have `---` for what bgpfcd does not count.
+- `show memory` says what the process has, all together, and `show status` that it is bgpfc
+  that answers for BIRD 3.4.1.
+- `hostentry` and `local_metric` are not shown.

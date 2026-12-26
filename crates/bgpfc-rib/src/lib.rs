@@ -73,6 +73,7 @@ mod damping;
 pub mod decision;
 pub mod edge;
 pub mod export;
+mod extra;
 mod flows;
 mod groups;
 mod labels;
@@ -131,6 +132,7 @@ pub use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RouteOrigin, RovState, St
 pub use damping::{Damped, Damping};
 pub use decision::{Candidate, Neighbor, Ranking};
 pub use export::{Batch, Source};
+pub use extra::Extra;
 pub use flows::FlowValidation;
 pub use limits::{Counted, LimitReport, Over, PrefixLimit};
 pub use monitor::{Change, Watch};
@@ -138,8 +140,8 @@ pub use multipath::{Hops, Multipath};
 pub use names::Names;
 pub use orf::{Cleared, Filtered};
 pub use peer::{
-    Ases, EnhancedRefresh, LocalAs, LongLived, PathLimit, PeerInfo, RouteServer, SessionOptions,
-    SrDomain,
+    Ases, Compares, EnhancedRefresh, Link, LocalAs, LongLived, Passes, PathLimit, PeerInfo,
+    Rejected, RouteServer, SessionOptions, SrDomain,
 };
 pub use pool::AttrPool;
 pub use reflection::{Reflection, Reflector};
@@ -155,7 +157,7 @@ pub use aggregate::Aggregation;
 use aggregate::{Aggregates, Moved, Seen, Summaries};
 use limits::{Limits, Past};
 use local::Locals;
-pub use local::{LocalSource, Network, Origination};
+pub use local::{LocalSource, Network, Origination, OwnMarks};
 use nexthop::IgpCost;
 use nexthop::{
     Hop, KernelChange, KernelTable, KernelUpdate, NextHopReport, NextHops, NextHopsChanged, Shift,
@@ -175,7 +177,7 @@ pub enum Verdict {
     /// Keep the route with its attributes as they are.
     Accept,
     /// Keep the route with these attributes instead.
-    Modified(PathAttrs),
+    Modified(Box<PathAttrs>),
     /// Drop the route.
     Reject,
 }
@@ -382,6 +384,40 @@ pub trait Policies: Send + std::marker::Sync {
         false
     }
 
+    /// Whether and how the best route to `prefix`, which is `from` that peer and used with
+    /// the state `rov`, goes to the kernel. The default has all of them go as they are.
+    fn for_kernel(
+        &self,
+        _from: IpAddr,
+        _family: AddressFamily,
+        _prefix: Prefix,
+        _attrs: &AttrSet,
+        _rov: RovState,
+    ) -> ForKernel {
+        ForKernel::AsItIs
+    }
+
+    /// Whether [`Policies::for_kernel`] ever says anything but [`ForKernel::AsItIs`]:
+    /// `false` spares asking it.
+    fn filters_kernel(&self) -> bool {
+        false
+    }
+
+    /// Of a configuration that announces the networks of interfaces: which of its sources
+    /// takes the network `prefix` that the interface `name` has the address `addr` in, if one
+    /// does ([`Extra::source`]).
+    fn direct(&self, _prefix: Prefix, _addr: IpAddr, _name: &str) -> Option<u16> {
+        None
+    }
+
+    /// Whether what they say goes as it does in BIRD, where that differs from what bgpfc has
+    /// for its own language: export policy can change every attribute of a reflected route
+    /// (RFC 4456 §10 "SHOULD NOT"), and the well-known communities of our own routes are for
+    /// the neighbors alone.
+    fn as_in_bird(&self) -> bool {
+        false
+    }
+
     /// Whether export policy makes the same of every route for `a` as for `b`, two
     /// peers whose sessions differ in the address and the AS of the peer alone, so
     /// that it needs to be asked once for both. `false`, the default, is always
@@ -401,6 +437,17 @@ pub trait Policies: Send + std::marker::Sync {
     }
 }
 
+/// What the kernel gets of a route ([`Policies::for_kernel`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForKernel {
+    /// The route.
+    AsItIs,
+    /// Nothing.
+    Nothing,
+    /// The route, with this address for what this host sends by it itself.
+    From(IpAddr),
+}
+
 /// The validation state of a route as it leaves. RFC 8893 §3: "When applied
 /// to egress policy, validation state MUST be determined using the effective
 /// origin AS of the route as it will (or would) be announced to the peer.
@@ -412,6 +459,17 @@ pub struct Egress<'a> {
     /// The state the route is used with: the one import policy set, else the
     /// one the lookup gave it.
     pub used: RovState,
+    /// The neighbor that the route is from, or what stands for a source of our own
+    /// ([`LocalSource`]), and what kind of a neighbor that is.
+    pub from: (IpAddr, PeerKind),
+    /// Whether it is sent: what an operator is shown is what policy makes of the attributes,
+    /// without the next hop that the session gives it.
+    pub is_sent: bool,
+    /// Whether the next hop of the route is on the one link to the neighbor, who may be told
+    /// of it as it is.
+    pub on_link: bool,
+    /// Of a route of our own that goes to a router: that one.
+    pub gateway: Option<IpAddr>,
     /// The destination.
     prefix: Prefix,
     /// The path the route was received with.
@@ -1621,6 +1679,7 @@ impl Rib {
         }
         let families = info.families.clone();
         info.options.link_local = self.s.link_local(&info);
+        info.options.link = self.s.link(&info);
         // RFC 7313 §4: a peer that advertised Graceful Restart sends the
         // End-of-RIB of every family it exchanges (RFC 4724 §2), and a
         // `BoRR` for a family waits for it.
@@ -2661,8 +2720,13 @@ impl Rib {
         // run of them.
         let mut last: Option<(Target, Option<Hop>)> = None;
         routes.filter_map(move |(p, d)| {
+            let asked = |hops| {
+                let of = (p.family(), p);
+                let hops = self.s.to_kernel(of, &self.s.best(d)?, Some(hops))?;
+                Some((p, hops))
+            };
             if let Some(hops) = self.s.several.get(p) {
-                return Some((p, hops.clone()));
+                return asked(hops.clone());
             }
             let key = self.s.pool().next_hop(d.best()?);
             let hop = match last {
@@ -2673,7 +2737,7 @@ impl Rib {
                     hop
                 }
             };
-            Some((p, Hops::One(hop?)))
+            asked(Hops::One(hop?))
         })
     }
 
@@ -2785,7 +2849,10 @@ impl Rib {
     /// one, than ours is now on the network shared with a peer.
     fn follow_link_locals(&mut self, now: Instant, out: &mut impl Sink) {
         let changed: Vec<IpAddr> = (self.peers())
-            .filter(|p| p.local_addr.is_ipv6() && self.s.link_local(p) != p.options.link_local)
+            .filter(|p| {
+                p.local_addr.is_ipv6() && self.s.link_local(p) != p.options.link_local
+                    || self.s.link(p) != p.options.link
+            })
             .map(|p| p.addr)
             .collect();
         for addr in changed {
@@ -2793,9 +2860,10 @@ impl Rib {
                 continue;
             };
             let link_local = self.s.link_local(&self.s.peer(id).info);
+            let link = self.s.link(&self.s.peer(id).info);
             self.s.regroup();
             let info = &mut self.s.peer_mut(id).info;
-            info.options.link_local = link_local;
+            (info.options.link_local, info.options.link) = (link_local, link);
             for family in info.families.clone() {
                 self.refresh(addr, family, now, out);
             }
@@ -2814,7 +2882,12 @@ impl Rib {
     /// RFC 4271 §9.1.2: "If either the immediate next-hop or the IGP cost to
     /// the `NEXT_HOP` (where the `NEXT_HOP` is resolved through an IGP route)
     /// changes, Phase 2 Route Selection MUST be performed again."
-    fn next_hops_moved(&mut self, shifts: &[(Target, Shift)], now: Instant, out: &mut impl Sink) {
+    pub(crate) fn next_hops_moved(
+        &mut self,
+        shifts: &[(Target, Shift)],
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
         if shifts.is_empty() {
             self.settle_next_hops(now, out);
             return;
@@ -2873,6 +2946,31 @@ impl Rib {
                 }));
             }
         }
+    }
+
+    /// Where the kernel's route to `prefix` itself sends what it matches: that of a route of
+    /// our own which stands for it.
+    ///
+    /// Time: O(log n), n the kernel's routes.
+    #[must_use]
+    pub fn kernel_way(&self, prefix: Prefix) -> Option<nexthop::Via> {
+        let on = self.s.nexthops.networks_of(prefix).next();
+        let on = on.map(|(n, _)| nexthop::Via::Unicast {
+            gateway: None,
+            oif: n.index,
+            onlink: false,
+            labels: bgpfc_wire::encap::Stack::default(),
+        });
+        self.s.nexthops.kernel_way(prefix).or(on)
+    }
+
+    /// Whether the kernel is given the best route to `prefix`.
+    ///
+    /// Time: O(1), and what policy takes.
+    #[must_use]
+    pub fn goes_to_kernel(&self, family: AddressFamily, prefix: Prefix) -> bool {
+        let best = (self.tables.get(family)).and_then(|t| self.s.best(t.get(prefix)?));
+        best.is_some_and(|b| self.s.given(prefix, &b).is_some())
     }
 
     /// Every next hop the routes in the Adj-RIBs-In use, in address order:
@@ -3098,10 +3196,12 @@ impl Rib {
                 }
                 let by = self.s.exporting();
                 let best = self.s.pool().open(packed);
-                let egress = self.s.egress(by, prefix, &best, to);
+                let egress = Egress {
+                    is_sent: false,
+                    ..self.s.egress(by, prefix, &best, to)
+                };
                 let attrs = &best.attrs;
-                // No policy can have those go there that say themselves where they stay.
-                if export::stays(attrs, to) {
+                if by.stays(source, attrs, to) {
                     return None;
                 }
                 let names = self.s.cx.names.subject(prefix);
@@ -3111,7 +3211,9 @@ impl Rib {
                     Verdict::Modified(a) => Some(a.pack()),
                     Verdict::Reject => None,
                 };
-                let goes = |a: &Arc<AttrSet>| export::permitted(family, a, to);
+                // No policy can have those go there that may not.
+                let goes =
+                    |a: &Arc<AttrSet>| by.policies.as_in_bird() || export::permitted(family, a, to);
                 if !accepted.as_ref().is_none_or(goes) {
                     return None;
                 }
@@ -3624,6 +3726,8 @@ impl Sessions {
             next_hop.or_else(|| new.and_then(|r| self.nexthops.hop(r.next_hop()).map(Hops::One)));
         let previous = previous
             .or_else(|| old.and_then(|r| self.nexthops.hop_before(r.next_hop()).map(Hops::One)));
+        let next_hop = new.and_then(|r| self.to_kernel((family, prefix), r, next_hop));
+        let previous = old.and_then(|r| self.to_kernel((family, prefix), r, previous));
         // A route of our own that the kernel has is not installed.
         let hops = next_hop.is_some() || previous.is_some();
         if hops && (route_changed || next_hop != previous) {
@@ -3646,6 +3750,28 @@ impl Sessions {
         }
         if route_changed && let Some(chosen) = &mut self.chosen {
             chosen.push((family, prefix));
+        }
+    }
+
+    /// What the kernel gets of `route`, which goes through `hops`.
+    ///
+    /// Time: O(1), and what policy takes if it has a say in it.
+    pub(crate) fn to_kernel(
+        &self,
+        (family, prefix): (AddressFamily, Prefix),
+        route: &Route,
+        hops: Option<Hops>,
+    ) -> Option<Hops> {
+        let hops = hops?;
+        if !self.cx.policies.filters_kernel() {
+            return Some(hops);
+        }
+        let from = self.peer(route.peer).info.addr;
+        let rov = route.effective_rov();
+        match (self.cx.policies).for_kernel(from, family, prefix, &route.attrs, rov) {
+            ForKernel::AsItIs => Some(hops),
+            ForKernel::Nothing => None,
+            ForKernel::From(source) => Some(hops.with_source(source)),
         }
     }
 
@@ -3808,6 +3934,16 @@ impl Sessions {
             // RFC 6811 §3: the state policy set is the one the route is used
             // with, here too.
             used: best.effective_rov(),
+            from: (
+                self.peer(best.peer).info.addr,
+                self.peer(best.peer).info.kind,
+            ),
+            is_sent: true,
+            on_link: self.on_link(best, to),
+            gateway: (LocalSource::of(self.peer(best.peer).info.addr))
+                .and_then(|_| self.nexthops.hop_to(best.next_hop()))
+                .filter(|h| !h.is_discard())
+                .map(|h| h.gateway),
             prefix,
             received: best.received().as_path(),
             // With both ASes in front, ours is the one behind.
@@ -3818,6 +3954,32 @@ impl Sessions {
                     .map_or(ours, |l| l.asn),
             ),
             source: by.validation,
+        }
+    }
+
+    /// Whether the next hop of `best` is on the one link to `to`: it came over that, or, of a
+    /// route of our own, its packets go there.
+    ///
+    /// Time: O(1).
+    fn on_link(&self, best: &Route, to: &PeerInfo) -> bool {
+        let Some(link) = to.options.link.interface() else {
+            return false;
+        };
+        let from = &self.peer(best.peer).info;
+        let on = match LocalSource::of(from.addr) {
+            Some(_) => self.nexthops.hop_to(best.next_hop()).and_then(|h| h.oif),
+            None => from.options.link.interface(),
+        };
+        on == Some(link)
+    }
+
+    /// [`peer::SessionOptions::link`] of `to` as things are now.
+    ///
+    /// Time: O(1).
+    fn link(&self, to: &PeerInfo) -> Link {
+        match to.options.link {
+            Link::Apart => Link::Apart,
+            Link::Shared(_) => Link::Shared(self.nexthops.interface(to.addr)),
         }
     }
 
@@ -3918,7 +4080,7 @@ impl Sessions {
             return Next::Same;
         };
         *last = last.filter(|_| plain);
-        if export::stays(&best.attrs, to) {
+        if by.stays(source, &best.attrs, to) {
             return Next::Nothing;
         }
         let exported = match verdict {
@@ -3947,7 +4109,7 @@ impl Sessions {
                 // route, the attribute is the route's own.
                 a.otc = best.attrs.otc();
                 a.reflection = best.attrs.reflection().map(|r| Box::new(r.clone()));
-                if reflected {
+                if reflected && !by.policies.as_in_bird() {
                     reflection::keep(&best.attrs, &mut a);
                 }
                 if long_lived {
@@ -3960,7 +4122,7 @@ impl Sessions {
                 if self.label(by, (family, prefix), best, &mut a, to).is_none() {
                     return Next::Nothing;
                 }
-                let a = Arc::<AttrSet>::from(a);
+                let a = Arc::<AttrSet>::from(*a);
                 export::permitted(family, &a, to).then_some(Exported::Changed(a))
             }
         };
@@ -4425,6 +4587,16 @@ struct Exporting<'a> {
     members: Option<&'a members::Members>,
 }
 
+impl Exporting<'_> {
+    /// Whether the communities of a route from `source` keep it from `to`.
+    ///
+    /// Time: O(c), c the communities.
+    fn stays(&self, source: Source, attrs: &AttrSet, to: &PeerInfo) -> bool {
+        export::stays(attrs, to)
+            && !(LocalSource::of(source.peer).is_some() && self.policies.as_in_bird())
+    }
+}
+
 /// What Phase 2 needs of the RIB: the peers the routes name, and the
 /// modes that may rank the routes by their validation verdicts.
 #[derive(Clone, Copy)]
@@ -4876,8 +5048,13 @@ fn admit(
     // Of the ASes we are in, the one the neighbor knows us by as well
     // (RFC 7705 §3.3): its own path does not come through us.
     let known_as = info.known_as(cx.us);
-    let us_again = cx.us.are_in(attrs.as_path())
+    let is_there = cx.us.are_in(attrs.as_path())
         || (known_as != cx.us.member && attrs.as_path().contains(known_as));
+    let us_again = is_there && {
+        let ours = |a: &Asn| [cx.us.member, cx.us.outside, known_as].contains(a);
+        let times = attrs.as_path().asns().filter(ours).count();
+        times > usize::from(info.options.own_as) && info.options.own_as < u8::MAX
+    };
     let by = if us_again {
         Some(Loop::As)
     } else {
@@ -5275,10 +5452,13 @@ fn judge(
             // The mark of a MED export policy set (RFC 4271 §5.1.4).
             let ours = LocalSource::of(info.addr).is_some();
             // One of a route of our own is ours whoever set it.
-            a.marks.med = ours && a.med.is_some();
+            a.marks.med = ours && a.med.is_some() && !policies.as_in_bird();
             if !family.is_unicast() {
                 a.marks.forward = Forward::Nowhere;
-            } else if ours && a.marks.forward == Forward::NextHop {
+            } else if ours
+                && a.marks.forward == Forward::NextHop
+                && attrs.forward() != Forward::NextHop
+            {
                 a.marks.forward = Forward::Kernel;
             }
             // Nor does it reach the reflection attributes (RFC 4456 §10),
@@ -5286,7 +5466,7 @@ fn judge(
             a.marks.next_hop = false;
             a.reflection = attrs.reflection().map(|r| Box::new(r.clone()));
             a.signed = attrs.signed().map(|s| Box::new(s.clone()));
-            let a = nexthops.pool.intern(a);
+            let a = nexthops.pool.intern(*a);
             if let Some(did) = did {
                 let last = made.replace(Made {
                     peer: info.addr,
@@ -5316,7 +5496,7 @@ fn judge(
                     let import = policies.import(info, family, prefix, &a, rov);
                     !matches!(import.verdict, Verdict::Reject)
                 });
-            return if admitted {
+            return if admitted || info.options.rejected == Rejected::Held {
                 Judged::Held {
                     by: Held::Policy,
                     rov_set: None,

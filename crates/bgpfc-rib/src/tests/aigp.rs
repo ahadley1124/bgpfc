@@ -78,7 +78,7 @@ impl Policies for SelfTo8 {
         });
         // `set next-hop self all`: the route is a reflected one.
         a.marks.next_hop = true;
-        Verdict::Modified(a)
+        Verdict::Modified(a.into())
     }
 }
 

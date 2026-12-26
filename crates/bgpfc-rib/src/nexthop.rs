@@ -41,6 +41,7 @@ use bgpfc_wire::vpn::Label;
 use crate::Held;
 use crate::decision::Neighbor;
 use crate::labels::Labels;
+use crate::local::Way;
 use crate::peer::PeerInfo;
 use crate::pool::{AttrPool, Packed};
 use crate::sorted::{Listed, Sorted};
@@ -166,6 +167,8 @@ pub enum KernelUpdate {
         addresses: Vec<IpAddr>,
         /// The link-local address of each interface, by index, that has one.
         link_locals: Vec<(u32, Ipv6Addr)>,
+        /// The networks that the interfaces have addresses in.
+        networks: Vec<OnLink>,
     },
     /// Changes, in the order the kernel made them.
     Changes(Vec<KernelChange>),
@@ -198,6 +201,20 @@ pub enum KernelChange {
     AddressGone(IpAddr),
     /// The link-local address of an interface, or that it has none now.
     LinkLocal(u32, Option<Ipv6Addr>),
+    /// All the networks that the interfaces have addresses in now.
+    Networks(Vec<OnLink>),
+}
+
+/// A network that an interface has an address in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OnLink {
+    /// The network: of a link between two, or of an address that is one by itself, 32 or 128
+    /// bits.
+    pub prefix: Prefix,
+    /// The interface.
+    pub index: u32,
+    /// The address.
+    pub addr: IpAddr,
 }
 
 /// What a FIB route goes through: the immediate next hop and the
@@ -217,6 +234,8 @@ pub struct Hop {
     /// What packets are put into: what the route says ([`Target::encap`]) within the labels
     /// of the kernel route that resolves the next hop.
     pub encap: Encap,
+    /// The address that packets of our own go out with, if policy says one.
+    pub source: Option<IpAddr>,
 }
 
 /// What stands for the next hop of a route that the kernel has a route for
@@ -232,14 +251,40 @@ impl Hop {
         oif: None,
         onlink: false,
         encap: Encap::None,
+        source: None,
     };
 
-    /// Whether it is [`Hop::DISCARD`].
+    /// The same, and who sent a packet is told that the destination is unreachable (`RTN_UNREACHABLE`).
+    /// No host has an address in 0.0.0.0/8 either.
+    pub const UNREACHABLE: Hop = Hop {
+        gateway: IpAddr::V4(Ipv4Addr::new(0, 0, 0, 7)),
+        ..Hop::DISCARD
+    };
+
+    /// The same, and who sent it is told that it is not allowed (`RTN_PROHIBIT`).
+    pub const PROHIBIT: Hop = Hop {
+        gateway: IpAddr::V4(Ipv4Addr::new(0, 0, 0, 8)),
+        ..Hop::DISCARD
+    };
+
+    /// All of those that go nowhere.
+    pub const DROPS: [Hop; 3] = [Hop::DISCARD, Hop::UNREACHABLE, Hop::PROHIBIT];
+
+    /// What a hop through `gateway` does with packets, if it is one of [`Hop::DROPS`].
+    ///
+    /// Time: O(1).
+    #[must_use]
+    pub fn drops(gateway: IpAddr) -> Option<&'static str> {
+        let at = Hop::DROPS.iter().position(|h| h.gateway == gateway)?;
+        Some(["blackhole", "unreachable", "prohibit"][at])
+    }
+
+    /// Whether it goes nowhere.
     ///
     /// Time: O(1).
     #[must_use]
     pub fn is_discard(&self) -> bool {
-        *self == Hop::DISCARD
+        Hop::DROPS.iter().any(|h| h.gateway == self.gateway)
     }
 }
 
@@ -322,8 +367,8 @@ impl fmt::Display for NextHopReport {
     /// ` onlink` when the gateway is, all that packets are put into when labels of the way there
     /// are part of it, and ` cost N` when there is one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.to.addr == Hop::DISCARD.gateway {
-            return f.write_str("blackhole");
+        if let Some(name) = Hop::drops(self.to.addr) {
+            return f.write_str(name);
         }
         match self.resolution {
             Resolution::Unresolved => write!(f, "{} unresolved", self.to),
@@ -468,10 +513,15 @@ fn link_locals() -> Prefix {
 pub(crate) struct Kernel {
     v4: Family,
     v6: Family,
+    /// The static routes of our own that go somewhere, which a next hop may resolve through
+    /// as well: BIRD has them in the one table with the others.
+    own: BTreeMap<Prefix, Via>,
     /// The addresses of this host, in canonical form.
     ours: HashSet<IpAddr>,
     /// The link-local address of each interface.
     link_locals: HashMap<u32, Ipv6Addr>,
+    /// The networks that the interfaces have addresses in, in their order.
+    networks: Vec<OnLink>,
     /// Where the costs come from.
     igp_cost: IgpCost,
 }
@@ -497,6 +547,11 @@ impl Kernel {
         }
     }
 
+    fn set_networks(&mut self, mut networks: Vec<OnLink>) {
+        networks.sort_unstable();
+        self.networks = networks;
+    }
+
     /// Remove the route with `prefix` and `metric`, if there is one.
     ///
     /// Time: O(log n).
@@ -508,11 +563,53 @@ impl Kernel {
     /// 4271 §9.1.2.1 1)), and of that prefix's routes the lowest metric,
     /// as the kernel chooses.
     ///
-    /// Time: O(w log n), w the prefix lengths in use: at most 33 or 129.
+    /// Time: O(w log n + s), w the prefix lengths in use, at most 33 or 129, and s our own
+    /// static routes that go somewhere.
     pub(crate) fn lookup(&self, addr: IpAddr) -> Option<(Prefix, u32, Via)> {
+        let kernels = self.lookup_kernel(addr);
+        let own = self.own.iter().filter(|(p, _)| p.covers(addr));
+        let own = own.max_by_key(|(p, _)| p.prefix_len());
+        match own {
+            Some((p, via)) if kernels.is_none_or(|(k, ..)| p.prefix_len() >= k.prefix_len()) => {
+                Some((*p, 0, *via))
+            }
+            _ => kernels,
+        }
+    }
+
+    /// The same, but for our own routes.
+    fn lookup_kernel(&self, addr: IpAddr) -> Option<(Prefix, u32, Via)> {
         match addr {
             IpAddr::V4(_) => self.v4.lookup(addr),
             IpAddr::V6(_) => self.v6.lookup(addr),
+        }
+    }
+
+    /// Where a static route that goes `way` sends packets now, if it is of use.
+    fn via(&self, way: &Way, names: &HashMap<u32, String>) -> Option<Via> {
+        let to = |gateway, oif| Via::Unicast {
+            gateway,
+            oif,
+            onlink: false,
+            labels: Stack::default(),
+        };
+        let on_link = |a| match self.lookup_kernel(a)?.2 {
+            Via::Unicast {
+                gateway: None, oif, ..
+            } => Some(oif),
+            _ => None,
+        };
+        match way {
+            Way::Gateway(a) => Some(to(Some(*a), on_link(*a)?)),
+            Way::Recursive(a) => match self.lookup_kernel(*a)?.2 {
+                Via::Unicast { gateway, oif, .. } => Some(to(Some(gateway.unwrap_or(*a)), oif)),
+                Via::Unreachable => None,
+            },
+            Way::Link(name) => {
+                let (oif, _) = names.iter().find(|(_, n)| *n == name)?;
+                Some(to(None, *oif))
+            }
+            Way::Drop(_) => Some(Via::Unreachable),
         }
     }
 
@@ -562,6 +659,7 @@ impl Kernel {
                             None => return Resolution::Unresolved,
                         },
                     },
+                    source: None,
                 },
                 through: Some(through),
                 cost: match (self.igp_cost, gateway) {
@@ -586,6 +684,18 @@ impl Kernel {
                     gateway: None, oif, ..
                 },
             ) if net.covers(ours) => self.link_locals.get(&oif).copied(),
+            _ => None,
+        }
+    }
+
+    /// The interface that `peer` is on the network of, if it is on one.
+    ///
+    /// Time: O(1).
+    pub(crate) fn interface(&self, peer: IpAddr) -> Option<u32> {
+        match self.lookup_kernel(peer)?.2 {
+            Via::Unicast {
+                gateway: None, oif, ..
+            } => Some(oif),
             _ => None,
         }
     }
@@ -735,8 +845,10 @@ pub(crate) struct NextHops {
     core: Option<Kernel>,
     /// Where the costs come from, also before there is a table.
     igp_cost: IgpCost,
-    /// Interface names by index, for display.
+    /// Interface names by index.
     names: HashMap<u32, String>,
+    /// Our own static routes that go somewhere.
+    ways: Vec<(Prefix, Way)>,
     /// The next hops, by slot; a free slot is reused.
     slots: Vec<Option<Tracked>>,
     index: HashMap<Target, u32>,
@@ -808,10 +920,10 @@ impl NextHops {
         if addr == KERNELS {
             return Resolution::Kernel;
         }
-        if addr == Hop::DISCARD.gateway {
+        if let Some(drops) = Hop::DROPS.iter().find(|d| d.gateway == addr) {
             // Whatever the kernel has: there is nothing to reach.
             return Resolution::Resolved {
-                hop: Hop::DISCARD,
+                hop: *drops,
                 through: None,
                 cost: 0,
             };
@@ -827,6 +939,7 @@ impl NextHops {
                         oif,
                         onlink: false,
                         encap: Encap::None,
+                        source: None,
                     },
                     through: None,
                     cost: 0,
@@ -841,6 +954,7 @@ impl NextHops {
                     oif: None,
                     onlink: false,
                     encap: Encap::None,
+                    source: None,
                 },
                 through: None,
                 cost: 0,
@@ -858,6 +972,13 @@ impl NextHops {
             Some(Some(t)) if t.to == to => Some(s),
             _ => self.index.get(&to).copied(),
         }
+    }
+
+    /// What `to` resolves to, if a route has it.
+    ///
+    /// Time: O(1).
+    pub(crate) fn hop_to(&self, to: Target) -> Option<Hop> {
+        self.tracked(to)?.resolution.hop()
     }
 
     fn tracked(&self, to: Target) -> Option<&Tracked> {
@@ -901,7 +1022,7 @@ impl NextHops {
 
     /// A label for the next hop `to`, if we give any, which leads to where it resolves.
     fn label_for(&mut self, to: Target, resolution: &Resolution) -> Option<Label> {
-        if to.addr == KERNELS || to.addr == Hop::DISCARD.gateway {
+        if to.addr == KERNELS || Hop::DROPS.iter().any(|d| d.gateway == to.addr) {
             return None;
         }
         let label = self.labels.take(self.at)?;
@@ -1258,12 +1379,14 @@ impl NextHops {
                 links,
                 addresses,
                 link_locals,
+                networks,
             } => {
                 *kernel = Kernel {
                     igp_cost: self.igp_cost,
                     ..Kernel::default()
                 };
                 kernel.link_locals = link_locals.into_iter().collect();
+                kernel.set_networks(networks);
                 kernel.ours = addresses.into_iter().map(|a| a.to_canonical()).collect();
                 for r in routes {
                     kernel.insert(r);
@@ -1304,6 +1427,7 @@ impl NextHops {
                                 None => kernel.link_locals.remove(&index),
                             };
                         }
+                        KernelChange::Networks(all) => kernel.set_networks(all),
                         KernelChange::Address(a) => {
                             kernel.ours.insert(a.to_canonical());
                             if let Some(t) = &mut touched {
@@ -1320,7 +1444,38 @@ impl NextHops {
                 }
             }
         }
+        if table == KernelTable::Own {
+            let moved = self.place_ways();
+            if let Some(t) = &mut touched {
+                t.extend(moved);
+            }
+        }
         self.resolve_again(table, touched.as_deref())
+    }
+
+    /// Have our own static routes to go somewhere be `ways` from now on.
+    ///
+    /// Time: O(s log n + h), s of them, n the kernel's routes, h the next hops in use.
+    pub(crate) fn set_ways(&mut self, ways: Vec<(Prefix, Way)>) -> Vec<(Target, Shift)> {
+        self.ways = ways;
+        let moved = self.place_ways();
+        if moved.is_empty() {
+            return Vec::new();
+        }
+        self.resolve_again(KernelTable::Own, Some(&moved))
+    }
+
+    /// Find out again where our static routes go; those that go elsewhere than before.
+    fn place_ways(&mut self) -> Vec<Prefix> {
+        let Some(kernel) = &mut self.kernel else {
+            return Vec::new();
+        };
+        let via = |(p, way): &(Prefix, Way)| Some((*p, kernel.via(way, &self.names)?));
+        let own: BTreeMap<Prefix, Via> = self.ways.iter().filter_map(via).collect();
+        let old = std::mem::replace(&mut kernel.own, own);
+        let both = old.keys().chain(kernel.own.keys());
+        let moved = both.filter(|p| old.get(p) != kernel.own.get(p));
+        moved.copied().collect()
     }
 
     /// [`Kernel::link_local`]; none without a kernel table.
@@ -1328,6 +1483,31 @@ impl NextHops {
     /// Time: O(l), l the link-local addresses.
     pub(crate) fn link_local(&self, ours: IpAddr, peer: IpAddr) -> Option<Ipv6Addr> {
         self.kernel.as_ref()?.link_local(ours, peer)
+    }
+
+    /// The networks that the interfaces have addresses in, each with the name of its interface.
+    ///
+    /// Time: O(n), n of them.
+    pub(crate) fn networks(&self) -> impl Iterator<Item = (OnLink, &str)> {
+        let all = self.kernel.iter().flat_map(|k| &k.networks);
+        all.filter_map(|n| Some((*n, self.names.get(&n.index)?.as_str())))
+    }
+
+    /// Those of `prefix`.
+    ///
+    /// Time: O(log n), n of them.
+    pub(crate) fn networks_of(&self, prefix: Prefix) -> impl Iterator<Item = (OnLink, &str)> {
+        let all = self.kernel.as_ref().map_or(&[][..], |k| &k.networks);
+        let from = all.partition_point(|n| n.prefix < prefix);
+        let its = all[from..].iter().take_while(move |n| n.prefix == prefix);
+        its.filter_map(|n| Some((*n, self.names.get(&n.index)?.as_str())))
+    }
+
+    /// [`Kernel::interface`]; none without a kernel table.
+    ///
+    /// Time: O(1).
+    pub(crate) fn interface(&self, peer: IpAddr) -> Option<u32> {
+        self.kernel.as_ref()?.interface(peer)
     }
 
     /// Take the costs from `source` from now on: the next hops whose cost
@@ -1506,6 +1686,19 @@ impl NextHops {
         };
         let route = family.routes.get(&prefix)?.first()?;
         Some((route.metric, route.protocol))
+    }
+
+    /// Where the kernel's route to `prefix` itself sends what it matches.
+    ///
+    /// Time: O(log n).
+    pub(crate) fn kernel_way(&self, prefix: Prefix) -> Option<Via> {
+        let kernel = self.kernel.as_ref()?;
+        let family = match prefix {
+            Prefix::V4 { .. } => &kernel.v4,
+            Prefix::V6 { .. } => &kernel.v6,
+            Prefix::Object(_) => return None,
+        };
+        Some(family.routes.get(&prefix)?.first()?.via)
     }
 
     /// Whether the kernel has a route to `prefix` or to a prefix that covers

@@ -275,7 +275,7 @@ impl Strip {
     fn stripped(attrs: &AttrSet) -> Verdict {
         let mut a = attrs.unpack();
         a.communities = Box::default();
-        Verdict::Modified(a)
+        Verdict::Modified(a.into())
     }
 }
 

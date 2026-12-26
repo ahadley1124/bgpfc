@@ -76,7 +76,7 @@ use bgpfc_fib::kernel::{self, Address, Event, Of};
 use bgpfc_fib::mirror::{Key, Mirror};
 use bgpfc_fib::monitor::{ENOBUFS, Monitor, Snapshot};
 use bgpfc_log::Level;
-use bgpfc_rib::nexthop::{KernelChange, KernelRoute, KernelTable, KernelUpdate, Via};
+use bgpfc_rib::nexthop::{KernelChange, KernelRoute, KernelTable, KernelUpdate, OnLink, Via};
 use bgpfc_wire::prefix::Prefix;
 
 use crate::messages::RibMsg;
@@ -513,6 +513,7 @@ fn table(snapshot: Snapshot) -> (KernelUpdate, Links, Mirror) {
             .collect(),
         addresses: snapshot.addresses.iter().map(|a| a.addr).collect(),
         link_locals: link_locals(&snapshot.addresses).into_iter().collect(),
+        networks: networks(&snapshot.addresses, &links),
     };
     (update, links, snapshot.mirror)
 }
@@ -572,6 +573,7 @@ pub(crate) fn classify(
     // touched, before it.
     let mut before: BTreeMap<Key, Option<(kernel::Via, u8)>> = BTreeMap::new();
     let had = link_locals(addresses);
+    let were_on = networks(addresses, links);
     for e in events {
         match &e {
             Event::Route { .. } | Event::RouteGone(_) | Event::Own { .. } => {
@@ -628,6 +630,10 @@ pub(crate) fn classify(
             None => changes.push(KernelChange::Gone { prefix, metric }),
         }
     }
+    let on_links = networks(addresses, links);
+    if on_links != were_on {
+        changes.push(KernelChange::Networks(on_links));
+    }
     let has = link_locals(addresses);
     if has != had {
         let new = has.iter().filter(|(i, a)| had.get(i) != Some(a));
@@ -636,6 +642,19 @@ pub(crate) fn classify(
         changes.extend(gone.map(|i| KernelChange::LinkLocal(*i, None)));
     }
     (changes, reason)
+}
+
+/// The networks that the interfaces that are up have addresses in.
+fn networks(addresses: &BTreeSet<Address>, links: &Links) -> Vec<OnLink> {
+    let is_up = |a: &&Address| links.get(&a.index).is_some_and(|(_, up)| *up);
+    let on = |a: &Address| {
+        Some(OnLink {
+            prefix: a.network?,
+            index: a.index,
+            addr: a.addr,
+        })
+    };
+    addresses.iter().filter(is_up).filter_map(on).collect()
 }
 
 /// The link-local address of each interface that has one: the lowest where
@@ -732,6 +751,7 @@ mod tests {
 
     fn address(index: u32, addr: &str) -> Address {
         Address {
+            network: None,
             index,
             addr: ip(addr),
         }
@@ -909,6 +929,7 @@ mod tests {
         assert_eq!(
             update,
             KernelUpdate::Table {
+                networks: Vec::new(),
                 link_locals: Vec::new(),
                 addresses: vec![ip("10.1.0.1")],
                 routes: vec![
@@ -1090,6 +1111,7 @@ mod tests {
     #[test]
     fn table_reads_are_logged_with_their_reason() {
         let update = KernelUpdate::Table {
+            networks: Vec::new(),
             link_locals: Vec::new(),
             addresses: Vec::new(),
             routes: vec![KernelRoute {

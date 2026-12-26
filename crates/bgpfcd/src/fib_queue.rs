@@ -281,6 +281,7 @@ mod tests {
             oif: None,
             onlink: false,
             encap: Encap::None,
+            source: None,
         };
         (n > 0).then(|| hop.into())
     }

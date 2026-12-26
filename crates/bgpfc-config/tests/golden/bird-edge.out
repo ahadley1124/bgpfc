@@ -1,0 +1,3364 @@
+Config {
+    router_id: RouterId(
+        3221225985,
+    ),
+    local_as: Asn(
+        65000,
+    ),
+    confederation: None,
+    cluster_id: Some(
+        ClusterId(
+            16843009,
+        ),
+    ),
+    client_to_client: true,
+    multipath: Multipath {
+        external: 8,
+        internal: 8,
+        relax: true,
+    },
+    mpls: None,
+    srv6: None,
+    signing_key: None,
+    igp_cost: Off,
+    originate: Some(
+        Originate {
+            pos: Pos {
+                line: 17,
+                col: 1,
+            },
+            policy: Some(
+                "static",
+            ),
+            networks: [
+                Network {
+                    prefix: 198.51.100.0/24,
+                    if_route: false,
+                    discard: true,
+                    way: None,
+                    label_index: None,
+                    communities: [],
+                    large_communities: [],
+                    source: Some(
+                        4,
+                    ),
+                },
+                Network {
+                    prefix: 203.0.113.0/24,
+                    if_route: false,
+                    discard: false,
+                    way: Some(
+                        Unreachable,
+                    ),
+                    label_index: None,
+                    communities: [],
+                    large_communities: [],
+                    source: Some(
+                        4,
+                    ),
+                },
+                Network {
+                    prefix: 2001:db8::/32,
+                    if_route: false,
+                    discard: true,
+                    way: None,
+                    label_index: None,
+                    communities: [],
+                    large_communities: [],
+                    source: Some(
+                        5,
+                    ),
+                },
+            ],
+        },
+    ),
+    redistribute: Some(
+        Redistribute {
+            pos: Pos {
+                line: 13,
+                col: 1,
+            },
+            protocols: [],
+            policy: "kernel",
+            sources: [],
+        },
+    ),
+    aggregates: [],
+    log_level: Debug,
+    logs: [
+        Target {
+            to: Syslog(
+                "bird",
+            ),
+            levels: [
+                Error,
+                Warn,
+                Info,
+                Debug,
+                Trace,
+            ],
+        },
+        Target {
+            to: File {
+                path: "/tmp/bird.log",
+                limit: None,
+            },
+            levels: [
+                Error,
+                Warn,
+                Info,
+                Debug,
+                Trace,
+            ],
+        },
+    ],
+    listen: [
+        [::]:179,
+    ],
+    fib: Fib {
+        mode: Install,
+        table: 254,
+        protocol: 12,
+        metric: 64,
+        persist: false,
+    },
+    control: Control {
+        socket: None,
+        bird_socket: Some(
+            "/run/bird/bird.ctl",
+        ),
+        http: None,
+    },
+    rpki: Rpki {
+        mode: External,
+        enforcement: Off,
+        startup: Accept,
+        aspa: Off,
+        caches: [
+            RpkiCache {
+                host: "127.0.0.1",
+                port: 3323,
+                preference: 0,
+            },
+        ],
+        sidecar: RpkiSidecar {
+            pos: None,
+            binary: "/usr/bin/routinator",
+            repository_dir: "/var/lib/bgpfc/rpki",
+            rtr_listen: 127.0.0.1:0,
+            rir_tals: true,
+            tals: [],
+            extra_tals_dir: None,
+            accept_arin_rpa: false,
+            refresh: 600s,
+            config_file: None,
+            global_args: [],
+            server_args: [],
+            restart_initial: 1s,
+            restart_cap: 300s,
+            stable_after: 300s,
+            stop_timeout: 10s,
+            failure_threshold: 5,
+        },
+        version: 1,
+        connect_timeout: 10s,
+        response_timeout: 60s,
+        reply_timeout: 1800s,
+        max_expire: 172800s,
+        max_vrps: 4000000,
+        backoff_min: 1s,
+        backoff_max: 600s,
+        tcp_keepalive: RpkiKeepalive {
+            idle: 60s,
+            interval: 10s,
+            count: 6,
+        },
+    },
+    convergence: Convergence {
+        startup_wait: 180,
+        on_converged: None,
+        ready_when_converged: false,
+        on_stopping: None,
+        stop_wait: 10,
+        drain: 0,
+    },
+    flowspec: Flowspec {
+        install: false,
+        maximum_rules: 1000,
+    },
+    mrt: Mrt {
+        table: None,
+        updates: None,
+    },
+    bmp_stations: [],
+    netns: None,
+    vrf: None,
+    prefix_lists: [],
+    community_sets: [],
+    policies: [],
+    ao_chains: [],
+    neighbors: [
+        Neighbor {
+            pos: Pos {
+                line: 50,
+                col: 1,
+            },
+            addr: 192.0.2.2,
+            range: None,
+            remote_as: Asn(
+                64500,
+            ),
+            name: Some(
+                "up1_v4",
+            ),
+            description: Some(
+                "Transit one",
+            ),
+            port: 179,
+            hold_time: HoldTime(
+                90,
+            ),
+            keepalive_time: Some(
+                30s,
+            ),
+            connect_retry_time: 120s,
+            send_hold_time: Twice,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "up1_v4.import",
+            export: "up1_v4.export",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: Some(
+                0ns,
+            ),
+            extended_next_hop: [],
+            restart_limit: None,
+            maximum_prefix: [
+                MaximumPrefix {
+                    on: Accepted,
+                    family: AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    max: 1500000,
+                    warn: None,
+                    action: Restart(
+                        60s,
+                    ),
+                },
+                MaximumPrefix {
+                    on: Accepted,
+                    family: AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                    max: 400000,
+                    warn: None,
+                    action: Discard,
+                },
+            ],
+            multihop: None,
+            ttl_security: None,
+            local_address: Some(
+                192.0.2.1,
+            ),
+            authentication: Some(
+                Md5Key(
+                    Key(6 octets),
+                ),
+            ),
+            bfd: None,
+            add_path_receive: [],
+            add_path_send: [],
+            graceful_restart: Some(
+                GracefulRestart {
+                    restart_time: RestartTime(
+                        120,
+                    ),
+                    stale_time: 360s,
+                    aware: false,
+                },
+            ),
+            long_lived: [],
+            also: [
+                NoExtendedMessages,
+                LongLivedAware,
+            ],
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+            local_as: None,
+            next_hop_check: On,
+            first_as: Enforced,
+            flow_validation: On,
+            segment_routing: None,
+            route_server_client: No,
+            damping: None,
+            orf_prefix: OrfPrefix {
+                send: None,
+                receive: None,
+            },
+            aigp: None,
+            bgpsec: None,
+        },
+        Neighbor {
+            pos: Pos {
+                line: 51,
+                col: 1,
+            },
+            addr: 2001:db8:ffff::2,
+            range: None,
+            remote_as: Asn(
+                64500,
+            ),
+            name: Some(
+                "up1_v6",
+            ),
+            description: None,
+            port: 179,
+            hold_time: HoldTime(
+                90,
+            ),
+            keepalive_time: Some(
+                30s,
+            ),
+            connect_retry_time: 120s,
+            send_hold_time: Twice,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+                AddressFamily {
+                    afi: Ipv6,
+                    safi: Unicast,
+                },
+            ],
+            import: "up1_v6.import",
+            export: "up1_v6.export",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: Some(
+                0ns,
+            ),
+            extended_next_hop: [],
+            restart_limit: None,
+            maximum_prefix: [
+                MaximumPrefix {
+                    on: Accepted,
+                    family: AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    max: 1500000,
+                    warn: None,
+                    action: Restart(
+                        60s,
+                    ),
+                },
+                MaximumPrefix {
+                    on: Accepted,
+                    family: AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                    max: 400000,
+                    warn: None,
+                    action: Discard,
+                },
+            ],
+            multihop: None,
+            ttl_security: None,
+            local_address: None,
+            authentication: None,
+            bfd: None,
+            add_path_receive: [],
+            add_path_send: [],
+            graceful_restart: Some(
+                GracefulRestart {
+                    restart_time: RestartTime(
+                        120,
+                    ),
+                    stale_time: 360s,
+                    aware: false,
+                },
+            ),
+            long_lived: [],
+            also: [
+                NoExtendedMessages,
+                LongLivedAware,
+            ],
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+            local_as: None,
+            next_hop_check: On,
+            first_as: Enforced,
+            flow_validation: On,
+            segment_routing: None,
+            route_server_client: No,
+            damping: None,
+            orf_prefix: OrfPrefix {
+                send: None,
+                receive: None,
+            },
+            aigp: None,
+            bgpsec: None,
+        },
+        Neighbor {
+            pos: Pos {
+                line: 53,
+                col: 1,
+            },
+            addr: 198.51.100.2,
+            range: None,
+            remote_as: Asn(
+                65000,
+            ),
+            name: Some(
+                "core1",
+            ),
+            description: None,
+            port: 179,
+            hold_time: HoldTime(
+                240,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Twice,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+            ],
+            import: "core1.import",
+            export: "core1.export",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: Some(
+                0ns,
+            ),
+            extended_next_hop: [],
+            restart_limit: None,
+            maximum_prefix: [],
+            multihop: Some(
+                64,
+            ),
+            ttl_security: None,
+            local_address: Some(
+                198.51.100.1,
+            ),
+            authentication: None,
+            bfd: None,
+            add_path_receive: [],
+            add_path_send: [
+                (
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    All,
+                ),
+            ],
+            graceful_restart: Some(
+                GracefulRestart {
+                    restart_time: RestartTime(
+                        120,
+                    ),
+                    stale_time: 360s,
+                    aware: true,
+                },
+            ),
+            long_lived: [],
+            also: [
+                NoExtendedMessages,
+                LongLivedAware,
+            ],
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: Yes,
+            local_as: None,
+            next_hop_check: Off,
+            first_as: Enforced,
+            flow_validation: On,
+            segment_routing: None,
+            route_server_client: No,
+            damping: None,
+            orf_prefix: OrfPrefix {
+                send: None,
+                receive: None,
+            },
+            aigp: None,
+            bgpsec: None,
+        },
+        Neighbor {
+            pos: Pos {
+                line: 54,
+                col: 1,
+            },
+            addr: 198.51.100.3,
+            range: None,
+            remote_as: Asn(
+                65000,
+            ),
+            name: Some(
+                "core2",
+            ),
+            description: None,
+            port: 179,
+            hold_time: HoldTime(
+                240,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Twice,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+            ],
+            import: "core1.import",
+            export: "core1.export",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: Some(
+                0ns,
+            ),
+            extended_next_hop: [],
+            restart_limit: None,
+            maximum_prefix: [],
+            multihop: Some(
+                64,
+            ),
+            ttl_security: None,
+            local_address: Some(
+                198.51.100.1,
+            ),
+            authentication: None,
+            bfd: None,
+            add_path_receive: [],
+            add_path_send: [
+                (
+                    AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    All,
+                ),
+            ],
+            graceful_restart: Some(
+                GracefulRestart {
+                    restart_time: RestartTime(
+                        120,
+                    ),
+                    stale_time: 360s,
+                    aware: true,
+                },
+            ),
+            long_lived: [],
+            also: [
+                NoExtendedMessages,
+                LongLivedAware,
+                Disabled,
+            ],
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: Yes,
+            local_as: None,
+            next_hop_check: Off,
+            first_as: Enforced,
+            flow_validation: On,
+            segment_routing: None,
+            route_server_client: No,
+            damping: None,
+            orf_prefix: OrfPrefix {
+                send: None,
+                receive: None,
+            },
+            aigp: None,
+            bgpsec: None,
+        },
+    ],
+    dynamic: [],
+    bird: Some(
+        Settings {
+            filterings: [
+                Filtering {
+                    name: "static",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: None,
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 0,
+                                            does: If(
+                                                Two(
+                                                    Is,
+                                                    (
+                                                        Get(
+                                                            Known(
+                                                                Net,
+                                                            ),
+                                                        ),
+                                                        Is(
+                                                            Net(
+                                                                Ip(
+                                                                    2001:db8::/32,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 17,
+                                                        does: Set(
+                                                            Known(
+                                                                Community,
+                                                            ),
+                                                            Of(
+                                                                Add,
+                                                                Get(
+                                                                    Known(
+                                                                        Community,
+                                                                    ),
+                                                                ),
+                                                                Some(
+                                                                    Is(
+                                                                        Pair(
+                                                                            4259840001,
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 0,
+                                            does: Accept,
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        65,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv6,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: None,
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 0,
+                                            does: If(
+                                                Two(
+                                                    Is,
+                                                    (
+                                                        Get(
+                                                            Known(
+                                                                Net,
+                                                            ),
+                                                        ),
+                                                        Is(
+                                                            Net(
+                                                                Ip(
+                                                                    2001:db8::/32,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 17,
+                                                        does: Set(
+                                                            Known(
+                                                                Community,
+                                                            ),
+                                                            Of(
+                                                                Add,
+                                                                Get(
+                                                                    Known(
+                                                                        Community,
+                                                                    ),
+                                                                ),
+                                                                Some(
+                                                                    Is(
+                                                                        Pair(
+                                                                            4259840001,
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 0,
+                                            does: Accept,
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        65,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+                Filtering {
+                    name: "kernel",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: None,
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 0,
+                                            does: If(
+                                                Two(
+                                                    Is,
+                                                    (
+                                                        Get(
+                                                            Known(
+                                                                KrtSource,
+                                                            ),
+                                                        ),
+                                                        Is(
+                                                            Int(
+                                                                2,
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 0,
+                                                        does: Set(
+                                                            Known(
+                                                                Preference,
+                                                            ),
+                                                            Is(
+                                                                Int(
+                                                                    240,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    },
+                                                    Statement {
+                                                        line: 0,
+                                                        does: Accept,
+                                                    },
+                                                ],
+                                                [
+                                                    Statement {
+                                                        line: 0,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                            ),
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        64,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv6,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: None,
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 0,
+                                            does: If(
+                                                Two(
+                                                    Is,
+                                                    (
+                                                        Get(
+                                                            Known(
+                                                                KrtSource,
+                                                            ),
+                                                        ),
+                                                        Is(
+                                                            Int(
+                                                                2,
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 0,
+                                                        does: Set(
+                                                            Known(
+                                                                Preference,
+                                                            ),
+                                                            Is(
+                                                                Int(
+                                                                    240,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    },
+                                                    Statement {
+                                                        line: 0,
+                                                        does: Accept,
+                                                    },
+                                                ],
+                                                [
+                                                    Statement {
+                                                        line: 0,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                            ),
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        64,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+                Filtering {
+                    name: "up1_v4.import",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: Some(
+                                        "import_transit",
+                                    ),
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 26,
+                                            does: If(
+                                                Call(
+                                                    Function {
+                                                        name: "is_bogon",
+                                                        takes: [],
+                                                        gives: Bool,
+                                                        slots: 0,
+                                                        body: [
+                                                            Statement {
+                                                                line: 20,
+                                                                does: If(
+                                                                    Two(
+                                                                        Is,
+                                                                        (
+                                                                            Of(
+                                                                                Type,
+                                                                                Get(
+                                                                                    Known(
+                                                                                        Net,
+                                                                                    ),
+                                                                                ),
+                                                                                None,
+                                                                            ),
+                                                                            Is(
+                                                                                Enum(
+                                                                                    59,
+                                                                                    1,
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                    [
+                                                                        Statement {
+                                                                            line: 20,
+                                                                            does: Return(
+                                                                                Two(
+                                                                                    In,
+                                                                                    (
+                                                                                        Get(
+                                                                                            Known(
+                                                                                                Net,
+                                                                                            ),
+                                                                                        ),
+                                                                                        Is(
+                                                                                            PrefixSet(
+                                                                                                PrefixSet(
+                                                                                                    V4(
+                                                                                                        Lengths {
+                                                                                                            default: true,
+                                                                                                            of: [
+                                                                                                                (
+                                                                                                                    0,
+                                                                                                                    [
+                                                                                                                        (
+                                                                                                                            0,
+                                                                                                                            4278190207,
+                                                                                                                        ),
+                                                                                                                    ],
+                                                                                                                ),
+                                                                                                                (
+                                                                                                                    8,
+                                                                                                                    [
+                                                                                                                        (
+                                                                                                                            0,
+                                                                                                                            4294967168,
+                                                                                                                        ),
+                                                                                                                        (
+                                                                                                                            167772160,
+                                                                                                                            4294967168,
+                                                                                                                        ),
+                                                                                                                    ],
+                                                                                                                ),
+                                                                                                                (
+                                                                                                                    16,
+                                                                                                                    [
+                                                                                                                        (
+                                                                                                                            3232235520,
+                                                                                                                            4294934528,
+                                                                                                                        ),
+                                                                                                                    ],
+                                                                                                                ),
+                                                                                                            ],
+                                                                                                        },
+                                                                                                    ),
+                                                                                                ),
+                                                                                            ),
+                                                                                        ),
+                                                                                    ),
+                                                                                ),
+                                                                            ),
+                                                                        },
+                                                                    ],
+                                                                    [],
+                                                                ),
+                                                            },
+                                                            Statement {
+                                                                line: 21,
+                                                                does: Return(
+                                                                    Two(
+                                                                        NotIn,
+                                                                        (
+                                                                            Get(
+                                                                                Known(
+                                                                                    Net,
+                                                                                ),
+                                                                            ),
+                                                                            Is(
+                                                                                PrefixSet(
+                                                                                    PrefixSet(
+                                                                                        V6(
+                                                                                            Lengths {
+                                                                                                default: false,
+                                                                                                of: [
+                                                                                                    (
+                                                                                                        3,
+                                                                                                        [
+                                                                                                            (
+                                                                                                                42535295865117307932921825928971026432,
+                                                                                                                281474976708608,
+                                                                                                            ),
+                                                                                                        ],
+                                                                                                    ),
+                                                                                                ],
+                                                                                            },
+                                                                                        ),
+                                                                                    ),
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                            },
+                                                        ],
+                                                        uses: [
+                                                            Uses(
+                                                                33,
+                                                            ),
+                                                            Uses(
+                                                                33,
+                                                            ),
+                                                        ],
+                                                    },
+                                                    [],
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 26,
+                                                        does: Print(
+                                                            [
+                                                                Is(
+                                                                    Text(
+                                                                        "bogon ",
+                                                                    ),
+                                                                ),
+                                                                Get(
+                                                                    Known(
+                                                                        Net,
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Text(
+                                                                        " from ",
+                                                                    ),
+                                                                ),
+                                                                Get(
+                                                                    Known(
+                                                                        From,
+                                                                    ),
+                                                                ),
+                                                            ],
+                                                            true,
+                                                        ),
+                                                    },
+                                                    Statement {
+                                                        line: 26,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 27,
+                                            does: If(
+                                                Or(
+                                                    (
+                                                        Call(
+                                                            Function {
+                                                                name: "too_long",
+                                                                takes: [],
+                                                                gives: Bool,
+                                                                slots: 0,
+                                                                body: [
+                                                                    Statement {
+                                                                        line: 23,
+                                                                        does: Return(
+                                                                            Two(
+                                                                                More,
+                                                                                (
+                                                                                    Of(
+                                                                                        Len,
+                                                                                        Get(
+                                                                                            Known(
+                                                                                                Path,
+                                                                                            ),
+                                                                                        ),
+                                                                                        None,
+                                                                                    ),
+                                                                                    Is(
+                                                                                        Int(
+                                                                                            64,
+                                                                                        ),
+                                                                                    ),
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                    },
+                                                                ],
+                                                                uses: [
+                                                                    Uses(
+                                                                        0,
+                                                                    ),
+                                                                    Uses(
+                                                                        0,
+                                                                    ),
+                                                                ],
+                                                            },
+                                                            [],
+                                                        ),
+                                                        Two(
+                                                            In,
+                                                            (
+                                                                Get(
+                                                                    Known(
+                                                                        Path,
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Set(
+                                                                        Set {
+                                                                            of: Int,
+                                                                            ranges: Short(
+                                                                                [
+                                                                                    (
+                                                                                        0,
+                                                                                        0,
+                                                                                    ),
+                                                                                    (
+                                                                                        23456,
+                                                                                        23456,
+                                                                                    ),
+                                                                                    (
+                                                                                        64496,
+                                                                                        64511,
+                                                                                    ),
+                                                                                    (
+                                                                                        65535,
+                                                                                        65535,
+                                                                                    ),
+                                                                                    (
+                                                                                        65536,
+                                                                                        65551,
+                                                                                    ),
+                                                                                    (
+                                                                                        4200000000,
+                                                                                        4294967295,
+                                                                                    ),
+                                                                                ],
+                                                                            ),
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 27,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 28,
+                                            does: If(
+                                                And(
+                                                    (
+                                                        Two(
+                                                            Is,
+                                                            (
+                                                                Of(
+                                                                    Type,
+                                                                    Get(
+                                                                        Known(
+                                                                            Net,
+                                                                        ),
+                                                                    ),
+                                                                    None,
+                                                                ),
+                                                                Is(
+                                                                    Enum(
+                                                                        59,
+                                                                        1,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                        Two(
+                                                            Is,
+                                                            (
+                                                                Roa(
+                                                                    "r4",
+                                                                    Some(
+                                                                        (
+                                                                            Get(
+                                                                                Known(
+                                                                                    Net,
+                                                                                ),
+                                                                            ),
+                                                                            Of(
+                                                                                Last,
+                                                                                Get(
+                                                                                    Known(
+                                                                                        Path,
+                                                                                    ),
+                                                                                ),
+                                                                                None,
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Enum(
+                                                                        57,
+                                                                        2,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 28,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 29,
+                                            does: If(
+                                                And(
+                                                    (
+                                                        Two(
+                                                            Is,
+                                                            (
+                                                                Of(
+                                                                    Type,
+                                                                    Get(
+                                                                        Known(
+                                                                            Net,
+                                                                        ),
+                                                                    ),
+                                                                    None,
+                                                                ),
+                                                                Is(
+                                                                    Enum(
+                                                                        59,
+                                                                        2,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                        Two(
+                                                            Is,
+                                                            (
+                                                                Roa(
+                                                                    "r6",
+                                                                    Some(
+                                                                        (
+                                                                            Get(
+                                                                                Known(
+                                                                                    Net,
+                                                                                ),
+                                                                            ),
+                                                                            Of(
+                                                                                LastNonaggregated,
+                                                                                Get(
+                                                                                    Known(
+                                                                                        Path,
+                                                                                    ),
+                                                                                ),
+                                                                                None,
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Enum(
+                                                                        57,
+                                                                        2,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 29,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 30,
+                                            does: If(
+                                                Two(
+                                                    In,
+                                                    (
+                                                        Is(
+                                                            Pair(
+                                                                4294967041,
+                                                            ),
+                                                        ),
+                                                        Get(
+                                                            Known(
+                                                                Community,
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 30,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 31,
+                                            does: Set(
+                                                Known(
+                                                    LargeCommunity,
+                                                ),
+                                                Of(
+                                                    Delete,
+                                                    Get(
+                                                        Known(
+                                                            LargeCommunity,
+                                                        ),
+                                                    ),
+                                                    Some(
+                                                        Is(
+                                                            Set(
+                                                                Set {
+                                                                    of: Lc,
+                                                                    ranges: Long(
+                                                                        [
+                                                                            (
+                                                                                1199038364791120855040000,
+                                                                                1199056811535194564591615,
+                                                                            ),
+                                                                        ],
+                                                                    ),
+                                                                },
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 32,
+                                            does: Set(
+                                                Known(
+                                                    LargeCommunity,
+                                                ),
+                                                Of(
+                                                    Add,
+                                                    Get(
+                                                        Known(
+                                                            LargeCommunity,
+                                                        ),
+                                                    ),
+                                                    Some(
+                                                        Is(
+                                                            Lc(
+                                                                [
+                                                                    65000,
+                                                                    1,
+                                                                    1,
+                                                                ],
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 33,
+                                            does: Set(
+                                                Known(
+                                                    LocalPref,
+                                                ),
+                                                Is(
+                                                    Int(
+                                                        100,
+                                                    ),
+                                                ),
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 34,
+                                            does: Accept,
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        199,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv6,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: Some(
+                                        "import_transit",
+                                    ),
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 26,
+                                            does: If(
+                                                Call(
+                                                    Function {
+                                                        name: "is_bogon",
+                                                        takes: [],
+                                                        gives: Bool,
+                                                        slots: 0,
+                                                        body: [
+                                                            Statement {
+                                                                line: 20,
+                                                                does: If(
+                                                                    Two(
+                                                                        Is,
+                                                                        (
+                                                                            Of(
+                                                                                Type,
+                                                                                Get(
+                                                                                    Known(
+                                                                                        Net,
+                                                                                    ),
+                                                                                ),
+                                                                                None,
+                                                                            ),
+                                                                            Is(
+                                                                                Enum(
+                                                                                    59,
+                                                                                    1,
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                    [
+                                                                        Statement {
+                                                                            line: 20,
+                                                                            does: Return(
+                                                                                Two(
+                                                                                    In,
+                                                                                    (
+                                                                                        Get(
+                                                                                            Known(
+                                                                                                Net,
+                                                                                            ),
+                                                                                        ),
+                                                                                        Is(
+                                                                                            PrefixSet(
+                                                                                                PrefixSet(
+                                                                                                    V4(
+                                                                                                        Lengths {
+                                                                                                            default: true,
+                                                                                                            of: [
+                                                                                                                (
+                                                                                                                    0,
+                                                                                                                    [
+                                                                                                                        (
+                                                                                                                            0,
+                                                                                                                            4278190207,
+                                                                                                                        ),
+                                                                                                                    ],
+                                                                                                                ),
+                                                                                                                (
+                                                                                                                    8,
+                                                                                                                    [
+                                                                                                                        (
+                                                                                                                            0,
+                                                                                                                            4294967168,
+                                                                                                                        ),
+                                                                                                                        (
+                                                                                                                            167772160,
+                                                                                                                            4294967168,
+                                                                                                                        ),
+                                                                                                                    ],
+                                                                                                                ),
+                                                                                                                (
+                                                                                                                    16,
+                                                                                                                    [
+                                                                                                                        (
+                                                                                                                            3232235520,
+                                                                                                                            4294934528,
+                                                                                                                        ),
+                                                                                                                    ],
+                                                                                                                ),
+                                                                                                            ],
+                                                                                                        },
+                                                                                                    ),
+                                                                                                ),
+                                                                                            ),
+                                                                                        ),
+                                                                                    ),
+                                                                                ),
+                                                                            ),
+                                                                        },
+                                                                    ],
+                                                                    [],
+                                                                ),
+                                                            },
+                                                            Statement {
+                                                                line: 21,
+                                                                does: Return(
+                                                                    Two(
+                                                                        NotIn,
+                                                                        (
+                                                                            Get(
+                                                                                Known(
+                                                                                    Net,
+                                                                                ),
+                                                                            ),
+                                                                            Is(
+                                                                                PrefixSet(
+                                                                                    PrefixSet(
+                                                                                        V6(
+                                                                                            Lengths {
+                                                                                                default: false,
+                                                                                                of: [
+                                                                                                    (
+                                                                                                        3,
+                                                                                                        [
+                                                                                                            (
+                                                                                                                42535295865117307932921825928971026432,
+                                                                                                                281474976708608,
+                                                                                                            ),
+                                                                                                        ],
+                                                                                                    ),
+                                                                                                ],
+                                                                                            },
+                                                                                        ),
+                                                                                    ),
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                            },
+                                                        ],
+                                                        uses: [
+                                                            Uses(
+                                                                33,
+                                                            ),
+                                                            Uses(
+                                                                33,
+                                                            ),
+                                                        ],
+                                                    },
+                                                    [],
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 26,
+                                                        does: Print(
+                                                            [
+                                                                Is(
+                                                                    Text(
+                                                                        "bogon ",
+                                                                    ),
+                                                                ),
+                                                                Get(
+                                                                    Known(
+                                                                        Net,
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Text(
+                                                                        " from ",
+                                                                    ),
+                                                                ),
+                                                                Get(
+                                                                    Known(
+                                                                        From,
+                                                                    ),
+                                                                ),
+                                                            ],
+                                                            true,
+                                                        ),
+                                                    },
+                                                    Statement {
+                                                        line: 26,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 27,
+                                            does: If(
+                                                Or(
+                                                    (
+                                                        Call(
+                                                            Function {
+                                                                name: "too_long",
+                                                                takes: [],
+                                                                gives: Bool,
+                                                                slots: 0,
+                                                                body: [
+                                                                    Statement {
+                                                                        line: 23,
+                                                                        does: Return(
+                                                                            Two(
+                                                                                More,
+                                                                                (
+                                                                                    Of(
+                                                                                        Len,
+                                                                                        Get(
+                                                                                            Known(
+                                                                                                Path,
+                                                                                            ),
+                                                                                        ),
+                                                                                        None,
+                                                                                    ),
+                                                                                    Is(
+                                                                                        Int(
+                                                                                            64,
+                                                                                        ),
+                                                                                    ),
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                    },
+                                                                ],
+                                                                uses: [
+                                                                    Uses(
+                                                                        0,
+                                                                    ),
+                                                                    Uses(
+                                                                        0,
+                                                                    ),
+                                                                ],
+                                                            },
+                                                            [],
+                                                        ),
+                                                        Two(
+                                                            In,
+                                                            (
+                                                                Get(
+                                                                    Known(
+                                                                        Path,
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Set(
+                                                                        Set {
+                                                                            of: Int,
+                                                                            ranges: Short(
+                                                                                [
+                                                                                    (
+                                                                                        0,
+                                                                                        0,
+                                                                                    ),
+                                                                                    (
+                                                                                        23456,
+                                                                                        23456,
+                                                                                    ),
+                                                                                    (
+                                                                                        64496,
+                                                                                        64511,
+                                                                                    ),
+                                                                                    (
+                                                                                        65535,
+                                                                                        65535,
+                                                                                    ),
+                                                                                    (
+                                                                                        65536,
+                                                                                        65551,
+                                                                                    ),
+                                                                                    (
+                                                                                        4200000000,
+                                                                                        4294967295,
+                                                                                    ),
+                                                                                ],
+                                                                            ),
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 27,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 28,
+                                            does: If(
+                                                And(
+                                                    (
+                                                        Two(
+                                                            Is,
+                                                            (
+                                                                Of(
+                                                                    Type,
+                                                                    Get(
+                                                                        Known(
+                                                                            Net,
+                                                                        ),
+                                                                    ),
+                                                                    None,
+                                                                ),
+                                                                Is(
+                                                                    Enum(
+                                                                        59,
+                                                                        1,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                        Two(
+                                                            Is,
+                                                            (
+                                                                Roa(
+                                                                    "r4",
+                                                                    Some(
+                                                                        (
+                                                                            Get(
+                                                                                Known(
+                                                                                    Net,
+                                                                                ),
+                                                                            ),
+                                                                            Of(
+                                                                                Last,
+                                                                                Get(
+                                                                                    Known(
+                                                                                        Path,
+                                                                                    ),
+                                                                                ),
+                                                                                None,
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Enum(
+                                                                        57,
+                                                                        2,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 28,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 29,
+                                            does: If(
+                                                And(
+                                                    (
+                                                        Two(
+                                                            Is,
+                                                            (
+                                                                Of(
+                                                                    Type,
+                                                                    Get(
+                                                                        Known(
+                                                                            Net,
+                                                                        ),
+                                                                    ),
+                                                                    None,
+                                                                ),
+                                                                Is(
+                                                                    Enum(
+                                                                        59,
+                                                                        2,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                        Two(
+                                                            Is,
+                                                            (
+                                                                Roa(
+                                                                    "r6",
+                                                                    Some(
+                                                                        (
+                                                                            Get(
+                                                                                Known(
+                                                                                    Net,
+                                                                                ),
+                                                                            ),
+                                                                            Of(
+                                                                                LastNonaggregated,
+                                                                                Get(
+                                                                                    Known(
+                                                                                        Path,
+                                                                                    ),
+                                                                                ),
+                                                                                None,
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Enum(
+                                                                        57,
+                                                                        2,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 29,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 30,
+                                            does: If(
+                                                Two(
+                                                    In,
+                                                    (
+                                                        Is(
+                                                            Pair(
+                                                                4294967041,
+                                                            ),
+                                                        ),
+                                                        Get(
+                                                            Known(
+                                                                Community,
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 30,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 31,
+                                            does: Set(
+                                                Known(
+                                                    LargeCommunity,
+                                                ),
+                                                Of(
+                                                    Delete,
+                                                    Get(
+                                                        Known(
+                                                            LargeCommunity,
+                                                        ),
+                                                    ),
+                                                    Some(
+                                                        Is(
+                                                            Set(
+                                                                Set {
+                                                                    of: Lc,
+                                                                    ranges: Long(
+                                                                        [
+                                                                            (
+                                                                                1199038364791120855040000,
+                                                                                1199056811535194564591615,
+                                                                            ),
+                                                                        ],
+                                                                    ),
+                                                                },
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 32,
+                                            does: Set(
+                                                Known(
+                                                    LargeCommunity,
+                                                ),
+                                                Of(
+                                                    Add,
+                                                    Get(
+                                                        Known(
+                                                            LargeCommunity,
+                                                        ),
+                                                    ),
+                                                    Some(
+                                                        Is(
+                                                            Lc(
+                                                                [
+                                                                    65000,
+                                                                    1,
+                                                                    1,
+                                                                ],
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 33,
+                                            does: Set(
+                                                Known(
+                                                    LocalPref,
+                                                ),
+                                                Is(
+                                                    Int(
+                                                        100,
+                                                    ),
+                                                ),
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 34,
+                                            does: Accept,
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        199,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+                Filtering {
+                    name: "up1_v4.export",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: Some(
+                                        "export_own",
+                                    ),
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 37,
+                                            does: If(
+                                                Or(
+                                                    (
+                                                        Two(
+                                                            Is,
+                                                            (
+                                                                Get(
+                                                                    Known(
+                                                                        Proto,
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Text(
+                                                                        "own4",
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                        Two(
+                                                            Is,
+                                                            (
+                                                                Get(
+                                                                    Known(
+                                                                        Proto,
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Text(
+                                                                        "own6",
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 37,
+                                                        does: Accept,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 38,
+                                            does: If(
+                                                And(
+                                                    (
+                                                        Two(
+                                                            Is,
+                                                            (
+                                                                Get(
+                                                                    Known(
+                                                                        Source,
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Enum(
+                                                                        49,
+                                                                        11,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                        Two(
+                                                            In,
+                                                            (
+                                                                Is(
+                                                                    Lc(
+                                                                        [
+                                                                            65000,
+                                                                            1,
+                                                                            2,
+                                                                        ],
+                                                                    ),
+                                                                ),
+                                                                Get(
+                                                                    Known(
+                                                                        LargeCommunity,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 38,
+                                                        does: Set(
+                                                            Known(
+                                                                Path,
+                                                            ),
+                                                            Of(
+                                                                Prepend,
+                                                                Get(
+                                                                    Known(
+                                                                        Path,
+                                                                    ),
+                                                                ),
+                                                                Some(
+                                                                    Is(
+                                                                        Int(
+                                                                            65000,
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    },
+                                                    Statement {
+                                                        line: 38,
+                                                        does: Accept,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 39,
+                                            does: Reject,
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        68,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: All,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv6,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: None,
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 48,
+                                            does: If(
+                                                Two(
+                                                    Is,
+                                                    (
+                                                        Get(
+                                                            Known(
+                                                                Source,
+                                                            ),
+                                                        ),
+                                                        Is(
+                                                            Enum(
+                                                                49,
+                                                                1,
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 48,
+                                                        does: Accept,
+                                                    },
+                                                ],
+                                                [
+                                                    Statement {
+                                                        line: 48,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                            ),
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        4,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+                Filtering {
+                    name: "up1_v6.import",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: None,
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv6,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: Some(
+                                        "import_transit",
+                                    ),
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 26,
+                                            does: If(
+                                                Call(
+                                                    Function {
+                                                        name: "is_bogon",
+                                                        takes: [],
+                                                        gives: Bool,
+                                                        slots: 0,
+                                                        body: [
+                                                            Statement {
+                                                                line: 20,
+                                                                does: If(
+                                                                    Two(
+                                                                        Is,
+                                                                        (
+                                                                            Of(
+                                                                                Type,
+                                                                                Get(
+                                                                                    Known(
+                                                                                        Net,
+                                                                                    ),
+                                                                                ),
+                                                                                None,
+                                                                            ),
+                                                                            Is(
+                                                                                Enum(
+                                                                                    59,
+                                                                                    1,
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                    [
+                                                                        Statement {
+                                                                            line: 20,
+                                                                            does: Return(
+                                                                                Two(
+                                                                                    In,
+                                                                                    (
+                                                                                        Get(
+                                                                                            Known(
+                                                                                                Net,
+                                                                                            ),
+                                                                                        ),
+                                                                                        Is(
+                                                                                            PrefixSet(
+                                                                                                PrefixSet(
+                                                                                                    V4(
+                                                                                                        Lengths {
+                                                                                                            default: true,
+                                                                                                            of: [
+                                                                                                                (
+                                                                                                                    0,
+                                                                                                                    [
+                                                                                                                        (
+                                                                                                                            0,
+                                                                                                                            4278190207,
+                                                                                                                        ),
+                                                                                                                    ],
+                                                                                                                ),
+                                                                                                                (
+                                                                                                                    8,
+                                                                                                                    [
+                                                                                                                        (
+                                                                                                                            0,
+                                                                                                                            4294967168,
+                                                                                                                        ),
+                                                                                                                        (
+                                                                                                                            167772160,
+                                                                                                                            4294967168,
+                                                                                                                        ),
+                                                                                                                    ],
+                                                                                                                ),
+                                                                                                                (
+                                                                                                                    16,
+                                                                                                                    [
+                                                                                                                        (
+                                                                                                                            3232235520,
+                                                                                                                            4294934528,
+                                                                                                                        ),
+                                                                                                                    ],
+                                                                                                                ),
+                                                                                                            ],
+                                                                                                        },
+                                                                                                    ),
+                                                                                                ),
+                                                                                            ),
+                                                                                        ),
+                                                                                    ),
+                                                                                ),
+                                                                            ),
+                                                                        },
+                                                                    ],
+                                                                    [],
+                                                                ),
+                                                            },
+                                                            Statement {
+                                                                line: 21,
+                                                                does: Return(
+                                                                    Two(
+                                                                        NotIn,
+                                                                        (
+                                                                            Get(
+                                                                                Known(
+                                                                                    Net,
+                                                                                ),
+                                                                            ),
+                                                                            Is(
+                                                                                PrefixSet(
+                                                                                    PrefixSet(
+                                                                                        V6(
+                                                                                            Lengths {
+                                                                                                default: false,
+                                                                                                of: [
+                                                                                                    (
+                                                                                                        3,
+                                                                                                        [
+                                                                                                            (
+                                                                                                                42535295865117307932921825928971026432,
+                                                                                                                281474976708608,
+                                                                                                            ),
+                                                                                                        ],
+                                                                                                    ),
+                                                                                                ],
+                                                                                            },
+                                                                                        ),
+                                                                                    ),
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                            },
+                                                        ],
+                                                        uses: [
+                                                            Uses(
+                                                                33,
+                                                            ),
+                                                            Uses(
+                                                                33,
+                                                            ),
+                                                        ],
+                                                    },
+                                                    [],
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 26,
+                                                        does: Print(
+                                                            [
+                                                                Is(
+                                                                    Text(
+                                                                        "bogon ",
+                                                                    ),
+                                                                ),
+                                                                Get(
+                                                                    Known(
+                                                                        Net,
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Text(
+                                                                        " from ",
+                                                                    ),
+                                                                ),
+                                                                Get(
+                                                                    Known(
+                                                                        From,
+                                                                    ),
+                                                                ),
+                                                            ],
+                                                            true,
+                                                        ),
+                                                    },
+                                                    Statement {
+                                                        line: 26,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 27,
+                                            does: If(
+                                                Or(
+                                                    (
+                                                        Call(
+                                                            Function {
+                                                                name: "too_long",
+                                                                takes: [],
+                                                                gives: Bool,
+                                                                slots: 0,
+                                                                body: [
+                                                                    Statement {
+                                                                        line: 23,
+                                                                        does: Return(
+                                                                            Two(
+                                                                                More,
+                                                                                (
+                                                                                    Of(
+                                                                                        Len,
+                                                                                        Get(
+                                                                                            Known(
+                                                                                                Path,
+                                                                                            ),
+                                                                                        ),
+                                                                                        None,
+                                                                                    ),
+                                                                                    Is(
+                                                                                        Int(
+                                                                                            64,
+                                                                                        ),
+                                                                                    ),
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                    },
+                                                                ],
+                                                                uses: [
+                                                                    Uses(
+                                                                        0,
+                                                                    ),
+                                                                    Uses(
+                                                                        0,
+                                                                    ),
+                                                                ],
+                                                            },
+                                                            [],
+                                                        ),
+                                                        Two(
+                                                            In,
+                                                            (
+                                                                Get(
+                                                                    Known(
+                                                                        Path,
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Set(
+                                                                        Set {
+                                                                            of: Int,
+                                                                            ranges: Short(
+                                                                                [
+                                                                                    (
+                                                                                        0,
+                                                                                        0,
+                                                                                    ),
+                                                                                    (
+                                                                                        23456,
+                                                                                        23456,
+                                                                                    ),
+                                                                                    (
+                                                                                        64496,
+                                                                                        64511,
+                                                                                    ),
+                                                                                    (
+                                                                                        65535,
+                                                                                        65535,
+                                                                                    ),
+                                                                                    (
+                                                                                        65536,
+                                                                                        65551,
+                                                                                    ),
+                                                                                    (
+                                                                                        4200000000,
+                                                                                        4294967295,
+                                                                                    ),
+                                                                                ],
+                                                                            ),
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 27,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 28,
+                                            does: If(
+                                                And(
+                                                    (
+                                                        Two(
+                                                            Is,
+                                                            (
+                                                                Of(
+                                                                    Type,
+                                                                    Get(
+                                                                        Known(
+                                                                            Net,
+                                                                        ),
+                                                                    ),
+                                                                    None,
+                                                                ),
+                                                                Is(
+                                                                    Enum(
+                                                                        59,
+                                                                        1,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                        Two(
+                                                            Is,
+                                                            (
+                                                                Roa(
+                                                                    "r4",
+                                                                    Some(
+                                                                        (
+                                                                            Get(
+                                                                                Known(
+                                                                                    Net,
+                                                                                ),
+                                                                            ),
+                                                                            Of(
+                                                                                Last,
+                                                                                Get(
+                                                                                    Known(
+                                                                                        Path,
+                                                                                    ),
+                                                                                ),
+                                                                                None,
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Enum(
+                                                                        57,
+                                                                        2,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 28,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 29,
+                                            does: If(
+                                                And(
+                                                    (
+                                                        Two(
+                                                            Is,
+                                                            (
+                                                                Of(
+                                                                    Type,
+                                                                    Get(
+                                                                        Known(
+                                                                            Net,
+                                                                        ),
+                                                                    ),
+                                                                    None,
+                                                                ),
+                                                                Is(
+                                                                    Enum(
+                                                                        59,
+                                                                        2,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                        Two(
+                                                            Is,
+                                                            (
+                                                                Roa(
+                                                                    "r6",
+                                                                    Some(
+                                                                        (
+                                                                            Get(
+                                                                                Known(
+                                                                                    Net,
+                                                                                ),
+                                                                            ),
+                                                                            Of(
+                                                                                LastNonaggregated,
+                                                                                Get(
+                                                                                    Known(
+                                                                                        Path,
+                                                                                    ),
+                                                                                ),
+                                                                                None,
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Enum(
+                                                                        57,
+                                                                        2,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 29,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 30,
+                                            does: If(
+                                                Two(
+                                                    In,
+                                                    (
+                                                        Is(
+                                                            Pair(
+                                                                4294967041,
+                                                            ),
+                                                        ),
+                                                        Get(
+                                                            Known(
+                                                                Community,
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 30,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                                [],
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 31,
+                                            does: Set(
+                                                Known(
+                                                    LargeCommunity,
+                                                ),
+                                                Of(
+                                                    Delete,
+                                                    Get(
+                                                        Known(
+                                                            LargeCommunity,
+                                                        ),
+                                                    ),
+                                                    Some(
+                                                        Is(
+                                                            Set(
+                                                                Set {
+                                                                    of: Lc,
+                                                                    ranges: Long(
+                                                                        [
+                                                                            (
+                                                                                1199038364791120855040000,
+                                                                                1199056811535194564591615,
+                                                                            ),
+                                                                        ],
+                                                                    ),
+                                                                },
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 32,
+                                            does: Set(
+                                                Known(
+                                                    LargeCommunity,
+                                                ),
+                                                Of(
+                                                    Add,
+                                                    Get(
+                                                        Known(
+                                                            LargeCommunity,
+                                                        ),
+                                                    ),
+                                                    Some(
+                                                        Is(
+                                                            Lc(
+                                                                [
+                                                                    65000,
+                                                                    1,
+                                                                    1,
+                                                                ],
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 33,
+                                            does: Set(
+                                                Known(
+                                                    LocalPref,
+                                                ),
+                                                Is(
+                                                    Int(
+                                                        100,
+                                                    ),
+                                                ),
+                                            ),
+                                        },
+                                        Statement {
+                                            line: 34,
+                                            does: Accept,
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        199,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+                Filtering {
+                    name: "up1_v6.export",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: None,
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: All,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv6,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: None,
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 48,
+                                            does: If(
+                                                Two(
+                                                    Is,
+                                                    (
+                                                        Get(
+                                                            Known(
+                                                                Source,
+                                                            ),
+                                                        ),
+                                                        Is(
+                                                            Enum(
+                                                                49,
+                                                                1,
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 48,
+                                                        does: Accept,
+                                                    },
+                                                ],
+                                                [
+                                                    Statement {
+                                                        line: 48,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                            ),
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        4,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+                Filtering {
+                    name: "core1.import",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: All,
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+                Filtering {
+                    name: "core1.export",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: All,
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: External,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+            ],
+            protocols: [
+                Protocol {
+                    name: "device1",
+                    kind: "Device",
+                    disabled: false,
+                    description: None,
+                    channels: [],
+                },
+                Protocol {
+                    name: "direct1",
+                    kind: "Direct",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 240,
+                            import: "ACCEPT",
+                            export: "REJECT",
+                        },
+                        ShownChannel {
+                            name: "ipv6",
+                            table: "master6",
+                            preference: 240,
+                            import: "ACCEPT",
+                            export: "REJECT",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "kernel1",
+                    kind: "Kernel",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 10,
+                            import: "ACCEPT",
+                            export: "(unnamed)",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "kernel2",
+                    kind: "Kernel",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv6",
+                            table: "master6",
+                            preference: 10,
+                            import: "ACCEPT",
+                            export: "ACCEPT",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "own4",
+                    kind: "Static",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 200,
+                            import: "ACCEPT",
+                            export: "REJECT",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "own6",
+                    kind: "Static",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv6",
+                            table: "master6",
+                            preference: 200,
+                            import: "ACCEPT",
+                            export: "REJECT",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "routinator",
+                    kind: "RPKI",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "roa4",
+                            table: "r4",
+                            preference: 100,
+                            import: "ACCEPT",
+                            export: "REJECT",
+                        },
+                        ShownChannel {
+                            name: "roa6",
+                            table: "r6",
+                            preference: 100,
+                            import: "ACCEPT",
+                            export: "REJECT",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "up1_v4",
+                    kind: "BGP",
+                    disabled: false,
+                    description: Some(
+                        "Transit one",
+                    ),
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 100,
+                            import: "import_transit",
+                            export: "export_own",
+                        },
+                        ShownChannel {
+                            name: "ipv6",
+                            table: "master6",
+                            preference: 100,
+                            import: "import_transit",
+                            export: "(unnamed)",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "up1_v6",
+                    kind: "BGP",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 100,
+                            import: "REJECT",
+                            export: "REJECT",
+                        },
+                        ShownChannel {
+                            name: "ipv6",
+                            table: "master6",
+                            preference: 100,
+                            import: "import_transit",
+                            export: "(unnamed)",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "core1",
+                    kind: "BGP",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 100,
+                            import: "ACCEPT",
+                            export: "ACCEPT",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "core2",
+                    kind: "BGP",
+                    disabled: true,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 100,
+                            import: "ACCEPT",
+                            export: "ACCEPT",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "bfd1",
+                    kind: "BFD",
+                    disabled: false,
+                    description: None,
+                    channels: [],
+                },
+            ],
+            tables: [
+                (
+                    "master4",
+                    1,
+                ),
+                (
+                    "master6",
+                    2,
+                ),
+                (
+                    "r4",
+                    5,
+                ),
+                (
+                    "r6",
+                    6,
+                ),
+            ],
+            symbols: {
+                "BOGON_ASNS",
+                "MYAS",
+                "OWN4",
+                "OWN6",
+                "bfd1",
+                "core1",
+                "core2",
+                "device1",
+                "direct1",
+                "export_own",
+                "import_transit",
+                "is_bogon",
+                "kernel1",
+                "kernel2",
+                "master4",
+                "master6",
+                "own4",
+                "own6",
+                "r4",
+                "r6",
+                "routinator",
+                "rr",
+                "too_long",
+                "transit",
+                "up1_v4",
+                "up1_v6",
+            },
+            kernel: [
+                ChannelFilter {
+                    family: AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    through: Filter(
+                        Filter {
+                            name: None,
+                            slots: 0,
+                            body: [
+                                Statement {
+                                    line: 14,
+                                    does: If(
+                                        Two(
+                                            Is,
+                                            (
+                                                Get(
+                                                    Known(
+                                                        Source,
+                                                    ),
+                                                ),
+                                                Is(
+                                                    Enum(
+                                                        49,
+                                                        3,
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                        [
+                                            Statement {
+                                                line: 14,
+                                                does: Reject,
+                                            },
+                                        ],
+                                        [],
+                                    ),
+                                },
+                                Statement {
+                                    line: 14,
+                                    does: Set(
+                                        Known(
+                                            KrtPrefsrc,
+                                        ),
+                                        Is(
+                                            Ip(
+                                                198.51.100.1,
+                                            ),
+                                        ),
+                                    ),
+                                },
+                                Statement {
+                                    line: 14,
+                                    does: Accept,
+                                },
+                            ],
+                            uses: Uses(
+                                68,
+                            ),
+                        },
+                    ),
+                    within: None,
+                    before: Before {
+                        preference: None,
+                        local_pref: None,
+                    },
+                    next_hop: NextHop {
+                        own: None,
+                        keep: None,
+                        address: None,
+                    },
+                },
+                ChannelFilter {
+                    family: AddressFamily {
+                        afi: Ipv6,
+                        safi: Unicast,
+                    },
+                    through: All,
+                    within: None,
+                    before: Before {
+                        preference: None,
+                        local_pref: None,
+                    },
+                    next_hop: NextHop {
+                        own: None,
+                        keep: None,
+                        address: None,
+                    },
+                },
+            ],
+            directs: [
+                Direct {
+                    source: 1,
+                    families: [
+                        AddressFamily {
+                            afi: Ipv4,
+                            safi: Unicast,
+                        },
+                        AddressFamily {
+                            afi: Ipv6,
+                            safi: Unicast,
+                        },
+                    ],
+                    interfaces: [
+                        Interface {
+                            takes: true,
+                            mask: Some(
+                                "*",
+                            ),
+                            prefix: None,
+                        },
+                    ],
+                },
+            ],
+            restricted: false,
+            router_id_from: None,
+        },
+    ),
+    warnings: [
+        ConfigError {
+            pos: Pos {
+                line: 6,
+                col: 25,
+            },
+            message: "times are as BIRD has them without `timeformat`; the command `timeformat` changes them for a session",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 12,
+                col: 29,
+            },
+            message: "bgpfcd follows the kernel's notifications and needs no scans",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 14,
+                col: 130,
+            },
+            message: "bgpfcd follows the kernel's notifications and needs no scans",
+        },
+        ConfigError {
+            pos: Pos {
+                line: 18,
+                col: 1,
+            },
+            message: "bgpfcd asks a cache as often as the cache says",
+        },
+    ],
+}

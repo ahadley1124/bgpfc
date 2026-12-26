@@ -1,11 +1,13 @@
 //! The commands, read as BIRD's grammar has them: whole words, in small letters.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 
+use bgpfc_filter::tree::Expr;
+use bgpfc_filter::value::glob;
+use bgpfc_filter::{Filter, Parser, Symbols};
 use bgpfc_wire::prefix::Prefix;
 
-use crate::expr::{self, Expr, Statement};
-use crate::value::glob;
 use crate::words::{Token, Tokens};
 
 /// Which protocols a command is about.
@@ -69,17 +71,6 @@ pub enum Exports {
     Exported,
 }
 
-/// What the routes must be like.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Filter {
-    /// `where ...`.
-    Where(Expr),
-    /// `filter { ... }`.
-    Block(Vec<Statement>),
-    /// `filter NAME`.
-    Named(String),
-}
-
 /// How much `show route` tells.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Stats {
@@ -115,7 +106,7 @@ pub struct ShowRoute {
     /// (`import table`, `export table`).
     pub channel_table: Option<(bool, Channel)>,
     /// Those that this accepts.
-    pub filter: Option<Filter>,
+    pub filter: Option<Arc<Filter>>,
     /// With all of their attributes.
     pub verbose: bool,
     /// The best to each destination.
@@ -364,7 +355,7 @@ pub enum Command {
         /// To this file.
         to: Option<String>,
         /// These routes.
-        filter: Option<Filter>,
+        filter: Option<Arc<Filter>>,
     },
     /// `mrtdump`.
     MrtDumpLog {
@@ -395,7 +386,15 @@ impl Command {
     /// # Errors
     /// What is wrong with it.
     pub fn parse(line: &str) -> Result<Command, String> {
-        let mut t = Tokens::new(line)?;
+        Command::parse_with(line, &Arc::default())
+    }
+
+    /// The same, with what names stand for in the filters of a command.
+    ///
+    /// # Errors
+    /// As [`Command::parse`].
+    pub fn parse_with(line: &str, symbols: &Arc<Symbols>) -> Result<Command, String> {
+        let mut t = Tokens::new(line, symbols);
         let command = command(&mut t)?;
         if t.is_empty() {
             Ok(command)
@@ -529,7 +528,7 @@ fn command(t: &mut Tokens) -> Result<Command, String> {
         return Ok(Command::Restrict);
     }
     if t.word("eval") {
-        return expr::expression(t).map(Command::Eval);
+        return t.filter(Parser::term).map(|(e, _)| Command::Eval(e));
     }
     logging(t)
 }
@@ -891,17 +890,16 @@ fn address(t: &mut Tokens) -> Result<Prefix, String> {
 }
 
 /// `where ...`, `filter { ... }` or `filter NAME`, if one is next.
-fn filter(t: &mut Tokens) -> Result<Option<Filter>, String> {
+fn filter(t: &mut Tokens) -> Result<Option<Arc<Filter>>, String> {
     if t.word("where") {
-        return expr::expression(t).map(|e| Some(Filter::Where(e)));
+        let program = t.filter(Parser::condition)?;
+        return Ok(Some(program));
     }
     if !t.word("filter") {
         return Ok(None);
     }
-    if matches!(t.peek(), Some(Token::Sign("{"))) {
-        return expr::filter(t).map(|f| Some(Filter::Block(f)));
-    }
-    need_name(t).map(|n| Some(Filter::Named(n)))
+    let program = t.filter(Parser::a_filter)?;
+    Ok(Some(program))
 }
 
 /// `name` or `name.channel`.
@@ -1122,7 +1120,7 @@ mod tests {
         assert_eq!(one.to, Destination::For("192.0.2.1/32".parse().unwrap()));
         assert!(one.verbose && one.primary);
         let w = r("where bgp_path ~ [= * 174 * =] && net.len < 20 all protocol up1 count");
-        assert!(matches!(w.filter, Some(Filter::Where(_))) && w.verbose);
+        assert!(w.filter.is_some() && w.verbose);
         assert_eq!(
             (w.protocol.as_deref(), w.stats),
             (Some("up1"), Stats::CountOnly)
@@ -1146,10 +1144,8 @@ mod tests {
             r("in 10.0.0.0/8 table all").to,
             Destination::In("10.0.0.0/8".parse().unwrap())
         );
-        assert!(matches!(
-            r("filter { if net.len > 8 then accept; reject; } stats").filter,
-            Some(Filter::Block(_))
-        ));
+        let block = r("filter { if net.len > 8 then accept; reject; } stats").filter;
+        assert!(block.is_some_and(|f| f.name.is_none()));
     }
 
     #[test]

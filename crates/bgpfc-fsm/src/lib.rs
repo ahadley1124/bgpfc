@@ -503,6 +503,8 @@ pub enum SendHoldTime {
     /// The RFC 9687 §6 recommendation: the greater of 8 minutes and twice
     /// the negotiated Hold Time.
     Default,
+    /// Twice the negotiated Hold Time.
+    Twice,
     /// A fixed value; must exceed the negotiated Hold Time (§4.4), else
     /// the default is used.
     Fixed(Duration),
@@ -563,6 +565,14 @@ pub struct Config {
     /// Long-Lived Stale Time to advertise (RFC 9494 §3.1). Of no use without
     /// `graceful_restart`.
     pub long_lived: Vec<(AddressFamily, u32)>,
+    /// The least Hold Time that a peer may ask for, but for none at all. RFC 4271 §4.2: "An
+    /// implementation MAY reject connections on the basis of the Hold Time."
+    pub min_hold_time: u16,
+    /// The least time between two KEEPALIVE messages of ours that it may lead to.
+    pub min_keepalive_time: u16,
+    /// Capabilities without which there is no session: each stands for all with its code, or
+    /// for a Multiprotocol one of its family (RFC 5492 §3).
+    pub required: Vec<Capability>,
     /// Seed for timer jitter (RFC 4271 §10); zero disables jitter, which
     /// tests rely on.
     pub jitter_seed: u64,
@@ -587,7 +597,9 @@ impl Config {
     /// the globally configured ASN or a locally configured ASN" (RFC 7705
     /// §4.2).
     pub(crate) fn accepts(&self, peer_as: Asn) -> bool {
-        peer_as == self.remote_as || (self.is_internal() && self.alias == Some(peer_as))
+        // Any AS but ours, where the operator has not said which.
+        let any = self.remote_as == Asn(0) && peer_as != self.local_as;
+        any || peer_as == self.remote_as || (self.is_internal() && self.alias == Some(peer_as))
     }
 
     /// Whether the session is internal. RFC 7705 §4.2: "the BGP speaker MUST
@@ -619,6 +631,9 @@ impl Config {
             signed_paths: SignedPaths::Wanted,
             graceful_restart: None,
             long_lived: Vec::new(),
+            min_hold_time: 0,
+            min_keepalive_time: 0,
+            required: Vec::new(),
             jitter_seed: 0,
             passive: false,
             send_notification_without_open: false,
@@ -634,6 +649,9 @@ pub struct GracefulRestart {
     /// The Restart Time to advertise: the time the peer should allow the
     /// session to come back in after we restart (RFC 4724 §3).
     pub restart_time: RestartTime,
+    /// Only the neighbor's routes are kept over its restart: the capability names no family,
+    /// "in which case" (RFC 4724 §3) it says nothing of ours.
+    pub aware: bool,
 }
 
 /// A trait-free hook for the tests and the daemon to turn an elapsed

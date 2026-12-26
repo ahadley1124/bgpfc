@@ -7,8 +7,8 @@ use proptest::prelude::*;
 
 use super::nexthop::{all, connected, table, vrps};
 use super::*;
-use crate::local::ORIGINATION_INTERVAL;
-use crate::nexthop::{Hop, KernelChange, KernelRoute, KernelUpdate, Via};
+use crate::local::{ORIGINATION_INTERVAL, Way};
+use crate::nexthop::{Hop, KernelChange, KernelRoute, KernelUpdate, OnLink, Resolution, Via};
 use crate::{LocalSource, Network, Origination, Verdict};
 
 /// `rtm_protocol` of OSPF routes, and of static ones.
@@ -21,6 +21,7 @@ fn network(prefix: &str) -> (Prefix, Network) {
 
 fn networks(all: impl IntoIterator<Item = (Prefix, Network)>) -> Origination {
     Origination {
+        marks: crate::OwnMarks::default(),
         aggregates: BTreeMap::new(),
         networks: all.into_iter().collect(),
         protocols: Vec::new(),
@@ -226,7 +227,7 @@ impl crate::Policies for Longer {
         }
         let mut a = attrs.unpack();
         a.med = None;
-        Verdict::Modified(a).into()
+        Verdict::Modified(a.into()).into()
     }
 
     fn export(
@@ -261,6 +262,7 @@ fn the_kernels_routes_are_redistributed() {
     );
     assert_eq!(outputs(|o| rib.kernel(update, now(), o)), []);
     let ospf = Origination {
+        marks: crate::OwnMarks::default(),
         aggregates: BTreeMap::new(),
         networks: BTreeMap::new(),
         protocols: vec![OSPF],
@@ -376,4 +378,151 @@ proptest! {
         }).collect();
         prop_assert_eq!(end, want);
     }
+}
+
+fn way(prefix: &str, way: Way) -> (Prefix, Network) {
+    let n = Network {
+        way: Some(way),
+        ..Network::default()
+    };
+    (p(prefix), n)
+}
+
+/// Where the routes in use go, as the kernel is told.
+fn installed(rib: &Rib) -> BTreeMap<Prefix, Hop> {
+    let one = |(p, hops)| match hops {
+        crate::Hops::One(hop) => (p, hop),
+        crate::Hops::Several(_) => panic!("one path each"),
+    };
+    rib.fib_routes_of(V4).map(one).collect()
+}
+
+/// Static routes that go somewhere: to a router on one of our networks alone, by the way there
+/// is to another, to the link of an interface, and to nowhere in its two other ways.
+#[test]
+fn static_routes_go_where_they_say() {
+    let (mut rib, _, i2) = rib();
+    let gateway = |a: &str| Way::Gateway(ip(a));
+    let own = networks([
+        way("192.0.2.0/27", gateway("10.0.0.7")),
+        way("192.0.2.32/27", gateway("10.9.0.7")),
+        way("192.0.2.64/27", Way::Recursive(ip("192.0.2.5"))),
+        way("192.0.2.96/27", Way::Link("eth1".to_owned())),
+        way("192.0.2.128/27", Way::Link("eth9".to_owned())),
+        way("192.0.2.160/27", Way::Drop(Hop::UNREACHABLE)),
+        way("192.0.2.192/27", Way::Drop(Hop::PROHIBIT)),
+    ]);
+    outputs(|o| rib.set_origination(own, now(), o));
+    let there = installed(&rib);
+    let through = |prefix: &str| there.get(&p(prefix)).map(|h| (h.gateway, h.oif));
+    assert_eq!(through("192.0.2.0/27"), Some((ip("10.0.0.7"), Some(2))));
+    // By the route above, which is as good as one of the kernel's.
+    assert_eq!(through("192.0.2.64/27"), Some((ip("10.0.0.7"), Some(2))));
+    assert_eq!(through("192.0.2.96/27"), Some((ip("fe80::"), Some(3))));
+    assert_eq!(there[&p("192.0.2.160/27")], Hop::UNREACHABLE);
+    assert_eq!(there[&p("192.0.2.192/27")], Hop::PROHIBIT);
+    // No network of ours has that router, and there is no such interface.
+    assert_eq!(there.len(), 5);
+
+    // A next hop of a neighbor's route is found through ours too.
+    let route = attrs(&[], "192.0.2.6");
+    outputs(|o| rib.update(i2.addr, &announce(&["198.51.100.0/24"], &route), now(), o));
+    assert_eq!(
+        installed(&rib)[&p("198.51.100.0/24")].gateway,
+        ip("10.0.0.7")
+    );
+
+    // The other network comes, and the first one goes.
+    let far = KernelUpdate::Changes(vec![KernelChange::Route(connected("10.9.0.0/24", 3))]);
+    outputs(|o| rib.kernel(far, now(), o));
+    let hop = installed(&rib)[&p("192.0.2.32/27")];
+    assert_eq!((hop.gateway, hop.oif), (ip("10.9.0.7"), Some(3)));
+    let gone = KernelUpdate::Changes(vec![KernelChange::Gone {
+        prefix: p("10.0.0.0/24"),
+        metric: 0,
+    }]);
+    outputs(|o| rib.kernel(gone, now(), o));
+    let left = installed(&rib);
+    for lost in ["192.0.2.0/27", "192.0.2.64/27", "198.51.100.0/24"] {
+        assert!(!left.contains_key(&p(lost)), "{lost}");
+    }
+    let next_hop = rib
+        .next_hops()
+        .into_iter()
+        .find(|n| n.to.addr == ip("192.0.2.6"));
+    assert_eq!(next_hop.unwrap().resolution, Resolution::Unresolved);
+}
+
+/// Takes the networks of the interfaces but `eth1`, as `direct` of BIRD does.
+struct Direct;
+
+impl crate::Policies for Direct {
+    fn import(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        _: &AttrSet,
+        _: RovState,
+    ) -> crate::Imported {
+        Verdict::Accept.into()
+    }
+
+    fn export(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        _: &AttrSet,
+        _: RovState,
+    ) -> Verdict {
+        Verdict::Accept
+    }
+
+    fn direct(&self, _: Prefix, _: IpAddr, name: &str) -> Option<u16> {
+        (name != "eth1").then_some(7)
+    }
+
+    fn as_in_bird(&self) -> bool {
+        true
+    }
+}
+
+/// The address of a loopback interface is in no route of the kernel's main table, and is
+/// announced all the same.
+#[test]
+fn the_networks_of_interfaces_are_announced() {
+    let (mut rib, _, i2) = rib();
+    outputs(|o| rib.set_policies(Box::new(Direct), &[], now(), o));
+    let marks = crate::OwnMarks {
+        protocol: Some(5),
+        sources: Vec::new(),
+    };
+    let own = Origination {
+        marks,
+        ..Origination::default()
+    };
+    outputs(|o| rib.set_origination(own, now(), o));
+    let on = |prefix: &str, index| OnLink {
+        prefix: p(prefix),
+        index,
+        addr: p(prefix).addr(),
+    };
+    let networks = |all: Vec<OnLink>| KernelUpdate::Changes(vec![KernelChange::Networks(all)]);
+    let link = on("127.0.0.0/8", 2);
+    let there = vec![on("192.0.2.1/32", 2), on("198.51.100.0/24", 3), link];
+    let out = outputs(|o| rib.kernel(networks(there), now(), o));
+    assert_eq!(told(&out, &i2), (vec![p("192.0.2.1/32")], vec![]));
+    let (_, route, _) = rib.own_routes().next().unwrap();
+    assert_eq!(route.attrs.extra().unwrap().source, Some(7));
+    // Of an interface that is called otherwise now.
+    let named = KernelChange::Link {
+        index: 3,
+        name: "lan".to_owned(),
+    };
+    let out = outputs(|o| rib.kernel(KernelUpdate::Changes(vec![named]), now(), o));
+    assert_eq!(told(&out, &i2), (vec![p("198.51.100.0/24")], vec![]));
+    let out = outputs(|o| rib.kernel(networks(vec![]), now(), o));
+    let both = vec![p("192.0.2.1/32"), p("198.51.100.0/24")];
+    assert_eq!(told(&out, &i2), (vec![], both));
 }

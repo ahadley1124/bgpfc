@@ -45,7 +45,7 @@ impl Group {
     /// Whether a route with `attrs` goes through a member, which then is not told of
     /// it (RFC 4271 §5.1.3): only where the next hop stays as it is.
     fn is_through(&self, attrs: &AttrSet) -> bool {
-        self.keeps_next_hop && {
+        (self.keeps_next_hop || attrs.forward() == Forward::Given) && {
             let next_hop = attrs.next_hop_addr().to_canonical();
             (self.addrs.iter()).any(|a| a.to_canonical() == next_hop)
         }

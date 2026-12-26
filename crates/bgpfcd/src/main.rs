@@ -57,7 +57,8 @@ use std::sync::mpsc::{RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use bgpfc_config::ast::{GracefulShutdown, Neighbor, VpnService};
+use bgpfc_config::ast::{Also, GracefulShutdown, Neighbor, VpnService};
+use bgpfc_config::bird::Interface;
 use bgpfc_config::diff::{ConfigDiff, GlobalChange};
 use bgpfc_fib::arrivals::{Arrival, Way};
 use bgpfc_fib::route::RT_TABLE_MAIN;
@@ -84,26 +85,100 @@ const COORDINATOR_QUEUE: usize = 64;
 /// UPDATEs a peer sent at once.
 const RIB_QUEUE: usize = 64;
 
+/// What the arguments say in the place of the file.
+fn override_with(opts: &args::Args, config: &mut bgpfc_config::Config) {
+    if let Some(level) = opts.log_level {
+        config.log_level = level;
+    }
+    if let Some(mode) = opts.fib {
+        config.fib.mode = mode;
+    }
+    if let Some(path) = &opts.netns {
+        config.netns = Some(path.clone());
+    }
+    if let Some(path) = opts.bird.as_ref().and_then(|b| b.socket.as_ref()) {
+        config.control.bird_socket = Some(path.clone());
+    }
+}
+
+/// What `bird` does beside running: go on in the background unless it is told not to, and
+/// leave the number of its process. `false` if another process goes on.
+fn as_bird(bird: &args::AsBird) -> Result<bool, String> {
+    use std::os::unix::process::CommandExt as _;
+    if !bird.foreground {
+        let own = std::env::current_exe().map_err(|e| format!("cannot find bgpfcd: {e}"))?;
+        let mut child = std::process::Command::new(own);
+        child
+            .arg0("bird")
+            .arg("-f")
+            .args(std::env::args_os().skip(1))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .process_group(0);
+        (child.spawn()).map_err(|e| format!("cannot go on in the background: {e}"))?;
+        return Ok(false);
+    }
+    if let Some(path) = &bird.pid_file {
+        std::fs::write(path, format!("{}\n", std::process::id()))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(true)
+}
+
+/// What bgpfcd was started with, by its own name or as `bird`; ends with the usage text if that
+/// is nothing it knows.
+fn arguments(argv: &[String], is_bird: bool) -> args::Args {
+    let parsed = if is_bird {
+        args::parse_bird(argv)
+    } else {
+        args::parse(argv)
+    };
+    let msg = match parsed {
+        Ok(a) => return a,
+        Err(msg) => msg,
+    };
+    if !msg.is_empty() {
+        eprintln!("{}: {msg}", if is_bird { "bird" } else { "bgpfcd" });
+    }
+    if is_bird {
+        eprint!("{}", args::BIRD_USAGE);
+        std::process::exit(i32::from(!msg.is_empty()));
+    }
+    eprint!("{}", args::USAGE);
+    #[cfg(feature = "profiling")]
+    eprint!("{}", args::PROFILING_USAGE);
+    std::process::exit(2);
+}
+
+/// Have the log go where `config` says.
+fn log_to(config: &bgpfc_config::Config) {
+    for (target, e) in bgpfc_log::write_to(&config.logs) {
+        bgpfc_log::error!(
+            "cannot open the log",
+            to = format!("{:?}", target.to),
+            error = e
+        );
+    }
+}
+
 fn main() {
     bgpfc_sys::keep_little_free_memory();
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut argv = std::env::args();
+    let program = argv.next().unwrap_or_default();
+    let argv: Vec<String> = argv.collect();
+    // A link to it with that name (docs/bird.md).
+    let is_bird = program.rsplit('/').next() == Some("bird");
+    if is_bird && argv.iter().any(|a| a == "--version") {
+        let (bird, own) = (bgpfc_birdc::reply::VERSION, env!("CARGO_PKG_VERSION"));
+        println!("BIRD version {bird} (bgpfc {own})");
+        return;
+    }
     #[cfg(feature = "profiling")]
     if argv.iter().any(|a| a == "--print-sizes") {
         profiling::print_sizes();
         return;
     }
-    let opts = match args::parse(&argv) {
-        Ok(a) => a,
-        Err(msg) => {
-            if !msg.is_empty() {
-                eprintln!("bgpfcd: {msg}");
-            }
-            eprint!("{}", args::USAGE);
-            #[cfg(feature = "profiling")]
-            eprint!("{}", args::PROFILING_USAGE);
-            std::process::exit(2);
-        }
-    };
+    let opts = arguments(&argv, is_bird);
     let (mut config, engine) = load(&opts);
     if opts.check {
         // The namespace must open, and be one, where bgpfcd would start;
@@ -119,6 +194,10 @@ fn main() {
             },
             None => String::new(),
         };
+        // `bird -p` says nothing of a file that is right.
+        if opts.bird.is_some() {
+            return;
+        }
         println!(
             "{}: ok ({} neighbors, {} policies{netns})",
             opts.config.display(),
@@ -134,9 +213,15 @@ fn main() {
         }
         return;
     }
-    // Logging opens no socket and starts no thread: stderr only.
+    if let Some(bird) = &opts.bird
+        && !or_exit(as_bird(bird))
+    {
+        return;
+    }
+    // Logging starts no thread, and its sockets are those of this host.
     bgpfc_log::rewrite_lines(bgpfc_wire::scope::show);
     bgpfc_log::init(config.log_level);
+    log_to(&config);
     // Before anything that starts a thread or opens a socket, which would
     // stay outside the namespace (docs/config.md, "Network namespace"):
     // the profiling reporter, the name lookups of the `rpki` caches, and
@@ -234,34 +319,67 @@ fn load(opts: &args::Args) -> (bgpfc_config::Config, bgpfc_policy::Engine) {
             std::process::exit(1);
         }
     };
-    if let Some(level) = opts.log_level {
-        config.log_level = level;
-    }
-    if let Some(mode) = opts.fib {
-        config.fib.mode = mode;
-    }
-    if let Some(path) = &opts.netns {
-        config.netns = Some(path.clone());
-    }
+    override_with(opts, &mut config);
     (config, engine)
 }
 
 /// One line for each thing in the file that is allowed and probably not
 /// meant (`docs/config.md`, "Validation").
 fn log_warnings(config: &bgpfc_config::Config) {
+    // The files of the log may have been renamed, for new ones to be begun.
+    log_to(config);
     for w in &config.warnings {
         bgpfc_log::warn!("configuration", line = w.pos.line, warning = w.message);
     }
+}
+
+/// The router ID of a file in BIRD's language that has none: the lowest IPv4 address of the
+/// interfaces that it names, or of all, or `before`, the one there is.
+///
+/// # Errors
+/// There is none.
+fn choose_router_id(
+    config: &mut bgpfc_config::Config,
+    before: Option<bgpfc_wire::types::RouterId>,
+) -> Result<(), String> {
+    let from = config.bird.as_ref().and_then(|b| b.router_id_from.as_ref());
+    let Some(patterns) = from else { return Ok(()) };
+    if let Some(id) = before {
+        config.router_id = id;
+        return Ok(());
+    }
+    let failed = |e: bgpfc_fib::FibError| format!("cannot read the interfaces: {e}");
+    let mut watch = bgpfc_fib::interfaces::Watch::open().map_err(failed)?;
+    let there = watch
+        .next(std::time::Duration::from_secs(2))
+        .map_err(failed)?;
+    let all = there.into_iter().flat_map(|i| i.all.into_values());
+    let addresses = all.filter(|i| i.up).flat_map(|i| {
+        let of = |(a, _): (IpAddr, u8)| match a {
+            IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => {
+                Interface::is_among(patterns, &i.name, a).then_some(v4)
+            }
+            _ => None,
+        };
+        (i.addresses.into_iter().filter_map(of)).collect::<Vec<_>>()
+    });
+    let lowest = addresses
+        .min()
+        .ok_or("Cannot determine router ID, please configure it")?;
+    config.router_id = lowest.into();
+    bgpfc_log::info!("router id from an interface", router_id = lowest);
+    Ok(())
 }
 
 /// Bring everything up in the order privileges require, then run the
 /// coordinator loop.
 fn run(
     (opts, place): (&args::Args, Place),
-    config: bgpfc_config::Config,
+    mut config: bgpfc_config::Config,
     engine: bgpfc_policy::Engine,
     systemd: Systemd,
 ) {
+    or_exit(choose_router_id(&mut config, None));
     // Signals first, so every thread inherits the handlers (AGENTS.md §3).
     // The sidecar and the hooks reap their own children; nothing else may reap
     // or ignore SIGCHLD, or the sidecar loses its child (bgpfc-sidecar,
@@ -538,7 +656,8 @@ fn start_fib(
         fib::mode_of(config.fib.mode),
         config.fib.table,
         config.fib.protocol,
-    );
+    )
+    .with_metric(config.fib.metric);
     match fib::start(fib, &keep, Arc::clone(restart)) {
         Ok(started) => started,
         Err(e) => {
@@ -672,6 +791,7 @@ fn prepare_peer(
         t.insert(handle.addr, handle);
     }
     peer.drained(match n.graceful_shutdown {
+        _ if n.also.contains(&Also::Disabled) => Drain::Down,
         GracefulShutdown::On => Drain::Draining(None),
         GracefulShutdown::Off => Drain::Off,
     })
@@ -1030,9 +1150,25 @@ impl Coordinator<'_> {
                 let _ = rx.recv_timeout(std::time::Duration::from_secs(30));
             }
         }
-        let place = |c: &bgpfc_config::Config| (c.fib.table, c.fib.protocol);
-        (place(new) != place(&self.config))
-            .then(|| "fib table or protocol changed: takes effect at the next restart".to_owned())
+        let place = |c: &bgpfc_config::Config| (c.fib.table, c.fib.protocol, c.fib.metric);
+        (place(new) != place(&self.config)).then(|| {
+            "fib table, protocol or metric changed: takes effect at the next restart".to_owned()
+        })
+    }
+
+    /// Have the kernel get what changed filters for it leave of the routes there are.
+    fn kernel_filters(&self, new: &bgpfc_config::Config) -> Option<String> {
+        let of = |c: &bgpfc_config::Config| c.bird.as_ref().map(|b| b.kernel.clone());
+        let is_installed = new.fib.mode == bgpfc_config::ast::FibMode::Install;
+        if of(new) == of(&self.config) || !is_installed {
+            return None;
+        }
+        let (tx, rx) = sync_channel(1);
+        let mode = RibMsg::FibMode(fib::mode_of(new.fib.mode), tx);
+        if self.rib_tx.send(mode).is_ok() {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(30));
+        }
+        Some("filters of the kernel changed".to_owned())
     }
 
     /// Re-read the configuration file and apply the difference
@@ -1040,6 +1176,14 @@ impl Coordinator<'_> {
     fn reload(&mut self) -> Result<String, String> {
         let (new, engine) = load_checked(self.opts)?;
         self.apply(new, engine, false)
+    }
+
+    /// Have `new` keep what no reload changes; what to say of that.
+    fn keep(&self, new: &mut bgpfc_config::Config) -> Result<Vec<String>, String> {
+        let notes = self.place.hold(new).into_iter().collect();
+        choose_router_id(new, Some(self.config.router_id))?;
+        new.adopt_dynamic(&self.config);
+        Ok(notes)
     }
 
     /// Run `new` with the policies of `engine` from now on. With `soft`, routes that are
@@ -1050,8 +1194,7 @@ impl Coordinator<'_> {
         engine: bgpfc_policy::Engine,
         soft: bool,
     ) -> Result<String, String> {
-        let mut notes: Vec<String> = self.place.hold(&mut new).into_iter().collect();
-        new.adopt_dynamic(&self.config);
+        let mut notes = self.keep(&mut new)?;
         log_warnings(&new);
         let auths = auth::load(&new)?;
         let watched = bfd::load(&new)?;
@@ -1142,6 +1285,7 @@ impl Coordinator<'_> {
         let changed = changed.into_iter().filter(|(_, n)| !n.is_empty());
         notes.extend(changed.map(|(what, n)| format!("{what} {}", n.len())));
         self.reload_rib(&new, engine, &diff);
+        notes.extend(self.kernel_filters(&new));
         secure_listeners(&new, &self.listeners);
         if !rekeyed.is_empty() {
             notes.push(format!("tcp-ao keys changed for {}", rekeyed.len()));
@@ -1381,10 +1525,15 @@ impl Coordinator<'_> {
         self.bmp.stop();
         self.flows.stop();
         let (done_tx, done_rx) = sync_channel(1);
-        if self.fib_tx.send(FibMsg::Shutdown(done_tx)).is_ok() {
+        if self.config.fib.persist {
+            bgpfc_log::info!("the kernel's routes stay");
+        } else if self.fib_tx.send(FibMsg::Shutdown(done_tx)).is_ok() {
             let _ = done_rx.recv_timeout(std::time::Duration::from_secs(10));
         }
         self.remove_sockets();
+        if let Some(path) = self.opts.bird.as_ref().and_then(|b| b.pid_file.as_ref()) {
+            let _ = std::fs::remove_file(path);
+        }
         // Routinator is gone before bgpfcd says it stopped.
         rpki.finish();
         #[cfg(feature = "profiling")]
@@ -1405,15 +1554,7 @@ fn load_checked(opts: &args::Args) -> Result<(bgpfc_config::Config, bgpfc_policy
             .collect::<Vec<_>>()
             .join("\n")
     })?;
-    if let Some(level) = opts.log_level {
-        config.log_level = level;
-    }
-    if let Some(mode) = opts.fib {
-        config.fib.mode = mode;
-    }
-    if let Some(path) = &opts.netns {
-        config.netns = Some(path.clone());
-    }
+    override_with(opts, &mut config);
     Ok((config, engine))
 }
 

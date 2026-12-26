@@ -270,7 +270,7 @@ impl Policies for ByState {
             Some(lp) => {
                 let mut a = a.unpack();
                 a.local_pref = Some(lp);
-                Verdict::Modified(a)
+                Verdict::Modified(a.into())
             }
             None => Verdict::Accept,
         };
@@ -300,7 +300,7 @@ impl Policies for ByState {
             .chain([Community::new(65_000, 1)])
             .collect();
         a.normalise();
-        Verdict::Modified(a)
+        Verdict::Modified(a.into())
     }
 }
 
@@ -615,7 +615,7 @@ impl Policies for PerPeer {
             Some(pref) => {
                 let mut a = a.unpack();
                 a.local_pref = Some(pref);
-                Verdict::Modified(a).into()
+                Verdict::Modified(a.into()).into()
             }
             None => Verdict::Accept.into(),
         }

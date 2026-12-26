@@ -12,11 +12,14 @@ use std::io::{self, BufReader, BufWriter, Write};
 use std::net::IpAddr;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, SystemTime};
 
 use bgpfc_birdc::command::{Command, Mask, Protocols, TimeFormat};
 use bgpfc_birdc::reply::{self, Out, VERSION, code};
+use bgpfc_filter::Symbols;
+use bgpfc_filter::run::{Nothing, evaluate};
 
 use crate::control::{self, Clerks, CoordMsg, Ctx};
 use crate::messages::RestartReport;
@@ -90,6 +93,13 @@ pub(crate) fn serve(path: &Path, ctx: Ctx) -> io::Result<()> {
         // Left by an earlier run, as in `control::serve_unix`.
         std::fs::remove_file(path)?;
     }
+    // `/run/bird` is made by whoever starts BIRD, if that is there at all.
+    if let Some(dir) = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty() && !d.exists())
+    {
+        std::fs::create_dir_all(dir)?;
+    }
     let listener = UnixListener::bind(path)?;
     bgpfc_log::info!("socket for bird's commands", path = path.display());
     Clerks::start("control-bird", listener, move |stream| {
@@ -117,7 +127,7 @@ pub(crate) fn client(reader: &mut BufReader<&UnixStream>, stream: &UnixStream, c
 
 impl Session<'_> {
     fn answer(&mut self, line: &str, out: &mut dyn Out) -> io::Result<()> {
-        let command = match Command::parse(line) {
+        let command = match Command::parse_with(line, &self.names_in(line)) {
             Ok(command) => command,
             Err(e) => return out.end(code::PARSE_ERROR, &e),
         };
@@ -132,6 +142,20 @@ impl Session<'_> {
             let _ = self.ctx.coord.send(CoordMsg::Bird(ask));
         }
         answered
+    }
+
+    /// What names stand for in `line`: those of the configuration, if there is a filter or
+    /// an expression in it.
+    fn names_in(&self, line: &str) -> Arc<Symbols> {
+        let mut words = line.split(|c: char| !c.is_ascii_alphabetic());
+        // Any word may be cut short.
+        let needs = |w: &str| w == "where" || w == "filter" || w.starts_with('e');
+        if !words.any(needs) {
+            return Arc::default();
+        }
+        let view = self.view().ok();
+        let settings = view.and_then(|v| v.config.bird.as_ref().map(|b| Arc::clone(&b.symbols)));
+        settings.unwrap_or_default()
     }
 
     fn run(&mut self, command: &Command, out: &mut dyn Out) -> Done {
@@ -182,17 +206,13 @@ impl Session<'_> {
                 self.time = Some(format.clone());
                 Ok(nothing())
             }
-            Command::Eval(e) => match e.value(&bgpfc_birdc::expr::Nothing) {
-                Ok(v) => Ok((code::VALUE, v.evaluated())),
-                Err(e) => {
-                    // BIRD works out what it can while it reads the command.
-                    let text = if e.starts_with("syntax error") {
-                        e
-                    } else {
-                        format!("filter preevaluation, line 1: {e}")
-                    };
-                    Err(Failed::Said(code::PARSE_ERROR, text))
-                }
+            Command::Eval(e) => match evaluate(e, &mut Nothing) {
+                Ok(v) => Ok((code::VALUE, v.to_string())),
+                // BIRD works out what it can while it reads the command.
+                Err(e) => Err(Failed::Said(
+                    code::PARSE_ERROR,
+                    format!("filter preevaluation, line 1: {e}"),
+                )),
             },
             Command::Debug { which, mask } => self.debug(which, mask),
             Command::MrtDump { table, to, filter } => {
@@ -422,8 +442,9 @@ impl Session<'_> {
     }
 
     /// The names of the neighbors, by address.
-    fn names(v: &View) -> HashMap<IpAddr, String> {
-        v.config.protocol_names().into_iter().collect()
+    fn names(v: &View) -> HashMap<IpAddr, Arc<str>> {
+        let names = v.config.protocol_names().into_iter();
+        names.map(|(a, n)| (a, n.into())).collect()
     }
 }
 

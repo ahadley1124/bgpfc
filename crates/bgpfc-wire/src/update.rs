@@ -143,6 +143,8 @@ pub struct DecodeContext {
     pub four_octet_as: bool,
     /// Internal or external session.
     pub peer: PeerKind,
+    /// What is done with the `LOCAL_PREF` of an external peer.
+    pub local_pref: ExternalLocalPref,
     /// Whether the peer's paths may have confederation segments.
     pub confederation: Confederation,
     /// Accept `AS_SET` segments. RFC 9774 §3 deprecates them and requires
@@ -166,6 +168,16 @@ pub struct DecodeContext {
     /// The families whose routes may have a signed path (RFC 8205 §2.2). An UPDATE
     /// message with one where there is none has an attribute that is not recognized.
     pub signed_paths: SignedFamilies,
+}
+
+/// What is done with the `LOCAL_PREF` of an external peer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExternalLocalPref {
+    /// "it SHALL be discarded using the approach of "attribute discard"" (RFC 7606 §7.5).
+    #[default]
+    Discarded,
+    /// It is used: the operator says that the two ASes are one for this.
+    Taken,
 }
 
 /// What the encoder needs to know about the session.
@@ -949,7 +961,9 @@ fn decode_one(raw: &RawAttribute<'_>, ctx: DecodeContext) -> Result<Outcome, Upd
         // the approach of 'attribute discard'" from an external neighbor,
         // whatever they hold.
         code::LOCAL_PREF | code::ORIGINATOR_ID | code::CLUSTER_LIST
-            if crosses_no_border(raw.code, ctx.peer) =>
+            if crosses_no_border(raw.code, ctx.peer)
+                && !(raw.code == code::LOCAL_PREF
+                    && ctx.local_pref == ExternalLocalPref::Taken) =>
         {
             Outcome::Discard(DiscardReason::FromExternalPeer)
         }
@@ -1554,6 +1568,7 @@ mod tests {
     }
 
     const EBGP2: DecodeContext = DecodeContext {
+        local_pref: ExternalLocalPref::Discarded,
         signed_paths: SignedFamilies::NONE,
         confederation: Confederation::Outside,
         next_hops: crate::update::NextHops::Global,

@@ -12,6 +12,7 @@ pub mod set;
 pub mod tree;
 pub mod uses;
 pub mod value;
+pub mod visit;
 
 pub use lexer::{At, Error, Lexer, Token};
 pub use parse::{Parser, Symbol, Symbols};

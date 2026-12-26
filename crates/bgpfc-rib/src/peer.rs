@@ -142,6 +142,8 @@ pub struct SessionOptions {
     /// Our link-local address on the network we share with the neighbor,
     /// where we do. The RIB fills it in ([`crate::Rib::peer_up`]).
     pub link_local: Option<Ipv6Addr>,
+    /// Whether the neighbor may be told of others on the link to it.
+    pub link: Link,
     /// RFC 7311 §3.3, `AIGP_SESSION`: the Accumulated IGP Metric is taken
     /// from the neighbor and sent to it.
     pub aigp: bool,
@@ -155,6 +157,72 @@ pub struct SessionOptions {
     pub edge: Edge,
     /// What it has to do with signed paths (RFC 8205).
     pub signing: PathSigning,
+    /// How often our own AS may be in its paths, where it is not to be there (RFC 4271
+    /// §9.1.2), as for one that reaches the rest of our AS through another.
+    pub own_as: u8,
+    /// What else goes over an external session than usual.
+    pub passes: Passes,
+    /// What of its routes counts in route selection.
+    pub compares: Compares,
+    /// What becomes of the routes that import policy rejects.
+    pub rejected: Rejected,
+}
+
+/// Whether a neighbor one hop away is told of a next hop on the link to it as that is, as BIRD
+/// does. RFC 4271 §5.1.3 2): "the speaker can use an IP address of any adjacent router (known
+/// from the received `NEXT_HOP` attribute) that the speaker itself uses for local route
+/// calculation in the `NEXT_HOP` attribute, provided that peer X shares a common subnet with
+/// this address."
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Link {
+    /// It is told of us.
+    #[default]
+    Apart,
+    /// It is, where the interface is the same: that of its link, which the RIB fills in.
+    Shared(Option<u32>),
+}
+
+impl Link {
+    /// The interface, if it is shared.
+    pub(crate) fn interface(self) -> Option<u32> {
+        match self {
+            Link::Apart => None,
+            Link::Shared(interface) => interface,
+        }
+    }
+}
+
+/// What becomes of the routes of a neighbor that import policy rejects whatever they are
+/// found to be.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Rejected {
+    /// They are gone.
+    #[default]
+    Dropped,
+    /// They are held, for people to look at.
+    Held,
+}
+
+/// What an external neighbor is sent, or taken from it, that stays within an AS otherwise.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Passes {
+    /// `LOCAL_PREF` (RFC 4271 §5.1.5), as between ASes of one operator.
+    pub local_pref: bool,
+    /// The MED that a route was received with (RFC 4271 §5.1.4).
+    pub med: bool,
+    /// The routes whose communities say that they stay (RFC 1997).
+    pub communities: bool,
+}
+
+/// Steps of route selection that the operator has go otherwise for the routes of a neighbor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Compares {
+    /// The length of the path does not count (RFC 4271 §9.1.2.2 a)).
+    pub any_length: bool,
+    /// Nor does the interior cost (e)).
+    pub any_cost: bool,
+    /// MEDs count among the routes of all neighboring ASes (c)).
+    pub all_meds: bool,
 }
 
 /// Whether a neighbor is in our segment routing domain, "a set of ASes that

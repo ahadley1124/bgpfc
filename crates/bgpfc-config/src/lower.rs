@@ -552,6 +552,7 @@ impl Lowerer {
             self.warn_aspa_without_roles(rpki, roles);
         }
         Some(Config {
+            bird: None,
             router_id: router_id.value?,
             local_as: local_as.value?,
             confederation: routing.confederation.value.take(),
@@ -566,6 +567,7 @@ impl Lowerer {
             redistribute: redistribute.value,
             aggregates,
             log_level: log_level.value.unwrap_or(bgpfc_log::Level::Info),
+            logs: Vec::new(),
             listen,
             fib: fib.value.unwrap_or_default(),
             control: control.value.unwrap_or_default(),
@@ -2378,6 +2380,7 @@ impl NeighborBuilder {
     fn restart_times(&self) -> GracefulRestart {
         let stale = Duration::from_secs(u64::from(DEFAULT_STALE_TIME));
         GracefulRestart {
+            aware: false,
             restart_time: self.restart_time.value.unwrap_or(
                 // invariant: the default is below the 12-bit maximum.
                 RestartTime::new(DEFAULT_RESTART_TIME).unwrap_or(RestartTime::MAX),
@@ -2479,6 +2482,7 @@ impl NeighborBuilder {
                 .filter_map(|(family, send)| send.map(|send| (family, send)))
                 .collect(),
             long_lived: self.long_lived,
+            also: Vec::new(),
             graceful_restart: restart,
             enhanced_refresh: refresh,
             role: self.role.value.map(|role| LocalRole {

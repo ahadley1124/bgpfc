@@ -111,6 +111,7 @@ impl Lowerer {
         }
         let id = id?;
         Some(AoKey {
+            secret: None,
             send_id: send_id.value.unwrap_or(id),
             recv_id: recv_id.value.unwrap_or(id),
             algorithm: algorithm.value.unwrap_or_default(),

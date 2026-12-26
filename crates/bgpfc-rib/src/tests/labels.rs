@@ -181,6 +181,8 @@ fn ipv6_goes_over_ipv4_with_labels() {
         networks: [(
             p("2001:db8:1::/48"),
             crate::Network {
+                way: None,
+                source: None,
                 prefix_sid: None,
                 if_route: false,
                 discard: false,

@@ -203,6 +203,7 @@ pub(crate) fn fib_hop(hop: bgpfc_rib::nexthop::Hop) -> Hop {
         oif: hop.oif,
         onlink: hop.onlink,
         encap: hop.encap,
+        source: hop.source,
     }
 }
 
@@ -353,9 +354,11 @@ fn serve(
                 let _ = reply.send(fib.mode());
             }
             FibMsg::Query { after, reply } => {
+                let count = |afi| fib.installed_count(afi);
                 let _ = reply.send(FibReport {
                     mode: fib.mode(),
                     installed: fib.installed_after(after, PAGE),
+                    counts: (count(Afi::Ipv4), count(Afi::Ipv6)),
                 });
             }
             FibMsg::Arrival(m) => arrive(&mut fib, m, out),
@@ -569,7 +572,7 @@ fn op_line(a: &Applied, level: Level, msg: &'static str) -> Line {
     match hop {
         Hops::One(hop) => {
             let gateway = if hop.is_discard() {
-                "blackhole".to_owned()
+                hop.to_string()
             } else {
                 hop.gateway.to_string()
             };
@@ -706,6 +709,7 @@ mod tests {
             oif: None,
             onlink: false,
             encap: bgpfc_wire::encap::Encap::None,
+            source: None,
         };
         hop.into()
     }
@@ -718,6 +722,7 @@ mod tests {
             oif: Some(2),
             onlink: false,
             encap: bgpfc_wire::encap::Encap::None,
+            source: None,
         };
         hop.into()
     }
@@ -1103,6 +1108,7 @@ mod tests {
                         oif: None,
                         onlink: false,
                         encap: bgpfc_wire::encap::Encap::None,
+                        source: None,
                     }
                     .into(),
                 ),
@@ -1121,6 +1127,7 @@ mod tests {
                 oif: Some(3),
                 onlink: false,
                 encap: bgpfc_wire::encap::Encap::None,
+                source: None,
             },
             weight,
         };
@@ -1156,6 +1163,7 @@ mod tests {
                 oif,
                 onlink,
                 encap: bgpfc_wire::encap::Encap::None,
+                source: None,
             };
             assert_eq!(
                 fib_hops(&rib.into()),
@@ -1164,6 +1172,7 @@ mod tests {
                     oif,
                     onlink,
                     encap: bgpfc_wire::encap::Encap::None,
+                    source: None,
                 })
             );
         }
@@ -1175,6 +1184,7 @@ mod tests {
                     oif: Some(3),
                     onlink: true,
                     encap: bgpfc_wire::encap::Encap::None,
+                    source: None,
                 }),
             },
             result: Ok(()),

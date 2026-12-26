@@ -29,6 +29,7 @@ use bgpfc_wire::attribute::{Origin, flags};
 use bgpfc_wire::community::{Community, LargeCommunity};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
+use bgpfc_wire::scope;
 use bgpfc_wire::tunnel;
 use bgpfc_wire::types::RouterId;
 use bgpfc_wire::update::PeerKind;
@@ -36,10 +37,11 @@ use bgpfc_wire::update::PeerKind;
 use crate::aggregate::Aggregation;
 use crate::attr_set::AttrSet;
 use crate::attrs::{Forward, Marks, PathAttrs, UnknownAttribute};
-use crate::nexthop::{KernelChange, KernelUpdate};
+use crate::extra::Extra;
+use crate::nexthop::{Hop, KernelChange, KernelUpdate};
 use crate::pacing::Jitter;
 use crate::peer::{PeerInfo, SessionOptions};
-use crate::{Counts, Decide, Output, Part, Rib, Sink, merge_all, receive, withdraw};
+use crate::{Counts, Decide, Output, Part, Policies as _, Rib, Sink, merge_all, receive, withdraw};
 
 /// `MinASOriginationInterval`, RFC 4271 §10: "The suggested default value".
 pub const ORIGINATION_INTERVAL: Duration = Duration::from_secs(15);
@@ -100,12 +102,55 @@ pub struct Network {
     /// The traffic to it that no more specific route takes is dropped here,
     /// as RFC 4632 §5.1 asks of whoever announces an aggregate.
     pub discard: bool,
+    /// Where the traffic to it goes instead.
+    pub way: Option<Way>,
     /// Its COMMUNITIES.
     pub communities: Vec<Community>,
     /// Its `LARGE_COMMUNITY`.
     pub large_communities: Vec<LargeCommunity>,
     /// Its BGP Prefix-SID attribute (RFC 8669 §5.1).
     pub prefix_sid: Option<Vec<u8>>,
+    /// Which of the configuration's sources it is of ([`Extra::source`]).
+    pub source: Option<u16>,
+}
+
+/// Where the traffic to a network of ours goes, if not where the kernel's routes say or nowhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// To this address, while it is on a network that we are on.
+    Gateway(IpAddr),
+    /// To this address, by whatever way there is.
+    Recursive(IpAddr),
+    /// To the link of the interface of this name.
+    Link(String),
+    /// Nowhere, in one of the ways of [`Hop::DROPS`].
+    Drop(Hop),
+}
+
+impl Way {
+    /// What stands for it as a next hop, if it can be used now.
+    fn next_hop(&self, on_link: impl FnOnce(IpAddr) -> bool) -> Option<IpAddr> {
+        match self {
+            Way::Gateway(a) => (on_link(*a) || scope::is_scoped(*a)).then_some(*a),
+            Way::Recursive(a) => Some(*a),
+            Way::Link(name) => {
+                scope::scoped(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), name).map(IpAddr::V6)
+            }
+            Way::Drop(hop) => Some(hop.gateway),
+        }
+    }
+}
+
+/// `RTPROT_KERNEL` (`<linux/rtnetlink.h>`): what the kernel does by itself.
+const RTPROT_KERNEL: u32 = 2;
+
+/// What policy is told of the kernel's routes that are redistributed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnMarks {
+    /// The number that their `rtm_protocol` goes by in [`Extra::own`], if it is to be there.
+    pub protocol: Option<u32>,
+    /// Which of the configuration's sources those of each `rtm_protocol` are of.
+    pub sources: Vec<(u8, u16)>,
 }
 
 /// What we announce of our own.
@@ -117,6 +162,8 @@ pub struct Origination {
     pub protocols: Vec<u8>,
     /// The prefixes to aggregate.
     pub aggregates: BTreeMap<Prefix, Aggregation>,
+    /// What else policy is told of the redistributed routes.
+    pub marks: OwnMarks,
 }
 
 /// A prefix announced or changed less than an interval ago.
@@ -166,6 +213,7 @@ fn global(prefix: Prefix) -> bool {
 pub(crate) fn attributes(prefix: Prefix, origin: Origin, forward: Forward) -> PathAttrs {
     PathAttrs {
         signed: None,
+        extra: None,
         aigp: None,
         nlri_rest: Box::default(),
         origin,
@@ -206,7 +254,10 @@ impl Rib {
     /// To be called after a change of policy as well: each of our routes is
     /// judged again.
     pub fn set_origination(&mut self, config: Origination, now: Instant, out: &mut impl Sink) {
+        let ways = (config.networks.iter()).filter_map(|(p, n)| Some((*p, n.way.clone()?)));
+        let shifts = self.s.nexthops.set_ways(ways.collect());
         let old = std::mem::replace(&mut self.locals.config, config);
+        self.next_hops_moved(&shifts, now, out);
         let networks = old.networks.into_keys();
         let networks = networks.chain(self.locals.config.networks.keys().copied());
         let networks: BTreeSet<Prefix> = networks.collect();
@@ -221,11 +272,35 @@ impl Rib {
         self.set_aggregates(&aggregates, now, out);
     }
 
+    /// Every route of our own, each with its destination, and whether it is the best there.
+    ///
+    /// Time: O(n log m), n our own and the kernel's routes, m those of the table.
+    pub fn own_routes(&self) -> impl Iterator<Item = (Prefix, crate::RouteRef<'_>, bool)> {
+        let c = &self.locals.config;
+        let mut prefixes = if c.protocols.is_empty() {
+            Vec::new()
+        } else {
+            self.s.nexthops.kernel_prefixes().collect()
+        };
+        prefixes.extend(self.s.nexthops.networks().map(|(n, _)| n.prefix));
+        prefixes.extend(c.networks.keys().chain(c.aggregates.keys()));
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        prefixes.into_iter().flat_map(|prefix| {
+            let all = self.routes(prefix.family(), prefix).into_iter().enumerate();
+            let own = all.filter(|(_, r)| LocalSource::of(r.peer).is_some());
+            own.map(move |(i, r)| (prefix, r, i == 0 && r.held.is_none()))
+        })
+    }
+
     /// The prefixes that are redistributed, or may be.
     fn redistributable(&self) -> Vec<Prefix> {
         let mut prefixes = self.redistributed();
         if !self.locals.config.protocols.is_empty() {
             prefixes.extend(self.s.nexthops.kernel_prefixes());
+        }
+        if self.locals.config.marks.protocol.is_some() {
+            prefixes.extend(self.s.nexthops.networks().map(|(n, _)| n.prefix));
         }
         prefixes.sort_unstable();
         prefixes.dedup();
@@ -250,15 +325,21 @@ impl Rib {
     pub(crate) fn followed(update: &KernelUpdate) -> Option<Vec<Prefix>> {
         match update {
             KernelUpdate::Table { .. } => None,
-            KernelUpdate::Changes(changes) => Some(
-                (changes.iter())
-                    .filter_map(|c| match c {
-                        KernelChange::Route(r) => Some(r.prefix),
-                        KernelChange::Gone { prefix, .. } => Some(*prefix),
-                        _ => None,
-                    })
-                    .collect(),
-            ),
+            KernelUpdate::Changes(changes) => {
+                // An interface or an address may be about any.
+                let is_other = |c: &KernelChange| {
+                    matches!(c, KernelChange::Networks(_) | KernelChange::Link { .. })
+                };
+                if changes.iter().any(is_other) {
+                    return None;
+                }
+                let prefixes = changes.iter().filter_map(|c| match c {
+                    KernelChange::Route(r) => Some(r.prefix),
+                    KernelChange::Gone { prefix, .. } => Some(*prefix),
+                    _ => None,
+                });
+                Some(prefixes.collect())
+            }
         }
     }
 
@@ -272,15 +353,15 @@ impl Rib {
     ) {
         let config = &self.locals.config;
         let networks: Vec<Prefix> = (config.networks.iter())
-            .filter(|(_, n)| n.if_route)
-            .map(|(p, _)| *p)
-            .filter(|p| {
+            .filter(|(p, n)| {
                 let covered = |by: &Prefix| by.contains(p);
-                prefixes.as_ref().is_none_or(|c| c.iter().any(covered))
+                n.way.is_some()
+                    || n.if_route && prefixes.as_ref().is_none_or(|c| c.iter().any(covered))
             })
+            .map(|(p, _)| *p)
             .collect();
         let mut changes = self.due(LocalSource::Originated, networks, false, now);
-        if !self.locals.config.protocols.is_empty() {
+        if !self.locals.config.protocols.is_empty() || self.locals.config.marks.protocol.is_some() {
             let prefixes = prefixes.unwrap_or_else(|| self.redistributable());
             changes.extend(self.due(LocalSource::Redistributed, prefixes, false, now));
         }
@@ -314,13 +395,24 @@ impl Rib {
                 if n.if_route && !self.s.nexthops.kernel_covers(prefix) {
                     return None;
                 }
-                let forward = if n.discard {
-                    Forward::Discard
-                } else {
-                    Forward::Kernel
+                let forward = match n.way {
+                    Some(Way::Drop(_)) => Forward::Discard,
+                    Some(_) => Forward::NextHop,
+                    None if n.discard => Forward::Discard,
+                    None => Forward::Kernel,
                 };
                 // RFC 4271 §5.1.1: interior to the originating AS.
                 let mut attrs = attributes(prefix, Origin::Igp, forward);
+                if let Some(way) = &n.way {
+                    let on_link = |a| self.s.nexthops.interface(a).is_some();
+                    attrs.next_hop = match way.next_hop(on_link)? {
+                        IpAddr::V4(a) => NextHop::Ipv4(a),
+                        IpAddr::V6(global) => NextHop::Ipv6 {
+                            global,
+                            link_local: None,
+                        },
+                    };
+                }
                 attrs.communities = n.communities.clone().into();
                 attrs.large_communities = n.large_communities.clone().into();
                 let sid = n.prefix_sid.clone().map(|value| UnknownAttribute {
@@ -328,26 +420,76 @@ impl Rib {
                     code: tunnel::PREFIX_SID,
                     value,
                 });
+                attrs.extra = n.source.map(|source| {
+                    Box::new(Extra {
+                        source: Some(source),
+                        ..Extra::default()
+                    })
+                });
                 attrs.unknown = sid.into_iter().collect();
                 attrs.normalise();
                 Some(attrs)
             }
             LocalSource::Aggregated => self.aggregated(prefix),
             LocalSource::Redistributed => {
+                if let Some(attrs) = self.direct(prefix) {
+                    return Some(attrs);
+                }
                 let (metric, protocol) = self.s.nexthops.kernel_route(prefix)?;
                 if !self.locals.config.protocols.contains(&protocol) || !global(prefix) {
                     return None;
                 }
                 // RFC 4271 §5.1.1: "learned by some other means".
-                let mut attrs = attributes(prefix, Origin::Incomplete, Forward::Kernel);
+                // NOTE(interop): BIRD has all of its own be IGP.
+                let origin = if self.locals.config.marks.protocol.is_some() {
+                    Origin::Igp
+                } else {
+                    Origin::Incomplete
+                };
+                let mut attrs = attributes(prefix, origin, Forward::Kernel);
                 // NOTE(interop): the metric is the MED, as FRR has it. It
                 // is ours, so RFC 4271 §5.1.4 does not keep it from other
                 // ASes; policy may drop it.
                 attrs.med = Some(metric);
                 attrs.marks.med = true;
+                let marks = &self.locals.config.marks;
+                let source = marks.sources.iter().find(|s| s.0 == protocol);
+                if let Some(number) = marks.protocol {
+                    // It says so itself where policy may ask.
+                    (attrs.med, attrs.marks.med) = (None, false);
+                    let mut extra = Extra {
+                        source: source.map(|s| s.1),
+                        ..Extra::default()
+                    };
+                    let value = u32::from(protocol).to_be_bytes();
+                    extra.set(number, Some(value.into()));
+                    attrs.extra = Some(Box::new(extra));
+                }
                 Some(attrs)
             }
         }
+    }
+
+    /// What we announce of `prefix` for the address that an interface has in it, if policy says
+    /// so.
+    ///
+    /// Time: O(i log n), i the interfaces with an address there, n those of all.
+    fn direct(&self, prefix: Prefix) -> Option<PathAttrs> {
+        let number = self.locals.config.marks.protocol?;
+        if !global(prefix) {
+            return None;
+        }
+        let mut there = self.s.nexthops.networks_of(prefix);
+        let policies = &self.s.cx.policies;
+        let source = there.find_map(|(n, name)| policies.direct(prefix, n.addr, name))?;
+        let mut attrs = attributes(prefix, Origin::Igp, Forward::Kernel);
+        let mut extra = Extra {
+            source: Some(source),
+            ..Extra::default()
+        };
+        extra.set(number, Some(RTPROT_KERNEL.to_be_bytes().into()));
+        attrs.extra = Some(Box::new(extra));
+        Some(attrs)
     }
 
     /// What brings our routes to `prefixes` from `source` up to date and may
