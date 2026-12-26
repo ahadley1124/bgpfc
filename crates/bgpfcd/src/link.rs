@@ -68,15 +68,20 @@ fn loss(before: &Networks, after: &Networks, peer: IpAddr, watch: Watch) -> Opti
     }
 }
 
-/// Tell the threads of `peers` that lost their link when `before` became `after`.
+/// Tell the threads of those of `peers` that lost their link when `before` became `after`, which
+/// are the networks of the VRF with the interface `device`, or of all interfaces.
 ///
 /// Time: O(p n), p the neighbors and n the networks, and nothing if they are the same.
-pub(crate) fn changed(peers: &PeerTable, before: &Networks, after: &Networks) {
+pub(crate) fn changed(
+    (peers, device): (&PeerTable, Option<&str>),
+    before: &Networks,
+    after: &Networks,
+) {
     if before == after {
         return;
     }
     let Ok(peers) = peers.read() else { return };
-    for (peer, handle) in peers.iter() {
+    for (peer, handle) in peers.iter().filter(|p| p.1.device.as_deref() == device) {
         if let Some(loss) = loss(before, after, *peer, handle.watch()) {
             handle.link_failed(loss);
         }

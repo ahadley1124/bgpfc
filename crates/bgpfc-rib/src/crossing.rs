@@ -75,6 +75,8 @@ pub enum Into {
 /// One direction of a protocol between two tables.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Crossing {
+    /// What the protocol is called, by which it is known when others come and go.
+    pub name: Arc<str>,
     /// The protocol, by its number among the sources of the configuration
     /// ([`Extra::source`](crate::Extra)).
     pub source: u16,
@@ -87,8 +89,8 @@ pub struct Crossing {
 /// A route on its way, or that there is none any more.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Crossed {
-    /// The protocol that it goes through.
-    pub source: u16,
+    /// What the protocol is called that it goes through.
+    pub through: Arc<str>,
     /// The family there.
     pub family: AddressFamily,
     /// The destination there, as [`vpn::labeled_key`] has one of a VPN.
@@ -106,7 +108,7 @@ pub(crate) struct Crossings {
     /// The destinations whose route is on the other side, by the place of the crossing.
     there: HashSet<(usize, Prefix)>,
     /// The number that a route has here which came through a protocol with a distinguisher.
-    numbers: HashMap<(u16, RouteDistinguisher), u32>,
+    numbers: HashMap<(Arc<str>, RouteDistinguisher), u32>,
 }
 
 impl Crossings {
@@ -117,13 +119,13 @@ impl Crossings {
         self.all.iter().any(|c| c.family == family)
     }
 
-    /// The number of what came through `source` with `rd`.
+    /// The number of what came through the protocol `name` with `rd`.
     ///
     /// Time: O(1).
-    fn number(&mut self, source: u16, rd: RouteDistinguisher) -> u32 {
+    fn number(&mut self, name: Arc<str>, rd: RouteDistinguisher) -> u32 {
         // invariant: fewer than 2^32 VRFs.
         let next = u32::try_from(self.numbers.len() + 1).unwrap_or(u32::MAX);
-        *self.numbers.entry((source, rd)).or_insert(next)
+        *self.numbers.entry((name, rd)).or_insert(next)
     }
 }
 
@@ -163,7 +165,7 @@ impl Sessions {
             if is_news {
                 let c = &self.crossings.all[at];
                 out.put(Output::Crossed(Box::new(Crossed {
-                    source: c.source,
+                    through: Arc::clone(&c.name),
                     family: other(family, &c.into),
                     to,
                     rd,
@@ -226,7 +228,10 @@ impl Sessions {
         let cost = self.nexthops.cost_of(&r.attrs);
         let cost = match &c.into {
             Into::Vpn { .. } => None,
-            Into::Vrf { .. } => extra.and_then(|e| e.cost).or(Some(cost)),
+            Into::Vrf { .. } => {
+                let is_looked_for = matches!(r.attrs.forward(), Forward::NextHop | Forward::Loose);
+                (extra.and_then(|e| e.cost)).or(is_looked_for.then_some(cost))
+            }
         };
         let hops = multipath_of(self, r);
         self.go_by(&mut attrs, hops, &c.into);
@@ -293,12 +298,12 @@ impl Rib {
     pub fn set_crossings(&mut self, crossings: Vec<Crossing>, out: &mut impl Sink) {
         let old = std::mem::take(&mut self.s.crossings);
         self.s.crossings.numbers = old.numbers;
-        // Those of a protocol that is there no longer, or by another number, go.
+        // Those of a protocol that is there no longer go.
         for (at, prefix) in old.there {
             let c = &old.all[at];
             let now = crossings
                 .iter()
-                .position(|n| (n.source, n.family) == (c.source, c.family));
+                .position(|n| (&n.name, n.family) == (&c.name, c.family));
             let same_name = |n: usize| match (&crossings[n].into, &c.into) {
                 (Into::Vpn { rd: a, .. }, Into::Vpn { rd: b, .. }) => a == b,
                 (Into::Vrf { .. }, Into::Vrf { .. }) => true,
@@ -313,7 +318,7 @@ impl Rib {
                 continue;
             };
             out.put(Output::Crossed(Box::new(Crossed {
-                source: c.source,
+                through: Arc::clone(&c.name),
                 family: other(c.family, &c.into),
                 to,
                 rd,
@@ -325,17 +330,38 @@ impl Rib {
         families.dedup();
         self.s.crossings.all = crossings;
         for family in families {
-            if self.s.deferred(family) {
-                continue;
-            }
-            let Some(table) = self.tables.get(family) else {
-                continue;
-            };
-            for (prefix, dest) in table.after(None) {
-                let best = self.s.best(dest);
-                self.s.cross((family, prefix), best.as_ref(), out);
+            // What is deferred crosses at the end of that.
+            if !self.s.deferred(family) {
+                self.cross_all(family, out);
             }
         }
+    }
+
+    /// Have the best routes of `family` cross once more.
+    ///
+    /// Time: O(n c), n its destinations, c the crossings.
+    pub(crate) fn cross_all(&mut self, family: AddressFamily, out: &mut impl Sink) {
+        let Some(table) = (self.tables.get(family)).filter(|_| self.s.crossings.has(family)) else {
+            return;
+        };
+        for (prefix, dest) in table.after(None) {
+            let best = self.s.best(dest);
+            self.s.cross((family, prefix), best.as_ref(), out);
+        }
+    }
+
+    /// How many routes are on the other side of each crossing, with the protocol and the family
+    /// here.
+    ///
+    /// Time: O(n), n all of them.
+    #[must_use]
+    pub fn crossed(&self) -> Vec<(u16, AddressFamily, usize)> {
+        let all = self.s.crossings.all.iter();
+        let mut counts: Vec<_> = all.map(|c| (c.source, c.family, 0)).collect();
+        for (at, _) in &self.s.crossings.there {
+            counts[*at].2 += 1;
+        }
+        counts
     }
 
     /// Take what has crossed from another table.
@@ -344,7 +370,7 @@ impl Rib {
     pub fn take_crossed(&mut self, all: Vec<Crossed>, now: Instant, out: &mut impl Sink) {
         let mut changes = Vec::with_capacity(all.len());
         for c in all {
-            let number = self.s.crossings.number(c.source, c.rd);
+            let number = self.s.crossings.number(c.through, c.rd);
             let to = if c.family.is_unicast() {
                 c.to
             } else {

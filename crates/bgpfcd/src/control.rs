@@ -3396,6 +3396,42 @@ pub(crate) fn rib_totals(ctx: &Ctx, family: AddressFamily) -> Later<bgpfc_rib::T
     })
 }
 
+/// The protocol, the family and how many routes.
+pub(crate) type CrossedCount = (u16, AddressFamily, usize);
+
+/// How many routes go to other tables, by the protocol and the family, and how many to labels in
+/// the kernel's.
+pub(crate) fn rib_crossed(ctx: &Ctx) -> Later<(Vec<CrossedCount>, usize)> {
+    Later::ask(ctx, RibQuery::Crossed, |r| match r {
+        RibReply::Crossed(all, labels) => Some((all, labels)),
+        _ => None,
+    })
+}
+
+/// The number of the destination that `key` names in `family`, or of the longest one with it in
+/// it.
+pub(crate) fn rib_find(
+    ctx: &Ctx,
+    (family, key): (AddressFamily, Box<[u8]>),
+    longest: bool,
+) -> Later<Option<Prefix>> {
+    Later::ask(ctx, RibQuery::Find(family, key, longest), |r| match r {
+        RibReply::Found(found) => Some(found),
+        _ => None,
+    })
+}
+
+/// How many labels there are of each of `ranges`, and the last one.
+pub(crate) fn rib_labels_given(
+    ctx: &Ctx,
+    ranges: Vec<(u32, u32)>,
+) -> Later<Vec<(usize, Option<u32>)>> {
+    Later::ask(ctx, RibQuery::LabelsGiven(ranges), |r| match r {
+        RibReply::LabelsGiven(all) => Some(all),
+        _ => None,
+    })
+}
+
 /// The next hops the RIB's routes use.
 pub(crate) fn rib_next_hops(ctx: &Ctx) -> Later<NextHopsReport> {
     Later::ask(ctx, RibQuery::NextHops, |r| match r {

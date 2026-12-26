@@ -26,6 +26,7 @@ use crate::control::{self, Clerks, CoordMsg, Ctx};
 use crate::messages::RestartReport;
 
 pub(crate) mod coordinator;
+mod labels;
 mod pipes;
 mod protocols;
 mod route;
@@ -245,7 +246,7 @@ impl Session<'_> {
             Command::ShowStatic(name) => self.own_routes(name.as_deref(), out),
             Command::ShowSymbols { class, name } => self.symbols(*class, name.as_deref(), out),
             Command::ShowBfdSessions(args) => self.bfd(args, out),
-            Command::ShowMplsRanges => self.labels(out),
+            Command::ShowMplsRanges(of) => self.labels(of, out),
             // `answer` has asked for those.
             Command::ShowOspf(o) => Err(Session::not_running("OSPF", o.name.as_deref())),
             Command::ShowOther { kind, name } => Err(Session::not_running(kind, name.as_deref())),

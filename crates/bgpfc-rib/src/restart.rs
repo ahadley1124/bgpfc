@@ -879,6 +879,7 @@ impl Rib {
             self.share_again(family, &mut Discard);
         }
         out.put(Output::SelectionDone { family });
+        self.cross_all(family, out);
         let up: Vec<IpAddr> = self
             .s
             .peers

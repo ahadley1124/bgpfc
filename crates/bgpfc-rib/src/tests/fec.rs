@@ -59,6 +59,7 @@ impl Policies for Labels {
 
 fn labeler(source: u16, neighbor: Option<&str>, first: u32) -> Labeler {
     Labeler {
+        name: format!("p{source}"),
         source,
         neighbor: neighbor.map(|n| Prefix::host(ip(n))),
         range: (first, first + 100),
@@ -119,7 +120,7 @@ fn no_vpn_route(prefix: &str) -> DecodedUpdate {
 /// A RIB with labels by `policy` for the neighbors, whose networks and those of `kernel` it has.
 fn rib(policy: LabelPolicy, peers: &[&PeerInfo], labelers: Vec<Labeler>) -> Rib {
     let mut rib = Rib::with_policies(LOCAL_AS, Box::new(Labels(policy)));
-    rib.set_labelers(labelers);
+    rib.set_labelers(labelers, Instant::now(), &mut Vec::new());
     let kernel = table(&[
         connected("10.0.0.0/24", 2),
         via("10.9.0.0/24", "10.0.0.9", 2, 10),
@@ -247,6 +248,7 @@ fn vrf_and_vpns(ce: &PeerInfo, pe: &PeerInfo) -> (Rib, Rib) {
         )]),
     };
     let one = |family, into| Crossing {
+        name: "p7".into(),
         source: 7,
         family,
         into,
@@ -267,7 +269,7 @@ fn a_route_of_a_vrf_becomes_one_of_the_vpns() {
     let out = outputs(|out| vrf.update(ce.addr, &news, now(), out));
     let on = crossed(&out);
     assert_eq!(on.len(), 1);
-    assert_eq!((on[0].source, on[0].family, on[0].rd), (7, VPN, RD));
+    assert_eq!((&*on[0].through, on[0].family, on[0].rd), ("p7", VPN, RD));
     // RFC 4364 §4.3.1: with the targets of the VRF, and none that the customer gave it.
     let there = on[0].route.as_ref().unwrap();
     assert_eq!(there.ext_communities.len(), 2);
@@ -332,6 +334,7 @@ fn routes_cross_anew_with_other_rules() {
     let mut set = |source, import| {
         let into = Into::Vrf { import };
         let one = Crossing {
+            name: format!("p{source}").into(),
             source,
             family: VPN,
             into,
@@ -339,17 +342,23 @@ fn routes_cross_anew_with_other_rules() {
         let out = outputs(|out| vpns.set_crossings(vec![one], out));
         let all = crossed(&out).into_iter();
         let mut all: Vec<_> = all
-            .map(|c| (c.source, c.to.to_string(), c.route.is_some()))
+            .map(|c| (c.through.to_string(), c.to.to_string(), c.route.is_some()))
             .collect();
         all.sort();
         all
     };
     let (a, b) = ("192.0.2.0/24".to_owned(), "198.51.100.0/24".to_owned());
-    let all = [(7, a.clone(), true), (7, b.clone(), true)];
+    let all = [
+        ("p7".to_owned(), a.clone(), true),
+        ("p7".to_owned(), b.clone(), true),
+    ];
     assert_eq!(set(7, Targets::All), all);
-    // Nothing is on both sides of a protocol by two numbers.
+    // One that is called something else is another.
     let moved = set(8, Targets::Within(Vec::new()));
-    assert_eq!(moved, [(7, a, false), (7, b, false)]);
+    assert_eq!(
+        moved,
+        [("p7".to_owned(), a, false), ("p7".to_owned(), b, false)]
+    );
 }
 
 #[test]
@@ -359,7 +368,7 @@ fn a_label_leads_into_the_vrf_for_a_route_that_names_no_router() {
         vrf: Some("red".into()),
         ..labeler(7, None, 1000)
     };
-    vpns.set_labelers(vec![own]);
+    vpns.set_labelers(vec![own], Instant::now(), &mut Vec::new());
     let mut kernel = table(&[connected("10.0.0.0/24", 2)]);
     if let KernelUpdate::Table { links, .. } = &mut kernel {
         links.push((9, "red".into()));
@@ -370,7 +379,7 @@ fn a_label_leads_into_the_vrf_for_a_route_that_names_no_router() {
     a.extra.get_or_insert_default().source = Some(7);
     a.extra.get_or_insert_default().label = Labeling::default();
     let c = |to: &str| Crossed {
-        source: 7,
+        through: "p7".into(),
         family: VPN,
         to: p(to),
         rd: RD,
@@ -437,4 +446,78 @@ fn a_static_route_may_be_to_anything_and_have_labels() {
     );
     let out = outputs(|out| rib.set_origination(Origination::default(), now(), out));
     assert_eq!(ours(&out), ["100 -"]);
+}
+
+#[test]
+fn nothing_crosses_while_route_selection_is_deferred() {
+    let ce = in_bird(peer("10.0.0.5", 65_005, 5));
+    let pe = in_vpn("10.0.0.1", LOCAL_AS.0, 1);
+    let (mut vrf, _) = vrf_and_vpns(&ce, &pe);
+    let t0 = now();
+    vrf.defer_selection(&crate::Deferral {
+        waiting: vec![(ce.addr, vec![V4])],
+        until: t0 + std::time::Duration::from_secs(120),
+    });
+    let news = announce(&["192.0.2.0/24"], &attrs(&[65_005], "10.0.0.5"));
+    let out = outputs(|out| vrf.update(ce.addr, &news, t0, out));
+    assert_eq!(crossed(&out), []);
+    // RFC 4724 §4.1: the End-of-RIB marker ends that.
+    let out = outputs(|out| vrf.end_of_rib(ce.addr, V4, t0, out));
+    let on = crossed(&out);
+    assert_eq!((on.len(), on[0].to), (1, p("192.0.2.0/24")));
+}
+
+#[test]
+fn labels_stay_while_protocols_come_and_go() {
+    let from = in_bird(labeled("10.0.0.1", 65_001, 1));
+    let to = in_bird(labeled("10.0.0.2", 65_002, 2));
+    let own = labeler(1, Some("10.0.0.1"), 1000);
+    let mut rib = rib(LabelPolicy::Prefix, &[&from, &to], vec![own.clone()]);
+    let send = |rib: &mut Rib, prefix: &str| {
+        let u = route(prefix, 100, "10.0.0.1", &[65_001]);
+        outputs(|out| rib.update(from.addr, &u, now(), out))
+    };
+    send(&mut rib, "192.0.2.0/24");
+    // It stands elsewhere in the file, after another.
+    let moved = Labeler { source: 4, ..own };
+    let other = labeler(3, Some("10.0.0.2"), 3000);
+    let out = outputs(|out| rib.set_labelers(vec![other.clone(), moved.clone()], now(), out));
+    assert_eq!(told(&out, &to), [""; 0]);
+    assert_eq!(rib.labels_given((1000, 1100)), (1, Some(1000)));
+    let out = send(&mut rib, "198.51.100.0/24");
+    assert_eq!(ours(&out), ["1001 to 10.0.0.1 label 100"]);
+    // With another range a route has a label out of that once it comes anew.
+    let moved = Labeler {
+        range: (2000, 2100),
+        ..moved
+    };
+    outputs(|out| rib.set_labelers(vec![other, moved], now(), out));
+    let out = send(&mut rib, "192.0.2.0/24");
+    assert_eq!(ours(&out), ["1000 -", "2000 to 10.0.0.1 label 100"]);
+    // One that is gone gives none, and takes back what it gave.
+    outputs(|out| rib.set_labelers(Vec::new(), now(), out));
+    let out = outputs(|out| rib.peer_down(from.addr, now(), out));
+    assert_eq!(rib.labels_given((1000, 2100)), (0, None));
+    assert!(rib.label_routes().next().is_none(), "{:?}", ours(&out));
+    rib.check_next_hops();
+    rib.check_counts();
+}
+
+/// A neighbor may have labels for IP routes and routes of VPNs in one session.
+#[test]
+fn routes_of_vpns_come_beside_those_with_labels() {
+    let mut from = in_bird(labeled("10.0.0.1", 65_001, 1));
+    from.families.push(VPN);
+    from.receive_families.push(VPN);
+    let to = in_vpn("10.0.0.2", 65_002, 2);
+    let mut rib = rib(LabelPolicy::None, &[&from, &to], Vec::new());
+    let news = vpn_route("192.0.2.0/24", 100, "10.0.0.1", 1);
+    let out = outputs(|out| rib.update(from.addr, &news, now(), out));
+    let named = "65001:1:192.0.2.0/24";
+    assert_eq!(told(&out, &to), [format!("{named} label 3 via 10.0.0.254")]);
+    let news = route("192.0.2.0/24", 100, "10.0.0.1", &[65_001]);
+    outputs(|out| rib.update(from.addr, &news, now(), out));
+    let counts = |rib: &Rib, family| rib.routes(family, p("192.0.2.0/24")).len();
+    assert_eq!(counts(&rib, V4), 1);
+    rib.check_counts();
 }

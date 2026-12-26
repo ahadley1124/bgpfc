@@ -16,6 +16,8 @@ pub(super) struct Route {
     pub(super) at: At,
     pub(super) net: Net,
     pub(super) to: To,
+    /// The label that it is to have.
+    pub(super) label: Option<u32>,
     /// What stands in braces after it.
     pub(super) with: Option<Arc<Filter>>,
 }
@@ -29,7 +31,8 @@ pub(super) enum To {
     Unreachable,
     Prohibit,
     Via(Vec<Hop>),
-    Recursive(IpAddr),
+    /// With labels on what goes there.
+    Recursive(IpAddr, Vec<u32>),
     /// The providers of an ASPA; none for `transit`.
     Providers(Vec<u32>),
 }
@@ -40,7 +43,9 @@ pub(super) struct Hop {
     pub(super) gateway: Option<IpAddr>,
     pub(super) interface: Option<Arc<str>>,
     pub(super) weight: u32,
-    /// `onlink`, `bfd` or `mpls`: what there is nothing for here.
+    /// The labels on what goes there.
+    pub(super) labels: Vec<u32>,
+    /// `onlink` or `bfd`: what there is nothing for here.
     pub(super) not_here: Option<&'static str>,
 }
 
@@ -184,7 +189,7 @@ impl Reader<'_, '_> {
             }
         } else if self.phrase("igp table")? {
             self.igp_table()?;
-        } else if !self.channel(channels)? {
+        } else if !self.mpls_channel(channels)? && !self.channel(channels)? {
             return Err(self.p.words.unexpected("an option of a static protocol")?);
         }
         Ok(())
@@ -195,8 +200,13 @@ impl Reader<'_, '_> {
         let Value::Net(net) = self.p.constant_term()? else {
             return Err(self.p.wrong("Prefix expected"));
         };
+        let mut label = None;
         if self.phrase("mpls")? {
-            return Err(self.p.wrong("bgpfc has no static routes with labels"));
+            let n = self.p.number()?;
+            if n >= 1 << 20 {
+                return Err(self.p.wrong("MPLS label must be less than 2^20"));
+            }
+            label = Some(n);
         }
         let ends = [
             ("drop", To::Blackhole),
@@ -215,7 +225,15 @@ impl Reader<'_, '_> {
         }
         let to = match to {
             Some(to) => to,
-            None if self.phrase("recursive")? => To::Recursive(self.address()?),
+            None if self.phrase("recursive")? => {
+                let to = self.address()?;
+                let labels = if self.phrase("mpls")? {
+                    self.stack()?
+                } else {
+                    Vec::new()
+                };
+                To::Recursive(to, labels)
+            }
             None if self.phrase("providers")? => {
                 let mut all = vec![self.p.number()?];
                 while self.p.words.sign(",")? {
@@ -236,7 +254,31 @@ impl Reader<'_, '_> {
         } else {
             None
         };
-        Ok(Route { at, net, to, with })
+        Ok(Route {
+            at,
+            net,
+            to,
+            label,
+            with,
+        })
+    }
+
+    /// After `mpls`: labels, the first one the outermost.
+    fn stack(&mut self) -> Read<Vec<u32>> {
+        let mut all = vec![self.p.number()?];
+        while self.p.words.sign("/")? {
+            all.push(self.p.number()?);
+        }
+        if all.len() > bgpfc_wire::encap::MAX_LABELS {
+            let most = bgpfc_wire::encap::MAX_LABELS;
+            return Err(self
+                .p
+                .wrong(format!("bgpfc has {most} labels on a packet at most")));
+        }
+        if all.iter().any(|l| *l >= 1 << 20) {
+            return Err(self.p.wrong("MPLS label must be less than 2^20"));
+        }
+        Ok(all)
     }
 
     fn hops(&mut self) -> Read<Vec<Hop>> {
@@ -247,6 +289,7 @@ impl Reader<'_, '_> {
                     gateway: None,
                     interface: None,
                     weight: 1,
+                    labels: Vec::new(),
                     not_here: None,
                 };
                 match self.p.value()? {
@@ -278,11 +321,7 @@ impl Reader<'_, '_> {
                     hop.not_here = Some("bfd");
                 }
             } else if self.phrase("mpls")? {
-                hop.not_here = Some("mpls");
-                self.p.number()?;
-                while self.p.words.sign("/")? {
-                    self.p.number()?;
-                }
+                hop.labels = self.stack()?;
             } else {
                 return Ok(all);
             }
@@ -341,7 +380,7 @@ impl Reader<'_, '_> {
                 16
             };
             k.paths = on.then(|| u8::try_from(most).unwrap_or(u8::MAX));
-        } else if !self.channel(channels)? {
+        } else if !self.mpls_channel(channels)? && !self.channel(channels)? {
             return Err(self.p.words.unexpected("an option of a kernel protocol")?);
         }
         Ok(())

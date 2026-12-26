@@ -12,13 +12,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bgpfc_config::Config;
 use bgpfc_config::bird::{
-    ChannelFilter, Direct, For, Interface, NextHop as NextHopRule, Settings, Through,
+    self, ChannelFilter, Direct, For, Interface, NextHop as NextHopRule, Settings, Through,
 };
 use bgpfc_filter::run::Nothing;
 use bgpfc_filter::value::{constant, lc_key, path_last};
 use bgpfc_filter::visit::{Act, visit};
 use bgpfc_filter::{Attribute, Filter, Known, Net, Outcome, Type, Uses, Value};
 use bgpfc_rib::attrs::UnknownAttribute;
+use bgpfc_rib::fec::LabelPolicy;
 use bgpfc_rib::igp::Told;
 use bgpfc_rib::nexthop::Hop;
 use bgpfc_rib::{
@@ -35,6 +36,8 @@ use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, RouterId};
 use bgpfc_wire::update::PeerKind;
 
 use crate::Route;
+
+pub mod labels;
 
 /// Where the numbers of the kernel's metrics start, and those of the attributes that every
 /// configuration has, among those of [`Extra::own`]; the operator's own start at 0.
@@ -97,12 +100,15 @@ impl Channels {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Names {
     neighbors: HashMap<IpAddr, Arc<str>>,
-    /// Those of all protocols, in the order that [`Extra::source`] counts them.
-    protocols: Vec<Arc<str>>,
+    /// Those of all protocols, in the order that [`Extra::source`] counts them, and of which kind
+    /// each is.
+    protocols: Vec<(Arc<str>, &'static str)>,
     /// Whether a filter asks for `gw` or `ifname`.
     asks_ways: bool,
     /// Those of the route at hand, as the RIB says before. It asks from one thread.
     way: Arc<Mutex<(Option<IpAddr>, String)>>,
+    /// Where it leads, if that is no IP prefix, likewise.
+    net: Arc<Mutex<Option<Net>>>,
     /// What the RIB validates with.
     data: Data,
 }
@@ -125,9 +131,12 @@ impl Names {
         let neighbors = cfg.protocol_names().into_iter();
         Names {
             neighbors: neighbors.map(|(a, n)| (a, n.into())).collect(),
-            protocols: bird.protocols.iter().map(|p| Arc::clone(&p.name)).collect(),
+            protocols: (bird.protocols.iter())
+                .map(|p| (Arc::clone(&p.name), p.kind))
+                .collect(),
             asks_ways: asks_ways(bird),
             way: Arc::default(),
+            net: Arc::default(),
             data: Data::default(),
         }
     }
@@ -142,6 +151,17 @@ impl Names {
         way.0 = router;
         way.1.clear();
         way.1.push_str(interface.unwrap_or_default());
+    }
+
+    /// See [`Policies::names`](bgpfc_rib::Policies::names).
+    pub(crate) fn names(&self, family: AddressFamily, key: &[u8]) {
+        *self.net.lock().unwrap_or_else(PoisonError::into_inner) = labels::net(family, key);
+    }
+
+    /// The kind of the protocol that the route with `attrs` of ours is from.
+    fn kind(&self, attrs: Option<&Extra>) -> Option<&'static str> {
+        let at = attrs?.source?;
+        self.protocols.get(usize::from(at)).map(|p| p.1)
     }
 
     /// See [`Policies::checks_with`](bgpfc_rib::Policies::checks_with).
@@ -159,7 +179,7 @@ impl Names {
     /// The name of the protocol that a route is `from`.
     fn of(&self, from: IpAddr, attrs: Option<&Extra>) -> Arc<str> {
         let own = attrs.and_then(|e| e.source);
-        let own = own.and_then(|n| self.protocols.get(usize::from(n)));
+        let own = own.and_then(|n| self.protocols.get(usize::from(n)).map(|p| &p.0));
         match own.or_else(|| self.neighbors.get(&from)) {
             Some(name) => Arc::clone(name),
             None => from.to_string().into(),
@@ -314,6 +334,10 @@ pub struct More<'a> {
     pub cost: u32,
     /// What to validate with.
     pub records: &'a Records,
+    /// Where the route leads, if that is no IP prefix.
+    pub net: Option<Net>,
+    /// Of a route of ours, the kind of its protocol.
+    pub kind: Option<&'static str>,
 }
 
 impl std::fmt::Debug for More<'_> {
@@ -616,7 +640,16 @@ impl Seen<'_> {
             None => "RTS_BGP",
             Some(LocalSource::Originated) => "RTS_STATIC",
             Some(LocalSource::Aggregated) => "RTS_AGGREGATED",
-            Some(LocalSource::Crossed | LocalSource::Labeled) => "RTS_L3VPN",
+            Some(LocalSource::Crossed) => "RTS_L3VPN",
+            // Of the protocol that gave the label.
+            Some(LocalSource::Labeled) => {
+                let known = self.way.and_then(|n| n.kind(self.extra()));
+                match known.or_else(|| self.more.and_then(|m| m.kind)) {
+                    Some("BGP") => "RTS_BGP",
+                    Some("Static") => "RTS_STATIC",
+                    _ => "RTS_L3VPN",
+                }
+            }
             // The kernel's own, `RTPROT_KERNEL`, are those of interfaces.
             Some(LocalSource::Redistributed) => match self.own(Attribute::Known(krt)) {
                 Value::Int(2) => "RTS_DEVICE",
@@ -636,11 +669,16 @@ impl Seen<'_> {
     }
 
     fn net(&self) -> Value {
-        match self.route.prefix {
-            // The number of a destination of another kind says nothing.
-            p if p.is_object() => Value::Void,
-            p => Value::Net(Net::Ip(p)),
+        if self.route.family.is_unicast() {
+            return Value::Net(Net::Ip(self.route.prefix));
         }
+        // The prefix is what there is of one in it.
+        let named = match (self.more, self.way) {
+            (Some(more), _) => more.net,
+            (None, Some(names)) => *names.net.lock().unwrap_or_else(PoisonError::into_inner),
+            (None, None) => None,
+        };
+        named.map_or(Value::Void, Value::Net)
     }
 
     fn lists(&self, list: Known) -> Value {
@@ -677,7 +715,10 @@ impl Seen<'_> {
             Known::Net => self.net(),
             Known::Proto => Value::Text((self.names)(self.from.0, self.extra())),
             Known::Source => is(self.source()),
-            Known::From if LocalSource::of(self.from.0).is_some() => Value::Void,
+            Known::From if LocalSource::of(self.from.0).is_some() => {
+                let first = self.extra().and_then(|e| e.from);
+                first.map_or(Value::Void, Value::Ip)
+            }
             Known::From => Value::Ip(self.from.0),
             Known::Dest => match now!(a => a.forward(), a.marks.forward) {
                 Forward::Discard => {
@@ -740,6 +781,14 @@ impl Seen<'_> {
             Known::Otc => int(now!(a => a.otc(), a.otc).map(|a| a.0)),
             Known::Aigp => present(now!(a => a.aigp().is_some(), a.aigp.is_some())),
             Known::Gw | Known::Ifname | Known::LocalMetric => self.way(k),
+            Known::MplsLabel | Known::MplsPolicy | Known::MplsClass => {
+                let of = self.extra().map(|e| e.label);
+                labels::read(of.unwrap_or_default(), k)
+            }
+            Known::LabelStack => match labels::stack(self.route.attrs) {
+                all if all.is_empty() => Value::Void,
+                all => Value::Clist(all.into()),
+            },
             _ => self.own(Attribute::Known(k)),
         }
     }
@@ -800,9 +849,17 @@ impl Seen<'_> {
         };
         if is_export {
             a.marks.forward = Forward::Given;
+            // Whether it is ours is for who sets it to say.
+            a.marks.next_hop = false;
         } else if a.marks.forward == Forward::Kernel {
             a.marks.forward = Forward::NextHop;
         }
+    }
+
+    /// The next hop is this address of ours, with the label that the route has here.
+    fn set_our_next_hop(&mut self, ours: IpAddr) {
+        self.set_next_hop(ours);
+        self.attrs().marks.next_hop = true;
     }
 
     /// Whether the route has a next hop to tell of.
@@ -811,7 +868,10 @@ impl Seen<'_> {
             Now::Before(a) => a.forward(),
             Now::Changed(a) => a.marks.forward,
         };
-        matches!(forward, Forward::NextHop | Forward::Given)
+        !matches!(
+            forward,
+            Forward::Discard | Forward::Kernel | Forward::Nowhere
+        )
     }
 
     /// Whether who the route goes to takes a next hop of this kind for it (RFC 8950 §4).
@@ -921,6 +981,10 @@ impl bgpfc_filter::Route for Seen<'_> {
                 let all = l.iter().map(|n| ClusterId(*n)).collect();
                 self.attrs().reflection.get_or_insert_default().clusters = all;
             }
+            (Known::MplsLabel | Known::MplsPolicy | Known::MplsClass, v) => {
+                let extra = self.attrs().extra.get_or_insert_default();
+                labels::write(&mut extra.label, k, v);
+            }
             _ => return self.set_own(a, Some(&v)),
         }
         Ok(())
@@ -954,6 +1018,10 @@ impl bgpfc_filter::Route for Seen<'_> {
             Known::Originator | Known::ClusterList => self.attrs().reflection = None,
             Known::Preference => {
                 self.attrs().extra.get_or_insert_default().preference = None;
+            }
+            Known::MplsLabel | Known::MplsPolicy | Known::MplsClass => {
+                let extra = self.attrs().extra.get_or_insert_default();
+                labels::write(&mut extra.label, k, &Value::Void);
             }
             _ => {
                 let _ = self.set_own(a, None);
@@ -1233,6 +1301,15 @@ fn prepare(c: &ChannelFilter, seen: &mut Seen<'_>) {
         let extra = seen.attrs().extra.get_or_insert_default();
         extra.preference = Some(n);
     }
+    if let Some(policy) = c.before.label {
+        let policy = match policy {
+            bird::LabelPolicy::Static => LabelPolicy::Static,
+            bird::LabelPolicy::Prefix => LabelPolicy::Prefix,
+            bird::LabelPolicy::Aggregate => LabelPolicy::Aggregate,
+            bird::LabelPolicy::Vrf => LabelPolicy::Vrf,
+        };
+        seen.attrs().extra.get_or_insert_default().label.policy = Some(policy);
+    }
     if let Some(n) = c.before.local_pref
         && seen.route.egress.is_none()
         && seen.route.kind == PeerKind::External
@@ -1270,14 +1347,14 @@ fn next_hop(c: &ChannelFilter, seen: &mut Seen<'_>) {
     };
     let on_link = seen.route.egress.is_some_and(|e| e.on_link) && seen.takes_next_hop();
     if is_for(c.next_hop.own) {
-        seen.set_next_hop(ours);
+        seen.set_our_next_hop(ours);
     } else if is_for(c.next_hop.keep) || on_link {
         if seen.has_a_next_hop() {
             seen.attrs().marks.forward = Forward::Given;
         }
     } else if c.next_hop.address.is_some() && seen.route.kind == PeerKind::External {
         // Where the session would put our address, ours is the one that the file has.
-        seen.set_next_hop(ours);
+        seen.set_our_next_hop(ours);
     }
 }
 
@@ -1294,7 +1371,7 @@ fn own_next_hop(c: &ChannelFilter, ours: IpAddr, seen: &mut Seen<'_>) {
     if let Some(gateway) = gateway.filter(|_| seen.has_a_next_hop()) {
         seen.set_next_hop(gateway);
     } else if c.next_hop.address.is_some() || seen.has_a_next_hop() && fits(&ours) {
-        seen.set_next_hop(ours);
+        seen.set_our_next_hop(ours);
     }
 }
 
@@ -1310,6 +1387,10 @@ pub(crate) struct Kernel {
     has_metrics: bool,
     /// What the OSPF protocols tell others of, each with its place among all protocols.
     igps: Vec<(u16, ChannelFilter)>,
+    /// What the `l3vpn` protocols take to other tables, likewise.
+    crossings: Vec<(u16, ChannelFilter)>,
+    /// Whether there are routes to labels.
+    has_labels: bool,
 }
 
 impl Kernel {
@@ -1336,6 +1417,11 @@ impl Kernel {
                 .iter()
                 .map(|o| (o.source, o.export.clone()))
                 .collect(),
+            crossings: (b.crossings.iter())
+                .map(|c| (c.source, c.export.clone()))
+                .collect(),
+            has_labels: !b.labelers.is_empty()
+                || b.objects.iter().any(|o| o.0 == AddressFamily::LABELS),
         }
     }
 
@@ -1357,7 +1443,9 @@ impl Kernel {
     pub(crate) fn filters(&self) -> bool {
         self.given.as_ref().is_some_and(|all| {
             let is_all = |c: &ChannelFilter| c.through == Through::All && c.within.is_none();
-            self.says_how || all.len() < 2 || !all.iter().all(is_all)
+            // One that there is none for gets nothing.
+            let kinds = 2 + usize::from(self.has_labels);
+            self.says_how || all.len() < kinds || !all.iter().all(is_all)
         })
     }
 
@@ -1417,6 +1505,41 @@ impl Kernel {
             // The RIB knows.
             via: None,
         })
+    }
+
+    /// What the `l3vpn` protocol in the place `source` makes of `route` on the way to its other
+    /// table.
+    pub(crate) fn crosses(&self, source: u16, names: &Names, route: &Route<'_>) -> Verdict {
+        let is_its = |(of, c): &&(u16, ChannelFilter)| *of == source && c.family == route.family;
+        let Some((_, c)) = self.crossings.iter().find(is_its) else {
+            return Verdict::Reject;
+        };
+        if c.within.is_some_and(|w| !w.contains(&route.prefix)) {
+            return Verdict::Reject;
+        }
+        let f = match &c.through {
+            Through::All => return Verdict::Accept,
+            Through::None => return Verdict::Reject,
+            Through::Filter(f) => f,
+        };
+        let of = |from, extra: Option<&Extra>| names.of(from, extra);
+        let mut seen = Seen {
+            route,
+            names: &of,
+            more: None,
+            way: Some(names),
+            from: (route.neighbor, route.kind),
+            now: Now::Before(route.attrs),
+            has_next_hop: false,
+            line: String::new(),
+        };
+        if !ran(f, &mut seen).accepts {
+            return Verdict::Reject;
+        }
+        match seen.now {
+            Now::Before(_) => Verdict::Accept,
+            Now::Changed(a) => Verdict::Modified(a),
+        }
     }
 
     /// Whether and how `route` goes there.

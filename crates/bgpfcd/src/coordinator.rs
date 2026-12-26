@@ -34,13 +34,16 @@ use crate::peer::PeerHandle;
 /// holds it for longer than a lookup.
 pub(crate) type PeerTable = Arc<std::sync::RwLock<HashMap<IpAddr, PeerHandle>>>;
 
+/// The prefix of a `dynamic-neighbors` block, and the interface of the VRF that they are in.
+type Range = (Prefix, Option<Arc<str>>);
+
 /// What a listener goes by: who may connect, and who takes the connection.
 #[derive(Clone, Debug)]
 pub(crate) struct Door {
     /// The neighbors there are.
     pub(crate) peers: PeerTable,
     /// The `dynamic-neighbors` ranges, replaced on reload.
-    pub(crate) ranges: Arc<std::sync::RwLock<Vec<Prefix>>>,
+    pub(crate) ranges: Arc<std::sync::RwLock<Vec<Range>>>,
     /// The coordinator, for connections from them.
     pub(crate) coord: SyncSender<CoordMsg>,
 }
@@ -49,13 +52,16 @@ impl Door {
     /// Take connections from the ranges of `config` from now on.
     pub(crate) fn follow(&self, config: &bgpfc_config::Config) {
         if let Ok(mut ranges) = self.ranges.write() {
-            *ranges = config.dynamic.iter().map(|d| d.prefix).collect();
+            let device = |d| config.device_of(d).map(Into::into);
+            let all = config.dynamic.iter();
+            *ranges = all.map(|d| (d.prefix, device(&d.neighbor))).collect();
         }
     }
 
-    /// Whether the coordinator may make `addr` a neighbor.
-    fn in_range(&self, addr: IpAddr) -> bool {
-        (self.ranges.read()).is_ok_and(|r| r.iter().any(|p| p.covers(addr)))
+    /// Whether the coordinator may make `addr` in the VRF `device` a neighbor.
+    fn in_range(&self, addr: IpAddr, device: Option<&str>) -> bool {
+        let is_its = |(p, of): &Range| p.covers(addr) && of.as_deref() == device;
+        (self.ranges.read()).is_ok_and(|r| r.iter().any(is_its))
     }
 }
 
@@ -133,6 +139,7 @@ pub(crate) fn listen(
     if let Err(e) = bgpfc_sys::mark_listener(&listener) {
         bgpfc_log::warn!("cannot set the dscp", address = addr, error = e);
     }
+    let within: Option<Arc<str>> = device.map(Into::into);
     let handle = Listener(listener.try_clone()?);
     for (peer, auth) in auths {
         handle.authenticate(*peer, None, Some(auth))?;
@@ -140,11 +147,11 @@ pub(crate) fn listen(
     bgpfc_log::info!("listening", address = addr);
     thread::Builder::new()
         .name(format!("listen-{addr}"))
-        .spawn(move || accept_loop(&listener, &door))?;
+        .spawn(move || accept_loop(&listener, &door, within.as_deref()))?;
     Ok(handle)
 }
 
-fn accept_loop(listener: &TcpListener, door: &Door) {
+fn accept_loop(listener: &TcpListener, door: &Door, device: Option<&str>) {
     loop {
         let (stream, from) = match listener.accept() {
             Ok(x) => x,
@@ -155,8 +162,8 @@ fn accept_loop(listener: &TcpListener, door: &Door) {
         };
         let ip = address_of(from);
         let peer = door.peers.read().ok().and_then(|t| t.get(&ip).cloned());
-        let Some(peer) = peer else {
-            if door.in_range(ip) {
+        let Some(peer) = peer.filter(|p| p.device.as_deref() == device) else {
+            if door.in_range(ip, device) {
                 // Dropped when many come at once: they try again.
                 let sent = door.coord.try_send(CoordMsg::Incoming(stream, ip));
                 if sent.is_err() {
@@ -344,7 +351,7 @@ mod tests {
             ranges: Arc::default(),
             coord: sync_channel(1).0,
         };
-        thread::spawn(move || accept_loop(&listener, &door));
+        thread::spawn(move || accept_loop(&listener, &door, None));
         (addr, rx)
     }
 

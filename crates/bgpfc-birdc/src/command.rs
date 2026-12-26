@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bgpfc_filter::tree::Expr;
 use bgpfc_filter::value::glob;
-use bgpfc_filter::{Filter, Parser, Symbols, Type};
+use bgpfc_filter::{Filter, Net, Parser, Symbols, Type, Value};
 use bgpfc_wire::prefix::Prefix;
 
 use crate::words::{Token, Tokens};
@@ -70,6 +70,10 @@ pub enum Destination {
     In(Prefix),
     /// The ASPA records of this customer.
     Aspa(u32),
+    /// To this one, which is no IP prefix.
+    Other(Net),
+    /// What packets to this prefix or address of a VPN take.
+    ForOther(Net),
 }
 
 /// What a peer has to do with the routes that `show route` shows.
@@ -283,8 +287,8 @@ pub enum Command {
     },
     /// `show bfd sessions`.
     ShowBfdSessions(ShowBfd),
-    /// `show mpls ranges`.
-    ShowMplsRanges,
+    /// `show mpls ranges`, of the domain and the range with these names.
+    ShowMplsRanges(Vec<String>),
     /// `show ospf`.
     ShowOspf(ShowOspf),
     /// Something of a protocol that has commands of its own.
@@ -785,8 +789,8 @@ fn show(t: &mut Tokens) -> Result<Command, String> {
         if !t.word("ranges") {
             return Err(t.unexpected());
         }
-        name(t);
-        return Ok(Command::ShowMplsRanges);
+        let of = std::iter::from_fn(|| name(t)).collect();
+        return Ok(Command::ShowMplsRanges(of));
     }
     other(t)
 }
@@ -994,6 +998,12 @@ fn route(t: &mut Tokens) -> Result<ShowRoute, String> {
     Ok(r)
 }
 
+/// Whether a route distinguisher comes next.
+fn is_of_vpn(t: &Tokens) -> bool {
+    matches!(t.peek(), Some(Token::Number(_) | Token::Ip(_)))
+        && matches!(t.peek_at(1), Some(Token::Sign(":")))
+}
+
 fn destination(t: &mut Tokens) -> Result<Option<Destination>, String> {
     if let Some(Token::Net(p)) = t.peek() {
         let p = *p;
@@ -1006,10 +1016,29 @@ fn destination(t: &mut Tokens) -> Result<Option<Destination>, String> {
     {
         return Ok(Some(Destination::Aspa(n)));
     }
+    if matches!(t.peek_at(1), Some(Token::Number(_))) && t.word("mpls") {
+        let label = number(t).unwrap_or_default();
+        return Ok(Some(Destination::Other(Net::Mpls(label))));
+    }
+    if is_of_vpn(t) {
+        let net = t.filter(Parser::value)?;
+        return match net {
+            Value::Net(net) => Ok(Some(Destination::Other(net))),
+            _ => Err("Prefix expected".to_owned()),
+        };
+    }
     if t.word("for") {
+        if is_of_vpn(t) {
+            return t
+                .filter(Parser::host)
+                .map(|n| Some(Destination::ForOther(n)));
+        }
         return address(t).map(|p| Some(Destination::For(p)));
     }
     if t.word("in") {
+        if is_of_vpn(t) {
+            return Err("Only IP networks accepted for 'in' argument".to_owned());
+        }
         let wrong = t.unexpected();
         return match t.next() {
             Some(Token::Net(p)) => Ok(Some(Destination::In(p))),

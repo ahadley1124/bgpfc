@@ -122,10 +122,12 @@ impl Threads {
         let mut rib = wiring::rib(&config, Box::new(engine(&config).unwrap()));
         kernel(&mut rib);
         let (main, rx) = sync_channel(RIB_QUEUE);
+        let mut settings = wiring::rib_settings(&config);
+        settings.roads = planes.roads(&config, &main);
         let fib = crate::fib_of(&config, &Arc::default()).unwrap().0;
         rib::spawn(
             rib,
-            wiring::rib_settings(&config),
+            settings,
             rx,
             Arc::clone(&peers),
             fib,
@@ -155,10 +157,13 @@ impl Threads {
             reexport: diff.export_changed.clone(),
         };
         self.main.send(set).unwrap();
+        let labelers = RibMsg::SetLabelers(wiring::labelers(&new));
+        self.main.send(labelers).unwrap();
         self.main.send(RibMsg::SetHere(reach(&new))).unwrap();
         let peers = Arc::clone(&self.peers);
         let done = (self.planes).follow(next, false, &self.main, |p| p.start(&peers, kernel));
         done.unwrap();
+        self.planes.cross(&self.main, (&self.config, &new));
         let of = |c: &Config| reach(c).unwrap_or_default();
         let again = fed((&self.config, &of(&self.config)), (&new, &of(&new)), &diff);
         self.main.send(RibMsg::FeedAgain(0, again)).unwrap();
@@ -169,11 +174,17 @@ impl Threads {
     /// The routes of a table, each with who it is from, once they are `want`.
     #[track_caller]
     fn has(&self, plane: usize, want: &[(&str, &str)]) {
+        self.has_of(V4, plane, want);
+    }
+
+    /// The same of `family`.
+    #[track_caller]
+    fn has_of(&self, family: AddressFamily, plane: usize, want: &[(&str, &str)]) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let (tx, rx) = sync_channel(1);
             let query = RibQuery::Routes {
-                family: V4,
+                family,
                 prefix: None,
                 after: None,
                 which: Which::Every,
@@ -187,10 +198,16 @@ impl Threads {
             let RibReply::Routes(all) = rx.recv().unwrap() else {
                 panic!("another answer")
             };
-            let all = all
-                .iter()
-                .map(|r| (r.prefix.to_string(), r.peer.to_string()));
-            let all: Vec<_> = all.collect();
+            let net = |r: &crate::messages::RouteReport| {
+                let named = r.name.as_ref();
+                let named = named.and_then(|(f, key)| bgpfc_policy::bird::labels::net(*f, key));
+                named.map_or_else(|| r.prefix.to_string(), |n| n.to_string())
+            };
+            let all = all.iter().map(|r| (net(r), r.peer.to_string()));
+            let mut all: Vec<_> = all.collect();
+            all.sort();
+            let mut want = want.to_vec();
+            want.sort_unstable();
             let is_it = all
                 .iter()
                 .map(|(a, b)| (a.as_str(), b.as_str()))
@@ -312,4 +329,95 @@ fn a_session_has_the_families_of_its_tables() {
     restrict(&mut info, &main);
     assert_eq!((info.families, info.receive_families), (vec![], vec![V4]));
     assert_eq!(info.options.rejected, Rejected::Dropped);
+}
+
+/// Two VRFs with a VPN each.
+const VPNS: &str = "router id 192.0.2.254; ipv4 table one; ipv4 table two; vpn4 table vpns;
+    mpls table labels; mpls domain d; MORE
+    protocol device { }
+    protocol static s { ipv4 { table one; }; route 203.0.113.0/24 blackhole; }
+    protocol bgp a { local as 65000; neighbor 192.0.2.1 as 65001;
+      ipv4 { table one; import all; export all; }; }
+    protocol l3vpn first { ipv4 { table one; }; vpn4; mpls; rd 65000:1; ONE }
+    protocol l3vpn second { ipv4 { table two; }; vpn4; mpls; rd 65000:2; TWO }";
+
+fn parsed(text: &str, more: &str, [one, two]: [&str; 2]) -> Config {
+    let text = text
+        .replace("MORE", more)
+        .replace("ONE", one)
+        .replace("TWO", two);
+    bgpfc_config::parse_str("t.conf", &text).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn vpns(more: &str, targets: [&str; 2]) -> Config {
+    parsed(VPNS, more, targets)
+}
+
+#[test]
+fn routes_cross_between_vrfs() {
+    const VPN: AddressFamily = AddressFamily::IPV4_VPN;
+    const CROSSED: &str = "0.0.0.5";
+    let first = "route target (rt, 65000, 1);";
+    let second = "import target [(rt, 65000, 1..2)]; export target (rt, 65000, 2);";
+    let mut t = Threads::start(vpns("", [first, second]));
+    t.main.send(up("192.0.2.1", 65001)).unwrap();
+    t.main.send(routes("192.0.2.1", 65001, &[A8.0])).unwrap();
+    let there = [
+        ("65000:1 10.0.0.0/8", CROSSED),
+        ("65000:1 203.0.113.0/24", CROSSED),
+    ];
+    let both = [(A8.0, CROSSED), (OWN.0, CROSSED)];
+    // The first of them is with that of the VPNs, and the other has threads of its own.
+    t.has(0, &[A8, OWN]);
+    t.has_of(VPN, 0, &there);
+    // It does not come back to where it is from.
+    t.has(1, &both);
+    // Each has a label, and there is a route to that.
+    let labels = [("1000", "0.0.0.6"), ("1001", "0.0.0.6")];
+    t.has_of(AddressFamily::LABELS, 0, &labels);
+    // What is not among its targets goes, and with these comes again.
+    t.reload(vpns("", [first, "route target (rt, 65000, 2);"]));
+    t.has(1, &[]);
+    t.has_of(VPN, 0, &there);
+    t.reload(vpns("", [first, second]));
+    t.has(1, &both);
+    // What the filters of either channel leave.
+    let filtered = |into: &str, from: &str| {
+        let text = format!("ipv4 {{ table two; {into} }}; vpn4 {{ {from} }};");
+        let c = VPNS.replace("ipv4 { table two; }; vpn4;", &text);
+        assert_ne!(c, VPNS);
+        parsed(&c, "", [first, second])
+    };
+    t.reload(filtered("import where net.len > 8;", ""));
+    t.has(1, &both[1..]);
+    t.reload(filtered("", "export where net.len < 9;"));
+    t.has(1, &both[..1]);
+    t.reload(filtered("import all;", "export all;"));
+    t.has(1, &both);
+    t.has_of(VPN, 0, &there);
+    // The places of the protocols in the file change, and nothing else.
+    t.reload(vpns(
+        "protocol direct { ipv4 { table one; }; }",
+        [first, second],
+    ));
+    t.has_of(VPN, 0, &there);
+    t.has(1, &both);
+    t.has_of(AddressFamily::LABELS, 0, &labels);
+    // The session is that of the table that it is with, and what it had goes everywhere.
+    let down = RibMsg::PeerDown {
+        peer: ip("192.0.2.1"),
+        retain: None,
+        why: bgpfc_bmp::Down::RemoteClosed,
+    };
+    t.main.send(down).unwrap();
+    t.has(1, &both[1..]);
+    t.has_of(VPN, 0, &there[1..]);
+    // A protocol that is no longer there takes its routes with it.
+    t.reload(vpns(
+        "protocol direct { ipv4 { table one; }; }",
+        ["disabled; route target (rt, 65000, 1);", second],
+    ));
+    t.has(1, &[]);
+    t.has_of(VPN, 0, &[]);
+    t.has_of(AddressFamily::LABELS, 0, &[]);
 }

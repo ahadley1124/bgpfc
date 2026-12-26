@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bgpfc_birdc::command::{Destination, ShowRoute, Stats, Tables};
 use bgpfc_birdc::reply::{Out, code};
 use bgpfc_config::Config;
-use bgpfc_config::bird::{Providers, Settings, net_word};
+use bgpfc_config::bird::{Providers, Settings, net_word, object};
 use bgpfc_filter::Filter;
 use bgpfc_filter::value::Net;
 use bgpfc_policy::bird;
@@ -17,7 +17,7 @@ use bgpfc_rtr::client::Status as RtrStatus;
 use bgpfc_wire::types::AddressFamily;
 
 use super::coordinator::View;
-use super::protocols::channel;
+use super::protocols::{channel, word};
 use super::route::Counts;
 use super::{Failed, Session};
 use crate::control;
@@ -53,7 +53,7 @@ pub(super) struct Listed {
 
 /// The table that `family` has with `config`.
 pub(super) fn name_of(config: &Config, family: AddressFamily) -> String {
-    let (kind, assumed) = channel(family);
+    let (kind, assumed) = (word(family), channel(family).1);
     let settings = config.bird.as_deref();
     let used = settings.and_then(|s| used(s, &kind)).map(str::to_owned);
     used.unwrap_or(assumed)
@@ -72,8 +72,9 @@ fn used<'a>(settings: &'a Settings, kind: &str) -> Option<&'a str> {
 fn all(v: &View) -> Vec<Listed> {
     let config = &*v.config;
     let family_of = |kind: &str| {
-        let mut known = AddressFamily::KNOWN.iter();
-        known.find(|(f, _)| channel(*f).0 == kind).map(|(f, _)| *f)
+        let known = AddressFamily::KNOWN.iter().map(|(f, _)| *f);
+        let mut known = known.chain([AddressFamily::LABELS]);
+        known.find(|f| word(*f) == kind)
     };
     let Some(settings) = config.bird.as_deref() else {
         let mut families = vec![AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST];
@@ -120,7 +121,9 @@ pub(super) fn asked(r: &ShowRoute, v: &View) -> Result<Vec<Listed>, Failed> {
     let of = (r.exports.as_ref().map(|e| &e.1)).or(r.channel_table.as_ref().map(|t| &t.1));
     let one = of.is_some() || r.protocol.is_some();
     let mut tables: Vec<Listed> = if let Some(kind) = of.and_then(|c| c.name.as_ref()) {
-        let is = |t: &Listed| matches!(t.holds, Holds::Routes(f) if channel(f).0 == *kind);
+        // `ipv4-mpls` is a channel to a table for `ipv4`.
+        let kind = kind.strip_suffix("-mpls").unwrap_or(kind);
+        let is = |t: &Listed| matches!(t.holds, Holds::Routes(f) if word(f) == kind);
         all.into_iter().filter(is).collect()
     } else {
         match &r.tables {
@@ -150,7 +153,7 @@ pub(super) fn asked(r: &ShowRoute, v: &View) -> Result<Vec<Listed>, Failed> {
         let fits = |t: &Listed| match t.holds {
             Holds::Routes(f) => f == family,
             Holds::Roas(_) | Holds::Aspas => false,
-            Holds::Nothing => t.kind == channel(family).0,
+            Holds::Nothing => t.kind == word(family),
         };
         if matches!(r.tables, Tables::These(_))
             && let Some(t) = tables.iter().find(|t| !fits(t))
@@ -168,6 +171,16 @@ pub(super) fn asked(r: &ShowRoute, v: &View) -> Result<Vec<Listed>, Failed> {
             return Err(Failed::Said(code::PARSE_ERROR, text));
         }
         tables.retain(|t| t.kind == "aspa");
+    }
+    if let Destination::Other(net) | Destination::ForOther(net) = &r.to {
+        let kind = object(net).map_or_else(String::new, |(family, _)| word(family));
+        if matches!(r.tables, Tables::These(_))
+            && let Some(t) = tables.iter().find(|t| t.kind != kind)
+        {
+            let text = format!("Incompatible type of prefix/ip for table {}", t.name);
+            return Err(Failed::Said(code::PARSE_ERROR, text));
+        }
+        tables.retain(|t| t.kind == kind);
     }
     if tables.is_empty() {
         return Err(Failed::Said(code::PARSE_ERROR, NO_TABLES.to_owned()));
