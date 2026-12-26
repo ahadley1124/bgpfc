@@ -1,7 +1,7 @@
 //! `show route` and `show static`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -118,12 +118,54 @@ struct Shown<'a> {
     /// The BGP Identifiers of the neighbors.
     ids: HashMap<IpAddr, RouterId>,
     ways: HashMap<Target, Way>,
-    /// The neighbors of a file in BIRD's language whose next hops are looked for in the table.
-    recursive: HashSet<IpAddr>,
+    recursive: Recursive,
     /// The VRPs of the cache and of the configuration.
     vrps: Vec<Arc<VrpSet>>,
     /// The names of the tables for IPv4 and for IPv6.
     table_of: [String; 2],
+}
+
+/// The routes to a table of a file in BIRD's language whose next hops are looked for in a table.
+#[derive(Default)]
+struct Recursive {
+    /// The neighbors whose are, each with whether its channel has this very table: what comes
+    /// through a `pipe` says no more where its next hop was found.
+    neighbors: HashMap<IpAddr, bool>,
+    /// The static ones, by the protocol, likewise.
+    statics: HashMap<(Prefix, Option<u16>), bool>,
+}
+
+impl Recursive {
+    /// Those to the table `name`, of which `config` is.
+    fn of(config: &bgpfc_config::Config, name: &str) -> Recursive {
+        let Some(own) = config.bird.as_deref() else {
+            return Recursive::default();
+        };
+        let far = |n: &&config::Neighbor| n.next_hop_check == config::NextHopCheck::Off;
+        let is_its = |n: &config::Neighbor| n.name.as_ref().is_some_and(|n| own.has_table(n, name));
+        let neighbors = config.neighbor_blocks().filter(far);
+        let mut statics = HashMap::new();
+        for n in config.originate.iter().flat_map(|o| &o.networks) {
+            if let Some(config::Way::Recursive(_)) = n.way {
+                let of = n.source.and_then(|s| own.protocols.get(usize::from(s)));
+                let is_its = of.is_some_and(|p| own.has_table(&p.name, name));
+                statics.insert((n.prefix, n.source), is_its);
+            }
+        }
+        Recursive {
+            neighbors: neighbors.map(|n| (n.addr, is_its(n))).collect(),
+            statics,
+        }
+    }
+
+    /// Whether `r` is one of them, and has its first table here.
+    fn has(&self, r: &RouteReport) -> Option<bool> {
+        if LocalSource::of(r.peer) == Some(LocalSource::Originated) {
+            let source = r.attrs.extra().and_then(|e| e.source);
+            return self.statics.get(&(r.prefix, source)).copied();
+        }
+        self.neighbors.get(&r.peer).copied()
+    }
 }
 
 /// Where packets for each next hop go.
@@ -367,13 +409,13 @@ impl Shown<'_> {
         let mut say =
             |name: &str, value: &str| out.line(code::ATTRIBUTE, &format!("\t{name}: {value}"));
         let to = a.next_hop_addr();
-        let found = self.recursive.contains(&r.peer);
-        if found {
+        let found = self.recursive.has(r);
+        if found == Some(true) {
             let table = self.table_of[usize::from(to.is_ipv6())].as_str();
             say("hostentry", &format!("via {to} table {table}"))?;
         }
         say("preference", &preference(r).to_string())?;
-        if let (true, Some(way)) = (found, self.ways.get(&r.used.target())) {
+        if let (Some(_), Some(way)) = (found, self.ways.get(&r.used.target())) {
             say("local_metric", &metric(way.cost, "unknown"))?;
         }
         let from = LocalSource::of(r.peer);
@@ -603,11 +645,6 @@ impl Session<'_> {
         shown.table_of = [AddressFamily::IPV4_UNICAST, AddressFamily::IPV6_UNICAST]
             .map(|f| tables::name_of(&v.config, f));
         shown.own = written.map(|p| Arc::clone(&p.name)).collect();
-        if own.is_some() {
-            let all = v.config.neighbor_blocks();
-            let far = all.filter(|n| n.next_hop_check == config::NextHopCheck::Off);
-            shown.recursive = far.map(|n| n.addr).collect();
-        }
         let several = tables.len();
         let mut plane = 0;
         let mut total = Counts::default();
@@ -623,6 +660,9 @@ impl Session<'_> {
                 shown.ways = ways_of(control::rib_next_hops(&ctx).get()?);
                 plane = listed.plane;
             }
+            let further = plane.checked_sub(1);
+            let its = further.and_then(|n| own?.planes.get(n)).map(|p| &p.1);
+            shown.recursive = Recursive::of(its.unwrap_or(&v.config), &listed.name);
             let of = (listed.holds, exports, of_channel, early.take());
             let c = self.one_table((&v, &ctx), &shown, &mut head, of, out)?;
             if r.stats != Stats::No {
@@ -752,7 +792,7 @@ impl Session<'_> {
             started,
             ids: ids.collect(),
             ways: ways_of(ways),
-            recursive: HashSet::new(),
+            recursive: Recursive::default(),
             vrps: rpki.map_or_else(Vec::new, |r| {
                 let own = r.config.own.iter().copied().collect();
                 let cache = r.status.and_then(|s| s.vrps);
