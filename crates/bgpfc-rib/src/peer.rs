@@ -144,8 +144,16 @@ pub struct SessionOptions {
     /// Our link-local address on the network we share with the neighbor,
     /// where we do. The RIB fills it in ([`crate::Rib::peer_up`]).
     pub link_local: Option<Ipv6Addr>,
+    /// The address of the other kind on the interface that has [`PeerInfo::local_addr`]: that
+    /// of IPv6, on a session over IPv4, and the other way round. The RIB fills it in.
+    pub other_addr: Option<IpAddr>,
     /// Whether the neighbor may be told of others on the link to it.
     pub link: Link,
+    /// `fe80::` on that link ([`bgpfc_wire::scope`]), where there is one: a next hop of the
+    /// neighbor's that is link-local alone is there. The RIB fills it in.
+    pub scope: Option<Ipv6Addr>,
+    /// How it is sent a next hop that is link-local alone.
+    pub link_local_format: LinkLocalFormat,
     /// The routes that it is told of us for all the same. A file in BIRD's language has that
     /// with its filters.
     pub next_hop_self: NextHopSelf,
@@ -194,9 +202,12 @@ pub enum ServiceNextHop {
 /// this address."
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Link {
-    /// It is told of us.
+    /// It is told of us, and is far away for all that is known.
     #[default]
     Apart,
+    /// It is told of us as well, and what is link-local on the link to it stays there: that
+    /// is the interface, if it is on one.
+    Near(Option<u32>),
     /// It is, where the interface is the same: that of its link, which the RIB fills in.
     Shared(Option<u32>),
 }
@@ -205,10 +216,34 @@ impl Link {
     /// The interface, if it is shared.
     pub(crate) fn interface(self) -> Option<u32> {
         match self {
-            Link::Apart => None,
+            Link::Apart | Link::Near(_) => None,
             Link::Shared(interface) => interface,
         }
     }
+
+    /// The interface that the neighbor is on, whoever it may be told of.
+    pub(crate) fn nearby(self) -> Option<u32> {
+        match self {
+            Link::Apart => None,
+            Link::Near(interface) | Link::Shared(interface) => interface,
+        }
+    }
+}
+
+/// How a next hop without a global address goes into the field that has one in it (RFC 2545
+/// §3), and maybe a link-local one after it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkLocalFormat {
+    /// In both places.
+    ///
+    /// NOTE(interop): FRR and Junos do this, and BIRD takes it, while FRR takes none with
+    /// `::`.
+    #[default]
+    Double,
+    /// After `::`, as BIRD has it by itself.
+    Native,
+    /// Alone.
+    Single,
 }
 
 /// What becomes of the routes of a neighbor that import policy rejects whatever they are
@@ -496,6 +531,27 @@ impl PeerInfo {
             NextHop::Ipv6 { global, .. } => IpAddr::V6(*global),
         };
         addr.to_canonical() == self.local_addr.to_canonical()
+    }
+
+    /// Our address as the next hop of the routes of `family` that this peer is sent: that of the
+    /// session, or, where a route to IP prefixes of the other kind can have none such, the one
+    /// of that kind on the same interface, if it has one.
+    ///
+    /// NOTE(interop): RFC 4271 §5.1.3 has "the IP address of the interface that the speaker uses
+    /// to establish the BGP connection", and leaves open which; BIRD does the same.
+    ///
+    /// Time: O(1).
+    #[must_use]
+    pub fn our_addr(&self, family: AddressFamily) -> IpAddr {
+        let fits = |a: &IpAddr| a.to_canonical().is_ipv6() == (family.afi == Afi::Ipv6);
+        let other = self.options.other_addr.filter(fits);
+        if !family.is_unicast()
+            || fits(&self.local_addr)
+            || self.extended_next_hop.contains(&family)
+        {
+            return self.local_addr;
+        }
+        other.unwrap_or(self.local_addr)
     }
 
     /// Whether a route of `family` may go to this peer with `next_hop`:

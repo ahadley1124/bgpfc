@@ -950,9 +950,9 @@ neighbor fe80::1%eth0 {
 - The next hop of the neighbor's routes is its link-local address, whatever
   global address it sends beside it. They are installed through it on that
   interface, IPv4 routes too, and withdrawn when the interface goes. What we
-  send has our link-local address, which is of use on that link alone: a
-  route from such a neighbor goes to an internal one with `next-hop self`
-  only.
+  send has our link-local address. The neighbor's is of use on that link alone:
+  a route from it goes to an internal neighbor with our address on that session,
+  if we have one there of the family.
 - Everything shows the address as it is written here, as do requests to
   `bgpfcctl` and the HTTP API (`%25` in a URL). MRT files and BMP have no
   place for the interface, and have the address without it.
@@ -1201,8 +1201,8 @@ did not advertise the capability is never sent an IPv4 route with an IPv6
 next hop (RFC 8950 §4). Without `extended-next-hop yes`, which is the
 default, the extension is used neither way: an IPv4 route received with an
 IPv6 next hop is malformed, and IPv4 unicast is disabled for the session
-(RFC 7606 §7.11); IPv4 routes sent over an IPv6 session keep the next hop
-they were received with. In the FIB, an IPv4 route via an IPv6 next hop is
+(RFC 7606 §7.11); IPv4 routes that an IPv6 session has go with our IPv4 address
+(**Next hops sent**). In the FIB, an IPv4 route via an IPv6 next hop is
 installed with `RTA_VIA`.
 
 **Next hops sent.** A route goes on with the next hop that suits whom it is sent
@@ -1215,7 +1215,14 @@ to (RFC 4271 §5.1.3), as in BIRD:
 | `redistribute` | the router that the kernel's route goes to, if it is one, else our address | the same if that router is on the link to the neighbor, else our address |
 | `originate`, `aggregate` | our address | our address |
 
-Our address is that on the session. A neighbor is not sent a route whose next hop
+Our address is that on the session, or for IPv6 routes over IPv4 and the other way
+round the one of the kind wanted on the interface that has it; where there is none, the
+route is not sent. A link-local address beside an IPv6 next hop
+stays there only towards a neighbor on the link that the route came over (RFC 2545
+§3). Some routers, BIRD among them, send a link-local address alone where they have no
+other: from an external neighbor one hop away it is taken, for the link to that
+neighbor, and everybody but the neighbors on that link is told of our address. A
+neighbor is not sent a route whose next hop
 would be itself. Where the routers on a link cannot all reach each other, as on an
 imperfectly bridged network, `next-hop-self yes;` has a neighbor told of our address
 for every route; with `ebgp` for those of external neighbors, which is what a border

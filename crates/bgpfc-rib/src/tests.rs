@@ -183,7 +183,13 @@ pub(crate) fn peer(addr: &str, remote_as: u32, router_id: u32) -> PeerInfo {
         restart: None,
         enhanced_refresh: None,
         reflector: None,
-        options: crate::SessionOptions::default(),
+        options: crate::SessionOptions {
+            other_addr: Some(match addr {
+                IpAddr::V4(_) => ip("2001:db8::fe"),
+                IpAddr::V6(_) => ip("10.0.0.254"),
+            }),
+            ..crate::SessionOptions::default()
+        },
     }
 }
 
@@ -941,9 +947,18 @@ fn ipv6_next_hop_self_and_v4_over_v6_session() {
             link_local: None
         }
     );
-    // IPv4 route over the IPv6 session: next hop left alone.
+    // IPv4 route over the IPv6 session: our IPv4 address there, if we have one.
     let a4 = attrs(&[65_001], "192.0.2.1");
     let e = export(LOCAL_AS, V4, src, &a4.pack(), &to).unwrap();
+    assert_eq!(e.next_hop, NextHop::Ipv4(Ipv4Addr::new(10, 0, 0, 254)));
+    let mut bare = to.clone();
+    bare.options.other_addr = None;
+    assert_eq!(export(LOCAL_AS, V4, src, &a4.pack(), &bare), None);
+    assert!(export(LOCAL_AS, V6, src, &a.pack(), &bare).is_some());
+    // To an internal peer it is left alone.
+    let mut inside = peer("2001:db8::3", LOCAL_AS.0, 3);
+    inside.options.other_addr = None;
+    let e = export(LOCAL_AS, V4, src, &a4.pack(), &inside).unwrap();
     assert_eq!(e.next_hop, a4.next_hop);
 }
 
@@ -968,12 +983,16 @@ fn link_local_next_hops_are_never_passed_on() {
         let e = export(LOCAL_AS, V6, src, &a.pack(), &to).unwrap();
         assert_eq!(e.next_hop, global, "{}", to.addr);
     }
-    // An IPv6 route to an external peer over IPv4 keeps its next hop
-    // (RFC 4271 §5.1.3 has no address of ours to put there), without the
-    // link-local address.
+    // An IPv6 route to an external peer has our own global address, over IPv4 too.
     let e = export(LOCAL_AS, V6, src, &a.pack(), &peer("10.0.0.4", 65_004, 4)).unwrap();
-    assert_eq!(e.next_hop, global);
-    // Over IPv6 it is our own global address.
+    let ours = "2001:db8::fe".parse().unwrap();
+    assert_eq!(
+        e.next_hop,
+        NextHop::Ipv6 {
+            global: ours,
+            link_local: None
+        }
+    );
     let e = export(
         LOCAL_AS,
         V6,
@@ -1038,9 +1057,13 @@ fn rfc8950_export_rules() {
     // External over IPv4: our IPv4 address (RFC 4271 §5.1.3).
     let e = export(LOCAL_AS, V4, src, &a.pack(), &ext4).unwrap();
     assert_eq!(e.next_hop, NextHop::Ipv4(Ipv4Addr::new(10, 0, 0, 254)));
-    // External over IPv6 without RFC 8950: we have no next hop it may
-    // take, so the route is not advertised (§4).
-    assert_eq!(export(LOCAL_AS, V4, src, &a.pack(), &ext6), None);
+    // External over IPv6 without RFC 8950: with our IPv4 address, and if we have none there is
+    // no next hop it may take, so the route is not advertised (§4).
+    let e = export(LOCAL_AS, V4, src, &a.pack(), &ext6).unwrap();
+    assert_eq!(e.next_hop, NextHop::Ipv4(Ipv4Addr::new(10, 0, 0, 254)));
+    let mut bare = ext6.clone();
+    bare.options.other_addr = None;
+    assert_eq!(export(LOCAL_AS, V4, src, &a.pack(), &bare), None);
     // Internal: the next hop is passed on with its encoding, and only to
     // a peer that takes it (§5); its link-local address stays behind (RFC
     // 2545 §3).
@@ -1054,12 +1077,12 @@ fn rfc8950_export_rules() {
     );
     assert_eq!(export(LOCAL_AS, V4, src, &a.pack(), &int), None);
     // An IPv4 next hop: with RFC 8950 on an IPv6 session our own address
-    // is the IPv6 one (§5); without it the received one stays.
+    // is the IPv6 one (§5); without it our IPv4 one.
     let a4 = attrs(&[65_001], "192.0.2.1");
     let e = export(LOCAL_AS, V4, src, &a4.pack(), &ext6_enh).unwrap();
     assert_eq!(e.next_hop, self6);
     let e = export(LOCAL_AS, V4, src, &a4.pack(), &ext6).unwrap();
-    assert_eq!(e.next_hop, a4.next_hop);
+    assert_eq!(e.next_hop, NextHop::Ipv4(Ipv4Addr::new(10, 0, 0, 254)));
     let e = export(LOCAL_AS, V4, src, &a4.pack(), &int).unwrap();
     assert_eq!(e.next_hop, a4.next_hop);
     // IPv6 routes are not affected.
@@ -1074,7 +1097,8 @@ fn rfc8950_ipv4_routes_with_ipv6_next_hops_end_to_end() {
     let mut rib = Rib::new(LOCAL_AS);
     let pa = enh(peer("2001:db8::1", 65_001, 1));
     let pb = enh(peer("2001:db8::2", 65_002, 2));
-    let pc = peer("2001:db8::3", 65_003, 3);
+    // Told of the next hops as they are.
+    let pc = peer("2001:db8::3", LOCAL_AS.0, 3);
     let pd = peer("10.0.0.4", 65_004, 4);
     for info in [&pa, &pb, &pc, &pd] {
         outputs(|o| rib.peer_up(info.clone(), now(), o));

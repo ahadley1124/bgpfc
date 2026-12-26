@@ -119,7 +119,7 @@ pub enum NextHops {
     /// One needs a global address (RFC 2545 §3).
     #[default]
     Global,
-    /// The session is between link-local addresses, and a link-local address
+    /// The session is over one link, or between link-local addresses, and a link-local address
     /// alone does ([`NextHop::link_local`](crate::mp::NextHop::link_local)).
     LinkLocal,
 }

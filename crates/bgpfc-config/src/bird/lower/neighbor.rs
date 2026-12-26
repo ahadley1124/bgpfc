@@ -20,8 +20,8 @@ use super::labels::giving;
 use super::{Lower, family, same_kind};
 use crate::ast::{
     self, AddPathSend, Also, AoAlgorithm, AoChain, AoKey, Authentication, Bfd, BfdAuth,
-    Confederation, DynamicNeighbors, GracefulRestart, Key, LimitOn, LocalAs, MaximumPrefix,
-    Neighbor, SendHoldTime, Waits,
+    Confederation, DynamicNeighbors, GracefulRestart, Key, LimitOn, LinkLocalFormat, LocalAs,
+    MaximumPrefix, Neighbor, SendHoldTime, Waits,
 };
 
 /// The port of BGP.
@@ -822,8 +822,24 @@ impl Lower<'_> {
         }
         // As BIRD has them in the OPEN.
         n.families.sort_unstable();
+        self.link_local_format(p, n);
         n.import = self.filtering(&format!("{}.import", p.name), import);
         n.export = self.filtering(&format!("{}.export", p.name), export);
+    }
+
+    /// `link local next hop format`, of the channels that have next hops of IPv6.
+    fn link_local_format(&mut self, p: &Protocol, n: &mut Neighbor) {
+        let mut formats = (p.channels.iter())
+            .filter(|c| c.bgp.link_local_format.is_some() || c.name.starts_with("ipv6"))
+            .map(|c| c.bgp.link_local_format.unwrap_or_default());
+        let first = formats.next().unwrap_or_default();
+        if formats.any(|f| f != first) {
+            let text = "bgpfcd has one `link local next hop format` for all channels of a neighbor";
+            self.wrong(&p.at, text);
+        }
+        if first != LinkLocalFormat::default() {
+            n.also.push(Also::LinkLocalFormat(first));
+        }
     }
 
     fn channel(&mut self, b: &Bgp, c: &Channel, family: AddressFamily, n: &mut Neighbor) {

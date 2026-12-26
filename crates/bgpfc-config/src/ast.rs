@@ -1578,11 +1578,25 @@ pub enum Action {
     Next,
 }
 
+/// How a next hop that is link-local alone is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LinkLocalFormat {
+    /// After `::`.
+    #[default]
+    Native,
+    /// By itself.
+    Single,
+    /// Twice.
+    Double,
+}
+
 /// What a neighbor in BIRD's language may have that one in bgpfcd's own has no word for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Also {
     /// `disabled`: down until a command starts it.
     Disabled,
+    /// `link local next hop format`, if not `native`.
+    LinkLocalFormat(LinkLocalFormat),
     /// `direct`: the session goes over one link, and ends with it.
     Direct,
     /// `check link off`: that the link has no carrier is no reason.
