@@ -141,7 +141,7 @@ for the other families `vpn4tab`, `flow4tab` and so on.
 | `dump routes\|protocols\|interfaces\|resources "FILE"` | what `show` says of them, in a file that must not be there yet |
 | `debug NAME all\|off` | bgpfcd has one log for all, whose level this raises to `debug` and puts back |
 | `timeformat`, `restrict`, `echo off`, `mrtdump off` | as in BIRD; there is nothing to echo |
-| `show ospf ...`, `show rip ...`, `show babel ...`, `show radv ...` | that there is none running, as BIRD without it says. OSPF and IS-IS are bgpfc-igpd's, with commands of its own (`docs/igp.md`) |
+| `show ospf ...`, `show rip ...`, `show babel ...`, `show radv ...` | that there is none running, as BIRD without it says. OSPF and IS-IS are bgpfc-igpd's, which answers `show ospf ...` over its own sockets (`docs/igp.md`) |
 
 In a filter there are all attributes of BGP, `net`, `proto`, `source`, `from`, `gw`, `ifname`,
 `preference` and the others of a route, `~`, `defined()`, `roa_check(T)`, the methods of

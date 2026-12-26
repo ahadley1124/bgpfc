@@ -70,11 +70,13 @@ impl Lowerer {
                 self.err(pos, format!("prefix-list `{name}` is not defined"));
             }
         }
+        let [socket, bird_socket] = socket.value.unwrap_or_default();
         Some(Config {
             router_id: router_id.value?.to_u32().into(),
             log_level: log_level.value.unwrap_or(bgpfc_log::Level::Info),
             netns: netns.value,
-            socket: socket.value,
+            socket,
+            bird_socket,
             fib: fib.value.unwrap_or_default(),
             prefix_lists: named.prefix_lists,
             ospf,
@@ -82,15 +84,18 @@ impl Lowerer {
         })
     }
 
-    fn igp_control(&mut self, s: &Statement) -> Option<std::path::PathBuf> {
+    /// The two sockets.
+    fn igp_control(&mut self, s: &Statement) -> Option<[Option<std::path::PathBuf>; 2]> {
         let mut socket = Once::new("socket");
+        let mut bird = Once::new("bird-socket");
         for t in self.block(s, 0)? {
             match t.keyword.as_str() {
                 "socket" => socket.read(self, t, Lowerer::path),
+                "bird-socket" => bird.read(self, t, Lowerer::path),
                 _ => self.unknown(t, "`control`"),
             }
         }
-        socket.value
+        Some([socket.value, bird.value])
     }
 
     fn igp_fib(&mut self, s: &Statement) -> Option<Fib> {

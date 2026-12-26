@@ -50,6 +50,15 @@ struct Reach {
     hops: Vec<Hop>,
 }
 
+/// How far the routers and networks of an area are ([`Ospf::distances`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Distances {
+    /// The routers, by Router ID.
+    pub routers: BTreeMap<Ipv4Addr, u32>,
+    /// The networks.
+    pub networks: BTreeMap<(u32, Ipv4Addr), u32>,
+}
+
 /// The shortest path tree of an area.
 #[derive(Default)]
 struct Tree {
@@ -288,6 +297,20 @@ impl Ospf {
             r.hops.dedup();
         }
         Tree { graph, reached }
+    }
+
+    /// How far each router and network of `area` is that can be reached: a network by its
+    /// number and its Designated Router.
+    #[must_use]
+    pub fn distances(&self, area: Ipv4Addr, now: Instant) -> Distances {
+        let mut all = Distances::default();
+        for (v, reach) in self.tree(area, self.seconds(now)).reached {
+            match v {
+                Vertex::Router(id) => all.routers.insert(id, reach.cost),
+                Vertex::Network(id, router) => all.networks.insert((id, router), reach.cost),
+            };
+        }
+        all
     }
 
     /// The next hops to `to` by way of `from` (§16.1.1). `own` is the end of the

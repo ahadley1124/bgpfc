@@ -79,7 +79,8 @@ file       = { statement } ;
 statement  = "router-id" ipv4-address ";"           (* required; not 0.0.0.0 *)
            | "log" "{" "level" level ";" "}"         (* default info *)
            | "netns" name-or-path ";"                (* as in docs/config.md *)
-           | "control" "{" "socket" path ";" "}"     (* default none *)
+           | "control" "{" { "socket" path ";"       (* default none *)
+                           | "bird-socket" path ";" } "}"   (* likewise; for BIRD's birdc *)
            | "fib" "{" { fib-item } "}"
            | "prefix-list" name "{" { prefix-entry } "}"   (* as in docs/config.md *)
            | "ospf" [ "v2" | "v3" ] "{" { ospf-item } "}"
@@ -256,6 +257,13 @@ convergence { on-converged "/usr/local/bin/bgpfcctl" "-s"
 | `fib mode dry-run\|install` | until a reload says otherwise |
 | `stub-router yes\|no` | likewise |
 | `reload` | read the file again |
+
+What is none of these is taken for one of BIRD's commands (`docs/control.md`, "BIRD's
+commands"), and `bgpfcctl -s SOCKET bird COMMAND` always is: `show ospf`, `show ospf
+interface`, `neighbors`, `state`, `topology` and `lsadb` with their options, `show route`
+without filters, `show protocols`, `show status`, `configure` and `down`. BIRD's own
+`birdc` connects to the `bird-socket`. The processes are `ospf1` and so on there, in the
+order of the configuration; the time of a route is that of the start.
 
 A line begins with its process: `v2`, `v3`, `v3-ipv4` or `isis`.
 

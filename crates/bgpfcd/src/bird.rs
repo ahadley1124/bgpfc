@@ -8,7 +8,7 @@
 //! place of the number.
 
 use std::collections::HashMap;
-use std::io::{self, BufRead as _, BufReader, BufWriter, Read as _, Write};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::net::IpAddr;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -16,7 +16,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, SystemTime};
 
 use bgpfc_birdc::command::{Command, Mask, Protocols, TimeFormat};
-use bgpfc_birdc::reply::{LONGEST, Reply, code};
+use bgpfc_birdc::reply::{self, Out, VERSION, code};
 
 use crate::control::{self, Clerks, CoordMsg, Ctx};
 use crate::messages::RestartReport;
@@ -28,9 +28,6 @@ mod show;
 
 use coordinator::{Ask, View};
 
-/// The version whose commands these are.
-const BIRD: &str = "2.20.1";
-
 /// How long the coordinator may take: a reload stops a slow Routinator first.
 const COORDINATOR: Duration = Duration::from_mins(1);
 
@@ -39,24 +36,6 @@ const IDLE: Duration = Duration::from_hours(24);
 
 /// How long a client may take to read.
 const SLOW: Duration = Duration::from_mins(1);
-
-/// Where an answer goes.
-pub(crate) trait Out {
-    /// A line of it, with more to come.
-    fn line(&mut self, code: u16, text: &str) -> io::Result<()>;
-    /// The last line.
-    fn end(&mut self, code: u16, text: &str) -> io::Result<()>;
-}
-
-impl<W: Write> Out for Reply<W> {
-    fn line(&mut self, code: u16, text: &str) -> io::Result<()> {
-        Reply::line(self, code, text)
-    }
-
-    fn end(&mut self, code: u16, text: &str) -> io::Result<()> {
-        Reply::end(self, code, text)
-    }
-}
 
 /// What a command does: its last line, or why it could not be done.
 type Done = Result<(u16, String), Failed>;
@@ -117,44 +96,24 @@ pub(crate) fn serve(path: &Path, ctx: Ctx) -> io::Result<()> {
 }
 
 /// Answer the commands that come from `reader`, one after the other, until the client goes.
-pub(crate) fn client(
-    reader: &mut BufReader<&UnixStream>,
-    stream: &UnixStream,
-    ctx: &Ctx,
-) -> Option<()> {
-    stream.set_read_timeout(Some(IDLE)).ok()?;
-    stream.set_write_timeout(Some(SLOW)).ok()?;
-    let mut reply = Reply::new(BufWriter::with_capacity(1 << 16, stream));
-    let hello = format!("BIRD {BIRD} ready (bgpfc {}).", env!("CARGO_PKG_VERSION"));
-    reply.end(code::WELCOME, &hello).ok()?;
+pub(crate) fn client(reader: &mut BufReader<&UnixStream>, stream: &UnixStream, ctx: &Ctx) {
+    let _ = stream.set_read_timeout(Some(IDLE));
+    let _ = stream.set_write_timeout(Some(SLOW));
+    let hello = format!(
+        "BIRD {VERSION} ready (bgpfc {}).",
+        env!("CARGO_PKG_VERSION")
+    );
     let mut session = Session {
         ctx,
         restricted: false,
         time: None,
     };
-    loop {
-        let mut raw = Vec::new();
-        let limit = u64::try_from(LONGEST).unwrap_or(u64::MAX);
-        let n = reader.take(limit).read_until(b'\n', &mut raw).ok()?;
-        if n == 0 {
-            return None;
-        }
-        if raw.last() != Some(&b'\n') {
-            // What is left of it would be taken for the next one.
-            let _ = reply.end(code::TOO_LONG, "Command too long");
-            return None;
-        }
-        let line = String::from_utf8_lossy(&raw);
-        session.answer(line.trim(), &mut reply).ok()?;
-    }
+    let to = BufWriter::with_capacity(1 << 16, stream);
+    let _ = reply::serve(reader, to, &hello, |line, out| session.answer(line, out));
 }
 
 impl Session<'_> {
     fn answer(&mut self, line: &str, out: &mut dyn Out) -> io::Result<()> {
-        // `birdc` ends without a word; others may take leave.
-        if line.is_empty() {
-            return out.end(code::OK, "");
-        }
         let command = match Command::parse(line) {
             Ok(command) => command,
             Err(e) => return out.end(code::PARSE_ERROR, &e),
@@ -179,6 +138,7 @@ impl Session<'_> {
             Command::ShowSymbols { class, name } => self.symbols(*class, name.as_deref(), out),
             Command::ShowBfdSessions(args) => self.bfd(args, out),
             Command::ShowMplsRanges => self.labels(out),
+            Command::ShowOspf(o) => Err(Session::not_running("OSPF", o.name.as_deref())),
             Command::ShowOther { kind, name } => Err(Session::not_running(kind, name.as_deref())),
             Command::Disable { which, message } => {
                 self.switch(which, true, message.as_deref(), out)
@@ -288,7 +248,7 @@ impl Session<'_> {
         let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
         out.line(
             code::VERSION,
-            &format!("BIRD {BIRD} (bgpfc {})", env!("CARGO_PKG_VERSION")),
+            &format!("BIRD {VERSION} (bgpfc {})", env!("CARGO_PKG_VERSION")),
         )?;
         let time = |t| self.time(t, &TimeFormat::LONG);
         for text in [
