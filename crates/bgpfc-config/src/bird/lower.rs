@@ -13,10 +13,10 @@ use bgpfc_filter::tree::{Does, Expr, Op, Statement};
 use bgpfc_filter::visit::{Act, visit};
 use bgpfc_filter::{At, Attribute, Filter, Known, Net, Symbols, Uses, Value};
 use bgpfc_log::Level;
-use bgpfc_rpki::{AspaMode, Enforcement, Startup};
+use bgpfc_rpki::{AspaMode, Enforcement, Startup, Vrp};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
-use bgpfc_wire::types::AddressFamily;
+use bgpfc_wire::types::{AddressFamily, Asn};
 
 use super::others::{Hop, Learn, Route, To};
 use super::read::{Channel, File, Kind, Log, LogTo, Protocol, Through, dotted};
@@ -453,10 +453,15 @@ impl<'f> Lower<'f> {
             if p.disabled {
                 continue;
             }
+            if c.name.starts_with("roa") {
+                self.own_roas(&p.name, c, &s.routes);
+                continue;
+            }
             pos = (self.pos)(&p.at);
             for r in &s.routes {
                 if let Net::Roa(..) | Net::Aspa(_) = r.net {
-                    self.wrong(&r.at, "bgpfcd has ROAs and ASPAs from caches alone");
+                    let text = format!("Route {} incompatible with channel type", r.net);
+                    self.wrong(&r.at, text);
                     break;
                 }
                 let Some(mut network) = self.network(r) else {
@@ -502,6 +507,27 @@ impl<'f> Lower<'f> {
             networks,
         });
         self.taken_routes();
+    }
+
+    /// Those that the file itself has, for `c`.
+    fn own_roas(&mut self, name: &Arc<str>, c: &Channel, routes: &[Route]) {
+        let mut own = Vec::with_capacity(routes.len());
+        if c.import.as_ref().is_some_and(|i| *i != Through::All) {
+            self.wrong(&c.at, "bgpfcd takes every ROA of a `static` protocol");
+        }
+        for r in routes {
+            let Net::Roa(prefix, max, asn) = r.net else {
+                let text = format!("Route {} incompatible with channel type", r.net);
+                self.wrong(&r.at, text);
+                return;
+            };
+            match Vrp::new(prefix, max, Asn(asn)) {
+                Ok(vrp) => own.push(vrp),
+                Err(e) => self.wrong(&r.at, e.to_string()),
+            }
+        }
+        self.config.rpki.own.extend(&own);
+        self.bird.roas.push((Arc::clone(name), own));
     }
 
     /// The one channel of a protocol that has one.
@@ -776,6 +802,8 @@ impl<'f> Lower<'f> {
                 preference,
             });
         }
+        rpki.own.sort_unstable();
+        rpki.own.dedup();
         // The filters alone say what becomes of a route.
         rpki.enforcement = Enforcement::Off;
         rpki.startup = Startup::Accept;

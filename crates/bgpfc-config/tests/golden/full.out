@@ -53,6 +53,7 @@ Config {
         enforcement: PreferValid,
         startup: Hold,
         aspa: Off,
+        own: [],
         caches: [
             RpkiCache {
                 host: "127.0.0.1",

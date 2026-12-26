@@ -191,7 +191,7 @@ pub(super) struct Reader<'p, 'a> {
 
 /// The kinds of tables and channels: the words, and their numbers among the names of
 /// `NET_...`.
-const NETS: [(&str, u8); 14] = [
+pub(super) const NETS: [(&str, u8); 14] = [
     ("ipv4", 1),
     ("ipv6", 2),
     ("vpn4", 3),

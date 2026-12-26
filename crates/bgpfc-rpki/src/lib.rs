@@ -57,7 +57,7 @@ pub use enforcement::{AspaMode, Enforcement};
 pub use keys::{RouterKey, RouterKeys, Ski};
 pub use origin::RouteOrigin;
 pub use set::VrpSet;
-pub use source::{NullSource, ValidationChange, ValidationSink, ValidationSource};
+pub use source::{NullSource, ValidationChange, ValidationSink, ValidationSource, WithOwn};
 pub use startup::Startup;
 pub use state::{AspaState, RovState};
 pub use vrp::Vrp;

@@ -42,6 +42,7 @@ Config {
         enforcement: Off,
         startup: Hold,
         aspa: Off,
+        own: [],
         caches: [],
         sidecar: RpkiSidecar {
             pos: None,

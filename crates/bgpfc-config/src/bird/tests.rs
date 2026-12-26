@@ -82,8 +82,8 @@ fn what_cannot_be_done_is_refused_and_says_why() {
             "one table",
         ),
         (
-            "roa4 table r; protocol static { roa4 { table r; }; route 192.0.2.0/24 max 24 as 1; }",
-            "ROA",
+            "roa4 table r; protocol static { roa4 { table r; }; route 192.0.2.0/24 blackhole; }",
+            "incompatible with channel type",
         ),
         (
             "log fixed \"/tmp/x\" 100000 all; protocol device { }",

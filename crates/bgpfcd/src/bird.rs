@@ -29,6 +29,7 @@ pub(crate) mod coordinator;
 mod protocols;
 mod route;
 mod show;
+mod tables;
 
 use coordinator::{Ask, View};
 

@@ -137,7 +137,7 @@ Config {
                     discard: false,
                     way: Some(
                         Gateway(
-                            fe80:1::1,
+                            fe80:2::1,
                         ),
                     ),
                     label_index: None,
@@ -186,6 +186,7 @@ Config {
         enforcement: Off,
         startup: Accept,
         aspa: Off,
+        own: [],
         caches: [],
         sidecar: RpkiSidecar {
             pos: None,
@@ -1008,6 +1009,7 @@ Config {
                 protocol: None,
                 route: None,
             },
+            roas: [],
         },
     ),
     warnings: [],

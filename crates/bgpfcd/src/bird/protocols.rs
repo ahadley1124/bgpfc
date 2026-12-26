@@ -634,7 +634,7 @@ fn details(
         if v.config.bird.is_some() && n.next_hop_check == NextHopCheck::Off {
             let a = ours.unwrap_or(n.addr);
             let ip = if a.is_ipv4() { "IPv4" } else { "IPv6" };
-            let table = channel(Prefix::host(a).family()).1;
+            let table = super::tables::name_of(&v.config, Prefix::host(a).family());
             say(&format!("    IGP {ip} table: {table}"))?;
         }
         if up {

@@ -1,0 +1,889 @@
+Config {
+    router_id: RouterId(
+        2886993153,
+    ),
+    local_as: Asn(
+        4242423999,
+    ),
+    confederation: None,
+    cluster_id: None,
+    client_to_client: true,
+    multipath: Multipath {
+        external: 1,
+        internal: 1,
+        relax: false,
+    },
+    mpls: None,
+    srv6: None,
+    signing_key: None,
+    igp_cost: Learned,
+    originate: Some(
+        Originate {
+            pos: Pos {
+                line: 33,
+                col: 1,
+            },
+            policy: Some(
+                "static",
+            ),
+            networks: [
+                Network {
+                    prefix: 172.20.5.0/27,
+                    if_route: false,
+                    discard: false,
+                    way: Some(
+                        Unreachable,
+                    ),
+                    label_index: None,
+                    communities: [],
+                    large_communities: [],
+                    source: Some(
+                        3,
+                    ),
+                },
+            ],
+        },
+    ),
+    redistribute: None,
+    aggregates: [],
+    log_level: Info,
+    logs: [],
+    listen: [
+        [::]:179,
+    ],
+    fib: Fib {
+        mode: DryRun,
+        table: 254,
+        protocol: 12,
+        metric: 32,
+        persist: false,
+    },
+    control: Control {
+        socket: None,
+        bird_socket: Some(
+            "/run/bird/bird.ctl",
+        ),
+        http: None,
+    },
+    rpki: Rpki {
+        mode: Disabled,
+        enforcement: Off,
+        startup: Accept,
+        aspa: Off,
+        own: [
+            Vrp {
+                prefix: 172.20.0.0/24,
+                max_len: 28,
+                asn: Asn(
+                    4242420001,
+                ),
+            },
+            Vrp {
+                prefix: 172.21.1.0/26,
+                max_len: 29,
+                asn: Asn(
+                    4242420002,
+                ),
+            },
+            Vrp {
+                prefix: fd00:1::/48,
+                max_len: 64,
+                asn: Asn(
+                    4242420001,
+                ),
+            },
+        ],
+        caches: [],
+        sidecar: RpkiSidecar {
+            pos: None,
+            binary: "/usr/bin/routinator",
+            repository_dir: "/var/lib/bgpfc/rpki",
+            rtr_listen: 127.0.0.1:0,
+            rir_tals: true,
+            tals: [],
+            extra_tals_dir: None,
+            accept_arin_rpa: false,
+            refresh: 600s,
+            config_file: None,
+            global_args: [],
+            server_args: [],
+            restart_initial: 1s,
+            restart_cap: 300s,
+            stable_after: 300s,
+            stop_timeout: 10s,
+            failure_threshold: 5,
+        },
+        version: 1,
+        connect_timeout: 10s,
+        response_timeout: 60s,
+        reply_timeout: 1800s,
+        max_expire: 7200s,
+        max_vrps: 4000000,
+        backoff_min: 1s,
+        backoff_max: 600s,
+        tcp_keepalive: RpkiKeepalive {
+            idle: 60s,
+            interval: 10s,
+            count: 6,
+        },
+    },
+    convergence: Convergence {
+        startup_wait: 180,
+        on_converged: None,
+        ready_when_converged: false,
+        on_stopping: None,
+        stop_wait: 10,
+        drain: 0,
+    },
+    flowspec: Flowspec {
+        install: false,
+        maximum_rules: 1000,
+    },
+    mrt: Mrt {
+        table: None,
+        updates: None,
+    },
+    bmp_stations: [],
+    netns: None,
+    vrf: None,
+    prefix_lists: [],
+    community_sets: [],
+    policies: [],
+    ao_chains: [],
+    neighbors: [
+        Neighbor {
+            pos: Pos {
+                line: 53,
+                col: 1,
+            },
+            addr: fe80:1::1,
+            range: None,
+            remote_as: Asn(
+                4242420001,
+            ),
+            name: Some(
+                "one",
+            ),
+            description: None,
+            port: 179,
+            hold_time: HoldTime(
+                240,
+            ),
+            keepalive_time: None,
+            connect_retry_time: 120s,
+            send_hold_time: Twice,
+            families: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+            ],
+            import: "one.import",
+            export: "one.export",
+            passive: false,
+            allow_as_set: false,
+            collision_detect_established: false,
+            advertisement_interval: Some(
+                0ns,
+            ),
+            extended_next_hop: [
+                AddressFamily {
+                    afi: Ipv4,
+                    safi: Unicast,
+                },
+            ],
+            restart_limit: None,
+            maximum_prefix: [
+                MaximumPrefix {
+                    on: Accepted,
+                    family: AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    max: 9000,
+                    warn: None,
+                    action: Discard,
+                },
+                MaximumPrefix {
+                    on: Sent,
+                    family: AddressFamily {
+                        afi: Ipv4,
+                        safi: Unicast,
+                    },
+                    max: 50,
+                    warn: None,
+                    action: Disable,
+                },
+            ],
+            multihop: None,
+            ttl_security: None,
+            local_address: None,
+            authentication: None,
+            bfd: None,
+            add_path_receive: [],
+            add_path_send: [],
+            graceful_restart: Some(
+                GracefulRestart {
+                    restart_time: RestartTime(
+                        120,
+                    ),
+                    stale_time: 360s,
+                    aware: true,
+                },
+            ),
+            long_lived: [],
+            also: [
+                NoExtendedMessages,
+                LongLivedAware,
+                Waits(
+                    Waits {
+                        after_errors: (
+                            30,
+                            120,
+                        ),
+                        forget: 300,
+                        connect_delay: 2,
+                        open: 240,
+                    },
+                ),
+            ],
+            enhanced_refresh: Some(
+                EnhancedRefresh {
+                    stale_time: 360s,
+                },
+            ),
+            role: None,
+            graceful_shutdown: Off,
+            client: No,
+            local_as: None,
+            next_hop_check: On,
+            first_as: Any,
+            flow_validation: On,
+            segment_routing: None,
+            route_server_client: No,
+            damping: None,
+            orf_prefix: OrfPrefix {
+                send: None,
+                receive: None,
+            },
+            aigp: None,
+            bgpsec: None,
+        },
+    ],
+    dynamic: [],
+    bird: Some(
+        Settings {
+            filterings: [
+                Filtering {
+                    name: "static",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: All,
+                            within: None,
+                            before: Before {
+                                preference: Some(
+                                    200,
+                                ),
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+                Filtering {
+                    name: "one.import",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: None,
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 40,
+                                            does: If(
+                                                And(
+                                                    (
+                                                        Call(
+                                                            Function {
+                                                                name: "is_valid_network",
+                                                                takes: [],
+                                                                gives: Bool,
+                                                                slots: 0,
+                                                                body: [
+                                                                    Statement {
+                                                                        line: 15,
+                                                                        does: Return(
+                                                                            Two(
+                                                                                In,
+                                                                                (
+                                                                                    Get(
+                                                                                        Known(
+                                                                                            Net,
+                                                                                        ),
+                                                                                    ),
+                                                                                    Is(
+                                                                                        PrefixSet(
+                                                                                            PrefixSet(
+                                                                                                V4(
+                                                                                                    Lengths {
+                                                                                                        default: false,
+                                                                                                        of: [
+                                                                                                            (
+                                                                                                                8,
+                                                                                                                [
+                                                                                                                    (
+                                                                                                                        167772160,
+                                                                                                                        16760832,
+                                                                                                                    ),
+                                                                                                                ],
+                                                                                                            ),
+                                                                                                            (
+                                                                                                                14,
+                                                                                                                [
+                                                                                                                    (
+                                                                                                                        2886991872,
+                                                                                                                        535822336,
+                                                                                                                    ),
+                                                                                                                ],
+                                                                                                            ),
+                                                                                                        ],
+                                                                                                    },
+                                                                                                ),
+                                                                                            ),
+                                                                                        ),
+                                                                                    ),
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                    },
+                                                                ],
+                                                                uses: [
+                                                                    Uses(
+                                                                        33,
+                                                                    ),
+                                                                    Uses(
+                                                                        33,
+                                                                    ),
+                                                                ],
+                                                            },
+                                                            [],
+                                                        ),
+                                                        Not(
+                                                            Call(
+                                                                Function {
+                                                                    name: "is_self_net",
+                                                                    takes: [],
+                                                                    gives: Bool,
+                                                                    slots: 0,
+                                                                    body: [
+                                                                        Statement {
+                                                                            line: 13,
+                                                                            does: Return(
+                                                                                Two(
+                                                                                    In,
+                                                                                    (
+                                                                                        Get(
+                                                                                            Known(
+                                                                                                Net,
+                                                                                            ),
+                                                                                        ),
+                                                                                        Is(
+                                                                                            PrefixSet(
+                                                                                                PrefixSet(
+                                                                                                    V4(
+                                                                                                        Lengths {
+                                                                                                            default: false,
+                                                                                                            of: [
+                                                                                                                (
+                                                                                                                    27,
+                                                                                                                    [
+                                                                                                                        (
+                                                                                                                            2886993152,
+                                                                                                                            4227858432,
+                                                                                                                        ),
+                                                                                                                    ],
+                                                                                                                ),
+                                                                                                            ],
+                                                                                                        },
+                                                                                                    ),
+                                                                                                ),
+                                                                                            ),
+                                                                                        ),
+                                                                                    ),
+                                                                                ),
+                                                                            ),
+                                                                        },
+                                                                    ],
+                                                                    uses: [
+                                                                        Uses(
+                                                                            33,
+                                                                        ),
+                                                                        Uses(
+                                                                            33,
+                                                                        ),
+                                                                    ],
+                                                                },
+                                                                [],
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 41,
+                                                        does: If(
+                                                            Two(
+                                                                IsNot,
+                                                                (
+                                                                    Roa(
+                                                                        "their_roa",
+                                                                        Some(
+                                                                            (
+                                                                                Get(
+                                                                                    Known(
+                                                                                        Net,
+                                                                                    ),
+                                                                                ),
+                                                                                Of(
+                                                                                    Last,
+                                                                                    Get(
+                                                                                        Known(
+                                                                                            Path,
+                                                                                        ),
+                                                                                    ),
+                                                                                    None,
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                    Is(
+                                                                        Enum(
+                                                                            57,
+                                                                            1,
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                            [
+                                                                Statement {
+                                                                    line: 42,
+                                                                    does: Print(
+                                                                        [
+                                                                            Is(
+                                                                                Text(
+                                                                                    "ROA check failed for ",
+                                                                                ),
+                                                                            ),
+                                                                            Get(
+                                                                                Known(
+                                                                                    Net,
+                                                                                ),
+                                                                            ),
+                                                                            Is(
+                                                                                Text(
+                                                                                    " AS",
+                                                                                ),
+                                                                            ),
+                                                                            Of(
+                                                                                Last,
+                                                                                Get(
+                                                                                    Known(
+                                                                                        Path,
+                                                                                    ),
+                                                                                ),
+                                                                                None,
+                                                                            ),
+                                                                        ],
+                                                                        true,
+                                                                    ),
+                                                                },
+                                                                Statement {
+                                                                    line: 43,
+                                                                    does: Reject,
+                                                                },
+                                                            ],
+                                                            [
+                                                                Statement {
+                                                                    line: 44,
+                                                                    does: Accept,
+                                                                },
+                                                            ],
+                                                        ),
+                                                    },
+                                                ],
+                                                [
+                                                    Statement {
+                                                        line: 45,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                            ),
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        131,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+                Filtering {
+                    name: "one.export",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: None,
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 47,
+                                            does: If(
+                                                And(
+                                                    (
+                                                        Call(
+                                                            Function {
+                                                                name: "is_valid_network",
+                                                                takes: [],
+                                                                gives: Bool,
+                                                                slots: 0,
+                                                                body: [
+                                                                    Statement {
+                                                                        line: 15,
+                                                                        does: Return(
+                                                                            Two(
+                                                                                In,
+                                                                                (
+                                                                                    Get(
+                                                                                        Known(
+                                                                                            Net,
+                                                                                        ),
+                                                                                    ),
+                                                                                    Is(
+                                                                                        PrefixSet(
+                                                                                            PrefixSet(
+                                                                                                V4(
+                                                                                                    Lengths {
+                                                                                                        default: false,
+                                                                                                        of: [
+                                                                                                            (
+                                                                                                                8,
+                                                                                                                [
+                                                                                                                    (
+                                                                                                                        167772160,
+                                                                                                                        16760832,
+                                                                                                                    ),
+                                                                                                                ],
+                                                                                                            ),
+                                                                                                            (
+                                                                                                                14,
+                                                                                                                [
+                                                                                                                    (
+                                                                                                                        2886991872,
+                                                                                                                        535822336,
+                                                                                                                    ),
+                                                                                                                ],
+                                                                                                            ),
+                                                                                                        ],
+                                                                                                    },
+                                                                                                ),
+                                                                                            ),
+                                                                                        ),
+                                                                                    ),
+                                                                                ),
+                                                                            ),
+                                                                        ),
+                                                                    },
+                                                                ],
+                                                                uses: [
+                                                                    Uses(
+                                                                        33,
+                                                                    ),
+                                                                    Uses(
+                                                                        33,
+                                                                    ),
+                                                                ],
+                                                            },
+                                                            [],
+                                                        ),
+                                                        Two(
+                                                            In,
+                                                            (
+                                                                Get(
+                                                                    Known(
+                                                                        Source,
+                                                                    ),
+                                                                ),
+                                                                Is(
+                                                                    Set(
+                                                                        Set {
+                                                                            of: Enum(
+                                                                                49,
+                                                                            ),
+                                                                            ranges: Short(
+                                                                                [
+                                                                                    (
+                                                                                        1,
+                                                                                        1,
+                                                                                    ),
+                                                                                    (
+                                                                                        11,
+                                                                                        11,
+                                                                                    ),
+                                                                                ],
+                                                                            ),
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 47,
+                                                        does: Accept,
+                                                    },
+                                                ],
+                                                [
+                                                    Statement {
+                                                        line: 47,
+                                                        does: Reject,
+                                                    },
+                                                ],
+                                            ),
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        5,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+            ],
+            protocols: [
+                Protocol {
+                    name: "device1",
+                    kind: "Device",
+                    disabled: false,
+                    description: None,
+                    channels: [],
+                },
+                Protocol {
+                    name: "roas",
+                    kind: "Static",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "roa4",
+                            table: "their_roa",
+                            preference: 200,
+                            import: "ACCEPT",
+                            export: "REJECT",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "static1",
+                    kind: "Static",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "roa6",
+                            table: "their_roa_v6",
+                            preference: 200,
+                            import: "ACCEPT",
+                            export: "REJECT",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "static2",
+                    kind: "Static",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 200,
+                            import: "ACCEPT",
+                            export: "REJECT",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "one",
+                    kind: "BGP",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 100,
+                            import: "(unnamed)",
+                            export: "(unnamed)",
+                        },
+                    ],
+                },
+            ],
+            tables: [
+                (
+                    "master4",
+                    1,
+                ),
+                (
+                    "master6",
+                    2,
+                ),
+                (
+                    "their_roa",
+                    5,
+                ),
+                (
+                    "their_roa_v6",
+                    6,
+                ),
+            ],
+            symbols: {
+                "OWNAS",
+                "OWNIP",
+                "OWNNET",
+                "OWNNETSET",
+                "device1",
+                "is_self_net",
+                "is_valid_network",
+                "master4",
+                "master6",
+                "one",
+                "peers",
+                "roas",
+                "static1",
+                "static2",
+                "their_roa",
+                "their_roa_v6",
+            },
+            kernel: [],
+            directs: [],
+            ospf: [],
+            igp_import: None,
+            restricted: false,
+            router_id_from: None,
+            hostname: Some(
+                "edge1",
+            ),
+            times: Times {
+                base: Some(
+                    Own {
+                        format: "%T",
+                        limit: Some(
+                            (
+                                3600,
+                                "%F %T",
+                            ),
+                        ),
+                    },
+                ),
+                protocol: None,
+                route: Some(
+                    Iso {
+                        long: true,
+                        digits: 0,
+                    },
+                ),
+            },
+            roas: [
+                (
+                    "roas",
+                    [
+                        Vrp {
+                            prefix: 172.20.0.0/24,
+                            max_len: 28,
+                            asn: Asn(
+                                4242420001,
+                            ),
+                        },
+                        Vrp {
+                            prefix: 172.21.1.0/26,
+                            max_len: 29,
+                            asn: Asn(
+                                4242420002,
+                            ),
+                        },
+                        Vrp {
+                            prefix: 172.20.0.0/24,
+                            max_len: 28,
+                            asn: Asn(
+                                4242420001,
+                            ),
+                        },
+                    ],
+                ),
+                (
+                    "static1",
+                    [
+                        Vrp {
+                            prefix: fd00:1::/48,
+                            max_len: 64,
+                            asn: Asn(
+                                4242420001,
+                            ),
+                        },
+                    ],
+                ),
+            ],
+        },
+    ),
+    warnings: [
+        ConfigError {
+            pos: Pos {
+                line: 11,
+                col: 29,
+            },
+            message: "bgpfcd follows the kernel's notifications and needs no scans",
+        },
+    ],
+}

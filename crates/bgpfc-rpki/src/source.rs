@@ -92,6 +92,37 @@ impl ValidationSource for VrpSet {
     }
 }
 
+/// Another source with VRPs of the operator's own beside it. It judges as one set of all of
+/// them would.
+pub struct WithOwn {
+    /// The other source, which may be none at all.
+    pub source: Arc<dyn ValidationSource>,
+    /// The operator's.
+    pub own: Arc<VrpSet>,
+}
+
+impl ValidationSource for WithOwn {
+    fn rov(&self, prefix: Prefix, origin: RouteOrigin) -> RovState {
+        // RFC 6811 §2: Valid if a VRP of the set matches, else Invalid if one covers it.
+        match (
+            self.own.rov(prefix, origin),
+            self.source.rov(prefix, origin),
+        ) {
+            (RovState::Valid, _) | (_, RovState::Valid) => RovState::Valid,
+            (RovState::Invalid, _) | (_, RovState::Invalid) => RovState::Invalid,
+            _ => RovState::NotFound,
+        }
+    }
+
+    fn aspa(&self, path: PathRef<'_>, direction: PathDirection) -> AspaState {
+        self.source.aspa(path, direction)
+    }
+
+    fn router_keys(&self) -> Option<Arc<RouterKeys>> {
+        self.source.router_keys()
+    }
+}
+
 /// A new validation source and the routes it may judge differently from
 /// the source before it. A producer hands this to the RIB owner thread.
 ///
@@ -219,6 +250,37 @@ mod tests {
     fn assert_send_sync<T: Send + Sync + ?Sized>() {}
 
     fn assert_send<T: Send + ?Sized>() {}
+
+    #[test]
+    fn vrps_of_the_operator_count_as_if_they_were_of_the_source() {
+        let vrp = |p: &str, max, asn| Vrp::new(p.parse().unwrap(), max, Asn(asn)).unwrap();
+        let theirs = [vrp("192.0.2.0/24", 24, 1), vrp("198.51.0.0/16", 24, 2)];
+        let own = [vrp("192.0.2.0/24", 24, 3), vrp("203.0.113.0/24", 24, 4)];
+        let source: Arc<dyn ValidationSource> =
+            Arc::new(theirs.iter().copied().collect::<VrpSet>());
+        let both = WithOwn {
+            source,
+            own: Arc::new(own.iter().copied().collect()),
+        };
+        let one: VrpSet = theirs.iter().chain(&own).copied().collect();
+        let alone = WithOwn {
+            source: Arc::new(NullSource),
+            own: Arc::clone(&both.own),
+        };
+        for p in [
+            "192.0.2.0/24",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
+            "10.0.0.0/8",
+        ] {
+            let p: Prefix = p.parse().unwrap();
+            for asn in 1..=5 {
+                let origin = RouteOrigin::As(Asn(asn));
+                assert_eq!(both.rov(p, origin), one.validate(p, origin));
+                assert_eq!(alone.rov(p, origin), both.own.validate(p, origin));
+            }
+        }
+    }
 
     #[test]
     fn sources_and_changes_cross_threads() {

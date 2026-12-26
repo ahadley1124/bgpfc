@@ -44,6 +44,7 @@ Config {
         enforcement: DropInvalid,
         startup: Accept,
         aspa: Off,
+        own: [],
         caches: [
             RpkiCache {
                 host: "192.0.2.9",

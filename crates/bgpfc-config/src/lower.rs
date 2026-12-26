@@ -1631,6 +1631,7 @@ impl RpkiBuilder {
             enforcement: self.enforcement.value.unwrap_or(d.enforcement),
             startup: self.startup.value.unwrap_or(d.startup),
             aspa,
+            own: Vec::new(),
             caches: self.caches,
             sidecar,
             version,

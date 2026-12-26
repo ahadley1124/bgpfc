@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use bgpfc_filter::value::glob;
 use bgpfc_filter::{Lexer, Parser, Symbols, Token};
+use bgpfc_rpki::Vrp;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 
@@ -61,6 +62,8 @@ pub struct Settings {
     pub hostname: Option<Arc<str>>,
     /// How commands show times.
     pub times: Times,
+    /// The ROAs of the `static` protocols, by their names.
+    pub roas: Vec<(Arc<str>, Vec<Vrp>)>,
 }
 
 /// `timeformat base`, `protocol` and `route`, where the file has them.
@@ -258,6 +261,12 @@ pub struct ShownChannel {
     pub import: Arc<str>,
     /// The same of the export filter.
     pub export: Arc<str>,
+}
+
+/// The word for a kind of tables, by its number in [`Settings::tables`].
+#[must_use]
+pub fn net_word(kind: u8) -> &'static str {
+    read::NETS.iter().find(|n| n.1 == kind).map_or("", |n| n.0)
 }
 
 /// Whether `text` is in BIRD's language and not in bgpfcd's own: by the first statement

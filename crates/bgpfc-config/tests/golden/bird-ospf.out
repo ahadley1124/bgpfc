@@ -44,6 +44,7 @@ Config {
         enforcement: Off,
         startup: Accept,
         aspa: Off,
+        own: [],
         caches: [],
         sidecar: RpkiSidecar {
             pos: None,
@@ -760,6 +761,7 @@ Config {
                 protocol: None,
                 route: None,
             },
+            roas: [],
         },
     ),
     warnings: [],
