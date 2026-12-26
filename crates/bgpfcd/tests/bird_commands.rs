@@ -300,7 +300,11 @@ fn birdc_is_answered_as_by_bird() {
         ("disable far", "0008-far: already disabled\n0000 "),
         ("enable \"f*\"", "0011-far: enabled\n0000 "),
         ("reload filters far", "0008-far: is not UP\n0000 "),
-        ("reload bgp out bgp1", "0015-bgp1: reloading\n0000 "),
+        (
+            "reload bgp out bgp1",
+            "0015-bgp1.ipv4: reloading from table by simple refeed\n0000 ",
+        ),
+        ("reload filters bgp1", "0015-bgp1: reloading\n0000 "),
     ] {
         assert_eq!(c.ask(command), answer, "{command}");
     }
@@ -369,7 +373,7 @@ fn a_configuration_nobody_confirms_is_undone() {
     let answer = c.ask(&format!("configure check \"{}\"", file.display()));
     assert!(answer.ends_with("0020 Configuration OK"), "{answer}");
     assert!(has(&mut c, "far"));
-    assert_eq!(c.ask("graceful restart"), "0025 Graceful restart ordered");
+    assert_eq!(c.ask("graceful restart"), "0025 Graceful restart requested");
     assert!(d.ended(), "{}", d.log());
     assert!(!d.dir.join("bird.ctl").exists());
 }
@@ -478,6 +482,12 @@ fn aspas_are_shown_and_asked_for() {
         c.ask("show route aspa 6")
             .contains("8001 Network not found")
     );
+    // All of them, with a line between two.
+    let all = c.ask("show static");
+    let all: Vec<&str> = all.lines().map(|l| l.trim_start_matches("1009-")).collect();
+    let statics = ["65002", " 5", "", " 65002", "", " 10.1.0.0/16-24 AS5", ""];
+    let trimmed: Vec<&str> = all.iter().map(|l| l.trim_end()).collect();
+    assert_eq!(trimmed[..7], statics, "{all:?}");
     assert!(c.ask("show static as1").starts_with("1009-65002\n 5"));
     let of = |c: &mut Client, e: &str| c.ask(&format!("eval {e}"));
     let path = "+empty+.prepend(65002).prepend(65003)";
@@ -488,6 +498,29 @@ fn aspas_are_shown_and_asked_for() {
     // One of a path that the filter has made.
     let valid = c.ask("show route where roa_check(r, net, 5) = ROA_VALID");
     assert!(valid.contains("10.1.0.0/16"), "{valid}");
+    // Filters ask the records themselves too.
+    for (of, n) in [
+        ("net.asn = 5", 1),
+        ("net.maxlen = 23", 0),
+        ("net.len = 16 && source = RTS_STATIC", 1),
+        ("proto = \"static1\" && preference = 200", 1),
+        // They have no path.
+        ("roa_check(r, net, bgp_path.last) = ROA_INVALID", 0),
+    ] {
+        let shown = c.ask(&format!("show route table r where {of}"));
+        assert_eq!(shown.matches("AS5 ").count(), n, "{of}: {shown}");
+    }
+    let of_aspas = c.ask("show route table a where net.asn = 5 count");
+    assert!(of_aspas.contains("1 of 3 routes"), "{of_aspas}");
+    // What a filter has changed is shown as it is then.
+    let changed =
+        c.ask("show route table master4 filter { bgp_community.add((1,2)); accept; } all");
+    assert!(changed.contains("bgp_community: (1,2)"), "{changed}");
+    // What is reloaded has no line for each channel, and what cannot be says so.
+    let reloaded = c.ask("reload filters as1");
+    assert_eq!(reloaded, "0015-as1: reloading\n0000 ");
+    let asked = c.ask("reload bgp as1");
+    assert!(asked.starts_with("8006-as1: not reloading"), "{asked}");
 }
 
 /// With `deterministic med on` the routes of one neighboring AS are compared first, and one

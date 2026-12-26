@@ -37,6 +37,11 @@ pub trait Route {
     /// Its `bgp_path`, without a copy.
     fn path(&self) -> PathRef<'_>;
 
+    /// Whether it has a `bgp_path` at all, be it an empty one.
+    fn has_path(&self) -> bool {
+        true
+    }
+
     /// Whether `is` holds for one of what a list has in it, each by its number
     /// ([`Value::key`]).
     fn any(&self, list: Known, is: &mut dyn FnMut(u128) -> bool) -> bool;
@@ -525,6 +530,7 @@ impl<R: Route> Runner<'_, R> {
         // What is asked most needs no copy of the path.
         if let Expr::Get(Attribute::Known(Known::Path)) = e
             && given.is_none()
+            && self.route.has_path()
             && let Some(v) = of_path(m, self.route.path())
         {
             return Ok(v);

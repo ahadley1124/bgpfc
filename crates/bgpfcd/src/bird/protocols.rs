@@ -423,14 +423,39 @@ impl Session<'_> {
         Ok(nothing())
     }
 
-    pub(super) fn reload(&self, which: &Protocols, what: Direction, out: &mut dyn Out) -> Done {
+    /// `reload filters`, or `reload bgp` if `is_bgp`. The outcome is the same for both: a
+    /// neighbor sends its routes again, for which import policy decides anew, or is sent ours.
+    pub(super) fn reload(
+        &self,
+        which: &Protocols,
+        (what, is_bgp): (Direction, bool),
+        out: &mut dyn Out,
+    ) -> Done {
         let v = self.view()?;
-        let (neighbors, _) = self.named(&v, which)?;
+        let (neighbors, others) = self.named(&v, which)?;
         let table = self.handles(&neighbors)?;
+        let mut lines = Vec::new();
         for ((addr, name), handle) in neighbors.iter().zip(table) {
             let Some(handle) = handle else { continue };
-            if handle.brief().state != State::Established {
-                out.line(code::WAS_DISABLED, &format!("{name}: is not UP"))?;
+            let brief = handle.brief();
+            if brief.state != State::Established {
+                let is_off = brief.admin_down || brief.drain == Drain::Down;
+                let all: &[&str] = match what {
+                    _ if !is_bgp && is_off => &["already disabled"],
+                    _ if !is_bgp => &["is not UP"],
+                    Direction::In => &[NO_REFRESH],
+                    Direction::Out => &["not reloading, not up"],
+                    Direction::Both => &[NO_REFRESH, "not reloading, not up"],
+                };
+                let code = if is_bgp {
+                    code::RELOAD_FAILED
+                } else {
+                    code::WAS_DISABLED
+                };
+                let all = all
+                    .iter()
+                    .map(|t| (name.clone(), code, format!("{name}: {t}")));
+                lines.extend(all);
                 continue;
             }
             let families = v.config.neighbor(*addr).map(|n| n.families.clone());
@@ -443,10 +468,16 @@ impl Session<'_> {
                 }
                 Direction::Out => self.ctx.rib.send(RibMsg::Resend { peer: *addr }).is_ok(),
             };
-            if sent && what == Direction::In {
-                for family in &families {
-                    let text = format!("{name}.{}: reloading", channel(*family).0);
-                    out.line(code::RELOADING, &text)?;
+            if sent && is_bgp {
+                let ways = [
+                    (Direction::Out, ""),
+                    (Direction::In, " from table by simple refeed"),
+                ];
+                for (_, how) in ways.iter().filter(|(not, _)| what != *not) {
+                    for family in &families {
+                        let text = format!("{name}.{}: reloading{how}", channel(*family).0);
+                        lines.push((name.clone(), code::RELOADING, text));
+                    }
                 }
                 continue;
             }
@@ -455,7 +486,24 @@ impl Session<'_> {
             } else {
                 (code::RELOAD_FAILED, "reload failed")
             };
-            out.line(code, &format!("{name}: {text}"))?;
+            lines.push((name.clone(), code, format!("{name}: {text}")));
+        }
+        for o in &others {
+            // Their routes are those that they have: there is nothing to ask them for.
+            let is_off = o.state == "down" && o.info.is_empty();
+            let has_none = ["Direct", "RPKI"].contains(&o.kind) && !o.channels.is_empty();
+            let (code, text) = match () {
+                () if is_bgp && what == Direction::Out => continue,
+                () if is_bgp => (code::RELOAD_FAILED, NO_REFRESH),
+                () if is_off => (code::WAS_DISABLED, "already disabled"),
+                () if has_none && what != Direction::Out => (code::RELOAD_FAILED, "reload failed"),
+                () => (code::RELOADING, "reloading"),
+            };
+            lines.push((o.name.to_string(), code, format!("{}: {text}", o.name)));
+        }
+        in_order(&v, &mut lines, |(name, ..)| name);
+        for (_, code, text) in &lines {
+            out.line(*code, text)?;
         }
         Ok(nothing())
     }
@@ -754,13 +802,21 @@ fn said(off: bool, changed: bool) -> (u16, &'static str) {
     }
 }
 
-/// `lines`, each of a protocol, in the order that `show protocols` has.
-fn listed(v: &View, mut lines: Vec<(String, (u16, &str))>, out: &mut dyn Out) -> io::Result<()> {
+/// Why nobody is asked for routes.
+const NO_REFRESH: &str = "not reloading, route refresh unavailable";
+
+/// Put `lines`, each of the protocol that `of` says, in the order that `show protocols` has.
+fn in_order<T>(v: &View, lines: &mut [T], of: impl Fn(&T) -> &str) {
     if let Some(settings) = &v.config.bird {
         let order = settings.listed();
         let place = |name: &str| order.iter().position(|p| *p.name == *name);
-        lines.sort_by_cached_key(|(name, _)| place(name).unwrap_or(usize::MAX));
+        lines.sort_by_cached_key(|l| place(of(l)).unwrap_or(usize::MAX));
     }
+}
+
+/// `lines`, each of a protocol, in the order that `show protocols` has.
+fn listed(v: &View, mut lines: Vec<(String, (u16, &str))>, out: &mut dyn Out) -> io::Result<()> {
+    in_order(v, &mut lines, |(name, _)| name);
     for (name, (code, text)) in lines {
         out.line(code, &format!("{name}: {text}"))?;
     }
