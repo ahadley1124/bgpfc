@@ -47,6 +47,9 @@ const PATIENCE: Duration = Duration::from_secs(3);
 const TOGETHER: usize = 1000;
 /// How long an answer to a command may take.
 const ANSWER: Duration = Duration::from_secs(10);
+/// How long the greeting may, which comes once the process has read its configuration and the
+/// interfaces: without it there are no answers later.
+const GREETING: Duration = Duration::from_mins(1);
 
 /// A route of the protocol with this name, or that there is none.
 pub(crate) type Found = (String, Prefix, Option<Path>);
@@ -357,7 +360,7 @@ impl Igpd {
         }
         if shared.dropped {
             bgpfc_log::error!(
-                "OSPF and RIP take a restart: bgpfcd has not the privileges to start them"
+                "OSPF, RIP and RAdv take a restart: bgpfcd has not the privileges to start them"
             );
             return;
         }
@@ -586,8 +589,10 @@ fn follow(
         let _ = spawn("igpd-log", move || hand_on(log));
     }
     let mut commands = BufReader::new(commands);
-    // Its greeting.
-    let greeted = answer(&mut commands).is_ok();
+    let patient = |c: &BufReader<UnixStream>, time| c.get_ref().set_read_timeout(Some(time));
+    let greeted = patient(&commands, GREETING).is_ok()
+        && answer(&mut commands).is_ok()
+        && patient(&commands, ANSWER).is_ok();
     {
         let mut s = lock(shared);
         s.words = words.try_clone().ok();
