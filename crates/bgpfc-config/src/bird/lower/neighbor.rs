@@ -568,6 +568,23 @@ impl Lower<'_> {
         n.bfd = Some(self.bfd_session(shared, own, is_far));
     }
 
+    /// What the `bfd` protocol says for the neighbors of `p`, which are on links.
+    pub(super) fn links_with_bfd(&mut self, p: &Protocol) {
+        let found = self.protocols().find_map(|p| match &p.kind {
+            Kind::Bfd(b) => Some(b),
+            _ => None,
+        });
+        let Some(bfd) = found else {
+            self.wrong(&p.at, "`bfd` needs a `protocol bfd`");
+            return;
+        };
+        let mut all: Vec<_> = (bfd.interfaces.iter())
+            .map(|(names, o)| (names.clone(), self.bfd_session(Some(o), None, false)))
+            .collect();
+        all.push((Vec::new(), self.bfd_session(None, None, false)));
+        self.bird.bfd = all;
+    }
+
     fn bfd_session(
         &mut self,
         shared: Option<&BfdOptions>,

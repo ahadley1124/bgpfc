@@ -13,6 +13,9 @@ bird-refused.conf:14:61: `prefer older`: bgpfcd compares router IDs (RFC 4271 §
 bird-refused.conf:15:1: bgpfcd has `igp metric` for all neighbors or for none
   protocol bgp b from T { neighbor 192.0.2.4 as 65004; igp metric off; }
   ^
+bird-refused.conf:16:1: `bfd` needs a `protocol bfd`
+  protocol ospf v2 refused {
+  ^
 bird-refused.conf:17:3: filters cannot set `gw` with bgpfcd (the filter, line 17)
     ipv4 { export filter { gw = 10.0.0.1; accept; }; };
     ^
@@ -34,9 +37,6 @@ bird-refused.conf:23:26: bgpfc has no `stubnet ... summary` for OSPF
 bird-refused.conf:24:21: bgpfc has no `type nonbroadcast` or `pointomultipoint` for OSPF
       interface "a" { type nbma; bfd; ttl security; ecmp weight 3; };
                       ^
-bird-refused.conf:24:32: bgpfc has no `bfd` for OSPF
-      interface "a" { type nbma; bfd; ttl security; ecmp weight 3; };
-                                 ^
 bird-refused.conf:24:41: bgpfc has no `ttl security` for OSPF
       interface "a" { type nbma; bfd; ttl security; ecmp weight 3; };
                                           ^

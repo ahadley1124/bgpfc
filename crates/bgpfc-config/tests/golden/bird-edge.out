@@ -3391,6 +3391,7 @@ Config {
                 ),
                 route: None,
             },
+            bfd: [],
             roas: [],
         },
     ),

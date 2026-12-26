@@ -25,7 +25,7 @@ use bgpfc_rpki::Vrp;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 
-use crate::ast::Config;
+use crate::ast::{Bfd, Config};
 use crate::error::{ConfigError, ConfigErrors, Pos};
 use crate::files::Files;
 
@@ -62,6 +62,9 @@ pub struct Settings {
     pub hostname: Option<Arc<str>>,
     /// How commands show times.
     pub times: Times,
+    /// What sessions of BFD with others than neighbors of BGP run with, by interface, and at
+    /// last for all others. None without a `bfd` protocol.
+    pub bfd: Vec<(Vec<Interface>, Bfd)>,
     /// The ROAs of the `static` protocols, by their names.
     pub roas: Vec<(Arc<str>, Vec<Vrp>)>,
 }

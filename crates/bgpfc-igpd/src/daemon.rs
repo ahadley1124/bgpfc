@@ -360,6 +360,7 @@ impl Daemon {
                     });
                 }
                 link.neighbors(&p.name, p.has_neighbors());
+                link.watch(&p.name, p.watched());
             }
         } else if !changed.is_empty() {
             let routes = changed.into_iter().map(|p| (p, self.route(p))).collect();
@@ -378,6 +379,15 @@ impl Daemon {
                 if let Some(p) = self.ospf.iter_mut().find(|p| p.name == protocol) {
                     p.tell(prefix, told, now);
                     self.told = true;
+                }
+            }
+            Asked::Lost {
+                protocol,
+                neighbor,
+                interface,
+            } => {
+                if let Some(p) = self.ospf.iter_mut().find(|p| p.name == protocol) {
+                    p.lost(interface, neighbor, now, &mut self.changed);
                 }
             }
             Asked::Configure(router, file) => {

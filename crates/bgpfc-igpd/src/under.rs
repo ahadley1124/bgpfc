@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
+use std::net::IpAddr;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{Sender, SyncSender, channel};
@@ -23,6 +24,8 @@ pub(crate) struct Link {
     tx: Sender<Said>,
     /// What was said of the neighbors of each protocol.
     neighbors: BTreeMap<String, bool>,
+    /// Which it was told last that BFD is to watch.
+    watched: BTreeMap<String, Vec<(IpAddr, IpAddr, u32)>>,
 }
 
 fn socket(fd: BorrowedFd<'_>) -> Result<UnixStream, String> {
@@ -76,11 +79,23 @@ impl Link {
         Ok(Link {
             tx,
             neighbors: BTreeMap::new(),
+            watched: BTreeMap::new(),
         })
     }
 
     pub(crate) fn say(&self, said: Said) {
         let _ = self.tx.send(said);
+    }
+
+    /// Say which neighbors of `protocol` BFD is to watch, if that is news.
+    pub(crate) fn watch(&mut self, protocol: &str, sessions: Vec<(IpAddr, IpAddr, u32)>) {
+        let before = self.watched.get(protocol);
+        if before.map_or(sessions.is_empty(), |b| *b == sessions) {
+            return;
+        }
+        self.watched.insert(protocol.to_owned(), sessions.clone());
+        let protocol = protocol.to_owned();
+        self.say(Said::Watched { protocol, sessions });
     }
 
     /// Say whether `protocol` has a neighbor that knows all that it does, if that is news.

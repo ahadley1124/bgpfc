@@ -351,6 +351,25 @@ impl Ospf {
         self.finish(now, out);
     }
 
+    /// The neighbor with `address` on the interface `index` cannot be reached any more, as
+    /// something faster than Hellos has found out.
+    ///
+    /// RFC 5882 §10.1.2: "this should be done by tearing down the corresponding OSPF neighbor".
+    pub fn neighbor_lost(
+        &mut self,
+        index: u32,
+        address: IpAddr,
+        now: Instant,
+        out: &mut Vec<Output>,
+    ) {
+        let neighbors = self.interfaces.get(&index).into_iter();
+        let mut neighbors = neighbors.flat_map(|i| i.neighbors.values());
+        if let Some(router) = neighbors.find(|n| n.address == address).map(|n| n.router) {
+            self.set_state(index, router, State::Down, "bfd session down", now, out);
+            self.finish(now, out);
+        }
+    }
+
     /// `index` is gone, or no longer ours to speak on.
     pub fn interface_down(&mut self, index: u32, now: Instant, out: &mut Vec<Output>) {
         let Some(interface) = self.interfaces.get(&index) else {

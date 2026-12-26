@@ -49,6 +49,7 @@ fn file(lab: &Lab) -> String {
     format!(
         "router id 192.0.2.1;\n\
          protocol device {{ }}\n\
+         protocol bfd watch {{ interface \"*\" {{ interval 100 ms; multiplier 3; }}; }}\n\
          protocol direct {{ ipv4; interface \"v*\"; }}\n\
          protocol static own {{ ipv4;\n\
            route 10.200.1.0/24 blackhole;\n\
@@ -62,7 +63,7 @@ fn file(lab: &Lab) -> String {
              export where source = RTS_STATIC && net != 10.200.1.0/24; }};\n\
            area 0 {{\n\
              stubnet 172.16.9.0/24 {{ cost 77; }};\n\
-             interface \"{ab}\" {{ cost 10; hello 1; dead count 4; wait 2; type ptp; }};\n\
+             interface \"{ab}\" {{ bfd; cost 10; hello 1; dead count 4; wait 2; type ptp; }};\n\
              interface \"lo\" {{ stub; }};\n\
            }};\n\
            area 1 {{ interface \"{ac}\" {{ hello 1; wait 2; cost 7;\n\
@@ -78,6 +79,7 @@ fn file(lab: &Lab) -> String {
 fn neighbor(lab: &Lab, ns: &str, name: &str, body: &str) -> (Daemon, PathBuf) {
     let conf = format!(
         "protocol device {{ }}\n\
+         protocol bfd {{ interface \"*\" {{ interval 100 ms; multiplier 3; }}; }}\n\
          protocol kernel {{ ipv4 {{ export where source ~ [ RTS_OSPF, RTS_OSPF_IA, \
            RTS_OSPF_EXT1, RTS_OSPF_EXT2 ]; }}; }}\n{body}"
     );
@@ -103,7 +105,7 @@ fn neighbors(lab: &Lab) -> [(Daemon, PathBuf); 2] {
                route 10.9.2.0/24 blackhole {{ ospf_metric2 = 13; ospf_tag = 77; }}; \
                route 10.9.9.0/24 blackhole; }}\n\
              protocol ospf v2 o {{ ipv4 {{ export where source = RTS_STATIC; }}; area 0 {{ \
-               interface \"{}\" {{ hello 1; dead count 4; type ptp; }}; }}; }}",
+               interface \"{}\" {{ bfd; hello 1; dead count 4; type ptp; }}; }}; }}",
             lab.b_link()
         ),
     );
@@ -170,6 +172,7 @@ impl Tested<'_> {
                 "show route export inside",
                 "show route noexport inside",
                 "show ospf neighbors",
+                "show bfd sessions",
                 "show ospf interface",
                 "show ospf topology",
                 "show ospf state",
@@ -240,7 +243,7 @@ fn the_same_ospf_does_the_same() {
     let daemon = t.start(&ours, &config);
     let same = |own: &[(String, Vec<String>)]| {
         for ((what, a), (_, b)) in theirs.iter().zip(own) {
-            assert_eq!(a, b, "{what}");
+            assert_eq!(a, b, "{what}\n{}", daemon.log_text());
         }
     };
     same(&t.outcome(&daemon));
@@ -257,6 +260,19 @@ fn the_same_ospf_does_the_same() {
         wait_for(Duration::from_secs(10), || routes() < 3),
         "it stays"
     );
+    same(&t.outcome(&daemon));
+
+    // Hellos go to all, and what goes to B alone does not reach it: BFD notices that.
+    let lost = || {
+        (daemon.log_text())
+            .matches("why=\"bfd session down\"")
+            .count()
+    };
+    assert_eq!(lost(), 0, "{}", daemon.log_text());
+    lab.cut(lab.a_addr, lab.b_addr, true);
+    let noticed = wait_for(Duration::from_secs(3), || lost() > 0);
+    lab.cut(lab.a_addr, lab.b_addr, false);
+    assert!(noticed, "{}", daemon.log_text());
     same(&t.outcome(&daemon));
     t.stop(daemon);
 }

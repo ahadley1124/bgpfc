@@ -75,11 +75,12 @@ is no `aspa_check()`: `local role` has bgpfcd verify paths by itself.
 **OSPF** is spoken by a process of its own, `bgpfc-igpd`, which bgpfcd starts for it, and starts
 again should it end: it has to lie beside bgpfcd or on the `PATH`. With `-u` it is that user as
 well, and keeps the right to raw sockets alone; bgpfcd cannot start it a second time then, and
-has to be started again itself. Its routes are in the one table
+has to be started again itself. `bfd` is that of bgpfcd, with what `protocol bfd` has for the
+interface. Its routes are in the one table
 with all others, go through the filters and to the kernel, and lead to the next hops of BGP, whose
 cost they are. Of the options these are refused: `virtual link`, `type nonbroadcast` and
 `pointomultipoint`, `external` ranges, `translator`, `default nssa`, `default cost2`, `hidden` and
-`summary` for a `stubnet`, `bfd`, `ttl security`, `ptp netmask`, `ptp address`, `real broadcast`,
+`summary` for a `stubnet`, `ttl security`, `ptp netmask`, `ptp address`, `real broadcast`,
 `check link no`, `ecmp weight` other than 1, an `instance` for an interface, `keyed sha1`, times for a password,
 `rfc1583compat`, `vpn pe` and `graceful restart`. BIRD helps a neighbor that restarts by itself,
 which bgpfc-igpd does not.

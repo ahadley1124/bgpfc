@@ -69,6 +69,7 @@ struct Port {
     dead: Option<u32>,
     dead_count: u32,
     wait: Option<u32>,
+    bfd: bool,
     retransmit: u32,
     delay: u32,
     priority: u8,
@@ -321,6 +322,7 @@ impl Reader<'_, '_> {
             dead: None,
             dead_count: 4,
             wait: None,
+            bfd: false,
             retransmit: 5,
             delay: 1,
             priority: 1,
@@ -339,7 +341,7 @@ impl Reader<'_, '_> {
             if self.p.words.sign(";")? {
                 continue;
             }
-            if !self.port_option(o, &mut port)? && !self.rare_port_option(o)? {
+            if !self.port_option(o, &mut port)? && !self.rare_port_option(o, &mut port)? {
                 return Err(self.p.words.unexpected("an option of an interface")?);
             }
             self.p.words.expect(";")?;
@@ -444,9 +446,11 @@ impl Reader<'_, '_> {
     }
 
     /// Those that make no difference to routes, or that there is nothing for here.
-    fn rare_port_option(&mut self, o: &mut Ospf) -> Read<bool> {
+    fn rare_port_option(&mut self, o: &mut Ospf, port: &mut Port) -> Read<bool> {
         if self.phrase("poll")? {
             self.p.number()?;
+        } else if self.phrase("bfd")? {
+            port.bfd = self.switch()?;
         } else if self.phrase("strict nonbroadcast")? {
             self.switch()?;
         } else if self.phrase("rx buffer")? {
@@ -490,7 +494,6 @@ impl Reader<'_, '_> {
             }
         } else {
             let switches = [
-                "bfd",
                 "ttl security",
                 "real broadcast",
                 "ptp netmask",
@@ -641,6 +644,7 @@ impl Lower<'_> {
             },
             hello,
             dead: i.dead.unwrap_or(i.hello.saturating_mul(i.dead_count)),
+            bfd: i.bfd,
             wait: Some(i.wait.unwrap_or(i.hello.saturating_mul(i.dead_count))),
             retransmit: short(i.retransmit),
             delay: short(i.delay),

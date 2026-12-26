@@ -421,6 +421,7 @@ impl Lowerer {
             delay: 1,
             priority: 1,
             ignore_mtu: false,
+            bfd: false,
             auth: Auth::None,
         };
         for t in s.block.iter().flatten() {

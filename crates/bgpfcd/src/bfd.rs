@@ -7,25 +7,27 @@
 //! A session begins when the first BGP session of its neighbor comes up,
 //! which settles the address of ours it runs from, and goes on through the
 //! BGP sessions after that. When it fails, the peer thread ends the BGP
-//! session.
+//! session. OSPF has sessions of its own with the neighbors that it finds
+//! (`igpd.rs`).
 //!
 //! Implements: RFC 5881 §4 and §5, RFC 5883 §5 (ports, TTL); RFC 5882
 //! §3.2 (a session that comes up says nothing), §4.2 and §4.3 (one that
 //! fails ends the BGP session), §10.2 (BGP starts it); RFC 9384 (the Cease,
 //! in `peer.rs`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::num::NonZeroU8;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, sync_channel};
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use bgpfc_bfd::{Arrival, Auth, Change, Diag, Key, Output, Params, Path, State, Table};
-use bgpfc_config::Config;
+use bgpfc_config::{Config, ast};
+use bgpfc_control::igp::Asked;
 use bgpfc_sys::UdpReceiver;
 use bgpfc_wire::prefix::Prefix;
 
@@ -38,6 +40,10 @@ const QUEUE: usize = 1024;
 
 /// How soon a socket that could not be opened is tried again.
 const RETRY: Duration = Duration::from_secs(10);
+
+/// How long a socket stays open that no session needs any more: the next session often comes
+/// at once, and a thread is not told to end but looks, so that the port would still be taken.
+const LINGER: Duration = Duration::from_secs(10);
 
 /// How often a receiving thread looks whether it is still wanted.
 const LOOK_UP: Duration = Duration::from_secs(1);
@@ -83,38 +89,10 @@ pub(crate) fn load(config: &Config) -> Result<Loaded, String> {
         }
         let settings = match &n.bfd {
             None => None,
-            Some(bfd) => {
-                let auth = match &bfd.auth {
-                    None => None,
-                    Some(a) => Some(Auth {
-                        key_id: a.key_id,
-                        key: Key::new(&match &a.key {
-                            Some(k) => k.0.to_vec(),
-                            None => crate::auth::read_key(&a.file, false)?,
-                        })
-                        .ok_or_else(|| {
-                            format!(
-                                "cannot use the key in {} for bfd: it has more than 20 octets",
-                                a.file.display()
-                            )
-                        })?,
-                        meticulous: a.meticulous,
-                    }),
-                };
-                // Validation holds it to a minute.
-                let micros = bfd
-                    .interval
-                    .saturating_mul(std::num::NonZeroU32::new(1000).unwrap_or(bfd.interval));
-                Some(Settings {
-                    params: Params {
-                        min_tx: micros,
-                        min_rx: micros,
-                        multiplier: bfd.multiplier,
-                        auth,
-                    },
-                    multihop: config.bfd_multihop(n),
-                })
-            }
+            Some(bfd) => Some(Settings {
+                params: params(bfd)?,
+                multihop: config.bfd_multihop(n),
+            }),
         };
         out.insert(n.scope(), settings);
     }
@@ -143,6 +121,9 @@ enum Msg {
         peer: IpAddr,
         local: IpAddr,
     },
+    /// Sessions for others than the neighbors of BGP: all that there are now.
+    Others(Vec<Other>),
+    ReportOthers(SyncSender<Vec<(Path, BfdReport)>>),
     Arrived {
         path: Path,
         ttl: Option<u8>,
@@ -150,6 +131,49 @@ enum Msg {
     },
     Report(IpAddr, SyncSender<Option<BfdReport>>),
     Stop(SyncSender<()>),
+}
+
+/// A session that OSPF wants with one of its neighbors.
+#[derive(Clone, Debug)]
+pub(crate) struct Other {
+    pub(crate) path: Path,
+    pub(crate) params: Params,
+    /// What to say to whom when it fails.
+    pub(crate) lost: (Sender<Asked>, Asked),
+}
+
+/// What sessions run with that `bfd` asks for.
+///
+/// # Errors
+/// The key cannot be read.
+pub(crate) fn params(bfd: &ast::Bfd) -> Result<Params, String> {
+    let auth = match &bfd.auth {
+        None => None,
+        Some(a) => Some(Auth {
+            key_id: a.key_id,
+            key: Key::new(&match &a.key {
+                Some(k) => k.0.to_vec(),
+                None => crate::auth::read_key(&a.file, false)?,
+            })
+            .ok_or_else(|| {
+                format!(
+                    "cannot use the key in {} for bfd: it has more than 20 octets",
+                    a.file.display()
+                )
+            })?,
+            meticulous: a.meticulous,
+        }),
+    };
+    // Validation holds it to a minute.
+    let micros = bfd
+        .interval
+        .saturating_mul(std::num::NonZeroU32::new(1000).unwrap_or(bfd.interval));
+    Ok(Params {
+        min_tx: micros,
+        min_rx: micros,
+        multiplier: bfd.multiplier,
+        auth,
+    })
 }
 
 /// The way to the BFD thread.
@@ -175,9 +199,12 @@ impl Bfd {
             table: Table::default(),
             senders: HashMap::new(),
             receivers: HashMap::new(),
+            idle: HashMap::new(),
             retry_at: None,
             device: device.map(ToOwned::to_owned),
             peers,
+            others: Vec::new(),
+            strangers: Arc::default(),
             tx: tx.clone(),
         };
         thread::Builder::new()
@@ -202,6 +229,18 @@ impl Bfd {
         let (tx, rx) = sync_channel(1);
         self.0.send(Msg::Report(peer, tx)).ok()?;
         rx.recv_timeout(Duration::from_secs(1)).ok()?
+    }
+
+    /// Have these sessions beside those with the neighbors of BGP, and no others.
+    pub(crate) fn others(&self, all: Vec<Other>) {
+        let _ = self.0.send(Msg::Others(all));
+    }
+
+    /// How those do.
+    pub(crate) fn report_others(&self) -> Vec<(Path, BfdReport)> {
+        let (tx, rx) = sync_channel(1);
+        let _ = self.0.send(Msg::ReportOthers(tx));
+        rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default()
     }
 
     /// Tell every neighbor that its session ends on purpose (RFC 5880
@@ -266,13 +305,21 @@ struct Service {
     /// The socket each session sends from, or why there is none.
     senders: HashMap<Path, Result<UdpSocket, String>>,
     receivers: HashMap<Kind, Result<Receiving, String>>,
-    /// When to try the missing receivers again.
+    /// Those that no session needs, and since when.
+    idle: HashMap<Kind, Instant>,
+    /// When to look at the receivers again: to open one, or to close one.
     retry_at: Option<Instant>,
     /// The interface of the VRF that the neighbors are in.
     device: Option<String>,
     peers: PeerTable,
+    others: Vec<Other>,
+    /// The addresses of those.
+    strangers: Strangers,
     tx: SyncSender<Msg>,
 }
+
+/// Who packets are taken from beside the neighbors of BGP.
+type Strangers = Arc<RwLock<HashSet<IpAddr>>>;
 
 impl Service {
     fn run(&mut self, rx: &Receiver<Msg>) {
@@ -330,11 +377,26 @@ impl Service {
                     }
                 }
             }
+            Msg::Others(all) => {
+                if let Ok(mut strangers) = self.strangers.write() {
+                    *strangers = all.iter().map(|o| o.path.remote).collect();
+                }
+                self.others = all;
+                self.reconcile(now);
+            }
+            Msg::ReportOthers(reply) => {
+                let one = |o: &Other| {
+                    let is_authenticated = o.params.auth.is_some();
+                    (o.path, self.report_path(o.path, is_authenticated, now))
+                };
+                let _ = reply.send(self.others.iter().map(one).collect());
+            }
             Msg::Report(peer, reply) => {
                 let _ = reply.send(self.report(peer, now));
             }
             Msg::Stop(done) => {
                 self.settings.clear();
+                self.others.clear();
                 self.reconcile(now);
                 let _ = done.send(());
             }
@@ -356,12 +418,12 @@ impl Service {
     /// Have the sessions the settings and the BGP sessions ask for, and no
     /// others.
     fn reconcile(&mut self, now: Instant) {
-        let wanted: HashMap<Path, Params> = self
-            .settings
-            .keys()
+        let others = self.others.iter().map(|o| (o.path, o.params.clone()));
+        let of_bgp = (self.settings.keys())
             .filter_map(|peer| self.path(*peer))
-            .map(|(path, params)| (path, params.clone()))
-            .collect();
+            .map(|(path, params)| (path, params.clone()));
+        // One session is for all that want it (RFC 5882 §4.4): as BGP has it, if that does.
+        let wanted: HashMap<Path, Params> = others.chain(of_bgp).collect();
         let gone: Vec<Path> = self
             .table
             .paths()
@@ -390,17 +452,25 @@ impl Service {
     /// Open the sockets the sessions need, and close the others.
     fn receive(&mut self, now: Instant) {
         let kinds: Vec<Kind> = self.table.paths().map(Kind::of).collect();
-        self.receivers.retain(|kind, _| kinds.contains(kind));
-        self.retry_at = None;
+        self.idle.retain(|kind, _| !kinds.contains(kind));
+        self.receivers.retain(|kind, socket| {
+            kinds.contains(kind)
+                || socket.is_ok() && *self.idle.entry(*kind).or_insert(now) + LINGER > now
+        });
+        self.idle
+            .retain(|kind, _| self.receivers.contains_key(kind));
+        self.retry_at = self.idle.values().min().map(|since| *since + LINGER);
         for kind in kinds {
             let old = self.receivers.get(&kind);
             if matches!(old, Some(Ok(_))) {
                 continue;
             }
-            let opened = open_receiver(kind, self.device.as_deref(), &self.peers, &self.tx)
+            let known = (Arc::clone(&self.peers), Arc::clone(&self.strangers));
+            let opened = open_receiver(kind, self.device.as_deref(), known, &self.tx)
                 .map_err(|e| e.to_string());
             if let Err(e) = &opened {
-                self.retry_at = Some(now + RETRY);
+                let at = now + RETRY;
+                self.retry_at = Some(self.retry_at.map_or(at, |other| other.min(at)));
                 if !matches!(old, Some(Err(before)) if before == e) {
                     bgpfc_log::error!(
                         "cannot receive bfd packets, trying again",
@@ -481,6 +551,11 @@ impl Service {
         } else {
             bgpfc_log::debug!("bfd session state", peer = peer, from = from, to = to);
         }
+        if change.is_failure() {
+            for o in self.others.iter().filter(|o| o.path == path) {
+                let _ = o.lost.0.send(o.lost.1.clone());
+            }
+        }
         // RFC 5882 §4.2: the failure "SHOULD" be acted on, whichever of
         // the two noticed it. An `AdminDown` is none.
         if change.is_failure()
@@ -494,23 +569,29 @@ impl Service {
 
     fn report(&self, peer: IpAddr, now: Instant) -> Option<BfdReport> {
         let settings = self.settings.get(&peer)?.as_ref()?;
-        let path = self.path(peer).map(|(path, _)| path);
-        let error = path.and_then(|path| {
-            let receiver = self.receivers.get(&Kind::of(path));
-            let sender = self.senders.get(&path);
-            receiver
-                .and_then(|r| r.as_ref().err())
-                .or_else(|| sender.and_then(|s| s.as_ref().err()))
-                .cloned()
-        });
-        Some(BfdReport {
-            multihop: settings.multihop,
-            authenticated: settings.params.auth.is_some(),
-            session: path
-                .and_then(|path| self.table.report(path))
-                .map(|r| (r, now.saturating_duration_since(r.since))),
-            error,
+        let is_authenticated = settings.params.auth.is_some();
+        Some(match self.path(peer) {
+            Some((path, _)) => self.report_path(path, is_authenticated, now),
+            None => BfdReport {
+                multihop: settings.multihop,
+                authenticated: is_authenticated,
+                session: None,
+                error: None,
+            },
         })
+    }
+
+    fn report_path(&self, path: Path, is_authenticated: bool, now: Instant) -> BfdReport {
+        let receiver = self.receivers.get(&Kind::of(path));
+        let sender = self.senders.get(&path);
+        let error = (receiver.and_then(|r| r.as_ref().err()))
+            .or_else(|| sender.and_then(|s| s.as_ref().err()));
+        BfdReport {
+            multihop: path.multihop,
+            authenticated: is_authenticated,
+            session: (self.table.report(path)).map(|r| (r, now.saturating_duration_since(r.since))),
+            error: error.cloned(),
+        }
     }
 }
 
@@ -541,18 +622,18 @@ fn open_sender(local: IpAddr, device: Option<&str>) -> io::Result<UdpSocket> {
 fn open_receiver(
     kind: Kind,
     device: Option<&str>,
-    peers: &PeerTable,
+    known: (PeerTable, Strangers),
     tx: &SyncSender<Msg>,
 ) -> io::Result<Receiving> {
     let socket = UdpReceiver::bind(kind.any(), device)?;
     socket.set_read_timeout(Some(LOOK_UP))?;
     let stop = Arc::new(AtomicBool::new(false));
     let receiving = Receiving(Arc::clone(&stop));
-    let (peers, tx) = (Arc::clone(peers), tx.clone());
+    let tx = tx.clone();
     let name = format!("bfd-{}", kind.port());
     thread::Builder::new().name(name).spawn(move || {
         crate::vital::run("bfd receiver", || {
-            receive_loop(&socket, kind, &peers, &tx, &stop);
+            receive_loop(&socket, kind, &known, &tx, &stop);
         });
     })?;
     Ok(receiving)
@@ -561,7 +642,7 @@ fn open_receiver(
 fn receive_loop(
     socket: &UdpReceiver,
     kind: Kind,
-    peers: &PeerTable,
+    (peers, strangers): &(PeerTable, Strangers),
     tx: &SyncSender<Msg>,
     stop: &AtomicBool,
 ) {
@@ -590,7 +671,8 @@ fn receive_loop(
         // table looks at the TTL again.
         let far = !kind.multihop && got.ttl != Some(bgpfc_bfd::TTL);
         let remote = got.from.ip();
-        let known = peers.read().is_ok_and(|p| p.contains_key(&remote));
+        let known = peers.read().is_ok_and(|p| p.contains_key(&remote))
+            || strangers.read().is_ok_and(|s| s.contains(&remote));
         if far || !known {
             continue;
         }

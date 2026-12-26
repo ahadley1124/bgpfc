@@ -1,6 +1,6 @@
 //! Several areas, and routes from outside.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use bgpfc_wire::prefix::Prefix;
@@ -434,5 +434,34 @@ fn external_routes_alike_are_merged_or_not() {
                 assert_eq!((path.hops.len(), path.router), (1, rid(3)), "{version:?}");
             }
         }
+    }
+}
+
+/// RFC 5882 §10.1.2: a neighbor that BFD finds gone is so at once, and no other.
+#[test]
+fn a_neighbor_that_bfd_has_lost_is_gone_at_once() {
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        build(&mut net, &AreaConfig::default());
+        let of = |net: &Net, r: usize| -> Vec<(u32, IpAddr)> {
+            let all = net.routers[&r].interfaces();
+            all.flat_map(|i| i.neighbors.values().map(|n| (i.config.index, n.address)))
+                .collect()
+        };
+        let before = of(&net, 1);
+        assert_eq!(before.len(), 2);
+        // No Hello comes through any more, and the links stay up.
+        net.cut(1, true);
+        let (index, address) = before[0];
+        let unknown = IpAddr::from([203, 0, 113, 9]);
+        net.with(1, |o, now, out| {
+            o.neighbor_lost(index, unknown, now, out);
+            assert_eq!(o.interfaces().flat_map(|i| i.neighbors.values()).count(), 2);
+            o.neighbor_lost(index, address, now, out);
+        });
+        assert_eq!(of(&net, 1), before[1..]);
+        net.run(6 * SECOND);
+        // By the other border router, long before the dead interval is over.
+        assert_eq!(route(&net, 1, loopback(afi, 3)).map(|r| r.1), Some(30));
     }
 }
