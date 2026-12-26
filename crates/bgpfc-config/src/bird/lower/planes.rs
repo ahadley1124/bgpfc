@@ -181,9 +181,13 @@ impl<'f> Tables<'f> {
                 used.retain(|(n, _)| n != name);
             }
         }
+        let of = self.vrf_of_main(&used);
         for (name, at) in used {
             let kind = self.kind_of(&name);
             match self.main.iter().find(|m| self.kind_of(m) == kind) {
+                None if KINDS.contains(&kind) && self.vrf_of(&name) != of => {
+                    others.push((name, at));
+                }
                 None => self.main.push(name),
                 Some(_) if KINDS.contains(&kind) => others.push((name, at)),
                 Some(m) => {
@@ -196,6 +200,30 @@ impl<'f> Tables<'f> {
             }
         }
         others
+    }
+
+    /// The VRF that the main tables are of: that of those there are already, else none if some
+    /// table in `used` is of none, else that of the first.
+    fn vrf_of_main(&self, used: &[(Arc<str>, At)]) -> Option<&'f str> {
+        let is_of_ip = |n: &&Arc<str>| KINDS.contains(&self.kind_of(n));
+        if let Some(main) = self.main.iter().find(is_of_ip) {
+            return self.vrf_of(main);
+        }
+        let mut all = used.iter().map(|u| &u.0).filter(is_of_ip);
+        let first = self.vrf_of(all.next()?)?;
+        let one_has_none = all.any(|n| self.vrf_of(n).is_none());
+        (!one_has_none).then_some(first)
+    }
+
+    /// The VRF of the protocols that have their routes in `table`.
+    ///
+    /// Time: O(p), p the protocols.
+    fn vrf_of(&self, table: &str) -> Option<&'f str> {
+        let mut its = self.protocols().filter(|p| {
+            let mut channels = p.channels.iter();
+            p.vrf.is_some() && channels.any(|c| *self.file.table_of(c) == *table)
+        });
+        its.next()?.vrf.as_deref()
     }
 
     /// Refuse what watches routes and would not see those of `others`.

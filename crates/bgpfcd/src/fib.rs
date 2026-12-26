@@ -322,7 +322,7 @@ fn serve(
                 fib.set_mode(Mode::DryRun);
                 let _ = done.send(());
             }
-            FibMsg::Move { table, metric } => move_to(&mut fib, table, metric, out),
+            FibMsg::Move(to) => move_to(&mut fib, to, out),
             FibMsg::ReconcileFamily(part, family) => {
                 let (merge, ops) = merges.entry(part.index).or_default();
                 if let Some(m) = merge.take() {
@@ -406,15 +406,23 @@ fn cannot(msg: &'static str, e: &bgpfc_fib::FibError) -> Line {
     }
 }
 
+/// Where `config` has the kernel's routes: the table, their metric, and the families that are not
+/// its own there.
+pub(crate) fn place(config: &bgpfc_config::Config) -> (u32, u32, Vec<Afi>) {
+    let bird = config.bird.as_ref();
+    let left = bird.map_or_else(Vec::new, |b| b.not_in_kernel.clone());
+    (config.fib.table, config.fib.metric, left)
+}
+
 /// What has the routes where `config` has them.
 pub(crate) fn move_to_place(config: &bgpfc_config::Config) -> RibMsg {
-    let (table, metric) = (config.fib.table, config.fib.metric);
-    RibMsg::ToFib(Box::new(FibMsg::Move { table, metric }))
+    RibMsg::ToFib(Box::new(FibMsg::Move(place(config))))
 }
 
 /// Go by another table of the kernel's.
-fn move_to(fib: &mut Fib, table: u32, metric: u32, out: &mut impl FnMut(Line)) {
-    if let Err(e) = fib.move_to(table, metric) {
+fn move_to(fib: &mut Fib, to: (u32, u32, Vec<Afi>), out: &mut impl FnMut(Line)) {
+    let (table, metric, left) = to;
+    if let Err(e) = fib.move_to(table, metric, left) {
         out(cannot("fib: cannot read the kernel's routes", &e));
     }
 }

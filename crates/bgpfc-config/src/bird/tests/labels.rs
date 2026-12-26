@@ -1,7 +1,7 @@
 //! Labels, VPNs and VRFs. What is refused with BIRD's words was refused by it with these.
 
 use bgpfc_wire::community::ExtendedCommunity;
-use bgpfc_wire::types::AddressFamily;
+use bgpfc_wire::types::{AddressFamily, Afi};
 use bgpfc_wire::vpn::RouteDistinguisher;
 
 use super::super::*;
@@ -331,4 +331,55 @@ fn a_route_is_one_for_its_channel_and_leads_somewhere() {
         let e = parsed(&text).unwrap_err();
         assert!(e.contains(why), "{e}");
     }
+}
+
+#[test]
+fn the_main_tables_are_of_one_vrf() {
+    let main = |text: &str| {
+        let text = format!("router id 192.0.2.1; ipv4 table red; ipv6 table red6; {text}");
+        let c = parsed(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        let planes = bird(&c).planes.iter().map(|p| p.0.to_string());
+        let vrf = c.vrf.as_ref().map(|v| v.name.clone());
+        (vrf, planes.collect::<Vec<_>>())
+    };
+    let red = "protocol direct a { vrf \"red\"; ipv4 { table red; }; }";
+    let red6 = "protocol direct b { vrf \"red\"; ipv6 { table red6; }; }";
+    let blue6 = "protocol direct b { vrf \"blue\"; ipv6 { table red6; }; }";
+    let none = "protocol static c { ipv4; route 192.0.2.0/24 blackhole; }";
+    let some = |v: &str| Some(v.to_owned());
+    assert_eq!(main(&format!("{red} {red6}")), (some("red"), vec![]));
+    let two = main(&format!("{red} {blue6}"));
+    assert_eq!(two, (some("red"), vec!["red6".to_owned()]));
+    // The one table for IPv6 is of a VRF, and those of IPv4 begin outside of one.
+    let both = ["red".to_owned(), "red6".to_owned()];
+    assert_eq!(main(&format!("{red} {red6} {none}")), (None, both.to_vec()));
+}
+
+#[test]
+fn ipv4_and_ipv6_of_a_vrf_share_a_table_of_the_kernels() {
+    let text = |table: &str| {
+        format!(
+            "router id 192.0.2.1; ipv4 table red; ipv6 table red6; ipv4 table more;
+             protocol kernel {{ ipv4 {{ export all; }}; }}
+             protocol kernel a {{ vrf \"red\"; kernel table 101; ipv4 {{ table red; export all; }}; }}
+             protocol kernel b {{ vrf \"red\"; kernel table 101; ipv6 {{ table red6; export all; }}; }}
+             protocol kernel c {{ kernel table 101; {table} export all; }}; }}"
+        )
+    };
+    let c = parsed(
+        &text("ipv4 { table more;").replace("101; ipv4 { table more;", "102; ipv4 { table more;"),
+    )
+    .unwrap();
+    let main = bird(&c);
+    assert_eq!(main.not_in_kernel, []);
+    let left = |table: &str| {
+        let (_, c) = main.planes.iter().find(|p| &*p.0 == table).unwrap();
+        (c.fib.table, bird(c).not_in_kernel.clone())
+    };
+    assert_eq!(left("red"), (101, vec![Afi::Ipv6]));
+    assert_eq!(left("red6"), (101, vec![Afi::Ipv4]));
+    assert_eq!(left("more"), (102, vec![]));
+    // Two tables for one family are one too many.
+    let e = parsed(&text("ipv4 { table more;")).unwrap_err();
+    assert!(e.contains("Kernel table 101 already registered"), "{e}");
 }

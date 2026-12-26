@@ -27,7 +27,7 @@ use bgpfc_filter::{Lexer, Parser, Symbols, Token};
 use bgpfc_rpki::Vrp;
 use bgpfc_wire::community::ExtendedCommunity;
 use bgpfc_wire::prefix::Prefix;
-use bgpfc_wire::types::AddressFamily;
+use bgpfc_wire::types::{AddressFamily, Afi};
 use bgpfc_wire::vpn::RouteDistinguisher;
 
 use crate::ast::{Bfd, Config, Network};
@@ -97,6 +97,9 @@ pub struct Settings {
     /// The ASPA records of `static` protocols, likewise: each customer with its providers as
     /// they are written.
     pub aspas: Vec<(Arc<str>, Vec<Providers>)>,
+    /// The families that others of its tables have the routes of in the kernel's table that the
+    /// tables this is for have theirs in.
+    pub not_in_kernel: Vec<Afi>,
     /// The main table of each kind that is used.
     pub main: Vec<Arc<str>>,
     /// The tables beside the main one of each kind, by name, each with a configuration of its

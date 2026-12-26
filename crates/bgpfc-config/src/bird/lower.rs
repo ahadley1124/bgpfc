@@ -19,7 +19,7 @@ use bgpfc_log::Level;
 use bgpfc_rpki::{Aspa, AspaMode, AspaSet, Enforcement, Startup, Vrp};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
-use bgpfc_wire::types::{AddressFamily, Asn};
+use bgpfc_wire::types::{AddressFamily, Afi, Asn};
 
 use super::others::{Hop, Learn, Route, To};
 use super::read::{Channel, File, Kind, Log, LogTo, Protocol, Through, dotted};
@@ -123,7 +123,8 @@ pub(super) fn lower(
             }
         }
     }
-    errors.extend(same_kernel_table(file, &all).map(|(at, text)| ConfigError::new(pos(&at), text)));
+    let shared = share_kernel_tables(file, &mut all);
+    errors.extend(shared.map(|(at, text)| ConfigError::new(pos(&at), text)));
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -136,27 +137,45 @@ pub(super) fn lower(
     Ok(main)
 }
 
-/// A `kernel` protocol for a table of the kernel's that has the routes of another table of `all`.
-fn same_kernel_table(file: &File, all: &[(Arc<str>, Config)]) -> Option<(At, String)> {
-    let mut seen: Vec<u32> = Vec::new();
-    for (table, config) in all.iter().filter(|(_, c)| c.fib.mode == FibMode::Install) {
+/// The families that `config` has routes of for the kernel.
+fn for_kernel(config: &Config) -> impl Iterator<Item = Afi> {
+    let all = config.bird.iter().flat_map(|b| &b.kernel);
+    let all = all.filter(|k| k.through != Through::None && k.family.is_unicast());
+    all.map(|k| k.family.afi)
+}
+
+/// Have each table of `all` leave the families alone whose routes another has for the same table
+/// of the kernel's; a `kernel` protocol whose routes are those of another there too, if any.
+fn share_kernel_tables(file: &File, all: &mut [(Arc<str>, Config)]) -> Option<(At, String)> {
+    let mut seen: HashMap<u32, Vec<(Afi, usize)>> = HashMap::new();
+    for (i, (table, config)) in all.iter().enumerate() {
         let number = config.fib.table;
-        if !seen.contains(&number) {
-            seen.push(number);
-            continue;
+        let there = seen.entry(number).or_default();
+        for afi in for_kernel(config) {
+            if there.iter().all(|t| t.0 != afi) {
+                there.push((afi, i));
+                continue;
+            }
+            let is_its = |p: &&Protocol| {
+                matches!(p.kind, Kind::Kernel(_))
+                    && p.channels.iter().any(|c| file.table_of(c) == *table)
+            };
+            // invariant: this is where the family is from.
+            let p = file.protocols.iter().find(is_its)?;
+            let text = format!(
+                "{}: Kernel table {number} already registered by another protocol, whose table is \
+                 not `{table}`",
+                p.name
+            );
+            return Some((p.at.clone(), text));
         }
-        let is_its = |p: &&Protocol| {
-            matches!(p.kind, Kind::Kernel(_))
-                && p.channels.iter().any(|c| file.table_of(c) == *table)
-        };
-        // invariant: this is where the mode is from.
-        let p = file.protocols.iter().find(is_its)?;
-        let text = format!(
-            "{}: Kernel table {number} already registered by another protocol, whose table is \
-             not `{table}`",
-            p.name
-        );
-        return Some((p.at.clone(), text));
+    }
+    for (i, (_, config)) in all.iter_mut().enumerate() {
+        let others = seen.get(&config.fib.table).into_iter().flatten();
+        let others = others.filter(|(_, at)| *at != i).map(|(afi, _)| *afi);
+        if let Some(bird) = &mut config.bird {
+            bird.not_in_kernel = others.collect();
+        }
     }
     None
 }
