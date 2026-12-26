@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod http;
+pub mod igp;
 pub mod json;
 pub mod proto;
 

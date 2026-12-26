@@ -622,6 +622,23 @@ pub fn bgpfcctl_path() -> PathBuf {
     candidate
 }
 
+/// Path to the `bgpfc-igpd` beside [`bgpfcd_path`], built on demand.
+///
+/// # Panics
+/// If it cannot be built.
+#[must_use]
+pub fn igpd_path() -> PathBuf {
+    let binary = bgpfcd_path().with_file_name("bgpfc-igpd");
+    if !binary.exists() {
+        let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+            .args(["build", "-p", "bgpfc-igpd", "-q"])
+            .status()
+            .expect("cargo build -p bgpfc-igpd");
+        assert!(status.success(), "building bgpfc-igpd");
+    }
+    binary
+}
+
 /// A `bgpfc-igpd` with its control socket.
 pub struct Igpd {
     /// The process.
@@ -640,14 +657,7 @@ impl Igpd {
     /// If the configuration cannot be written, or the binary cannot be built or spawned.
     #[must_use]
     pub fn start(lab: &Lab, ns: &str, config: &str) -> Igpd {
-        let binary = bgpfcd_path().with_file_name("bgpfc-igpd");
-        if !binary.exists() {
-            let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-                .args(["build", "-p", "bgpfc-igpd", "-q"])
-                .status()
-                .expect("cargo build -p bgpfc-igpd");
-            assert!(status.success(), "building bgpfc-igpd");
-        }
+        let binary = igpd_path();
         let igpd = Igpd {
             socket: lab.dir.join(format!("igpd-{ns}.sock")),
             config: lab.dir.join(format!("igpd-{ns}.conf")),

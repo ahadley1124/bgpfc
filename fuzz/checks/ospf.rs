@@ -49,6 +49,7 @@ fn interface(
         cost: 10,
         hello: 10,
         dead: 40,
+        wait: 40,
         retransmit: 5,
         delay: 1,
         priority: 1,
@@ -148,6 +149,8 @@ pub(crate) fn check(data: &[u8]) {
         areas,
         max_paths: 4,
         stub_router: false,
+        nssa_externals: true,
+        merge_externals: true,
     };
     let mut now = Instant::now();
     let mut ospf = Ospf::new(config, now, 1);
@@ -160,6 +163,7 @@ pub(crate) fn check(data: &[u8]) {
         type_2: true,
         metric: 20,
         tag: 1,
+        forward: None,
     };
     let prefix = match afi {
         Afi::Ipv4 => "203.0.113.1".parse::<IpAddr>(),

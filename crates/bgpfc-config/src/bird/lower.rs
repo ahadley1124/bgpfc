@@ -18,12 +18,12 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
 use bgpfc_wire::types::AddressFamily;
 
-use super::others::{Learn, Route, To};
+use super::others::{Hop, Learn, Route, To};
 use super::read::{Channel, File, Kind, Log, LogTo, Protocol, Through, dotted};
-use super::{ChannelFilter, Direct, Filtering, Settings, ShownChannel};
+use super::{ChannelFilter, Direct, Filtering, Igp, Settings, ShownChannel};
 use crate::ast::{
-    BmpStation, BmpView, Config, FibMode, MrtFile, Multipath, Network, Originate, Redistribute,
-    RpkiCache, RpkiMode, Way,
+    BmpStation, BmpView, Config, FibMode, IgpCost, MrtFile, Multipath, Network, Originate,
+    Redistribute, RpkiCache, RpkiMode, Way,
 };
 use crate::error::{ConfigError, Pos};
 
@@ -45,6 +45,7 @@ fn preference(kind: &Kind) -> u32 {
         Kind::Static(_) => 200,
         Kind::Pipe(_) => 70,
         Kind::Kernel(_) => 10,
+        Kind::Ospf(_) => 150,
         _ => 100,
     }
 }
@@ -78,11 +79,11 @@ fn of_kernel(a: Attribute) -> bool {
 }
 
 /// Makes the configuration.
-struct Lower<'f> {
+pub(super) struct Lower<'f> {
     file: &'f File,
     config: Config,
     bird: Settings,
-    pos: &'f dyn Fn(&At) -> Pos,
+    pub(super) pos: &'f dyn Fn(&At) -> Pos,
     errors: Vec<ConfigError>,
 }
 
@@ -113,10 +114,12 @@ pub(super) fn lower(
         pos,
         errors: Vec::new(),
     };
+    l.config.igp_cost = IgpCost::Learned;
     l.globals();
     l.tables();
     l.kernels();
     l.own_routes();
+    l.igps();
     l.rpki();
     l.stations_and_dumps();
     l.neighbors();
@@ -170,7 +173,7 @@ fn same(a: &ChannelFilter, b: &ChannelFilter) -> bool {
 }
 
 impl<'f> Lower<'f> {
-    fn wrong(&mut self, at: &At, what: impl Into<String>) {
+    pub(super) fn wrong(&mut self, at: &At, what: impl Into<String>) {
         let error = ConfigError::new((self.pos)(at), what);
         // What a template has wrong is wrong with each that is made from it.
         if !self.errors.contains(&error) {
@@ -475,19 +478,8 @@ impl<'f> Lower<'f> {
             };
             self.check(&c.at, c.import.as_ref(), false);
             let import = c.import.clone().unwrap_or(Through::All);
-            let before = c.preference.filter(|n| *n != 200);
-            if let Some(there) = channels.iter().find(|o| o.family == family) {
-                if there.through != import || there.before.preference != before {
-                    self.wrong(
-                        &c.at,
-                        "the static routes of one family have one import filter and preference",
-                    );
-                }
-                continue;
-            }
-            let mut filter = ChannelFilter::new(family, import);
-            filter.before.preference = before;
-            channels.push(filter);
+            let own = c.preference.unwrap_or(preference(&p.kind));
+            into(&mut channels, family, (&p.name, import, own));
         }
         if networks.is_empty() {
             self.taken_routes();
@@ -539,25 +531,15 @@ impl<'f> Lower<'f> {
                 return None;
             }
             To::Via(hops) => {
-                let [hop] = &hops[..] else {
-                    self.wrong(&r.at, "bgpfcd has one next hop for a static route");
-                    return None;
-                };
-                if let Some(what) = hop.not_here {
-                    let text = format!("bgpfcd has no `{what}` for static routes");
-                    self.wrong(&r.at, text);
+                let mut ways: Vec<(Way, u16)> = Vec::new();
+                for hop in hops {
+                    let way = self.hop(&r.at, hop)?;
+                    ways.push((way, u16::try_from(hop.weight).unwrap_or(1)));
                 }
-                match (hop.gateway, &hop.interface) {
-                    (Some(a), Some(name)) => {
-                        let on_link = scope::parse(&format!("{a}%{name}"));
-                        if on_link.is_none() {
-                            self.warn(&r.at, "the kernel's routes say on which interface it is");
-                        }
-                        Some(Way::Gateway(on_link.unwrap_or(a)))
-                    }
-                    (Some(a), None) => Some(Way::Gateway(a)),
-                    (None, Some(name)) => Some(Way::Link(name.to_string())),
-                    (None, None) => None,
+                if ways.len() > 1 {
+                    Some(Way::Several(ways))
+                } else {
+                    ways.pop().map(|w| w.0)
                 }
             }
         };
@@ -572,6 +554,26 @@ impl<'f> Lower<'f> {
             large_communities: Vec::new(),
             source: None,
         })
+    }
+
+    /// Where one hop of a static route goes.
+    fn hop(&mut self, at: &At, hop: &Hop) -> Option<Way> {
+        if let Some(what) = hop.not_here {
+            let text = format!("bgpfcd has no `{what}` for static routes");
+            self.wrong(at, text);
+        }
+        match (hop.gateway, &hop.interface) {
+            (Some(a), Some(name)) => {
+                let on_link = scope::parse(&format!("{a}%{name}"));
+                if on_link.is_none() {
+                    self.warn(at, "the kernel's routes say on which interface it is");
+                }
+                Some(Way::Gateway(on_link.unwrap_or(a)))
+            }
+            (Some(a), None) => Some(Way::Gateway(a)),
+            (None, Some(name)) => Some(Way::Link(name.to_string())),
+            (None, None) => None,
+        }
     }
 
     /// `direct`, and `learn` of `kernel`.
@@ -671,6 +673,39 @@ impl<'f> Lower<'f> {
             policy,
             sources,
         });
+    }
+
+    /// The `ospf` protocols: what `bgpfc-igpd` runs, and what their routes go through.
+    fn igps(&mut self) {
+        let mut channels: Vec<ChannelFilter> = Vec::new();
+        for p in self.protocols().filter(|p| !p.disabled) {
+            let Kind::Ospf(o) = &p.kind else { continue };
+            let Some(source) = self.place(p) else {
+                continue;
+            };
+            let run = self.ospf(p, o);
+            let family = super::ospf::family(o, &p.channels);
+            let c = p.channels.first();
+            let (at, given) = c.map_or((&p.at, None), |c| (&c.at, c.import.as_ref()));
+            self.check(at, given, false);
+            let import = given.cloned().unwrap_or(Through::All);
+            let given = c.and_then(|c| c.export.as_ref());
+            self.check(at, given, false);
+            let mut export = ChannelFilter::new(family, given.cloned().unwrap_or(Through::None));
+            export.within = c.and_then(|c| c.export_in);
+            self.bird.ospf.push(Igp {
+                source,
+                run,
+                export,
+            });
+            let given = c.and_then(|c| c.preference);
+            let own = given.unwrap_or(preference(&p.kind));
+            into(&mut channels, family, (&p.name, import, own));
+        }
+        if !channels.is_empty() {
+            let name = self.filtering("ospf", channels);
+            self.bird.igp_import = Some(name);
+        }
     }
 
     /// The name of what `channels` are, new or that of what is the same.
@@ -825,6 +860,7 @@ impl<'f> Lower<'f> {
                 Kind::Bfd(_) => "BFD",
                 Kind::Mrt(_) => "MRT",
                 Kind::Bmp(_) => "BMP",
+                Kind::Ospf(_) => "OSPF",
                 _ => "Pipe",
             };
             self.bird.protocols.push(super::Protocol {
@@ -836,6 +872,40 @@ impl<'f> Lower<'f> {
             });
         }
     }
+}
+
+/// Have the routes of the protocol `name` go through `import`, with the preference `own`, those
+/// of `family` of the others among `channels` through what is there already.
+fn into(
+    channels: &mut Vec<ChannelFilter>,
+    family: AddressFamily,
+    (name, import, own): (&Arc<str>, Through, u32),
+) {
+    let mut filter = ChannelFilter::new(family, import);
+    filter.before.preference = Some(own);
+    let Some(there) = channels.iter_mut().find(|c| c.family == family) else {
+        channels.push(filter);
+        return;
+    };
+    if same(there, &filter) {
+        return;
+    }
+    let is_its = Expr::Two(
+        Op::Is,
+        Box::new((
+            Expr::Get(Attribute::Known(Known::Proto)),
+            Expr::Is(Value::Text(Arc::clone(name))),
+        )),
+    );
+    let with = |c: &ChannelFilter| {
+        let (body, slots) = body_of(&c.through);
+        let preference = c.before.preference.map(|n| set(Known::Preference, n));
+        let body: Vec<Statement> = preference.into_iter().chain(body).collect();
+        (body, slots)
+    };
+    let ((its, a), (others, b)) = (with(&filter), with(there));
+    there.before.preference = None;
+    there.through = Through::Filter(made(vec![one_if(is_its, its, others)], a.max(b)));
 }
 
 /// The statements of what routes go through, and how many variables they have.

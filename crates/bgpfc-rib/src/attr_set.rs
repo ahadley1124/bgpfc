@@ -767,7 +767,8 @@ impl AttrSet {
                     + (r.signed.as_ref()).map_or(0, |s| s.path.encoded_len())
                     + (r.extra.as_ref()).map_or(0, |e| {
                         let own = e.own.iter().map(|o| size_of_val(o) + o.1.len());
-                        size_of::<Extra>() + own.sum::<usize>()
+                        let hops = e.hops.as_ref().map_or(0, |h| size_of_val(&**h));
+                        size_of::<Extra>() + own.sum::<usize>() + hops
                     })
             })
     }
@@ -830,6 +831,9 @@ impl Rare {
         if let Some(e) = &self.extra {
             for n in [e.preference, e.source.map(u32::from)] {
                 w.put(&n.unwrap_or(0).to_ne_bytes());
+            }
+            for h in e.hops.iter().flat_map(|h| h.iter()) {
+                w.put(format!("{h:?}").as_bytes());
             }
             for (number, value) in &e.own {
                 w.put(&number.to_ne_bytes());

@@ -9,12 +9,15 @@ use std::time::{Duration, Instant};
 use bgpfc_birdc::command::{Direction, Protocols, TimeFormat};
 use bgpfc_birdc::reply::code;
 use bgpfc_config::Config;
-use bgpfc_config::ast::{FibMode, LimitAction, LimitOn, Neighbor, RouteServerClient, RpkiMode};
+use bgpfc_config::ast::{
+    FibMode, LimitAction, LimitOn, Neighbor, NextHopCheck, RouteServerClient, RpkiMode,
+};
 use bgpfc_config::bird::{Protocol, Settings, ShownChannel};
 use bgpfc_fsm::State;
 use bgpfc_rib::{LocalSource, PeerStats};
 use bgpfc_wire::capability::{AddPathMode, Capability};
 use bgpfc_wire::open::OpenMessage;
+use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Safi};
 use bgpfc_wire::update::PeerKind;
 
@@ -41,7 +44,7 @@ impl Other {
     /// The one table that it is of, as its line has it.
     fn table(&self) -> &str {
         match self.channels.as_slice() {
-            [one] if matches!(self.kind, "Static" | "Kernel") => &one.table,
+            [one] if matches!(self.kind, "Static" | "Kernel" | "OSPF") => &one.table,
             _ => "---",
         }
     }
@@ -108,6 +111,8 @@ fn doing(r: &Brief, passive: bool) -> String {
     }
     match r.state {
         State::Active if passive => "Passive".to_owned(),
+        // It waits to try again.
+        State::Idle if r.last_error.is_some() => State::Active.to_string(),
         s => s.to_string(),
     }
 }
@@ -180,6 +185,8 @@ impl Session<'_> {
                         ("start", "Connecting")
                     }
                 }
+                ("OSPF", _) if self.ctx.igpd.is_running(&o.name) => ("up", "Running"),
+                ("OSPF", _) => ("up", "Alone"),
                 _ => ("up", ""),
             };
         }
@@ -227,7 +234,11 @@ impl Session<'_> {
             let all = control::peer_reports(self.ctx, only)?.all;
             reports.extend(all.into_iter().map(|r| (r.addr, r)));
             stats.extend(its.get()?.into_iter().map(|(p, s)| (p.addr, s)));
+            let igps = v.config.bird.iter().flat_map(|b| &b.ospf);
+            let igps: Vec<u16> = igps.map(|o| o.source).collect();
+            let told = control::rib_told(self.ctx, igps.len()).get()?;
             own = Own {
+                told: igps.into_iter().zip(told).collect(),
                 routes: routes.get()?,
                 installed: control::fib_report(self.ctx, None)?.counts,
             };
@@ -394,6 +405,8 @@ impl Session<'_> {
 struct Own {
     routes: Vec<RouteReport>,
     installed: (usize, usize),
+    /// How many routes the OSPF protocol in each place tells others of.
+    told: HashMap<u16, usize>,
 }
 
 /// The protocols of a file in BIRD's language, but for neighbors.
@@ -465,6 +478,7 @@ fn details_of_other(o: &Other, created: &str, own: &Own, out: &mut dyn Out) -> i
     let wanted = match o.kind {
         "Static" => Some(LocalSource::Originated),
         "Direct" | "Kernel" => Some(LocalSource::Redistributed),
+        "OSPF" => Some(LocalSource::Learned),
         _ => None,
     };
     for c in &o.channels {
@@ -479,6 +493,9 @@ fn details_of_other(o: &Other, created: &str, own: &Own, out: &mut dyn Out) -> i
         let exported = match (o.kind, v4) {
             ("Kernel", true) => own.installed.0,
             ("Kernel", false) => own.installed.1,
+            ("OSPF", _) => (o.source.and_then(|s| own.told.get(&s)))
+                .copied()
+                .unwrap_or(0),
             _ => 0,
         };
         let exports = match () {
@@ -604,6 +621,11 @@ fn details(
         a_channel((n, written), *family, up, stats, &mut say)?;
         if let (true, Some(a)) = (up, r.local_addr) {
             say(&format!("    BGP Next hop:   {a}"))?;
+            if v.config.bird.is_some() && n.next_hop_check == NextHopCheck::Off {
+                let ip = if a.is_ipv4() { "IPv4" } else { "IPv6" };
+                let table = channel(Prefix::host(a).family()).1;
+                say(&format!("    IGP {ip} table: {table}"))?;
+            }
             say("    Pending 0 attribute sets with total 0 prefixes to send")?;
         }
     }
@@ -625,7 +647,12 @@ fn session(
     }
     .to_owned();
     for (is, word) in [
-        (n.multihop.is_some_and(|h| h.get() > 1), " multihop"),
+        (
+            // An internal one is that by itself.
+            n.multihop.is_some_and(|h| h.get() > 1)
+                || c.bird.is_some() && n.next_hop_check == NextHopCheck::Off,
+            " multihop",
+        ),
         (r.reflector.is_some_and(|r| r.client), " route-reflector"),
         (
             n.route_server_client == RouteServerClient::Yes,
@@ -749,6 +776,9 @@ fn more_capabilities(
             let longest = families.iter().map(|f| f.stale_time).max().unwrap_or(0);
             let kept = families.iter().filter(|f| f.forwarding);
             say("      Long-lived graceful restart")?;
+            if families.is_empty() {
+                continue;
+            }
             say(&format!("        LL stale time: {longest}"))?;
             say(&list(
                 "AF supported:",

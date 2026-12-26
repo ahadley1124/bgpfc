@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use bgpfc_birdc::command::{Command, TimeFormat};
 use bgpfc_config::ast::FibMode;
 use bgpfc_config::igp::{self, Config};
+use bgpfc_control::igp::{Asked, Said};
 use bgpfc_control::proto::Response;
 use bgpfc_fib::interfaces::Interfaces;
 use bgpfc_policy::PrefixList;
@@ -17,6 +18,7 @@ use bgpfc_wire::prefix::Prefix;
 use crate::fib::{self, FibMsg, Wanted};
 use crate::kernel::{self, KernelRoute, spawn};
 use crate::speaker::{Between, Changed, Found, Speaker};
+use crate::under::{self, Link};
 use crate::{bird, control, isis, ospf, show, show_isis};
 
 /// Messages that wait at most: a reader of packets waits then, and the kernel's queues
@@ -53,6 +55,28 @@ pub(crate) enum Msg {
     /// One of BIRD's, with how the client wants times.
     Bird(Box<Command>, Option<TimeFormat>, Sender<bird::Answer>),
     Signal(Signal),
+    /// What bgpfcd says that we run under.
+    Asked(Asked),
+    /// It is gone.
+    Alone,
+}
+
+/// Where the routes go.
+pub(crate) enum Outlet {
+    /// To the thread that installs them.
+    Kernel(Sender<FibMsg>),
+    /// To the bgpfcd that we run under.
+    Bgpfcd(Link),
+}
+
+impl Outlet {
+    /// The thread that installs routes, if there is one.
+    pub(crate) fn kernel(&self) -> Option<&Sender<FibMsg>> {
+        match self {
+            Outlet::Kernel(fib) => Some(fib),
+            Outlet::Bgpfcd(_) => None,
+        }
+    }
 }
 
 pub(crate) struct Daemon {
@@ -67,7 +91,9 @@ pub(crate) struct Daemon {
     /// The kernel's routes, if anything is to be redistributed.
     kernel: Option<BTreeMap<(Prefix, u32), u8>>,
     tx: SyncSender<Msg>,
-    pub(crate) fib: Sender<FibMsg>,
+    pub(crate) outlet: Outlet,
+    /// What ran before, for bgpfcd to go back to.
+    before: Option<Config>,
     /// Prefixes whose routes changed since the thread that installs them was told.
     changed: Changed,
     /// When this one started, and when it read the configuration that it has.
@@ -75,6 +101,8 @@ pub(crate) struct Daemon {
     pub(crate) loaded: SystemTime,
     speeds_at: Instant,
     verify_at: Option<Instant>,
+    /// bgpfcd has said what to tell others of, which is to go out.
+    told: bool,
 }
 
 /// See whether `config` can be used: whether the secrets can be read.
@@ -90,7 +118,7 @@ pub(crate) fn check(config: &Config) -> Result<(), String> {
 ///
 /// # Errors
 /// Why it cannot start.
-pub(crate) fn run(config: Config, path: PathBuf) -> Result<(), String> {
+pub(crate) fn run(config: Config, path: PathBuf, under: bool) -> Result<(), String> {
     let (tx, rx) = sync_channel(QUEUE);
     let mut signals = Signals::install().map_err(|e| format!("cannot take signals: {e}"))?;
     let to = tx.clone();
@@ -101,7 +129,11 @@ pub(crate) fn run(config: Config, path: PathBuf) -> Result<(), String> {
             }
         }
     })?;
-    let fib = fib::start(config.fib)?;
+    let outlet = if under {
+        Outlet::Bgpfcd(Link::start(tx.clone())?)
+    } else {
+        Outlet::Kernel(fib::start(config.fib)?)
+    };
     let interfaces = kernel::watch_interfaces(tx.clone())?;
     if let Some(socket) = &config.socket {
         control::serve(socket, false, tx.clone())?;
@@ -118,12 +150,14 @@ pub(crate) fn run(config: Config, path: PathBuf) -> Result<(), String> {
         interfaces,
         kernel: None,
         tx,
-        fib,
+        outlet,
+        before: None,
         changed: Changed::new(),
         started: SystemTime::now(),
         loaded: SystemTime::now(),
         speeds_at: now + SPEEDS,
         verify_at: None,
+        told: false,
         config: Config {
             ospf: Vec::new(),
             isis: None,
@@ -232,6 +266,14 @@ impl Daemon {
                     return false;
                 }
             }
+            Msg::Asked(asked) => self.asked(asked, now),
+            Msg::Alone => {
+                bgpfc_log::info!("bgpfcd is gone");
+                self.stop();
+                return false;
+            }
+            // bgpfcd says when, and with what.
+            Msg::Signal(Signal::Hup) if self.outlet.kernel().is_none() => {}
             Msg::Signal(Signal::Hup) => {
                 if let Err(e) = self.reload() {
                     bgpfc_log::error!("reload failed, nothing changed", error = e);
@@ -247,6 +289,11 @@ impl Daemon {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        if std::mem::take(&mut self.told) {
+            for p in &mut self.ospf {
+                p.settle(now, &mut self.changed);
+            }
+        }
         self.each(|p, changed| {
             if p.deadline().is_some_and(|at| at <= now) {
                 p.tick(now, changed);
@@ -261,7 +308,7 @@ impl Daemon {
             let due = self.speakers().filter_map(Speaker::routes_due).max();
             self.verify_at = due.map(|at| at.max(now) + VERIFY);
             if due.is_none() {
-                let _ = self.fib.send(FibMsg::Verify);
+                self.to_kernel(FibMsg::Verify);
             }
         }
     }
@@ -291,15 +338,71 @@ impl Daemon {
         self.each(|p, changed| p.offer(routes, now, changed));
     }
 
-    /// Tell the thread that installs routes what changed.
-    fn install(&mut self) {
-        if self.changed.is_empty() {
-            return;
-        }
-        let changed = std::mem::take(&mut self.changed);
-        let routes = changed.into_iter().map(|p| (p, self.route(p))).collect();
-        if self.fib.send(FibMsg::Set(routes)).is_err() {
+    /// Have the thread that installs routes do something, if there is one.
+    fn to_kernel(&self, msg: FibMsg) {
+        if let Some(fib) = self.outlet.kernel()
+            && fib.send(msg).is_err()
+        {
             bgpfc_log::error!("the thread that installs routes is gone");
+        }
+    }
+
+    /// Tell whoever has the routes what changed.
+    fn install(&mut self) {
+        let changed = std::mem::take(&mut self.changed);
+        if let Outlet::Bgpfcd(link) = &mut self.outlet {
+            for p in &self.ospf {
+                for prefix in &changed {
+                    link.say(Said::Route {
+                        protocol: p.name.clone(),
+                        prefix: *prefix,
+                        path: p.path(prefix).as_ref().and_then(under::path),
+                    });
+                }
+                link.neighbors(&p.name, p.has_neighbors());
+            }
+        } else if !changed.is_empty() {
+            let routes = changed.into_iter().map(|p| (p, self.route(p))).collect();
+            self.to_kernel(FibMsg::Set(routes));
+        }
+    }
+
+    /// Do what bgpfcd asks.
+    fn asked(&mut self, asked: Asked, now: Instant) {
+        match asked {
+            Asked::Tell {
+                protocol,
+                prefix,
+                told,
+            } => {
+                if let Some(p) = self.ospf.iter_mut().find(|p| p.name == protocol) {
+                    p.tell(prefix, told, now);
+                    self.told = true;
+                }
+            }
+            Asked::Configure(router, file) => {
+                let config = crate::load_bird(std::path::Path::new(&file), router);
+                self.switch(config.map_err(|e| e.to_string()), now);
+            }
+            Asked::Undo => {
+                let before = self.before.take().ok_or("nothing ran before".to_owned());
+                self.switch(before, now);
+            }
+        }
+    }
+
+    /// Run `config`, which bgpfcd runs too.
+    fn switch(&mut self, config: Result<Config, String>, now: Instant) {
+        let before = self.config.clone();
+        match config.and_then(|c| self.configure(c, now)) {
+            Ok(()) => {
+                self.before = Some(before);
+                self.loaded = SystemTime::now();
+            }
+            Err(e) => bgpfc_log::error!("cannot run what bgpfcd runs", error = e),
+        }
+        if let Outlet::Bgpfcd(link) = &self.outlet {
+            link.say(Said::Done);
         }
     }
 
@@ -357,8 +460,8 @@ impl Daemon {
         let auths = (config.ospf.iter().map(ospf::auths)).collect::<Result<Vec<_>, _>>()?;
         let isis = config.isis.as_ref().map(isis::auths).transpose()?;
         bgpfc_log::init(config.log_level);
-        let _ = self.fib.send(FibMsg::Mode(config.fib.mode));
-        let key = |o: &igp::Ospf| (o.version, o.instance);
+        self.to_kernel(FibMsg::Mode(config.fib.mode));
+        let key = |o: &igp::Ospf| (o.name.clone(), o.version, o.instance);
         let gone = |p: &ospf::Process| config.ospf.iter().all(|o| key(o) != key(&p.config));
         while let Some(n) = self.ospf.iter().position(gone) {
             let mut process = self.ospf.remove(n);
@@ -432,7 +535,9 @@ impl Daemon {
         bgpfc_log::info!("stopping");
         let now = Instant::now();
         self.each(|p, changed| p.stop(now, changed));
-        fib::clear(&self.fib);
+        if let Some(fib) = self.outlet.kernel() {
+            fib::clear(fib);
+        }
         let sockets = [&self.config.socket, &self.config.bird_socket];
         for socket in sockets.into_iter().flatten() {
             let _ = std::fs::remove_file(socket);
@@ -464,7 +569,7 @@ impl Daemon {
                 Ok(prefix) => Response::ok(show_isis::routes(self, Some(prefix))),
                 Err(_) => Response::error(format!("`{prefix}` is not a prefix")),
             },
-            ["show", "fib"] => match show::fib(&self.fib) {
+            ["show", "fib"] => match self.outlet.kernel().and_then(show::fib) {
                 Some(lines) => Response::ok(lines),
                 None => Response::error("the thread that installs routes is gone"),
             },
@@ -476,7 +581,7 @@ impl Daemon {
                     FibMode::DryRun
                 };
                 self.config.fib.mode = mode;
-                let _ = self.fib.send(FibMsg::Mode(mode));
+                self.to_kernel(FibMsg::Mode(mode));
                 done(Ok(()))
             }
             ["stub-router", yes @ ("yes" | "no")] => {

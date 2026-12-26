@@ -134,8 +134,9 @@ impl Table {
                 std::cmp::Ordering::Less => return,
                 std::cmp::Ordering::Equal => {
                     let known = self.hops.get(old.hops);
-                    // One that ends here goes nowhere else.
-                    if known.is_empty() {
+                    // One that ends here goes nowhere else, and of others the first is as
+                    // good as any.
+                    if known.is_empty() || max == 1 {
                         return;
                     }
                     if !hops.is_empty() {

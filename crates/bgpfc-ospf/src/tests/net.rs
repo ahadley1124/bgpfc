@@ -118,6 +118,8 @@ impl Net {
             areas: areas.iter().cloned().collect(),
             max_paths: 8,
             stub_router: false,
+            nssa_externals: true,
+            merge_externals: true,
         }
     }
 
@@ -158,6 +160,7 @@ impl Net {
             cost,
             hello: 10,
             dead: 40,
+            wait: 40,
             retransmit: 5,
             delay: 1,
             priority: 1,

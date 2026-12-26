@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 use std::time::Instant;
 
 use bgpfc_wire::encap::{Encap, Stack};
@@ -42,6 +43,7 @@ use crate::Held;
 use crate::decision::Neighbor;
 use crate::labels::Labels;
 use crate::local::Way;
+use crate::multipath::Weighted;
 use crate::peer::PeerInfo;
 use crate::pool::{AttrPool, Packed};
 use crate::sorted::{Listed, Sorted};
@@ -151,7 +153,15 @@ pub enum IgpCost {
     /// daemon that installed the route wrote there, which only some have
     /// be the cost of the path (`docs/config.md`, "Working with an IGP").
     KernelMetric,
+    /// What the protocol says that found our own route to it ([`crate::Rib::learn`]): as BIRD
+    /// does, nothing on a network of ours, and [`UNKNOWN_COST`] where nobody says.
+    Learned,
 }
+
+/// What it costs to reach a next hop through a route that has no cost.
+///
+/// NOTE(interop): BIRD has any next hop whose cost it knows before such a one.
+pub const UNKNOWN_COST: u32 = 0x8000_0000;
 
 /// What the kernel's table is, or what changed in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -269,6 +279,24 @@ impl Hop {
 
     /// All of those that go nowhere.
     pub const DROPS: [Hop; 3] = [Hop::DISCARD, Hop::UNREACHABLE, Hop::PROHIBIT];
+
+    const fn to(gateway: IpAddr, interface: u32) -> Hop {
+        Hop {
+            gateway,
+            oif: Some(interface),
+            onlink: false,
+            encap: Encap::None,
+            source: None,
+        }
+    }
+
+    /// Whether it is to the link itself, whose neighbors the kernel finds.
+    ///
+    /// Time: O(1).
+    #[must_use]
+    pub fn is_link(&self) -> bool {
+        scope::raw(self.gateway) == IpAddr::V6(LINK)
+    }
 
     /// What a hop through `gateway` does with packets, if it is one of [`Hop::DROPS`].
     ///
@@ -501,6 +529,69 @@ impl Family {
     }
 }
 
+/// Routes of our own that go somewhere, as the kernel's do, each with its cost.
+#[derive(Debug)]
+struct Ways {
+    routes: BTreeMap<Prefix, (Via, u32)>,
+    /// How many there are of each prefix length.
+    lengths: [u32; 129],
+}
+
+impl Default for Ways {
+    fn default() -> Ways {
+        Ways {
+            routes: BTreeMap::new(),
+            lengths: [0; 129],
+        }
+    }
+}
+
+impl Ways {
+    fn of(all: impl Iterator<Item = (Prefix, (Via, u32))>) -> Ways {
+        let mut ways = Ways::default();
+        for (prefix, way) in all {
+            ways.set(prefix, Some(way));
+        }
+        ways
+    }
+
+    /// Have the route to `prefix` be `way`; whether that is another than before.
+    ///
+    /// Time: O(log n), n of them.
+    fn set(&mut self, prefix: Prefix, way: Option<(Via, u32)>) -> bool {
+        let old = match way {
+            Some(way) => self.routes.insert(prefix, way),
+            None => self.routes.remove(&prefix),
+        };
+        let count = &mut self.lengths[usize::from(prefix.prefix_len())];
+        match (old.is_some(), way.is_some()) {
+            (false, true) => *count += 1,
+            (true, false) => *count -= 1,
+            _ => {}
+        }
+        old != way
+    }
+
+    /// The longest prefix that covers `addr`.
+    ///
+    /// Time: O(w log n), n of them, w the prefix lengths in use.
+    fn lookup(&self, addr: IpAddr) -> Option<(Prefix, (Via, u32))> {
+        if self.routes.is_empty() {
+            return None;
+        }
+        (0..=Prefix::host(addr).prefix_len())
+            .rev()
+            .filter(|&len| self.lengths[usize::from(len)] > 0)
+            .find_map(|len| {
+                let p = Prefix::new(addr, len)?;
+                Some((p, *self.routes.get(&p)?))
+            })
+    }
+}
+
+/// What stands for a link as a gateway: no host has it (RFC 4291 §2.6.1).
+pub(crate) const LINK: Ipv6Addr = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0);
+
 /// What covers every link-local next hop: those that a change of the
 /// interfaces may move.
 fn link_locals() -> Prefix {
@@ -515,7 +606,9 @@ pub(crate) struct Kernel {
     v6: Family,
     /// The static routes of our own that go somewhere, which a next hop may resolve through
     /// as well: BIRD has them in the one table with the others.
-    own: BTreeMap<Prefix, Via>,
+    own: Ways,
+    /// Those that another protocol has found, likewise.
+    learned: Ways,
     /// The addresses of this host, in canonical form.
     ours: HashSet<IpAddr>,
     /// The link-local address of each interface.
@@ -560,25 +653,43 @@ impl Kernel {
     }
 
     /// The route `addr` matches: the longest prefix that covers it (RFC
-    /// 4271 §9.1.2.1 1)), and of that prefix's routes the lowest metric,
-    /// as the kernel chooses.
+    /// 4271 §9.1.2.1 1)), and of that prefix's routes our own, or else the lowest metric,
+    /// as the kernel chooses; with what it costs to go by it.
     ///
-    /// Time: O(w log n + s), w the prefix lengths in use, at most 33 or 129, and s our own
-    /// static routes that go somewhere.
+    /// Time: O(w log n), w the prefix lengths in use, at most 33 or 129.
     pub(crate) fn lookup(&self, addr: IpAddr) -> Option<(Prefix, u32, Via)> {
+        let own = [self.own.lookup(addr), self.learned.lookup(addr)];
         let kernels = self.lookup_kernel(addr);
-        let own = self.own.iter().filter(|(p, _)| p.covers(addr));
-        let own = own.max_by_key(|(p, _)| p.prefix_len());
-        match own {
-            Some((p, via)) if kernels.is_none_or(|(k, ..)| p.prefix_len() >= k.prefix_len()) => {
-                Some((*p, 0, *via))
+        let kernels = kernels.map(|(p, metric, via)| (p, (via, self.cost(metric, &via))));
+        let mut best: Option<(Prefix, (Via, u32))> = None;
+        for found in own.into_iter().chain([kernels]).flatten() {
+            if best.is_none_or(|(p, _)| p.prefix_len() < found.0.prefix_len()) {
+                best = Some(found);
             }
-            _ => kernels,
+        }
+        best.map(|(p, (via, cost))| (p, cost, via))
+    }
+
+    /// What it costs to go by a route of the kernel with `metric`.
+    const fn cost(&self, metric: u32, via: &Via) -> u32 {
+        let is_far = matches!(
+            via,
+            Via::Unicast {
+                gateway: Some(_),
+                ..
+            }
+        );
+        match self.igp_cost {
+            IgpCost::KernelMetric if is_far => metric,
+            IgpCost::Learned if is_far => UNKNOWN_COST,
+            _ => 0,
         }
     }
 
-    /// The same, but for our own routes.
-    fn lookup_kernel(&self, addr: IpAddr) -> Option<(Prefix, u32, Via)> {
+    /// The kernel's route that `addr` matches, with its metric.
+    ///
+    /// Time: O(w log n), w the prefix lengths in use.
+    pub(crate) fn lookup_kernel(&self, addr: IpAddr) -> Option<(Prefix, u32, Via)> {
         match addr {
             IpAddr::V4(_) => self.v4.lookup(addr),
             IpAddr::V6(_) => self.v6.lookup(addr),
@@ -610,6 +721,7 @@ impl Kernel {
                 Some(to(None, *oif))
             }
             Way::Drop(_) => Some(Via::Unreachable),
+            Way::Several(all) => all.iter().find_map(|(way, _)| self.via(way, names)),
         }
     }
 
@@ -634,7 +746,7 @@ impl Kernel {
         match self.lookup(addr) {
             Some((
                 through,
-                metric,
+                cost,
                 Via::Unicast {
                     gateway,
                     oif,
@@ -662,10 +774,7 @@ impl Kernel {
                     source: None,
                 },
                 through: Some(through),
-                cost: match (self.igp_cost, gateway) {
-                    (IgpCost::KernelMetric, Some(_)) => metric,
-                    (IgpCost::KernelMetric, None) | (IgpCost::Off, _) => 0,
-                },
+                cost,
             },
             Some((_, _, Via::Unreachable)) | None => Resolution::Unresolved,
         }
@@ -1470,12 +1579,87 @@ impl NextHops {
         let Some(kernel) = &mut self.kernel else {
             return Vec::new();
         };
-        let via = |(p, way): &(Prefix, Way)| Some((*p, kernel.via(way, &self.names)?));
-        let own: BTreeMap<Prefix, Via> = self.ways.iter().filter_map(via).collect();
+        let cost = match kernel.igp_cost {
+            IgpCost::Learned => UNKNOWN_COST,
+            IgpCost::Off | IgpCost::KernelMetric => 0,
+        };
+        let via = |(p, way): &(Prefix, Way)| Some((*p, (kernel.via(way, &self.names)?, cost)));
+        let own = Ways::of(self.ways.iter().filter_map(via));
         let old = std::mem::replace(&mut kernel.own, own);
-        let both = old.keys().chain(kernel.own.keys());
-        let moved = both.filter(|p| old.get(p) != kernel.own.get(p));
+        let (old, new) = (&old.routes, &kernel.own.routes);
+        let both = old.keys().chain(new.keys());
+        let moved = both.filter(|p| old.get(p) != new.get(p));
         moved.copied().collect()
+    }
+
+    /// Have the routes that another protocol has found lead as `ways` say: next hops may
+    /// resolve through them.
+    ///
+    /// Time: O(n log m + h), n of them, m all there are, h the next hops in use.
+    pub(crate) fn set_learned(
+        &mut self,
+        ways: Vec<(Prefix, Option<(Hop, u32)>)>,
+    ) -> Vec<(Target, Shift)> {
+        let Some(kernel) = &mut self.kernel else {
+            return Vec::new();
+        };
+        let mut moved = Vec::new();
+        for (prefix, way) in ways {
+            // Nothing resolves through a default route (`Kernel::insert`).
+            if prefix.prefix_len() == 0 {
+                continue;
+            }
+            let way = way.and_then(|(hop, cost)| {
+                let via = Via::Unicast {
+                    gateway: (!hop.is_link()).then_some(scope::raw(hop.gateway)),
+                    oif: hop.oif?,
+                    onlink: false,
+                    labels: Stack::default(),
+                };
+                Some((via, cost))
+            });
+            if kernel.learned.set(prefix, way) {
+                moved.push(prefix);
+            }
+        }
+        if moved.is_empty() {
+            return Vec::new();
+        }
+        self.resolve_again(KernelTable::Own, Some(&moved))
+    }
+
+    /// The hops of a static route that goes several ways at once, those that there are now.
+    ///
+    /// Time: O(w log n) for each, as [`Kernel::lookup`].
+    pub(crate) fn hops_of(&self, way: &Way) -> Option<Arc<[Weighted]>> {
+        let (Way::Several(all), Some(kernel)) = (way, &self.kernel) else {
+            return None;
+        };
+        let hop = |(way, weight): &(Way, u16)| {
+            let Via::Unicast { gateway, oif, .. } = kernel.via(way, &self.names)? else {
+                return None;
+            };
+            let hop = self.learned_hop(gateway, oif);
+            Some(Weighted {
+                hop,
+                weight: *weight,
+            })
+        };
+        crate::local::several(all.iter().filter_map(hop).collect())
+    }
+
+    /// The hop of a route that another protocol has found: to `gateway`, if it is to none of
+    /// our own networks, over the interface with this number.
+    ///
+    /// Time: O(1).
+    pub(crate) fn learned_hop(&self, gateway: Option<IpAddr>, interface: u32) -> Hop {
+        let name = self.names.get(&interface).map_or("", |n| n.as_str());
+        let gateway = match gateway {
+            Some(IpAddr::V6(a)) if a.is_unicast_link_local() => scope::scoped(a, name),
+            Some(a) => return Hop::to(a, interface),
+            None => scope::scoped(LINK, name),
+        };
+        Hop::to(IpAddr::V6(gateway.unwrap_or(LINK)), interface)
     }
 
     /// [`Kernel::link_local`]; none without a kernel table.

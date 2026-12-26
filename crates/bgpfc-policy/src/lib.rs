@@ -42,7 +42,7 @@ use bgpfc_wire::update::PeerKind;
 
 use bird::{Channels, Kernel, Names};
 
-pub use bird::number_of;
+pub use bird::{OfOspf, number_of};
 pub use community_set::CommunitySet;
 pub use prefix_list::{PrefixList, PrefixRule};
 pub use regex::{AsPathRegex, RegexError};
@@ -499,6 +499,10 @@ impl Engine {
                 LocalSource::Redistributed,
                 cfg.redistribute.as_ref().map(|r| &r.policy),
             ),
+            (
+                LocalSource::Learned,
+                cfg.bird.as_ref().and_then(|b| b.igp_import.as_ref()),
+            ),
         ];
         let own = (own.into_iter())
             .filter_map(|(source, name)| Some((source, index(name?)?)))
@@ -561,6 +565,30 @@ impl Engine {
             extended_next_hop: peer.extended_next_hop.contains(&family),
             rov,
             egress,
+        }
+    }
+
+    /// The route `from` that neighbor as it is looked at for the kernel and for an IGP.
+    fn own_look<'a>(
+        &self,
+        (family, prefix): (AddressFamily, Prefix),
+        from: IpAddr,
+        attrs: &'a AttrSet,
+        rov: RovState,
+    ) -> Route<'a> {
+        Route {
+            prefix,
+            family,
+            attrs,
+            neighbor: from,
+            // Nothing that is done for them asks for these.
+            kind: PeerKind::External,
+            remote_as: self.local_as,
+            local_as: self.local_as,
+            local_addr: from,
+            extended_next_hop: false,
+            rov,
+            egress: None,
         }
     }
 
@@ -671,21 +699,24 @@ impl Policies for Engine {
         attrs: &AttrSet,
         rov: RovState,
     ) -> ForKernel {
-        let route = Route {
-            prefix,
-            family,
-            attrs,
-            neighbor: from,
-            // Nothing that is done for the kernel asks for these.
-            kind: PeerKind::External,
-            remote_as: self.local_as,
-            local_as: self.local_as,
-            local_addr: from,
-            extended_next_hop: false,
-            rov,
-            egress: None,
-        };
+        let route = self.own_look((family, prefix), from, attrs, rov);
         self.set.kernel.asked(&self.set.protocols, &route)
+    }
+
+    fn igps(&self) -> usize {
+        self.set.kernel.igps()
+    }
+
+    fn for_igp(
+        &self,
+        igp: usize,
+        from: IpAddr,
+        (family, prefix): (AddressFamily, Prefix),
+        attrs: &AttrSet,
+        rov: RovState,
+    ) -> Option<bgpfc_rib::igp::Told> {
+        let route = self.own_look((family, prefix), from, attrs, rov);
+        self.set.kernel.told(igp, &self.set.protocols, &route)
     }
 
     fn filters_kernel(&self) -> bool {

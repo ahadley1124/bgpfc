@@ -42,13 +42,13 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `threads`, `debug`, `watchdog`, the options of tables | nothing that they would change |
 | `ipv4 table`, `ipv6 table`, `roa4 table`, ... | one of each kind. `master4`, `master6` or others, but not two |
 | `protocol bgp` | yes: see below |
-| `protocol static` | `via` a router or an interface, `recursive`, `blackhole`, `unreachable`, `prohibit`, with attributes in braces. Not several next hops for a route, nor two routes to one prefix, nor ROAs |
+| `protocol static` | `via` a router or an interface, `recursive`, `blackhole`, `unreachable`, `prohibit`, with attributes in braces, and several next hops with `weight`. Not two routes to one prefix, nor ROAs |
 | `protocol kernel` | `export`, `metric`, `kernel table`, `learn`, `persist`, `merge paths`; of its attributes `krt_prefsrc` alone |
 | `protocol direct`, `protocol device` | yes, with patterns of interfaces |
 | `protocol rpki` | over TCP, with `roa4`, `roa6` and `aspa` tables. Of several caches the first that answers is asked, not all |
 | `protocol bfd` | `interface` and `neighbor` options that hold for the neighbors of BGP |
 | `protocol mrt`, `protocol bmp` | yes |
-| `protocol ospf` | not in the same file: bgpfc-igpd has one of its own ([`igp.md`](igp.md)) |
+| `protocol ospf` | both versions: see below |
 | `protocol pipe`, `l3vpn`, `evpn`, `aggregator`, `rip`, `babel`, `radv`, `mpls` | no |
 
 Routes to the kernel have the protocol number and the metric that BIRD gives them (12 and
@@ -70,6 +70,18 @@ read or set what bgpfcd does not tell filters of a route: `gw`, `ifname`, `ifind
 the last AS of its path, given or not, and there is no `aspa_check()`: `local role` has bgpfcd
 verify paths by itself.
 
+**OSPF** is spoken by a process of its own, `bgpfc-igpd`, which bgpfcd starts for it, and starts
+again should it end: it has to lie beside bgpfcd or on the `PATH`. With `-u` it is that user as
+well, and keeps the right to raw sockets alone; bgpfcd cannot start it a second time then, and
+has to be started again itself. Its routes are in the one table
+with all others, go through the filters and to the kernel, and lead to the next hops of BGP, whose
+cost they are. Of the options these are refused: `virtual link`, `type nonbroadcast` and
+`pointomultipoint`, `external` ranges, `translator`, `default nssa`, `default cost2`, `hidden` and
+`summary` for a `stubnet`, `bfd`, `ttl security`, `ptp netmask`, `ptp address`, `real broadcast`,
+`check link no`, `ecmp weight` other than 1, an `instance` for an interface, `keyed sha1`, times for a password,
+`rfc1583compat`, `vpn pe` and `graceful restart`. BIRD helps a neighbor that restarts by itself,
+which bgpfc-igpd does not.
+
 **What goes on the wire** is the same: the attributes of every route, the next hop among them,
 which a neighbor on the same link is told as it is, and which routes are kept back. Two things
 nobody acts on differ: the order of the capabilities in an OPEN, and the Partial bit (RFC 4271
@@ -77,7 +89,11 @@ nobody acts on differ: the order of the capabilities in an OPEN, and the Partial
 
 **Next hops** resolve in the kernel's routing table, in which bgpfcd sees all routes but its
 own, and through the static routes of the file. In BIRD they resolve in a table of its own, in
-which the kernel's routes are only with `learn`, and routes of BGP as well.
+which the kernel's routes are only with `learn`, and routes of BGP as well. (A static route with
+several next hops is not always used by BIRD 3.4.1, depending on their order; here it is.) A route of BGP whose
+next hop leads nowhere is not used here (RFC 4271 §9.1.2), and `show route filtered` has it. BIRD
+uses one if there is no other, tells its neighbors of it, and has the kernel answer that the
+network is unreachable.
 
 ## The commands
 
@@ -92,4 +108,3 @@ numbers. What differs:
 - `Route change stats` have `---` for what bgpfcd does not count.
 - `show memory` says what the process has, all together, and `show status` that it is bgpfc
   that answers for BIRD 3.4.1.
-- `hostentry` and `local_metric` are not shown.

@@ -38,7 +38,8 @@ use crate::aggregate::Aggregation;
 use crate::attr_set::AttrSet;
 use crate::attrs::{Forward, Marks, PathAttrs, UnknownAttribute};
 use crate::extra::Extra;
-use crate::nexthop::{Hop, KernelChange, KernelUpdate};
+use crate::multipath::Weighted;
+use crate::nexthop::{Hop, KernelChange, KernelUpdate, LINK};
 use crate::pacing::Jitter;
 use crate::peer::{PeerInfo, SessionOptions};
 use crate::{Counts, Decide, Output, Part, Policies as _, Rib, Sink, merge_all, receive, withdraw};
@@ -55,14 +56,17 @@ pub enum LocalSource {
     Redistributed,
     /// An `aggregate` ([`crate::aggregate`]).
     Aggregated,
+    /// Another protocol, which has found it ([`Rib::learn`]).
+    Learned,
 }
 
 impl LocalSource {
     /// All of them.
-    pub const ALL: [LocalSource; 3] = [
+    pub const ALL: [LocalSource; 4] = [
         LocalSource::Originated,
         LocalSource::Redistributed,
         LocalSource::Aggregated,
+        LocalSource::Learned,
     ];
 
     /// The address that stands for it where a route names its neighbor: one
@@ -73,6 +77,7 @@ impl LocalSource {
             LocalSource::Originated => Ipv4Addr::new(0, 0, 0, 1),
             LocalSource::Redistributed => Ipv4Addr::new(0, 0, 0, 2),
             LocalSource::Aggregated => Ipv4Addr::new(0, 0, 0, 3),
+            LocalSource::Learned => Ipv4Addr::new(0, 0, 0, 4),
         })
     }
 
@@ -89,6 +94,7 @@ impl LocalSource {
             LocalSource::Originated => "originated",
             LocalSource::Redistributed => "redistributed",
             LocalSource::Aggregated => "aggregated",
+            LocalSource::Learned => "learned",
         }
     }
 }
@@ -125,18 +131,31 @@ pub enum Way {
     Link(String),
     /// Nowhere, in one of the ways of [`Hop::DROPS`].
     Drop(Hop),
+    /// These ways, which share the traffic by the numbers, those of them that there are now.
+    Several(Vec<(Way, u16)>),
+}
+
+/// A route that another protocol has found, for [`Rib::learn`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Learned {
+    /// Where it goes: each with the neighbor, if it is to none of our own networks, and the
+    /// number of the interface.
+    pub ways: Vec<(Option<IpAddr>, u32)>,
+    /// What it costs, for the next hops that resolve through it.
+    pub cost: u32,
+    /// What policy knows of it ([`Extra::own`]).
+    pub own: Vec<(u32, Box<[u8]>)>,
 }
 
 impl Way {
     /// What stands for it as a next hop, if it can be used now.
-    fn next_hop(&self, on_link: impl FnOnce(IpAddr) -> bool) -> Option<IpAddr> {
+    fn next_hop(&self, on_link: impl Fn(IpAddr) -> bool + Copy) -> Option<IpAddr> {
         match self {
             Way::Gateway(a) => (on_link(*a) || scope::is_scoped(*a)).then_some(*a),
             Way::Recursive(a) => Some(*a),
-            Way::Link(name) => {
-                scope::scoped(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), name).map(IpAddr::V6)
-            }
+            Way::Link(name) => scope::scoped(LINK, name).map(IpAddr::V6),
             Way::Drop(hop) => Some(hop.gateway),
+            Way::Several(all) => all.iter().find_map(|(way, _)| way.next_hop(on_link)),
         }
     }
 }
@@ -181,11 +200,22 @@ pub(crate) struct Locals {
     config: Origination,
     recent: BTreeMap<(LocalSource, Prefix), Recent>,
     jitter: Jitter,
+    /// What other protocols have found, each by its number ([`Extra::source`]); of several
+    /// routes to a prefix the first is there.
+    learned: BTreeMap<(Prefix, u16), Learned>,
 }
 
 impl Locals {
     pub(crate) fn set_jitter_seed(&mut self, seed: u64) {
         self.jitter = Jitter::new(seed);
+    }
+
+    /// What another protocol has found for `prefix`, and which.
+    ///
+    /// Time: O(log n), n of them.
+    fn found(&self, prefix: Prefix) -> Option<(u16, &Learned)> {
+        let mut its = self.learned.range((prefix, 0)..=(prefix, u16::MAX));
+        its.next().map(|((_, source), route)| (*source, route))
     }
 
     /// When a prefix that had to wait may be announced.
@@ -245,6 +275,23 @@ pub(crate) fn attributes(prefix: Prefix, origin: Origin, forward: Forward) -> Pa
     }
 }
 
+fn next_hop(to: IpAddr) -> NextHop {
+    match to {
+        IpAddr::V4(a) => NextHop::Ipv4(a),
+        IpAddr::V6(global) => NextHop::Ipv6 {
+            global,
+            link_local: None,
+        },
+    }
+}
+
+/// `hops` with their shares, if there are several.
+pub(crate) fn several(mut hops: Vec<Weighted>) -> Option<Arc<[Weighted]>> {
+    hops.sort_unstable();
+    hops.dedup_by_key(|h| h.hop);
+    (hops.len() > 1).then(|| hops.into())
+}
+
 /// A route of our own to announce, or to withdraw.
 type OwnChange = (LocalSource, Prefix, Option<PathAttrs>);
 
@@ -263,13 +310,97 @@ impl Rib {
         let networks: BTreeSet<Prefix> = networks.collect();
         let networks = networks.into_iter().collect();
         let routes = self.redistributable();
+        let learned = self.locals.learned.keys().map(|(p, _)| *p).collect();
         let changes = [
             self.due(LocalSource::Originated, networks, true, now),
             self.due(LocalSource::Redistributed, routes, true, now),
+            self.due(LocalSource::Learned, learned, true, now),
         ];
         self.apply_own(changes.concat(), now, out);
         let aggregates = self.locals.config.aggregates.clone();
         self.set_aggregates(&aggregates, now, out);
+    }
+
+    /// Take these routes of the protocol with the number `source` ([`Extra::source`]) as ours,
+    /// or withdraw them. The next hops of others may resolve through them.
+    ///
+    /// Time: O(n log m), n of them, m all that were learned, and what the next hops that move
+    /// take.
+    pub fn learn(
+        &mut self,
+        source: u16,
+        routes: Vec<(Prefix, Option<Learned>)>,
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
+        let mut prefixes = Vec::with_capacity(routes.len());
+        for (prefix, route) in routes {
+            let known = &mut self.locals.learned;
+            match route {
+                Some(route) => drop(known.insert((prefix, source), route)),
+                None => drop(known.remove(&(prefix, source))),
+            }
+            prefixes.push(prefix);
+        }
+        self.learned_changed(prefixes, false, now, out);
+    }
+
+    /// Have the protocols from which routes were learned go by other numbers: each of `moved` by
+    /// the second from now on. What was learned from any other is withdrawn. All go through
+    /// import policy again, as after a change of it.
+    ///
+    /// Time: O(n log n), n all that was learned.
+    pub fn learn_from(&mut self, moved: &[(u16, u16)], now: Instant, out: &mut impl Sink) {
+        let known = std::mem::take(&mut self.locals.learned);
+        let mut prefixes: Vec<Prefix> = known.keys().map(|(p, _)| *p).collect();
+        prefixes.dedup();
+        for ((prefix, source), route) in known {
+            if let Some((_, now)) = moved.iter().find(|m| m.0 == source) {
+                self.locals.learned.insert((prefix, *now), route);
+            }
+        }
+        self.learned_changed(prefixes, true, now, out);
+    }
+
+    fn learned_changed(
+        &mut self,
+        prefixes: Vec<Prefix>,
+        judge: bool,
+        now: Instant,
+        out: &mut impl Sink,
+    ) {
+        if prefixes.is_empty() {
+            return;
+        }
+        let ways = prefixes.iter().map(|p| {
+            let route = self.locals.found(*p).map(|(_, l)| l);
+            let first = route.and_then(|l| Some((l.ways.first()?, l.cost)));
+            let hop = |(gateway, oif)| self.s.nexthops.learned_hop(gateway, oif);
+            (*p, first.map(|(way, cost)| (hop(*way), cost)))
+        });
+        let shifts = self.s.nexthops.set_learned(ways.collect());
+        self.next_hops_moved(&shifts, now, out);
+        let changes = self.due(LocalSource::Learned, prefixes, judge, now);
+        self.apply_own(changes, now, out);
+    }
+
+    /// The route to `prefix` that another protocol has found.
+    fn learned(&self, prefix: Prefix) -> Option<PathAttrs> {
+        let (source, route) = self.locals.found(prefix)?;
+        let hop = |(gateway, oif): &(Option<IpAddr>, u32)| Weighted {
+            hop: self.s.nexthops.learned_hop(*gateway, *oif),
+            weight: 1,
+        };
+        let hops: Vec<Weighted> = route.ways.iter().map(hop).collect();
+        let mut attrs = attributes(prefix, Origin::Igp, Forward::NextHop);
+        attrs.next_hop = next_hop(hops.first()?.hop.gateway);
+        attrs.extra = Some(Box::new(Extra {
+            source: Some(source),
+            hops: several(hops),
+            own: route.own.clone(),
+            ..Extra::default()
+        }));
+        Some(attrs)
     }
 
     /// Every route of our own, each with its destination, and whether it is the best there.
@@ -284,6 +415,7 @@ impl Rib {
         };
         prefixes.extend(self.s.nexthops.networks().map(|(n, _)| n.prefix));
         prefixes.extend(c.networks.keys().chain(c.aggregates.keys()));
+        prefixes.extend(self.locals.learned.keys().map(|(p, _)| *p));
         prefixes.sort_unstable();
         prefixes.dedup();
         prefixes.into_iter().flat_map(|prefix| {
@@ -405,13 +537,7 @@ impl Rib {
                 let mut attrs = attributes(prefix, Origin::Igp, forward);
                 if let Some(way) = &n.way {
                     let on_link = |a| self.s.nexthops.interface(a).is_some();
-                    attrs.next_hop = match way.next_hop(on_link)? {
-                        IpAddr::V4(a) => NextHop::Ipv4(a),
-                        IpAddr::V6(global) => NextHop::Ipv6 {
-                            global,
-                            link_local: None,
-                        },
-                    };
+                    attrs.next_hop = next_hop(way.next_hop(on_link)?);
                 }
                 attrs.communities = n.communities.clone().into();
                 attrs.large_communities = n.large_communities.clone().into();
@@ -420,9 +546,11 @@ impl Rib {
                     code: tunnel::PREFIX_SID,
                     value,
                 });
-                attrs.extra = n.source.map(|source| {
+                let hops = n.way.as_ref().and_then(|way| self.s.nexthops.hops_of(way));
+                attrs.extra = (n.source.is_some() || hops.is_some()).then(|| {
                     Box::new(Extra {
-                        source: Some(source),
+                        source: n.source,
+                        hops,
                         ..Extra::default()
                     })
                 });
@@ -431,6 +559,7 @@ impl Rib {
                 Some(attrs)
             }
             LocalSource::Aggregated => self.aggregated(prefix),
+            LocalSource::Learned => self.learned(prefix),
             LocalSource::Redistributed => {
                 if let Some(attrs) = self.direct(prefix) {
                     return Some(attrs);
@@ -521,7 +650,7 @@ impl Rib {
                 if !(judge && want.is_some()) {
                     continue;
                 }
-            } else if want.is_some() {
+            } else if want.is_some() && source != LocalSource::Learned {
                 if let Some(recent) = self.locals.recent.get_mut(&key)
                     && recent.until > now
                 {
@@ -603,6 +732,8 @@ impl Rib {
                 }
                 continue;
             };
+            let hops = attrs.extra.as_ref().and_then(|e| e.hops.as_ref());
+            self.s.hops_given |= hops.is_some();
             let attrs = nexthops.pool.intern(attrs);
             // RFC 8481 §4: validated like any route, with our AS as the
             // origin (RFC 6811 §2, an empty `AS_PATH`).

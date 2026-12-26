@@ -393,6 +393,8 @@ impl Ospf {
             areas: config.areas.clone(),
             max_paths: config.max_paths,
             stub_router: config.stub_router,
+            nssa_externals: config.nssa_externals,
+            merge_externals: config.merge_externals,
             ..self.config.clone()
         };
         if same != config || kinds(&self.config) != kinds(&config) {
@@ -414,6 +416,7 @@ impl Ospf {
             };
         } else {
             self.config = config;
+            self.externals_due.extend(self.externals.keys());
         }
         self.changed(now);
         self.spf.request(now);

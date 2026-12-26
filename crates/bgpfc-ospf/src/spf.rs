@@ -64,6 +64,8 @@ pub struct Distances {
 struct Tree {
     graph: Graph,
     reached: HashMap<Vertex, Reach>,
+    /// In what order.
+    sequence: Vec<Vertex>,
 }
 
 /// How to get to an AS boundary router.
@@ -215,7 +217,8 @@ impl Ospf {
                 .get(area)
                 .is_some_and(|a| a.kind.is_nssa());
             if nssa {
-                self.nssa_externals(*area, tree, &mut table, &mut translated, seconds);
+                let there = (*area, tree, &boundary);
+                self.nssa_externals(there, &mut table, &mut translated, seconds);
             }
         }
         let routers = trees.values().map(|t| {
@@ -264,10 +267,16 @@ impl Ospf {
         let root = Vertex::Router(self.config.router);
         let mut reached: HashMap<Vertex, Reach> = HashMap::new();
         let mut candidates: HashMap<Vertex, Reach> = HashMap::new();
-        let mut order = BinaryHeap::new();
+        // §16.1 (3): "If there is more than one, the network vertices must be chosen before the
+        // router vertices". Among routers the last one found goes first.
+        // NOTE(interop): so it does in BIRD, which without several paths keeps the first.
+        let rank = |cost: u32, v: Vertex, found: u32| {
+            Reverse((cost, matches!(v, Vertex::Router(_)), Reverse(found), v))
+        };
+        let (mut order, mut found, mut sequence) = (BinaryHeap::new(), 0, Vec::new());
         candidates.insert(root, Reach::default());
-        order.push(Reverse((0, root)));
-        while let Some(Reverse((cost, v))) = order.pop() {
+        order.push(rank(0, root, found));
+        while let Some(Reverse((cost, _, _, v))) = order.pop() {
             // An entry that a better one came after.
             let Some(reach) = candidates.remove(&v).filter(|r| r.cost == cost) else {
                 continue;
@@ -281,22 +290,30 @@ impl Ospf {
                 if known.is_some_and(|c| c < cost) {
                     continue;
                 }
+                let one = self.config.max_paths == 1;
                 let hops = self.hops(area, (v, &reach), (to, own), now);
                 match candidates.get_mut(&to) {
+                    Some(r) if r.cost == cost && one && !r.hops.is_empty() => {}
                     Some(r) if r.cost == cost => r.hops.extend(hops),
                     _ => {
                         candidates.insert(to, Reach { cost, hops });
-                        order.push(Reverse((cost, to)));
+                        found += 1;
+                        order.push(rank(cost, to, found));
                     }
                 }
             }
+            sequence.push(v);
             reached.insert(v, reach);
         }
         for r in reached.values_mut() {
             r.hops.sort_unstable();
             r.hops.dedup();
         }
-        Tree { graph, reached }
+        Tree {
+            graph,
+            reached,
+            sequence,
+        }
     }
 
     /// How far each router and network of `area` is that can be reached: a network by its
@@ -402,7 +419,11 @@ impl Ospf {
             table.offer(prefix, &path, max);
         };
         if self.config.version == Version::V2 {
-            for (v, reach) in &tree.reached {
+            let all = tree
+                .sequence
+                .iter()
+                .filter_map(|v| tree.reached.get_key_value(v));
+            for (v, reach) in all {
                 match *v {
                     Vertex::Network(id, router) => {
                         let len = tree.graph.networks.get(&(id, router)).map(|(len, _)| *len);
@@ -566,6 +587,19 @@ impl Ospf {
             let path = external_path(&body, (cost, hops), asbr.area, key.router);
             let here = table.routes.get(&body.prefix);
             let level = here.is_some_and(|r| (r.kind, r.external) == (path.kind, path.external));
+            // NOTE(interop): BIRD has one of several alike, but for `merge external`.
+            if level
+                && !self.config.merge_externals
+                && here.is_some_and(|r| r.cost == path.cost)
+                && inside.get(&body.prefix) == Some(&preferred)
+            {
+                // Of routers alike the one with the greatest Router ID, as RFC 3101 §2.5 (6) e)
+                // has it for those of an area.
+                if here.is_some_and(|r| table.origins.get(r.origin).1 > key.router) {
+                    continue;
+                }
+                table.routes.remove(&body.prefix);
+            }
             if level {
                 match (inside.get(&body.prefix), preferred) {
                     (Some(true), false) => continue,
@@ -621,12 +655,41 @@ impl Ospf {
         Some((path.cost, hops, preferred))
     }
 
+    /// Whether we tell the rest of the AS of what is outside of `area`, whose tree this is.
+    fn translator(
+        &self,
+        area: Ipv4Addr,
+        tree: &Tree,
+        boundary: &BTreeMap<Ipv4Addr, Boundary>,
+    ) -> bool {
+        let is_nssa = (self.config.areas.get(&area)).is_some_and(|a| a.kind.is_nssa());
+        // RFC 3101 §3.1: the one with the highest Router ID, unless another always does, of
+        // those that are "reachable both over the NSSA and as ASBRs over the AS's transit
+        // topology".
+        is_nssa
+            && self.is_border()
+            && !tree.graph.routers.iter().any(|(router, body)| {
+                let other = body.flags.has(RouterFlags::BORDER)
+                    && tree.reached.contains_key(&Vertex::Router(*router))
+                    && boundary.contains_key(router);
+                other
+                    && *router != self.config.router
+                    && (body.flags.has(RouterFlags::TRANSLATOR) || *router > self.config.router)
+            })
+    }
+
+    /// The same, for commands.
+    #[must_use]
+    pub fn translates(&self, area: Ipv4Addr) -> bool {
+        let now = self.seconds(Instant::now());
+        self.translator(area, &self.tree(area, now), &self.results.boundary)
+    }
+
     /// Routes from outside that came into a not-so-stubby area (RFC 3101 §2.5), and
     /// what we tell the rest of the AS of them (§3.2).
     fn nssa_externals(
         &self,
-        area: Ipv4Addr,
-        tree: &Tree,
+        (area, tree, boundary): (Ipv4Addr, &Tree, &BTreeMap<Ipv4Addr, Boundary>),
         table: &mut Table,
         translated: &mut BTreeMap<Prefix, ExternalBody>,
         now: Seconds,
@@ -636,15 +699,7 @@ impl Ospf {
             return;
         };
         let border = self.is_border();
-        // §3.1: the one with the highest Router ID, unless another always does.
-        let is_translator = border
-            && !tree.graph.routers.iter().any(|(router, body)| {
-                let other = body.flags.has(RouterFlags::BORDER)
-                    && tree.reached.contains_key(&Vertex::Router(*router));
-                other
-                    && *router != self.config.router
-                    && (body.flags.has(RouterFlags::TRANSLATOR) || *router > self.config.router)
-            });
+        let is_translator = self.translator(area, tree, boundary);
         let summaries = config.kind.stub().is_some_and(|s| s.summaries);
         for (key, header, body) in db.live(version, LsType::NSSA, now) {
             if self.is_own(*key) {

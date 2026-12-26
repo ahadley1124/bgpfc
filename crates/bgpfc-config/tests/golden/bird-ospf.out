@@ -1,0 +1,760 @@
+Config {
+    router_id: RouterId(
+        3221225985,
+    ),
+    local_as: Asn(
+        64512,
+    ),
+    confederation: None,
+    cluster_id: None,
+    client_to_client: true,
+    multipath: Multipath {
+        external: 1,
+        internal: 1,
+        relax: false,
+    },
+    mpls: None,
+    srv6: None,
+    signing_key: None,
+    igp_cost: Learned,
+    originate: None,
+    redistribute: None,
+    aggregates: [],
+    log_level: Info,
+    logs: [],
+    listen: [
+        [::]:179,
+    ],
+    fib: Fib {
+        mode: DryRun,
+        table: 254,
+        protocol: 12,
+        metric: 32,
+        persist: false,
+    },
+    control: Control {
+        socket: None,
+        bird_socket: Some(
+            "/run/bird/bird.ctl",
+        ),
+        http: None,
+    },
+    rpki: Rpki {
+        mode: Disabled,
+        enforcement: Off,
+        startup: Accept,
+        aspa: Off,
+        caches: [],
+        sidecar: RpkiSidecar {
+            pos: None,
+            binary: "/usr/bin/routinator",
+            repository_dir: "/var/lib/bgpfc/rpki",
+            rtr_listen: 127.0.0.1:0,
+            rir_tals: true,
+            tals: [],
+            extra_tals_dir: None,
+            accept_arin_rpa: false,
+            refresh: 600s,
+            config_file: None,
+            global_args: [],
+            server_args: [],
+            restart_initial: 1s,
+            restart_cap: 300s,
+            stable_after: 300s,
+            stop_timeout: 10s,
+            failure_threshold: 5,
+        },
+        version: 1,
+        connect_timeout: 10s,
+        response_timeout: 60s,
+        reply_timeout: 1800s,
+        max_expire: 7200s,
+        max_vrps: 4000000,
+        backoff_min: 1s,
+        backoff_max: 600s,
+        tcp_keepalive: RpkiKeepalive {
+            idle: 60s,
+            interval: 10s,
+            count: 6,
+        },
+    },
+    convergence: Convergence {
+        startup_wait: 180,
+        on_converged: None,
+        ready_when_converged: false,
+        on_stopping: None,
+        stop_wait: 10,
+        drain: 0,
+    },
+    flowspec: Flowspec {
+        install: false,
+        maximum_rules: 1000,
+    },
+    mrt: Mrt {
+        table: None,
+        updates: None,
+    },
+    bmp_stations: [],
+    netns: None,
+    vrf: None,
+    prefix_lists: [],
+    community_sets: [],
+    policies: [],
+    ao_chains: [],
+    neighbors: [],
+    dynamic: [],
+    bird: Some(
+        Settings {
+            filterings: [
+                Filtering {
+                    name: "ospf",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: None,
+                                    slots: 0,
+                                    body: [
+                                        Statement {
+                                            line: 0,
+                                            does: If(
+                                                Two(
+                                                    Is,
+                                                    (
+                                                        Get(
+                                                            Known(
+                                                                Proto,
+                                                            ),
+                                                        ),
+                                                        Is(
+                                                            Text(
+                                                                "four",
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                [
+                                                    Statement {
+                                                        line: 0,
+                                                        does: Set(
+                                                            Known(
+                                                                Preference,
+                                                            ),
+                                                            Is(
+                                                                Int(
+                                                                    150,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    },
+                                                    Statement {
+                                                        line: 0,
+                                                        does: Accept,
+                                                    },
+                                                ],
+                                                [
+                                                    Statement {
+                                                        line: 0,
+                                                        does: Set(
+                                                            Known(
+                                                                Preference,
+                                                            ),
+                                                            Is(
+                                                                Int(
+                                                                    140,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    },
+                                                    Statement {
+                                                        line: 6,
+                                                        does: If(
+                                                            Two(
+                                                                Is,
+                                                                (
+                                                                    Get(
+                                                                        Known(
+                                                                            Net,
+                                                                        ),
+                                                                    ),
+                                                                    Is(
+                                                                        Net(
+                                                                            Ip(
+                                                                                10.9.9.0/24,
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                            [
+                                                                Statement {
+                                                                    line: 6,
+                                                                    does: Reject,
+                                                                },
+                                                            ],
+                                                            [],
+                                                        ),
+                                                    },
+                                                    Statement {
+                                                        line: 6,
+                                                        does: Accept,
+                                                    },
+                                                ],
+                                            ),
+                                        },
+                                    ],
+                                    uses: Uses(
+                                        69,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv6,
+                                safi: Unicast,
+                            },
+                            through: All,
+                            within: None,
+                            before: Before {
+                                preference: Some(
+                                    150,
+                                ),
+                                local_pref: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+            ],
+            protocols: [
+                Protocol {
+                    name: "device1",
+                    kind: "Device",
+                    disabled: false,
+                    description: None,
+                    channels: [],
+                },
+                Protocol {
+                    name: "inside",
+                    kind: "OSPF",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 140,
+                            import: "(unnamed)",
+                            export: "(unnamed)",
+                        },
+                    ],
+                },
+                Protocol {
+                    name: "six",
+                    kind: "OSPF",
+                    disabled: false,
+                    description: None,
+                    channels: [],
+                },
+                Protocol {
+                    name: "four",
+                    kind: "OSPF",
+                    disabled: false,
+                    description: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 150,
+                            import: "ACCEPT",
+                            export: "REJECT",
+                        },
+                    ],
+                },
+            ],
+            tables: [
+                (
+                    "master4",
+                    1,
+                ),
+                (
+                    "master6",
+                    2,
+                ),
+            ],
+            symbols: {
+                "SECRET",
+                "device1",
+                "four",
+                "inside",
+                "master4",
+                "master6",
+                "six",
+            },
+            kernel: [],
+            directs: [],
+            ospf: [
+                Igp {
+                    source: 1,
+                    run: Ospf {
+                        pos: Pos {
+                            line: 5,
+                            col: 1,
+                        },
+                        name: Some(
+                            "inside",
+                        ),
+                        version: 2,
+                        afi: Ipv4,
+                        instance: 0,
+                        reference_bandwidth: 100000,
+                        max_paths: 4,
+                        merge_externals: true,
+                        stub_router: true,
+                        redistribute: [],
+                        default_route: None,
+                        areas: [
+                            Area {
+                                pos: Pos {
+                                    line: 11,
+                                    col: 3,
+                                },
+                                id: 0.0.0.0,
+                                kind: Normal,
+                                ranges: [
+                                    (
+                                        10.0.0.0/8,
+                                        true,
+                                    ),
+                                    (
+                                        192.168.0.0/16,
+                                        false,
+                                    ),
+                                ],
+                                stubnets: [
+                                    (
+                                        172.16.0.0/12,
+                                        10,
+                                    ),
+                                    (
+                                        172.32.0.0/16,
+                                        5,
+                                    ),
+                                ],
+                                interfaces: [
+                                    OspfInterface {
+                                        pos: Pos {
+                                            line: 15,
+                                            col: 5,
+                                        },
+                                        name: "At { file: \"bird-ospf.conf\", line: 15, col: 5 }",
+                                        among: [
+                                            Interface {
+                                                takes: true,
+                                                mask: Some(
+                                                    "eth*",
+                                                ),
+                                                prefix: None,
+                                            },
+                                            Interface {
+                                                takes: false,
+                                                mask: Some(
+                                                    "eth9",
+                                                ),
+                                                prefix: None,
+                                            },
+                                            Interface {
+                                                takes: true,
+                                                mask: None,
+                                                prefix: Some(
+                                                    10.1.0.0/16,
+                                                ),
+                                            },
+                                        ],
+                                        cost: Some(
+                                            20,
+                                        ),
+                                        kind: Some(
+                                            PointToPoint,
+                                        ),
+                                        hello: 5,
+                                        dead: 15,
+                                        wait: Some(
+                                            15,
+                                        ),
+                                        retransmit: 5,
+                                        delay: 1,
+                                        priority: 1,
+                                        ignore_mtu: false,
+                                        auth: None,
+                                    },
+                                    OspfInterface {
+                                        pos: Pos {
+                                            line: 16,
+                                            col: 5,
+                                        },
+                                        name: "At { file: \"bird-ospf.conf\", line: 16, col: 5 }",
+                                        among: [
+                                            Interface {
+                                                takes: true,
+                                                mask: Some(
+                                                    "lo",
+                                                ),
+                                                prefix: None,
+                                            },
+                                        ],
+                                        cost: Some(
+                                            10,
+                                        ),
+                                        kind: Some(
+                                            Passive,
+                                        ),
+                                        hello: 10,
+                                        dead: 40,
+                                        wait: Some(
+                                            40,
+                                        ),
+                                        retransmit: 5,
+                                        delay: 1,
+                                        priority: 1,
+                                        ignore_mtu: false,
+                                        auth: None,
+                                    },
+                                ],
+                            },
+                            Area {
+                                pos: Pos {
+                                    line: 18,
+                                    col: 3,
+                                },
+                                id: 0.0.0.7,
+                                kind: Nssa(
+                                    Stub {
+                                        summaries: true,
+                                        default_cost: 7,
+                                    },
+                                ),
+                                ranges: [],
+                                stubnets: [],
+                                interfaces: [
+                                    OspfInterface {
+                                        pos: Pos {
+                                            line: 22,
+                                            col: 5,
+                                        },
+                                        name: "At { file: \"bird-ospf.conf\", line: 22, col: 5 }",
+                                        among: [
+                                            Interface {
+                                                takes: true,
+                                                mask: Some(
+                                                    "tun0",
+                                                ),
+                                                prefix: None,
+                                            },
+                                        ],
+                                        cost: Some(
+                                            10,
+                                        ),
+                                        kind: None,
+                                        hello: 10,
+                                        dead: 9,
+                                        wait: Some(
+                                            3,
+                                        ),
+                                        retransmit: 5,
+                                        delay: 1,
+                                        priority: 1,
+                                        ignore_mtu: false,
+                                        auth: Keys(
+                                            [
+                                                Key {
+                                                    id: 1,
+                                                    algorithm: Md5,
+                                                    secret_file: "",
+                                                    hex: false,
+                                                    secret: Some(
+                                                        Key(8 octets),
+                                                    ),
+                                                },
+                                                Key {
+                                                    id: 9,
+                                                    algorithm: HmacSha256,
+                                                    secret_file: "",
+                                                    hex: false,
+                                                    secret: Some(
+                                                        Key(7 octets),
+                                                    ),
+                                                },
+                                            ],
+                                        ),
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                    export: ChannelFilter {
+                        family: AddressFamily {
+                            afi: Ipv4,
+                            safi: Unicast,
+                        },
+                        through: Filter(
+                            Filter {
+                                name: None,
+                                slots: 0,
+                                body: [
+                                    Statement {
+                                        line: 7,
+                                        does: If(
+                                            Two(
+                                                Is,
+                                                (
+                                                    Get(
+                                                        Known(
+                                                            Source,
+                                                        ),
+                                                    ),
+                                                    Is(
+                                                        Enum(
+                                                            49,
+                                                            1,
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                            [
+                                                Statement {
+                                                    line: 7,
+                                                    does: Accept,
+                                                },
+                                            ],
+                                            [
+                                                Statement {
+                                                    line: 7,
+                                                    does: Reject,
+                                                },
+                                            ],
+                                        ),
+                                    },
+                                ],
+                                uses: Uses(
+                                    4,
+                                ),
+                            },
+                        ),
+                        within: None,
+                        before: Before {
+                            preference: None,
+                            local_pref: None,
+                        },
+                        next_hop: NextHop {
+                            own: None,
+                            keep: None,
+                            address: None,
+                        },
+                    },
+                },
+                Igp {
+                    source: 2,
+                    run: Ospf {
+                        pos: Pos {
+                            line: 26,
+                            col: 1,
+                        },
+                        name: Some(
+                            "six",
+                        ),
+                        version: 3,
+                        afi: Ipv6,
+                        instance: 0,
+                        reference_bandwidth: 100000,
+                        max_paths: 16,
+                        merge_externals: false,
+                        stub_router: false,
+                        redistribute: [],
+                        default_route: None,
+                        areas: [
+                            Area {
+                                pos: Pos {
+                                    line: 27,
+                                    col: 3,
+                                },
+                                id: 0.0.0.0,
+                                kind: Normal,
+                                ranges: [],
+                                stubnets: [],
+                                interfaces: [
+                                    OspfInterface {
+                                        pos: Pos {
+                                            line: 27,
+                                            col: 12,
+                                        },
+                                        name: "At { file: \"bird-ospf.conf\", line: 27, col: 12 }",
+                                        among: [
+                                            Interface {
+                                                takes: true,
+                                                mask: Some(
+                                                    "eth0",
+                                                ),
+                                                prefix: None,
+                                            },
+                                        ],
+                                        cost: Some(
+                                            10,
+                                        ),
+                                        kind: None,
+                                        hello: 10,
+                                        dead: 40,
+                                        wait: Some(
+                                            40,
+                                        ),
+                                        retransmit: 5,
+                                        delay: 1,
+                                        priority: 0,
+                                        ignore_mtu: false,
+                                        auth: Keys(
+                                            [
+                                                Key {
+                                                    id: 1,
+                                                    algorithm: HmacSha256,
+                                                    secret_file: "",
+                                                    hex: false,
+                                                    secret: Some(
+                                                        Key(3 octets),
+                                                    ),
+                                                },
+                                            ],
+                                        ),
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                    export: ChannelFilter {
+                        family: AddressFamily {
+                            afi: Ipv6,
+                            safi: Unicast,
+                        },
+                        through: None,
+                        within: None,
+                        before: Before {
+                            preference: None,
+                            local_pref: None,
+                        },
+                        next_hop: NextHop {
+                            own: None,
+                            keep: None,
+                            address: None,
+                        },
+                    },
+                },
+                Igp {
+                    source: 3,
+                    run: Ospf {
+                        pos: Pos {
+                            line: 29,
+                            col: 1,
+                        },
+                        name: Some(
+                            "four",
+                        ),
+                        version: 3,
+                        afi: Ipv4,
+                        instance: 70,
+                        reference_bandwidth: 100000,
+                        max_paths: 16,
+                        merge_externals: false,
+                        stub_router: false,
+                        redistribute: [],
+                        default_route: None,
+                        areas: [
+                            Area {
+                                pos: Pos {
+                                    line: 29,
+                                    col: 64,
+                                },
+                                id: 0.0.0.0,
+                                kind: Normal,
+                                ranges: [],
+                                stubnets: [],
+                                interfaces: [
+                                    OspfInterface {
+                                        pos: Pos {
+                                            line: 29,
+                                            col: 73,
+                                        },
+                                        name: "At { file: \"bird-ospf.conf\", line: 29, col: 73 }",
+                                        among: [
+                                            Interface {
+                                                takes: true,
+                                                mask: Some(
+                                                    "eth0",
+                                                ),
+                                                prefix: None,
+                                            },
+                                        ],
+                                        cost: Some(
+                                            10,
+                                        ),
+                                        kind: None,
+                                        hello: 10,
+                                        dead: 40,
+                                        wait: Some(
+                                            40,
+                                        ),
+                                        retransmit: 5,
+                                        delay: 1,
+                                        priority: 1,
+                                        ignore_mtu: false,
+                                        auth: None,
+                                    },
+                                ],
+                            },
+                        ],
+                    },
+                    export: ChannelFilter {
+                        family: AddressFamily {
+                            afi: Ipv4,
+                            safi: Unicast,
+                        },
+                        through: None,
+                        within: None,
+                        before: Before {
+                            preference: None,
+                            local_pref: None,
+                        },
+                        next_hop: NextHop {
+                            own: None,
+                            keep: None,
+                            address: None,
+                        },
+                    },
+                },
+            ],
+            igp_import: Some(
+                "ospf",
+            ),
+            restricted: false,
+            router_id_from: None,
+        },
+    ),
+    warnings: [],
+}

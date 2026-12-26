@@ -628,6 +628,7 @@ impl Rib {
         tables.sort_by_key(|(family, _)| *family);
         tables.retain(|(family, _)| only.is_none_or(|f| f == *family));
         for (family, table) in tables {
+            let paths = self.s.path_senders > 0 || self.s.may_share();
             let cx = &mut self.s.cx;
             let mut pass = Pass {
                 family,
@@ -648,7 +649,7 @@ impl Rib {
                 verdicts: &mut verdicts,
                 found: None,
                 relinked: false,
-                paths: self.s.path_senders > 0 || self.s.multipath.enabled(),
+                paths,
             };
             match ranges {
                 None => {
@@ -691,6 +692,7 @@ impl Rib {
         let mut tables: Vec<(AddressFamily, &mut Table)> = self.tables.iter_mut().collect();
         tables.sort_by_key(|(family, _)| *family);
         for (family, table) in tables {
+            let paths = self.s.path_senders > 0 || self.s.may_share();
             let cx = &mut self.s.cx;
             let mut pass = Pass {
                 family,
@@ -711,7 +713,7 @@ impl Rib {
                 verdicts: &mut verdicts,
                 found: None,
                 relinked: false,
-                paths: self.s.path_senders > 0 || self.s.multipath.enabled(),
+                paths,
             };
             for k in v4 {
                 if let Some(d) = table.v4.get_mut(*k) {

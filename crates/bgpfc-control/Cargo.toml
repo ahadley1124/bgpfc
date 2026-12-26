@@ -8,6 +8,7 @@ rust-version.workspace = true
 description = "Unix-socket control protocol, HTTP/1.1 server and JSON writer"
 
 [dependencies]
+bgpfc-wire = { workspace = true }
 
 [lints]
 workspace = true

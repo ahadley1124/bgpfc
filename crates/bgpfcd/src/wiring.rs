@@ -530,6 +530,9 @@ fn way(way: &ast::Way) -> Way {
         ast::Way::Link(name) => Way::Link(name.clone()),
         ast::Way::Unreachable => Way::Drop(Hop::UNREACHABLE),
         ast::Way::Prohibit => Way::Drop(Hop::PROHIBIT),
+        ast::Way::Several(all) => {
+            Way::Several(all.iter().map(|(w, n)| (self::way(w), *n)).collect())
+        }
     }
 }
 
@@ -572,6 +575,7 @@ pub(crate) const fn igp_cost(config: &bgpfc_config::Config) -> IgpCost {
     match config.igp_cost {
         ast::IgpCost::Off => IgpCost::Off,
         ast::IgpCost::KernelMetric => IgpCost::KernelMetric,
+        ast::IgpCost::Learned => IgpCost::Learned,
     }
 }
 

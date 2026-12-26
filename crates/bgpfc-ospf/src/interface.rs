@@ -95,7 +95,7 @@ impl Interface {
             Kind::Broadcast => InterfaceState::Waiting,
             Kind::Passive | Kind::Loopback => InterfaceState::Passive,
         };
-        let wait = std::time::Duration::from_secs(config.dead.into());
+        let wait = std::time::Duration::from_secs(config.wait.into());
         Interface {
             state,
             designated: NOBODY,

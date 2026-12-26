@@ -873,7 +873,7 @@ impl Rib {
         self.recount_all(now, out);
         self.s.deferral.remove(family);
         self.s.cancel_timers(|w| w == What::Deferral(family));
-        if self.s.multipath.enabled() {
+        if self.s.may_share() {
             // The caller asks for the hops ([`Rib::fib_routes_of`]): only
             // note them.
             self.share_again(family, &mut Discard);

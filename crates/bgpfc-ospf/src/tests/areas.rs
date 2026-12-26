@@ -6,10 +6,10 @@ use std::time::Duration;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Afi;
 
-use super::net::{ALL, Link, Net, loopback, network};
+use super::net::{ALL, Link, Net, address, loopback, network};
 use super::{p, rid};
 use crate::config::BACKBONE;
-use crate::{AreaConfig, AreaKind, External, Kind, PathKind, Range, Stub};
+use crate::{AreaConfig, AreaKind, Config, External, Kind, PathKind, Range, Stub};
 
 const SECOND: Duration = Duration::from_secs(1);
 const ONE: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 1);
@@ -72,6 +72,7 @@ const EXTERNAL: External = External {
     type_2: true,
     metric: 7,
     tag: 42,
+    forward: None,
 };
 
 #[test]
@@ -201,6 +202,7 @@ fn what_is_outside_is_known_everywhere() {
             type_2: false,
             metric: 100,
             tag: 0,
+            forward: None,
         };
         net.with(3, |o, now, out| {
             o.set_external(outside(afi), Some(first), now);
@@ -327,9 +329,14 @@ fn a_not_so_stubby_area_has_an_outside_of_its_own() {
             assert_eq!(kind, Some(expected));
             // Which the border routers do not take from each other (§2.5 step 3).
             assert_eq!(route(&net, 2, everything(afi)), None);
-            // The translator goes, and the other takes over (§3.1).
-            net.cut(3, false);
+            // The other takes over where the translator cannot be reached over the backbone
+            // (§3.1: "as ASBRs over the AS's transit topology"), though it is there in the area,
+            // and has nobody to tell.
             net.cut(4, false);
+            net.run(20 * SECOND);
+            assert_eq!(net.told[&3][&outside(afi)].router, rid(2));
+            assert!([2, 4].iter().all(|r| net.routers[r].translates(ONE)));
+            net.cut(3, false);
             net.run(20 * SECOND);
             assert_eq!(net.told[&3][&outside(afi)].router, rid(2));
             net.with(1, |o, now, out| {
@@ -338,6 +345,94 @@ fn a_not_so_stubby_area_has_an_outside_of_its_own() {
             });
             net.run(20 * SECOND);
             assert_eq!(route(&net, 3, outside(afi)), None);
+        }
+    }
+}
+
+/// A border router that tells only the backbone of its own external routes, and one that has
+/// a not-so-stubby area alone.
+#[test]
+fn an_area_may_be_spared_external_routes_of_its_border_router() {
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        let stub = Stub {
+            summaries: true,
+            default_cost: 5,
+        };
+        build(&mut net, &of(AreaKind::Nssa(stub)));
+        net.with(2, |o, now, out| {
+            let config = o.config().clone();
+            let quiet = Config {
+                nssa_externals: false,
+                ..config
+            };
+            o.reconfigure(quiet, now, out);
+            o.set_external(outside(afi), Some(EXTERNAL), now);
+            o.settle(now, out);
+        });
+        net.run(20 * SECOND);
+        assert_eq!(route(&net, 1, outside(afi)), None);
+        assert_eq!(net.told[&3][&outside(afi)].router, rid(2));
+    }
+}
+
+/// RFC 2328 §12.4.4.1: with a forwarding address others go to that router themselves, and it
+/// does not go by whoever told of it.
+#[test]
+fn others_go_to_a_forwarding_address_themselves() {
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        build(&mut net, &AreaConfig::default());
+        // 3 has the route through 4, which is on its link.
+        let through = External {
+            forward: Some(address(afi, 4, 4)),
+            ..EXTERNAL
+        };
+        net.with(3, |o, now, out| {
+            o.set_external(outside(afi), Some(through), now);
+            o.settle(now, out);
+        });
+        net.run(20 * SECOND);
+        // Not by 2 and 3, which is 20 to 3 and then the link to 4.
+        let path = &net.told[&1][&outside(afi)];
+        assert_eq!((path.router, path.cost), (rid(3), 30), "{version:?}");
+        assert_eq!(path.hops, net.told[&1][&loopback(afi, 4)].hops);
+        assert_eq!(route(&net, 4, outside(afi)), None);
+    }
+}
+
+/// Routes from outside that two routers tell of alike are used together, or one of them.
+#[test]
+fn external_routes_alike_are_merged_or_not() {
+    for merge in [true, false] {
+        for (version, afi) in ALL {
+            let mut net = Net::new(version, afi);
+            for r in 1..=3 {
+                net.add_router(r, &[(BACKBONE, AreaConfig::default())]);
+            }
+            net.connect(1, point_to_point(BACKBONE, 1, 2, 10));
+            net.connect(2, point_to_point(BACKBONE, 1, 3, 10));
+            net.with(1, |o, now, out| {
+                let config = Config {
+                    merge_externals: merge,
+                    ..o.config().clone()
+                };
+                o.reconfigure(config, now, out);
+            });
+            net.run(30 * SECOND);
+            for r in [2, 3] {
+                net.with(r, |o, now, out| {
+                    o.set_external(outside(afi), Some(EXTERNAL), now);
+                    o.settle(now, out);
+                });
+            }
+            net.run(20 * SECOND);
+            let path = &net.told[&1][&outside(afi)];
+            if merge {
+                assert_eq!(path.hops.len(), 2, "{version:?}");
+            } else {
+                assert_eq!((path.hops.len(), path.router), (1, rid(3)), "{version:?}");
+            }
         }
     }
 }

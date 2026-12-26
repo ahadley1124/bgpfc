@@ -75,6 +75,8 @@ pub enum Way {
     Unreachable,
     /// `prohibit`.
     Prohibit,
+    /// Several of the first and the third kind, each with its `weight`.
+    Several(Vec<(Way, u16)>),
 }
 
 /// An `aggregate` block (RFC 4271 §9.2.2.2, RFC 9774 §5).
@@ -121,6 +123,9 @@ pub enum IgpCost {
     Off,
     /// The metric of the kernel route the next hop resolves through.
     KernelMetric,
+    /// That of the protocol that has found the route, as in BIRD: none on a network of ours,
+    /// and one above all others where no protocol says.
+    Learned,
 }
 
 /// `maximum-paths` and `multipath-relax`: how many routes to a destination,

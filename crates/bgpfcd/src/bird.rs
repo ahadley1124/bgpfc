@@ -134,6 +134,13 @@ impl Session<'_> {
         if self.restricted && command.is_restricted() {
             return out.end(code::DENIED, "Access denied");
         }
+        if matches!(command, Command::ShowOspf(_))
+            && self
+                .view()
+                .is_ok_and(|v| !crate::igpd::protocols(&v.config).is_empty())
+        {
+            return self.ospf(line, out);
+        }
         let answered = match self.run(&command, out) {
             Ok((code, text)) | Err(Failed::Said(code, text)) => out.end(code, &text),
             Err(Failed::Io(e)) => Err(e),
@@ -142,6 +149,19 @@ impl Session<'_> {
             let _ = self.ctx.coord.send(CoordMsg::Bird(ask));
         }
         answered
+    }
+
+    /// What `line` asks of OSPF.
+    fn ospf(&self, line: &str, out: &mut dyn Out) -> io::Result<()> {
+        let mut lines = match self.ctx.igpd.ask(line) {
+            Ok(lines) => lines,
+            Err(e) => return out.end(code::RELOAD_FAILED, &e),
+        };
+        let last = lines.pop().unwrap_or_default();
+        for (code, text) in lines {
+            out.line(code, &text)?;
+        }
+        out.end(last.0, &last.1)
     }
 
     /// What names stand for in `line`: those of the configuration, if there is a filter or
@@ -170,6 +190,7 @@ impl Session<'_> {
             Command::ShowSymbols { class, name } => self.symbols(*class, name.as_deref(), out),
             Command::ShowBfdSessions(args) => self.bfd(args, out),
             Command::ShowMplsRanges => self.labels(out),
+            // `answer` has asked for those.
             Command::ShowOspf(o) => Err(Session::not_running("OSPF", o.name.as_deref())),
             Command::ShowOther { kind, name } => Err(Session::not_running(kind, name.as_deref())),
             Command::Disable { which, message } => {

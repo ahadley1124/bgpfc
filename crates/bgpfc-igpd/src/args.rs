@@ -1,5 +1,6 @@
 //! The command line.
 
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 /// Usage text, also printed on a bad argument.
@@ -8,6 +9,10 @@ usage: bgpfc-igpd -c FILE [--check]
 
   -c, --config FILE   configuration file (docs/igp.md)
   --check             read and check FILE and the keys it names, then exit
+  --under ROUTER-ID   run the OSPF of FILE, in BIRD's language, for the bgpfcd that has
+                      started this (docs/bird.md)
+  --user USER         be USER, of --group or else of USER's own, once FILE is read, and keep
+  --group GROUP       only the right to raw sockets
 ";
 
 /// Parsed arguments.
@@ -17,6 +22,10 @@ pub(crate) struct Args {
     pub(crate) config: PathBuf,
     /// Check it and exit.
     pub(crate) check: bool,
+    /// bgpfcd has started us, and says which router ID we have.
+    pub(crate) under: Option<Ipv4Addr>,
+    /// Who to be instead of root, and of which group.
+    pub(crate) user: Option<(String, Option<String>)>,
 }
 
 /// Parse the words after the name of the program.
@@ -24,7 +33,8 @@ pub(crate) struct Args {
 /// # Errors
 /// What is wrong with them; nothing for `--help`.
 pub(crate) fn parse(words: &[String]) -> Result<Args, String> {
-    let (mut config, mut check) = (None, false);
+    let (mut config, mut check, mut under) = (None, false, None);
+    let (mut user, mut group) = (None, None);
     let mut words = words.iter();
     while let Some(word) = words.next() {
         match word.as_str() {
@@ -35,12 +45,30 @@ pub(crate) fn parse(words: &[String]) -> Result<Args, String> {
                 config = Some(PathBuf::from(value));
             }
             "--check" => check = true,
+            "--user" | "--group" => {
+                let value = words.next().ok_or_else(|| format!("{word} needs a name"))?;
+                let to = if word == "--user" {
+                    &mut user
+                } else {
+                    &mut group
+                };
+                *to = Some(value.clone());
+            }
+            "--under" => {
+                let id = words.next().and_then(|id| id.parse().ok());
+                under = Some(id.ok_or_else(|| format!("{word} needs a router ID"))?);
+            }
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument {other}")),
         }
     }
     let config = config.ok_or("-c FILE is required")?;
-    Ok(Args { config, check })
+    Ok(Args {
+        config,
+        check,
+        under,
+        user: user.map(|u| (u, group)),
+    })
 }
 
 #[cfg(test)]

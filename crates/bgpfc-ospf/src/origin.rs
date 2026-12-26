@@ -618,6 +618,7 @@ impl Ospf {
             _ => vec![prefix],
         };
         let mut out = Vec::new();
+        let tells = self.config.nssa_externals;
         let places = [(At::As, None, basis.normal)].into_iter().chain(
             (self.config.areas.iter())
                 .filter(|(_, a)| a.kind.is_nssa())
@@ -626,7 +627,7 @@ impl Ospf {
                     (
                         At::Area(*area),
                         there.and_then(|(_, f)| *f),
-                        there.is_some(),
+                        there.is_some() && (tells || self.config.areas.len() == 1),
                     )
                 }),
         );
@@ -654,7 +655,10 @@ impl Ospf {
                     options: if translate { PROPAGATE } else { 0 },
                     type_2: e.type_2,
                     metric: e.metric,
-                    forward: forward.filter(|_| translate),
+                    forward: match kind {
+                        LsType::NSSA => e.forward.or(forward).filter(|_| translate),
+                        _ => e.forward,
+                    },
                     tag: e.tag,
                 };
                 let options = match (version, kind) {

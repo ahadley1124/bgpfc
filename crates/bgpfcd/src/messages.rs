@@ -352,6 +352,10 @@ pub(crate) enum Which {
     Installed,
     /// Those that it is not.
     NotInstalled,
+    /// The routes in use that the IGP in this place among all tells others of.
+    Told(usize),
+    /// Those that it does not, but for its own, which are of the source with this number.
+    NotTold(usize, u16),
 }
 
 /// A question for the RIB thread.
@@ -381,6 +385,8 @@ pub(crate) enum RibQuery {
     FlowRules,
     /// Every route of our own.
     Own,
+    /// How many routes each of so many IGPs tells others of.
+    Told(usize),
     /// The peers with routes in the Adj-RIBs-In.
     Sources,
     /// The Adj-RIBs-In of a family, the destinations after `after`: a page.
@@ -473,6 +479,8 @@ pub(crate) enum RibReply {
     Routes(Vec<RouteReport>),
     /// Answer to [`RibQuery::Totals`].
     Totals(bgpfc_rib::Totals),
+    /// Answer to [`RibQuery::Told`].
+    Told(Vec<usize>),
     /// Answer to [`RibQuery::Own`].
     Own(Vec<RouteReport>),
     /// Answer to [`RibQuery::Sources`].
@@ -794,6 +802,8 @@ pub(crate) enum RibMsg {
     SetMultipath(bgpfc_rib::Multipath),
     /// Where the interior cost to a next hop comes from from now on.
     SetIgpCost(IgpCost),
+    /// What is to be known of OSPF.
+    Igp(crate::igpd::IgpMsg),
     /// The routes of our own from now on; sent after a change of the
     /// policies as well.
     SetOrigination(Origination),

@@ -1,5 +1,5 @@
-bird-refused.conf:12:25: bgpfcd has one next hop for a static route
-  protocol static { ipv4; route 198.51.100.0/24 via 192.0.2.1 via 192.0.2.2; }
+bird-refused.conf:12:25: bgpfcd has no `onlink` for static routes
+  protocol static { ipv4; route 198.51.100.0/24 via 192.0.2.1 via 192.0.2.2 onlink; }
                           ^
 bird-refused.conf:13:34: bgpfcd tells filters nothing of `gw` (the filter bad, line 7)
   template bgp T { local as 65000; ipv4 { import filter bad; export all; }; }
@@ -16,3 +16,45 @@ bird-refused.conf:14:61: `prefer older`: bgpfcd compares router IDs (RFC 4271 §
 bird-refused.conf:15:1: bgpfcd has `igp metric` for all neighbors or for none
   protocol bgp b from T { neighbor 192.0.2.4 as 65004; igp metric off; }
   ^
+bird-refused.conf:17:3: filters cannot set `gw` with bgpfcd (the filter, line 17)
+    ipv4 { export filter { gw = 10.0.0.1; accept; }; };
+    ^
+bird-refused.conf:18:12: bgpfc has no `graceful restart` for OSPF
+    graceful restart yes;
+             ^
+bird-refused.conf:19:7: bgpfc has no `vpn pe` for OSPF
+    vpn pe;
+        ^
+bird-refused.conf:21:5: bgpfc has no `external` for OSPF
+      external { 10.0.0.0/8; };
+      ^
+bird-refused.conf:22:5: bgpfc has no `translator` for OSPF
+      translator;
+      ^
+bird-refused.conf:23:26: bgpfc has no `stubnet ... summary` for OSPF
+      stubnet 10.0.0.0/8 { summary; };
+                           ^
+bird-refused.conf:24:21: bgpfc has no `type nonbroadcast` or `pointomultipoint` for OSPF
+      interface "a" { type nbma; bfd; ttl security; ecmp weight 3; };
+                      ^
+bird-refused.conf:24:32: bgpfc has no `bfd` for OSPF
+      interface "a" { type nbma; bfd; ttl security; ecmp weight 3; };
+                                 ^
+bird-refused.conf:24:41: bgpfc has no `ttl security` for OSPF
+      interface "a" { type nbma; bfd; ttl security; ecmp weight 3; };
+                                          ^
+bird-refused.conf:24:63: bgpfc has no `ecmp weight` for OSPF
+      interface "a" { type nbma; bfd; ttl security; ecmp weight 3; };
+                                                                ^
+bird-refused.conf:25:5: `authentication` needs a `password`
+      interface "b" { authentication cryptographic; };
+      ^
+bird-refused.conf:26:5: bgpfc has one `password` for simple authentication
+      interface "c" { authentication simple; password "a"; password "b"; };
+      ^
+bird-refused.conf:27:5: bgpfc has no `keyed sha1` for OSPF
+      interface "d" { authentication cryptographic; password "a" { algorithm keyed sha1; }; };
+      ^
+bird-refused.conf:29:3: an area has one `area` here
+    area 1 { };
+    ^

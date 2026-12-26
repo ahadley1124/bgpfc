@@ -23,6 +23,9 @@ OSPF is tested with BIRD and FRR, and IS-IS with FRR, as BIRD has none. There ar
 virtual links, no NBMA or point-to-multipoint networks, no narrow metrics of IS-IS, no
 graceful restart and no BFD. `COMPLIANCE.md` has the whole list.
 
+The OSPF of a configuration in BIRD's language needs no file for this daemon: bgpfcd starts it
+with `--under` by itself ([`bird.md`](bird.md)).
+
 ## Run
 
 ```sh

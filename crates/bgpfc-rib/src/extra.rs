@@ -2,6 +2,10 @@
 //! BGP compares, and attributes of the operator's own, for export policy to see. None of it
 //! is ever sent.
 
+use std::sync::Arc;
+
+use crate::multipath::Weighted;
+
 /// What a route has besides its attributes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Extra {
@@ -11,6 +15,8 @@ pub struct Extra {
     /// Which of several sources of our own routes it is from, by a number that the
     /// configuration gives them.
     pub source: Option<u16>,
+    /// Where it goes, if that is several ways at once; its next hop is the first of them.
+    pub hops: Option<Arc<[Weighted]>>,
     /// The operator's own attributes, each by a number and in octets that policy alone knows
     /// the meaning of; in the order of the numbers.
     pub own: Vec<(u32, Box<[u8]>)>,

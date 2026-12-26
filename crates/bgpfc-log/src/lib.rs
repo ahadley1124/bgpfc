@@ -158,7 +158,12 @@ pub fn log(level: Level, msg: &str, fields: &[Field<'_>]) {
         return;
     }
     let line = format_line(SystemTime::now(), level, msg, fields);
-    let line = REWRITE.get().map_or(Cow::Borrowed(&line[..]), |f| f(&line));
+    put(level, &line);
+}
+
+/// Write `line` to wherever it belongs.
+fn put(level: Level, line: &str) {
+    let line = REWRITE.get().map_or(Cow::Borrowed(line), |f| f(line));
     if target::write(level, &line) {
         return;
     }
@@ -167,6 +172,22 @@ pub fn log(level: Level, msg: &str, fields: &[Field<'_>]) {
     let stderr = std::io::stderr();
     let mut out = stderr.lock();
     let _ = out.write_all(line.as_bytes());
+}
+
+/// Write a line that another process has made with this crate: `rest` is what it has after its
+/// level.
+pub fn hand_on(level: Level, rest: &str) {
+    if !enabled(level) {
+        return;
+    }
+    let mut line = String::with_capacity(40 + rest.len());
+    push_timestamp(&mut line, SystemTime::now());
+    line.push(' ');
+    line.push_str(level.as_str());
+    line.push(' ');
+    line.push_str(rest);
+    line.push('\n');
+    put(level, &line);
 }
 
 /// Render a complete line, including the trailing newline. Pure, so that it

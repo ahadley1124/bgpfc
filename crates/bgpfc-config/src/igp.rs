@@ -15,7 +15,8 @@ use bgpfc_isis as isis;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Afi;
 
-use crate::ast::{FibMode, PrefixList};
+use crate::ast::{self, FibMode, PrefixList};
+use crate::bird::Interface;
 use crate::error::Pos;
 use crate::files::Files;
 use crate::{ConfigErrors, LoadError, lower};
@@ -74,6 +75,8 @@ impl Default for Fib {
 pub struct Ospf {
     /// Where it is.
     pub pos: Pos,
+    /// What a file in BIRD's language calls it.
+    pub name: Option<String>,
     /// 2, or 3 with `v3`.
     pub version: u8,
     /// `family ipv4|ipv6`: whose routes these are; in version 3 either.
@@ -85,6 +88,9 @@ pub struct Ospf {
     pub reference_bandwidth: u32,
     /// `maximum-paths`.
     pub max_paths: u8,
+    /// `merge external` of BIRD's language: whether routes from outside that several routers
+    /// tell of alike are used together, as they are in our own.
+    pub merge_externals: bool,
     /// `stub-router`: have others go around us (RFC 6987).
     pub stub_router: bool,
     /// `redistribute { ... }`, in order.
@@ -192,6 +198,9 @@ pub struct Area {
     pub kind: AreaKind,
     /// `range PREFIX [not-advertise]`, and whether it is advertised.
     pub ranges: Vec<(Prefix, bool)>,
+    /// Networks that are told of as if we were on them, each with its cost: `stubnet` of
+    /// BIRD's language.
+    pub stubnets: Vec<(Prefix, u16)>,
     /// `interface NAME { ... }`.
     pub interfaces: Vec<OspfInterface>,
 }
@@ -223,6 +232,8 @@ pub struct OspfInterface {
     pub pos: Pos,
     /// Its name; with a `*` at its end, all that begin so.
     pub name: String,
+    /// Patterns in place of a name, in BIRD's language.
+    pub among: Vec<Interface>,
     /// `cost`.
     pub cost: Option<u16>,
     /// `type`; by default as the kernel has it.
@@ -231,6 +242,8 @@ pub struct OspfInterface {
     pub hello: u16,
     /// `dead-interval`; four times the other by default (RFC 2328 §C.3).
     pub dead: u32,
+    /// `wait` of BIRD's language; `dead` in our own (RFC 2328 §9.1).
+    pub wait: Option<u32>,
     /// `retransmit-interval`.
     pub retransmit: u16,
     /// `transmit-delay`.
@@ -261,6 +274,8 @@ pub enum Auth {
     None,
     /// `password-file`: for all to read (RFC 2328 §D.2, RFC 1142 §9.5).
     Password(PathBuf),
+    /// The same, with a password that stands in the file, in BIRD's language.
+    Plain(ast::Key),
     /// `key ID { ... }`: digests; the first signs.
     Keys(Vec<Key>),
 }
@@ -276,6 +291,8 @@ pub struct Key {
     pub secret_file: PathBuf,
     /// `secret-format hex`.
     pub hex: bool,
+    /// One that stands in the file, in BIRD's language.
+    pub secret: Option<ast::Key>,
 }
 
 /// What makes the digests of a key.
@@ -308,6 +325,26 @@ fn parse_from(name: &str, text: &str, path: Option<&Path>) -> Result<Config, Con
         return Err(ConfigErrors::new(files, errors));
     }
     lower::lower_igp(&statements).map_err(|errors| ConfigErrors::new(files, errors))
+}
+
+impl Config {
+    /// What of `config`, which is in BIRD's language, is for OSPF: the routes go to bgpfcd
+    /// and not to the kernel.
+    #[must_use]
+    pub fn of_bird(config: &ast::Config) -> Config {
+        let ospf = config.bird.iter().flat_map(|b| &b.ospf);
+        Config {
+            router_id: config.router_id.to_u32().into(),
+            log_level: config.log_level,
+            netns: None,
+            socket: None,
+            bird_socket: None,
+            fib: Fib::default(),
+            prefix_lists: Vec::new(),
+            ospf: ospf.map(|o| o.run.clone()).collect(),
+            isis: None,
+        }
+    }
 }
 
 /// Read and parse a file.
