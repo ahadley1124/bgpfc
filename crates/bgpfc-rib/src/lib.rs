@@ -129,6 +129,7 @@ use bgpfc_wire::types::{AddressFamily, Asn, PathId, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 
 use crate::edge::Edge;
+use crate::export::Encoded;
 use crate::flows::{Flows, Unicast};
 pub use attr_set::AttrSet;
 pub use attrs::{Forward, Marks, OriginSaid, PathAttrs};
@@ -683,6 +684,14 @@ pub enum Output {
     /// There is no label left to give: routes with next hops that have none do not go to
     /// neighbors that have routes with labels. The caller logs it.
     OutOfLabels,
+    /// Routes that no message to the peer has room for, which it is told are gone
+    /// (RFC 4271 §9.2); the caller logs it.
+    NotSent {
+        /// The peer.
+        peer: IpAddr,
+        /// Which.
+        unsent: export::Unsent,
+    },
     /// Something could not be encoded for a peer; the caller logs it.
     EncodeFailed {
         /// The peer.
@@ -4771,18 +4780,27 @@ impl Sessions {
         if batch.is_empty() {
             return;
         }
-        out.put(match batch.encode(cx.us, family, to, &cx.names) {
-            // Every route was past the limit.
-            Ok(messages) if messages.is_empty() => return,
-            Ok(messages) => Output::Send {
-                peer: to.addr,
-                messages,
-            },
-            Err(error) => Output::EncodeFailed {
+        match batch.encode(cx.us, family, to, &cx.names) {
+            Ok(Encoded { messages, unsent }) => {
+                // None if every route was past the limit.
+                if !messages.is_empty() {
+                    out.put(Output::Send {
+                        peer: to.addr,
+                        messages,
+                    });
+                }
+                if let Some(unsent) = unsent {
+                    out.put(Output::NotSent {
+                        peer: to.addr,
+                        unsent,
+                    });
+                }
+            }
+            Err(error) => out.put(Output::EncodeFailed {
                 peer: to.addr,
                 error,
-            },
-        });
+            }),
+        }
     }
 }
 

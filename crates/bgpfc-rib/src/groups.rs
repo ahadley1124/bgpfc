@@ -12,13 +12,12 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use bgpfc_wire::error::EncodeError;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn};
 
 use crate::attr_set::AttrSet;
 use crate::edge::Edge;
-use crate::export::{self, Batch};
+use crate::export::{self, Batch, Encoded};
 use crate::pacing::Pacing;
 use crate::store::{PeerId, Route};
 use crate::{
@@ -287,13 +286,25 @@ impl Sessions {
             }
             let to = &self.peer(g.members[0]).info;
             match s.batch.encode(self.cx.us, g.family, to, &self.cx.names) {
-                Ok(messages) if messages.is_empty() => {}
-                Ok(messages) => out.put(Output::SendAll {
-                    peers: Arc::clone(&g.addrs),
-                    but: s.but.map(|id| self.peer(id).info.addr),
-                    messages,
+                Ok(Encoded { messages, unsent }) => {
+                    if !messages.is_empty() {
+                        out.put(Output::SendAll {
+                            peers: Arc::clone(&g.addrs),
+                            but: s.but.map(|id| self.peer(id).info.addr),
+                            messages,
+                        });
+                    }
+                    if let Some(unsent) = unsent {
+                        self.each(g, s.but, out, |peer| Output::NotSent {
+                            peer,
+                            unsent: unsent.clone(),
+                        });
+                    }
+                }
+                Err(error) => self.each(g, s.but, out, |peer| Output::EncodeFailed {
+                    peer,
+                    error: error.clone(),
                 }),
-                Err(error) => self.not_encoded(g, s.but, &error, out),
             }
             for a in s.batch.take_sets() {
                 self.nexthops.pool.release(a);
@@ -301,18 +312,16 @@ impl Sessions {
         }
     }
 
-    fn not_encoded(
+    /// Say `what` of each of `g` but for `but`.
+    fn each(
         &self,
         g: &Group,
         but: Option<PeerId>,
-        error: &EncodeError,
         out: &mut impl Sink,
+        what: impl Fn(IpAddr) -> Output,
     ) {
         for id in g.members.iter().filter(|id| Some(**id) != but) {
-            out.put(Output::EncodeFailed {
-                peer: self.peer(*id).info.addr,
-                error: error.clone(),
-            });
+            out.put(what(self.peer(*id).info.addr));
         }
     }
 

@@ -1286,6 +1286,7 @@ fn a_batch_without_identifiers_for_a_peer_sent_paths_is_an_error_not_a_panic() {
         batch
             .encode(Asn(65_000).into(), V4, &to, &crate::Names::default())
             .unwrap()
+            .messages
             .len(),
         2
     );

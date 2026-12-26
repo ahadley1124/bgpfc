@@ -465,6 +465,14 @@ impl PathAttrs {
         true
     }
 
+    /// Leave out what is discarded where it is malformed, with the route kept (RFC 7606 §7.6
+    /// and §7.7, RFC 7311 §3.2); whether there was any.
+    pub(crate) fn discard(&mut self) -> bool {
+        let atomic = std::mem::take(&mut self.atomic_aggregate);
+        let aggregator = self.aggregator.take().is_some();
+        self.aigp.take().is_some() || aggregator || atomic
+    }
+
     /// Leave out the attribute `code`; whether there was one.
     pub(crate) fn remove_unknown(&mut self, code: u8) -> bool {
         let has = self.unknown.iter().any(|u| u.code == code);

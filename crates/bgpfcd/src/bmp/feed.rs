@@ -20,8 +20,10 @@ use bgpfc_bmp::{Peer, Route, Stat, View, stat};
 use bgpfc_config::ast::BmpView;
 use bgpfc_fsm::Session;
 use bgpfc_rib::attrs::announced;
+use bgpfc_rib::export::Encoded;
 use bgpfc_rib::{AttrSet, Batch, Change, Names, Output, PathAttrs, Rib, Sink, Watch};
 use bgpfc_wire::capability::{Capability, NextHopEncoding};
+use bgpfc_wire::error::EncodeError;
 use bgpfc_wire::header::{MessageType, frame};
 use bgpfc_wire::mp::MpReach;
 use bgpfc_wire::open::OpenMessage;
@@ -620,7 +622,7 @@ impl Feed {
                 }
                 // What it was sent, so with what the session rewrites.
                 let sent = batch.encode(self.us, family, info, rib.names());
-                for m in sent.unwrap_or_else(|e| failed(&e)) {
+                for m in in_messages(sent) {
                     put((Some(*addr), View::AdjRibOut), !info.four_octet_as, &m);
                 }
             }
@@ -755,14 +757,25 @@ fn withdraw(batch: &mut Batch, prefix: Prefix, id: Option<PathId>) {
 
 /// The batch in UPDATE messages.
 fn described(batch: &Batch, family: AddressFamily, names: &Names) -> Vec<Vec<u8>> {
-    batch.describe(family, names).unwrap_or_else(|e| failed(&e))
+    in_messages(batch.describe(family, names))
 }
 
-/// A route the stations are not told of: one with attributes no message has
-/// room for.
-fn failed(e: &bgpfc_wire::error::EncodeError) -> Vec<Vec<u8>> {
-    bgpfc_log::error!("bmp: cannot encode update", error = e);
-    Vec::new()
+/// The messages, and a word in the log on the routes that have no room in one, of which the
+/// stations are told that they are gone, as neighbors are.
+fn in_messages(encoded: Result<Encoded, EncodeError>) -> Vec<Vec<u8>> {
+    let encoded = encoded.unwrap_or_else(|e| {
+        bgpfc_log::error!("bmp: cannot encode update", error = e);
+        Encoded::default()
+    });
+    if let Some(unsent) = &encoded.unsent {
+        bgpfc_log::error!(
+            "bmp: no update has room for routes",
+            routes = unsent.routes,
+            first = unsent.first,
+            error = unsent.error
+        );
+    }
+    encoded.messages
 }
 
 #[cfg(test)]

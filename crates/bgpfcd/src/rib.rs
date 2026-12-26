@@ -1711,6 +1711,13 @@ impl Sink for Deliver<'_> {
                 but,
                 messages,
             } => self.share(&peers, but, &messages),
+            Output::NotSent { peer, unsent } => bgpfc_log::error!(
+                "rib: routes withdrawn, as no update has room for them",
+                peer = peer,
+                routes = unsent.routes,
+                first = unsent.first,
+                error = unsent.error
+            ),
             Output::EncodeFailed { peer, error } => {
                 bgpfc_log::error!("rib: cannot encode update", peer = peer, error = error);
             }
