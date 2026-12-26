@@ -1,5 +1,6 @@
 //! Interfaces, memory, names, BFD sessions and labels.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -8,6 +9,7 @@ use bgpfc_birdc::command::{Protocols, ShowBfd};
 use bgpfc_birdc::reply::code;
 use bgpfc_fib::interfaces::{Interface, Watch};
 use bgpfc_filter::Symbol;
+use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
 
 use super::protocols::seconds;
@@ -71,10 +73,15 @@ pub(super) fn interfaces(summary: bool, out: &mut dyn Out) -> Done {
         let v4 = i.addresses.iter().filter(|(a, _)| a.is_ipv4());
         let v6 = i.addresses.iter().filter(|(a, _)| a.is_ipv6());
         let mut preferred = [true, true];
+        let mut before = HashSet::new();
         for (a, len) in v4.chain(v6) {
             let first = &mut preferred[usize::from(a.is_ipv6())];
+            // As the kernel has it: another one of the same network came first.
+            let is_new = before.insert(Prefix::new(*a, *len));
             let how = if std::mem::replace(first, false) {
                 "Preferred, "
+            } else if a.is_ipv4() && !is_new {
+                "Secondary, "
             } else {
                 ""
             };

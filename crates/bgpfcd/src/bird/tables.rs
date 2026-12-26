@@ -9,6 +9,9 @@ use bgpfc_birdc::command::{Destination, ShowRoute, Stats, Tables};
 use bgpfc_birdc::reply::{Out, code};
 use bgpfc_config::Config;
 use bgpfc_config::bird::{Providers, Settings, net_word};
+use bgpfc_filter::Filter;
+use bgpfc_filter::value::Net;
+use bgpfc_policy::bird;
 use bgpfc_rpki::Vrp;
 use bgpfc_rtr::client::Status as RtrStatus;
 use bgpfc_wire::types::AddressFamily;
@@ -18,6 +21,9 @@ use super::protocols::channel;
 use super::route::Counts;
 use super::{Failed, Session};
 use crate::control;
+
+/// No table has what was asked for.
+pub(super) const NO_TABLES: &str = "No valid tables";
 
 /// What a table has in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,8 +170,7 @@ pub(super) fn asked(r: &ShowRoute, v: &View) -> Result<Vec<Listed>, Failed> {
         tables.retain(|t| t.kind == "aspa");
     }
     if tables.is_empty() {
-        let text = "No valid tables".to_owned();
-        return Err(Failed::Said(code::PARSE_ERROR, text));
+        return Err(Failed::Said(code::PARSE_ERROR, NO_TABLES.to_owned()));
     }
     Ok(tables)
 }
@@ -190,12 +195,15 @@ struct Look<T> {
     net: fn(&T) -> String,
     /// What it has with `all` besides what each has.
     more: fn(&T) -> Option<String>,
+    /// As filters have it.
+    seen: fn(&T) -> Net,
 }
 
 const ROAS: Look<Vrp> = Look {
     same: |a, b| a == b,
     net: |v| roa(*v),
     more: |_| None,
+    seen: |v| Net::Roa(v.prefix(), v.max_len(), v.asn().0),
 };
 
 const ASPAS: Look<Providers> = Look {
@@ -208,6 +216,7 @@ const ASPAS: Look<Providers> = Look {
         }
         Some(format!("\taspa_providers: {}", all.join(" ")))
     },
+    seen: |a| Net::Aspa(a.0),
 };
 
 impl Session<'_> {
@@ -307,14 +316,8 @@ impl Session<'_> {
         if r.exports.is_some() || r.channel_table.is_some() || r.filtered {
             return Ok(Counts::default());
         }
-        if r.filter.is_some() {
-            // Among all tables these are only passed by.
-            if r.tables == Tables::Usual {
-                return Ok(Counts::default());
-            }
-            let text = "bgpfcd has filters for routes to IP prefixes, and not for ROAs";
-            return Err(Failed::Said(code::PARSE_ERROR, text.to_owned()));
-        }
+        let filter = r.filter.as_ref().map(|f| (f, self.validity()));
+        let filter = filter.as_ref();
         if holds == Holds::Aspas {
             let own = settings.aspas.iter().cloned();
             let sources = self.records(settings, own, |s| {
@@ -330,7 +333,7 @@ impl Session<'_> {
                     s.records.retain(|a| a.0 == n);
                 }
             }
-            return show_records(&sources, &ASPAS, r, started, name, out);
+            return show_records(&sources, (&ASPAS, filter), r, started, name, out);
         }
         let is_asked = |v: &Vrp| Holds::Roas(v.prefix().addr().is_ipv6()) == holds;
         let own = settings.roas.iter().map(|(name, vrps)| {
@@ -340,7 +343,7 @@ impl Session<'_> {
         let sources = self.records(settings, own, |s| {
             Some(s.vrps.as_ref()?.iter().filter(is_asked).collect())
         });
-        show_records(&sources, &ROAS, r, started, name, out)
+        show_records(&sources, (&ROAS, filter), r, started, name, out)
     }
 }
 
@@ -355,7 +358,7 @@ fn cache_name(settings: &Settings, status: &RtrStatus) -> Arc<str> {
 
 fn show_records<T: Ord>(
     sources: &[Source<T>],
-    look: &Look<T>,
+    (look, filter): (&Look<T>, Option<&(&Arc<Filter>, bird::Records)>),
     r: &ShowRoute,
     started: &str,
     name: &mut dyn FnMut(&mut dyn Out) -> std::io::Result<()>,
@@ -384,6 +387,13 @@ fn show_records<T: Ord>(
         counts.routes += 1;
         counts.networks += usize::from(is_new);
         if r.protocol.as_ref().is_some_and(|p| *s.protocol != **p) {
+            continue;
+        }
+        let wants = |(f, records): &(&Arc<Filter>, bird::Records)| {
+            let of = (&s.protocol, s.preference);
+            bird::shows_record(f, (look.seen)(record), of, s.is_static, records)
+        };
+        if !filter.is_none_or(wants) {
             continue;
         }
         counts.shown += 1;

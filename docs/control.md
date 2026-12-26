@@ -131,8 +131,8 @@ for the other families `vpn4tab`, `flow4tab` and so on.
 | Command | In bgpfcd |
 |---|---|
 | `show status`, `show protocols [all] [NAME\|"PATTERN"]`, `show interfaces [summary]`, `show threads`, `show symbols`, `show static`, `show bfd sessions`, `show mpls ranges` | as in BIRD |
-| `show route [[for\|in] NET\|IP] [table T\|all] [filter { ... }\|where EXPRESSION] [all] [primary] [filtered] [export\|preexport\|noexport\|exported P] [protocol P] [stats\|count]` | as in BIRD. The networks are in order. The time of a route is when it last changed with `route-times yes` or `bgpfcd --route-times`, and otherwise when the session it came in came up: to keep it for each route takes some 16 octets more. `filtered` lists the held routes: those an import policy rejects are kept with `import keep filtered` alone |
-| `disable`, `enable`, `restart`, `reload filters [in\|out]`, `reload bgp [in\|out]` `NAME\|"PATTERN"\|all ["MESSAGE"]` | as in BIRD, MESSAGE for the neighbor (RFC 9003). `disable` lasts until `enable` or the next start, and over reloads. With a file in BIRD's language they switch every protocol, `static`, `pipe`, `kernel`, `ospf` and the others too, and a `configure` has all as the file has them |
+| `show route [[for\|in] NET\|IP] [table T\|all] [filter { ... }\|where EXPRESSION] [all] [primary] [filtered] [export\|preexport\|noexport\|exported P] [import\|export table P] [protocol P] [stats\|count]` | as in BIRD. The networks are in order. The time of a route is when it last changed with `route-times yes` or `bgpfcd --route-times`, and otherwise when the session it came in came up: to keep it for each route takes some 16 octets more. `filtered` lists the held routes: those an import policy rejects are kept with `import keep filtered` alone |
+| `disable`, `enable`, `restart`, `reload filters [in\|out]`, `reload bgp [in\|out]` `NAME\|"PATTERN"\|all ["MESSAGE"]` | as in BIRD, MESSAGE for the neighbor (RFC 9003). `reload filters ... partial [PREFIXES]` reloads all. `reload filters in` has the neighbor send its routes again, as `reload bgp in` does. `disable` lasts until `enable` or the next start, and over reloads. With a file in BIRD's language they switch every protocol, `static`, `pipe`, `kernel`, `ospf` and the others too, and a `configure` has all as the file has them |
 | `configure [soft] ["FILE"] [timeout [N]]`, `configure check\|confirm\|undo\|status` | as in BIRD. FILE is in either language. `soft` leaves the routes that are there as they are where only policies changed |
 | `down`, `graceful restart` | as in BIRD. The second leaves without a word to the neighbors, and the kernel's routes in place, for a start with `graceful-restart yes` to go on from |
 | `eval EXPRESSION` | as in BIRD, with the functions, constants and so on of a configuration in BIRD's language ([`docs/bird.md`](bird.md)) |
@@ -147,7 +147,8 @@ for the other families `vpn4tab`, `flow4tab` and so on.
 In a filter there is the whole language, and `filter NAME` is one of a configuration in BIRD's
 language ([`docs/bird.md`](bird.md)); the names of bgpfcd's own policies are no filters of BIRD's. `gw`, `ifname`,
 `local_metric` and `roa_check()` of any prefix and AS work here too, where nothing depends on the
-outcome but what is shown. A filter changes nothing of a route.
+outcome but what is shown. A filter changes nothing of a route in the table, and the route is shown as
+it has made it. The ROAs and ASPA records of a table are asked as routes are.
 
 With a configuration in BIRD's language the protocols are those of the file, by their names and in
 the order that BIRD has.

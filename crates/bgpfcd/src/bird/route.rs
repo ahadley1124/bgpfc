@@ -15,7 +15,7 @@ use bgpfc_fib::Hop as FibHop;
 use bgpfc_filter::value::{PathText, extended_text};
 use bgpfc_filter::{Attribute, Symbol, Symbols, Value};
 use bgpfc_fsm::State;
-use bgpfc_policy::bird;
+use bgpfc_policy::bird::{self, Shows};
 use bgpfc_rib::multipath::Weighted;
 use bgpfc_rib::nexthop::{Hop, Resolution, Target, UNKNOWN_COST, Via};
 use bgpfc_rib::{AttrSet, Extra, Forward, LocalSource, OriginSaid};
@@ -29,7 +29,7 @@ use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use super::coordinator::View;
 use super::pipes;
 use super::protocols::Other;
-use super::tables::{self, Holds, Listed, roa};
+use super::tables::{self, Holds, Listed, NO_TABLES, roa};
 use super::{Done, Failed, Out, Session, nothing};
 use crate::control;
 use crate::messages::{NextHopsReport, PAGE, RouteReport, Which};
@@ -258,14 +258,14 @@ impl Shown<'_> {
         }
     }
 
-    /// Whether it is one of those that were asked for.
-    fn wants(&self, r: &RouteReport) -> bool {
+    /// Whether it is one of those that were asked for, and what the filter made of it.
+    fn wants(&self, r: &RouteReport) -> Shows {
         let is_from = |p: &String| *self.name(r.peer, r.attrs.extra()) == **p;
         if !self.asked.protocol.as_ref().is_none_or(is_from) {
-            return false;
+            return Shows::No;
         }
         let Some(filter) = &self.asked.filter else {
-            return true;
+            return Shows::AsItIs;
         };
         let way = self.ways.get(&r.attrs.target());
         let route = bgpfc_policy::Route {
@@ -622,6 +622,10 @@ fn bgp_attributes(
     Ok(())
 }
 
+/// Nothing goes to who was asked about.
+const NO_EXPORTS: &str =
+    "Requested 'show route export' to protocols which aren't accepting exports at all.";
+
 impl Session<'_> {
     /// Who `c` names, which routes go to.
     fn receiver(c: &Channel, v: &View, names: &HashMap<IpAddr, Arc<str>>) -> Result<To, Failed> {
@@ -648,15 +652,25 @@ impl Session<'_> {
         Ok(match kernel {
             Some(true) => To::Kernel(AddressFamily::IPV4_UNICAST),
             Some(false) => To::Kernel(AddressFamily::IPV6_UNICAST),
-            None => To::Neighbor(Session::neighbor(c, names)?),
+            None => To::Neighbor(Session::neighbor(c, v, names)?),
         })
     }
 
     /// The neighbor that `c` names.
-    fn neighbor(c: &Channel, names: &HashMap<IpAddr, Arc<str>>) -> Result<IpAddr, Failed> {
+    fn neighbor(
+        c: &Channel,
+        v: &View,
+        names: &HashMap<IpAddr, Arc<str>>,
+    ) -> Result<IpAddr, Failed> {
         let mut found = names.iter().filter(|(_, n)| ***n == c.protocol);
         found.next().map(|(a, _)| *a).ok_or_else(|| {
-            let text = format!("syntax error, unexpected CF_SYM_UNDEFINED: {}", c.protocol);
+            let mut all = v.config.bird.iter().flat_map(|b| &b.protocols);
+            let is_one = all.any(|p| *p.name == *c.protocol);
+            let text = if is_one {
+                NO_EXPORTS.to_owned()
+            } else {
+                format!("syntax error, unexpected CF_SYM_UNDEFINED: {}", c.protocol)
+            };
             Failed::Said(code::PARSE_ERROR, text)
         })
     }
@@ -679,9 +693,14 @@ impl Session<'_> {
             Some((how, c)) => Some((*how, Session::receiver(c, &v, &names)?)),
             None => None,
         };
-        let of_channel = match &r.channel_table {
-            Some((_, c)) => Some(Session::neighbor(c, &names)?),
-            None => None,
+        // The one of what a neighbor is sent has what it is sent.
+        let (exports, of_channel) = match &r.channel_table {
+            Some((true, c)) => (exports, Some(Session::neighbor(c, &v, &names)?)),
+            Some((false, c)) => {
+                let to = To::Neighbor(Session::neighbor(c, &v, &names)?);
+                (Some((Exports::Exported, to)), None)
+            }
+            None => (exports, None),
         };
         self.fits(r, &v, exports, &names, &mut tables)?;
         // How many there are in all is known, and nothing of each need be looked at.
@@ -714,7 +733,11 @@ impl Session<'_> {
         let mut any = false;
         for listed in tables {
             let mut head = Head {
-                name: &listed.name,
+                name: match &r.channel_table {
+                    Some((true, _)) => "import",
+                    Some((false, _)) => "export",
+                    None => &listed.name,
+                },
                 is_written: false,
                 after_one: any,
             };
@@ -727,7 +750,10 @@ impl Session<'_> {
             let its = further.and_then(|n| own?.planes.get(n)).map(|p| &p.1);
             shown.recursive = Recursive::of(its.unwrap_or(&v.config), &listed.name);
             let of = (listed.holds, exports, of_channel, early.take());
-            let c = self.one_table((&v, &ctx), &shown, &mut head, of, out)?;
+            let mut c = self.one_table((&v, &ctx), &shown, &mut head, of, out)?;
+            if exports.is_some() && r.stats != Stats::No {
+                Session::count_all(r, &listed, &ctx, &mut c)?;
+            }
             if r.stats != Stats::No {
                 if r.stats == Stats::Yes {
                     head.write(out)?;
@@ -768,6 +794,12 @@ impl Session<'_> {
         // The ones that its channels have.
         let of = (r.exports.as_ref().map(|e| &e.1)).or(r.channel_table.as_ref().map(|t| &t.1));
         let of = of.map(|c| &c.protocol).or(r.protocol.as_ref());
+        if let (Some(settings), Some(name), Some(_)) = (&v.config.bird, of, &r.exports)
+            && r.tables != Tables::Usual
+            && !tables.iter().any(|t| settings.has_table(name, &t.name))
+        {
+            return Err(Failed::Said(code::PARSE_ERROR, NO_TABLES.to_owned()));
+        }
         if let (Some(settings), Some(name)) = (&v.config.bird, of)
             && r.tables == Tables::Usual
         {
@@ -787,8 +819,7 @@ impl Session<'_> {
         {
             let up = |(a, b): &(IpAddr, Brief)| *a == to && b.state == State::Established;
             if !control::briefs(self.ctx)?.iter().any(up) {
-                let text = "Requested 'show route export' to protocols which aren't accepting exports at all.";
-                return Err(Failed::Said(code::PARSE_ERROR, text.to_owned()));
+                return Err(Failed::Said(code::PARSE_ERROR, NO_EXPORTS.to_owned()));
             }
         }
         if let Some(p) = &r.protocol {
@@ -801,6 +832,39 @@ impl Session<'_> {
                 return Err(Failed::Said(code::PARSE_ERROR, text));
             }
         }
+        Ok(())
+    }
+
+    /// Have `c` count every route of a table that was looked through for those that go
+    /// somewhere: the RIB thread has given those alone.
+    ///
+    /// Time: O(1), and for a part of the table O(n), n its routes.
+    fn count_all(
+        r: &ShowRoute,
+        table: &Listed,
+        ctx: &control::Ctx,
+        c: &mut Counts,
+    ) -> Result<(), Failed> {
+        let (Holds::Routes(family), false) = (table.holds, r.filtered) else {
+            return Ok(());
+        };
+        let of = match r.to {
+            Destination::All => {
+                let t = control::rib_totals(ctx, family).get()?;
+                (if r.primary { t.chosen } else { t.candidates }, t.chosen)
+            }
+            Destination::Net(p) | Destination::For(p) => {
+                let which = match r.to {
+                    Destination::For(_) => Which::Longest,
+                    _ => Which::Used,
+                };
+                let all = control::rib_routes(ctx, family, Some(p), None, which).get()?;
+                let n = all.iter().filter(|r| r.held.is_none()).count();
+                (if r.primary { n.min(1) } else { n }, n.min(1))
+            }
+            Destination::In(_) | Destination::Aspa(_) => return Ok(()),
+        };
+        (c.routes, c.networks) = of;
         Ok(())
     }
 
@@ -1077,29 +1141,35 @@ impl Session<'_> {
         let v = self.view()?;
         let all = self.others(&v, &Protocols::All);
         let is_static = |o: &&Other| o.kind == "Static" && name.is_none_or(|n| *o.name == *n);
-        let mut statics = all.iter().filter(is_static);
-        let Some(first) = statics.next() else {
+        let statics: Vec<&Other> = all.iter().filter(is_static).collect();
+        if statics.is_empty() {
             return Err(Session::not_running("Static", name));
-        };
-        // As BIRD asks for a name if there are several.
-        if statics.next().is_some() {
-            let text = "There are multiple Static protocols running".to_owned();
-            return Err(Failed::Said(code::PARSE_ERROR, text));
         }
+        for (i, first) in statics.into_iter().enumerate() {
+            if i > 0 {
+                out.line(code::STATIC_ROUTE, "")?;
+            }
+            self.static_routes(&v, first, out)?;
+        }
+        Ok(nothing())
+    }
+
+    /// The routes that the static protocol `first` has.
+    fn static_routes(&self, v: &View, first: &Other, out: &mut dyn Out) -> Result<(), Failed> {
         let settings = v.config.bird.as_ref();
         let is_it = |r: &&(Arc<str>, Vec<Vrp>)| *r.0 == *first.name;
         if let Some((_, roas)) = settings.and_then(|s| s.roas.iter().find(is_it)) {
             for r in roas {
                 out.line(code::STATIC_ROUTE, &format!("{}\t", roa(*r)))?;
             }
-            return Ok(nothing());
+            return Ok(());
         }
         let aspas = settings.iter().flat_map(|s| &s.aspas);
         if let Some((_, aspas)) = aspas.clone().find(|a| *a.0 == *first.name) {
             for (customer, _) in aspas {
                 out.line(code::STATIC_ROUTE, &format!("{customer}\t"))?;
             }
-            return Ok(nothing());
+            return Ok(());
         }
         let table = first.channels.first().map_or("", |c| &c.table);
         let there = control::rib_own(&self.plane(v.plane_of(table))).get()?;
@@ -1135,7 +1205,7 @@ impl Session<'_> {
             let text = format!("{}{to}{dormant}", p.prefix);
             out.line(code::STATIC_ROUTE, &text)?;
         }
-        Ok(nothing())
+        Ok(())
     }
 }
 
@@ -1255,15 +1325,24 @@ impl Table<'_, '_> {
                 None | Some((_, To::Pipe(_))) => true,
                 Some((_, to)) => r.best && to != To::Neighbor(r.peer),
             };
-            if !goes || !self.shown.wants(r) {
-                continue;
-            }
+            let shows = if goes { self.shown.wants(r) } else { Shows::No };
+            let changed = match shows {
+                Shows::No => continue,
+                // None is the best one there, which only one neighbor's are in.
+                Shows::AsItIs if of_channel.is_some() => Some(RouteReport {
+                    best: false,
+                    ..r.clone()
+                }),
+                Shows::AsItIs => None,
+                Shows::Changed(attrs) => Some(RouteReport { attrs, ..r.clone() }),
+            };
             self.counts.shown += 1;
             if asked.stats != Stats::CountOnly {
                 self.head.write(out)?;
                 // What a pipe takes is a route anew.
                 let is_there = !matches!(exports, Some((_, To::Pipe(_))));
                 let aside = is_there && self.shown.sets_aside(r, routes);
+                let r = changed.as_ref().unwrap_or(r);
                 self.shown.write(r, (first, aside), &mut self.line, out)?;
             }
             first = false;

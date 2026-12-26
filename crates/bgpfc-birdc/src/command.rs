@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bgpfc_filter::tree::Expr;
 use bgpfc_filter::value::glob;
-use bgpfc_filter::{Filter, Parser, Symbols};
+use bgpfc_filter::{Filter, Parser, Symbols, Type};
 use bgpfc_wire::prefix::Prefix;
 
 use crate::words::{Token, Tokens};
@@ -42,6 +42,18 @@ pub enum Direction {
     In,
     /// Export alone.
     Out,
+}
+
+/// Which of the two `reload` it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reload {
+    /// `reload filters`, and `reload` of BIRD 2: filters decide again.
+    Filters {
+        /// `partial`: only for the prefixes in this set.
+        partial: Option<Expr>,
+    },
+    /// `reload bgp`: the neighbor is asked for its routes, or sent ours again.
+    Bgp,
 }
 
 /// The routes to which destinations `show route` shows.
@@ -309,6 +321,8 @@ pub enum Command {
         which: Protocols,
         /// Import, export or both.
         what: Direction,
+        /// What it is to do.
+        how: Reload,
     },
     /// `configure`.
     Configure {
@@ -490,7 +504,7 @@ fn command(t: &mut Tokens) -> Result<Command, String> {
     if t.word("reload") {
         // BIRD 3 has two of it, for the filters alone and for the neighbor to send its routes
         // again; BIRD 2 one, without a word for it.
-        let _ = t.word("filters") || t.word("bgp");
+        let is_bgp = !t.word("filters") && t.word("bgp");
         let what = if t.word("in") {
             Direction::In
         } else if t.word("out") {
@@ -499,7 +513,19 @@ fn command(t: &mut Tokens) -> Result<Command, String> {
             Direction::Both
         };
         let which = protocols(t)?;
-        return Ok(Command::Reload { which, what });
+        let how = if is_bgp {
+            Reload::Bgp
+        } else {
+            let partial = t.word("partial").then(|| t.filter(Parser::term));
+            let partial = partial.transpose()?;
+            if (partial.as_ref()).is_some_and(|(_, of)| *of != Type::PrefixSet) {
+                return Err("Partial spec must be prefix set".to_owned());
+            }
+            Reload::Filters {
+                partial: partial.map(|(e, _)| e),
+            }
+        };
+        return Ok(Command::Reload { which, what, how });
     }
     if t.word("disable") {
         let which = protocols(t)?;
@@ -1025,6 +1051,41 @@ mod tests {
     }
 
     #[test]
+    fn the_two_kinds_of_reload() {
+        let p = |s: &str| Command::parse(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+        assert_eq!(
+            p("reload in all"),
+            Command::Reload {
+                which: Protocols::All,
+                what: Direction::In,
+                how: Reload::Filters { partial: None },
+            }
+        );
+        assert_eq!(
+            p("reload bgp out up1"),
+            Command::Reload {
+                which: named("up1"),
+                what: Direction::Out,
+                how: Reload::Bgp,
+            }
+        );
+        let partial = p("reload filters up1 partial [192.0.2.0/24+]");
+        assert!(matches!(
+            partial,
+            Command::Reload {
+                how: Reload::Filters { partial: Some(_) },
+                ..
+            }
+        ));
+        for wrong in [
+            "reload filters up1 partial 192.0.2.0/24",
+            "reload filters up1 partial",
+        ] {
+            assert!(Command::parse(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
     fn commands_are_read_with_their_options() {
         let p = |s: &str| Command::parse(s).unwrap_or_else(|e| panic!("{s}: {e}"));
         assert_eq!(p("show status"), Command::ShowStatus);
@@ -1040,13 +1101,6 @@ mod tests {
             Command::Disable {
                 which: named("up1"),
                 message: Some("for the night".to_owned())
-            }
-        );
-        assert_eq!(
-            p("reload in all"),
-            Command::Reload {
-                which: Protocols::All,
-                what: Direction::In
             }
         );
         assert_eq!(

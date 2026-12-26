@@ -326,15 +326,26 @@ impl std::fmt::Debug for More<'_> {
     }
 }
 
-/// Whether `filter`, one of a command, accepts `route`, which is from its neighbor and whose
-/// protocol has a name by `names`. One that goes wrong does not.
+/// What a filter of a command makes of a route.
+#[derive(Clone, Debug)]
+pub enum Shows {
+    /// It is not to be shown.
+    No,
+    /// It is, as it is.
+    AsItIs,
+    /// It is, as the filter has changed it.
+    Changed(Arc<AttrSet>),
+}
+
+/// What `filter`, one of a command, makes of `route`, which is from its neighbor and whose
+/// protocol has a name by `names`. One that goes wrong does not accept it.
 #[must_use]
 pub fn shows(
     filter: &Filter,
     route: &Route<'_>,
     names: &dyn Fn(IpAddr, Option<&Extra>) -> Arc<str>,
     more: &More<'_>,
-) -> bool {
+) -> Shows {
     let mut seen = Seen {
         route,
         names,
@@ -345,7 +356,122 @@ pub fn shows(
         has_next_hop: false,
         line: String::new(),
     };
+    if !bgpfc_filter::run(filter, &mut seen).accepts {
+        return Shows::No;
+    }
+    match seen.now {
+        Now::Before(_) => Shows::AsItIs,
+        Now::Changed(a) => Shows::Changed((*a).into()),
+    }
+}
+
+/// Whether `filter`, one of a command, accepts a record of a table of ROAs or ASPAs: `net`,
+/// from a protocol of this name and preference that has it from its file or from a cache.
+#[must_use]
+pub fn shows_record(
+    filter: &Filter,
+    net: Net,
+    (protocol, preference): (&Arc<str>, u32),
+    is_static: bool,
+    records: &Records,
+) -> bool {
+    let mut seen = SeenRecord {
+        net,
+        protocol,
+        preference,
+        is_static,
+        records,
+        set: Vec::new(),
+        line: String::new(),
+    };
     bgpfc_filter::run(filter, &mut seen).accepts
+}
+
+/// A record of a table of ROAs or ASPAs as a filter sees it.
+struct SeenRecord<'a> {
+    net: Net,
+    protocol: &'a Arc<str>,
+    preference: u32,
+    is_static: bool,
+    records: &'a Records,
+    /// What the filter has given it.
+    set: Vec<(Attribute, Value)>,
+    line: String,
+}
+
+impl bgpfc_filter::Route for SeenRecord<'_> {
+    fn read(&self, a: Attribute) -> Value {
+        if let Some((_, v)) = self.set.iter().find(|(b, _)| *b == a) {
+            return v.clone();
+        }
+        let is = |name| constant(name).unwrap_or(Value::Void);
+        match a {
+            Attribute::Known(Known::Net) => Value::Net(self.net),
+            Attribute::Known(Known::Proto) => Value::Text(Arc::clone(self.protocol)),
+            Attribute::Known(Known::Preference) => Value::Int(self.preference),
+            Attribute::Known(Known::Source) if self.is_static => is("RTS_STATIC"),
+            Attribute::Known(Known::Source) => is("RTS_RPKI"),
+            Attribute::Known(Known::Path) => Value::Void,
+            a => Value::empty(a.of()),
+        }
+    }
+
+    fn write(&mut self, a: Attribute, v: Value) -> Result<(), String> {
+        self.set.retain(|(b, _)| *b != a);
+        self.set.push((a, v));
+        Ok(())
+    }
+
+    fn remove(&mut self, a: Attribute) {
+        self.set.retain(|(b, _)| *b != a);
+    }
+
+    fn path(&self) -> PathRef<'_> {
+        let set = self.set.iter().find_map(|(a, v)| match (a, v) {
+            (Attribute::Known(Known::Path), Value::Path(p)) => Some(p.by_ref()),
+            _ => None,
+        });
+        set.unwrap_or(PathRef::from_words(&[]))
+    }
+
+    fn has_path(&self) -> bool {
+        let is_path = |(a, _): &(Attribute, Value)| *a == Attribute::Known(Known::Path);
+        self.set.iter().any(is_path)
+    }
+
+    fn any(&self, list: Known, is: &mut dyn FnMut(u128) -> bool) -> bool {
+        match self.read(Attribute::Known(list)) {
+            Value::Clist(l) => l.iter().any(|n| is((*n).into())),
+            Value::Eclist(l) => l.iter().any(|n| is((*n).into())),
+            Value::Lclist(l) => l.iter().any(|c| is(lc_key(*c))),
+            _ => false,
+        }
+    }
+
+    fn roa_check(&self, _: &str, of: Option<(Net, u32)>) -> Result<Value, String> {
+        let (net, asn) = of.unwrap_or_else(|| (self.net, path_last(self.path())));
+        let state = net.prefix().map(|p| self.records.state(p, asn));
+        Ok(origin_checked(state.unwrap_or(RovState::NotFound)))
+    }
+
+    fn aspa_check(&self, _: &str, path: &Value, upstream: bool) -> Result<Value, String> {
+        Ok(path_checked(path, upstream, |path, direction| {
+            Some(self.records.aspas.verify(&path, direction))
+        }))
+    }
+
+    fn print(&mut self, text: &str, ends: bool) {
+        said(&mut self.line, text, ends);
+    }
+}
+
+/// What a filter prints: the end of a line, or more of one.
+fn said(line: &mut String, text: &str, ends: bool) {
+    *line += text;
+    if ends {
+        let line = std::mem::take(line);
+        bgpfc_log::info!("filter", says = line);
+    }
 }
 
 /// What OSPF has found out about a route.
@@ -901,11 +1027,7 @@ impl bgpfc_filter::Route for Seen<'_> {
     }
 
     fn print(&mut self, text: &str, ends: bool) {
-        self.line += text;
-        if ends {
-            let line = std::mem::take(&mut self.line);
-            bgpfc_log::info!("filter", says = line);
-        }
+        said(&mut self.line, text, ends);
     }
 }
 

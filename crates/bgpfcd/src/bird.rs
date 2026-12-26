@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant, SystemTime};
 
-use bgpfc_birdc::command::{Command, Mask, Protocols, TimeFormat};
+use bgpfc_birdc::command::{Command, Mask, Protocols, Reload, TimeFormat};
 use bgpfc_birdc::reply::{self, Out, VERSION, code};
 use bgpfc_config::bird::{self as config, Times};
 use bgpfc_filter::Symbols;
@@ -195,7 +195,10 @@ impl Session<'_> {
             return self.ospf(line, out);
         }
         let answered = match self.run(&command, out) {
-            Ok((code, text)) | Err(Failed::Said(code, text)) => out.end(code, &text),
+            // Without the number that std has for an error of the system's.
+            Ok((code, text)) | Err(Failed::Said(code, text)) => {
+                out.end(code, text.split(" (os error").next().unwrap_or_default())
+            }
             Err(Failed::Io(e)) => Err(e),
         };
         if let Some(ask) = self.last.take() {
@@ -253,7 +256,9 @@ impl Session<'_> {
                 self.switch(which, false, message.as_deref(), out)
             }
             Command::Restart { which, message } => self.restart(which, message.as_deref(), out),
-            Command::Reload { which, what } => self.reload(which, *what, out),
+            Command::Reload { which, what, how } => {
+                self.reload(which, (*what, *how == Reload::Bgp), out)
+            }
             Command::Configure {
                 file,
                 soft,
@@ -386,7 +391,7 @@ impl Session<'_> {
     fn stop(&mut self, restart: bool) -> (u16, String) {
         self.last = Some(Ask::Stop { restart });
         if restart {
-            (code::RESTART, "Graceful restart ordered".to_owned())
+            (code::RESTART, "Graceful restart requested".to_owned())
         } else {
             (code::SHUTDOWN, "Shutdown requested".to_owned())
         }
@@ -483,7 +488,12 @@ impl Session<'_> {
         }
         let to = to.ok_or_else(|| said("File not specified"))?;
         let written = self.ctx.mrt.dump(Path::new(to));
-        written.map_err(|e| Failed::Said(code::NO_FILE, e))?;
+        let partial = format!("{to}.partial: ");
+        written.map_err(|e| {
+            let of_open = e.strip_prefix(&partial);
+            let text = of_open.map(|e| format!("Unable to open MRT file '{to}': {e}"));
+            Failed::Said(code::NO_FILE, text.unwrap_or(e))
+        })?;
         Ok(nothing())
     }
 
@@ -496,7 +506,8 @@ impl Session<'_> {
             "resources" => "show memory",
             _ => return Err(unlike("there is nothing of that kind to write")),
         };
-        let failed = |e: io::Error| Failed::Said(code::NO_FILE, format!("{file}: {e}"));
+        let failed =
+            |e: io::Error| Failed::Said(code::NO_FILE, format!("Failed to open file {file}: {e}"));
         // Only its owner may read it, and nothing that is there is written over.
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);

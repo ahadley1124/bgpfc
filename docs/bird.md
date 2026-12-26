@@ -138,6 +138,10 @@ numbers. What differs:
   `--route-times` (`bird --route-times`): then it is when the route last changed, as in BIRD, to 63 ms.
   To keep it for each route takes some 16 octets more, a third of what bgpfcd has for one.
 - The networks of `show route` are in order, where BIRD has them as they lie in its table.
+- `show symbols` has the names of the file, and not those that BIRD's language comes with.
+- `show route table all` has no line for the tables `NAME!aux` that BIRD keeps beside those with ROAs.
+- `show route export table` has what a neighbor is sent without `export table on` too.
+- `mrtdump` is refused: `mrt` in a file of bgpfcd's own has every UPDATE written.
 - The communities of a route are in order, where BIRD has them as they came and were added.
 - `Internal route handling values` are BIRD's numbers for its routes, of which there are none here: they
   are 0.
