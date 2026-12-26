@@ -133,7 +133,8 @@ interop/                dev-only crate: drives BIRD / FRR / GoBGP in network
                         workspace default-member.
 benches/ (per crate)    criterion benches as dev-dependencies.
 bench/results.csv       bgp_bench history; machine-specific, git-ignored.
-scripts/                check.sh, check-deps.sh, miri.sh, lab.sh (docs/lab.md)
+scripts/                build.sh (what to install), check.sh, check-deps.sh, miri.sh,
+                        lab.sh (docs/lab.md)
 contrib/                bgpfcd.service, example configs; examples/ has complete
                         ones, which the tests load.
 docs/                   config.md (grammar), control.md (CLI + HTTP API), igp.md,
