@@ -714,8 +714,12 @@ impl Ospf {
 /// for an interface that packets go by, and of one address where the addresses are
 /// our own (§12.4.1.1 to §12.4.1.3, RFC 5340 §4.4.3.9).
 fn prefixes(i: &Interface, skip: usize) -> impl Iterator<Item = PrefixInfo> {
-    let own = i.config.kind == Kind::Loopback;
+    let loopback = i.config.kind == Kind::Loopback;
     (i.config.addresses.iter().skip(skip)).filter_map(move |(addr, len)| {
+        // An address by itself is one of ours, and costs nothing to reach from here, whatever
+        // its interface is (§12.4.1.4 of version 2, as of a loopback one).
+        // NOTE(interop): as BIRD has it.
+        let own = loopback || *len == Prefix::host(*addr).prefix_len();
         let prefix = if own {
             Prefix::host(*addr)
         } else {
