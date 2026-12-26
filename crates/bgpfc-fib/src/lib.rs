@@ -181,6 +181,8 @@ pub struct Fib {
     protocol: u8,
     /// The metric of its routes (`RTA_PRIORITY`).
     metric: u32,
+    /// The families it has nothing to do with there ([`Fib::leaving`]).
+    left: Vec<Afi>,
     /// What is done with packets that come with a label or to a SID of ours.
     #[cfg(not(miri))]
     arrivals: arrivals::Arrivals,
@@ -214,6 +216,7 @@ impl Fib {
             table,
             protocol,
             metric: route::METRIC,
+            left: Vec::new(),
             #[cfg(not(miri))]
             arrivals: arrivals::Arrivals::default(),
             routes: Routes::new(),
@@ -232,6 +235,20 @@ impl Fib {
     #[must_use]
     pub fn with_metric(self, metric: u32) -> Fib {
         Fib { metric, ..self }
+    }
+
+    /// Leave the routes of the families `left` alone: another FIB manager has those of the same
+    /// table with the same protocol number.
+    #[must_use]
+    pub fn leaving(self, left: Vec<Afi>) -> Fib {
+        Fib { left, ..self }
+    }
+
+    /// The families whose routes are this one's.
+    fn families(&self) -> impl Iterator<Item = Afi> + use<> {
+        let left = self.left.clone();
+        let all = [Afi::Ipv4, Afi::Ipv6].into_iter();
+        all.filter(move |a| !left.contains(a))
     }
 
     /// The mode.
@@ -298,10 +315,12 @@ impl Fib {
     #[cfg(not(miri))]
     fn ours(&mut self) -> Result<Table, FibError> {
         let mut installed = Table::new();
-        for afi in [Afi::Ipv4, Afi::Ipv6] {
+        for afi in self.families() {
             for r in self.dump(afi)? {
+                // A kernel without IPv6 answers with the routes of every family.
                 if r.protocol == self.protocol
                     && r.table == self.table
+                    && r.dst.afi() == afi
                     && let Some(hops) = r.hops_but(self.metric)
                 {
                     // The kernel reports the interface, which a delete
@@ -497,14 +516,15 @@ impl Fib {
         }
     }
 
-    /// Go by `table` and `metric` from now on, after [`Fib::clear`]. What is there with our
+    /// Go by `table` and `metric` from now on, after [`Fib::clear`], leaving the families `left`
+    /// alone ([`Fib::leaving`]). What is there with our
     /// protocol number is taken for ours. Nothing changes in the kernel before a reconcile.
     ///
     /// # Errors
     /// The new table cannot be read.
     #[cfg(not(miri))]
-    pub fn move_to(&mut self, table: u32, metric: u32) -> Result<(), FibError> {
-        (self.table, self.metric) = (table, metric);
+    pub fn move_to(&mut self, table: u32, metric: u32, left: Vec<Afi>) -> Result<(), FibError> {
+        (self.table, self.metric, self.left) = (table, metric, left);
         let there = self.ours()?;
         self.routes.set_installed(&there);
         Ok(())
@@ -688,7 +708,7 @@ impl Fib {
         }
         let (table, protocol, metric) = (self.table, self.protocol, self.metric);
         let mut check = self.routes.check();
-        for afi in [Afi::Ipv4, Afi::Ipv6] {
+        for afi in self.families() {
             self.seq = self.seq.wrapping_add(1).max(1);
             dump_each(self.socket.as_ref(), afi, self.seq, |r| {
                 // A kernel without IPv6 answers the IPv6 dump with the
@@ -1073,6 +1093,12 @@ mod tests {
         assert!(restarted.sync_keeping(&[Afi::Ipv4]).unwrap().is_empty());
         assert_eq!(restarted.installed_count(Afi::Ipv4), want.len());
         assert_eq!(restarted.installed_count(Afi::Ipv6), 0);
+        assert_eq!(installed().len(), want.len());
+        // One for IPv6 beside it leaves them alone.
+        let mut beside = Fib::new(Mode::Install, TABLE, route::RTPROT_BGP).leaving(vec![Afi::Ipv4]);
+        beside.open().unwrap();
+        assert!(beside.sync().unwrap().is_empty());
+        assert!(beside.verify(&mut Vec::new()).is_ok());
         assert_eq!(installed().len(), want.len());
         // A route the kernel removed behind our back: its delete is
         // answered ESRCH, and done.

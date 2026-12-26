@@ -845,6 +845,9 @@ fn emptied(old: &Config, new: &Config) -> Config {
         bird.objects.clear();
         bird.crossings.clear();
         bird.crossing_import = None;
+        bird.not_in_kernel = (old.bird.iter())
+            .flat_map(|b| b.not_in_kernel.clone())
+            .collect();
     }
     config.vrf.clone_from(&old.vrf);
     config
@@ -871,8 +874,7 @@ impl Plane<'_> {
     ) -> Vec<String> {
         let mut notes = Vec::new();
         let kernel = |c: &Config| c.bird.as_ref().map(|b| b.kernel.clone());
-        let place = |c: &Config| (c.fib.table, c.fib.metric);
-        let moves = place(old) != place(new);
+        let moves = crate::fib::place(old) != crate::fib::place(new);
         if moves {
             self.send(crate::fib::move_to_place(new));
         }

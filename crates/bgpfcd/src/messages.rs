@@ -286,14 +286,9 @@ pub(crate) enum FibMsg {
     /// Remove every installed route, go on in dry-run and answer: another FIB thread may have
     /// the table next.
     Leave(SyncSender<()>),
-    /// Have the routes in this table, with this metric, from now on (`bgpfc_fib::Fib::move_to`).
-    /// Comes after `Leave`, and before a switch to install.
-    Move {
-        /// The table.
-        table: u32,
-        /// The metric.
-        metric: u32,
-    },
+    /// Have the routes in this table, with this metric, and leave these families there alone, from
+    /// now on (`bgpfc_fib::Fib::move_to`). Comes after `Leave`, and before a switch to install.
+    Move((u32, u32, Vec<bgpfc_wire::types::Afi>)),
     /// Begin reconciling the routes of one family, or of all for `None`,
     /// against the RIB's, which follow as `Reconcile`; one in progress ends
     /// first. Sent for a switch to install, and when the RIB's route

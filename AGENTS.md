@@ -241,6 +241,8 @@ runtime and no hand-rolled epoll.
   (`bgpfc_config::bird::Settings::planes`), in which the filters of a `pipe` follow those of the
   protocols whose routes come through it. The main RIB thread is told everything and hands on what
   concerns a plane, in its order; nothing goes the other way but the answers to what it asks.
+  Two of them, one for IPv4 and one for IPv6, may have one table of the kernel's: each FIB then
+  leaves the other family alone (`Fib::leaving`).
 - **FIB thread**: owns the netlink socket. It reconciles the desired routes
   from the RIB against the routes actually installed. In dry-run mode it logs
   the netlink operations it would perform and stops there. In install mode,

@@ -80,7 +80,8 @@ table that goes on to another takes its memory twice. These are refused:
 
 - two ways from one table to another through pipes, which BIRD calls a collision of routes when it
   comes to one;
-- two tables whose routes go to one table of the kernel's, for which BIRD logs an error;
+- two tables for IPv4, or for IPv6, whose routes go to one table of the kernel's, for which BIRD
+  logs an error;
 - `import limit` and `export limit` of a `pipe`, and `action block` for a neighbor whose routes go
   on through one;
 - `ospf` and `learn` for another table than the first, `mrt` for any but the first ones, and `bmp`
