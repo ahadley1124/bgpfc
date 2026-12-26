@@ -74,3 +74,17 @@ is run again on the cloud machine, with a network for each run, so go on with th
 | 87 | `6c4caf5` | - |  | fix(rib): leave nobody with a route of before a table sent again |
 | 88 | `7eef1e4` | - |  | feat: send a neighbor that reads slowly the latest of each route |
 | 89 | `d877d07` | - |  | fix(bgpfcd): start bgpfc-igpd at once after it was told to end |
+
+**Then these**, on branch **`checks-3`** (tip `8615475`), which goes on after number 89. They come last, and Miri in
+`rest` has `-p bgpfc-babel` from number 93 on. The checks that are run once are wanted on number 97 too.
+
+| # | Commit | Miri | So far | Subject |
+|---|---|---|---|---|
+| 90 | `2b07233` | - |  | test(bgpfcd): find the connection to the cache by both its ends |
+| 91 | `2a5c053` | - |  | test(bgpfcd): wait for the line of the stub, not for its file |
+| 92 | `f8156f7` | rtr rest bfd |  | feat(crypto): add BLAKE2 with a key |
+| 93 | `d1d65ef` | rest |  | feat(babel): add the Babel protocol |
+| 94 | `b36fb08` | - |  | feat(rib): let the routes of an IGP lead nowhere, or off our networks |
+| 95 | `06f1f38` | fib |  | feat(bgpfcd): run the babel protocols of BIRD's files |
+| 96 | `1979f84` | - |  | fix(bgpfcd): take changed filters of an igp to every table |
+| 97 | `8615475` | - |  | test(interop): compare babel of BIRD's files with BIRD itself |
