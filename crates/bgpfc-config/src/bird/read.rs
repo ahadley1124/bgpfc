@@ -241,17 +241,9 @@ impl File {
     /// The tables that there are, in the order in which BIRD comes to have them, with their
     /// kinds.
     pub(super) fn created(&self) -> impl Iterator<Item = (Arc<str>, u8)> {
-        // A `static` protocol looks for next hops of both kinds.
-        let all = self.protocols.iter().filter(|p| !p.is_template);
-        let is_static = all.clone().any(|p| matches!(p.kind, Kind::Static(_)));
-        let more = USUAL
-            .map(|t| t.0)
-            .into_iter()
-            .filter(move |t| is_static && !self.created.iter().any(|c| **c == **t));
-        let names = self.created.iter().cloned().chain(more.map(Arc::from));
-        names.filter_map(|name| {
-            let kind = self.tables.iter().find(|t| t.name == name)?.kind;
-            Some((name, kind))
+        self.created.iter().filter_map(|name| {
+            let kind = self.tables.iter().find(|t| t.name == *name)?.kind;
+            Some((Arc::clone(name), kind))
         })
     }
 }
@@ -874,13 +866,22 @@ impl<'p, 'a> Reader<'p, 'a> {
             }
             self.option(&mut made)?;
         }
-        if let Kind::Pipe(p) = &made.kind {
-            self.pipe_is_whole(p)?;
-        }
-        if matches!(&made.kind, Kind::Ospf(o) if o.is_empty()) && !is_template {
-            return Err(self.p.wrong("No configured areas in OSPF"));
-        }
+        self.ends(&made)?;
         self.file.protocols.push(made);
+        Ok(())
+    }
+
+    /// What is to be seen to once a protocol is read.
+    fn ends(&mut self, made: &Protocol) -> Read<()> {
+        match &made.kind {
+            Kind::Pipe(p) => self.pipe_is_whole(p)?,
+            // It looks for next hops of both kinds.
+            Kind::Static(_) if !made.is_template => USUAL.iter().for_each(|t| self.created(t.0)),
+            Kind::Ospf(o) if o.is_empty() && !made.is_template => {
+                return Err(self.p.wrong("No configured areas in OSPF"));
+            }
+            _ => {}
+        }
         Ok(())
     }
 
