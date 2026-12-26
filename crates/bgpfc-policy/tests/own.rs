@@ -1,12 +1,17 @@
 //! What the filters of a configuration in BIRD's language see of a route of our own.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bgpfc_policy::Engine;
 use bgpfc_rib::local::Way;
 use bgpfc_rib::nexthop::{KernelChange, KernelRoute, KernelTable, KernelUpdate, Via};
-use bgpfc_rib::{Network, OriginSaid, Origination, PeerInfo, Rib, SessionOptions};
+use bgpfc_rib::{
+    AttrSet, Network, OriginSaid, Origination, PeerInfo, Policies, Rib, RovState, SessionOptions,
+    Verdict,
+};
+use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::PeerKind;
@@ -86,6 +91,55 @@ fn a_static_route_may_have_a_preference_of_its_own() {
     assert_eq!(of(&format!("{b} {c}")), Some((Some(300), Some(6))));
 }
 
+/// The neighbor of `asn` at 192.0.2.9; we are 192.0.2.1 of AS 65000.
+fn neighbor(asn: u32) -> PeerInfo {
+    let v4 = AddressFamily::IPV4_UNICAST;
+    PeerInfo {
+        damping: None,
+        filters: Vec::new(),
+        addr: IpAddr::from([192, 0, 2, 9]),
+        local_addr: IpAddr::from([192, 0, 2, 1]),
+        remote_as: Asn(asn),
+        router_id: RouterId::new(9).unwrap(),
+        kind: if asn == 65_000 {
+            PeerKind::Internal
+        } else {
+            PeerKind::External
+        },
+        families: vec![v4],
+        receive_families: vec![v4],
+        four_octet_as: true,
+        extended_messages: false,
+        route_refresh: true,
+        extended_next_hop: Vec::new(),
+        advertisement_interval: Duration::ZERO,
+        prefix_limits: Vec::new(),
+        add_path_receive: Vec::new(),
+        add_path_send: Vec::new(),
+        role: None,
+        restart: None,
+        enhanced_refresh: None,
+        reflector: None,
+        options: SessionOptions::default(),
+    }
+}
+
+/// Attributes with `path`.
+fn attrs(path: AsPath) -> Arc<AttrSet> {
+    let mut rib = Rib::new(Asn(65_000));
+    let prefix = "10.0.0.0/8".parse().unwrap();
+    let own = Origination {
+        networks: [(prefix, Network::default())].into(),
+        ..Origination::default()
+    };
+    rib.set_origination(own, Instant::now(), &mut Vec::new());
+    let mut attrs = rib.candidates(AddressFamily::IPV4_UNICAST, prefix)[0]
+        .attrs
+        .unpack();
+    attrs.as_path = path;
+    attrs.into()
+}
+
 /// The next hop and the `LOCAL_PREF` that a static route which goes `way` has for a neighbor in
 /// our AS with `options` in its block and `channel` in its channel, as export policy leaves it.
 fn sent(way: Way, given: (&str, &str)) -> (IpAddr, Option<u32>) {
@@ -117,34 +171,7 @@ fn sent_to(asn: u32, way: Way, (options, channel): (&str, &str)) -> (IpAddr, Opt
     let kernel = KernelUpdate::Changes(vec![KernelChange::Route(connected)]);
     rib.kernel_table(KernelTable::Own, kernel, now, out);
     let v4 = AddressFamily::IPV4_UNICAST;
-    let peer = PeerInfo {
-        damping: None,
-        filters: Vec::new(),
-        addr: IpAddr::from([192, 0, 2, 9]),
-        local_addr: IpAddr::from([192, 0, 2, 1]),
-        remote_as: Asn(asn),
-        router_id: RouterId::new(9).unwrap(),
-        kind: if asn == 65_000 {
-            PeerKind::Internal
-        } else {
-            PeerKind::External
-        },
-        families: vec![v4],
-        receive_families: vec![v4],
-        four_octet_as: true,
-        extended_messages: false,
-        route_refresh: true,
-        extended_next_hop: Vec::new(),
-        advertisement_interval: Duration::ZERO,
-        prefix_limits: Vec::new(),
-        add_path_receive: Vec::new(),
-        add_path_send: Vec::new(),
-        role: None,
-        restart: None,
-        enhanced_refresh: None,
-        reflector: None,
-        options: SessionOptions::default(),
-    };
+    let peer = neighbor(asn);
     rib.peer_up(peer.clone(), now, out);
     let network = &config.originate.as_ref().unwrap().networks[0];
     let own = Network {
@@ -183,4 +210,35 @@ fn neighbors_are_told_where_a_static_route_goes() {
     assert_eq!(sent(both(), ("", "")).1, None);
     let preferred = ("default bgp_local_pref 150;", "");
     assert_eq!(sent(both(), preferred).1, Some(150));
+}
+
+/// A route without a path is of AS 0 to `roa_check`, as in BIRD: valid under no ROA.
+#[test]
+fn a_route_without_a_path_is_of_no_as() {
+    use RovState::{Invalid, NotFound, Valid};
+    let text = "router id 192.0.2.1; roa4 table r;
+        protocol static { roa4 { table r; }; route 10.0.0.0/8 max 24 as 65000; }
+        protocol bgp a { local as 65000; neighbor 192.0.2.9 as 65000; ipv4 {
+          import filter { bgp_med = 1; if roa_check(r) = ROA_INVALID then bgp_med = 2;
+            if roa_check(r, net, bgp_path.last) = ROA_VALID then bgp_med = 3; accept; };
+          export none; }; }";
+    let config = bgpfc_config::parse_str("test", text).unwrap_or_else(|e| panic!("{e}"));
+    let engine = Engine::new(&config).unwrap();
+    let peer = neighbor(65_000);
+    let seen = |path: &[u32], state| {
+        let path: Vec<Asn> = path.iter().map(|n| Asn(*n)).collect();
+        let attrs = attrs(AsPath::sequence(&path));
+        let v4 = AddressFamily::IPV4_UNICAST;
+        let i = engine.import(&peer, v4, "10.0.0.0/24".parse().unwrap(), &attrs, state);
+        let Verdict::Modified(a) = i.verdict else {
+            panic!("{i:?}")
+        };
+        a.med
+    };
+    assert_eq!(
+        [Valid, Invalid, NotFound].map(|s| seen(&[], s)),
+        [Some(2), Some(2), Some(1)]
+    );
+    let of = [Valid, Invalid, NotFound].map(|s| seen(&[65_001], s));
+    assert_eq!(of, [Some(3), Some(2), Some(1)]);
 }
