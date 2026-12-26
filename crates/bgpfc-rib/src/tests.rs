@@ -3589,3 +3589,30 @@ fn colliding_sets_are_told_apart() {
     i.release(a2);
     assert_eq!(i.len(), 0);
 }
+
+/// With one preference for both, a route of our own is before a learned one, whatever BGP compares.
+#[test]
+fn our_own_route_wins_with_the_same_preference() {
+    let learned = peer("10.0.0.1", 65_001, 1);
+    let mut ours = peer("10.0.0.2", 65_000, 2);
+    ours.addr = crate::LocalSource::Originated.addr();
+    let of = |preference: u32, local_pref: u32| {
+        let mut a = attrs(&[65_001], "10.0.0.1");
+        a.local_pref = Some(local_pref);
+        a.extra.get_or_insert_default().preference = Some(preference);
+        a.pack()
+    };
+    let is_ours = |own: u32, other: u32| {
+        let all = [(&ours, of(own, 1), 7), (&learned, of(other, 900), 1)];
+        let candidate = |i: usize| Candidate {
+            cost: 0,
+            from: Neighbor::of(all[i].0),
+            attrs: &all[i].1,
+            rov: RovState::Disabled,
+            aspa: AspaState::Disabled,
+            path_id: all[i].2,
+        };
+        best(all.len(), candidate, Enforcement::Off.into()) == Some(0)
+    };
+    assert!(is_ours(260, 260) && is_ours(261, 260) && !is_ours(259, 260));
+}
