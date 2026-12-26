@@ -5214,16 +5214,20 @@ fn admit(
     // AS out (RFC 7947 §2.2.2.1): the check "MUST allow this check to be
     // disabled and SHOULD allow the check to be disabled on a per-peer
     // basis" (§2.2.2.2); draft-ietf-sidrops-aspa-verification-29
-    // §5.1 calls that the "standard exception". The path must still name an
-    // AS (RFC 4271 §5.1.2). Neither kind is kept in the Adj-RIB-In: no
-    // import policy can make it usable, and our AS is fixed for the life of
-    // the RIB.
+    // §5.1 calls that the "standard exception". Neither kind is kept in the
+    // Adj-RIB-In: no import policy can make it usable, and our AS is fixed
+    // for the life of the RIB.
+    //
+    // NOTE(interop): without the check a path may be empty as well, as in BIRD.
+    // RFC 4271 §5.1.2 has an external speaker put its AS there, and names
+    // nothing for one that gets a path without; RFC 7606 §7.2 does not have it
+    // among the malformed ones. A route server's names an AS all the same.
     let leftmost_ok = info.kind == PeerKind::Internal
-        || attrs.as_path().first_asn().is_some_and(|asn| {
-            asn == info.remote_as
-                || info.role == Some(Role::RouteServerClient)
-                || info.options.any_first_as
-        });
+        || info.options.any_first_as
+        || attrs
+            .as_path()
+            .first_asn()
+            .is_some_and(|asn| asn == info.remote_as || info.role == Some(Role::RouteServerClient));
     // Of the ASes we are in, the one the neighbor knows us by as well
     // (RFC 7705 §3.3): its own path does not come through us.
     let known_as = info.known_as(cx.us);

@@ -115,6 +115,9 @@ nobody acts on differ: the order of the capabilities in an OPEN, and the Partial
 A route of our own goes to an `rs client` with our AS in its path, as RFC 4271 §5.1.2 has it, where
 BIRD sends an empty path, which many routers refuse from a neighbor of another AS.
 
+**Routes that BIRD takes and bgpfcd does not** are those with AS 0 in their path, which RFC 7607 §2 has
+treated as withdrawn.
+
 **Next hops** resolve in the kernel's routing table, in which bgpfcd sees all routes but its
 own, and through the static routes of the file. In BIRD they resolve in a table of its own, in
 which the kernel's routes are only with `learn`, and routes of BGP as well. (A static route with
