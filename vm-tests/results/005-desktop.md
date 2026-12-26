@@ -308,3 +308,5 @@ test
     error: 1 target failed:
         `-p bgpfc-sys --lib`
     again by itself: auth::socket_tests::a_connection_older_than_the_key_goes_no_further PASS
+cd458fb miri-rest PASS 606s  
+1d6eb02 miri-wire PASS 434s  
