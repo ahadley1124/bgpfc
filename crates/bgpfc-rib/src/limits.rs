@@ -240,9 +240,13 @@ impl Sessions {
         let on_kept = |l: &&PrefixLimit| matches!(l.counted, Counted::Accepted | Counted::Kept);
         for limit in limits.iter().filter(on_kept) {
             let count = self.peer(id).counted(limit);
+            let is_past = count > limit.max as usize;
             let over = match limit.over {
                 Over::Discard => discarded.contains(limit),
-                Over::End { .. } | Over::Keep => count > limit.max as usize,
+                // Another part of the table has found that, ends the session and says so.
+                Over::End { .. } if is_past => continue,
+                Over::End { .. } => false,
+                Over::Keep => is_past,
             };
             if self.report(id, limit, count, over, out) && limit.over == Over::Discard {
                 room.push(limit.family);
