@@ -724,7 +724,14 @@ mod socket_tests {
             near.write_all(b"unsigned").unwrap();
             far.set_read_timeout(Some(Duration::from_millis(400)))
                 .unwrap();
-            let e = far.read(&mut [0; 8]).unwrap_err();
+            // The C library signals every thread when a test beside this one changes what the
+            // process may do.
+            let e = loop {
+                match far.read(&mut [0; 8]) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    read => break read.unwrap_err(),
+                }
+            };
             assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
         }
     }
