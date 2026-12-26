@@ -17,13 +17,14 @@
 //! Phase 3 tells the peers, paced by §9.2.1.1 like any other change).
 
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Instant;
 
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 
 use crate::validation::{Rejudge, best_changed};
-use crate::{Output, PeerState, Rib, Sink};
+use crate::{Common, Output, PeerState, Rib, Sink};
 
 /// What importing routes again after a change of import policy did (see
 /// [`Rib::reimport`]), for the caller to log: counts, as for a
@@ -101,6 +102,9 @@ impl Rib {
     /// from the Loc-RIB ([`Rib::set_policies`]).
     pub fn reimport(&mut self, peers: &[IpAddr], now: Instant, out: &mut impl Sink) {
         self.import_again(peers, true, now, out);
+        if self.again.is_none() {
+            self.judged = None;
+        }
     }
 
     /// [`Rib::reimport`], asking the peers for what import policy dropped
@@ -165,6 +169,14 @@ impl Rib {
         self.import_more(now, out);
     }
 
+    /// The next [`Rib::reimport`] is one that the other parts of the table do as well, with
+    /// which `common` ([`Common::table`]) is shared until it is done.
+    ///
+    /// Time: O(1).
+    pub fn judge_together(&mut self, common: Option<Arc<Common>>) {
+        self.judged = common;
+    }
+
     /// Whether routes are still to be imported again ([`Rib::import_more`]).
     #[must_use]
     pub fn is_importing(&self) -> bool {
@@ -191,7 +203,9 @@ impl Rib {
         };
         let mut scratch = std::mem::take(&mut self.scratch);
         let rejudge = Rejudge::Import(&again.selected);
+        self.set_common(self.judged.clone());
         let (tally, done) = self.walk_page(again.done, most, rejudge, &mut scratch);
+        self.set_common(None);
         let report = &mut again.report;
         report.routes += tally.routes;
         report.changed += tally.changed;
@@ -209,6 +223,7 @@ impl Rib {
             self.again = Some(again);
             return;
         }
+        self.judged = None;
         for r in again.requests {
             out.put(r);
         }

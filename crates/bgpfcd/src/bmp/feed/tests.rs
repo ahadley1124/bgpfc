@@ -131,6 +131,7 @@ impl Router {
     fn update(&self, n: u8, message: UpdateMessage) {
         self.send(RibMsg::Update {
             peer: ip(&format!("192.0.2.{n}")),
+            common: None,
             update: DecodedUpdate {
                 message,
                 ..Default::default()
@@ -409,6 +410,7 @@ fn statistics_are_those_of_the_rib() {
     let m = message(1, &prefixes(5, 2), 0);
     router.send(RibMsg::Update {
         peer: ip("192.0.2.1"),
+        common: None,
         update: DecodedUpdate {
             message: m,
             treated_as_withdraw: Some(bgpfc_wire::error::DecodeError::update(

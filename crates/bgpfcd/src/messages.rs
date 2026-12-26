@@ -722,6 +722,9 @@ pub(crate) enum RibMsg {
         peer: IpAddr,
         /// The decoded message.
         update: DecodedUpdate,
+        /// Where the parts of a table over several cores that have routes of it leave the
+        /// attributes they make of it for each other.
+        common: Option<Arc<bgpfc_rib::Common>>,
         /// When the peer thread started decoding it, for `update_total`
         /// (`docs/PROFILING.md`); `None` with spans off.
         #[cfg(feature = "profiling")]
@@ -909,8 +912,12 @@ pub(crate) enum RibMsg {
 /// A policy set on its way to the RIB thread (`dyn Policies` has no
 /// `Debug`, and the message enum wants one).
 ///
-/// One for each part of the table ([`crate::cores`]).
-pub(crate) struct NewPolicies(pub(crate) Vec<Box<dyn bgpfc_rib::Policies>>);
+/// One for each part of the table ([`crate::cores`]), and what the parts share while they put
+/// their routes through them, where there are several.
+pub(crate) struct NewPolicies(
+    pub(crate) Vec<Box<dyn bgpfc_rib::Policies>>,
+    pub(crate) Option<Arc<bgpfc_rib::Common>>,
+);
 
 impl std::fmt::Debug for NewPolicies {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

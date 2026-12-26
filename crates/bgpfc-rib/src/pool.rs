@@ -19,8 +19,8 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use bgpfc_rpki::RouteOrigin;
 use bgpfc_wire::types::Asn;
@@ -38,6 +38,10 @@ const NONE: u32 = u32::MAX;
 /// More than that share nothing, which costs memory but no time.
 const NEAR: usize = 8;
 
+/// The [`Place`] of a set that is for several pools, each of which has a number of its own
+/// for it.
+const COMMON: u32 = u32::MAX - 1;
+
 /// The number of a set in the pool of the RIB that interned it, where that is
 /// all that policy made of it. Not one of the attributes: sets that differ in it
 /// alone are equal.
@@ -48,6 +52,78 @@ impl Default for Place {
         Place(AtomicU32::new(NONE))
     }
 }
+
+/// The sets that the parts of a table over several cores make of the same routes, of which each
+/// has some: the first to make one leaves it here for the others, so that it is there once and
+/// not once for each. They make the same, but where a policy looks at the destinations; then
+/// each has its own. It is there while they work, and then the sets are theirs alone.
+#[derive(Debug)]
+pub struct Common(Left);
+
+/// What one part has left for the others.
+#[derive(Debug)]
+enum Left {
+    /// Of one UPDATE: what the neighbor sent, and what import policy made of it. There is no
+    /// lock: a set never changes, and each of these is put here once.
+    Update([OnceLock<Arc<AttrSet>>; 2]),
+    /// Of the whole table, by the hash of each, in several maps with a lock for each: two
+    /// parts seldom want the same.
+    Table(RandomState, Box<[Mutex<ByHash>]>),
+}
+
+type ByHash = HashMap<u64, Arc<AttrSet>>;
+
+impl Default for Common {
+    /// For one UPDATE.
+    fn default() -> Common {
+        Common(Left::Update(Default::default()))
+    }
+}
+
+impl Common {
+    /// For all routes, which import policy judges anew.
+    ///
+    /// Time: O(1).
+    #[must_use]
+    pub fn table() -> Common {
+        let maps = (0..MAPS).map(|_| Mutex::default()).collect();
+        Common(Left::Table(RandomState::new(), maps))
+    }
+
+    /// `attrs`, or what another has left that is equal.
+    ///
+    /// Time: O(a), a the size of the attributes.
+    fn one(&self, attrs: Arc<AttrSet>) -> Arc<AttrSet> {
+        // Before any other thread can see it.
+        attrs.place().0.store(COMMON, Relaxed);
+        match &self.0 {
+            Left::Update(sets) => {
+                for one in sets {
+                    let there = one.get_or_init(|| Arc::clone(&attrs));
+                    if *there == attrs {
+                        return Arc::clone(there);
+                    }
+                }
+                attrs
+            }
+            Left::Table(hasher, maps) => {
+                let hash = hasher.hash_one(&*attrs);
+                // invariant: less than there are.
+                let at = usize::try_from(hash % MAPS).unwrap_or(0);
+                let mut map = maps[at].lock().unwrap_or_else(PoisonError::into_inner);
+                let there = map.entry(hash).or_insert_with(|| Arc::clone(&attrs));
+                // Others may have the same hash.
+                if *there == attrs {
+                    return Arc::clone(there);
+                }
+                attrs
+            }
+        }
+    }
+}
+
+/// How many maps [`Left::Table`] has.
+const MAPS: u64 = 256;
 
 /// What a number stands for.
 #[derive(Debug)]
@@ -68,6 +144,14 @@ struct Entry {
 }
 
 const _: () = assert!(size_of::<Entry>() == 32);
+
+impl Entry {
+    /// Whether no route has it, nor, where the count of the holders does not say so, another
+    /// entry with the same set.
+    fn is_idle(&self, common: bool) -> bool {
+        self.uses == 0 && (!common || self.next == NONE)
+    }
+}
 
 /// What policies did to the sets, each once.
 #[derive(Debug, Default)]
@@ -139,6 +223,12 @@ pub struct AttrPool<S = RandomState> {
     hasher: S,
     /// Sets after the last sweep; one runs when they have doubled.
     swept_at: usize,
+    /// Where the other parts of the table find what this one makes, and it what they do, while
+    /// it takes an UPDATE.
+    common: Option<Arc<Common>>,
+    /// The number asked for last of a set that is for several pools: the routes of an UPDATE
+    /// come one after another.
+    last: AtomicU32,
 }
 
 impl Default for AttrPool {
@@ -308,6 +398,8 @@ impl<S: BuildHasher> AttrPool<S> {
             index: Buckets::default(),
             hasher,
             swept_at: 0,
+            common: None,
+            last: AtomicU32::new(NONE),
         }
     }
 
@@ -330,8 +422,32 @@ impl<S: BuildHasher> AttrPool<S> {
         if self.index.len() >= 2 * self.swept_at.max(1024) {
             self.sweep();
         }
+        let attrs = match &self.common {
+            // One that is in a pool stays as it is.
+            Some(common) if attrs.place().0.load(Relaxed) == NONE => common.one(attrs),
+            _ => attrs,
+        };
         self.add(&attrs, hash);
         attrs
+    }
+
+    /// [`AttrPool::intern`] for what is only looked at, and is not to be left for the other
+    /// parts of the table: with all of a table between the sets that stay, their memory would
+    /// be holes.
+    ///
+    /// Time: O(a), a the size of the attributes.
+    pub(crate) fn intern_apart(&mut self, attrs: Arc<AttrSet>) -> Arc<AttrSet> {
+        let common = self.common.take();
+        let attrs = self.intern(attrs);
+        self.common = common;
+        attrs
+    }
+
+    /// What comes next is of an UPDATE that other parts of the table have as well, or of none.
+    ///
+    /// Time: O(1).
+    pub(crate) fn set_common(&mut self, common: Option<Arc<Common>>) {
+        self.common = common;
     }
 
     /// The low half of the hash.
@@ -352,7 +468,14 @@ impl<S: BuildHasher> AttrPool<S> {
             NONE => None,
             n if ours(&n) => Some(n),
             // Another pool has it too.
-            _ => self.index.find_by(self.hash(attrs), ours).copied(),
+            _ => {
+                let last = Some(self.last.load(Relaxed)).filter(ours);
+                last.or_else(|| {
+                    let n = self.index.find_by(self.hash(attrs), ours).copied()?;
+                    self.last.store(n, Relaxed);
+                    Some(n)
+                })
+            }
         }
     }
 
@@ -366,7 +489,11 @@ impl<S: BuildHasher> AttrPool<S> {
             hop: NONE,
         });
         self.index.insert_new(hash, n);
-        attrs.place().0.store(n, Relaxed);
+        if attrs.place().0.load(Relaxed) == COMMON {
+            self.last.store(n, Relaxed);
+        } else {
+            attrs.place().0.store(n, Relaxed);
+        }
         n
     }
 
@@ -519,9 +646,12 @@ impl<S: BuildHasher> AttrPool<S> {
         // Two holders: the entry and `attrs`. No other thread can take a new one
         // from nothing, so the count cannot rise meanwhile. A route in a table
         // holds none, but is counted, and an entry with a set received holds one.
-        if Arc::strong_count(&attrs) == 2
+        // One that is for several pools has holders that are none of this one's: it goes when no
+        // route here has it. Who has it still and gives it a route puts it in again.
+        let common = attrs.place().0.load(Relaxed) == COMMON;
+        if (common || Arc::strong_count(&attrs) == 2)
             && let Some(n) = self.place(&attrs)
-            && self.entries[index(n)].uses == 0
+            && self.entries[index(n)].is_idle(common)
         {
             self.drop_set(n);
         }
@@ -544,8 +674,10 @@ impl<S: BuildHasher> AttrPool<S> {
                 // The last one went.
                 break;
             };
-            let alone = e.attrs.as_ref().is_some_and(|a| Arc::strong_count(a) == 1);
-            if alone && e.uses == 0 {
+            let Some(attrs) = &e.attrs else { continue };
+            let common = attrs.place().0.load(Relaxed) == COMMON;
+            // Only the first with a set is given up here; the others go with their routes.
+            if (common || Arc::strong_count(attrs) == 1) && e.is_idle(common) {
                 // invariant: as `Packed::new` has it, so never `NONE`.
                 self.drop_set(u32::try_from(at).unwrap_or(NONE));
             }
@@ -952,5 +1084,45 @@ mod tests {
             a.unpack(p);
         }
         b.check([&there].into_iter());
+    }
+
+    /// What several pools have together goes from each with its own last route.
+    #[test]
+    fn a_common_set_goes_from_each_pool_by_itself() {
+        for common in [Common::default(), Common::table()] {
+            let common = Arc::new(common);
+            let (mut a, mut b) = (AttrPool::default(), AttrPool::default());
+            a.set_common(Some(Arc::clone(&common)));
+            b.set_common(Some(Arc::clone(&common)));
+            let one = a.intern(set(1));
+            let same = b.intern(set(1));
+            assert!(Arc::ptr_eq(&one, &same));
+            // What policy made of it for one of them is another.
+            let (two, three) = (a.intern(set(2)), b.intern(set(3)));
+            assert_ne!(two, three);
+            a.set_common(None);
+            b.set_common(None);
+            drop(common);
+            let mut routes: Vec<_> = (0..3)
+                .map(|_| a.pack(&route(&one, None), None, false))
+                .collect();
+            let there = b.pack(&route(&same, None), None, false);
+            a.check(routes.iter());
+            b.check([&there].into_iter());
+            for set in [two, three, one, same] {
+                a.release(Arc::clone(&set));
+                b.release(set);
+            }
+            assert_eq!((a.len(), b.len()), (1, 1));
+            while let Some(r) = routes.pop() {
+                let r = a.unpack(r);
+                a.release(r.attrs);
+            }
+            assert_eq!((a.len(), a.used, b.len()), (0, 0, 1));
+            let r = b.unpack(there);
+            assert_eq!(Arc::strong_count(&r.attrs), 2, "that of `b` and this one");
+            b.release(r.attrs);
+            assert_eq!((b.len(), b.used), (0, 0));
+        }
     }
 }

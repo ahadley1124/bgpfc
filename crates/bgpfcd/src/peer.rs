@@ -2503,6 +2503,7 @@ impl Peer {
                     self.rib_send(RibMsg::Update {
                         peer: self.cfg.addr,
                         update: decoded,
+                        common: None,
                         #[cfg(feature = "profiling")]
                         started,
                     });
