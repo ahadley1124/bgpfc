@@ -177,8 +177,13 @@ treated as withdrawn.
 §2), as in BIRD 2. BIRD 3.4.1 does if there is a ROA for AS 0.
 
 **Next hops** resolve in the kernel's routing table, in which bgpfcd sees all routes but its
-own, and through the static routes of the file. In BIRD they resolve in a table of its own, in
-which the kernel's routes are only with `learn`, and routes of BGP as well. (A static route with
+own, and through the static routes of the file and those of OSPF. In BIRD they resolve in a table
+of its own, in which the kernel's routes are only with `learn`, and routes of BGP as well.
+A default route of the kernel's counts here with `learn` alone, as in BIRD, and one of the file or
+of OSPF always. Routes of BGP do not count: one that is only good because of another would have to be
+looked at again with every change of that, and the two could lead to each other. So a next hop that
+only a route of BGP covers is not used here, or found through the default route, where BIRD goes by the
+route of BGP if that leads to a neighbor by itself (`gateway direct`), and calls it unreachable if not. (A static route with
 several next hops is not always used by BIRD 3.4.1, depending on their order; here it is. Nor does
 `merge paths` put a route to an interface alone together with others here: BIRD tries, the kernel
 refuses it, and the network is left without a route.) A route of BGP whose

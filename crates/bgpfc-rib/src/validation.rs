@@ -1285,7 +1285,7 @@ impl Pass<'_> {
         dropped: &mut Vec<(PeerId, u32)>,
     ) -> Redone {
         if let Rejudge::NextHop(shifts) = self.rejudge {
-            return self.follow(packed, shifts);
+            return self.follow(prefix, packed, shifts);
         }
         // The startup setting acts on no route that has a state.
         let state = packed.verdicts().used();
@@ -1536,7 +1536,7 @@ impl Pass<'_> {
     /// candidate, and nothing else changes. Neither policy nor the
     /// validation rules run: they admitted the route before its next hop
     /// was looked at (`judge`), and their own changes judge it again.
-    fn follow(&mut self, route: &mut Packed, shifts: &[(Target, Shift)]) -> Redone {
+    fn follow(&mut self, prefix: Prefix, route: &mut Packed, shifts: &[(Target, Shift)]) -> Redone {
         let next_hop = self.nexthops.pool.next_hop(route);
         let for_its_next_hop = matches!(route.held(), None | Some(Held::NextHop | Held::OffLink));
         let Some(how) = shift(shifts, next_hop).filter(|_| for_its_next_hop) else {
@@ -1548,7 +1548,7 @@ impl Pass<'_> {
             return Redone::default();
         };
         let attrs = Arc::clone(self.nexthops.pool.attrs(route));
-        let held = self.nexthops.holds_route(&attrs, &peer.info);
+        let held = self.nexthops.holds_route(&attrs, prefix, &peer.info);
         let was = route.held();
         route.set_held(held);
         if was.is_some() == held.is_some() {
@@ -1559,6 +1559,7 @@ impl Pass<'_> {
                     Shift::Moved => self.nexthops.has_costs(),
                     // Resolved or not, of one that is a candidate either way.
                     Shift::Recosted | Shift::Resolved | Shift::Unresolved => true,
+                    Shift::Rerouted => false,
                 };
             return Redone {
                 restated: false,

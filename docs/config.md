@@ -55,7 +55,9 @@ global       = "include" argument ";"            (* repeatable; see "Files" *)
                                                  (* at least one of them, in
                                                     either order; each 1 by default *)
              | "multipath-relax" yes-no ";"      (* default no *)
-             | "igp-cost" ( "kernel-metric" | "off" ) ";"   (* default off *)
+             | "igp-cost" ( "connected" | "kernel-metric" | "off" ) ";"
+                                                     (* default connected; see "Working with an IGP" *)
+             | "resolve-via-default" yes-no ";"      (* default yes; see "Next hops" *)
              | "threads" threads ";"             (* default: as many as there are cores;
                                                     see "Several cores" *)
              | "route-times" yes-no ";"          (* default no; see "Command line" *)
@@ -2555,10 +2557,10 @@ the rest:
    still under consideration count: a route an earlier step removed takes
    no other out, however low its MULTI_EXIT_DISC.
 6. d): routes from external neighbors over routes from internal ones.
-7. e): the lowest interior cost to the next hop, with `igp-cost
-   kernel-metric` (see **Working with an IGP** below). Without it no cost
-   is known and every route ties, as with BIRD and FRR when they know no
-   IGP metric.
+7. e): the lowest interior cost to the next hop: a next hop on a network of
+   ours goes before one behind a router, as with BIRD, or with `igp-cost
+   kernel-metric` by what the IGP says (see **Working with an IGP** below).
+   With `igp-cost off` every route ties here.
 8. f): the lowest BGP Identifier of the neighbor, or the ORIGINATOR_ID of
    a route that a route reflector sent (RFC 4456 §9). With `prefer-older yes;`
    for either of two external neighbors, a route that is used stays instead of
@@ -2673,17 +2675,24 @@ the kernel's notifications (`docs/control.md`, "Next hops"):
   that IPv6 makes the next hops of one route), bgpfcd keeps each in the
   kernel's order and resolves through the first that forwards, as the
   kernel does; one of them removed leaves the others.
+- Through a default route (`0.0.0.0/0`, `::/0`) if no other route covers it,
+  as in BIRD. `resolve-via-default no;`, FRR's default, has it not resolve
+  then: better where an IGP has a route to every next hop, so that a router
+  that is gone is not looked for along a default route. A reload applies a
+  change of it with no session reset.
 - Never through a route of bgpfcd's own, those that carry the `fib {
-  protocol }` number, so never through another BGP route, and never
-  through a default route (`0.0.0.0/0`, `::/0`): FRR's defaults, as
-  without `resolve-via-default`. A next hop only such a route covers
+  protocol }` number, so never through another BGP route, a default route
+  that a neighbor sent among them. A next hop only such a route covers
   does not resolve. So no route resolves through itself or through
   another that resolves through it (the mutual recursion of RFC 4271
   §9.1.2.1), and installing a route never changes what a next hop
   resolves to: bgpfcd installs a route only where no route of another
   program has its destination and metric (see `fib` in the README,
   "FIB dry-run"), so no route a next hop resolves through is replaced. A
-  blackhole, unreachable, prohibit or throw route resolves
+  route that covers its own next hop, and is more specific than the route that
+  leads there, is held as well: once installed, it would be the way to its own
+  next hop (§9.1.2). Not one from an external neighbor one hop away, whose next
+  hop is on a link of ours. A blackhole, unreachable, prohibit or throw route resolves
   nothing, and hides a less specific route as in the kernel.
 - Only the main table counts, whatever `fib { table }` says: policy
   routing rules are not looked at, nor VRFs but that of a `vrf` statement. A route of another program
@@ -2811,7 +2820,8 @@ neighbor 192.0.2.1 { remote-as 65010; aigp yes; import IN; export OUT; }
   allows it on routes to places inside these networks only, never on those of
   customers or the Internet, or changes of the IGP reach everybody.
 - Each router that makes itself the next hop adds its cost to the old one:
-  that of `igp-cost`, and 1 where there is none. A change of the cost is sent.
+  that of `igp-cost`, 1 on a network of ours, and the greatest there is behind a
+  router that `igp-cost kernel-metric` is not set for, as in BIRD. A change of the cost is sent.
 - In route selection the routes that have it come before those that have not,
   and of them the lowest sum of the metric and the cost to the next hop wins,
   before the length of the AS_PATH. As with BIRD a cost of 0 counts as 1 there, and
@@ -2890,14 +2900,16 @@ threads 4;
 routes in the kernel's main table, and that is all bgpfcd needs of it: next
 hops resolve through them. For hot-potato routing, where each router sends
 traffic out of the AS by the exit nearest to it, it also has to know how far
-the exits are. `igp-cost kernel-metric;` takes the metric of the kernel
+the exits are. By itself (`igp-cost connected;`) it only has a next hop on a
+network of ours before one behind a router, all of which are as far.
+`igp-cost kernel-metric;` takes the metric of the kernel
 route that a next hop resolves through as the interior cost of step 7, and
 0 for a next hop on a connected network. When a cost changes, bgpfcd
 chooses again between the routes of the next hops concerned, with no UPDATE
 from anyone (RFC 4271 §9.1.2). A changed `igp-cost` is applied by a reload
 with no session reset.
 
-It is off by default because a kernel metric is a preference between routes
+It is not the default because a kernel metric is a preference between routes
 to one prefix, and most daemons write a constant there, which makes all
 exits as far:
 

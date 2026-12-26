@@ -526,7 +526,7 @@ fn handle(
             judge(rib, &msg, now, out);
         }
         RibMsg::SetMultipath(multipath) => return Some(set_multipath(rib, multipath, out)),
-        RibMsg::SetIgpCost(source) => rib.set_igp_cost(source, now, out),
+        RibMsg::SetResolving(cost, on) => rib.set_resolving(cost, on, now, out),
         RibMsg::SetTimes(on) => rib.set_times(on, now),
         RibMsg::SetOrigination(config) => rib.set_origination(config, now, out),
         // The changes of earlier messages went to the FIB first: the loop

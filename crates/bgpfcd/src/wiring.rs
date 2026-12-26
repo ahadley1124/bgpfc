@@ -798,7 +798,8 @@ pub(crate) fn rib(config: &bgpfc_config::Config, policies: Box<dyn Policies>) ->
     // so is dropped, as the start line already names the mode.
     let mut report = Vec::new();
     rib.set_multipath(multipath(config), &mut report);
-    rib.set_igp_cost(igp_cost(config), Instant::now(), &mut report);
+    let on = config.resolve_via_default;
+    rib.set_resolving(igp_cost(config), on, Instant::now(), &mut report);
     rib.set_enforcement(config.rpki.enforcement, Instant::now(), &mut report);
     rib.set_aspa(config.rpki.aspa, Instant::now(), &mut report);
     rib.set_startup(rpki::startup(&config.rpki), Instant::now(), &mut report);
