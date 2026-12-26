@@ -39,3 +39,5 @@ f283403 miri-rest PASS 676s
 06f1f38 miri-fib PASS 127s  
 f8156f7 miri-bfd PASS 156s  
 7eef1e4 quick PASS 122s  
+6c4caf5 quick PASS 96s  
+f8156f7 miri-rtr PASS 600s  
