@@ -208,7 +208,9 @@ impl Session<'_> {
                 continue;
             }
             match (reports.get(&addr), block) {
-                (Some(r), Some(n)) => details((&v, n), (r, &brief), stats.get(&addr), out)?,
+                (Some(r), Some(n)) => {
+                    details((&v, n, &started), (r, &brief), stats.get(&addr), out)?;
+                }
                 _ => out.line(code::PROTOCOL_DETAILS, "  Busy, did not answer")?,
             }
             out.line(code::PROTOCOL_DETAILS, "")?;
@@ -302,11 +304,18 @@ impl Session<'_> {
             let sent = match what {
                 Direction::Both => handle.tx.try_send(PeerInput::SoftReset).is_ok(),
                 Direction::In => {
-                    let ask = PeerInput::RequestRoutes(families);
+                    let ask = PeerInput::RequestRoutes(families.clone());
                     handle.tx.try_send(ask).is_ok()
                 }
                 Direction::Out => self.ctx.rib.send(RibMsg::Resend { peer: *addr }).is_ok(),
             };
+            if sent && what == Direction::In {
+                for family in &families {
+                    let text = format!("{name}.{}: reloading", channel(*family).0);
+                    out.line(code::RELOADING, &text)?;
+                }
+                continue;
+            }
             let (code, text) = if sent {
                 (code::RELOADING, "reloading")
             } else {
@@ -341,20 +350,21 @@ fn only_by_configuration(others: &[Other], out: &mut dyn Out) -> io::Result<()> 
 
 /// What `show protocols all` has of a neighbor after its line.
 fn details(
-    (v, n): (&View, &Neighbor),
+    (v, n, created): (&View, &Neighbor, &str),
     (r, brief): (&PeerReport, &Brief),
     stats: Option<&PeerStats>,
     out: &mut dyn Out,
 ) -> io::Result<()> {
     let mut say = |text: &str| out.line(code::PROTOCOL_DETAILS, text);
     if let Some(d) = &n.description {
-        say(&format!("  Description:    {d}"))?;
+        say(&format!("  Description:        {d}"))?;
     }
     if let Some((_, m)) = v.messages.iter().find(|(a, _)| *a == r.addr) {
         say(&format!("  Message:        {m}"))?;
     }
     say(&format!(
-        "  BGP state:          {}",
+        "  Created:            {}\n  BGP state:          {}",
+        created,
         doing(brief, n.passive)
     ))?;
     match r.range {
@@ -390,6 +400,7 @@ fn details(
         a_channel(n, *family, up, stats, &mut say)?;
         if let (true, Some(a)) = (up, r.local_addr) {
             say(&format!("    BGP Next hop:   {a}"))?;
+            say("    Pending 0 attribute sets with total 0 prefixes to send")?;
         }
     }
     Ok(())
@@ -439,7 +450,8 @@ fn session(
     ))?;
     let whole = r.send_hold_time.map_or(0, |d| d.as_secs());
     say(&format!(
-        "    Send hold timer:  {}",
+        "    TX pending:       {} bytes\n    Send hold timer:  {}",
+        r.unsent,
         timer(send_hold, whole)
     ))
 }
@@ -565,8 +577,10 @@ fn a_channel(
     let (name, table) = channel(family);
     say(&format!("  Channel {name}"))?;
     say(&format!(
-        "    State:          {}",
-        if up { "UP" } else { "DOWN" }
+        "    State:          {}\n    Import state:   {}\n    Export state:   {}",
+        if up { "UP" } else { "DOWN" },
+        if up { "UP" } else { "DOWN" },
+        if up { "READY" } else { "DOWN" }
     ))?;
     say(&format!("    Table:          {table}"))?;
     say("    Preference:     100")?;
@@ -608,15 +622,21 @@ fn a_channel(
     let i = &stats.input;
     let ignored = i.duplicate_announcements;
     let accepted = i.announced.saturating_sub(i.refused + i.rejected + ignored);
-    say("    Route change stats:     received   rejected   filtered    ignored   accepted")?;
+    say(
+        "    Route change stats:     received   rejected   filtered    ignored   RX limit      limit   accepted",
+    )?;
     say(&format!(
-        "      Import updates:     {:>10} {:>10} {:>10} {ignored:>10} {accepted:>10}",
+        "      Import updates:     {:>10} {:>10} {:>10} {ignored:>10}        ---        --- {accepted:>10}",
         i.announced, i.refused, i.rejected
     ))?;
     say(&format!(
-        "      Import withdraws:   {:>10}        ---        ---        ---        ---",
+        "      Import withdraws:   {:>10}        ---        ---        ---        ---        ---        ---",
         i.withdrawn
     ))?;
-    say("      Export updates:            ---        ---        ---        ---        ---")?;
-    say("      Export withdraws:          ---        ---        ---        ---        ---")
+    say(
+        "      Export updates:            ---        ---        ---        ---        ---        ---        ---",
+    )?;
+    say(
+        "      Export withdraws:          ---        ---        ---        ---        ---        ---        ---",
+    )
 }

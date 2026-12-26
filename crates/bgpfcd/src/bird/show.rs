@@ -112,6 +112,40 @@ fn size(n: u64) -> String {
     format!("{:>4}.{} {}B", n / 10, n % 10, units[unit])
 }
 
+/// The threads, and how long each has worked.
+pub(super) fn threads(out: &mut dyn Out) -> Done {
+    const THREADS: u16 = 1027;
+    // `USER_HZ`, which is 100 on every architecture that there is Linux and Rust for.
+    const TICKS: f64 = 100.0;
+    let head = "Thread ID       Working         Overhead        Last Pickup/Drop";
+    out.line(THREADS, head)?;
+    let tasks = std::fs::read_dir("/proc/self/task").map_err(Failed::Io)?;
+    let mut all: Vec<_> = (tasks.flatten())
+        .filter_map(|t| std::fs::read_to_string(t.path().join("stat")).ok())
+        .collect();
+    all.sort_by_key(|s| s.split(' ').next().and_then(|id| id.parse::<u32>().ok()));
+    for (i, stat) in all.iter().enumerate() {
+        // proc(5): the name is in parentheses, and may have any character in it.
+        let Some((name, rest)) = stat.rsplit_once(") ") else {
+            continue;
+        };
+        let name = name.split_once('(').map_or("", |(_, n)| n);
+        let ticks = |n: usize| {
+            let field = rest.split(' ').nth(n).and_then(|t| t.parse::<u32>().ok());
+            f64::from(field.unwrap_or(0)) / TICKS
+        };
+        // `utime` and `stime`, the 14th and 15th field.
+        let text = format!(
+            "{:04x}         {:>12.3} s{:>12.3} s       {name}",
+            i + 1,
+            ticks(11),
+            ticks(12)
+        );
+        out.line(THREADS, &text)?;
+    }
+    Ok(nothing())
+}
+
 /// What the kernel says that the process takes: bgpfcd does not count by what it is for,
 /// but in profiling builds (`docs/PROFILING.md`).
 pub(super) fn memory(out: &mut dyn Out) -> Done {

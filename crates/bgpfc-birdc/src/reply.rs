@@ -122,7 +122,7 @@ pub mod code {
 pub const SWITCH: &str = "bird";
 
 /// The version of BIRD whose commands and answers these are.
-pub const VERSION: &str = "2.20.1";
+pub const VERSION: &str = "3.4.1";
 
 /// The longest command.
 pub const LONGEST: usize = 4096;

@@ -89,7 +89,7 @@ crates/
   bgpfc-log/            leveled logger to stderr.
   bgpfc-control/        Unix-socket line protocol, minimal HTTP/1.1 server,
                         JSON writer (and a minimal JSON reader if needed).
-  bgpfc-birdc/          the commands of BIRD's command line as version 2.20.1 has them, its
+  bgpfc-birdc/          the commands of BIRD's command line as version 3.4.1 has them, its
                         filter expressions, and the protocol of its socket. Pure. From its
                         documentation and what it answers: none of its code, which is GPL.
   bgpfc-rpki/           VRP set, RFC 6811 route origin validation, ASPA set and
@@ -404,7 +404,7 @@ Ship `contrib/bgpfcd.service` with the ambient-capabilities setup.
 - `bgpfcctl` speaks a line-oriented request/response protocol over a Unix
   socket. Document it in `docs/control.md`.
 - BIRD's commands (`bird.rs`, on `bgpfc-birdc`), for `birdc` over a socket of its own and
-  for `bgpfcctl`: the words, the numbers and the layout of BIRD 2.20.1, put together from
+  for `bgpfcctl`: the words, the numbers and the layout of BIRD 3.4.1, put together from
   the reports that bgpfcctl's own commands show. BIRD is under the GPL: nothing of its
   code or its help is copied.
 - The HTTP server is hand-written HTTP/1.1 and JSON-only:
@@ -543,7 +543,7 @@ Ship `contrib/bgpfcd.service` with the ambient-capabilities setup.
 | `bgpfc-crypto` | The vectors of the RFCs, and every length about the edges of a block against digests of another implementation. For signatures: RFC 6979 §A.2.5, RFC 8608 §A.2, keys and signatures of OpenSSL, and each octet of a signature or a key changed. Miri, but not for signatures. |
 | `bgpfc-sidecar` | Supervisor state-machine tests with injected time (start, exit, restart backoff, shutdown). Process tests against stub executables that exit, hang, or ignore `SIGTERM`, never against a real Routinator. Its log lines: the level each names, and the validation runs they report. |
 | `bgpfc-mrt` | Records laid out as in the figures of RFC 6396 §4 and RFC 8050 §4, read back by the reader, and a proptest that no record makes the reader panic. What bgpfcd writes, its files and their failures are tested in `bgpfcd`, and by `bgpdump` in `interop/`. |
-| `bgpfc-birdc` | Every short form and expression against what `birdc` 2.20.1 made of it; a proptest that no line makes the parser panic. In `bgpfcd`: the answers over both sockets, a configuration undone and one confirmed; and `birdc` itself in `interop/tests/birdc.rs`, whose answers from BIRD and from bgpfcd are compared; `show ospf state` of BIRD and bgpfc-igpd in `interop/tests/ospf.rs`. |
+| `bgpfc-birdc` | Every short form and expression against what `birdc` 3.4.1 made of it; a proptest that no line makes the parser panic. In `bgpfcd`: the answers over both sockets, a configuration undone and one confirmed; and `birdc` itself in `interop/tests/birdc.rs`, whose answers from BIRD and from bgpfcd are compared; `show ospf state` of BIRD and bgpfc-igpd in `interop/tests/ospf.rs`. |
 | `bgpfc-bmp` | Messages laid out as in the figures of RFC 7854 §4, read back by the reader, and a proptest that no octets make the reader panic. In `bgpfcd`: that the tables and the changes sent to a station that was there from the start give what one that connects later is sent, in every view; the order of a session, a slow station, one that goes; and `pmbmpd` in `interop/`. |
 | `bgpfc-isis` | PDUs as in the figures of RFC 1142 §9 and of the RFCs of their TLVs, under Miri, and digests that another program computed. Simulated networks as those of `bgpfc-ospf`: LANs whose speaker changes, links cut, routers that start again or stop, keys, overload, two levels with leaking, two topologies, thousands of prefixes in many LSPs, an hour of renewals, and the proptest of random networks. What others say in our name, purges, and numbers that are used up. A fuzz target for PDUs and the engine, whose seeds `cargo test` replays. |
 | `bgpfc-igpd` | Secrets, arguments; the rest in `interop/tests/ospf.rs`: OSPF version 2 and 3 with BIRD and FRR, signed, areas, redistribution, costs by link speed, and BGP that takes the exit which OSPF has nearer; and in `interop/tests/isis.rs`: IS-IS with FRR on a LAN and a link of two, signed, a link that goes and comes back, a stop, two levels with leaking, and two topologies. |

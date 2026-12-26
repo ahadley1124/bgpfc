@@ -317,18 +317,6 @@ fn write_hop(line: &mut String, way: Option<&Way>, a: &AttrSet) {
     }
 }
 
-/// `name: ` and the members of a list.
-fn listed<T: std::fmt::Display>(name: &str, list: &[T], out: &mut dyn Out) -> io::Result<()> {
-    if list.is_empty() {
-        return Ok(());
-    }
-    let list: Vec<String> = list.iter().map(T::to_string).collect();
-    out.line(
-        code::ATTRIBUTE,
-        &format!("\tBGP.{name}: {}", list.join(" ")),
-    )
-}
-
 /// An extended community as BIRD prints it.
 fn extended_text(c: ExtendedCommunity) -> String {
     let [kind, sub, rest @ ..] = c.0;
@@ -362,54 +350,83 @@ fn extended_text(c: ExtendedCommunity) -> String {
 /// The attributes, in the order of their codes.
 fn attributes(r: &RouteReport, from: Option<&RouterId>, out: &mut dyn Out) -> io::Result<()> {
     let a = &*r.attrs;
-    let own = LocalSource::of(r.peer).is_some();
-    let kind = if own { "static" } else { "BGP" };
-    out.line(code::ROUTE_TYPE, &format!("\tType: {kind} univ"))?;
-    if own {
-        return Ok(());
-    }
     let mut say =
-        |name: &str, value: String| out.line(code::ATTRIBUTE, &format!("\tBGP.{name}: {value}"));
-    say("origin", origin(a.origin()).0.to_owned())?;
-    say("as_path", Value::Path(path(a)).to_string())?;
-    say("next_hop", a.next_hop_addr().to_string())?;
-    if let Some(med) = a.med() {
-        say("med", med.to_string())?;
+        |name: &str, value: &str| out.line(code::ATTRIBUTE, &format!("\t{name}: {value}"));
+    say("preference", &preference(r.peer).to_string())?;
+    let source = match LocalSource::of(r.peer) {
+        None => "BGP",
+        Some(LocalSource::Originated) => "static",
+        Some(LocalSource::Redistributed) => "inherit",
+        Some(LocalSource::Aggregated) => "aggregated",
+    };
+    let is_bgp = source == "BGP";
+    if is_bgp {
+        say("from", &r.peer.to_string())?;
     }
-    say("local_pref", a.local_pref().unwrap_or(100).to_string())?;
+    say("source", source)?;
+    if is_bgp {
+        bgp_attributes(a, from, &mut say)?;
+    }
+    // BIRD's own numbers for its routes, of which there are none here.
+    let number = r.path_id.map_or(0, |id| id.0);
+    out.line(
+        code::ROUTE_TYPE,
+        &format!("\tInternal route handling values: 0L 0G 0S id {number}"),
+    )
+}
+
+fn bgp_attributes(
+    a: &AttrSet,
+    from: Option<&RouterId>,
+    say: &mut impl FnMut(&str, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    say("bgp_origin", origin(a.origin()).0)?;
+    say("bgp_path", &Value::Path(path(a)).to_string())?;
+    say("bgp_next_hop", &a.next_hop_addr().to_string())?;
+    if let Some(med) = a.med() {
+        say("bgp_med", &med.to_string())?;
+    }
+    say("bgp_local_pref", &a.local_pref().unwrap_or(100).to_string())?;
     if a.atomic_aggregate() {
-        say("atomic_aggr", String::new())?;
+        say("bgp_atomic_aggr", "")?;
     }
     if let Some(g) = a.aggregator() {
-        say("aggregator", format!("{} AS{}", g.address, g.asn.0))?;
+        say("bgp_aggregator", &format!("{} AS{}", g.address, g.asn.0))?;
     }
+    let mut list = |name: &str, all: Vec<String>| {
+        if all.is_empty() {
+            Ok(())
+        } else {
+            say(name, &all.join(" "))
+        }
+    };
     let [communities, _, large] = lists(a);
-    let extended: Vec<String> = a.ext_communities().map(extended_text).collect();
-    listed("community", &communities, out)?;
+    let text = |all: Vec<Value>| all.iter().map(Value::to_string).collect();
+    list("bgp_community", text(communities))?;
     if let Some(r) = a.reflection() {
         // One that it came without is the neighbor's own ([`bgpfc_rib::Reflection`]).
         let ours = r.clusters.is_empty() && r.originator.as_ref() == from;
-        if let Some(id) = r.originator.filter(|_| !ours) {
-            out.line(code::ATTRIBUTE, &format!("\tBGP.originator_id: {id}"))?;
-        }
-        if !r.clusters.is_empty() {
-            let ids = r
-                .clusters
-                .iter()
-                .map(|c| Ipv4Addr::from_bits(c.0).to_string());
-            let ids = ids.collect::<Vec<_>>().join(" ");
-            out.line(code::ATTRIBUTE, &format!("\tBGP.cluster_list: {ids}"))?;
-        }
+        let id = r.originator.filter(|_| !ours);
+        list(
+            "bgp_originator_id",
+            id.iter().map(ToString::to_string).collect(),
+        )?;
+        let clusters = r.clusters.iter();
+        let clusters = clusters.map(|c| Ipv4Addr::from_bits(c.0).to_string());
+        list("bgp_cluster_list", clusters.collect())?;
     }
-    listed("ext_community", &extended, out)?;
-    listed("large_community", &large, out)?;
-    if let Some(asn) = a.otc() {
-        out.line(code::ATTRIBUTE, &format!("\tBGP.otc: {}", asn.0))?;
-    }
+    list(
+        "bgp_ext_community",
+        a.ext_communities().map(extended_text).collect(),
+    )?;
+    list("bgp_large_community", text(large))?;
+    list(
+        "bgp_otc",
+        a.otc().iter().map(|asn| asn.0.to_string()).collect(),
+    )?;
     for u in a.unknown() {
-        let octets: Vec<String> = u.value.iter().map(|o| format!("{o:02x}")).collect();
-        let text = format!("\tBGP.{:02x} [t]: {}", u.code, octets.join(" "));
-        out.line(code::ATTRIBUTE, &text)?;
+        let octets = u.value.iter().map(|o| format!("{o:02x}")).collect();
+        list(&format!("bgp_unknown_0x{:02x}", u.code), octets)?;
     }
     Ok(())
 }
@@ -495,8 +512,8 @@ impl Session<'_> {
         if let Some((_, to)) = exports {
             let up = |(a, b): &(IpAddr, Brief)| *a == to && b.state == State::Established;
             if !control::briefs(self.ctx)?.iter().any(up) {
-                let text = "No valid tables".to_owned();
-                return Err(Failed::Said(code::PARSE_ERROR, text));
+                let text = "Requested 'show route export' to protocols which aren't accepting exports at all.";
+                return Err(Failed::Said(code::PARSE_ERROR, text.to_owned()));
             }
         }
         if let Some(p) = &r.protocol {

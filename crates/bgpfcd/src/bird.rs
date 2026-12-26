@@ -3,7 +3,7 @@
 //! socket turned into one like it.
 //!
 //! What they show is put together from the same reports as what bgpfc's own commands show,
-//! in the lines that BIRD 2.20.1 has for it, so that a program that reads those can read
+//! in the lines that BIRD 3.4.1 has for it, so that a program that reads those can read
 //! these. Where bgpfcd has no such thing as BIRD, or does not count it, it says so in the
 //! place of the number.
 
@@ -77,6 +77,8 @@ struct Session<'a> {
     restricted: bool,
     /// After `timeformat`.
     time: Option<TimeFormat>,
+    /// To ask of the coordinator once the command is answered.
+    last: Option<Ask>,
 }
 
 /// Listen on the Unix socket at `path`, with a thread for each client.
@@ -107,6 +109,7 @@ pub(crate) fn client(reader: &mut BufReader<&UnixStream>, stream: &UnixStream, c
         ctx,
         restricted: false,
         time: None,
+        last: None,
     };
     let to = BufWriter::with_capacity(1 << 16, stream);
     let _ = reply::serve(reader, to, &hello, |line, out| session.answer(line, out));
@@ -121,16 +124,21 @@ impl Session<'_> {
         if self.restricted && command.is_restricted() {
             return out.end(code::DENIED, "Access denied");
         }
-        match self.run(&command, out) {
+        let answered = match self.run(&command, out) {
             Ok((code, text)) | Err(Failed::Said(code, text)) => out.end(code, &text),
             Err(Failed::Io(e)) => Err(e),
+        };
+        if let Some(ask) = self.last.take() {
+            let _ = self.ctx.coord.send(CoordMsg::Bird(ask));
         }
+        answered
     }
 
     fn run(&mut self, command: &Command, out: &mut dyn Out) -> Done {
         match command {
             Command::ShowStatus => self.status(out),
             Command::ShowMemory => show::memory(out),
+            Command::ShowThreads => show::threads(out),
             Command::ShowProtocols { which, verbose } => self.protocols(which, *verbose, out),
             Command::ShowInterfaces { summary } => show::interfaces(*summary, out),
             Command::ShowRoute(r) => self.routes(r, out),
@@ -164,8 +172,8 @@ impl Session<'_> {
             }
             Command::ConfigureUndo => self.undo(out),
             Command::ConfigureStatus => self.config_status(out),
-            Command::Down => self.stop(false),
-            Command::GracefulRestart => self.stop(true),
+            Command::Down => Ok(self.stop(false)),
+            Command::GracefulRestart => Ok(self.stop(true)),
             Command::Restrict => {
                 self.restricted = true;
                 Ok((code::RESTRICTED, "Access restricted".to_owned()))
@@ -269,17 +277,14 @@ impl Session<'_> {
         Ok((code::STATUS, how.to_owned()))
     }
 
-    fn stop(&self, restart: bool) -> Done {
-        let ask = CoordMsg::Bird(Ask::Stop { restart });
-        self.ctx
-            .coord
-            .send(ask)
-            .map_err(|_| "bgpfcd is stopping".to_owned())?;
-        Ok(if restart {
+    /// Stop bgpfcd, once this is answered: it may be gone at once.
+    fn stop(&mut self, restart: bool) -> (u16, String) {
+        self.last = Some(Ask::Stop { restart });
+        if restart {
             (code::RESTART, "Graceful restart ordered".to_owned())
         } else {
             (code::SHUTDOWN, "Shutdown requested".to_owned())
-        })
+        }
     }
 
     fn configure(
