@@ -31,7 +31,8 @@ impl Daemon {
     /// Start it with one neighbor, 127.0.0.1 on `port`, which it connects
     /// to. It listens on a loopback address of its own, on a free port.
     fn start(port: u16) -> Daemon {
-        let dir = std::env::temp_dir().join(format!("bgpfcd-malformed-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("bgpfcd-malformed-{}-{port}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let free = TcpListener::bind("127.0.0.6:0").unwrap();
@@ -94,6 +95,17 @@ impl Drop for Daemon {
     }
 }
 
+/// Our OPEN.
+fn open() -> Vec<u8> {
+    let open = OpenMessage::new(
+        Asn(65_001),
+        HoldTime::new(90).unwrap(),
+        RouterId::new(0xc000_0202).unwrap(),
+        vec![Capability::Multiprotocol(AddressFamily::IPV4_UNICAST)],
+    );
+    frame(MessageType::Open, &open.encode().unwrap()).unwrap()
+}
+
 /// Wait for the daemon to connect and bring the session up.
 fn establish(listener: &TcpListener, d: &Daemon) -> TcpStream {
     listener.set_nonblocking(true).unwrap();
@@ -107,15 +119,7 @@ fn establish(listener: &TcpListener, d: &Daemon) -> TcpStream {
     };
     stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-    let open = OpenMessage::new(
-        Asn(65_001),
-        HoldTime::new(90).unwrap(),
-        RouterId::new(0xc000_0202).unwrap(),
-        vec![Capability::Multiprotocol(AddressFamily::IPV4_UNICAST)],
-    );
-    stream
-        .write_all(&frame(MessageType::Open, &open.encode().unwrap()).unwrap())
-        .unwrap();
+    stream.write_all(&open()).unwrap();
     stream.write_all(&KEEPALIVE).unwrap();
     // Its OPEN has come, so the socket works both ways.
     stream.read_exact(&mut [0u8; 19]).unwrap();
@@ -178,4 +182,22 @@ fn the_log_and_show_neighbor_have_the_routes_and_the_whole_message() {
         log.contains("msg=\"configuration\" line=2 warning=\"AS 65535 is reserved"),
         "{log}"
     );
+}
+
+/// RFC 6608 §4: "If a BGP speaker receives an unexpected message (e.g., OPEN message) on a session in
+/// Established State, it MUST send to the neighbor a NOTIFICATION message".
+#[test]
+fn a_second_open_ends_the_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let d = Daemon::start(listener.local_addr().unwrap().port());
+    let mut stream = establish(&listener, &d);
+    d.neighbor(|a| a.contains("Established"));
+    stream.write_all(&open()).unwrap();
+    // What there is until it closes the connection: the last message is the NOTIFICATION.
+    let mut all = Vec::new();
+    stream.read_to_end(&mut all).unwrap();
+    // Finite State Machine Error, Receive Unexpected Message in Established State, an OPEN.
+    let last = frame(MessageType::Notification, &[5, 3, 1]).unwrap();
+    assert!(all.ends_with(&last), "{all:?}\n{}", d.log());
+    d.neighbor(|a| !a.contains("Established"));
 }

@@ -350,7 +350,7 @@ fn open_confirm_state_table() {
             (16, OpenConfirm, &[]),
             (17, OpenConfirm, &[]),
             (18, Idle, &["drop"]),
-            (19, OpenConfirm, &[]),
+            (19, Idle, &["notif 5/2", "log", "drop"]),
             (21, Idle, &["notif 1/3", "drop"]),
             (22, Idle, &["notif 2/6", "drop"]),
             (23, Idle, &["notif 6/7", "drop"]),
@@ -387,7 +387,7 @@ fn established_state_table() {
             (16, Established, &[]),
             (17, Established, &[]),
             (18, Idle, &["down", "drop"]),
-            (19, Established, &[]),
+            (19, Idle, &["notif 5/3", "log", "down", "drop"]),
             (21, Idle, &["notif 1/3", "down", "drop"]),
             (22, Idle, &["notif 5/3", "log", "down", "drop"]),
             (23, Established, &[]),
@@ -423,6 +423,16 @@ fn fsm_error_data_names_the_unexpected_message() {
         panic!("{a:?}");
     };
     assert_eq!((n.subcode, n.data.clone()), (3, vec![1]));
+    // A second OPEN: "e.g., OPEN message", after the first and with the session up.
+    for (state, subcode) in [(State::OpenConfirm, 2), (State::Established, 3)] {
+        let (mut f, now) = fsm_at(state, config());
+        let a = f.handle(Event::BgpOpen(peer_open()), now);
+        let Action::SendNotification(n) = &a[0] else {
+            panic!("{a:?}");
+        };
+        assert_eq!((n.subcode, n.data.clone()), (subcode, vec![1]));
+        assert_eq!(f.state(), State::Idle);
+    }
     // ROUTE-REFRESH before Established: RFC 6608 §4 names it; type 5.
     let (mut f, now) = fsm_at(State::OpenSent, config());
     let a = f.handle(Event::RouteRefreshMsg, now);

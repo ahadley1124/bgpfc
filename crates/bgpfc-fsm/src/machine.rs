@@ -596,12 +596,11 @@ impl Fsm {
         match event {
             // Start events are ignored; a second TCP connection (events 14,
             // 16, 17) is tracked by the coordinator per §6.8 and an invalid
-            // request (15) is ignored.
-            // Start events are ignored; a second TCP connection (events 14,
-            // 16, 17) is tracked by the coordinator per §6.8, an invalid
-            // request (15) is ignored, and a valid OPEN (19) goes to
-            // collision detection (§6.8), which the coordinator runs and
-            // answers with OpenCollisionDump if this side loses.
+            // request (15) is ignored. The OPEN of a second connection, which
+            // §8.2.2 has checked for a collision, goes to the coordinator, which
+            // answers with OpenCollisionDump if this side loses. So an OPEN
+            // here (19) is the second on this connection, which RFC 6608 §4
+            // names among the unexpected messages: an FSM error, below.
             Event::ManualStart
             | Event::ManualStartPassive
             | Event::AutomaticStart
@@ -609,8 +608,7 @@ impl Fsm {
             | Event::TcpConnectionValid
             | Event::TcpCrAcked
             | Event::TcpConnectionConfirmed
-            | Event::TcpCrInvalid
-            | Event::BgpOpen(_) => {}
+            | Event::TcpCrInvalid => {}
             Event::ManualStop(cease) => {
                 actions.push(Action::SendNotification(cease));
                 self.manual_stop(now, actions);
@@ -733,9 +731,10 @@ impl Fsm {
             }
             // Start events are ignored; a second TCP connection (events 14,
             // 16, 17) is tracked by the coordinator per §6.8 and an invalid
-            // request (15) is ignored. A valid OPEN (19) goes to collision
-            // detection only with CollisionDetectEstablishedState, and
-            // RFC 4271 §8.1.5 says collisions are otherwise ignored here.
+            // request (15) is ignored. So is a collision without
+            // CollisionDetectEstablishedState (§8.1.5). The coordinator has the
+            // OPEN of another connection: one here (19) is the second on
+            // this, and an FSM error, below (RFC 6608 §4: "e.g., OPEN message").
             Event::ManualStart
             | Event::ManualStartPassive
             | Event::AutomaticStart
@@ -744,7 +743,6 @@ impl Fsm {
             | Event::TcpCrAcked
             | Event::TcpConnectionConfirmed
             | Event::TcpCrInvalid
-            | Event::BgpOpen(_)
             | Event::OpenCollisionDump
             | Event::RouteRefreshMsg => {}
             // RFC 4271 §8.2.2 Established: NOTIFICATION or TCP failure; no
