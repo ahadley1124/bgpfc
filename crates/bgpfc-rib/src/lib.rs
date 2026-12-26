@@ -1327,8 +1327,8 @@ pub struct Rib {
 }
 
 struct Sessions {
-    /// When each route last changed, if that is kept.
-    times: Option<times::Times>,
+    /// While it is kept when each route last changed, what that is counted from.
+    times: Option<Instant>,
     cx: Context,
     /// Peers that are up, by slot; `None` is a free slot.
     peers: Vec<Option<PeerState>>,
@@ -1671,7 +1671,7 @@ struct Scratch {
     /// wants to know ([`Rib::watch`]). Outlives the input.
     touched: Option<Vec<monitor::Touched>>,
     /// The same, while the times of changes are kept ([`Rib::set_times`]).
-    timed: Option<Vec<times::Timed>>,
+    timed: Option<Vec<times::Changed>>,
     /// What becomes of the UPDATE.
     input: InputCounters,
     /// The first route of the input held as [`Held::OffLink`].
@@ -3854,9 +3854,6 @@ impl Sessions {
         if let Some(mut state) = self.peers[id.index()].take() {
             self.release_session(&mut state, id);
         }
-        if let Some(times) = &mut self.times {
-            times.forget(id);
-        }
         self.regroup();
         self.cancel_peer_timers(id);
     }
@@ -5294,7 +5291,7 @@ impl Decide<'_> {
     /// Put the best of the candidates but the first second, where the
     /// destination says that it is ([`Destination::ranked`]).
     fn rank(self, hops: &NextHops, dest: &mut Destination) {
-        if matches!(dest, Destination::Many { .. }) {
+        if dest.is_plain() {
             match self.pick(hops, dest, 1, dest.candidates()) {
                 Some(i) => dest.rank_second(i),
                 None => dest.set_ranked(true),

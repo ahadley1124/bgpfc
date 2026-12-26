@@ -1057,7 +1057,7 @@ impl Pass<'_> {
             if was.is_some_and(|was| was != look(self, dest.route(i))) {
                 let to = (self.family, prefix);
                 self.scratch.note_touched(from, to, false);
-                self.scratch.note_timed(from, to, false);
+                self.scratch.note_timed(from, to);
             }
             done.restated |= r.restated;
             done.changed |= r.changed;

@@ -247,16 +247,34 @@ pub(crate) struct PathRoute {
     pub(crate) id: u32,
 }
 
+/// A route, or one with its Path Identifier, and when it last changed, while that is kept
+/// ([`crate::Rib::set_times`]).
+#[derive(Debug)]
+pub(crate) struct Timed<T> {
+    pub(crate) of: T,
+    /// As [`crate::times`] counts, zero for a route of which it is not known.
+    pub(crate) at: u32,
+}
+
 /// What a destination holds a route as: a [`Packed`], where the identifier
-/// is zero, or a [`PathRoute`].
-pub(crate) trait Member {
+/// is zero, or a [`PathRoute`], or either [`Timed`].
+pub(crate) trait Member: Sized {
+    fn new(route: Packed, id: u32, at: u32) -> Self;
     fn route(&self) -> &Packed;
     fn route_mut(&mut self) -> &mut Packed;
     /// The Path Identifier, zero for a route sent without one.
     fn id(&self) -> u32;
+    /// When it last changed, zero if that is not kept.
+    fn time(&self) -> u32;
+    /// Say when, where there is room for it.
+    fn set_at(&mut self, at: u32);
+    fn into_route(self) -> Packed;
 }
 
 impl Member for Packed {
+    fn new(route: Packed, _: u32, _: u32) -> Packed {
+        route
+    }
     fn route(&self) -> &Packed {
         self
     }
@@ -266,9 +284,19 @@ impl Member for Packed {
     fn id(&self) -> u32 {
         0
     }
+    fn time(&self) -> u32 {
+        0
+    }
+    fn set_at(&mut self, _: u32) {}
+    fn into_route(self) -> Packed {
+        self
+    }
 }
 
 impl Member for PathRoute {
+    fn new(route: Packed, id: u32, _: u32) -> PathRoute {
+        PathRoute { route, id }
+    }
     fn route(&self) -> &Packed {
         &self.route
     }
@@ -277,6 +305,40 @@ impl Member for PathRoute {
     }
     fn id(&self) -> u32 {
         self.id
+    }
+    fn time(&self) -> u32 {
+        0
+    }
+    fn set_at(&mut self, _: u32) {}
+    fn into_route(self) -> Packed {
+        self.route
+    }
+}
+
+impl<T: Member> Member for Timed<T> {
+    fn new(route: Packed, id: u32, at: u32) -> Timed<T> {
+        Timed {
+            of: T::new(route, id, at),
+            at,
+        }
+    }
+    fn route(&self) -> &Packed {
+        self.of.route()
+    }
+    fn route_mut(&mut self) -> &mut Packed {
+        self.of.route_mut()
+    }
+    fn id(&self) -> u32 {
+        self.of.id()
+    }
+    fn time(&self) -> u32 {
+        self.at
+    }
+    fn set_at(&mut self, at: u32) {
+        self.at = at;
+    }
+    fn into_route(self) -> Packed {
+        self.of.into_route()
     }
 }
 
@@ -292,7 +354,15 @@ macro_rules! slots {
                 let $s = &routes[..];
                 $body
             }
+            Destination::ManyTimed { routes, .. } => {
+                let $s = &routes[..];
+                $body
+            }
             Destination::Paths(v) => {
+                let $s = &v[..];
+                $body
+            }
+            Destination::PathsTimed(v) => {
                 let $s = &v[..];
                 $body
             }
@@ -312,7 +382,15 @@ macro_rules! slots_mut {
                 let $s = &mut routes[..];
                 $body
             }
+            Destination::ManyTimed { routes, .. } => {
+                let $s = &mut routes[..];
+                $body
+            }
             Destination::Paths(v) => {
+                let $s = &mut v[..];
+                $body
+            }
+            Destination::PathsTimed(v) => {
                 let $s = &mut v[..];
                 $body
             }
@@ -333,10 +411,13 @@ macro_rules! slots_mut {
 /// destination become `Paths`, which holds each route beside its
 /// identifier; it goes back to the plain form once every identifier is
 /// zero again.
+///
+/// While it is kept when each route last changed, `Many` and `Paths` have it beside each route,
+/// where it goes wherever the route does; `One` has room for it in any case.
 #[derive(Debug)]
 pub(crate) enum Destination {
     /// One route, the common case.
-    One(Packed),
+    One(Timed<Packed>),
     /// Two or more, or none while the destination is being removed.
     ///
     /// Beside them is what a peer that goes leaves to ask of a million
@@ -350,8 +431,62 @@ pub(crate) enum Destination {
         /// best once that goes, or there is none.
         ranked: bool,
     },
+    /// The same, with when each last changed.
+    ManyTimed {
+        /// The routes.
+        routes: Box<[Timed<Packed>]>,
+        /// As in `Many`.
+        first: PeerId,
+        /// As in `Many`.
+        ranked: bool,
+    },
     /// Routes with Path Identifiers, at least one of them not zero.
     Paths(Box<[PathRoute]>),
+    /// The same, with when each last changed.
+    PathsTimed(Box<[Timed<PathRoute>]>),
+}
+
+/// A route with its Path Identifier and when it last changed, as it goes from one form of a
+/// destination to another.
+type Whole = (Packed, u32, u32);
+
+/// The slot of each of `all`.
+fn as_slots<M: Member>(all: impl Iterator<Item = Whole>) -> Box<[M]> {
+    all.map(|(route, id, at)| M::new(route, id, at)).collect()
+}
+
+/// `v` with `new` before the one at `i`.
+///
+/// Grown by one: a destination keeps one route per peer, and a Vec's doubling would leave room
+/// nothing fills.
+fn with<M: Member>(v: Box<[M]>, i: usize, (route, id, at): Whole) -> Box<[M]> {
+    let mut v = v.into_vec();
+    v.reserve_exact(1);
+    v.insert(i, M::new(route, id, at));
+    v.into_boxed_slice()
+}
+
+/// `v` without the one at `i`, none of which has a Path Identifier, and that one; as an error
+/// the other if there is but one.
+fn without<M: Member>(v: Box<[M]>, i: usize) -> (Result<Box<[M]>, Timed<Packed>>, Packed) {
+    let mut v = v.into_vec();
+    let gone = v.remove(i).into_route();
+    let rest = match v.pop() {
+        Some(last) if v.is_empty() => {
+            let at = last.time();
+            Err(Timed::new(last.into_route(), 0, at))
+        }
+        last => {
+            v.extend(last);
+            Ok(v.into_boxed_slice())
+        }
+    };
+    (rest, gone)
+}
+
+/// The peer of the first of `routes`; [`NOBODY`] if there is none.
+fn first_of<M: Member>(routes: &[M]) -> PeerId {
+    routes.first().map_or(NOBODY, |r| r.route().peer())
 }
 
 /// No peer's slot.
@@ -359,11 +494,40 @@ const NOBODY: PeerId = PeerId(u16::MAX);
 
 impl Destination {
     /// A destination of several routes, or none.
-    fn many(routes: Vec<Packed>, ranked: bool) -> Destination {
+    fn many(routes: Box<[Packed]>, ranked: bool) -> Destination {
         Destination::Many {
-            first: routes.first().map_or(NOBODY, Packed::peer),
+            first: first_of(&routes),
             ranked,
-            routes: routes.into_boxed_slice(),
+            routes,
+        }
+    }
+
+    /// The same with when each last changed.
+    fn many_timed(routes: Box<[Timed<Packed>]>, ranked: bool) -> Destination {
+        Destination::ManyTimed {
+            first: first_of(&routes),
+            ranked,
+            routes,
+        }
+    }
+
+    /// A destination of `all`, in the form for what is known of them: with room for when each
+    /// last changed if `timed`.
+    fn of(all: Vec<Whole>, ranked: bool, timed: bool) -> Destination {
+        if all.is_empty() {
+            return Destination::default();
+        }
+        let plain = all.iter().all(|(_, id, _)| *id == 0);
+        let one = plain && all.len() == 1;
+        let mut all = all.into_iter();
+        if one && let Some((route, id, at)) = all.next() {
+            return Destination::One(Timed::new(route, id, at));
+        }
+        match (plain, timed) {
+            (true, false) => Destination::many(as_slots(all), ranked),
+            (true, true) => Destination::many_timed(as_slots(all), ranked),
+            (false, false) => Destination::Paths(as_slots(all)),
+            (false, true) => Destination::PathsTimed(as_slots(all)),
         }
     }
 
@@ -372,7 +536,7 @@ impl Destination {
     /// Time: O(1).
     pub(crate) fn single(route: Packed, id: u32) -> Destination {
         if id == 0 {
-            Destination::One(route)
+            Destination::One(Timed::new(route, 0, 0))
         } else {
             Destination::Paths(Box::new([PathRoute { route, id }]))
         }
@@ -382,11 +546,7 @@ impl Destination {
     ///
     /// Time: O(1).
     pub(crate) fn len(&self) -> usize {
-        match self {
-            Destination::One(_) => 1,
-            Destination::Many { routes, .. } => routes.len(),
-            Destination::Paths(v) => v.len(),
-        }
+        slots!(self, s => s.len())
     }
 
     /// The `i`th route; the candidates come first.
@@ -414,15 +574,8 @@ impl Destination {
     ///
     /// Time: O(1), and each route O(1).
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&Packed, u32)> {
-        let (one, many, paths): (Option<&Packed>, &[Packed], &[PathRoute]) = match self {
-            Destination::One(r) => (Some(r), &[], &[]),
-            Destination::Many { routes, .. } => (None, routes, &[]),
-            Destination::Paths(v) => (None, &[], v),
-        };
-        one.into_iter()
-            .map(|r| (r, 0))
-            .chain(many.iter().map(|r| (r, 0)))
-            .chain(paths.iter().map(|p| (&p.route, p.id)))
+        // invariant: `i` is below how many there are.
+        (0..self.len()).map(|i| slots!(self, s => (s[i].route(), s[i].id())))
     }
 
     /// The best route, if any: the first, unless that is held, which only
@@ -432,12 +585,7 @@ impl Destination {
     pub(crate) fn best(&self) -> Option<&Packed> {
         // One match, as `routes().first()` was before identifiers: this is
         // called for every route that comes and goes.
-        let first = match self {
-            Destination::One(r) => Some(r),
-            Destination::Many { routes, .. } => routes.first(),
-            Destination::Paths(v) => v.first().map(|p| &p.route),
-        };
-        first.filter(|r| !r.is_held())
+        slots!(self, s => s.first().map(Member::route)).filter(|r| !r.is_held())
     }
 
     /// How many of the routes are candidates; they come first.
@@ -526,29 +674,61 @@ impl Destination {
         slots_mut!(self, s => s.iter_mut().filter(|r| r.route().peer() == peer).map(|r| r.route_mut().set_stale(stale)).count())
     }
 
-    /// The routes as slots with identifiers, whatever form they are in.
-    fn into_paths(self) -> Vec<PathRoute> {
+    /// The routes, whatever form they are in.
+    fn into_all(self) -> Vec<Whole> {
+        fn whole<M: Member>(r: M) -> Whole {
+            let (id, at) = (r.id(), r.time());
+            (r.into_route(), id, at)
+        }
         match self {
-            Destination::One(route) => vec![PathRoute { route, id: 0 }],
-            Destination::Many { routes, .. } => routes
-                .into_vec()
-                .into_iter()
-                .map(|route| PathRoute { route, id: 0 })
-                .collect(),
-            Destination::Paths(v) => v.into_vec(),
+            Destination::One(r) => vec![whole(r)],
+            Destination::Many { routes, .. } => routes.into_iter().map(whole).collect(),
+            Destination::ManyTimed { routes, .. } => routes.into_iter().map(whole).collect(),
+            Destination::Paths(v) => v.into_iter().map(whole).collect(),
+            Destination::PathsTimed(v) => v.into_iter().map(whole).collect(),
         }
     }
 
-    /// A destination of `v`, in the plain form when no route has an
-    /// identifier.
-    fn of_paths(v: Vec<PathRoute>) -> Destination {
-        if v.iter().any(|p| p.id != 0) {
-            return Destination::Paths(v.into_boxed_slice());
+    /// Whether there is room for when each route last changed.
+    ///
+    /// Time: O(1).
+    fn is_timed(&self) -> bool {
+        match self {
+            Destination::One(r) => r.at != 0,
+            Destination::ManyTimed { .. } | Destination::PathsTimed(_) => true,
+            Destination::Many { .. } | Destination::Paths(_) => false,
         }
-        let mut routes: Vec<Packed> = v.into_iter().map(|p| p.route).collect();
-        match routes.len() {
-            1 => Destination::One(routes.remove(0)),
-            _ => Destination::many(routes, false),
+    }
+
+    /// When the route at `i` last changed, zero if that is not kept.
+    ///
+    /// Time: O(1).
+    pub(crate) fn at(&self, i: usize) -> u32 {
+        slots!(self, s => s[i].time())
+    }
+
+    /// The route at `i` last changed at `at`.
+    ///
+    /// Time: O(1), and O(k) the first time, k the routes to the destination.
+    pub(crate) fn set_at(&mut self, i: usize, at: u32) {
+        if matches!(self, Destination::Many { .. } | Destination::Paths(_)) {
+            let ranked = self.ranked();
+            *self = Destination::of(mem::take(self).into_all(), ranked, true);
+        }
+        slots_mut!(self, s => s[i].set_at(at));
+    }
+
+    /// Keep no longer when its routes last changed.
+    ///
+    /// Time: O(k), k the routes to the destination.
+    pub(crate) fn forget_times(&mut self) {
+        if self.is_timed() {
+            let ranked = self.ranked();
+            let mut all = mem::take(self).into_all();
+            for (.., at) in &mut all {
+                *at = 0;
+            }
+            *self = Destination::of(all, ranked, false);
         }
     }
 
@@ -558,44 +738,59 @@ impl Destination {
     ///
     /// Time: O(k), k the routes to the destination.
     pub(crate) fn push(&mut self, route: Packed, id: u32) {
-        let at = if route.is_held() {
+        self.push_whole((route, id, 0));
+    }
+
+    /// [`Destination::push`] of a route with when it last changed.
+    ///
+    /// Time: O(k), k the routes to the destination.
+    fn push_whole(&mut self, new: Whole) {
+        let i = if new.0.is_held() {
             self.len()
         } else {
             self.candidates()
         };
-        match mem::take(self) {
-            Destination::Many { routes, .. } if routes.is_empty() => {
-                *self = if id == 0 {
-                    Destination::One(route)
-                } else {
-                    Destination::Paths(Box::new([PathRoute { route, id }]))
-                };
+        let (plain, timed) = (new.1 == 0, new.2 != 0);
+        *self = match mem::take(self) {
+            Destination::Many { routes, ranked, .. } if plain && !timed && !routes.is_empty() => {
+                Destination::many(with(routes, i, new), ranked && i > 0)
             }
-            Destination::Many { routes, ranked, .. } if id == 0 => {
-                // Grow by one: a destination keeps one route per peer, and
-                // a Vec's doubling would leave room nothing fills.
-                let mut v = routes.into_vec();
-                v.reserve_exact(1);
-                v.insert(at, route);
-                *self = Destination::many(v, ranked && at > 0);
+            Destination::ManyTimed { routes, ranked, .. } if plain => {
+                Destination::many_timed(with(routes, i, new), ranked && i > 0)
             }
-            Destination::One(first) if id == 0 => {
+            Destination::Paths(v) if !timed => Destination::Paths(with(v, i, new)),
+            Destination::PathsTimed(v) => Destination::PathsTimed(with(v, i, new)),
+            Destination::One(first) if plain => {
+                let second = Timed::new(new.0, 0, new.2);
                 // Behind the first it is the one other, so the best of them.
-                *self = if at == 0 {
-                    Destination::many(vec![route, first], false)
+                let ranked = i > 0;
+                let two = if ranked {
+                    [first, second]
                 } else {
-                    Destination::many(vec![first, route], true)
+                    [second, first]
                 };
+                if two.iter().any(|r| r.at != 0) {
+                    Destination::many_timed(Box::new(two), ranked)
+                } else {
+                    Destination::many(Box::new(two.map(Member::into_route)), ranked)
+                }
             }
-            // A Path Identifier other than zero, or a destination that
-            // has some already.
+            Destination::Many { routes, .. } if routes.is_empty() => {
+                let mut one = Destination::single(new.0, new.1);
+                if timed {
+                    one.set_at(0, new.2);
+                }
+                one
+            }
+            // What it has no room for.
             other => {
-                let mut v = other.into_paths();
-                v.reserve_exact(1);
-                v.insert(at, PathRoute { route, id });
-                *self = Destination::Paths(v.into_boxed_slice());
+                let timed = timed || other.is_timed();
+                let mut all = other.into_all();
+                all.reserve_exact(1);
+                all.insert(i, new);
+                Destination::of(all, false, timed)
             }
-        }
+        };
     }
 
     /// Remove the route at `i`, keeping the order of the others.
@@ -612,27 +807,33 @@ impl Destination {
     ///
     /// Time: O(k), k the routes to the destination.
     pub(crate) fn remove_where(&mut self, i: usize, meds: bool) -> Packed {
-        match mem::take(self) {
-            Destination::One(r) => r,
-            Destination::Many { routes, ranked, .. } => {
-                let mut v = routes.into_vec();
-                let r = v.remove(i);
-                *self = if v.len() == 1 {
-                    // invariant: len is 1.
-                    Destination::One(v.pop().unwrap())
-                } else {
-                    let ranked = ranked && i > 1 && !meds;
-                    Destination::many(v, ranked)
-                };
-                r
+        let ranked = self.ranked() && i > 1 && !meds;
+        let gone;
+        (*self, gone) = match mem::take(self) {
+            Destination::One(r) => (Destination::default(), r.of),
+            Destination::Many { routes, .. } => {
+                let (rest, gone) = without(routes, i);
+                (
+                    rest.map_or_else(Destination::One, |v| Destination::many(v, ranked)),
+                    gone,
+                )
             }
-            Destination::Paths(v) => {
-                let mut v = v.into_vec();
-                let p = v.remove(i);
-                *self = Destination::of_paths(v);
-                p.route
+            Destination::ManyTimed { routes, .. } => {
+                let (rest, gone) = without(routes, i);
+                (
+                    rest.map_or_else(Destination::One, |v| Destination::many_timed(v, ranked)),
+                    gone,
+                )
             }
-        }
+            // It may be that none of the others has a Path Identifier.
+            paths => {
+                let timed = paths.is_timed();
+                let mut all = paths.into_all();
+                let gone = all.remove(i).0;
+                (Destination::of(all, false, timed), gone)
+            }
+        };
+        gone
     }
 
     /// Replace the route at `i` with `route` of the same peer and
@@ -647,9 +848,9 @@ impl Destination {
             }
             return mem::replace(self.route_mut(i), route);
         }
-        let id = self.id(i);
+        let (id, at) = (self.id(i), self.at(i));
         let old = self.remove(i);
-        self.push(route, id);
+        self.push_whole((route, id, at));
         old
     }
 
@@ -679,6 +880,16 @@ impl Destination {
         self.set_ranked(true);
     }
 
+    /// Whether it has several routes, none with a Path Identifier.
+    ///
+    /// Time: O(1).
+    pub(crate) fn is_plain(&self) -> bool {
+        matches!(
+            self,
+            Destination::Many { .. } | Destination::ManyTimed { .. }
+        )
+    }
+
     /// Whether the second candidate is the best without the first, or there is
     /// no second. Never known of routes with Path Identifiers.
     ///
@@ -686,8 +897,8 @@ impl Destination {
     pub(crate) fn ranked(&self) -> bool {
         match self {
             Destination::One(_) => true,
-            Destination::Many { ranked, .. } => *ranked,
-            Destination::Paths(_) => false,
+            Destination::Many { ranked, .. } | Destination::ManyTimed { ranked, .. } => *ranked,
+            Destination::Paths(_) | Destination::PathsTimed(_) => false,
         }
     }
 
@@ -695,7 +906,7 @@ impl Destination {
     ///
     /// Time: O(1).
     pub(crate) fn set_ranked(&mut self, now: bool) {
-        if let Destination::Many { ranked, .. } = self {
+        if let Destination::Many { ranked, .. } | Destination::ManyTimed { ranked, .. } = self {
             *ranked = now;
         }
     }
@@ -707,15 +918,18 @@ impl Destination {
     /// Time: O(1).
     pub(crate) fn first_peer(&self) -> PeerId {
         match self {
-            Destination::One(r) => r.peer(),
-            Destination::Many { first, .. } => *first,
-            Destination::Paths(v) => v.first().map_or(NOBODY, |p| p.route.peer()),
+            Destination::One(r) => r.of.peer(),
+            Destination::Many { first, .. } | Destination::ManyTimed { first, .. } => *first,
+            Destination::Paths(v) => first_of(v),
+            Destination::PathsTimed(v) => first_of(v),
         }
     }
 
     fn refresh_first(&mut self) {
-        if let Destination::Many { first, routes, .. } = self {
-            *first = routes.first().map_or(NOBODY, Packed::peer);
+        match self {
+            Destination::Many { first, routes, .. } => *first = first_of(routes),
+            Destination::ManyTimed { first, routes, .. } => *first = first_of(routes),
+            Destination::One(_) | Destination::Paths(_) | Destination::PathsTimed(_) => {}
         }
     }
 
@@ -737,15 +951,14 @@ impl Destination {
     pub(crate) fn heap_bytes(&self) -> usize {
         match self {
             Destination::One(_) => 0,
-            Destination::Many { routes, .. } => routes.len() * size_of::<Packed>(),
-            Destination::Paths(v) => v.len() * size_of::<PathRoute>(),
+            _ => slots!(self, s => size_of_val(s)),
         }
     }
 }
 
 impl Default for Destination {
     fn default() -> Self {
-        Destination::many(Vec::new(), true)
+        Destination::many(Box::default(), true)
     }
 }
 
@@ -756,6 +969,7 @@ impl Default for Destination {
 // Path Identifiers cost the routes of peers that send none nothing.
 const _: () = assert!(size_of::<Destination>() == 24);
 const _: () = assert!(size_of::<PathRoute>() == 12);
+const _: () = assert!(size_of::<Timed<Packed>>() == 12);
 
 /// One family's destinations.
 pub(crate) type Table = PrefixMap<Destination>;
@@ -845,6 +1059,7 @@ mod tests {
     use bgpfc_wire::as_path::AsPath;
     use bgpfc_wire::attribute::Origin;
     use bgpfc_wire::mp::NextHop;
+    use proptest::prelude::*;
 
     use super::*;
     use crate::attrs::PathAttrs;
@@ -1081,5 +1296,103 @@ mod tests {
         assert_eq!(m.remove(v6), Some(4));
         assert_eq!(m.remove(v6), None);
         assert_eq!(m.get_mut(v4).copied(), Some(9));
+    }
+
+    /// What is done to a destination, to a route by its place among those there are.
+    #[derive(Clone, Debug)]
+    enum Done {
+        Push { peer: u16, id: u32, held: bool },
+        Remove(usize),
+        Replace(usize, bool),
+        Promote(usize),
+        Overtake(usize),
+        Second(usize),
+        Sort,
+        Changed(usize, u32),
+    }
+
+    fn done() -> impl Strategy<Value = Done> {
+        prop_oneof![
+            4 => (0u16..5, prop_oneof![3 => Just(0), 1 => 1u32..3], any::<bool>())
+                .prop_map(|(peer, id, held)| Done::Push { peer, id, held }),
+            2 => any::<usize>().prop_map(Done::Remove),
+            2 => (any::<usize>(), any::<bool>()).prop_map(|(i, held)| Done::Replace(i, held)),
+            1 => any::<usize>().prop_map(Done::Promote),
+            1 => any::<usize>().prop_map(Done::Overtake),
+            1 => any::<usize>().prop_map(Done::Second),
+            1 => Just(Done::Sort),
+            4 => (any::<usize>(), 1u32..100).prop_map(|(i, at)| Done::Changed(i, at)),
+        ]
+    }
+
+    proptest! {
+        /// Each time stays with its route, and nothing else differs from a destination without.
+        #[test]
+        fn a_time_goes_where_its_route_goes(steps in prop::collection::vec(done(), 0..40)) {
+            let (mut plain, mut timed) = (Destination::default(), Destination::default());
+            let mut times = std::collections::BTreeMap::new();
+            let one = |peer, is_held: bool| if is_held { held(peer) } else { kept(peer) };
+            for step in steps {
+                let n = plain.len();
+                let candidates = plain.candidates();
+                let both = [&mut plain, &mut timed];
+                match step {
+                    Done::Push { peer, id, held } => {
+                        if both[0].position(PeerId(peer), id).is_none() {
+                            for d in both {
+                                d.push(one(peer, held), id);
+                            }
+                            times.insert((peer, id), 0);
+                        }
+                    }
+                    Done::Remove(i) if n > 0 => {
+                        times.remove(&ids(both[0])[i % n]);
+                        let gone = both.map(|d| d.remove(i % n).peer());
+                        prop_assert_eq!(gone[0], gone[1]);
+                    }
+                    Done::Replace(i, held) if n > 0 => {
+                        let (peer, _) = ids(both[0])[i % n];
+                        let old = both.map(|d| d.replace(i % n, one(peer, held)).peer());
+                        prop_assert_eq!(old, [PeerId(peer); 2]);
+                    }
+                    Done::Promote(i) if candidates > 0 => {
+                        for d in both {
+                            d.promote(i % candidates);
+                        }
+                    }
+                    Done::Overtake(i) if candidates > 1 => {
+                        for d in both {
+                            d.overtake(1 + i % (candidates - 1));
+                        }
+                    }
+                    Done::Second(i) if candidates > 1 => {
+                        for d in both {
+                            d.rank_second(1 + i % (candidates - 1));
+                        }
+                    }
+                    Done::Sort => {
+                        both.into_iter().for_each(Destination::sort_candidates_first);
+                    }
+                    Done::Changed(i, at) if n > 0 => {
+                        times.insert(ids(&plain)[i % n], at);
+                        timed.set_at(i % n, at);
+                    }
+                    _ => {}
+                }
+                prop_assert_eq!(ids(&plain), ids(&timed));
+                prop_assert_eq!(plain.ranked(), timed.ranked());
+                prop_assert_eq!(plain.first_peer(), timed.first_peer());
+                prop_assert_eq!(plain.candidates(), timed.candidates());
+                prop_assert_eq!(plain.is_plain(), timed.is_plain());
+                for (i, whose) in ids(&timed).iter().enumerate() {
+                    prop_assert_eq!(timed.at(i), times[whose]);
+                    prop_assert_eq!(plain.at(i), 0);
+                }
+            }
+            timed.forget_times();
+            prop_assert_eq!(ids(&plain), ids(&timed));
+            prop_assert_eq!(plain.ranked(), timed.ranked());
+            prop_assert_eq!(std::mem::discriminant(&plain), std::mem::discriminant(&timed));
+        }
     }
 }

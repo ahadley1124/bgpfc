@@ -206,7 +206,7 @@ numbers. What differs:
 
 - The time of a route is when the session that it came in came up, unless bgpfcd is started with
   `--route-times` (`bird --route-times`): then it is when the route last changed, as in BIRD, to 63 ms.
-  To keep it for each route takes some 16 octets more, a third of what bgpfcd has for one.
+  To keep it for each route takes four octets more.
 - The networks of `show route` are in order, where BIRD has them as they lie in its table.
 - `show symbols` has the names of the file, and not those that BIRD's language comes with.
 - `show route table all` has no line for the tables `NAME!aux` that BIRD keeps beside those with ROAs.

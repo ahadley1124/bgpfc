@@ -93,3 +93,31 @@ fn each_path_of_a_neighbor_has_its_own() {
     outputs(|o| rib.peer_down(a.addr, after(9), o));
     assert!(rib.has_times());
 }
+
+#[test]
+fn a_route_kept_back_and_used_again_as_it_was_has_not_changed() {
+    let (a, b) = (peer("10.0.0.1", 65_001, 1), peer("10.0.0.2", 65_002, 2));
+    let t = now();
+    let after = |secs| t + Duration::from_secs(secs);
+    let mut rib = Rib::new(LOCAL_AS);
+    rib.set_times(true, t);
+    for info in [&a, &b] {
+        outputs(|o| rib.peer_up(info.clone(), t, o));
+    }
+    for (n, info) in [(1, &a), (2, &b)] {
+        let hop = info.addr.to_string();
+        let route = announce(&[NET], &attrs(&[info.remote_as.0], &hop));
+        outputs(|o| rib.update(info.addr, &route, after(n), o));
+    }
+    // The kernel's table is known now, and no way to either next hop is in it.
+    let nothing = crate::KernelUpdate::Table {
+        routes: Vec::new(),
+        links: Vec::new(),
+        addresses: Vec::new(),
+        link_locals: Vec::new(),
+        networks: Vec::new(),
+    };
+    outputs(|o| rib.kernel(nothing, after(5), o));
+    assert_eq!(at(&rib, &a, None, t), Some(1));
+    assert_eq!(at(&rib, &b, None, t), Some(2));
+}
