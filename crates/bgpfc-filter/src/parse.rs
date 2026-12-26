@@ -1260,9 +1260,9 @@ impl<'a> Parser<'a> {
                 self.words.expect("%")?;
                 Ok(Net::Neighbor(address, self.number()?))
             }
-            "flow4" | "flow6" | "evpn" => {
-                Err(self.wrong(format!("bgpfc has no {name} values in filters")))
-            }
+            "evpn" => self.evpn(),
+            "flow4" => self.flow(false),
+            "flow6" => self.flow(true),
             _ => Err(self.wrong(format!("syntax error, unexpected CF_SYM_UNDEFINED: {name}"))),
         }
     }
@@ -1741,6 +1741,10 @@ fn method(of: Type, name: &str, with: Type) -> Option<(Method, Type)> {
         (Net, "dst") => (Method::Dst, Net),
         (Net, "mac") => (Method::Mac, Type::Mac),
         (Net, "vlan_id") => (Method::Vlan, Int),
+        (Net, "evpn_type") => (Method::EvpnType, Type::Enum(crate::value::kind::EVPN)),
+        (Net, "evpn_tag") => (Method::EvpnTag, Int),
+        (Net, "evpn_esi") => (Method::EvpnEsi, Bytes),
+        (Net, "router_ip") => (Method::RouterIp, Ip),
         (Ip, "is_v4") => (Method::IsV4, Type::Bool),
         (Ip, "mask") if with == Int || any => (Method::Mask, Ip),
         (Path, "first") => (Method::First, Int),

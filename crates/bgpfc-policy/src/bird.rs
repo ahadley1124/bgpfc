@@ -32,7 +32,7 @@ use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
 use bgpfc_wire::mp::NextHop;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
-use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, RouterId};
+use bgpfc_wire::types::{AddressFamily, Afi, Asn, ClusterId, RouterId};
 use bgpfc_wire::update::PeerKind;
 
 use crate::Route;
@@ -430,7 +430,7 @@ impl bgpfc_filter::Route for SeenRecord<'_> {
         }
         let is = |name| constant(name).unwrap_or(Value::Void);
         match a {
-            Attribute::Known(Known::Net) => Value::Net(self.net),
+            Attribute::Known(Known::Net) => Value::Net(self.net.clone()),
             Attribute::Known(Known::Proto) => Value::Text(Arc::clone(self.protocol)),
             Attribute::Known(Known::Preference) => Value::Int(self.preference),
             Attribute::Known(Known::Source) if self.is_static => is("RTS_STATIC"),
@@ -473,7 +473,7 @@ impl bgpfc_filter::Route for SeenRecord<'_> {
     }
 
     fn roa_check(&self, _: &str, of: Option<(Net, u32)>) -> Result<Value, String> {
-        let (net, asn) = of.unwrap_or_else(|| (self.net, path_last(self.path())));
+        let (net, asn) = of.unwrap_or_else(|| (self.net.clone(), path_last(self.path())));
         let state = net.prefix().map(|p| self.records.state(p, asn));
         Ok(origin_checked(state.unwrap_or(RovState::NotFound)))
     }
@@ -674,11 +674,31 @@ impl Seen<'_> {
         }
         // The prefix is what there is of one in it.
         let named = match (self.more, self.way) {
-            (Some(more), _) => more.net,
-            (None, Some(names)) => *names.net.lock().unwrap_or_else(PoisonError::into_inner),
+            (Some(more), _) => more.net.clone(),
+            (None, Some(names)) => {
+                let net = names.net.lock();
+                net.unwrap_or_else(PoisonError::into_inner).clone()
+            }
             (None, None) => None,
         };
         named.map_or(Value::Void, Value::Net)
+    }
+
+    /// Whether it is to a MAC address of an Ethernet VPN.
+    fn is_mac(&self) -> bool {
+        matches!(
+            self.net(),
+            Value::Net(Net::Evpn(_, bgpfc_wire::evpn::Route::Mac { .. }))
+        )
+    }
+
+    /// The Ethernet segment of a MAC address, zeros being none; nothing else has one beside it.
+    fn set_segment(&mut self, segment: [u8; 10]) {
+        if self.is_mac() {
+            let labels = self.attrs().nlri_rest.get(10..).unwrap_or_default();
+            let rest = [&segment[..], labels].concat();
+            self.attrs().nlri_rest = rest.into();
+        }
     }
 
     fn lists(&self, list: Known) -> Value {
@@ -785,6 +805,14 @@ impl Seen<'_> {
                 let of = self.extra().map(|e| e.label);
                 labels::read(of.unwrap_or_default(), k)
             }
+            Known::EvpnEsi => {
+                let rest = match &self.now {
+                    Now::Before(a) => a.nlri_rest(),
+                    Now::Changed(a) => &a.nlri_rest,
+                };
+                let segment = labels::segment(rest).filter(|_| self.is_mac());
+                segment.map_or(Value::Void, |s| Value::Bytes(s[..].into()))
+            }
             Known::LabelStack => match labels::stack(self.route.attrs) {
                 all if all.is_empty() => Value::Void,
                 all => Value::Clist(all.into()),
@@ -874,10 +902,15 @@ impl Seen<'_> {
         )
     }
 
-    /// Whether who the route goes to takes a next hop of this kind for it (RFC 8950 §4).
-    fn takes_next_hop(&self) -> bool {
-        let r = self.route;
-        r.attrs.next_hop_addr().is_ipv4() == r.prefix.addr().is_ipv4() || r.extended_next_hop
+    /// Whether who the route goes to takes `next_hop` for it (RFC 8950 §4).
+    fn takes_next_hop(&self, next_hop: IpAddr) -> bool {
+        let fits = match self.route.family.afi {
+            Afi::Ipv4 => next_hop.is_ipv4(),
+            Afi::Ipv6 => next_hop.is_ipv6(),
+            // What the routes of Ethernet VPNs are about is no address.
+            Afi::Unknown(_) => true,
+        };
+        fits || self.route.extended_next_hop
     }
 
     fn set_own(&mut self, a: Attribute, v: Option<&Value>) -> Result<(), String> {
@@ -981,6 +1014,12 @@ impl bgpfc_filter::Route for Seen<'_> {
                 let all = l.iter().map(|n| ClusterId(*n)).collect();
                 self.attrs().reflection.get_or_insert_default().clusters = all;
             }
+            (Known::EvpnEsi, Value::Bytes(octets)) => {
+                let Ok(segment) = <[u8; 10]>::try_from(&**octets) else {
+                    return Err(format!("Invalid ESI length {}", octets.len()));
+                };
+                self.set_segment(segment);
+            }
             (Known::MplsLabel | Known::MplsPolicy | Known::MplsClass, v) => {
                 let extra = self.attrs().extra.get_or_insert_default();
                 labels::write(&mut extra.label, k, v);
@@ -1019,6 +1058,7 @@ impl bgpfc_filter::Route for Seen<'_> {
             Known::Preference => {
                 self.attrs().extra.get_or_insert_default().preference = None;
             }
+            Known::EvpnEsi => self.set_segment([0; 10]),
             Known::MplsLabel | Known::MplsPolicy | Known::MplsClass => {
                 let extra = self.attrs().extra.get_or_insert_default();
                 labels::write(&mut extra.label, k, &Value::Void);
@@ -1055,7 +1095,7 @@ impl bgpfc_filter::Route for Seen<'_> {
 
     fn roa_check(&self, _: &str, of: Option<(Net, u32)>) -> Result<Value, String> {
         let own = Net::Ip(self.route.prefix);
-        let (net, asn) = of.unwrap_or_else(|| (own, path_last(self.path())));
+        let (net, asn) = of.unwrap_or_else(|| (own.clone(), path_last(self.path())));
         // The state that the RIB has given it is of its prefix and the path as it came. BIRD
         // takes a route without a path to be of AS 0, which no ROA is for, and not of our own
         // as RFC 6811 §2 has it.
@@ -1345,7 +1385,8 @@ fn next_hop(c: &ChannelFilter, seen: &mut Seen<'_>) {
         For::Internal => seen.from.1 == PeerKind::Internal,
         For::External => seen.from.1 == PeerKind::External,
     };
-    let on_link = seen.route.egress.is_some_and(|e| e.on_link) && seen.takes_next_hop();
+    let on_link = seen.route.egress.is_some_and(|e| e.on_link)
+        && seen.takes_next_hop(seen.route.attrs.next_hop_addr());
     if is_for(c.next_hop.own) {
         seen.set_our_next_hop(ours);
     } else if is_for(c.next_hop.keep) || on_link {
@@ -1363,14 +1404,17 @@ fn next_hop(c: &ChannelFilter, seen: &mut Seen<'_>) {
 /// alone, or shares its packets among several routers. There is none to keep.
 fn own_next_hop(c: &ChannelFilter, ours: IpAddr, seen: &mut Seen<'_>) {
     let r = seen.route;
-    let fits = |a: &IpAddr| a.is_ipv4() == r.prefix.addr().is_ipv4() || r.extended_next_hop;
-    let is_near = r.kind != PeerKind::External || r.egress.is_some_and(|e| e.on_link);
     let gateway = r.egress.and_then(|e| e.gateway);
-    let gateway = gateway
-        .filter(|g| is_near && c.next_hop.own != For::All && !scope::is_scoped(*g) && fits(g));
+    // Which this router may be itself, of an Ethernet VPN.
+    let is_near = r.kind != PeerKind::External
+        || r.egress.is_some_and(|e| e.on_link)
+        || gateway == Some(r.local_addr);
+    let gateway = gateway.filter(|g| {
+        is_near && c.next_hop.own != For::All && !scope::is_scoped(*g) && seen.takes_next_hop(*g)
+    });
     if let Some(gateway) = gateway.filter(|_| seen.has_a_next_hop()) {
         seen.set_next_hop(gateway);
-    } else if c.next_hop.address.is_some() || seen.has_a_next_hop() && fits(&ours) {
+    } else if c.next_hop.address.is_some() || seen.has_a_next_hop() && seen.takes_next_hop(ours) {
         seen.set_our_next_hop(ours);
     }
 }

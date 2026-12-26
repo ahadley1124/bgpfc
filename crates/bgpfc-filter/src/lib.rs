@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod lexer;
+pub mod nets;
 pub mod parse;
 pub mod run;
 pub mod set;

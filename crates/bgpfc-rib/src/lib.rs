@@ -1805,6 +1805,7 @@ impl Rib {
     /// gives the kernel's routing table.
     #[must_use]
     pub fn with_policies(us: impl Into<Ases>, policies: Box<dyn Policies>) -> Rib {
+        let flows = Flows::new(policies.as_in_bird());
         Rib {
             shard: Shard::default(),
             locals: Locals::default(),
@@ -1817,7 +1818,7 @@ impl Rib {
                     router_id: None,
                     policies: Arc::new(Local::new(policies)),
                     names: Names::default(),
-                    flows: Flows::default(),
+                    flows,
                     validation: Arc::new(NullSource),
                     has_old_states: false,
                     // RFC 8481 §5: "Absent specific operator
@@ -4325,9 +4326,14 @@ impl Sessions {
             // One that shares its packets among several has none to tell of.
             gateway: (LocalSource::of(self.peer(best.peer).info.addr))
                 .filter(|_| !best.goes_several_ways())
-                .and_then(|_| self.one_hop(best))
-                .filter(|h| !h.is_discard())
-                .map(|h| h.gateway),
+                .and_then(|_| {
+                    // Whoever is one, this router among them.
+                    if best.received().marks().forward == Forward::Overlay {
+                        return Some(best.next_hop().addr);
+                    }
+                    let hop = self.one_hop(best).filter(|h| !h.is_discard());
+                    hop.map(|h| h.gateway)
+                }),
             prefix,
             received: best.received().as_path(),
             // With both ASes in front, ours is the one behind.
@@ -4575,7 +4581,7 @@ impl Sessions {
         to: &PeerInfo,
     ) -> Option<()> {
         if self.swaps_label(to, family) {
-            return self.label_in_bird(family, best, attrs, to);
+            return self.label_in_bird((family, prefix), best, attrs, to);
         }
         if !to.options.edge.labels(family) {
             if let Some(services) = self.services {
@@ -4610,7 +4616,7 @@ impl Sessions {
         self.cx.policies.as_in_bird()
             && matches!(
                 Codec::of(to.options.edge.outer(family)),
-                Some(Codec::Labeled { .. })
+                Some(Codec::Labeled { .. } | Codec::Evpn)
             )
     }
 
@@ -4619,15 +4625,21 @@ impl Sessions {
     /// another the one that belongs to that.
     fn label_in_bird(
         &self,
-        family: AddressFamily,
+        (family, prefix): (AddressFamily, Prefix),
         best: &Route,
         attrs: &mut PathAttrs,
         to: &PeerInfo,
     ) -> Option<()> {
-        let is_ours = attrs.marks.next_hop
-            || attrs.next_hop_addr().to_canonical() == to.local_addr.to_canonical()
-            || !export::keeps_next_hop(family, attrs.marks.forward, to);
-        if is_ours {
+        let is_ours =
+            attrs.marks.next_hop || !export::keeps_next_hop(family, attrs.marks.forward, to);
+        if family == AddressFamily::EVPN {
+            // A static route may name this router itself, and a label with it.
+            if is_ours {
+                self.no_label_of_evpn(prefix, attrs);
+            }
+            return Some(());
+        }
+        if is_ours || attrs.next_hop_addr().to_canonical() == to.local_addr.to_canonical() {
             let own = attrs.extra.as_ref().and_then(|e| e.label.given());
             attrs.nlri_rest = own.unwrap_or(Label::IMPLICIT_NULL).octets().into();
             return Some(());
@@ -4646,6 +4658,15 @@ impl Sessions {
         // RFC 8277 §2.3: without the Multiple Labels Capability, which we have not, a route
         // "MUST" go with one. NOTE(interop): BIRD sends them all.
         (attrs.nlri_rest.len() == 3).then_some(())
+    }
+
+    /// Leave a route of an Ethernet VPN that goes out with our own next hop without the label, or
+    /// the number of a virtual network (RFC 8365 §5.1.3), that belonged to another.
+    fn no_label_of_evpn(&self, prefix: Prefix, attrs: &mut PathAttrs) {
+        if let Some((_, key)) = self.cx.names.key(prefix) {
+            let none = Label::IMPLICIT_NULL.to_u32();
+            attrs.nlri_rest = bgpfc_wire::evpn::with_label(key, &attrs.nlri_rest, none);
+        }
     }
 
     /// Bring the accumulated IGP metric of `attrs`, made of the route `best`

@@ -50,9 +50,18 @@ fn birdc(socket: &Path, command: &str) -> Vec<String> {
     routes
 }
 
+/// Channels and routes that the neighbors have besides those to IPv4 prefixes.
+#[derive(Clone, Copy, Default)]
+struct More<'a> {
+    /// The tables, and the static routes in them, `AS` and `ADDR` being the neighbor's.
+    routes: &'a str,
+    /// The channels of the session.
+    channels: &'a str,
+}
+
 /// The neighbors, each a BIRD of its own, which has one session with an address. They tell
 /// routes of many kinds.
-fn neighbors(lab: &Lab, others: &[String; 3]) -> [Daemon; 3] {
+fn neighbors(lab: &Lab, others: &[String; 3], more: More<'_>) -> [Daemon; 3] {
     let a = lab.a_addr;
     let statics = [
         "route 192.0.2.0/25 blackhole { bgp_med = 50; bgp_community.add((65001, 1)); }; \
@@ -67,12 +76,15 @@ fn neighbors(lab: &Lab, others: &[String; 3]) -> [Daemon; 3] {
     ];
     [0, 1, 2].map(|i| {
         let (local, statics, asn) = (&others[i], statics[i], [65_001, 65_002, 65_000][i]);
+        let own = more.routes.replace("AS", &asn.to_string());
+        let own = own.replace("ADDR", local);
+        let channels = more.channels;
         let conf = format!(
-            "router id {local};\nprotocol device {{ }}\n\
+            "router id {local};\nprotocol device {{ }}\n{own}\n\
              protocol static {{ ipv4 {{ import all; }}; {statics} }}\n\
              protocol bgp n {{ local {local} as {asn}; neighbor {a} as 65000; \
              strict bind; connect retry time 1; connect delay time 1; error wait time 1, 2; \
-             ipv4 {{ import all; export where source = RTS_STATIC; }}; }}"
+             ipv4 {{ import all; export where source = RTS_STATIC; }}; {channels} }}"
         );
         let path = lab.dir.join(format!("n{i}.conf"));
         fs::write(&path, conf).unwrap();
@@ -167,7 +179,9 @@ fn as_before(answer: &[String]) -> Vec<String> {
     let route = |r: &String| {
         let lines = r.lines();
         let lines = lines.filter_map(|l| line(l).unwrap_or_else(|| Some(l.to_owned())));
-        lines.collect::<Vec<_>>().join("\n")
+        // The kind of a route that leads nowhere has no name there.
+        let lines = lines.collect::<Vec<_>>().join("\n");
+        lines.replace("} unknown [", "}  [")
     };
     answer.iter().map(route).collect()
 }
@@ -201,7 +215,7 @@ fn run(lab: &Lab, program: &Path, config: &Path, commands: &[&'static str]) -> O
     assert!(up, "{}\n{states:?}", daemon.log_text());
     // The same twice in a row: nothing more comes.
     let all = || {
-        let sent = |n: &PathBuf| birdc(n, "show route protocol n all");
+        let sent = |n: &PathBuf| birdc(n, "show route table all all protocol n");
         Outcome {
             kernel: kernel(lab),
             sent: neighbors.iter().map(sent).collect(),
@@ -252,6 +266,7 @@ fn the_same_file_does_the_same() {
             "show static own",
             "eval ME + 1",
         ],
+        More::default(),
     );
 }
 
@@ -323,12 +338,115 @@ fn tables_and_pipes_do_the_same() {
             "show static own",
             "show protocols",
         ],
+        More::default(),
     );
+}
+
+/// Routes of Ethernet VPNs, for a BIRD that has them.
+const EVPN: &str = "evpn table ev;
+    protocol static vpns { evpn;
+      route evpn imet AS:1 100 ADDR blackhole {
+        bgp_ext_community.add((rt, AS, 1)); };
+      route evpn mac AS:1 0 00:11:22:33:44:55 10.1.1.1 via ADDR mpls 500 {
+        evpn_esi = hex:00:01:02:03:04:05:06:07:08:09; };
+      route evpn mac AS:1 9 00:11:22:33:44:56 * via ADDR mpls 501;
+      route evpn ead AS:1 0 hex:00:11:22:33:44:55:66:77:88:99 via ADDR mpls 99; }";
+
+/// Flow specifications.
+const FLOWS: &str = "flow4 table f4; flow6 table f6;
+    protocol static four { flow4; route flow4 { dst ADDR/32; fragment is_fragment;
+      tcp flags 2/3; }; }
+    protocol static six { flow6; route flow6 { dst ::ffff:ADDR/128 offset 8; label 7; }; }";
+
+/// Routes of Ethernet VPNs and flow specifications, of the file itself and of its neighbors,
+/// through a filter and on. A BIRD before version 3.1 knows of flow specifications alone.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn ethernet_vpns_and_flows_do_the_same() {
+    let lab = Lab::new("be", 218);
+    let version = Command::new("bird").arg("--version").output().unwrap();
+    let has_evpn = String::from_utf8_lossy(&version.stderr).contains("version 3");
+    let others = [12, 13, 14].map(|h| lab.add_b_addr(h).to_string());
+    let mut own = String::from(
+        "protocol static s4 { flow4;
+           route flow4 { dst 10.0.0.0/8; proto = 23; dport > 24 && < 30 || 40..50; };
+           route flow4 { dst 10.2.0.0/16; } {
+             bgp_ext_community.add((generic, 0x80060000, 0)); }; }
+         protocol static s6 { flow6; route flow6 { dst 2001:db8::/32; next header 17; }; }\n",
+    );
+    let mut channels = String::from(
+        "flow4 { import filter some; export all; }; flow6 { import all; export all; };",
+    );
+    let mut commands = vec![
+        "show route table f4 all",
+        "show route table f6 all",
+        "show route flow4 { dst 10.2.0.0/16; }",
+        "show static s4",
+    ];
+    let mut filter = "if net.type = NET_FLOW4 then bgp_med = net.dst.len;".to_owned();
+    if has_evpn {
+        let _ = write!(
+            own,
+            "protocol static se {{ evpn;
+               route evpn imet 65000:1 100 {0} blackhole;
+               route evpn mac 65000:1 0 00:11:22:33:44:55 10.1.1.1 via {0} mpls 500 {{
+                 bgp_ext_community.add((rt, 65000, 9)); }};
+               route evpn mac 65000:1 0 00:11:22:33:44:56 * via {1} mpls 501;
+               route evpn es 65000:1 hex:00:11:22:33:44:55:66:77:88:99 {0} blackhole; }}\n",
+            lab.a_addr, others[1]
+        );
+        // The neighbors are all in one place, and BIRD 3.4.1 ends with a route that has a label
+        // and leads to an address of its own.
+        channels.push_str(" evpn { import filter some; export all; next hop self ebgp; };");
+        commands.extend([
+            "show route table ev all",
+            "show route table ev where net.evpn_type = NET_EVPN_IMET",
+            "show route evpn imet 65000:1 100 192.0.2.99",
+            "show static se",
+            "show route count table all",
+        ]);
+        filter.push_str(
+            " if net.type = NET_EVPN && net.evpn_type = NET_EVPN_MAC && net.evpn_tag = 9 \
+             then reject;",
+        );
+    }
+    let tables = if has_evpn { "evpn table ev;" } else { "" };
+    let text = file(&lab, &others);
+    let peer = "template bgp PEER {";
+    assert!(text.contains(peer));
+    let own = format!(
+        "flow4 table f4; flow6 table f6; {tables}\n{own}filter some {{ {filter} accept; }}\n\
+         {peer} {channels}"
+    );
+    let config = lab.dir.join("bird.conf");
+    fs::write(&config, text.replace(peer, &own)).unwrap();
+    let all = format!("{FLOWS}\n{EVPN}");
+    let more = if has_evpn {
+        More {
+            routes: &all,
+            channels: "flow4 { import all; export where source = RTS_STATIC; };
+                flow6 { import all; export where source = RTS_STATIC; };
+                evpn { import all; export where source = RTS_STATIC; };",
+        }
+    } else {
+        More {
+            routes: FLOWS,
+            channels: "flow4 { import all; export where source = RTS_STATIC; };
+                flow6 { import all; export where source = RTS_STATIC; };",
+        }
+    };
+    does_the_same(&lab, &others, &config, &commands, more);
 }
 
 /// BIRD and bgpfcd with `config`: what the kernel and the neighbors have of each, and what each
 /// says to `commands`, is the same.
-fn does_the_same(lab: &Lab, others: &[String; 3], config: &Path, commands: &[&'static str]) {
+fn does_the_same(
+    lab: &Lab,
+    others: &[String; 3],
+    config: &Path,
+    commands: &[&'static str],
+    more: More<'_>,
+) {
     // By this name it takes BIRD's arguments.
     let ours: PathBuf = lab.dir.join("bird");
     symlink(bgpfcd_path(), &ours).unwrap();
@@ -343,7 +461,7 @@ fn does_the_same(lab: &Lab, others: &[String; 3], config: &Path, commands: &[&'s
         checked.stdout.is_empty() && checked.stderr.is_empty(),
         "{checked:?}"
     );
-    let _neighbors = neighbors(lab, others);
+    let _neighbors = neighbors(lab, others, more);
     let theirs = run(lab, Path::new("bird"), config, commands);
     let ours = run(lab, &ours, config, commands);
     assert!(theirs.kernel.len() > 7, "{theirs:?}");

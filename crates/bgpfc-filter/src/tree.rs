@@ -71,6 +71,8 @@ known! {
     MplsPolicy "mpls_policy" Type::Enum(kind::MPLS), true;
     /// Which routes it shares it with.
     MplsClass "mpls_class" Type::Int, true;
+    /// The Ethernet segment that a MAC address is on (RFC 7432 §5).
+    EvpnEsi "evpn_esi" Type::Bytes, true;
     /// The providers of an ASPA.
     AspaProviders "aspa_providers" Type::Clist, false;
     /// `ORIGIN`.
@@ -247,6 +249,14 @@ pub enum Op {
 pub enum Method {
     /// `.type`.
     Type,
+    /// `.evpn_type`.
+    EvpnType,
+    /// `.evpn_tag`.
+    EvpnTag,
+    /// `.evpn_esi`.
+    EvpnEsi,
+    /// `.router_ip`.
+    RouterIp,
     /// `.len`.
     Len,
     /// `.ip`.

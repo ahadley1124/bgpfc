@@ -1,10 +1,13 @@
 //! What commands show of labels: `show mpls ranges`, and what lines of routes have of them.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 use bgpfc_birdc::reply::code;
 use bgpfc_config::bird::{LabelDomain, Range as LabelRange};
 use bgpfc_policy::bird::labels;
 use bgpfc_rib::AttrSet;
 use bgpfc_wire::encap::Encap;
+use bgpfc_wire::evpn::label_or_vni;
 use bgpfc_wire::vpn::Label;
 
 use super::{Done, Failed, Out, Session, nothing};
@@ -49,6 +52,35 @@ pub(super) fn asked_for(a: &AttrSet) -> String {
     } else {
         format!(" mpls {}", all.join("/"))
     }
+}
+
+/// The type code of the `PMSI_TUNNEL` attribute (RFC 6514 §5).
+pub(super) const PMSI_TUNNEL: u8 = 22;
+
+/// The tunnel that broadcast traffic goes by, as a `PMSI_TUNNEL` attribute of these octets has it
+/// (RFC 6514 §5, RFC 7432 §11.2); `None` if they are too few.
+pub(super) fn tunnel(octets: &[u8]) -> Option<String> {
+    let (head, id) = octets.split_first_chunk::<5>()?;
+    let [_flags, kind, label @ ..] = *head;
+    let label = match label_or_vni(label, true) {
+        0 => String::new(),
+        n => format!(" mpls {n}"),
+    };
+    let address = || -> Option<IpAddr> {
+        match id.len() {
+            4 => Some(Ipv4Addr::from(*id.first_chunk()?).into()),
+            16 => Some(Ipv6Addr::from(*id.first_chunk()?).into()),
+            _ => None,
+        }
+    };
+    Some(match (kind, address()) {
+        (0, _) => format!("no-info{label}"),
+        (6, Some(router)) => format!("ingress-replication {router}{label}"),
+        _ => {
+            let id: Vec<String> = id.iter().map(|o| format!("{o:02x}")).collect();
+            format!("type {kind}{label} {}", id.join(":"))
+        }
+    })
 }
 
 /// The ranges of `domains` that `words` name, of the domains that are asked for.
@@ -157,5 +189,30 @@ impl Session<'_> {
         );
         out.line(code::MPLS, &text)?;
         Ok(nothing())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tunnel_for_broadcast_traffic() {
+        // RFC 6514 §5: the flags, the type, three octets of a label, and who it is about.
+        for (octets, text) in [
+            (
+                &[0, 6, 0, 1, 244, 192, 0, 2, 1][..],
+                Some("ingress-replication 192.0.2.1 mpls 500"),
+            ),
+            (
+                &[0, 6, 0, 0, 0, 192, 0, 2, 1],
+                Some("ingress-replication 192.0.2.1"),
+            ),
+            (&[0, 0, 0, 0, 0], Some("no-info")),
+            (&[0, 3, 0, 0, 7, 1, 0xab], Some("type 3 mpls 7 01:ab")),
+            (&[0, 6, 0, 0], None),
+        ] {
+            assert_eq!(tunnel(octets).as_deref(), text, "{octets:?}");
+        }
     }
 }

@@ -6,6 +6,7 @@ use bgpfc_filter::tree::{Does, Expr, Statement};
 use bgpfc_filter::value::constant;
 use bgpfc_filter::{Attribute, Known, Net, Value};
 use bgpfc_wire::community::ExtendedCommunity;
+use bgpfc_wire::evpn;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 use bgpfc_wire::vpn::{RouteDistinguisher, labeled_key};
@@ -35,8 +36,38 @@ pub fn object(net: &Net) -> Option<(AddressFamily, Box<[u8]>)> {
             Some((family, labeled_key(Some(rd), *prefix)))
         }
         Net::Mpls(label) => Some((AddressFamily::LABELS, label.to_be_bytes().into())),
+        Net::Evpn(rd, route) => {
+            let rd = RouteDistinguisher(rd.to_be_bytes());
+            Some((AddressFamily::EVPN, evpn::key(rd, route)))
+        }
+        Net::Flow(f) => {
+            let family = if f.v6 {
+                AddressFamily::IPV6_FLOW
+            } else {
+                AddressFamily::IPV4_FLOW
+            };
+            Some((family, f.rule.to_vec().into()))
+        }
         _ => None,
     }
+}
+
+/// Whether a channel called `channel` is one for `net`.
+pub(super) fn fits(net: &Net, channel: &str) -> bool {
+    let kind = match net {
+        Net::Ip(Prefix::V4 { .. }) => "ipv4",
+        Net::Ip(_) => "ipv6",
+        Net::Vpn(_, Prefix::V4 { .. }) => "vpn4",
+        Net::Vpn(..) => "vpn6",
+        Net::Mpls(_) => "mpls",
+        Net::Evpn(..) => "evpn",
+        Net::Flow(f) if f.v6 => "flow6",
+        Net::Flow(_) => "flow4",
+        // The rest are none that there are networks of here.
+        Net::Roa(..) | Net::Aspa(_) => return false,
+        _ => return true,
+    };
+    channel.starts_with(kind)
 }
 
 /// The preference of a channel of an `l3vpn` protocol.

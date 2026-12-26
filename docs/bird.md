@@ -55,6 +55,7 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `protocol ospf` | both versions: see below |
 | `protocol pipe` | yes: see "Tables" |
 | `protocol l3vpn` | yes: see "Labels and VPNs" |
+| `evpn table`, `flow4 table`, `flow6 table`, and channels and static routes for them | yes: see "Ethernet VPNs and flow specifications" |
 | `protocol evpn`, `bridge`, `aggregator`, `rip`, `babel`, `radv` | no |
 
 Routes to the kernel have the protocol number and the metric that BIRD gives them (12 and
@@ -119,10 +120,25 @@ What is different, or refused:
   neighbor whose `mpls` channel changes starts its session anew. A table that is of another VRF
   than before takes a restart, as do other places to listen at.
 
+**Ethernet VPNs and flow specifications** are read, shown, filtered, passed on and made by `static`
+protocols (`route evpn mac 65000:1 0 00:11:22:33:44:55 * via 192.0.2.1 mpls 500;`, `route flow4 { dst
+10.0.0.0/8; proto = 17; };`). The next hop of a route of an Ethernet VPN and its label, or the number
+of its virtual network, go together: with an address of ours for the next hop it has the label 3,
+as in BIRD. bgpfcd puts no route of either kind to use: `protocol evpn` and `protocol bridge` are
+refused, and the kernel filters nothing. Different is:
+
+- The Encapsulation extended community, which has packets of an Ethernet VPN go through VXLAN, does
+  not come from or go to neighbors of other ASes, as RFC 9012 §11 has it ("MUST be enabled by
+  default"): BIRD keeps it. An import filter can add it to what they send.
+- Routes to prefixes in an Ethernet VPN (RFC 9136), which BIRD drops, are kept and passed on,
+  and are shown as `evpn prefix`.
+- A flow specification has each component once and at least one, as RFC 8955 §4.2 has it, and the
+  `offset` of a prefix is less than its length: what else BIRD takes, and alters, is an error.
+- A `pipe` is for IPv4 and IPv6 alone.
+
 **Filters.** The language is whole: variables, functions, `case`, `for`, sets, path masks, all
 types and their methods, custom attributes. The outcomes of its expressions and those of
-BIRD's own test file agree with BIRD, but for values of the types `flow4`, `flow6` and `evpn`,
-which are refused. `gw` and
+BIRD's own test file agree with BIRD, but for the flow specifications named above. `gw` and
 `ifname` are those of the route when the filter is asked, which it is not again when only they
 change; it cannot set them. It cannot read or set what bgpfcd does not tell filters of a route:
 `ifindex`, `weight`, `onlink`, `igp_metric`, `local_metric` and `gw_mpls`.

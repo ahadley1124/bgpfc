@@ -11,12 +11,25 @@ use bgpfc_wire::types::{AddressFamily, Asn};
 
 /// A file with a static route to `net` that goes through `filter`.
 fn file(net: &str, filter: &str) -> String {
-    let channel = if net.contains(':') { "vpn4" } else { "ipv4" };
+    let kind = net.split(' ').next().unwrap();
+    let (channel, to) = match kind {
+        "evpn" => ("evpn", "blackhole"),
+        "flow4" => ("flow4", ""),
+        "flow6" => ("flow6", ""),
+        _ if net.contains(':') => ("vpn4", "blackhole"),
+        _ => ("ipv4", "blackhole"),
+    };
+    let labels = if to.is_empty() {
+        ""
+    } else {
+        "mpls { label policy aggregate; };"
+    };
     format!(
         "router id 192.0.2.1; vpn4 table vpns; mpls table labels; mpls domain d;
+         evpn table e; flow4 table f4; flow6 table f6;
          protocol static own {{
-           {channel} {{ import filter {{ {filter} }}; }}; mpls {{ label policy aggregate; }};
-           route {net} blackhole;
+           {channel} {{ import filter {{ {filter} }}; }}; {labels}
+           route {net} {to};
          }}"
     )
 }
@@ -104,6 +117,66 @@ fn filters_see_the_destination_of_a_vpn() {
     }
     assert!(!takes("net.rd = 65000:2"));
     assert!(!takes("net.type = NET_IP4"));
+}
+
+#[test]
+fn filters_see_and_change_routes_of_an_ethernet_vpn() {
+    let mac = "evpn mac 65000:1 7 02:00:00:00:00:0a 10.1.1.1";
+    let takes = |net: &str, filter: &str| {
+        let text = format!("if {filter} then accept; reject;");
+        imported(net, &text, |_| ()).is_some()
+    };
+    for yes in [
+        "net.type = NET_EVPN",
+        "net.evpn_type = NET_EVPN_MAC",
+        "net.evpn_tag = 7",
+        "net.mac = 02:00:00:00:00:0a",
+        "net.rd = 65000:1",
+        "net.ip = 10.1.1.1",
+    ] {
+        assert!(takes(mac, yes), "{yes}");
+    }
+    assert!(!takes(mac, "net.evpn_type = NET_EVPN_IMET"));
+    // RFC 7432 §7.2: a MAC address has its segment beside it.
+    let segment = |net: &str, filter: &str| {
+        let of = |a: &AttrSet| labels::segment(a.nlri_rest()).filter(|_| net == mac);
+        imported(net, filter, of).flatten()
+    };
+    let set = "evpn_esi = hex:00:01:02:03:04:05:06:07:08:09;";
+    let own = Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(segment(mac, &format!("{set} accept;")), own);
+    let reads =
+        format!("{set} if evpn_esi = hex:00:01:02:03:04:05:06:07:08:09 then accept; reject;");
+    assert_eq!(segment(mac, &reads), own);
+    assert_eq!(
+        segment(mac, &format!("{set} unset(evpn_esi); accept;")),
+        None
+    );
+    // One that is too short makes the filter fail, and nothing else has one.
+    assert_eq!(imported(mac, "evpn_esi = hex:00:01; accept;", |_| ()), None);
+    let other = "evpn imet 65000:1 7 192.0.2.1";
+    let none = format!("{set} if defined(evpn_esi) then reject; accept;");
+    assert_eq!(imported(other, &none, |a| a.nlri_rest().len()), Some(0));
+}
+
+#[test]
+fn filters_see_what_a_flow_specification_matches() {
+    let takes = |net: &str, filter: &str| {
+        let text = format!("if {filter} then accept; reject;");
+        imported(net, &text, |_| ()).is_some()
+    };
+    let flow = "flow4 { dst 10.0.0.0/8; src 192.0.2.0/24; proto 6; dport 80; }";
+    for yes in [
+        "net.type = NET_FLOW4",
+        "net.dst = 10.0.0.0/8",
+        "net.src = 192.0.2.0/24",
+        "net.dst.len = 8",
+    ] {
+        assert!(takes(flow, yes), "{yes}");
+    }
+    assert!(!takes(flow, "net.dst = 11.0.0.0/8"));
+    let v6 = "flow6 { dst 2001:db8::/32; next header 17; }";
+    assert!(takes(v6, "net.type = NET_FLOW6 && net.dst = 2001:db8::/32"));
 }
 
 #[test]

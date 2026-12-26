@@ -1987,7 +1987,7 @@ impl NextHops {
 
     /// The report of next hop `addr`.
     ///
-    /// Time: O(1).
+    /// Time: O(1), and O(n), n our networks, for an address of ours.
     pub(crate) fn report(&self, to: Target) -> NextHopReport {
         let (resolution, routes) = match self.tracked(to) {
             Some(t) => (
@@ -2000,6 +2000,13 @@ impl NextHops {
             .hop()
             .and_then(|h| h.oif)
             .and_then(|oif| self.names.get(&oif).cloned());
+        // The one that has our address.
+        let ours = || {
+            let mut all = self.networks();
+            all.find_map(|(n, name)| (n.addr == to.addr).then(|| name.to_owned()))
+        };
+        let is_ours = resolution == Resolution::Ours;
+        let interface = interface.or_else(|| is_ours.then(ours).flatten());
         NextHopReport {
             to,
             resolution,
