@@ -1640,6 +1640,7 @@ impl RpkiBuilder {
             startup: self.startup.value.unwrap_or(d.startup),
             aspa,
             own: Vec::new(),
+            own_aspas: Vec::new(),
             polls: [None; 2],
             caches: self.caches,
             sidecar,

@@ -94,6 +94,7 @@ Config {
                 ),
             },
         ],
+        own_aspas: [],
         caches: [],
         sidecar: RpkiSidecar {
             pos: None,
@@ -853,6 +854,7 @@ Config {
                     ],
                 ),
             ],
+            aspas: [],
             main: [
                 "master4",
                 "their_roa",

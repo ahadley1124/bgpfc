@@ -75,6 +75,9 @@ pub struct Settings {
     pub bfd: Vec<(Vec<Interface>, Bfd)>,
     /// The ROAs of the `static` protocols, by their names.
     pub roas: Vec<(Arc<str>, Vec<Vrp>)>,
+    /// The ASPA records of `static` protocols, likewise: each customer with its providers as
+    /// they are written.
+    pub aspas: Vec<(Arc<str>, Vec<Providers>)>,
     /// The main table of each kind that is used.
     pub main: Vec<Arc<str>>,
     /// The tables beside the main one of each kind, by name, each with a configuration of its
@@ -325,6 +328,9 @@ pub struct Protocol {
     /// What a `pipe` is between.
     pub pipe: Option<ShownPipe>,
 }
+
+/// A customer and its providers, none for one of the top.
+pub type Providers = (u32, Vec<u32>);
 
 /// A `pipe` as commands show it.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -46,6 +46,7 @@ Config {
         startup: Accept,
         aspa: Off,
         own: [],
+        own_aspas: [],
         caches: [],
         sidecar: RpkiSidecar {
             pos: None,
@@ -745,6 +746,7 @@ Config {
             },
             bfd: [],
             roas: [],
+            aspas: [],
             main: [
                 "master4",
             ],

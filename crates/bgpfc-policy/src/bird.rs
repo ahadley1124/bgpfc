@@ -7,13 +7,14 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bgpfc_config::Config;
 use bgpfc_config::bird::{
     ChannelFilter, Direct, For, Interface, NextHop as NextHopRule, Settings, Through,
 };
+use bgpfc_filter::run::Nothing;
 use bgpfc_filter::value::{constant, lc_key, path_last};
 use bgpfc_filter::visit::{Act, visit};
 use bgpfc_filter::{Attribute, Filter, Known, Net, Outcome, Type, Uses, Value};
@@ -21,7 +22,8 @@ use bgpfc_rib::attrs::UnknownAttribute;
 use bgpfc_rib::igp::Told;
 use bgpfc_rib::nexthop::Hop;
 use bgpfc_rib::{
-    AttrSet, Extra, ForKernel, Forward, LocalSource, OriginSaid, PathAttrs, RovState, Verdict,
+    AspaSet, AspaState, AttrSet, Checks, Extra, ForKernel, Forward, LocalSource, OriginSaid,
+    PathAttrs, PathDirection, RouteOrigin, RovState, ValidationSource, Verdict, VrpSet,
 };
 use bgpfc_wire::as_path::{AsPath, PathRef};
 use bgpfc_wire::attribute::{Origin, flags};
@@ -78,6 +80,14 @@ impl Channels {
             .collect()
     }
 
+    /// What they ask of the validation data itself.
+    pub(crate) fn checks(&self) -> Checks {
+        Checks {
+            paths: self.uses(Uses::PATHS),
+            origins: self.uses(Uses::ORIGINS),
+        }
+    }
+
     fn of(&self, family: AddressFamily) -> Option<&ChannelFilter> {
         self.0.iter().find(|c| c.family == family)
     }
@@ -93,6 +103,18 @@ pub(crate) struct Names {
     asks_ways: bool,
     /// Those of the route at hand, as the RIB says before. It asks from one thread.
     way: Arc<Mutex<(Option<IpAddr>, String)>>,
+    /// What the RIB validates with.
+    data: Data,
+}
+
+/// What there is to validate with, for what filters ask besides the state of a route.
+#[derive(Clone, Default)]
+struct Data(Arc<RwLock<Option<Arc<dyn ValidationSource>>>>);
+
+impl std::fmt::Debug for Data {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Data")
+    }
 }
 
 impl Names {
@@ -106,6 +128,7 @@ impl Names {
             protocols: bird.protocols.iter().map(|p| Arc::clone(&p.name)).collect(),
             asks_ways: asks_ways(bird),
             way: Arc::default(),
+            data: Data::default(),
         }
     }
 
@@ -119,6 +142,18 @@ impl Names {
         way.0 = router;
         way.1.clear();
         way.1.push_str(interface.unwrap_or_default());
+    }
+
+    /// See [`Policies::checks_with`](bgpfc_rib::Policies::checks_with).
+    pub(crate) fn checks_with(&self, source: &Arc<dyn ValidationSource>) {
+        let mut data = self.data.0.write().unwrap_or_else(PoisonError::into_inner);
+        *data = Some(Arc::clone(source));
+    }
+
+    /// What `ask` finds in the data; `None` if there is none.
+    fn validity<T>(&self, ask: impl FnOnce(&dyn ValidationSource) -> T) -> Option<T> {
+        let data = self.data.0.read().unwrap_or_else(PoisonError::into_inner);
+        data.as_deref().map(ask)
     }
 
     /// The name of the protocol that a route is `from`.
@@ -171,6 +206,104 @@ struct Seen<'a> {
     line: String,
 }
 
+/// The VRPs and ASPA records that there are, for filters and expressions of commands.
+#[derive(Clone, Debug, Default)]
+pub struct Records {
+    /// The VRPs of a cache and of the configuration.
+    pub vrps: Vec<Arc<VrpSet>>,
+    /// The ASPA records of both.
+    pub aspas: AspaSet,
+}
+
+impl Records {
+    /// The state of a route to `prefix` that `asn` originates (RFC 6811 §2).
+    ///
+    /// Time: as [`VrpSet::validate`].
+    fn state(&self, prefix: Prefix, asn: u32) -> RovState {
+        let origin = RouteOrigin::As(Asn(asn));
+        let better = |s: &RovState| match s {
+            RovState::Valid => 2,
+            RovState::Invalid => 1,
+            _ => 0,
+        };
+        let states = self.vrps.iter().map(|v| v.validate(prefix, origin));
+        states.max_by_key(better).unwrap_or(RovState::NotFound)
+    }
+}
+
+/// An expression without a route may ask for them all the same.
+impl bgpfc_filter::Route for Records {
+    fn read(&self, a: Attribute) -> Value {
+        Nothing.read(a)
+    }
+
+    fn write(&mut self, a: Attribute, value: Value) -> Result<(), String> {
+        Nothing.write(a, value)
+    }
+
+    fn remove(&mut self, _: Attribute) {}
+
+    fn path(&self) -> PathRef<'_> {
+        PathRef::from_words(&[])
+    }
+
+    fn any(&self, _: Known, _: &mut dyn FnMut(u128) -> bool) -> bool {
+        false
+    }
+
+    fn roa_check(&self, table: &str, of: Option<(Net, u32)>) -> Result<Value, String> {
+        let Some((net, asn)) = of else {
+            return Nothing.roa_check(table, of);
+        };
+        let state = net.prefix().map(|p| self.state(p, asn));
+        Ok(origin_checked(state.unwrap_or(RovState::NotFound)))
+    }
+
+    fn aspa_check(&self, _: &str, path: &Value, upstream: bool) -> Result<Value, String> {
+        Ok(path_checked(path, upstream, |p, d| {
+            Some(self.aspas.verify(&p, d))
+        }))
+    }
+
+    fn print(&mut self, _: &str, _: bool) {}
+}
+
+/// `state` as filters have it.
+fn origin_checked(state: RovState) -> Value {
+    let name = match state {
+        RovState::Valid => "ROA_VALID",
+        RovState::Invalid => "ROA_INVALID",
+        RovState::NotFound | RovState::Disabled => "ROA_UNKNOWN",
+    };
+    constant(name).unwrap_or(Value::Void)
+}
+
+/// What `verdict` says of `path`, as filters have it.
+fn path_checked(
+    path: &Value,
+    upstream: bool,
+    verdict: impl FnOnce(PathRef<'_>, PathDirection) -> Option<AspaState>,
+) -> Value {
+    let empty = AsPath::empty();
+    let path = match path {
+        Value::Path(p) => p.by_ref(),
+        _ => empty.by_ref(),
+    };
+    let direction = if upstream {
+        PathDirection::Upstream
+    } else {
+        PathDirection::Downstream
+    };
+    // No records yet is the same to BIRD as a table without any.
+    let found = verdict(path, direction).filter(|v| *v != AspaState::Disabled);
+    let name = match found.unwrap_or_else(|| AspaSet::new().verify(&path, direction)) {
+        AspaState::Valid => "ASPA_VALID",
+        AspaState::Invalid => "ASPA_INVALID",
+        AspaState::Unknown | AspaState::Disabled => "ASPA_UNKNOWN",
+    };
+    constant(name).unwrap_or(Value::Void)
+}
+
 /// What commands know of a route that policy does not.
 pub struct More<'a> {
     /// The router that packets go to.
@@ -179,8 +312,8 @@ pub struct More<'a> {
     pub interface: Option<&'a str>,
     /// The cost to the next hop.
     pub cost: u32,
-    /// The validation state of a prefix with an origin.
-    pub state: &'a dyn Fn(Prefix, u32) -> RovState,
+    /// What to validate with.
+    pub records: &'a Records,
 }
 
 impl std::fmt::Debug for More<'_> {
@@ -726,43 +859,45 @@ impl bgpfc_filter::Route for Seen<'_> {
     }
 
     fn roa_check(&self, _: &str, of: Option<(Net, u32)>) -> Result<Value, String> {
-        // The state of a route is of its own prefix and origin: that of an import filter is of the
-        // path as it came.
-        let last = match self.route.egress {
-            Some(_) => path_last(self.path()),
-            None => path_last(self.route.attrs.as_path()),
+        let own = Net::Ip(self.route.prefix);
+        let (net, asn) = of.unwrap_or_else(|| (own, path_last(self.path())));
+        // The state that the RIB has given it is of its prefix and the path as it came. BIRD
+        // takes a route without a path to be of AS 0, which no ROA is for, and not of our own
+        // as RFC 6811 §2 has it.
+        let came = path_last(self.route.attrs.as_path());
+        let origin = RouteOrigin::As(Asn(asn));
+        let of_none = |state| match state {
+            RovState::Valid if asn == 0 => RovState::Invalid,
+            state => state,
         };
-        let is_changed = of.is_none() && last != path_last(self.path());
-        let of =
-            of.or_else(|| is_changed.then(|| (Net::Ip(self.route.prefix), path_last(self.path()))));
-        let its_own = |net: &Net, asn: u32| *net == Net::Ip(self.route.prefix) && asn == last;
-        let mut other = None;
-        if let Some((net, asn)) = of.filter(|(net, asn)| !its_own(net, *asn)) {
-            other = net.prefix().zip(self.more).map(|(p, m)| (m.state)(p, asn));
-        }
-        if of.is_some_and(|(net, asn)| !its_own(&net, asn)) && other.is_none() {
-            return Err(
-                "bgpfcd checks a route's own prefix and the last AS of its path alone".to_owned(),
-            );
-        }
-        let own = (self.route.egress).map_or(self.route.rov, |e| e.state(self.path()));
-        let state = match (other, own) {
-            (Some(state), _) => state,
-            // BIRD takes a route without a path to be of AS 0, which no ROA is for, and not of
-            // our own as RFC 6811 §2 has it.
-            (None, RovState::Valid) if last == 0 => RovState::Invalid,
-            (None, own) => own,
+        let its_own = net == own;
+        let state = match (net.prefix(), self.route.egress) {
+            (None, _) => RovState::NotFound,
+            (_, None) if its_own && asn == came && self.more.is_none() => of_none(self.route.rov),
+            (_, Some(e)) if its_own && asn == path_last(self.path()) => {
+                of_none(e.state(self.path()))
+            }
+            (Some(p), Some(e)) => e.origin(p, origin),
+            (Some(p), None) => match (self.more, self.way) {
+                (Some(m), _) => m.records.state(p, asn),
+                (None, Some(names)) => {
+                    (names.validity(|d| d.rov(p, origin))).unwrap_or(RovState::NotFound)
+                }
+                (None, None) => RovState::NotFound,
+            },
         };
-        let name = match state {
-            RovState::Valid => "ROA_VALID",
-            RovState::Invalid => "ROA_INVALID",
-            RovState::NotFound | RovState::Disabled => "ROA_UNKNOWN",
-        };
-        Ok(constant(name).unwrap_or(Value::Void))
+        Ok(origin_checked(state))
     }
 
-    fn aspa_check(&self, _: &str, _: &Value, _: bool) -> Result<Value, String> {
-        Err("bgpfcd has no aspa_check".to_owned())
+    fn aspa_check(&self, _: &str, path: &Value, upstream: bool) -> Result<Value, String> {
+        Ok(path_checked(path, upstream, |path, direction| {
+            match (self.route.egress, self.more, self.way) {
+                (Some(e), ..) => Some(e.path(path, direction)),
+                (None, Some(m), _) => Some(m.records.aspas.verify(&path, direction)),
+                (None, None, Some(names)) => names.validity(|d| d.aspa(path, direction)),
+                (None, None, None) => None,
+            }
+        }))
     }
 
     fn print(&mut self, text: &str, ends: bool) {

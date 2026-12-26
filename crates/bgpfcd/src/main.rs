@@ -1388,7 +1388,7 @@ impl Coordinator<'_> {
         notes.extend(self.joined.note(&new));
         // A changed block, or an unchanged one an earlier reload could not
         // start.
-        if !rpki.same_as(&new.rpki) || rpki.own != new.rpki.own {
+        if !rpki.same_as(&new.rpki) || !rpki.same_records(&new.rpki) {
             let done = self.rpki.reconfigure(&rpki, &new.rpki);
             notes.push(done.map_or_else(|e| e, str::to_owned));
         }

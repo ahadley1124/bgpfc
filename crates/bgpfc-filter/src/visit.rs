@@ -14,8 +14,10 @@ pub enum Act {
     /// It asks for the origin validation of the route itself: `roa_check(table)`, or with
     /// `net` and the last AS of `bgp_path`.
     ChecksOrigin,
-    /// It asks for that of something else.
+    /// It asks for that of the route's prefix with another AS.
     ChecksOther,
+    /// It asks for that of another prefix.
+    ChecksPrefix,
     /// It asks for the verification of a path.
     ChecksPath,
 }
@@ -146,10 +148,11 @@ impl Visitor<'_> {
             Expr::Roa(_, Some(two)) => {
                 let own = Expr::Get(Attribute::Known(Known::Net));
                 let is_net = *known(&two.0, given) == own;
-                self.tell(if is_net && is_origin(known(&two.1, given)) {
-                    Act::ChecksOrigin
-                } else {
-                    Act::ChecksOther
+                let is_its_origin = is_origin(known(&two.1, given));
+                self.tell(match (is_net, is_its_origin) {
+                    (true, true) => Act::ChecksOrigin,
+                    (true, false) => Act::ChecksOther,
+                    (false, _) => Act::ChecksPrefix,
                 });
             }
             Expr::Aspa(_, two) => {
@@ -236,12 +239,15 @@ mod tests {
                 "function bad(prefix n; int a) {{ return roa_check(r, n, a) = ROA_INVALID; }}\n\
                  {{ if bad({args}) then reject; accept; }}"
             );
-            let is_check = |(a, _): &(Act, u32)| matches!(a, Act::ChecksOrigin | Act::ChecksOther);
+            let is_check = |(a, _): &(Act, u32)| {
+                let all = [Act::ChecksOrigin, Act::ChecksOther, Act::ChecksPrefix];
+                all.contains(a)
+            };
             acts(&text).into_iter().find(is_check).unwrap()
         };
         assert_eq!(check("net, bgp_path.last"), (Act::ChecksOrigin, 2));
         assert_eq!(check("net, 65000"), (Act::ChecksOther, 2));
-        assert_eq!(check("10.0.0.0/8, bgp_path.last"), (Act::ChecksOther, 2));
+        assert_eq!(check("10.0.0.0/8, bgp_path.last"), (Act::ChecksPrefix, 2));
         // One that is given another value there is not what it was.
         let text = "function bad(int a) { a = 5; return roa_check(r, net, a) = ROA_VALID; }\n\
                     { if bad(bgp_path.last) then reject; accept; }";

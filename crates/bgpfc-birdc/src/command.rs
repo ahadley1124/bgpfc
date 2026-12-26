@@ -56,6 +56,8 @@ pub enum Destination {
     For(Prefix),
     /// To all prefixes in this one.
     In(Prefix),
+    /// The ASPA records of this customer.
+    Aspa(u32),
 }
 
 /// What a peer has to do with the routes that `show route` shows.
@@ -971,6 +973,12 @@ fn destination(t: &mut Tokens) -> Result<Option<Destination>, String> {
         let p = *p;
         t.next();
         return Ok(Some(Destination::Net(p)));
+    }
+    if matches!(t.peek_at(1), Some(Token::Number(_)))
+        && t.word("aspa")
+        && let Some(Token::Number(n)) = t.next()
+    {
+        return Ok(Some(Destination::Aspa(n)));
     }
     if t.word("for") {
         return address(t).map(|p| Some(Destination::For(p)));

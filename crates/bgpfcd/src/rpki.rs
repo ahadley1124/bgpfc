@@ -94,7 +94,7 @@ use std::time::Instant;
 use bgpfc_config::ast::{self, RpkiMode};
 use bgpfc_config::{ConfigError, Pos};
 use bgpfc_rpki::{
-    AffectedPrefixes, NullSource, RpkiError, Startup, ValidationChange, ValidationSink,
+    AffectedPrefixes, AspaSet, NullSource, RpkiError, Startup, ValidationChange, ValidationSink,
     ValidationSource, Vrp, VrpSet, WithOwn,
 };
 use bgpfc_rtr::Version;
@@ -535,12 +535,14 @@ struct Now {
     /// The client's, or what stands for none.
     source: Arc<dyn ValidationSource>,
     own: Arc<VrpSet>,
+    own_aspas: AspaSet,
 }
 
 impl std::fmt::Debug for Now {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Now")
             .field("own", &self.own.len())
+            .field("own_aspas", &self.own_aspas.len())
             .finish_non_exhaustive()
     }
 }
@@ -552,6 +554,7 @@ impl All {
             now: Mutex::new(Now {
                 source: Arc::new(NullSource),
                 own: Arc::default(),
+                own_aspas: AspaSet::new(),
             }),
         })
     }
@@ -561,38 +564,35 @@ impl All {
     fn publish(&self, mut change: ValidationChange) -> Result<(), ()> {
         let mut now = lock(&self.now);
         now.source = Arc::clone(&change.source);
-        if !now.own.is_empty() {
-            change.source = now.together();
-        }
+        change.source = now.together();
         self.rib.send(RibMsg::Validation(change)).map_err(|_| ())
     }
 
-    /// Take `own` for the VRPs of the configuration, if they are others than before.
-    fn set_own(&self, own: &[Vrp]) -> bool {
+    /// Take the VRPs and the ASPA records of the configuration, if they are others than
+    /// before.
+    fn set_own(&self, rpki: &ast::Rpki) -> bool {
         let mut now = lock(&self.now);
-        let own: VrpSet = own.iter().copied().collect();
+        let own: VrpSet = rpki.own.iter().copied().collect();
+        let own_aspas: AspaSet = rpki.own_aspas.iter().cloned().collect();
         let gone = now.own.iter().filter(|v| !own.contains(*v));
         let new = own.iter().filter(|v| !now.own.contains(*v));
         let changes: Vec<Vrp> = gone.chain(new).collect();
-        if changes.is_empty() {
+        let aspa = now.own_aspas != own_aspas;
+        if changes.is_empty() && !aspa {
             return false;
         }
         // Without any, and without a client, validation is off: that changes every route.
-        let affected = if now.own.is_empty() || own.is_empty() {
-            AffectedPrefixes::All
-        } else {
+        let affected = if now.own.is_empty() == own.is_empty() {
             AffectedPrefixes::from_vrps(changes)
+        } else {
+            AffectedPrefixes::All
         };
         now.own = Arc::new(own);
-        let source = if now.own.is_empty() {
-            Arc::clone(&now.source)
-        } else {
-            now.together()
-        };
+        now.own_aspas = own_aspas;
         let _ = self.rib.send(RibMsg::Validation(ValidationChange {
-            source,
+            source: now.together(),
             affected,
-            aspa: false,
+            aspa,
             keys: false,
         }));
         true
@@ -601,10 +601,12 @@ impl All {
 
 impl Now {
     fn together(&self) -> Arc<dyn ValidationSource> {
-        Arc::new(WithOwn {
-            source: Arc::clone(&self.source),
-            own: Arc::clone(&self.own),
-        })
+        let source = Arc::clone(&self.source);
+        if self.own.is_empty() && self.own_aspas.is_empty() {
+            return source;
+        }
+        let own = Arc::clone(&self.own);
+        Arc::new(WithOwn::new(source, own, &self.own_aspas))
     }
 }
 
@@ -696,7 +698,7 @@ impl Rpki {
             keepalive: Keepalive::new(&config.tcp_keepalive),
             waiting: Arc::default(),
         };
-        rpki.all.set_own(&config.own);
+        rpki.all.set_own(config);
         if config.mode == RpkiMode::Sidecar {
             rpki.sidecar = Some(start_sidecar(config)?);
         }
@@ -811,10 +813,10 @@ impl Rpki {
         old: &ast::Rpki,
         new: &ast::Rpki,
     ) -> Result<&'static str, String> {
-        let own = self.all.set_own(&new.own);
+        let own = self.all.set_own(new);
         if old.same_as(new) {
             return Ok(if own {
-                "rpki: other roas of the configuration"
+                "rpki: other records of the configuration"
             } else {
                 "rpki unchanged"
             });
@@ -1525,7 +1527,7 @@ mod tests {
         let mut second = first.clone();
         second.own.push(vrp("198.51.100.0/24", 24, 2));
         let said = rpki.reconfigure(&first, &second);
-        assert_eq!(said, Ok("rpki: other roas of the configuration"));
+        assert_eq!(said, Ok("rpki: other records of the configuration"));
         let change = next_change(&rx);
         let new = [vrp("198.51.100.0/24", 24, 2)];
         assert_eq!(change.affected, AffectedPrefixes::from_vrps(new));

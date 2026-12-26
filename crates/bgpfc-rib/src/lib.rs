@@ -115,7 +115,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bgpfc_rpki::{NullSource, PathDirection, ValidationSource};
+use bgpfc_rpki::NullSource;
 use bgpfc_wire::as_path::PathRef;
 use bgpfc_wire::community::Community;
 use bgpfc_wire::mp::NextHop;
@@ -130,7 +130,10 @@ use crate::edge::Edge;
 use crate::flows::{Flows, Unicast};
 pub use attr_set::AttrSet;
 pub use attrs::{Forward, Marks, OriginSaid, PathAttrs};
-pub use bgpfc_rpki::{AspaMode, AspaState, Enforcement, RouteOrigin, RovState, Startup};
+pub use bgpfc_rpki::{
+    AspaMode, AspaSet, AspaState, Enforcement, PathDirection, RouteOrigin, RovState, Startup,
+    ValidationSource, VrpSet,
+};
 pub use damping::{Damped, Damping};
 pub use decision::{Candidate, Neighbor, Ranking};
 pub use export::{Batch, Source};
@@ -386,6 +389,22 @@ pub trait Policies: Send + std::marker::Sync {
         false
     }
 
+    /// What import policy for `peer` asks of the validation data besides the state that it is
+    /// given. If that changes, the routes that it may concern go through the policy again,
+    /// those among them that it rejected.
+    fn import_checks(&self, _peer: &PeerInfo) -> Checks {
+        Checks::default()
+    }
+
+    /// Whether export policy to `peer` has paths verified ([`Egress::path`]).
+    fn export_checks_paths(&self, _peer: &PeerInfo) -> bool {
+        false
+    }
+
+    /// What there is to validate with from now on, for policy that asks more of it than the
+    /// state that it is given.
+    fn checks_with(&self, _source: &Arc<dyn ValidationSource>) {}
+
     /// Whether and how the best route to `prefix`, which is `from` that peer and used with
     /// the state `rov`, goes to the kernel. The default has all of them go as they are.
     fn for_kernel(
@@ -472,6 +491,15 @@ pub trait Policies: Send + std::marker::Sync {
     }
 }
 
+/// What import policy asks of the validation data itself ([`Policies::import_checks`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Checks {
+    /// It has paths verified with the ASPA records.
+    pub paths: bool,
+    /// It asks for the state that the route would have with another origin.
+    pub origins: bool,
+}
+
 /// What the kernel gets of a route ([`Policies::for_kernel`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForKernel {
@@ -542,6 +570,18 @@ impl Egress<'_> {
         } else {
             self.source.rov(self.prefix, origin)
         }
+    }
+
+    /// The state of a route to `prefix` that `origin` originates.
+    #[must_use]
+    pub fn origin(&self, prefix: Prefix, origin: RouteOrigin) -> RovState {
+        self.source.rov(prefix, origin)
+    }
+
+    /// The verdict on `path`, as one that goes in `direction`.
+    #[must_use]
+    pub fn path(&self, path: PathRef<'_>, direction: PathDirection) -> AspaState {
+        self.source.aspa(path, direction)
     }
 }
 
@@ -1725,6 +1765,7 @@ impl Rib {
         now: Instant,
         out: &mut impl Sink,
     ) {
+        policies.checks_with(&self.s.cx.validation);
         let new = Arc::new(self.s.cx.policies.with_policies(policies));
         let old = std::mem::replace(&mut self.s.cx.policies, new);
         self.s.regroup();
@@ -5639,6 +5680,8 @@ fn judge(
                     let import = policies.import(info, family, prefix, &a, rov);
                     !matches!(import.verdict, Verdict::Reject)
                 });
+            // It may take it with other data.
+            let admitted = admitted || policies.import_checks(info) != Checks::default();
             return if admitted || info.options.rejected == Rejected::Held {
                 Judged::Held {
                     by: Held::Policy,

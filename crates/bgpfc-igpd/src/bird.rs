@@ -664,6 +664,7 @@ impl Lines<'_> {
                 }
                 Destination::Net(net) => table.get(&net).map(|x| (net, x)).into_iter().collect(),
                 Destination::For(of) => longest(of).into_iter().collect(),
+                Destination::Aspa(_) => Vec::new(),
             };
             let in_table = count.entry(self::table(p)).or_default();
             in_table.0 += routes.len();
@@ -685,7 +686,7 @@ impl Lines<'_> {
                 self.line(code::ROUTE, text);
             }
         }
-        let one = matches!(r.to, Destination::Net(_) | Destination::For(_));
+        let one = !matches!(r.to, Destination::All | Destination::In(_));
         if one && count.values().all(|(some, _)| *some == 0) {
             return (code::NO_ROUTE, "Network not found".to_owned());
         }

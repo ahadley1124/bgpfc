@@ -17,14 +17,15 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
-use bgpfc_rpki::RovState;
+use bgpfc_rpki::{RovState, ValidationSource};
 use bgpfc_wire::community::Community;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
 
 use crate::attr_set::AttrSet;
 use crate::{
-    Egress, ForKernel, Imported, PathAttrs, PeerInfo, PeerKind, Policies, Rib, Sink, Verdict,
+    Checks, Egress, ForKernel, Imported, PathAttrs, PeerInfo, PeerKind, Policies, Rib, Sink,
+    Verdict,
 };
 
 /// The operator's policies, and the peers being drained on top of them.
@@ -160,6 +161,18 @@ impl Policies for Local {
 
     fn import_reads_rov(&self, peer: &PeerInfo) -> bool {
         self.policies.import_reads_rov(peer)
+    }
+
+    fn import_checks(&self, peer: &PeerInfo) -> Checks {
+        self.policies.import_checks(peer)
+    }
+
+    fn export_checks_paths(&self, peer: &PeerInfo) -> bool {
+        self.policies.export_checks_paths(peer)
+    }
+
+    fn checks_with(&self, source: &Arc<dyn ValidationSource>) {
+        self.policies.checks_with(source);
     }
 
     fn import_tells_apart(&self, peer: &PeerInfo, a: RovState, b: RovState) -> bool {

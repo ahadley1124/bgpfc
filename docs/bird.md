@@ -46,7 +46,7 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `protocol kernel` | `export`, `metric`, `kernel table`, `learn`, `persist`, `merge paths`; of its attributes `krt_prefsrc`, and `krt_metric` with `metric 0`, as in BIRD |
 | `protocol direct`, `protocol device` | yes, with patterns of interfaces |
 | `protocol rpki` | over TCP, with `roa4`, `roa6` and `aspa` tables. Of several caches the first that answers is asked, not all |
-| `protocol static` with `roa4` or `roa6` | yes: its ROAs count beside those of a cache |
+| `protocol static` with `roa4`, `roa6` or `aspa` | yes: its ROAs and ASPAs count beside those of a cache |
 | `protocol bfd` | `interface` and `neighbor` options that hold for the neighbors of BGP |
 | `protocol mrt`, `protocol bmp` | yes |
 | `protocol ospf` | both versions: see below |
@@ -90,9 +90,9 @@ which are refused. `gw` and
 `ifname` are those of the route when the filter is asked, which it is not again when only they
 change; it cannot set them. It cannot read or set what bgpfcd does not tell filters of a route:
 `ifindex`, `weight`, `onlink`, `igp_metric`, `local_metric` and what is about MPLS.
-`roa_check()` takes the route's own prefix and the last AS of its path, given or not, and there
-is no `aspa_check()`: `local role` has bgpfcd verify paths by itself. New ROAs have the routes
-that they are about go through the filters again, whatever the session: BIRD does that with `import
+`roa_check()` takes the route's own prefix, and any AS; `aspa_check()` and the two short for it are not
+for filters to the kernel. New ROAs and ASPAs have
+the routes that they are about go through the filters again, whatever the session: BIRD does that with `import
 table` or a neighbor with enhanced route refresh alone, and logs that it does not otherwise.
 
 **OSPF** is spoken by a process of its own, `bgpfc-igpd`, which bgpfcd starts for it, and starts

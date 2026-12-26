@@ -3,6 +3,7 @@
 
 use crate::tree::{Attribute, Block, Does, Expr, Function, Known, Op, Piece};
 use crate::value::{Value, kind};
+use crate::visit::{Act, visit};
 
 /// What a filter or a function looks at.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,11 +30,24 @@ impl Uses {
     /// It has a state of validity that it treats like no other: `ROA_UNKNOWN`, `ROA_VALID` and
     /// `ROA_INVALID`. One that only asks for the last does the same with the other two.
     pub const STATES: [Uses; 3] = [Uses(256), Uses(512), Uses(1024)];
+    /// It has paths verified: the ASPA records make a difference.
+    pub const PATHS: Uses = Uses(2048);
+    /// It may ask for the origin validation of the route with another origin than it came with.
+    pub const ORIGINS: Uses = Uses(4096);
 
     /// What a filter with this body does.
     #[must_use]
     pub fn of(body: &Block) -> Uses {
-        of(body, false)
+        let mut all = of(body, false);
+        let mut has_path = true;
+        visit(body, &mut |act, _| match act {
+            Act::Sets(Attribute::Known(Known::Path)) => has_path = false,
+            Act::ChecksOrigin if has_path => {}
+            Act::ChecksOrigin | Act::ChecksOther | Act::ChecksPrefix => all.add(Uses::ORIGINS),
+            Act::ChecksPath => all.add(Uses::PATHS),
+            Act::Reads(_) | Act::Sets(_) => {}
+        });
+        all
     }
 
     /// Whether it does all of `what`.

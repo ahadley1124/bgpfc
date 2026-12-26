@@ -28,8 +28,8 @@ use bgpfc_config::ast::{Action, CommunityOp, Config, Neighbor, SetAction, SetAig
 use bgpfc_config::community::CommunityKind;
 use bgpfc_config::error::Pos;
 use bgpfc_rib::{
-    AttrSet, Egress, ForKernel, Forward, Imported, LocalSource, PathAttrs, PeerInfo, Policies,
-    RovState, Verdict,
+    AttrSet, Checks, Egress, ForKernel, Forward, Imported, LocalSource, PathAttrs, PeerInfo,
+    Policies, RovState, ValidationSource, Verdict,
 };
 use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::attribute::Origin;
@@ -136,6 +136,8 @@ struct Policy {
     /// Which sets of validation states it asks for, one after the other: whether the route's is
     /// in one is all that it knows of it.
     states: Vec<Vec<RovState>>,
+    /// What it asks of the validation data itself.
+    checks: Checks,
     /// Whether it depends on who the neighbor is.
     reads_peer: bool,
     /// The filters of a configuration in BIRD's language, in place of terms.
@@ -758,6 +760,25 @@ impl Policies for Engine {
             None => self.policies_of(peer).and_then(|p| p.0),
         };
         self.set.reads_rov_at(import)
+    }
+
+    fn import_checks(&self, peer: &PeerInfo) -> Checks {
+        let import = match LocalSource::of(peer.addr) {
+            Some(source) => self.own(source),
+            None => self.policies_of(peer).and_then(|p| p.0),
+        };
+        let policy = import.and_then(|i| self.set.policies.get(i));
+        policy.map_or_else(Checks::default, |p| p.checks)
+    }
+
+    fn export_checks_paths(&self, peer: &PeerInfo) -> bool {
+        let export = self.policies_of(peer).and_then(|p| p.1);
+        let policy = export.and_then(|i| self.set.policies.get(i));
+        policy.is_some_and(|p| p.checks.paths)
+    }
+
+    fn checks_with(&self, source: &Arc<dyn ValidationSource>) {
+        self.set.protocols.checks_with(source);
     }
 
     fn import_tells_apart(&self, peer: &PeerInfo, a: RovState, b: RovState) -> bool {

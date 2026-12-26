@@ -10,7 +10,7 @@ use std::num::{NonZeroU8, NonZeroU32};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use bgpfc_rpki::{AspaMode, Enforcement, RovState, Startup, Vrp};
+use bgpfc_rpki::{Aspa, AspaMode, Enforcement, RovState, Startup, Vrp};
 use bgpfc_wire::attribute::Origin;
 use bgpfc_wire::bgpsec::Verdict;
 use bgpfc_wire::capability::Capability;
@@ -735,6 +735,8 @@ pub struct Rpki {
     /// VRPs of the file's own, sorted, beside those of a cache: the `static` protocols of
     /// a `roa4` or `roa6` channel in BIRD's language.
     pub own: Vec<Vrp>,
+    /// ASPA records of the file's own, likewise, by customer.
+    pub own_aspas: Vec<Aspa>,
     /// `cache` statements in file order: the router's cache list
     /// (RFC 8210 §10). At least one in [`RpkiMode::External`], none in
     /// [`RpkiMode::Sidecar`].
@@ -851,6 +853,7 @@ impl Rpki {
             startup: Rpki::DEFAULT_STARTUP,
             aspa: AspaMode::Off,
             own: Vec::new(),
+            own_aspas: Vec::new(),
             caches: Vec::new(),
             sidecar: RpkiSidecar::default(),
             version: 1,
@@ -883,6 +886,12 @@ impl Rpki {
 }
 
 impl Rpki {
+    /// Whether the file's own VRPs and ASPA records are those of `other`.
+    #[must_use]
+    pub fn same_records(&self, other: &Rpki) -> bool {
+        self.own == other.own && self.own_aspas == other.own_aspas
+    }
+
     /// Whether `other` asks the RTR client and the sidecar for what
     /// `self` does: every setting of the client the same, the same caches
     /// in the same order with the same preferences, each host however it
@@ -908,6 +917,7 @@ impl Rpki {
             startup: _,
             // Nor these: they are put beside what the client has.
             own: _,
+            own_aspas: _,
             // Nor this: the client asks for the records by `version`, and
             // what they do to the routes is the RIB's business.
             aspa: _,
