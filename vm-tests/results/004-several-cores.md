@@ -3,8 +3,8 @@
 Commit `5ed4794` against `9700d6e`, both `cargo build --release --locked`, rustc 1.99.0. Middle of five runs,
 with the smallest and largest, in turns, 60 s of rest, nothing else running.
 
-**Parts 1 and 2 are here. Part 4 (one command again) follows soon. Part 3, the long run, comes after 001 to 003, as
-nothing else can be measured while it goes.**
+**Parts 1, 2 and 4 are here. Part 3, the long run, comes after 001 to 003, as nothing else can be measured while it
+goes.**
 
 **In short**
 
@@ -78,3 +78,25 @@ filter (paths with one AS refused, local preference 200) and a reload back to th
   another next hop (RFC 10093).
 - Routes with an empty AS_PATH are taken now: `5ed4794` has all 15,881,156 routes, where `0c565f9` refused three.
 - No session was lost at a reload; `reload` said `policy 82`, `reset 0`.
+
+## 4. One command again
+
+**It is fixed.** One network with all its routes, on a daemon that holds the big table: 10 networks, 10 times each, from
+the start of the client to its end, in ms. `5ed4794` had `threads 4`. Every answer was right.
+
+| | Middle | Smallest to largest |
+|---|---|---|
+| `5ed4794`, `bgpfcctl show route NET all` | 2.46 | 2.08 to 25.8 |
+| `5ed4794`, `bgpfcctl bird show route NET all` | 2.25 | 1.87 to 3.88 |
+| `5ed4794`, client of `scripts/build.sh`, `show route NET all` | 1.89 | 1.53 to 84.5 |
+| `5ed4794`, client of `scripts/build.sh`, `bird show route NET all` | 1.78 | 1.54 to 2.10 |
+| `de88fc0`, `bgpfcctl show route NET all` | 12.75 | 12.4 to 26.1 |
+| `de88fc0`, `bgpfcctl bird show route NET all` | 12.57 | 12.2 to 13.3 |
+| BIRD 2.20.1, `birdc "show route for NET all"` | 1.73 | 1.55 to 3.01 |
+
+`bgpfcctl show status` takes 1.73 ms, and 1.26 ms with the client of `scripts/build.sh`: most of the rest is the start of the program.
+
+Two single answers of `5ed4794` took 25.8 ms and 84.5 ms, both with the form that asks twice. One each in 100; what held them up is not known.
+
+This is not the setup of "Five public tables", so the figures there and here are not to be mixed. There, `c66fce5`, main of this evening, took
+2.9 ms for the same command in a short trial, where BIRD 2.20.1 took 3.0 ms.
