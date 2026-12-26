@@ -19,6 +19,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bgpfc_filter::value::glob;
 use bgpfc_filter::{Lexer, Parser, Symbols, Token};
@@ -43,6 +44,9 @@ pub struct Settings {
     pub protocols: Vec<Protocol>,
     /// What the neighbors in the ranges of some are called.
     pub numbered: Vec<Numbered>,
+    /// `graceful restart wait`: how long route selection waits after a start for the neighbors
+    /// that are to come back.
+    pub restart_wait: Duration,
     /// The routing tables that there are, in the order in which BIRD comes to have them, with
     /// their kinds.
     pub tables: Vec<(Arc<str>, u8)>,

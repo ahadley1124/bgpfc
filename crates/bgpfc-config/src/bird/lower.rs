@@ -328,6 +328,9 @@ impl<'f> Lower<'f> {
         let path = first.map_or(SOCKET, |s| &*s.0);
         self.config.control.bird_socket = Some(path.into());
         self.bird.hostname.clone_from(&self.file.hostname);
+        // `DEFAULT_GR_WAIT` in BIRD.
+        let wait = self.file.restart_wait.unwrap_or(240);
+        self.bird.restart_wait = Duration::from_secs(wait.into());
         self.bird.times = self.file.times.clone();
         self.bird.restricted = first.is_some_and(|s| s.1);
         if let Some((at, _)) = &file.mrtdump {
@@ -503,6 +506,9 @@ impl<'f> Lower<'f> {
                 continue;
             }
             pos = (self.pos)(&p.at);
+            for (what, at) in &s.not_here {
+                self.wrong(at, format!("bgpfcd has no `{what}` for `static`"));
+            }
             let mut settings: Vec<Statement> = Vec::new();
             for r in &s.routes {
                 if let Net::Roa(..) | Net::Aspa(_) = r.net {

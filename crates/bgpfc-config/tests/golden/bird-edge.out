@@ -2962,6 +2962,7 @@ Config {
                 },
             ],
             numbered: [],
+            restart_wait: 240s,
             tables: [
                 (
                     "r4",

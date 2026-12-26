@@ -27,7 +27,12 @@ use crate::ast::{
 const PORT: u16 = 179;
 
 /// What the switches that bgpfcd has nothing for would have to be, and why.
-const FIXED: [(Switch, bool, &str); 3] = [
+const FIXED: [(Switch, bool, &str); 4] = [
+    (
+        Switch::DisableRx,
+        false,
+        "bgpfcd reads what its neighbors send",
+    ),
     (
         Switch::PreferOlder,
         false,
@@ -379,7 +384,8 @@ impl Lower<'_> {
             also.extend(family(&c.name).map(|f| Also::Require(Capability::Multiprotocol(f))));
         }
         if b.is_on(Switch::Hostname) {
-            let own = self.file.hostname.as_deref().map(str::to_owned);
+            let given = p.hostname.as_deref().or(self.file.hostname.as_deref());
+            let own = given.map(str::to_owned);
             let host = || std::fs::read_to_string("/proc/sys/kernel/hostname").ok();
             let name = own.or_else(host).unwrap_or_default();
             also.push(Also::Advertise(host_name(name.trim())));

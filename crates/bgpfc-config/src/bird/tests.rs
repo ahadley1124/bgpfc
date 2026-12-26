@@ -461,3 +461,27 @@ fn neighbors_in_a_range_have_the_name_and_a_number() {
     assert_eq!(bird.protocol("cust01x"), None);
     assert_eq!(&*bird.protocol("dynbgp1").unwrap().name, "bgp1");
 }
+
+/// Whatever would make a difference and does not is said.
+#[test]
+fn nothing_is_passed_over_without_a_word() {
+    let of = |text: &str| parsed(&format!("router id 192.0.2.1; ipv4 table one; {text}"));
+    let route = "ipv4; route 192.0.2.0/24 blackhole;";
+    for wrong in [
+        format!("protocol static {{ check link; {route} }}"),
+        "protocol direct { ipv4; check link on; }".to_owned(),
+    ] {
+        assert!(of(&wrong).unwrap_err().contains("no `check link`"));
+    }
+    let c = of(&format!(
+        "protocol static {{ check link no; igp table one; {route} }}"
+    ))
+    .unwrap();
+    assert!(format!("{:?}", c.warnings[0]).contains("next hops are looked for"));
+    let wrong = parsed(&neighbor("disable rx;", "")).unwrap_err();
+    assert!(wrong.contains("reads what its neighbors send"), "{wrong}");
+    // A protocol may go by a name of its own.
+    let c = parsed(&neighbor("advertise hostname; hostname \"edge\";", "")).unwrap();
+    let said = |a: &Also| matches!(a, Also::Advertise(c) if format!("{c:?}").contains("101, 100, 103, 101"));
+    assert!(c.neighbors[0].also.iter().any(said));
+}
