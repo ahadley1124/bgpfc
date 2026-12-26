@@ -7,6 +7,7 @@ use bgpfc_wire::community::Community;
 use proptest::prelude::*;
 
 use super::*;
+use crate::attrs::Forward;
 use crate::{Policies, Verdict};
 
 /// By the MED of the route: some are kept back, some changed. Whether `together` or
@@ -40,6 +41,12 @@ impl Policies for ByMed {
             Some(2) => {
                 let mut a = attrs.unpack();
                 a.communities = [Community(0xfe00_0001)].into();
+                Verdict::Modified(a.into())
+            }
+            // As `next hop keep` of BIRD has it.
+            Some(3) => {
+                let mut a = attrs.unpack();
+                a.marks.forward = Forward::Given;
                 Verdict::Modified(a.into())
             }
             _ => Verdict::Accept,
@@ -202,6 +209,22 @@ proptest! {
         // It is about groups.
         prop_assume!(steps.len() < 20 || shared > 0);
     }
+}
+
+/// A route that goes through one of the peers, which is not told of it, is told to the others.
+#[test]
+fn others_hear_of_a_route_through_one_of_them() {
+    let mut rib = Rib::with_policies(LOCAL_AS, Box::new(ByMed { together: true }));
+    let all = peers();
+    for info in [&all[0], &all[1], &all[2], &all[4]] {
+        outputs(|o| rib.peer_up(info.clone(), now(), o));
+    }
+    let mut a = attrs(&[65_100], "10.0.0.1");
+    a.med = Some(3);
+    let update = announce(&["192.0.2.0/24"], &a);
+    let out = outputs(|o| rib.update(all[4].addr, &update, now(), o));
+    let told = [0, 1, 2].map(|i| read(&out, &all[i]).len());
+    assert_eq!(told, [0, 1, 1]);
 }
 
 /// Two of three peers hear of a route from the third in one message, and the third
