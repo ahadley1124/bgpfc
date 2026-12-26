@@ -2063,6 +2063,9 @@ pub enum RouteServerClient {
     No,
     /// It is sent the routes of the others as they are.
     Yes,
+    /// It is, but only the best to each destination, or nothing: `rs client` in BIRD's language
+    /// without `secondary`.
+    BestOnly,
 }
 
 impl From<bool> for RouteServerClient {

@@ -30,7 +30,7 @@ pub(crate) type Instead = PrefixMap<Arc<AttrSet>>;
 impl Sessions {
     /// Whether what `id` is sent may be another route than the best.
     pub(crate) fn serves(&self, id: PeerId) -> bool {
-        self.peer(id).info.options.is_client()
+        self.peer(id).info.options.chooses()
     }
 
     fn instead(&self, id: PeerId, family: AddressFamily, prefix: Prefix) -> Option<&Arc<AttrSet>> {
@@ -114,7 +114,7 @@ impl Sessions {
             let Some(to) = &self.peers[i] else {
                 continue;
             };
-            let client = to.info.options.is_client();
+            let client = to.info.options.chooses();
             if !client
                 || to.leaving
                 || !to.info.speaks(family)

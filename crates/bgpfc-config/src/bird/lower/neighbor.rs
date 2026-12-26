@@ -247,7 +247,7 @@ impl Lower<'_> {
         let is_member = b.is_on(Switch::ConfederationMember);
         n.first_as = (is_internal || is_member || b.is_on(Switch::FirstAs)).into();
         n.client = b.is_on(Switch::ReflectorClient).into();
-        n.route_server_client = b.is_on(Switch::RouteServerClient).into();
+        n.route_server_client = self.route_server_client(p, b);
         n.restart_limit = b.is_on(Switch::DisableAfterError).then_some(0);
         n.role = b.role.map(|r| LocalRole {
             role: match r {
@@ -264,7 +264,7 @@ impl Lower<'_> {
         if n.client == ast::Client::Yes && !is_internal {
             self.wrong(&p.at, "Only internal neighbor can be RR client");
         }
-        if n.route_server_client == ast::RouteServerClient::Yes && is_internal {
+        if n.route_server_client != ast::RouteServerClient::No && is_internal {
             self.wrong(&p.at, "Only external neighbor can be RS client");
         }
         self.hops(p, b, &mut n, is_internal);
@@ -275,6 +275,26 @@ impl Lower<'_> {
         self.restarts(p, b, &mut n);
         n.also.extend(self.also(p, b));
         Some(n)
+    }
+
+    /// Whether it is a client of a route server, and may have another route than the best.
+    fn route_server_client(&mut self, p: &Protocol, b: &Bgp) -> ast::RouteServerClient {
+        if !b.is_on(Switch::RouteServerClient) {
+            return ast::RouteServerClient::No;
+        }
+        let with = p
+            .channels
+            .iter()
+            .filter(|c| c.bgp.is(Is::Secondary))
+            .count();
+        if with == 0 {
+            return ast::RouteServerClient::BestOnly;
+        }
+        if with < p.channels.len() {
+            let text = "bgpfcd has `secondary` for all channels of a neighbor or for none";
+            self.wrong(&p.at, text);
+        }
+        ast::RouteServerClient::Yes
     }
 
     /// What bgpfcd's own language has no words for.

@@ -165,6 +165,7 @@ fn edge(config: &bgpfc_config::Config, n: &Neighbor) -> Edge {
 fn route_server(n: &Neighbor) -> RouteServer {
     match n.route_server_client {
         ast::RouteServerClient::Yes => RouteServer::ForClient,
+        ast::RouteServerClient::BestOnly => RouteServer::BestOnly,
         ast::RouteServerClient::No => RouteServer::No,
     }
 }

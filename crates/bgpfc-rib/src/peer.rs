@@ -244,14 +244,23 @@ pub enum RouteServer {
     /// We are not.
     #[default]
     No,
-    /// The neighbor is a client of ours.
+    /// The neighbor is a client of ours, which is sent the best of the routes that it may have.
     ForClient,
+    /// It is, and is sent the best route or none: one that export keeps from it hides the others
+    /// from it (RFC 7947 §2.3.1). NOTE(interop): as with BIRD without `secondary`.
+    BestOnly,
 }
 
 impl SessionOptions {
     /// Whether the neighbor is a client of ours, a route server.
     #[must_use]
     pub fn is_client(&self) -> bool {
+        self.route_server != RouteServer::No
+    }
+
+    /// Whether another route than the best may be chosen for it.
+    #[must_use]
+    pub fn chooses(&self) -> bool {
         self.route_server == RouteServer::ForClient
     }
 }
@@ -341,7 +350,7 @@ impl PeerInfo {
     /// Whether a change of any route to a destination may change what the peer
     /// is sent of it, not only one of the best.
     pub(crate) fn by_destination(&self) -> bool {
-        !self.add_path_send.is_empty() || self.options.is_client()
+        !self.add_path_send.is_empty() || self.options.chooses()
     }
 
     /// The AS that import puts in front of the path of the peer's routes
