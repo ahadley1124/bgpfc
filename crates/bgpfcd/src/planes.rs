@@ -103,7 +103,7 @@ pub(crate) struct Links {
     may_grow: bool,
     /// How each session came up that is up, for the planes that start later.
     up: HashMap<IpAddr, RibMsg>,
-    /// What OSPF is and has found, likewise.
+    /// What OSPF and RIP are and have found, likewise.
     igp: Igp,
     jobs: VecDeque<Job>,
 }
@@ -840,6 +840,7 @@ fn emptied(old: &Config, new: &Config) -> Config {
         bird.here.clear();
         bird.kernel.clear();
         bird.ospf.clear();
+        bird.rip.clear();
         bird.igp_import = None;
         bird.labelers.clear();
         bird.objects.clear();

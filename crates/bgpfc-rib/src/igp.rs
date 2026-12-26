@@ -17,6 +17,9 @@ use crate::{Output, Policies as _, Rib, Sessions, Sink};
 pub struct Told {
     /// Whether the metric is of OSPF's second type, above any cost inside.
     pub type_2: bool,
+    /// Whether the route is one that it has found itself: RIP tells others of its own routes
+    /// as the table has them.
+    pub is_its_own: bool,
     /// The metric.
     pub metric: u32,
     /// The tag.

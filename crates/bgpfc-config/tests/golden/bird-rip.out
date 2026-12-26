@@ -1,0 +1,814 @@
+Config {
+    router_id: RouterId(
+        3221225985,
+    ),
+    local_as: Asn(
+        64512,
+    ),
+    confederation: None,
+    cluster_id: None,
+    client_to_client: true,
+    multipath: Multipath {
+        external: 1,
+        internal: 1,
+        relax: false,
+    },
+    mpls: None,
+    srv6: None,
+    signing_key: None,
+    igp_cost: Learned,
+    resolve_via_default: false,
+    threads: None,
+    route_times: true,
+    originate: None,
+    redistribute: None,
+    aggregates: [],
+    log_level: Info,
+    logs: [],
+    listen: [
+        [::]:179,
+    ],
+    fib: Fib {
+        mode: DryRun,
+        table: 254,
+        protocol: 12,
+        metric: 32,
+        persist: false,
+    },
+    control: Control {
+        socket: None,
+        bird_socket: Some(
+            "/run/bird/bird.ctl",
+        ),
+        http: None,
+    },
+    rpki: Rpki {
+        mode: Disabled,
+        enforcement: Off,
+        startup: Accept,
+        aspa: Off,
+        own: [],
+        own_aspas: [],
+        caches: [],
+        sidecar: RpkiSidecar {
+            pos: None,
+            binary: "/usr/bin/routinator",
+            repository_dir: "/var/lib/bgpfc/rpki",
+            rtr_listen: 127.0.0.1:0,
+            rir_tals: true,
+            tals: [],
+            extra_tals_dir: None,
+            accept_arin_rpa: false,
+            refresh: 600s,
+            config_file: None,
+            global_args: [],
+            server_args: [],
+            restart_initial: 1s,
+            restart_cap: 300s,
+            stable_after: 300s,
+            stop_timeout: 10s,
+            failure_threshold: 5,
+        },
+        version: 1,
+        connect_timeout: 10s,
+        response_timeout: 60s,
+        reply_timeout: 1800s,
+        polls: [
+            None,
+            None,
+        ],
+        max_expire: 7200s,
+        max_vrps: 4000000,
+        backoff_min: 1s,
+        backoff_max: 600s,
+        tcp_keepalive: RpkiKeepalive {
+            idle: 60s,
+            interval: 10s,
+            count: 6,
+        },
+    },
+    convergence: Convergence {
+        startup_wait: 180,
+        on_converged: None,
+        ready_when_converged: false,
+        on_stopping: None,
+        stop_wait: 10,
+        drain: 0,
+    },
+    flowspec: Flowspec {
+        install: false,
+        maximum_rules: 1000,
+    },
+    mrt: Mrt {
+        table: None,
+        updates: None,
+    },
+    bmp_stations: [],
+    netns: None,
+    vrf: None,
+    prefix_lists: [],
+    community_sets: [],
+    policies: [],
+    ao_chains: [],
+    neighbors: [],
+    dynamic: [],
+    bird: Some(
+        Settings {
+            filterings: [
+                Filtering {
+                    name: "igp",
+                    channels: [
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv4,
+                                safi: Unicast,
+                            },
+                            through: Filter(
+                                Filter {
+                                    name: None,
+                                    slots: 0,
+                                    body: [
+                                        If(
+                                            Two(
+                                                Is,
+                                                (
+                                                    Get(
+                                                        Known(
+                                                            Proto,
+                                                        ),
+                                                    ),
+                                                    Is(
+                                                        Text(
+                                                            "rip2",
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                            [
+                                                Set(
+                                                    Known(
+                                                        Preference,
+                                                    ),
+                                                    Is(
+                                                        Int(
+                                                            120,
+                                                        ),
+                                                    ),
+                                                ),
+                                                Accept,
+                                            ],
+                                            [
+                                                Set(
+                                                    Known(
+                                                        Preference,
+                                                    ),
+                                                    Is(
+                                                        Int(
+                                                            120,
+                                                        ),
+                                                    ),
+                                                ),
+                                                If(
+                                                    Two(
+                                                        Is,
+                                                        (
+                                                            Get(
+                                                                Known(
+                                                                    Net,
+                                                                ),
+                                                            ),
+                                                            Is(
+                                                                Net(
+                                                                    Ip(
+                                                                        10.9.9.0/24,
+                                                                    ),
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                    [
+                                                        Reject,
+                                                    ],
+                                                    [],
+                                                ),
+                                                Set(
+                                                    Known(
+                                                        RipMetric,
+                                                    ),
+                                                    Two(
+                                                        Add,
+                                                        (
+                                                            Get(
+                                                                Known(
+                                                                    RipMetric,
+                                                                ),
+                                                            ),
+                                                            Is(
+                                                                Int(
+                                                                    1,
+                                                                ),
+                                                            ),
+                                                        ),
+                                                    ),
+                                                ),
+                                                Accept,
+                                            ],
+                                        ),
+                                    ],
+                                    uses: Uses(
+                                        69,
+                                    ),
+                                },
+                            ),
+                            within: None,
+                            before: Before {
+                                preference: None,
+                                local_pref: None,
+                                label: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                        ChannelFilter {
+                            family: AddressFamily {
+                                afi: Ipv6,
+                                safi: Unicast,
+                            },
+                            through: All,
+                            within: None,
+                            before: Before {
+                                preference: Some(
+                                    130,
+                                ),
+                                local_pref: None,
+                                label: None,
+                            },
+                            next_hop: NextHop {
+                                own: None,
+                                keep: None,
+                                address: None,
+                            },
+                        },
+                    ],
+                },
+            ],
+            protocols: [
+                Protocol {
+                    name: "device1",
+                    kind: "Device",
+                    disabled: false,
+                    description: None,
+                    vrf: None,
+                    channels: [],
+                    pipe: None,
+                },
+                Protocol {
+                    name: "old",
+                    kind: "RIP",
+                    disabled: false,
+                    description: None,
+                    vrf: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv4",
+                            table: "master4",
+                            preference: 120,
+                            import: "(unnamed)",
+                            export: "(unnamed)",
+                            keeps: false,
+                            next_hop: None,
+                        },
+                    ],
+                    pipe: None,
+                },
+                Protocol {
+                    name: "six",
+                    kind: "RIP",
+                    disabled: false,
+                    description: None,
+                    vrf: None,
+                    channels: [
+                        ShownChannel {
+                            name: "ipv6",
+                            table: "master6",
+                            preference: 130,
+                            import: "ACCEPT",
+                            export: "ACCEPT",
+                            keeps: false,
+                            next_hop: None,
+                        },
+                    ],
+                    pipe: None,
+                },
+                Protocol {
+                    name: "rip2",
+                    kind: "RIP",
+                    disabled: false,
+                    description: None,
+                    vrf: None,
+                    channels: [],
+                    pipe: None,
+                },
+            ],
+            numbered: [],
+            restart_wait: 240s,
+            tables: [
+                (
+                    "master4",
+                    1,
+                ),
+                (
+                    "master6",
+                    2,
+                ),
+            ],
+            symbols: {
+                "device1",
+                "master4",
+                "master6",
+                "old",
+                "rip1",
+                "rip2",
+                "six",
+            },
+            kernel: [],
+            directs: [],
+            ospf: [],
+            rip: [
+                Igp {
+                    source: 1,
+                    run: Rip {
+                        pos: Pos {
+                            line: 4,
+                            col: 1,
+                        },
+                        name: Some(
+                            "old",
+                        ),
+                        kind: Rip,
+                        infinity: 32,
+                        max_paths: 4,
+                        interfaces: [
+                            RipInterface {
+                                among: [
+                                    Interface {
+                                        takes: true,
+                                        mask: Some(
+                                            "eth*",
+                                        ),
+                                        prefix: None,
+                                    },
+                                    Interface {
+                                        takes: false,
+                                        mask: Some(
+                                            "eth9",
+                                        ),
+                                        prefix: None,
+                                    },
+                                ],
+                                metric: 3,
+                                weight: 7,
+                                talk: Both,
+                                horizon: Open,
+                                mode: Some(
+                                    Broadcast,
+                                ),
+                                address: None,
+                                port: 1520,
+                                version: 1,
+                                demand: false,
+                                checks: Checks {
+                                    version: true,
+                                    zeros: false,
+                                    ttl: true,
+                                },
+                                ttl: 255,
+                                times: Times {
+                                    update: 10s,
+                                    timeout: 60s,
+                                    garbage: 20s,
+                                    retransmit: 500ms,
+                                },
+                                tos: 32,
+                                priority: 5,
+                                receives: Octets(
+                                    1000,
+                                ),
+                                sends: Octets(
+                                    900,
+                                ),
+                                needs_link: false,
+                                bfd: false,
+                                auth: None,
+                            },
+                            RipInterface {
+                                among: [
+                                    Interface {
+                                        takes: true,
+                                        mask: Some(
+                                            "tun*",
+                                        ),
+                                        prefix: None,
+                                    },
+                                ],
+                                metric: 1,
+                                weight: 1,
+                                talk: Listens,
+                                horizon: Split,
+                                mode: Some(
+                                    Broadcast,
+                                ),
+                                address: Some(
+                                    10.0.0.2,
+                                ),
+                                port: 520,
+                                version: 2,
+                                demand: true,
+                                checks: Checks {
+                                    version: false,
+                                    zeros: true,
+                                    ttl: false,
+                                },
+                                ttl: 255,
+                                times: Times {
+                                    update: 30s,
+                                    timeout: 180s,
+                                    garbage: 120s,
+                                    retransmit: 1s,
+                                },
+                                tos: 192,
+                                priority: 7,
+                                receives: Octets(
+                                    532,
+                                ),
+                                sends: Octets(
+                                    532,
+                                ),
+                                needs_link: true,
+                                bfd: false,
+                                auth: Digest(
+                                    [
+                                        secret 7 Keyed(Md5),
+                                        secret 2 Hmac(Sha256),
+                                        secret 3 Keyed(Sha1),
+                                    ],
+                                ),
+                            },
+                            RipInterface {
+                                among: [
+                                    Interface {
+                                        takes: true,
+                                        mask: Some(
+                                            "dummy0",
+                                        ),
+                                        prefix: None,
+                                    },
+                                ],
+                                metric: 1,
+                                weight: 1,
+                                talk: Both,
+                                horizon: Poison,
+                                mode: None,
+                                address: None,
+                                port: 520,
+                                version: 2,
+                                demand: false,
+                                checks: Checks {
+                                    version: false,
+                                    zeros: true,
+                                    ttl: false,
+                                },
+                                ttl: 1,
+                                times: Times {
+                                    update: 30s,
+                                    timeout: 180s,
+                                    garbage: 120s,
+                                    retransmit: 1s,
+                                },
+                                tos: 192,
+                                priority: 7,
+                                receives: Octets(
+                                    532,
+                                ),
+                                sends: Octets(
+                                    532,
+                                ),
+                                needs_link: true,
+                                bfd: false,
+                                auth: Password(
+                                    [
+                                        secret 1 Keyed(Md5),
+                                    ],
+                                ),
+                            },
+                        ],
+                    },
+                    export: ChannelFilter {
+                        family: AddressFamily {
+                            afi: Ipv4,
+                            safi: Unicast,
+                        },
+                        through: Filter(
+                            Filter {
+                                name: None,
+                                slots: 0,
+                                body: [
+                                    If(
+                                        Two(
+                                            In,
+                                            (
+                                                Get(
+                                                    Known(
+                                                        Source,
+                                                    ),
+                                                ),
+                                                Is(
+                                                    Set(
+                                                        Set {
+                                                            of: Enum(
+                                                                49,
+                                                            ),
+                                                            ranges: Short(
+                                                                [
+                                                                    (
+                                                                        1,
+                                                                        1,
+                                                                    ),
+                                                                    (
+                                                                        6,
+                                                                        6,
+                                                                    ),
+                                                                ],
+                                                            ),
+                                                        },
+                                                    ),
+                                                ),
+                                            ),
+                                        ),
+                                        [
+                                            Accept,
+                                        ],
+                                        [
+                                            Reject,
+                                        ],
+                                    ),
+                                ],
+                                uses: Uses(
+                                    4,
+                                ),
+                            },
+                        ),
+                        within: None,
+                        before: Before {
+                            preference: None,
+                            local_pref: None,
+                            label: None,
+                        },
+                        next_hop: NextHop {
+                            own: None,
+                            keep: None,
+                            address: None,
+                        },
+                    },
+                },
+                Igp {
+                    source: 2,
+                    run: Rip {
+                        pos: Pos {
+                            line: 39,
+                            col: 1,
+                        },
+                        name: Some(
+                            "six",
+                        ),
+                        kind: Ng,
+                        infinity: 16,
+                        max_paths: 0,
+                        interfaces: [
+                            RipInterface {
+                                among: [
+                                    Interface {
+                                        takes: true,
+                                        mask: Some(
+                                            "eth0",
+                                        ),
+                                        prefix: None,
+                                    },
+                                ],
+                                metric: 1,
+                                weight: 1,
+                                talk: Both,
+                                horizon: Poison,
+                                mode: None,
+                                address: None,
+                                port: 521,
+                                version: 1,
+                                demand: false,
+                                checks: Checks {
+                                    version: false,
+                                    zeros: true,
+                                    ttl: true,
+                                },
+                                ttl: 255,
+                                times: Times {
+                                    update: 30s,
+                                    timeout: 180s,
+                                    garbage: 120s,
+                                    retransmit: 1s,
+                                },
+                                tos: 192,
+                                priority: 7,
+                                receives: Mtu,
+                                sends: Mtu,
+                                needs_link: true,
+                                bfd: false,
+                                auth: None,
+                            },
+                        ],
+                    },
+                    export: ChannelFilter {
+                        family: AddressFamily {
+                            afi: Ipv6,
+                            safi: Unicast,
+                        },
+                        through: All,
+                        within: None,
+                        before: Before {
+                            preference: None,
+                            local_pref: None,
+                            label: None,
+                        },
+                        next_hop: NextHop {
+                            own: None,
+                            keep: None,
+                            address: None,
+                        },
+                    },
+                },
+                Igp {
+                    source: 3,
+                    run: Rip {
+                        pos: Pos {
+                            line: 45,
+                            col: 1,
+                        },
+                        name: Some(
+                            "rip2",
+                        ),
+                        kind: Rip,
+                        infinity: 16,
+                        max_paths: 16,
+                        interfaces: [
+                            RipInterface {
+                                among: [
+                                    Interface {
+                                        takes: true,
+                                        mask: Some(
+                                            "a",
+                                        ),
+                                        prefix: None,
+                                    },
+                                ],
+                                metric: 5,
+                                weight: 1,
+                                talk: Both,
+                                horizon: Poison,
+                                mode: None,
+                                address: None,
+                                port: 520,
+                                version: 2,
+                                demand: false,
+                                checks: Checks {
+                                    version: false,
+                                    zeros: true,
+                                    ttl: false,
+                                },
+                                ttl: 1,
+                                times: Times {
+                                    update: 30s,
+                                    timeout: 180s,
+                                    garbage: 120s,
+                                    retransmit: 1s,
+                                },
+                                tos: 192,
+                                priority: 7,
+                                receives: Octets(
+                                    532,
+                                ),
+                                sends: Octets(
+                                    532,
+                                ),
+                                needs_link: true,
+                                bfd: false,
+                                auth: None,
+                            },
+                            RipInterface {
+                                among: [
+                                    Interface {
+                                        takes: true,
+                                        mask: Some(
+                                            "b",
+                                        ),
+                                        prefix: None,
+                                    },
+                                ],
+                                metric: 1,
+                                weight: 1,
+                                talk: Both,
+                                horizon: Poison,
+                                mode: None,
+                                address: None,
+                                port: 520,
+                                version: 2,
+                                demand: false,
+                                checks: Checks {
+                                    version: false,
+                                    zeros: true,
+                                    ttl: false,
+                                },
+                                ttl: 1,
+                                times: Times {
+                                    update: 30s,
+                                    timeout: 180s,
+                                    garbage: 120s,
+                                    retransmit: 1s,
+                                },
+                                tos: 192,
+                                priority: 7,
+                                receives: Octets(
+                                    532,
+                                ),
+                                sends: Octets(
+                                    532,
+                                ),
+                                needs_link: true,
+                                bfd: false,
+                                auth: None,
+                            },
+                        ],
+                    },
+                    export: ChannelFilter {
+                        family: AddressFamily {
+                            afi: Ipv4,
+                            safi: Unicast,
+                        },
+                        through: None,
+                        within: None,
+                        before: Before {
+                            preference: None,
+                            local_pref: None,
+                            label: None,
+                        },
+                        next_hop: NextHop {
+                            own: None,
+                            keep: None,
+                            address: None,
+                        },
+                    },
+                },
+            ],
+            igp_import: Some(
+                "igp",
+            ),
+            labelers: [],
+            domains: [],
+            crossings: [],
+            crossing_import: None,
+            objects: [],
+            listen: [],
+            restricted: false,
+            router_id_from: None,
+            hostname: None,
+            times: Times {
+                base: None,
+                protocol: None,
+                route: None,
+            },
+            bfd: [],
+            roas: [],
+            aspas: [],
+            not_in_kernel: [],
+            main: [
+                "master4",
+                "master6",
+            ],
+            planes: [],
+            here: [],
+            source: Some(
+                Source,
+            ),
+        },
+    ),
+    warnings: [
+        ConfigError {
+            pos: Pos {
+                line: 23,
+                col: 3,
+            },
+            message: "a demand circuit has split horizon with poisoned reverse always",
+        },
+    ],
+}

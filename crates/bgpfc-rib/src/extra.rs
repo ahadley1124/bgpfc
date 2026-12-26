@@ -17,6 +17,9 @@ pub struct Extra {
     /// Which of several sources of our own routes it is from, by a number that the
     /// configuration gives them.
     pub source: Option<u16>,
+    /// Among routes of protocols of one kind with the same preference the one with the lowest
+    /// is used.
+    pub rank: u32,
     /// Where it goes, if that is several ways at once, its next hop being the first of them; or
     /// all there is to know of that ([`Forward::Hops`](crate::Forward::Hops)).
     pub hops: Option<Arc<[Weighted]>>,

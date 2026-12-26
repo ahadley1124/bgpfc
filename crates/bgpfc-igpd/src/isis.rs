@@ -359,6 +359,10 @@ impl Speaker for Process {
         self.id
     }
 
+    fn name(&self) -> &'static str {
+        "isis"
+    }
+
     fn deadline(&self) -> Option<Instant> {
         self.engine.deadline()
     }

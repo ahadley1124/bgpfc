@@ -6,7 +6,7 @@ bgpfc speaks BGP to its neighbors, runs the RFC 4271 decision process, applies
 per-neighbor import/export policy, and installs best paths into the Linux kernel
 routing table over rtnetlink. It also ships with `bgpfcctl`, a command-line
 client, a small localhost HTTP/JSON API for inspecting the running daemon, and
-`bgpfc-igpd`, a daemon for OSPF and IS-IS ([`docs/igp.md`](docs/igp.md)).
+`bgpfc-igpd`, a daemon for OSPF, IS-IS and RIP ([`docs/igp.md`](docs/igp.md)).
 
 > **Status:** 1.1.0. Tested against BIRD, FRR and GoBGP, but young: it has not
 > run in production anywhere.
@@ -132,6 +132,8 @@ client, a small localhost HTTP/JSON API for inspecting the running daemon, and
   equal-cost paths, HMAC-SHA authentication, and costs by the speed of a link; and IS-IS
   for both (RFC 1195, RFC 5305, RFC 5308), of both levels. Its routes go into the kernel,
   where bgpfcd resolves next hops and has the cost of each from. Tested with BIRD and FRR.
+  For a configuration in BIRD's language it speaks RIP and RIPng as well (RFC 2453, RFC 2080),
+  with digests (RFC 4822) and demand circuits (RFC 2091).
 - Flow specifications (RFC 8955, RFC 8956), with `families ipv4-flowspec` or
   `ipv6-flowspec`: rules that say which traffic to filter, used and handed on
   only if the traffic is their sender's (RFC 9117); tested with GoBGP, BIRD and

@@ -12,9 +12,10 @@ use bgpfc_wire::prefix::Prefix;
 
 use crate::daemon::Msg;
 
-/// `RTPROT_OSPF` and `RTPROT_ISIS`, `<linux/rtnetlink.h>`: the routes that are ours.
+/// `RTPROT_OSPF`, `RTPROT_ISIS` and `RTPROT_RIP`, `<linux/rtnetlink.h>`: the routes that are ours.
 pub(crate) const RTPROT_OSPF: u8 = 188;
 pub(crate) const RTPROT_ISIS: u8 = 187;
+pub(crate) const RTPROT_RIP: u8 = 189;
 
 /// How long to wait before the table is read again after something went wrong.
 const PAUSE: Duration = Duration::from_secs(1);

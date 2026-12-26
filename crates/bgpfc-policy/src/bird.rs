@@ -190,7 +190,7 @@ impl Names {
 /// Whether any filter for routes asks where they go.
 fn asks_ways(bird: &Settings) -> bool {
     let of_neighbors = bird.filterings.iter().flat_map(|f| &f.channels);
-    let of_igps = bird.ospf.iter().map(|o| &o.export);
+    let of_igps = bird.igps().map(|(.., export)| export);
     of_neighbors.chain(&bird.kernel).chain(of_igps).any(|c| {
         let mut asks = false;
         if let Through::Filter(f) = &c.through {
@@ -514,6 +514,41 @@ pub struct OfOspf {
     pub router: std::net::Ipv4Addr,
 }
 
+/// What RIP has found out about a route.
+#[derive(Clone, Copy, Debug)]
+pub struct OfRip {
+    /// `rip_metric`.
+    pub metric: u32,
+    /// `rip_tag`.
+    pub tag: u32,
+    /// The neighbor that tells of it, if there is one alone.
+    pub from: Option<IpAddr>,
+}
+
+impl OfRip {
+    /// The same as [`Extra::own`] has it, for filters and commands.
+    #[must_use]
+    pub fn kept(&self) -> Vec<(u32, Box<[u8]>)> {
+        let mut extra = Extra::default();
+        let mut set = |k: Known, v: Value| {
+            extra.set(number_of(k).unwrap_or(KNOWN), encoded(&v));
+        };
+        set(Known::RipMetric, Value::Int(self.metric));
+        set(Known::RipTag, Value::Int(self.tag));
+        if let Some(from) = self.from {
+            set(Known::From, Value::Ip(from));
+        }
+        extra.set(
+            number_of(Known::Source).unwrap_or(KNOWN),
+            Some([RIP].into()),
+        );
+        extra.own
+    }
+}
+
+/// The number of RIP where those of [`OSPF`] stand.
+const RIP: u8 = 4;
+
 /// The kinds of the routes of OSPF: what `source` is for each, and how commands show it.
 const OSPF: [(&str, &str); 4] = [
     ("RTS_OSPF", "I"),
@@ -542,28 +577,43 @@ impl OfOspf {
     }
 }
 
-/// What `source` is of a route of OSPF, as commands show it.
+/// What `source` is of a route that another protocol has found, as commands show it.
 #[must_use]
-pub fn ospf_source(extra: &Extra) -> &'static str {
-    let shown = ["OSPF", "OSPF-IA", "OSPF-E1", "OSPF-E2"];
-    ospf_kind(extra).map_or(shown[0], |k| shown[usize::from(k)])
+pub fn igp_source(extra: &Extra) -> &'static str {
+    let shown = ["OSPF", "OSPF-IA", "OSPF-E1", "OSPF-E2", "RIP"];
+    igp_kind(extra).map_or(shown[0], |k| shown[usize::from(k)])
 }
 
-/// The kind of a route of OSPF.
-fn ospf_kind(extra: &Extra) -> Option<u8> {
+/// The kind of a route of OSPF, or [`RIP`].
+fn igp_kind(extra: &Extra) -> Option<u8> {
     let v = extra.get(number_of(Known::Source)?)?;
-    v.first().copied().filter(|k| *k < 4)
+    v.first().copied().filter(|k| *k <= RIP)
 }
 
-/// What the line of a route of OSPF has after its name, as in ` E2 (150/10/10000) [4d]
-/// [192.0.2.1]`, if it is one.
+/// The neighbor that a route of RIP is from, if that is told.
 #[must_use]
-pub fn ospf_line(extra: &Extra, preference: u32) -> Option<String> {
-    let kind = ospf_kind(extra)?;
+pub fn told_by(extra: &Extra) -> Option<IpAddr> {
+    match decoded(Type::Ip, extra.get(number_of(Known::From)?)?) {
+        Value::Ip(a) => Some(a),
+        _ => None,
+    }
+}
+
+/// What the line of a route that another protocol has found has after its name, if it is one:
+/// as in ` E2 (150/10/10000) [4d] [192.0.2.1]`, or ` (120/6) [004d]`.
+#[must_use]
+pub fn igp_line(extra: &Extra, preference: u32) -> Option<String> {
+    let kind = igp_kind(extra)?;
     let int = |k: Known| {
         let v = extra.get(number_of(k)?)?;
         v.first_chunk().map(|n| u32::from_be_bytes(*n))
     };
+    if kind == RIP {
+        let metric = int(Known::RipMetric).map_or_else(String::new, |n| format!("/{n}"));
+        let tag = int(Known::RipTag).filter(|t| *t > 0);
+        let tag = tag.map_or_else(String::new, |t| format!(" [{t:04x}]"));
+        return Some(format!(" ({preference}{metric}){tag}"));
+    }
     let metrics = [Known::OspfMetric1, Known::OspfMetric2].into_iter();
     let metrics: Vec<String> = metrics.filter_map(int).map(|n| format!("/{n}")).collect();
     let tag = int(Known::OspfTag).filter(|t| *t > 0);
@@ -601,6 +651,7 @@ pub fn shown(
         let value = decoded(a.of(), v);
         let text = match (a, &value) {
             (Attribute::Known(Known::OspfTag), Value::Int(n)) => format!("0x{n:08x}"),
+            (Attribute::Known(Known::RipTag), Value::Int(n)) => format!("{n:04x}"),
             _ => bgpfc_filter::run::plain(&value),
         };
         Some((name, text))
@@ -656,8 +707,9 @@ impl Seen<'_> {
                 _ => "RTS_INHERIT",
             },
             Some(LocalSource::Learned) => {
-                let kind = self.extra().and_then(ospf_kind);
-                kind.map_or("RTS_OSPF", |k| OSPF[usize::from(k)].0)
+                let kind = self.extra().and_then(igp_kind);
+                let of = |k| OSPF.get(usize::from(k)).map_or("RTS_RIP", |o| o.0);
+                kind.map_or("RTS_OSPF", of)
             }
         }
     }
@@ -736,8 +788,8 @@ impl Seen<'_> {
             Known::Proto => Value::Text((self.names)(self.from.0, self.extra())),
             Known::Source => is(self.source()),
             Known::From if LocalSource::of(self.from.0).is_some() => {
-                let first = self.extra().and_then(|e| e.from);
-                first.map_or(Value::Void, Value::Ip)
+                let from = self.extra().and_then(|e| e.from.or_else(|| told_by(e)));
+                from.map_or(Value::Void, Value::Ip)
             }
             Known::From => Value::Ip(self.from.0),
             Known::Dest => match now!(a => a.forward(), a.marks.forward) {
@@ -1006,6 +1058,11 @@ impl bgpfc_filter::Route for Seen<'_> {
                 );
             }
             (Known::Otc, Value::Int(n)) => self.attrs().otc = Some(Asn(*n)),
+            // Routes of several protocols of RIP are compared by it.
+            (Known::RipMetric, Value::Int(n)) => {
+                self.attrs().extra.get_or_insert_default().rank = *n;
+                return self.set_own(a, Some(&v));
+            }
             (Known::Originator, Value::Quad(n)) => {
                 let id = RouterId::from(std::net::Ipv4Addr::from_bits(*n));
                 self.attrs().reflection.get_or_insert_default().originator = Some(id);
@@ -1432,12 +1489,29 @@ pub(crate) struct Kernel {
     says_how: bool,
     /// A route may have a metric of its own: as with BIRD, without one for all.
     has_metrics: bool,
-    /// What the OSPF protocols tell others of, each with its place among all protocols.
-    igps: Vec<(u16, ChannelFilter)>,
+    /// What the protocols of `bgpfc-igpd` tell others of, in their order there.
+    igps: Vec<Telling>,
     /// What the `l3vpn` protocols take to other tables, likewise.
     crossings: Vec<(u16, ChannelFilter)>,
     /// Whether there are routes to labels.
     has_labels: bool,
+}
+
+/// What such a protocol tells others of.
+#[derive(Clone, Debug)]
+struct Telling {
+    /// Its place among all protocols.
+    source: u16,
+    export: ChannelFilter,
+    /// What it is.
+    speaks: Speaks,
+}
+
+/// A protocol of `bgpfc-igpd`.
+#[derive(Clone, Copy, Debug)]
+enum Speaks {
+    Ospf,
+    Rip,
 }
 
 impl Kernel {
@@ -1459,10 +1533,19 @@ impl Kernel {
             directs: b.directs.clone(),
             says_how,
             has_metrics: metric == 0,
-            igps: b
-                .ospf
-                .iter()
-                .map(|o| (o.source, o.export.clone()))
+            igps: (b.igps())
+                .map(|(_, source, export)| {
+                    let speaks = if b.rip.iter().any(|r| r.source == source) {
+                        Speaks::Rip
+                    } else {
+                        Speaks::Ospf
+                    };
+                    Telling {
+                        source,
+                        export: export.clone(),
+                        speaks,
+                    }
+                })
                 .collect(),
             crossings: (b.crossings.iter())
                 .map(|c| (c.source, c.export.clone()))
@@ -1496,21 +1579,33 @@ impl Kernel {
         })
     }
 
-    /// How many OSPF protocols there are.
+    /// How many protocols of `bgpfc-igpd` there are.
     pub(crate) fn igps(&self) -> usize {
         self.igps.len()
     }
 
-    /// Whether and how the OSPF protocol in the place `igp` tells others of `route`.
+    /// Whether and how the protocol in the place `igp` tells others of `route`.
     ///
-    /// NOTE(interop): the defaults are BIRD's: a metric of the second type, 10000, unless a
-    /// filter has set one; and with metrics of both types the second is one more.
+    /// NOTE(interop): the defaults are BIRD's: for OSPF a metric of the second type, 10000,
+    /// unless a filter has set one, and with metrics of both types the second is one more; and
+    /// for RIP a metric of 1. OSPF tells of its own routes by itself, and RIP of those that the
+    /// filter lets out.
     pub(crate) fn told(&self, igp: usize, names: &Names, route: &Route<'_>) -> Option<Told> {
         /// The most that there is room for (RFC 2328 §A.4.5), which is unreachable.
         const INFINITY: u32 = 0x00ff_ffff;
-        let (source, c) = self.igps.get(igp)?;
-        let is_its_own = route.attrs.extra().and_then(|e| e.source) == Some(*source);
-        if is_its_own || c.family != route.family {
+        let Telling {
+            source,
+            export: c,
+            speaks,
+        } = self.igps.get(igp)?;
+        let is_learned = LocalSource::of(route.neighbor) == Some(LocalSource::Learned);
+        let source_of_it = route.attrs.extra().and_then(|e| e.source);
+        let is_its_own = is_learned && source_of_it == Some(*source);
+        let is_wanted = match speaks {
+            Speaks::Ospf => !is_its_own,
+            Speaks::Rip => true,
+        };
+        if !is_wanted || c.family != route.family {
             return None;
         }
         if c.within.is_some_and(|w| !w.contains(&route.prefix)) || c.through == Through::None {
@@ -1536,6 +1631,18 @@ impl Kernel {
             Value::Int(n) => Some(n),
             _ => None,
         };
+        match speaks {
+            Speaks::Ospf => {}
+            Speaks::Rip => {
+                return Some(Told {
+                    type_2: false,
+                    is_its_own,
+                    metric: int(Known::RipMetric).unwrap_or(1),
+                    tag: int(Known::RipTag).unwrap_or(0),
+                    via: None,
+                });
+            }
+        }
         let (first, second) = (int(Known::OspfMetric1), int(Known::OspfMetric2));
         let mut metric = second.unwrap_or(10_000).min(INFINITY);
         let type_2 = second.is_some() || first.is_none();
@@ -1544,6 +1651,7 @@ impl Kernel {
         }
         Some(Told {
             type_2,
+            is_its_own,
             metric: match first {
                 Some(n) if !type_2 => n.min(INFINITY),
                 _ => metric,

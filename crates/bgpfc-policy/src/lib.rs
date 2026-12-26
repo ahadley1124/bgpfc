@@ -42,7 +42,7 @@ use bgpfc_wire::update::PeerKind;
 
 use bird::{Channels, Kernel, Names};
 
-pub use bird::{OfOspf, number_of};
+pub use bird::{OfOspf, OfRip, number_of};
 pub use community_set::CommunitySet;
 pub use prefix_list::{PrefixList, PrefixRule};
 pub use regex::{AsPathRegex, RegexError};

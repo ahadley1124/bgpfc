@@ -18,6 +18,7 @@
 //! ours does not flap everywhere. A withdrawal goes at once, as with the
 //! advertisement interval ([`crate::pacing`]).
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -154,11 +155,13 @@ pub enum Way {
 /// A route that another protocol has found, for [`Rib::learn`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Learned {
-    /// Where it goes: each with the neighbor, if it is to none of our own networks, and the
-    /// number of the interface.
-    pub ways: Vec<(Option<IpAddr>, u32)>,
+    /// Where it goes: each with the neighbor, if it is to none of our own networks, the number
+    /// of the interface, and its weight ([`Weighted::weight`]).
+    pub ways: Vec<(Option<IpAddr>, u32, u16)>,
     /// What it costs, for the next hops that resolve through it.
     pub cost: u32,
+    /// What it is compared by with routes of the same kind ([`Extra::rank`]).
+    pub rank: u32,
     /// What policy knows of it ([`Extra::own`]).
     pub own: Vec<(u32, Box<[u8]>)>,
 }
@@ -231,8 +234,7 @@ pub(crate) struct Locals {
     config: Origination,
     recent: BTreeMap<(LocalSource, Prefix, u32), Recent>,
     jitter: Jitter,
-    /// What other protocols have found, each by its number ([`Extra::source`]); of several
-    /// routes to a prefix the first is there.
+    /// What other protocols have found, each by its number ([`Extra::source`]).
     learned: BTreeMap<(Prefix, u16), Learned>,
 }
 
@@ -241,12 +243,12 @@ impl Locals {
         self.jitter = Jitter::new(seed);
     }
 
-    /// What another protocol has found for `prefix`, and which.
+    /// What other protocols have found for `prefix`, each with its number.
     ///
-    /// Time: O(log n), n of them.
-    fn found(&self, prefix: Prefix) -> Option<(u16, &Learned)> {
-        let mut its = self.learned.range((prefix, 0)..=(prefix, u16::MAX));
-        its.next().map(|((_, source), route)| (*source, route))
+    /// Time: O(log n + k), n of them, k those to `prefix`.
+    fn found(&self, prefix: Prefix) -> impl Iterator<Item = (u16, &Learned)> {
+        let its = self.learned.range((prefix, 0)..=(prefix, u16::MAX));
+        its.map(|((_, source), route)| (*source, route))
     }
 
     /// The destinations of ours that are no IP prefixes.
@@ -447,12 +449,15 @@ impl Rib {
             return;
         }
         let ways = prefixes.iter().map(|p| {
-            let route = self.locals.found(*p).map(|(_, l)| l);
             // One that policy leaves out leads nowhere either.
-            let preference = route.and_then(|_| self.learned_preference(*p));
-            let route = route.filter(|_| preference.is_some());
-            let first = route.and_then(|l| Some((l.ways.first()?, l.cost)));
-            let hop = |(gateway, oif)| self.s.nexthops.learned_hop(gateway, oif);
+            let let_in = self.locals.found(*p).filter_map(|(source, l)| {
+                let (preference, rank) = self.learned_preference(*p, source)?;
+                Some((preference, Reverse((rank, source)), l))
+            });
+            let best = let_in.max_by_key(|l| (l.0, l.1));
+            let preference = best.as_ref().map(|b| b.0);
+            let first = best.and_then(|(.., l)| Some((l.ways.first()?, l.cost)));
+            let hop = |(gateway, oif, _)| self.s.nexthops.learned_hop(gateway, oif);
             // A network of ours that is a route by itself is the nearer one, and costs nothing,
             // unless policy prefers the other.
             let is_preferred = preference.is_some_and(|p| p > OF_DIRECT);
@@ -468,36 +473,41 @@ impl Rib {
         self.apply_own(changes, now, out);
     }
 
-    /// The preference that import policy gives what another protocol has found for `prefix`,
-    /// if it lets it in; 0 if it gives none.
+    /// The preference that import policy gives what the protocol `source` has found for `prefix`,
+    /// if it lets it in, 0 if it gives none; and the rank.
     ///
     /// Time: O(log n), n of them, and what policy takes.
-    fn learned_preference(&self, prefix: Prefix) -> Option<u32> {
-        let (info, attrs) = (self.own_info(LocalSource::Learned), self.learned(prefix)?);
-        let attrs = attrs.pack();
+    fn learned_preference(&self, prefix: Prefix, source: u16) -> Option<(u32, u32)> {
+        let info = self.own_info(LocalSource::Learned);
+        let attrs = self.learned(prefix, source)?.pack();
         let policies = &self.s.cx.policies;
         let found = policies.import(&info, prefix.family(), prefix, &attrs, RovState::Disabled);
+        let of = |e: Option<&Extra>| e.map(|e| (e.preference.unwrap_or(0), e.rank));
         let given = match found.verdict {
             crate::Verdict::Reject => return None,
-            crate::Verdict::Accept => attrs.extra().and_then(|e| e.preference),
-            crate::Verdict::Modified(a) => a.extra.and_then(|e| e.preference),
+            crate::Verdict::Accept => of(attrs.extra()),
+            crate::Verdict::Modified(a) => of(a.extra.as_deref()),
         };
-        Some(given.unwrap_or(0))
+        Some(given.unwrap_or_default())
     }
 
-    /// The route to `prefix` that another protocol has found.
-    fn learned(&self, prefix: Prefix) -> Option<PathAttrs> {
-        let (source, route) = self.locals.found(prefix)?;
-        let hop = |(gateway, oif): &(Option<IpAddr>, u32)| Weighted {
+    /// The route to `prefix` that the protocol `source` has found.
+    fn learned(&self, prefix: Prefix, source: u16) -> Option<PathAttrs> {
+        let route = self.locals.learned.get(&(prefix, source))?;
+        let hop = |(gateway, oif, weight): &(Option<IpAddr>, u32, u16)| Weighted {
             hop: self.s.nexthops.learned_hop(*gateway, *oif),
-            weight: 1,
+            weight: *weight,
         };
-        let hops: Vec<Weighted> = route.ways.iter().map(hop).collect();
+        let mut hops: Vec<Weighted> = route.ways.iter().map(hop).collect();
+        // NOTE(interop): the greatest weight first, as BIRD has them.
+        hops.sort_unstable_by_key(|w| (Reverse(w.weight), w.hop));
+        hops.dedup_by_key(|w| w.hop);
         let mut attrs = attributes(prefix, Origin::Igp, Forward::NextHop);
         attrs.next_hop = next_hop(hops.first()?.hop.gateway);
         attrs.extra = Some(Box::new(Extra {
             source: Some(source),
-            hops: several(hops),
+            rank: route.rank,
+            hops: (hops.len() > 1).then(|| hops.into()),
             own: route.own.clone(),
             ..Extra::default()
         }));
@@ -691,7 +701,8 @@ impl Rib {
                 Some(attrs)
             }
             LocalSource::Aggregated => self.aggregated(prefix),
-            LocalSource::Learned => self.learned(prefix),
+            // Each protocol has a number, which is that of its route.
+            LocalSource::Learned => self.learned(prefix, u16::try_from(path).ok()?),
             // These are told what they are, and not asked.
             LocalSource::Crossed | LocalSource::Labeled => None,
             LocalSource::Redistributed => {
@@ -843,14 +854,20 @@ impl Rib {
     ///
     /// Time: O(k), k the routes to the destination.
     fn own_paths(&self, source: LocalSource, prefix: Prefix) -> Vec<u32> {
-        let mut paths = vec![0];
-        if source == LocalSource::Originated {
-            let further = &self.locals.config.further;
-            paths.extend(
-                further
-                    .range((prefix, 1)..=(prefix, u32::MAX))
-                    .map(|(k, _)| k.1),
-            );
+        let mut paths = Vec::new();
+        match source {
+            LocalSource::Originated => {
+                let further = &self.locals.config.further;
+                let further = further.range((prefix, 1)..=(prefix, u32::MAX));
+                paths.push(0);
+                paths.extend(further.map(|(k, _)| k.1));
+            }
+            LocalSource::Learned => {
+                paths.extend(self.locals.found(prefix).map(|(n, _)| u32::from(n)));
+            }
+            _ => paths.push(0),
+        }
+        if matches!(source, LocalSource::Originated | LocalSource::Learned) {
             let table = self.tables.get(self.s.cx.names.family(prefix));
             if let (Some(id), Some(dest)) =
                 (self.s.id(source.addr()), table.and_then(|t| t.get(prefix)))
