@@ -23,7 +23,7 @@ use bgpfc_rib::decision::{Candidate, Neighbor, best};
 use bgpfc_rib::export::rewrite;
 use bgpfc_rib::{
     AspaState, AttrSet, Enforcement, Imported, Output, PathAttrs, PathLimit, PeerInfo, Policies,
-    Rib, RovState, Verdict,
+    Rib, RovState, Sink, Verdict,
 };
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
@@ -161,6 +161,14 @@ enum Step {
         peer: u8,
         limit: PathLimit,
     },
+    /// So much waits for the target that it counts as behind.
+    Behind {
+        peer: u8,
+    },
+    /// It has read that.
+    CatchUp {
+        peer: u8,
+    },
 }
 
 fn limit() -> impl Strategy<Value = PathLimit> {
@@ -187,6 +195,8 @@ fn step() -> impl Strategy<Value = Step> {
         1 => TARGETS.prop_map(|peer| Step::Refresh { peer }),
         1 => any::<bool>().prop_map(Step::Policy),
         1 => (TARGETS, limit()).prop_map(|(peer, limit)| Step::Limit { peer, limit }),
+        1 => TARGETS.prop_map(|peer| Step::Behind { peer }),
+        1 => TARGETS.prop_map(|peer| Step::CatchUp { peer }),
     ]
 }
 
@@ -415,6 +425,24 @@ struct World {
     policy: Picky,
     views: Vec<View>,
     now: Instant,
+    /// Who is behind by what was sent.
+    behind: Vec<IpAddr>,
+}
+
+/// Where the outputs go, and who is behind by them.
+struct Queue {
+    out: Vec<Output>,
+    behind: Vec<IpAddr>,
+}
+
+impl Sink for Queue {
+    fn put(&mut self, output: Output) {
+        self.out.push(output);
+    }
+
+    fn behind(&mut self) -> Vec<IpAddr> {
+        std::mem::take(&mut self.behind)
+    }
 }
 
 impl World {
@@ -436,13 +464,21 @@ impl World {
             policy: Picky(false),
             views,
             now,
+            behind: Vec::new(),
         }
     }
 
     /// Do one step, and what the RIB sends meanwhile; the target whose
     /// session came up afresh, if any.
     fn step(&mut self, s: &Step) -> Option<usize> {
-        let (now, mut out) = (self.now, Vec::new());
+        let behind = std::mem::take(&mut self.behind);
+        let (now, mut out) = (
+            self.now,
+            Queue {
+                behind,
+                out: Vec::new(),
+            },
+        );
         let mut fresh = None;
         match s {
             Step::Announce {
@@ -469,7 +505,7 @@ impl World {
                 let i = usize::from(*peer);
                 self.rib.peer_down(self.infos[i].addr, now, &mut out);
                 self.views[i].clear();
-                deliver(&std::mem::take(&mut out), &self.infos, &mut self.views);
+                deliver(&std::mem::take(&mut out.out), &self.infos, &mut self.views);
                 self.views[i].clear();
                 self.rib.peer_up(self.infos[i].clone(), now, &mut out);
                 fresh = Some(i);
@@ -477,6 +513,13 @@ impl World {
             Step::Refresh { peer } => {
                 let addr = self.infos[usize::from(*peer)].addr;
                 self.rib.refresh(addr, V4, now, &mut out);
+            }
+            Step::Behind { peer } => {
+                out.behind.push(self.infos[usize::from(*peer)].addr);
+            }
+            Step::CatchUp { peer } => {
+                let addr = self.infos[usize::from(*peer)].addr;
+                self.rib.catch_up(addr, now, &mut out);
             }
             Step::Policy(which) => {
                 self.policy = Picky(*which);
@@ -493,6 +536,8 @@ impl World {
             }
         }
         self.rib.flush(now, &mut out);
+        self.behind = std::mem::take(&mut out.behind);
+        let mut out = out.out;
         // One of the peers that are being sent a table has room for more.
         let next = self.rib.unfinished().chain(self.rib.changing()).last();
         if let Some(addr) = next {
@@ -565,6 +610,10 @@ fn run(
         if w.rib.unfinished().chain(w.rib.changing()).next().is_some() {
             continue;
         }
+        if w.rib.behind().next().is_some() {
+            w.nothing_wrong()?;
+            continue;
+        }
         if interval.is_zero() {
             same_as_expected(&w.rib, &w.infos, &w.policy)?;
         } else {
@@ -576,6 +625,13 @@ fn run(
         let Some(addr) = next else { break };
         let mut out = Vec::new();
         w.rib.more(addr, w.now, &mut out);
+        deliver(&out, &w.infos, &mut w.views);
+    }
+    loop {
+        let next = w.rib.behind().next();
+        let Some(addr) = next else { break };
+        let mut out = Vec::new();
+        w.rib.catch_up(addr, w.now, &mut out);
         deliver(&out, &w.infos, &mut w.views);
     }
     check_views(&w.rib, &w.infos, &w.views)?;

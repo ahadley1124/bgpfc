@@ -105,12 +105,17 @@ const INPUT_QUEUE: usize = 16;
 /// and close first; see [`Linger`].
 const NOTIFICATION_LINGER: Duration = Duration::from_secs(3);
 
-/// Octets of UPDATEs that may wait for a peer thread to write them. More
-/// means the peer has fallen too far behind, and its session is reset
-/// (AGENTS.md §3, backpressure). Room for a few full tables of UPDATEs
-/// (7.4 MB for a million IPv4 prefixes), which another peer's table load
-/// can produce faster than a slow peer reads.
-const OUTBOX_BYTES: usize = 32 << 20;
+/// Octets of UPDATEs that wait for a peer thread to write them when the peer counts as
+/// behind: from then on it is told of the latest of each route alone, once it has read them
+/// (AGENTS.md §3, backpressure; `bgpfc-rib`, `behind.rs`). Room for two full tables of UPDATEs
+/// (7.4 MB for a million IPv4 prefixes), which another peer's table load can produce faster
+/// than a peer reads.
+const BEHIND_ABOVE: usize = 16 << 20;
+
+/// How many may wait at all. What still comes for a peer that is behind is what is withdrawn,
+/// once for each destination, and the rest of what was being done: should that be more, its
+/// session is reset, for nothing is dropped silently.
+const OUTBOX_BYTES: usize = 3 * BEHIND_ABOVE;
 
 /// How little of that a peer has waiting when it is sent the next page of a
 /// table, so that there is always something to write and most of the room is
@@ -276,6 +281,8 @@ struct Outbox {
     /// session rather than leave the peer with a partial view (AGENTS.md
     /// §3, backpressure).
     overrun: AtomicBool,
+    /// The peer is behind by what waits: said once, until it has read that.
+    behind: AtomicBool,
     /// The RIB thread waits for room: the peer thread says when there is
     /// ([`RibMsg::Room`]).
     awaited: AtomicBool,
@@ -431,7 +438,8 @@ impl PeerHandle {
         room()
     }
 
-    /// Queue UPDATEs for the peer thread to write, in order, in the session with the number
+    /// Queue UPDATEs for the peer thread to write, and say whether the peer is behind by now:
+    /// in order, in the session with the number
     /// `session` ([`Joint::session`](crate::cores::Joint)) and in no later one, which begins
     /// with what there is then. Never blocks the caller (a RIB thread).
     ///
@@ -439,11 +447,11 @@ impl PeerHandle {
     /// [`SendError::Overrun`] when more than [`OUTBOX_BYTES`] already
     /// wait: the UPDATEs are dropped and the session is reset. Whatever
     /// its size, a batch is taken when nothing waits.
-    pub(crate) fn send_updates(&self, session: u64, sending: Sending) -> Result<(), SendError> {
+    pub(crate) fn send_updates(&self, session: u64, sending: Sending) -> Result<bool, SendError> {
         let is_over = self.state.session.load(Ordering::SeqCst) != session;
         if is_over || self.state.overrun.load(Ordering::Relaxed) {
             // Said already: the session is about to end, or has, and these are of it.
-            return Ok(());
+            return Ok(false);
         }
         let octets = sending.octets();
         // The peer thread subtracts, and only the RIB threads add: what they do at the same
@@ -455,7 +463,16 @@ impl PeerHandle {
         } else {
             self.state.queued.fetch_add(octets, Ordering::Relaxed);
             let sent = self.outbox.send((session, sending));
-            sent.map_err(|_| SendError::Gone)
+            let is_behind = queued + octets > BEHIND_ABOVE;
+            if is_behind && !self.state.behind.swap(true, Ordering::SeqCst) {
+                bgpfc_log::warn!(
+                    "rib: a neighbor is behind with reading, and is sent the latest of each route \
+                     once it has read what waits",
+                    peer = self.addr,
+                    octets = queued + octets
+                );
+            }
+            sent.map(|()| is_behind).map_err(|_| SendError::Gone)
         };
         // A wake-up for a thread waiting on its input queue. When the
         // queue is full the thread is busy, and it looks at the outbox
@@ -1977,7 +1994,16 @@ impl Peer {
     /// `octets` of the outbox have left it.
     fn written(&mut self, octets: usize) {
         let before = self.outbox_state.queued.fetch_sub(octets, Ordering::SeqCst);
-        if before - octets < ROOM_BELOW && self.outbox_state.awaited.swap(false, Ordering::SeqCst) {
+        if before - octets >= ROOM_BELOW {
+            return;
+        }
+        if self.outbox_state.behind.swap(false, Ordering::SeqCst) {
+            bgpfc_log::info!(
+                "rib: the neighbor has read what waited",
+                peer = self.cfg.addr
+            );
+        }
+        if self.outbox_state.awaited.swap(false, Ordering::SeqCst) {
             self.rib_send(RibMsg::Room);
         }
     }

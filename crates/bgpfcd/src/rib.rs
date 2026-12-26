@@ -329,6 +329,9 @@ impl Pages {
         for peer in out.with_room(rib) {
             rib.more(peer, now, &mut feed.tee(out));
         }
+        for peer in out.caught_up(rib) {
+            rib.catch_up(peer, now, &mut feed.tee(out));
+        }
         let changed: Vec<IpAddr> = out.with_change(rib).collect();
         self.go_on((rib, planes, &changed), idle, now, &mut feed.tee(out));
     }
@@ -1392,6 +1395,8 @@ struct Deliver<'a> {
     joints: HashMap<IpAddr, Arc<Joint>>,
     /// What there is to say of the input, for all parts together.
     said: Vec<Said>,
+    /// Neighbors that are behind by what they were sent since the RIB asked.
+    behind: Vec<IpAddr>,
 }
 
 /// Where what comes with a label goes that leads to `hop`: to a link, as that is into a VRF,
@@ -1416,6 +1421,7 @@ impl<'a> Deliver<'a> {
             part: settings.part.clone(),
             joints: HashMap::new(),
             said: Vec::new(),
+            behind: Vec::new(),
             fib,
             changes: Vec::new(),
             updates: HashMap::new(),
@@ -1464,14 +1470,14 @@ impl<'a> Deliver<'a> {
         self.send_shared(|peers| peers.contains(&peer));
         if let Some(own) = self.updates.get_mut(&peer).filter(|m| !m.is_empty()) {
             let own = Sending::Own(std::mem::take(own));
-            send_updates((self.peers, &self.joints), peer, own);
+            send_updates((self.peers, &self.joints, &mut self.behind), peer, own);
         }
         let Some(joint) = self.joints.get(&peer) else {
             return;
         };
         part.mark(joint, messages, || {
             send_updates(
-                (self.peers, &self.joints),
+                (self.peers, &self.joints, &mut self.behind),
                 peer,
                 Sending::Own(messages.to_vec()),
             );
@@ -1499,7 +1505,7 @@ impl<'a> Deliver<'a> {
         held.extend(messages);
         if held.len() >= PEER_BATCH {
             send_updates(
-                (self.peers, &self.joints),
+                (self.peers, &self.joints, &mut self.behind),
                 peer,
                 Sending::Own(std::mem::take(held)),
             );
@@ -1529,7 +1535,11 @@ impl<'a> Deliver<'a> {
             if some {
                 let next = Vec::with_capacity(messages.len());
                 let messages = std::mem::replace(messages, next);
-                send_updates((self.peers, &self.joints), *peer, Sending::Own(messages));
+                send_updates(
+                    (self.peers, &self.joints, &mut self.behind),
+                    *peer,
+                    Sending::Own(messages),
+                );
             }
             some
         });
@@ -1545,13 +1555,13 @@ impl<'a> Deliver<'a> {
                 // What was for it alone before.
                 if let Some(own) = self.updates.get_mut(peer).filter(|m| !m.is_empty()) {
                     send_updates(
-                        (self.peers, &self.joints),
+                        (self.peers, &self.joints, &mut self.behind),
                         *peer,
                         Sending::Own(std::mem::take(own)),
                     );
                 }
                 send_updates(
-                    (self.peers, &self.joints),
+                    (self.peers, &self.joints, &mut self.behind),
                     *peer,
                     Sending::Shared(Arc::clone(&shared)),
                 );
@@ -1708,7 +1718,7 @@ fn handle_of(peers: &PeerTable, peer: IpAddr) -> Option<crate::peer::PeerHandle>
 
 /// Queue `sending` for `peer`'s thread to send in the session of `joints`.
 fn send_updates(
-    (peers, joints): (&PeerTable, &HashMap<IpAddr, Arc<Joint>>),
+    (peers, joints, behind): (&PeerTable, &HashMap<IpAddr, Arc<Joint>>, &mut Vec<IpAddr>),
     peer: IpAddr,
     sending: Sending,
 ) {
@@ -1718,7 +1728,8 @@ fn send_updates(
     let session = joints.get(&peer).map_or(0, |j| j.session);
     bgpfc_log::debug!("rib: send", peer = peer, octets = sending.octets());
     match handle.send_updates(session, sending) {
-        Ok(()) => {}
+        Ok(false) => {}
+        Ok(true) => behind.push(peer),
         Err(SendError::Overrun) => {
             // AGENTS.md §3: never drop updates silently; the
             // peer thread resets the session.
@@ -1792,6 +1803,10 @@ fn report(output: Output, peers: &PeerTable, here: &Reach) {
 }
 
 impl Sink for Deliver<'_> {
+    fn behind(&mut self) -> Vec<IpAddr> {
+        std::mem::take(&mut self.behind)
+    }
+
     fn put(&mut self, output: Output) {
         match output {
             Output::Fib(c) => {
@@ -1885,6 +1900,12 @@ impl Deliver<'_> {
         rib.unfinished().filter(room).collect()
     }
 
+    /// The peers that were behind and have read what waited for them.
+    fn caught_up(&self, rib: &Rib) -> Vec<IpAddr> {
+        let room = |peer: &IpAddr| self.handle(*peer).is_some_and(|h| h.has_room());
+        rib.behind().filter(room).collect()
+    }
+
     /// The peers that are to be told of changed policies, and have room for it.
     fn with_change(&self, rib: &Rib) -> impl Iterator<Item = IpAddr> {
         rib.changing()
@@ -1893,7 +1914,7 @@ impl Deliver<'_> {
 
     /// Whether there is one.
     fn next_page(&self, rib: &Rib) -> bool {
-        (rib.unfinished()).any(|p| self.handle(p).is_some_and(|h| h.has_room()))
+        (rib.unfinished().chain(rib.behind())).any(|p| self.handle(p).is_some_and(|h| h.has_room()))
     }
 }
 
@@ -2248,6 +2269,10 @@ impl<S: Sink> Sink for Recording<'_, S> {
             self.transitions.record(r, SystemTime::now(), self.when);
         }
         self.out.put(output);
+    }
+
+    fn behind(&mut self) -> Vec<IpAddr> {
+        self.out.behind()
     }
 }
 

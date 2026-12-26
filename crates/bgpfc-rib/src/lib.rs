@@ -68,6 +68,7 @@ mod addpath;
 pub mod aggregate;
 pub mod attr_set;
 pub mod attrs;
+mod behind;
 pub mod bgpsec;
 pub mod crossing;
 mod damping;
@@ -938,6 +939,12 @@ impl Output {
 pub trait Sink {
     /// Take the next output.
     fn put(&mut self, output: Output);
+
+    /// The peers that so much waits for by now that they are to be sent the latest of each
+    /// route alone, once they have read it ([`Rib::catch_up`]). Asked after each UPDATE put.
+    fn behind(&mut self) -> Vec<IpAddr> {
+        Vec::new()
+    }
 }
 
 impl Sink for Vec<Output> {
@@ -1059,6 +1066,9 @@ struct PeerState {
     chosen: FamilyMap<usize>,
     /// The RFC 4271 §9.2.1.1 pacing state per family.
     pacing: FamilyMap<Pacing>,
+    /// While the peer is behind with reading what it was sent, so that pacing holds back every
+    /// route for it: what of that is next as it catches up.
+    behind: Option<Vec<(AddressFamily, Prefix)>>,
     /// Families in which import policy dropped a route this session (see
     /// `judge`): the Adj-RIB-In lacks it, and only the peer can send it
     /// again (RFC 2918). [`Rib::reimport`] asks for a family and forgets
@@ -2045,6 +2055,7 @@ impl Rib {
             adj_in_stale: FamilyMap::default(),
             chosen: FamilyMap::default(),
             pacing: FamilyMap::default(),
+            behind: None,
             filtered: Vec::new(),
             sent: FamilyMap::default(),
             instead: FamilyMap::default(),
@@ -2357,6 +2368,7 @@ impl Rib {
         state.info.advertisement_interval = interval;
         let mut pace = Pace {
             interval,
+            is_behind: state.behind.is_some(),
             now: pace_now,
             jitter,
         };
@@ -4885,6 +4897,7 @@ impl Sessions {
         let interval = self.peer(id).info.advertisement_interval;
         let mut pace = Pace {
             interval,
+            is_behind: self.peer(id).behind.is_some(),
             now: self.at,
             jitter: &mut self.jitter,
         };
@@ -4969,12 +4982,13 @@ impl Sessions {
             // The last that is held back may go.
             self.regroup();
         }
+        let is_behind = self.peer(id).behind.is_some();
         let pacing = self.peer_mut(id).pacing.get_mut(family)?;
         // One that an earlier wake-up replaced: nothing to do.
         if !pacing.fired(prefix, at) {
             return None;
         }
-        let wake = pacing.wake(prefix, now);
+        let wake = pacing.wake(prefix, now, is_behind);
         if let Some(again) = wake.again
             && pacing.queue(prefix, again)
         {
@@ -5004,6 +5018,7 @@ impl Sessions {
         let interval = self.peer(id).info.advertisement_interval;
         let pace = Pace {
             interval,
+            is_behind: self.peer(id).behind.is_some(),
             now: self.at,
             jitter: &mut self.jitter,
         };
@@ -5086,6 +5101,7 @@ impl Sessions {
         for a in batch.take_sets() {
             self.nexthops.pool.release(a);
         }
+        self.note_behind(out);
     }
 
     /// Encode the batches, in peer address and family order, and empty
@@ -5110,6 +5126,7 @@ impl Sessions {
             }
         }
         batches.own.clear();
+        self.note_behind(out);
     }
 
     fn encode(

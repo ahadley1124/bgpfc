@@ -343,6 +343,7 @@ impl Sessions {
         let interval = self.peer(id).info.advertisement_interval;
         let mut pace = Pace {
             interval,
+            is_behind: self.peer(id).behind.is_some(),
             now: self.at,
             jitter: &mut self.jitter,
         };
