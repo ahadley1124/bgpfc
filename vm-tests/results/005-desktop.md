@@ -389,3 +389,36 @@ test
     
     running 87 tests
     again by itself: a_user_namespace_weakens_the_owner_check FAIL
+c4d4524 quick FAIL test test-profiling 88s  
+test-profiling
+    ---- a_user_namespace_weakens_the_owner_check stdout ----
+    
+    thread 'a_user_namespace_weakens_the_owner_check' (203782) panicked at crates/bgpfcd/tests/start.rs:510:5:
+    unshare: failed to execute /home/bench/checks/005/target-b/debug/bgpfcd: Permission denied
+    
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    --
+    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.87s
+    
+    
+    error: test failed: start (101)
+         Running bgpfc_config (/home/bench/checks/005/target-b/debug/deps/bgpfc_config-af1ef39dcf314ff3) in 0.1s
+    
+    running 87 tests
+    again by itself: a_user_namespace_weakens_the_owner_check FAIL
+test
+    ---- a_user_namespace_weakens_the_owner_check stdout ----
+    
+    thread 'a_user_namespace_weakens_the_owner_check' (202350) panicked at crates/bgpfcd/tests/start.rs:510:5:
+    unshare: failed to execute /home/bench/checks/005/target-a/debug/bgpfcd: Permission denied
+    
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+    --
+    test result: FAILED. 8 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.87s
+    
+    
+    error: test failed: start (101)
+         Running bgpfc_config (/home/bench/checks/005/target-a/debug/deps/bgpfc_config-15d1337d790f4232) in 0.1s
+    
+    running 87 tests
+    again by itself: a_user_namespace_weakens_the_owner_check FAIL
