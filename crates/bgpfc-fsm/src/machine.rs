@@ -1461,7 +1461,13 @@ impl Fsm {
         }
         // RFC 4271 §8.1.1 group 1: hold the peer in Idle for IdleHoldTime
         // before an automatic restart; damping lengthens that hold.
-        let wait = self.jitter.apply(self.idle_hold_time);
+        // One that only did not come about waits no longer than the operator has it wait for
+        // a connection.
+        let hold = match damping {
+            Some(_) => self.idle_hold_time,
+            None => self.idle_hold_time.min(self.config.connect_retry_time),
+        };
+        let wait = self.jitter.apply(hold);
         self.idle_hold.start(now, wait);
         if let Some(d) = damping {
             self.idle_hold_time = (self.idle_hold_time * 2).min(d.max);
