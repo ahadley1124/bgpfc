@@ -14,7 +14,8 @@
 //! 1. [`Step::LongLivedStale`]: RFC 9494 §4.4, any other route over one that
 //!    is kept, by us or by the neighbor, long after its session ended.
 //! 2. [`Step::Originated`]: a route of our own over any learned one, unless policy gives them
-//!    a preference that says otherwise ([`Extra::preference`]).
+//!    a preference that says otherwise ([`Extra::preference`]), and of several from one source
+//!    of ours the first.
 //! 3. [`Step::Validation`], under `enforcement prefer-valid` only: the
 //!    validation state the route is used with, Valid over `NotFound` (and
 //!    `disabled`) over Invalid.
@@ -227,15 +228,6 @@ impl Candidate<'_> {
         self.attrs.local_pref().unwrap_or(DEFAULT_LOCAL_PREF)
     }
 
-    /// What comes before everything that BGP compares ([`Extra::preference`]).
-    ///
-    /// Time: O(1).
-    #[must_use]
-    pub fn preference(&self) -> u32 {
-        let own = self.attrs.extra().and_then(|e| e.preference);
-        own.unwrap_or_else(|| Extra::preference_of(LocalSource::of(self.from.addr).is_some()))
-    }
-
     /// The BGP Identifier of the speaker the route came from: the peer, or
     /// the `ORIGINATOR_ID` the route carries (RFC 4456 §9).
     ///
@@ -437,7 +429,7 @@ impl Step {
     fn by_key<'a, W: WithKey<'a>>(self, with: W) -> Option<W::Out> {
         Some(match self {
             Step::LongLivedStale => with.key(|c| !c.from.long_lived.stale(c.attrs)),
-            Step::Originated => with.key(|c| (c.preference(), c.attrs.is_preferred())),
+            Step::Originated => with.key(standing),
             Step::Validation => with.key(|c| Enforcement::rank(c.rov)),
             Step::PathVerification => with.key(|c| c.aspa != AspaState::Invalid),
             Step::DegreeOfPreference => with.key(Candidate::degree_of_preference),
@@ -487,6 +479,20 @@ impl<'a, F: Fn(usize) -> Candidate<'a>> WithKey<'a> for KeepMax<'_, '_, F> {
         let KeepMax(considered, candidate) = self;
         considered.keep_max(|i| key(&candidate(i)));
     }
+}
+
+/// What [`Step::Originated`] orders by. Policy may give a learned route and one of our own the
+/// same preference: ours is before it then, and of several of ours from one source, which is
+/// where a [`Candidate::path_id`] is from, the first.
+///
+/// NOTE(interop): as in BIRD, where nothing that BGP compares counts for a route that is not
+/// BGP's.
+fn standing(c: &Candidate<'_>) -> (u32, bool, Option<Reverse<u32>>) {
+    let ours = LocalSource::of(c.from.addr).is_some();
+    let own = c.attrs.extra().and_then(|e| e.preference);
+    let preference = own.unwrap_or_else(|| Extra::preference_of(ours));
+    let first = ours.then_some(Reverse(c.path_id));
+    (preference, c.attrs.is_preferred(), first)
 }
 
 /// What [`Step::AccumulatedMetric`] orders by: a route with a metric before
