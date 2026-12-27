@@ -61,6 +61,8 @@ todo = "warn"
 lto = "fat"
 codegen-units = 1
 debug = "line-tables-only"
+# No path of the machine that built it: the same source gives the same program anywhere.
+trim-paths = "object"
 
 # docs/PROFILING.md: optimised like release, with full debug info for perf
 # and heaptrack: `cargo build --profile profiling --features profiling`.
