@@ -699,6 +699,15 @@ fn start_flows(config: &bgpfc_config::Config, rib: &SyncSender<RibMsg>) -> flows
     }))
 }
 
+/// What `rp_filter` is for packets from `interface`, by its files, which `read` reads.
+/// `Documentation/networking/ip-sysctl.rst`: "The max value from `conf/{all,interface}/rp_filter` is
+/// used".
+fn return_path_filter(interface: &str, read: impl Fn(&str) -> Option<String>) -> u32 {
+    let of = |name| read(&format!("/proc/sys/net/ipv4/conf/{name}/rp_filter"));
+    let value = |name| of(name).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    value("all").max(value(interface))
+}
+
 /// Have the labels of the `mpls` block to ourselves, and say what the kernel lacks for them; and
 /// have what comes to the SID of the `srv6` block looked up. Exits without its interface.
 fn prepare_arrivals(config: &bgpfc_config::Config, fib: &SyncSender<FibMsg>) {
@@ -708,6 +717,19 @@ fn prepare_arrivals(config: &bgpfc_config::Config, fib: &SyncSender<FibMsg>) {
         let table = config.fib.table;
         let lead = ArrivalMsg::Lead(Arrival::Sid(*sid), Some(Way::Table { oif, table }));
         let _ = fib.send(FibMsg::Arrival(lead));
+    }
+    let vrf = config.vrf.as_ref();
+    if let Some(name) = vrf
+        .filter(|v| (v.vpn.as_ref()).is_some_and(|p| matches!(p.service, VpnService::Sid(_))))
+        .map(|v| &v.name)
+        && let filter @ 1.. = return_path_filter(name, |file| std::fs::read_to_string(file).ok())
+    {
+        bgpfc_log::warn!(
+            "the kernel drops IPv4 packets that come to the SID of the VRF: \
+             net.ipv4.conf.all.rp_filter and that of the interface have to be 0",
+            interface = name,
+            rp_filter = filter
+        );
     }
     // Of the kernel's protocol for labels of a file in BIRD's language, those that were left.
     let kernel = config.bird.iter().flat_map(|b| &b.kernel);
@@ -1950,6 +1972,24 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn the_greater_of_the_two_filters_counts() {
+        let kernel = |all: &'static str, red: Option<&'static str>| {
+            return_path_filter("red", move |file| {
+                let n = match file {
+                    "/proc/sys/net/ipv4/conf/all/rp_filter" => Some(all),
+                    "/proc/sys/net/ipv4/conf/red/rp_filter" => red,
+                    other => panic!("{other}"),
+                };
+                n.map(str::to_owned)
+            })
+        };
+        assert_eq!(kernel("0\n", Some("0\n")), 0);
+        assert_eq!(kernel("2\n", Some("0\n")), 2);
+        assert_eq!(kernel("1\n", Some("2\n")), 2);
+        assert_eq!(kernel("0\n", None), 0);
+    }
 
     /// A config file in a directory of its own, rewritten by each reload,
     /// and the options that read it.
