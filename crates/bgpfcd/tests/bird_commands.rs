@@ -458,6 +458,40 @@ fn commands_switch_protocols_until_the_file_is_read_again() {
     }
 }
 
+/// `birdc` drops a line of 4096 octets, so that a route with hundreds of communities would be
+/// shown without them.
+#[test]
+fn hundreds_of_communities_are_on_several_lines() {
+    let each =
+        |n: std::ops::Range<u32>, one: &dyn Fn(u32) -> String| -> String { n.map(one).collect() };
+    let pairs = each(1..900, &|n| format!("bgp_community.add((65000,{n}));"));
+    let large = each(1..500, &|n| {
+        format!("bgp_large_community.add((65000,{n},7));")
+    });
+    let path = each(1..250, &|n| {
+        format!("bgp_path.prepend({});", 4_200_000_000 + n)
+    });
+    let providers = each(65_002..65_300, &|n| format!(", {n}"));
+    let conf = format!(
+        "router id 192.0.2.1; log stderr {{ warning, error }}; aspa table a;
+        protocol static {{ aspa; route aspa 65002 providers 65001{providers}; }}
+        protocol static {{ ipv4; route 10.1.0.0/16 blackhole {{ {pairs} {large} {path} }}; }}
+        protocol bgp far {{ passive; local 127.0.0.7 port {} as 65000;
+          neighbor 127.0.0.3 as 65003; strict bind; ipv4 {{ import none; export none; }}; }}",
+        port::free()
+    );
+    let d = Daemon::as_bird("long-lines", &conf);
+    let mut c = Client::connect(&d.dir.join("bird.ctl"), None);
+    let answer = c.ask("show route table master4 all") + &c.ask("show route table a all");
+    assert!(answer.lines().all(|l| l.len() < 520), "{answer}");
+    let (first, last) = ("\tbgp_community: (65000,1) ", "(65000,899)\n");
+    assert!(answer.contains(first) && answer.contains(last), "{answer}");
+    // 65000, a number up to 899 and 7, in every list once.
+    let found = |of: &str| answer.matches(of).count();
+    assert_eq!(found("(65000,"), 899 + 499, "{answer}");
+    assert_eq!(found("..."), 2, "{answer}");
+}
+
 /// ASPA records of the file are in a table that commands show, and expressions may ask it.
 #[test]
 fn aspas_are_shown_and_asked_for() {
