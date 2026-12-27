@@ -499,8 +499,7 @@ fn ipv6_routes_reach_frr_and_bird() {
     let at_bird = || bird.birdc(&lab, &["show", "route", "all"]);
     let arrived = wait_for(ESTABLISH, || {
         let (frr, bird) = (at_frr(), at_bird());
-        frr.contains("2001:db8:a::/48")
-            && frr.contains("2001:db8:b::/48")
+        frr.contains("2001:db8:b::/48")
             && bird.contains("BGP.as_path: 65000 65020")
             && bird.contains("BGP.as_path: 65000 65010")
     });
@@ -511,6 +510,9 @@ fn ipv6_routes_reach_frr_and_bird() {
         at_bird(),
         bgpfcd.log_text()
     );
+    // RFC 4271 §5.1.3: a route is not to be "advertised to a peer using an address of that peer
+    // as NEXT_HOP", and FRR has the one that the stub names. It has come to BIRD by now.
+    assert!(!at_frr().contains("2001:db8:a::/48"), "{}", at_frr());
     // Our own addresses on each link are the next hop: the link-local one
     // too, as we share the link (RFC 2545 §3).
     let route = || frr.vtysh(&lab, "show bgp ipv6 unicast 2001:db8:b::/48");
