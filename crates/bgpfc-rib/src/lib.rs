@@ -4175,12 +4175,23 @@ impl Sessions {
         if self.may_share() && family.is_unicast() {
             (previous, next_hop) = self.note_hops(prefix, dest);
         }
-        let next_hop = next_hop.or_else(|| new.and_then(|r| multipath::came_with(&r.attrs)));
-        let previous = previous.or_else(|| old.and_then(|r| multipath::came_with(&r.attrs)));
-        let next_hop =
-            next_hop.or_else(|| new.and_then(|r| self.nexthops.hop(r.next_hop()).map(Hops::One)));
-        let previous = previous
-            .or_else(|| old.and_then(|r| self.nexthops.hop_before(r.next_hop()).map(Hops::One)));
+        // What a hop is takes many octets: it is worked out in its place, not handed on.
+        if next_hop.is_none()
+            && let Some(r) = new
+        {
+            next_hop = multipath::came_with(&r.attrs);
+            if next_hop.is_none() {
+                next_hop = self.nexthops.hop(r.next_hop()).map(Hops::One);
+            }
+        }
+        if previous.is_none()
+            && let Some(r) = old
+        {
+            previous = multipath::came_with(&r.attrs);
+            if previous.is_none() {
+                previous = self.nexthops.hop_before(r.next_hop()).map(Hops::One);
+            }
+        }
         if self.crossings.has(family) && (route_changed || next_hop != previous) {
             self.cross((family, prefix), new, out);
         }
@@ -4189,21 +4200,23 @@ impl Sessions {
             self.note_change((family, prefix), (old, new));
             return;
         }
-        let next_hop = new.and_then(|r| self.to_kernel((family, prefix), r, next_hop));
-        let previous = old.and_then(|r| self.to_kernel((family, prefix), r, previous));
+        if self.cx.policies.filters_kernel() {
+            next_hop = new.and_then(|r| self.to_kernel((family, prefix), r, next_hop));
+            previous = old.and_then(|r| self.to_kernel((family, prefix), r, previous));
+        }
         // A route of our own that the kernel has is not installed.
         let hops = next_hop.is_some() || previous.is_some();
-        let moved = next_hop != previous;
-        if (route_changed || moved) && family.is_unicast() && self.cx.policies.igps() > 0 {
+        let changed = route_changed || next_hop != previous;
+        if changed && family.is_unicast() && self.cx.policies.igps() > 0 {
             self.tell_igps((family, prefix), new, out);
         }
         if let Some(label) = self.cx.names.label(prefix) {
-            if moved {
+            if next_hop != previous {
                 let hop = next_hop.map(|h| h.first());
                 let hop = hop.filter(|h| !h.is_discard());
                 out.put(Output::Label { label, hop });
             }
-        } else if hops && (route_changed || moved) {
+        } else if hops && changed {
             out.put(Output::Fib(FibChange {
                 family,
                 prefix,
