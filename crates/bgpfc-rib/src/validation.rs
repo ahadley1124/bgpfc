@@ -1097,6 +1097,7 @@ impl Pass<'_> {
             Decide {
                 peers: self.peers,
                 ranking: self.acting.ranking,
+                best_alone: false,
             }
             .run(self.nexthops, dest);
         }

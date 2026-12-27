@@ -2645,6 +2645,7 @@ impl Rib {
     fn apply_withdrawals(&mut self, id: PeerId, update: &DecodedUpdate, scratch: &mut Scratch) {
         // Kept apart while the peer is only looked at.
         let mut rejected = std::mem::take(&mut self.s.peer_mut(id).limits.rejected);
+        let best_alone = !self.s.follows_more();
         let Sessions {
             cx,
             peers,
@@ -2654,6 +2655,7 @@ impl Rib {
         let decide = Decide {
             peers,
             ranking: cx.acting.ranking,
+            best_alone,
         };
         // invariant: ids are only handed out for occupied slots.
         let state = peers[id.index()].as_ref().unwrap();
@@ -2693,6 +2695,7 @@ impl Rib {
     ) -> Option<PrefixLimit> {
         // Kept apart while the peer is only looked at.
         let mut rejected = std::mem::take(&mut self.s.peer_mut(id).limits.rejected);
+        let best_alone = !self.s.follows_more();
         let Sessions {
             cx,
             peers,
@@ -2702,6 +2705,7 @@ impl Rib {
         let decide = Decide {
             peers,
             ranking: cx.acting.ranking,
+            best_alone,
         };
         // invariant: ids are only handed out for occupied slots.
         let state = peers[id.index()].as_ref().unwrap();
@@ -2856,7 +2860,7 @@ impl Rib {
         // The destination as it is now, for the peers sent several paths of
         // it and the FIB, if it gets several; nothing to look up if neither
         // does.
-        let look = self.s.path_senders > 0 || self.s.may_share();
+        let look = self.s.follows_more();
         let tables = &self.tables;
         let dest = |d: &Dirty| {
             let table = look.then(|| tables.get(d.family)).flatten();
@@ -3932,21 +3936,32 @@ impl Sessions {
         }
     }
 
+    /// Whether anybody follows more of a destination than its best route: a peer that is
+    /// sent several paths or chooses for itself, or the FIB, if traffic is shared.
+    ///
+    /// Time: O(1).
+    fn follows_more(&self) -> bool {
+        self.path_senders > 0 || self.may_share()
+    }
+
     /// What Phase 2 needs of the sessions.
     fn decide(&self) -> Decide<'_> {
         Decide {
             peers: &self.peers,
             ranking: self.cx.acting.ranking,
+            best_alone: !self.follows_more(),
         }
     }
 
     /// What Phase 2 needs, and the next-hop index, which removing routes
     /// keeps up to date.
     fn split(&mut self) -> (Decide<'_>, &mut NextHops) {
+        let best_alone = !self.follows_more();
         (
             Decide {
                 peers: &self.peers,
                 ranking: self.cx.acting.ranking,
+                best_alone,
             },
             &mut self.nexthops,
         )
@@ -5271,9 +5286,21 @@ impl Exporting<'_> {
 struct Decide<'a> {
     peers: &'a [Option<PeerState>],
     ranking: Ranking,
+    /// Whether nobody follows more of a destination than its best route: no peer is sent
+    /// several paths or chooses for itself, and no traffic is shared.
+    best_alone: bool,
 }
 
 impl Decide<'_> {
+    /// Whether the change of a destination of `family` whose best route stayed what it was
+    /// makes no difference to anybody. A route of another family may count without being the
+    /// best, as a route target that a peer asks for does (RFC 4684).
+    ///
+    /// Time: O(1).
+    fn is_moot(self, family: AddressFamily) -> bool {
+        self.best_alone && family.is_unicast()
+    }
+
     fn neighbor(&self, peer: PeerId) -> &Neighbor {
         // invariant: a route's peer slot is occupied (Sessions::peer).
         &self.peers[peer.index()].as_ref().unwrap().neighbor
@@ -5809,7 +5836,7 @@ fn withdraw_in<K: Key>(
     let Some(i) = dest.position(id, path) else {
         return false;
     };
-    let old = nexthops.best(dest);
+    let before = BestBefore::of(nexthops, dest, Some(i));
     let removed = nexthops.take(prefix, dest, i);
     if scratch.damps {
         let key = (family, prefix, path);
@@ -5820,6 +5847,10 @@ fn withdraw_in<K: Key>(
     scratch.released.push(removed.attrs);
     scratch.released.extend(removed.received);
     decide.run(nexthops, dest);
+    if before.is_still(dest) && decide.is_moot(family) {
+        return true;
+    }
+    let old = before.route(nexthops, dest);
     let new = nexthops.best(dest);
     if dest.is_empty() {
         map.remove(key);
@@ -5832,6 +5863,53 @@ fn withdraw_in<K: Key>(
         merged: false,
     });
     true
+}
+
+/// The best route of a destination before a route to it came, went or was replaced.
+enum BestBefore {
+    /// It is not the one that is changed, so it stays among the routes there: what it is
+    /// told apart by.
+    Stays(pool::Mark),
+    /// There was none, or the change is of itself.
+    Was(Option<Route>),
+}
+
+impl BestBefore {
+    /// The best of `dest`, of which the route at `at` is to be changed, or none.
+    ///
+    /// Time: O(1).
+    fn of(nexthops: &NextHops, dest: &Destination, at: Option<usize>) -> BestBefore {
+        match dest.best() {
+            // The best is the first.
+            Some(best) if at != Some(0) => BestBefore::Stays(best.mark()),
+            _ => BestBefore::Was(nexthops.best(dest)),
+        }
+    }
+
+    /// Whether there was one, other than the one that is changed.
+    fn stays(&self) -> bool {
+        matches!(self, BestBefore::Stays(_))
+    }
+
+    /// Whether it is still the best, in the same state.
+    ///
+    /// Time: O(1).
+    fn is_still(&self, dest: &Destination) -> bool {
+        matches!(self, BestBefore::Stays(mark) if dest.best().is_some_and(|b| b.mark() == *mark))
+    }
+
+    /// What it was.
+    ///
+    /// Time: O(k), k the routes to the destination, if there is another now.
+    fn route(self, nexthops: &NextHops, dest: &Destination) -> Option<Route> {
+        match self {
+            BestBefore::Stays(mark) => {
+                let best = dest.iter().map(|(r, _)| r).find(|r| r.mark() == mark);
+                best.map(|r| nexthops.pool.used(r))
+            }
+            BestBefore::Was(route) => route,
+        }
+    }
 }
 
 /// Add or replace the route `route`'s peer sent for `prefix` with Path
@@ -5875,11 +5953,10 @@ fn announce_in<K: Key>(
             (None, new)
         }
         Some(dest) => {
-            let old = nexthops.best(dest);
             let from = (route.peer, path);
-            // Whether the best is still the first.
-            let mut best_stays = old.is_some();
-            if let Some(i) = dest.position(route.peer, path) {
+            let at = dest.position(route.peer, path);
+            let before = BestBefore::of(nexthops, dest, at);
+            if let Some(i) = at {
                 let r = dest.route(i);
                 // A stale route the peer sends again is no longer stale,
                 // though it is the same route (RFC 4724 §4.2).
@@ -5902,7 +5979,6 @@ fn announce_in<K: Key>(
                     let last = !dest.has_next_hop(&nexthops.pool, was, Some(i));
                     nexthops.unlink(was, prefix, last);
                 }
-                best_stays &= i > 0;
                 let packed = nexthops.pack(&route, decide.neighbor(route.peer));
                 let replaced = nexthops.pool.unpack(dest.replace(i, packed));
                 scratch.touch(from, (family, prefix), Some(&replaced), Some(&route));
@@ -5919,10 +5995,13 @@ fn announce_in<K: Key>(
                 dest.push(packed, path);
             }
             match dest.position(from.0, from.1) {
-                Some(i) if best_stays => decide.run_for(nexthops, dest, i),
+                Some(i) if before.stays() => decide.run_for(nexthops, dest, i),
                 _ => decide.run(nexthops, dest),
             }
-            (old, nexthops.best(dest))
+            if before.is_still(dest) && decide.is_moot(family) {
+                return;
+            }
+            (before.route(nexthops, dest), nexthops.best(dest))
         }
     };
     scratch.dirty.push(Dirty {
