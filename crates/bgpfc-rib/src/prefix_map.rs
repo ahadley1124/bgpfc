@@ -740,6 +740,14 @@ impl<V> PrefixMap<V> {
         }
     }
 
+    /// Time: O(1).
+    pub(crate) fn get_mut(&mut self, prefix: Prefix) -> Option<&mut V> {
+        match Ipv4Key::new(prefix) {
+            Some(k) => self.v4.get_mut(k),
+            None => self.v6.get_mut(prefix),
+        }
+    }
+
     /// Look at what there is for `prefixes`, and with `of` at more of each, before each of
     /// them is looked up: the waits for main memory are then for many at once.
     ///

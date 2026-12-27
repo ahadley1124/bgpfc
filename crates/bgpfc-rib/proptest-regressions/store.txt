@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b0864fbc1429537517492a528df923a4ba9d1cef05a0477ccd5bc32dd94e06d5 # shrinks to steps = [Push { peer: 0, id: 1, held: false }, Changed(0, 1), Remove(0), Push { peer: 0, id: 0, held: false }]
