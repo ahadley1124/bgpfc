@@ -363,10 +363,11 @@ impl Session<'_> {
                 && args.interface.as_deref().is_none_or(|i| Some(i) == on)
                 && args.ipv4.is_none_or(|v4| v4 == addr.is_ipv4())
                 && args.direct.is_none_or(|d| d != b.multihop);
-            let Some((s, since)) = b.session.as_ref().filter(|_| wanted) else {
+            let Some((s, _)) = b.session.as_ref().filter(|_| wanted) else {
                 continue;
             };
-            let since = self.ago(*since, self.usual.protocol.as_ref());
+            // Now, and not when it was asked: the answers of others came in between.
+            let since = self.ago(s.since.elapsed(), self.usual.protocol.as_ref());
             // None while nothing comes.
             let detect = s.fails_at.and(s.detection_time).unwrap_or_default();
             let on = on.unwrap_or("---");
