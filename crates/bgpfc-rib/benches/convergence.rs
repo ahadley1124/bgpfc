@@ -3,7 +3,9 @@
 //! for its share of the destinations goes down. `BGPFC_BENCH_ROUTES` (1000000)
 //! and `BGPFC_BENCH_PEERS` (9) say how many, and `BGPFC_BENCH_MIXED=1` has the
 //! prefixes of a path lie anywhere, as they do in the Internet, and not one after
-//! the other. `BGPFC_BENCH_V6=1` has them be IPv6 ones. Std only: criterion would build the tables anew for each sample.
+//! the other. `BGPFC_BENCH_V6=1` has them be IPv6 ones, and `BGPFC_BENCH_PER_PATH` (6)
+//! says how many come in one UPDATE. Std only: criterion would build the tables anew for each
+//! sample.
 
 use std::hint::black_box;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -19,13 +21,12 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Asn, RouterId};
 use bgpfc_wire::update::{DecodedUpdate, PeerKind, UpdateMessage};
 
-/// Prefixes that share a path, about what the Internet has.
-const PER_PATH: u32 = 6;
-
 /// What the tables are like.
 #[derive(Clone, Copy)]
 struct Shape {
     routes: u32,
+    /// Prefixes that share a path, and come in one UPDATE.
+    per_path: u32,
     mixed: bool,
     v6: bool,
 }
@@ -89,11 +90,11 @@ fn peer(i: u8, v6: bool) -> PeerInfo {
 /// The part of peer `i`'s table that has path number `set`. Its paths are
 /// shortest for every `peers`th set.
 fn update(i: u8, peers: u8, set: u32, shape: Shape) -> DecodedUpdate {
-    let first = set * PER_PATH;
+    let first = set * shape.per_path;
     let mut path = vec![Asn(65_000 + u32::from(i))];
     let longer = u32::from(i) != 1 + set % u32::from(peers);
     path.extend((0..3 + u32::from(longer)).map(|k| Asn(200_000 + (set * 7 + k) % 80_000)));
-    let prefixes = (first..(first + PER_PATH).min(shape.routes)).map(|n| prefix(n, shape));
+    let prefixes = (first..(first + shape.per_path).min(shape.routes)).map(|n| prefix(n, shape));
     let mut attributes = vec![
         PathAttribute::Origin(Origin::Igp),
         PathAttribute::AsPath(AsPath::sequence(&path)),
@@ -173,9 +174,16 @@ fn main() {
     let peers = u8::try_from(setting("BGPFC_BENCH_PEERS", 9)).unwrap_or(9);
     let mixed = setting("BGPFC_BENCH_MIXED", 0) != 0;
     let v6 = setting("BGPFC_BENCH_V6", 0) != 0;
-    let shape = Shape { routes, mixed, v6 };
-    assert!(!mixed || routes + PER_PATH <= 1 << 21, "each prefix once");
-    let sets = routes.div_ceil(PER_PATH);
+    // About what the Internet has.
+    let per_path = setting("BGPFC_BENCH_PER_PATH", 6).max(1);
+    let shape = Shape {
+        routes,
+        per_path,
+        mixed,
+        v6,
+    };
+    assert!(!mixed || routes + per_path <= 1 << 21, "each prefix once");
+    let sets = routes.div_ceil(per_path);
     let now = Instant::now();
     let mut rib = Rib::new(Asn(64_500));
     let mut told = Told::default();
@@ -210,11 +218,11 @@ fn main() {
         .map(|k| {
             let set = k * 97 % sets;
             let more = Shape {
-                routes: routes + PER_PATH,
+                routes: routes + per_path,
                 ..shape
             };
             let mut u = update(1, peers, set + 1, more);
-            let one = vec![prefix(set * PER_PATH, shape)];
+            let one = vec![prefix(set * shape.per_path, shape)];
             match &mut u.message.mp_reach {
                 Some(mp) => mp.nlri = one,
                 None => u.message.nlri = one,
