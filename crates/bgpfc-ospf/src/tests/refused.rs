@@ -44,7 +44,7 @@ fn what_is_not_for_us_is_dropped() {
         };
         change(&mut hello, &mut header);
         let mut packet = encode(header, &Body::Hello(hello));
-        crate::auth::Auth::None.sign(Version::V2, &mut packet, [0; 4].into(), 0);
+        crate::auth::Auth::None.sign(Version::V2, &mut packet, ([0; 4].into(), 0), 1);
         packet
     };
     let good = hello(|_, _| {});
@@ -115,7 +115,7 @@ proptest! {
             packet.extend(&rest);
             let len = u16::try_from(packet.len()).unwrap();
             packet[2..4].copy_from_slice(&len.to_be_bytes());
-            crate::auth::Auth::None.sign(version, &mut packet, from, 0);
+            crate::auth::Auth::None.sign(version, &mut packet, (from, 0), 1);
             net.with(1, |o, now, out| {
                 o.receive(1, (from, crate::engine::ALL_ROUTERS_V4.into()), &packet, now, out);
             });

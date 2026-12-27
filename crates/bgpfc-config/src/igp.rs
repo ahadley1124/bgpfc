@@ -9,6 +9,7 @@
 //! ```
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use bgpfc_isis as isis;
@@ -483,8 +484,8 @@ pub enum Auth {
     None,
     /// `password-file`: for all to read (RFC 2328 §D.2, RFC 1142 §9.5).
     Password(PathBuf),
-    /// The same, with a password that stands in the file, in BIRD's language.
-    Plain(ast::Key),
+    /// The same, with passwords that stand in the file, in BIRD's language.
+    Plain(Vec<Key>),
     /// `key ID { ... }`: digests; the first signs.
     Keys(Vec<Key>),
 }
@@ -502,6 +503,15 @@ pub struct Key {
     pub hex: bool,
     /// One that stands in the file, in BIRD's language.
     pub secret: Option<ast::Key>,
+    /// While it signs, in seconds since 1970: for always in our own language.
+    pub signs: Range<u64>,
+    /// While what it has signed is taken.
+    pub accepted: Range<u64>,
+}
+
+impl Key {
+    /// For always.
+    pub const EVER: Range<u64> = 0..u64::MAX;
 }
 
 /// What makes the digests of a key.
@@ -518,6 +528,16 @@ pub enum Algorithm {
     HmacSha384,
     /// `hmac-sha-512`.
     HmacSha512,
+    /// `hmac md5` of BIRD's language.
+    HmacMd5,
+    /// `keyed sha1` of BIRD's language, and the others: the secret in the hash, as with `md5`.
+    KeyedSha1,
+    /// `keyed sha256`.
+    KeyedSha256,
+    /// `keyed sha384`.
+    KeyedSha384,
+    /// `keyed sha512`.
+    KeyedSha512,
 }
 
 /// Parse and check the text of a file, which `name` names in errors.

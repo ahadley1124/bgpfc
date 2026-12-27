@@ -180,7 +180,9 @@ fn links_of_a(packets: &[Vec<u8>]) -> Option<(u8, Vec<[u8; 12]>)> {
     let updates = packets.iter().filter(|p| p[9] == 89 && p[21] == 4);
     let mut last = None;
     for p in updates {
-        let mut rest = &p[48..];
+        // A digest may follow.
+        let len = usize::from(u16::from_be_bytes([p[22], p[23]]));
+        let mut rest = &p[48..20 + len];
         while let Some((_, after)) = rest.split_first_chunk::<20>() {
             let len = usize::from(u16::from_be_bytes([rest[18], rest[19]]));
             if rest[3] == 1 && rest[8..12] == [192, 0, 2, 1] {
@@ -323,6 +325,34 @@ fn on_the_wire() {
             "type ptp; ptp netmask no; ptp address no;",
             "type ptp;",
             true,
+            1500,
+        ),
+        // Keys of every kind, one after the other, and one that is longer than its digest.
+        (
+            "type ptp; authentication cryptographic; password \"a secret\" { algorithm keyed sha1; };",
+            "type ptp; authentication cryptographic; password \"a secret\" { algorithm keyed sha1; };",
+            true,
+            1500,
+        ),
+        (
+            "type ptp; authentication cryptographic; password \"old\" { to \"2020-01-01\"; };
+             password \"a secret\" { id 9; algorithm hmac md5; from \"2020-01-01\"; };
+             password \"new\" { from \"2100-01-01\"; };",
+            "type ptp; authentication cryptographic; password \"a secret\" { id 9; algorithm hmac md5; };",
+            true,
+            1500,
+        ),
+        (
+            "type ptp; authentication simple; password \"old\" { generate to \"2020-01-01\"; };
+             password \"longer than eight\";",
+            "type ptp; authentication simple; password \"longer than eight\";",
+            true,
+            1500,
+        ),
+        (
+            "type ptp; authentication cryptographic; password \"a secret\" { algorithm keyed sha512; };",
+            "type ptp; authentication cryptographic; password \"another\" { algorithm keyed sha512; };",
+            false,
             1500,
         ),
     ] {

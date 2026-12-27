@@ -7,7 +7,7 @@ use proptest::prelude::*;
 
 use super::net::{ALL, Link, Net, plain};
 use super::rid;
-use crate::auth::{Auth, Key};
+use crate::auth::{Auth, How, Key};
 use crate::config::BACKBONE;
 use crate::interface::InterfaceState::{Backup, Designated, Other};
 use crate::neighbor::State;
@@ -195,8 +195,14 @@ fn a_router_that_starts_again_catches_up() {
 fn keys_keep_others_out() {
     let key = |id, hash, secret: &str| Key {
         id,
-        hash,
+        how: if hash == Hash::Md5 {
+            How::Keyed(hash)
+        } else {
+            How::Hmac(hash)
+        },
         secret: secret.as_bytes().to_vec(),
+        signs: Key::EVER,
+        accepted: Key::EVER,
     };
     for (version, afi) in ALL {
         let mut all = vec![
@@ -213,7 +219,7 @@ fn keys_keep_others_out() {
         ];
         if version == Version::V2 {
             all.push(Auth::Keys(vec![key(1, Hash::Md5, "sixteen octets..")]));
-            all.push(Auth::Password(*b"password"));
+            all.push(Auth::Password(vec![key(1, Hash::Md5, "password")]));
         }
         for auth in all {
             let mut net = Net::new(version, afi);
@@ -235,6 +241,58 @@ fn keys_keep_others_out() {
             let dropped = |(r, e): &(usize, Event)| *r == 1 && matches!(e, Event::Dropped { .. });
             assert!(net.events.iter().any(dropped));
         }
+    }
+}
+
+/// RFC 2328 §D.3: one key follows another without a neighbor lost, and the last is used on when its
+/// time is over, which is said once.
+#[test]
+fn keys_follow_each_other() {
+    // The clock of the simulation starts here.
+    const START: u64 = 1_700_000_000;
+    let key = |id, secret: &[u8], signs, accepted| Key {
+        id,
+        how: How::Hmac(Hash::Sha1),
+        secret: secret.to_vec(),
+        signs,
+        accepted,
+    };
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        net.auth = Auth::Keys(vec![
+            key(1, b"one", 0..START + 100, 0..START + 130),
+            key(2, b"two", START + 100..START + 200, START + 70..START + 200),
+        ]);
+        build(
+            &mut net,
+            2,
+            &[link(Kind::PointToPoint, &[(1, 10), (2, 20)])],
+        );
+        net.run(500 * SECOND);
+        net.check().unwrap();
+        let fell = |(_, e): &(usize, Event)| {
+            matches!(
+                e,
+                Event::Neighbor {
+                    from: State::Full,
+                    ..
+                } | Event::Dropped { .. }
+            )
+        };
+        assert!(!net.events.iter().any(fell), "{version:?}");
+        let expired: Vec<_> = (net.events.iter())
+            .filter_map(|(r, e)| match e {
+                Event::Expired { id, is_last, .. } if *r == 1 => Some((*id, *is_last)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(expired, [(1, false), (2, true)]);
+        // One whose time has not come does not sign, nor is it taken.
+        net.auth = Auth::Keys(vec![key(1, b"one", 0..START + 100, 0..START + 130)]);
+        let config = net.interface(2, 1, BACKBONE, Kind::PointToPoint, 20);
+        net.with(2, |o, now, out| o.interface_up(config, now, out));
+        net.run(50 * SECOND);
+        assert_eq!(net.state(1, 1, 2), None);
     }
 }
 
