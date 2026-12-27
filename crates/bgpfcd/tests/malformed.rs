@@ -211,12 +211,15 @@ fn a_second_open_ends_the_session() {
 /// RFC 8654 §4: "An implementation that advertises the BGP Extended Message Capability MUST be
 /// capable of receiving a message with a length up to and including 65,535 octets." So also when
 /// it comes with the KEEPALIVE that brings the session up, before anyone has seen to that.
+/// But not before our OPEN: one may be sent "only if the BGP Extended Message Capability was
+/// received from that peer".
 #[test]
 fn a_long_update_right_behind_the_first_keepalive_is_taken() {
     for _ in 0..20 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let d = Daemon::start(listener.local_addr().unwrap().port());
         let mut stream = accept(&listener, &d);
+        stream.read_exact(&mut [0u8; 19]).unwrap();
         let open = OpenMessage::new(
             Asn(65_001),
             HoldTime::new(90).unwrap(),
