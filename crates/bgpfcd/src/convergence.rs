@@ -248,7 +248,9 @@ impl Tracker {
         match msg {
             RibMsg::PeerUp { peer, session, .. } => {
                 let promised = (session.restart.as_ref()).is_some_and(|r| r.peer.is_some());
-                let families = session.receive_families.clone();
+                // RFC 4724 §2: the marker comes for what the neighbor exchanges with us. One that
+                // we take and it did not advertise it need not even know.
+                let families = session.families.clone();
                 self.state.up(*peer, families, promised, now);
             }
             RibMsg::Update { peer, .. } => self.state.heard(*peer, now),

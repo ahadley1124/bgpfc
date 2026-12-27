@@ -2774,6 +2774,39 @@ mod tests {
         }
     }
 
+    /// RFC 4724 §2: a neighbor that promises to mark the end does so for the families that it
+    /// has too, and not for all that we would take.
+    #[test]
+    fn a_start_waits_for_the_families_of_both_sides_alone() {
+        use crate::convergence::{Convergence, Stage, Tracker};
+        let (peer, now) = (ip("192.0.2.1"), Instant::now());
+        let mut msg = up("192.0.2.1", 65_001, PeerKind::External);
+        let RibMsg::PeerUp { session, .. } = &mut msg else {
+            unreachable!();
+        };
+        session.receive_families = vec![V4, AddressFamily::IPV6_UNICAST];
+        session.restart = Some(Box::new(bgpfc_fsm::Restart {
+            peer: Some(bgpfc_fsm::PeerRestart {
+                restart_time: bgpfc_wire::types::RestartTime::new(120).unwrap(),
+                restarting: false,
+                notification: false,
+                families: Vec::new(),
+                takes_long_lived: false,
+                long_lived: Vec::new(),
+            }),
+        }));
+        let (tx, rx) = sync_channel(1);
+        let state = Convergence::new([peer], Duration::from_secs(180), now);
+        let mut tracker = Tracker::new(state, tx);
+        tracker.before(&msg, now);
+        tracker.go_on(true, true, now, Vec::new);
+        assert_eq!(tracker.report(now).stage, Stage::Learning);
+        tracker.before(&RibMsg::EndOfRib { peer, family: V4 }, now);
+        tracker.go_on(true, true, now, Vec::new);
+        assert_eq!(tracker.report(now).stage, Stage::Converged(Duration::ZERO));
+        assert!(matches!(rx.try_recv(), Ok(crate::CoordMsg::Converged(_))));
+    }
+
     /// UPDATEs that are there together share a batch; whatever comes between
     /// them does not overtake those before it, and one that comes alone waits for
     /// nothing.
