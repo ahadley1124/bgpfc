@@ -1,15 +1,14 @@
 # 007: main with everything that is finished
 
-**Commit:** `58cc544`, the tip of `main` when this was written. For the **desktop**: stop what else runs there
-first.
+**Commit:** `8d15a50`, the tip of `main` when this was written (00:42 UTC). For the **desktop**: stop what else runs there
+first. If it runs on `58cc544` already, go on with that: what came since makes no difference to times and memory.
 
-    git fetch origin main && git checkout --detach 58cc544
+    git fetch origin main && git checkout --detach 8d15a50
 
-It has all 89 commits of requests 005 and 006, the change for neighbors that read slowly (number 88) included. That came right
+It has numbers 1 to 98 of requests 005 and 006, with the repairs that came of interop, the change for neighbors that read slowly (number 88) included. That came right
 after the rest, so there is this one request in place of the two that were announced.
 
-**Before it:** what failed in interop on number 86, as in request 006, item 2, which decides whether something of this
-has to be repaired first. **After it:** items 3 and 4 there; while times are measured, nothing else is to run.
+What comes before and after it is in request 006. While times are measured, nothing else is to run.
 
 **Build:** `scripts/build.sh`, and what it installs. Measure nothing else.
 

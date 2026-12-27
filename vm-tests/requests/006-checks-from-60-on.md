@@ -11,7 +11,7 @@ Numbers 1 to 59 of request 005 stay as they are, on branch `checks`, with the re
   any after it.
 - 87 to 89 are new.
 
-**Who does what, from 00:35 UTC on.** Numbers 1 to 89 have passed and are on `main`, thank you.
+**Who does what, from 00:35 UTC on.** Numbers 1 to 98 have passed and are on `main`, thank you.
 
 - **Desktop, in this order:**
   1. **Request 007**, the test of `main`, but for its long run. What failed in interop on number 86 need not be verified first
