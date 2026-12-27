@@ -35,7 +35,12 @@ use crate::coordinator::PeerTable;
 use crate::messages::{FibMsg, NewPolicies, PAGE, RibMsg, RibQuery, RibReply, RibSettings, Which};
 use crate::restart::RestartState;
 use crate::rib::Transitions;
-use crate::{RIB_QUEUE, bmp, planes, rib};
+use crate::{bmp, planes, rib};
+
+/// Messages that a part may have queued before the hub waits for it. Those that wait for the hub
+/// are bounded as well (`RIB_QUEUE`). With 64 one neighbor's table is there a tenth sooner, but
+/// takes a third more memory at its peak.
+const PART_QUEUE: usize = 4;
 
 /// How many parts the table has: decided at the start, and never changed.
 static PARTS: AtomicUsize = AtomicUsize::new(1);
@@ -687,7 +692,7 @@ pub(crate) fn spawn(
         .collect();
     let mut parts = Vec::with_capacity(of);
     for (index, rib) in ribs.into_iter().enumerate() {
-        let (tx, rx) = sync_channel(RIB_QUEUE);
+        let (tx, rx) = sync_channel(PART_QUEUE);
         parts.push(tx);
         let part = Part {
             shard: Shard { index, of },
