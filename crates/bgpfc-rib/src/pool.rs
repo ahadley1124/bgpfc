@@ -16,6 +16,7 @@
 //!
 //! After the routes, the sets are what a table takes most memory for: it has one
 //! for every five or six routes. Here each costs 32 octets and about 10 to find it by.
+//! The communities of several sets are there once ([`ListPool`]).
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
@@ -27,6 +28,7 @@ use bgpfc_wire::types::Asn;
 
 use crate::Held;
 use crate::attr_set::{AttrSet, Undo};
+use crate::lists::ListPool;
 use crate::nexthop::Target;
 use crate::prefix_map::{Buckets, Key};
 use crate::store::{Hint, PeerId, Route, Verdicts};
@@ -213,6 +215,8 @@ impl Undos {
 pub struct AttrPool<S = RandomState> {
     entries: Vec<Entry>,
     undos: Undos,
+    /// The communities of the sets.
+    lists: ListPool,
     /// The first free entry.
     free: u32,
     /// How many entries are not.
@@ -406,6 +410,7 @@ impl<S: BuildHasher> AttrPool<S> {
         AttrPool {
             entries: Vec::new(),
             undos: Undos::default(),
+            lists: ListPool::default(),
             free: NONE,
             used: 0,
             index: Buckets::default(),
@@ -435,6 +440,9 @@ impl<S: BuildHasher> AttrPool<S> {
         if self.index.len() >= 2 * self.swept_at.max(1024) {
             self.sweep();
         }
+        let mut attrs = attrs;
+        // Before others have it.
+        self.lists.share(&mut attrs);
         let attrs = match &self.common {
             // One that is in a pool stays as it is.
             Some(common) if attrs.place().0.load(Relaxed) == NONE => common.one(attrs),
@@ -502,6 +510,7 @@ impl<S: BuildHasher> AttrPool<S> {
             hop: NONE,
         });
         self.index.insert_new(hash, n);
+        self.lists.note_change();
         if attrs.place().0.load(Relaxed) == COMMON {
             self.last.store(n, Relaxed);
         } else {
@@ -636,6 +645,7 @@ impl<S: BuildHasher> AttrPool<S> {
         if self.used == 0 {
             // The last one: back to nothing.
             self.entries = Vec::new();
+            self.lists = ListPool::default();
             self.free = NONE;
             return;
         }
@@ -675,6 +685,7 @@ impl<S: BuildHasher> AttrPool<S> {
         // invariant: the entry of a set has it.
         let hash = self.hash(self.entries[index(n)].attrs.as_ref().unwrap());
         self.index.remove_by(hash, |m| *m == n);
+        self.lists.note_change();
         self.free(index(n));
     }
 
@@ -871,6 +882,14 @@ impl<S: BuildHasher> AttrPool<S> {
             && self.came_as(self.entry(packed), route.received.as_ref())
     }
 
+    /// The communities of the sets.
+    ///
+    /// Time: O(1).
+    #[cfg(test)]
+    pub(crate) fn lists(&self) -> &ListPool {
+        &self.lists
+    }
+
     /// Heap octets, but for the sets themselves.
     ///
     /// Time: O(n).
@@ -880,6 +899,7 @@ impl<S: BuildHasher> AttrPool<S> {
             + self.undos.all.capacity() * size_of::<(Option<Arc<Undo>>, u32)>()
             + self.undos.places.len() * size_of::<Undo>()
             + self.index.heap_bytes()
+            + self.lists.heap_bytes()
     }
 
     /// Check that `routes`, all there are, are what the entries say.
