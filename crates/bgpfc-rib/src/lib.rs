@@ -1678,7 +1678,7 @@ struct Scratch {
     /// the interner once nothing else of the UPDATE holds them.
     released: Vec<Arc<AttrSet>>,
     /// What import policy made of the attributes of the UPDATE last.
-    made: Option<Made>,
+    made: LastByImport,
     /// What the input comes to for the counts of the peer it is of.
     counts: Counts,
     /// Families in which import policy dropped a route of the UPDATE,
@@ -1714,6 +1714,41 @@ struct Made {
     did: usize,
     /// What came of it, interned.
     attrs: Arc<AttrSet>,
+}
+
+/// The last thing that import policy made: of the neighbor whose UPDATE it is, or of each of
+/// some neighbors while the routes of all are judged again, destination by destination.
+#[derive(Debug, Default)]
+struct LastByImport {
+    one: Option<Made>,
+    each: Vec<Option<Made>>,
+}
+
+impl LastByImport {
+    /// Routes of several neighbors come.
+    fn expect_all(&mut self) {
+        self.each.resize_with(64, || None);
+    }
+
+    /// Of the neighbor `addr`, or of another with the same place.
+    ///
+    /// Time: O(1).
+    fn of(&mut self, addr: IpAddr) -> &mut Option<Made> {
+        if self.each.is_empty() {
+            return &mut self.one;
+        }
+        let last = match addr {
+            IpAddr::V4(a) => a.octets()[3],
+            IpAddr::V6(a) => a.octets()[15],
+        };
+        &mut self.each[usize::from(last % 64)]
+    }
+
+    /// The sets that it holds, which it forgets.
+    fn take(&mut self) -> impl Iterator<Item = Arc<AttrSet>> + use<> {
+        let each = std::mem::take(&mut self.each).into_iter().flatten();
+        (self.one.take().into_iter().chain(each)).flat_map(|m| [m.of, m.attrs])
+    }
 }
 
 impl Made {
@@ -2911,10 +2946,10 @@ impl Rib {
         self.s.emit(&mut scratch.batches, out);
         let memberships = (scratch.dirty.iter()).any(|d| d.family == AddressFamily::ROUTE_TARGET);
         scratch.dirty.clear();
-        let made = scratch.made.take().map(|m| [m.of, m.attrs]);
-        for a in scratch.released.drain(..).chain(made.into_iter().flatten()) {
+        for a in scratch.released.drain(..).chain(scratch.made.take()) {
             self.s.nexthops.pool.release(a);
         }
+        self.s.nexthops.pool.end_again();
         scratch.trim();
         self.settle_next_hops(now, out);
         self.send_held_back(now, out);
@@ -5689,7 +5724,7 @@ fn receive(
     cx.flows.learn(unicast, &cx.names, family, prefix);
     let unused = unused(&cx.flows, prefix, info, part.attrs, damped);
     let judged = judge(
-        (&*cx.policies, &mut scratch.made),
+        (&*cx.policies, scratch.made.of(info.addr)),
         cx.acting,
         &mut *nexthops,
         info,

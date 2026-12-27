@@ -12,8 +12,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bgpfc_rib::{Output, PeerInfo, Rib, Sink};
-use bgpfc_rpki::{AffectedPrefixes, ValidationChange, ValidationSource, Vrp, VrpSet};
+use bgpfc_rib::{AttrSet, Imported, Output, PeerInfo, Policies, Rib, Sink, Verdict};
+use bgpfc_rpki::{AffectedPrefixes, RovState, ValidationChange, ValidationSource, Vrp, VrpSet};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
 use bgpfc_wire::community::Community;
@@ -97,6 +97,54 @@ fn withdrawal(prefix: Prefix) -> DecodedUpdate {
     }
 }
 
+/// Import policy that gives every route one more community.
+struct Marking(u32);
+
+impl Policies for Marking {
+    fn import(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        attrs: &AttrSet,
+        _: RovState,
+    ) -> Imported {
+        let mut a = attrs.unpack();
+        let mut all = a.communities.to_vec();
+        all.push(Community(self.0));
+        all.sort_unstable();
+        a.communities = all.into();
+        Verdict::Modified(a.into()).into()
+    }
+
+    /// It does the same to all with the same attributes, as most policies do.
+    fn import_next(
+        &self,
+        route: (&PeerInfo, AddressFamily, Prefix),
+        attrs: &AttrSet,
+        rov: RovState,
+        last: &mut Option<usize>,
+    ) -> (Option<Verdict>, Option<RovState>, bool) {
+        if last.replace(0).is_some() {
+            return (None, None, false);
+        }
+        let (peer, family, prefix) = route;
+        let made = self.import(peer, family, prefix, attrs, rov);
+        (Some(made.verdict), made.rov, false)
+    }
+
+    fn export(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        _: &AttrSet,
+        _: RovState,
+    ) -> Verdict {
+        Verdict::Accept
+    }
+}
+
 struct Nowhere;
 
 impl Sink for Nowhere {
@@ -136,6 +184,22 @@ fn some(routes: u32, offset: u32) -> Vec<u32> {
     (0..TIMES)
         .map(|k| (k * step + offset % step) * PER_PATH + offset % PER_PATH)
         .collect()
+}
+
+/// Every route goes through another import policy, twice: first it was changed by none.
+fn import_again(rib: &mut Rib, peers: u8, routes: u32, now: Instant) {
+    let all: Vec<IpAddr> = (1..=peers).map(addr).collect();
+    for (what, mark) in [
+        ("import policy marks", 0xfa00_0001),
+        ("and marks otherwise", 0xfa00_0002),
+    ] {
+        next(what, routes * u32::from(peers));
+        rib.set_policies(Box::new(Marking(mark)), &[], now, &mut Nowhere);
+        rib.reimport(&all, now, &mut Nowhere);
+        while rib.is_importing() {
+            rib.import_more(now, &mut Nowhere);
+        }
+    }
 }
 
 fn main() {
@@ -240,6 +304,7 @@ fn main() {
     for i in 101..111 {
         rib.peer_down(addr(i), now, &mut Nowhere);
     }
+    import_again(&mut rib, peers, routes, now);
     next("end", 1);
     black_box(&rib);
 }
