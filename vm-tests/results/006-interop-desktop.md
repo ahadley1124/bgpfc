@@ -15,8 +15,8 @@ For the `threads 1` runs the test harness (`interop/src/lib.rs`, `start_bgpfcd`)
 | `igp::a_restart_loses_nothing_with_the_hooks` | FAIL, FAIL, FAIL |  |
 | `vpn::a_vpn_over_srv6_with_frr` | FAIL, FAIL, FAIL |  |
 | `vpn::labels_of_our_own_with_frr` | pass, pass, pass |  |
-| `bird_rip::the_same_rip_does_the_same` | FAIL, running, - |  |
-| `bird_rip::the_same_ripng_does_the_same` | not yet |  |
+| `bird_rip::the_same_rip_does_the_same` | FAIL, FAIL, FAIL |  |
+| `bird_rip::the_same_ripng_does_the_same` | FAIL, stopped |  |
 
 ## `matrix::ipv6_routes_reach_frr_and_bird`
 
@@ -1568,6 +1568,514 @@ failures:
     the_same_rip_does_the_same
 
 test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 415.77s
+
+error: test failed, to rerun pass `-p interop --test bird_rip`
+````
+
+## `bird_rip::the_same_ripng_does_the_same`
+
+Output of `run1`:
+
+````
+
+running 1 test
+test the_same_ripng_does_the_same ... FAILED
+
+failures:
+
+---- the_same_ripng_does_the_same stdout ----
+
+thread 'the_same_ripng_does_the_same' (923355) panicked at interop/tests/bird_rip.rs:274:5:
+2026-12-27T00:53:34.628Z INFO  msg="bgpfcd starting" version=1.1.0 config=/tmp/bgpfc-interop-bs3354/bird-1.conf netns=- vrf=- local_as=AS64512 router_id=192.0.2.1 fib_mode=install rpki=disabled enforcement=off startup=accept
+2026-12-27T00:53:34.628Z WARN  msg="running as root; consider --user or capabilities (README, Run)"
+2026-12-27T00:53:34.629Z INFO  msg="kernel: table read" routes=5 links=3 reason=startup
+2026-12-27T00:53:34.629Z INFO  msg="listening" address=[::]:179
+2026-12-27T00:53:34.629Z INFO  msg="socket for bird's commands" path=/tmp/bgpfc-interop-bs3354/run.ctl
+2026-12-27T00:53:34.630Z INFO  msg="route table" threads=12
+2026-12-27T00:53:34.630Z INFO  msg="bgpfc-igpd started" pid=925070
+2026-12-27T00:53:34.634Z INFO  msg="bgpfc-igpd started" router_id=192.0.2.1 fib=dry-run
+2026-12-27T00:53:34.635Z INFO  msg="fib: changes" mode=install install=4 delete=0 failed=0 prefixes=2001:db8:a1::/48,2001:db8:a2::/48,2001:db8:a3::/48,2001:db8:a4::/48
+2026-12-27T00:53:34.635Z INFO  msg="rip: interface" rip=r interface=vbs3354a state=up
+2026-12-27T00:53:34.635Z INFO  msg="rip: interface" rip=r interface=vbs3354a2 state=up
+2026-12-27T00:53:34.635Z INFO  msg="rip: neighbor" rip=r interface=vbs3354a address=fe80::54ae:82ff:fe1e:2bce state=heard
+2026-12-27T00:53:34.635Z WARN  msg="rip: packet dropped" rip=r interface=vbs3354a2 from=fe80::f857:e9ff:fe18:8a37 why="wrong TTL (64)" and_before=0
+2026-12-27T00:53:34.636Z INFO  msg="bgp converged" seconds=0 waited_in_vain_for=-
+2026-12-27T00:53:35.635Z INFO  msg="fib: changes" mode=install install=3 delete=0 failed=0 prefixes=2001:db8:b1::/48,2001:db8:b2::/48,2001:db8:b3::/48
+2026-12-27T00:53:40.328Z INFO  msg="rip: neighbor" rip=r interface=vbs3354a2 address=fe80::f857:e9ff:fe18:8a37 state=heard
+2026-12-27T00:53:40.329Z INFO  msg="fib: changes" mode=install install=4 delete=0 failed=0 prefixes=2001:db8:8::/64,2001:db8:b1::/48,2001:db8:c1::/48,2001:db8:c2::/48
+2026-12-27T00:54:09.384Z INFO  msg="protocols switched" protocols=r to=disabled
+2026-12-27T00:54:09.384Z INFO  msg="bgpfcd is gone"
+2026-12-27T00:54:09.384Z INFO  msg="stopping"
+2026-12-27T00:54:09.384Z INFO  msg="rip: interface" rip=r interface=vbs3354a state=down
+2026-12-27T00:54:09.384Z INFO  msg="rip: neighbor" rip=r interface=vbs3354a address=fe80::54ae:82ff:fe1e:2bce state=gone
+2026-12-27T00:54:09.384Z INFO  msg="rip: interface" rip=r interface=vbs3354a2 state=down
+2026-12-27T00:54:09.384Z INFO  msg="rip: neighbor" rip=r interface=vbs3354a2 address=fe80::f857:e9ff:fe18:8a37 state=gone
+2026-12-27T00:54:09.385Z INFO  msg="fib: changes" mode=install install=0 delete=6 failed=0 prefixes=2001:db8:8::/64,2001:db8:b1::/48,2001:db8:b2::/48,2001:db8:b3::/48,2001:db8:c1::/48,2001:db8:c2::/48
+2026-12-27T00:54:09.394Z INFO  msg="bgpfc-igpd ended" status="exit status: 0"
+2026-12-27T00:54:54.578Z INFO  msg="protocols switched" protocols=r to=enabled
+2026-12-27T00:54:54.578Z INFO  msg="bgpfc-igpd started" pid=925465
+2026-12-27T00:54:54.581Z INFO  msg="bgpfc-igpd started" router_id=192.0.2.1 fib=dry-run
+2026-12-27T00:54:54.581Z INFO  msg="rip: interface" rip=r interface=vbs3354a state=up
+2026-12-27T00:54:54.581Z INFO  msg="rip: interface" rip=r interface=vbs3354a2 state=up
+2026-12-27T00:54:54.581Z INFO  msg="rip: neighbor" rip=r interface=vbs3354a address=fe80::54ae:82ff:fe1e:2bce state=heard
+2026-12-27T00:54:54.581Z WARN  msg="rip: packet dropped" rip=r interface=vbs3354a2 from=fe80::f857:e9ff:fe18:8a37 why="wrong TTL (64)" and_before=0
+2026-12-27T00:54:54.582Z INFO  msg="fib: changes" mode=install install=3 delete=0 failed=0 prefixes=2001:db8:b1::/48,2001:db8:b2::/48,2001:db8:b3::/48
+2026-12-27T00:54:56.361Z INFO  msg="rip: neighbor" rip=r interface=vbs3354a2 address=fe80::f857:e9ff:fe18:8a37 state=heard
+2026-12-27T00:54:56.363Z INFO  msg="fib: changes" mode=install install=4 delete=0 failed=0 prefixes=2001:db8:8::/64,2001:db8:b1::/48,2001:db8:c1::/48,2001:db8:c2::/48
+2026-12-27T00:55:07.421Z INFO  msg="bgpfcd is gone"
+2026-12-27T00:55:07.421Z INFO  msg="stopping"
+2026-12-27T00:55:07.421Z INFO  msg="rip: interface" rip=r interface=vbs3354a state=down
+2026-12-27T00:55:07.421Z INFO  msg="rip: neighbor" rip=r interface=vbs3354a address=fe80::54ae:82ff:fe1e:2bce state=gone
+2026-12-27T00:55:07.421Z INFO  msg="rip: interface" rip=r interface=vbs3354a2 state=down
+2026-12-27T00:55:07.421Z INFO  msg="rip: neighbor" rip=r interface=vbs3354a2 address=fe80::f857:e9ff:fe18:8a37 state=gone
+2026-12-27T00:55:07.421Z INFO  msg="protocols switched" protocols=r to=disabled
+2026-12-27T00:55:07.421Z INFO  msg="protocols switched" protocols=r to=enabled
+2026-12-27T00:55:07.422Z INFO  msg="fib: changes" mode=install install=0 delete=6 failed=0 prefixes=2001:db8:8::/64,2001:db8:b1::/48,2001:db8:b2::/48,2001:db8:b3::/48,2001:db8:c1::/48,2001:db8:c2::/48
+2026-12-27T00:55:07.431Z INFO  msg="bgpfc-igpd ended" status="exit status: 0"
+2026-12-27T00:55:07.431Z ERROR msg="bgpfc-igpd ended, and is started again" in_seconds=1
+2026-12-27T00:55:08.431Z INFO  msg="bgpfc-igpd started" pid=925681
+2026-12-27T00:55:08.434Z INFO  msg="bgpfc-igpd started" router_id=192.0.2.1 fib=dry-run
+2026-12-27T00:55:08.435Z INFO  msg="rip: interface" rip=r interface=vbs3354a state=up
+2026-12-27T00:55:08.435Z INFO  msg="rip: interface" rip=r interface=vbs3354a2 state=up
+2026-12-27T00:55:08.435Z INFO  msg="rip: neighbor" rip=r interface=vbs3354a address=fe80::54ae:82ff:fe1e:2bce state=heard
+2026-12-27T00:55:08.435Z WARN  msg="rip: packet dropped" rip=r interface=vbs3354a2 from=fe80::f857:e9ff:fe18:8a37 why="wrong TTL (64)" and_before=0
+2026-12-27T00:55:08.436Z INFO  msg="fib: changes" mode=install install=3 delete=0 failed=0 prefixes=2001:db8:b1::/48,2001:db8:b2::/48,2001:db8:b3::/48
+2026-12-27T00:55:09.362Z INFO  msg="rip: neighbor" rip=r interface=vbs3354a2 address=fe80::f857:e9ff:fe18:8a37 state=heard
+2026-12-27T00:55:09.436Z INFO  msg="fib: changes" mode=install install=4 delete=0 failed=0 prefixes=2001:db8:8::/64,2001:db8:b1::/48,2001:db8:c1::/48,2001:db8:c2::/48
+2026-12-27T00:55:40.710Z INFO  msg="reloaded" summary="added 0 removed 0 reset 0 policy 0 interval 0 limit 0 paths 0 unchanged 0"
+2026-12-27T00:56:44.650Z INFO  msg="rip: interface" rip=r interface=vbs3354a2 state=down
+2026-12-27T00:56:44.650Z INFO  msg="rip: neighbor" rip=r interface=vbs3354a2 address=fe80::f857:e9ff:fe18:8a37 state=gone
+2026-12-27T00:56:44.750Z INFO  msg="fib: changes" mode=install install=0 delete=4 failed=0 prefixes=2001:db8:8::/64,2001:db8:b1::/48,2001:db8:c1::/48,2001:db8:c2::/48
+2026-12-27T00:56:49.470Z INFO  msg="fib: changes" mode=install install=1 delete=0 failed=0 prefixes=2001:db8:b1::/48
+2026-12-27T00:56:58.785Z INFO  msg="rip: interface" rip=r interface=vbs3354a2 state=up
+2026-12-27T00:57:01.788Z INFO  msg="rip: neighbor" rip=r interface=vbs3354a2 address=fe80::f857:e9ff:fe18:8a37 state=heard
+2026-12-27T00:57:06.383Z INFO  msg="fib: changes" mode=install install=4 delete=0 failed=0 prefixes=2001:db8:8::/64,2001:db8:b1::/48,2001:db8:c1::/48,2001:db8:c2::/48
+2026-12-27T00:57:16.835Z INFO  msg="shutting down" signal=Term
+2026-12-27T00:57:17.136Z INFO  msg="bgpfcd is gone"
+2026-12-27T00:57:17.136Z INFO  msg="stopping"
+2026-12-27T00:57:17.136Z INFO  msg="rip: interface" rip=r interface=vbs3354a state=down
+2026-12-27T00:57:17.136Z INFO  msg="rip: neighbor" rip=r interface=vbs3354a address=fe80::54ae:82ff:fe1e:2bce state=gone
+2026-12-27T00:57:17.136Z INFO  msg="rip: interface" rip=r interface=vbs3354a2 state=down
+2026-12-27T00:57:17.136Z INFO  msg="rip: neighbor" rip=r interface=vbs3354a2 address=fe80::f857:e9ff:fe18:8a37 state=gone
+2026-12-27T00:57:17.146Z INFO  msg="bgpfc-igpd ended" status="exit status: 0"
+2026-12-27T00:57:17.147Z INFO  msg="fib: changes" mode=install install=0 delete=10 failed=0 prefixes=2001:db8:8::/64,2001:db8:a1::/48,2001:db8:a2::/48,2001:db8:a3::/48,2001:db8:a4::/48,2001:db8:b1::/48,2001:db8:b2::/48,2001:db8:b3::/48,...
+2026-12-27T00:57:17.147Z INFO  msg="bgpfcd stopped"
+
+=== show route all, after the start
+--- BIRD
+2001:db8:8::/64      unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	Type: RIP univ
+	RIP.metric: 2
+	RIP.tag: 0000
+2001:db8:a1::/48     blackhole [own TIME] * (200)
+	Type: static univ
+2001:db8:a2::/48     unicast [own TIME] * (200)
+	via 2001:db8:9::2 on vbs3354a
+	Type: static univ
+	RIP.metric: 3
+2001:db8:a3::/48     unreachable [own TIME] * (200)
+	Type: static univ
+	RIP.metric: 4
+	RIP.tag: 0009
+2001:db8:a4::/48     unicast [own TIME] * (200)
+	via 2001:db8:8::2 on vbs3354a2
+	Type: static univ
+2001:db8:b1::/48     unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	Type: RIP univ
+	RIP.metric: 2
+	RIP.tag: 0000
+2001:db8:b2::/48     unicast [r TIME] * (120/7) [004d]
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	Type: RIP univ
+	RIP.metric: 7
+	RIP.tag: 004d
+2001:db8:b3::/48     unicast [r TIME] * (120/3)
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	Type: RIP univ
+	RIP.metric: 3
+	RIP.tag: 0000
+2001:db8:c1::/48     unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	Type: RIP univ
+	RIP.metric: 2
+	RIP.tag: 0000
+2001:db8:c2::/48     unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	Type: RIP univ
+	RIP.metric: 2
+	RIP.tag: 0000
+Table master6:
+--- we
+2001:db8:8::/64      unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	preference: 120
+	source: RIP
+	rip_metric: 2
+	rip_tag: 0000
+2001:db8:a1::/48     blackhole [own TIME] * (200)
+	preference: 200
+	source: static
+2001:db8:a2::/48     unicast [own TIME] * (200)
+	via 2001:db8:9::2 on vbs3354a
+	preference: 200
+	source: static
+	rip_metric: 3
+2001:db8:a3::/48     unreachable [own TIME] * (200)
+	preference: 200
+	source: static
+	rip_metric: 4
+	rip_tag: 0009
+2001:db8:a4::/48     unicast [own TIME] * (200)
+	via 2001:db8:8::2 on vbs3354a2
+	preference: 200
+	source: static
+2001:db8:b1::/48     unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	preference: 120
+	source: RIP
+	rip_metric: 2
+	rip_tag: 0000
+2001:db8:b2::/48     unicast [r TIME] * (120/7) [004d]
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	preference: 120
+	source: RIP
+	rip_metric: 7
+	rip_tag: 004d
+2001:db8:b3::/48     unicast [r TIME] * (120/3)
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	preference: 120
+	source: RIP
+	rip_metric: 3
+	rip_tag: 0000
+2001:db8:c1::/48     unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	preference: 120
+	source: RIP
+	rip_metric: 2
+	rip_tag: 0000
+2001:db8:c2::/48     unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	preference: 120
+	source: RIP
+	rip_metric: 2
+	rip_tag: 0000
+Table master6:
+=== show route where rip_tag = 77 all, after the start
+--- BIRD
+2001:db8:b2::/48     unicast [r TIME] * (120/7) [004d]
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	Type: RIP univ
+	RIP.metric: 7
+	RIP.tag: 004d
+Table master6:
+--- we
+2001:db8:b2::/48     unicast [r TIME] * (120/7) [004d]
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	preference: 120
+	source: RIP
+	rip_metric: 7
+	rip_tag: 004d
+Table master6:
+=== show protocols all r, after the start
+--- BIRD
+
+    Input filter:   (unnamed)
+    Output filter:  (unnamed)
+    Preference:     120
+    Route change stats:     received   rejected   filtered    ignored   accepted
+    Routes:         6 imported, 9 exported, 6 preferred
+    State:          UP
+    Table:          master6
+  Channel ipv6
+Name       Proto      Table      State  Since         Info
+r          RIP        master6    up TIME
+--- we
+
+    Export state:   READY
+    Import state:   UP
+    Input filter:   (unnamed)
+    Output filter:  (unnamed)
+    Preference:     120
+    Route change stats:     received   rejected   filtered    ignored   RX limit      limit   accepted
+    Routes:         6 imported, 9 exported, 6 preferred
+    State:          UP
+    Table:          master6
+  Channel ipv6
+  Created: TIME
+Name       Proto      Table      State  Since         Info
+r          RIP        master6    up TIME
+=== show route all, after disable r
+--- BIRD
+2001:db8:a1::/48     blackhole [own TIME] * (200)
+	Type: static univ
+2001:db8:a2::/48     unicast [own TIME] * (200)
+	via 2001:db8:9::2 on vbs3354a
+	Type: static univ
+	RIP.metric: 3
+2001:db8:a3::/48     unreachable [own TIME] * (200)
+	Type: static univ
+	RIP.metric: 4
+	RIP.tag: 0009
+2001:db8:a4::/48     unicast [own TIME] * (200)
+	via 2001:db8:8::2 on vbs3354a2
+	Type: static univ
+Table master6:
+--- we
+2001:db8:a1::/48     blackhole [own TIME] * (200)
+	preference: 200
+	source: static
+2001:db8:a2::/48     unicast [own TIME] * (200)
+... 819 lines left out ...
+	RIP.tag: 0000
+Table master6:
+--- we
+2001:db8:a1::/48     blackhole [own TIME] * (200)
+	preference: 200
+	source: static
+2001:db8:a2::/48     unicast [own TIME] * (200)
+	via 2001:db8:9::2 on vbs3354a
+	preference: 200
+	source: static
+	rip_metric: 3
+2001:db8:a3::/48     unreachable [own TIME] * (200)
+	preference: 200
+	source: static
+	rip_metric: 4
+	rip_tag: 0009
+2001:db8:a4::/48     unicast [own TIME] * (200)
+	via 2001:db8:8::2 on vbs3354a2
+	preference: 200
+	source: static
+2001:db8:b1::/48     unicast [r TIME] * (120/3)
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	preference: 120
+	from: fe80::54ae:82ff:fe1e:2bce
+	source: RIP
+	rip_metric: 3
+	rip_tag: 0000
+2001:db8:b2::/48     unicast [r TIME] * (120/6) [004d]
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	preference: 120
+	from: fe80::54ae:82ff:fe1e:2bce
+	source: RIP
+	rip_metric: 6
+	rip_tag: 004d
+2001:db8:b3::/48     unicast [r TIME] * (120/2)
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	preference: 120
+	from: fe80::54ae:82ff:fe1e:2bce
+	source: RIP
+	rip_metric: 2
+	rip_tag: 0000
+Table master6:
+=== show route where rip_tag = 77 all, after the link is down
+--- BIRD
+2001:db8:b2::/48     unicast [r TIME] * (120/6) [004d]
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	Type: RIP univ
+	RIP.metric: 6
+	RIP.tag: 004d
+Table master6:
+--- we
+2001:db8:b2::/48     unicast [r TIME] * (120/6) [004d]
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	preference: 120
+	from: fe80::54ae:82ff:fe1e:2bce
+	source: RIP
+	rip_metric: 6
+	rip_tag: 004d
+Table master6:
+=== show protocols all r, after the link is down
+--- BIRD
+
+    Input filter:   (unnamed)
+    Output filter:  (unnamed)
+    Preference:     120
+    Route change stats:     received   rejected   filtered    ignored   accepted
+    Routes:         3 imported, 3 exported, 3 preferred
+    State:          UP
+    Table:          master6
+  Channel ipv6
+Name       Proto      Table      State  Since         Info
+r          RIP        master6    up TIME
+--- we
+
+    Export state:   READY
+    Import state:   UP
+    Input filter:   (unnamed)
+    Output filter:  (unnamed)
+    Preference:     120
+    Route change stats:     received   rejected   filtered    ignored   RX limit      limit   accepted
+    Routes:         3 imported, 3 exported, 3 preferred
+    State:          UP
+    Table:          master6
+  Channel ipv6
+  Created: TIME
+Name       Proto      Table      State  Since         Info
+r          RIP        master6    up TIME
+=== show route all, after the link is up
+--- BIRD
+2001:db8:8::/64      unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	Type: RIP univ
+	RIP.metric: 2
+	RIP.tag: 0000
+2001:db8:a1::/48     blackhole [own TIME] * (200)
+	Type: static univ
+2001:db8:a2::/48     unicast [own TIME] * (200)
+	via 2001:db8:9::2 on vbs3354a
+	Type: static univ
+	RIP.metric: 3
+2001:db8:a3::/48     unreachable [own TIME] * (200)
+	Type: static univ
+	RIP.metric: 4
+	RIP.tag: 0009
+2001:db8:a4::/48     unicast [own TIME] * (200)
+	via 2001:db8:8::2 on vbs3354a2
+	Type: static univ
+2001:db8:b1::/48     unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	Type: RIP univ
+	RIP.metric: 2
+	RIP.tag: 0000
+2001:db8:b2::/48     unicast [r TIME] * (120/6) [004d]
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	Type: RIP univ
+	RIP.metric: 6
+	RIP.tag: 004d
+2001:db8:b3::/48     unicast [r TIME] * (120/2)
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	Type: RIP univ
+	RIP.metric: 2
+	RIP.tag: 0000
+2001:db8:c1::/48     unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	Type: RIP univ
+	RIP.metric: 2
+	RIP.tag: 0000
+2001:db8:c2::/48     unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	Type: RIP univ
+	RIP.metric: 2
+	RIP.tag: 0000
+Table master6:
+--- we
+2001:db8:8::/64      unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	preference: 120
+	from: fe80::f857:e9ff:fe18:8a37
+	source: RIP
+	rip_metric: 2
+	rip_tag: 0000
+2001:db8:a1::/48     blackhole [own TIME] * (200)
+	preference: 200
+	source: static
+2001:db8:a2::/48     unicast [own TIME] * (200)
+	via 2001:db8:9::2 on vbs3354a
+	preference: 200
+	source: static
+	rip_metric: 3
+2001:db8:a3::/48     unreachable [own TIME] * (200)
+	preference: 200
+	source: static
+	rip_metric: 4
+	rip_tag: 0009
+2001:db8:a4::/48     unicast [own TIME] * (200)
+	via 2001:db8:8::2 on vbs3354a2
+	preference: 200
+	source: static
+2001:db8:b1::/48     unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	preference: 120
+	from: fe80::f857:e9ff:fe18:8a37
+	source: RIP
+	rip_metric: 2
+	rip_tag: 0000
+2001:db8:b2::/48     unicast [r TIME] * (120/6) [004d]
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	preference: 120
+	from: fe80::54ae:82ff:fe1e:2bce
+	source: RIP
+	rip_metric: 6
+	rip_tag: 004d
+2001:db8:b3::/48     unicast [r TIME] * (120/2)
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	preference: 120
+	from: fe80::54ae:82ff:fe1e:2bce
+	source: RIP
+	rip_metric: 2
+	rip_tag: 0000
+2001:db8:c1::/48     unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	preference: 120
+	from: fe80::f857:e9ff:fe18:8a37
+	source: RIP
+	rip_metric: 2
+	rip_tag: 0000
+2001:db8:c2::/48     unicast [r TIME] * (120/2)
+	via fe80::f857:e9ff:fe18:8a37 on vbs3354a2
+	preference: 120
+	from: fe80::f857:e9ff:fe18:8a37
+	source: RIP
+	rip_metric: 2
+	rip_tag: 0000
+Table master6:
+=== show route where rip_tag = 77 all, after the link is up
+--- BIRD
+2001:db8:b2::/48     unicast [r TIME] * (120/6) [004d]
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	Type: RIP univ
+	RIP.metric: 6
+	RIP.tag: 004d
+Table master6:
+--- we
+2001:db8:b2::/48     unicast [r TIME] * (120/6) [004d]
+	via fe80::54ae:82ff:fe1e:2bce on vbs3354a
+	preference: 120
+	from: fe80::54ae:82ff:fe1e:2bce
+	source: RIP
+	rip_metric: 6
+	rip_tag: 004d
+Table master6:
+=== show protocols all r, after the link is up
+--- BIRD
+
+    Input filter:   (unnamed)
+    Output filter:  (unnamed)
+    Preference:     120
+    Route change stats:     received   rejected   filtered    ignored   accepted
+    Routes:         6 imported, 6 exported, 6 preferred
+    State:          UP
+    Table:          master6
+  Channel ipv6
+Name       Proto      Table      State  Since         Info
+r          RIP        master6    up TIME
+--- we
+
+    Export state:   READY
+    Import state:   UP
+    Input filter:   (unnamed)
+    Output filter:  (unnamed)
+    Preference:     120
+    Route change stats:     received   rejected   filtered    ignored   RX limit      limit   accepted
+    Routes:         6 imported, 6 exported, 6 preferred
+    State:          UP
+    Table:          master6
+  Channel ipv6
+  Created: TIME
+Name       Proto      Table      State  Since         Info
+r          RIP        master6    up TIME
+=== end
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+lab logs kept in /tmp/bgpfc-interop-bs3354
+
+
+failures:
+    the_same_ripng_does_the_same
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 443.13s
 
 error: test failed, to rerun pass `-p interop --test bird_rip`
 ````
