@@ -493,7 +493,7 @@ impl PathAttrs {
         true
     }
 
-    /// Whether the attributes are more than an [`AttrSet`](crate::AttrSet) holds, and four times
+    /// Whether the attributes are more than an [`AttrSet`] holds, and four times
     /// what any message does (RFC 8654 §4), so that a policy that made them of a route has to
     /// have it rejected.
     ///

@@ -12,7 +12,7 @@
 //! route went that the label was given for. The label is free again with the last route that
 //! has it.
 //!
-//! In bgpfcd's own language labels are for next hops instead ([`crate::labels`]).
+//! In bgpfcd's own language labels are for next hops instead (`labels.rs`).
 
 use std::collections::HashMap;
 use std::net::IpAddr;

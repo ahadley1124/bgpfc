@@ -6,7 +6,7 @@
 //! main memory. An [`AttrSet`] is therefore one allocation, with what route
 //! selection asks for first and the path after that:
 //! some eighty octets, the counts of its [`Arc`] included. The communities are apart, as many
-//! sets have the same ([`Lists`]), and so is what few routes
+//! sets have the same (`lists.rs`), and so is what few routes
 //! have. [`PathAttrs`] is the same with a field for each attribute, for
 //! making and changing one.
 

@@ -315,7 +315,7 @@ impl crate::Sessions {
     /// The filters for `best`, the best route to `prefix`, may answer otherwise than when the
     /// FIB was given `previous`: tell it and the others that routes go to.
     ///
-    /// Time: as [`Sessions::note_hops`].
+    /// Time: as [`note_hops`](Self::note_hops).
     pub(crate) fn resend(
         &mut self,
         (family, prefix): (AddressFamily, Prefix),
