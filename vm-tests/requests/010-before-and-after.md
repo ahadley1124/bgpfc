@@ -1,12 +1,12 @@
 # 010: the same as 007 with what is there now (for the desktop, when 007 is done)
 
-**Build:** branch `checks-5` at `bffe626` (`git fetch origin checks-5`). The figures of 007 (`8d15a50`) are the ones from before.
+**Build:** branch `checks-5` at `9b520d5` (the same code as `bffe626` and `8883786`) (`git fetch origin checks-5`). The figures of 007 (`8d15a50`) are the ones from before.
 
 Same tables, same settings, 5 runs each, nothing else running:
 
 1. A, C, D, E and the memory 60 seconds after the load, with `threads 1`, `4` and `12`. No BIRD: it is what it was.
 2. A changed import policy on all neighbors (each route gets another community): from the reload until the last UPDATE, and the CPU time. With `threads 1` and
-   `4`, of `8d15a50` and of `bffe626`.
+   `4`, of `8d15a50` and of `9b520d5` (the same code as `bffe626` and `8883786`).
 3. If there is a cache at hand (StayRTR or the test program's): one VRP that changes with a full set of them loaded, from the change to the UPDATE,
    with both builds.
 
