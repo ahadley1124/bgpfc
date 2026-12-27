@@ -899,6 +899,19 @@ pub struct BirdOpts {
     pub export: String,
 }
 
+/// What version 3 of BIRD says of routes, with the names that version 2 has for their attributes:
+/// the tests ask for those, whichever of them is installed.
+fn named_as_before(said: &str) -> String {
+    let named = |line: &str| match line.strip_prefix("\tbgp_") {
+        Some(rest) => match rest.strip_prefix("path: ") {
+            Some(path) => format!("\tBGP.as_path: {path}"),
+            None => format!("\tBGP.{rest}"),
+        },
+        None => line.to_owned(),
+    };
+    said.split_inclusive('\n').map(named).collect()
+}
+
 impl Bird {
     /// Write a config and start BIRD in namespace `ns`.
     ///
@@ -1082,9 +1095,23 @@ impl Bird {
         cmd.args(["-s", self.socket.to_str().expect("path")]);
         cmd.args(args);
         let out = cmd.output().expect("birdc");
-        let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut s = named_as_before(&String::from_utf8_lossy(&out.stdout));
         s.push_str(&String::from_utf8_lossy(&out.stderr));
         s
+    }
+
+    /// Have the protocol `name` reload its routes, `"in"` or `"out"`, by a route refresh or by
+    /// its filters, and say what `birdc` answers. Version 3 has other words for it.
+    ///
+    /// # Panics
+    /// If `birdc` cannot be run.
+    #[must_use]
+    pub fn reload(&self, lab: &Lab, way: &str, name: &str) -> String {
+        let said = self.birdc(lab, &["reload", way, name]);
+        if said.contains("No such command") {
+            return self.birdc(lab, &["reload", "filters", way, name]);
+        }
+        said
     }
 
     /// The control socket, for a `birdc` of others.
@@ -2554,6 +2581,14 @@ mod tests {
     /// otherwise becomes `rtr-stub` on that address in its own process, so
     /// that its recorded pid is the server's. Its `rpki` block passes
     /// `bgpfcd --check`, which does not run the binary.
+    #[test]
+    fn routes_of_version_3_are_named_as_those_of_version_2() {
+        let said = "192.0.2.0/24  unicast [a 1:2:3] * (100) [AS1i]\n\tfrom: 10.0.0.1\n\tbgp_path: 1 2\n\tbgp_med: 7\n";
+        let named = "192.0.2.0/24  unicast [a 1:2:3] * (100) [AS1i]\n\tfrom: 10.0.0.1\n\tBGP.as_path: 1 2\n\tBGP.med: 7\n";
+        assert_eq!(super::named_as_before(said), named);
+        assert_eq!(super::named_as_before(named), named);
+    }
+
     #[test]
     #[ignore = "needs root and iproute2"]
     fn the_fake_routinator_behaves_as_documented() {
