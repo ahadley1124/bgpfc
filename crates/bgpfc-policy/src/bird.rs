@@ -221,6 +221,9 @@ struct Seen<'a> {
     /// The neighbor it is from, or what stands for a source of our own, and its kind.
     from: (IpAddr, PeerKind),
     now: Now<'a>,
+    /// Whether the state that the RIB says is that of the path that the route has: not once a
+    /// policy may have changed it.
+    is_stated: bool,
     /// Whether it has set the next hop itself.
     has_next_hop: bool,
     /// What it has printed of a line.
@@ -376,6 +379,7 @@ pub fn shows(
         names,
         more: Some(more),
         way: None,
+        is_stated: false,
         from: (route.neighbor, route.kind),
         now: Now::Before(route.attrs),
         has_next_hop: false,
@@ -1253,7 +1257,7 @@ impl bgpfc_filter::Route for Seen<'_> {
         let its_own = net == own;
         let state = match (net.prefix(), self.route.egress) {
             (None, _) => RovState::NotFound,
-            (_, None) if its_own && asn == came && self.more.is_none() => of_none(self.route.rov),
+            (_, None) if its_own && asn == came && self.is_stated => of_none(self.route.rov),
             (_, Some(e)) if its_own && asn == path_last(self.path()) => {
                 of_none(e.state(self.path()))
             }
@@ -1432,6 +1436,7 @@ pub(crate) fn run_next(
         names: &of,
         more: None,
         way: Some(names),
+        is_stated: true,
         from: route
             .egress
             .map_or((route.neighbor, route.kind), |e| e.from),
@@ -1786,6 +1791,19 @@ impl Kernel {
         }
     }
 
+    /// What the filters for the kernel, for other tables and for the IGPs ask of the validation
+    /// data.
+    pub(crate) fn checks(&self) -> Checks {
+        let of_igps = self.igps.iter().flat_map(|t| &t.channels);
+        let of_tables = self.crossings.iter().map(|c| &c.1);
+        let given = self.given.iter().flatten();
+        let all = Channels(given.chain(of_igps).chain(of_tables).cloned().collect());
+        Checks {
+            origins: all.uses(Uses::VALIDITY) || all.uses(Uses::ORIGINS),
+            paths: all.uses(Uses::PATHS),
+        }
+    }
+
     /// Which `direct` protocol takes the network `prefix` that the interface `name` has the
     /// address `addr` in, and a carrier if `is_lit`.
     pub(crate) fn direct(
@@ -1851,6 +1869,7 @@ impl Kernel {
             names: &of,
             more: None,
             way: Some(names),
+            is_stated: false,
             from: (route.neighbor, route.kind),
             now: Now::Before(route.attrs),
             has_next_hop: false,
@@ -1890,6 +1909,7 @@ impl Kernel {
             names: &of,
             more: None,
             way: Some(names),
+            is_stated: false,
             from: (route.neighbor, route.kind),
             now: Now::Before(route.attrs),
             has_next_hop: false,
@@ -1926,6 +1946,7 @@ impl Kernel {
             names: &of,
             more: None,
             way: Some(names),
+            is_stated: false,
             from: (route.neighbor, route.kind),
             now: Now::Before(route.attrs),
             has_next_hop: false,

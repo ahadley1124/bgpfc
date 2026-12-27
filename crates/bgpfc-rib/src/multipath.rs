@@ -312,6 +312,38 @@ impl crate::Sessions {
         (before, hops)
     }
 
+    /// The filters for `best`, the best route to `prefix`, may answer otherwise than when the
+    /// FIB was given `previous`: tell it and the others that routes go to.
+    ///
+    /// Time: as [`Sessions::note_hops`].
+    pub(crate) fn resend(
+        &mut self,
+        (family, prefix): (AddressFamily, Prefix),
+        dest: &Destination,
+        best: &Route,
+        previous: Option<Hops>,
+        out: &mut impl Sink,
+    ) {
+        if self.may_share() {
+            self.note_hops(prefix, Some(dest));
+        }
+        let next_hop = self.given(prefix, best);
+        if self.crossings.has(family) {
+            self.cross((family, prefix), Some(best), out);
+        }
+        if self.cx.policies.igps() > 0 {
+            self.tell_igps((family, prefix), Some(best), out);
+        }
+        if next_hop != previous {
+            out.put(Output::Fib(FibChange {
+                family,
+                prefix,
+                next_hop,
+                previous,
+            }));
+        }
+    }
+
     /// What the FIB was given for `prefix`, whose best route is `best`.
     pub(crate) fn given(&self, prefix: Prefix, best: &Route) -> Option<Hops> {
         let hops = match self.several.get(prefix) {
