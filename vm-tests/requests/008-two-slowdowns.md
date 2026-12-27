@@ -23,3 +23,12 @@ to 004 must not get worse: the load of many peers and a peer that goes.
 
 Work on a branch `claude/load-time`, one change a commit, with the gates of AGENTS.md §5, and give in
 `vm-tests/results/008-vm.md` the figures before and after, five runs or more in turns.
+
+## 02:50 UTC: the first part is taken
+
+The seven commits of `claude/load-time` up to `f7887b1` are numbers 115 to 121 of the queue, picked one by one on what came
+since, and read. Two are on `main` already; the other five follow once random files and changes of routes come out as with BIRD.
+So **pull request #464 is not to be merged**: the same would come twice. Please close it once 121 is on `main`, and go on from there on a branch
+that begins at `main`. Nothing here touches `prefix_map.rs`, `shard.rs`, `attr_set.rs`, `apply` or `reader.rs` meanwhile.
+
+Next, as you wrote: one peer that loads a table, and why its time differs so much from run to run.
