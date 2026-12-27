@@ -4,11 +4,10 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use bgpfc_babel::Rtt;
-use bgpfc_babel::auth::{Auth, Key};
+use bgpfc_babel::auth::{Auth, EVER, Key};
 use bgpfc_babel::config::PORT;
 use bgpfc_crypto::{Hash, Mac};
 use bgpfc_filter::parse::Read;
-use bgpfc_filter::{At, Token};
 
 use super::lower::Lower;
 use super::read::{Channel, Protocol, Reader};
@@ -34,7 +33,6 @@ const PRIORITY: u32 = 7;
 pub(super) struct Babel {
     random_router_id: bool,
     interfaces: Vec<BabelInterface>,
-    not_here: Vec<(&'static str, At)>,
 }
 
 /// An `interface` as far as it is read. What is not said depends on the rest.
@@ -70,7 +68,7 @@ const ALGORITHMS: [(&str, Option<Mac>, &str); 14] = [
 impl Reader<'_, '_> {
     pub(super) fn babel_option(&mut self, b: &mut Babel, channels: &mut Vec<Channel>) -> Read<()> {
         if self.phrase("interface")? {
-            let port = self.babel_port(b)?;
+            let port = self.babel_port()?;
             b.interfaces.push(port);
         } else if self.phrase("randomize router id")? {
             b.random_router_id = self.switch()?;
@@ -91,7 +89,7 @@ impl Reader<'_, '_> {
         Ok(())
     }
 
-    fn babel_port(&mut self, b: &mut Babel) -> Read<BabelInterface> {
+    fn babel_port(&mut self) -> Read<BabelInterface> {
         let names = self.interfaces()?;
         if names.iter().any(|n| n.mask.is_none() || n.prefix.is_some()) {
             let why = "Interface name/mask expected, not IP prefix";
@@ -135,7 +133,7 @@ impl Reader<'_, '_> {
                 }
                 let known = self.babel_port_option(&mut port)?
                     || self.babel_packet_option(&mut port)?
-                    || self.babel_secret(b, &mut port)?;
+                    || self.babel_secret(&mut port)?;
                 if !known {
                     return Err(self.p.words.unexpected("an option of an interface")?);
                 }
@@ -245,7 +243,7 @@ impl Reader<'_, '_> {
         Ok(true)
     }
 
-    fn babel_secret(&mut self, b: &mut Babel, port: &mut Port) -> Read<bool> {
+    fn babel_secret(&mut self, port: &mut Port) -> Read<bool> {
         if self.phrase("authentication")? {
             let kinds = [
                 ("none", None),
@@ -262,20 +260,20 @@ impl Reader<'_, '_> {
                 if !self.phrase("password")? && !self.phrase("key")? {
                     return Err(self.p.words.unexpected("PASSWORD or KEY")?);
                 }
-                self.babel_password(b, &mut port.keys)?;
+                self.babel_password(&mut port.keys)?;
                 self.p.words.expect(";")?;
             }
         } else if self.phrase("password")? || self.phrase("key")? {
-            self.babel_password(b, &mut port.keys)?;
+            self.babel_password(&mut port.keys)?;
         } else {
             return Ok(false);
         }
         Ok(true)
     }
 
-    fn babel_password(&mut self, b: &mut Babel, keys: &mut Vec<Key>) -> Read<()> {
-        let at = self.p.words.last().clone();
+    fn babel_password(&mut self, keys: &mut Vec<Key>) -> Read<()> {
         let secret = self.secret()?;
+        let (mut signs, mut accepted) = (EVER, EVER);
         // RFC 8967 §4.1: HMAC-SHA256 is what everybody has.
         let mut algorithm = (Some(Mac::Hmac(Hash::Sha256)), "");
         if self.p.words.sign("{")? {
@@ -289,12 +287,8 @@ impl Reader<'_, '_> {
                         Some(algorithm) => algorithm,
                         None => return Err(self.p.words.unexpected("an algorithm")?),
                     };
-                } else {
-                    // When it is to be used.
-                    b.not_here.push(("password with times", at.clone()));
-                    while !matches!(self.p.words.peek()?, Token::Sign(";") | Token::End) {
-                        self.p.words.take()?;
-                    }
+                } else if !self.password_times(&mut signs, &mut accepted)? {
+                    return Err(self.p.words.unexpected("an option of a password")?);
                 }
                 self.p.words.expect(";")?;
             }
@@ -310,7 +304,12 @@ impl Reader<'_, '_> {
                 secret.len()
             )));
         }
-        keys.push(Key { mac, secret });
+        keys.push(Key {
+            mac,
+            secret,
+            signs,
+            accepted,
+        });
         Ok(())
     }
 }
@@ -349,9 +348,6 @@ impl Port {
 impl Lower<'_> {
     /// What `bgpfc-igpd` runs for the Babel protocol `p`.
     pub(super) fn babel(&mut self, p: &Protocol, b: &Babel) -> crate::babel::Babel {
-        for (what, at) in &b.not_here {
-            self.wrong(at, format!("bgpfc has no `{what}` for Babel"));
-        }
         for c in p.channels.iter().filter(|c| c.name == "ipv6 sadr") {
             let why = "bgpfcd has no tables of routes by the source of packets (`ipv6 sadr`), and \
                        tells the kernel of none";

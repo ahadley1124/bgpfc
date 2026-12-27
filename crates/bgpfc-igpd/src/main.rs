@@ -34,10 +34,17 @@ mod under;
 
 use std::collections::BTreeMap;
 use std::process::ExitCode;
+use std::time::SystemTime;
 
 use bgpfc_config::ast::FibMode;
 use bgpfc_config::igp::{self, Config};
 use bgpfc_sys::{Capability, Effective, NetNs};
+
+/// The seconds since 1970.
+fn wall() -> u64 {
+    let since_1970 = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    since_1970.map_or(0, |d| d.as_secs())
+}
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();

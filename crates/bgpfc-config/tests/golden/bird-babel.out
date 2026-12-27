@@ -777,7 +777,7 @@ Config {
                                 auth: Some(
                                     Auth {
                                         keys: [
-                                            Key(Hmac(Sha256)),
+                                            Key(Hmac(Sha256), signs 0..1798804800, accepted 1767225600..1798804800),
                                             Key(Blake2s128),
                                         ],
                                         permissive: true,

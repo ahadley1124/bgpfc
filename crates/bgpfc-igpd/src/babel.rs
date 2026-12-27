@@ -116,9 +116,11 @@ impl Process {
         }
         let upper = u64::from(u32::from_be_bytes(upper)) << 32;
         let router = RouterId(upper | u64::from(router.to_bits()));
+        let mut engine = Babel::new(engine_config(&config, router), now, random);
+        engine.set_wall(now, crate::wall());
         Ok(Process {
             id,
-            engine: Babel::new(engine_config(&config, router), now, random),
+            engine,
             config,
             ports: BTreeMap::new(),
             sources: BTreeMap::new(),
@@ -320,6 +322,13 @@ impl Process {
                     );
                 }
             }
+            Event::NoKey { interface } => {
+                bgpfc_log::warn!(
+                    "babel: no password is for this time, and no neighbor takes our packets",
+                    babel = babel,
+                    interface = self.interface_name(*interface)
+                );
+            }
             Event::Dropped {
                 interface,
                 from,
@@ -359,6 +368,7 @@ impl Speaker for Process {
 
     fn tick(&mut self, now: Instant, _: &mut Changed) {
         let mut out = Vec::new();
+        self.engine.set_wall(now, crate::wall());
         self.engine.tick(now, &mut out);
         self.carry_out(out);
     }

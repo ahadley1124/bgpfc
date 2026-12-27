@@ -202,8 +202,9 @@ Without one what was the trigger is told of as any other route, by BIRD only fro
 **Babel** (RFC 8966) is spoken by the same process. Every option of the manual is read, with BIRD's
 defaults: the types of links, `rxcost`, `limit`, the intervals, `check link`, the next hops and
 `extended next hop` (RFC 9229), what a delay costs (RFC 9616), `randomize router id`, and
-`authentication mac` with every algorithm that BIRD has (RFC 8967). Refused are `ipv6 sadr`, as
-bgpfcd has no tables of routes by the source of packets, times for a password, and a `vrf`. It needs a
+`authentication mac` with every algorithm that BIRD has (RFC 8967) and passwords with times, which are
+in UTC. When none is for the time at hand, which is logged, no neighbor takes what is sent. Refused are
+`ipv6 sadr`, as bgpfcd has no tables of routes by the source of packets, and a `vrf`. It needs a
 kernel with IPv6, for IPv4 as well. What its neighbors are told of is what is in the table and its
 export filter lets through, its own routes among them, so that `export none` makes a router
 that others do not go through. A prefix that is lost is unreachable for a while, with a preference of 1, as in

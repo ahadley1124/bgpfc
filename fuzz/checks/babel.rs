@@ -17,7 +17,7 @@
 use std::net::{IpAddr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-use bgpfc_babel::auth::{Auth, Ends, Key};
+use bgpfc_babel::auth::{Auth, EVER, Ends, Key};
 use bgpfc_babel::config::{ALL_ROUTERS, PORT};
 use bgpfc_babel::packet::{HEADER, read, split};
 use bgpfc_babel::{
@@ -37,6 +37,8 @@ fn interface(which: u8) -> InterfaceConfig {
     let key = Key {
         mac: Mac::Hmac(Hash::Sha256),
         secret: SECRET.to_vec(),
+        signs: EVER,
+        accepted: EVER,
     };
     InterfaceConfig {
         index: 1,

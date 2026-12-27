@@ -145,21 +145,7 @@ impl Reader<'_, '_> {
                     if p.how.is_none() {
                         return Err(self.p.words.unexpected("an algorithm")?);
                     }
-                } else if self.phrase("generate from")? {
-                    p.signs.start = self.date()?;
-                } else if self.phrase("generate to")? {
-                    p.signs.end = self.date()?;
-                } else if self.phrase("accept from")? {
-                    p.accepted.start = self.date()?;
-                } else if self.phrase("accept to")? {
-                    p.accepted.end = self.date()?;
-                } else if self.phrase("from")? {
-                    p.signs.start = self.date()?;
-                    p.accepted.start = p.signs.start;
-                } else if self.phrase("to")? {
-                    p.signs.end = self.date()?;
-                    p.accepted.end = p.signs.end;
-                } else {
+                } else if !self.password_times(&mut p.signs, &mut p.accepted)? {
                     return Err(self.p.words.unexpected("an option of a password")?);
                 }
                 self.p.words.expect(";")?;
@@ -167,6 +153,33 @@ impl Reader<'_, '_> {
         }
         all.push(p);
         Ok(())
+    }
+
+    /// When a password signs and when what it has signed is accepted, if one of the options for
+    /// that comes next.
+    pub(super) fn password_times(
+        &mut self,
+        signs: &mut Range<u64>,
+        accepted: &mut Range<u64>,
+    ) -> Read<bool> {
+        if self.phrase("generate from")? {
+            signs.start = self.date()?;
+        } else if self.phrase("generate to")? {
+            signs.end = self.date()?;
+        } else if self.phrase("accept from")? {
+            accepted.start = self.date()?;
+        } else if self.phrase("accept to")? {
+            accepted.end = self.date()?;
+        } else if self.phrase("from")? {
+            signs.start = self.date()?;
+            accepted.start = signs.start;
+        } else if self.phrase("to")? {
+            signs.end = self.date()?;
+            accepted.end = signs.end;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     fn date(&mut self) -> Read<u64> {

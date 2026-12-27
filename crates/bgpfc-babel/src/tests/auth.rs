@@ -2,12 +2,13 @@
 
 use std::fmt::Write as _;
 use std::net::Ipv6Addr;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use bgpfc_crypto::{Hash, Mac};
 
 use super::{interface, link_local, rid};
-use crate::auth::{Auth, Ends, Key, preparse};
+use crate::auth::{Auth, EVER, Ends, Key, preparse};
 use crate::config::{ALL_ROUTERS, PORT};
 use crate::engine::Drop;
 use crate::packet::{Tlv, split};
@@ -17,6 +18,8 @@ fn key(secret: &str) -> Key {
     Key {
         mac: Mac::Hmac(Hash::Sha256),
         secret: secret.into(),
+        signs: EVER,
+        accepted: EVER,
     }
 }
 
@@ -41,6 +44,8 @@ fn codes_are_of_the_packet_and_who_it_is_between() {
     let short = Key {
         mac: Mac::Blake2s128,
         secret: "a secret".into(),
+        signs: EVER,
+        accepted: EVER,
     };
     let auth = auth(&[key("a secret"), short]);
     let ends = Ends {
@@ -51,7 +56,7 @@ fn codes_are_of_the_packet_and_who_it_is_between() {
     };
     let mut packet = vec![42, 2, 0, 4, 3, 2, 0, 1];
     let before = packet.len();
-    auth.sign(&mut packet, (42, &[0xaa, 0xbb]), &ends);
+    assert!(auth.sign(&mut packet, (42, &[0xaa, 0xbb]), &ends, 0));
     assert!(packet.len() <= before + auth.overhead());
     assert_eq!(
         hex(&packet),
@@ -60,7 +65,7 @@ fn codes_are_of_the_packet_and_who_it_is_between() {
          101035fe8a9637c1999ac3c839a6bbfab421"
     );
     let parts = split(&packet).unwrap();
-    assert!(auth.passes(&parts, &ends));
+    assert!(auth.passes(&parts, &ends, 0));
     assert_eq!(
         preparse(parts.body, false).counter,
         Some((42, &[0xaa, 0xbb][..]))
@@ -68,9 +73,9 @@ fn codes_are_of_the_packet_and_who_it_is_between() {
     // One of the keys is enough.
     for own in &auth.keys {
         let one = super::auth::auth(std::slice::from_ref(own));
-        assert!(one.passes(&parts, &ends));
+        assert!(one.passes(&parts, &ends, 0));
     }
-    assert!(!super::auth::auth(&[key("another")]).passes(&parts, &ends));
+    assert!(!super::auth::auth(&[key("another")]).passes(&parts, &ends, 0));
     for other in [
         Ends {
             from: Ipv6Addr::LOCALHOST,
@@ -86,7 +91,7 @@ fn codes_are_of_the_packet_and_who_it_is_between() {
         },
         Ends { to_port: 1, ..ends },
     ] {
-        assert!(!auth.passes(&parts, &other));
+        assert!(!auth.passes(&parts, &other, 0));
     }
     // Every octet of it counts, but for the types and lengths of what comes after it.
     let one = super::auth::auth(&auth.keys[..1]);
@@ -94,13 +99,13 @@ fn codes_are_of_the_packet_and_who_it_is_between() {
         let mut wrong = packet[..16 + 2 + 32].to_vec();
         wrong[at] ^= 1;
         let parts = split(&wrong).unwrap();
-        assert!(!one.passes(&parts, &ends), "{at}");
+        assert!(!one.passes(&parts, &ends, 0), "{at}");
     }
     // None at all, and one that is in the body.
-    assert!(!auth.passes(&split(&packet[..16]).unwrap(), &ends));
+    assert!(!auth.passes(&split(&packet[..16]).unwrap(), &ends, 0));
     let mut inside = packet.clone();
     inside[3] = u8::try_from(packet.len() - 4).unwrap();
-    assert!(!auth.passes(&split(&inside).unwrap(), &ends));
+    assert!(!auth.passes(&split(&inside).unwrap(), &ends, 0));
 }
 
 /// Two routers on a link, of whose packets each gets those that it is given.
@@ -190,7 +195,7 @@ impl Two {
         let all = std::mem::take(&mut self.events).into_iter();
         all.filter_map(|e| match e {
             Event::Dropped { why, .. } => Some(why),
-            Event::Neighbor { .. } => None,
+            Event::Neighbor { .. } | Event::NoKey { .. } => None,
         })
         .collect()
     }
@@ -226,6 +231,58 @@ fn has(packets: &[Packet], is_it: impl Fn(&Tlv) -> bool) -> bool {
 
 fn is_challenge(t: &Tlv) -> bool {
     matches!(t, Tlv::ChallengeRequest(_))
+}
+
+/// Keys sign and are taken at their time alone, by the clock on the wall.
+#[test]
+fn keys_have_their_time() {
+    let mut two = Two::new();
+    let timed = |secret: &str, signs: Range<u64>, accepted: Range<u64>| Key {
+        signs,
+        accepted,
+        ..key(secret)
+    };
+    // The second takes over at 1000, and what the first has signed is taken a little longer.
+    let old = timed("old", 0..1000, 0..1010);
+    let new = timed("new", 1000..2000, 990..2000);
+    let keys = auth(&[old.clone(), new.clone()]);
+    let signed = |two: &mut Two, wall: u64| {
+        for b in &mut two.all {
+            b.set_wall(two.now, wall);
+        }
+        two.now += Duration::from_secs(4);
+        let _ = two.tick(1);
+        two.tick(0).remove(0).1
+    };
+    two.up(0, Some(keys.clone()));
+    two.up(1, Some(keys));
+    let ends = Ends {
+        from: link_local(1, 1),
+        from_port: PORT,
+        to: ALL_ROUTERS,
+        to_port: PORT,
+    };
+    let takes = |packet: &[u8], key: &Key, wall| {
+        auth(std::slice::from_ref(key)).passes(&split(packet).unwrap(), &ends, wall)
+    };
+    let packet = signed(&mut two, 500);
+    assert!(takes(&packet, &old, 1009) && !takes(&packet, &old, 1010));
+    assert!(!takes(&packet, &new, 995));
+    let packet = signed(&mut two, 1000);
+    assert!(takes(&packet, &new, 990) && !takes(&packet, &new, 989));
+    assert!(!takes(&packet, &old, 1000));
+    // None is left: that is said once.
+    let is_said = |e: &Event| *e == Event::NoKey { interface: 1 };
+    assert!(!two.events.iter().any(is_said));
+    for wall in [3000, 3010] {
+        let packet = signed(&mut two, wall);
+        assert!(!takes(&packet, &old, 500) && !takes(&packet, &new, 1500));
+    }
+    assert_eq!(
+        two.events.iter().filter(|e| is_said(e)).count(),
+        2,
+        "one each"
+    );
 }
 
 /// §4.3: who is new is challenged, once in a while, and then heard; what was sent before is not
