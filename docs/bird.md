@@ -318,5 +318,8 @@ numbers. What differs:
   limit that blocks has left out. Those of a `pipe` are the routes that are there now.
 - `exported` leaves out the routes that a neighbor is not told of since their next hop is that
   neighbor (RFC 4271 §5.1.3), which BIRD does not tell of either, but counts.
+- `Created` of `show protocols all` is when bgpfcd first had the protocol. BIRD makes one anew when a
+  changed file has it start again, with a new time and, for one that is disabled, a line `Last
+  autorestart`.
 - `show memory` says what the process has, all together, and `show status` that it is bgpfc
   that answers for BIRD 3.4.1.
