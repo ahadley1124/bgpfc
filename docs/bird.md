@@ -76,7 +76,8 @@ network of the neighbor goes, or the carrier with `check link`, which it has by 
 connection does not wait for the `connect delay time`; every other does. With `prefer older` the
 route that is used stays; which one is used once that goes depends in BIRD on the order in which the
 others came, and is here the one that is preferred without it. `free bind` is for the address that
-`strict bind` listens at, and for the one that a session runs from.
+`strict bind` listens at, and for the one that a session runs from; where to listen changes at the next
+start, which the log says, and not at once as in BIRD.
 
 **Tables.** A file may have many tables for IPv4 and for IPv6, with neighbors, static routes and a
 `kernel` protocol for each, and `pipe` protocols between them, which hand on every route of a
