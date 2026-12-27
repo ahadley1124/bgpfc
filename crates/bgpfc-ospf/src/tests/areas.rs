@@ -711,6 +711,50 @@ fn external_routes_alike_are_merged_or_not() {
     }
 }
 
+/// RFC 2328 §16.4.1: of the ways to who tells of a route from outside, one inside an area that is not
+/// the backbone counts more than a shorter one, but as RFC 1583 had it.
+#[test]
+fn the_way_to_outside_is_that_of_an_area_or_the_shortest() {
+    for (version, afi) in ALL {
+        for (rfc1583, one_router, cost, by) in [
+            (false, true, 30, 2),
+            (true, true, 10, 1),
+            (false, false, 30, 2),
+            (true, false, 10, 1),
+        ] {
+            let mut net = Net::new(version, afi);
+            let both = [
+                (BACKBONE, AreaConfig::default()),
+                (ONE, AreaConfig::default()),
+            ];
+            for r in 1..=3 {
+                net.add_router(r, &both);
+            }
+            // 2 is there both ways, or 3 is one of the two.
+            let other = if one_router { 2 } else { 3 };
+            net.connect(1, point_to_point(BACKBONE, 1, other, 10));
+            net.connect(2, point_to_point(ONE, 1, 2, 30));
+            net.with(1, |o, now, out| {
+                let config = Config {
+                    rfc1583,
+                    ..o.config().clone()
+                };
+                o.reconfigure(config, now, out);
+            });
+            for r in [2, other] {
+                net.with(r, |o, now, out| {
+                    o.set_external(outside(afi), Some(EXTERNAL), now);
+                    o.settle(now, out);
+                });
+            }
+            net.run(30 * SECOND);
+            let path = &net.told[&1][&outside(afi)];
+            let hops: Vec<u32> = path.hops.iter().map(|h| h.interface).collect();
+            assert_eq!((path.cost, hops), (cost, vec![by]), "{version:?} {rfc1583}");
+        }
+    }
+}
+
 /// §16.8: ways that cost the same are used together if they are in one area; else those of the area
 /// with the greatest ID are.
 #[test]

@@ -46,6 +46,7 @@ fn interface(
         name: String::new(),
         area,
         kind,
+        has_link: true,
         cost: 10,
         hello: 10,
         dead: 40,
@@ -155,6 +156,7 @@ pub(crate) fn check(data: &[u8]) {
         max_paths: 4,
         stub_router: false,
         manner: Manner::Rfc,
+        rfc1583: false,
         merge_externals: true,
     };
     let mut now = Instant::now();

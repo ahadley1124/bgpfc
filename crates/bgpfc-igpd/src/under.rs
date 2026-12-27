@@ -109,9 +109,12 @@ impl Link {
 
 /// `p` as bgpfcd is told of it; `None` if it is to a network that is told of alone, and that
 /// we are not on.
-pub(crate) fn path(p: &bgpfc_ospf::Path) -> Option<Path> {
+pub(crate) fn path(p: &bgpfc_ospf::Path, weights: &BTreeMap<u32, u16>) -> Option<Path> {
     let hops: Vec<_> = (p.hops.iter())
-        .map(|h| ((h.gateway, h.interface), 1))
+        .map(|h| {
+            let weight = weights.get(&h.interface).copied().unwrap_or(1);
+            ((h.gateway, h.interface), weight)
+        })
         .collect();
     if hops.is_empty() {
         return None;

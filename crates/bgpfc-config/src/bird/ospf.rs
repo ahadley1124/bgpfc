@@ -27,6 +27,8 @@ enum Is {
     StubRouter,
     /// `merge external`.
     MergingExternals,
+    /// `rfc1583compat`.
+    LikeRfc1583,
     /// `rfc5838 no`: IPv4 has the instances of IPv6.
     SharingInstances,
 }
@@ -95,6 +97,8 @@ struct Port {
     stub: bool,
     packets: igp::Packets,
     pair: igp::Pair,
+    needs_link: bool,
+    weight: u16,
     authentication: Authentication,
     keys: Vec<Password>,
 }
@@ -167,7 +171,12 @@ impl Reader<'_, '_> {
             return self.area(o);
         }
         if self.phrase("rfc1583compat")? {
-            self.if_on(o, "rfc1583compat")?;
+            let on = self.switch()?;
+            o.set(Is::LikeRfc1583, on && !o.is_v3);
+            if on && o.is_v3 {
+                // RFC 5340 §4.8: "RFC1583Compatibility is not an OSPF for IPv6" parameter.
+                self.note("OSPF for IPv6 has no compatibility with RFC 1583");
+            }
         } else if self.phrase("rfc5838")? {
             o.set(Is::SharingInstances, !self.switch()?);
             if !o.is_v3 {
@@ -370,6 +379,8 @@ impl Reader<'_, '_> {
             stub: false,
             packets: igp::Packets::default(),
             pair: igp::Pair::default(),
+            needs_link: true,
+            weight: 1,
             authentication: Authentication::None,
             keys: Vec::new(),
         };
@@ -542,10 +553,7 @@ impl Reader<'_, '_> {
                 self.p.number()?;
             }
         } else if self.phrase("check link")? {
-            let at = self.p.words.last().clone();
-            if !self.switch()? {
-                o.not_here.push(("check link no", at));
-            }
+            port.needs_link = self.switch()?;
         } else if self.phrase("link lsa suppression")? {
             if !o.is_v3 {
                 return Err(self.p.wrong("Link LSA suppression option requires OSPFv3"));
@@ -560,10 +568,8 @@ impl Reader<'_, '_> {
             }
             self.note("`neighbors` are for links of a type without broadcasts");
         } else if self.phrase("ecmp weight")? {
-            if self.bounded(1, 256)? != 1 {
-                o.not_here
-                    .push(("ecmp weight", self.p.words.last().clone()));
-            }
+            let n = self.ranged("ECMP weight", 1, 256)?;
+            port.weight = u16::try_from(n).unwrap_or(1);
         } else {
             return Ok(false);
         }
@@ -610,6 +616,7 @@ impl Lower<'_> {
             instance: o.instance.unwrap_or(first),
             reference_bandwidth: 100_000,
             max_paths: o.paths,
+            rfc1583: o.is.contains(&Is::LikeRfc1583),
             stub_router: o.is.contains(&Is::StubRouter),
             merge_externals: o.is.contains(&Is::MergingExternals),
             redistribute: Vec::new(),
@@ -682,6 +689,8 @@ impl Lower<'_> {
             ignore_mtu: false,
             packets: i.packets,
             pair: i.pair,
+            needs_link: i.needs_link,
+            weight: i.weight,
             auth,
         }
     }

@@ -31,6 +31,9 @@ pub struct Config {
     pub stub_router: bool,
     /// Whose ways it goes.
     pub manner: Manner,
+    /// Whether the nearest of the routers that tell of a route from outside is always used, as in
+    /// RFC 1583, whatever area it is in (RFC 2328 §16.4.1, §C.1).
+    pub rfc1583: bool,
     /// Whether routes from outside that several routers tell of alike are used together.
     pub merge_externals: bool,
 }
@@ -210,6 +213,9 @@ pub struct InterfaceConfig {
     pub area: Ipv4Addr,
     /// What it is on.
     pub kind: Kind,
+    /// Whether its link is there. Without, only our addresses on it are told of (§9.1,
+    /// "Loopback").
+    pub has_link: bool,
     /// What it costs to send by it.
     pub cost: u16,
     /// Seconds between Hellos.
@@ -273,7 +279,7 @@ impl InterfaceConfig {
     /// Whether packets are sent and taken on it.
     #[must_use]
     pub const fn speaks(&self) -> bool {
-        matches!(self.kind, Kind::Broadcast | Kind::PointToPoint)
+        self.has_link && matches!(self.kind, Kind::Broadcast | Kind::PointToPoint)
     }
 
     /// Whether sessions on it can go on when it becomes `new`.

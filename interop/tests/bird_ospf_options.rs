@@ -81,6 +81,12 @@ impl Place {
             }
         }
         routes.retain(|r| r.contains("metric 32"));
+        for r in &mut routes {
+            // In whatever order the several ways are.
+            let mut ways: Vec<&str> = r.split('\t').map(str::trim_end).collect();
+            ways[1..].sort_unstable();
+            *r = ways.join("\t");
+        }
         routes.sort();
         routes
     }
@@ -131,6 +137,19 @@ impl Place {
     /// Run `file` in A, by BIRD and then by us, with `others` in B and C, and see that it comes
     /// to the same. What BIRD came to is given back.
     fn compare(&self, what: &str, file: &str, others: [&str; 2], full: usize) -> Found {
+        self.compare_after(what, file, others, full, &[]).remove(0)
+    }
+
+    /// The same, and again after each of `steps`: a command in a namespace, and how many neighbors
+    /// are there then.
+    fn compare_after(
+        &self,
+        what: &str,
+        file: &str,
+        others: [&str; 2],
+        full: usize,
+        steps: &[(&str, String, usize)],
+    ) -> Vec<Found> {
         let bird = Path::new("bird");
         let b = self.start(bird, (&self.lab.b, 2), others[0]);
         let c = self.start(bird, (&self.c, 3), others[1]);
@@ -144,7 +163,13 @@ impl Place {
         let mut both = Vec::new();
         for program in [bird, &self.ours] {
             let (mut a, socket) = self.start(program, (&self.lab.a, 1), file);
-            both.push(self.settled(&a, [&socket, &b.1, &c.1], full));
+            let sockets: [&Path; 3] = [&socket, &b.1, &c.1];
+            let mut found = vec![self.settled(&a, sockets, full)];
+            for (ns, command, full) in steps {
+                assert_eq!(sh(&self.lab, ns, command), "");
+                found.push(self.settled(&a, sockets, *full));
+            }
+            both.push(found);
             assert!(a.terminate(Duration::from_secs(20)), "it goes on");
             // The others hear that it goes, and do not wait for it.
             let gone = wait_for(Duration::from_secs(10), || {
@@ -153,8 +178,10 @@ impl Place {
             });
             assert!(gone, "{what}: the others still have its routes");
         }
-        let differ = differences(&both[0], &both[1]);
-        assert!(differ.is_empty(), "{what}\n{differ}");
+        for (n, (theirs, own)) in both[0].iter().zip(&both[1]).enumerate() {
+            let differ = differences(theirs, own);
+            assert!(differ.is_empty(), "{what}, step {n}\n{differ}");
+        }
         both.remove(0)
     }
 }
@@ -475,5 +502,88 @@ fn not_so_stubby_areas() {
             r.lines().any(|l| l.trim() == format!("source: {default}"))
         });
         assert!(is_as_said, "{options}");
+    }
+}
+
+/// Interfaces without a carrier, which are there or not, and what goes out of each of several.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn links_and_ways() {
+    let place = Place::new("oc", 135);
+    // B and C both have the network 10.77.0.0/16, and a route from outside; C is in another area,
+    // and further away.
+    let other = |area: u8, link: &str| {
+        format!(
+            "protocol static {{ ipv4; route 10.88.0.0/16 blackhole; }}
+             protocol ospf v2 o {{ ipv4 {{ export where source = RTS_STATIC; }};
+               area {area} {{ stubnet 10.77.0.0/16 {{ cost {}; }};
+                 interface \"{link}\" {{ hello 1; wait 2; }}; }}; }}",
+            30 - 10 * u32::from(area)
+        )
+    };
+    let others = [other(0, "BA"), other(0, "CA")];
+    let far = other(1, "CA");
+    for (options, c, on_c) in [
+        ("", others[1].as_str(), 0),
+        ("check link no; ecmp weight 7;", others[1].as_str(), 0),
+        ("ecmp weight 3;", far.as_str(), 1),
+        ("rfc1583", far.as_str(), 1),
+    ] {
+        let (compat, options) = match options {
+            "rfc1583" => ("rfc1583compat;", ""),
+            other => ("", other),
+        };
+        let areas = |rest: &str| {
+            let ac = "interface \"AC\" { hello 1; wait 2; cost 20; };";
+            let ab = format!("interface \"AB\" {{ hello 1; wait 2; cost 10; {options} }};");
+            let more = format!(
+                "interface \"d0\" {{ stub; {options} }}; interface \"d1\" {{ hello 1; wait 2; {options} }};"
+            );
+            if on_c == 0 {
+                format!(
+                    "area 0 {{ {ab} {} {more} {rest} }};",
+                    ac.replace("20", "10")
+                )
+            } else {
+                format!("area 0 {{ {ab} {more} {rest} }}; area 1 {{ {ac} }};")
+            }
+        };
+        let file = format!(
+            "protocol ospf v2 o {{ ipv4 {{ export none; }}; {compat} {} }}",
+            areas(&format!("interface \"d2\" {{ type ptp; {options} }};"))
+        );
+        let link = |up: &str| {
+            let all = format!("for d in x0 x1 x2; do ip link set $d {up}; done");
+            (place.lab.a.as_str(), all, 2)
+        };
+        let steps = [link("down"), link("up")];
+        let steps = if on_c == 0 { &steps[..] } else { &[] };
+        let found = place.compare_after(options, &file, [&others[0], c], 2, steps);
+        // Not from the side: 16.4.1 has the way inside the area of C before the shorter one to B.
+        let routes = "show route";
+        let outside = |f: &Found, via: String| {
+            let its = f.iter().filter(|(n, _)| n == routes);
+            let mut its = its.flat_map(|(_, all)| all);
+            its.any(|r| r.starts_with("10.88.0.0/16") && r.contains(&via))
+        };
+        let (by_b, by_c) = (
+            format!("via {}", place.lab.b_addr),
+            format!("via {}", place.lab.c_addr),
+        );
+        let first = &found[0];
+        assert_eq!(
+            outside(first, by_c),
+            on_c == 0 || compat.is_empty(),
+            "{options}"
+        );
+        assert!(on_c == 0 || compat.is_empty() || outside(first, by_b));
+        if let [_, down, up] = &found[..] {
+            assert_eq!(
+                has(down, "show ospf interface", "State: Loopback"),
+                options.is_empty()
+            );
+            assert!(!has(up, "show ospf interface", "State: Loopback"));
+            assert!(has(first, "the kernel", "nexthop via"));
+        }
     }
 }

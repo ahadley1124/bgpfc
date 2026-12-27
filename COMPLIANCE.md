@@ -1421,7 +1421,7 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | RFC § | Requirement (short) | Level | Status | Code | Test |
 |---|---|---|---|---|---|
 | 8.1, 8.2 | What packets say and how they are checked when they come | MUST | done | ospf/engine.rs `send`, `take` | refused.rs `what_is_not_for_us_is_dropped` |
-| 9.1 to 9.3 | The states of an interface: point-to-point, broadcast, loopback | MUST | done | ospf/interface.rs | sim |
+| 9.1 to 9.3 | The states of an interface: point-to-point, broadcast, loopback (also that of a link without a carrier, in BIRD's language) | MUST | done | ospf/interface.rs | sim |
 | 9 | NBMA and Point-to-MultiPoint networks | | todo | | |
 | 9.4 | The election of the Designated Router and the Backup | MUST | done | ospf/interface.rs `elect` | routes.rs `a_network_of_several_has_a_designated_router` |
 | 9.5, 10.5 | Hellos, and what of them has to agree | MUST | done | ospf/engine.rs `hello` | refused.rs |
@@ -1439,7 +1439,7 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | 16.1, 16.1.1 | The shortest path tree and the next hops | MUST | done | ospf/spf.rs `tree`, `hops` | routes.rs `routes_are_the_shortest_ways` |
 | 16.2 | Inter-area routes | MUST | done (a border router is one attached to the backbone, RFC 3509 §2.2; with a file in BIRD's language one that has several areas) | ospf/spf.rs `inter_area`, ospf/origin.rs `is_border` | areas.rs, `a_router_without_the_backbone_may_lead_from_area_to_area`; interop bird_ospf_options `networks_and_areas` |
 | 16.3 | Transit areas | | n/a (without virtual links) | | |
-| 16.4, 16.4.1 | AS external routes, as with RFC1583Compatibility "disabled" | MUST | done (the parameter cannot be changed) | ospf/spf.rs `externals` | areas.rs `what_is_outside_is_known_everywhere` |
+| 16.4, 16.4.1 | AS external routes, and RFC1583Compatibility | MUST | done ("disabled" unless `rfc1583compat` of BIRD's language says otherwise; §C.1 has "enabled" by default, which can loop) | ospf/spf.rs `externals`, `offer_external` | areas.rs `what_is_outside_is_known_everywhere`, `the_way_to_outside_is_that_of_an_area_or_the_shortest` |
 | 16.8 | Equal-cost multipath, within one area | | done (of several areas, that with the greatest ID, as in BIRD) | ospf/table.rs `offer` | routes.rs; areas.rs `ways_that_cost_the_same_are_in_one_area` |
 | C.1 to C.3 | The parameters | | done | config/igp.rs | |
 | D.1 to D.4 | Null, simple and cryptographic authentication | MUST | done (what BIRD signs with a key longer than a digest is taken too) | ospf/auth.rs | routes.rs `keys_keep_others_out`, packets.rs `what_bird_signs_is_taken` |
