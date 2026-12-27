@@ -200,6 +200,21 @@ fn an_external_neighbor_without_a_path_is_no_controller() {
     }
 }
 
+/// They have no path either.
+#[test]
+fn rules_of_our_own_are_told() {
+    let customer = flow_peer(1, 65_001);
+    let mut rib = up(&[&customer]);
+    let own = crate::Origination {
+        objects: vec![(FLOW, rule("192.0.2.0/24").key, crate::Network::default())],
+        ..crate::Origination::default()
+    };
+    let out = outputs(|o| rib.set_origination(own, now(), o));
+    let routes = rib.loc_rib(FLOW).count();
+    assert_eq!(routes, 1);
+    assert!(out.iter().any(|o| o.updates().is_some()), "{out:?}");
+}
+
 /// Takes rules for 192.0.2.0/24 alone.
 struct ByDestination;
 
