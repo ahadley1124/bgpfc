@@ -32,6 +32,8 @@ fn params(auth: Option<Auth>) -> Params {
         min_tx: interval,
         min_rx: interval,
         multiplier: NonZeroU8::new(3).expect("not zero"),
+        idle_tx: 0,
+        passive: false,
         auth,
     }
 }

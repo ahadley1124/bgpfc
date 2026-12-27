@@ -485,6 +485,41 @@ fn nothing_is_passed_over_without_a_word() {
     assert!(c.neighbors[0].also.iter().any(said));
 }
 
+/// Each interval of BFD is its own, and what is not said is as BIRD has it.
+#[test]
+fn intervals_of_bfd() {
+    let of = |bfd: &str, options: &str| {
+        let text = neighbor(options, "").replace("protocol bgp", &format!("{bfd} protocol bgp"));
+        let c = parsed(&text).unwrap();
+        (c.neighbors[0].bfd.clone().unwrap(), c.warnings)
+    };
+    let millis = |b: &crate::ast::Bfd| {
+        let of = |n: std::num::NonZeroU32| n.get();
+        (
+            of(b.interval),
+            b.receive.map(of),
+            b.idle.map(of),
+            b.multiplier.get(),
+        )
+    };
+    let (b, _) = of("protocol bfd { }", "bfd on;");
+    assert_eq!(millis(&b), (100, Some(10), None, 5));
+    let (b, _) = of(
+        "protocol bfd { interface \"*\" { interval 40 ms; }; }",
+        "bfd on;",
+    );
+    assert_eq!(millis(&b), (40, Some(40), None, 5));
+    let bfd = "protocol bfd { interface \"*\" { min tx interval 1 s; idle tx interval 3 s; passive; }; \
+               multihop { min rx interval 200 ms; multiplier 3; passive; }; }";
+    let (b, warnings) = of(bfd, "bfd on;");
+    assert_eq!(millis(&b), (1000, Some(10), Some(3000), 5));
+    // RFC 5881 §3: there both sides have to begin.
+    assert!(!b.passive && format!("{warnings:?}").contains("`passive` does nothing"));
+    let (b, warnings) = of(bfd, "multihop; source address 192.0.2.1; bfd on;");
+    assert_eq!(millis(&b), (100, Some(200), None, 3));
+    assert!(b.passive && !format!("{warnings:?}").contains("`passive`"));
+}
+
 /// The ASPA records of all `static` protocols are one set, as they are in BIRD's table.
 #[test]
 fn aspas_of_the_file() {

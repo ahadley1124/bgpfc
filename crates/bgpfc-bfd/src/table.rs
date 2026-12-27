@@ -122,7 +122,7 @@ impl Table {
         let packet = entry.session.disable(now);
         entry.ends = Some(now + entry.session.slow_detection_time());
         self.settle(discr);
-        vec![Output::Send(path, packet)]
+        packet.map(|p| Output::Send(path, p)).into_iter().collect()
     }
 
     fn forget(&mut self, path: Path) {

@@ -107,6 +107,8 @@ pub(super) struct Rpki {
 pub(super) struct BfdOptions {
     pub(super) receive: Option<Duration>,
     pub(super) send: Option<Duration>,
+    pub(super) idle: Option<Duration>,
+    pub(super) passive: Option<(bool, At)>,
     pub(super) multiplier: Option<u32>,
     /// `keyed sha1` or `meticulous keyed sha1`, and which.
     pub(super) meticulous: Option<bool>,
@@ -568,14 +570,12 @@ impl Reader<'_, '_> {
             } else if self.phrase("min tx interval")? {
                 o.send = Some(self.time()?);
             } else if self.phrase("idle tx interval")? {
-                self.time()?;
+                o.idle = Some(self.time()?);
             } else if self.phrase("multiplier")? {
                 o.multiplier = Some(self.bounded(1, 255)?);
             } else if self.phrase("passive")? {
                 let at = self.p.words.last().clone();
-                if self.switch()? {
-                    o.not_here.push(("passive", at));
-                }
+                o.passive = Some((self.switch()?, at));
             } else if self.phrase("graceful")? {
             } else if self.phrase("authentication")? {
                 let at = self.p.words.last().clone();

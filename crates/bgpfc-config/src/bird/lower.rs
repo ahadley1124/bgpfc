@@ -286,7 +286,10 @@ impl<'f> Lower<'f> {
 
     pub(super) fn warn(&mut self, at: &At, what: impl Into<String>) {
         let warning = ConfigError::new((self.pos)(at), what);
-        self.config.warnings.push(warning);
+        // As with errors.
+        if !self.config.warnings.contains(&warning) {
+            self.config.warnings.push(warning);
+        }
     }
 
     /// The place of `p` among the protocols, as [`Settings::protocols`] has them.

@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::num::NonZeroU8;
+use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, sync_channel};
 use std::sync::{Arc, RwLock};
@@ -165,12 +165,12 @@ pub(crate) fn params(bfd: &ast::Bfd) -> Result<Params, String> {
         }),
     };
     // Validation holds it to a minute.
-    let micros = bfd
-        .interval
-        .saturating_mul(std::num::NonZeroU32::new(1000).unwrap_or(bfd.interval));
+    let micros = |n: NonZeroU32| n.saturating_mul(NonZeroU32::new(1000).unwrap_or(n));
     Ok(Params {
-        min_tx: micros,
-        min_rx: micros,
+        min_tx: micros(bfd.interval),
+        idle_tx: bfd.idle.map_or(0, |n| micros(n).get()),
+        min_rx: micros(bfd.receive.unwrap_or(bfd.interval)),
+        passive: bfd.passive,
         multiplier: bfd.multiplier,
         auth,
     })

@@ -662,7 +662,8 @@ impl Lower<'_> {
                     let first = patterns.first();
                     let same = |o: &&BfdOptions| {
                         first.is_some_and(|f| {
-                            (f.receive, f.send, f.multiplier) == (o.receive, o.send, o.multiplier)
+                            let of = |o: &BfdOptions| (o.receive, o.send, o.idle, o.multiplier);
+                            of(f) == of(o)
                         })
                     };
                     if !patterns.iter().all(same) {
@@ -708,15 +709,28 @@ impl Lower<'_> {
         {
             self.wrong(at, format!("bgpfcd has no `{what}` for BFD"));
         }
-        // What BIRD has without a word: 100 ms and five packets.
+        // What BIRD has without a word: 100 ms, 10 ms, a second and five packets.
         let send = pick(own, shared, |o| o.send).unwrap_or(Duration::from_millis(100));
-        let receive = pick(own, shared, |o| o.receive).unwrap_or(send);
-        let millis = u32::try_from(send.max(receive).as_millis()).unwrap_or(u32::MAX);
+        let receive = pick(own, shared, |o| o.receive).unwrap_or(Duration::from_millis(10));
+        let idle = pick(own, shared, |o| o.idle);
+        let passive = pick(own, shared, |o| o.passive.clone()).filter(|(on, _)| *on);
+        if let Some((_, at)) = passive.as_ref().filter(|_| !is_far) {
+            let why = "`passive` does nothing for a neighbor on a link: there both sides have to \
+                       begin (RFC 5881 §3)";
+            self.warn(at, why);
+        }
+        let millis = |d: Duration| {
+            let n = u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
+            NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN)
+        };
         let multiplier = pick(own, shared, |o| o.multiplier).unwrap_or(5);
         let password = pick(own, shared, |o| o.password.clone());
         let meticulous = pick(own, shared, |o| o.meticulous);
         Bfd {
-            interval: NonZeroU32::new(millis).unwrap_or(NonZeroU32::MIN),
+            interval: millis(send),
+            receive: Some(millis(receive)),
+            idle: idle.map(millis),
+            passive: passive.is_some() && is_far,
             multiplier: (u8::try_from(multiplier).ok().and_then(NonZeroU8::new))
                 .unwrap_or(NonZeroU8::MIN),
             multihop: Some(is_far),
