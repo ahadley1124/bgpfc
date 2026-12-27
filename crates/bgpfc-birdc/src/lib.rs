@@ -9,4 +9,5 @@ pub mod command;
 pub mod reply;
 pub mod table;
 pub mod time;
+pub mod undefined;
 pub mod words;

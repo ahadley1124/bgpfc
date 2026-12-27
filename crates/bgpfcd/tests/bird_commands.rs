@@ -292,8 +292,14 @@ fn birdc_is_answered_as_by_bird() {
         ("show static", "1009-203.0.113.0/24\tblackhole\n0000 "),
         (
             "show ospf neighbors ospf1",
-            "9001 ospf1: Not a OSPF protocol",
+            "9001 syntax error, unexpected CF_SYM_UNDEFINED, expecting END or CF_SYM_KNOWN or TEXT",
         ),
+        ("show ospf neighbors far", "9001 far: Not a OSPF protocol"),
+        (
+            "mrtdump nosuch off",
+            "9001 syntax error, unexpected CF_SYM_UNDEFINED, expecting CF_SYM_KNOWN or TEXT or ALL",
+        ),
+        ("mrtdump far off", "0000 "),
         (
             "show rip neighbors",
             "9001 There is no RIP protocol running",
