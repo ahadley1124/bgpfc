@@ -866,6 +866,30 @@ fn caches_with_an_address_and_a_password() {
     }
 }
 
+/// Of routes that a pipe makes level the first counts, and a pipe that starts has the best first.
+#[test]
+fn a_pipe_has_the_best_route_first() {
+    let of = |one: u32, two: u32, three: u32| {
+        let text = format!(
+            "router id 192.0.2.1; ipv4 table t;
+             protocol static one {{ ipv4 {{ table t; preference {one}; }}; route 10.0.0.0/8 blackhole; }}
+             protocol static two {{ ipv4 {{ table t; preference {two}; }}; route 10.0.0.0/8 unreachable; }}
+             protocol static three {{ ipv4 {{ table t; preference {three}; }}; route 10.0.0.0/8 prohibit; }}
+             protocol pipe {{ table t; peer table master4; export filter {{ preference = 9; accept; }}; }}
+             protocol bgp {{ local as 65000; neighbor 192.0.2.2 as 65001; ipv4 {{ import all; export all; }}; }}"
+        );
+        let c = parsed(&text).unwrap();
+        let networks = c.originate.unwrap().networks;
+        networks
+            .iter()
+            .map(|n| n.source.unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(of(200, 200, 200), [0, 1, 2]);
+    assert_eq!(of(200, 214, 207), [1, 0, 2]);
+    assert_eq!(of(200, 207, 214), [2, 0, 1]);
+}
+
 /// The ASPA records of all `static` protocols are one set, as they are in BIRD's table.
 #[test]
 fn aspas_of_the_file() {
