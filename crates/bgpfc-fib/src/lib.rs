@@ -203,15 +203,6 @@ pub struct Fib {
 }
 
 impl Fib {
-<<<<<<< Updated upstream
-=======
-    /// What packets come with that are led somewhere ([`arrivals::Arrivals::iter`]).
-    #[cfg(not(miri))]
-    pub fn led(&self) -> impl Iterator<Item = Arrival> + '_ {
-        self.arrivals.iter().map(|(arrival, _)| arrival)
-    }
-
->>>>>>> Stashed changes
     /// A FIB manager for `table` and `protocol`, with no socket yet.
     #[must_use]
     pub fn new(mode: Mode, table: u32, protocol: u8) -> Fib {
