@@ -311,9 +311,9 @@ impl Rib {
         if affected.is_empty() {
             return;
         }
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         self.walk(Some(&affected), Rejudge::Flows, &mut scratch);
         self.finish(&mut scratch, now, out);
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
     }
 }

@@ -35,7 +35,7 @@ impl Rib {
         if on == self.s.times.is_some() {
             return;
         }
-        self.scratch.timed = on.then(Vec::new);
+        self.scratch.get_or_insert_default().timed = on.then(Vec::new);
         self.s.times = on.then_some(now);
         let at = units(now, now);
         for (_, table) in self.tables.iter_mut() {

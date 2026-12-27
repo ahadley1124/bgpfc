@@ -341,10 +341,10 @@ impl Rib {
         if keys.is_empty() {
             return;
         }
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         self.judge_damped(id, keys, &mut scratch);
         self.finish(&mut scratch, now, out);
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
     }
 
     /// The routes that flapped lately, of `peer` or of every neighbor, in the

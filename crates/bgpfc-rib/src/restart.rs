@@ -380,7 +380,7 @@ impl Rib {
                 self.drop_stale_family(id, family, StaleEnd::Superseded, now, out);
             }
         }
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         let mut kept = 0;
         let mut pending = Vec::new();
         let long: Vec<Long> = (retention.long_lived.iter())
@@ -412,7 +412,7 @@ impl Rib {
         scratch.count_into(self.s.peer_mut(id));
         merge_all(&mut scratch.dirty, &mut scratch.order);
         self.finish(&mut scratch, now, out);
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
         if kept == 0 {
             // Nothing to keep: the peer is gone as if its session had been
             // torn down.
@@ -475,7 +475,7 @@ impl Rib {
     fn begin_long_lived(&mut self, id: PeerId, l: Long, now: Instant, out: &mut impl Sink) {
         let family = l.family;
         self.drop_stale_where(id, family, StaleEnd::NotLongLived, unwilling, now, out);
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         let routes = self.mark_long_lived(id, family, &mut scratch);
         merge_all(&mut scratch.dirty, &mut scratch.order);
         out.put(Output::LongLived {
@@ -487,7 +487,7 @@ impl Rib {
                 .map_or(l.time, |at| at.saturating_duration_since(now)),
         });
         self.finish(&mut scratch, now, out);
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
         if l.until.is_none() {
             let until = now + l.time;
             if let Some(stale) = &mut self.s.peer_mut(id).stale {
@@ -1066,7 +1066,7 @@ impl Rib {
         now: Instant,
         out: &mut impl Sink,
     ) -> usize {
-        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut scratch = self.scratch.take().unwrap_or_default();
         if let Some(table) = self.tables.get_mut(family) {
             let (decide, nexthops) = self.s.split();
             drop_stale(decide, nexthops, table, family, (id, which), &mut scratch);
@@ -1088,7 +1088,7 @@ impl Rib {
             });
         }
         self.finish(&mut scratch, now, out);
-        self.scratch = scratch;
+        self.scratch = Some(scratch);
         routes
     }
 }
