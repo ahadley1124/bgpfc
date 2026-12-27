@@ -23,7 +23,6 @@ bgpfc-isis = { path = "../crates/bgpfc-isis" }
 bgpfc-ospf = { path = "../crates/bgpfc-ospf" }
 bgpfc-radv = { path = "../crates/bgpfc-radv" }
 bgpfc-rip = { path = "../crates/bgpfc-rip" }
-bgpfc-crypto = { path = "../crates/bgpfc-crypto" }
 bgpfc-config = { path = "../crates/bgpfc-config" }
 bgpfc-policy = { path = "../crates/bgpfc-policy" }
 bgpfc-rpki = { path = "../crates/bgpfc-rpki" }
