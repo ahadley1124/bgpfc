@@ -4,9 +4,10 @@
 //! takes is, after the routes themselves, most of what the table does; and
 //! route selection reads the sets of a million destinations, each a wait for
 //! main memory. An [`AttrSet`] is therefore one allocation, with what route
-//! selection asks for first and all its lists after that, the path among them:
-//! about a hundred octets, the counts of its [`Arc`] included. What few routes
-//! have is apart. [`PathAttrs`] is the same with a field for each attribute, for
+//! selection asks for first and the path after that:
+//! some eighty octets, the counts of its [`Arc`] included. The communities are apart, as many
+//! sets have the same ([`Lists`]), and so is what few routes
+//! have. [`PathAttrs`] is the same with a field for each attribute, for
 //! making and changing one.
 
 use std::hash::{Hash, Hasher};
@@ -24,6 +25,7 @@ use bgpfc_wire::types::{Asn, RouterId};
 
 use crate::attrs::{Chunks, Forward, Marks, OriginSaid, PathAttrs, UnknownAttribute, drops};
 use crate::extra::Extra;
+use crate::lists::{Lists, WIDTHS};
 use crate::nexthop::{KERNELS, Target};
 use crate::pool::Place;
 use crate::reflection::Reflection;
@@ -35,6 +37,8 @@ use crate::reflection::Reflection;
 /// `Arc`, of an unsized one.
 pub struct AttrSet<W: ?Sized = [u32]> {
     rare: Option<Box<Rare>>,
+    /// The three kinds of communities, if there are any.
+    lists: Option<Arc<Lists>>,
     /// 0 without one, as route selection has it (RFC 4271 §9.1.2.2 c)).
     /// Whether there is one is among the flags.
     med: u32,
@@ -44,32 +48,29 @@ pub struct AttrSet<W: ?Sized = [u32]> {
     path: u16,
     /// What the path counts for in route selection.
     hops: u16,
-    communities: u16,
-    ext_communities: u16,
-    large_communities: Large,
     flags: Flags,
+    /// Whether there is a well-known one among the communities ([`AttrSet::has_well_known`]):
+    /// route selection and export ask that of every route.
+    reserved: bool,
     /// Not one of the attributes.
     place: Place,
     /// The next hop, who the route is only for the customers of, the aggregator, the
-    /// `AS_PATH`, the three kinds of communities, and which attributes have the Partial bit,
+    /// `AS_PATH`, and which attributes have the Partial bit,
     /// one after the other: as many words of each as the flags and the counts say. Then
     /// perhaps some more, which mean nothing ([`AttrSet::sized`]).
     words: W,
 }
 
 // Four octets more would be a hundred kilobytes and more for each full table.
-const _: () = assert!(size_of::<AttrSet<[u32; 1]>>() == 40);
+const _: () = assert!(size_of::<AttrSet<[u32; 0]>>() == 40);
 
 impl PartialEq for AttrSet {
     fn eq(&self, other: &AttrSet) -> bool {
-        let numbers = |a: &AttrSet| {
-            (
-                (a.med, a.local_pref, a.first_as, a.flags),
-                (a.path, a.hops),
-                (a.communities, a.ext_communities, a.large_communities),
-            )
-        };
-        numbers(self) == numbers(other) && self.words == other.words && self.rare == other.rare
+        let numbers = |a: &AttrSet| ((a.med, a.local_pref, a.first_as, a.flags), (a.path, a.hops));
+        numbers(self) == numbers(other)
+            && self.words == other.words
+            && self.lists == other.lists
+            && self.rare == other.rare
     }
 }
 
@@ -116,9 +117,6 @@ struct ListUndo {
     added: Box<[u32]>,
     removed: Box<[u32]>,
 }
-
-/// The words of a community of each kind.
-const WIDTHS: [usize; 3] = [1, 2, 3];
 
 impl Hash for Undo {
     fn hash<H: Hasher>(&self, state: &mut H) {
@@ -193,21 +191,21 @@ impl Undo {
         words.extend_from_slice(self.front.as_deref().unwrap_or(after.front()));
         let path = self.path.as_deref().unwrap_or(after.path_words());
         words.extend_from_slice(path);
-        let mut counts = [0; 3];
-        let mut reserved = false;
-        for (i, list) in after.lists().into_iter().enumerate() {
-            let from = words.len();
-            match &self.lists[i] {
-                None => words.extend_from_slice(list),
-                Some(undo) => words.extend(undo.members(list, WIDTHS[i]).flatten()),
-            }
-            counts[i] = count((words.len() - from) / WIDTHS[i]);
-            if i == 0 {
-                reserved = words[from..].iter().any(|c| is_reserved(*c));
-            }
-        }
         words.extend(partial_word(after.partial().bits() ^ self.partial));
-        let [communities, ext_communities, large_communities] = counts;
+        let (lists, reserved) = if self.lists.iter().all(Option::is_none) {
+            (after.lists.clone(), after.reserved)
+        } else {
+            let (mut all, mut ends) = (Vec::new(), [0; 3]);
+            for (i, list) in after.lists().into_iter().enumerate() {
+                match &self.lists[i] {
+                    None => all.extend_from_slice(list),
+                    Some(undo) => all.extend(undo.members(list, WIDTHS[i]).flatten()),
+                }
+                ends[i] = all.len();
+            }
+            let reserved = all[..ends[0]].iter().any(|c| is_reserved(*c));
+            (Lists::new(all, [ends[0], ends[1]]), reserved)
+        };
         let (first_as, hops) = if self.path.is_none() {
             (after.first_as, after.hops)
         } else {
@@ -219,15 +217,14 @@ impl Undo {
         };
         let head = AttrSet {
             rare: self.rare(after).cloned().map(Box::new),
+            lists,
             med: self.med.unwrap_or(after.med),
             local_pref: self.local_pref.unwrap_or(after.local_pref),
             first_as,
             path: count(path.len()),
             hops,
-            communities,
-            ext_communities,
-            large_communities: Large::new(large_communities, reserved),
             flags: Flags(after.flags.0 ^ self.flags),
+            reserved,
             place: Place::default(),
             words: [],
         };
@@ -353,26 +350,6 @@ impl Flags {
     }
 }
 
-/// How many large communities there are, and whether there is a well-known one among the
-/// others ([`AttrSet::has_well_known`]): route selection and export ask that of every route, and
-/// the communities themselves may be in another line of the cache.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Large(u16);
-
-impl Large {
-    const RESERVED: u16 = 1 << 15;
-
-    fn new(count: u16, reserved: bool) -> Large {
-        // invariant: as for `count`, but that each takes twelve octets.
-        assert!(count < Large::RESERVED, "invariant: fewer than 32768");
-        Large(count | if reserved { Large::RESERVED } else { 0 })
-    }
-
-    const fn count(self) -> u16 {
-        self.0 & !Large::RESERVED
-    }
-}
-
 /// Whether the community `c` is of those that RFC 1997 reserves for well-known ones,
 /// "0xFFFF0000 through 0xFFFFFFFF".
 const fn is_reserved(c: u32) -> bool {
@@ -416,12 +393,7 @@ impl From<PathAttrs> for Arc<AttrSet> {
         a.trim_partial();
         let flags = Flags::of(&a);
         let path = a.as_path.words();
-        let n = 12
-            + path.len()
-            + a.communities.len()
-            + 2 * a.ext_communities.len()
-            + 3 * a.large_communities.len();
-        let mut words = Vec::with_capacity(n);
+        let mut words = Vec::with_capacity(12 + path.len());
         match a.next_hop {
             NextHop::None => {}
             NextHop::Ipv4(h) => words.push(h.to_bits()),
@@ -433,10 +405,15 @@ impl From<PathAttrs> for Arc<AttrSet> {
         words.extend(a.otc.map(|asn| asn.0));
         words.extend((a.aggregator.iter()).flat_map(|a| [a.asn.0, a.address.to_bits()]));
         words.extend(path);
-        words.extend(a.communities.iter().map(|c| c.0));
-        words.extend((a.ext_communities.iter()).flat_map(|c| halves(u64::from_be_bytes(c.0))));
-        words.extend((a.large_communities.iter()).flat_map(|c| [c.global, c.local1, c.local2]));
         words.extend(partial_word(a.partial.bits()));
+        let ends = [
+            a.communities.len(),
+            a.communities.len() + WIDTHS[1] * a.ext_communities.len(),
+        ];
+        let mut lists = Vec::with_capacity(ends[1] + WIDTHS[2] * a.large_communities.len());
+        lists.extend(a.communities.iter().map(|c| c.0));
+        lists.extend((a.ext_communities.iter()).flat_map(|c| halves(u64::from_be_bytes(c.0))));
+        lists.extend((a.large_communities.iter()).flat_map(|c| [c.global, c.local1, c.local2]));
         let rare = Rare {
             unknown: a.unknown,
             reflection: a.reflection,
@@ -447,18 +424,14 @@ impl From<PathAttrs> for Arc<AttrSet> {
         };
         let head = AttrSet {
             rare: (rare != Rare::default()).then(|| Box::new(rare)),
+            lists: Lists::new(lists, ends),
             med: a.med.unwrap_or(0),
             local_pref: a.local_pref.unwrap_or(0),
             first_as: a.as_path.outside_asns().next().unwrap_or(Asn(0)),
             path: count(path.len()),
             hops: count(a.as_path.hop_count()),
-            communities: count(a.communities.len()),
-            ext_communities: count(a.ext_communities.len()),
-            large_communities: Large::new(
-                count(a.large_communities.len()),
-                a.communities.iter().any(|c| is_reserved(c.0)),
-            ),
             flags,
+            reserved: a.communities.iter().any(|c| is_reserved(c.0)),
             place: Place::default(),
             words: [],
         };
@@ -478,10 +451,9 @@ impl AttrSet<[u32; 0]> {
                 })*
             };
         }
-        first_of!(1 5 9 13 17 21 25 29 33 37 41 45 49 53 57 61 77 93 125 189 253 381 509);
-        first_of!(1021 2045 4093 8189 16_381 32_765 65_533);
-        // invariant: as `count` has it, for the attributes of a message are not
-        // all communities and all path.
+        first_of!(0 4 8 12 16 20 24 28 32 36 40 44 48 52 56 60 76 92 124 188 252 380 508);
+        first_of!(1020 2044 4092 8188 16_380 32_764 65_532);
+        // invariant: as `count` has it, for a path has four octets for each word.
         unreachable!("invariant: attributes of fewer than 65536 words")
     }
 
@@ -493,15 +465,14 @@ impl AttrSet<[u32; 0]> {
         all[..words.len()].copy_from_slice(words);
         Arc::new(AttrSet {
             rare: self.rare,
+            lists: self.lists,
             med: self.med,
             local_pref: self.local_pref,
             first_as: self.first_as,
             path: self.path,
             hops: self.hops,
-            communities: self.communities,
-            ext_communities: self.ext_communities,
-            large_communities: self.large_communities,
             flags: self.flags,
+            reserved: self.reserved,
             place: self.place,
             words: all,
         })
@@ -518,7 +489,8 @@ impl AttrSet {
     ///
     /// Time: O(1), but for a path that is signed and attributes that we do not know.
     pub(crate) fn octets(&self) -> usize {
-        let mut octets = size_of_val(&self.words);
+        let lists = self.lists.as_ref().map_or(0, |l| size_of_val(l.words()));
+        let mut octets = size_of_val(&self.words) + lists;
         if let Some(rare) = &self.rare {
             let unknown = rare.unknown.iter().map(|a| a.value.len());
             let paths = rare.signed.iter().flat_map(|s| &s.path.blocks);
@@ -620,17 +592,12 @@ impl AttrSet {
 
     /// The three kinds of communities, in words.
     fn lists(&self) -> [&[u32]; 3] {
-        let mut from = usize::from(self.path);
-        let counts = [
-            self.communities,
-            self.ext_communities,
-            self.large_communities.count(),
-        ];
-        std::array::from_fn(|i| {
-            let n = usize::from(counts[i]) * WIDTHS[i];
-            from += n;
-            self.list(from - n, n)
-        })
+        self.lists.as_ref().map_or([&[]; 3], |l| l.each())
+    }
+
+    /// The same, for another equal one to take its place.
+    pub(crate) fn lists_mut(&mut self) -> Option<&mut Arc<Lists>> {
+        self.lists.as_mut()
     }
 
     /// Whether packets go by it, and how.
@@ -763,7 +730,7 @@ impl AttrSet {
     }
 
     fn community_words(&self) -> &[u32] {
-        self.list(self.path.into(), self.communities.into())
+        self.lists()[0]
     }
 
     /// Whether any of its communities is of those that RFC 1997 reserves for well-known ones,
@@ -771,7 +738,7 @@ impl AttrSet {
     ///
     /// Time: O(1).
     pub(crate) fn has_well_known(&self) -> bool {
-        self.large_communities.0 & Large::RESERVED != 0
+        self.reserved
     }
 
     /// COMMUNITIES, sorted.
@@ -791,9 +758,7 @@ impl AttrSet {
 
     /// Extended Communities, sorted.
     pub fn ext_communities(&self) -> impl ExactSizeIterator<Item = ExtendedCommunity> + '_ {
-        let before = usize::from(self.path) + usize::from(self.communities);
-        let words = self.list(before, 2 * usize::from(self.ext_communities));
-        words.as_chunks().0.iter().map(|[high, low]| {
+        self.lists()[1].as_chunks().0.iter().map(|[high, low]| {
             let bits = u64::from(*high) << 32 | u64::from(*low);
             ExtendedCommunity(bits.to_be_bytes())
         })
@@ -801,11 +766,7 @@ impl AttrSet {
 
     /// Large Communities, sorted and unique.
     pub fn large_communities(&self) -> impl ExactSizeIterator<Item = LargeCommunity> + '_ {
-        let before = usize::from(self.path)
-            + usize::from(self.communities)
-            + 2 * usize::from(self.ext_communities);
-        let words = self.list(before, 3 * usize::from(self.large_communities.count()));
-        let members = words.as_chunks().0.iter();
+        let members = self.lists()[2].as_chunks().0.iter();
         members.map(|&[global, local1, local2]| LargeCommunity {
             global,
             local1,
@@ -835,9 +796,8 @@ impl AttrSet {
         if !self.flags.has(Flags::PARTIAL) {
             return Partial::NONE;
         }
-        let lists: usize = self.lists().iter().map(|l| l.len()).sum();
         // The word holds an octet.
-        let word = self.list(usize::from(self.path) + lists, 1)[0];
+        let word = self.list(self.path.into(), 1)[0];
         Partial::from_bits(u8::try_from(word).unwrap_or_default())
     }
 
@@ -845,11 +805,12 @@ impl AttrSet {
     ///
     /// Time: O(1).
     pub(crate) fn optional(&self) -> Partial {
+        let lists = self.lists();
         Partial::those(|c| match c {
             code::AGGREGATOR => self.flags.has(Flags::AGGREGATOR),
-            code::COMMUNITIES => self.communities > 0,
-            code::EXTENDED_COMMUNITIES => self.ext_communities > 0,
-            code::LARGE_COMMUNITIES => self.large_communities.count() > 0,
+            code::COMMUNITIES => !lists[0].is_empty(),
+            code::EXTENDED_COMMUNITIES => !lists[1].is_empty(),
+            code::LARGE_COMMUNITIES => !lists[2].is_empty(),
             _ => self.flags.has(Flags::OTC),
         })
     }
@@ -899,7 +860,8 @@ impl AttrSet {
         self.rare.as_ref()?.extra.as_deref()
     }
 
-    /// Octets it takes, with those apart, for memory accounting.
+    /// Octets it takes, with those apart but for the communities, which others may have too, for
+    /// memory accounting.
     #[must_use]
     pub fn heap_size(&self) -> usize {
         size_of_val(self)
@@ -932,17 +894,17 @@ impl std::fmt::Debug for AttrSet {
 impl Hash for AttrSet {
     fn hash<H: Hasher>(&self, state: &mut H) {
         let mut w = Chunks::new(state);
-        for n in [
-            self.flags.0,
-            self.path,
-            self.communities,
-            self.ext_communities,
-            self.large_communities.0,
-        ] {
+        for n in [self.flags.0, self.path] {
             w.put(&n.to_ne_bytes());
         }
         for n in [self.med, self.local_pref].iter().chain(&self.words) {
             w.put(&n.to_ne_bytes());
+        }
+        for list in self.lists() {
+            w.len(list.len());
+            for n in list {
+                w.put(&n.to_ne_bytes());
+            }
         }
         if let Some(r) = &self.rare {
             r.write(&mut w);
