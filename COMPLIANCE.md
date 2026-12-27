@@ -1279,7 +1279,7 @@ not taken.
 | 8955 §6; 8956 §5 | Validated by default: a destination prefix (without an offset), the originator of the best-match route, no more specific route of another AS | MUST | done | rib/flows.rs `Flows::admits` | rib tests `a_rule_is_used_from_whom_the_traffic_goes_to`, `rules_are_judged_as_the_unicast_routes_are_now` |
 | 8955 §6 | Rule a relaxed by configuration | MAY | done (`flowspec-validation no`, which leaves out all of them) | rib/flows.rs | rib tests `a_rule_without_a_destination_needs_the_operators_word` |
 | 8955 §6 | Validated again whenever unicast routes change | MUST | done | rib/flows.rs `Rib::follow_unicast` | rib tests `rules_are_judged_as_the_unicast_routes_are_now` |
-| 9117 §4.1 | b.2: an empty `AS_PATH`, or one of an `AS_CONFED_SEQUENCE` alone, on by default | SHOULD | done | rib/flows.rs `Flows::admits` | rib tests `a_controller_within_the_as_may_filter_anything` |
+| 9117 §4.1 | b.2: an empty `AS_PATH`, or one of an `AS_CONFED_SEQUENCE` alone, on by default | SHOULD | done (from an external neighbor no such path passes, RFC 8955 §6) | rib/flows.rs `Flows::admits` | rib tests `a_controller_within_the_as_may_filter_anything`, `an_external_neighbor_without_a_path_is_no_controller` |
 | 9117 §4.1 | b.2 disabled, or other paths permitted, by configuration | MAY | not done | | |
 | 9117 §4.2 | The leftmost AS of a rule from an external neighbor is that of the best-match route | MUST | done | rib/flows.rs `Flows::admits` | rib tests `rules_are_judged_as_the_unicast_routes_are_now` |
 | 8955 §7 | The actions, and negative rates treated as zero | MUST | done (read and shown; RFC 8956 §6.1, an IPv6 route target, is not known) | wire/flow.rs `Action::of` | flow/tests.rs `actions_are_read_from_communities` |

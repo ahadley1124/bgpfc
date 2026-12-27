@@ -1147,8 +1147,9 @@ sender's (RFC 8955 §6, RFC 9117 §4):
   reflector, the same originator), and
 - no other AS has a route to a part of it.
 
-A rule from within our own AS, whose `AS_PATH` is empty, needs the first of
-these alone, so that a controller can have anything filtered. Rules are looked
+A rule from within our own AS or confederation, whose `AS_PATH` is empty, needs the first of
+these alone, so that a controller can have anything filtered. One with an empty `AS_PATH` from
+an external neighbor never passes. Rules are looked
 at again whenever the unicast routes change. One that does not pass is kept,
 as `held` and `not the neighbor's traffic`, and so is one that no packet can
 match. `flowspec-validation no;` takes a neighbor's rules as they come: for a
