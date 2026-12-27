@@ -2414,7 +2414,10 @@ mod tests {
         let pid = routinator_pid(&rpki);
         let _conn = cache.serve(&[vrp("192.0.2.0/24", 24, 64_496)]);
         next_change(&rib_rx);
-        eventually("the stub's start", || starts.exists());
+        // The shell makes the file before it writes the line.
+        eventually("the stub's start", || {
+            fs::read_to_string(&starts).is_ok_and(|s| s.ends_with('\n'))
+        });
         // The FIB thread's cleanup: Routinator exits as it begins, and it
         // lasts more than the back-off of one second, jitter included.
         let (fib_tx, fib_rx) = sync_channel(1);
