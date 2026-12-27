@@ -1621,7 +1621,8 @@ COMPLIANCE.md lists these as deviations.
 
 A BoRR from a neighbor that advertised Graceful Restart, for a family whose
 End-of-RIB has not come, is ignored and logged (RFC 7313 §4); so is an EoRR
-with no BoRR before it, and a message of a Message Subtype other than 0, 1
+with no BoRR before it, a BoRR of a family that the neighbor has begun a refresh of 20
+times within a minute already, and a message of a Message Subtype other than 0, 1
 or 2 (§5). A BoRR or EoRR that is not four octets long is answered with a
 NOTIFICATION, ROUTE-REFRESH Message Error / Invalid Message Length,
 carrying the message, or as much of it as a NOTIFICATION can hold (§5).

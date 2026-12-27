@@ -1994,7 +1994,7 @@ fn refresh_ignored(peer: IpAddr, family: AddressFamily, why: RefreshIgnored) {
             family = family,
             why = why
         ),
-        RefreshIgnored::NoBegin => bgpfc_log::warn!(
+        RefreshIgnored::NoBegin | RefreshIgnored::TooOften => bgpfc_log::warn!(
             "rib: route refresh message ignored",
             peer = peer,
             family = family,

@@ -11,6 +11,7 @@ use super::add_path::{add_path_peer, announce_paths, withdraw_paths};
 use super::nexthop::{connected, table};
 use super::restart::{gr_peer, removed, retention, secs};
 use super::*;
+use crate::refresh::{OFTEN, WHILE};
 use crate::{Enforcement, EnhancedRefresh, Held, RefreshIgnored, StaleEnd};
 
 const STALE: Duration = Duration::from_secs(360);
@@ -361,6 +362,30 @@ fn a_family_disabled_during_a_refresh_leaves_no_time_to_wait_for() {
     let out = outputs(|o| l.rib.refresh_end(l.a.addr, V6, l.t0 + STALE, o));
     assert!(out.is_empty(), "{out:?}");
     assert_eq!(l.rib.refreshes(l.t0 + STALE).len(), 0);
+}
+
+/// Each one is a look at the whole table, for 23 octets.
+#[test]
+fn too_many_borrs_are_ignored_for_a_while() {
+    let mut l = lab(&["192.0.2.0/24"]);
+    let mut begin = |at: Duration, family| {
+        let mut marked = 0;
+        let out = outputs(|o| marked = l.rib.refresh_begin(l.a.addr, family, l.t0 + at, o));
+        (marked, ignored(&out))
+    };
+    for _ in 0..OFTEN {
+        assert_eq!(begin(Duration::ZERO, V4), (1, vec![]));
+    }
+    let said = vec![(l.a.addr, V4, RefreshIgnored::TooOften)];
+    assert_eq!(begin(Duration::ZERO, V4), (0, said));
+    assert_eq!(begin(WHILE / 2, V4), (0, vec![]));
+    // Another family has a count of its own.
+    assert_eq!(begin(WHILE / 2, V6), (0, vec![]));
+    assert_eq!(begin(WHILE, V4), (1, vec![]));
+    // The end of the last one that counted removes what it left.
+    let end = l.t0 + WHILE;
+    outputs(|o| l.rib.refresh_end(l.a.addr, V4, end, o));
+    assert_eq!(l.rib.loc_rib(V4).count(), 0);
 }
 
 #[test]
