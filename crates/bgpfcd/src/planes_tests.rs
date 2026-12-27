@@ -505,3 +505,34 @@ fn routes_cross_between_vrfs() {
     t.has_of(VPN, 0, &[]);
     t.has_of(AddressFamily::LABELS, 0, &[]);
 }
+
+/// The settings of a session may differ for a table behind a pipe where they do not for the
+/// neighbor's own: as the session goes on, its routes are judged again there too.
+#[test]
+fn a_table_behind_a_pipe_waits_for_no_session_that_goes_on() {
+    let of = |channel: &str| {
+        let text = format!(
+            "router id 192.0.2.254; ipv4 table up; protocol device {{ }}
+             protocol pipe p {{ table master4; peer table up; import none;
+               export where preference = 100; }}
+             protocol bgp a {{ local as 65000; neighbor 192.0.2.1 as 65001;
+               ipv4 {{ {channel} import all; export all; }}; }}"
+        );
+        bgpfc_config::parse_str("t.conf", &text).unwrap_or_else(|e| panic!("{e}"))
+    };
+    let (other, table) = ("import keep filtered; preference 90;", "import table;");
+    assert_eq!(
+        ConfigDiff::between(&of(other), &of(table)).reset,
+        Vec::<IpAddr>::new()
+    );
+    let mut t = Threads::start(of(other));
+    t.main.send(up("192.0.2.1", 65001)).unwrap();
+    t.main.send(routes("192.0.2.1", 65001, &[A8.0])).unwrap();
+    t.has(0, &[A8]);
+    t.has(1, &[]);
+    assert_eq!(t.reload(of(table)), Vec::<IpAddr>::new());
+    t.has(1, &[A8]);
+    t.reload(of(other));
+    t.has(1, &[]);
+    t.has(0, &[A8]);
+}

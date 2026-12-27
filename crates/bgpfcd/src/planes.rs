@@ -719,6 +719,10 @@ impl Planes {
             let here = RibMsg::SetHere(Some(reach_of_plane(new)));
             to.send(here);
             let mut diff = ConfigDiff::between(&old, new);
+            // Whether a session starts again is for the main configuration to say. One that seems to
+            // here may go on, with no route that comes anew: what there is goes by the new filters.
+            diff.import_changed.extend(&diff.reset);
+            diff.export_changed.extend(&diff.reset);
             if soft {
                 (diff.import_changed, diff.export_changed) = Default::default();
             }
