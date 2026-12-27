@@ -46,6 +46,8 @@ pub struct VrpSet {
     v4: Family<u32>,
     v6: Family<u128>,
     len: usize,
+    /// [`VrpSet::disregard_max_len`].
+    any_len: bool,
 }
 
 impl VrpSet {
@@ -59,6 +61,28 @@ impl VrpSet {
     #[must_use]
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    /// Have every VRP match routes of any length that it covers, whatever its maximum length says:
+    /// looser than RFC 6811 §2 has it, for an operator who asks for that.
+    pub fn disregard_max_len(&mut self) {
+        self.any_len = true;
+    }
+
+    /// Whether [`VrpSet::disregard_max_len`] was called.
+    #[must_use]
+    pub fn disregards_max_len(&self) -> bool {
+        self.any_len
+    }
+
+    /// The VRPs as they count: with the maximum length of any that is
+    /// [disregarded](VrpSet::disregard_max_len) the longest there is, each once.
+    ///
+    /// Time: O(n), n of them.
+    pub fn in_effect(&self) -> impl Iterator<Item = Vrp> + '_ {
+        let any = self.any_len;
+        let (v4, v6) = (counted(&self.v4, any), counted(&self.v6, any));
+        v4.chain(v6)
     }
 
     /// Whether there are no VRPs.
@@ -125,8 +149,8 @@ impl VrpSet {
     #[must_use]
     pub fn covering(&self, prefix: Prefix) -> Vec<Vrp> {
         match prefix {
-            Prefix::V4 { addr, len } => covering_in(&self.v4, u32::from(addr), len),
-            Prefix::V6 { addr, len } => covering_in(&self.v6, u128::from(addr), len),
+            Prefix::V4 { addr, len } => covering_in(&self.v4, u32::from(addr), len, self.any_len),
+            Prefix::V6 { addr, len } => covering_in(&self.v6, u128::from(addr), len, self.any_len),
             Prefix::Object(_) => Vec::new(),
         }
     }
@@ -136,9 +160,15 @@ impl VrpSet {
     /// which no ROA is about.
     #[must_use]
     pub fn validate(&self, prefix: Prefix, origin: RouteOrigin) -> RovState {
+        // The longest route that any VRP is good for is as long as an address.
+        let to = |len| if self.any_len { 0 } else { len };
         match prefix {
-            Prefix::V4 { addr, len } => validate_in(&self.v4, u32::from(addr), len, origin),
-            Prefix::V6 { addr, len } => validate_in(&self.v6, u128::from(addr), len, origin),
+            Prefix::V4 { addr, len } => {
+                validate_in(&self.v4, u32::from(addr), (len, to(len)), origin)
+            }
+            Prefix::V6 { addr, len } => {
+                validate_in(&self.v6, u128::from(addr), (len, to(len)), origin)
+            }
             Prefix::Object(_) => RovState::Disabled,
         }
     }
@@ -184,17 +214,38 @@ fn family_vrps<K: Bits>(family: &Family<K>) -> impl Iterator<Item = Vrp> + '_ {
     })
 }
 
-fn covering_in<K: Bits>(family: &Family<K>, key: K, len: u8) -> Vec<Vrp> {
+/// The VRPs of `prefix` as they count, each once, `any` of its maximum lengths being the longest.
+fn as_counted(prefix: Prefix, auths: &[Auth], any: bool) -> impl Iterator<Item = Vrp> + '_ {
+    let longest = if prefix.addr().is_ipv4() { 32 } else { 128 };
+    let is_first =
+        move |(i, a): &(usize, &Auth)| !any || auths[..*i].iter().all(|b| b.asn != a.asn);
+    let all = auths.iter().enumerate().filter(is_first);
+    all.map(move |(_, a)| Vrp::from_parts(prefix, if any { longest } else { a.max_len }, a.asn))
+}
+
+fn counted<K: Bits>(family: &Family<K>, any: bool) -> impl Iterator<Item = Vrp> + '_ {
+    let all = family.iter();
+    all.flat_map(move |(key, len, auths)| as_counted(key.prefix(len), auths, any))
+}
+
+fn covering_in<K: Bits>(family: &Family<K>, key: K, len: u8, any: bool) -> Vec<Vrp> {
     let mut covering = Vec::new();
     for l in 0..=len {
         let network = key.masked(l);
-        let vrps = auths(family, network, l).iter();
-        covering.extend(vrps.map(|a| Vrp::from_parts(network.prefix(l), a.max_len, a.asn)));
+        let its = as_counted(network.prefix(l), auths(family, network, l), any);
+        covering.extend(its);
     }
     covering
 }
 
-fn validate_in<K: Bits>(family: &Family<K>, key: K, len: u8, origin: RouteOrigin) -> RovState {
+///
+/// The maximum length of a VRP has to be `least` at least.
+fn validate_in<K: Bits>(
+    family: &Family<K>,
+    key: K,
+    (len, least): (u8, u8),
+    origin: RouteOrigin,
+) -> RovState {
     // RFC 6811 §2: "a Route whose Origin ASN is 'NONE' cannot be Matched
     // by any VRP" and "no Route can be Matched by a VRP whose ASN is
     // zero" (AS 0 VRPs: RFC 6483 §4; AS 0 is never a valid origin: RFC
@@ -216,7 +267,7 @@ fn validate_in<K: Bits>(family: &Family<K>, key: K, len: u8, origin: RouteOrigin
         // Route Origin ASN is equal to the VRP ASN." One match is enough:
         // "Valid: At least one VRP Matches the Route Prefix."
         if let Some(origin) = origin
-            && auths.iter().any(|a| len <= a.max_len && a.asn == origin)
+            && auths.iter().any(|a| least <= a.max_len && a.asn == origin)
         {
             return RovState::Valid;
         }
@@ -615,6 +666,32 @@ mod tests {
         assert!(set.is_empty());
         assert_eq!(set, VrpSet::new());
         assert_eq!(set.validate(p("2001:db8::/32"), by(64_496)), NotFound);
+    }
+
+    /// With maximum lengths that do not count, a VRP is one for all routes that it covers, and two
+    /// that differ in nothing else count as one, for as long as one of them is there.
+    #[test]
+    fn maximum_lengths_can_be_disregarded() {
+        let (short, long) = (vrp("192.0.2.0/24", 24, 1), vrp("192.0.2.0/24", 26, 1));
+        let six = vrp("2001:db8::/32", 32, 2);
+        let mut all = set(&[short, long, six]);
+        let (host, far) = (p("192.0.2.7/32"), p("2001:db8::1/128"));
+        assert_eq!(all.validate(host, by(1)), Invalid);
+        assert_eq!(all.in_effect().count(), 3);
+        all.disregard_max_len();
+        assert!(all.disregards_max_len());
+        assert_eq!(all.validate(host, by(1)), Valid);
+        assert_eq!(all.validate(host, by(2)), Invalid);
+        assert_eq!(all.validate(far, by(2)), Valid);
+        assert_eq!(all.validate(p("192.0.2.0/23"), by(1)), NotFound);
+        let one = vrp("192.0.2.0/24", 32, 1);
+        let seen: Vec<Vrp> = all.in_effect().collect();
+        assert_eq!(seen, [one, vrp("2001:db8::/32", 128, 2)]);
+        assert_eq!(all.covering(host), [one]);
+        assert!(all.remove(short));
+        assert_eq!(all.validate(host, by(1)), Valid);
+        assert!(all.remove(long));
+        assert_eq!(all.validate(host, by(1)), NotFound);
     }
 
     #[test]

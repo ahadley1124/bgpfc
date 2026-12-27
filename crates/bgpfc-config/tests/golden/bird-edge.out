@@ -146,6 +146,8 @@ Config {
                 host: "127.0.0.1",
                 port: 3323,
                 preference: 0,
+                local: None,
+                password: None,
             },
         ],
         sidecar: RpkiSidecar {
@@ -185,6 +187,7 @@ Config {
                 ),
             ),
         ],
+        any_length: false,
         max_expire: 172800s,
         max_vrps: 4000000,
         backoff_min: 1s,

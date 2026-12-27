@@ -98,10 +98,10 @@ use bgpfc_rpki::{
     ValidationSource, Vrp, VrpSet, WithOwn,
 };
 use bgpfc_rtr::Version;
-use bgpfc_rtr::client::{self, Backoff, Cache, Client, ConnectionCheck, Held, Status};
+use bgpfc_rtr::client::{self, Backoff, Cache, Client, ConnectionCheck, Connector, Held, Status};
 use bgpfc_rtr::session;
 use bgpfc_sidecar::{BackoffConfig, Sidecar, SidecarConfig, TalConfig};
-use bgpfc_sys::TcpKeepalive;
+use bgpfc_sys::{Secret, TcpAuth, TcpConnect, TcpKeepalive};
 use bgpfc_wire::types::RouterId;
 
 use crate::messages::{RibMsg, RpkiReport, SidecarReport};
@@ -361,6 +361,7 @@ pub(crate) fn client_config(
     };
     let mut config = client::Config::new(caches);
     config.check = Some(prepare(rpki.mode == RpkiMode::Sidecar, keepalive.clone()));
+    config.connector = connector(&rpki.caches);
     config.connect_timeout = rpki.connect_timeout;
     // With `mode sidecar` the block's default is `1 30` rather than
     // `1 600` (`ast::Rpki::default_backoff`), so that the client finds
@@ -389,8 +390,36 @@ pub(crate) fn client_config(
             refresh: rpki.polls[0],
             retry: rpki.polls[1],
         },
+        any_len: rpki.any_length,
     };
     Some(config)
+}
+
+/// How to connect to `caches`, if it takes more than an address: from an address of ours, or
+/// signed (RFC 8210 §9.3, RFC 2385).
+fn connector(caches: &[ast::RpkiCache]) -> Option<Connector> {
+    let of = |c: &ast::RpkiCache| {
+        let key = c.password.as_ref().and_then(|k| Secret::new(k.0.to_vec()));
+        let how = TcpConnect {
+            local: c.local,
+            auth: key.map(TcpAuth::Md5),
+            ..TcpConnect::default()
+        };
+        // An entry of the list, as the client has it.
+        ((c.host.clone(), c.port, c.preference), how)
+    };
+    let all: Vec<_> = caches.iter().map(of).collect();
+    if all.iter().all(|(_, how)| *how == TcpConnect::default()) {
+        return None;
+    }
+    Some(Connector::new(move |cache: &Cache, to, timeout| {
+        let is_it = |(host, port, preference): &(String, u16, u32)| {
+            (host, *port, *preference) == (&cache.host, cache.port, cache.preference)
+        };
+        let how = all.iter().find(|(of, _)| is_it(of));
+        how.map_or_else(TcpConnect::default, |h| h.1.clone())
+            .connect(to, timeout)
+    }))
 }
 
 /// The `tcp-keepalive` of a block as the kernel takes it.
@@ -1236,6 +1265,7 @@ mod tests {
                 reply_timeout: Duration::from_secs(600),
                 max_vrps: 1_000,
                 polls: session::Polls::default(),
+                any_len: false,
             }
         );
         // ASPA records come with version 2, so `aspa` asks for it.
@@ -2129,6 +2159,7 @@ mod tests {
                 reply_timeout: Duration::from_secs(600),
                 max_vrps: 1_000,
                 polls: session::Polls::default(),
+                any_len: false,
             }
         );
         // RFC 8210 §9, §13: only a server of bgpfcd's own user is used,

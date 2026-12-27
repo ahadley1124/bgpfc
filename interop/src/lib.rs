@@ -1589,6 +1589,23 @@ impl RtrStub {
         RtrStub::start_with_aspa(lab, ns, bind, session_id, vrps, &[], None)
     }
 
+    /// [`RtrStub::start`], taking connections from `key`'s address signed with its password alone
+    /// (TCP MD5).
+    ///
+    /// # Panics
+    /// If the binary is missing or the stub does not start listening.
+    #[must_use]
+    pub fn start_signed(
+        lab: &Lab,
+        ns: &str,
+        bind: &str,
+        vrps: &[(&str, u8, u32)],
+        key: (Ipv4Addr, &str),
+    ) -> RtrStub {
+        let env = ("BGPFC_STUB_MD5", format!("{}:{}", key.0, key.1));
+        RtrStub::start_as(lab, ns, (bind, 1), vrps, &[], Some(env))
+    }
+
     /// [`RtrStub::start`], serving `aspas` too, (customer AS, provider
     /// ASes), to a router that asks in RTR version 2; and speaking no
     /// version above `max_version`, if given.
@@ -1605,6 +1622,18 @@ impl RtrStub {
         aspas: &[(u32, &[u32])],
         max_version: Option<u8>,
     ) -> RtrStub {
+        let env = max_version.map(|v| ("BGPFC_STUB_MAX_VERSION", v.to_string()));
+        RtrStub::start_as(lab, ns, (bind, session_id), vrps, aspas, env)
+    }
+
+    fn start_as(
+        lab: &Lab,
+        ns: &str,
+        (bind, session_id): (&str, u16),
+        vrps: &[(&str, u8, u32)],
+        aspas: &[(u32, &[u32])],
+        env: Option<(&str, String)>,
+    ) -> RtrStub {
         let port = bind.rsplit(':').next().unwrap_or(bind);
         let mut cmd = lab.exec(ns, rtr_stub_path().to_str().expect("path"));
         cmd.arg(bind).arg(session_id.to_string());
@@ -1615,9 +1644,7 @@ impl RtrStub {
             let providers: Vec<_> = providers.iter().map(ToString::to_string).collect();
             cmd.arg(format!("aspa:{customer}:{}", providers.join(",")));
         }
-        if let Some(version) = max_version {
-            cmd.env("BGPFC_STUB_MAX_VERSION", version.to_string());
-        }
+        cmd.envs(env);
         let stub = RtrStub {
             daemon: Daemon::start(
                 cmd,

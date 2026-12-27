@@ -141,6 +141,8 @@ pub struct Config {
     pub max_vrps: usize,
     /// How often to ask, if the operator says.
     pub polls: Polls,
+    /// The maximum lengths of the VRPs do not count ([`VrpSet::disregard_max_len`]).
+    pub any_len: bool,
 }
 
 /// The Refresh and the Retry Interval in seconds (RFC 8210 §6) as the operator has them, each
@@ -217,6 +219,7 @@ impl Default for Config {
             reply_timeout: Config::DEFAULT_REPLY_TIMEOUT,
             max_vrps: Config::DEFAULT_MAX_VRPS,
             polls: Polls::default(),
+            any_len: false,
         }
     }
 }
@@ -1437,7 +1440,7 @@ impl Session {
             self.protocol_error(ErrorCode::CorruptData, received, &text, now, out);
             return;
         }
-        let Some(finished) = reply.staging.finish(self.committed.as_ref()) else {
+        let Some(mut finished) = reply.staging.finish(self.committed.as_ref()) else {
             // The data this reply updates expired while it was under way.
             // RFC 8210 §8.1: the Reset Query sequence is for a router that
             // "fears that it has otherwise lost its way".
@@ -1451,6 +1454,9 @@ impl Session {
             self.send_query(now, out);
             return;
         };
+        if self.config.any_len && !finished.data.vrps.disregards_max_len() {
+            Arc::make_mut(&mut finished.data.vrps).disregard_max_len();
+        }
         if finished.aspa || finished.keys || !finished.affected.is_empty() {
             self.commit(finished, out);
         }

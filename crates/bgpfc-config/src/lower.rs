@@ -1189,6 +1189,8 @@ impl Lowerer {
             host: host.value.clone(),
             port: port.unwrap_or(Rpki::DEFAULT_PORT),
             preference: preference.unwrap_or(0),
+            local: None,
+            password: None,
         })
     }
 
@@ -1700,6 +1702,7 @@ impl RpkiBuilder {
             own: Vec::new(),
             own_aspas: Vec::new(),
             polls: [None; 2],
+            any_length: false,
             caches: self.caches,
             sidecar,
             version,
@@ -2701,6 +2704,8 @@ mod tests {
             host: host.to_owned(),
             port,
             preference,
+            local: None,
+            password: None,
         };
         assert!(same_cache(
             &cache("2001:db8::1", 323, 0),

@@ -594,7 +594,8 @@ each answers.
   (RFC 8950).
 - **RTR transport (RFC 8210 §9).** RTR runs over plain TCP, the one
   transport §9 makes mandatory to implement. The protected transports §9
-  lists (SSH, TLS, TCP-MD5, TCP-AO, IPsec) are out of scope. §9 requires a
+  lists (SSH, TLS, TCP-AO, IPsec) are out of scope, but for TCP MD5, which a
+  file in BIRD's language may ask for (`client::Config::connector`). §9 requires a
   router and a cache on unprotected TCP to share a trusted, controlled
   network, so operators keep the cache on loopback or a trusted network.
   `docs/config.md` says so next to the `rpki` block. Every connection has
@@ -1005,7 +1006,7 @@ decisions after reviewing step 14, and the answers that followed.
       is `bgpfc-rpki`'s (`signed.rs`) on `bgpfc-crypto`'s (`p256.rs`).
 
 **Out of scope until the maintainer says otherwise:** the protected RTR
-transports (RFC 8210 §9; see §4), multicast, and non-Linux platforms. A step
+transports but TCP MD5 (RFC 8210 §9; see §4), multicast, and non-Linux platforms. A step
 of the roadmap that is not built yet is out of scope for the PRs before it.
 Do not add hooks or abstractions "for later"; the `AspaState` placeholder in
 step 11 is the one exception the maintainer asked for. Build cleanly, and

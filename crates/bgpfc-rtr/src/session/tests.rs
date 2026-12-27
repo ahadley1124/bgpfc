@@ -1760,6 +1760,24 @@ fn a_reply_that_trickles_on_times_out() {
     assert_eq!(h.s.state(), State::Disconnected);
 }
 
+/// An operator may have the maximum lengths not count: of what is committed, with what comes later
+/// too.
+#[test]
+fn maximum_lengths_that_do_not_count() {
+    let mut h = H::with(Config {
+        any_len: true,
+        ..Config::default()
+    });
+    h.wait(0);
+    h.step(Event::Connected);
+    h.pdus(&[response(V1, SID), announce(V1, a()), eod(SID, 5)]);
+    assert!(h.vrps().disregards_max_len());
+    h.wait(3_600);
+    h.pdus(&[response(V1, SID), announce(V1, b()), eod(SID, 6)]);
+    assert!(h.vrps().disregards_max_len());
+    assert_eq!(h.vrps().len(), 2);
+}
+
 #[test]
 fn a_reply_beyond_the_maximum_of_vrps_is_refused() {
     let cap = Config {
