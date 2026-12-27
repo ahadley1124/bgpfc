@@ -12,13 +12,13 @@ use crate::shard::places;
 use crate::{Joint, Shard};
 
 /// What the FIB is told, each destination with where it goes in the end.
-fn told(out: &[Output]) -> BTreeMap<Prefix, String> {
+pub(super) fn told(out: &[Output]) -> BTreeMap<Prefix, String> {
     let of = |c: &FibChange| (c.prefix, format!("{:?}", c.next_hop));
     fib(out).iter().map(of).collect()
 }
 
 /// The routes in use, each with who it is from, and all others.
-fn table(ribs: &[Rib]) -> BTreeSet<String> {
+pub(super) fn table(ribs: &[Rib]) -> BTreeSet<String> {
     let families = [V4, AddressFamily::IPV6_UNICAST];
     let each = ribs.iter().flat_map(|r| {
         families.into_iter().flat_map(move |f| {

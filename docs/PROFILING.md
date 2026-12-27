@@ -492,7 +492,7 @@ many whatever the size of the table is. The calls and allocations are those with
 | look at the routes of a destination | 814 | 808 | 13 | 1 |
 | longest match | 287 | 281 | 3 | 0 |
 | VRP that changes | 89,968 | 46,745 | 523 | 11 |
-| neighbor without a route that goes | 12,714,173 | 169,655,402 | 866,826 | 3 |
+| neighbor without a route that goes | 2,748 | 2,765 | 52 | 1 |
 
 Each UPDATE has one prefix here, which is the dearest there is: its attributes are looked at for that
 one alone. What a VRP costs is more in a small table since more of the hundred lie in one page of it.
