@@ -556,14 +556,11 @@ impl Rib {
             let preference = best.as_ref().map(|b| b.0);
             let first = best.map(|(.., l)| (l.ways.first(), l.cost));
             let hop = |(gateway, oif, _)| self.s.nexthops.learned_hop(gateway, oif);
-            // A network of ours that is a route by itself is the nearer one, and costs nothing,
-            // unless policy prefers the other.
+            // A network of ours that is a route by itself goes before it, unless policy prefers
+            // the other: next hops on that network are reached there, and cost nothing.
             let is_preferred = preference.is_some_and(|p| p > OF_DIRECT);
-            let cost = |cost| match self.direct(*p) {
-                Some(_) if !is_preferred => 0,
-                _ => cost,
-            };
-            (*p, first.map(|(way, c)| (way.map(|w| hop(*w)), cost(c))))
+            let first = first.filter(|_| is_preferred || self.direct(*p).is_none());
+            (*p, first.map(|(way, cost)| (way.map(|w| hop(*w)), cost)))
         });
         let shifts = self.s.nexthops.set_learned(ways.collect());
         self.next_hops_moved(&shifts, now, out);
