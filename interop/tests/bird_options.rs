@@ -493,3 +493,45 @@ fn learn_all_does_the_same() {
         assert_eq!(ours, theirs, "{learn}; {more}");
     }
 }
+
+/// `dev` and `onlink` of static routes: a router is on the interface that the file says, and with
+/// `onlink` whether one of our networks has it or not.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn routers_on_an_interface_do_the_same() {
+    let lab = Lab::new("boon", 137);
+    let (a, us, them) = (lab.a_link(), lab.a_addr, lab.b_addr);
+    ip(&lab, &lab.a, "link add d0 type veth peer name d1");
+    ip(&lab, &lab.a, "addr add 10.77.0.1/24 dev d0");
+    ip(&lab, &lab.a, "link set d0 up");
+    ip(&lab, &lab.a, "link set d1 up");
+    let text = format!(
+        "router id {us};\nprotocol device {{ }}\n\
+         protocol kernel {{ ipv4 {{ export all; }}; }}\n\
+         protocol static first {{ ipv4;\n\
+           route 10.1.0.0/24 via 10.44.0.1 dev \"{a}\" onlink;\n\
+           route 10.1.1.0/24 via {them} dev \"{a}\";\n\
+           route 10.1.2.0/24 via 10.77.0.5 dev \"{a}\";\n\
+           route 10.1.3.0/24 via 10.44.0.1 dev \"{a}\";\n\
+           route 10.1.4.0/24 via {them} dev \"{a}\" weight 3 via 10.44.0.2%d0 onlink;\n\
+           route 10.1.5.0/24 via 10.99.137.9 dev \"{a}\" onlink;\n\
+           route 10.1.6.0/24 via 10.44.0.3 dev \"none\" onlink;\n\
+           route 0.0.0.0/0 via 10.44.0.1 dev \"{a}\" onlink; }}\n"
+    );
+    let commands = ["show route", "show static first"];
+    let [theirs, ours] = programs(&lab).map(|program| {
+        let r = Running::start(&lab, &program, &text);
+        let settle = || std::thread::sleep(Duration::from_secs(2));
+        settle();
+        let mut all = vec![r.said(&commands)];
+        for event in [format!("link set {a} down"), format!("link set {a} up")] {
+            ip(&lab, &lab.a, &event);
+            settle();
+            all.push(r.said(&commands));
+        }
+        all
+    });
+    for (step, (theirs, ours)) in theirs.iter().zip(&ours).enumerate() {
+        assert_eq!(ours, theirs, "after {step} events");
+    }
+}

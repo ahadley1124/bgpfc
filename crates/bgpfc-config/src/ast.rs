@@ -72,6 +72,15 @@ pub enum Way {
     Recursive(IpAddr),
     /// `via` an interface.
     Link(String),
+    /// `via` an address, and `dev` with the interface that it is on.
+    At {
+        /// The address.
+        router: IpAddr,
+        /// The interface.
+        interface: String,
+        /// `onlink`: it is there though no network of ours says so.
+        onlink: bool,
+    },
     /// `unreachable`.
     Unreachable,
     /// `prohibit`.
@@ -96,12 +105,28 @@ impl Way {
         }
     }
 
-    /// The routers in it whose sessions of BFD have to be up.
+    /// The routers in it whose interface it says.
     #[must_use]
-    pub fn watched(&self) -> Vec<IpAddr> {
+    pub fn placed(&self) -> Vec<(IpAddr, &str)> {
+        match self {
+            Way::At {
+                router, interface, ..
+            } => vec![(*router, interface)],
+            Way::Labeled(way, _) | Way::Lit(way) | Way::Alive(way) => way.placed(),
+            Way::Several(all) => all.iter().flat_map(|(way, _)| way.placed()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The routers in it whose sessions of BFD have to be up, with the interface if it says one.
+    #[must_use]
+    pub fn watched(&self) -> Vec<(IpAddr, Option<&str>)> {
         match self {
             Way::Alive(way) => match way.plain() {
-                Way::Gateway(a) => vec![*a],
+                Way::Gateway(a) => vec![(*a, None)],
+                Way::At {
+                    router, interface, ..
+                } => vec![(*router, Some(interface))],
                 _ => Vec::new(),
             },
             Way::Labeled(way, _) | Way::Lit(way) => way.watched(),

@@ -1,4 +1,4 @@
-bird-refused.conf:12:25: bgpfcd has no `onlink` for static routes
+bird-refused.conf:12:25: `onlink` needs an address and `dev`: BIRD never uses the route without
   protocol static { ipv4; route 198.51.100.0/24 via 192.0.2.1 via 192.0.2.2 onlink; }
                           ^
 bird-refused.conf:13:34: bgpfcd gives the kernel's routes no `krt_mtu`: `krt_prefsrc` and `krt_metric` alone (the filter bad, line 8)

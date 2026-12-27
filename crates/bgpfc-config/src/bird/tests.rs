@@ -122,10 +122,6 @@ fn what_cannot_be_done_is_refused_and_says_why() {
             "log fixed \"/tmp/x\" 100000 all; protocol device { }",
             "fixed size",
         ),
-        (
-            "protocol static { ipv4; route 192.0.2.0/25 via 192.0.2.129 onlink; }",
-            "`onlink`",
-        ),
     ] {
         let e = parsed(&format!("router id 192.0.2.1; {text}")).expect_err(text);
         assert!(e.contains(why), "{text}: {e}");
@@ -607,10 +603,15 @@ fn sessions_of_bfd_by_themselves() {
     );
     let router: std::net::IpAddr = "192.0.2.7".parse().unwrap();
     let way = c.originate.unwrap().networks.remove(0).way.unwrap();
-    assert_eq!(way, Way::Alive(Box::new(Way::Gateway(router))));
+    let at = Way::At {
+        router,
+        interface: "eth0".to_owned(),
+        onlink: false,
+    };
+    assert_eq!(way, Way::Alive(Box::new(at.clone())));
     assert_eq!(
         (way.watched(), way.plain()),
-        (vec![router], &Way::Gateway(router))
+        (vec![(router, Some("eth0"))], &at)
     );
     // Without one it waits for ever, as in BIRD, and that is said.
     let c = of("", "192.0.2.7 bfd").unwrap();
@@ -642,6 +643,42 @@ fn sessions_of_bfd_by_themselves() {
     ] {
         let wrong = of(bfd, hop).unwrap_err();
         assert!(wrong.contains(why), "{wrong}");
+    }
+}
+
+/// Routers whose interface a static route says, and what there is no `onlink` for.
+#[test]
+fn routers_on_an_interface() {
+    use crate::ast::Way;
+    let of = |hop: &str| {
+        let text = format!(
+            "router id 192.0.2.1; protocol static {{ ipv4; route 192.0.2.0/25 via {hop}; }}"
+        );
+        parsed(&text).map(|c| c.originate.unwrap().networks.remove(0).way.unwrap())
+    };
+    let at = |onlink| {
+        let (router, interface) = ("10.0.0.1".parse().unwrap(), "a".to_owned());
+        Ok(Way::At {
+            router,
+            interface,
+            onlink,
+        })
+    };
+    assert_eq!(of("10.0.0.1 dev \"a\""), at(false));
+    assert_eq!(of("10.0.0.1%a onlink"), at(true));
+    assert_eq!(of("10.0.0.1 onlink on dev \"a\""), at(true));
+    assert_eq!(of("10.0.0.1%a onlink no"), at(false));
+    for (hop, why) in [
+        ("192.0.2.129 onlink", "`onlink` needs an address and `dev`"),
+        ("\"eth0\" onlink", "`onlink` needs an address and `dev`"),
+        ("fe80::1%eth0 onlink", "for a link-local address"),
+        (
+            "10.0.0.1%a; route 192.0.2.128/25 via 10.0.0.1%b",
+            "10.0.0.1 on one interface",
+        ),
+    ] {
+        let wrong = of(hop).unwrap_err();
+        assert!(wrong.contains(why), "{hop}: {wrong}");
     }
 }
 

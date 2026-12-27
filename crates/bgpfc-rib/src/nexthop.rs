@@ -27,6 +27,7 @@
 //! `NullSource` is, every next hop resolves to itself with no interface:
 //! every route is a candidate, as before resolution existed.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -625,6 +626,15 @@ impl Ways {
         old != way
     }
 
+    /// The prefixes that go another way in `new`, or are in one of the two alone.
+    ///
+    /// Time: O(n log n), n of them.
+    fn others(&self, new: &Ways) -> Vec<Prefix> {
+        let both = self.routes.keys().chain(new.routes.keys());
+        let moved = both.filter(|p| self.routes.get(p) != new.routes.get(p));
+        moved.copied().collect()
+    }
+
     /// The longest prefix that covers `addr`.
     ///
     /// Time: O(w log n), n of them, w the prefix lengths in use.
@@ -698,6 +708,8 @@ pub(crate) struct Kernel {
     own: Ways,
     /// The routers that those go to, on networks of ours.
     gateways: HashSet<IpAddr>,
+    /// Those of them whose interface the route says, each alone.
+    placed: Ways,
     /// Those that another protocol has found, likewise.
     learned: Ways,
     /// The routers that those go to and that no network of ours has, each alone.
@@ -827,6 +839,9 @@ impl Kernel {
         };
         // NOTE(interop): the router of a static route is a neighbor on that network, as in BIRD,
         // whatever else is said of its address.
+        if let Some((prefix, (via, cost))) = self.placed.lookup(addr) {
+            return Some((prefix, cost, via));
+        }
         let is_neighbor = self.gateways.contains(&addr);
         let kernels = if is_neighbor {
             self.lookup_kernel(addr)
@@ -945,6 +960,13 @@ impl Kernel {
                 let (oif, _) = names.iter().find(|(_, n)| *n == name)?;
                 (self.faults.get(oif) != Some(&Fault::Down)).then(|| to(None, *oif))
             }
+            Way::At { router, onlink, .. } if self.goes(way, names) => Some(Via::Unicast {
+                gateway: Some(*router),
+                oif: self.interface_of(way, names)?,
+                onlink: *onlink,
+                labels: Stack::default(),
+            }),
+            Way::At { .. } => None,
             Way::Lit(inner) | Way::Alive(inner) => {
                 let via = self.via(inner, names)?;
                 self.goes(way, names).then_some(via)
@@ -978,10 +1000,21 @@ impl Kernel {
             }
             Way::Alive(way) => {
                 let goes = |way: &Way| self.goes(way, names);
-                goes(way) && way.gateways(goes).iter().all(|a| self.alive.contains(a))
+                let routers = way.gateways(goes).into_iter();
+                let placed = way.placed().into_iter().filter_map(Way::router);
+                goes(way) && routers.chain(placed).all(|a| self.alive.contains(&a))
             }
             Way::Labeled(way, _) => self.goes(way, names),
             Way::Gateway(_) | Way::Link(_) => self.interface_of(way, names).is_some_and(is_up),
+            Way::At { router, onlink, .. } => {
+                let is_its = |oif| {
+                    self.networks
+                        .iter()
+                        .any(|n| n.index == oif && n.prefix.covers(*router) && n.addr != *router)
+                };
+                let on = self.interface_of(way, names).filter(|oif| is_up(*oif));
+                on.is_some_and(|oif| *onlink || is_its(oif))
+            }
             Way::Recursive(_) | Way::Drop(_) => true,
             Way::Several(all) => all.iter().any(|(way, _)| self.goes(way, names)),
         }
@@ -1001,7 +1034,10 @@ impl Kernel {
                     _ => None,
                 },
             },
-            Way::Link(name) => called(name),
+            Way::Link(name)
+            | Way::At {
+                interface: name, ..
+            } => called(name),
             Way::Labeled(way, _) | Way::Lit(way) | Way::Alive(way) => self.interface_of(way, names),
             Way::Recursive(_) | Way::Drop(_) | Way::Several(_) => None,
         }
@@ -2037,16 +2073,23 @@ impl NextHops {
         let via = |(p, way): &(Prefix, Way)| Some((*p, (kernel.via(way, &self.names)?, cost)));
         let own = Ways::of(self.ways.iter().filter_map(via));
         let old = std::mem::replace(&mut kernel.own, own);
-        let (old, new) = (&old.routes, &kernel.own.routes);
-        let both = old.keys().chain(new.keys());
-        let moved = both.filter(|p| old.get(p) != new.get(p));
-        let mut moved: Vec<Prefix> = moved.copied().collect();
+        let mut moved = old.others(&kernel.own);
         let goes = |way: &Way| kernel.goes(way, &self.names);
         let gateways = self.ways.iter().flat_map(|(_, way)| way.gateways(goes));
         let gateways = gateways.collect();
         let old = std::mem::replace(&mut kernel.gateways, gateways);
         let others = old.symmetric_difference(&kernel.gateways);
         moved.extend(others.map(|a| Prefix::host(*a)));
+        let host = |way: &Way| match way {
+            Way::At { router, .. } => {
+                Some((Prefix::host(*router), (kernel.via(way, &self.names)?, 0)))
+            }
+            _ => None,
+        };
+        let placed = self.ways.iter().flat_map(|(_, way)| way.placed());
+        let placed = Ways::of(placed.filter_map(host));
+        let old = std::mem::replace(&mut kernel.placed, placed);
+        moved.extend(old.others(&kernel.placed));
         moved
     }
 
@@ -2132,12 +2175,13 @@ impl NextHops {
                 gateway,
                 oif,
                 labels,
-                ..
+                onlink,
             } = kernel.via(way, &self.names)?
             else {
                 return None;
             };
             let mut hop = self.learned_hop(gateway, oif);
+            hop.onlink = onlink;
             if !labels.is_empty() {
                 hop.encap = Encap::Mpls(labels);
             }
@@ -2146,7 +2190,11 @@ impl NextHops {
                 weight: *weight,
             })
         };
-        crate::local::several(all.iter().filter_map(hop).collect())
+        let mut hops: Vec<Weighted> = all.iter().filter_map(hop).collect();
+        // NOTE(interop): the greatest weight first, as BIRD has them.
+        hops.sort_unstable_by_key(|w| (Reverse(w.weight), w.hop));
+        hops.dedup_by_key(|w| w.hop);
+        (hops.len() > 1).then(|| hops.into())
     }
 
     /// The hop of a route that another protocol has found: to `gateway`, if it is to none of

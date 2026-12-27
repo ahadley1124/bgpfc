@@ -61,7 +61,7 @@ pub(crate) fn wanted(config: &Config) -> Result<Vec<Wanted>, String> {
     });
     let mut all: Vec<Wanted> = neighbors.collect::<Result<_, String>>()?;
     let planes = bird.iter().flat_map(|b| &b.planes).map(|p| &p.1);
-    let mut routers: Vec<IpAddr> = Vec::new();
+    let mut routers: Vec<(IpAddr, Option<&str>)> = Vec::new();
     for c in std::iter::once(config).chain(planes) {
         let own = c.originate.iter().flat_map(|o| &o.networks);
         let objects = c.bird.iter().flat_map(|b| &b.objects).map(|o| &o.2);
@@ -70,9 +70,9 @@ pub(crate) fn wanted(config: &Config) -> Result<Vec<Wanted>, String> {
     }
     routers.sort_unstable();
     routers.dedup();
-    all.extend(routers.into_iter().map(|remote| Wanted {
+    all.extend(routers.into_iter().map(|(remote, on)| Wanted {
         remote,
-        interface: None,
+        interface: on.map(Into::into),
         local: None,
         far: None,
         for_routes: true,
