@@ -10,6 +10,8 @@ fn params(ms: u32, multiplier: u8) -> Params {
         min_tx: interval,
         min_rx: interval,
         multiplier: NonZeroU8::new(multiplier).unwrap(),
+        idle_tx: 0,
+        passive: false,
         auth: None,
     }
 }
@@ -206,6 +208,59 @@ fn settled(now: Instant) -> Session {
     );
     assert_eq!(s.poll, Poll::Idle);
     s
+}
+
+/// §6.1, §6.8.7: who has the passive role says nothing before the neighbor does, nor after it has
+/// lost it.
+#[test]
+fn the_passive_role_waits_for_a_packet() {
+    let t = Instant::now();
+    let passive = Params {
+        passive: true,
+        ..params(300, 3)
+    };
+    let mut s = Session::new(passive.clone(), NonZeroU32::new(1).unwrap(), 1, t);
+    assert_eq!(s.deadline(), None);
+    assert_eq!(s.report().tx_interval, Duration::ZERO);
+    assert_eq!(s.disable(t), None);
+    let mut s = Session::new(passive.clone(), NonZeroU32::new(1).unwrap(), 1, t);
+    let (reply, _) = give(&mut s, from(State::Down), t);
+    assert_eq!(reply.unwrap().state, State::Init);
+    feed(&mut s, from(State::Init), t);
+    assert_eq!(s.state, State::Up);
+    assert!(s.deadline().is_some());
+    let mut change = None;
+    for _ in 0..20 {
+        let Some(at) = s.deadline() else { break };
+        let (packet, now) = s.expire(at);
+        assert!(now.is_none() || packet.is_none());
+        change = change.or(now);
+    }
+    assert!(change.is_some_and(|c| c.is_failure()));
+    assert_eq!(s.deadline(), None);
+    // Another role by a reload.
+    s.change(params(300, 3), t);
+    assert!(s.deadline().is_some());
+}
+
+/// §6.8.3: a session that is not Up sends once in a second at the most, or less often if it is
+/// told to.
+#[test]
+fn a_session_that_is_not_up_has_an_interval_of_its_own() {
+    let t = Instant::now();
+    for (idle_tx, says) in [(0, 1_000_000), (300_000, 1_000_000), (3_000_000, 3_000_000)] {
+        let with = Params {
+            idle_tx,
+            ..params(300, 3)
+        };
+        let mut s = Session::new(with, NonZeroU32::new(1).unwrap(), 1, t);
+        let p = sent(s.expire(t)).0.unwrap();
+        assert_eq!(p.desired_min_tx, says);
+        assert_eq!(s.tx_interval(), Duration::from_micros(says.into()));
+        feed(&mut s, from(State::Down), t);
+        let (reply, _) = give(&mut s, from(State::Init), t);
+        assert_eq!(reply.unwrap().desired_min_tx, 300_000);
+    }
 }
 
 /// §6.8.3: a longer interval waits for the answer to the Poll, as does a
@@ -455,7 +510,7 @@ fn sequence_numbers_go_up() {
         let first = number(&s.packet(false, t));
         let second = number(&s.packet(false, t));
         assert_eq!(second.wrapping_sub(first), u32::from(meticulous));
-        let third = number(&s.disable(t));
+        let third = number(&s.disable(t).unwrap());
         assert_eq!(third.wrapping_sub(second), 1);
     }
 }

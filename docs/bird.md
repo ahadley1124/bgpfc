@@ -151,6 +151,11 @@ for filters to the kernel. New ROAs and ASPAs have
 the routes that they are about go through the filters again, whatever the session: BIRD does that with `import
 table` or a neighbor with enhanced route refresh alone, and logs that it does not otherwise.
 
+**BFD.** Every interval is its own, with BIRD's defaults: 100 ms to send, 10 ms to receive, a second
+while the session is down (`idle tx interval` cannot make it less, RFC 5880 §6.8.3), and five packets.
+`passive` waits for the first packet of a neighbor over several hops. On a link both sides have to
+begin (RFC 5881 §3), and it does nothing there, with a warning.
+
 **OSPF** is spoken by a process of its own, `bgpfc-igpd`, which bgpfcd starts for it, and starts
 again should it end: it has to lie beside bgpfcd or on the `PATH`. With `-u` it is that user as
 well, and keeps the right to raw sockets and low ports alone; bgpfcd cannot start it a second time then, and

@@ -16,10 +16,14 @@ const SLOW: u32 = 1_000_000;
 pub struct Params {
     /// Desired Min TX Interval in microseconds, while the session is Up.
     pub min_tx: NonZeroU32,
+    /// The same while it is not Up; a second is the least there is (§6.8.3).
+    pub idle_tx: u32,
     /// Required Min RX Interval in microseconds.
     pub min_rx: NonZeroU32,
     /// Detect Mult: how many packets missing in a row fail the session.
     pub multiplier: NonZeroU8,
+    /// The passive role (§6.1): nothing is sent before a packet has come.
+    pub passive: bool,
     /// How the packets are authenticated, in both directions.
     pub auth: Option<Auth>,
 }
@@ -166,11 +170,12 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    /// A session in Down, which sends its first packet at once: ours is
-    /// always the active role (§6.1). `seed` is random.
+    /// A session in Down, which sends its first packet at once, unless its role is the passive
+    /// one (§6.1). `seed` is random.
     pub(crate) fn new(params: Params, discr: NonZeroU32, seed: u64, now: Instant) -> Session {
         let mut rng = Xorshift::new(seed);
-        let slow = params.min_tx.get().max(SLOW);
+        let slow = params.min_tx.get().max(params.idle_tx).max(SLOW);
+        let first = (!params.passive).then_some(now);
         let rx = params.min_rx.get();
         Session {
             params,
@@ -193,7 +198,7 @@ impl Session {
             rx_in_use: rx,
             advertised_tx: slow,
             sent: None,
-            next: Some(now),
+            next: first,
             // "This variable MUST be initialized to a random 32-bit value."
             sequence: rng.next(),
             received_sequence: None,
@@ -210,7 +215,11 @@ impl Session {
             diag: self.diag,
             remote: self.remote.state,
             remote_diag: self.remote.diag,
-            tx_interval: self.tx_interval(),
+            tx_interval: if self.is_waiting() {
+                Duration::ZERO
+            } else {
+                self.tx_interval()
+            },
             detection_time: self.detection_time(),
             failures: self.failures,
             sends_at: self.next,
@@ -241,18 +250,27 @@ impl Session {
         if params.auth != self.params.auth {
             self.received_sequence = None;
         }
+        let role = self.params.passive != params.passive;
         self.params = params;
         let tx = self.advertised_tx != self.desired_tx();
         if rx || tx {
             self.parameters_changed(now);
+        } else if role {
+            self.schedule(now);
         }
     }
 
     /// §6.8.16: take the session down for the operator. It goes on sending,
     /// so that the neighbor learns that the path has not failed.
-    pub(crate) fn disable(&mut self, now: Instant) -> Vec<u8> {
+    pub(crate) fn disable(&mut self, now: Instant) -> Option<Vec<u8>> {
         self.set_state(State::AdminDown, Diag::AdministrativelyDown, now);
-        self.packet(false, now)
+        (!self.is_waiting()).then(|| self.packet(false, now))
+    }
+
+    /// §6.8.7: "A system MUST NOT transmit BFD Control packets if `bfd.RemoteDiscr` is zero and
+    /// the system is taking the Passive role."
+    fn is_waiting(&self) -> bool {
+        self.params.passive && self.remote.discr.is_none()
     }
 
     /// How long a neighbor may take to notice what a session that is not Up
@@ -269,7 +287,7 @@ impl Session {
         if self.state == State::Up {
             configured
         } else {
-            configured.max(SLOW)
+            configured.max(self.params.idle_tx).max(SLOW)
         }
     }
 
@@ -341,7 +359,7 @@ impl Session {
     /// Set the time of the next periodic packet by the interval of now: a
     /// shorter one is honored at once (§6.8.3).
     fn schedule(&mut self, now: Instant) {
-        if self.silenced() {
+        if self.silenced() || self.is_waiting() {
             self.next = None;
             return;
         }
@@ -486,7 +504,8 @@ impl Session {
             }
         }
         let due = self.next.is_some_and(|at| at <= now);
-        let send = (due || change.is_some()).then(|| self.packet(false, now));
+        let says = (due || change.is_some()) && !self.is_waiting();
+        let send = says.then(|| self.packet(false, now));
         (send, change)
     }
 

@@ -176,6 +176,9 @@ Config {
             bfd: Some(
                 Bfd {
                     interval: 300,
+                    receive: None,
+                    idle: None,
+                    passive: false,
                     multiplier: 3,
                     multihop: None,
                     auth: None,
@@ -349,6 +352,9 @@ Config {
             bfd: Some(
                 Bfd {
                     interval: 50,
+                    receive: None,
+                    idle: None,
+                    passive: false,
                     multiplier: 5,
                     multihop: Some(
                         false,
@@ -448,6 +454,9 @@ Config {
             bfd: Some(
                 Bfd {
                     interval: 300,
+                    receive: None,
+                    idle: None,
+                    passive: false,
                     multiplier: 3,
                     multihop: None,
                     auth: Some(

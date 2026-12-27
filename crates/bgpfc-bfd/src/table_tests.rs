@@ -19,6 +19,8 @@ fn params() -> Params {
         min_tx: interval,
         min_rx: interval,
         multiplier: NonZeroU8::new(3).unwrap(),
+        idle_tx: 0,
+        passive: false,
         auth: None,
     }
 }

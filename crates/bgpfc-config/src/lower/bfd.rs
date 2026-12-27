@@ -73,6 +73,9 @@ impl Lowerer {
         }
         Some(Bfd {
             interval: interval.value.unwrap_or(DEFAULT_BFD_INTERVAL),
+            receive: None,
+            idle: None,
+            passive: false,
             multiplier: multiplier.value.unwrap_or(DEFAULT_BFD_MULTIPLIER),
             multihop: multihop.value,
             auth: file.value.map(|file| BfdAuth {

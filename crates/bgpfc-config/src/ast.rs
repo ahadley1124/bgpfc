@@ -2259,6 +2259,13 @@ pub struct Bfd {
     /// `interval`, in milliseconds: how often packets are sent, and how
     /// often they are taken, while the session is up.
     pub interval: NonZeroU32,
+    /// How often they are taken, if that is something else (`min rx interval` of BIRD's language).
+    pub receive: Option<NonZeroU32>,
+    /// How often they are sent while it is not up, if less often than once in a second (`idle tx
+    /// interval` there).
+    pub idle: Option<NonZeroU32>,
+    /// To wait for the neighbor's first packet (`passive` there).
+    pub passive: bool,
     /// `multiplier`: how many packets in a row may go missing before the
     /// neighbor takes the path for down.
     pub multiplier: NonZeroU8,
@@ -2278,6 +2285,9 @@ impl Default for Bfd {
     fn default() -> Bfd {
         Bfd {
             interval: DEFAULT_BFD_INTERVAL,
+            receive: None,
+            idle: None,
+            passive: false,
             multiplier: DEFAULT_BFD_MULTIPLIER,
             multihop: None,
             auth: None,
