@@ -371,7 +371,13 @@ impl Ospf {
                 }
                 match candidates.get_mut(&to) {
                     Some(r) if r.cost == cost && one && !r.hops.is_empty() => {}
-                    Some(r) if r.cost == cost => r.hops.extend(hops),
+                    Some(r) if r.cost == cost => {
+                        // Each once, here already: two links between every two routers of a
+                        // chain would double them at each.
+                        r.hops.extend(hops);
+                        r.hops.sort_unstable();
+                        r.hops.dedup();
+                    }
                     _ => {
                         let entry = step.theirs;
                         candidates.insert(to, Reach { cost, hops, entry });
