@@ -56,6 +56,7 @@ fn internal(path: &[u32], originator: Option<u32>, clusters: &[u32]) -> PathAttr
         a.reflection = Some(Box::new(Reflection {
             originator: originator.and_then(RouterId::new),
             clusters: clusters.iter().map(|c| ClusterId(*c)).collect(),
+            from: None,
         }));
     }
     a
@@ -74,6 +75,65 @@ fn sent(out: &[Output], to: &PeerInfo) -> Option<PathAttrs> {
     };
     let next_hop = announced(&d).next()?.next_hop;
     Some(PathAttrs::from_update(&d.message, next_hop))
+}
+
+/// Clients of ours in two clusters: a route goes through that of the client it is from, and through
+/// that of the client it is for if that is another.
+#[test]
+fn a_route_goes_through_the_clusters_of_its_client_and_of_the_next() {
+    let in_cluster = |n: u32, kind, cluster| {
+        let mut info = of_reflector(n, kind);
+        info.reflector.as_mut().unwrap().cluster_id = ClusterId(cluster);
+        info
+    };
+    let all = [
+        in_cluster(1, Kind::Client, 1),
+        in_cluster(2, Kind::Client, 2),
+        in_cluster(3, Kind::Client, 1),
+        in_cluster(4, Kind::NonClient, 9),
+    ];
+    // What each hears of a route from each, with 7 in the list that it came with.
+    for (from, heard) in [
+        (
+            0,
+            [
+                None,
+                Some(vec![2, 1, 7]),
+                Some(vec![1, 7]),
+                Some(vec![1, 7]),
+            ],
+        ),
+        (
+            1,
+            [
+                Some(vec![1, 2, 7]),
+                None,
+                Some(vec![1, 2, 7]),
+                Some(vec![2, 7]),
+            ],
+        ),
+        (
+            3,
+            [Some(vec![1, 7]), Some(vec![2, 7]), Some(vec![1, 7]), None],
+        ),
+    ] {
+        let peers: Vec<&PeerInfo> = all.iter().collect();
+        let mut rib = rib_with(&peers, Box::new(AcceptAll));
+        let a = internal(&[64_496], None, &[7]);
+        let out = outputs(|o| {
+            rib.update(
+                all[from].addr,
+                &announce(&["198.51.100.0/24"], &a),
+                now(),
+                o,
+            );
+        });
+        for (to, expected) in all.iter().zip(heard) {
+            let got = sent(&out, to).and_then(|a| a.reflection);
+            let list = got.map(|r| r.clusters.iter().map(|c| c.0).collect::<Vec<_>>());
+            assert_eq!(list, expected, "{from} to {}", to.addr);
+        }
+    }
 }
 
 #[test]

@@ -375,6 +375,7 @@ impl PathAttrs {
             attrs.reflection = Some(Box::new(Reflection {
                 originator,
                 clusters: clusters.map(|c| c.as_slice().into()).unwrap_or_default(),
+                from: None,
             }));
         }
         attrs.unknown = unknown.into_boxed_slice();

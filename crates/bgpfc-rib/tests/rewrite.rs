@@ -121,6 +121,7 @@ fn attrs() -> impl Strategy<Value = PathAttrs> {
                 Box::new(Reflection {
                     originator: RouterId::new(id),
                     clusters: vec![ClusterId(id); n].into(),
+                    from: None,
                 })
             })),
         ),

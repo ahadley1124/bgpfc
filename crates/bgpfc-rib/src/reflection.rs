@@ -33,12 +33,16 @@ pub struct Reflection {
     /// `CLUSTER_LIST`, the last cluster first; empty if the route came
     /// without the attribute.
     pub clusters: Box<[ClusterId]>,
+    /// The cluster of the client that it came from, of which it says nothing itself: it is added
+    /// when the route is reflected.
+    pub from: Option<ClusterId>,
 }
 
 /// What a route reflector is to an internal peer (RFC 4456 §6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reflector {
-    /// Our `CLUSTER_ID` (RFC 4456 §7).
+    /// The `CLUSTER_ID` (RFC 4456 §7) of the cluster that the peer is a client in; not used with
+    /// a non-client.
     pub cluster_id: ClusterId,
     /// Our BGP Identifier.
     pub router_id: RouterId,
@@ -78,12 +82,10 @@ pub fn reflected(source: Source, to: &PeerInfo) -> bool {
 /// a route", with the identifier of the peer it came from, but not "if one
 /// already exists" (RFC 4456 §8).
 pub(crate) fn receive(from: &PeerInfo, attrs: &mut PathAttrs) {
-    if from.reflector.is_some() {
-        attrs
-            .reflection
-            .get_or_insert_default()
-            .originator
-            .get_or_insert(from.router_id);
+    if let Some(us) = from.reflector {
+        let r = attrs.reflection.get_or_insert_default();
+        r.originator.get_or_insert(from.router_id);
+        r.from = us.client.then_some(us.cluster_id);
     }
 }
 
@@ -121,9 +123,16 @@ pub(crate) fn is_for(attrs: &AttrSet, to: &PeerInfo) -> bool {
 /// route, it MUST prepend the local `CLUSTER_ID` to the `CLUSTER_LIST`" (RFC
 /// 4456 §8). Neither attribute leaves the AS: an external peer is no
 /// reflector's peer.
+///
+/// NOTE(interop): clients may be of several clusters of ours, of which RFC 4456 does not speak. As
+/// with BIRD, a route goes first through that of the client that it is from, and then through that
+/// of the client that it is for, if that is another one.
 pub(crate) fn send(reflection: Option<Box<Reflection>>, to: &PeerInfo) -> Option<Box<Reflection>> {
     let (mut r, us) = (reflection?, to.reflector?);
-    r.clusters = std::iter::once(us.cluster_id)
+    let to = us.client.then_some(us.cluster_id);
+    let from = r.from.take();
+    let last = to.filter(|_| to != from);
+    r.clusters = (last.into_iter().chain(from))
         .chain(r.clusters.iter().copied())
         .collect();
     Some(r)

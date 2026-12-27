@@ -5928,6 +5928,7 @@ mod tests {
             a.reflection = Some(Box::new(bgpfc_rib::Reflection {
                 originator,
                 clusters,
+                from: None,
             }));
             r.attrs = a.pack();
             let text = route_line(&r);

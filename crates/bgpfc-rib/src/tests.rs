@@ -588,6 +588,7 @@ fn preferred_by(
             a.reflection = Some(Box::new(Reflection {
                 originator: None,
                 clusters: vec![ClusterId(1); if preferred { 1 } else { 3 }].into(),
+                from: None,
             }));
         }
         Step::PeerAddress => info.addr = ip(if preferred { "10.0.0.1" } else { "10.0.0.9" }),

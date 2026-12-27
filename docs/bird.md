@@ -68,7 +68,8 @@ Routes to the kernel have the protocol number and the metric that BIRD gives the
 as4 off`, `default bgp_med` other than 0, `interface range`, `onlink`, `cost`
 and `aigp originate` for a channel, and the
 limits of restart and stale times. `path metric`, `med metric` and `igp metric` have to be the
-same for all neighbors, as have `rr cluster id` and the confederation. `secondary`, for the clients
+same for all neighbors, as has the confederation. Clients may each have an `rr cluster id`: a route
+goes through the cluster of the client it is from, and then through that of the client it is for. `secondary`, for the clients
 of a route server, is for all channels of one or for none. A session that is `direct` ends when our address on the
 network of the neighbor goes, or the carrier with `check link`, which it has by itself. The first
 connection does not wait for the `connect delay time`; every other does. With `prefer older` the

@@ -156,6 +156,7 @@ fn build(i: usize, d: &Drawn) -> Built {
         reflection: Some(Box::new(Reflection {
             originator: d.originator.and_then(RouterId::new),
             clusters: vec![ClusterId(9); d.clusters].into(),
+            from: None,
         })),
         unknown: Box::default(),
     };

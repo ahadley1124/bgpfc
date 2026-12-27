@@ -186,6 +186,7 @@ fn the_reasons_routes_are_not_kept_are_counted() {
     own.reflection = Some(Box::new(crate::Reflection {
         originator: RouterId::new(99),
         clusters: Box::default(),
+        from: None,
     }));
     for update in [
         announce(&["10.1.0.0/24", "10.1.1.0/24"], &attrs(&[7], "10.0.0.1")),
