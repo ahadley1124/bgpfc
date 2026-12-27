@@ -261,8 +261,14 @@ fn birdc_is_answered_as_by_bird() {
             "far        BGP        ---        start  TIME  Passive",
         ),
     ] {
-        let answer = c.ask(&format!("show protocols {name}"));
-        assert_eq!(answer, format!("{head}{line}\n0000 "));
+        // The neighbor that is far away begins on a thread of its own.
+        let expected = format!("{head}{line}\n0000 ");
+        let mut answer = c.ask(&format!("show protocols {name}"));
+        while answer != expected && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+            answer = c.ask(&format!("show protocols {name}"));
+        }
+        assert_eq!(answer, expected);
     }
     shows_a_route_in_full(&mut c);
     for (command, answer) in [
