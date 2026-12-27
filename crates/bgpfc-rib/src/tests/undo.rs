@@ -23,7 +23,10 @@ fn any_attrs() -> impl Strategy<Value = PathAttrs> {
     );
     let next_hop = prop::sample::select(vec!["192.0.2.1", "192.0.2.2", "2001:db8::1"]);
     let communities = (
-        few((0u32..4).prop_map(Community)),
+        few(
+            prop::sample::select(vec![0, 1, 0xFFFE_FFFF, 0xFFFF_0000, 0xFFFF_FF01])
+                .prop_map(Community),
+        ),
         few((0u8..4).prop_map(|n| ExtendedCommunity([0, 2, 0, 0, 0, 0, 0, n]))),
         few((0u32..4).prop_map(|n| LargeCommunity {
             global: 1,
@@ -66,6 +69,14 @@ proptest! {
         prop_assert_eq!(&undo.received(&after), &received);
         prop_assert!(undo.makes(&received, &after));
         prop_assert_eq!(undo.makes(&other, &after), other == received);
+        // Among them those that are asked for of every route.
+        for a in [&received, &undo.received(&after)] {
+            let all: Vec<_> = a.communities().collect();
+            prop_assert_eq!(a.has_well_known(), all.iter().any(|c| c.0 >= 0xFFFF_0000));
+            for c in [0, 2, 0xFFFE_FFFF, 0xFFFF_0000, 0xFFFF_0006, 0xFFFF_FF01].map(Community) {
+                prop_assert_eq!(a.has_community(c), all.contains(&c));
+            }
+        }
         // Nothing of a set that policy left alone, and the same for another that it did
         // the same to.
         prop_assert_eq!(Undo::new(&received, &received), Undo::default());
