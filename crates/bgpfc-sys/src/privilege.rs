@@ -183,7 +183,7 @@ mod tests {
             ready.send(()).unwrap();
             wait.recv().unwrap();
             let none = effective();
-            crate::keep_only(crate::Capability::NetAdmin).unwrap();
+            crate::keep_only(&[crate::Capability::NetAdmin]).unwrap();
             (none, effective())
         });
         asked.recv().unwrap();
@@ -194,6 +194,6 @@ mod tests {
         let parse = |s: &str| crate::Effective::parse(&format!("CapEff: {s}")).unwrap();
         assert_eq!((none, one), (parse("0"), parse("1000")));
         assert_eq!(effective(), parse("0"));
-        assert!(crate::keep_only(crate::Capability::NetAdmin).is_err());
+        assert!(crate::keep_only(&[crate::Capability::NetAdmin]).is_err());
     }
 }

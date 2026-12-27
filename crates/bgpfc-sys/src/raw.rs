@@ -7,7 +7,7 @@
 use std::ffi::{c_int, c_void};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
 use crate::connect::{CS6_OCTET, RawAddr, poll_millis};
@@ -16,7 +16,7 @@ use crate::tcp::set_int;
 
 /// Octets of the receive buffer that is asked for: a neighbor sends a whole database
 /// at once.
-const BUFFER: c_int = 4 << 20;
+pub(crate) const BUFFER: c_int = 4 << 20;
 
 /// A raw socket on one interface.
 #[derive(Debug)]
@@ -64,10 +64,7 @@ impl RawSocket {
         let fd = socket(family, ffi::SOCK_RAW, c_int::from(o.protocol))?;
         let b = fd.as_fd();
         set_octets(b, ffi::SOL_SOCKET, ffi::SO_BINDTODEVICE, name.as_bytes())?;
-        // Without CAP_NET_ADMIN no more than the system allows everybody.
-        if set_int(b, ffi::SOL_SOCKET, ffi::SO_RCVBUFFORCE, BUFFER).is_err() {
-            set_int(b, ffi::SOL_SOCKET, ffi::SO_RCVBUF, BUFFER)?;
-        }
+        set_receive_buffer(b, BUFFER)?;
         let number = c_int::try_from(index).map_err(|_| io::ErrorKind::InvalidInput)?;
         if o.v6 {
             let on = |name, value| set_int(b, ffi::IPPROTO_IPV6, name, value);
@@ -80,12 +77,8 @@ impl RawSocket {
             on(ffi::IPV6_CHECKSUM, o.checksum_at.map_or(-1, c_int::from))?;
         } else {
             let on = |name, value| set_int(b, ffi::IPPROTO_IP, name, value);
-            set_octets(
-                b,
-                ffi::IPPROTO_IP,
-                ffi::IP_MULTICAST_IF,
-                &mreqn(Ipv4Addr::UNSPECIFIED, index),
-            )?;
+            let to = to_interface(index);
+            set_octets(b, ffi::IPPROTO_IP, ffi::IP_MULTICAST_IF, &to)?;
             on(ffi::IP_TOS, CS6_OCTET)?;
             on(ffi::IP_MULTICAST_TTL, 1)?;
             on(ffi::IP_MULTICAST_LOOP, 0)?;
@@ -97,62 +90,21 @@ impl RawSocket {
             v6: o.v6,
         };
         for group in o.groups {
-            socket.join(*group)?;
+            membership(socket.fd.as_fd(), *group, index)?;
         }
         Ok(socket)
-    }
-
-    /// Take the packets for `group` as well.
-    fn join(&self, group: IpAddr) -> io::Result<()> {
-        let fd = self.fd.as_fd();
-        match group {
-            IpAddr::V4(a) => {
-                let request = mreqn(a, self.interface);
-                set_octets(fd, ffi::IPPROTO_IP, ffi::IP_ADD_MEMBERSHIP, &request)
-            }
-            // `struct ipv6_mreq`, <linux/in6.h>: the group and the interface.
-            IpAddr::V6(a) => {
-                let mut request = a.octets().to_vec();
-                request.extend_from_slice(&self.interface.to_ne_bytes());
-                set_octets(fd, ffi::IPPROTO_IPV6, ffi::IPV6_ADD_MEMBERSHIP, &request)
-            }
-        }
     }
 
     /// Send `payload` to `to`, from `source`.
     ///
     /// # Errors
     /// The `sendmsg(2)` failure.
-    #[allow(unsafe_code, reason = "FFI call with borrowed buffers")]
     pub fn send(&self, source: IpAddr, to: IpAddr, payload: &[u8]) -> io::Result<()> {
         let to = RawAddr::of(match to {
             IpAddr::V4(a) => SocketAddr::V4(SocketAddrV4::new(a, 0)),
             IpAddr::V6(a) => SocketAddr::V6(SocketAddrV6::new(a, 0, 0, self.interface)),
         });
-        let mut control = source_message(source, self.interface);
-        let mut iov = ffi::iovec {
-            iov_base: payload.as_ptr().cast_mut().cast::<c_void>(),
-            iov_len: payload.len(),
-        };
-        let msg = ffi::msghdr {
-            msg_name: to.as_ptr().cast_mut().cast::<c_void>(),
-            msg_namelen: to.len(),
-            msg_iov: &raw mut iov,
-            msg_iovlen: 1,
-            msg_control: control.as_mut_ptr().cast::<c_void>(),
-            msg_controllen: size_of_val(&control[..]),
-            msg_flags: 0,
-        };
-        // SAFETY: the descriptor is borrowed from `self` for the call, so it stays
-        // open. `msg` and what it points to, `to`, `control`, `iov` and `payload`,
-        // live until the call returns, each with the length given. The kernel reads
-        // them and writes to none, though the types have mutable pointers.
-        let sent = unsafe { ffi::sendmsg(self.fd.as_raw_fd(), &raw const msg, 0) };
-        match usize::try_from(sent) {
-            Ok(n) if n == payload.len() => Ok(()),
-            Ok(_) => Err(io::ErrorKind::WriteZero.into()),
-            Err(_) => Err(io::Error::last_os_error()),
-        }
+        send_on(&self.fd, (source, self.interface), &to, payload)
     }
 
     /// Wait until a packet is there, or until `timeout` passes: whether one is.
@@ -212,6 +164,65 @@ impl RawSocket {
     }
 }
 
+/// Have `fd` take the packets for `group` on `interface` as well.
+pub(crate) fn membership(fd: BorrowedFd<'_>, group: IpAddr, interface: u32) -> io::Result<()> {
+    match group {
+        IpAddr::V4(a) => {
+            let request = mreqn(a, interface);
+            set_octets(fd, ffi::IPPROTO_IP, ffi::IP_ADD_MEMBERSHIP, &request)
+        }
+        // `struct ipv6_mreq`, <linux/in6.h>: the group and the interface.
+        IpAddr::V6(a) => {
+            let mut request = a.octets().to_vec();
+            request.extend_from_slice(&interface.to_ne_bytes());
+            set_octets(fd, ffi::IPPROTO_IPV6, ffi::IPV6_ADD_MEMBERSHIP, &request)
+        }
+    }
+}
+
+/// Ask for a receive buffer of `octets`: without `CAP_NET_ADMIN` there is no more than the
+/// system allows everybody.
+pub(crate) fn set_receive_buffer(fd: BorrowedFd<'_>, octets: c_int) -> io::Result<()> {
+    if set_int(fd, ffi::SOL_SOCKET, ffi::SO_RCVBUFFORCE, octets).is_err() {
+        set_int(fd, ffi::SOL_SOCKET, ffi::SO_RCVBUF, octets)?;
+    }
+    Ok(())
+}
+
+/// Send `payload` to `to` on the socket `fd`, from an address on an interface.
+#[allow(unsafe_code, reason = "FFI call with borrowed buffers")]
+pub(crate) fn send_on(
+    fd: &OwnedFd,
+    (source, interface): (IpAddr, u32),
+    to: &RawAddr,
+    payload: &[u8],
+) -> io::Result<()> {
+    let mut control = source_message(source, interface);
+    let mut iov = ffi::iovec {
+        iov_base: payload.as_ptr().cast_mut().cast::<c_void>(),
+        iov_len: payload.len(),
+    };
+    let msg = ffi::msghdr {
+        msg_name: to.as_ptr().cast_mut().cast::<c_void>(),
+        msg_namelen: to.len(),
+        msg_iov: &raw mut iov,
+        msg_iovlen: 1,
+        msg_control: control.as_mut_ptr().cast::<c_void>(),
+        msg_controllen: size_of_val(&control[..]),
+        msg_flags: 0,
+    };
+    // SAFETY: the descriptor is borrowed for the call, so it stays open. `msg` and what it
+    // points to, `to`, `control`, `iov` and `payload`, live until the call returns, each with
+    // the length given. The kernel reads them and writes to none, though the types have mutable
+    // pointers.
+    let sent = unsafe { ffi::sendmsg(fd.as_raw_fd(), &raw const msg, 0) };
+    match usize::try_from(sent) {
+        Ok(n) if n == payload.len() => Ok(()),
+        Ok(_) => Err(io::ErrorKind::WriteZero.into()),
+        Err(_) => Err(io::Error::last_os_error()),
+    }
+}
+
 /// An IPv4 packet with its header, as a raw socket gets it (RFC 791 §3.1).
 fn parse_ipv4(octets: &[u8]) -> Option<Packet<'_>> {
     let header = octets.first_chunk::<20>()?;
@@ -231,6 +242,11 @@ fn mreqn(group: Ipv4Addr, interface: u32) -> [u8; 12] {
     out[..4].copy_from_slice(&group.octets());
     out[8..].copy_from_slice(&interface.to_ne_bytes());
     out
+}
+
+/// A `struct ip_mreqn` for whatever goes out of `interface`.
+pub(crate) fn to_interface(interface: u32) -> [u8; 12] {
+    mreqn(Ipv4Addr::UNSPECIFIED, interface)
 }
 
 /// The control message that says where a packet comes from: `IP_PKTINFO` with a
