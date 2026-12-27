@@ -2723,15 +2723,10 @@ impl Rib {
             let paths = (prefixes, path_ids);
             let attrs = match admit(cx, &mut nexthops.pool, info, &update.message, part) {
                 Ok(attrs) => attrs,
-                // Not kept in the Adj-RIB-In, and what the peer sent before
-                // for the prefixes goes too: the new announcement replaced
-                // it, and keeping it would keep what the peer no longer
-                // advertises (RFC 7606 §6 on discarding UPDATEs).
                 Err(refused) => {
-                    scratch.input.refused += count;
                     let table = self.tables.get_mut(family);
-                    withdraw_each(decide, nexthops, table, family, paths, id, scratch);
-                    refused.note(info, family, prefixes, scratch);
+                    let of = (family, paths, id);
+                    refused.apply((decide, nexthops, table), info, of, scratch);
                     continue;
                 }
             };
@@ -2754,6 +2749,7 @@ impl Rib {
                 damper: state.damper.as_deref(),
             };
             let limits = [Counted::Kept, Counted::Accepted].map(|c| info.limit(c, family));
+            let limited = limits.iter().any(Option::is_some);
             let all = info.limit(Counted::Received, family);
             for (k, &prefix) in prefixes.iter().enumerate() {
                 let path = path_at(path_ids, k);
@@ -2763,7 +2759,8 @@ impl Rib {
                     scratch.note_bogus((info.addr, family), prefix);
                     continue;
                 }
-                let before = limits.map(|l| l.map(|l| state.counted_with(&l, &scratch.counts)));
+                let counted = |l: PrefixLimit| state.counted_with(&l, &scratch.counts);
+                let before = limited.then(|| limits.map(|l| l.map(counted)));
                 let kept = receive(
                     cx,
                     (decide, &mut *nexthops),
@@ -2773,7 +2770,8 @@ impl Rib {
                     (prefix, path),
                     scratch,
                 );
-                for (limit, before) in limits.into_iter().zip(before) {
+                // Most neighbors have none.
+                for (limit, before) in before.into_iter().flat_map(|b| limits.into_iter().zip(b)) {
                     // A limit is about new routes: one that takes the place of another passes.
                     let (Some(limit), Some(before)) = (limit, before) else {
                         continue;
@@ -5610,17 +5608,35 @@ fn receive(
         }
         true
     } else {
-        // Not kept, and one the peer sent before for the prefix goes too:
-        // the new announcement replaced it. Noted, so that a later import
-        // policy that may take it asks the peer for it (RFC 2918,
-        // `Rib::reimport`).
-        scratch.note_filtered(family);
-        scratch.input.rejected += 1;
-        if let Some(table) = tables.get_mut(family) {
-            let from = (part.peer, path);
-            withdraw(decide, nexthops, table, family, prefix, from, scratch);
-        }
+        let table = tables.get_mut(family);
+        turn_away(
+            decide,
+            nexthops,
+            table,
+            (family, prefix),
+            (part.peer, path),
+            scratch,
+        );
         false
+    }
+}
+
+/// The route that `from` has just sent to `prefix` is not kept, and one it sent before goes
+/// too: the new announcement replaced it. Noted, so that a later import policy that may take it
+/// asks the peer for it (RFC 2918, [`Rib::reimport`]).
+#[inline(never)]
+fn turn_away(
+    decide: Decide<'_>,
+    nexthops: &mut NextHops,
+    table: Option<&mut Table>,
+    (family, prefix): (AddressFamily, Prefix),
+    from: (PeerId, u32),
+    scratch: &mut Scratch,
+) {
+    scratch.note_filtered(family);
+    scratch.input.rejected += 1;
+    if let Some(table) = table {
+        withdraw(decide, nexthops, table, family, prefix, from, scratch);
     }
 }
 
@@ -5665,6 +5681,24 @@ enum Loop {
 }
 
 impl Refused {
+    /// The `prefixes` of `family` that the peer `info` sent are not kept in the Adj-RIB-In, and
+    /// what it sent before for them goes too: the new announcement replaced it, and keeping it
+    /// would keep what the peer no longer advertises (RFC 7606 §6 on discarding UPDATEs).
+    #[inline(never)]
+    fn apply(
+        self,
+        (decide, nexthops, table): (Decide<'_>, &mut NextHops, Option<&mut Table>),
+        info: &PeerInfo,
+        (family, (prefixes, ids), id): (AddressFamily, (&[Prefix], &[PathId]), PeerId),
+        scratch: &mut Scratch,
+    ) {
+        // invariant: an UPDATE has no more than 65535 octets.
+        scratch.input.refused += prefixes.len() as u64;
+        let paths = (prefixes, ids);
+        withdraw_each(decide, nexthops, table, family, paths, id, scratch);
+        self.note(info, family, prefixes, scratch);
+    }
+
     /// Note what the caller is to report of the `prefixes` of `family` that
     /// `from` sent.
     fn note(
@@ -5950,6 +5984,48 @@ fn announce(
     }
 }
 
+/// `route` is what the peer has now in place of its route at `i` of `dest`, the destination
+/// `prefix`. Apart from [`announce_in`], as a peer that sends its table has none there.
+///
+/// Time: O(k), k the routes to the destination.
+#[inline(never)]
+fn replace(
+    decide: Decide<'_>,
+    nexthops: &mut NextHops,
+    (dest, i): (&mut Destination, usize),
+    (family, prefix): (AddressFamily, Prefix),
+    (route, path): (&Route, u32),
+    scratch: &mut Scratch,
+) {
+    let r = dest.route(i);
+    scratch.note_added(family, route);
+    if scratch.damps && !nexthops.pool.came_with(r, route.received()) {
+        let key = (family, prefix, path);
+        scratch.flaps.push((key, damping::Event::Changed));
+    }
+    let (key, was) = (route.next_hop(), nexthops.pool.next_hop(r));
+    if key != was {
+        // The other routes decide whether the destination
+        // gains the one and keeps the other.
+        let first = !dest.has_next_hop(&nexthops.pool, key, Some(i));
+        nexthops.link(key, prefix, first);
+        let last = !dest.has_next_hop(&nexthops.pool, was, Some(i));
+        nexthops.unlink(was, prefix, last);
+    }
+    let packed = nexthops.pack(route, decide.neighbor(route.peer));
+    let replaced = nexthops.pool.unpack(dest.replace(i, packed));
+    scratch.touch(
+        (route.peer, path),
+        (family, prefix),
+        Some(&replaced),
+        Some(route),
+    );
+    scratch.note_removed(family, &replaced);
+    scratch.released.push(replaced.attrs);
+    scratch.released.extend(replaced.received);
+}
+
+#[inline(never)]
 fn announce_in<K: Key>(
     decide: Decide<'_>,
     nexthops: &mut NextHops,
@@ -5984,26 +6060,14 @@ fn announce_in<K: Key>(
                     scratch.input.duplicate_announcements += 1;
                     return;
                 }
-                scratch.note_added(family, &route);
-                if scratch.damps && !nexthops.pool.came_with(r, route.received()) {
-                    let key = (family, prefix, path);
-                    scratch.flaps.push((key, damping::Event::Changed));
-                }
-                let (key, was) = (route.next_hop(), nexthops.pool.next_hop(r));
-                if key != was {
-                    // The other routes decide whether the destination
-                    // gains the one and keeps the other.
-                    let first = !dest.has_next_hop(&nexthops.pool, key, Some(i));
-                    nexthops.link(key, prefix, first);
-                    let last = !dest.has_next_hop(&nexthops.pool, was, Some(i));
-                    nexthops.unlink(was, prefix, last);
-                }
-                let packed = nexthops.pack(&route, decide.neighbor(route.peer));
-                let replaced = nexthops.pool.unpack(dest.replace(i, packed));
-                scratch.touch(from, (family, prefix), Some(&replaced), Some(&route));
-                scratch.note_removed(family, &replaced);
-                scratch.released.push(replaced.attrs);
-                scratch.released.extend(replaced.received);
+                replace(
+                    decide,
+                    nexthops,
+                    (dest, i),
+                    (family, prefix),
+                    (&route, path),
+                    scratch,
+                );
             } else {
                 let key = route.next_hop();
                 let first = !dest.has_next_hop(&nexthops.pool, key, None);
@@ -6233,74 +6297,10 @@ fn judge(
             Arc::clone(&known.unwrap().attrs)
         }
         Verdict::Accept => migrated.map_or_else(|| Arc::clone(attrs), |a| nexthops.pool.intern(a)),
-        Verdict::Modified(mut a) => {
-            // RFC 9234 §5: the ingress procedure has run, and no policy may
-            // undo it or change the attribute (see `exported`).
-            a.otc = attrs.otc();
-            // Nor make a stale route a fresh one (RFC 9494 §4.3), but with filters of BIRD's,
-            // where they may.
-            if peer::is_long_lived_stale(info.addr, attrs) && !policies.as_in_bird() {
-                a.add_community(Community::LLGR_STALE);
-            }
-            // The mark of a MED export policy set (RFC 4271 §5.1.4).
-            let ours = LocalSource::of(info.addr).is_some();
-            a.mark_partial(attrs, ours);
-            // One of a route of our own is ours whoever set it.
-            a.marks.med = ours && a.med.is_some() && !policies.as_in_bird();
-            if !family.is_unicast() {
-                a.marks.forward = attrs.forward();
-            } else if ours
-                && a.marks.forward == Forward::NextHop
-                && attrs.forward() != Forward::NextHop
-            {
-                a.marks.forward = Forward::Kernel;
-            }
-            // Nor does it reach the reflection attributes (RFC 4456 §10),
-            // and the next hop's mark is export policy's too.
-            a.marks.next_hop = false;
-            a.reflection = attrs.reflection().map(|r| Box::new(r.clone()));
-            a.signed = attrs.signed().map(|s| Box::new(s.clone()));
-            let a = nexthops.pool.intern(*a);
-            if let Some(did) = did {
-                let last = made.replace(Made {
-                    peer: info.addr,
-                    family,
-                    of: Arc::clone(attrs),
-                    did,
-                    attrs: Arc::clone(&a),
-                });
-                if let Some(last) = last {
-                    nexthops.pool.release(last.attrs);
-                    nexthops.pool.release(last.of);
-                }
-            }
-            a
+        Verdict::Modified(a) => {
+            made_by_import((policies, made), nexthops, (info, family), attrs, (did, *a))
         }
-        Verdict::Reject => {
-            let admitted = policies.import_reads_rov(info)
-                && RovState::ALL.into_iter().filter(|s| *s != rov).any(|s| {
-                    !matches!(
-                        policies.import(info, family, prefix, seen, s).verdict,
-                        Verdict::Reject
-                    )
-                });
-            // Nor may one be lost for what is known of its signatures (RFC 8205 §5).
-            let admitted = admitted
-                || bgpsec::with_other_verdicts(seen).any(|a| {
-                    let import = policies.import(info, family, prefix, &a, rov);
-                    !matches!(import.verdict, Verdict::Reject)
-                });
-            // It may take it with other data.
-            let admitted = admitted || policies.import_checks(info) != Checks::default();
-            return if admitted || info.options.rejected == Rejected::Held {
-                Judged::Held {
-                    by: Held::Policy,
-                    rov_set: None,
-                }
-            } else {
-                Judged::Dropped
-            };
-        }
+        Verdict::Reject => return rejected(policies, (info, family, prefix), seen, rov),
     };
     let used = rov_set.unwrap_or(rov);
     // Our own routes are not held for what validation says of them: that
@@ -6326,6 +6326,97 @@ fn judge(
     // goes back to the interner.
     nexthops.pool.release(attrs);
     Judged::Held { by, rov_set }
+}
+
+/// The attributes that import policy made `a` of `attrs`, those of a route of `family` from
+/// `info`, by its number `did` if it has one, as they are kept.
+///
+/// Apart from [`judge`], as few routes come here and it is much code: what is done for every
+/// route is to be together in the instruction cache.
+///
+/// Time: O(a), a the size of the attributes.
+#[inline(never)]
+fn made_by_import(
+    (policies, made): (&dyn Policies, &mut Option<Made>),
+    nexthops: &mut NextHops,
+    (info, family): (&PeerInfo, AddressFamily),
+    attrs: &Arc<AttrSet>,
+    (did, mut a): (Option<usize>, PathAttrs),
+) -> Arc<AttrSet> {
+    // RFC 9234 §5: the ingress procedure has run, and no policy may
+    // undo it or change the attribute (see `exported`).
+    a.otc = attrs.otc();
+    // Nor make a stale route a fresh one (RFC 9494 §4.3), but with filters of BIRD's,
+    // where they may.
+    if peer::is_long_lived_stale(info.addr, attrs) && !policies.as_in_bird() {
+        a.add_community(Community::LLGR_STALE);
+    }
+    // The mark of a MED export policy set (RFC 4271 §5.1.4).
+    let ours = LocalSource::of(info.addr).is_some();
+    a.mark_partial(attrs, ours);
+    // One of a route of our own is ours whoever set it.
+    a.marks.med = ours && a.med.is_some() && !policies.as_in_bird();
+    if !family.is_unicast() {
+        a.marks.forward = attrs.forward();
+    } else if ours && a.marks.forward == Forward::NextHop && attrs.forward() != Forward::NextHop {
+        a.marks.forward = Forward::Kernel;
+    }
+    // Nor does it reach the reflection attributes (RFC 4456 §10),
+    // and the next hop's mark is export policy's too.
+    a.marks.next_hop = false;
+    a.reflection = attrs.reflection().map(|r| Box::new(r.clone()));
+    a.signed = attrs.signed().map(|s| Box::new(s.clone()));
+    let a = nexthops.pool.intern(a);
+    if let Some(did) = did {
+        let last = made.replace(Made {
+            peer: info.addr,
+            family,
+            of: Arc::clone(attrs),
+            did,
+            attrs: Arc::clone(&a),
+        });
+        if let Some(last) = last {
+            nexthops.pool.release(last.attrs);
+            nexthops.pool.release(last.of);
+        }
+    }
+    a
+}
+
+/// What becomes of the route from `info` to `prefix` with `seen` that import policy rejects
+/// with the state `rov`. Apart from [`judge`] as [`made_by_import`] is.
+///
+/// Time: as policy, for each state that it may have.
+#[inline(never)]
+fn rejected(
+    policies: &dyn Policies,
+    (info, family, prefix): (&PeerInfo, AddressFamily, Prefix),
+    seen: &AttrSet,
+    rov: RovState,
+) -> Judged {
+    let admitted = policies.import_reads_rov(info)
+        && RovState::ALL.into_iter().filter(|s| *s != rov).any(|s| {
+            !matches!(
+                policies.import(info, family, prefix, seen, s).verdict,
+                Verdict::Reject
+            )
+        });
+    // Nor may one be lost for what is known of its signatures (RFC 8205 §5).
+    let admitted = admitted
+        || bgpsec::with_other_verdicts(seen).any(|a| {
+            let import = policies.import(info, family, prefix, &a, rov);
+            !matches!(import.verdict, Verdict::Reject)
+        });
+    // It may take it with other data.
+    let admitted = admitted || policies.import_checks(info) != Checks::default();
+    if admitted || info.options.rejected == Rejected::Held {
+        Judged::Held {
+            by: Held::Policy,
+            rov_set: None,
+        }
+    } else {
+        Judged::Dropped
+    }
 }
 
 /// Tell `policies` of the route from `info` to `to` with `attrs` what they may ask besides:
