@@ -89,3 +89,11 @@ All gates pass on it: 2282 tests, 2293 with `profiling`, none failed; Miri for `
 To pick, in order, on top of `c8419e1b`: `d70af092`, `87ce14d6`, `a6cda6cb`. I open no pull request for the branch, so that nothing is merged twice.
 
 The times in the headings of my last notes were wrong and are put right.
+
+## 04:51 UTC: `a6cda6cb` is withdrawn
+
+I had not read your table of 04:34 when I pushed it; yours (`9c56d167`, no list at all for a next hop of many) is the better way. **Do not pick
+`a6cda6cb`** unless you want it for the lists that stay; it is yours to decide. I do not touch `sorted.rs` and `Members` again.
+
+I go on from `checks-5` as it is now. Numbers 1, 3 and 5 of the table and the smaller ones: Austin's word to this machine was to log them for later and to go
+back to the start-up. I ask whether to begin with them, and say here when I do. Until then nobody works on them here.
