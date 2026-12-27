@@ -718,7 +718,7 @@ pub(crate) enum RibMsg {
         /// peers (RFC 4271 §5.1.3).
         local_addr: IpAddr,
         /// Negotiated parameters.
-        session: Session,
+        session: Box<Session>,
         /// What the file says of the neighbor that the RIB reads when its
         /// session comes up.
         settings: NeighborSettings,
@@ -733,8 +733,8 @@ pub(crate) enum RibMsg {
     Update {
         /// Peer address.
         peer: IpAddr,
-        /// The decoded message.
-        update: DecodedUpdate,
+        /// The decoded message, all of it for each part of a table over several cores.
+        update: Arc<DecodedUpdate>,
         /// Where the parts of a table over several cores that have routes of it leave the
         /// attributes they make of it for each other.
         common: Option<Arc<bgpfc_rib::Common>>,

@@ -60,7 +60,7 @@ fn up(peer: &str, peer_as: u32) -> RibMsg {
     RibMsg::PeerUp {
         peer: ip(peer),
         local_addr: ip("192.0.2.254"),
-        session,
+        session: Box::new(session),
         settings: NeighborSettings::default(),
         transport: Box::new(bmp::transport()),
         joint: Arc::default(),
@@ -80,10 +80,10 @@ fn routes(peer: &str, peer_as: u32, prefixes: &[&str]) -> RibMsg {
     RibMsg::Update {
         peer: ip(peer),
         common: None,
-        update: DecodedUpdate {
+        update: Arc::new(DecodedUpdate {
             message,
             ..DecodedUpdate::default()
-        },
+        }),
         #[cfg(feature = "profiling")]
         started: None,
     }

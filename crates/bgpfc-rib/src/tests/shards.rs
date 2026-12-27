@@ -8,7 +8,7 @@ use proptest::prelude::*;
 use super::groups::{ByMed, Step, peers, read, run_with, step};
 use super::*;
 use crate::limits::{Counted, Over, PrefixLimit};
-use crate::shard::split;
+use crate::shard::places;
 use crate::{Joint, Shard};
 
 /// What the FIB is told, each destination with where it goes in the end.
@@ -62,7 +62,7 @@ proptest! {
             let mut b = Vec::new();
             let common = Arc::default();
             for (i, rib) in parts.iter_mut().enumerate() {
-                let its = |u| split(u, of).into_iter().find(|(p, _)| *p == i).map(|(_, u)| u);
+                let its = |u| places(&u, of).contains(&i).then_some(u);
                 rib.set_common(Some(Arc::clone(&common)));
                 b.extend(run_with(rib, s, &infos, at, &its));
                 rib.set_common(None);
@@ -145,13 +145,13 @@ fn the_parts_have_the_attributes_of_an_update_once() {
     for med in [None, Some(1), Some(2)] {
         let mut a = attrs(&[65_001], "10.0.0.1");
         a.med = med;
-        let updates = split(announce(&nets, &a), of);
-        assert_eq!(updates.len(), of);
+        let u = announce(&nets, &a);
+        assert_eq!(places(&u, of), (0..of).collect::<Vec<_>>());
         let common = Arc::default();
-        for (i, u) in updates {
-            parts[i].set_common(Some(Arc::clone(&common)));
-            outputs(|o| parts[i].update(e1.addr, &u, now(), o));
-            parts[i].set_common(None);
+        for rib in &mut parts {
+            rib.set_common(Some(Arc::clone(&common)));
+            outputs(|o| rib.update(e1.addr, &u, now(), o));
+            rib.set_common(None);
         }
         assert_eq!(set_of_all(&parts).med(), med);
     }
@@ -209,7 +209,7 @@ fn a_limit_counts_the_routes_of_all_parts() {
         for n in 0..=120u8 {
             let net = format!("10.{n}.0.0/16");
             let u = announce(&[&net], &attrs(&[65_001], "10.0.0.1"));
-            for (i, u) in split(u, of) {
+            for i in places(&u, of) {
                 let out = outputs(|o| parts[i].update(e1.addr, &u, now(), o));
                 for o in out {
                     match o {

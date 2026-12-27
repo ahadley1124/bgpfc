@@ -1936,8 +1936,8 @@ impl Rib {
     }
 
     /// Have only the routes to the destinations of `shard`, of a table over several RIBs: what
-    /// an UPDATE has of others' is not to be given ([`shard::split`]), and of our own routes
-    /// the others are passed by. To be called before there are any.
+    /// an UPDATE has of others' is passed by ([`shard::places`]), and so are the others of our
+    /// own routes. To be called before there are any.
     pub fn set_shard(&mut self, shard: Shard) {
         self.shard = shard;
     }
@@ -2511,8 +2511,9 @@ impl Rib {
             return;
         }
         if self.s.peer(id).info.options.edge == Edge::None {
-            let numbered = self.numbered(update);
-            self.take(id, numbered.as_ref().unwrap_or(update), now, out);
+            // Destinations that are no IP prefixes are all in the first part.
+            let numbered = (self.shard.index == 0).then(|| self.numbered(update));
+            self.take(id, numbered.flatten().as_ref().unwrap_or(update), now, out);
             return;
         }
         let edge = self.s.peer(id).info.options.edge;
@@ -2665,7 +2666,8 @@ impl Rib {
         // receives a message to withdraw a prefix with a Path Identifier
         // not seen before, it SHOULD silently ignore it", which finding no
         // such route does.
-        for (family, prefix, path) in update.withdrawn_paths() {
+        let shard = self.shard;
+        for (family, prefix, path) in update.withdrawn_paths().filter(|(_, p, _)| shard.has(*p)) {
             #[cfg(feature = "profiling")]
             let _span = bgpfc_prof::Timer::start(&bgpfc_prof::metrics::RIB_REMOVE);
             if unused(family) {
@@ -2710,22 +2712,23 @@ impl Rib {
         // invariant: ids are only handed out for occupied slots.
         let state = peers[id.index()].as_ref().unwrap();
         let info = &state.info;
-        let unused = |family| state.ignores(family);
-        let mut exceeded = None;
+        let (mut exceeded, shard) = (None, self.shard);
         'parts: for part in attrs::announced(update) {
             let (family, prefixes, path_ids) = (part.family, part.prefixes, part.ids);
-            if unused(family) {
+            if state.ignores(family) {
+                continue;
+            }
+            let count = shard.count(prefixes);
+            if count == 0 {
                 continue;
             }
             // invariant: an UPDATE has no more than 65535 octets.
-            let count = prefixes.len() as u64;
-            scratch.input.announced += count;
-            let paths = (prefixes, path_ids);
+            scratch.input.announced += count as u64;
             let attrs = match admit(cx, &mut nexthops.pool, info, &update.message, part) {
                 Ok(attrs) => attrs,
                 Err(refused) => {
                     let table = self.tables.get_mut(family);
-                    let of = (family, paths, id);
+                    let of = (family, shard::those(prefixes, path_ids, shard), id);
                     refused.apply((decide, nexthops, table), info, of, scratch);
                     continue;
                 }
@@ -2751,7 +2754,8 @@ impl Rib {
             let limits = [Counted::Kept, Counted::Accepted].map(|c| info.limit(c, family));
             let limited = limits.iter().any(Option::is_some);
             let all = info.limit(Counted::Received, family);
-            for (k, &prefix) in prefixes.iter().enumerate() {
+            let each = prefixes.iter().copied().enumerate();
+            for (k, prefix) in each.filter(|(_, p)| shard.has(*p)) {
                 let path = path_at(path_ids, k);
                 // RFC 4271 §6.3: "the prefix SHOULD be ignored", whatever policy says. There is
                 // no route to it from before that would have to go: none is ever kept.
@@ -5689,12 +5693,12 @@ impl Refused {
         self,
         (decide, nexthops, table): (Decide<'_>, &mut NextHops, Option<&mut Table>),
         info: &PeerInfo,
-        (family, (prefixes, ids), id): (AddressFamily, (&[Prefix], &[PathId]), PeerId),
+        (family, (prefixes, ids), id): (AddressFamily, (Vec<Prefix>, Vec<PathId>), PeerId),
         scratch: &mut Scratch,
     ) {
         // invariant: an UPDATE has no more than 65535 octets.
         scratch.input.refused += prefixes.len() as u64;
-        let paths = (prefixes, ids);
+        let paths = (&prefixes[..], &ids[..]);
         withdraw_each(decide, nexthops, table, family, paths, id, scratch);
         self.note(info, family, prefixes, scratch);
     }
@@ -5705,7 +5709,7 @@ impl Refused {
         self,
         from: &PeerInfo,
         family: AddressFamily,
-        prefixes: &[Prefix],
+        prefixes: Vec<Prefix>,
         scratch: &mut Scratch,
     ) {
         match (self, prefixes.first()) {
@@ -5713,7 +5717,7 @@ impl Refused {
                 peer: from.addr,
                 family,
                 next_hop,
-                prefixes: prefixes.to_vec(),
+                prefixes,
             }),
             (Refused::Leak(otc), Some(&first)) => scratch.ignored.push(Output::RouteLeak {
                 peer: from.addr,

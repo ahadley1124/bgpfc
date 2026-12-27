@@ -16,7 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use bgpfc_wire::nlri::Objects;
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::AddressFamily;
-use bgpfc_wire::update::{DecodedUpdate, PathIds, UpdateMessage};
+use bgpfc_wire::update::{DecodedUpdate, UpdateMessage};
 
 use crate::limits::{Counted, Mark, PrefixLimit};
 
@@ -47,6 +47,16 @@ impl Shard {
         self.of == 1 || Shard::place(prefix, self.of) == self.index
     }
 
+    /// How many of `prefixes` are.
+    ///
+    /// Time: O(n), n the prefixes.
+    pub(crate) fn count(self, prefixes: &[Prefix]) -> usize {
+        if self.of == 1 {
+            return prefixes.len();
+        }
+        prefixes.iter().filter(|p| self.has(**p)).count()
+    }
+
     /// Which of `of` parts has the routes to `prefix`.
     ///
     /// Time: O(1).
@@ -71,35 +81,29 @@ impl Shard {
     }
 }
 
-/// What each of `of` parts is given of `update`, with its place, in their order: the routes to its
-/// destinations. What is about a whole family is for all.
+/// Which of `of` parts `update` is for, in their order: those that have a destination of its
+/// routes. What is about a whole family is for all. Each is given all of it, and takes its own
+/// ([`Rib::set_shard`](crate::Rib::set_shard)): the attributes, which are most of it, are there
+/// once then, and none is copied.
 ///
-/// Time: O(n + k a), n the routes, k the parts they are in, a the attributes.
+/// Time: O(n + p), n the routes, p the parts.
 #[must_use]
-pub fn split(update: DecodedUpdate, of: usize) -> Vec<(usize, DecodedUpdate)> {
+pub fn places(update: &DecodedUpdate, of: usize) -> Vec<usize> {
     if of == 1 {
-        return vec![(0, update)];
+        return vec![0];
     }
-    let (mut first, mut several) = (None, false);
-    for prefix in prefixes(&update.message) {
-        let place = Shard::place(prefix, of);
-        several |= *first.get_or_insert(place) != place;
-    }
-    let objects = |m: &UpdateMessage| {
-        (m.mp_reach.as_ref()).is_some_and(|r| has_some(&r.objects))
-            || (m.mp_unreach.as_ref()).is_some_and(|r| has_some(&r.objects))
-    };
-    let mixed = objects(&update.message) && first.is_some_and(|p| p != 0);
-    if !several && !mixed && update.disabled.is_empty() {
-        return vec![(first.unwrap_or(0), update)];
-    }
+    let m = &update.message;
     let mut wanted = vec![!update.disabled.is_empty(); of];
-    wanted[0] |= objects(&update.message);
-    for prefix in prefixes(&update.message) {
+    wanted[0] |= (m.mp_reach.as_ref()).is_some_and(|r| has_some(&r.objects))
+        || (m.mp_unreach.as_ref()).is_some_and(|r| has_some(&r.objects));
+    for prefix in prefixes(m) {
         wanted[Shard::place(prefix, of)] = true;
     }
-    let places = (0..of).filter(|p| wanted[*p]);
-    places.map(|p| (p, part(&update, p, of))).collect()
+    let mut places: Vec<usize> = (0..of).filter(|p| wanted[*p]).collect();
+    if places.is_empty() {
+        places.push(0);
+    }
+    places
 }
 
 fn has_some(o: &Objects) -> bool {
@@ -119,55 +123,18 @@ fn prefixes(m: &UpdateMessage) -> impl Iterator<Item = Prefix> + '_ {
     all.copied()
 }
 
-/// Those of `prefixes`, with their identifiers `ids` if they have any, that are in `place`.
-fn those<T: Copy>(
+/// Those of `prefixes`, with their identifiers `ids` if they have any, that are in `shard`.
+///
+/// Time: O(n), n the prefixes.
+pub(crate) fn those<T: Copy>(
     prefixes: &[Prefix],
     ids: &[T],
-    (place, of): (usize, usize),
+    shard: Shard,
 ) -> (Vec<Prefix>, Vec<T>) {
-    let mine = |p: &Prefix| Shard::place(*p, of) == place;
+    let mine = |p: &Prefix| shard.has(*p);
     let kept = prefixes.iter().copied().filter(mine).collect();
     let with = prefixes.iter().zip(ids).filter(|(p, _)| mine(p));
     (kept, with.map(|(_, id)| *id).collect())
-}
-
-/// What the part `place` of `of` is given of `update`.
-fn part(update: &DecodedUpdate, place: usize, of: usize) -> DecodedUpdate {
-    let (m, at) = (&update.message, (place, of));
-    let none = PathIds::default();
-    let ids = m.path_ids.as_deref().unwrap_or(&none);
-    let mut own = PathIds::default();
-    let (nlri, withdrawn);
-    (nlri, own.nlri) = those(&m.nlri, &ids.nlri, at);
-    (withdrawn, own.withdrawn) = those(&m.withdrawn, &ids.withdrawn, at);
-    let mut mp_reach = m.mp_reach.clone();
-    if let Some(r) = &mut mp_reach {
-        (r.nlri, own.mp_reach) = those(&r.nlri, &ids.mp_reach, at);
-        if place != 0 {
-            r.objects = Objects::default();
-        }
-    }
-    let mut mp_unreach = m.mp_unreach.clone();
-    if let Some(r) = &mut mp_unreach {
-        (r.withdrawn, own.mp_unreach) = those(&r.withdrawn, &ids.mp_unreach, at);
-        if place != 0 {
-            r.objects = Objects::default();
-        }
-    }
-    DecodedUpdate {
-        message: UpdateMessage {
-            withdrawn,
-            nlri,
-            mp_reach: mp_reach.filter(|r| !r.nlri.is_empty() || has_some(&r.objects)),
-            mp_unreach: mp_unreach.filter(|r| !r.withdrawn.is_empty() || has_some(&r.objects)),
-            attributes: m.attributes.clone(),
-            partial: m.partial,
-            path_ids: m.path_ids.is_some().then(|| Box::new(own)),
-        },
-        treated_as_withdraw: update.treated_as_withdraw.clone(),
-        discarded: update.discarded.clone(),
-        disabled: update.disabled.clone(),
-    }
 }
 
 /// The families and what is counted of them that [`Joint`] has numbers of.
@@ -285,7 +252,7 @@ mod tests {
         let (reach, unreach) = (of(false, all), of(false, gone));
         let number = |v: &Vec<Prefix>| (1..).take(v.len()).map(PathId).collect::<Vec<_>>();
         let path_ids = ids.then(|| {
-            Box::new(PathIds {
+            Box::new(bgpfc_wire::update::PathIds {
                 nlri: number(&nlri),
                 withdrawn: number(&withdrawn),
                 mp_reach: number(&reach),
@@ -316,47 +283,36 @@ mod tests {
     }
 
     proptest! {
-        /// Every route is given to one part, the one that has its destination, with its Path
-        /// Identifier, and none is empty.
+        /// An UPDATE is for the parts that have a destination of its routes, and for one at
+        /// least.
         #[test]
-        fn every_route_goes_to_the_part_that_has_it(
+        fn an_update_is_for_the_parts_that_have_its_routes(
             all in prop::collection::vec(prefix(), 0..20),
             gone in prop::collection::vec(prefix(), 0..20),
             ids in any::<bool>(),
             of in 1usize..9,
         ) {
-            let whole = update(&all, &gone, ids);
-            let sorted = |mut v: Vec<_>| { v.sort_unstable(); v };
-            let paths = |u: &DecodedUpdate| {
-                let m = &u.message;
-                let none = PathIds::default();
-                let ids = m.path_ids.as_deref().unwrap_or(&none);
-                let of = |list: &[Prefix], ids: &[PathId], kind: u8| -> Vec<_> {
-                    assert!(ids.is_empty() || ids.len() == list.len());
-                    let id = |i| ids.get(i).map(|id: &PathId| id.0);
-                    list.iter().enumerate().map(|(i, p)| (kind, *p, id(i))).collect()
-                };
-                let reach = m.mp_reach.as_ref().map_or(&[][..], |r| &r.nlri);
-                let unreach = m.mp_unreach.as_ref().map_or(&[][..], |r| &r.withdrawn);
-                [
-                    of(&m.nlri, &ids.nlri, 0),
-                    of(&m.withdrawn, &ids.withdrawn, 1),
-                    of(reach, &ids.mp_reach, 2),
-                    of(unreach, &ids.mp_unreach, 3),
-                ]
-                .concat()
+            let update = update(&all, &gone, ids);
+            let has = |index: &usize| {
+                let shard = Shard { index: *index, of };
+                all.iter().chain(&gone).any(|p| shard.has(*p))
             };
-            let parts = split(whole.clone(), of);
-            let mut together = Vec::new();
-            for (place, u) in &parts {
-                let its = paths(u);
-                prop_assert!(!its.is_empty() || all.is_empty() && gone.is_empty());
-                let shard = Shard { index: *place, of };
-                prop_assert!(its.iter().all(|(_, p, _)| shard.has(*p)));
-                together.extend(its);
+            let mut expected: Vec<usize> = (0..of).filter(has).collect();
+            if expected.is_empty() {
+                expected.push(0);
             }
-            prop_assert_eq!(sorted(together), sorted(paths(&whole)));
-            prop_assert!(parts.is_sorted_by_key(|(place, _)| *place));
+            prop_assert_eq!(places(&update, of), expected);
+            // Each takes its own, with their Path Identifiers.
+            let numbers: Vec<usize> = (0..all.len()).collect();
+            let mut together = Vec::new();
+            for index in 0..of {
+                let (its, with) = those(&all, &numbers, Shard { index, of });
+                prop_assert_eq!(its.len(), with.len());
+                prop_assert!(its.iter().zip(&with).all(|(p, n)| all[*n] == *p));
+                together.extend(with);
+            }
+            together.sort_unstable();
+            prop_assert_eq!(together, numbers);
         }
     }
 
