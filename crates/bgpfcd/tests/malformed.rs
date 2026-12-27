@@ -27,6 +27,8 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 struct Daemon {
     child: Child,
     dir: PathBuf,
+    /// The port it listens on, at 127.0.0.6.
+    listens: u16,
 }
 
 impl Daemon {
@@ -58,7 +60,11 @@ impl Daemon {
             .stderr(fs::File::create(dir.join("bgpfcd.log")).unwrap())
             .spawn()
             .unwrap();
-        Daemon { child, dir }
+        Daemon {
+            child,
+            dir,
+            listens: listen,
+        }
     }
 
     fn log(&self) -> String {
@@ -188,6 +194,24 @@ fn the_log_and_show_neighbor_have_the_routes_and_the_whole_message() {
         log.contains("msg=\"configuration\" line=2 warning=\"AS 65535 is reserved"),
         "{log}"
     );
+}
+
+/// A second connection waits for an OPEN alone (RFC 4271 §6.8). What says something else is
+/// closed, and not only forgotten: each would keep a thread and a file descriptor.
+#[test]
+fn a_second_connection_that_says_no_open_is_closed() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let d = Daemon::start(listener.local_addr().unwrap().port());
+    let mut first = accept(&listener, &d);
+    // Its OPEN, which is not answered.
+    first.read_exact(&mut [0u8; 19]).unwrap();
+    for _ in 0..3 {
+        let mut second = TcpStream::connect(("127.0.0.6", d.listens)).unwrap();
+        second.set_read_timeout(Some(TIMEOUT)).unwrap();
+        second.write_all(&KEEPALIVE).unwrap();
+        let end = second.read_to_end(&mut Vec::new());
+        assert!(end.is_ok(), "{end:?}\n{}", d.log());
+    }
 }
 
 /// RFC 6608 §4: "If a BGP speaker receives an unexpected message (e.g., OPEN message) on a session in

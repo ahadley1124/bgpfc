@@ -1191,9 +1191,7 @@ impl Peer {
                 let cease = self.hard_if_suggested(cease);
                 self.event(Event::ManualStop(cease), now);
                 self.connect_waits = false;
-                if let Some(c) = self.pending.take() {
-                    let _ = c.stream.shutdown(Shutdown::Both);
-                }
+                self.drop_pending();
             }
             (Drain::Down, _) => {
                 bgpfc_log::info!("graceful shutdown: cancelled", peer = self.cfg.addr);
@@ -1299,7 +1297,7 @@ impl Peer {
                 if self.conn.as_ref().is_some_and(|c| c.id == conn) {
                     self.event(Event::TcpConnectionFails, now);
                 } else if self.pending.as_ref().is_some_and(|c| c.id == conn) {
-                    self.pending = None;
+                    self.drop_pending();
                 } else if self.lingering.as_ref().is_some_and(|l| l.id == conn) {
                     // The neighbor has read the NOTIFICATION and closed.
                     self.end_linger();
@@ -1754,7 +1752,7 @@ impl Peer {
             peer = self.cfg.addr
         );
         // The pending second connection of RFC 4271 §6.8 is moot.
-        self.pending = None;
+        self.drop_pending();
         let new = self.new_conn(stream, initiator);
         let event = match initiator {
             Initiator::Local => Event::TcpCrAcked,
@@ -1774,6 +1772,14 @@ impl Peer {
         }
         bgpfc_log::debug!("second connection, tracking", peer = self.cfg.addr);
         self.pending = Some(self.new_conn(stream, initiator));
+    }
+
+    /// Close the second connection. Its reader has a descriptor of its own, and would wait at it
+    /// for as long as the other side likes.
+    fn drop_pending(&mut self) {
+        if let Some(c) = self.pending.take() {
+            let _ = c.stream.shutdown(Shutdown::Both);
+        }
     }
 
     /// Wrap a stream and start its reader thread.
@@ -2568,7 +2574,7 @@ impl Peer {
                     peer = self.cfg.addr,
                     what = format!("{other:?}")
                 );
-                self.pending = None;
+                self.drop_pending();
             }
         }
     }
