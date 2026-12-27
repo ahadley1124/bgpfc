@@ -46,7 +46,7 @@ pub struct AttrSet<W: ?Sized = [u32]> {
     hops: u16,
     communities: u16,
     ext_communities: u16,
-    large_communities: u16,
+    large_communities: Large,
     flags: Flags,
     /// Not one of the attributes.
     place: Place,
@@ -194,6 +194,7 @@ impl Undo {
         let path = self.path.as_deref().unwrap_or(after.path_words());
         words.extend_from_slice(path);
         let mut counts = [0; 3];
+        let mut reserved = false;
         for (i, list) in after.lists().into_iter().enumerate() {
             let from = words.len();
             match &self.lists[i] {
@@ -201,6 +202,9 @@ impl Undo {
                 Some(undo) => words.extend(undo.members(list, WIDTHS[i]).flatten()),
             }
             counts[i] = count((words.len() - from) / WIDTHS[i]);
+            if i == 0 {
+                reserved = words[from..].iter().any(|c| is_reserved(*c));
+            }
         }
         words.extend(partial_word(after.partial().bits() ^ self.partial));
         let [communities, ext_communities, large_communities] = counts;
@@ -222,7 +226,7 @@ impl Undo {
             hops,
             communities,
             ext_communities,
-            large_communities,
+            large_communities: Large::new(large_communities, reserved),
             flags: Flags(after.flags.0 ^ self.flags),
             place: Place::default(),
             words: [],
@@ -349,6 +353,32 @@ impl Flags {
     }
 }
 
+/// How many large communities there are, and whether there is a well-known one among the
+/// others ([`AttrSet::has_well_known`]): route selection and export ask that of every route, and
+/// the communities themselves may be in another line of the cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Large(u16);
+
+impl Large {
+    const RESERVED: u16 = 1 << 15;
+
+    fn new(count: u16, reserved: bool) -> Large {
+        // invariant: as for `count`, but that each takes twelve octets.
+        assert!(count < Large::RESERVED, "invariant: fewer than 32768");
+        Large(count | if reserved { Large::RESERVED } else { 0 })
+    }
+
+    const fn count(self) -> u16 {
+        self.0 & !Large::RESERVED
+    }
+}
+
+/// Whether the community `c` is of those that RFC 1997 reserves for well-known ones,
+/// "0xFFFF0000 through 0xFFFFFFFF".
+const fn is_reserved(c: u32) -> bool {
+    c >= 0xFFFF_0000
+}
+
 /// `n` words or members, as [`AttrSet`] counts them.
 fn count(n: usize) -> u16 {
     // invariant: a message has at most 65535 octets (RFC 8654 §4), and no
@@ -424,7 +454,10 @@ impl From<PathAttrs> for Arc<AttrSet> {
             hops: count(a.as_path.hop_count()),
             communities: count(a.communities.len()),
             ext_communities: count(a.ext_communities.len()),
-            large_communities: count(a.large_communities.len()),
+            large_communities: Large::new(
+                count(a.large_communities.len()),
+                a.communities.iter().any(|c| is_reserved(c.0)),
+            ),
             flags,
             place: Place::default(),
             words: [],
@@ -591,7 +624,7 @@ impl AttrSet {
         let counts = [
             self.communities,
             self.ext_communities,
-            self.large_communities,
+            self.large_communities.count(),
         ];
         std::array::from_fn(|i| {
             let n = usize::from(counts[i]) * WIDTHS[i];
@@ -733,6 +766,14 @@ impl AttrSet {
         self.list(self.path.into(), self.communities.into())
     }
 
+    /// Whether any of its communities is of those that RFC 1997 reserves for well-known ones,
+    /// "0xFFFF0000 through 0xFFFFFFFF".
+    ///
+    /// Time: O(1).
+    pub(crate) fn has_well_known(&self) -> bool {
+        self.large_communities.0 & Large::RESERVED != 0
+    }
+
     /// COMMUNITIES, sorted.
     pub fn communities(&self) -> impl ExactSizeIterator<Item = Community> + '_ {
         self.community_words().iter().map(|c| Community(*c))
@@ -740,8 +781,12 @@ impl AttrSet {
 
     /// Whether the route carries `c`.
     #[must_use]
+    ///
+    /// Time: O(log c), c the communities.
     pub fn has_community(&self, c: Community) -> bool {
-        self.community_words().binary_search(&c.0).is_ok()
+        // Those asked for of every route are well-known ones.
+        (self.has_well_known() || !is_reserved(c.0))
+            && self.community_words().binary_search(&c.0).is_ok()
     }
 
     /// Extended Communities, sorted.
@@ -759,7 +804,7 @@ impl AttrSet {
         let before = usize::from(self.path)
             + usize::from(self.communities)
             + 2 * usize::from(self.ext_communities);
-        let words = self.list(before, 3 * usize::from(self.large_communities));
+        let words = self.list(before, 3 * usize::from(self.large_communities.count()));
         let members = words.as_chunks().0.iter();
         members.map(|&[global, local1, local2]| LargeCommunity {
             global,
@@ -804,7 +849,7 @@ impl AttrSet {
             code::AGGREGATOR => self.flags.has(Flags::AGGREGATOR),
             code::COMMUNITIES => self.communities > 0,
             code::EXTENDED_COMMUNITIES => self.ext_communities > 0,
-            code::LARGE_COMMUNITIES => self.large_communities > 0,
+            code::LARGE_COMMUNITIES => self.large_communities.count() > 0,
             _ => self.flags.has(Flags::OTC),
         })
     }
@@ -892,7 +937,7 @@ impl Hash for AttrSet {
             self.path,
             self.communities,
             self.ext_communities,
-            self.large_communities,
+            self.large_communities.0,
         ] {
             w.put(&n.to_ne_bytes());
         }

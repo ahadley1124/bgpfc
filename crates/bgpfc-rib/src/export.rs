@@ -178,6 +178,10 @@ pub fn stays(attrs: &AttrSet, to: &PeerInfo) -> bool {
         Communities::Usual if to.options.is_client() => return false,
         Communities::Usual | Communities::Heeded => {}
     }
+    // Most routes have none of the well-known ones, or none at all.
+    if !attrs.has_well_known() {
+        return false;
+    }
     let has = |c| attrs.has_community(c);
     // RFC 1997: NO_EXPORT stays inside the "BGP confederation boundary",
     // NO_EXPORT_SUBCONFED inside the Member-AS.
