@@ -556,3 +556,37 @@ fn the_adj_ribs_in_are_listed_as_received() {
     rib.peer_down(a.addr, t0, &mut out);
     assert_eq!(rib.sources().count(), 1);
 }
+
+#[test]
+fn a_route_that_is_not_the_best_is_told_to_nobody_and_takes_over() {
+    let mut rib = Rib::new(LOCAL_AS);
+    let all = [1u8, 2, 3].map(|i| peer(&format!("10.0.0.{i}"), 65_000 + u32::from(i), i.into()));
+    for e in &all {
+        outputs(|o| rib.peer_up(e.clone(), now(), o));
+    }
+    let [e1, e2, e3] = &all;
+    let short = announce(&["192.0.2.0/24"], &attrs(&[65_001], "10.0.0.1"));
+    let first = outputs(|o| rib.update(e1.addr, &short, now(), o));
+    assert!(
+        first.iter().any(|o| matches!(o, Output::Fib(_))),
+        "{first:?}"
+    );
+    // It comes, changes and goes behind the best one.
+    let path = |last: u32| attrs(&[65_002, 7, last], "10.0.0.2");
+    for last in [8, 9] {
+        let long = announce(&["192.0.2.0/24"], &path(last));
+        assert_eq!(outputs(|o| rib.update(e2.addr, &long, now(), o)), []);
+        assert_eq!(rib.candidates(V4, p("192.0.2.0/24")).len(), 2);
+    }
+    let gone = withdraw(&["192.0.2.0/24"]);
+    assert_eq!(outputs(|o| rib.update(e2.addr, &gone, now(), o)), []);
+    assert_eq!(rib.candidates(V4, p("192.0.2.0/24")).len(), 1);
+    // And is there when the best one goes.
+    let long = announce(&["192.0.2.0/24"], &path(8));
+    assert_eq!(outputs(|o| rib.update(e2.addr, &long, now(), o)), []);
+    let out = outputs(|o| rib.update(e1.addr, &gone, now(), o));
+    assert!(out.iter().any(|o| matches!(o, Output::Fib(_))), "{out:?}");
+    assert_eq!(sends(&out, e3.addr).len(), 1);
+    let best = rib.loc_rib(V4).map(|(_, r)| r.peer).collect::<Vec<_>>();
+    assert_eq!(best, [e2.addr]);
+}

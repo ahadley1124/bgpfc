@@ -263,7 +263,20 @@ pub(crate) struct Packed {
 
 const _: () = assert!(size_of::<Packed>() == 8);
 
+/// What a [`Packed`] is, to compare it with others: it holds no number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Mark(u32, PeerId, u16);
+
 impl Packed {
+    /// What tells it apart from the other routes of its destination, and from itself with
+    /// other attributes or in another state. Two paths of one peer with the same attributes
+    /// (RFC 7911) have the same: neither is anything that the other is not.
+    ///
+    /// Time: O(1).
+    pub(crate) fn mark(&self) -> Mark {
+        Mark(self.set, self.peer, self.bits)
+    }
+
     const HELD: u32 = 7;
     const STALE: u16 = 1 << 11;
     const MED: u16 = 1 << 12;

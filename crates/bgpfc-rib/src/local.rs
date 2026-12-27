@@ -978,10 +978,12 @@ impl Rib {
                 .unwrap()
         };
         let mut scratch = std::mem::take(&mut self.scratch);
+        let best_alone = !self.s.follows_more();
         let cx = &mut self.s.cx;
         let decide = Decide {
             peers: &self.s.peers,
             ranking: cx.acting.ranking,
+            best_alone,
         };
         let nexthops = &mut self.s.nexthops;
         // What the changes come to for each source.
