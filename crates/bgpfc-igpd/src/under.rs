@@ -16,7 +16,6 @@ use bgpfc_ospf::PathKind;
 use crate::bird;
 use crate::daemon::Msg;
 use crate::kernel::spawn;
-use crate::ospf::STUBNETS;
 
 /// What goes to bgpfcd.
 pub(crate) struct Link {
@@ -112,7 +111,6 @@ impl Link {
 /// we are not on.
 pub(crate) fn path(p: &bgpfc_ospf::Path) -> Option<Path> {
     let hops: Vec<_> = (p.hops.iter())
-        .filter(|h| h.interface < STUBNETS)
         .map(|h| ((h.gateway, h.interface), 1))
         .collect();
     if hops.is_empty() {

@@ -26,7 +26,7 @@ use bgpfc_ospf::{AreaKind, At, Kind, Path, PathKind, Version};
 use bgpfc_wire::prefix::Prefix;
 
 use crate::daemon::{Daemon, Msg};
-use crate::ospf::{Process, STUBNETS};
+use crate::ospf::Process;
 use crate::show_babel;
 
 /// The lines of an answer, each with its number, and the last one.
@@ -285,8 +285,7 @@ impl Lines<'_> {
             return (code::PARSE_ERROR, text);
         }
         let wanted = |i: &&Interface| {
-            i.config.index < STUBNETS
-                && (o.interface.as_ref()).is_none_or(|pattern| glob(pattern, &i.config.name))
+            (o.interface.as_ref()).is_none_or(|pattern| glob(pattern, &i.config.name))
         };
         match o.what {
             // Done above.
@@ -333,7 +332,7 @@ impl Lines<'_> {
         }
         for (id, area) in &c.areas {
             let backbone = if *id == BACKBONE { "[BACKBONE]" } else { "" };
-            let is_its = |i: &&Interface| i.config.area == *id && i.config.index < STUBNETS;
+            let is_its = |i: &&Interface| i.config.area == *id;
             let interfaces = || p.engine.interfaces().filter(is_its);
             let neighbors = || interfaces().flat_map(|i| i.neighbors.values());
             let (stub, nssa) = (

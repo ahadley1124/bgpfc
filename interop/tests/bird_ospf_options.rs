@@ -89,14 +89,15 @@ impl Place {
         let mut all = vec![("the kernel".to_owned(), self.kernel())];
         for command in ["neighbors", "interface", "state all", "topology all", ""] {
             let command = format!("show ospf {command}");
-            let said = birdc(sockets[0], command.trim_end());
+            let said = in_order(birdc(sockets[0], command.trim_end()));
             all.push((command, said));
         }
         let said = birdc(sockets[0], "show route protocol o all");
         all.push(("show route".to_owned(), said));
         for (who, socket) in [("B", sockets[1]), ("C", sockets[2])] {
             for command in ["show ospf state all", "show route protocol o all"] {
-                all.push((format!("{command} of {who}"), birdc(socket, command)));
+                let said = in_order(birdc(socket, command));
+                all.push((format!("{command} of {who}"), said));
             }
         }
         all
@@ -152,9 +153,20 @@ impl Place {
             assert!(gone, "{what}: the others still have its routes");
         }
         let differ = differences(&both[0], &both[1]);
-        assert_eq!(differ, "", "{what}");
+        assert!(differ.is_empty(), "{what}\n{differ}");
         both.remove(0)
     }
+}
+
+/// `said` with the links and networks of each router in an order of their own.
+fn in_order(said: Vec<String>) -> Vec<String> {
+    let one = |block: String| {
+        let mut lines: Vec<&str> = block.lines().collect();
+        let first = lines.iter().position(|l| l.starts_with("\t\t"));
+        lines[first.unwrap_or(0)..].sort_unstable();
+        lines.join("\n")
+    };
+    said.into_iter().map(one).collect()
 }
 
 /// Whether what was found under `name` has `text`.
@@ -190,4 +202,33 @@ fn networks_and_areas() {
         "show route protocol o all of B",
         "192.0.2.3/32"
     ));
+
+    // Networks that A is on are told of, kept to itself, or covered by others.
+    let others = [plain(0, "BA"), plain(2, "CA")];
+    let others = [others[0].as_str(), others[1].as_str()];
+    let links = "interface \"AB\" { hello 1; type ptp; }; interface \"d*\" { stub; cost 7; };";
+    let area_2 = "area 2 { stubnet 10.98.0.0/16 { hidden; summary; };
+        interface \"AC\" { hello 1; type ptp; }; };";
+    for (stubnets, told) in [
+        (
+            "stubnet 10.50.0.0/16; stubnet 10.50.2.0/24 { hidden; };",
+            [true, true, false],
+        ),
+        (
+            "stubnet 10.50.0.0/16 { summary; cost 3; }; stubnet 10.50.2.0/24 { cost 5; };",
+            [true, false, true],
+        ),
+        (
+            "stubnet 10.50.0.0/16 { summary; hidden; }; stubnet 10.77.0.0/16;",
+            [false, false, false],
+        ),
+    ] {
+        let file = format!(
+            "protocol ospf v2 o {{ ipv4 {{ export none; }}; area 0 {{ {stubnets} {links} }}; {area_2} }}"
+        );
+        let found = place.compare(stubnets, &file, others, 2);
+        let nets = ["10.50.0.0/16", "10.50.1.0/24", "10.50.2.0/24"];
+        let is_told = |net: &&str| has(&found, "show route protocol o all of C", net);
+        assert_eq!(nets.each_ref().map(is_told), told, "{stubnets}");
+    }
 }

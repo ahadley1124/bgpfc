@@ -314,11 +314,21 @@ pub struct Area {
     pub kind: AreaKind,
     /// `range PREFIX [not-advertise]`, and whether it is advertised.
     pub ranges: Vec<(Prefix, bool)>,
-    /// Networks that are told of as if we were on them, each with its cost: `stubnet` of
-    /// BIRD's language.
-    pub stubnets: Vec<(Prefix, u16)>,
+    /// `stubnet` of BIRD's language.
+    pub stubnets: Vec<Stubnet>,
     /// `interface NAME { ... }`.
     pub interfaces: Vec<OspfInterface>,
+}
+
+/// `stubnet`: a network that is told of as if we were on it, or not told of though we are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stubnet {
+    /// Which.
+    pub prefix: Prefix,
+    /// `cost`; `None` with `hidden`.
+    pub cost: Option<u16>,
+    /// `summary`: it stands for the networks in it.
+    pub covers_all: bool,
 }
 
 /// What an area takes from outside.

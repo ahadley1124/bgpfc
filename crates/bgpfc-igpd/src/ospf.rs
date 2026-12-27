@@ -14,7 +14,7 @@ use bgpfc_ospf::engine::{ALL_DESIGNATED_V4, ALL_DESIGNATED_V6, ALL_ROUTERS_V4, A
 use bgpfc_ospf::neighbor::State;
 use bgpfc_ospf::{
     AreaConfig, AreaKind, Event, External, InterfaceConfig, Kind, Manner, Ospf, Output, Range,
-    Stub, Version,
+    Stub, Stubnet, Version,
 };
 use bgpfc_policy::PrefixList;
 use bgpfc_sys::{RawOptions, RawSocket};
@@ -28,10 +28,6 @@ use crate::speaker::{
     self, Between, Changed, Drops, Found, Installed, Port, Socket, Speaker, Taken,
 };
 use crate::under;
-
-/// Where the numbers of interfaces start that stand for networks which are told of alone
-/// ([`igp::Area::stubnets`]).
-pub(crate) const STUBNETS: u32 = 1 << 31;
 
 /// OSPF's number among the IP protocols (RFC 2328 §A.1).
 const PROTOCOL: u8 = 89;
@@ -103,6 +99,13 @@ fn engine_config(o: &igp::Ospf, router: std::net::Ipv4Addr) -> bgpfc_ospf::Confi
                 .map(|(prefix, advertise)| Range {
                     prefix: *prefix,
                     advertise: *advertise,
+                })
+                .collect(),
+            stubnets: (a.stubnets.iter())
+                .map(|s| Stubnet {
+                    prefix: s.prefix,
+                    cost: s.cost,
+                    covers_all: s.covers_all,
                 })
                 .collect(),
         };
@@ -210,32 +213,6 @@ impl Process {
         all.find(|(_, i)| bgpfc_config::bird::Interface::is_among(&i.among, name, addr))
     }
 
-    /// What stands for the networks that are told of alone.
-    fn stubnets(&self) -> impl Iterator<Item = InterfaceConfig> {
-        let all = self.config.areas.iter();
-        let all = all.flat_map(|a| a.stubnets.iter().map(|s| (a.id, *s)));
-        (STUBNETS..)
-            .zip(all)
-            .map(|(index, (area, (net, cost)))| InterfaceConfig {
-                index,
-                name: String::new(),
-                area,
-                kind: Kind::Passive,
-                cost,
-                hello: 0,
-                dead: 0,
-                wait: 0,
-                retransmit: 0,
-                delay: 0,
-                priority: 0,
-                auth: bgpfc_ospf::auth::Auth::None,
-                mtu: 0,
-                ignore_mtu: true,
-                source: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                addresses: vec![(net.addr(), net.prefix_len())],
-            })
-    }
-
     /// `t` as the engine takes it. Others may go to the next hop themselves if that is on a
     /// network which OSPF speaks on.
     fn external(&self, t: &Told) -> External {
@@ -263,6 +240,12 @@ impl Process {
     fn path_to(&self, prefix: &Prefix) -> Option<bgpfc_ospf::Path> {
         let mut path = self.engine.table().get(prefix)?;
         if path.hops.is_empty() {
+            // NOTE(interop): a network that `stubnet` has us tell of has no route in BIRD, though we
+            // may be on it.
+            let area = self.engine.config().areas.get(&path.area)?;
+            if area.stubnets.iter().any(|s| s.prefix == *prefix) {
+                return None;
+            }
             let is_on = |(a, len): &(IpAddr, u8)| Prefix::new(*a, *len).as_ref() == Some(prefix);
             let host = |(a, _): &(IpAddr, u8)| Prefix::host(*a) == *prefix;
             let mut on = self.engine.interfaces().map(|i| &i.config);
@@ -539,7 +522,6 @@ impl Speaker for Process {
         let wanted: BTreeMap<u32, InterfaceConfig> = (all.all.values())
             .filter(|i| i.up)
             .filter_map(|i| Some((i.index, self.interface_config(i)?)))
-            .chain(self.stubnets().map(|s| (s.index, s)))
             .collect();
         let with_bfd = |i: &&Interface| self.said_of(i).is_some_and(|(_, c)| c.bfd);
         self.with_bfd = (all.all.values().filter(with_bfd))
