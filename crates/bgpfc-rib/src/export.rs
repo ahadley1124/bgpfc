@@ -629,6 +629,25 @@ pub struct Batch {
     announce_ids: Vec<Vec<PathId>>,
 }
 
+/// The octets of what a batch announces, about, followed as it grows.
+#[derive(Debug, Default)]
+pub(crate) struct Octets {
+    sets: usize,
+    octets: usize,
+}
+
+impl Octets {
+    /// Those of `batch`, which is the one asked of before, or one that is empty.
+    ///
+    /// Time: O(n), n the sets that came to it since.
+    pub(crate) fn of(&mut self, batch: &Batch) -> usize {
+        let new = batch.announce.get(self.sets..).unwrap_or_default();
+        self.octets += new.iter().map(|(a, _)| a.octets()).sum::<usize>();
+        self.sets = batch.announce.len();
+        self.octets
+    }
+}
+
 impl Batch {
     /// Record an announcement.
     ///

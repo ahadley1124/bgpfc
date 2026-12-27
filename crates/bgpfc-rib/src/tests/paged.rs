@@ -10,7 +10,7 @@ use proptest::prelude::*;
 use super::groups::{Step, peers, read, run_with, step};
 use super::validation::{all, vrps};
 use super::*;
-use crate::{Egress, Policies, Verdict};
+use crate::{Egress, Policies, Sink, Verdict};
 
 /// Policies that differ by a number, on import and on export. No route is rejected whatever its
 /// state, as the peer alone has such a route again.
@@ -286,4 +286,84 @@ fn no_route_is_released_before_it_is_validated() {
         .collect();
     assert_eq!(used, [(p(nets[0]), true)]);
     assert_eq!(rib.loc_rib(V4).count(), 1);
+}
+
+/// Where the outputs go, with a peer that is behind.
+struct Slow(Vec<Output>, Vec<IpAddr>);
+
+impl Sink for Slow {
+    fn put(&mut self, output: Output) {
+        self.0.push(output);
+    }
+
+    fn behind(&mut self) -> Vec<IpAddr> {
+        std::mem::take(&mut self.1)
+    }
+}
+
+/// The octets of the UPDATEs in `out`.
+fn sent(out: &[Output]) -> usize {
+    let of = |o: &Output| match o {
+        Output::Send { messages, .. } | Output::SendAll { messages, .. } => {
+            messages.iter().map(Vec::len).sum()
+        }
+        _ => 0,
+    };
+    out.iter().map(of).sum()
+}
+
+/// A page has few destinations if each has much to say: neither a table nor what a peer missed
+/// while it was behind is too much for the queue of the peer.
+#[test]
+fn a_page_ends_where_its_routes_have_much_to_say() {
+    const ROUTES: u8 = 200;
+    let mut rib = Rib::with_policies(LOCAL_AS, Box::new(Numbered(0)));
+    rib.set_page(4096);
+    let [from, to] = [&peers()[0], &peers()[1]];
+    outputs(|o| rib.peer_up(from.clone(), now(), o));
+    let prefix = |n: u8| format!("11.0.{n}.0/24");
+    let tell = |rib: &mut Rib, version: u16, out: &mut Slow| {
+        for n in 0..ROUTES {
+            let mut a = attrs(&[65_001], "10.0.0.1");
+            let first = u32::from(version) << 24 | u32::from(n) << 16;
+            a.communities = (0..900).map(|c| Community(first + c)).collect();
+            rib.update(from.addr, &announce(&[&prefix(n)], &a), now(), out);
+        }
+    };
+    tell(&mut rib, 1, &mut Slow(Vec::new(), Vec::new()));
+    // A page with room for all of them, by their number.
+    let page = 3600 * usize::from(ROUTES) / 4;
+    let mut out = outputs(|o| rib.peer_up(to.clone(), now(), o));
+    let (mut all, mut pages) = (0, 0);
+    loop {
+        assert!(sent(&out) < page, "{}", sent(&out));
+        all += sent(&out);
+        pages += 1;
+        if rib.unfinished().next().is_none() {
+            break;
+        }
+        out = outputs(|o| rib.more(to.addr, now(), o));
+    }
+    assert!(
+        pages > 4 && all > 3600 * usize::from(ROUTES),
+        "{pages} {all}"
+    );
+    let advertised = rib.peer_stats(to.addr).unwrap().advertised;
+    assert!(advertised.contains(&(V4, ROUTES.into())), "{advertised:?}");
+
+    let mut slow = Slow(Vec::new(), vec![to.addr]);
+    tell(&mut rib, 2, &mut slow);
+    // The first may have been on the way already.
+    assert!(sent(&slow.0) < 2 * 4096, "{}", sent(&slow.0));
+    let (mut all, mut pages) = (0, 0);
+    while rib.behind().next().is_some() {
+        let out = outputs(|o| rib.catch_up(to.addr, now(), o));
+        assert!(sent(&out) < page, "{}", sent(&out));
+        all += sent(&out);
+        pages += 1;
+    }
+    assert!(
+        pages > 4 && all > 3600 * (usize::from(ROUTES) - 1),
+        "{pages} {all}"
+    );
 }

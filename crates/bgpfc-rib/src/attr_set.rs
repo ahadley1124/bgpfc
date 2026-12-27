@@ -481,6 +481,21 @@ impl AttrSet {
         &self.place
     }
 
+    /// How many octets they are in an UPDATE, about.
+    ///
+    /// Time: O(1), but for a path that is signed and attributes that we do not know.
+    pub(crate) fn octets(&self) -> usize {
+        let mut octets = size_of_val(&self.words);
+        if let Some(rare) = &self.rare {
+            let unknown = rare.unknown.iter().map(|a| a.value.len());
+            let paths = rare.signed.iter().flat_map(|s| &s.path.blocks);
+            let signatures = paths.flat_map(|b| &b.signatures);
+            let signatures = signatures.map(|s| size_of_val(&s.ski) + s.octets.len());
+            octets += rare.nlri_rest.len() + unknown.chain(signatures).sum::<usize>();
+        }
+        octets
+    }
+
     /// The attributes a field each, to change them.
     #[must_use]
     pub fn unpack(&self) -> PathAttrs {

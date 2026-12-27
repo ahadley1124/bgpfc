@@ -16,7 +16,7 @@ use std::net::IpAddr;
 use std::time::Instant;
 
 use crate::addpath::Sync;
-use crate::export::Batch;
+use crate::export::{Batch, Octets};
 use crate::pacing::Pacing;
 use crate::{Rib, Sessions, Sink};
 
@@ -65,16 +65,20 @@ impl Rib {
             }
         }
         let mut of_page = next.split_off(next.len().saturating_sub(page));
-        let is_last = next.is_empty();
         next.shrink_to(2 * next.len());
         // Still behind meanwhile, for what is held back stays so.
         state.behind = Some(next);
         of_page.sort_unstable_by_key(|(family, _)| *family);
+        let (mut done, mut sent) = (0, 0);
         for of_family in of_page.chunk_by(|a, b| a.0 == b.0) {
             let family = of_family[0].0;
             let paths = self.s.peer(id).info.path_limit(family).is_some();
-            let mut batch = Batch::default();
+            let (mut batch, mut octets) = (Batch::default(), Octets::default());
             for &(_, prefix) in of_family {
+                if self.s.is_full(sent + octets.of(&batch)) {
+                    break;
+                }
+                done += 1;
                 let pacing = self.s.peer_mut(id).pacing.get_mut(family);
                 // It may have gone since, or have been sent with a table.
                 let Some(held) = pacing.and_then(|p| p.take_put_off(prefix)) else {
@@ -92,11 +96,17 @@ impl Rib {
             if let Some(pacing) = self.s.peer_mut(id).pacing.get_mut(family) {
                 pacing.compact();
             }
+            sent += octets.of(&batch);
             self.s.send(id, family, batch, out);
+            if self.s.is_full(sent) {
+                break;
+            }
         }
-        // Others may have come while these were waiting.
         let state = self.s.peer_mut(id);
-        if is_last && state.pacing.values().all(Pacing::puts_off_none) {
+        let left = state.behind.get_or_insert_default();
+        left.extend(of_page.drain(done..));
+        // Others may have come while these were waiting.
+        if left.is_empty() && state.pacing.values().all(Pacing::puts_off_none) {
             state.behind = None;
             self.s.regroup();
         }

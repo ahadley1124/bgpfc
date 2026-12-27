@@ -347,7 +347,7 @@ runtime and no hand-rolled epoll.
 - **Backpressure**: use bounded `mpsc::sync_channel` between peer threads and
   the RIB thread. A slow peer must not be able to grow memory without bound.
   Outbound queues per peer are bounded too. A whole table goes to a
-  peer in pages, the next one when it has room (`bgpfc-rib`, `walk.rs`), so
+  peer in pages, bounded in routes and in octets, the next one when it has room (`bgpfc-rib`, `walk.rs`), so
   that a slow one is not behind before it has begun. A peer that falls behind with reading
   keeps its session, and it is logged: its queue is left alone, and the RIB thread keeps each
   destination that changes once, with what the peer has of it, to tell it of the latest once
