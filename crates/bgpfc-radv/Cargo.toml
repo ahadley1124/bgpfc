@@ -1,0 +1,18 @@
+[package]
+name = "bgpfc-radv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Router advertisements (RFC 4861, RFC 4191, RFC 8106): what a router tells the hosts on its links"
+
+[dependencies]
+bgpfc-wire.workspace = true
+
+# AGENTS.md §1.2: verification only; never a normal dependency.
+[dev-dependencies]
+proptest = "1.11"
+
+[lints]
+workspace = true

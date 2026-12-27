@@ -73,10 +73,6 @@ fn what_cannot_be_done_is_refused_and_says_why() {
     for (text, why) in [
         ("protocol babel { ipv6; interface \"eth0\"; }", "no Babel"),
         (
-            "protocol radv { interface \"eth0\"; }",
-            "router advertisements",
-        ),
-        (
             "roa4 table r; roa4 table s; protocol static { roa4 { table r; }; } \
              protocol static { roa4 { table s; }; }",
             "one table for each kind",

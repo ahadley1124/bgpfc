@@ -32,6 +32,7 @@ bgpfc-mrt = { path = "crates/bgpfc-mrt" }
 bgpfc-ospf = { path = "crates/bgpfc-ospf" }
 bgpfc-policy = { path = "crates/bgpfc-policy" }
 bgpfc-prof = { path = "crates/bgpfc-prof" }
+bgpfc-radv = { path = "crates/bgpfc-radv" }
 bgpfc-rib = { path = "crates/bgpfc-rib" }
 bgpfc-rip = { path = "crates/bgpfc-rip" }
 bgpfc-rpki = { path = "crates/bgpfc-rpki" }

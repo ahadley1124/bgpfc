@@ -19,7 +19,7 @@ use crate::fib::{self, FibMsg, Wanted};
 use crate::kernel::{self, KernelRoute, spawn};
 use crate::speaker::{Between, Changed, Found, Speaker};
 use crate::under::Link;
-use crate::{bird, control, isis, ospf, rip, show, show_isis};
+use crate::{bird, control, isis, ospf, radv, rip, show, show_isis};
 
 /// Messages that wait at most: a reader of packets waits then, and the kernel's queues
 /// fill.
@@ -87,6 +87,8 @@ pub(crate) struct Daemon {
     pub(crate) ospf: Vec<ospf::Process>,
     pub(crate) isis: Option<isis::Process>,
     pub(crate) rip: Vec<rip::Process>,
+    /// What sends router advertisements has none.
+    pub(crate) radv: Vec<radv::Process>,
     next_id: usize,
     interfaces: Interfaces,
     /// The kernel's routes, if anything is to be redistributed.
@@ -148,6 +150,7 @@ pub(crate) fn run(config: Config, path: PathBuf, under: bool) -> Result<(), Stri
         ospf: Vec::new(),
         isis: None,
         rip: Vec::new(),
+        radv: Vec::new(),
         next_id: 0,
         interfaces,
         kernel: None,
@@ -164,6 +167,7 @@ pub(crate) fn run(config: Config, path: PathBuf, under: bool) -> Result<(), Stri
             ospf: Vec::new(),
             isis: None,
             rip: Vec::new(),
+            radv: Vec::new(),
             ..config.clone()
         },
     };
@@ -318,7 +322,8 @@ impl Daemon {
         let ospf = self.ospf.iter().map(|p| p as &dyn Speaker);
         let isis = self.isis.iter().map(|p| p as &dyn Speaker);
         let rip = self.rip.iter().map(|p| p as &dyn Speaker);
-        ospf.chain(isis).chain(rip)
+        let radv = self.radv.iter().map(|p| p as &dyn Speaker);
+        ospf.chain(isis).chain(rip).chain(radv)
     }
 
     /// Have every process do something, and note which routes changed.
@@ -330,6 +335,9 @@ impl Daemon {
             what(p, &mut self.changed);
         }
         for p in &mut self.rip {
+            what(p, &mut self.changed);
+        }
+        for p in &mut self.radv {
             what(p, &mut self.changed);
         }
     }
@@ -368,6 +376,9 @@ impl Daemon {
                 }
                 link.neighbors(p.name(), p.has_neighbors());
                 link.watch(p.name(), p.watched());
+            }
+            for p in &self.radv {
+                link.neighbors(p.name(), p.has_neighbors());
             }
         } else if !changed.is_empty() {
             let routes = changed.into_iter().map(|p| (p, self.route(p))).collect();
@@ -511,6 +522,7 @@ impl Daemon {
         self.ospf.sort_by_key(order);
         self.configure_isis(&config, isis, changed, now);
         self.configure_rip(&config, now);
+        self.configure_radv(&config, now);
         self.config = config;
         self.apply_interfaces(now);
         let ospf = self.config.ospf.iter().map(|o| &o.redistribute);
@@ -571,6 +583,24 @@ impl Daemon {
         }
         self.rip
             .sort_by_key(|p| config.rip.iter().position(|r| p.is(r)));
+    }
+
+    fn configure_radv(&mut self, config: &Config, now: Instant) {
+        let gone = |p: &radv::Process| !config.radv.iter().any(|r| p.is(r));
+        while let Some(n) = self.radv.iter().position(gone) {
+            self.radv.remove(n).stop(now, &mut self.changed);
+        }
+        for r in &config.radv {
+            if let Some(process) = self.radv.iter_mut().find(|p| p.is(r)) {
+                process.reconfigure(r.clone(), now);
+            } else {
+                let (id, tx) = (self.next_id, self.tx.clone());
+                self.radv.push(radv::Process::new(r.clone(), id, tx));
+                self.next_id += 1;
+            }
+        }
+        self.radv
+            .sort_by_key(|p| config.radv.iter().position(|r| p.is(r)));
     }
 
     /// Tell the neighbors that we go, and remove our routes.

@@ -28,9 +28,10 @@ const IFF_POINTOPOINT: u32 = 0x10;
 const IFF_RUNNING: u32 = 0x40;
 /// `IFA_FLAGS`, `<linux/if_addr.h>`: all 32 bits of the flags.
 const IFA_FLAGS: u16 = 8;
-/// `IFA_F_DADFAILED`, `IFA_F_DEPRECATED` and `IFA_F_TENTATIVE`: the address is not, or
-/// not yet, to be used.
-const NOT_USABLE: u32 = 0x08 | 0x20 | 0x40;
+/// `IFA_F_DADFAILED` and `IFA_F_TENTATIVE`: the address is not ours, or not yet.
+const NOT_OURS: u32 = 0x08 | 0x40;
+/// `IFA_F_DEPRECATED`: it is not to be used for anything new.
+const DEPRECATED: u32 = 0x20;
 /// Changes that come within this are one.
 const GATHER: Duration = Duration::from_millis(10);
 /// Room for a datagram ([`crate::monitor`]).
@@ -70,6 +71,8 @@ pub struct Interface {
     /// Its addresses, with the lengths of their prefixes, in the order that the kernel
     /// has them: the first of IPv4 is the primary one.
     pub addresses: Vec<(IpAddr, u8)>,
+    /// Those that are not to be used for anything new, as while a network gets another prefix.
+    pub deprecated: Vec<(IpAddr, u8)>,
     /// Addresses of ours with the other ends of their links, where that is no address of the
     /// network that ours is in (`ip address add ... peer ...`).
     pub peers: Vec<(IpAddr, Prefix)>,
@@ -117,13 +120,14 @@ fn link(payload: &[u8]) -> Result<Option<Interface>, NetlinkError> {
         mtu,
         mac,
         addresses: Vec::new(),
+        deprecated: Vec::new(),
         peers: Vec::new(),
     }))
 }
 
 /// Decode an `RTM_NEWADDR` payload: the address, whose interface says where it is, and its
-/// prefix length; `None` for one that is not to be used.
-fn address(payload: &[u8]) -> Result<Option<(kernel::Address, u8)>, NetlinkError> {
+/// prefix length, and whether it is deprecated; `None` for one that is not ours, or not yet.
+fn address(payload: &[u8]) -> Result<Option<(kernel::Address, u8, bool)>, NetlinkError> {
     let Some(known) = kernel::decode_address(payload)? else {
         return Ok(None);
     };
@@ -138,7 +142,8 @@ fn address(payload: &[u8]) -> Result<Option<(kernel::Address, u8)>, NetlinkError
                 .map_or(flags, |v| u32::from_ne_bytes(*v));
         }
     }
-    Ok((flags & NOT_USABLE == 0).then_some((known, head[1])))
+    let is_deprecated = flags & DEPRECATED != 0;
+    Ok((flags & NOT_OURS == 0).then_some((known, head[1], is_deprecated)))
 }
 
 /// Take one message of the dump `seq`, if there is one, or a notification, whose number is
@@ -157,9 +162,13 @@ fn take(m: &Message<'_>, seq: Option<u32>, found: &mut Interfaces) -> Result<boo
             }
         }
         RTM_NEWADDR if ours => {
-            if let Some((known, len)) = address(m.payload)?
+            if let Some((known, len, is_deprecated)) = address(m.payload)?
                 && let Some(i) = found.all.get_mut(&known.index)
             {
+                if is_deprecated {
+                    i.deprecated.push((known.addr, len));
+                    return Ok(false);
+                }
                 i.addresses.push((known.addr, len));
                 let other = known.network.filter(|n| !n.covers(known.addr));
                 i.peers.extend(other.map(|n| (known.addr, n)));
@@ -350,6 +359,7 @@ mod tests {
                 ),
                 // Tentative: another may have it.
                 message(RTM_NEWADDR, 1, &[&addr(10, 64, 0x40, &[1; 16])]),
+                message(RTM_NEWADDR, 1, &[&addr(10, 64, 0x20, &[0x20; 16])]),
                 message(netlink::NLMSG_DONE, 1, &[&[0; 4]]),
             ],
             &mut found,
@@ -369,6 +379,7 @@ mod tests {
                 (link_local.into(), 64),
                 ([192, 0, 2, 9].into(), 32),
             ],
+            deprecated: vec![([0x20; 16].into(), 64)],
             peers: vec![([192, 0, 2, 9].into(), "10.0.0.1/32".parse().unwrap())],
         };
         assert_eq!(found.all.into_values().collect::<Vec<_>>(), [expected]);

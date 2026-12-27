@@ -12,6 +12,7 @@
 
 mod args;
 mod bird;
+mod bird_radv;
 mod bird_rip;
 mod control;
 mod daemon;
@@ -19,6 +20,7 @@ mod fib;
 mod isis;
 mod kernel;
 mod ospf;
+mod radv;
 mod rip;
 mod secrets;
 mod show;

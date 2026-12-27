@@ -21,7 +21,8 @@ One row per MUST / SHOULD / MAY in each in-scope RFC (AGENTS.md §6).
   `packets.rs` are its tests), `isis/` is `crates/bgpfc-isis/src/` ("isis
   routes.rs" and so on are its tests), `igp/` is `crates/bgpfc-igp/src/`, `rip/` is
   `crates/bgpfc-rip/src/` (`routes.rs`, `demand.rs`, `refused.rs` and `packets.rs` are its
-  tests), `policy/` is `crates/bgpfc-policy/src/` ("policy tests" are
+  tests), `radv/` is `crates/bgpfc-radv/src/` (tests named alone in its sections are in its
+  `tests.rs`), `policy/` is `crates/bgpfc-policy/src/` ("policy tests" are
   `crates/bgpfc-policy/src/tests.rs`), `fib/` is `crates/bgpfc-fib/src/`,
   `sys/` is `crates/bgpfc-sys/src/`, `rpki/` is `crates/bgpfc-rpki/src/`
   ("rpki properties" are `crates/bgpfc-rpki/tests/properties.rs`), `rtr/`
@@ -1632,6 +1633,58 @@ stands for the simulated networks of `rip/tests/`.
 | 5.1 | The last key is used on once it has expired | SHOULD | done | rip/auth.rs `current` | the same |
 | 5.1 | Packets under the old and the new key while keys change | SHOULD | todo | | |
 | 5.1 | A knob to fail then | SHOULD | todo | | |
+
+## RFC 4861 — Neighbor Discovery, the router's side
+
+`bgpfc-igpd` sends router advertisements for the `radv` protocols of a file in BIRD's language, with
+`bgpfc-radv`. All else of the RFC is the kernel's: neighbors, redirects, and what hosts do.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 6.1.1 | A solicitation with another hop limit than 255, another code, too short, with an option without a length, or from nobody with a link-layer address is dropped | MUST | done (the checksum by the kernel) | radv/packet.rs `is_solicitation`, radv/engine.rs `receive` | `solicitations_that_are_none_are_not_heard` |
+| 6.2.1 | Nothing is sent unless configured | MUST | done (`interface` names each) | igpd `radv.rs` |  |
+| 6.2.1 | MaxRtrAdvInterval of 4 to 1800 seconds, MinRtrAdvInterval of 3 to three quarters of it, AdvReachableTime up to an hour, AdvDefaultLifetime 0 or from the first to 9000 seconds | MUST | done | config/bird/radv.rs | `what_bird_refuses_is_refused` |
+| 6.2.1 | A preferred lifetime is not longer than the valid one | MUST NOT | done | config/bird/radv.rs `radv_prefix` | the same |
+| 6.2.1 | Defaults of 30 and 7 days for prefixes | info | deviates: a day and 4 hours, as BIRD | radv/config.rs `PrefixInfo::usual` | `advertisements_go_out_at_random` |
+| 6.2.1 | The link-local prefix is not told of | SHOULD NOT | done | radv/engine.rs `is_told` |  |
+| 6.2.1 | Lifetimes that go down in real time | MAY | n/a |  |  |
+| 6.2.2 | Only from an interface that is on, and has an address | MUST NOT | done (a link-local one) | igpd `radv.rs` `interface_config` | interop `the_same_radv_does_the_same` |
+| 6.2.2 | The router is in the all-routers group there | MUST | done | sys/icmp6.rs | the same |
+| 4.2, 6.2.3 | What the header and the options say; from a link-local address with the hop limit 255 | MUST | done | radv/packet.rs, sys/icmp6.rs | `an_advertisement_is_as_in_the_figures` |
+| 6.2.3 | The source link-layer address | MAY omit | left out, as BIRD |  |  |
+| 6.2.3 | All options in answers and the first ones | SHOULD | done (all in every one, up to 1024 octets; more is logged) | radv/engine.rs `advertisement` | `what_there_is_no_room_for_is_said` |
+| 6.2.4 | At random between the two intervals, and the first three 16 seconds apart at the most | MUST / SHOULD | done | radv/engine.rs `tick` | `advertisements_go_out_at_random` |
+| 6.2.4 | Soon again after a change | MAY | done | radv/engine.rs `renew` | `what_is_gone_lingers` |
+| 6.2.5 | The last one has the lifetime 0 | SHOULD | done (one) | radv/engine.rs `interface_down` | `a_router_that_goes_says_so` |
+| 6.2.5 | So has every one while the host does not forward | MUST | done (BIRD does not look) | radv/engine.rs `set_forwarding`, igpd `radv.rs` `forwards` | the same |
+| 6.2.6 | An answer after a random time of up to half a second, to all or to who asked | MUST / MAY | done | radv/engine.rs `receive` | `who_asks_is_answered_soon_and_not_too_often` |
+| 6.2.6 | Three seconds between two to all | MUST | done (`min delay` can make it less, as in BIRD) | radv/engine.rs `receive`, `renew` | the same |
+| 6.2.6 | The neighbor cache learns from a solicitation | MUST / SHOULD | n/a: the kernel's |  |  |
+| 6.2.7 | What other routers say is compared, and logged if it is something else | SHOULD | done | radv/engine.rs `compare` | `routers_that_do_not_agree_are_told_of` |
+| 6.2.8 | After a change of the link-local address some from the old one with the lifetime 0, and from the new one | SHOULD | partial: from the new one, as the old one is gone | radv/engine.rs `interface_up` |  |
+
+## RFC 4191 — Router preferences and more specific routes
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 2.1 | The preference `10` is not sent | MUST NOT | done | radv/packet.rs `Preference` | `an_advertisement_is_as_in_the_figures` |
+| 2.2 | A router with the lifetime 0 has the preference `00` | MUST | done | radv/packet.rs `encode` | the same |
+| 2.3 | Bits that are not used are 0, and those of the prefix after its length | MUST | done | radv/packet.rs `write` | the same |
+| 2.3 | One option for a prefix | MUST NOT | done (a map) | radv/engine.rs |  |
+| 4 | No routes or preferences by default | SHOULD NOT | done (`propagate routes`) | config/bird/radv.rs |  |
+| 4 | What is told of depends on another route | MAY | done (`trigger`) | radv/engine.rs `set_active` | `a_trigger_turns_lifetimes_on_and_off` |
+| 4 | Routes that come and go are not told of until they are stable | SHOULD | partial: `min delay` between two advertisements | radv/engine.rs `renew` |  |
+| 4 | No more than 17 routes | SHOULD NOT | partial: a warning, as the operator chose them | radv/engine.rs `tell` | `what_there_is_no_room_for_is_said` |
+| 4 | The last advertisement has routes with the lifetime 0 | SHOULD | done | radv/engine.rs `options` | `a_router_that_goes_says_so` |
+
+## RFC 8106 — Name servers in router advertisements
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 5.1, 5.2 | Name servers and search lists, those that hold alike in one option | info | done | radv/packet.rs, radv/engine.rs `options` | `options_are_put_together` |
+| 5.1, 5.2 | They hold for three times MaxRtrAdvInterval by default | SHOULD | done | radv/config.rs `Interval` | the same |
+| 5.2 | Domains as in RFC 1035 §3.1, not compressed, with zeros up to a multiple of 8 octets | MUST | done | radv/config.rs `Domain`, radv/packet.rs `write` | `an_advertisement_is_as_in_the_figures` |
+| 5.3 | What hosts do with them | MUST / SHOULD | n/a |  |  |
 
 ## RFC 9552 — BGP Link-State
 

@@ -133,6 +133,12 @@ pub(crate) fn answer(d: &mut Daemon, command: &Command, time: Option<&TimeFormat
             name,
             interface,
         } => a.rip(d, what, name.as_deref(), interface.as_deref()),
+        Command::ShowOther {
+            kind: "RAdv",
+            name,
+            interface,
+            ..
+        } => a.radv(d, name.as_deref(), interface.as_deref()),
         Command::ShowOther { kind, .. } => (code::PARSE_ERROR, not_running(kind)),
         _ => (
             code::DENIED,
@@ -161,7 +167,7 @@ impl Lines<'_> {
         self.lines.push((code, text.into()));
     }
 
-    fn show(&self, at: SystemTime, usual: &TimeFormat) -> String {
+    pub(crate) fn show(&self, at: SystemTime, usual: &TimeFormat) -> String {
         self.time.unwrap_or(usual).show(at, SystemTime::now())
     }
 

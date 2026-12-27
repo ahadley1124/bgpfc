@@ -353,6 +353,9 @@ What BGP works with, listed so that what is not planned is written down too.
 | [2080](https://datatracker.ietf.org/doc/html/rfc2080) | RIPng for IPv6 | PS | `done` | `protocol rip ng`; queries of neighbors alone are answered. |
 | [2091](https://datatracker.ietf.org/doc/html/rfc2091) | Triggered Extensions to RIP to Support Demand Circuits | PS | `done` | `demand circuit`; farther routes are not kept, as in BIRD. |
 | [4822](https://datatracker.ietf.org/doc/html/rfc4822) | RIPv2 Cryptographic Authentication | PS | `done` | `authentication cryptographic`. |
+| [4861](https://datatracker.ietf.org/doc/html/rfc4861) | Neighbor Discovery for IP version 6 | DS | `partial` | `protocol radv`: what a router tells hosts (§6.2). The rest is the kernel's. |
+| [4191](https://datatracker.ietf.org/doc/html/rfc4191) | Default Router Preferences and More-Specific Routes | PS | `done` | `protocol radv`, `propagate routes`: the router's side. |
+| [8106](https://datatracker.ietf.org/doc/html/rfc8106) | IPv6 Router Advertisement Options for DNS Configuration | PS | `done` | `rdnss` and `dnssl`: the router's side. |
 | [1195](https://datatracker.ietf.org/doc/html/rfc1195) | Use of OSI IS-IS for routing in TCP/IP and dual environments | PS; updated by 1349, 5302, 5304 | `partial` | The IGP daemon, [`igp.md`](igp.md): no OSI routing, no narrow metrics. |
 | [5305](https://datatracker.ietf.org/doc/html/rfc5305) | IS-IS Extensions for Traffic Engineering | PS; updated by 5307, 8918 | `done` | Wide metrics; what else is said of links is kept and passed on. |
 | [5308](https://datatracker.ietf.org/doc/html/rfc5308) | Routing IPv6 with IS-IS | PS; updated by 7775 | `done` | `family`. |
