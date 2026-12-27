@@ -3803,6 +3803,9 @@ impl<F: Fn(&UnixStream) + Send + Sync + 'static> Clerks<F> {
         let this = Arc::clone(self);
         let made = thread::Builder::new()
             .name(self.name.to_owned())
+            // An expression to evaluate may be long, and is taken apart by functions that call
+            // themselves.
+            .stack_size(16 << 20)
             .spawn(move || this.serve());
         if made.is_err() {
             self.waiting.fetch_sub(1, Ordering::AcqRel);
