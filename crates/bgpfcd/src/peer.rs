@@ -1157,7 +1157,7 @@ impl Peer {
         self.rib_send(RibMsg::PeerUp {
             peer: self.cfg.addr,
             local_addr,
-            session,
+            session: Box::new(session),
             settings: self.cfg.settings,
             transport: Box::new(transport),
             joint: Arc::new(Joint::of_session(number)),
@@ -2537,7 +2537,7 @@ impl Peer {
                     }
                     self.rib_send(RibMsg::Update {
                         peer: self.cfg.addr,
-                        update: decoded,
+                        update: Arc::new(decoded),
                         common: None,
                         #[cfg(feature = "profiling")]
                         started,

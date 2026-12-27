@@ -604,7 +604,7 @@ fn update_from(
     if !planes::takes(&settings.here, peer, &update) {
         return;
     }
-    log_update(peer, &update);
+    log_update(rib.shard(), peer, &update);
     rib.set_common(common);
     rib.update(peer, &update, now, out);
     rib.set_common(None);
@@ -2408,13 +2408,14 @@ pub(crate) fn listed(shown: &[Prefix], total: usize) -> String {
     s
 }
 
-fn log_update(peer: IpAddr, update: &bgpfc_wire::update::DecodedUpdate) {
+fn log_update(shard: Shard, peer: IpAddr, update: &bgpfc_wire::update::DecodedUpdate) {
     // Counting the prefixes costs more than the test.
     if !bgpfc_log::enabled(bgpfc_log::Level::Debug) {
         return;
     }
-    let announced = update.announcements().count();
-    let withdrawn = update.withdrawals().count();
+    let mine = |(_, prefix): &(AddressFamily, Prefix)| shard.has(*prefix);
+    let announced = update.announcements().filter(mine).count();
+    let withdrawn = update.withdrawals().filter(mine).count();
     bgpfc_log::debug!(
         "rib: update",
         peer = peer,
@@ -2422,7 +2423,7 @@ fn log_update(peer: IpAddr, update: &bgpfc_wire::update::DecodedUpdate) {
         withdrawn = withdrawn
     );
     if bgpfc_log::enabled(bgpfc_log::Level::Trace) {
-        for (family, prefix) in update.announcements() {
+        for (family, prefix) in update.announcements().filter(mine) {
             bgpfc_log::trace!(
                 "rib: announce",
                 peer = peer,
@@ -2430,7 +2431,7 @@ fn log_update(peer: IpAddr, update: &bgpfc_wire::update::DecodedUpdate) {
                 prefix = prefix
             );
         }
-        for (family, prefix) in update.withdrawals() {
+        for (family, prefix) in update.withdrawals().filter(mine) {
             bgpfc_log::trace!(
                 "rib: withdraw",
                 peer = peer,
@@ -2768,7 +2769,7 @@ mod tests {
         RibMsg::PeerUp {
             peer: ip(peer),
             local_addr: ip("192.0.2.254"),
-            session: session(peer_as, kind),
+            session: Box::new(session(peer_as, kind)),
             settings: NeighborSettings::default(),
             transport: Box::new(crate::bmp::transport()),
             joint: Arc::default(),
@@ -2928,10 +2929,10 @@ mod tests {
         RibMsg::Update {
             peer: ip(peer),
             common: None,
-            update: bgpfc_wire::update::DecodedUpdate {
+            update: Arc::new(bgpfc_wire::update::DecodedUpdate {
                 message,
                 ..Default::default()
-            },
+            }),
             #[cfg(feature = "profiling")]
             started: None,
         }
@@ -2955,7 +2956,8 @@ mod tests {
         );
         let mut msg = routes("192.0.2.1", 65_001, &["198.51.100.0/24"]);
         if let RibMsg::Update { update, .. } = &mut msg {
-            update.message.attributes[2] = PathAttribute::NextHop("192.0.2.254".parse().unwrap());
+            Arc::make_mut(update).message.attributes[2] =
+                PathAttribute::NextHop("192.0.2.254".parse().unwrap());
         }
         let out = handle(&mut rib, &mut settings, msg, now);
         assert!(
@@ -3070,6 +3072,7 @@ mod tests {
             .map(|id| {
                 let mut msg = routes(peer, peer_as, &[prefix]);
                 if let RibMsg::Update { update, .. } = &mut msg {
+                    let update = Arc::make_mut(update);
                     // A longer path for the higher identifiers, so that
                     // the decision process has something to choose by.
                     let hops: Vec<Asn> = std::iter::repeat_n(Asn(peer_as), *id as usize).collect();
@@ -3107,7 +3110,7 @@ mod tests {
             let msg = RibMsg::PeerUp {
                 peer: ip(peer),
                 local_addr: ip("192.0.2.254"),
-                session: s,
+                session: Box::new(s),
                 settings: NeighborSettings::default(),
                 transport: Box::new(crate::bmp::transport()),
                 joint: Arc::default(),
@@ -3832,7 +3835,7 @@ mod tests {
         RibMsg::PeerUp {
             peer: ip(peer),
             local_addr: ip("192.0.2.254"),
-            session: s,
+            session: Box::new(s),
             settings: NeighborSettings {
                 stale_time: Some(Duration::from_secs(200)),
                 ..NeighborSettings::default()
@@ -3869,7 +3872,7 @@ mod tests {
         RibMsg::PeerUp {
             peer: ip(peer),
             local_addr: ip("192.0.2.254"),
-            session: s,
+            session: Box::new(s),
             settings: NeighborSettings {
                 refresh_stale_time: Some(Duration::from_secs(90)),
                 ..NeighborSettings::default()

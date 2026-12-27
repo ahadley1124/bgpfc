@@ -258,7 +258,7 @@ impl Links {
             let _ = link.rib.send(RibMsg::Update {
                 peer,
                 common: None,
-                update,
+                update: Arc::new(update),
                 #[cfg(feature = "profiling")]
                 started: None,
             });
@@ -391,7 +391,7 @@ impl Link {
                 RibMsg::Update {
                     peer: *peer,
                     common: None,
-                    update: update.clone(),
+                    update: Arc::clone(update),
                     #[cfg(feature = "profiling")]
                     started: None,
                 }

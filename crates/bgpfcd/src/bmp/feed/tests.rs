@@ -113,7 +113,7 @@ impl Router {
         self.send(RibMsg::PeerUp {
             peer: ip(&format!("192.0.2.{n}")),
             local_addr: ip("192.0.2.254"),
-            session,
+            session: Box::new(session),
             settings: NeighborSettings::default(),
             transport: Box::new(crate::bmp::transport()),
             joint: Arc::default(),
@@ -132,10 +132,10 @@ impl Router {
         self.send(RibMsg::Update {
             peer: ip(&format!("192.0.2.{n}")),
             common: None,
-            update: DecodedUpdate {
+            update: Arc::new(DecodedUpdate {
                 message,
                 ..Default::default()
-            },
+            }),
             #[cfg(feature = "profiling")]
             started: None,
         });
@@ -411,14 +411,14 @@ fn statistics_are_those_of_the_rib() {
     router.send(RibMsg::Update {
         peer: ip("192.0.2.1"),
         common: None,
-        update: DecodedUpdate {
+        update: Arc::new(DecodedUpdate {
             message: m,
             treated_as_withdraw: Some(bgpfc_wire::error::DecodeError::update(
                 bgpfc_wire::error::UpdateSubcode::MalformedAttributeList,
                 Vec::new(),
             )),
             ..Default::default()
-        },
+        }),
         #[cfg(feature = "profiling")]
         started: None,
     });
