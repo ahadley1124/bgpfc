@@ -554,6 +554,75 @@ fn static_routes_follow_the_carrier() {
     assert_eq!(there(&rib), [(0, 1), (128, 1), (160, 1)]);
 }
 
+/// Hops as [`static_routes_say_the_interface`] has them.
+type Said = Vec<(IpAddr, Option<u32>, bool)>;
+
+/// A router on an interface that the route says: while one of our networks there has it, or in any
+/// case with `onlink`, as long as the interface is up.
+#[test]
+fn static_routes_say_the_interface() {
+    let (mut rib, ..) = rib();
+    let at = |router: &str, interface: &str, onlink| Way::At {
+        router: ip(router),
+        interface: interface.to_owned(),
+        onlink,
+    };
+    let near = OnLink {
+        prefix: p("10.0.0.0/24"),
+        index: 2,
+        addr: ip("10.0.0.1"),
+    };
+    let mut later = now();
+    let mut tell = |rib: &mut Rib, change: KernelChange| {
+        later += ORIGINATION_INTERVAL * 2;
+        outputs(|o| rib.kernel(KernelUpdate::Changes(vec![change]), later, o));
+    };
+    tell(&mut rib, KernelChange::Networks(vec![near]));
+    let several = vec![
+        (at("10.0.0.7", "eth0", false), 1),
+        (at("172.16.0.1", "eth1", true), 1),
+    ];
+    let own = networks([
+        way("192.0.2.0/27", at("10.0.0.7", "eth0", false)),
+        way("192.0.2.32/27", at("10.0.0.8", "eth1", false)),
+        way("192.0.2.64/27", at("172.16.0.1", "eth1", true)),
+        way("192.0.2.96/27", at("172.16.0.1", "eth1", false)),
+        way("192.0.2.128/27", Way::Several(several)),
+        way("192.0.2.160/27", at("10.0.0.9", "eth1", true)),
+        way("192.0.2.192/27", at("10.0.0.7", "eth9", true)),
+    ]);
+    outputs(|o| rib.set_origination(own, now(), o));
+    let there = |rib: &Rib| {
+        let of = |h: &Hop| (h.gateway, h.oif, h.onlink);
+        let all = rib.fib_routes_of(V4).map(|(p, hops)| match hops {
+            crate::Hops::One(hop) => (p.to_string(), vec![of(&hop)]),
+            crate::Hops::Several(all) => (p.to_string(), all.iter().map(|w| of(&w.hop)).collect()),
+        });
+        all.collect::<BTreeMap<_, _>>()
+    };
+    let near = || (ip("10.0.0.7"), Some(2), false);
+    let far = || (ip("172.16.0.1"), Some(3), true);
+    let is = |all: &[(&str, Said)]| {
+        let one = |(p, hops): &(&str, _)| (format!("192.0.2.{p}/27"), Vec::clone(hops));
+        all.iter().map(one).collect::<BTreeMap<_, _>>()
+    };
+    let elsewhere = (ip("10.0.0.9"), Some(3), true);
+    let all = [
+        ("0", vec![near()]),
+        ("64", vec![far()]),
+        ("128", vec![near(), far()]),
+        ("160", vec![elsewhere]),
+    ];
+    assert_eq!(there(&rib), is(&all));
+    tell(&mut rib, KernelChange::Faults(vec![(3, Fault::Down)]));
+    assert_eq!(
+        there(&rib),
+        is(&[("0", vec![near()]), ("128", vec![near()])])
+    );
+    tell(&mut rib, KernelChange::Faults(vec![(3, Fault::NoCarrier)]));
+    assert_eq!(there(&rib), is(&all));
+}
+
 /// `bfd` of a static route: it is there while its router answers, and a way of several likewise.
 /// What the kernel says anew changes nothing of who does.
 #[test]
@@ -1104,13 +1173,14 @@ fn a_static_route_goes_several_ways() {
         hops.iter().map(share).collect::<Vec<_>>()
     };
     let out = outputs(|o| rib.set_origination(own, now(), o));
-    let near = [(ip("10.0.0.7"), 1), (ip("10.0.0.8"), 2)];
+    // The greatest share first.
+    let near = [(ip("10.0.0.8"), 2), (ip("10.0.0.7"), 1)];
     assert_eq!(shares(&out), near);
     // The third one's network comes.
     let far = KernelUpdate::Changes(vec![KernelChange::Route(connected("10.9.0.0/24", 3))]);
     let mut out = outputs(|o| rib.kernel(far, now(), o));
     out.extend(outputs(|o| rib.flush(now() + ORIGINATION_INTERVAL, o)));
-    let all = [near[0], near[1], (ip("10.9.0.7"), 3)];
+    let all = [(ip("10.9.0.7"), 3), near[0], near[1]];
     assert_eq!(shares(&out), all);
 }
 

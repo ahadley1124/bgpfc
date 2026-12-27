@@ -628,6 +628,7 @@ impl<'f> Lower<'f> {
             self.taken_routes();
             return;
         }
+        self.one_interface_a_router(&networks, pos);
         let policy = self.filtering("static", channels);
         networks.sort_by_key(|(first, _)| *first);
         let networks = networks.into_iter().map(|(_, n)| n).collect();
@@ -637,6 +638,20 @@ impl<'f> Lower<'f> {
             networks,
         });
         self.taken_routes();
+    }
+
+    /// A router that two routes have on different interfaces is one for next hops.
+    fn one_interface_a_router(&mut self, networks: &[(usize, Network)], pos: Pos) {
+        let mut on: HashMap<IpAddr, &str> = HashMap::new();
+        let ways = networks.iter().filter_map(|(_, n)| n.way.as_ref());
+        for (router, interface) in ways.flat_map(Way::placed) {
+            if *on.entry(router).or_insert(interface) != interface {
+                let text =
+                    format!("bgpfcd has the router {router} on one interface for all routes");
+                self.errors.push(ConfigError::new(pos, text));
+                return;
+            }
+        }
     }
 
     /// Those that the file itself has, for `c`.
@@ -760,23 +775,38 @@ impl<'f> Lower<'f> {
 
     /// Where one hop of a static route goes.
     fn hop(&mut self, at: &At, hop: &Hop) -> Option<Way> {
-        if hop.onlink {
-            self.wrong(at, "bgpfcd has no `onlink` for static routes");
-        }
         let way = match (hop.gateway, &hop.interface) {
             (Some(a), Some(name)) => {
                 let on_link = scope::parse(&format!("{a}%{name}"));
-                if on_link.is_none() {
-                    self.warn(at, "the kernel's routes say on which interface it is");
+                if on_link.is_some() && hop.onlink {
+                    self.wrong(
+                        at,
+                        "bgpfcd has no `onlink` for a link-local address, which is on its link \
+                         by itself",
+                    );
                 }
-                Some(Way::Gateway(on_link.unwrap_or(a)))
+                Some(on_link.map_or_else(
+                    || Way::At {
+                        router: a,
+                        interface: name.to_string(),
+                        onlink: hop.onlink,
+                    },
+                    Way::Gateway,
+                ))
+            }
+            _ if hop.onlink => {
+                self.wrong(
+                    at,
+                    "`onlink` needs an address and `dev`: BIRD never uses the route without",
+                );
+                None
             }
             (Some(a), None) => Some(Way::Gateway(a)),
             (None, Some(name)) => Some(Way::Link(name.to_string())),
             (None, None) => None,
         };
         let way = match way {
-            Some(way @ Way::Gateway(_)) if hop.bfd => Way::Alive(Box::new(way)),
+            Some(way @ (Way::Gateway(_) | Way::At { .. })) if hop.bfd => Way::Alive(Box::new(way)),
             way => way?,
         };
         if hop.bfd && hop.gateway.is_none() {

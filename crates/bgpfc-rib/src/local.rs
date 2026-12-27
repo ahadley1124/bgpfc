@@ -150,6 +150,15 @@ pub enum Way {
     Recursive(IpAddr),
     /// To the link of the interface of this name.
     Link(String),
+    /// To this router on that interface.
+    At {
+        /// Its address.
+        router: IpAddr,
+        /// The name of the interface.
+        interface: String,
+        /// Whether it is there without a network of ours that says so.
+        onlink: bool,
+    },
     /// Nowhere, in one of the ways of [`Hop::DROPS`].
     Drop(Hop),
     /// This way, with these labels on what goes there.
@@ -187,6 +196,7 @@ impl Way {
     ) -> Option<IpAddr> {
         match self {
             Way::Gateway(a) => (on_link(*a) || scope::is_scoped(*a)).then_some(*a),
+            Way::At { router, .. } => goes(self).then_some(*router),
             Way::Recursive(a) => Some(*a),
             Way::Link(name) => (scope::scoped(LINK, name).map(IpAddr::V6)).filter(|_| goes(self)),
             Way::Drop(hop) => Some(hop.gateway),
@@ -204,7 +214,25 @@ impl Way {
             Way::Lit(_) | Way::Alive(_) if !goes(self) => Vec::new(),
             Way::Labeled(way, _) | Way::Lit(way) | Way::Alive(way) => way.gateways(goes),
             Way::Several(all) => all.iter().flat_map(|(way, _)| way.gateways(goes)).collect(),
-            Way::Recursive(_) | Way::Link(_) | Way::Drop(_) => Vec::new(),
+            Way::Recursive(_) | Way::Link(_) | Way::At { .. } | Way::Drop(_) => Vec::new(),
+        }
+    }
+
+    /// The router that it goes to on an interface that it says.
+    pub(crate) fn router(&self) -> Option<IpAddr> {
+        match self {
+            Way::At { router, .. } => Some(*router),
+            _ => None,
+        }
+    }
+
+    /// The ways in it that say themselves which interface the router is on.
+    pub(crate) fn placed(&self) -> Vec<&Way> {
+        match self {
+            Way::At { .. } => vec![self],
+            Way::Labeled(way, _) | Way::Lit(way) | Way::Alive(way) => way.placed(),
+            Way::Several(all) => all.iter().flat_map(|(way, _)| way.placed()).collect(),
+            Way::Gateway(_) | Way::Recursive(_) | Way::Link(_) | Way::Drop(_) => Vec::new(),
         }
     }
 
@@ -401,13 +429,6 @@ pub(crate) fn next_hop(to: IpAddr) -> NextHop {
 
 /// The preference of the networks of interfaces that BIRD has by default.
 const OF_DIRECT: u32 = 240;
-
-/// `hops` with their shares, if there are several.
-pub(crate) fn several(mut hops: Vec<Weighted>) -> Option<Arc<[Weighted]>> {
-    hops.sort_unstable();
-    hops.dedup_by_key(|h| h.hop);
-    (hops.len() > 1).then(|| hops.into())
-}
 
 /// A route of our own to announce, or to withdraw, with its number among those of the source to
 /// the destination.

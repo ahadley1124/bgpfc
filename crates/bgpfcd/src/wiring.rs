@@ -629,6 +629,15 @@ fn way(way: &ast::Way) -> Way {
     match way {
         ast::Way::Gateway(a) => Way::Gateway(*a),
         ast::Way::Recursive(a) => Way::Recursive(*a),
+        ast::Way::At {
+            router,
+            interface,
+            onlink,
+        } => Way::At {
+            router: *router,
+            interface: interface.clone(),
+            onlink: *onlink,
+        },
         ast::Way::Link(name) => Way::Link(name.clone()),
         ast::Way::Unreachable => Way::Drop(Hop::UNREACHABLE),
         ast::Way::Prohibit => Way::Drop(Hop::PROHIBIT),

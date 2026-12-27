@@ -1429,6 +1429,7 @@ impl Session<'_> {
                 // BIRD does not say with which labels.
                 Some(way) => match way.plain() {
                     config::Way::Gateway(a) => format!("\n\tvia {a}"),
+                    way @ config::Way::At { .. } => format!("\n\tvia {}", placed(way)),
                     config::Way::Link(name) => format!("\n\tdev {name}"),
                     config::Way::Recursive(a) => format!("\trecursive {a}"),
                     // invariant: `plain` leaves none of them.
@@ -1456,12 +1457,26 @@ impl Session<'_> {
     }
 }
 
+/// A router whose interface the file says.
+fn placed(way: &config::Way) -> String {
+    let config::Way::At {
+        router,
+        interface,
+        onlink,
+    } = way
+    else {
+        return String::new();
+    };
+    let onlink = if *onlink { " onlink" } else { "" };
+    format!("{router}%{interface}{onlink}")
+}
+
 /// What there is to say of a way that BFD watches: it does while the router is on a network of ours,
 /// with a session among `sessions`; without a `bfd` protocol, for `None`, it always would.
 fn with_bfd(way: &config::Way, sessions: Option<&[OtherReport]>) -> &'static str {
     let is_it = |a: IpAddr, s: &OtherReport| scope::raw(s.0.remote) == scope::raw(a);
     let has_one = |a: &IpAddr| sessions.is_none_or(|all| all.iter().any(|s| is_it(*a, s)));
-    if way.watched().iter().any(has_one) {
+    if way.watched().iter().any(|w| has_one(&w.0)) {
         " (bfd)"
     } else {
         ""
@@ -1484,6 +1499,9 @@ fn each_way(
                 (format!("dev {name}"), there.iter().any(is_it))
             }
             config::Way::Gateway(a) => (format!("via {a}"), there.contains(a)),
+            way @ config::Way::At { router, .. } => {
+                (format!("via {}", placed(way)), there.contains(router))
+            }
             // The configuration has none of others here.
             _ => (String::new(), true),
         };
