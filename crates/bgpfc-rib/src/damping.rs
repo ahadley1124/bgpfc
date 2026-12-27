@@ -313,7 +313,12 @@ impl Rib {
     }
 
     /// When a damped route may be used again next.
+    ///
+    /// Time: O(1) if no peer's routes are damped, and O(p), p the peers.
     pub(crate) fn damping_deadline(&self) -> Option<Instant> {
+        if !self.s.damps {
+            return None;
+        }
         let clock = self.s.clock?;
         let next = (self.s.peers.iter().flatten())
             .filter_map(|p| p.damper.as_ref()?.next())
