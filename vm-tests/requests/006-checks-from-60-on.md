@@ -11,20 +11,17 @@ Numbers 1 to 59 of request 005 stay as they are, on branch `checks`, with the re
   any after it.
 - 87 to 89 are new.
 
-**Who does what, from 00:25 UTC on.** Numbers 1 to 89 have passed and are on `main`, thank you.
+**Who does what, from 00:35 UTC on.** Numbers 1 to 89 have passed and are on `main`, thank you.
 
 - **Desktop, in this order:**
-  1. What was running of Miri for numbers 92 and 93.
-  2. **What failed on the VM in interop on number 86, `216eb68`** (`vm-tests/results/006-interop-216eb68.md`): each of
-     those tests by itself, three times, and again with `threads 1;` in the file of the daemon where the test is of
-     graceful restart or RPKI. Which version of BIRD and FRR is there belongs into the results, and for a test that
-     fails its whole output and the log of the daemon. In `vm-tests/results/006-interop-desktop.md`. Known by now: in
-     graceful restart the tests look for a line of the log a moment too early, and the list of `show rpki transitions` is not
-     in order with several threads; both are repaired in the commits after number 97.
-  3. **Request 007**, the test of `main`, but for its long run.
-  4. The checks that are run once, on number 89, `d877d07`: fuzz, rustdoc and the load test. Then the long run of 007.
+  1. **Request 007**, the test of `main`, but for its long run. What failed in interop on number 86 need not be verified first
+     any more: `matrix`, `birdc`, `rpki`, `graceful_restart`, `igp` and `blackhole` fail here as well, are understood, and are
+     repaired in numbers 92 to 98 below. What is written down of them by now may stay as it is.
+  2. The checks that are run once, on number 98, `a37f6fc`: interop, with **BIRD 3.4.1 as `bird` and `birdc`** for `bird_rip`, `bird_radv` and
+     `bird_config`, then fuzz, rustdoc and the load test.
+  3. Miri of numbers 99, 100 and 102, then the long run of 007.
 - **VM: no checks any more**, only code: request 008.
-- **Cloud machine:** the quick checks of numbers 90 to 97, and the repair of what fails.
+- **Cloud machine:** the quick checks of numbers 90 to 104, and the repair of what fails.
 
 The column "Miri" was worked out anew at 23:20: a word is there where something changed that the run
 builds or reads, which is the crates it tests, what they depend on, their seeds and checks in `fuzz/`,
@@ -77,16 +74,23 @@ is run again on the cloud machine, with a network for each run, so go on with th
 | 88 | `7eef1e4` | - |  | feat: send a neighbor that reads slowly the latest of each route |
 | 89 | `d877d07` | - |  | fix(bgpfcd): start bgpfc-igpd at once after it was told to end |
 
-**Then these**, on branch **`checks-3`** (tip `8615475`), which goes on after number 89. They come last, and Miri in
-`rest` has `-p bgpfc-babel` from number 93 on. The checks that are run once are wanted on number 97 too.
+**Then these**, on branch **`checks-4`** (tip `494f7b8`), which goes on after number 89. (`checks-3` had them in another order and
+is not needed any more.) 92 to 98 are what came of interop on number 86. Miri in `rest` has `-p bgpfc-babel` from number 100 on.
 
 | # | Commit | Miri | So far | Subject |
 |---|---|---|---|---|
 | 90 | `2b07233` | - |  | test(bgpfcd): find the connection to the cache by both its ends |
 | 91 | `2a5c053` | - |  | test(bgpfcd): wait for the line of the stub, not for its file |
-| 92 | `f8156f7` | rtr rest bfd |  | feat(crypto): add BLAKE2 with a key |
-| 93 | `d1d65ef` | rest |  | feat(babel): add the Babel protocol |
-| 94 | `b36fb08` | - |  | feat(rib): let the routes of an IGP lead nowhere, or off our networks |
-| 95 | `06f1f38` | fib |  | feat(bgpfcd): run the babel protocols of BIRD's files |
-| 96 | `1979f84` | - |  | fix(bgpfcd): take changed filters of an igp to every table |
-| 97 | `8615475` | - |  | test(interop): compare babel of BIRD's files with BIRD itself |
+| 92 | `adc3b48` | - |  | test(bgpfcd): take ports that the kernel gives to nobody |
+| 93 | `1ae9439` | - |  | fix(bgpfcd): list every change of a validation state in its order |
+| 94 | `47396aa` | - |  | test(interop): wait for what the log says of stale routes |
+| 95 | `b4096fb` | - |  | fix(rib): use blackhole routes of neighbors one hop away again |
+| 96 | `bbf2134` | - |  | fix(bgpfcd): wait at a start for the families of both sides alone |
+| 97 | `6acdb37` | - |  | test(interop): expect the lines of a route that BIRD 3 has |
+| 98 | `a37f6fc` | - |  | test(interop): expect no route that has the neighbor as its next hop |
+| 99 | `01c6b10` | rtr rest bfd |  | feat(crypto): add BLAKE2 with a key |
+| 100 | `e5527d8` | rest |  | feat(babel): add the Babel protocol |
+| 101 | `0e560e4` | - |  | feat(rib): let the routes of an IGP lead nowhere, or off our networks |
+| 102 | `997282f` | fib |  | feat(bgpfcd): run the babel protocols of BIRD's files |
+| 103 | `be9f551` | - |  | fix(bgpfcd): take changed filters of an igp to every table |
+| 104 | `494f7b8` | - |  | test(interop): compare babel of BIRD's files with BIRD itself |
