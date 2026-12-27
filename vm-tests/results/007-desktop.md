@@ -7,7 +7,7 @@ running. Median of 5 runs (smallest to largest).
 **Not the request's table:** a public RouteViews dump of 2026-12-26 08:00, 43 IPv4 and 39 IPv6 sessions, 28,507,431 routes
 (1,158,859 + 293,543 nets), accept-all filters.
 
-**So far:** points 1, 2 and 3. Points 4 and 5: to come.
+**So far:** points 1 to 4. Point 5: to come.
 
 ## 1. Load, memory and loss
 
@@ -133,6 +133,36 @@ about the AS paths says nothing. The routes compare as equal. The counts of `pee
 (44 to 990 in the first set); why was not looked into.
 
 No session was lost that the test did not reset.
+
+## 4. A neighbor that reads nothing
+
+**Not the request's setup:** routes made by a script of this desktop, not the table. 11 sessions, 600,000 /24 networks: the
+largest session sends all of them, 8 others an eighth each, one receiver reads, one stops reading. Accept-all, `threads`
+left out, send hold time left out (8 minutes). One run of each case. Times are those at the reading receiver.
+
+| | loss | return | memory after the loss | after the return | unread session |
+|---|---|---|---|---|---|
+| reads again: all reading | 0.93 s | 0.85 s | 90 MB | 88 MB | up |
+| stopped, loss 1 | 0.55 s | 0.44 s | 98 MB | 78 MB | up |
+| stopped, loss 2 | 0.53 s | 0.43 s | 98 MB | 82 MB | up |
+| stopped, loss 3 | 0.49 s | 0.43 s | 104 MB | 88 MB | up |
+| never reads: all reading | 0.95 s | 0.82 s | 87 MB | 87 MB | up |
+| stopped, loss 1 | 0.52 s | 0.44 s | 93 MB | 79 MB | up |
+| stopped, loss 2 | 0.54 s | 0.45 s | 98 MB | 83 MB | up |
+| stopped, loss 3 | 0.54 s | 0.45 s | 103 MB | 89 MB | up |
+| after the unread session ended | 0.55 s | 0.43 s | 92 MB | 75 MB | ended |
+
+- **Reads again** after 300 s: the session stayed up, and it held the same routes as the receiver beside it 2.48 s later
+  (0 networks differ). Memory just before it read again: 88 MB, as when it stopped.
+- **Never reads again:** `send hold timer expired` 481 s after it stopped reading, by the log, and the session was not up
+  afterwards. (The script's own lines said it was still up: it looked for the neighbor's name in `show neighbors`, which lists
+  addresses.)
+- No other session ended in either run. The others did not wait: loss and return were no slower than with all reading.
+- Memory did not grow from loss to loss beyond what it was with all reading after the return (89 MB at most, 88 MB before);
+  the largest sample was 104 MB. Within one case the number after the return rose by some 5 MB with each loss, from below
+  the starting value.
+- Log at `warn` or above: 11 x WARN `configuration` and 1 x WARN `running as root` in each run; in the second also 1 x ERROR
+  `send hold timer expired` and 1 x WARN `sending notification`.
 
 ## Not here yet
 
