@@ -178,8 +178,8 @@ which bgpfc-igpd does not.
 
 **RIP** is spoken by the same process, in versions 1 and 2 and as RIPng, and its routes go the same
 way: as with BIRD it tells others of what `export` lets out, its own routes among them. Every
-option of the manual is there, passwords with times and demand circuits too. Times are in UTC. These
-are refused: `vrf`, and the algorithms `blake2s128`, `blake2s256`, `blake2b256` and `blake2b512`.
+option of the manual is there, passwords with times and demand circuits too. Times are in UTC. A
+`vrf` is refused.
 Where BIRD does not do what an RFC asks for, bgpfc does:
 
 - a request for some routes is answered with their metrics, also to another port than RIP's (RFC

@@ -390,3 +390,41 @@ fn bfd_by_itself_does_the_same() {
     }
     assert_eq!(theirs.len(), ours.len());
 }
+
+/// Passwords of RIP with BLAKE2, which no RFC has: BIRD and bgpfcd take each other's routes.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn rip_with_blake2_between_the_two() {
+    let lab = Lab::new("bobl", 135);
+    let text = |us: std::net::Ipv4Addr, own: u8, algorithm: &str| {
+        // Longer than a digest of 16 octets.
+        format!(
+            "router id {us};\nprotocol device {{ }}\n\
+             protocol static {{ ipv4; route 10.{own}.0.0/16 blackhole; }}\n\
+             protocol rip {{ ipv4 {{ import all; export where source = RTS_STATIC; }};\n\
+               interface \"v*\" {{ update time 1; authentication cryptographic;\n\
+                 password \"a secret of more than 16\" {{ algorithm {algorithm}; }}; }}; }}\n"
+        )
+    };
+    for algorithm in ["blake2s128", "blake2s256", "blake2b256", "blake2b512"] {
+        let conf = lab.dir.join("other.conf");
+        fs::write(&conf, text(lab.b_addr, 2, algorithm)).unwrap();
+        let mut cmd = lab.exec(&lab.b, "bird");
+        let theirs = lab.dir.join("other.ctl");
+        cmd.arg("-f").arg("-c").arg(conf).arg("-s").arg(&theirs);
+        let _other = Daemon::start(cmd, lab.dir.join("other.log"));
+        let program = programs(&lab)[1].clone();
+        let r = Running::start(&lab, &program, &text(lab.a_addr, 1, algorithm));
+        let has = |socket: &std::path::Path, net: &str| {
+            let mut cmd = std::process::Command::new("birdc");
+            let out = cmd.arg("-s").arg(socket).args(["show", "route"]).output();
+            String::from_utf8_lossy(&out.unwrap().stdout).contains(net)
+        };
+        let both = || has(&r.socket, "10.2.0.0/16") && has(&theirs, "10.1.0.0/16");
+        assert!(
+            wait_for(Duration::from_secs(20), both),
+            "{algorithm}\n{}",
+            r.log()
+        );
+    }
+}
