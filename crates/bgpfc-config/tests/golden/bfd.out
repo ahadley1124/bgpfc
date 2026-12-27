@@ -176,6 +176,9 @@ Config {
             bfd: Some(
                 Bfd {
                     interval: 300,
+                    receive: None,
+                    idle: None,
+                    passive: false,
                     multiplier: 3,
                     multihop: None,
                     auth: None,
@@ -349,14 +352,18 @@ Config {
             bfd: Some(
                 Bfd {
                     interval: 50,
+                    receive: None,
+                    idle: None,
+                    passive: false,
                     multiplier: 5,
                     multihop: Some(
                         false,
                     ),
                     auth: Some(
                         BfdAuth {
+                            method: Sha1,
                             file: "/etc/bgpfc/bfd.key",
-                            key: None,
+                            keys: [],
                             key_id: 7,
                             meticulous: false,
                         },
@@ -448,12 +455,16 @@ Config {
             bfd: Some(
                 Bfd {
                     interval: 300,
+                    receive: None,
+                    idle: None,
+                    passive: false,
                     multiplier: 3,
                     multihop: None,
                     auth: Some(
                         BfdAuth {
+                            method: Sha1,
                             file: "k",
-                            key: None,
+                            keys: [],
                             key_id: 1,
                             meticulous: true,
                         },

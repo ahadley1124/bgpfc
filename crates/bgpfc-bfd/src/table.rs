@@ -41,6 +41,8 @@ pub enum Output {
     Send(Path, Vec<u8>),
     /// The session has changed its state.
     Changed(Path, Change),
+    /// None of its keys is for the time on the wall, and no neighbor takes what is sent.
+    NoKey(Path),
 }
 
 #[derive(Debug)]
@@ -60,9 +62,17 @@ pub struct Table {
     sessions: HashMap<NonZeroU32, Entry>,
     paths: HashMap<Path, NonZeroU32>,
     deadlines: BTreeSet<(Instant, NonZeroU32)>,
+    /// The time on the wall at a time of ours.
+    wall: Option<(Instant, u64)>,
 }
 
 impl Table {
+    /// The clock on the wall says `wall`, in seconds since 1970, at `now`: what keys with times go
+    /// by.
+    pub fn set_wall(&mut self, now: Instant, wall: u64) {
+        self.wall = Some((now, wall));
+    }
+
     /// Watch `path`, or go on watching it with other `params`. `random` is
     /// asked for a discriminator, which "SHOULD be set to a random (but
     /// still unique) value to improve security" (RFC 5880 §6.8.1), and for
@@ -78,6 +88,7 @@ impl Table {
             && let Some(entry) = self.sessions.get_mut(&discr)
             && entry.ends.is_none()
         {
+            entry.session.wall = self.wall;
             entry.session.change(params, now);
             self.settle(discr);
             return;
@@ -92,7 +103,8 @@ impl Table {
                 break discr;
             }
         };
-        let session = Session::new(params, discr, random(), now);
+        let mut session = Session::new(params, discr, random(), now);
+        session.wall = self.wall;
         self.sessions.insert(
             discr,
             Entry {
@@ -119,10 +131,11 @@ impl Table {
         if entry.ends.is_some() {
             return Vec::new();
         }
+        entry.session.wall = self.wall;
         let packet = entry.session.disable(now);
         entry.ends = Some(now + entry.session.slow_detection_time());
         self.settle(discr);
-        vec![Output::Send(path, packet)]
+        packet.map(|p| Output::Send(path, p)).into_iter().collect()
     }
 
     fn forget(&mut self, path: Path) {
@@ -188,12 +201,14 @@ impl Table {
         if !path.multihop && arrival.ttl != Some(TTL) {
             return Ok(Vec::new());
         }
+        entry.session.wall = self.wall;
         let received = entry
             .session
             .receive(&packet, arrival.payload, section, now);
+        let no_key = entry.session.is_newly_unsigned();
         self.settle(discr);
         let (send, change) = received.unwrap_or_default();
-        Ok(outputs(path, send, change))
+        Ok(outputs(path, send, change, no_key))
     }
 
     /// When [`Table::expire`] has something to do.
@@ -217,9 +232,11 @@ impl Table {
                 self.forget(path);
                 continue;
             }
+            entry.session.wall = self.wall;
             let (send, change) = entry.session.expire(now);
+            let no_key = entry.session.is_newly_unsigned();
             self.settle(discr);
-            out.extend(outputs(path, send, change));
+            out.extend(outputs(path, send, change, no_key));
         }
         out
     }
@@ -250,11 +267,12 @@ impl Table {
     }
 }
 
-fn outputs(path: Path, send: Option<Vec<u8>>, change: Option<Change>) -> Vec<Output> {
+fn outputs(path: Path, send: Option<Vec<u8>>, change: Option<Change>, no_key: bool) -> Vec<Output> {
+    let no_key = no_key.then_some(Output::NoKey(path));
     let send = send.map(|p| Output::Send(path, p));
     let change = change.map(|c| Output::Changed(path, c));
     // The change first: what the caller does about it may be urgent.
-    change.into_iter().chain(send).collect()
+    change.into_iter().chain(send).chain(no_key).collect()
 }
 
 #[cfg(test)]

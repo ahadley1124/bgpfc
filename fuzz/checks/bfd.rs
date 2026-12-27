@@ -16,7 +16,7 @@ use std::net::IpAddr;
 use std::num::{NonZeroU8, NonZeroU32};
 use std::time::{Duration, Instant};
 
-use bgpfc_bfd::{Arrival, Auth, Key, Output, Packet, Params, Path, State, TTL, Table};
+use bgpfc_bfd::{Arrival, Auth, Key, Method, Output, Packet, Params, Path, State, TTL, Table};
 
 fn path(multihop: bool) -> Path {
     Path {
@@ -32,6 +32,8 @@ fn params(auth: Option<Auth>) -> Params {
         min_tx: interval,
         min_rx: interval,
         multiplier: NonZeroU8::new(3).expect("not zero"),
+        idle_tx: 0,
+        passive: false,
         auth,
     }
 }
@@ -44,6 +46,7 @@ fn watch_output(out: &[Output], discr: &mut [Option<NonZeroU32>; 2]) {
                 let (packet, _) = Packet::decode(octets).expect("a packet of ours decodes");
                 discr[usize::from(path.multihop)] = Some(packet.my_discr);
             }
+            Output::NoKey(_) => panic!("the key is for ever"),
             Output::Changed(_, change) => {
                 assert_ne!(change.from, change.to);
                 let _ = (change.is_failure(), change.diag.to_string());
@@ -67,9 +70,9 @@ pub(crate) fn check(data: &[u8]) {
         seed
     };
     let auth = Auth {
-        key_id: 1,
-        key: Key::new(b"key").expect("short enough"),
+        method: Method::Sha1,
         meticulous: true,
+        keys: vec![Key::new(Method::Sha1, 1, b"key").expect("short enough")],
     };
     table.watch(path(false), params(None), &mut random, now);
     table.watch(path(true), params(Some(auth)), &mut random, now);

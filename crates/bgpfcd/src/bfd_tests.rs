@@ -140,8 +140,8 @@ fn a_key_is_read_and_a_bad_one_stops_the_load() {
         .auth
         .unwrap();
     assert_eq!(
-        (auth.key_id, auth.key, auth.meticulous),
-        (9, Key::new(b"secret").unwrap(), true)
+        (auth.keys, auth.meticulous),
+        (vec![Key::new(Method::Sha1, 9, b"secret").unwrap()], true)
     );
     let e = load_it("123456789012345678901\n").unwrap_err();
     assert!(e.ends_with("it has more than 20 octets"), "{e}");

@@ -485,6 +485,90 @@ fn nothing_is_passed_over_without_a_word() {
     assert!(c.neighbors[0].also.iter().any(said));
 }
 
+/// Each interval of BFD is its own, and what is not said is as BIRD has it.
+#[test]
+fn intervals_of_bfd() {
+    let of = |bfd: &str, options: &str| {
+        let text = neighbor(options, "").replace("protocol bgp", &format!("{bfd} protocol bgp"));
+        let c = parsed(&text).unwrap();
+        (c.neighbors[0].bfd.clone().unwrap(), c.warnings)
+    };
+    let millis = |b: &crate::ast::Bfd| {
+        let of = |n: std::num::NonZeroU32| n.get();
+        (
+            of(b.interval),
+            b.receive.map(of),
+            b.idle.map(of),
+            b.multiplier.get(),
+        )
+    };
+    let (b, _) = of("protocol bfd { }", "bfd on;");
+    assert_eq!(millis(&b), (100, Some(10), None, 5));
+    let (b, _) = of(
+        "protocol bfd { interface \"*\" { interval 40 ms; }; }",
+        "bfd on;",
+    );
+    assert_eq!(millis(&b), (40, Some(40), None, 5));
+    let bfd = "protocol bfd { interface \"*\" { min tx interval 1 s; idle tx interval 3 s; passive; }; \
+               multihop { min rx interval 200 ms; multiplier 3; passive; }; }";
+    let (b, warnings) = of(bfd, "bfd on;");
+    assert_eq!(millis(&b), (1000, Some(10), Some(3000), 5));
+    // RFC 5881 §3: there both sides have to begin.
+    assert!(!b.passive && format!("{warnings:?}").contains("`passive` does nothing"));
+    let (b, warnings) = of(bfd, "multihop; source address 192.0.2.1; bfd on;");
+    assert_eq!(millis(&b), (100, Some(200), None, 3));
+    assert!(b.passive && !format!("{warnings:?}").contains("`passive`"));
+}
+
+/// Every kind of authentication of BFD, and passwords with numbers and times.
+#[test]
+fn authentication_of_bfd() {
+    use crate::ast::BfdMethod::{Md5, Sha1, Simple};
+    let of = |options: &str| {
+        let bfd = format!("protocol bfd {{ interface \"*\" {{ {options} }}; }} protocol bgp");
+        parsed(&neighbor("bfd on;", "").replace("protocol bgp", &bfd))
+    };
+    for (kind, method, meticulous, most) in [
+        ("simple", Simple, false, 16),
+        ("keyed md5", Md5, false, 16),
+        ("meticulous keyed md5", Md5, true, 16),
+        ("keyed sha1", Sha1, false, 20),
+        ("meticulous keyed sha1", Sha1, true, 20),
+    ] {
+        let c = of(&format!(
+            "authentication {kind}; password \"one\" {{ id 7; to \"1970-01-02\"; }}; \
+             password \"123456789012345678901\" {{ generate from \"1970-01-02\"; }};"
+        ))
+        .unwrap();
+        let auth = c.neighbors[0].bfd.as_ref().unwrap().auth.as_ref().unwrap();
+        assert_eq!((auth.method, auth.meticulous), (method, meticulous));
+        let keys: Vec<_> = (auth.keys.iter())
+            .map(|k| (k.id, k.key.0.len(), k.signs.clone(), k.accepted.clone()))
+            .collect();
+        let ever = 0..u64::MAX;
+        assert_eq!(
+            keys,
+            [
+                (7, 3, 0..86_400, 0..86_400),
+                (2, most, 86_400..u64::MAX, ever)
+            ]
+        );
+        // The second is longer than the field is.
+        assert!(format!("{:?}", c.warnings).contains(&format!("ends after {most} octets")));
+    }
+    for (options, why) in [
+        ("password \"x\";", "should be used together"),
+        ("authentication keyed sha1;", "should be used together"),
+        (
+            "authentication keyed sha1; password \"x\" { algorithm hmac sha1; };",
+            "not available in BFD",
+        ),
+    ] {
+        let wrong = of(options).unwrap_err();
+        assert!(wrong.contains(why), "{wrong}");
+    }
+}
+
 /// The ASPA records of all `static` protocols are one set, as they are in BIRD's table.
 #[test]
 fn aspas_of_the_file() {

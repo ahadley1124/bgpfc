@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::num::{NonZeroU8, NonZeroU32};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -2259,6 +2260,13 @@ pub struct Bfd {
     /// `interval`, in milliseconds: how often packets are sent, and how
     /// often they are taken, while the session is up.
     pub interval: NonZeroU32,
+    /// How often they are taken, if that is something else (`min rx interval` of BIRD's language).
+    pub receive: Option<NonZeroU32>,
+    /// How often they are sent while it is not up, if less often than once in a second (`idle tx
+    /// interval` there).
+    pub idle: Option<NonZeroU32>,
+    /// To wait for the neighbor's first packet (`passive` there).
+    pub passive: bool,
     /// `multiplier`: how many packets in a row may go missing before the
     /// neighbor takes the path for down.
     pub multiplier: NonZeroU8,
@@ -2278,6 +2286,9 @@ impl Default for Bfd {
     fn default() -> Bfd {
         Bfd {
             interval: DEFAULT_BFD_INTERVAL,
+            receive: None,
+            idle: None,
+            passive: false,
             multiplier: DEFAULT_BFD_MULTIPLIER,
             multihop: None,
             auth: None,
@@ -2285,13 +2296,39 @@ impl Default for Bfd {
     }
 }
 
-/// The SHA1 authentication of BFD packets (RFC 5880 §6.7.4).
+/// With what BFD packets are authenticated (RFC 5880 §6.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BfdMethod {
+    /// The password itself, `simple` in BIRD's language.
+    Simple,
+    /// An MD5 digest, `keyed md5` there.
+    Md5,
+    /// A SHA1 digest.
+    Sha1,
+}
+
+/// A key for BFD that stands in the configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BfdKey {
+    /// The Auth Key ID.
+    pub id: u8,
+    /// The key.
+    pub key: Key,
+    /// While it signs, in seconds since 1970.
+    pub signs: Range<u64>,
+    /// While what it has signed is taken.
+    pub accepted: Range<u64>,
+}
+
+/// The authentication of BFD packets (RFC 5880 §6.7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BfdAuth {
+    /// With what; SHA1 in our own language.
+    pub method: BfdMethod,
     /// `password-file`: the file that holds the key.
     pub file: PathBuf,
-    /// The key, if it stands in the configuration and in no file.
-    pub key: Option<Key>,
+    /// The keys that stand in the configuration, and in no file.
+    pub keys: Vec<BfdKey>,
     /// `password-id`: the Auth Key ID; 1 by default.
     pub key_id: u8,
     /// `meticulous`: Meticulous Keyed SHA1, the default, or Keyed SHA1.

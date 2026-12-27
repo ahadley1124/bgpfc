@@ -14,14 +14,15 @@ use bgpfc_wire::types::{AddressFamily, Asn, ClusterId, HoldTime, RestartTime};
 
 use super::super::bgp::{self, Bgp, For, Is, Number, PeerType, Restart, SWITCHES, Switch, UseBfd};
 use super::super::others::BfdOptions;
+use super::super::password::Password;
 use super::super::read::{Channel, Kind, Limit, LimitAction, Protocol, Through, takes};
 use super::super::{Before, ChannelFilter, Here, NextHop};
 use super::labels::giving;
 use super::{Lower, family, same_kind};
 use crate::ast::{
-    self, AddPathSend, Also, AoAlgorithm, AoChain, AoKey, Authentication, Bfd, BfdAuth,
-    Confederation, DynamicNeighbors, GracefulRestart, Key, LimitOn, LinkLocalFormat, LocalAs,
-    MaximumPrefix, Neighbor, SendHoldTime, Waits,
+    self, AddPathSend, Also, AoAlgorithm, AoChain, AoKey, Authentication, Bfd, BfdAuth, BfdKey,
+    BfdMethod, Confederation, DynamicNeighbors, GracefulRestart, Key, LimitOn, LinkLocalFormat,
+    LocalAs, MaximumPrefix, Neighbor, SendHoldTime, Waits,
 };
 
 /// The port of BGP.
@@ -662,7 +663,8 @@ impl Lower<'_> {
                     let first = patterns.first();
                     let same = |o: &&BfdOptions| {
                         first.is_some_and(|f| {
-                            (f.receive, f.send, f.multiplier) == (o.receive, o.send, o.multiplier)
+                            let of = |o: &BfdOptions| (o.receive, o.send, o.idle, o.multiplier);
+                            of(f) == of(o)
                         })
                     };
                     if !patterns.iter().all(same) {
@@ -701,33 +703,58 @@ impl Lower<'_> {
         own: Option<&BfdOptions>,
         is_far: bool,
     ) -> Bfd {
-        for (what, at) in [shared, own]
-            .into_iter()
-            .flatten()
-            .flat_map(|o| &o.not_here)
-        {
-            self.wrong(at, format!("bgpfcd has no `{what}` for BFD"));
-        }
-        // What BIRD has without a word: 100 ms and five packets.
+        // What BIRD has without a word: 100 ms, 10 ms, a second and five packets.
         let send = pick(own, shared, |o| o.send).unwrap_or(Duration::from_millis(100));
-        let receive = pick(own, shared, |o| o.receive).unwrap_or(send);
-        let millis = u32::try_from(send.max(receive).as_millis()).unwrap_or(u32::MAX);
+        let receive = pick(own, shared, |o| o.receive).unwrap_or(Duration::from_millis(10));
+        let idle = pick(own, shared, |o| o.idle);
+        let passive = pick(own, shared, |o| o.passive.clone()).filter(|(on, _)| *on);
+        if let Some((_, at)) = passive.as_ref().filter(|_| !is_far) {
+            let why = "`passive` does nothing for a neighbor on a link: there both sides have to \
+                       begin (RFC 5881 §3)";
+            self.warn(at, why);
+        }
+        let millis = |d: Duration| {
+            let n = u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
+            NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN)
+        };
         let multiplier = pick(own, shared, |o| o.multiplier).unwrap_or(5);
-        let password = pick(own, shared, |o| o.password.clone());
-        let meticulous = pick(own, shared, |o| o.meticulous);
+        let auth = pick(own, shared, |o| Some((o.method?, o.passwords.clone())));
+        let auth = auth.map(|(method, passwords)| self.bfd_auth(method, &passwords));
         Bfd {
-            interval: NonZeroU32::new(millis).unwrap_or(NonZeroU32::MIN),
+            interval: millis(send),
+            receive: Some(millis(receive)),
+            idle: idle.map(millis),
+            passive: passive.is_some() && is_far,
             multiplier: (u8::try_from(multiplier).ok().and_then(NonZeroU8::new))
                 .unwrap_or(NonZeroU8::MIN),
             multihop: Some(is_far),
-            auth: password
-                .zip(meticulous)
-                .map(|((key, key_id), meticulous)| BfdAuth {
-                    file: "".into(),
-                    key: Some(Key(key.into())),
-                    key_id,
-                    meticulous,
-                }),
+            auth,
+        }
+    }
+
+    fn bfd_auth(&mut self, of: (BfdMethod, bool), passwords: &[Password]) -> BfdAuth {
+        let (method, meticulous) = of;
+        // RFC 5880 §4.2 to §4.4.
+        let most = match method {
+            BfdMethod::Simple | BfdMethod::Md5 => 16,
+            BfdMethod::Sha1 => 20,
+        };
+        if let Some(p) = passwords.iter().find(|p| p.secret.len() > most) {
+            let why = format!("a password of BFD ends after {most} octets here, as with BIRD");
+            self.warn(&p.at, why);
+        }
+        let key = |p: &Password| BfdKey {
+            id: p.id,
+            key: Key(p.secret[..p.secret.len().min(most)].into()),
+            signs: p.signs.clone(),
+            accepted: p.accepted.clone(),
+        };
+        BfdAuth {
+            method,
+            file: "".into(),
+            keys: passwords.iter().map(key).collect(),
+            key_id: 0,
+            meticulous,
         }
     }
 

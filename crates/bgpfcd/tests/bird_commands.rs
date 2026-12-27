@@ -109,7 +109,11 @@ impl Client {
             match UnixStream::connect(path) {
                 Ok(s) => break s,
                 Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-                Err(e) => panic!("{}: {e}", path.display()),
+                Err(e) => {
+                    let log = path.with_file_name("bgpfcd.log");
+                    let log = fs::read_to_string(log).unwrap_or_default();
+                    panic!("{}: {e}\n{log}", path.display())
+                }
             }
         };
         stream.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -261,8 +265,14 @@ fn birdc_is_answered_as_by_bird() {
             "far        BGP        ---        start  TIME  Passive",
         ),
     ] {
-        let answer = c.ask(&format!("show protocols {name}"));
-        assert_eq!(answer, format!("{head}{line}\n0000 "));
+        // The neighbor that is far away begins on a thread of its own.
+        let expected = format!("{head}{line}\n0000 ");
+        let mut answer = c.ask(&format!("show protocols {name}"));
+        while answer != expected && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+            answer = c.ask(&format!("show protocols {name}"));
+        }
+        assert_eq!(answer, expected);
     }
     shows_a_route_in_full(&mut c);
     for (command, answer) in [

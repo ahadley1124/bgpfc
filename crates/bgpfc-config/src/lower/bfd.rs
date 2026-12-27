@@ -3,7 +3,7 @@
 use std::num::{NonZeroU8, NonZeroU32};
 
 use super::{Lowerer, NeighborBuilder, Once};
-use crate::ast::{Bfd, BfdAuth, DEFAULT_BFD_INTERVAL, DEFAULT_BFD_MULTIPLIER};
+use crate::ast::{Bfd, BfdAuth, BfdMethod, DEFAULT_BFD_INTERVAL, DEFAULT_BFD_MULTIPLIER};
 use crate::parser::Statement;
 
 /// The least and the most `interval` takes, in milliseconds. A session is as
@@ -73,10 +73,14 @@ impl Lowerer {
         }
         Some(Bfd {
             interval: interval.value.unwrap_or(DEFAULT_BFD_INTERVAL),
+            receive: None,
+            idle: None,
+            passive: false,
             multiplier: multiplier.value.unwrap_or(DEFAULT_BFD_MULTIPLIER),
             multihop: multihop.value,
             auth: file.value.map(|file| BfdAuth {
-                key: None,
+                method: BfdMethod::Sha1,
+                keys: Vec::new(),
                 file,
                 key_id: key_id.value.unwrap_or(1),
                 meticulous: meticulous.value.unwrap_or(true),
