@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bgpfc_birdc::command::{Command, Mask, Protocols, Reload, TimeFormat};
 use bgpfc_birdc::reply::{self, Out, VERSION, code};
+use bgpfc_birdc::undefined;
 use bgpfc_config::bird::{self as config, Times};
 use bgpfc_filter::Symbols;
 use bgpfc_filter::run::evaluate;
@@ -172,7 +173,7 @@ impl Session<'_> {
     fn answer(&mut self, line: &str, out: &mut dyn Out) -> io::Result<()> {
         let command = match Command::parse_with(line, &self.names_in(line)) {
             Ok(command) => command,
-            Err(e) => return out.end(code::PARSE_ERROR, &e),
+            Err(e) => return out.end(code::PARSE_ERROR, &self.as_bird_says(line, e)),
         };
         if self.restricted && command.is_restricted() {
             return out.end(code::DENIED, "Access denied");
@@ -215,6 +216,11 @@ impl Session<'_> {
         let answered = match self.run(&command, out) {
             // Without the number that std has for an error of the system's.
             Ok((code, text)) | Err(Failed::Said(code, text)) => {
+                let text = if code == code::PARSE_ERROR {
+                    self.as_bird_says(line, text)
+                } else {
+                    text
+                };
                 out.end(code, text.split(" (os error").next().unwrap_or_default())
             }
             Err(Failed::Io(e)) => Err(e),
@@ -231,11 +237,26 @@ impl Session<'_> {
             Ok(lines) => lines,
             Err(e) => return out.end(code::RELOAD_FAILED, &e),
         };
-        let last = lines.pop().unwrap_or_default();
+        let mut last = lines.pop().unwrap_or_default();
         for (code, text) in lines {
             out.line(code, &text)?;
         }
+        if last.0 == code::PARSE_ERROR {
+            last.1 = self.as_bird_says(line, last.1);
+        }
         out.end(last.0, &last.1)
+    }
+
+    /// The error `text` of `line`, in the words of BIRD if a name is not there.
+    fn as_bird_says(&self, line: &str, text: String) -> String {
+        let is_defined = |n: &str| {
+            self.symbols(None, Some(n), &mut Written(io::sink()))
+                .is_ok()
+        };
+        match undefined::name_of(&text, is_defined) {
+            Some(name) => undefined::undefined(line, name),
+            None => text,
+        }
     }
 
     /// What names stand for in `line`: those of the configuration, if there is a filter or
@@ -325,8 +346,8 @@ impl Session<'_> {
                     "the log goes to standard error, and is not shown here",
                 )),
             },
-            Command::MrtDumpLog { mask, .. } => match mask {
-                Mask::Off => Ok(nothing()),
+            Command::MrtDumpLog { which, mask } => match mask {
+                Mask::Off => self.named(&self.view()?, which).map(|_| nothing()),
                 _ => Err(unlike(
                     "`mrt { updates FILE; }` in the configuration has every UPDATE written",
                 )),
