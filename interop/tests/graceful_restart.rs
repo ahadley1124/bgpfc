@@ -65,6 +65,13 @@ fn detail(socket: &Path, peer: impl std::fmt::Display) -> String {
     ctl(socket, &["show", "neighbor", &peer.to_string()])
 }
 
+/// The log of `bgpfcd` once `line` is in it, which is a moment after the routes have gone: with a
+/// table in several parts, the line waits for all of them.
+fn log_with(bgpfcd: &Daemon, line: &str) -> String {
+    wait_for(Duration::from_secs(5), || bgpfcd.log_text().contains(line));
+    bgpfcd.log_text()
+}
+
 /// A BIRD for the Restarting Speaker side of a scenario: it speaks
 /// Graceful Restart fully, and originates `statics`.
 fn bird_opts(lab: &Lab, protocol: &str, statics: &[&str]) -> BirdOpts {
@@ -214,7 +221,7 @@ fn bgpfcd_keeps_the_routes_of_a_bird_that_restarts_gracefully() {
     );
     // The one it did not send again went at its End-of-RIB (§4.2), and
     // nothing before it.
-    let log = bgpfcd.log_text();
+    let log = log_with(&bgpfcd, "why=end-of-rib");
     assert!(
         log.contains("stale routes removed\" peer=")
             && log.contains("why=end-of-rib")
@@ -265,7 +272,7 @@ fn a_bird_that_restarts_without_forwarding_state_loses_its_routes_at_once() {
         ctl(&socket, &["show", "routes"]),
         bgpfcd.log_text()
     );
-    let log = bgpfcd.log_text();
+    let log = log_with(&bgpfcd, "why=\"no forwarding state\"");
     assert!(
         log.contains("why=\"no forwarding state\"") && !log.contains("why=\"restart timer\""),
         "{log}"
@@ -308,7 +315,7 @@ fn the_restart_time_ends_the_wait_for_a_bird_that_does_not_return() {
         "{:?}",
         gone.elapsed()
     );
-    let log = bgpfcd.log_text();
+    let log = log_with(&bgpfcd, "why=\"restart timer\"");
     assert!(log.contains("why=\"restart timer\""), "{log}");
 }
 
@@ -814,7 +821,7 @@ fn bgpfcd_keeps_the_routes_of_an_frr_that_restarts() {
     assert!(least >= 2, "routes went and came back: {least}");
     let d = detail(&socket, lab.b_addr);
     assert!(d.contains("forwarding ipv4-unicast"), "{d}");
-    let log = bgpfcd.log_text();
+    let log = log_with(&bgpfcd, "why=end-of-rib");
     assert!(log.contains("why=end-of-rib"), "{log}");
     assert_eq!(
         prefixes(&socket, "ipv4"),
