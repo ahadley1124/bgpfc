@@ -282,16 +282,24 @@ fn a_malformed_update_withdraws_its_routes_and_resets_nothing() {
     ));
     r.both("203.0.113.0/24", true, "unknown attributes");
     let route = r.bird_route("203.0.113.0/24");
-    assert!(route.contains("ab cd"), "{route}");
-    assert!(
-        !route.contains("BGP.62") && !route.contains("BGP.98"),
-        "{route}"
-    );
+    assert!(has_unknown(&route, "63", "ab cd"), "{route}");
+    assert!(!has_unknown(&route, "62", ""), "{route}");
 
     assert!(!r.stub.is_closed(), "{}", r.stub.log_text());
     let log = r.bgpfcd.log_text();
     assert_eq!(log.matches("session established").count(), 3, "{log}");
     assert!(!log.contains("session down"), "{log}");
+}
+
+/// Whether BIRD shows an attribute that it does not know in `route`, with its code in hexadecimal
+/// and with `value`, which version 3 does not show.
+fn has_unknown(route: &str, code: &str, value: &str) -> bool {
+    route.lines().map(str::trim).any(|l| {
+        (l.strip_prefix("BGP.").and_then(|l| l.strip_prefix(code)))
+            .is_some_and(|l| l.starts_with([' ', ':']) && l.contains(value))
+            || l.strip_prefix("BGP.unknown_0x")
+                .is_some_and(|l| l.starts_with(&format!("{code}:")))
+    })
 }
 
 /// RFC 6793 with bgpfcd in a four-octet AS. The path an OLD neighbor passed
@@ -321,9 +329,8 @@ fn characteristics_stay_with_their_next_hop() {
     ));
     r.both("192.0.2.0/24", true, "with attributes 39 and 99");
     let route = r.bird_route("192.0.2.0/24");
-    // BIRD names attributes it does not know by their code in hexadecimal.
-    assert!(route.contains("BGP.63 [t]: ab"), "{route}");
-    assert!(!route.contains("BGP.27"), "{route}");
+    assert!(has_unknown(&route, "63", "ab"), "{route}");
+    assert!(!has_unknown(&route, "27", ""), "{route}");
     assert!(!r.stub.is_closed(), "{}", r.bgpfcd.log_text());
 }
 

@@ -324,7 +324,7 @@ fn routes_are_relayed_withdrawn_and_refreshed() {
             .contains("192.0.2.0/24")
     });
     assert!(ok, "re-announce not relayed:\n{}", bgpfcd.log_text());
-    let _ = bird2.birdc(&lab, &["reload", "in", "peer"]);
+    let _ = bird2.reload(&lab, "in", "peer");
     let ok = wait_for(Duration::from_secs(10), || {
         bgpfcd.log_text().contains("rib: route refresh")
     });

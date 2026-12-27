@@ -252,7 +252,7 @@ fn bgpfcd_and_bird_bracket_route_refreshes_both_ways() {
     // Adj-RIB-Out and an EoRR, in each family. BIRD takes them.
     let begins = s.logged(true, "Got BEGIN-OF-RR");
     let ends = s.logged(true, "Got END-OF-RR");
-    let out = s.bird.birdc(&s.lab, &["reload", "in", "peer"]);
+    let out = s.bird.reload(&s.lab, "in", "peer");
     assert!(out.contains("reloading"), "{out}");
     s.wait_more(true, "Got BEGIN-OF-RR", begins, 2);
     s.wait_more(true, "Got END-OF-RR", ends, 2);
@@ -269,7 +269,7 @@ fn bgpfcd_and_bird_bracket_route_refreshes_both_ways() {
     let begun = s.logged(false, "rib: route refresh begins");
     let ended = s.logged(false, "rib: route refresh ends");
     let purged = s.logged(false, "why=end-of-refresh");
-    let out = s.bird.birdc(&s.lab, &["reload", "out", "peer"]);
+    let out = s.bird.reload(&s.lab, "out", "peer");
     assert!(out.contains("reloading"), "{out}");
     s.wait_more(false, "rib: route refresh begins", begun, 2);
     s.wait_more(false, "rib: route refresh ends", ended, 2);
@@ -331,10 +331,10 @@ fn without_the_capability_bird_sends_and_takes_plain_refreshes() {
     let detail = s.neighbor();
     assert!(detail.contains("enhanced-route-refresh=false"), "{detail}");
     let updates = s.logged(false, "rib: update");
-    let out = s.bird.birdc(&s.lab, &["reload", "out", "peer"]);
+    let out = s.bird.reload(&s.lab, "out", "peer");
     assert!(out.contains("reloading"), "{out}");
     s.wait_more(false, "rib: update", updates, 1);
-    let out = s.bird.birdc(&s.lab, &["reload", "in", "peer"]);
+    let out = s.bird.reload(&s.lab, "in", "peer");
     assert!(out.contains("reloading"), "{out}");
     s.wait_more(false, "rib: route refresh\" peer=", 0, 2);
     let out = ctl(
@@ -368,7 +368,7 @@ fn a_refresh_after_the_end_of_rib_of_a_graceful_restart_peer_is_taken() {
     assert_eq!(count(&status, "Graceful restart"), 2, "{status}");
     let begun = s.logged(false, "rib: route refresh begins");
     let ended = s.logged(false, "rib: route refresh ends");
-    let out = s.bird.birdc(&s.lab, &["reload", "out", "peer"]);
+    let out = s.bird.reload(&s.lab, "out", "peer");
     assert!(out.contains("reloading"), "{out}");
     s.wait_more(false, "rib: route refresh ends", ended, 2);
     let log = s.bgpfcd.log_text();

@@ -168,8 +168,14 @@ fn bgpfcd_keeps_the_routes_of_a_bird_that_restarts_gracefully() {
 
     // BIRD goes: no NOTIFICATION, the connection ends. The routes stay,
     // marked stale, and so does what bgpfcd tells others of them.
-    let out = bird.birdc(&lab, &["graceful", "restart"]);
-    assert!(out.contains("Graceful restart requested"), "{out}");
+    // Version 3.4.1 sends a Cease when it is told to, which ends the session for good
+    // (RFC 4724 §4: that is for one that ends without a NOTIFICATION), so it just goes.
+    if bird.birdc(&lab, &["show", "status"]).starts_with("BIRD 3") {
+        bird.daemon.kill();
+    } else {
+        let out = bird.birdc(&lab, &["graceful", "restart"]);
+        assert!(out.contains("Graceful restart requested"), "{out}");
+    }
     assert!(
         wait_for(Duration::from_secs(10), || !bird.daemon.is_running()),
         "{}",
