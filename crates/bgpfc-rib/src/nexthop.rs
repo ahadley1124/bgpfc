@@ -1980,12 +1980,15 @@ impl NextHops {
     }
 
     /// Whether `to` is on a network that we are on, or on the link of an interface. Every one
-    /// is without a kernel table.
+    /// is without a kernel table. What policy has dropped here goes to no next hop at all, so
+    /// that nothing is asked of one (RFC 7999 §3.3).
     ///
     /// Time: O(1), and as [`Kernel::is_near`].
     pub(crate) fn is_near(&self, to: Target) -> bool {
         let kernel = self.kernel.as_ref();
-        scope::is_scoped(to.addr) || kernel.is_none_or(|k| k.is_near(to.reached_at()))
+        scope::is_scoped(to.addr)
+            || Hop::drops(to.addr).is_some()
+            || kernel.is_none_or(|k| k.is_near(to.reached_at()))
     }
 
     /// [`Kernel::link_local`]; none without a kernel table.

@@ -1929,6 +1929,33 @@ fn a_blackhole_route_needs_no_next_hop_and_is_sent_with_ours() {
     assert_eq!(rib.next_hops()[0].to_string(), "blackhole");
 }
 
+/// The same from a neighbor one hop away, whose next hops have to be on a network of ours
+/// (RFC 4271 §6.3 b)).
+#[test]
+fn a_blackhole_route_of_a_neighbor_one_hop_away_is_used() {
+    let host = "192.0.2.66/32";
+    let mut rib = Rib::with_policies(LOCAL_AS, Box::new(DropHosts));
+    kernel(&mut rib, table(&[connected("10.0.0.0/24", 2)]));
+    let mut e1 = peer("10.0.0.1", 65_001, 1);
+    e1.options.on_link_next_hops = true;
+    outputs(|o| rib.peer_up(e1.clone(), now(), o));
+    let out = send(
+        &mut rib,
+        &e1,
+        &[host, "192.0.2.0/24"],
+        &[65_001],
+        "10.0.0.1",
+    );
+    let changes = fib(&out);
+    let to = |net: &str| changes.iter().find(|c| c.prefix.to_string() == net);
+    assert_eq!(to(host).unwrap().next_hop, Some(Hop::DISCARD.into()));
+    assert!(to("192.0.2.0/24").unwrap().next_hop.is_some());
+    assert_eq!(held(&rib, host), [None]);
+    // Networks that come and go make no difference to it.
+    kernel(&mut rib, table(&[]));
+    assert_eq!(held(&rib, host), [None]);
+}
+
 /// RFC 2545 §3: our link-local address goes with our own next hop to a peer
 /// on the network that both are on, and to no other; and a change of it to
 /// those that have the old one.
