@@ -774,8 +774,8 @@ record of what they added; step 11 also did the part of step 13 that
 re-evaluates only the prefixes a VRP delta affects (RFC 6811 §4), and step
 12 the part that adds the `rpki` config, external caches or disabled. So
 are the post-14 follow-ups listed after step 14, which came before step 15.
-Steps 16 to 25 are complete; v1.0.0 is released after step 20 and v1.1.0
-after step 21. The maintainer put steps 26 to 31 in scope on 2026-12-25:
+Steps 16 to 25 are complete; v1.0.0 is released after step 20, v1.1.0 after
+step 21 and v1.2.0 after step 31. The maintainer put steps 26 to 31 in scope on 2026-12-25:
 the open issues of the RFC audit (#169), to be built in about that order,
 one PR an issue or more. The issues say what each needs. After the last
 one, ask the maintainer what comes next.
