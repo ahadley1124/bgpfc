@@ -30,6 +30,7 @@ dependencies = [
 name = "bgpfc-config"
 version = "1.1.0"
 dependencies = [
+ "bgpfc-babel",
  "bgpfc-crypto",
  "bgpfc-filter",
  "bgpfc-isis",

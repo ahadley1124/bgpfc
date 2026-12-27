@@ -20,4 +20,7 @@ if [ -n "$offenders" ]; then
   echo "AGENTS.md §1.1: shipped crates are std-only. Move it to [dev-dependencies], fuzz/ or interop/, or write it yourself." >&2
   exit 1
 fi
+# Nothing else reads the manifest of `fuzz/`, which cargo-fuzz builds with nightly.
+cargo metadata --manifest-path fuzz/Cargo.toml --no-deps --format-version 1 >/dev/null
+
 echo "check-deps: ok (std only)"
