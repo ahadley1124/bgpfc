@@ -36,6 +36,7 @@ proptest! {
             }
             prop_assert_eq!(told(&a), told(&b));
             prop_assert_eq!(table(&known), table(&looked_for));
+            prop_assert_eq!((known[0].misplaced(), looked_for[0].misplaced()), (None, None));
             known[0].check_counts();
             known[0].check_next_hops();
         }

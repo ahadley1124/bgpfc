@@ -17,14 +17,16 @@ pub(super) fn told(out: &[Output]) -> BTreeMap<Prefix, String> {
     fib(out).iter().map(of).collect()
 }
 
-/// The routes in use, each with who it is from, and all others.
+/// The routes in use, each with who it is from, and all others, whose order says nothing
+/// ([`Rib::misplaced`]).
 pub(super) fn table(ribs: &[Rib]) -> BTreeSet<String> {
     let families = [V4, AddressFamily::IPV6_UNICAST];
     let each = ribs.iter().flat_map(|r| {
         families.into_iter().flat_map(move |f| {
             r.adj_ribs_in_after(f, None).flat_map(|(p, routes)| {
                 let one = |(i, r): (usize, crate::RouteRef<'_>)| {
-                    format!("{p} {i} {} {:?}", r.peer, r.attrs)
+                    let used = i == 0 && r.held.is_none();
+                    format!("{p} {used} {} {:?}", r.peer, r.attrs)
                 };
                 routes.enumerate().map(one).collect::<Vec<_>>()
             })
@@ -84,6 +86,7 @@ proptest! {
             }
             prop_assert_eq!(told(&a), told(&b));
             prop_assert_eq!(table(&whole), table(&parts));
+            prop_assert!(whole.iter().chain(&parts).all(|r| r.misplaced().is_none()));
         }
         // What the parts have together goes with the routes.
         for rib in &mut parts {
