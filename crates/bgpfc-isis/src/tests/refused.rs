@@ -96,6 +96,34 @@ fn what_others_say_in_our_name_is_put_right() {
     assert!(known(&net, of(1, 0)).unwrap().0 < 5);
 }
 
+/// RFC 5304 §2.1: LSPs of ours from before a start with another password.
+#[test]
+fn what_we_said_under_another_password_is_gone_past() {
+    let key = |secret: &str| {
+        Auth::Keys(vec![Key {
+            id: 4,
+            hash: Hash::Sha1,
+            secret: secret.as_bytes().to_vec(),
+        }])
+    };
+    let mut net = two(key("new"));
+    let before = known(&net, of(1, 0)).unwrap().0;
+    let old =
+        |number: u8, sequence, lifetime| lsp(&key("old"), of(1, number), (sequence, lifetime), &[]);
+    // Not a purge, nor what we never said, nor what would take most of the numbers.
+    net.send(2, 1, &old(0, before + 70, 0));
+    net.send(2, 1, &old(9, before + 70, 1000));
+    net.send(2, 1, &old(0, u32::MAX - 1, 1000));
+    net.run(8 * SECOND);
+    assert_eq!(known(&net, of(1, 0)), Some((before, true)));
+    assert_eq!(known(&net, of(1, 9)), None);
+    net.send(2, 1, &old(0, before + 50, 1000));
+    net.run(8 * SECOND);
+    assert_eq!(known(&net, of(1, 0)), Some((before + 51, true)));
+    assert_eq!(dropped(&net), [Drop::Auth(Refused::Digest); 4]);
+    net.check().unwrap();
+}
+
 #[test]
 fn two_lsps_of_one_number_are_both_forgotten() {
     // §7.3.16.2.
@@ -186,6 +214,14 @@ fn a_purge_has_to_be_signed_and_empty() {
     net.send(2, 1, &purge(&key("right"), &[]));
     net.run(SECOND / 100);
     assert_eq!(known(&net, of(2, 0)), Some((sequence, false)));
+    // RFC 6232 §3: with who it came from, as it does not say who made it.
+    let who = [&[2], &system(1).0[..], &system(2).0[..]].concat();
+    let says_who = |net: &Net| {
+        let mut all = net.routers[&1].database(net.now);
+        let (_, _, tlvs) = all.find(|(_, h, _)| h.entry.id == of(2, 0)).unwrap();
+        tlvs.of(tlv::PURGED_BY).any(|w| w == who)
+    };
+    assert!(says_who(&net));
     // The one whose it was says it again.
     net.run(5 * SECOND);
     assert_eq!(known(&net, of(2, 0)), Some((sequence + 1, true)));

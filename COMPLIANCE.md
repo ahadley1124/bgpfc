@@ -1553,10 +1553,10 @@ stands for the simulated networks of `isis/tests/`.
 | 5303 §3.1, §3.2 | The three-way handshake, with circuit IDs of 32 bits, and without it with who does not know it | MUST | done | isis/hello.rs `peer` | seed `handshake`, sim |
 | 5304 §2 | HMAC-MD5 of hellos, LSPs and lists, over what does not change on the way | MUST | done | isis/auth.rs | isis packets.rs `pdus_are_signed_as_the_rfcs_say`, interop isis.rs |
 | 5304 §2 | A PDU with a wrong digest is dropped, and a purge that is not signed | MUST | done | isis/flood.rs `check_purge` | isis refused.rs `a_purge_has_to_be_signed_and_empty` |
-| 5304 §2.1 | An old LSP of ours with an old password has its number passed | SHOULD | todo | | |
+| 5304 §2.1 | An old LSP of ours with an old password has its number passed, and that is counted | SHOULD | done (1024 times at the most, and to no number that would take most of them) | isis/flood.rs `outbid` | isis refused.rs `what_we_said_under_another_password_is_gone_past` |
 | 5310 §3.1 to §3.5 | HMAC-SHA with Key IDs | MUST | done (with keys of our own choosing first, all taken) | isis/auth.rs | isis packets.rs |
 | 6232 §3 | A purge says who made it | SHOULD | done | isis/flood.rs `purge` | isis refused.rs |
-| 6232 §3 | Who gets one that does not say so adds itself and the sender | SHOULD | todo | | |
+| 6232 §3 | Who gets one that does not say so adds itself and the sender | SHOULD | done | isis/flood.rs `store_with_who` | isis refused.rs `a_purge_has_to_be_signed_and_empty` |
 | 6232 §3, 6233 §3 | An LSP that is alive does not say so, or is dropped | MUST | done | isis/flood.rs `check_purge` | isis refused.rs |
 | 6233 §3 | With authentication, a purge has no more than it may | MUST | done | isis/flood.rs `check_purge` | isis refused.rs |
 
@@ -1632,8 +1632,8 @@ stands for the simulated networks of `rip/tests/`.
 | 2.5 | HMAC-SHA-1, and with SHA-256, SHA-384 and SHA-512 | MUST / SHOULD | done (what BIRD signs with a key longer than a digest is taken too) | rip/auth.rs | packets.rs `a_long_key_is_hashed` |
 | 5.1 | That a key expires is logged with its ID and the interface | MUST | done | rip/engine.rs `look_at_passwords` | routes.rs `keys_are_rolled_over_and_the_last_one_stays` |
 | 5.1 | The last key is used on once it has expired | SHOULD | done | rip/auth.rs `current` | the same |
-| 5.1 | Packets under the old and the new key while keys change | SHOULD | todo | | |
-| 5.1 | A knob to fail then | SHOULD | todo | | |
+| 5.1 | Packets under the old and the new key while keys change | SHOULD | deviates: one packet under one key, as BIRD | | |
+| 5.1 | A knob to fail then | SHOULD | deviates: there is none, as in BIRD; the last key is used on | | |
 
 ## RFC 4861 — Neighbor Discovery, the router's side
 
