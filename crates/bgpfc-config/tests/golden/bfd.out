@@ -361,8 +361,9 @@ Config {
                     ),
                     auth: Some(
                         BfdAuth {
+                            method: Sha1,
                             file: "/etc/bgpfc/bfd.key",
-                            key: None,
+                            keys: [],
                             key_id: 7,
                             meticulous: false,
                         },
@@ -461,8 +462,9 @@ Config {
                     multihop: None,
                     auth: Some(
                         BfdAuth {
+                            method: Sha1,
                             file: "k",
-                            key: None,
+                            keys: [],
                             key_id: 1,
                             meticulous: true,
                         },

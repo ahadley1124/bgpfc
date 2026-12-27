@@ -19,7 +19,7 @@ mod packet;
 mod session;
 mod table;
 
-pub use auth::{Auth, Key};
+pub use auth::{Auth, EVER, Key, Method};
 pub use packet::{DecodeError, Diag, Flags, Packet, State};
 pub use session::{Change, End, Params, Report};
 pub use table::{Arrival, Output, Path, Table};

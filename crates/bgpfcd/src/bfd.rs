@@ -23,10 +23,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, sync_channel};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use bgpfc_bfd::{Arrival, Auth, Change, Diag, Key, Output, Params, Path, State, Table};
-use bgpfc_config::{Config, ast};
+use bgpfc_bfd::{Arrival, Auth, Change, Diag, Key, Method, Output, Params, Path, State, Table};
+use bgpfc_config::Config;
+use bgpfc_config::ast::{self, BfdMethod};
 use bgpfc_control::igp::Asked;
 use bgpfc_sys::UdpReceiver;
 use bgpfc_wire::prefix::Prefix;
@@ -149,20 +150,7 @@ pub(crate) struct Other {
 pub(crate) fn params(bfd: &ast::Bfd) -> Result<Params, String> {
     let auth = match &bfd.auth {
         None => None,
-        Some(a) => Some(Auth {
-            key_id: a.key_id,
-            key: Key::new(&match &a.key {
-                Some(k) => k.0.to_vec(),
-                None => crate::auth::read_key(&a.file, false)?,
-            })
-            .ok_or_else(|| {
-                format!(
-                    "cannot use the key in {} for bfd: it has more than 20 octets",
-                    a.file.display()
-                )
-            })?,
-            meticulous: a.meticulous,
-        }),
+        Some(a) => Some(auth(a)?),
     };
     // Validation holds it to a minute.
     let micros = |n: NonZeroU32| n.saturating_mul(NonZeroU32::new(1000).unwrap_or(n));
@@ -174,6 +162,40 @@ pub(crate) fn params(bfd: &ast::Bfd) -> Result<Params, String> {
         multiplier: bfd.multiplier,
         auth,
     })
+}
+
+fn auth(a: &ast::BfdAuth) -> Result<Auth, String> {
+    let method = match a.method {
+        BfdMethod::Simple => Method::Simple,
+        BfdMethod::Md5 => Method::Md5,
+        BfdMethod::Sha1 => Method::Sha1,
+    };
+    let too_long = |whose: std::fmt::Arguments<'_>| {
+        let most = method.longest_key();
+        format!("cannot use the key {whose} for bfd: it has more than {most} octets")
+    };
+    let mut keys = Vec::new();
+    for k in &a.keys {
+        let key = Key::new(method, k.id, &k.key.0);
+        let mut key = key.ok_or_else(|| too_long(format_args!("{}", k.id)))?;
+        (key.signs, key.accepted) = (k.signs.clone(), k.accepted.clone());
+        keys.push(key);
+    }
+    if keys.is_empty() {
+        let key = Key::new(method, a.key_id, &crate::auth::read_key(&a.file, false)?);
+        keys.push(key.ok_or_else(|| too_long(format_args!("in {}", a.file.display())))?);
+    }
+    Ok(Auth {
+        method,
+        meticulous: a.meticulous,
+        keys,
+    })
+}
+
+/// The seconds since 1970.
+fn wall() -> u64 {
+    let since_1970 = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    since_1970.map_or(0, |d| d.as_secs())
 }
 
 /// The way to the BFD thread.
@@ -332,7 +354,9 @@ impl Service {
             let wait = next.map_or(Duration::from_secs(3600), |at| {
                 at.saturating_duration_since(now)
             });
-            match rx.recv_timeout(wait) {
+            let got = rx.recv_timeout(wait);
+            self.table.set_wall(Instant::now(), wall());
+            match got {
                 Ok(msg) => self.message(msg),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -488,6 +512,10 @@ impl Service {
             match o {
                 Output::Send(path, packet) => self.send(path, &packet),
                 Output::Changed(path, change) => self.changed(path, change),
+                Output::NoKey(path) => bgpfc_log::error!(
+                    "no key for bfd is for this time, and the neighbor takes no packet",
+                    peer = path.remote
+                ),
             }
         }
     }

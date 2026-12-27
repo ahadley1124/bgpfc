@@ -4,7 +4,7 @@
 use std::num::{NonZeroU8, NonZeroU32};
 use std::time::{Duration, Instant};
 
-use crate::auth::Auth;
+use crate::auth::{Auth, Numbered};
 use crate::packet::{Diag, Flags, Packet, State};
 
 /// §6.8.3: the least Desired Min TX Interval of a session that is not Up,
@@ -165,6 +165,10 @@ pub(crate) struct Session {
     /// The last packet without its Poll and Final bits, for the Sequence
     /// Number of Keyed SHA1.
     last_sent: Option<Packet>,
+    /// The time on the wall, in seconds since 1970, at a time of ours: what keys go by.
+    pub(crate) wall: Option<(Instant, u64)>,
+    /// No key was for the time of the last packet, and whether that is news.
+    unsigned: Option<bool>,
     failures: u64,
     rng: Xorshift,
 }
@@ -203,6 +207,8 @@ impl Session {
             sequence: rng.next(),
             received_sequence: None,
             last_sent: None,
+            wall: None,
+            unsigned: None,
             failures: 0,
             rng,
         }
@@ -445,7 +451,11 @@ impl Session {
         match (&self.params.auth, section) {
             (None, None) => Ok(None),
             (Some(auth), Some(section)) => {
-                let sequence = auth.verify(octets, section).ok_or(Discard)?;
+                let wall = self.wall_at(now);
+                let Numbered::By(sequence) = auth.verify(octets, section, wall).ok_or(Discard)?
+                else {
+                    return Ok(None);
+                };
                 // NOTE: §6.7.4 takes the number of the first packet before
                 // it looks at the hash, which would let a forged packet
                 // choose the numbers taken after it. Here the hash is first.
@@ -536,13 +546,30 @@ impl Session {
         let Some(auth) = &self.params.auth else {
             return Packet { flags, ..packet }.encode();
         };
-        // §6.7.4: Meticulous Keyed SHA1 numbers every packet; Keyed SHA1
+        // §6.7.3, §6.7.4: what is meticulous numbers every packet; the others
         // "SHOULD" do it when the contents change.
         if auth.meticulous || self.last_sent != Some(packet) {
             self.sequence = self.sequence.wrapping_add(1);
         }
         self.last_sent = Some(packet);
-        auth.sign(&Packet { flags, ..packet }, self.sequence)
+        let packet = Packet { flags, ..packet };
+        let signed = auth.sign(&packet, self.sequence, self.wall_at(now));
+        // NOTE(interop): without a key for this time it goes out all the same, as with BIRD, and
+        // nobody takes it.
+        self.unsigned = signed.is_none().then(|| self.unsigned.is_none());
+        signed.unwrap_or_else(|| packet.encode())
+    }
+
+    fn wall_at(&self, now: Instant) -> u64 {
+        let since = |(at, wall): (Instant, u64)| {
+            wall.saturating_add(now.saturating_duration_since(at).as_secs())
+        };
+        self.wall.map_or(0, since)
+    }
+
+    /// Whether what goes out now has no key for the first time; asked once.
+    pub(crate) fn is_newly_unsigned(&mut self) -> bool {
+        self.unsigned.as_mut().is_some_and(std::mem::take)
     }
 }
 

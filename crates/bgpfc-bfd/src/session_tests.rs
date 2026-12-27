@@ -1,5 +1,5 @@
 use super::*;
-use crate::auth::Key;
+use crate::auth::{Key, Method};
 use proptest::prelude::*;
 
 const MS: Duration = Duration::from_millis(1);
@@ -447,16 +447,16 @@ fn intervals_are_jittered() {
 fn signed(meticulous: bool) -> Params {
     Params {
         auth: Some(Auth {
-            key_id: 1,
-            key: Key::new(b"k").unwrap(),
+            method: Method::Sha1,
             meticulous,
+            keys: vec![Key::new(Method::Sha1, 1, b"k").unwrap()],
         }),
         ..params(300, 3)
     }
 }
 
 fn give_signed(s: &mut Session, auth: &Auth, state: State, sequence: u32, now: Instant) -> bool {
-    let b = auth.sign(&from(state), sequence);
+    let b = auth.sign(&from(state), sequence, 0).unwrap();
     let (p, section) = Packet::decode(&b).unwrap();
     let before = s.remote.heard;
     drop(s.receive(&p, &b, section, now));
