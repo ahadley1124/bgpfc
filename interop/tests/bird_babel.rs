@@ -284,10 +284,14 @@ impl Tested<'_> {
             std::thread::sleep(Duration::from_secs(1));
             let now = self.outside();
             if now != last {
-                (last, since) = (now, Instant::now());
+                (last, since) = (now.clone(), Instant::now());
             }
+            // `babeld` may keep one that it has lost for a while, and then has another.
+            let is_lost = |(_, seen): &(String, Vec<String>)| {
+                (seen.iter()).any(|l| l.contains(" metric 65535 "))
+            };
             // Longer than any update interval, or most of them.
-            since.elapsed() > Duration::from_secs(20)
+            !now.iter().any(is_lost) && since.elapsed() > Duration::from_secs(20)
         });
         assert!(settled, "{last:#?}");
         self.all()
@@ -317,6 +321,7 @@ impl Tested<'_> {
         let is_up = wait_for(Duration::from_mins(2), up);
         assert!(is_up, "{}\n{:#?}", daemon.log_text(), self.all());
         let known = std::mem::take(theirs);
+        let is_ours = !known.is_empty();
         let mut step = |what: &str, daemon: &Daemon| {
             println!("{}: {what}", program.display());
             let known = known.get(theirs.len());
@@ -339,7 +344,11 @@ impl Tested<'_> {
             .replace("babel_metric = 5;", "babel_metric = 6;");
         fs::write(&self.config, text).unwrap();
         self.ask("configure");
-        assert_eq!(self.ask("show babel neighbors").len(), 4, "it begins anew");
+        // BIRD begins anew for another import filter.
+        if is_ours {
+            let neighbors = self.ask("show babel neighbors");
+            assert_eq!(neighbors.len(), 4, "it begins anew: {neighbors:#?}");
+        }
         step("another file", &daemon);
 
         for (command, said) in [
