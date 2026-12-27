@@ -34,6 +34,8 @@ impl Socket for Ear {
         let d = self.socket.receive(buf)?;
         let between = Between::Udp {
             from: d.from,
+            to: d.to,
+            came: Instant::now(),
             ttl: d.ttl,
             is_cut: d.is_cut || d.len > self.longest,
         };
@@ -403,7 +405,10 @@ impl Speaker for Process {
         now: Instant,
         changed: &mut Changed,
     ) {
-        let Between::Udp { from, ttl, is_cut } = between else {
+        let Between::Udp {
+            from, ttl, is_cut, ..
+        } = between
+        else {
             return;
         };
         let arrived = Arrived {

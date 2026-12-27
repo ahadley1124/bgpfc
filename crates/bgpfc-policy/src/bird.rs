@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use bgpfc_config::Config;
 use bgpfc_config::bird::{
-    self, ChannelFilter, Direct, For, Interface, NextHop as NextHopRule, Settings, Through,
+    self, ChannelFilter, Direct, For, IgpKind, Interface, NextHop as NextHopRule, Settings, Through,
 };
 use bgpfc_filter::run::Nothing;
 use bgpfc_filter::value::{constant, lc_key, path_last};
@@ -190,7 +190,7 @@ impl Names {
 /// Whether any filter for routes asks where they go.
 fn asks_ways(bird: &Settings) -> bool {
     let of_neighbors = bird.filterings.iter().flat_map(|f| &f.channels);
-    let of_igps = bird.igps().map(|(.., export)| export);
+    let of_igps = bird.igps().flat_map(|p| p.export);
     of_neighbors.chain(&bird.kernel).chain(of_igps).any(|c| {
         let mut asks = false;
         if let Through::Filter(f) = &c.through {
@@ -557,6 +557,74 @@ const OSPF: [(&str, &str); 4] = [
     ("RTS_OSPF_EXT2", "E2"),
 ];
 
+/// What [`Known::Source`] has among [`Extra::own`] for a route of Babel, where those of OSPF
+/// and RIP have theirs.
+const BABEL: u8 = 5;
+/// The number of the sequence number of one, which filters and commands are told nothing of.
+const BABEL_SEQNO: u32 = KNOWN + 0xffff;
+
+/// What Babel has found out about a route.
+#[derive(Clone, Copy, Debug)]
+pub struct OfBabel {
+    /// The metric.
+    pub metric: u16,
+    /// The router that it is from.
+    pub router: u64,
+    /// Its sequence number there.
+    pub seqno: u16,
+    /// The neighbor that tells of it.
+    pub from: Ipv6Addr,
+}
+
+impl OfBabel {
+    /// The same as [`Extra::own`] has it, for filters and commands; without `of` for a prefix
+    /// that there is no route to any longer.
+    #[must_use]
+    pub fn kept(of: Option<&OfBabel>) -> Vec<(u32, Box<[u8]>)> {
+        let mut extra = Extra::default();
+        let mut set = |n: Option<u32>, v: Box<[u8]>| extra.set(n.unwrap_or(KNOWN), Some(v));
+        set(number_of(Known::Source), [BABEL].into());
+        if let Some(b) = of {
+            let metric = u32::from(b.metric).to_be_bytes();
+            set(number_of(Known::BabelMetric), metric.into());
+            set(
+                number_of(Known::BabelRouterId),
+                b.router.to_be_bytes().into(),
+            );
+            set(number_of(Known::From), b.from.octets().into());
+            set(Some(BABEL_SEQNO), b.seqno.to_be_bytes().into());
+        }
+        extra.own
+    }
+}
+
+/// Whether `extra` is of a route of Babel.
+fn is_babel(extra: &Extra) -> bool {
+    number_of(Known::Source).and_then(|n| extra.get(n)) == Some(&[BABEL])
+}
+
+/// The octets that a route of Babel has for `k`.
+fn babel_octets<const N: usize>(extra: &Extra, k: Known) -> Option<[u8; N]> {
+    extra.get(number_of(k)?)?.first_chunk().copied()
+}
+
+/// The router that a route of Babel is from, as it is written.
+fn babel_router(extra: &Extra) -> Option<String> {
+    let octets: [u8; 8] = babel_octets(extra, Known::BabelRouterId)?;
+    let octets = octets.map(|o| format!("{o:02x}"));
+    Some(octets.join(":"))
+}
+
+/// What the line of a route of Babel has after its name.
+fn babel_line(extra: &Extra, preference: u32) -> String {
+    let metric = babel_octets(extra, Known::BabelMetric).map(u32::from_be_bytes);
+    // RFC 8966 §3.2.4: infinity.
+    let metric = metric.unwrap_or(0xffff);
+    let router = babel_router(extra);
+    let router = router.unwrap_or_else(|| ["00"; 8].join(":"));
+    format!(" ({preference}/{metric}) [{router}]")
+}
+
 impl OfOspf {
     /// The same as [`Extra::own`] has it, for filters and commands.
     #[must_use]
@@ -580,6 +648,9 @@ impl OfOspf {
 /// What `source` is of a route that another protocol has found, as commands show it.
 #[must_use]
 pub fn igp_source(extra: &Extra) -> &'static str {
+    if is_babel(extra) {
+        return "Babel";
+    }
     let shown = ["OSPF", "OSPF-IA", "OSPF-E1", "OSPF-E2", "RIP"];
     igp_kind(extra).map_or(shown[0], |k| shown[usize::from(k)])
 }
@@ -590,7 +661,12 @@ fn igp_kind(extra: &Extra) -> Option<u8> {
     v.first().copied().filter(|k| *k <= RIP)
 }
 
-/// The neighbor that a route of RIP is from, if that is told.
+/// The same as filters have it.
+fn babel_router_text(extra: &Extra) -> Value {
+    babel_router(extra).map_or(Value::Void, |r| Value::Text(r.into()))
+}
+
+/// The neighbor that a route of RIP or Babel is from, if that is told.
 #[must_use]
 pub fn told_by(extra: &Extra) -> Option<IpAddr> {
     match decoded(Type::Ip, extra.get(number_of(Known::From)?)?) {
@@ -600,9 +676,13 @@ pub fn told_by(extra: &Extra) -> Option<IpAddr> {
 }
 
 /// What the line of a route that another protocol has found has after its name, if it is one:
-/// as in ` E2 (150/10/10000) [4d] [192.0.2.1]`, or ` (120/6) [004d]`.
+/// as in ` E2 (150/10/10000) [4d] [192.0.2.1]`, ` (120/6) [004d]` or
+/// ` (130/96) [00:00:00:00:c0:00:02:01]`.
 #[must_use]
 pub fn igp_line(extra: &Extra, preference: u32) -> Option<String> {
+    if is_babel(extra) {
+        return Some(babel_line(extra, preference));
+    }
     let kind = igp_kind(extra)?;
     let int = |k: Known| {
         let v = extra.get(number_of(k)?)?;
@@ -658,6 +738,7 @@ pub fn shown(
                 3 => "low".to_owned(),
                 _ => "medium".to_owned(),
             },
+            (Attribute::Known(Known::BabelRouterId), _) => babel_router(extra)?,
             _ => bgpfc_filter::run::plain(&value),
         };
         Some((name, text))
@@ -712,6 +793,7 @@ impl Seen<'_> {
                 Value::Int(2) => "RTS_DEVICE",
                 _ => "RTS_INHERIT",
             },
+            Some(LocalSource::Learned) if self.extra().is_some_and(is_babel) => "RTS_BABEL",
             Some(LocalSource::Learned) => {
                 let kind = self.extra().and_then(igp_kind);
                 let of = |k| OSPF.get(usize::from(k)).map_or("RTS_RIP", |o| o.0);
@@ -797,6 +879,7 @@ impl Seen<'_> {
                 let from = self.extra().and_then(|e| e.from.or_else(|| told_by(e)));
                 from.map_or(Value::Void, Value::Ip)
             }
+            Known::BabelRouterId => self.extra().map_or(Value::Void, babel_router_text),
             Known::From => Value::Ip(self.from.0),
             Known::Dest => match now!(a => a.forward(), a.marks.forward) {
                 Forward::Discard => {
@@ -1064,8 +1147,8 @@ impl bgpfc_filter::Route for Seen<'_> {
                 );
             }
             (Known::Otc, Value::Int(n)) => self.attrs().otc = Some(Asn(*n)),
-            // Routes of several protocols of RIP are compared by it.
-            (Known::RipMetric, Value::Int(n)) => {
+            // Routes of several protocols of RIP are compared by it, and those of Babel.
+            (Known::RipMetric | Known::BabelMetric, Value::Int(n)) => {
                 self.attrs().extra.get_or_insert_default().rank = *n;
                 return self.set_own(a, Some(&v));
             }
@@ -1287,8 +1370,8 @@ fn decoded(of: Type, v: &[u8]) -> Value {
     found.unwrap_or(Value::Void)
 }
 
-/// Say that a filter went wrong, but not without end.
-fn complain(filter: &Filter, route: &Route<'_>, (line, what): &(u32, String)) {
+/// Whether there may be a line about a filter: not without end.
+fn may_say() -> bool {
     static LINES: AtomicU64 = AtomicU64::new(0);
     // The second and how many lines there were in it.
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -1296,9 +1379,17 @@ fn complain(filter: &Filter, route: &Route<'_>, (line, what): &(u32, String)) {
     let last = LINES.load(Relaxed);
     let next = if last >> 8 == now >> 8 { last + 1 } else { now };
     if next & 0xff >= MOST_LINES {
-        return;
+        return false;
     }
     LINES.store(next, Relaxed);
+    true
+}
+
+/// Say that a filter went wrong.
+fn complain(filter: &Filter, route: &Route<'_>, (line, what): &(u32, String)) {
+    if !may_say() {
+        return;
+    }
     let name = filter.name.as_deref().unwrap_or("(unnamed)");
     bgpfc_log::warn!(
         "filter failed, and rejects the route",
@@ -1485,6 +1576,103 @@ fn own_next_hop(c: &ChannelFilter, ours: IpAddr, seen: &mut Seen<'_>) {
     }
 }
 
+/// What the protocols of `bgpfc-igpd` tell others of a route that their filter lets through.
+impl Seen<'_> {
+    fn own_int(&self, k: Known) -> Option<u32> {
+        match self.own(Attribute::Known(k)) {
+            Value::Int(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// NOTE(interop): the defaults are BIRD's: a metric of the second type, 10000, unless a
+    /// filter has set one; and with metrics of both types the second is one more.
+    fn for_ospf(&self) -> Told {
+        /// The most that there is room for (RFC 2328 §A.4.5), which is unreachable.
+        const INFINITY: u32 = 0x00ff_ffff;
+        let int = |k| self.own_int(k);
+        let (first, second) = (int(Known::OspfMetric1), int(Known::OspfMetric2));
+        let mut metric = second.unwrap_or(10_000).min(INFINITY);
+        let type_2 = second.is_some() || first.is_none();
+        if first.is_some_and(|n| n > 0) && metric < INFINITY {
+            metric += 1;
+        }
+        Told {
+            type_2,
+            is_its_own: false,
+            metric: match first {
+                Some(n) if !type_2 => n.min(INFINITY),
+                _ => metric,
+            },
+            tag: int(Known::OspfTag).unwrap_or(0),
+            // The RIB knows.
+            via: None,
+            of: None,
+        }
+    }
+
+    /// NOTE(interop): a metric of 1 unless a filter has set one, as in BIRD.
+    fn for_rip(&self, is_its_own: bool) -> Told {
+        Told {
+            type_2: false,
+            is_its_own,
+            metric: self.own_int(Known::RipMetric).unwrap_or(1),
+            tag: self.own_int(Known::RipTag).unwrap_or(0),
+            via: None,
+            of: None,
+        }
+    }
+
+    /// Router advertisements have a preference and a lifetime ([`Told`]).
+    fn for_radv(&self) -> Told {
+        // The names of the preferences have these numbers (`bgpfc_filter::value`).
+        let preference = match self.own(Attribute::Known(Known::RadvPreference)) {
+            Value::Enum(_, n) => Some(u32::from(n)),
+            _ => None,
+        };
+        let lifetime = self.own_int(Known::RadvLifetime);
+        Told {
+            type_2: lifetime.is_some(),
+            is_its_own: false,
+            metric: preference.map_or(0, |n| n + 1),
+            tag: lifetime.unwrap_or(0),
+            via: None,
+            of: None,
+        }
+    }
+
+    /// NOTE(interop): as in BIRD, a route of another protocol has a metric of 0 unless a filter
+    /// has set one; and that of one of Babel's own is what the filter has made of it.
+    fn for_babel(&self, is_its_own: bool) -> Option<Told> {
+        /// RFC 8966 §4.6.9.
+        const INFINITY: u32 = 0xffff;
+        let metric = self.own_int(Known::BabelMetric).unwrap_or(0);
+        if metric > INFINITY && may_say() {
+            bgpfc_log::warn!(
+                "invalid babel_metric, and the route is told of as gone",
+                metric = metric,
+                prefix = self.route.prefix
+            );
+        }
+        let of = if is_its_own {
+            let e = self.extra()?;
+            let router = babel_octets(e, Known::BabelRouterId).map(u64::from_be_bytes)?;
+            let seqno = e.get(BABEL_SEQNO)?.first_chunk().copied();
+            Some((router, seqno.map(u16::from_be_bytes)?))
+        } else {
+            None
+        };
+        Some(Told {
+            type_2: false,
+            is_its_own,
+            metric: metric.min(INFINITY),
+            tag: 0,
+            via: None,
+            of,
+        })
+    }
+}
+
 /// What goes to the kernel.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Kernel {
@@ -1508,7 +1696,8 @@ pub(crate) struct Kernel {
 struct Telling {
     /// Its place among all protocols.
     source: u16,
-    export: ChannelFilter,
+    /// By family.
+    channels: Vec<ChannelFilter>,
     /// What it is.
     speaks: Speaks,
 }
@@ -1518,6 +1707,7 @@ struct Telling {
 enum Speaks {
     Ospf,
     Rip,
+    Babel,
     /// Router advertisements, which take this route and, if so, all others.
     Radv(Option<Prefix>, bool),
 }
@@ -1542,18 +1732,21 @@ impl Kernel {
             says_how,
             has_metrics: metric == 0,
             igps: (b.igps())
-                .map(|(_, source, export)| {
-                    let mut radv = b.radv.iter().filter(|r| r.source == source);
-                    let speaks = match radv.next() {
-                        Some(r) => Speaks::Radv(r.run.trigger, r.run.propagates),
-                        None if b.rip.iter().any(|r| r.source == source) => Speaks::Rip,
-                        None => Speaks::Ospf,
-                    };
-                    Telling {
-                        source,
-                        export: export.clone(),
-                        speaks,
-                    }
+                .map(|p| Telling {
+                    source: p.source,
+                    channels: p.export.to_vec(),
+                    speaks: match p.kind {
+                        IgpKind::Ospf => Speaks::Ospf,
+                        IgpKind::Rip => Speaks::Rip,
+                        IgpKind::Babel => Speaks::Babel,
+                        IgpKind::Radv => {
+                            let run = b.radv.iter().find(|r| r.source == p.source).map(|r| &r.run);
+                            Speaks::Radv(
+                                run.and_then(|r| r.trigger),
+                                run.is_some_and(|r| r.propagates),
+                            )
+                        }
+                    },
                 })
                 .collect(),
             crossings: (b.crossings.iter())
@@ -1595,27 +1788,21 @@ impl Kernel {
 
     /// Whether and how the protocol in the place `igp` tells others of `route`.
     ///
-    /// NOTE(interop): the defaults are BIRD's: for OSPF a metric of the second type, 10000,
-    /// unless a filter has set one, and with metrics of both types the second is one more; and
-    /// for RIP a metric of 1. OSPF tells of its own routes by itself, and RIP of those that the
-    /// filter lets out.
+    /// Of a route of its own OSPF tells by itself, and RIP and Babel only as the filter says here,
+    /// but for one of Babel's that leads nowhere.
     pub(crate) fn told(&self, igp: usize, names: &Names, route: &Route<'_>) -> Option<Told> {
-        /// The most that there is room for (RFC 2328 §A.4.5), which is unreachable.
-        const INFINITY: u32 = 0x00ff_ffff;
-        let Telling {
-            source,
-            export: c,
-            speaks,
-        } = self.igps.get(igp)?;
+        let p = self.igps.get(igp)?;
+        let c = p.channels.iter().find(|c| c.family == route.family)?;
         let is_learned = LocalSource::of(route.neighbor) == Some(LocalSource::Learned);
         let source_of_it = route.attrs.extra().and_then(|e| e.source);
-        let is_its_own = is_learned && source_of_it == Some(*source);
-        let is_wanted = match speaks {
+        let is_its_own = is_learned && source_of_it == Some(p.source);
+        let is_wanted = match p.speaks {
             Speaks::Ospf => !is_its_own,
             Speaks::Rip => true,
-            Speaks::Radv(trigger, all) => *all || *trigger == Some(route.prefix),
+            Speaks::Babel => !is_its_own || route.attrs.forward() != Forward::Discard,
+            Speaks::Radv(trigger, all) => all || trigger == Some(route.prefix),
         };
-        if !is_wanted || c.family != route.family {
+        if !is_wanted {
             return None;
         }
         if c.within.is_some_and(|w| !w.contains(&route.prefix)) || c.through == Through::None {
@@ -1637,54 +1824,12 @@ impl Kernel {
         {
             return None;
         }
-        let int = |k| match seen.own(Attribute::Known(k)) {
-            Value::Int(n) => Some(n),
-            _ => None,
-        };
-        match speaks {
-            Speaks::Ospf => {}
-            Speaks::Rip => {
-                return Some(Told {
-                    type_2: false,
-                    is_its_own,
-                    metric: int(Known::RipMetric).unwrap_or(1),
-                    tag: int(Known::RipTag).unwrap_or(0),
-                    via: None,
-                });
-            }
-            Speaks::Radv(..) => {
-                // The names of the preferences have these numbers (`bgpfc_filter::value`).
-                let preference = match seen.own(Attribute::Known(Known::RadvPreference)) {
-                    Value::Enum(_, n) => Some(u32::from(n)),
-                    _ => None,
-                };
-                let lifetime = int(Known::RadvLifetime);
-                return Some(Told {
-                    type_2: lifetime.is_some(),
-                    is_its_own: false,
-                    metric: preference.map_or(0, |n| n + 1),
-                    tag: lifetime.unwrap_or(0),
-                    via: None,
-                });
-            }
+        match p.speaks {
+            Speaks::Ospf => Some(seen.for_ospf()),
+            Speaks::Rip => Some(seen.for_rip(is_its_own)),
+            Speaks::Babel => seen.for_babel(is_its_own),
+            Speaks::Radv(..) => Some(seen.for_radv()),
         }
-        let (first, second) = (int(Known::OspfMetric1), int(Known::OspfMetric2));
-        let mut metric = second.unwrap_or(10_000).min(INFINITY);
-        let type_2 = second.is_some() || first.is_none();
-        if first.is_some_and(|n| n > 0) && metric < INFINITY {
-            metric += 1;
-        }
-        Some(Told {
-            type_2,
-            is_its_own,
-            metric: match first {
-                Some(n) if !type_2 => n.min(INFINITY),
-                _ => metric,
-            },
-            tag: int(Known::OspfTag).unwrap_or(0),
-            // The RIB knows.
-            via: None,
-        })
     }
 
     /// What the `l3vpn` protocol in the place `source` makes of `route` on the way to its other

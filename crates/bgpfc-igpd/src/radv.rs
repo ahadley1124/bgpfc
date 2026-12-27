@@ -27,6 +27,8 @@ impl Socket for RouterSocket {
         let d = RouterSocket::receive(self, buf)?;
         let between = Between::Udp {
             from: d.from,
+            to: d.to,
+            came: Instant::now(),
             ttl: d.ttl,
             is_cut: d.is_cut,
         };

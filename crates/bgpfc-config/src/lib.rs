@@ -30,6 +30,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ast;
+pub mod babel;
 pub mod bird;
 pub mod community;
 pub mod diff;

@@ -1,6 +1,6 @@
-//! What bgpfcd and the `bgpfc-igpd` that it has started for the `ospf` and `rip` protocols of a
-//! file in BIRD's language say to each other (`docs/bird.md`): a line of text for each thing,
-//! over a pair of sockets. The routes come to bgpfcd, whose table is the one that there is, and
+//! What bgpfcd and the `bgpfc-igpd` that it has started for the `ospf`, `rip` and `babel`
+//! protocols of a file in BIRD's language say to each other (`docs/bird.md`): a line of text
+//! for each thing, over a pair of sockets. The routes come to bgpfcd, whose table is the one that there is, and
 //! what these protocols are to tell of others goes back.
 //!
 //! ```
@@ -12,7 +12,7 @@
 //! ```
 
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use bgpfc_wire::prefix::Prefix;
@@ -62,6 +62,32 @@ pub struct Path {
     pub hops: Vec<(Way, u16)>,
 }
 
+/// What Babel has found for a prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BabelPath {
+    /// This route.
+    Route(BabelRoute),
+    /// None any longer: packets for it are to go nowhere for a while.
+    Unreachable,
+}
+
+/// A route of Babel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BabelRoute {
+    /// How far it is.
+    pub metric: u16,
+    /// The router that it is from.
+    pub router: u64,
+    /// Its sequence number there.
+    pub seqno: u16,
+    /// The neighbor that tells of it.
+    pub from: Ipv6Addr,
+    /// The next hop.
+    pub gateway: IpAddr,
+    /// The number of the interface to it.
+    pub interface: u32,
+}
+
 /// What a protocol tells others of a route. For router advertisements `metric` is 0, or 1, 2 or 4
 /// for a preference that is medium, high or low, and `type_2` says whether `tag` is a lifetime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +102,9 @@ pub struct Told {
     pub tag: u32,
     /// Where the route goes itself, if it is to a neighbor.
     pub via: Option<Way>,
+    /// Of a route that Babel has found itself: the router that it is from and its sequence
+    /// number there.
+    pub of: Option<(u64, u16)>,
 }
 
 /// What `bgpfc-igpd` says.
@@ -89,6 +118,15 @@ pub enum Said {
         prefix: Prefix,
         /// The route.
         path: Option<Path>,
+    },
+    /// A protocol of Babel has this now. That it has nothing is said as with OSPF.
+    Babel {
+        /// The name of the protocol.
+        protocol: String,
+        /// The destination.
+        prefix: Prefix,
+        /// What it has.
+        path: BabelPath,
     },
     /// Whether a protocol has a neighbor that knows all that it does.
     Neighbors {
@@ -187,6 +225,23 @@ impl fmt::Display for Said {
                     write!(f, "*{weight}")
                 })
             }
+            Said::Babel {
+                protocol,
+                prefix,
+                path: BabelPath::Unreachable,
+            } => write!(f, "unreachable {protocol} {prefix}"),
+            Said::Babel {
+                protocol,
+                prefix,
+                path: BabelPath::Route(r),
+            } => {
+                write!(
+                    f,
+                    "babel {protocol} {prefix} {} {:x} {} {}",
+                    r.metric, r.router, r.seqno, r.from
+                )?;
+                write_way(f, &(Some(r.gateway), r.interface))
+            }
             Said::Neighbors { protocol, any } => {
                 write!(
                     f,
@@ -225,6 +280,9 @@ impl fmt::Display for Asked {
                     _ => "1",
                 };
                 write!(f, "tell {protocol} {prefix} {kind} {} {}", t.metric, t.tag)?;
+                if let Some((router, seqno)) = t.of {
+                    write!(f, " {router:x}/{seqno}")?;
+                }
                 t.via.iter().try_for_each(|way| write_way(f, way))
             }
             Asked::Configure(router, names, file) => {
@@ -259,6 +317,18 @@ impl<'a> Words<'a> {
     fn read<T: FromStr>(&mut self) -> Result<T, Unread> {
         let word = self.word()?;
         word.parse().map_err(|_| self.unread())
+    }
+
+    /// The router and the sequence number of a route of Babel, if they come next.
+    fn source(&mut self) -> Result<Option<(u64, u16)>, Unread> {
+        let next = self.1.clone().next().and_then(|w| w.split_once('/'));
+        let Some((router, seqno)) = next else {
+            return Ok(None);
+        };
+        self.word()?;
+        let router = u64::from_str_radix(router, 16).ok();
+        let of = router.zip(seqno.parse().ok());
+        of.map(Some).ok_or_else(|| self.unread())
     }
 
     /// The next way, if there is one.
@@ -322,6 +392,36 @@ impl FromStr for Said {
                     sessions.push((ours, its, on));
                 }
                 Ok(Said::Watched { protocol, sessions })
+            }
+            "unreachable" => {
+                let gone = Said::Babel {
+                    protocol: words.word()?.to_owned(),
+                    prefix: words.read()?,
+                    path: BabelPath::Unreachable,
+                };
+                words.end(gone)
+            }
+            "babel" => {
+                let protocol = words.word()?.to_owned();
+                let prefix = words.read()?;
+                let (metric, router) = (words.read()?, words.word()?);
+                let router = u64::from_str_radix(router, 16).map_err(|_| words.unread())?;
+                let (seqno, from) = (words.read()?, words.read()?);
+                let Some((Some(gateway), interface)) = words.way()? else {
+                    return Err(words.unread());
+                };
+                words.end(Said::Babel {
+                    protocol,
+                    prefix,
+                    path: BabelPath::Route(BabelRoute {
+                        metric,
+                        router,
+                        seqno,
+                        from,
+                        gateway,
+                        interface,
+                    }),
+                })
             }
             "gone" => {
                 let gone = Said::Route {
@@ -394,6 +494,7 @@ impl FromStr for Asked {
                     is_its_own: kind == "own",
                     metric: words.read()?,
                     tag: words.read()?,
+                    of: words.source()?,
                     via: words.way()?,
                 })
             }
@@ -440,6 +541,19 @@ mod tests {
             sessions,
         };
         let session = |ours: &str, its: &str| (ours.parse().unwrap(), its.parse().unwrap(), 3);
+        let babel = |path| Said::Babel {
+            protocol: "b".to_owned(),
+            prefix: "10.0.0.0/8".parse().unwrap(),
+            path,
+        };
+        let found = BabelPath::Route(BabelRoute {
+            metric: 96,
+            router: 0xc000_0201,
+            seqno: 7,
+            from: "fe80::2".parse().unwrap(),
+            gateway: "10.0.0.2".parse().unwrap(),
+            interface: 3,
+        });
         let two = vec![
             session("10.0.0.1", "10.0.0.2"),
             session("fe80::1", "fe80::2"),
@@ -448,6 +562,8 @@ mod tests {
             route(Some(path)),
             route(Some(rip)),
             route(None),
+            babel(found),
+            babel(BabelPath::Unreachable),
             neighbors,
             watched(two),
             watched(Vec::new()),
@@ -466,6 +582,11 @@ mod tests {
             metric: 10_000,
             tag: 0,
             via: Some((Some("10.0.0.1".parse().unwrap()), 7)),
+            of: None,
+        };
+        let of = Told {
+            of: Some((0xc000_0201, 65_535)),
+            ..told
         };
         let file = "/etc/a name/bird.conf".to_owned();
         let own = Told {
@@ -483,6 +604,7 @@ mod tests {
         for asked in [
             tell(Some(told)),
             tell(Some(own)),
+            tell(Some(of)),
             tell(None),
             lost,
             configure,
@@ -503,6 +625,10 @@ mod tests {
             "route o 10.0.0.0/8 I 1 2 3 4.4.4.4 x%1",
             "route o 10.0.0.0/8 I 1 2 3 4.4.4.4 %1*x",
             "gone o 10.0.0.0/8 x",
+            "babel b 10.0.0.0/8 1 xyz 3 fe80::1 fe80::1%3",
+            "babel b 10.0.0.0/8 1 2 3 fe80::1 %3",
+            "babel b 10.0.0.0/8 1 2 3 10.0.0.1 fe80::1%3",
+            "unreachable b 10.0.0.0/8 1",
             "watch o 10.0.0.1",
             "watch o 10.0.0.1-10.0.0.2",
             "watch o 10.0.0.1-x%3",
@@ -513,6 +639,8 @@ mod tests {
             "",
             "tell o 10.0.0.0/8 2 1",
             "forget o x",
+            "tell o 10.0.0.0/8 2 1 0 12/x",
+            "tell o 10.0.0.0/8 2 1 0 12/70000",
             "say o 10.0.0.0/8",
             "lost o",
             "lost o %3",

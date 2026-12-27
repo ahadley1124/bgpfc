@@ -135,6 +135,8 @@ client, a small localhost HTTP/JSON API for inspecting the running daemon, and
   For a configuration in BIRD's language it speaks RIP and RIPng as well (RFC 2453, RFC 2080),
   with digests (RFC 4822) and demand circuits (RFC 2091), and sends router advertisements
   (RFC 4861, RFC 4191, RFC 8106).
+  It speaks Babel for one too (RFC 8966), with authentication (RFC 8967), costs by delay
+  (RFC 9616) and IPv4 through IPv6 (RFC 9229), tested against BIRD and FRR.
 - Flow specifications (RFC 8955, RFC 8956), with `families ipv4-flowspec` or
   `ipv6-flowspec`: rules that say which traffic to filter, used and handed on
   only if the traffic is their sender's (RFC 9117); tested with GoBGP, BIRD and
@@ -421,12 +423,13 @@ crates/
   bgpfc-sidecar  Routinator as a supervised child process (restart back-off, stop)
   bgpfc-prof     profiling counters and histograms (only with --features profiling)
   bgpfc-bench    load generator, benchmark harness, micro-benchmarks (dev tooling)
-  bgpfc-crypto   MD5, SHA-1 and SHA-2, HMAC with them, and ECDSA with P-256
+  bgpfc-crypto   MD5, SHA-1 and SHA-2, HMAC with them, BLAKE2, and ECDSA with P-256
   bgpfc-igp      what OSPF and IS-IS share: checksum, back-off, next hops
   bgpfc-ospf     OSPF versions 2 and 3: packets, database, routes (no I/O, time injected)
   bgpfc-isis     IS-IS: PDUs, database, routes (no I/O, time injected)
   bgpfc-radv     router advertisements: packets, and when they are sent (no I/O, time injected)
   bgpfc-rip      RIP and RIPng: packets, authentication, routes (no I/O, time injected)
+  bgpfc-babel    Babel: packets, authentication, routes (no I/O, time and randomness injected)
   bgpfcd         daemon binary
   bgpfc-igpd     the IGP daemon (docs/igp.md)
   bgpfcctl       CLI binary

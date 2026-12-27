@@ -27,6 +27,7 @@ use bgpfc_wire::prefix::Prefix;
 
 use crate::daemon::{Daemon, Msg};
 use crate::ospf::{Process, STUBNETS};
+use crate::show_babel;
 
 /// The lines of an answer, each with its number, and the last one.
 pub(crate) type Answer = (Vec<(u16, String)>, (u16, String));
@@ -139,6 +140,7 @@ pub(crate) fn answer(d: &mut Daemon, command: &Command, time: Option<&TimeFormat
             interface,
             ..
         } => a.radv(d, name.as_deref(), interface.as_deref()),
+        Command::ShowBabel(b) => return show_babel::answer(d, b),
         Command::ShowOther { kind, .. } => (code::PARSE_ERROR, not_running(kind)),
         _ => (
             code::DENIED,

@@ -31,6 +31,10 @@ pub(crate) enum Between {
     Udp {
         /// Who sent it.
         from: SocketAddr,
+        /// To which address, if that is known.
+        to: Option<IpAddr>,
+        /// When it came.
+        came: Instant,
         /// The TTL or hop limit that it came with.
         ttl: Option<u8>,
         /// Whether it is longer than the interface takes them.

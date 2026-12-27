@@ -76,8 +76,9 @@ fn filters_say_how_hosts_are_told() {
             metric,
             tag,
             via,
+            of: router,
         } = told(igp, prefix, &mut rib)?;
-        assert!(!is_its_own && via.is_none());
+        assert!(!is_its_own && via.is_none() && router.is_none());
         Some((metric, type_2.then_some(tag)))
     };
     assert_eq!(of(1, "2001:db8:1::/48"), Some((2, Some(60))));

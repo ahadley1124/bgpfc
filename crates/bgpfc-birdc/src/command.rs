@@ -223,6 +223,43 @@ pub struct ShowOspf {
     pub interface: Option<String>,
 }
 
+/// What `show babel` is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Babel {
+    /// Its interfaces.
+    Interfaces,
+    /// Its neighbors.
+    Neighbors,
+    /// The prefixes that it knows of.
+    Entries,
+    /// The routes to them that neighbors tell of.
+    Routes,
+}
+
+impl Babel {
+    /// The word for it.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Babel::Interfaces => "interfaces",
+            Babel::Neighbors => "neighbors",
+            Babel::Entries => "entries",
+            Babel::Routes => "routes",
+        }
+    }
+}
+
+/// `show babel`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShowBabel {
+    /// What of it.
+    pub what: Babel,
+    /// Of the protocol with this name.
+    pub name: Option<String>,
+    /// On the interfaces whose name matches.
+    pub interface: Option<String>,
+}
+
 /// How times are shown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TimeFormat {
@@ -291,6 +328,8 @@ pub enum Command {
     ShowMplsRanges(Vec<String>),
     /// `show ospf`.
     ShowOspf(ShowOspf),
+    /// `show babel`.
+    ShowBabel(ShowBabel),
     /// Something of a protocol that has commands of its own.
     ShowOther {
         /// Which kind of protocol.
@@ -811,15 +850,24 @@ fn other(t: &mut Tokens) -> Result<Command, String> {
             interface: if on_interfaces { text(t) } else { None },
         }));
     }
+    if t.word("babel") {
+        let all = [
+            Babel::Interfaces,
+            Babel::Neighbors,
+            Babel::Entries,
+            Babel::Routes,
+        ];
+        let what = all.into_iter().find(|w| t.word(w.word()));
+        return Ok(Command::ShowBabel(ShowBabel {
+            what: what.ok_or_else(|| t.unexpected())?,
+            name: name(t),
+            interface: text(t),
+        }));
+    }
     let found = {
-        let kinds: [(&str, &str, &[&str]); 3] = [
+        let kinds: [(&str, &str, &[&str]); 2] = [
             ("rip", "RIP", &["interfaces", "neighbors"]),
             ("radv", "RAdv", &["interfaces"]),
-            (
-                "babel",
-                "Babel",
-                &["interfaces", "neighbors", "entries", "routes"],
-            ),
         ];
         let mut found = None;
         for (word, kind, what) in kinds {
@@ -1179,6 +1227,15 @@ mod tests {
                 interface: None,
             })
         );
+        assert_eq!(
+            p("show babel neighbors babel1 \"eth*\""),
+            Command::ShowBabel(ShowBabel {
+                what: Babel::Neighbors,
+                name: Some("babel1".to_owned()),
+                interface: Some("eth*".to_owned()),
+            })
+        );
+        assert!(Command::parse("show babel").is_err());
         assert_eq!(
             p("debug all { states, packets }"),
             Command::Debug {

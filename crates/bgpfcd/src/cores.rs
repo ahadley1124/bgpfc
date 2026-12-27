@@ -587,7 +587,9 @@ fn answer(query: &RibQuery, answers: Vec<RibReply>) -> Option<RibReply> {
         RibQuery::Crossed => RibReply::Crossed(Vec::new(), 0),
         RibQuery::LabelsGiven(_) => RibReply::LabelsGiven(joined(lists!(LabelsGiven), |_, _| {})?),
         RibQuery::Told(_) => RibReply::Told(joined(lists!(Told), |all, other| {
-            all.iter_mut().zip(other).for_each(|(a, b)| *a += b);
+            for (a, b) in all.iter_mut().zip(other) {
+                *a = [a[0] + b[0], a[1] + b[1]];
+            }
         })?),
         RibQuery::NextHops => RibReply::NextHops(joined(lists!(NextHops), |all, other| {
             join_next_hops(&mut all.next_hops, other.next_hops);

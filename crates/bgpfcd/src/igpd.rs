@@ -1,7 +1,8 @@
-//! OSPF and RIP for a file in BIRD's language (`docs/bird.md`): a `bgpfc-igpd` of our own speaks them,
-//! which bgpfcd starts, and starts again should it end, and which ends with bgpfcd. A fault in
-//! it leaves BGP alone. Its routes come to the RIB thread like any others, and what it is to
-//! tell its neighbors of the others goes back, a line for each ([`bgpfc_control::igp`]).
+//! OSPF, RIP, Babel and router advertisements for a file in BIRD's language (`docs/bird.md`): a
+//! `bgpfc-igpd` of our own speaks them, which bgpfcd starts, and starts again should it end, and
+//! which ends with bgpfcd. A fault in it leaves BGP alone. Its routes come to the RIB thread like
+//! any others, and what it is to tell its neighbors goes back, a line for each
+//! ([`bgpfc_control::igp`]).
 //!
 //! # Threads
 //! One starts the process, reads what it says and waits for it; one writes to it, so that the
@@ -22,9 +23,9 @@ use bgpfc_bfd::Params;
 use bgpfc_birdc::reply::Line;
 use bgpfc_config::Config;
 use bgpfc_config::bird::Interface;
-use bgpfc_control::igp::{self, Asked, Kind, Path, Said};
+use bgpfc_control::igp::{self, Asked, BabelPath, Kind, Path, Said};
 use bgpfc_log::Level;
-use bgpfc_policy::{OfOspf, OfRip};
+use bgpfc_policy::{OfBabel, OfOspf, OfRip};
 use bgpfc_rib::local::Learned;
 use bgpfc_rib::{Rib, Sink};
 use bgpfc_wire::prefix::Prefix;
@@ -52,7 +53,7 @@ const ANSWER: Duration = Duration::from_secs(10);
 const GREETING: Duration = Duration::from_mins(1);
 
 /// A route of the protocol with this name, or that there is none.
-pub(crate) type Found = (String, Prefix, Option<Path>);
+pub(crate) type Found = (String, Prefix, Option<Learned>);
 
 /// What it is started with.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,9 +83,9 @@ pub(crate) enum IgpMsg {
 
 /// The same with the numbers that the RIB has for the protocols.
 pub(crate) enum Told {
-    /// Each goes by the second number, and no longer by the first. If it is not the same
-    /// protocols as before in the same order, they are to be told everything again.
-    Moved(Vec<(u16, u16)>, bool),
+    /// Each goes by the second number, and no longer by the first; and the one in each place
+    /// among them is in this one now, or gone.
+    Moved(Vec<(u16, u16)>, Vec<Option<usize>>),
     /// These routes.
     Learned(Vec<(u16, Routes)>),
     /// Everything is to be told again.
@@ -95,9 +96,10 @@ impl Told {
     /// Have `rib` do what they ask for.
     pub(crate) fn heed(self, rib: &mut Rib, now: Instant, out: &mut impl Sink) {
         match self {
-            Told::Moved(moved, are_others) => {
+            Told::Moved(moved, places) => {
+                rib.move_igps(&places);
                 rib.learn_from(&moved, now, out);
-                rib.tell_igps(are_others, out);
+                rib.tell_igps(false, out);
             }
             Told::Learned(all) => {
                 for (source, routes) in all {
@@ -134,6 +136,7 @@ impl Igps {
                 metric: t.metric,
                 tag: t.tag,
                 via: t.via.map(|(a, i)| (Some(bgpfc_wire::scope::raw(a)), i)),
+                of: t.of,
             }),
         });
     }
@@ -146,16 +149,16 @@ impl Igps {
                     let now = names.iter().find(|n| n.0 == *name)?;
                     Some((*was, now.1))
                 };
+                let place = |(name, _): &(String, u16)| names.iter().position(|n| n.0 == *name);
+                let places = self.names.iter().map(place).collect();
                 let moved = self.names.iter().filter_map(moved).collect();
-                let are_others = !names
-                    .iter()
-                    .map(|n| &n.0)
-                    .eq(self.names.iter().map(|n| &n.0));
                 (self.names, self.asked) = (names, Some(asked));
-                Told::Moved(moved, are_others)
+                Told::Moved(moved, places)
             }
             IgpMsg::Found(found) => Told::Learned(self.learned(found)),
-            IgpMsg::FoundNothing => Told::Moved(Vec::new(), false),
+            IgpMsg::FoundNothing => {
+                Told::Moved(Vec::new(), (0..self.names.len()).map(Some).collect())
+            }
             IgpMsg::TellAgain => Told::Again,
         }
     }
@@ -167,7 +170,7 @@ impl Igps {
             let Some((_, source)) = self.names.iter().find(|n| n.0 == name) else {
                 continue;
             };
-            let route = (prefix, path.as_ref().map(learned));
+            let route = (prefix, path);
             match all.last_mut() {
                 Some((last, routes)) if last == source => routes.push(route),
                 _ => all.push((*source, vec![route])),
@@ -211,6 +214,29 @@ fn learned(p: &Path) -> Learned {
         cost: p.cost,
         rank: if kind.is_none() { p.cost } else { 0 },
         own,
+    }
+}
+
+fn learned_of_babel(path: &BabelPath) -> Learned {
+    let BabelPath::Route(r) = path else {
+        return Learned {
+            ways: Vec::new(),
+            cost: 0,
+            rank: 0,
+            own: OfBabel::kept(None),
+        };
+    };
+    let of = OfBabel {
+        metric: r.metric,
+        router: r.router,
+        seqno: r.seqno,
+        from: r.from,
+    };
+    Learned {
+        ways: vec![(Some(r.gateway), r.interface, 1)],
+        cost: r.metric.into(),
+        rank: r.metric.into(),
+        own: OfBabel::kept(Some(&of)),
     }
 }
 
@@ -310,8 +336,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The names of the protocols of `config` that `bgpfc-igpd` runs, each with its place among all.
 pub(crate) fn protocols(config: &Config) -> Vec<(String, u16)> {
     let all = config.bird.iter().flat_map(|b| b.igps());
-    all.map(|(name, source, _)| (name.to_owned(), source))
-        .collect()
+    all.map(|p| (p.name.to_owned(), p.source)).collect()
 }
 
 impl Igpd {
@@ -362,7 +387,7 @@ impl Igpd {
         }
         if shared.dropped {
             bgpfc_log::error!(
-                "OSPF, RIP and RAdv take a restart: bgpfcd has not the privileges to start them"
+                "OSPF, RIP, RAdv and Babel take a restart: bgpfcd has not the privileges to start them"
             );
             return;
         }
@@ -622,7 +647,12 @@ fn follow(
                 protocol,
                 prefix,
                 path,
-            }) => found.push((protocol, prefix, path)),
+            }) => found.push((protocol, prefix, path.as_ref().map(learned))),
+            Ok(Said::Babel {
+                protocol,
+                prefix,
+                path,
+            }) => found.push((protocol, prefix, Some(learned_of_babel(&path)))),
             Ok(Said::Neighbors { protocol, any }) => {
                 lock(shared).running.insert(protocol, any);
             }

@@ -17,8 +17,8 @@ use bgpfc_config::ast::FibMode;
 use bgpfc_config::bird::Here;
 use bgpfc_config::diff::GlobalChange;
 use bgpfc_config::{Config, ConfigDiff};
-use bgpfc_control::igp::Path;
 use bgpfc_policy::Engine;
+use bgpfc_rib::local::Learned;
 use bgpfc_rib::{PeerInfo, Rejected, Rib};
 use bgpfc_rpki::{AffectedPrefixes, ValidationChange};
 use bgpfc_wire::prefix::Prefix;
@@ -103,18 +103,18 @@ pub(crate) struct Links {
     may_grow: bool,
     /// How each session came up that is up, for the planes that start later.
     up: HashMap<IpAddr, RibMsg>,
-    /// What OSPF and RIP are and have found, likewise.
+    /// What the protocols of `bgpfc-igpd` are and have found, likewise.
     igp: Igp,
     jobs: VecDeque<Job>,
 }
 
-/// What there is of OSPF, for planes that start later.
+/// What there is of the protocols of `bgpfc-igpd`, for planes that start later.
 #[derive(Default)]
 struct Igp {
     /// The last [`IgpMsg::Protocols`].
     protocols: Option<IgpMsg>,
     /// Its routes, by protocol.
-    found: BTreeMap<(String, Prefix), Path>,
+    found: BTreeMap<(String, Prefix), Learned>,
 }
 
 impl Igp {
@@ -138,7 +138,7 @@ impl Igp {
 
     /// What a plane that has just started is told.
     fn messages(&self) -> impl Iterator<Item = RibMsg> {
-        let one = |((protocol, prefix), path): (&(String, Prefix), &Path)| {
+        let one = |((protocol, prefix), path): (&(String, Prefix), &Learned)| {
             (protocol.clone(), *prefix, Some(path.clone()))
         };
         let found: Vec<_> = self.found.iter().map(one).collect();
@@ -842,6 +842,7 @@ fn emptied(old: &Config, new: &Config) -> Config {
         bird.ospf.clear();
         bird.rip.clear();
         bird.radv.clear();
+        bird.babel.clear();
         bird.igp_import = None;
         bird.labelers.clear();
         bird.objects.clear();

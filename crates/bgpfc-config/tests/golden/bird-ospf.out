@@ -750,6 +750,7 @@ Config {
             ],
             rip: [],
             radv: [],
+            babel: [],
             igp_import: Some(
                 "igp",
             ),

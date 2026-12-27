@@ -5,9 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Interior routing daemon beside bgpfcd: OSPF, IS-IS and RIP for IPv4 and IPv6"
+description = "Interior routing daemon beside bgpfcd: OSPF, IS-IS, RIP and Babel for IPv4 and IPv6"
 
 [dependencies]
+bgpfc-babel.workspace = true
 bgpfc-birdc.workspace = true
 bgpfc-filter.workspace = true
 bgpfc-config.workspace = true

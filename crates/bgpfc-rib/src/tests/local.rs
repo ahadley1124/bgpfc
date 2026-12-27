@@ -662,6 +662,7 @@ impl Policies for TellsStatics {
             metric: prefix.prefix_len().into(),
             tag: 0,
             via: None,
+            of: None,
         })
     }
 }
@@ -1005,6 +1006,11 @@ fn an_igp_tells_others_of_what_policy_says() {
     // Asked again, it knows; one that has started anew is told all.
     assert_eq!(told(&outputs(|o| rib.tell_igps(false, o))), []);
     assert_eq!(told(&outputs(|o| rib.tell_igps(true, o))), [first, second]);
+    // One in another place is not told again; one that is new there is told all.
+    rib.move_igps(&[Some(0)]);
+    assert_eq!(told(&outputs(|o| rib.tell_igps(false, o))), []);
+    rib.move_igps(&[None]);
+    assert_eq!(told(&outputs(|o| rib.tell_igps(false, o))), [first, second]);
     // The route goes elsewhere, and goes.
     let later = now() + ORIGINATION_INTERVAL;
     let own = networks([to("10.0.0.8"), network("192.0.3.0/25")]);

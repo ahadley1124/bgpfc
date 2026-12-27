@@ -8,6 +8,7 @@
 //! The filters are [`bgpfc_filter`]'s; [`Settings`] has what else of such a file there is
 //! no place for in bgpfcd's own language.
 
+mod babel;
 mod bgp;
 mod labels;
 mod lower;
@@ -71,6 +72,8 @@ pub struct Settings {
     pub rip: Vec<Igp<crate::igp::Rip>>,
     /// The `radv` protocols, likewise.
     pub radv: Vec<Igp<crate::igp::Radv>>,
+    /// The `babel` protocols, likewise.
+    pub babel: Vec<Babel>,
     /// What the routes of these go through on the way in, by its name among
     /// [`Settings::filterings`].
     pub igp_import: Option<String>,
@@ -189,13 +192,31 @@ impl Numbered {
 impl Settings {
     /// The protocols that `bgpfc-igpd` runs, which go by this order elsewhere: their names,
     /// their places among [`Settings::protocols`], and which routes they tell others of.
-    pub fn igps(&self) -> impl Iterator<Item = (&str, u16, &ChannelFilter)> {
-        let ospf = self.ospf.iter().map(|o| (&o.run.name, o.source, &o.export));
-        let rip = self.rip.iter().map(|r| (&r.run.name, r.source, &r.export));
-        let radv = self.radv.iter();
-        let radv = radv.map(|r| (&r.run.name, r.source, &r.export));
-        let all = ospf.chain(rip).chain(radv);
-        all.filter_map(|(name, source, export)| Some((name.as_deref()?, source, export)))
+    pub fn igps(&self) -> impl Iterator<Item = AnyIgp<'_>> {
+        fn all<T>(
+            of: &[Igp<T>],
+            name: fn(&T) -> &Option<String>,
+            kind: IgpKind,
+        ) -> impl Iterator<Item = AnyIgp<'_>> {
+            of.iter().filter_map(move |p| {
+                Some(AnyIgp {
+                    name: name(&p.run).as_deref()?,
+                    source: p.source,
+                    export: std::slice::from_ref(&p.export),
+                    kind,
+                })
+            })
+        }
+        let babel = self.babel.iter().map(|b| AnyIgp {
+            name: &b.run.name,
+            source: b.source,
+            export: &b.export,
+            kind: IgpKind::Babel,
+        });
+        all(&self.ospf, |o| &o.name, IgpKind::Ospf)
+            .chain(all(&self.rip, |r| &r.name, IgpKind::Rip))
+            .chain(all(&self.radv, |r| &r.name, IgpKind::Radv))
+            .chain(babel)
     }
 
     /// The protocol `name`, or for a neighbor in the range of one that one.
@@ -325,6 +346,43 @@ pub enum CrossesInto {
     },
 }
 
+/// A `babel` protocol.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Babel {
+    /// Its place among [`Settings::protocols`].
+    pub source: u16,
+    /// What it is told.
+    pub run: crate::babel::Babel,
+    /// Which routes it tells others of, its own among them, for each of its channels.
+    pub export: Vec<ChannelFilter>,
+}
+
+/// One of the protocols that `bgpfc-igpd` runs.
+#[derive(Clone, Copy, Debug)]
+pub struct AnyIgp<'a> {
+    /// Its name.
+    pub name: &'a str,
+    /// Its place among [`Settings::protocols`].
+    pub source: u16,
+    /// Which routes it tells others of, by family.
+    pub export: &'a [ChannelFilter],
+    /// What it is.
+    pub kind: IgpKind,
+}
+
+/// The kinds of those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IgpKind {
+    /// `ospf`.
+    Ospf,
+    /// `rip`.
+    Rip,
+    /// `radv`.
+    Radv,
+    /// `babel`.
+    Babel,
+}
+
 /// A pattern of interfaces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interface {
@@ -433,7 +491,7 @@ impl Protocol {
     /// Whether it is one that `bgpfc-igpd` runs.
     #[must_use]
     pub fn is_igp(&self) -> bool {
-        matches!(self.kind, "OSPF" | "RIP" | "RAdv")
+        matches!(self.kind, "OSPF" | "RIP" | "RAdv" | "Babel")
     }
 }
 

@@ -25,6 +25,7 @@ use bgpfc_filter::run::evaluate;
 use crate::control::{self, Clerks, CoordMsg, Ctx};
 use crate::messages::RestartReport;
 
+mod babel;
 pub(crate) mod coordinator;
 mod labels;
 mod pipes;
@@ -265,6 +266,7 @@ impl Session<'_> {
             Command::ShowMplsRanges(of) => self.labels(of, out),
             // `answer` has asked for those.
             Command::ShowOspf(o) => Err(Session::not_running("OSPF", o.name.as_deref())),
+            Command::ShowBabel(b) => self.babel(b, out),
             Command::ShowOther { kind, name, .. } => {
                 Err(Session::not_running(kind, name.as_deref()))
             }

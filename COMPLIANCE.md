@@ -1687,6 +1687,71 @@ stands for the simulated networks of `rip/tests/`.
 | 5.2 | Domains as in RFC 1035 §3.1, not compressed, with zeros up to a multiple of 8 octets | MUST | done | radv/config.rs `Domain`, radv/packet.rs `write` | `an_advertisement_is_as_in_the_figures` |
 | 5.3 | What hosts do with them | MUST / SHOULD | n/a |  |  |
 
+## RFC 8966 — The Babel routing protocol
+
+For the `babel` protocols of a file in BIRD's language; the protocol is in
+`bgpfc-babel`, and what of it goes on a link in `bgpfc-igpd`. Where the RFC
+leaves a choice it is BIRD's. `sim` stands for the simulated networks of
+`babel/tests/routes.rs`, among them random ones without a loop at any moment.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 3.1 | TLVs are sent with a random delay, urgent ones in time, and packets not back to back | SHOULD / MUST | partial: a triggered update waits up to 0.1 s, all else goes out at once, as with BIRD | babel/engine.rs `trigger_on` | sim |
+| 3.2.2 | The sequence number does not grow by itself | SHOULD NOT | done | babel/handle.rs `seqno_request` | babel engine.rs `a_request_for_a_newer_route_is_answered_or_handed_on` |
+| 3.3, 4.6.3, 4.6.4 | An acknowledgment for each request of one, to its sender alone, in time | MUST | done (at once); none is asked for | babel/handle.rs `handle` | babel engine.rs `who_asks_for_an_acknowledgment_gets_one` |
+| 3.4 | An entry for whoever sends a packet; one without Hellos goes | MUST / SHOULD | done (after a minute without a first Hello) | babel/engine.rs `meet`, `expire_neighbors` | babel engine.rs `hellos_that_are_late_are_missed` |
+| 3.4.1, 4.6.5 | Multicast Hellos at intervals, one at once when the interval grows; the counter grows by one | SHOULD / MUST | done | babel/send.rs `say_hello`, babel/engine.rs `change` | babel engine.rs `an_interface_is_changed_while_it_runs` |
+| 3.4.1 | Unicast and unscheduled Hellos | MAY | none are sent; unicast ones that come do not count, as with BIRD, and unscheduled ones promise nothing | babel/handle.rs `hello` | babel engine.rs `hellos_say_whether_a_link_is_good` |
+| 3.4.2 | IHUs less often than Hellos, one at once when the cost changes | SHOULD | done (with every third) | babel/send.rs `ihu`, babel/neighbor.rs `price` | babel engine.rs `hellos_say_whether_a_link_is_good` |
+| 3.4.3, A.2 | The cost of a link is above 0, and infinite without Hellos or with an infinite `txcost`; k-out-of-j and ETX | MUST / RECOMMENDED | done | babel/neighbor.rs `price` | sim `a_bad_link_costs_more` |
+| 3.5.1, 3.7.3 | The feasibility condition, and the source table that it goes by | MUST | done: a route is judged again whenever that table changes, where BIRD keeps what it was when the route came, which makes loops | babel/table.rs `is_feasible`, `may_use`, `told` | babel engine.rs `a_route_is_judged_by_what_was_told_since`, sim `no_loops_and_the_nearest_ways_in_the_end` |
+| 3.5.2 | The metric is strictly monotonic, and isotonic | MUST / SHOULD | done (the sum) | babel/engine.rs `price` | sim |
+| 3.5.3 | What an update makes of the route table; a selected route that is not feasible any more is let go at once | MUST | done | babel/handle.rs `route` | babel engine.rs `an_update_that_may_not_be_used_is_asked_about`, `our_own_routes_do_not_come_back` |
+| 3.5.4 | A prefix that is lost is unreachable until others know, and is told of as such | MUST / SHOULD | done (four times the longest update interval, or until an update of the prefix can be used) | babel/engine.rs `expire_entry`, babel/table.rs `is_held` | sim `what_is_lost_is_held_for_a_while` |
+| 3.6 | No route with an infinite metric or that is not feasible is selected, and sequence numbers do not count | MUST | done | babel/table.rs `best` | sim |
+| 3.6 | Some hysteresis | SHOULD | todo: of equal ones the selected stays, as with BIRD | babel/table.rs `best` | |
+| 3.7.1 | Every selected route is told of on every link, at intervals | MUST | done, as far as the export filter lets it through | babel/send.rs `tell_all` | sim |
+| 3.7.2 | Triggered updates for another router ID, a prefix that is gone, and a newer number that was asked for | MUST / SHOULD | done; also for each other change of a metric, which there SHOULD NOT be one for, as with BIRD | babel/engine.rs `announce`, `trigger` | sim |
+| 3.7.2 | Urgent updates more than once, or with acknowledgments | SHOULD | todo: requests are repeated, updates come at their interval | | sim `packets_get_lost` |
+| 3.7.4 | Split horizon | SHOULD | todo, as BIRD has none | | |
+| 3.8.1.1, 4.6.10 | A route request has an update or a retraction for an answer, or everything | MUST / SHOULD | done; also for a prefix that is known and that nobody is told of, on which BIRD is silent | babel/handle.rs `route_request` | babel engine.rs `a_request_for_a_route_is_answered` |
+| 3.8.1.1 | Full dumps are limited in rate | SHOULD | done (as triggered updates are) | babel/engine.rs `trigger_on` | the same |
+| 3.8.1.2, 4.6.11 | A sequence number request is answered, makes ours grow by one at most, or is handed on, to one neighbor alone, once, while its hop count lasts | MUST (NOT) | done | babel/handle.rs `seqno_request`, babel/send.rs `request` | babel engine.rs `a_request_for_a_newer_route_is_answered_or_handed_on` |
+| 3.8.2.1 | A route that is lost with unfeasible ones left is asked for, and again | MUST / SHOULD | done (all neighbors are asked, up to five times) | babel/engine.rs `select`, babel/send.rs `repeat_requests` | sim `a_newer_route_is_asked_for` |
+| 3.8.2.2 | A selected route that becomes unfeasible is asked for, or one that is not and is better | SHOULD | done | babel/handle.rs `ask_newer` | babel engine.rs `an_update_that_may_not_be_used_is_asked_about` |
+| 3.8.2.3 | A route that expires soon is asked for | SHOULD | done | babel/engine.rs `expire_entry` | babel engine.rs `routes_get_too_old` |
+| 4 | UDP over IPv6 from a link-local address and the port, to the group or to a link-local address, with a hop limit of 1; else ignored | MUST | done | sys/link_udp.rs, babel/handle.rs `take` | babel engine.rs `packets_from_elsewhere_are_ignored`, interop bird_babel.rs |
+| 4 | Packets no longer than the MTU, and none fragmented | MUST (NOT) | done (also with a `tx length` above it) | igpd/babel.rs `interface_config`, babel/packet.rs `write` | babel packets.rs `packets_are_as_long_as_they_may_be` |
+| 4 | Packets as long as the MTU are received | MUST | done | sys/link_udp.rs | |
+| 4.1.3, 4.6.7 | No router ID of all zeroes or all ones | MUST NOT | done: updates with one are ignored | babel/packet.rs `RouterId::is_valid` | babel packets.rs `what_is_wrong_is_left_out_alone` |
+| 4.2 to 4.4 | What is unknown is ignored: a magic, a version, a trailer, TLVs, sub-TLVs, and TLVs with a mandatory sub-TLV that is not known, which still counts for the state of the parser | MUST | done | babel/packet.rs `split`, `Body` | babel packets.rs `what_is_wrong_is_left_out_alone`, `what_is_left_out_comes_from_before` |
+| 4.5, 4.6 | The state of the parser, compressed prefixes, and the layout of every TLV | MUST | done; one that is malformed is ignored alone, where BIRD ignores the rest of the packet | babel/packet.rs | babel packets.rs `tlvs_are_laid_out_as_in_the_figures`, `packets_of_bird_are_read_and_written` |
+| 4.6.9 | An update of all routes is a retraction; one with a metric and AE 0 is ignored | MUST | done | babel/packet.rs `update` | babel packets.rs `what_is_wrong_is_left_out_alone` |
+| 6 | Babel-MAC | SHOULD | done (RFC 8967) | babel/auth.rs | |
+| A.1 | The history of Hellos | | done, but for one Hello fewer in it where one comes early, as with BIRD | babel/neighbor.rs `hello` | babel engine.rs `hellos_that_are_late_are_missed` |
+| B | The times | RECOMMENDED | done, as BIRD has them: 5 minutes for the source table where there are 3 | babel/send.rs, babel/config.rs | |
+
+## RFC 8967 / 9229 / 9616 — Babel, further
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 8967 §3.1, §5 | Several keys for an interface, a mode that takes what is not signed, keys changed while it runs | MUST / SHOULD | done (`authentication mac permissive`, a reload) | babel/config.rs `Auth`, config/bird/babel.rs | babel auth.rs `keys_are_changed_while_it_runs` |
+| 8967 §4.1 | HMAC-SHA256 and keyed BLAKE2s | MUST / SHOULD | done, and what else BIRD has | crypto/lib.rs `Mac`, crypto/blake2.rs | crypto tests, babel auth.rs `codes_are_of_the_packet_and_who_it_is_between` |
+| 8967 §4.2 | The counter grows with each packet, another index once it runs out, a code for every key, room for both | MUST | done | babel/engine.rs `send`, babel/auth.rs `sign`, `overhead` | babel auth.rs `a_counter_that_runs_out_has_another_index` |
+| 8967 §4.3 | A packet without a right code, a counter or a newer number is dropped before anything is made of it | MUST | done | babel/handle.rs `take`, `is_authentic`, `is_fresh` | babel auth.rs `neighbors_are_challenged_first` |
+| 8967 §4.3.1 | Challenges, with a nonce of 10 octets, one in 300 ms at most, answered to the sender alone, as often | MUST / SHOULD | done; the nonce is not taken a second time, where BIRD takes it until it is too old | babel/handle.rs `is_fresh` | babel auth.rs `neighbors_are_challenged_first` |
+| 8967 §4.4 | What is known of a counter goes with the neighbor, and a challenge that fails changes nothing | MUST | done | babel/neighbor.rs `Counters` | the same |
+| 8967 §6.1 to §6.4 | The layout of the TLVs, an index of 32 octets and a nonce of 192 at most | MUST | done | babel/auth.rs | babel packets.rs `tlvs_are_laid_out_as_in_the_figures` |
+| 9229 §2.1 | An ordinary announcement where there is an IPv4 address, else one through IPv6 | SHOULD | done (`next hop prefer ipv6`, `extended next hop off`) | babel/send.rs `next_hop` | sim `ipv4_goes_over_links_without_it` |
+| 9229 §2.2 to §2.4, §4 | AE 4 in updates, for which there is a next hop of IPv6; the same as AE 1 in requests, and in no IHU or Next Hop | MUST | done | babel/packet.rs | babel packets.rs `tlvs_are_laid_out_as_in_the_figures`, `what_is_wrong_is_left_out_alone` |
+| 9229 §2.2 | No such route where the kernel cannot install one | MUST NOT | done: Linux has them since 5.2 | fib | interop bird_babel.rs |
+| 9229 §3 | ICMPv4 without an address of the router's own | MUST | n/a (the kernel's: Linux sends it from 192.0.0.8 or another address of its) | | |
+| 9616 §3.2, §6 | Timestamps in Hellos and IHUs, taken as late and as early as can be; none of an IHU without its Hello | MUST / SHOULD | done | babel/packet.rs `write`, igpd/babel.rs `receive`, babel/neighbor.rs `sample` | babel packets.rs `tlvs_are_laid_out_as_in_the_figures`, sim `a_long_link_costs_more` |
+| 9616 §3.3 | Times that are too old or make no sense are not used | MUST NOT | done (10 minutes, as with BIRD) | babel/neighbor.rs `sample` | |
+| 9616 §4.1, §4.2 | Smoothing by 0.836, and what it adds to the cost | RECOMMENDED | done (`rtt decay`, `rtt min`, `rtt max`, `rtt cost`) | babel/neighbor.rs `sample`, `delay` | sim `a_long_link_costs_more` |
+| 9616 §4.3 | A robust hysteresis | SHOULD | todo, as BIRD has none | | |
+| 9616 §6.1, §6.2 | A sub-TLV that is too short is ignored by itself, and what follows in a longer one | MUST | done; BIRD ignores the TLV as well | babel/packet.rs `subs` | babel packets.rs `what_is_wrong_is_left_out_alone` |
+
 ## RFC 9552 — BGP Link-State
 
 bgpfc is a BGP-LS Propagator, and a Consumer that shows the topology. It
