@@ -71,3 +71,4 @@ f283403 quick PASS 73s
 2f410cf quick PASS 79s  
 note: ignore any '216eb68 interop' FAIL lines published here before this note. They came from a mistake in this machine's test setup (ip netns exec could not work), not from the code. The tests are being run again.
 d1d65ef quick PASS 110s  
+b36fb08 quick PASS 92s  
