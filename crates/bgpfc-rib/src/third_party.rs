@@ -117,6 +117,14 @@ fn named(
     egress: &Egress<'_>,
     to: &PeerInfo,
 ) -> Option<(NextHop, Forward)> {
+    let near = to.kind != PeerKind::External || egress.on_link;
+    let on = to.options.next_hop_self;
+    let is_own = LocalSource::of(source.peer).is_some();
+    // §5.1.3 2), below.
+    let given = to.kind == PeerKind::External && near && !to.options.is_client();
+    if !is_own && !given && !on.is_for(source.kind) {
+        return None;
+    }
     let (next_hop, marks) = (best.attrs.next_hop(), best.attrs.marks());
     // What policy says goes first, and nobody else gets the packets of a route whose traffic
     // we drop.
@@ -126,9 +134,7 @@ fn named(
     if is_said {
         return None;
     }
-    let near = to.kind != PeerKind::External || egress.on_link;
-    let on = to.options.next_hop_self;
-    if LocalSource::of(source.peer).is_some() {
+    if is_own {
         // RFC 4271 §5.1.3 1): "When announcing a locally-originated route to an internal peer,
         // the BGP speaker SHOULD use the interface address of the router through which the
         // announced network is reachable for the speaker as the `NEXT_HOP`"; 2) has the same
@@ -152,6 +158,5 @@ fn named(
     // §5.1.3 2): "the speaker can use an IP address of any adjacent router (known from the
     // received `NEXT_HOP` attribute) that the speaker itself uses for local route calculation in
     // the `NEXT_HOP` attribute, provided that peer X shares a common subnet with this address."
-    let given = to.kind == PeerKind::External && near && !to.options.is_client();
     (given && to.takes_next_hop(family, &next_hop)).then_some((next_hop, Forward::Given))
 }

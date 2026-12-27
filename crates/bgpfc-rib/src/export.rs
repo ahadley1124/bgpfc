@@ -37,7 +37,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
 use bgpfc_wire::srv6;
 use bgpfc_wire::tunnel;
-use bgpfc_wire::types::{AddressFamily, Asn, PathId};
+use bgpfc_wire::types::{AddressFamily, Afi, Asn, PathId};
 use bgpfc_wire::update::{
     AddPathFamilies, EncodeContext, PathIds, PeerKind, Template, UpdateMessage,
 };
@@ -219,42 +219,41 @@ pub fn permitted(family: AddressFamily, attrs: &AttrSet, to: &PeerInfo) -> bool 
         return false;
     }
     // One whose traffic we drop has no next hop but us.
-    if attrs.marks().forward == Forward::Nowhere {
+    let forward = attrs.forward();
+    if forward == Forward::Nowhere {
         return true;
     }
-    let forward = attrs.marks().forward;
     if !matches!(forward, Forward::NextHop | Forward::Given)
         && !forward.is_loose()
         && own_next_hop(family, to).is_none()
     {
         return false;
     }
+    // Our own address, when the rewrite puts it there, is one the peer
+    // takes (see `rewrite`).
+    if !keeps_next_hop(family, forward, to) {
+        return true;
+    }
     // Our own next hop is wanted, and we have none of that kind on the way to the peer.
     // NOTE(interop): BIRD keeps such routes back too.
     if family.is_unicast()
-        && attrs.marks().forward == Forward::NextHop
+        && forward == Forward::NextHop
         && to.options.edge == Edge::None
         && hides_next_hop(to)
-        && own_next_hop(family, to).is_none()
     {
         return false;
     }
     // A link-local next hop is of use on its own link alone, where it is given.
-    if keeps_next_hop(family, attrs.marks().forward, to)
-        && attrs.marks().forward != Forward::Given
-        && scope::is_scoped(attrs.next_hop_addr())
-    {
+    if forward != Forward::Given && scope::is_scoped(attrs.next_hop_addr()) {
         return false;
     }
-    // Our own address, when the rewrite puts it there, is one the peer
-    // takes (see `rewrite`). RFC 4271 §5.1.3: a route "SHALL NOT be
+    // RFC 4271 §5.1.3: a route "SHALL NOT be
     // advertised to a peer using an address of that peer as `NEXT_HOP`": the
     // RFC says so of the routes a speaker originates, and it is no use to
     // the peer in any other.
-    !keeps_next_hop(family, attrs.marks().forward, to)
-        || (to.takes_next_hop(family, &attrs.next_hop())
-            && attrs.next_hop_addr().to_canonical() != to.addr.to_canonical()
-            && !is_link_local_of(&attrs.next_hop(), to))
+    to.takes_next_hop(family, &attrs.next_hop())
+        && attrs.next_hop_addr().to_canonical() != to.addr.to_canonical()
+        && !is_link_local_of(&attrs.next_hop(), to)
 }
 
 /// Whether the link-local address that comes with a next hop is that of `to`.
@@ -309,6 +308,15 @@ pub(crate) fn own_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextH
     if to.options.edge.labels(family) {
         return labeled_next_hop(family, to);
     }
+    // The usual case of the families below, which are about IP prefixes.
+    if family.is_unicast() {
+        return match (family.afi, to.our_addr(family)) {
+            (Afi::Ipv4, IpAddr::V4(a)) => Some(NextHop::Ipv4(a)),
+            (Afi::Ipv4, IpAddr::V6(a)) if to.extended_next_hop.contains(&family) => Some(v6(a)),
+            (Afi::Ipv6, IpAddr::V6(a)) => Some(v6(a)),
+            _ => None,
+        };
+    }
     // RFC 8955 §4: "the Length of the Next-Hop Network Address MUST be set to
     // 0".
     if let Some(Codec::Flow { .. }) = Codec::of(family) {
@@ -326,17 +334,11 @@ pub(crate) fn own_next_hop(family: AddressFamily, to: &PeerInfo) -> Option<NextH
             (ServiceNextHop::Ours, _, IpAddr::V6(a)) => Some(v6(a)),
         };
     }
-    match (family, to.our_addr(family)) {
-        // Of whichever kind the session is (RFC 9552 §5.5 and others).
-        (f, IpAddr::V4(a)) if !f.is_unicast() => Some(NextHop::Ipv4(a)),
-        (f, IpAddr::V6(a)) if !f.is_unicast() => Some(v6(a)),
-        (AddressFamily::IPV4_UNICAST, IpAddr::V4(a)) => Some(NextHop::Ipv4(a)),
-        (AddressFamily::IPV4_UNICAST, IpAddr::V6(a)) if to.extended_next_hop.contains(&family) => {
-            Some(v6(a))
-        }
-        (AddressFamily::IPV6_UNICAST, IpAddr::V6(a)) => Some(v6(a)),
-        _ => None,
-    }
+    // Of whichever kind the session is (RFC 9552 §5.5 and others).
+    Some(match to.our_addr(family) {
+        IpAddr::V4(a) => NextHop::Ipv4(a),
+        IpAddr::V6(a) => v6(a),
+    })
 }
 
 /// What `attrs` become on the session to `to` (RFC 4271 §5.1): the

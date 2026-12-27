@@ -4608,7 +4608,9 @@ impl Sessions {
         to: PeerId,
         last: &mut Option<usize>,
     ) -> Next {
-        let Some(past) = self.past(to, family, prefix) else {
+        let walks = !self.peer(to).walks.is_empty();
+        let past = walks.then(|| self.past(to, family, prefix)).flatten();
+        let Some(past) = past else {
             return self.judged_next(by, (family, prefix), best, to, last);
         };
         // The numbers of what policy did are those of the policies in use.
@@ -4632,14 +4634,16 @@ impl Sessions {
         to: PeerId,
         last: &mut Option<usize>,
     ) -> Next {
-        if !self.reached(to, family, prefix)
-            || !self.wants(by, to, family, prefix)
+        let state = self.peer(to);
+        // Most peers have sent no filter, and have been told of everything.
+        let is_plain = state.walks.is_empty() && state.wanted.is_empty();
+        if !is_plain && (!self.reached(to, family, prefix) || !self.wants(by, to, family, prefix))
             || !self.has_member(by, to, family, &best.attrs)
         {
             return Next::Nothing;
         }
         let source = Source::of(&self.peer(best.peer).info);
-        let to = &self.peer(to).info;
+        let to = &state.info;
         // The route is not offered to the policy at all when §9.2 rules
         // it out, so a policy cannot override those.
         if !export::eligible(family, source, to) {
@@ -4782,7 +4786,9 @@ impl Sessions {
     /// Whether routes of `family`, as neighbors have it, go out with the label that goes with
     /// their next hop as BIRD has it ([`Sessions::label_in_bird`]).
     fn swaps_label(&self, to: &PeerInfo, family: AddressFamily) -> bool {
-        self.cx.policies.as_in_bird()
+        // Never those to IP prefixes of a session without labels.
+        !(family.is_unicast() && to.options.edge == Edge::None)
+            && self.cx.policies.as_in_bird()
             && matches!(
                 Codec::of(to.options.edge.outer(family)),
                 Some(Codec::Labeled { .. } | Codec::Evpn)
