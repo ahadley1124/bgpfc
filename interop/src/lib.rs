@@ -821,8 +821,7 @@ pub fn bgpfcd_config(lab: &Lab, ns: &str, opts: &BgpfcdOpts) -> PathBuf {
     for n in &opts.neighbors {
         let interval = n
             .advertisement_interval
-            .map(|s| format!(" advertisement-interval {s};"))
-            .unwrap_or_default();
+            .map_or_default(|s| format!(" advertisement-interval {s};"));
         let _ = writeln!(
             text,
             "neighbor {} {{ remote-as {}; port {}; hold-time {}; passive {}; import {}; export {};{interval} {} }}",

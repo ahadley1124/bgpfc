@@ -78,12 +78,11 @@ fn routes(rib: &Rib, family: AddressFamily, prefix: Prefix) -> Vec<(IpAddr, crat
     rib.tables
         .get(family)
         .and_then(|t| t.get(prefix))
-        .map(|d| {
+        .map_or_default(|d| {
             d.iter()
                 .map(|(r, _)| (rib.s.peer(r.peer()).info.addr, rib.s.pool().open(r)))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Run one RIB input and collect what it produced.

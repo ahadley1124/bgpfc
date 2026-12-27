@@ -1029,11 +1029,7 @@ fn a_restarted_cache_brings_bgpfcd_back_in_sync() {
         Duration::ZERO,
         "msg=\"rtr cache cannot update incrementally; reloading\"",
     );
-    let log = s
-        .stub
-        .as_ref()
-        .map(|t| t.daemon.log_text())
-        .unwrap_or_default();
+    let log = s.stub.as_ref().map_or_default(|t| t.daemon.log_text());
     assert!(
         log.contains("Serial Query v1 session 1 serial 1: Cache Reset")
             && log.contains("Reset Query v1: Cache Response, 2 VRPs, End of Data session 2"),

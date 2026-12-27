@@ -260,7 +260,7 @@ impl Session<'_> {
             && let Some(records) = of_cache(&status)
         {
             let name = cache_name(settings, &status);
-            let ago = status.last_commit.map(|t| t.elapsed()).unwrap_or_default();
+            let ago = status.last_commit.map_or_default(|t| t.elapsed());
             found.push(Source {
                 preference: preference(&name),
                 protocol: name,

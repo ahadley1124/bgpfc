@@ -378,8 +378,7 @@ impl Sessions {
             .sent
             .or_default(family)
             .remove(prefix)
-            .map(Vec::from)
-            .unwrap_or_default();
+            .map_or_default(Vec::from);
         // Withdrawals go at once, but for the paths the announcements that
         // wait would displace: they stay until those go out.
         let held_back = matches!(release, Release::Wait | Release::Hold(_));

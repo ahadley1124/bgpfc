@@ -560,8 +560,7 @@ impl<K: Copy + Ord> Sorted<K> {
         });
         left.into_iter()
             .find(|b| !b.is_empty())
-            .map(<[K]>::to_vec)
-            .unwrap_or_default()
+            .map_or_default(<[K]>::to_vec)
     }
 }
 

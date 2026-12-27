@@ -153,7 +153,7 @@ pub struct Key {
 }
 
 fn opt<T: ToString>(v: Option<T>) -> String {
-    v.map(|v| v.to_string()).unwrap_or_default()
+    v.map_or_default(|v| v.to_string())
 }
 
 impl Row {

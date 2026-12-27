@@ -159,7 +159,7 @@ impl H {
 
     /// The committed set; empty before the first commit.
     fn vrps(&self) -> VrpSet {
-        self.s.vrps().map(|v| (**v).clone()).unwrap_or_default()
+        self.s.vrps().map_or_default(|v| (**v).clone())
     }
 }
 

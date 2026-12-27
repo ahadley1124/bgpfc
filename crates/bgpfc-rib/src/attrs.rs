@@ -374,7 +374,7 @@ impl PathAttrs {
         if originator.is_some() || clusters.is_some() {
             attrs.reflection = Some(Box::new(Reflection {
                 originator,
-                clusters: clusters.map(|c| c.as_slice().into()).unwrap_or_default(),
+                clusters: clusters.map_or_default(|c| c.as_slice().into()),
                 from: None,
             }));
         }

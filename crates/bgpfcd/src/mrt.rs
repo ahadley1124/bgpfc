@@ -251,7 +251,7 @@ impl Mrt {
     }
 
     pub(crate) fn report(&self) -> Report {
-        let mut r = self.report.lock().map(|r| r.clone()).unwrap_or_default();
+        let mut r = self.report.lock().map_or_default(|r| r.clone());
         r.dropped = self.log.dropped.load(Ordering::Relaxed);
         r
     }

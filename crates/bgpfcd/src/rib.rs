@@ -696,10 +696,7 @@ fn set_multipath(rib: &mut Rib, multipath: bgpfc_rib::Multipath, out: &mut impl 
 
 /// Send `peer` every family of its session again (a soft reset).
 fn resend((rib, speaks): (&mut Rib, bool), peer: IpAddr, now: Instant, out: &mut impl Sink) {
-    let families: Vec<_> = rib
-        .peer(peer)
-        .map(|p| p.families.clone())
-        .unwrap_or_default();
+    let families: Vec<_> = rib.peer(peer).map_or_default(|p| p.families.clone());
     for family in families {
         if speaks {
             bgpfc_log::info!("rib: resend", peer = peer, family = family);

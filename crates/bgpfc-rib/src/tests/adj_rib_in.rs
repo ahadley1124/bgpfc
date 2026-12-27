@@ -133,8 +133,7 @@ fn received(rib: &Rib, family: AddressFamily, prefix: Prefix) -> Vec<(IpAddr, Ar
 fn destinations(rib: &Rib, family: AddressFamily) -> Vec<Prefix> {
     rib.tables
         .get(family)
-        .map(|t| t.iter().map(|(p, _)| p).collect())
-        .unwrap_or_default()
+        .map_or_default(|t| t.iter().map(|(p, _)| p).collect())
 }
 
 #[test]

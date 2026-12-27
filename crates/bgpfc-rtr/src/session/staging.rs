@@ -264,7 +264,7 @@ impl Staging {
                 }
             }
             StagedVrps::Delta { changes, .. } => {
-                let old = base.map(|b| Arc::clone(&b.vrps)).unwrap_or_default();
+                let old = base.map_or_default(|b| Arc::clone(&b.vrps));
                 match apply_delta(&old, changes) {
                     Some((set, affected)) => (Arc::new(set), affected),
                     None => (old, AffectedPrefixes::from_vrps([])),
@@ -276,7 +276,7 @@ impl Staging {
             StagedAspas::None => None,
             StagedAspas::Changes { records, .. } => Some(finish_aspas(records, old, full)),
         };
-        let old_keys = base.map(|b| Arc::clone(&b.keys)).unwrap_or_default();
+        let old_keys = base.map_or_default(|b| Arc::clone(&b.keys));
         let keys = finish_keys(self.keys, &old_keys, full);
         Some(Finished {
             // The first set replaces whatever source the RIB had.
@@ -342,7 +342,7 @@ fn finish_aspas(
             _ => Arc::new(set),
         };
     }
-    let mut set = old.map(Arc::clone).unwrap_or_default();
+    let mut set = old.map_or_default(Arc::clone);
     for (customer, record) in records {
         let differs = record.as_ref().map(Aspa::providers) != set.providers(customer);
         if differs {

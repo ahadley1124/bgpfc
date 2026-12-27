@@ -206,15 +206,11 @@ impl Bmp {
 
     /// The stations in the order of their names.
     pub(crate) fn report(&self) -> Vec<Report> {
-        let mut all: Vec<Report> = self
-            .running
-            .lock()
-            .map(|running| {
-                (running.iter())
-                    .filter_map(|r| Some(r.report.lock().ok()?.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut all: Vec<Report> = self.running.lock().map_or_default(|running| {
+            (running.iter())
+                .filter_map(|r| Some(r.report.lock().ok()?.clone()))
+                .collect()
+        });
         all.sort_by(|a, b| a.config.name.cmp(&b.config.name));
         all
     }

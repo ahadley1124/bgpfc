@@ -1683,9 +1683,7 @@ impl<S: ValidationSink> Worker<S> {
             expires_at: self.expires_at(),
             vrps: self.published.as_ref().map(|data| Arc::clone(&data.vrps)),
             aspas: self.published.as_ref().and_then(|data| data.aspas.clone()),
-            keys: (self.published.as_ref())
-                .map(|data| Arc::clone(&data.keys))
-                .unwrap_or_default(),
+            keys: (self.published.as_ref()).map_or_default(|data| Arc::clone(&data.keys)),
             source: self.source.clone(),
             vrps_ipv4: self.counts.0,
             vrps_ipv6: self.counts.1,

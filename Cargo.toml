@@ -10,7 +10,7 @@ version = "1.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/ahadley1124/bgpfc"
-rust-version = "1.99"
+rust-version = "1.101"
 
 # Workspace crates are added here as they gain their first dependant, so
 # cargo can warn about unused entries.

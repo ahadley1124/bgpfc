@@ -195,7 +195,7 @@ impl Ospf {
         let external = matches!(key.kind, LsType::EXTERNAL | LsType::NSSA);
         let mut drafts = if external {
             let prefix = self.external_prefix(at, key);
-            let all = prefix.map(|p| self.external_drafts(p)).unwrap_or_default();
+            let all = prefix.map_or_default(|p| self.external_drafts(p));
             all.into_iter().filter_map(|(_, d)| d).collect()
         } else {
             self.drafts(now)

@@ -298,8 +298,7 @@ fn labels_of(c: &Config, n: &Neighbor) -> Option<Labeler> {
 fn listens_elsewhere(old: &Config, new: &Config) -> bool {
     let vrfs = |c: &Config| {
         let own = c.bird.as_ref();
-        own.map(|b| (b.listen.clone(), b.free.clone()))
-            .unwrap_or_default()
+        own.map_or_default(|b| (b.listen.clone(), b.free.clone()))
     };
     old.listen != new.listen || vrfs(old) != vrfs(new)
 }
