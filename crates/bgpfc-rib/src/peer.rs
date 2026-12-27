@@ -543,14 +543,13 @@ impl PeerInfo {
     #[must_use]
     pub fn our_addr(&self, family: AddressFamily) -> IpAddr {
         let fits = |a: &IpAddr| a.to_canonical().is_ipv6() == (family.afi == Afi::Ipv6);
-        let other = self.options.other_addr.filter(fits);
         if !family.is_unicast()
             || fits(&self.local_addr)
             || self.extended_next_hop.contains(&family)
         {
             return self.local_addr;
         }
-        other.unwrap_or(self.local_addr)
+        (self.options.other_addr.filter(fits)).unwrap_or(self.local_addr)
     }
 
     /// Whether a route of `family` may go to this peer with `next_hop`:
