@@ -226,7 +226,7 @@ pub struct Ospf {
     /// LSAs that wait for every neighbor to know that they are gone.
     pub(crate) leaving: BTreeSet<(At, LsaKey)>,
     /// Those of them that somebody may have learned of just now.
-    pub(crate) let_go: Vec<(At, LsaKey)>,
+    pub(crate) let_go: BTreeSet<(At, LsaKey)>,
     /// When the ages of the databases are to be looked at.
     pub(crate) sweep_at: Option<Seconds>,
     /// The numbers of our LSAs that version 3 tells apart by a number alone.
@@ -260,7 +260,7 @@ impl Ospf {
             own: BTreeSet::new(),
             originate_at: None,
             leaving: BTreeSet::new(),
-            let_go: Vec::new(),
+            let_go: BTreeSet::new(),
             sweep_at: None,
             numbers: Numbers::default(),
             translators: BTreeMap::new(),

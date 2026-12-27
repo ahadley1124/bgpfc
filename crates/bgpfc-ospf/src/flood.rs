@@ -150,7 +150,7 @@ impl Ospf {
             // Step 7.
             let implied = n.unacknowledged.remove(&key).is_some();
             if implied {
-                self.let_go.push((at, key));
+                self.let_go.insert((at, key));
             }
             return match (implied, is_backup && from_designated) {
                 (true, true) => Ack::Later,
@@ -225,7 +225,7 @@ impl Ospf {
         }
         if header.is_max_age() {
             self.leaving.insert((at, header.key));
-            self.let_go.push((at, header.key));
+            self.let_go.insert((at, header.key));
         } else {
             self.leaving.remove(&(at, header.key));
         }
@@ -416,7 +416,7 @@ impl Ospf {
                 return;
             };
             if same && n.unacknowledged.remove(&header.key).is_some() {
-                self.let_go.push((at, header.key));
+                self.let_go.insert((at, header.key));
             }
         }
     }

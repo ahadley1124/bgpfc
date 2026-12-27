@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use bgpfc_crypto::Hash;
+use bgpfc_wire::types::Afi;
 use proptest::prelude::*;
 
 use super::net::{ALL, Link, Net, plain};
@@ -55,6 +56,20 @@ fn two_routers_on_a_link_of_two() {
         net.run(SECOND / 100);
         assert_eq!(net.state(1, 1, 2), Some(State::Full));
     }
+}
+
+/// Next hops are each there once at every router on the way: they would be 2 to the power of 39
+/// at the end of this chain if those of both links were counted.
+#[test]
+fn two_links_between_every_two_of_a_long_chain() {
+    let pairs = (1..40).flat_map(|r| [r, r]);
+    let links: Vec<Link> = pairs
+        .map(|r| link(Kind::PointToPoint, &[(r, 10), (r + 1, 10)]))
+        .collect();
+    let mut net = Net::new(Version::V2, Afi::Ipv4);
+    build(&mut net, 40, &links);
+    net.run(60 * SECOND);
+    net.check().unwrap();
 }
 
 /// The number of an interface may stand for our end of a link in the place of our address, and a
