@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use crate::connect::{RawAddr, bind, bind_to_device, datagram_socket};
 use crate::ffi;
-use crate::raw::{BUFFER, membership, set_octets, set_receive_buffer, to_interface, wait};
+use crate::raw::{
+    BUFFER, membership, set_octets, set_priority, set_receive_buffer, to_interface, wait,
+};
 use crate::tcp::set_int;
 use crate::udp::{Datagram, receive_on};
 
@@ -90,10 +92,7 @@ impl LinkUdp {
                 set_int(b, ffi::IPPROTO_IP, option, value)?;
             }
         }
-        // After the DS field, which sets it as well (`ip(7)`, `IP_TOS`).
-        let priority = c_int::try_from(o.priority).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let prefer = |priority| set_int(b, ffi::SOL_SOCKET, ffi::SO_PRIORITY, priority);
-        prefer(priority).or_else(|_| prefer(priority.min(6)))?;
+        set_priority(b, o.priority)?;
         match o.group {
             Some(group) => membership(b, group, index)?,
             None => set_int(b, ffi::SOL_SOCKET, ffi::SO_BROADCAST, 1)?,

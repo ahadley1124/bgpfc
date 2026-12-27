@@ -5,12 +5,13 @@
 //! Every test is `#[ignore]`: it needs root, `iproute2`, `bird` and `birdc` on `PATH`, and a
 //! built `bgpfcd` and `bgpfc-igpd`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use interop::igp::{Found, birdc, differences, middle, sh};
+use interop::igp::{Found, birdc, differences, middle, sent, sh};
 use interop::{Daemon, Lab, bgpfcd_path, igpd_path, wait_for};
 
 /// Three routers in a row with A in the middle, which has three networks more.
@@ -158,10 +159,24 @@ impl Place {
     }
 }
 
+/// What packets of OSPF say of how they are sent: the octet with the DSCP, the TTL, where to, the
+/// kind of packet, and the mask of a Hello; and whether one is longer than `most`.
+fn seen(packets: &[Vec<u8>], most: usize) -> BTreeSet<String> {
+    let one = |p: &Vec<u8>| {
+        assert!(p.len() <= most, "{} octets", p.len());
+        let mask = if p[21] == 1 { &p[44..48] } else { &[] };
+        format!("{:?}", (p[1], p[8], &p[16..20], p[21], mask))
+    };
+    // The kernel sends the reports of IGMP as it likes.
+    packets.iter().filter(|p| p[9] == 89).map(one).collect()
+}
+
 /// `said` with the links and networks of each router in an order of their own.
 fn in_order(said: Vec<String>) -> Vec<String> {
     let one = |block: String| {
-        let mut lines: Vec<&str> = block.lines().collect();
+        // BIRD counts some that it does not list any more, by what there was before.
+        let is_count = |l: &&str| l.starts_with("Number of LSAs");
+        let mut lines: Vec<&str> = block.lines().filter(|l| !is_count(l)).collect();
         let first = lines.iter().position(|l| l.starts_with("\t\t"));
         lines[first.unwrap_or(0)..].sort_unstable();
         lines.join("\n")
@@ -230,5 +245,65 @@ fn networks_and_areas() {
         let nets = ["10.50.0.0/16", "10.50.1.0/24", "10.50.2.0/24"];
         let is_told = |net: &&str| has(&found, "show route protocol o all of C", net);
         assert_eq!(nets.each_ref().map(is_told), told, "{stubnets}");
+    }
+}
+
+/// How packets go on the link to B, and which are taken from there: nobody is adjacent in vain.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn on_the_wire() {
+    let place = Place::new("ow", 132);
+    let on = |link: &str, options: &str| {
+        format!(
+            "protocol static {{ ipv4; route 10.77.1.0/24 blackhole; }}
+             protocol ospf v2 o {{ ipv4 {{ export where source = RTS_STATIC; }}; area 0 {{
+               interface \"{link}\" {{ hello 1; {options} }}; }}; }}"
+        )
+    };
+    let bird = Path::new("bird");
+    for (ours, theirs, is_full, most) in [
+        ("type ptp;", "type ptp;", true, 1500),
+        // RFC 5082: what comes from further away than the link is dropped.
+        (
+            "type ptp; ttl security; tx dscp 10;",
+            "type ptp; ttl security;",
+            true,
+            1500,
+        ),
+        ("type ptp; ttl security;", "type ptp;", false, 1500),
+        (
+            "wait 2; ttl security tx only; tx class 0x55;",
+            "wait 2; ttl security;",
+            true,
+            1500,
+        ),
+        (
+            "wait 2; tx length 256; tx priority 3;",
+            "wait 2;",
+            true,
+            256,
+        ),
+    ] {
+        let (_b, b_socket) = place.start(bird, (&place.lab.b, 2), &on("BA", theirs));
+        let mut both = Vec::new();
+        for program in [bird, &place.ours] {
+            let mut running = None;
+            let start = || running = Some(place.start(program, (&place.lab.a, 1), &on("AB", ours)));
+            let packets = sent(&place.lab, &place.lab.a_link(), "ip", 14, start);
+            let (mut a, socket) = running.unwrap();
+            let neighbors = birdc(&socket, "show ospf neighbors");
+            let full = neighbors.iter().any(|l| l.contains("Full/"));
+            let log = a.log_text();
+            assert_eq!(full, is_full, "{ours} {program:?}\n{neighbors:?}\n{log}");
+            both.push(seen(&packets, most));
+            assert!(a.terminate(Duration::from_secs(20)), "it goes on");
+            let gone = wait_for(Duration::from_secs(10), || {
+                let routes = birdc(&b_socket, "show ospf neighbors");
+                !routes.iter().any(|r| r.contains("Full"))
+            });
+            assert!(gone, "{ours}");
+        }
+        assert_eq!(both[0], both[1], "{ours}");
+        assert!(!both[0].is_empty());
     }
 }

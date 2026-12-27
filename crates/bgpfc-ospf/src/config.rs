@@ -169,8 +169,10 @@ pub struct InterfaceConfig {
     pub priority: u8,
     /// How packets are authenticated.
     pub auth: Auth,
-    /// The largest packet.
+    /// The largest packet that it takes.
     pub mtu: u16,
+    /// The largest one that we send, but for one with an LSA that is longer.
+    pub longest: u16,
     /// Whether a neighbor may have another one.
     pub ignore_mtu: bool,
     /// Where our packets come from: the address in version 2, the link-local one
@@ -201,6 +203,7 @@ impl InterfaceConfig {
             retransmit: new.retransmit,
             wait: new.wait,
             delay: new.delay,
+            longest: new.longest,
             auth: new.auth.clone(),
             name: new.name.clone(),
             addresses: new.addresses.clone(),

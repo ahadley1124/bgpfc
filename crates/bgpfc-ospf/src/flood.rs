@@ -418,7 +418,7 @@ impl Ospf {
     pub(crate) fn send_acks(&mut self, now: Instant, out: &mut Vec<Output>) {
         let ready = |i: &Interface| {
             i.ack_at.is_some_and(|at| at <= now)
-                || i.acks.len() * HEADER >= usize::from(i.config.mtu)
+                || i.acks.len() * HEADER >= usize::from(i.config.longest)
         };
         let waiting: Vec<u32> = (self.interfaces.iter())
             .filter(|(_, i)| ready(i))

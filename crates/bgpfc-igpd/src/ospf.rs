@@ -40,8 +40,26 @@ impl Socket for RawSocket {
 
     fn receive(&self, buf: &mut [u8]) -> std::io::Result<Option<(Between, Vec<u8>)>> {
         let packet = RawSocket::receive(self, buf)?;
-        Ok(packet.map(|p| (Between::Ip(p.from, p.to), p.payload.to_vec())))
+        Ok(packet.map(|p| (Between::Ip(p.from, p.to, p.ttl), p.payload.to_vec())))
     }
+}
+
+/// What a socket is opened with, which has to be another one if that changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Opening {
+    name: String,
+    /// Whether the kernel sees to the checksum.
+    sums: bool,
+    ttl: u8,
+    tos: u8,
+    priority: u32,
+}
+
+/// An open socket, and what is asked of what comes in.
+struct Opened {
+    port: Port<RawSocket>,
+    with: Opening,
+    of: igp::Packets,
 }
 
 /// A process.
@@ -52,9 +70,7 @@ pub(crate) struct Process {
     pub(crate) config: igp::Ospf,
     pub(crate) engine: Ospf,
     pub(crate) auths: BTreeMap<String, bgpfc_ospf::auth::Auth>,
-    /// Each with the name of the interface that it is for, and whether the kernel sees to
-    /// the checksum.
-    ports: BTreeMap<u32, (Port<RawSocket>, (String, bool))>,
+    ports: BTreeMap<u32, Opened>,
     tx: SyncSender<Msg>,
     taken: Taken,
     /// What bgpfcd has us tell others of.
@@ -269,8 +285,8 @@ impl Process {
     }
 
     /// What the engine is told of the kernel's interface `i`, if it is one of ours and
-    /// can be used.
-    fn interface_config(&self, i: &Interface) -> Option<InterfaceConfig> {
+    /// can be used, and how packets go there.
+    fn interface_config(&self, i: &Interface) -> Option<(InterfaceConfig, igp::Packets)> {
         let (area, c) = self.said_of(i)?;
         let link_local = |a: &IpAddr| matches!(a, IpAddr::V6(a) if a.is_unicast_link_local());
         let ours = |a: &IpAddr| match self.config.afi {
@@ -297,7 +313,8 @@ impl Process {
         // NOTE(interop): BIRD has no interface without one, in version 3 a link-local one.
         let quiet = !speaks && self.config.name.is_none();
         let source = source.or(quiet.then_some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)))?;
-        Some(InterfaceConfig {
+        let mtu = u16::try_from(i.mtu).unwrap_or(u16::MAX);
+        let config = InterfaceConfig {
             index: i.index,
             name: i.name.clone(),
             area: area.id,
@@ -313,18 +330,30 @@ impl Process {
             delay: c.delay,
             priority: c.priority,
             auth: self.auths.get(&c.name).cloned().unwrap_or_default(),
-            mtu: u16::try_from(i.mtu).unwrap_or(u16::MAX),
+            mtu,
+            // On a link that takes less than 576 octets IP cuts them (RFC 791 §3.1).
+            longest: c.packets.longest.unwrap_or(mtu.max(576)),
             ignore_mtu: c.ignore_mtu,
             source,
             addresses,
-        })
+        };
+        Some((config, c.packets))
     }
 
     /// Open the socket of an interface, unless there is one; whether there is now.
-    fn open(&mut self, c: &InterfaceConfig) -> bool {
-        // RFC 7166 §4.2: with a trailer there is no checksum.
-        let made_for = (c.name.clone(), c.auth.is_empty());
-        if (self.ports.get(&c.index)).is_some_and(|(_, m)| *m == made_for) {
+    fn open(&mut self, c: &InterfaceConfig, of: igp::Packets) -> bool {
+        let with = Opening {
+            name: c.name.clone(),
+            // RFC 7166 §4.2: with a trailer there is no checksum.
+            sums: c.auth.is_empty(),
+            ttl: of.ttl,
+            tos: of.tos,
+            priority: of.priority,
+        };
+        if let Some(had) = self.ports.get_mut(&c.index)
+            && had.with == with
+        {
+            had.of = of;
             return true;
         }
         self.ports.remove(&c.index);
@@ -339,13 +368,16 @@ impl Process {
             v6,
             interface: (&c.name, c.index),
             groups: &groups,
-            checksum_at: made_for.1.then_some(CHECKSUM_AT),
+            checksum_at: with.sums.then_some(CHECKSUM_AT),
+            ttl: with.ttl,
+            tos: with.tos,
+            priority: with.priority,
         };
         let started = RawSocket::open(&options).map_err(|e| e.to_string());
         let to = (self.id, c.index);
         let started = started.and_then(|s| Port::start(s, &c.name, to, self.tx.clone()));
         match started {
-            Ok(port) => drop(self.ports.insert(c.index, (port, made_for))),
+            Ok(port) => drop(self.ports.insert(c.index, Opened { port, with, of })),
             Err(e) => {
                 bgpfc_log::error!("cannot speak on an interface", name = c.name, error = e);
                 return false;
@@ -360,7 +392,7 @@ impl Process {
             .engine
             .interfaces()
             .find(|i| i.config.index == interface);
-        let (Some((port, _)), Some(i)) = (self.ports.get(&interface), up) else {
+        let (Some(Opened { port, .. }), Some(i)) = (self.ports.get(&interface), up) else {
             return;
         };
         if let Err(e) = port.socket.send(i.config.source, to, packet) {
@@ -384,20 +416,23 @@ impl Process {
                     interface,
                     from,
                     why,
-                }) => {
-                    if let Some(before) = self.drops.note(interface, &from, &why) {
-                        bgpfc_log::warn!(
-                            "ospf: packet dropped",
-                            ospf = self.name,
-                            interface = self.interface_name(interface),
-                            from = from,
-                            why = why,
-                            and_before = before
-                        );
-                    }
-                }
+                }) => self.note_drop(interface, from, &why),
                 Output::Event(e) => self.log(&e),
             }
+        }
+    }
+
+    /// Log that a packet was dropped, unless one like it was a short while ago.
+    fn note_drop(&mut self, interface: u32, from: IpAddr, why: &dyn std::fmt::Display) {
+        if let Some(before) = self.drops.note(interface, &from, &why) {
+            bgpfc_log::warn!(
+                "ospf: packet dropped",
+                ospf = self.name,
+                interface = self.interface_name(interface),
+                from = from,
+                why = why,
+                and_before = before
+            );
         }
     }
 
@@ -509,9 +544,15 @@ impl Speaker for Process {
         now: Instant,
         changed: &mut Changed,
     ) {
-        let Between::Ip(from, to) = between else {
+        let Between::Ip(from, to, ttl) = between else {
             return;
         };
+        // RFC 5082 §3: what comes from further away than the link is not for us.
+        let is_checked = (self.ports.get(&interface)).is_some_and(|p| p.of.checks_ttl);
+        if is_checked && ttl != Some(255) {
+            self.note_drop(interface, from, &"wrong ttl");
+            return;
+        }
         let mut out = Vec::new();
         (self.engine).receive(interface, (from, to), payload, now, &mut out);
         self.carry_out(out, changed);
@@ -519,7 +560,7 @@ impl Speaker for Process {
 
     fn apply(&mut self, all: &Interfaces, now: Instant, changed: &mut Changed) {
         let mut out = Vec::new();
-        let wanted: BTreeMap<u32, InterfaceConfig> = (all.all.values())
+        let wanted: BTreeMap<u32, (InterfaceConfig, igp::Packets)> = (all.all.values())
             .filter(|i| i.up)
             .filter_map(|i| Some((i.index, self.interface_config(i)?)))
             .collect();
@@ -534,8 +575,8 @@ impl Speaker for Process {
             }
         }
         self.ports.retain(|index, _| wanted.contains_key(index));
-        for (index, config) in wanted {
-            if config.speaks() && !self.open(&config) {
+        for (index, (config, packets)) in wanted {
+            if config.speaks() && !self.open(&config, packets) {
                 self.engine.interface_down(index, now, &mut out);
                 continue;
             }

@@ -36,6 +36,9 @@ pub const ALL_ROUTERS_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 5);
 /// And of those that lead a link.
 pub const ALL_DESIGNATED_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 6);
 
+/// The least that is made use of in a packet: that of `tx length` in BIRD.
+const SHORTEST: u16 = 256;
+
 /// How long a new interface has for its first neighbor before it is told of.
 const SETTLE: Duration = Duration::from_millis(200);
 
@@ -568,7 +571,7 @@ impl Ospf {
         let version = self.config.version;
         let ip = if version == Version::V2 { 20 } else { 40 };
         let used = ip + Header::size(version) + interface.config.auth.len(version);
-        usize::from(interface.config.mtu.max(576)) - used
+        usize::from(interface.config.longest.max(SHORTEST)).saturating_sub(used)
     }
 
     /// Send `body` out of `index`.

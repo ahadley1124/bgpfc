@@ -1490,6 +1490,7 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | 7166 §4.2 | No checksum | MUST | done | sys/raw.rs | |
 | 7166 §4.6 | The L-bit is looked at; what does not match is dropped and logged | MUST / SHOULD | done | ospf/packet.rs `with_signalling` | |
 | 5250 §3.1 | Opaque LSAs are flooded by their scope, to neighbors with the O-bit alone | MUST | done | ospf/exchange.rs `takes_opaque` | seed `v2-opaque` |
+| 5082 §3 | TTL 255 sent, and packets with less dropped, where both sides of a link agree on it | MUST | done (`ttl security` of BIRD's language, off by default) | igpd/ospf.rs `receive`, sys/raw.rs | interop bird_ospf_options `on_the_wire` |
 | 6987 §2 | A router that others go around | | done (`stub-router`) | ospf/origin.rs `links` | routes.rs `a_stub_router_is_gone_around` |
 | 8405 §5, §6 | The states of the back-off, and the defaults | SHOULD | done | ospf/schedule.rs | |
 | 8405 §6 | The parameters configurable | MUST | todo (always the defaults) | | |
