@@ -48,7 +48,7 @@ fn what_cannot_be_done_is_refused_and_says_why() {
         ),
         ("rr client;", "", "Only internal neighbor can be RR client"),
         ("hold time 2;", "", "old time"),
-        ("", "cost 5;", "no `cost`"),
+        ("", "aigp originate;", "no `aigp originate`"),
         (
             "",
             "import filter { ifname = \"eth0\"; accept; };",
@@ -434,6 +434,20 @@ fn sessions_over_one_link_go_with_its_carrier() {
             .unwrap_err()
             .contains("link state")
     );
+}
+
+/// `cost` is for next hops on a link, and the same for all channels.
+#[test]
+fn what_it_costs_to_reach_a_neighbor() {
+    let of = |options: &str, channel: &str| {
+        let c = parsed(&neighbor(options, channel))?;
+        Ok::<_, String>((c.neighbors[0].fixed_cost(), c.warnings.len()))
+    };
+    assert_eq!(of("", ""), Ok((None, 0)));
+    assert_eq!(of("", "cost 5;"), Ok((Some(5), 0)));
+    assert_eq!(of("", "cost 5; gateway recursive;"), Ok((None, 1)));
+    let mixed = "ipv6 { import all; export all; cost 6; };";
+    assert!(of(mixed, "cost 5;").unwrap_err().contains("one `cost`"));
 }
 
 /// Clients of a route reflector may be of several clusters.

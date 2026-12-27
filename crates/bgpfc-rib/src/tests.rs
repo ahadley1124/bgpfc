@@ -923,6 +923,37 @@ fn sessions_may_pass_more_and_compare_less() {
     let any = |c: &mut crate::peer::Compares| (c.any_cost, c.any_length) = (true, true);
     // Level but for the BGP Identifiers.
     assert_eq!(better(any, long.clone(), short.clone()), 0);
+    // What the operator says stands before what was found, which is 9 and 0 here.
+    let said = |c: &mut crate::peer::Compares| (c.any_length, c.cost) = (true, Some(5));
+    assert_eq!(better(said, long.clone(), short.clone()), 0);
+    let far = |set: [Option<u32>; 2], metric: Option<u64>| {
+        let [mut one, mut two] = [peer("10.0.0.1", 65_001, 1), peer("10.0.0.2", 65_002, 2)];
+        (one.options.compares.cost, two.options.compares.cost) = (set[0], set[1]);
+        let with = |a: PathAttrs, less: u64| {
+            let mut a = a;
+            a.aigp = metric.map(|m| Box::new(bgpfc_wire::aigp::Aigp::new(m - less)));
+            a.pack()
+        };
+        let sets = [
+            with(attrs(&[1], "10.0.0.1"), 0),
+            with(attrs(&[2], "10.0.0.2"), 4),
+        ];
+        let peers = [Neighbor::of(&one), Neighbor::of(&two)];
+        let candidate = |i: usize| Candidate {
+            from: peers[i],
+            attrs: &sets[i],
+            rov: RovState::Disabled,
+            aspa: AspaState::Disabled,
+            path_id: 0,
+            cost: 0,
+        };
+        best(2, candidate, Enforcement::Off.into()).unwrap()
+    };
+    assert_eq!(far([Some(6), Some(3)], None), 1);
+    assert_eq!(far([Some(3), Some(6)], None), 0);
+    // RFC 7311 §4.1: 100 and 3, against 96 and 6; and then 8.
+    assert_eq!(far([Some(3), Some(6)], Some(100)), 1);
+    assert_eq!(far([Some(3), Some(8)], Some(100)), 0);
     let near = |c: &mut crate::peer::Compares| c.any_length = true;
     assert_eq!(better(near, long.clone(), short.clone()), 1);
     let (mut high, mut low) = (long, short);

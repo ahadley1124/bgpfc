@@ -485,6 +485,19 @@ impl Lower<'_> {
             self.wrong(&p.at, text);
         }
         n.next_hop_check = (!is_recursive).into();
+        let mut costs = p.channels.iter().map(|c| c.bgp.cost);
+        let cost = costs.next().flatten();
+        if costs.any(|c| c != cost) {
+            self.wrong(
+                &p.at,
+                "bgpfcd has one `cost` for all channels of a neighbor",
+            );
+        }
+        if is_recursive && cost.is_some() {
+            self.warn(&p.at, "`cost` does nothing with `gateway recursive`");
+        }
+        n.also
+            .extend(cost.filter(|_| !is_recursive).map(Also::Cost));
     }
 
     /// How far away the neighbor is, and the address the session runs from.
@@ -870,7 +883,6 @@ impl Lower<'_> {
             self.wrong(at, format!("bgpfcd has no `{what}`"));
         }
         let wrong = [
-            (c.bgp.cost.is_some(), "bgpfcd has no `cost`"),
             (
                 c.bgp.is(Is::AigpOriginate),
                 "bgpfcd has no `aigp originate`",

@@ -4877,11 +4877,15 @@ impl Sessions {
         if received.marks().forward != Forward::NextHop {
             return;
         }
-        let cost = if by.past {
-            self.nexthops.cost_before(old)
-        } else {
-            self.nexthops.cost(old)
+        let found = || {
+            if by.past {
+                self.nexthops.cost_before(old)
+            } else {
+                self.nexthops.cost(old)
+            }
         };
+        let from = self.peer(best.peer).neighbor;
+        let cost = from.compares.cost.unwrap_or_else(found);
         // NOTE(interop): with BIRD, one that nobody can say is the greatest.
         let cost = match cost {
             nexthop::UNKNOWN_COST => u64::MAX,

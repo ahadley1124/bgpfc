@@ -667,3 +667,68 @@ fn mrtdump_has_the_same() {
         assert_eq!(ours, theirs, "{global}; {own}");
     }
 }
+
+/// `cost` of a channel: which of two neighbors with routes alike is used.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn the_cost_of_a_neighbor_does_the_same() {
+    let lab = Lab::new("boco", 140);
+    let us = lab.a_addr;
+    let all = [12, 13, 14].map(|h| lab.add_b_addr(h));
+    let _others = all.map(|them| {
+        let n = them.octets()[3];
+        let conf = format!(
+            "router id {them};\nprotocol device {{ }}\n\
+             protocol static {{ ipv4; route 192.0.2.0/24 blackhole; }}\n\
+             protocol bgp n {{ local {them} as 650{n}; neighbor {us} as 65000; strict bind;\n\
+               connect delay time 1; connect retry time 1; error wait time 1, 2;\n\
+               ipv4 {{ import all; export where source = RTS_STATIC; }}; }}\n"
+        );
+        let path = lab.dir.join(format!("{them}.conf"));
+        fs::write(&path, conf).unwrap();
+        let mut cmd = lab.exec(&lab.b, "bird");
+        cmd.arg("-f").arg("-c").arg(path);
+        cmd.arg("-s").arg(lab.dir.join(format!("{them}.ctl")));
+        Daemon::start(cmd, lab.dir.join(format!("{them}.log")))
+    });
+    let text = |costs: [&str; 3]| {
+        let one = |(them, cost): (&std::net::Ipv4Addr, &str)| {
+            let n = them.octets()[3];
+            format!(
+                "protocol bgp n{n} {{ local {us} as 65000; neighbor {them} as 650{n};\n\
+                 connect delay time 1; connect retry time 1;\n\
+                 ipv4 {{ import all; export none; {cost} }}; }}\n"
+            )
+        };
+        let all: Vec<String> = all.iter().zip(costs).map(one).collect();
+        format!("router id {us};\nprotocol device {{ }}\n{}", all.concat())
+    };
+    for (costs, first) in [
+        (["cost 9;", "cost 5;", "cost 7;"], "n13"),
+        (["cost 9;", "cost 5;", ""], "n14"),
+    ] {
+        let [theirs, ours] = programs(&lab).map(|program| {
+            let r = Running::start(&lab, &program, &text(costs));
+            let has = || r.ask("show route all").matches("bgp_path").count() == 3;
+            assert!(wait_for(Duration::from_secs(30), has), "{}", r.log());
+            let said = r.said(&["show route all"]);
+            // Without BIRD's own numbers; the best is first.
+            let routes = said.iter().filter(|l| !l.starts_with("Table"));
+            let lines = routes.flat_map(|r| r.split('\t')).map(str::to_owned);
+            lines
+                .filter(|l| !l.contains("Internal route"))
+                .collect::<Vec<_>>()
+        });
+        let (mut a, mut b) = (ours.clone(), theirs);
+        let best = |all: &[String]| {
+            all.iter()
+                .find(|l| l.contains(") * (") || l.contains("] * ("))
+                .cloned()
+        };
+        assert_eq!(best(&a), best(&b));
+        assert!(best(&a).is_some_and(|l| l.contains(first)), "{ours:#?}");
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "{costs:?}");
+    }
+}

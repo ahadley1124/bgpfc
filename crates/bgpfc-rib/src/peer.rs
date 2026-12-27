@@ -287,6 +287,8 @@ pub struct Compares {
     pub any_length: bool,
     /// Nor does the interior cost (e)).
     pub any_cost: bool,
+    /// It is this, whatever way there is to the next hop.
+    pub cost: Option<u32>,
     /// MEDs count among the routes of all neighboring ASes (c)).
     pub all_meds: bool,
     /// What tells external routes apart that are alike through step e).
