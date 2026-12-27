@@ -74,6 +74,8 @@ pub mod code {
     pub const AS4_AGGREGATOR: u8 = 18;
     /// Accumulated IGP Metric, AIGP (RFC 7311 §3).
     pub const AIGP: u8 = 26;
+    /// `PMSI_TUNNEL` (RFC 6514 §5).
+    pub const PMSI_TUNNEL: u8 = 22;
     /// Large Communities (RFC 8092).
     pub const LARGE_COMMUNITIES: u8 = 32;
     /// `BGPsec_PATH` (RFC 8205 §3).

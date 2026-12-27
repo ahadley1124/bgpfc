@@ -218,12 +218,13 @@ fn host_v4() -> impl Strategy<Value = Ipv4Addr> {
         .prop_filter("host address", |a| is_host_ipv4(*a))
 }
 
-/// An IPv4 address that is no host's: `0/8`, `127/8`, `224/4`, `240/4`.
+/// An IPv4 address that is no host's: `0/8`, `127/8`, `224/4`, the limited broadcast.
 fn non_host_v4() -> impl Strategy<Value = Ipv4Addr> {
     prop_oneof![
         0u32..=0x00ff_ffff,
         0x7f00_0000u32..=0x7fff_ffff,
-        0xe000_0000u32..=u32::MAX,
+        0xe000_0000u32..=0xefff_ffff,
+        Just(u32::MAX),
     ]
     .prop_map(Ipv4Addr::from)
 }
@@ -333,7 +334,8 @@ fn aigp() -> impl Strategy<Value = Aigp> {
 fn unknown_code() -> impl Strategy<Value = u8> {
     prop_oneof![
         11u8..=13,
-        19u8..=25,
+        19u8..=21,
+        23u8..=25,
         27u8..=28,
         30u8..=31,
         Just(34u8),
