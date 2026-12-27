@@ -19,7 +19,7 @@ use crate::body::{
     ExternalBody, IntraPrefixBody, LOCAL_ADDRESS, Link, LinkBody, NOT_UNICAST, PROPAGATE,
     PrefixInfo, RouterBody, RouterFlags, To, write_asbr, write_network, write_summary,
 };
-use crate::config::{AreaKind, BACKBONE, External, Kind};
+use crate::config::{AreaKind, BACKBONE, External, Kind, Manner};
 use crate::engine::{At, Ospf};
 use crate::interface::{Interface, InterfaceState};
 use crate::lsa::{FIRST_SEQUENCE, INFINITY, LAST_SEQUENCE, LsType, Lsa, LsaHeader, LsaKey};
@@ -88,8 +88,17 @@ impl Ospf {
     // §2.2, a router is one only if it is attached to the backbone.
     #[must_use]
     pub fn is_border(&self) -> bool {
-        let areas: BTreeSet<Ipv4Addr> = self.interfaces.values().map(|i| i.config.area).collect();
+        let areas = self.active_areas();
         areas.len() > 1 && areas.contains(&BACKBONE)
+    }
+
+    /// The areas that we are in.
+    pub(crate) fn active_areas(&self) -> BTreeSet<Ipv4Addr> {
+        if self.config.manner == Manner::Bird {
+            self.config.areas.keys().copied().collect()
+        } else {
+            self.interfaces.values().map(|i| i.config.area).collect()
+        }
     }
 
     fn key(&self, kind: LsType, id: u32) -> LsaKey {
@@ -201,9 +210,8 @@ impl Ospf {
 
     /// Every LSA that we should have but those about [`Ospf::externals`].
     fn drafts(&mut self, now: Instant) -> Vec<Draft> {
-        let areas: BTreeSet<Ipv4Addr> = self.interfaces.values().map(|i| i.config.area).collect();
         let mut out = Vec::new();
-        for area in areas {
+        for area in self.active_areas() {
             self.draft_router(area, &mut out);
             if self.config.version == Version::V3 {
                 self.draft_router_prefixes(area, &mut out);
@@ -570,7 +578,7 @@ impl Ospf {
                 *best = (quiet, address);
             }
         }
-        let mut here = self.interfaces.values().map(|i| i.config.area);
+        let mut here = self.active_areas().into_iter();
         let basis = Basis {
             normal: here.any(|a| self.takes_externals(a)),
             nssa: areas
@@ -618,7 +626,7 @@ impl Ospf {
             _ => vec![prefix],
         };
         let mut out = Vec::new();
-        let tells = self.config.nssa_externals;
+        let tells = self.config.manner == Manner::Rfc;
         let places = [(At::As, None, basis.normal)].into_iter().chain(
             (self.config.areas.iter())
                 .filter(|(_, a)| a.kind.is_nssa())

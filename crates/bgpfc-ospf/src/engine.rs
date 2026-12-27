@@ -429,7 +429,7 @@ impl Ospf {
             areas: config.areas.clone(),
             max_paths: config.max_paths,
             stub_router: config.stub_router,
-            nssa_externals: config.nssa_externals,
+            manner: config.manner,
             merge_externals: config.merge_externals,
             ..self.config.clone()
         };

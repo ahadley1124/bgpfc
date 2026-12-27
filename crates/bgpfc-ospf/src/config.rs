@@ -29,11 +29,23 @@ pub struct Config {
     pub max_paths: usize,
     /// Whether others are to route around us (RFC 6987).
     pub stub_router: bool,
-    /// Whether the not-so-stubby areas of a border router hear of its own external routes as
-    /// well as the backbone. RFC 3101 §2.3 has it so; BIRD tells the backbone alone.
-    pub nssa_externals: bool,
+    /// Whose ways it goes.
+    pub manner: Manner,
     /// Whether routes from outside that several routers tell of alike are used together.
     pub merge_externals: bool,
+}
+
+/// Whose ways to go where there are several.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Manner {
+    /// Those of the RFCs: we are in the areas that an interface is up in (RFC 3509 §2.1,
+    /// "Actively Attached area"), and the not-so-stubby areas of a border router hear of its own
+    /// external routes as well as the backbone (RFC 3101 §2.3).
+    #[default]
+    Rfc,
+    /// Those of BIRD: we are in every area of the configuration, and a border router tells the
+    /// backbone alone.
+    Bird,
 }
 
 /// An area.

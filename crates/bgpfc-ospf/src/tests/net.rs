@@ -14,7 +14,9 @@ use crate::auth::Auth;
 use crate::config::BACKBONE;
 use crate::engine::{ALL_DESIGNATED_V4, ALL_DESIGNATED_V6, ALL_ROUTERS_V4, ALL_ROUTERS_V6};
 use crate::neighbor::State;
-use crate::{AreaConfig, Config, Event, InterfaceConfig, Kind, Ospf, Output, Path, Version};
+use crate::{
+    AreaConfig, Config, Event, InterfaceConfig, Kind, Manner, Ospf, Output, Path, Version,
+};
 
 /// When a packet arrives, a number that keeps those of one time in order, the
 /// router and its interface, from, to, and the octets.
@@ -118,7 +120,7 @@ impl Net {
             areas: areas.iter().cloned().collect(),
             max_paths: 8,
             stub_router: false,
-            nssa_externals: true,
+            manner: Manner::Rfc,
             merge_externals: true,
         }
     }

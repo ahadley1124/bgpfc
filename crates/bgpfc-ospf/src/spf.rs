@@ -184,11 +184,8 @@ impl Ospf {
     /// Work out the routes from what the databases say.
     pub(crate) fn compute(&mut self, now: Instant, out: &mut Vec<Output>) {
         let seconds = self.seconds(now);
-        let mut areas: Vec<Ipv4Addr> = self.interfaces.values().map(|i| i.config.area).collect();
-        areas.sort_unstable();
-        areas.dedup();
-        let trees: BTreeMap<Ipv4Addr, Tree> = (areas.iter())
-            .map(|area| (*area, self.tree(*area, seconds)))
+        let trees: BTreeMap<Ipv4Addr, Tree> = (self.active_areas().into_iter())
+            .map(|area| (area, self.tree(area, seconds)))
             .collect();
         let mut table = Table::default();
         for (area, tree) in &trees {

@@ -33,7 +33,9 @@ use std::fmt;
 
 use bgpfc_wire::reader::Truncated;
 
-pub use config::{AreaConfig, AreaKind, Config, External, InterfaceConfig, Kind, Range, Stub};
+pub use config::{
+    AreaConfig, AreaKind, Config, External, InterfaceConfig, Kind, Manner, Range, Stub,
+};
 pub use engine::{At, Drop, Event, Ospf, Output};
 pub use spf::Distances;
 pub use table::{Hop, Path, PathKind, Table};
