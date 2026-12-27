@@ -1,8 +1,8 @@
 //! What one of each thing that a RIB does takes in a table of a given size, for
 //! `scripts/calls.py`, which counts the instructions, calls and allocations with valgrind: what
 //! is O(1) takes as many whatever the size is. `BGPFC_BENCH_ROUTES` (50000) says how many
-//! destinations there are; each of three peers has a route to every one, and a fourth is told of
-//! them.
+//! destinations there are; each of `BGPFC_BENCH_PEERS` (3) peers has a route to every one, and one
+//! more is told of them.
 //!
 //! Each thing is done as often as the line says that comes before it, once a line has come back.
 
@@ -143,10 +143,11 @@ fn main() {
     let now = Instant::now();
     let mut rib = Rib::new(Asn(64_500));
     rib.set_page(256);
-    for i in 1..=4 {
+    let peers = u8::try_from(setting("BGPFC_BENCH_PEERS", 3).clamp(3, 99)).unwrap_or(3);
+    for i in 1..=peers + 1 {
         rib.peer_up(peer(i), now, &mut Nowhere);
     }
-    for i in 1..=3 {
+    for i in 1..=peers {
         for set in 0..routes / PER_PATH {
             let these = (set * PER_PATH..(set + 1) * PER_PATH).map(prefix).collect();
             rib.update(
@@ -232,11 +233,11 @@ fn main() {
     }
     // It has no route, and is told of a page.
     next("empty neighbor up", 10);
-    for i in 11..21 {
+    for i in 101..111 {
         rib.peer_up(peer(i), now, &mut Nowhere);
     }
     next("and down", 10);
-    for i in 11..21 {
+    for i in 101..111 {
         rib.peer_down(addr(i), now, &mut Nowhere);
     }
     next("end", 1);
