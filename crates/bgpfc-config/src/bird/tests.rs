@@ -619,6 +619,46 @@ fn authentication_of_bfd() {
     }
 }
 
+/// What a cache is asked with: an address, a password, and whether maximum lengths count.
+#[test]
+fn caches_with_an_address_and_a_password() {
+    let of = |options: &str| {
+        let text = "router id 192.0.2.1; roa4 table r; protocol rpki { roa4 { table r; }; \
+                    remote 192.0.2.7;";
+        parsed(&format!("{text} {options} }}")).map(|c| c.rpki)
+    };
+    let plain = of("transport tcp;").unwrap();
+    assert!(plain.caches[0].password.is_none() && plain.caches[0].local.is_none());
+    assert!(!plain.any_length);
+    let r = of("local address 192.0.2.1; ignore max length;
+        transport tcp { password \"secret\"; authentication md5; };")
+    .unwrap();
+    assert_eq!(r.caches[0].local, Some("192.0.2.1".parse().unwrap()));
+    assert_eq!(&*r.caches[0].password.as_ref().unwrap().0, b"secret");
+    assert!(r.any_length && !r.same_as(&plain));
+    let r = of("transport tcp { authentication md5; password hex:00:ff:0a; };").unwrap();
+    assert_eq!(&*r.caches[0].password.as_ref().unwrap().0, [0, 0xff, 10]);
+    // Nobody reads it in a log.
+    assert!(!format!("{r:?}").contains("secret"));
+    let long = "x".repeat(81);
+    for (options, why) in [
+        ("transport tcp { authentication md5; };", "used together"),
+        ("transport tcp { password \"x\"; };", "used together"),
+        ("transport tcp; transport tcp;", "one transport"),
+        (
+            &format!("transport tcp {{ authentication md5; password \"{long}\"; }};"),
+            "1 to 80 octets",
+        ),
+        (
+            "} protocol rpki { roa4 { table r; }; remote 192.0.2.8; ignore max length;",
+            "one `ignore max length`",
+        ),
+    ] {
+        let wrong = of(options).unwrap_err();
+        assert!(wrong.contains(why), "{wrong}");
+    }
+}
+
 /// The ASPA records of all `static` protocols are one set, as they are in BIRD's table.
 #[test]
 fn aspas_of_the_file() {

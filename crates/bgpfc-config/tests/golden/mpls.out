@@ -85,6 +85,7 @@ Config {
             None,
             None,
         ],
+        any_length: false,
         max_expire: 172800s,
         max_vrps: 4000000,
         backoff_min: 1s,

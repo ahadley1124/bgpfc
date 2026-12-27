@@ -1019,9 +1019,6 @@ impl<'f> Lower<'f> {
         let mut expire: Option<u32> = None;
         for p in self.protocols().filter(|p| !p.disabled) {
             let Kind::Rpki(r) = &p.kind else { continue };
-            for (what, at) in &r.not_here {
-                self.wrong(at, format!("bgpfcd has no `{what}` for caches"));
-            }
             let Some(host) = &r.remote else {
                 self.wrong(&p.at, "IP address or hostname of cache server must be set");
                 continue;
@@ -1047,6 +1044,13 @@ impl<'f> Lower<'f> {
             // Of several caches, as for the first.
             if rpki.caches.is_empty() {
                 rpki.polls = [r.refresh, r.retry];
+                rpki.any_length = r.any_length;
+            } else if rpki.any_length != r.any_length {
+                self.wrong(&p.at, "bgpfcd has one `ignore max length` for all caches");
+            }
+            // What the kernel takes (`TCP_MD5SIG_MAXKEYLEN`, `<linux/tcp.h>`).
+            if (r.password.as_ref()).is_some_and(|p| !(1..=80).contains(&p.0.len())) {
+                self.wrong(&p.at, "a password for TCP MD5 has 1 to 80 octets");
             }
             if let Some((n, _)) = r.expire {
                 expire = Some(expire.unwrap_or(0).max(n));
@@ -1062,6 +1066,8 @@ impl<'f> Lower<'f> {
                 host: host.to_string(),
                 port: r.port.unwrap_or(323),
                 preference,
+                local: r.local,
+                password: r.password.clone(),
             });
         }
         rpki.own.sort_unstable();

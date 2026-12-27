@@ -354,7 +354,7 @@ impl Session<'_> {
             (Arc::clone(name), vrps)
         });
         let sources = self.records(settings, own, |s| {
-            Some(s.vrps.as_ref()?.iter().filter(is_asked).collect())
+            Some(s.vrps.as_ref()?.in_effect().filter(is_asked).collect())
         });
         show_records(&sources, (&ROAS, filter), r, started, name, out)
     }

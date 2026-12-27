@@ -1058,6 +1058,8 @@ fn sidecar_cache(s: &SidecarReport) -> RpkiCache {
         host: s.status.rtr.ip().to_string(),
         port: s.status.rtr.port(),
         preference: 0,
+        local: None,
+        password: None,
     }
 }
 

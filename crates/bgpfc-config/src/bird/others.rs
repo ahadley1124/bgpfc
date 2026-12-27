@@ -10,7 +10,7 @@ use bgpfc_filter::{At, Filter, Net, Token, Value};
 use super::Interface;
 use super::password::Password;
 use super::read::{Channel, Reader, Through};
-use crate::ast::BfdMethod;
+use crate::ast::{BfdMethod, Key};
 
 /// A route of a `static` protocol.
 #[derive(Clone, Debug)]
@@ -101,7 +101,12 @@ pub(super) struct Rpki {
     pub(super) expire: Option<(u32, bool)>,
     pub(super) least_version: Option<u32>,
     pub(super) most_version: Option<u32>,
-    pub(super) not_here: Vec<(&'static str, At)>,
+    /// `ignore max length`.
+    pub(super) any_length: bool,
+    /// Whether there was a `transport`.
+    has_transport: bool,
+    /// `authentication md5` and its `password`.
+    pub(super) password: Option<Key>,
 }
 
 /// The options of a BFD session.
@@ -455,9 +460,7 @@ impl Reader<'_, '_> {
         } else if self.phrase("port")? {
             r.port = u16::try_from(self.bounded(0, 65535)?).ok();
         } else if self.phrase("local address")? {
-            let at = self.p.words.last().clone();
             r.local = Some(self.address()?);
-            r.not_here.push(("local address", at));
         } else if self.phrase("refresh")? {
             r.refresh = Some(self.interval(1, 86400)?);
         } else if self.phrase("retry")? {
@@ -465,10 +468,7 @@ impl Reader<'_, '_> {
         } else if self.phrase("expire")? {
             r.expire = Some(self.interval(600, 172_800)?);
         } else if self.phrase("ignore max length")? {
-            let at = self.p.words.last().clone();
-            if self.switch()? {
-                r.not_here.push(("ignore max length", at));
-            }
+            r.any_length = self.switch()?;
         } else if self.phrase("min version")? {
             r.least_version = Some(self.bounded(0, 2)?);
         } else if self.phrase("max version")? {
@@ -487,7 +487,12 @@ impl Reader<'_, '_> {
     }
 
     fn transport(&mut self, r: &mut Rpki) -> Read<()> {
-        let at = self.p.words.last().clone();
+        if r.has_transport {
+            return Err(self
+                .p
+                .wrong("At the most one transport per protocol allowed"));
+        }
+        r.has_transport = true;
         if !self.phrase("tcp")? {
             return Err(self
                 .p
@@ -496,16 +501,23 @@ impl Reader<'_, '_> {
         if !self.p.words.sign("{")? {
             return Ok(());
         }
+        let mut is_signed = false;
         while !self.p.words.sign("}")? {
             if self.phrase("authentication none")? {
+                is_signed = false;
             } else if self.phrase("authentication md5")? {
-                r.not_here.push(("authentication md5", at.clone()));
+                is_signed = true;
             } else if self.phrase("password")? {
-                self.p.text()?;
+                // RFC 8210 §9.3: octets in hexadecimal digits as well, which BIRD does not take here.
+                r.password = Some(Key(self.secret()?.into()));
             } else {
                 return Err(self.p.words.unexpected("AUTHENTICATION or PASSWORD")?);
             }
             self.p.words.expect(";")?;
+        }
+        if is_signed != r.password.is_some() {
+            let text = "Authentication and password options should be used together";
+            return Err(self.p.wrong(text));
         }
         Ok(())
     }

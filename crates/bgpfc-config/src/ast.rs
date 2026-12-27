@@ -811,6 +811,8 @@ pub struct Rpki {
     pub reply_timeout: Duration,
     /// `refresh` and `retry` of BIRD's language, in seconds, each with `keep`.
     pub polls: [Option<(u32, bool)>; 2],
+    /// `ignore max length` of BIRD's language: the VRPs of caches count for routes of any length.
+    pub any_length: bool,
     /// `max-expire`: the longest VRPs that cannot be refreshed are kept.
     /// The cache's Expire Interval applies when it is shorter (RFC 8210
     /// §6), so this can only shorten it; between [`Rpki::MIN_EXPIRE`] and
@@ -908,6 +910,7 @@ impl Rpki {
             sidecar: RpkiSidecar::default(),
             version: 1,
             polls: [None; 2],
+            any_length: false,
             connect_timeout: Rpki::DEFAULT_CONNECT_TIMEOUT,
             response_timeout: Rpki::DEFAULT_RESPONSE_TIMEOUT,
             reply_timeout: Rpki::DEFAULT_REPLY_TIMEOUT,
@@ -979,6 +982,7 @@ impl Rpki {
             sidecar,
             version,
             polls,
+            any_length,
             connect_timeout,
             response_timeout,
             reply_timeout,
@@ -989,13 +993,14 @@ impl Rpki {
         } = self;
         *mode == other.mode
             && caches.len() == other.caches.len()
-            && caches
-                .iter()
-                .zip(&other.caches)
-                .all(|(a, b)| a.preference == b.preference && a.is_at(&b.host, b.port))
+            && caches.iter().zip(&other.caches).all(|(a, b)| {
+                let how = |c: &RpkiCache| (c.preference, c.local, c.password.clone());
+                how(a) == how(b) && a.is_at(&b.host, b.port)
+            })
             && sidecar.same_as(&other.sidecar)
             && *version == other.version
             && *polls == other.polls
+            && *any_length == other.any_length
             && *connect_timeout == other.connect_timeout
             && *response_timeout == other.response_timeout
             && *reply_timeout == other.reply_timeout
@@ -1315,6 +1320,10 @@ pub struct RpkiCache {
     /// `preference`: "the lower the value, the more preferred"; 0 unless
     /// given.
     pub preference: u32,
+    /// `local address` of BIRD's language: the address to connect from.
+    pub local: Option<IpAddr>,
+    /// `authentication md5` of it: what the connection is signed with (RFC 2385).
+    pub password: Option<Key>,
 }
 
 impl RpkiCache {

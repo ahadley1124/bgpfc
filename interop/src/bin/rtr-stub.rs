@@ -32,6 +32,9 @@
 //! no version 2, and answers a query of that version with an Error Report,
 //! code 4 (§7).
 //!
+//! `BGPFC_STUB_MD5=192.0.2.1:secret` has it take connections from that address signed with that
+//! password alone (RFC 8210 §9.3, TCP MD5).
+//!
 //! - a Reset Query gets a Cache Response, a Prefix PDU per VRP, an ASPA PDU
 //!   per record and an End of Data (§8.1);
 //! - a Serial Query for serial 1 of this session gets a Cache Response and
@@ -51,10 +54,14 @@ use std::thread;
 
 use bgpfc_rpki::{Aspa, Vrp};
 use bgpfc_rtr::{AspaPdu, ErrorCode, ErrorReport, Framer, Intervals, Pdu, Timing, Version};
+use bgpfc_sys::{Secret, TcpAuth};
 use bgpfc_wire::types::Asn;
 
 /// The environment variable with the highest version the stub speaks.
 const MAX_VERSION: &str = "BGPFC_STUB_MAX_VERSION";
+
+/// The environment variable with an address and the password it signs with.
+const MD5: &str = "BGPFC_STUB_MD5";
 
 /// The one serial the stub serves.
 const SERIAL: u32 = 1;
@@ -89,6 +96,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Ok(key) = std::env::var(MD5)
+        && let Err(e) = sign(&listener, &key)
+    {
+        eprintln!("rtr-stub: {MD5}: {e}");
+        return ExitCode::FAILURE;
+    }
     let (vrps, aspas) = records;
     eprintln!(
         "listening on {bind}: session {session_id} serial {SERIAL}, {} VRPs, {} ASPAs",
@@ -111,6 +124,15 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// Take connections of the address in `key` signed with the password after it alone.
+fn sign(listener: &TcpListener, key: &str) -> std::io::Result<()> {
+    let wrong = || std::io::Error::other("not ADDRESS:PASSWORD");
+    let (peer, password) = key.split_once(':').ok_or_else(wrong)?;
+    let peer = peer.parse().map_err(|_| wrong())?;
+    let secret = Secret::new(password.into()).ok_or_else(wrong)?;
+    bgpfc_sys::set_listener_auth(listener, peer, None, Some(&TcpAuth::Md5(secret)))
 }
 
 /// What the stub serves: VRPs and ASPA records.

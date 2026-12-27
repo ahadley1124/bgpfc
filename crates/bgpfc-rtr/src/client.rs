@@ -114,7 +114,7 @@ mod tests;
 
 use std::fmt;
 use std::io::{self, ErrorKind, Read as _, Write as _};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs as _};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -287,7 +287,44 @@ pub struct Config {
     /// What each new connection must pass before the client uses it, and
     /// what prepares it, if anything (see [`ConnectionCheck`]).
     pub check: Option<ConnectionCheck>,
+    /// How connections are made, if not as std does it (see [`Connector`]).
+    pub connector: Option<Connector>,
 }
+
+/// Makes the connection to an address of a cache within a time, where that takes what std's
+/// [`TcpStream::connect_timeout`] cannot: an address of ours to connect from, or segments that are
+/// signed from the first on (RFC 8210 §9.3, TCP MD5).
+///
+/// It runs on the thread of the connection attempt, as a [`ConnectionCheck`] does after it.
+#[derive(Clone)]
+pub struct Connector(Arc<ConnectFn>);
+
+/// What a [`Connector`] calls.
+type ConnectFn = dyn Fn(&Cache, SocketAddr, Duration) -> io::Result<TcpStream> + Send + Sync;
+
+impl Connector {
+    /// The one that `connect` is.
+    pub fn new(
+        connect: impl Fn(&Cache, SocketAddr, Duration) -> io::Result<TcpStream> + Send + Sync + 'static,
+    ) -> Self {
+        Connector(Arc::new(connect))
+    }
+}
+
+impl fmt::Debug for Connector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Connector(..)")
+    }
+}
+
+/// The same one: clones of one [`Connector`].
+impl PartialEq for Connector {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Connector {}
 
 /// A check of each connection the client makes, before it sends or reads
 /// anything on it (see the module documentation, "Checking the other
@@ -347,7 +384,7 @@ impl Config {
     pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
     /// The given caches, with the default timeout, back-off and session
-    /// settings, jitter seed 0, and no [`ConnectionCheck`].
+    /// settings, jitter seed 0, and no [`ConnectionCheck`] or [`Connector`].
     #[must_use]
     pub fn new(caches: Vec<Cache>) -> Config {
         Config {
@@ -357,6 +394,7 @@ impl Config {
             jitter_seed: 0,
             session: session::Config::default(),
             check: None,
+            connector: None,
         }
     }
 }
@@ -607,15 +645,15 @@ impl Shared {
         self: &Arc<Self>,
         cache: &Cache,
         timeout: Duration,
-        check: Option<&ConnectionCheck>,
+        (check, connector): (Option<&ConnectionCheck>, Option<&Connector>),
     ) -> Option<io::Result<Checked>> {
         let shared = Arc::clone(self);
         let cache = cache.clone();
-        let check = check.cloned();
+        let (check, connector) = (check.cloned(), connector.cloned());
         let spawned = thread::Builder::new()
             .name("rtr-connect".to_owned())
             .spawn(move || {
-                let outcome = open(&cache, timeout).and_then(|stream| {
+                let outcome = open(&cache, timeout, connector.as_ref()).and_then(|stream| {
                     // Read before the check begins: a `check_again` that
                     // comes after this may have changed what it asks.
                     let checks = shared.checks.load(Ordering::Acquire);
@@ -857,6 +895,7 @@ struct Worker<S> {
     jitter_seed: u64,
     session_config: session::Config,
     check: Option<ConnectionCheck>,
+    connector: Option<Connector>,
     sink: S,
     shared: Arc<Shared>,
     status: Arc<Mutex<Status>>,
@@ -949,6 +988,7 @@ impl<S: ValidationSink> Worker<S> {
             jitter_seed: config.jitter_seed,
             session_config: config.session,
             check: config.check,
+            connector: config.connector,
             sink,
             shared,
             status: Arc::new(Mutex::new(status)),
@@ -1363,7 +1403,7 @@ impl<S: ValidationSink> Worker<S> {
         for (index, cache) in preferred.iter().enumerate() {
             match self
                 .shared
-                .connect(cache, self.connect_timeout, self.check.as_ref())
+                .connect(cache, self.connect_timeout, self.hooks())
             {
                 // Stopped meanwhile.
                 None => return,
@@ -1441,6 +1481,11 @@ impl<S: ValidationSink> Worker<S> {
 
     // ----------------------------------------------------------- output
 
+    /// What the caller has done with connections.
+    fn hooks(&self) -> (Option<&ConnectionCheck>, Option<&Connector>) {
+        (self.check.as_ref(), self.connector.as_ref())
+    }
+
     /// Open a connection to the current cache. `None` if the client is
     /// stopping.
     fn connect(&mut self) -> Option<Event<'static>> {
@@ -1449,11 +1494,11 @@ impl<S: ValidationSink> Worker<S> {
         }
         // The control plane sees the attempt while it lasts.
         self.publish_status(true);
-        let check = self.check.as_ref();
+        let hooks = self.hooks();
         let Checked { stream, checks } =
             match self
                 .shared
-                .connect(self.cache(), self.connect_timeout, check)?
+                .connect(self.cache(), self.connect_timeout, hooks)?
             {
                 Ok(checked) => checked,
                 Err(e) => {
@@ -1655,7 +1700,7 @@ impl<S: ValidationSink> Worker<S> {
 }
 
 /// Connect to `cache` within `timeout`, trying each of its addresses.
-fn open(cache: &Cache, timeout: Duration) -> io::Result<TcpStream> {
+fn open(cache: &Cache, timeout: Duration, connector: Option<&Connector>) -> io::Result<TcpStream> {
     let deadline = Instant::now().checked_add(timeout);
     let mut last = io::Error::new(ErrorKind::NotFound, "the name has no address");
     for addr in (cache.host.as_str(), cache.port).to_socket_addrs()? {
@@ -1666,7 +1711,11 @@ fn open(cache: &Cache, timeout: Duration) -> io::Result<TcpStream> {
         if left.is_zero() {
             return Err(io::Error::new(ErrorKind::TimedOut, "connection timed out"));
         }
-        match TcpStream::connect_timeout(&addr, left) {
+        let made = match connector {
+            Some(c) => (c.0)(cache, addr, left),
+            None => TcpStream::connect_timeout(&addr, left),
+        };
+        match made {
             Ok(stream) => return Ok(stream),
             Err(e) => last = e,
         }
@@ -1676,7 +1725,7 @@ fn open(cache: &Cache, timeout: Duration) -> io::Result<TcpStream> {
 
 /// IPv4 and IPv6 VRPs in `vrps`.
 fn count(vrps: &VrpSet) -> (usize, usize) {
-    vrps.iter()
+    vrps.in_effect()
         .fold((0, 0), |(v4, v6), vrp| match vrp.prefix() {
             Prefix::V4 { .. } => (v4 + 1, v6),
             Prefix::V6 { .. } | Prefix::Object(_) => (v4, v6 + 1),

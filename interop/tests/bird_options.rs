@@ -10,7 +10,7 @@ use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use interop::{Daemon, Lab, bgpfcd_path, wait_for};
+use interop::{Daemon, Lab, RtrStub, bgpfcd_path, wait_for};
 
 /// The two in turn: BIRD's, and bgpfcd by that name.
 fn programs(lab: &Lab) -> [PathBuf; 2] {
@@ -235,5 +235,61 @@ fn free_bind_does_the_same() {
         );
         said
     });
+    assert_eq!(ours, theirs);
+}
+
+/// `protocol rpki` with an address of its own, maximum lengths that do not count, and TCP MD5: the
+/// cache takes no other address and no other password.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn rpki_options_do_the_same() {
+    let lab = Lab::new("borp", 133);
+    let ours = lab.add_a_addr(77);
+    let vrps = [
+        ("192.0.2.0/24", 24, 65_001),
+        ("192.0.2.0/24", 26, 65_001),
+        ("198.51.100.0/24", 25, 65_002),
+    ];
+    let bind = format!("{}:323", lab.b_addr);
+    let _cache = RtrStub::start_signed(&lab, &lab.b, &bind, &vrps, (ours, "the key"));
+    let text = |password: &str, more: &str| {
+        format!(
+            "router id {us};\nroa4 table r4;\nprotocol device {{ }}\n\
+             protocol rpki cache {{ roa4 {{ table r4; }}; remote {them} port 323;\n\
+               local address {ours}; retry keep 1; {more}\n\
+               transport tcp {{ authentication md5; password \"{password}\"; }}; }}\n",
+            us = lab.a_addr,
+            them = lab.b_addr,
+        )
+    };
+    let commands = [
+        "show route table r4",
+        "eval roa_check(r4, 192.0.2.0/28, 65001) = ROA_VALID",
+        "eval roa_check(r4, 192.0.2.0/28, 65002) = ROA_INVALID",
+    ];
+    let [theirs, ours] = programs(&lab).map(|program| {
+        let r = Running::start(&lab, &program, &text("another", "ignore max length;"));
+        let has = || r.ask("show route table r4").contains("198.51.100.0/24");
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!has(), "{}", r.log());
+        r.configure(&text("the key", "ignore max length;"));
+        assert!(wait_for(Duration::from_secs(20), has), "{}", r.log());
+        let loose = r.said(&commands);
+        // As the cache has them, after a new session.
+        r.configure(&text("the key", ""));
+        let as_they_are = || r.ask("show route table r4").contains("198.51.100.0/24-25");
+        assert!(
+            wait_for(Duration::from_secs(20), as_they_are),
+            "{}",
+            r.log()
+        );
+        [loose, r.said(&commands)]
+    });
+    assert!(
+        ours[0]
+            .iter()
+            .any(|l| l.starts_with("192.0.2.0/24-32 AS65001")),
+        "{ours:#?}"
+    );
     assert_eq!(ours, theirs);
 }

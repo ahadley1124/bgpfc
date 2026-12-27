@@ -446,6 +446,7 @@ mod net {
                 ..session::Config::default()
             },
             check: None,
+            connector: None,
         }
     }
 
@@ -1405,6 +1406,36 @@ mod net {
                 Ok(())
             }
         })
+    }
+
+    /// Connections are made as the caller says, for each cache and to each of its addresses, and one
+    /// that cannot be made is an attempt that failed.
+    #[test]
+    fn a_connector_makes_the_connections() {
+        let cache = TestCache::new();
+        let first = Arc::new(AtomicBool::new(true));
+        let connector = {
+            let first = Arc::clone(&first);
+            Connector::new(move |cache: &Cache, to, timeout| {
+                assert_eq!((cache.port, cache.preference), (to.port(), 7));
+                if first.swap(false, Ordering::AcqRel) {
+                    return Err(io::Error::other("no such address of ours"));
+                }
+                TcpStream::connect_timeout(&to, timeout)
+            })
+        };
+        assert_eq!(connector, connector.clone());
+        assert_eq!(format!("{connector:?}"), "Connector(..)");
+        let config = Config {
+            connector: Some(connector),
+            ..config(vec![cache.entry(7)])
+        };
+        let (mut client, rx) = start_with(config);
+        let mut router = cache.accept();
+        assert!(!first.load(Ordering::Acquire));
+        router.serve_reset(SID, 1, &[a()]);
+        next_change(&rx);
+        client.stop();
     }
 
     /// `check_again` runs the check on the connection in use, on the
