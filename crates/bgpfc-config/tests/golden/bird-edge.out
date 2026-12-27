@@ -3179,6 +3179,7 @@ Config {
                             prefix: None,
                         },
                     ],
+                    check_link: false,
                 },
             ],
             ospf: [],

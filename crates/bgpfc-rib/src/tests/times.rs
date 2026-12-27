@@ -111,6 +111,7 @@ fn a_route_kept_back_and_used_again_as_it_was_has_not_changed() {
     }
     // The kernel's table is known now, and no way to either next hop is in it.
     let nothing = crate::KernelUpdate::Table {
+        faults: Vec::new(),
         routes: Vec::new(),
         links: Vec::new(),
         addresses: Vec::new(),

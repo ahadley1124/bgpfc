@@ -80,6 +80,19 @@ pub enum Way {
     Labeled(Box<Way>, Vec<u32>),
     /// Several of the first and the third kind, each with its `weight`.
     Several(Vec<(Way, u16)>),
+    /// `check link`: this way, while the interface has a carrier.
+    Lit(Box<Way>),
+}
+
+impl Way {
+    /// The way without what else it takes to go there, and without its labels.
+    #[must_use]
+    pub fn plain(&self) -> &Way {
+        match self {
+            Way::Labeled(way, _) | Way::Lit(way) => way.plain(),
+            way => way,
+        }
+    }
 }
 
 /// An `aggregate` block (RFC 4271 §9.2.2.2, RFC 9774 §5).

@@ -340,6 +340,7 @@ fn act(rib: &mut Rib, op: &Op, peers: &[PeerInfo], t: Instant, mirror: &mut Mirr
                 },
             };
             let table = KernelUpdate::Table {
+                faults: Vec::new(),
                 networks: Vec::new(),
                 link_locals: Vec::new(),
                 addresses: Vec::new(),

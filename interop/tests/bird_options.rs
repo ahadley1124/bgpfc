@@ -1,0 +1,179 @@
+//! Options of BIRD's files (`docs/bird.md`), one test each: BIRD and bgpfcd run the same file,
+//! one after the other in the same place, through the same events. What `birdc` says and what
+//! the kernel has after each of them is the same.
+//!
+//! Every test is `#[ignore]`: it needs root, `iproute2`, `bird` and `birdc` of version 3 on
+//! `PATH`, and a built `bgpfcd`.
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use interop::{Daemon, Lab, bgpfcd_path, wait_for};
+
+/// The two in turn: BIRD's, and bgpfcd by that name.
+fn programs(lab: &Lab) -> [PathBuf; 2] {
+    let ours = lab.dir.join("bird");
+    if !ours.exists() {
+        symlink(bgpfcd_path(), &ours).unwrap();
+    }
+    ["bird".into(), ours]
+}
+
+/// One of them, running in a namespace of the lab.
+struct Running<'l> {
+    lab: &'l Lab,
+    daemon: Daemon,
+    socket: PathBuf,
+    config: PathBuf,
+}
+
+impl<'l> Running<'l> {
+    fn start(lab: &'l Lab, program: &std::path::Path, text: &str) -> Running<'l> {
+        let [socket, config, log] = ["run.ctl", "run.conf", "run.log"].map(|f| lab.dir.join(f));
+        let _ = fs::remove_file(&socket);
+        fs::write(&config, text).unwrap();
+        let mut cmd = lab.exec(&lab.a, program.to_str().unwrap());
+        cmd.arg("-f").arg("-c").arg(&config).arg("-s").arg(&socket);
+        let daemon = Daemon::start(cmd, log);
+        let r = Running {
+            lab,
+            daemon,
+            socket,
+            config,
+        };
+        let is_up = || r.socket.exists() && r.ask("show status").contains("up and running");
+        assert!(wait_for(Duration::from_secs(20), is_up), "{}", r.log());
+        r
+    }
+
+    fn log(&self) -> String {
+        self.daemon.log_text()
+    }
+
+    fn ask(&self, command: &str) -> String {
+        let mut cmd = std::process::Command::new("birdc");
+        cmd.arg("-s").arg(&self.socket).args(command.split(' '));
+        let out = cmd.output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn configure(&self, text: &str) -> String {
+        fs::write(&self.config, text).unwrap();
+        self.ask("configure")
+    }
+
+    /// Each route or line that `commands` show, without the times, and those of the kernel's
+    /// that it has put there.
+    fn said(&self, commands: &[&str]) -> Vec<String> {
+        let is_time = |w: &str| w.matches(':').count() == 2 && w.contains('.');
+        let mut all: Vec<String> = Vec::new();
+        for command in commands {
+            let mut its: Vec<String> = Vec::new();
+            for line in self.ask(command).lines().skip(1) {
+                let words = line.split([' ', ']']).filter(|w| is_time(w));
+                let line = words.fold(line.to_owned(), |l, w| l.replace(w, "TIME"));
+                match its.last_mut() {
+                    Some(last) if line.starts_with('\t') => *last += &line,
+                    _ => its.push(line),
+                }
+            }
+            its.sort();
+            all.extend(its);
+        }
+        let of_kernel = Daemon::ip_in(self.lab, &self.lab.a, &["route", "show"]);
+        let of_kernel = of_kernel.lines().filter(|l| l.contains("proto bird"));
+        all.extend(of_kernel.map(|l| l.trim_end().to_owned()));
+        all
+    }
+}
+
+impl Drop for Running<'_> {
+    /// It takes its routes away.
+    fn drop(&mut self) {
+        self.daemon.terminate(Duration::from_secs(20));
+    }
+}
+
+/// Run `ip` in one of the namespaces.
+fn ip(lab: &Lab, ns: &str, args: &str) {
+    let status = lab.exec(ns, "ip").args(args.split(' ')).status();
+    assert!(status.unwrap().success(), "ip {args}");
+}
+
+/// `check link` of `static` and of `direct`: what goes over an interface is gone with its carrier,
+/// if the file says so, and with the interface in any case.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn check_link_does_the_same() {
+    let lab = Lab::new("bocl", 131);
+    let (a, b) = (lab.a_link(), lab.b_link());
+    ip(&lab, &lab.a, "link add d0 type veth peer name d1");
+    ip(&lab, &lab.a, "link set d1 up");
+    ip(&lab, &lab.a, "addr add 10.77.0.1/24 dev d0");
+    ip(&lab, &lab.a, "link set d0 up");
+    let text = |check: &str| {
+        format!(
+            "router id {us};\nprotocol device {{ }}\n\
+             protocol direct {{ {check} ipv4; }}\n\
+             protocol kernel {{ ipv4 {{ export where source = RTS_STATIC; }}; }}\n\
+             protocol static first {{ {check} ipv4;\n\
+               route 10.1.0.0/24 via {them};\n\
+               route 10.1.1.0/24 via \"{a}\";\n\
+               route 10.1.2.0/24 via 10.77.0.2 via {them};\n\
+               route 10.1.3.0/24 via 10.77.0.2;\n\
+               route 10.1.4.0/24 blackhole; }}\n\
+             protocol static second {{ ipv4;\n\
+               route 10.2.0.0/24 via {them};\n\
+               route 10.2.1.0/24 via \"{a}\"; }}\n",
+            us = lab.a_addr,
+            them = lab.b_addr,
+        )
+    };
+    let commands = ["show route", "show static first", "show static second"];
+    let events = [
+        (&lab.b, format!("link set {b} down")),
+        (&lab.b, format!("link set {b} up")),
+        (&lab.a, format!("link set {a} down")),
+        (&lab.a, format!("link set {a} up")),
+    ];
+    for check in ["", "check link;"] {
+        let [theirs, ours] = programs(&lab).map(|program| {
+            let r = Running::start(&lab, &program, &text(check));
+            let settle = || std::thread::sleep(Duration::from_secs(2));
+            settle();
+            let mut all = vec![r.said(&commands)];
+            for (ns, event) in &events {
+                ip(&lab, ns, event);
+                settle();
+                all.push(r.said(&commands));
+            }
+            all
+        });
+        for (step, (theirs, ours)) in theirs.iter().zip(&ours).enumerate() {
+            assert_eq!(ours, theirs, "`{check}`, after {step} events");
+        }
+        // The carrier alone, with the option alone.
+        let dark = ours[1]
+            .iter()
+            .any(|l| l.starts_with("10.1.1.0/24 via") || l.contains("dormant"));
+        assert_eq!(dark, !check.is_empty(), "{:#?}", ours[1]);
+    }
+    // BIRD 3.4.1 leaves some of the routes as they were after a `configure` that changes it.
+    let r = Running::start(&lab, &programs(&lab)[1], &text(""));
+    ip(&lab, &lab.b, &format!("link set {b} down"));
+    let has = |net: &str| r.ask(&format!("show route for {net}")).contains(net);
+    let nets = ["10.1.0.0/24", "10.1.1.0/24"];
+    let all = |there: bool| {
+        wait_for(Duration::from_secs(5), || {
+            nets.iter().all(|n| has(n) == there)
+        })
+    };
+    assert!(all(true), "{}", r.log());
+    for check in ["check link;", "", "check link;"] {
+        r.configure(&text(check));
+        assert!(all(check.is_empty()), "`{check}`\n{}", r.log());
+        assert!(has("10.2.0.0/24"), "{}", r.log());
+    }
+}

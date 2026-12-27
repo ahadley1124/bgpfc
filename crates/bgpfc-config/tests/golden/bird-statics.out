@@ -927,6 +927,7 @@ Config {
                             ),
                         },
                     ],
+                    check_link: false,
                 },
             ],
             ospf: [],

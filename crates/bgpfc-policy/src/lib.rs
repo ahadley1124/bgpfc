@@ -769,8 +769,8 @@ impl Policies for Engine {
         self.set.kernel.filters()
     }
 
-    fn direct(&self, prefix: Prefix, addr: IpAddr, name: &str) -> Option<u16> {
-        self.set.kernel.direct(prefix, addr, name)
+    fn direct(&self, prefix: Prefix, addr: IpAddr, name: &str, is_lit: bool) -> Option<u16> {
+        self.set.kernel.direct(prefix, addr, name, is_lit)
     }
 
     fn as_in_bird(&self) -> bool {

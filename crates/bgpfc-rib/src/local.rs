@@ -43,7 +43,7 @@ use crate::attr_set::AttrSet;
 use crate::attrs::{Forward, Marks, OriginSaid, PathAttrs, UnknownAttribute, sort_unique};
 use crate::extra::Extra;
 use crate::multipath::Weighted;
-use crate::nexthop::{Hop, KernelChange, KernelUpdate, LINK, Via};
+use crate::nexthop::{Hop, KernelChange, KernelUpdate, LINK, OnLink, Via};
 use crate::pacing::Jitter;
 use crate::peer::{PeerInfo, SessionOptions};
 use crate::store::Destination;
@@ -156,6 +156,8 @@ pub enum Way {
     Labeled(Box<Way>, Stack),
     /// These ways, which share the traffic by the numbers, those of them that there are now.
     Several(Vec<(Way, u16)>),
+    /// This way, while the interface has a carrier.
+    Lit(Box<Way>),
 }
 
 /// A route that another protocol has found, for [`Rib::learn`].
@@ -174,24 +176,32 @@ pub struct Learned {
 }
 
 impl Way {
-    /// What stands for it as a next hop, if it can be used now.
-    fn next_hop(&self, on_link: impl Fn(IpAddr) -> bool + Copy) -> Option<IpAddr> {
+    /// What stands for it as a next hop, if it can be used now, which `goes` tells of what is
+    /// about an interface.
+    fn next_hop(
+        &self,
+        on_link: impl Fn(IpAddr) -> bool + Copy,
+        goes: impl Fn(&Way) -> bool + Copy,
+    ) -> Option<IpAddr> {
         match self {
             Way::Gateway(a) => (on_link(*a) || scope::is_scoped(*a)).then_some(*a),
             Way::Recursive(a) => Some(*a),
-            Way::Link(name) => scope::scoped(LINK, name).map(IpAddr::V6),
+            Way::Link(name) => (scope::scoped(LINK, name).map(IpAddr::V6)).filter(|_| goes(self)),
             Way::Drop(hop) => Some(hop.gateway),
-            Way::Labeled(way, _) => way.next_hop(on_link),
-            Way::Several(all) => all.iter().find_map(|(way, _)| way.next_hop(on_link)),
+            Way::Labeled(way, _) => way.next_hop(on_link, goes),
+            Way::Several(all) => all.iter().find_map(|(way, _)| way.next_hop(on_link, goes)),
+            Way::Lit(way) => way.next_hop(on_link, goes).filter(|_| goes(self)),
         }
     }
 
-    /// The routers that it says are on networks of ours.
-    pub(crate) fn gateways(&self) -> Vec<IpAddr> {
+    /// The routers that it says are on networks of ours, but for those of a way that `goes` says
+    /// is not there.
+    pub(crate) fn gateways(&self, goes: impl Fn(&Way) -> bool + Copy) -> Vec<IpAddr> {
         match self {
             Way::Gateway(a) => vec![*a],
-            Way::Labeled(way, _) => way.gateways(),
-            Way::Several(all) => all.iter().flat_map(|(way, _)| way.gateways()).collect(),
+            Way::Lit(_) if !goes(self) => Vec::new(),
+            Way::Labeled(way, _) | Way::Lit(way) => way.gateways(goes),
+            Way::Several(all) => all.iter().flat_map(|(way, _)| way.gateways(goes)).collect(),
             Way::Recursive(_) | Way::Link(_) | Way::Drop(_) => Vec::new(),
         }
     }
@@ -200,6 +210,7 @@ impl Way {
     fn labels(&self) -> Box<[u8]> {
         match self {
             Way::Labeled(_, labels) => labels.iter().flat_map(Label::octets).collect(),
+            Way::Lit(way) => way.labels(),
             _ => Box::default(),
         }
     }
@@ -432,6 +443,7 @@ impl Rib {
         let shifts = self.s.nexthops.set_ways(ways.collect());
         let old = std::mem::replace(&mut self.locals.config, config);
         self.next_hops_moved(&shifts, now, out);
+        self.leave_dark_networks(now, out);
         let networks = old.networks.into_keys();
         let networks = networks.chain(self.locals.config.networks.keys().copied());
         let networks: BTreeSet<Prefix> = networks.collect();
@@ -652,7 +664,12 @@ impl Rib {
             KernelUpdate::Changes(changes) => {
                 // An interface or an address may be about any.
                 let is_other = |c: &KernelChange| {
-                    matches!(c, KernelChange::Networks(_) | KernelChange::Link { .. })
+                    matches!(
+                        c,
+                        KernelChange::Networks(_)
+                            | KernelChange::Link { .. }
+                            | KernelChange::Faults(_)
+                    )
                 };
                 if changes.iter().any(is_other) {
                     return None;
@@ -665,6 +682,22 @@ impl Rib {
                 Some(prefixes.collect())
             }
         }
+    }
+
+    /// Have no next hop be on a network whose interface has no carrier, if policy takes it with
+    /// one alone ([`crate::Policies::direct`]).
+    ///
+    /// Time: O(n), n the networks on such interfaces, and what the next hops that move take.
+    pub(crate) fn leave_dark_networks(&mut self, now: Instant, out: &mut impl Sink) {
+        let policies = &self.s.cx.policies;
+        let has = |n: &OnLink, name: &str, is_lit| policies.direct(n.prefix, n.addr, name, is_lit);
+        let is_gone = |(n, name): &(OnLink, &str)| {
+            has(n, name, true).is_some() && has(n, name, false).is_none()
+        };
+        let gone = self.s.nexthops.dark_networks().filter(is_gone);
+        let gone = gone.map(|(n, _)| (n.prefix, n.index)).collect();
+        let shifts = self.s.nexthops.set_unlit(gone);
+        self.next_hops_moved(&shifts, now, out);
     }
 
     /// Announce and withdraw what a change of the kernel's routes to
@@ -739,7 +772,8 @@ impl Rib {
                         evpn.is_some() && networks.any(|(net, _)| net.prefix.covers(a))
                     };
                     let on_link = |a| self.s.nexthops.interface(a).is_some() || is_ours(a);
-                    attrs.next_hop = next_hop(way.next_hop(on_link)?);
+                    let goes = |way: &Way| self.s.nexthops.goes(way);
+                    attrs.next_hop = next_hop(way.next_hop(on_link, goes)?);
                     attrs.nlri_rest = way.labels();
                 }
                 if let Some((_, key)) = evpn.filter(|_| forward == Forward::NextHop) {
@@ -840,7 +874,8 @@ impl Rib {
         let mut there = self.s.nexthops.networks_of(prefix);
         let policies = &self.s.cx.policies;
         let (source, link) = there.find_map(|(n, name)| {
-            let source = policies.direct(prefix, n.addr, name)?;
+            let is_lit = self.s.nexthops.is_lit(n.index);
+            let source = policies.direct(prefix, n.addr, name, is_lit)?;
             Some((source, scope::scoped(LINK, name)?))
         })?;
         // To the link, as BIRD has the kernel have it once more if its filter says so: another

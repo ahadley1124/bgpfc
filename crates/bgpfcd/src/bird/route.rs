@@ -219,10 +219,7 @@ impl Recursive {
         let neighbors = config.neighbor_blocks().filter(far);
         let (mut statics, mut of_labels) = (HashMap::new(), HashSet::new());
         for (net, n) in statics_of(config) {
-            let way = match &n.way {
-                Some(config::Way::Labeled(way, _)) => Some(&**way),
-                way => way.as_ref(),
-            };
+            let way = n.way.as_ref().map(config::Way::plain);
             if let Some(config::Way::Recursive(to)) = way {
                 of_labels.insert((*to, n.source));
                 let of = n.source.and_then(|s| own.protocols.get(usize::from(s)));
@@ -1428,18 +1425,13 @@ impl Session<'_> {
                 " (dormant)"
             };
             let to = match &p.way {
-                Some(way) => match way {
+                // BIRD does not say with which labels.
+                Some(way) => match way.plain() {
                     config::Way::Gateway(a) => format!("\n\tvia {a}"),
                     config::Way::Link(name) => format!("\n\tdev {name}"),
                     config::Way::Recursive(a) => format!("\trecursive {a}"),
-                    // BIRD does not say with which labels.
-                    config::Way::Labeled(way, _) => match &**way {
-                        config::Way::Gateway(a) => format!("\n\tvia {a}"),
-                        config::Way::Link(name) => format!("\n\tdev {name}"),
-                        config::Way::Recursive(a) => format!("\trecursive {a}"),
-                        // invariant: labels are for a next hop.
-                        _ => String::new(),
-                    },
+                    // invariant: `plain` leaves none of them.
+                    config::Way::Labeled(..) | config::Way::Lit(_) => String::new(),
                     config::Way::Unreachable => "\tunreachable".to_owned(),
                     config::Way::Prohibit => "\tprohibited".to_owned(),
                     config::Way::Several(all) => {
@@ -1466,11 +1458,7 @@ fn each_way(all: &[(config::Way, u16)], route: Option<&RouteReport>) -> String {
     let hops = hops.into_iter().flatten().map(|w| w.hop.gateway);
     let there: Vec<IpAddr> = hops.chain(route.map(|r| r.attrs.next_hop_addr())).collect();
     let one = |(way, _): &(config::Way, u16)| {
-        let way = match way {
-            config::Way::Labeled(way, _) => way,
-            way => way,
-        };
-        let (text, is_there) = match way {
+        let (text, is_there) = match way.plain() {
             config::Way::Link(name) => {
                 let is_it = |a: &IpAddr| scope::interface(*a).as_ref() == Some(name);
                 (format!("dev {name}"), there.iter().any(is_it))

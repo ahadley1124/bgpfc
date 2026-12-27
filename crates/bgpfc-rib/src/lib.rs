@@ -484,8 +484,8 @@ pub trait Policies: Send + std::marker::Sync {
 
     /// Of a configuration that announces the networks of interfaces: which of its sources
     /// takes the network `prefix` that the interface `name` has the address `addr` in, if one
-    /// does ([`Extra::source`]).
-    fn direct(&self, _prefix: Prefix, _addr: IpAddr, _name: &str) -> Option<u16> {
+    /// does ([`Extra::source`]). The interface has a carrier, or `is_lit` is `false`.
+    fn direct(&self, _prefix: Prefix, _addr: IpAddr, _name: &str, _is_lit: bool) -> Option<u16> {
         None
     }
 
@@ -3218,6 +3218,7 @@ impl Rib {
         let followed = Rib::followed(&update);
         let shifts = self.s.nexthops.update(KernelTable::Own, update);
         self.next_hops_moved(&shifts, now, out);
+        self.leave_dark_networks(now, out);
         self.follow_kernel(followed, now, out);
         self.offer_again(&freed, out);
         self.follow_link_locals(now, out);

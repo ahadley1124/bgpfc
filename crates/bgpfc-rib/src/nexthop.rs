@@ -192,6 +192,8 @@ pub enum KernelUpdate {
         link_locals: Vec<(u32, Ipv6Addr)>,
         /// The networks that the interfaces have addresses in.
         networks: Vec<OnLink>,
+        /// The interfaces, by index, that packets cannot go out of.
+        faults: Vec<(u32, Fault)>,
     },
     /// Changes, in the order the kernel made them.
     Changes(Vec<KernelChange>),
@@ -226,6 +228,17 @@ pub enum KernelChange {
     LinkLocal(u32, Option<Ipv6Addr>),
     /// All the networks that the interfaces have addresses in now.
     Networks(Vec<OnLink>),
+    /// All the interfaces that packets cannot go out of now.
+    Faults(Vec<(u32, Fault)>),
+}
+
+/// Why packets cannot go out of an interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fault {
+    /// It is down.
+    Down,
+    /// It is up, and has no carrier.
+    NoCarrier,
 }
 
 /// A network that an interface has an address in.
@@ -548,13 +561,9 @@ impl Family {
         }
     }
 
-    /// The longest prefix that covers `addr`, with its lowest-metric
+    /// The longest prefix of `max` bits at most that covers `addr`, with its lowest-metric
     /// route; not that of a default route, which covers all there is.
-    fn lookup(&self, addr: IpAddr) -> Option<(Prefix, u32, Via)> {
-        let max = match addr {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(_) => 128,
-        };
+    fn lookup(&self, addr: IpAddr, max: u8) -> Option<(Prefix, u32, Via)> {
         (1..=max)
             .rev()
             .filter(|&len| self.lengths[usize::from(len)] > 0)
@@ -698,6 +707,11 @@ pub(crate) struct Kernel {
     networks: Vec<OnLink>,
     /// The lengths of their prefixes.
     network_lengths: BTreeSet<u8>,
+    /// The interfaces that packets cannot go out of.
+    faults: HashMap<u32, Fault>,
+    /// Of `networks`, those that are as if they were not there while their interface has no
+    /// carrier, and which has none.
+    unlit: HashSet<(Prefix, u32)>,
     /// Which interface has each of those addresses.
     interfaces: HashMap<IpAddr, u32>,
     /// The first address of each interface that others than those on its link can use, of IPv6
@@ -793,14 +807,20 @@ impl Kernel {
             let route = self.route(prefix)?;
             Some((prefix, route.metric, route.via))
         };
-        let kernels = self.lookup_kernel(addr).or_else(default);
+        // NOTE(interop): the router of a static route is a neighbor on that network, as in BIRD,
+        // whatever else is said of its address.
+        let is_neighbor = self.gateways.contains(&addr);
+        let kernels = if is_neighbor {
+            self.lookup_kernel(addr)
+        } else {
+            self.lookup_lit(addr)
+        };
+        let kernels = kernels.or_else(default);
         // Another router tells of a network that it shares with us, but what is on it is
         // reached there.
         let is_ours = |via: &Via| matches!(via, Via::Unicast { gateway: None, .. });
         let is_ours = kernels.as_ref().is_some_and(|(_, _, via)| is_ours(via));
-        // NOTE(interop): the router of a static route is a neighbor on that network, as in BIRD,
-        // whatever else is said of its address.
-        if is_ours && self.gateways.contains(&addr) {
+        if is_ours && is_neighbor {
             return kernels.map(|(p, _, via)| (p, 0, via));
         }
         let kernels = kernels.map(|(p, metric, via)| (p, (via, self.cost(metric, &via))));
@@ -854,8 +874,32 @@ impl Kernel {
     /// Time: O(w log n), w the prefix lengths in use.
     pub(crate) fn lookup_kernel(&self, addr: IpAddr) -> Option<(Prefix, u32, Via)> {
         match addr {
-            IpAddr::V4(_) => self.v4.lookup(addr),
-            IpAddr::V6(_) => self.v6.lookup(addr),
+            IpAddr::V4(_) => self.v4.lookup(addr, 32),
+            IpAddr::V6(_) => self.v6.lookup(addr, 128),
+        }
+    }
+
+    /// The same without the networks that are as if they were not there.
+    ///
+    /// Time: as [`Kernel::lookup_kernel`].
+    fn lookup_lit(&self, addr: IpAddr) -> Option<(Prefix, u32, Via)> {
+        let mut found = self.lookup_kernel(addr)?;
+        loop {
+            let (prefix, _, via) = found;
+            let is_unlit = match via {
+                Via::Unicast {
+                    gateway: None, oif, ..
+                } => self.unlit.contains(&(prefix, oif)),
+                _ => false,
+            };
+            if !is_unlit {
+                return Some(found);
+            }
+            let shorter = prefix.prefix_len().checked_sub(1)?;
+            found = match addr {
+                IpAddr::V4(_) => self.v4.lookup(addr, shorter),
+                IpAddr::V6(_) => self.v6.lookup(addr, shorter),
+            }?;
         }
     }
 
@@ -881,8 +925,12 @@ impl Kernel {
             },
             Way::Link(name) => {
                 let (oif, _) = names.iter().find(|(_, n)| *n == name)?;
-                Some(to(None, *oif))
+                (self.faults.get(oif) != Some(&Fault::Down)).then(|| to(None, *oif))
             }
+            Way::Lit(way) => self.via(way, names).filter(|via| match via {
+                Via::Unicast { oif, .. } => !self.faults.contains_key(oif),
+                Via::Unreachable => true,
+            }),
             Way::Drop(_) => Some(Via::Unreachable),
             Way::Labeled(way, labels) => match self.via(way, names)? {
                 Via::Unicast {
@@ -1790,6 +1838,7 @@ impl NextHops {
                 addresses,
                 link_locals,
                 networks,
+                faults,
             } => {
                 *kernel = Kernel {
                     igp_cost: self.igp_cost,
@@ -1797,8 +1846,10 @@ impl NextHops {
                     // Not the kernel's.
                     learned: std::mem::take(&mut kernel.learned),
                     routers: std::mem::take(&mut kernel.routers),
+                    unlit: std::mem::take(&mut kernel.unlit),
                     ..Kernel::default()
                 };
+                kernel.faults = faults.into_iter().collect();
                 kernel.link_locals = link_locals.into_iter().collect();
                 kernel.set_networks(networks);
                 kernel.ours = addresses.into_iter().map(|a| a.to_canonical()).collect();
@@ -1847,6 +1898,7 @@ impl NextHops {
                                 t.extend(moved);
                             }
                         }
+                        KernelChange::Faults(all) => kernel.faults = all.into_iter().collect(),
                         KernelChange::Address(a) => {
                             kernel.ours.insert(a.to_canonical());
                             if let Some(t) = &mut touched {
@@ -1884,6 +1936,45 @@ impl NextHops {
         self.resolve_again(KernelTable::Own, Some(&moved))
     }
 
+    /// The networks on interfaces without a carrier, each with the name of its interface.
+    ///
+    /// Time: O(n), n the networks, and nothing if every interface has one.
+    pub(crate) fn dark_networks(&self) -> impl Iterator<Item = (OnLink, &str)> {
+        let kernel = self.kernel.as_ref().filter(|k| !k.faults.is_empty());
+        let is_dark = move |n: &OnLink| kernel.is_some_and(|k| k.faults.contains_key(&n.index));
+        let all = kernel.is_some().then(|| self.networks());
+        all.into_iter().flatten().filter(move |(n, _)| is_dark(n))
+    }
+
+    /// Have the networks `unlit`, each with its interface, be as if they were not there.
+    ///
+    /// Time: O(n + h), n of them, h the next hops in use, if they are others than before.
+    pub(crate) fn set_unlit(&mut self, unlit: HashSet<(Prefix, u32)>) -> Vec<(Target, Shift)> {
+        let Some(kernel) = self.kernel.as_mut().filter(|k| k.unlit != unlit) else {
+            return Vec::new();
+        };
+        let old = std::mem::replace(&mut kernel.unlit, unlit);
+        let moved = old.symmetric_difference(&kernel.unlit).map(|(p, _)| *p);
+        let moved: Vec<Prefix> = moved.collect();
+        self.resolve_again(KernelTable::Own, Some(&moved))
+    }
+
+    /// Whether `interface` has a carrier.
+    ///
+    /// Time: O(1).
+    pub(crate) fn is_lit(&self, interface: u32) -> bool {
+        let kernel = self.kernel.as_ref();
+        kernel.is_none_or(|k| !k.faults.contains_key(&interface))
+    }
+
+    /// Whether a static route can go `way` now.
+    ///
+    /// Time: as [`Kernel::lookup`].
+    pub(crate) fn goes(&self, way: &Way) -> bool {
+        let kernel = self.kernel.as_ref();
+        kernel.is_none_or(|k| k.via(way, &self.names).is_some())
+    }
+
     /// Find out again where our static routes go; those that go elsewhere than before.
     fn place_ways(&mut self) -> Vec<Prefix> {
         let Some(kernel) = &mut self.kernel else {
@@ -1900,11 +1991,9 @@ impl NextHops {
         let both = old.keys().chain(new.keys());
         let moved = both.filter(|p| old.get(p) != new.get(p));
         let mut moved: Vec<Prefix> = moved.copied().collect();
-        let gateways = self
-            .ways
-            .iter()
-            .flat_map(|(_, way)| way.gateways())
-            .collect();
+        let goes = |way: &Way| kernel.via(way, &self.names).is_some();
+        let gateways = self.ways.iter().flat_map(|(_, way)| way.gateways(goes));
+        let gateways = gateways.collect();
         let old = std::mem::replace(&mut kernel.gateways, gateways);
         let others = old.symmetric_difference(&kernel.gateways);
         moved.extend(others.map(|a| Prefix::host(*a)));

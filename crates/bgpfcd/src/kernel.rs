@@ -77,7 +77,9 @@ use bgpfc_fib::kernel::{self, Address, Event, Of};
 use bgpfc_fib::mirror::{self, Key, Mirror};
 use bgpfc_fib::monitor::{ENOBUFS, Monitor, Snapshot};
 use bgpfc_log::Level;
-use bgpfc_rib::nexthop::{KernelChange, KernelRoute, KernelTable, KernelUpdate, OnLink, Via};
+use bgpfc_rib::nexthop::{
+    Fault, KernelChange, KernelRoute, KernelTable, KernelUpdate, OnLink, Via,
+};
 use bgpfc_wire::prefix::Prefix;
 
 use crate::coordinator::PeerTable;
@@ -505,9 +507,13 @@ fn run(mut t: Tracker, table: KernelTable, rib: &SyncSender<RibMsg>, peers: &Pee
                         }
                         t.due.ask(Reason::LostEvents, Instant::now());
                     }
+                    let had = t.faults();
                     let has_links = t.note_carriers(&batch.events);
-                    let (changes, reason) =
+                    let (mut changes, reason) =
                         classify(batch.events, &mut t.links, &mut t.addresses, &mut t.mirror);
+                    if has_links && t.faults() != had {
+                        changes.push(KernelChange::Faults(t.faults()));
+                    }
                     if let Some(reason) = reason {
                         t.due.ask(reason, Instant::now());
                     }
@@ -550,6 +556,11 @@ impl Tracker {
         let all = networks(&self.addresses, &self.links).into_iter();
         all.map(|n| (n.prefix, !self.dark.contains(&n.index)))
             .collect()
+    }
+
+    /// The interfaces that packets cannot go out of.
+    fn faults(&self) -> Vec<(u32, Fault)> {
+        faults(&self.links, self.dark.iter().copied())
     }
 
     /// Keep what `events` say of carriers; whether any is about an interface or its addresses.
@@ -629,6 +640,8 @@ fn table(snapshot: Snapshot) -> (KernelUpdate, Links, Mirror) {
         .iter()
         .map(|l| (l.index, (l.name.clone(), l.up)))
         .collect();
+    let dark = snapshot.links.iter().filter(|l| !l.carrier);
+    let faults = faults(&links, dark.map(|l| l.index));
     let update = KernelUpdate::Table {
         routes: snapshot
             .mirror
@@ -643,6 +656,7 @@ fn table(snapshot: Snapshot) -> (KernelUpdate, Links, Mirror) {
         addresses: snapshot.addresses.iter().map(|a| a.addr).collect(),
         link_locals: link_locals(&snapshot.addresses).into_iter().collect(),
         networks: networks(&snapshot.addresses, &links),
+        faults,
     };
     (update, links, snapshot.mirror)
 }
@@ -768,6 +782,15 @@ pub(crate) fn classify(
         changes.extend(gone.map(|i| KernelChange::LinkLocal(*i, None)));
     }
     (changes, reason)
+}
+
+/// What packets cannot go out of, of the interfaces `links`: those that are `dark`.
+fn faults(links: &Links, dark: impl Iterator<Item = u32>) -> Vec<(u32, Fault)> {
+    let fault = |index: u32| {
+        let is_up = links.get(&index).is_some_and(|(_, up)| *up);
+        (index, if is_up { Fault::NoCarrier } else { Fault::Down })
+    };
+    dark.map(fault).collect()
 }
 
 /// The networks that the interfaces that are up have addresses in.
@@ -1080,6 +1103,7 @@ mod tests {
         assert_eq!(
             update,
             KernelUpdate::Table {
+                faults: vec![(2, Fault::Down)],
                 networks: Vec::new(),
                 link_locals: Vec::new(),
                 addresses: vec![ip("10.1.0.1")],
@@ -1093,6 +1117,15 @@ mod tests {
         assert_eq!(links.get(&1), Some(&("lo".to_owned(), true)));
         assert_eq!(links.get(&2), Some(&("ar".to_owned(), false)));
         assert_eq!(mirror.len(), 3);
+    }
+
+    /// What packets cannot go out of: interfaces that are down, and those without a carrier.
+    #[test]
+    fn interfaces_without_a_carrier_are_told_of() {
+        let links = [(2, true), (3, false)].map(|(i, up)| (i, (String::new(), up)));
+        let of = |dark: &[u32]| faults(&links.clone().into(), dark.iter().copied());
+        assert_eq!(of(&[]), []);
+        assert_eq!(of(&[2, 3]), [(2, Fault::NoCarrier), (3, Fault::Down)]);
     }
 
     /// Routes become changes of the route the kernel uses at each
@@ -1262,6 +1295,7 @@ mod tests {
     #[test]
     fn table_reads_are_logged_with_their_reason() {
         let update = KernelUpdate::Table {
+            faults: Vec::new(),
             networks: Vec::new(),
             link_locals: Vec::new(),
             addresses: Vec::new(),

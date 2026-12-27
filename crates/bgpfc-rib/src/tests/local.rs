@@ -10,7 +10,7 @@ use super::*;
 use crate::igp::Told;
 use crate::local::{Learned, ORIGINATION_INTERVAL, Way};
 use crate::nexthop::{
-    Hop, IgpCost, KernelChange, KernelRoute, KernelUpdate, OnLink, Resolution, Via,
+    Fault, Hop, IgpCost, KernelChange, KernelRoute, KernelUpdate, OnLink, Resolution, Via,
 };
 use crate::{LocalSource, Network, Origination, Verdict};
 
@@ -461,7 +461,113 @@ fn static_routes_go_where_they_say() {
     assert_eq!(next_hop.unwrap().resolution, Resolution::Unresolved);
 }
 
-/// Takes the networks of the interfaces but `eth1`, as `direct` of BIRD does.
+/// `check link` of BIRD: a way that asks for a carrier is there with one alone, and any with the
+/// interface up. Of several ways only those are left out that are not there.
+#[test]
+fn static_routes_follow_the_carrier() {
+    let (mut rib, ..) = rib();
+    let lit = |way: Way| Way::Lit(Box::new(way));
+    let gateway = || Way::Gateway(ip("10.0.0.7"));
+    let link = |name: &str| Way::Link(name.to_owned());
+    let both = vec![(lit(gateway()), 1), (lit(link("eth1")), 1)];
+    let own = networks([
+        way("192.0.2.0/27", gateway()),
+        way("192.0.2.32/27", lit(gateway())),
+        way("192.0.2.64/27", link("eth0")),
+        way("192.0.2.96/27", lit(link("eth0"))),
+        way("192.0.2.128/27", Way::Several(both)),
+        way("192.0.2.160/27", lit(link("eth1"))),
+    ]);
+    outputs(|o| rib.set_origination(own, now(), o));
+    let there = |rib: &Rib| {
+        let all = rib.fib_routes_of(V4).map(|(p, hops)| match (p, hops) {
+            (Prefix::V4 { addr, .. }, crate::Hops::One(_)) => (addr.octets()[3], 1),
+            (Prefix::V4 { addr, .. }, crate::Hops::Several(all)) => (addr.octets()[3], all.len()),
+            _ => panic!("{p}"),
+        });
+        all.collect::<BTreeMap<_, _>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    let turn = |rib: &mut Rib, faults: &[(u32, Fault)]| {
+        let change = KernelChange::Faults(faults.to_vec());
+        outputs(|o| rib.kernel(KernelUpdate::Changes(vec![change]), now(), o));
+        // Those that changed wait for their time.
+        outputs(|o| rib.flush(now() + ORIGINATION_INTERVAL * 2, o));
+    };
+    let all = [(0, 1), (32, 1), (64, 1), (96, 1), (128, 2), (160, 1)];
+    assert_eq!(there(&rib), all);
+    turn(&mut rib, &[(2, Fault::NoCarrier)]);
+    assert_eq!(there(&rib), [(0, 1), (64, 1), (128, 1), (160, 1)]);
+    turn(&mut rib, &[(2, Fault::Down)]);
+    assert_eq!(there(&rib), [(0, 1), (128, 1), (160, 1)]);
+}
+
+/// The networks that policy takes with a carrier alone are not there without one: neither as
+/// routes nor for next hops, which go by what else covers them.
+#[test]
+fn a_network_without_a_carrier_is_none() {
+    let (mut rib, _, i2) = rib();
+    outputs(|o| rib.set_policies(Box::new(Direct), &[], now(), o));
+    let marks = crate::OwnMarks {
+        protocol: Some(5),
+        sources: Vec::new(),
+    };
+    let own = Origination {
+        marks,
+        ..Origination::default()
+    };
+    outputs(|o| rib.set_origination(own.clone(), now(), o));
+    let network = OnLink {
+        prefix: p("10.0.0.0/24"),
+        index: 2,
+        addr: ip("10.0.0.1"),
+    };
+    let on = KernelChange::Networks(vec![network]);
+    outputs(|o| rib.kernel(KernelUpdate::Changes(vec![on]), now(), o));
+    let route = attrs(&[], "10.0.0.6");
+    outputs(|o| rib.update(i2.addr, &announce(&["198.51.100.0/24"], &route), now(), o));
+    let gateway = |rib: &Rib, net: &str| installed(rib).get(&p(net)).map(|h| h.gateway);
+    let far = |rib: &Rib| gateway(rib, "198.51.100.0/24");
+    assert_eq!(far(&rib), Some(ip("10.0.0.6")));
+    assert!(gateway(&rib, "10.0.0.0/24").is_some());
+    let turn = |rib: &mut Rib, change: KernelChange| {
+        outputs(|o| rib.kernel(KernelUpdate::Changes(vec![change]), now(), o));
+    };
+    let dark = || KernelChange::Faults(vec![(2, Fault::NoCarrier)]);
+    turn(&mut rib, dark());
+    assert_eq!((far(&rib), gateway(&rib, "10.0.0.0/24")), (None, None));
+    let wider = connected("10.0.0.0/8", 3);
+    turn(&mut rib, KernelChange::Route(wider));
+    assert_eq!(far(&rib), Some(ip("10.0.0.6")));
+    let oif = |rib: &Rib| installed(rib)[&p("198.51.100.0/24")].oif;
+    assert_eq!(oif(&rib), Some(3));
+    turn(&mut rib, KernelChange::Faults(Vec::new()));
+    assert_eq!(oif(&rib), Some(2));
+    assert!(gateway(&rib, "10.0.0.0/24").is_some());
+    // The router of a static route is a neighbor all the same.
+    turn(&mut rib, dark());
+    let to = |way: Way| Origination {
+        networks: [("192.0.2.0/24", way)]
+            .into_iter()
+            .map(|(p, way)| self::way(p, way))
+            .collect(),
+        ..own.clone()
+    };
+    let gateway = || Way::Gateway(ip("10.0.0.6"));
+    outputs(|o| rib.set_origination(to(gateway()), now(), o));
+    assert_eq!(oif(&rib), Some(2));
+    outputs(|o| rib.set_origination(to(Way::Lit(Box::new(gateway()))), now(), o));
+    assert_eq!(oif(&rib), Some(3));
+    // Without a protocol that says so it is there all the same.
+    turn(&mut rib, dark());
+    assert_eq!(oif(&rib), Some(3));
+    outputs(|o| rib.set_policies(Box::new(TellsStatics), &[], now(), o));
+    outputs(|o| rib.set_origination(Origination::default(), now(), o));
+    assert_eq!(oif(&rib), Some(2));
+}
+
+/// Takes the networks of the interfaces but `eth1`, as `direct` of BIRD does with `check link`.
 pub(super) struct Direct;
 
 impl crate::Policies for Direct {
@@ -487,8 +593,8 @@ impl crate::Policies for Direct {
         Verdict::Accept
     }
 
-    fn direct(&self, _: Prefix, _: IpAddr, name: &str) -> Option<u16> {
-        (name != "eth1").then_some(7)
+    fn direct(&self, _: Prefix, _: IpAddr, name: &str, is_lit: bool) -> Option<u16> {
+        (is_lit && name != "eth1").then_some(7)
     }
 
     fn as_in_bird(&self) -> bool {
@@ -721,6 +827,7 @@ fn routes_of_an_igp_are_used_and_lead_to_next_hops() {
     assert_eq!(best(&rib), Some(i2.addr));
     // The kernel's routes are read whole again, which these are not among.
     let update = KernelUpdate::Table {
+        faults: Vec::new(),
         networks: Vec::new(),
         link_locals: Vec::new(),
         addresses: Vec::new(),
