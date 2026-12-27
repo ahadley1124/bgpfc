@@ -12,8 +12,8 @@ the entry of a destination, waiting for memory.
 **Whose files are whose**, so that nobody changes what another is working on:
 
 - **VM:** `crates/bgpfc-rib/src/prefix_map.rs`, `shard.rs`, `attr_set.rs` and its interning, and the way an UPDATE takes
-  through `lib.rs` (`apply` and what it calls), `crates/bgpfcd/src/reader.rs` and `cores.rs`, and the benches of `bgpfc-rib`.
-- **Cloud machine:** everything else, first of all `interop/`, `crates/bgpfcd/tests/`, `restart.rs`, `export.rs` and `third_party.rs` of `bgpfc-rib`, and
+  through `lib.rs` (`apply` and what it calls), `crates/bgpfcd/src/reader.rs`, and the benches of `bgpfc-rib`.
+- **Cloud machine:** everything else, first of all `interop/`, `crates/bgpfcd/src/cores.rs` and `rib.rs`, `crates/bgpfcd/tests/`, `restart.rs`, `export.rs` and `third_party.rs` of `bgpfc-rib`, and
   what prints log lines, for the failures of interop on number 86.
 - Something in the files of the other: write in `vm-tests/results/008-vm.md` which function and why, before it is changed.
 
