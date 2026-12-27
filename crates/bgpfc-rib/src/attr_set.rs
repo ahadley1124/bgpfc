@@ -677,6 +677,10 @@ impl AttrSet {
     /// The next hop to resolve, with what the route's label or SID has packets put into.
     #[must_use]
     pub fn target(&self) -> Target {
+        // Most routes have neither a label nor a SID, nor anything else apart.
+        if self.rare.is_none() {
+            return Target::from(self.next_hop_addr());
+        }
         Target {
             addr: self.next_hop_addr(),
             encap: match self.forward() {
