@@ -93,12 +93,13 @@ impl Babel {
 
     /// RFC 8967 §4.3: whether to go on with a packet.
     fn is_authentic(&mut self, at: usize, ends: &Ends, packet: &Split<'_>) -> bool {
+        let wall = self.wall();
         let c = &self.interfaces[at].config;
         let interface = c.index;
         let Some(auth) = &c.auth else {
             return true;
         };
-        let (permissive, passes) = (auth.permissive, auth.passes(packet, ends));
+        let (permissive, passes) = (auth.permissive, auth.passes(packet, ends, wall));
         // "an entry in the neighbour table MUST NOT be created before the MAC test has passed".
         let why = if passes {
             let to_us = !ends.to.is_multicast();

@@ -3,6 +3,7 @@
 //! again by somebody else.
 
 use std::net::Ipv6Addr;
+use std::ops::Range;
 
 use bgpfc_crypto::Mac;
 use bgpfc_wire::reader::Reader;
@@ -23,19 +24,32 @@ pub struct Key {
     pub mac: Mac,
     /// The secret.
     pub secret: Vec<u8>,
+    /// While it signs, in seconds since 1970.
+    pub signs: Range<u64>,
+    /// While what it has signed is taken.
+    pub accepted: Range<u64>,
 }
+
+/// Always, for a [`Key`].
+pub const EVER: Range<u64> = 0..u64::MAX;
 
 impl std::fmt::Debug for Key {
     /// Without the secret.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Key({:?})", self.mac)
+        write!(f, "Key({:?}", self.mac)?;
+        for (what, when) in [("signs", &self.signs), ("accepted", &self.accepted)] {
+            if *when != EVER {
+                write!(f, ", {what} {when:?}")?;
+            }
+        }
+        f.write_str(")")
     }
 }
 
 /// How packets of an interface are authenticated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Auth {
-    /// Each signs what goes out, and any lets in what comes (§5).
+    /// Each signs what goes out, and any lets in what comes (§5), while its time is.
     pub keys: Vec<Key>,
     /// What does not pass is let in all the same (§5), while keys come to all on a link.
     pub permissive: bool,
@@ -85,22 +99,31 @@ impl Auth {
         2 + 4 + INDEX + codes
     }
 
-    /// §4.2: put the counter in `packet`, and its codes after it.
-    pub(crate) fn sign(&self, packet: &mut Vec<u8>, (counter, index): (u32, &[u8]), ends: &Ends) {
+    /// §4.2: put the counter in `packet`, and its codes after it, those of the keys for the time
+    /// `wall`. Whether there is any.
+    pub(crate) fn sign(
+        &self,
+        packet: &mut Vec<u8>,
+        (counter, index): (u32, &[u8]),
+        ends: &Ends,
+        wall: u64,
+    ) -> bool {
         put(packet, kind::COUNTER, &[&counter.to_be_bytes(), index]);
         seal(packet);
         let head = ends.octets();
-        let codes: Vec<_> = (self.keys.iter())
+        let keys = self.keys.iter().filter(|k| k.signs.contains(&wall));
+        let codes: Vec<_> = keys
             .map(|k| k.mac.of(&k.secret, &[&head, packet]))
             .collect();
-        for code in codes {
+        for code in &codes {
             put(packet, kind::MAC, &[code.as_bytes()]);
         }
+        !codes.is_empty()
     }
 
-    /// §4.3: whether one of the codes after a packet is that of one of the keys. Each key makes
+    /// §4.3: whether one of the codes after a packet is that of one of the keys for the time `wall`. Each key makes
     /// one code, whatever there is to compare it with.
-    pub(crate) fn passes(&self, packet: &Split<'_>, ends: &Ends) -> bool {
+    pub(crate) fn passes(&self, packet: &Split<'_>, ends: &Ends, wall: u64) -> bool {
         // §4.3: in the trailer alone; anything else there is ignored (RFC 8966 §4.2).
         let codes: Vec<&[u8]> = Sequence::new(packet.trailer)
             .filter(|(kind, ..)| *kind == kind::MAC)
@@ -110,7 +133,8 @@ impl Auth {
             return false;
         }
         let head = ends.octets();
-        self.keys.iter().any(|k| {
+        let mut keys = self.keys.iter().filter(|k| k.accepted.contains(&wall));
+        keys.any(|k| {
             let code = k.mac.of(&k.secret, &[&head, packet.signed]);
             codes.iter().any(|c| code.matches(c))
         })

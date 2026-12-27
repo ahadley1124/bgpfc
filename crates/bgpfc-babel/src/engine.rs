@@ -118,6 +118,12 @@ pub enum Event {
         /// Whether there is.
         up: bool,
     },
+    /// The time of every key of an interface is over, or none has come: what goes out has no
+    /// code, and nobody takes it.
+    NoKey {
+        /// The interface.
+        interface: u32,
+    },
     /// A packet or a part of one was not taken.
     Dropped {
         /// The interface.
@@ -165,6 +171,8 @@ pub(crate) struct Interface {
     /// RFC 8967 §3.1: our index and the next counter.
     pub(crate) index: [u8; INDEX],
     pub(crate) counter: u32,
+    /// There was no key for the last packet, which nobody takes then.
+    pub(crate) is_mute: bool,
 }
 
 /// A source of random octets.
@@ -175,6 +183,8 @@ pub struct Babel {
     pub(crate) config: Config,
     /// When the clock began.
     epoch: Instant,
+    /// The time then, in seconds since 1970, for the times of keys.
+    wall: u64,
     pub(crate) now: Micros,
     /// When the packet at hand came.
     pub(crate) came: Micros,
@@ -212,6 +222,7 @@ impl Babel {
         Babel {
             config,
             epoch: now,
+            wall: 0,
             now: 0,
             came: 0,
             seqno: 1,
@@ -261,7 +272,20 @@ impl Babel {
         out.append(&mut self.out);
     }
 
+    /// The clock on the wall says `wall`, in seconds since 1970, at `now`: what keys with times
+    /// go by.
+    pub fn set_wall(&mut self, now: Instant, wall: u64) {
+        let since = now.saturating_duration_since(self.epoch).as_secs();
+        self.wall = wall.saturating_sub(since);
+    }
+
+    /// The time that keys go by.
+    pub(crate) fn wall(&self) -> u64 {
+        self.wall + self.now / 1_000_000
+    }
+
     fn send(&mut self, interface: u32, to: Ipv6Addr, mut tlvs: VecDeque<Tlv>) {
+        let wall = self.wall();
         let is_it = |i: &&mut Interface| i.config.index == interface;
         let Some(i) = self.interfaces.iter_mut().find(is_it) else {
             return;
@@ -279,7 +303,11 @@ impl Babel {
                     to,
                     to_port: c.port,
                 };
-                auth.sign(&mut packet, (i.counter, &i.index), &ends);
+                let is_signed = auth.sign(&mut packet, (i.counter, &i.index), &ends, wall);
+                if !is_signed && !i.is_mute {
+                    self.out.push(Output::Event(Event::NoKey { interface }));
+                }
+                i.is_mute = !is_signed;
                 i.counter = i.counter.wrapping_add(1);
                 if i.counter == 0 {
                     // §4.2: "if the PC overflows, a fresh index MUST be generated".
@@ -350,6 +378,7 @@ impl Babel {
             queue: VecDeque::new(),
             index,
             counter: 1,
+            is_mute: false,
         });
         if is_up {
             self.start(self.interfaces.len() - 1);

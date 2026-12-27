@@ -255,7 +255,7 @@ fn packets_from_elsewhere_are_ignored() {
         one.with(|b, now, out| b.receive(on, ends, packet, (now, now), out));
         let dropped = one.events.pop().map(|e| match e {
             Event::Dropped { why, .. } => why,
-            Event::Neighbor { .. } => panic!("{e:?}"),
+            Event::Neighbor { .. } | Event::NoKey { .. } => panic!("{e:?}"),
         });
         assert_eq!(dropped, why);
     }

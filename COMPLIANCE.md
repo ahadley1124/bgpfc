@@ -1735,7 +1735,7 @@ leaves a choice it is BIRD's. `sim` stands for the simulated networks of
 
 | RFC § | Requirement (short) | Level | Status | Code | Test |
 |---|---|---|---|---|---|
-| 8967 §3.1, §5 | Several keys for an interface, a mode that takes what is not signed, keys changed while it runs | MUST / SHOULD | done (`authentication mac permissive`, a reload) | babel/config.rs `Auth`, config/bird/babel.rs | babel auth.rs `keys_are_changed_while_it_runs` |
+| 8967 §3.1, §5 | Several keys for an interface, a mode that takes what is not signed, keys changed while it runs | MUST / SHOULD | done (`authentication mac permissive`, a reload, passwords with times) | babel/auth.rs `Auth`, `Key`, config/bird/babel.rs | babel auth.rs `keys_are_changed_while_it_runs`, `keys_have_their_time` |
 | 8967 §4.1 | HMAC-SHA256 and keyed BLAKE2s | MUST / SHOULD | done, and what else BIRD has | crypto/lib.rs `Mac`, crypto/blake2.rs | crypto tests, babel auth.rs `codes_are_of_the_packet_and_who_it_is_between` |
 | 8967 §4.2 | The counter grows with each packet, another index once it runs out, a code for every key, room for both | MUST | done | babel/engine.rs `send`, babel/auth.rs `sign`, `overhead` | babel auth.rs `a_counter_that_runs_out_has_another_index` |
 | 8967 §4.3 | A packet without a right code, a counter or a newer number is dropped before anything is made of it | MUST | done | babel/handle.rs `take`, `is_authentic`, `is_fresh` | babel auth.rs `neighbors_are_challenged_first` |

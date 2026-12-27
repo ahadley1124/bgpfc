@@ -75,12 +75,6 @@ pub(crate) struct Process {
     drops: Drops,
 }
 
-/// The seconds since 1970.
-fn wall() -> u64 {
-    let since_1970 = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
-    since_1970.map_or(0, |d| d.as_secs())
-}
-
 fn engine_config(c: &igp::Rip) -> bgpfc_rip::Config {
     bgpfc_rip::Config {
         kind: c.kind,
@@ -108,7 +102,7 @@ impl Process {
         Process {
             name: config.name.clone().unwrap_or_default(),
             id,
-            engine: Rip::new(engine_config(&config), now, wall(), seed),
+            engine: Rip::new(engine_config(&config), now, crate::wall(), seed),
             config,
             ports: BTreeMap::new(),
             tx,
@@ -392,7 +386,7 @@ impl Speaker for Process {
 
     fn tick(&mut self, now: Instant, changed: &mut Changed) {
         let mut out = Vec::new();
-        self.engine.set_wall(now, wall());
+        self.engine.set_wall(now, crate::wall());
         self.engine.tick(now, &mut out);
         self.carry_out(out, changed);
     }
