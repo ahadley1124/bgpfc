@@ -66,8 +66,7 @@ Routes to the kernel have the protocol number and the metric that BIRD gives the
 32), so that whichever of the two is started finds what the other left.
 
 **BGP.** Every option of the manual is read. These are refused: `capabilities off`, `enable
-as4 off`, `default bgp_med` other than 0, `interface range`, `onlink`,
-`aigp originate` for a channel, and the
+as4 off`, `default bgp_med` other than 0, `interface range`, `onlink`, and the
 limits of restart and stale times. `path metric`, `med metric` and `igp metric` have to be the
 same for all neighbors, as has the confederation. Clients may each have an `rr cluster id`: a route
 goes through the cluster of the client it is from, and then through that of the client it is for. `cost`

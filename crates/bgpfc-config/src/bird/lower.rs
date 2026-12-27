@@ -276,6 +276,7 @@ fn same(a: &ChannelFilter, b: &ChannelFilter) -> bool {
     };
     through
         && (a.family, a.within, a.before, a.next_hop) == (b.family, b.within, b.before, b.next_hop)
+        && a.originates_aigp == b.originates_aigp
 }
 
 impl<'f> Lower<'f> {

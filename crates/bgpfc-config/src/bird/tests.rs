@@ -48,7 +48,6 @@ fn what_cannot_be_done_is_refused_and_says_why() {
         ),
         ("rr client;", "", "Only internal neighbor can be RR client"),
         ("hold time 2;", "", "old time"),
-        ("", "aigp originate;", "no `aigp originate`"),
         (
             "",
             "import filter { ifname = \"eth0\"; accept; };",
@@ -434,6 +433,22 @@ fn sessions_over_one_link_go_with_its_carrier() {
             .unwrap_err()
             .contains("link state")
     );
+}
+
+/// `aigp originate` is of the export, and has the session carry the attribute.
+#[test]
+fn neighbors_told_what_routes_cost() {
+    let of = |channel: &str| {
+        let c = parsed(&neighbor("", channel)).unwrap();
+        let n = &c.neighbors[0];
+        let bird = c.bird.as_ref().unwrap();
+        let named = |name: &str| bird.filterings.iter().find(|f| f.name == name).unwrap();
+        let does = |name: &str| named(name).channels[0].originates_aigp;
+        (n.aigp, does(&n.import), does(&n.export))
+    };
+    assert_eq!(of(""), (None, false, false));
+    assert_eq!(of("aigp;"), (Some(true), false, false));
+    assert_eq!(of("aigp originate;"), (Some(true), false, true));
 }
 
 /// `cost` is for next hops on a link, and the same for all channels.
