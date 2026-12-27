@@ -3263,18 +3263,30 @@ impl Rib {
             KernelUpdate::Table { .. } => Vec::new(),
         };
         let followed = Rib::followed(&update);
+        // What is no route may be about any neighbor.
+        let is_route =
+            |c: &KernelChange| matches!(c, KernelChange::Route(_) | KernelChange::Gone { .. });
+        let routes = match &update {
+            KernelUpdate::Changes(all) if all.iter().all(is_route) => followed.clone(),
+            _ => None,
+        };
         let shifts = self.s.nexthops.update(KernelTable::Own, update);
         self.next_hops_moved(&shifts, now, out);
         self.leave_dark_networks(now, out);
         self.follow_kernel(followed, now, out);
         self.offer_again(&freed, out);
-        self.follow_link_locals(now, out);
+        self.follow_link_locals(routes.as_deref(), now, out);
     }
 
     /// Send again what went out with another link-local address, or without
-    /// one, than ours is now on the network shared with a peer.
-    fn follow_link_locals(&mut self, now: Instant, out: &mut impl Sink) {
+    /// one, than ours is now on the network shared with a peer, where nothing but routes to
+    /// `routes` has changed, or anything if that is `None`.
+    ///
+    /// Time: O(p), p the peers, and more for those that a route covers.
+    fn follow_link_locals(&mut self, routes: Option<&[Prefix]>, now: Instant, out: &mut impl Sink) {
+        let routes = routes.map(nexthop::Covering::new);
         let changed: Vec<IpAddr> = (self.peers())
+            .filter(|p| routes.as_ref().is_none_or(|r| r.covers(p.addr)))
             .filter(|p| {
                 p.our_addr(AddressFamily::IPV6_UNICAST).is_ipv6()
                     && self.s.link_local(p) != p.options.link_local
