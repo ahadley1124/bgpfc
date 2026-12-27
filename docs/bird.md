@@ -45,12 +45,12 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `mpls domain`, `mpls` channels, `label range`, `label policy` | yes: see "Labels and VPNs" |
 | `vrf` | for `bgp`, `static`, `direct`, `kernel` and `l3vpn` |
 | `protocol bgp` | yes: see below |
-| `protocol static` | `via` a router or an interface, `recursive`, `blackhole`, `unreachable`, `prohibit`, with attributes in braces, several next hops with `weight`, and `check link`. Not two routes to one prefix in one protocol |
+| `protocol static` | `via` a router or an interface, `recursive`, `blackhole`, `unreachable`, `prohibit`, with attributes in braces, several next hops with `weight`, `bfd`, and `check link`. Not `onlink`, nor two routes to one prefix in one protocol |
 | `protocol kernel` | `export`, `metric`, `kernel table`, `learn`, `persist`, `merge paths`; of its attributes `krt_prefsrc`, and `krt_metric` with `metric 0`, as in BIRD |
 | `protocol direct`, `protocol device` | yes, with patterns of interfaces, and `check link`: next hops are not found on a network without a carrier either. Not `host`, nor `prefix no` |
 | `protocol rpki` | over TCP, also with `authentication md5`, with `roa4`, `roa6` and `aspa` tables. Of several caches the first that answers is asked, not all, and `ignore max length` is the same for all |
 | `protocol static` with `roa4`, `roa6` or `aspa` | yes: its ROAs and ASPAs count beside those of a cache |
-| `protocol bfd` | `interface` and `neighbor` options that hold for the neighbors of BGP |
+| `protocol bfd` | `interface` and `multihop` options for the sessions that other protocols ask for, and sessions of its own with each `neighbor` |
 | `protocol mrt`, `protocol bmp` | yes |
 | `protocol ospf` | both versions: see below |
 | `protocol rip`, `rip ng` | yes: see below |
@@ -159,6 +159,9 @@ begin (RFC 5881 §3), and it does nothing there, with a warning. `authentication
 with several passwords and their times, which are in UTC; SHA1 is the best of them. A password that is
 longer than the field for it ends there, as with BIRD, which is warned about. When none is for the
 time at hand that is logged, and the session fails, as the neighbor takes nothing without one.
+A static route `via` a router with `bfd` is used while the session with that is up, as in BIRD, and so not
+before the first one is. BIRD 3.4.1 does not follow the interfaces of its static routes any more once
+there was a `configure`.
 
 **OSPF** is spoken by a process of its own, `bgpfc-igpd`, which bgpfcd starts for it, and starts
 again should it end: it has to lie beside bgpfcd or on the `PATH`. With `-u` it is that user as

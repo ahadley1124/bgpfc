@@ -1021,6 +1021,7 @@ Config {
                 route: None,
             },
             bfd: [],
+            bfd_neighbors: [],
             roas: [],
             aspas: [],
             not_in_kernel: [],

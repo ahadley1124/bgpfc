@@ -24,7 +24,9 @@ use bgpfc_wire::types::{AddressFamily, Afi, Asn};
 
 use super::others::{Hop, Learn, Route, To};
 use super::read::{Channel, File, Kind, Log, LogTo, Protocol, Through, dotted};
-use super::{ChannelFilter, Direct, Filtering, Igp, Settings, ShownChannel, ShownPipe};
+use super::{
+    BfdNeighbor, ChannelFilter, Direct, Filtering, Igp, Settings, ShownChannel, ShownPipe,
+};
 use crate::ast::{
     BmpStation, BmpView, Config, FibMode, IgpCost, MrtFile, Multipath, Network, Originate,
     Redistribute, RpkiCache, RpkiMode, Way,
@@ -222,6 +224,7 @@ fn one(
     l.kernels();
     l.own_routes();
     l.igps();
+    l.bfd_by_itself();
     l.rpki();
     l.stations_and_dumps();
     l.neighbors();
@@ -569,6 +572,10 @@ impl<'f> Lower<'f> {
                     continue;
                 };
                 network.source = self.place(p);
+                let ways = network.way.iter();
+                if p.vrf.is_some() && ways.flat_map(Way::watched).next().is_some() {
+                    self.wrong(&r.at, "bgpfcd has BFD in the default VRF alone");
+                }
                 if let Some(label) = r.label {
                     if labels::giving(p).is_none() {
                         let text = format!(
@@ -753,9 +760,8 @@ impl<'f> Lower<'f> {
 
     /// Where one hop of a static route goes.
     fn hop(&mut self, at: &At, hop: &Hop) -> Option<Way> {
-        if let Some(what) = hop.not_here {
-            let text = format!("bgpfcd has no `{what}` for static routes");
-            self.wrong(at, text);
+        if hop.onlink {
+            self.wrong(at, "bgpfcd has no `onlink` for static routes");
         }
         let way = match (hop.gateway, &hop.interface) {
             (Some(a), Some(name)) => {
@@ -769,7 +775,14 @@ impl<'f> Lower<'f> {
             (None, Some(name)) => Some(Way::Link(name.to_string())),
             (None, None) => None,
         };
-        way.map(|way| with_labels(way, &hop.labels))
+        let way = match way {
+            Some(way @ Way::Gateway(_)) if hop.bfd => Way::Alive(Box::new(way)),
+            way => way?,
+        };
+        if hop.bfd && hop.gateway.is_none() {
+            self.warn(at, "`bfd` does nothing for a next hop without an address");
+        }
+        Some(with_labels(way, &hop.labels))
     }
 
     /// `direct`, and `learn` of `kernel`.
@@ -944,6 +957,42 @@ impl<'f> Lower<'f> {
         if !channels.is_empty() {
             let name = self.filtering("igp", channels);
             self.bird.igp_import = Some(name);
+        }
+    }
+
+    /// The sessions of BFD that are for no other protocol, or for static routes.
+    fn bfd_by_itself(&mut self) {
+        let networks = self.config.originate.iter().flat_map(|o| &o.networks);
+        let objects = self.bird.objects.iter().map(|o| &o.2);
+        let mut ways = networks.chain(objects).filter_map(|n| n.way.as_ref());
+        let has_routes = ways.any(|w| !w.watched().is_empty());
+        let found = self.protocols().find_map(|p| match &p.kind {
+            Kind::Bfd(b) if !p.disabled => Some((p, b)),
+            _ => None,
+        });
+        let Some((p, bfd)) = found else {
+            if has_routes {
+                // As with BIRD.
+                let text = "static routes with `bfd` are not used without a `protocol bfd`";
+                self.config
+                    .warnings
+                    .push(ConfigError::new(Pos { line: 1, col: 1 }, text));
+            }
+            return;
+        };
+        for n in &bfd.neighbors {
+            let far = n
+                .is_far
+                .then(|| self.bfd_session(bfd.multihop.as_ref(), None, true));
+            self.bird.bfd_neighbors.push(BfdNeighbor {
+                address: n.address,
+                interface: n.interface.clone(),
+                local: n.local,
+                far,
+            });
+        }
+        if (has_routes || !bfd.neighbors.is_empty()) && self.bird.bfd.is_empty() {
+            self.links_with_bfd(p);
         }
     }
 

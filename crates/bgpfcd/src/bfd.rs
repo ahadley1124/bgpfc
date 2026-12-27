@@ -8,19 +8,19 @@
 //! which settles the address of ours it runs from, and goes on through the
 //! BGP sessions after that. When it fails, the peer thread ends the BGP
 //! session. OSPF has sessions of its own with the neighbors that it finds
-//! (`igpd.rs`).
+//! (`igpd.rs`), and so may a file in BIRD's language (`lookout.rs`).
 //!
 //! Implements: RFC 5881 §4 and §5, RFC 5883 §5 (ports, TTL); RFC 5882
 //! §3.2 (a session that comes up says nothing), §4.2 and §4.3 (one that
 //! fails ends the BGP session), §10.2 (BGP starts it); RFC 9384 (the Cease,
 //! in `peer.rs`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::num::{NonZeroU8, NonZeroU32};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -29,10 +29,12 @@ use bgpfc_bfd::{Arrival, Auth, Change, Diag, Key, Method, Output, Params, Path, 
 use bgpfc_config::Config;
 use bgpfc_config::ast::{self, BfdMethod};
 use bgpfc_control::igp::Asked;
+use bgpfc_rib::nexthop::{KernelChange, KernelTable, KernelUpdate};
 use bgpfc_sys::UdpReceiver;
 use bgpfc_wire::prefix::Prefix;
 
 use crate::coordinator::PeerTable;
+use crate::messages::RibMsg;
 use crate::wiring::jitter_seed;
 
 /// Packets that may wait for the thread; more are dropped, as the network
@@ -122,9 +124,9 @@ enum Msg {
         peer: IpAddr,
         local: IpAddr,
     },
-    /// Sessions for others than the neighbors of BGP: all that there are now.
-    Others(Vec<Other>),
-    ReportOthers(SyncSender<Vec<(Path, BfdReport)>>),
+    /// Sessions for others than the neighbors of BGP: all of this part that there are now.
+    Others(Part, Vec<Other>),
+    ReportOthers(SyncSender<Vec<OtherReport>>),
     Arrived {
         path: Path,
         ttl: Option<u8>,
@@ -134,13 +136,37 @@ enum Msg {
     Stop(SyncSender<()>),
 }
 
-/// A session that OSPF wants with one of its neighbors.
+/// Whose the sessions are that are not for the neighbors of BGP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Part {
+    /// Those of `bgpfc-igpd`.
+    Igp,
+    /// The file's own.
+    File,
+}
+
+/// A session that somebody else wants.
 #[derive(Clone, Debug)]
 pub(crate) struct Other {
     pub(crate) path: Path,
     pub(crate) params: Params,
-    /// What to say to whom when it fails.
-    pub(crate) lost: (Sender<Asked>, Asked),
+    /// The interface that the neighbor is on, if that is known.
+    pub(crate) on: Option<String>,
+    pub(crate) tell: Tell,
+}
+
+/// How a session of those does: the way, the interface, and the rest.
+pub(crate) type OtherReport = (Path, Option<String>, BfdReport);
+
+/// Who is told what of a session.
+#[derive(Clone, Debug)]
+pub(crate) enum Tell {
+    /// OSPF and those like it, this once it fails.
+    Igp(Sender<Asked>, Asked),
+    /// The RIB, whether it is up: there are static routes to this router.
+    Routes(IpAddr),
+    /// Nobody asks.
+    Nobody,
 }
 
 /// What sessions run with that `bfd` asks for.
@@ -212,9 +238,10 @@ impl Bfd {
     pub(crate) fn start(
         settings: AllSettings,
         device: Option<&str>,
-        peers: PeerTable,
+        (peers, rib): (PeerTable, SyncSender<RibMsg>),
     ) -> io::Result<Bfd> {
         let (tx, rx) = sync_channel(QUEUE);
+        let alive = tell_rib(rib)?;
         let mut service = Service {
             settings,
             locals: HashMap::new(),
@@ -225,8 +252,10 @@ impl Bfd {
             retry_at: None,
             device: device.map(ToOwned::to_owned),
             peers,
-            others: Vec::new(),
+            others: BTreeMap::new(),
             strangers: Arc::default(),
+            alive: Some(alive),
+            told: Vec::new(),
             tx: tx.clone(),
         };
         thread::Builder::new()
@@ -253,13 +282,13 @@ impl Bfd {
         rx.recv_timeout(Duration::from_secs(1)).ok()?
     }
 
-    /// Have these sessions beside those with the neighbors of BGP, and no others.
-    pub(crate) fn others(&self, all: Vec<Other>) {
-        let _ = self.0.send(Msg::Others(all));
+    /// Have these sessions beside those with the neighbors of BGP, and no others of this part.
+    pub(crate) fn others(&self, of: Part, all: Vec<Other>) {
+        let _ = self.0.send(Msg::Others(of, all));
     }
 
     /// How those do.
-    pub(crate) fn report_others(&self) -> Vec<(Path, BfdReport)> {
+    pub(crate) fn report_others(&self) -> Vec<OtherReport> {
         let (tx, rx) = sync_channel(1);
         let _ = self.0.send(Msg::ReportOthers(tx));
         rx.recv_timeout(Duration::from_secs(1)).unwrap_or_default()
@@ -273,6 +302,24 @@ impl Bfd {
             let _ = rx.recv_timeout(Duration::from_secs(1));
         }
     }
+}
+
+/// A thread that hands on to the RIB which routers of static routes answer: the thread of the
+/// sessions must not wait for the RIB, or they fail. Of what comes meanwhile the last word counts.
+fn tell_rib(rib: SyncSender<RibMsg>) -> io::Result<Sender<Vec<IpAddr>>> {
+    let (tx, rx) = channel::<Vec<IpAddr>>();
+    let run = move || {
+        while let Ok(first) = rx.recv() {
+            let alive = rx.try_iter().last().unwrap_or(first);
+            let update = KernelUpdate::Changes(vec![KernelChange::Alive(alive)]);
+            if rib.send(RibMsg::Kernel(KernelTable::Own, update)).is_err() {
+                return;
+            }
+        }
+    };
+    let named = thread::Builder::new().name("bfd-routes".to_owned());
+    named.spawn(move || crate::vital::run("bfd-routes", run))?;
+    Ok(tx)
 }
 
 /// Which packets a socket takes: of the kind, and of IPv6 or IPv4.
@@ -334,9 +381,13 @@ struct Service {
     /// The interface of the VRF that the neighbors are in.
     device: Option<String>,
     peers: PeerTable,
-    others: Vec<Other>,
+    others: BTreeMap<Part, Vec<Other>>,
     /// The addresses of those.
     strangers: Strangers,
+    /// Where to tell which routers of static routes answer, until the end.
+    alive: Option<Sender<Vec<IpAddr>>>,
+    /// Those that did when it was told last.
+    told: Vec<IpAddr>,
     tx: SyncSender<Msg>,
 }
 
@@ -401,24 +452,32 @@ impl Service {
                     }
                 }
             }
-            Msg::Others(all) => {
+            Msg::Others(of, all) => {
+                self.others.insert(of, all);
                 if let Ok(mut strangers) = self.strangers.write() {
-                    *strangers = all.iter().map(|o| o.path.remote).collect();
+                    let all = self.others.values().flatten();
+                    *strangers = all.map(|o| o.path.remote).collect();
                 }
-                self.others = all;
                 self.reconcile(now);
+                if of == Part::File {
+                    self.tell_routes(true);
+                }
             }
             Msg::ReportOthers(reply) => {
                 let one = |o: &Other| {
                     let is_authenticated = o.params.auth.is_some();
-                    (o.path, self.report_path(o.path, is_authenticated, now))
+                    let how = self.report_path(o.path, is_authenticated, now);
+                    (o.path, o.on.clone(), how)
                 };
-                let _ = reply.send(self.others.iter().map(one).collect());
+                let all = self.others.values().flatten().map(one);
+                let _ = reply.send(all.collect());
             }
             Msg::Report(peer, reply) => {
                 let _ = reply.send(self.report(peer, now));
             }
             Msg::Stop(done) => {
+                // That is no reason to take the static routes away.
+                self.alive = None;
                 self.settings.clear();
                 self.others.clear();
                 self.reconcile(now);
@@ -442,7 +501,8 @@ impl Service {
     /// Have the sessions the settings and the BGP sessions ask for, and no
     /// others.
     fn reconcile(&mut self, now: Instant) {
-        let others = self.others.iter().map(|o| (o.path, o.params.clone()));
+        let others = self.others.values().flatten();
+        let others = others.map(|o| (o.path, o.params.clone()));
         let of_bgp = (self.settings.keys())
             .filter_map(|peer| self.path(*peer))
             .map(|(path, params)| (path, params.clone()));
@@ -549,7 +609,7 @@ impl Service {
         self.senders.insert(path, socket);
     }
 
-    fn changed(&self, path: Path, change: Change) {
+    fn changed(&mut self, path: Path, change: Change) {
         let Change {
             from,
             to,
@@ -580,10 +640,14 @@ impl Service {
             bgpfc_log::debug!("bfd session state", peer = peer, from = from, to = to);
         }
         if change.is_failure() {
-            for o in self.others.iter().filter(|o| o.path == path) {
-                let _ = o.lost.0.send(o.lost.1.clone());
+            let all = self.others.values().flatten();
+            for o in all.filter(|o| o.path == path) {
+                if let Tell::Igp(to, what) = &o.tell {
+                    let _ = to.send(what.clone());
+                }
             }
         }
+        self.tell_routes(false);
         // RFC 5882 §4.2: the failure "SHOULD" be acted on, whichever of
         // the two noticed it. An `AdminDown` is none.
         if change.is_failure()
@@ -592,6 +656,36 @@ impl Service {
             && let Some(handle) = peers.get(&peer)
         {
             handle.path_failed(diag.to_string());
+        }
+    }
+
+    /// Tell the RIB which routers of static routes answer, if they are others than before, or
+    /// `again` whichever they are where there are any such routes.
+    ///
+    /// RFC 5882 §5: with a neighbor that "is known, or presumed" to have BFD, which `bfd` in the file
+    /// says, "and the BFD session is not in Up state, appropriate action SHOULD be taken (such as
+    /// withdrawing a static route)"; and §3.2: `AdminDown` too is a failure to who has no other
+    /// "means of liveness detection".
+    ///
+    /// Time: O(n log n), n the sessions that are not for BGP.
+    fn tell_routes(&mut self, again: bool) {
+        let Some(alive) = &self.alive else { return };
+        let up = |o: &Other| match o.tell {
+            Tell::Routes(router) => {
+                let is_up = self.table.report(o.path)?.state == State::Up;
+                is_up.then_some(router)
+            }
+            _ => None,
+        };
+        let own = self.others.get(&Part::File);
+        let own = || own.into_iter().flatten();
+        let again = again && own().any(|o| matches!(o.tell, Tell::Routes(_)));
+        let mut now: Vec<IpAddr> = own().filter_map(up).collect();
+        now.sort_unstable();
+        now.dedup();
+        if again || now != self.told {
+            let _ = alive.send(now.clone());
+            self.told = now;
         }
     }
 

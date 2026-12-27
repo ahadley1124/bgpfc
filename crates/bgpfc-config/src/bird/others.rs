@@ -47,8 +47,8 @@ pub(super) struct Hop {
     pub(super) weight: u32,
     /// The labels on what goes there.
     pub(super) labels: Vec<u32>,
-    /// `onlink` or `bfd`: what there is nothing for here.
-    pub(super) not_here: Option<&'static str>,
+    pub(super) onlink: bool,
+    pub(super) bfd: bool,
 }
 
 /// `static`.
@@ -128,7 +128,16 @@ pub(super) struct Bfd {
     pub(super) interfaces: Vec<(Vec<Interface>, BfdOptions)>,
     pub(super) multihop: Option<BfdOptions>,
     /// Sessions that no protocol asks for.
-    pub(super) neighbors: Option<At>,
+    pub(super) neighbors: Vec<BfdNeighbor>,
+}
+
+/// `neighbor` of `bfd`.
+#[derive(Clone, Debug)]
+pub(super) struct BfdNeighbor {
+    pub(super) address: IpAddr,
+    pub(super) interface: Option<Arc<str>>,
+    pub(super) local: Option<IpAddr>,
+    pub(super) is_far: bool,
 }
 
 /// `mrt`.
@@ -300,7 +309,8 @@ impl Reader<'_, '_> {
                     interface: None,
                     weight: 1,
                     labels: Vec::new(),
-                    not_here: None,
+                    onlink: false,
+                    bfd: false,
                 };
                 match self.p.value()? {
                     Value::Text(t) => hop.interface = Some(t),
@@ -323,17 +333,17 @@ impl Reader<'_, '_> {
             } else if self.phrase("weight")? {
                 hop.weight = self.bounded(1, 256)?;
             } else if self.phrase("onlink")? {
-                if self.hop_switch()? {
-                    hop.not_here = Some("onlink");
-                }
+                hop.onlink = self.hop_switch()?;
             } else if self.phrase("bfd")? {
-                if self.hop_switch()? {
-                    hop.not_here = Some("bfd");
-                }
+                hop.bfd = self.hop_switch()?;
             } else if self.phrase("mpls")? {
                 hop.labels = self.stack()?;
             } else {
                 return Ok(all);
+            }
+            if hop.onlink && hop.bfd {
+                let text = "Options 'bfd' and 'onlink' cannot be combined";
+                return Err(self.p.wrong(text));
             }
         }
     }
@@ -538,19 +548,8 @@ impl Reader<'_, '_> {
                 BfdOptions::default()
             });
         } else if self.phrase("neighbor")? {
-            b.neighbors = Some(self.p.words.last().clone());
-            self.address()?;
-            if self.p.words.sign("%")? {
-                self.p.name()?;
-            } else if self.phrase("dev")? {
-                self.p.text()?;
-            }
-            if self.phrase("local")? {
-                self.address()?;
-            }
-            if self.phrase("multihop")? {
-                self.switch()?;
-            }
+            let one = self.bfd_neighbor()?;
+            b.neighbors.push(one);
         } else if self.phrase("strict bind")? || self.phrase("zero udp6 checksum rx")? {
             self.switch()?;
         } else if self.phrase("express thread group")? {
@@ -563,6 +562,43 @@ impl Reader<'_, '_> {
             return Err(self.p.words.unexpected("an option of a bfd protocol")?);
         }
         Ok(())
+    }
+
+    /// After `neighbor`.
+    fn bfd_neighbor(&mut self) -> Read<BfdNeighbor> {
+        let address = self.address()?;
+        let interface = if self.p.words.sign("%")? {
+            Some(self.p.name()?.into())
+        } else if self.phrase("dev")? {
+            Some(self.p.text()?)
+        } else {
+            None
+        };
+        let local = if self.phrase("local")? {
+            Some(self.address()?)
+        } else {
+            None
+        };
+        let is_far = self.phrase("multihop")? && self.switch()?;
+        if is_far && local.is_none() {
+            let text = "Multihop neighbor requires specified local address";
+            return Err(self.p.wrong(text));
+        }
+        if is_far && interface.is_some() {
+            let text = "Neighbor cannot set both interface and multihop";
+            return Err(self.p.wrong(text));
+        }
+        if local.is_some_and(|l| l.is_ipv4() != address.is_ipv4()) {
+            return Err(self
+                .p
+                .wrong("a neighbor and `local` are of one kind of address"));
+        }
+        Ok(BfdNeighbor {
+            address,
+            interface,
+            local,
+            is_far,
+        })
     }
 
     /// After `{`: the options of a session.

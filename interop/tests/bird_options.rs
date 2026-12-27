@@ -293,3 +293,100 @@ fn rpki_options_do_the_same() {
     );
     assert_eq!(ours, theirs);
 }
+
+/// `neighbor` of `protocol bfd`, whom no other protocol asks for, and `bfd` of static routes, which
+/// are used while the session is up.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn bfd_by_itself_does_the_same() {
+    let lab = Lab::new("bobf", 134);
+    let (a, b) = (lab.a_link(), lab.b_link());
+    let (us, them) = (lab.a_addr, lab.b_addr);
+    // Another network on the same link: BIRD has one session for an address and an interface.
+    let second = "10.78.0.2";
+    ip(&lab, &lab.a, &format!("addr add 10.78.0.1/24 dev {a}"));
+    ip(&lab, &lab.b, &format!("addr add {second}/24 dev {b}"));
+    ip(&lab, &lab.a, "link add d0 type veth peer name d1");
+    ip(&lab, &lab.a, "addr add 10.77.0.1/24 dev d0");
+    ip(&lab, &lab.a, "link set d0 up");
+    ip(&lab, &lab.a, "link set d1 up");
+    let other = |neighbors: &str| {
+        let conf = lab.dir.join("other.conf");
+        let text = format!(
+            "router id {them};\nprotocol device {{ }}\n\
+             protocol bfd {{ interface \"*\" {{ interval 100 ms; }}; {neighbors} }}\n"
+        );
+        fs::write(&conf, text).unwrap();
+        let mut cmd = lab.exec(&lab.b, "bird");
+        cmd.arg("-f").arg("-c").arg(conf);
+        cmd.arg("-s").arg(lab.dir.join("other.ctl"));
+        Daemon::start(cmd, lab.dir.join("other.log"))
+    };
+    let both = format!("neighbor {us}; neighbor 10.78.0.1;");
+    let text = |more: &str| {
+        format!(
+            "router id {us};\nprotocol device {{ }}\n\
+             protocol kernel {{ ipv4 {{ export all; }}; }}\n\
+             protocol bfd watch {{ interface \"{a}\" {{ interval 100 ms; multiplier 3; }};\n\
+               interface \"d*\" {{ min tx interval 300 ms; min rx interval 70 ms; }};\n\
+               multihop {{ interval 200 ms; }};\n\
+               neighbor {second}; neighbor 10.77.0.7 dev \"d0\"; neighbor 10.77.0.8 dev \"{a}\";\n\
+               neighbor 10.77.0.9 local 10.77.0.77; neighbor 192.0.2.1;\n\
+               neighbor 192.0.2.2 local {us} multihop; {more} }}\n\
+             protocol static s {{ ipv4;\n\
+               route 10.1.0.0/24 via {them} bfd;\n\
+               route 10.1.1.0/24 via {second} bfd via {them} bfd;\n\
+               route 10.1.2.0/24 via 10.77.0.2 bfd;\n\
+               route 10.1.3.0/24 via {them};\n\
+               route 10.1.4.0/24 via \"{a}\" bfd; }}\n"
+        )
+    };
+    let commands = ["show route", "show static s", "show bfd sessions"];
+    let [theirs, ours] = programs(&lab).map(|program| {
+        let r = Running::start(&lab, &program, &text(""));
+        let up = |n: usize| {
+            let said = || r.ask("show bfd sessions");
+            let is_up = || said().matches(" Up ").count() == n;
+            assert!(
+                wait_for(Duration::from_secs(10), is_up),
+                "{}\n{}",
+                said(),
+                r.log()
+            );
+            // The packets after it say how often there are to be some.
+            std::thread::sleep(Duration::from_secs(1));
+        };
+        let mut all = Vec::new();
+        // Nobody is there yet, then one of the two, then both.
+        up(0);
+        all.push(r.said(&commands));
+        let one = other(&format!("neighbor {us};"));
+        up(1);
+        all.push(r.said(&commands));
+        drop(one);
+        up(0);
+        let _both = other(&both);
+        up(2);
+        all.push(r.said(&commands));
+        ip(&lab, &lab.b, &format!("link set {b} down"));
+        up(0);
+        all.push(r.said(&commands));
+        ip(&lab, &lab.b, &format!("link set {b} up"));
+        up(2);
+        ip(&lab, &lab.a, &format!("link set {a} down"));
+        up(0);
+        all.push(r.said(&commands));
+        ip(&lab, &lab.a, &format!("link set {a} up"));
+        up(2);
+        all.push(r.said(&commands));
+        // A session more, and those that there are go on.
+        r.configure(&text("neighbor 10.77.0.5;"));
+        up(2);
+        all.push(r.said(&["show bfd sessions"]));
+        all
+    });
+    for (step, (theirs, ours)) in theirs.iter().zip(&ours).enumerate() {
+        assert_eq!(ours, theirs, "step {step}");
+    }
+    assert_eq!(theirs.len(), ours.len());
+}

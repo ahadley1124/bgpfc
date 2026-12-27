@@ -503,6 +503,48 @@ fn static_routes_follow_the_carrier() {
     assert_eq!(there(&rib), [(0, 1), (128, 1), (160, 1)]);
 }
 
+/// `bfd` of a static route: it is there while its router answers, and a way of several likewise.
+/// What the kernel says anew changes nothing of who does.
+#[test]
+fn static_routes_wait_for_their_routers() {
+    let (mut rib, ..) = rib();
+    let gateway = |a: &str| Way::Gateway(ip(a));
+    let watched = |a: &str| Way::Alive(Box::new(gateway(a)));
+    let both = vec![(watched("10.0.0.7"), 1), (watched("10.0.0.8"), 1)];
+    let own = networks([
+        way("192.0.2.0/27", watched("10.0.0.7")),
+        way("192.0.2.32/27", gateway("10.0.0.7")),
+        way("192.0.2.64/27", Way::Several(both)),
+        way("192.0.2.96/27", Way::Lit(Box::new(watched("10.0.0.8")))),
+    ]);
+    outputs(|o| rib.set_origination(own, now(), o));
+    let there = |rib: &Rib| {
+        let prefixes = rib.fib_routes_of(V4).map(|(p, _)| p.to_string());
+        let mut all: Vec<String> = prefixes.collect();
+        all.sort();
+        all.concat()
+    };
+    let only = "192.0.2.32/27";
+    assert_eq!(there(&rib), only);
+    let tell = |rib: &mut Rib, change: KernelChange, at: u32| {
+        outputs(|o| rib.kernel(KernelUpdate::Changes(vec![change]), now(), o));
+        outputs(|o| rib.flush(now() + ORIGINATION_INTERVAL * 2 * at, o));
+    };
+    let alive = |all: &[&str]| KernelChange::Alive(all.iter().map(|a| ip(a)).collect());
+    tell(&mut rib, alive(&["10.0.0.8"]), 1);
+    assert_eq!(there(&rib), "192.0.2.32/27192.0.2.64/27192.0.2.96/27");
+    outputs(|o| rib.kernel(table(&[connected("10.0.0.0/24", 2)]), now(), o));
+    assert_eq!(there(&rib), "192.0.2.32/27192.0.2.64/27192.0.2.96/27");
+    tell(
+        &mut rib,
+        KernelChange::Faults(vec![(2, Fault::NoCarrier)]),
+        2,
+    );
+    assert_eq!(there(&rib), "192.0.2.32/27192.0.2.64/27");
+    tell(&mut rib, alive(&[]), 3);
+    assert_eq!(there(&rib), only);
+}
+
 /// The networks that policy takes with a carrier alone are not there without one: neither as
 /// routes nor for next hops, which go by what else covers them.
 #[test]

@@ -82,6 +82,8 @@ pub enum Way {
     Several(Vec<(Way, u16)>),
     /// `check link`: this way, while the interface has a carrier.
     Lit(Box<Way>),
+    /// `bfd`: this way, while a session of BFD with the router is up.
+    Alive(Box<Way>),
 }
 
 impl Way {
@@ -89,8 +91,22 @@ impl Way {
     #[must_use]
     pub fn plain(&self) -> &Way {
         match self {
-            Way::Labeled(way, _) | Way::Lit(way) => way.plain(),
+            Way::Labeled(way, _) | Way::Lit(way) | Way::Alive(way) => way.plain(),
             way => way,
+        }
+    }
+
+    /// The routers in it whose sessions of BFD have to be up.
+    #[must_use]
+    pub fn watched(&self) -> Vec<IpAddr> {
+        match self {
+            Way::Alive(way) => match way.plain() {
+                Way::Gateway(a) => vec![*a],
+                _ => Vec::new(),
+            },
+            Way::Labeled(way, _) | Way::Lit(way) => way.watched(),
+            Way::Several(all) => all.iter().flat_map(|(way, _)| way.watched()).collect(),
+            _ => Vec::new(),
         }
     }
 }

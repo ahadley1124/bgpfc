@@ -158,6 +158,8 @@ pub enum Way {
     Several(Vec<(Way, u16)>),
     /// This way, while the interface has a carrier.
     Lit(Box<Way>),
+    /// This way, while the router answers ([`KernelChange::Alive`]).
+    Alive(Box<Way>),
 }
 
 /// A route that another protocol has found, for [`Rib::learn`].
@@ -190,7 +192,7 @@ impl Way {
             Way::Drop(hop) => Some(hop.gateway),
             Way::Labeled(way, _) => way.next_hop(on_link, goes),
             Way::Several(all) => all.iter().find_map(|(way, _)| way.next_hop(on_link, goes)),
-            Way::Lit(way) => way.next_hop(on_link, goes).filter(|_| goes(self)),
+            Way::Lit(way) | Way::Alive(way) => way.next_hop(on_link, goes).filter(|_| goes(self)),
         }
     }
 
@@ -199,8 +201,8 @@ impl Way {
     pub(crate) fn gateways(&self, goes: impl Fn(&Way) -> bool + Copy) -> Vec<IpAddr> {
         match self {
             Way::Gateway(a) => vec![*a],
-            Way::Lit(_) if !goes(self) => Vec::new(),
-            Way::Labeled(way, _) | Way::Lit(way) => way.gateways(goes),
+            Way::Lit(_) | Way::Alive(_) if !goes(self) => Vec::new(),
+            Way::Labeled(way, _) | Way::Lit(way) | Way::Alive(way) => way.gateways(goes),
             Way::Several(all) => all.iter().flat_map(|(way, _)| way.gateways(goes)).collect(),
             Way::Recursive(_) | Way::Link(_) | Way::Drop(_) => Vec::new(),
         }
@@ -210,7 +212,7 @@ impl Way {
     fn labels(&self) -> Box<[u8]> {
         match self {
             Way::Labeled(_, labels) => labels.iter().flat_map(Label::octets).collect(),
-            Way::Lit(way) => way.labels(),
+            Way::Lit(way) | Way::Alive(way) => way.labels(),
             _ => Box::default(),
         }
     }

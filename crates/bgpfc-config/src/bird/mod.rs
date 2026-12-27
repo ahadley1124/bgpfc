@@ -104,6 +104,8 @@ pub struct Settings {
     /// What sessions of BFD with others than neighbors of BGP run with, by interface, and at
     /// last for all others. None without a `bfd` protocol.
     pub bfd: Vec<(Vec<Interface>, Bfd)>,
+    /// The sessions of BFD that the file asks for by themselves.
+    pub bfd_neighbors: Vec<BfdNeighbor>,
     /// The ROAs of the `static` protocols, by their names.
     pub roas: Vec<(Arc<str>, Vec<Vrp>)>,
     /// The ASPA records of `static` protocols, likewise: each customer with its providers as
@@ -123,6 +125,19 @@ pub struct Settings {
     pub here: Vec<Here>,
     /// The file, for what commands switch on and off.
     pub source: Option<Source>,
+}
+
+/// `neighbor` of a `bfd` protocol: a session that no protocol asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BfdNeighbor {
+    /// Who it is with.
+    pub address: IpAddr,
+    /// `dev`: on this interface alone.
+    pub interface: Option<Arc<str>>,
+    /// `local`: from this address of ours; else from the one on the network of the neighbor.
+    pub local: Option<IpAddr>,
+    /// `multihop`: what it runs with, which for others is by interface ([`Settings::bfd`]).
+    pub far: Option<Bfd>,
 }
 
 /// What of a neighbor concerns a table.

@@ -43,8 +43,10 @@ fn service(neighbor: &str) -> (Service, PeerHandle) {
         idle: HashMap::new(),
         retry_at: None,
         peers,
-        others: Vec::new(),
+        others: BTreeMap::new(),
         strangers: Arc::default(),
+        alive: None,
+        told: Vec::new(),
         tx,
     };
     (service, handle)
@@ -251,18 +253,22 @@ fn ospf_has_sessions_of_its_own() {
                 multihop: false,
             },
             params: settings("bfd yes;")[&ip(THEIRS)].clone().unwrap().params,
-            lost: (to.clone(), asked),
+            on: None,
+            tell: Tell::Igp(to.clone(), asked),
         }
     };
     let elsewhere = "192.0.2.77";
-    service.message(Msg::Others(vec![other(THEIRS), other(elsewhere)]));
+    service.message(Msg::Others(
+        Part::Igp,
+        vec![other(THEIRS), other(elsewhere)],
+    ));
     assert_eq!(service.table.paths().count(), 2);
     assert!(service.strangers.read().unwrap().contains(&ip(elsewhere)));
     let (tx, reports) = sync_channel(1);
     service.message(Msg::ReportOthers(tx));
     let reports = reports.recv().unwrap();
     assert_eq!(reports.len(), 2);
-    assert!(reports.iter().all(|r| r.1.session.is_some()));
+    assert!(reports.iter().all(|r| r.2.session.is_some()));
     // One session for both, which OSPF goes on with once BGP wants none.
     service.up();
     assert_eq!(service.table.paths().count(), 2);
@@ -275,8 +281,58 @@ fn ospf_has_sessions_of_its_own() {
     assert!(lost.try_recv().is_err());
     service.message(Msg::Settings(settings("")));
     assert_eq!(service.table.paths().count(), 2);
-    service.message(Msg::Others(Vec::new()));
+    service.message(Msg::Others(Part::Igp, Vec::new()));
     assert_eq!(service.table.paths().count(), 0);
+}
+
+/// The RIB hears which routers of static routes answer: when that changes, and again whenever the
+/// file is read. Those of the file are apart from those of OSPF.
+#[test]
+fn static_routes_hear_of_their_routers() {
+    let (mut service, _peer) = service("bfd yes;");
+    let (to, heard) = channel();
+    service.alive = Some(to);
+    let params = settings("bfd yes;")[&ip(THEIRS)].clone().unwrap().params;
+    let other = |remote: &str, tell| Other {
+        path: Path {
+            local: ip(OURS),
+            remote: ip(remote),
+            multihop: false,
+        },
+        params: params.clone(),
+        on: None,
+        tell,
+    };
+    let far = "192.0.2.77";
+    let of_file = || {
+        let routes = |a: &str| other(a, Tell::Routes(ip(a)));
+        vec![
+            routes(THEIRS),
+            routes(far),
+            other("192.0.2.78", Tell::Nobody),
+        ]
+    };
+    service.message(Msg::Others(Part::File, of_file()));
+    assert_eq!(heard.try_iter().collect::<Vec<_>>(), [Vec::<IpAddr>::new()]);
+    service.message(Msg::Others(Part::Igp, Vec::new()));
+    assert_eq!(service.table.paths().count(), 3);
+    // The one that BGP wants is the same session.
+    service.up();
+    let ours = service.comes_up();
+    assert_eq!(heard.try_iter().collect::<Vec<_>>(), [vec![ip(THEIRS)]]);
+    service.message(Msg::Others(Part::File, of_file()));
+    assert_eq!(heard.try_iter().collect::<Vec<_>>(), [vec![ip(THEIRS)]]);
+    service.hears(State::Up, ours);
+    assert_eq!(heard.try_iter().count(), 0);
+    service.hears(State::Down, ours);
+    assert_eq!(heard.try_iter().collect::<Vec<_>>(), [Vec::<IpAddr>::new()]);
+    // The end is no news.
+    let ours = service.comes_up();
+    assert!(ours.is_some());
+    assert_eq!(heard.try_iter().count(), 1);
+    service.message(Msg::Stop(sync_channel(1).0));
+    assert_eq!(service.table.paths().count(), 0);
+    assert_eq!(heard.try_iter().count(), 0);
 }
 
 /// A session that ends and comes back finds its socket as it was; one that stays away has

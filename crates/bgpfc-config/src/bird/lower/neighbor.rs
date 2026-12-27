@@ -639,19 +639,13 @@ impl Lower<'_> {
         }
         // Those of the `bfd` protocol, and over them those that stand here.
         let of = self.protocols().find_map(|p| match &p.kind {
-            Kind::Bfd(b) => Some((&p.at, b)),
+            Kind::Bfd(b) => Some(b),
             _ => None,
         });
-        let Some((at, bfd)) = of else {
+        let Some(bfd) = of else {
             self.wrong(&p.at, "`bfd` needs a `protocol bfd`");
             return;
         };
-        if bfd.neighbors.is_some() {
-            self.wrong(
-                at,
-                "bgpfcd has BFD sessions with the neighbors of BGP alone",
-            );
-        }
         let patterns: Vec<_> = bfd.interfaces.iter().map(|i| &i.1).collect();
         let shared = if is_far {
             bfd.multihop.as_ref()
@@ -698,7 +692,7 @@ impl Lower<'_> {
         self.bird.bfd = all;
     }
 
-    fn bfd_session(
+    pub(super) fn bfd_session(
         &mut self,
         shared: Option<&BfdOptions>,
         own: Option<&BfdOptions>,
