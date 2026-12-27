@@ -316,11 +316,15 @@ proptest! {
         }
         net.loss = loss;
         net.run(15);
+        // The routers on links that were cut without a word.
+        let mut unheard = Vec::new();
         for (step, seconds) in steps {
             match step {
                 Happens::Cut(l, silent) => {
                     if let Some(l) = net.links.keys().nth(l).copied().filter(|l| net.links[l].up) {
                         net.cut(l, silent);
+                        let on = net.links[&l].ends.iter().map(|e| e.0);
+                        unheard.extend(on.filter(|_| silent));
                     }
                 }
                 Happens::BringUp(l) => {
@@ -328,9 +332,10 @@ proptest! {
                         net.bring_up(l);
                     }
                 }
-                // With packets lost, others may not hear of it, and go on using what it has
+                // With packets lost, or a link gone that the other end has yet to miss, others
+                // may not hear of it, and go on using what it has
                 // forgotten: §3.2.5 has it forget nothing.
-                Happens::Restart(n) if loss.is_none() => net.restart(n),
+                Happens::Restart(n) if loss.is_none() && !unheard.contains(&n) => net.restart(n),
                 Happens::Restart(_) => {}
                 Happens::Own(n, there) => net.own(n, nets(n)[0], there),
             }
