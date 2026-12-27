@@ -84,6 +84,7 @@ use bgpfc_wire::prefix::Prefix;
 
 use crate::coordinator::PeerTable;
 use crate::link;
+use crate::lookout::{Lookout, Place};
 use crate::messages::RibMsg;
 use crate::rib::{Line, log_line};
 
@@ -465,25 +466,28 @@ impl Tables {
 
     /// Start the threads that tell the RIB thread of what changes, and `peers` of links that
     /// fail.
-    pub(crate) fn spawn(self, rib: &SyncSender<RibMsg>, peers: &PeerTable) {
+    pub(crate) fn spawn(self, rib: &SyncSender<RibMsg>, peers: &PeerTable, lookout: &Lookout) {
         for (table, tracker, _) in self.all {
             let rib = rib.clone();
-            let peers = Arc::clone(peers);
+            let told = (Arc::clone(peers), lookout.clone());
             let name = match table {
                 KernelTable::Own => "kernel",
                 KernelTable::Core => "kernel-core",
             };
             thread::Builder::new()
                 .name(name.to_owned())
-                .spawn(move || crate::vital::run(name, || run(tracker, table, &rib, &peers)))
+                .spawn(move || crate::vital::run(name, || run(tracker, table, &rib, &told)))
                 .expect("spawning the kernel thread");
         }
     }
 }
 
-fn run(mut t: Tracker, table: KernelTable, rib: &SyncSender<RibMsg>, peers: &PeerTable) {
+fn run(mut t: Tracker, table: KernelTable, rib: &SyncSender<RibMsg>, told: &(PeerTable, Lookout)) {
     let mut lost = Lost::default();
     let mut networks = t.networks();
+    if table == KernelTable::Own {
+        told.1.moved(t.places());
+    }
     loop {
         let update = if let Some(reason) = t.due.start(Instant::now()) {
             bgpfc_log::debug!("kernel: reading the table again", reason = reason.as_str());
@@ -518,7 +522,7 @@ fn run(mut t: Tracker, table: KernelTable, rib: &SyncSender<RibMsg>, peers: &Pee
                         t.due.ask(reason, Instant::now());
                     }
                     if has_links && table == KernelTable::Own {
-                        t.tell(peers, &mut networks);
+                        t.tell(told, &mut networks);
                     }
                     // A read of the whole table to come makes them moot,
                     // but the RIB is nearer the kernel with them meanwhile.
@@ -535,7 +539,7 @@ fn run(mut t: Tracker, table: KernelTable, rib: &SyncSender<RibMsg>, peers: &Pee
             t.reopen()
         });
         if table == KernelTable::Own && matches!(update, KernelUpdate::Table { .. }) {
-            t.tell(peers, &mut networks);
+            t.tell(told, &mut networks);
         }
         if rib.send(RibMsg::Kernel(table, update)).is_err() {
             return;
@@ -579,8 +583,23 @@ impl Tracker {
         any
     }
 
-    /// Tell `peers` whose link is not as it was `before`, which becomes what it is.
-    fn tell(&self, peers: &PeerTable, before: &mut link::Networks) {
+    /// The addresses of the interfaces that are up.
+    fn places(&self) -> Vec<Place> {
+        let all = networks(&self.addresses, &self.links).into_iter();
+        all.filter_map(|n| {
+            Some(Place {
+                network: n.prefix,
+                address: n.addr,
+                interface: self.links.get(&n.index)?.0.clone(),
+            })
+        })
+        .collect()
+    }
+
+    /// Tell the neighbors whose link is not as it was `before`, which becomes what it is, and
+    /// those who watch others.
+    fn tell(&self, (peers, lookout): &(PeerTable, Lookout), before: &mut link::Networks) {
+        lookout.moved(self.places());
         let now = self.networks();
         let device = self.vrf.as_ref().map(|v| v.name.as_str());
         link::changed((peers, device), before, &now);

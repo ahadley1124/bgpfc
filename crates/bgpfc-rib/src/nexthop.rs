@@ -230,6 +230,9 @@ pub enum KernelChange {
     Networks(Vec<OnLink>),
     /// All the interfaces that packets cannot go out of now.
     Faults(Vec<(u32, Fault)>),
+    /// Of the routers of our static routes that are watched ([`Way::Alive`](crate::Way::Alive)),
+    /// those that answer now. Not the kernel's to say, but it comes to the same.
+    Alive(Vec<IpAddr>),
 }
 
 /// Why packets cannot go out of an interface.
@@ -709,6 +712,8 @@ pub(crate) struct Kernel {
     network_lengths: BTreeSet<u8>,
     /// The interfaces that packets cannot go out of.
     faults: HashMap<u32, Fault>,
+    /// The routers of static routes that answer.
+    alive: HashSet<IpAddr>,
     /// Of `networks`, those that are as if they were not there while their interface has no
     /// carrier, and which has none.
     unlit: HashSet<(Prefix, u32)>,
@@ -730,6 +735,19 @@ impl Kernel {
             // The kernel has routes to IP prefixes alone.
             Prefix::V6 { .. } | Prefix::Object(_) => &mut self.v6,
         }
+    }
+
+    /// Forget what the kernel said, and keep what others did.
+    fn not_of_the_kernel(&mut self) {
+        *self = Kernel {
+            igp_cost: self.igp_cost,
+            through_default: self.through_default,
+            learned: std::mem::take(&mut self.learned),
+            routers: std::mem::take(&mut self.routers),
+            alive: std::mem::take(&mut self.alive),
+            unlit: std::mem::take(&mut self.unlit),
+            ..Kernel::default()
+        };
     }
 
     /// Add `route`, or replace the one with its prefix and metric.
@@ -927,10 +945,10 @@ impl Kernel {
                 let (oif, _) = names.iter().find(|(_, n)| *n == name)?;
                 (self.faults.get(oif) != Some(&Fault::Down)).then(|| to(None, *oif))
             }
-            Way::Lit(way) => self.via(way, names).filter(|via| match via {
-                Via::Unicast { oif, .. } => !self.faults.contains_key(oif),
-                Via::Unreachable => true,
-            }),
+            Way::Lit(inner) | Way::Alive(inner) => {
+                let via = self.via(inner, names)?;
+                self.goes(way, names).then_some(via)
+            }
             Way::Drop(_) => Some(Via::Unreachable),
             Way::Labeled(way, labels) => match self.via(way, names)? {
                 Via::Unicast {
@@ -947,6 +965,45 @@ impl Kernel {
                 Via::Unreachable => None,
             },
             Way::Several(all) => all.iter().find_map(|(way, _)| self.via(way, names)),
+        }
+    }
+
+    /// Whether a static route can go `way` now.
+    fn goes(&self, way: &Way, names: &HashMap<u32, String>) -> bool {
+        let is_up = |oif| self.faults.get(&oif) != Some(&Fault::Down);
+        match way {
+            Way::Lit(way) => {
+                let is_lit = |oif| !self.faults.contains_key(&oif);
+                self.goes(way, names) && self.interface_of(way, names).is_none_or(is_lit)
+            }
+            Way::Alive(way) => {
+                let goes = |way: &Way| self.goes(way, names);
+                goes(way) && way.gateways(goes).iter().all(|a| self.alive.contains(a))
+            }
+            Way::Labeled(way, _) => self.goes(way, names),
+            Way::Gateway(_) | Way::Link(_) => self.interface_of(way, names).is_some_and(is_up),
+            Way::Recursive(_) | Way::Drop(_) => true,
+            Way::Several(all) => all.iter().any(|(way, _)| self.goes(way, names)),
+        }
+    }
+
+    /// The interface that a static route which goes `way` leads to, if the way says it or the
+    /// router is on a network of ours.
+    fn interface_of(&self, way: &Way, names: &HashMap<u32, String>) -> Option<u32> {
+        let called = |name: &str| names.iter().find(|(_, n)| *n == name).map(|(i, _)| *i);
+        match way {
+            Way::Gateway(a) => match scope::interface(*a) {
+                Some(name) => called(&name),
+                None => match self.lookup_kernel(*a)?.2 {
+                    Via::Unicast {
+                        gateway: None, oif, ..
+                    } => Some(oif),
+                    _ => None,
+                },
+            },
+            Way::Link(name) => called(name),
+            Way::Labeled(way, _) | Way::Lit(way) | Way::Alive(way) => self.interface_of(way, names),
+            Way::Recursive(_) | Way::Drop(_) | Way::Several(_) => None,
         }
     }
 
@@ -1840,15 +1897,7 @@ impl NextHops {
                 networks,
                 faults,
             } => {
-                *kernel = Kernel {
-                    igp_cost: self.igp_cost,
-                    through_default: self.through_default,
-                    // Not the kernel's.
-                    learned: std::mem::take(&mut kernel.learned),
-                    routers: std::mem::take(&mut kernel.routers),
-                    unlit: std::mem::take(&mut kernel.unlit),
-                    ..Kernel::default()
-                };
+                kernel.not_of_the_kernel();
                 kernel.faults = faults.into_iter().collect();
                 kernel.link_locals = link_locals.into_iter().collect();
                 kernel.set_networks(networks);
@@ -1898,6 +1947,7 @@ impl NextHops {
                                 t.extend(moved);
                             }
                         }
+                        KernelChange::Alive(all) => kernel.alive = all.into_iter().collect(),
                         KernelChange::Faults(all) => kernel.faults = all.into_iter().collect(),
                         KernelChange::Address(a) => {
                             kernel.ours.insert(a.to_canonical());
@@ -1972,7 +2022,7 @@ impl NextHops {
     /// Time: as [`Kernel::lookup`].
     pub(crate) fn goes(&self, way: &Way) -> bool {
         let kernel = self.kernel.as_ref();
-        kernel.is_none_or(|k| k.via(way, &self.names).is_some())
+        kernel.is_none_or(|k| k.goes(way, &self.names))
     }
 
     /// Find out again where our static routes go; those that go elsewhere than before.
@@ -1991,7 +2041,7 @@ impl NextHops {
         let both = old.keys().chain(new.keys());
         let moved = both.filter(|p| old.get(p) != new.get(p));
         let mut moved: Vec<Prefix> = moved.copied().collect();
-        let goes = |way: &Way| kernel.via(way, &self.names).is_some();
+        let goes = |way: &Way| kernel.goes(way, &self.names);
         let gateways = self.ways.iter().flat_map(|(_, way)| way.gateways(goes));
         let gateways = gateways.collect();
         let old = std::mem::replace(&mut kernel.gateways, gateways);

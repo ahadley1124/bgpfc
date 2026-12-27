@@ -123,8 +123,8 @@ fn what_cannot_be_done_is_refused_and_says_why() {
             "fixed size",
         ),
         (
-            "protocol static { ipv4; route 192.0.2.0/25 via 192.0.2.129 bfd; }",
-            "`bfd`",
+            "protocol static { ipv4; route 192.0.2.0/25 via 192.0.2.129 onlink; }",
+            "`onlink`",
         ),
     ] {
         let e = parsed(&format!("router id 192.0.2.1; {text}")).expect_err(text);
@@ -568,6 +568,81 @@ fn intervals_of_bfd() {
     let (b, warnings) = of(bfd, "multihop; source address 192.0.2.1; bfd on;");
     assert_eq!(millis(&b), (100, Some(200), None, 3));
     assert!(b.passive && !format!("{warnings:?}").contains("`passive`"));
+}
+
+/// Sessions of BFD that no other protocol asks for, and those of static routes.
+#[test]
+fn sessions_of_bfd_by_themselves() {
+    use crate::ast::Way;
+    let of = |bfd: &str, hop: &str| {
+        parsed(&format!(
+            "router id 192.0.2.1; protocol static {{ ipv4; route 10.0.0.0/8 via {hop}; }} {bfd}"
+        ))
+    };
+    let bfd = "protocol bfd { interface \"eth*\" { interval 40 ms; }; multihop { multiplier 7; };
+        neighbor 192.0.2.7; neighbor 192.0.2.8 dev \"eth0\" local 192.0.2.1;
+        neighbor 198.51.100.1 local 192.0.2.1 multihop on; neighbor fe80::1%eth1 multihop off; }";
+    let c = of(bfd, "192.0.2.7 bfd dev \"eth0\" weight 3").unwrap();
+    let bird = c.bird.unwrap();
+    // The one pattern, and what there is for all other interfaces.
+    assert_eq!(bird.bfd.len(), 2);
+    let all = bird.bfd_neighbors.iter();
+    let all: Vec<_> = all
+        .map(|n| {
+            let far = n.far.as_ref().map(|b| (b.multiplier.get(), b.multihop));
+            let local = n.local.map(|l| l.to_string());
+            (n.address.to_string(), n.interface.as_deref(), local, far)
+        })
+        .collect();
+    let us = || Some("192.0.2.1".to_owned());
+    let of_us = |a: &str| a.to_owned();
+    assert_eq!(
+        all,
+        [
+            (of_us("192.0.2.7"), None, None, None),
+            (of_us("192.0.2.8"), Some("eth0"), us(), None),
+            (of_us("198.51.100.1"), None, us(), Some((7, Some(true)))),
+            (of_us("fe80::1"), Some("eth1"), None, None),
+        ]
+    );
+    let router: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+    let way = c.originate.unwrap().networks.remove(0).way.unwrap();
+    assert_eq!(way, Way::Alive(Box::new(Way::Gateway(router))));
+    assert_eq!(
+        (way.watched(), way.plain()),
+        (vec![router], &Way::Gateway(router))
+    );
+    // Without one it waits for ever, as in BIRD, and that is said.
+    let c = of("", "192.0.2.7 bfd").unwrap();
+    assert!(format!("{:?}", c.warnings).contains("without a `protocol bfd`"));
+    let c = of(bfd, "\"eth0\" bfd").unwrap();
+    assert!(format!("{:?}", c.warnings).contains("does nothing for a next hop"));
+    for (bfd, hop, why) in [
+        ("", "192.0.2.7 bfd onlink", "cannot be combined"),
+        (
+            "protocol bfd { neighbor 192.0.2.7 multihop; }",
+            "192.0.2.7",
+            "local address",
+        ),
+        (
+            "protocol bfd { neighbor 192.0.2.7 dev \"x\" local 192.0.2.1 multihop; }",
+            "192.0.2.7",
+            "both interface and multihop",
+        ),
+        (
+            "protocol bfd { neighbor 192.0.2.7 local 2001:db8::1; }",
+            "192.0.2.7",
+            "one kind of address",
+        ),
+        (
+            "protocol static { vrf \"red\"; ipv4 { table master4; }; route 10.1.0.0/16 via 192.0.2.9 bfd; }",
+            "192.0.2.7",
+            "default VRF alone",
+        ),
+    ] {
+        let wrong = of(bfd, hop).unwrap_err();
+        assert!(wrong.contains(why), "{wrong}");
+    }
 }
 
 /// Every kind of authentication of BFD, and passwords with numbers and times.

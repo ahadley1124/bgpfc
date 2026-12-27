@@ -36,6 +36,7 @@ mod igpd;
 mod kernel;
 mod lifecycle;
 mod link;
+mod lookout;
 mod malformed;
 mod messages;
 mod mrt;
@@ -76,6 +77,7 @@ use crate::control::CoordMsg;
 use crate::coordinator::PeerTable;
 use crate::drain::{Drain, Drains};
 use crate::lifecycle::{Stage, Stopping, Systemd};
+use crate::lookout::Lookout;
 use crate::messages::{ArrivalMsg, FibMsg, PeerInput, RibMsg};
 use crate::planes::Planes;
 use crate::restart::RestartState;
@@ -489,12 +491,10 @@ fn run(
     defer_selection(&config, &kept, &mut ribs, &restart);
     let kernel = kernel.told(&mut ribs);
     start_rib(&config, ribs, (rib_rx, &table, &fib_tx), &restart, roads);
-    if config.bird.is_some() {
-        let _ = rib_tx.send(planes.links());
-    }
-    before_peers(&config, &rib_tx, &coord_tx, &flows, &signing);
+    before_peers((&config, &planes), &rib_tx, &coord_tx, &flows, &signing);
     bmp.configure(&config.bmp_stations);
-    kernel.spawn(&rib_tx, &table);
+    let lookout = Lookout::default();
+    kernel.spawn(&rib_tx, &table, &lookout);
     // After the privilege drop, so that Routinator, with `mode sidecar`,
     // is born with the service user's credentials and no capabilities
     // (m14 design §4.1); its version check may take up to ten seconds,
@@ -502,7 +502,7 @@ fn run(
     // are validated once, on arrival.
     let rpki = start_rpki(&config, &rib_tx);
     // Its ports are above 1023: opened once a BGP session needs them.
-    let bfd = start_bfd(&config, &watched, &table, &igpd);
+    let bfd = start_bfd(&config, &watched, (&table, &rib_tx), (&igpd, &lookout));
     for peer in peers {
         peer.equipped(&bfd, &mrt, &signing).start();
     }
@@ -520,6 +520,7 @@ fn run(
         watched,
         signing,
         bfd,
+        lookout,
         door,
         dynamic: dynamic::Past::default(),
         mrt,
@@ -611,17 +612,20 @@ fn drop_root(
     }
 }
 
-/// What the RIB thread is told before any peer starts: our own routes, so
+/// What the RIB thread is told before any peer starts: where the planes are, our own routes, so
 /// that what each is sent first has them, whom to tell of flow specifications, who checks paths,
 /// and to say when the neighbors
 /// there are now have sent theirs.
 fn before_peers(
-    config: &bgpfc_config::Config,
+    (config, planes): (&bgpfc_config::Config, &Planes),
     rib: &SyncSender<RibMsg>,
     coordinator: &SyncSender<CoordMsg>,
     flows: &flowspec::Flows,
     signing: &Arc<bgpsec::Signing>,
 ) {
+    if config.bird.is_some() {
+        let _ = rib.send(planes.links());
+    }
     let _ = rib.send(RibMsg::TellFlows(flows.bell()));
     let us = config.outside_as();
     let checker = bgpsec::Checker::start(Arc::clone(signing), us, rib.clone());
@@ -662,13 +666,16 @@ fn start_mrt(config: &bgpfc_config::Config, rib: &SyncSender<RibMsg>) -> mrt::Mr
 fn start_bfd(
     config: &bgpfc_config::Config,
     watched: &bfd::Loaded,
-    table: &PeerTable,
-    igpd: &igpd::Igpd,
+    (table, rib): (&PeerTable, &SyncSender<RibMsg>),
+    (igpd, lookout): (&igpd::Igpd, &Lookout),
 ) -> bfd::Bfd {
     let settings = bfd::settings(config, watched);
-    let bfd = bfd::Bfd::start(settings, config.device_of_bfd(), Arc::clone(table));
+    let tell = (Arc::clone(table), rib.clone());
+    let bfd = bfd::Bfd::start(settings, config.device_of_bfd(), tell);
     let bfd = or_exit(bfd.map_err(|e| format!("bfd: {e}")));
-    igpd.watch_with(&bfd, or_exit(igpd::links(config)));
+    let links = or_exit(igpd::links(config));
+    igpd.watch_with(&bfd, links.clone());
+    lookout.configure(or_exit(lookout::wanted(config)), &bfd, links);
     bfd
 }
 
@@ -1047,6 +1054,8 @@ struct Coordinator<'a> {
     watched: bfd::Loaded,
     /// The BFD thread.
     bfd: bfd::Bfd,
+    /// What else it watches.
+    lookout: Lookout,
     /// Who the listeners take connections from.
     door: coordinator::Door,
     /// What there is to remember of dynamic neighbors.
@@ -1468,6 +1477,7 @@ impl Coordinator<'_> {
         log_warnings(&new);
         let auths = auth::load(&new)?;
         let (watched, links) = (bfd::load(&new)?, igpd::links(&new)?);
+        let wanted = lookout::wanted(&new)?;
         let key = bgpsec::read_key(&new)?;
         let planes = self.planes.next(&self.config, &new)?;
         let mut diff = self.differs(&new, &planes, soft);
@@ -1526,7 +1536,7 @@ impl Coordinator<'_> {
         self.change_keys(auths, &rekeyed);
         self.sign_with(key, &new, &diff);
         self.send_filters(&new, &diff.filters_changed);
-        self.watch_paths(&new, watched, links);
+        self.watch_paths(&new, watched, (links, wanted));
         self.door.follow(&new);
         // A new neighbor's session is let through before it starts.
         notes.extend(self.enforce_flows(&new));
@@ -1614,10 +1624,11 @@ impl Coordinator<'_> {
         &mut self,
         new: &bgpfc_config::Config,
         watched: bfd::Loaded,
-        links: igpd::Links,
+        (links, wanted): (igpd::Links, Vec<lookout::Wanted>),
     ) {
         self.bfd.configure(bfd::settings(new, &watched));
-        self.igpd.watch_with(&self.bfd, links);
+        self.igpd.watch_with(&self.bfd, links.clone());
+        self.lookout.configure(wanted, &self.bfd, links);
         self.watched = watched;
     }
 

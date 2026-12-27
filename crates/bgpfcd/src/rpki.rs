@@ -2477,8 +2477,13 @@ mod tests {
                 coord: sync_channel(1).0,
             },
             dynamic: crate::dynamic::Past::default(),
-            bfd: crate::bfd::Bfd::start(crate::bfd::AllSettings::new(), None, Arc::default())
-                .unwrap(),
+            bfd: crate::bfd::Bfd::start(
+                crate::bfd::AllSettings::new(),
+                None,
+                (Arc::default(), rib_tx.clone()),
+            )
+            .unwrap(),
+            lookout: crate::lookout::Lookout::default(),
             listeners: Vec::new(),
             drains: crate::drain::Drains::default(),
             mrt: crate::mrt::Mrt::start(cfg_id, rib_tx.clone()).unwrap(),

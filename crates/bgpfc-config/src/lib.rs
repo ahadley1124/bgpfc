@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 
 use files::Files;
 
-pub use ast::{Config, Multipath};
+pub use ast::{Config, Multipath, Way};
 pub use diff::ConfigDiff;
 pub use error::{ConfigError, ConfigErrors, Pos};
 

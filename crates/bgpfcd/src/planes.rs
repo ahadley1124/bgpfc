@@ -28,6 +28,7 @@ use bgpfc_wire::update::{DecodedUpdate, PathIds};
 use crate::coordinator::PeerTable;
 use crate::crossroads::Crossroads;
 use crate::igpd::IgpMsg;
+use crate::lookout::Lookout;
 use crate::messages::{FibMsg, RibMsg, RibQuery, RibReply};
 use crate::restart::RestartState;
 use crate::{RIB_QUEUE, bmp, kernel, rib, wiring};
@@ -544,7 +545,8 @@ impl Planes {
                 bmp::Feed::new(wiring::ases(config), config.router_id),
             );
             if let Some(own) = own {
-                own.spawn(&plane.rib, peers);
+                // There is no BFD in a VRF.
+                own.spawn(&plane.rib, peers, &Lookout::default());
             }
             let _ = plane
                 .rib

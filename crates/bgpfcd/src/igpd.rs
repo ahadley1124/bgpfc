@@ -31,7 +31,7 @@ use bgpfc_rib::{Rib, Sink};
 use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::scope;
 
-use crate::bfd::{Bfd, BfdReport, Other};
+use crate::bfd::{Bfd, Other, OtherReport, Part, Tell};
 use crate::messages::RibMsg;
 
 /// The program, which lies beside bgpfcd.
@@ -314,7 +314,8 @@ fn watch_neighbors(s: &Shared, asked: &Sender<Asked>) {
                     multihop: false,
                 },
                 params: params.clone(),
-                lost: (
+                on: Some(name.clone()),
+                tell: Tell::Igp(
                     asked.clone(),
                     Asked::Lost {
                         protocol: protocol.clone(),
@@ -325,7 +326,7 @@ fn watch_neighbors(s: &Shared, asked: &Sender<Asked>) {
             });
         }
     }
-    bfd.others(all);
+    bfd.others(Part::Igp, all);
 }
 
 /// What the other threads have done to it is done.
@@ -408,7 +409,7 @@ impl Igpd {
     }
 
     /// The sessions of BFD that are for its neighbors.
-    pub(crate) fn sessions(&self) -> Vec<(bgpfc_bfd::Path, BfdReport)> {
+    pub(crate) fn sessions(&self) -> Vec<OtherReport> {
         let bfd = lock(&self.shared).bfd.as_ref().map(|b| b.0.clone());
         bfd.map_or_else(Vec::new, |b| b.report_others())
     }

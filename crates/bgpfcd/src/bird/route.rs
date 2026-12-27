@@ -36,6 +36,7 @@ use super::pipes;
 use super::protocols::Other;
 use super::tables::{self, Holds, Listed, NO_TABLES, roa};
 use super::{Done, Failed, Out, Session, nothing};
+use crate::bfd::OtherReport;
 use crate::control;
 use crate::messages::{NextHopsReport, PAGE, RouteReport, Which};
 use crate::peer::Brief;
@@ -1413,6 +1414,9 @@ impl Session<'_> {
         let table = first.channels.first().map_or("", |c| &c.table);
         let there = control::rib_own(&self.plane(v.plane_of(table))).get()?;
         let own = statics_of(&v.config);
+        let has_bfd = settings.is_some_and(|s| !s.bfd.is_empty());
+        let sessions = has_bfd.then(|| self.ctx.igpd.sessions());
+        let sessions = sessions.as_deref();
         for (net, p) in own.filter(|p| first.source.is_none() || p.1.source == first.source) {
             let is_there = |r: &RouteReport| {
                 net_of(r) == net
@@ -1431,12 +1435,14 @@ impl Session<'_> {
                     config::Way::Link(name) => format!("\n\tdev {name}"),
                     config::Way::Recursive(a) => format!("\trecursive {a}"),
                     // invariant: `plain` leaves none of them.
-                    config::Way::Labeled(..) | config::Way::Lit(_) => String::new(),
+                    config::Way::Labeled(..) | config::Way::Lit(_) | config::Way::Alive(_) => {
+                        String::new()
+                    }
                     config::Way::Unreachable => "\tunreachable".to_owned(),
                     config::Way::Prohibit => "\tprohibited".to_owned(),
                     config::Way::Several(all) => {
                         let route = there.iter().find(|r| is_there(r));
-                        let text = format!("{net}{}", each_way(all, route));
+                        let text = format!("{net}{}", each_way(all, route, sessions));
                         out.line(code::STATIC_ROUTE, &text)?;
                         continue;
                     }
@@ -1445,15 +1451,32 @@ impl Session<'_> {
                 None if matches!(net, Net::Flow(_)) => String::new(),
                 None => "\tunreachable".to_owned(),
             };
-            let text = format!("{net}{to}{dormant}");
+            let bfd = p.way.as_ref().map_or("", |way| with_bfd(way, sessions));
+            let text = format!("{net}{to}{bfd}{dormant}");
             out.line(code::STATIC_ROUTE, &text)?;
         }
         Ok(())
     }
 }
 
+/// What there is to say of a way that BFD watches: it does while the router is on a network of ours,
+/// with a session among `sessions`; without a `bfd` protocol, for `None`, it always would.
+fn with_bfd(way: &config::Way, sessions: Option<&[OtherReport]>) -> &'static str {
+    let is_it = |a: IpAddr, s: &OtherReport| scope::raw(s.0.remote) == scope::raw(a);
+    let has_one = |a: &IpAddr| sessions.is_none_or(|all| all.iter().any(|s| is_it(*a, s)));
+    if way.watched().iter().any(has_one) {
+        " (bfd)"
+    } else {
+        ""
+    }
+}
+
 /// A line for each of the ways that a static route goes, `route` being that if it is there.
-fn each_way(all: &[(config::Way, u16)], route: Option<&RouteReport>) -> String {
+fn each_way(
+    all: &[(config::Way, u16)],
+    route: Option<&RouteReport>,
+    sessions: Option<&[OtherReport]>,
+) -> String {
     let hops = route.and_then(|r| r.attrs.extra()?.hops.as_deref());
     let hops = hops.into_iter().flatten().map(|w| w.hop.gateway);
     let there: Vec<IpAddr> = hops.chain(route.map(|r| r.attrs.next_hop_addr())).collect();
@@ -1468,7 +1491,7 @@ fn each_way(all: &[(config::Way, u16)], route: Option<&RouteReport>) -> String {
             _ => (String::new(), true),
         };
         let dormant = if is_there { "" } else { " (dormant)" };
-        format!("\n\t{text}{dormant}")
+        format!("\n\t{text}{}{dormant}", with_bfd(way, sessions))
     };
     all.iter().map(one).collect()
 }

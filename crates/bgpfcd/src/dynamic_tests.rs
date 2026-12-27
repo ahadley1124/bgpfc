@@ -32,8 +32,13 @@ fn with_coordinator(
         drains: crate::drain::Drains::new(&config),
         auths: crate::auth::Auths::new(),
         watched: crate::bfd::load(&config).unwrap(),
-        bfd: crate::bfd::Bfd::start(crate::bfd::AllSettings::new(), None, Arc::clone(&table))
-            .unwrap(),
+        bfd: crate::bfd::Bfd::start(
+            crate::bfd::AllSettings::new(),
+            None,
+            (Arc::clone(&table), rib_tx.clone()),
+        )
+        .unwrap(),
+        lookout: crate::lookout::Lookout::default(),
         door: coordinator::Door {
             peers: Arc::clone(&table),
             ranges: Arc::default(),

@@ -299,7 +299,9 @@ runtime and no hand-rolled epoll.
   peer thread says when its BGP session is up, which starts the BFD
   session; a session that fails tells the peer thread through its handle
   (`PeerHandle::path_failed`), which interrupts a blocked write too. OSPF of a file in
-  BIRD's language has sessions there as well (`igpd.rs`).
+  BIRD's language has sessions there as well (`igpd.rs`), and so have the file's own
+  neighbors and the routers of static routes with `bfd` (`lookout.rs`): the kernel thread says
+  where our addresses are, and one more thread hands on to the RIB which routers answer.
 - **Control thread(s)**: the Unix-socket server and the HTTP server. They
   query the RIB and coordinator through request/response channels, for
   example `(Query, mpsc::Sender<Reply>)`. They never read shared state

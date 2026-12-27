@@ -340,24 +340,25 @@ impl Session<'_> {
         }
         let interfaces = all_interfaces()?;
         let of_bgp = control::peer_reports(self.ctx, None)?.all.into_iter();
-        let of_bgp = of_bgp.filter_map(|r| Some((r.addr, r.local_addr, r.bfd?)));
-        let mut all: Vec<(IpAddr, Option<IpAddr>, BfdReport)> = of_bgp.collect();
-        for (path, report) in self.ctx.igpd.sessions() {
+        let of_bgp = of_bgp.filter_map(|r| Some((r.addr, r.local_addr, None, r.bfd?)));
+        let mut all: Vec<(IpAddr, Option<IpAddr>, Option<String>, BfdReport)> = of_bgp.collect();
+        for (path, on, report) in self.ctx.igpd.sessions() {
             if !all
                 .iter()
                 .any(|a| (a.0, a.1) == (path.remote, Some(path.local)))
             {
-                all.push((path.remote, Some(path.local), report));
+                all.push((path.remote, Some(path.local), on, report));
             }
         }
-        for (addr, local, b) in &all {
+        for (addr, local, said, b) in &all {
             let (addr, shown) = (*addr, scope::show(&addr.to_string()).into_owned());
             // Where our end is: the interface with that address.
             let on = interfaces.iter().find(|i| {
                 let ours = |(a, _): &(IpAddr, u8)| Some(*a) == local.map(scope::raw);
                 i.addresses.iter().any(ours)
             });
-            let on = on.filter(|_| !b.multihop).map(|i| i.name.as_str());
+            let on = said.as_deref().or(on.map(|i| i.name.as_str()));
+            let on = on.filter(|_| !b.multihop);
             let wanted = args.address.is_none_or(|p| p.covers(addr))
                 && args.interface.as_deref().is_none_or(|i| Some(i) == on)
                 && args.ipv4.is_none_or(|v4| v4 == addr.is_ipv4())
@@ -366,7 +367,8 @@ impl Session<'_> {
                 continue;
             };
             let since = self.ago(*since, self.usual.protocol.as_ref());
-            let detect = s.detection_time.unwrap_or_default();
+            // None while nothing comes.
+            let detect = s.fails_at.and(s.detection_time).unwrap_or_default();
             let on = on.unwrap_or("---");
             if !args.verbose {
                 let text = format!(

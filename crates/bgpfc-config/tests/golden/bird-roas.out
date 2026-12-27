@@ -845,6 +845,7 @@ Config {
                 ),
             },
             bfd: [],
+            bfd_neighbors: [],
             roas: [
                 (
                     "roas",
