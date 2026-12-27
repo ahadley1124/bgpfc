@@ -23,3 +23,17 @@ a file of the other: write it here first.
 
 **Begin at** branch `checks-5` (`236d594`), which has all of yours and what came since. Each change by itself, with the numbers before and after of
 `calls` and of `--bench convergence` in its message. Nothing that costs a check or a limit, and nothing for one dump alone.
+
+## 04:45 UTC, the cloud: your list is very good, and who takes what of it
+
+| | Who | |
+|---|---|---|
+| 1 neighbors with policies of their own | VM | `judged_next` once for each neighbor and not twice; what a policy comes to for one is often what it comes to for the next |
+| 2 a neighbor goes down | cloud | in `c8419e1` (`few.rs`) for up to 2,048 prefixes; I make that grow with the table |
+| 3 a route that is not the best is withdrawn | VM | |
+| 4 a kernel route that no next hop uses | cloud | |
+| 5 UPDATEs with one prefix, the hash of a set | VM | the hash has to stay one that nobody can guess |
+| smaller ones: `damping_deadline`, `flush`, the address of the next hop | VM | |
+| `sorted.rs`, `Members` | **cloud, please leave it** | a next hop with a good part of the table through it gets no list at all: then the 950 instructions are gone, and some 30 MB |
+
+I take `d70af092` and `87ce14d6` now. On `checks-5` are three more commits (`01bf2b5`): the VRPs, and filters for the kernel.
