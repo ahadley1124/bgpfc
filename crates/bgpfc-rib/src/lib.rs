@@ -77,6 +77,7 @@ pub mod edge;
 pub mod export;
 mod extra;
 pub mod fec;
+mod few;
 mod flows;
 mod groups;
 pub mod igp;
@@ -1054,6 +1055,8 @@ struct PeerState {
     /// Routes of each family in the Adj-RIB-In: what
     /// [`PeerStats::received`] reports and the RFC 4271 §6.7 limit counts.
     adj_in_count: FamilyMap<usize>,
+    /// Where they are, while they are few.
+    few: Option<few::Few>,
     /// How many of those are held and no candidate ([`Held`]): what
     /// [`PeerStats::held`] reports. Kept as routes come, go and change
     /// places, so that the control plane never walks the table for it.
@@ -2050,6 +2053,7 @@ impl Rib {
             disabled: Vec::new(),
             advertised: FamilyMap::default(),
             adj_in_count: FamilyMap::default(),
+            few: Some(few::Few::default()),
             adj_in_held: FamilyMap::default(),
             adj_in_refused: FamilyMap::default(),
             adj_in_stale: FamilyMap::default(),
@@ -2082,6 +2086,7 @@ impl Rib {
         let retained = self.s.take_retained(addr);
         if let Some(old) = retained {
             state.adj_in_count = old.adj_in_count;
+            state.few = old.few;
             state.adj_in_held = old.adj_in_held;
             state.adj_in_refused = old.adj_in_refused;
             state.adj_in_stale = old.adj_in_stale;
@@ -2117,6 +2122,20 @@ impl Rib {
         self.s.peer_mut(id).leaving = true;
         self.s.regroup();
         let mut leaving = Leaving::default();
+        if self.leave_few(id, &mut leaving, out) {
+            self.leave_all(id, &mut leaving, out);
+        }
+        self.s.remove(addr);
+        self.settle_next_hops(now, out);
+        self.aggregate(now, out);
+        self.follow_unicast(now, out);
+        self.forget_waiting(addr, now, out);
+    }
+
+    /// Remove the routes of the peer `id` from every destination, looking at all there are.
+    ///
+    /// Time: O(n), n the destinations, as [`Rib::peer_down`].
+    fn leave_all(&mut self, id: PeerId, leaving: &mut Leaving, out: &mut impl Sink) {
         // The FIB first, and the other peers some destinations later: until
         // it has another route, the traffic is lost. The kernel takes longer to
         // change a route than telling the peers does. That is the destinations
@@ -2127,17 +2146,11 @@ impl Rib {
                 &mut self.s,
                 |s, some| s.glance(id, some, true),
                 |s, prefix, dest| {
-                    if dest.first_peer() != id {
-                        return true;
-                    }
-                    if leaving.untold.len() == UNTOLD {
-                        s.tell_all(&mut leaving, out);
-                    }
-                    s.remove_route((family, prefix), dest, id, &mut leaving, out)
+                    dest.first_peer() != id || s.leave(id, (family, prefix), dest, leaving, out)
                 },
             );
         }
-        self.s.tell_all(&mut leaving, out);
+        self.s.tell_all(leaving, out);
         self.s.emit(&mut leaving.batches, out);
         // Then its other routes, of every table: the slot is free for another
         // peer once this returns, so no route may still name it.
@@ -2145,23 +2158,11 @@ impl Rib {
             table.retain_with(
                 &mut self.s,
                 |s, some| s.glance(id, some, false),
-                |s, prefix, dest| {
-                    let kept = s.remove_route((family, prefix), dest, id, &mut leaving, out);
-                    if kept && !dest.ranked() {
-                        // For the next peer that goes.
-                        s.decide().rank(&s.nexthops, dest);
-                    }
-                    kept
-                },
+                |s, prefix, dest| s.leave_ranked(id, (family, prefix), dest, leaving, out),
             );
         }
-        self.s.tell_all(&mut leaving, out);
+        self.s.tell_all(leaving, out);
         self.s.emit(&mut leaving.batches, out);
-        self.s.remove(addr);
-        self.settle_next_hops(now, out);
-        self.aggregate(now, out);
-        self.follow_unicast(now, out);
-        self.forget_waiting(addr, now, out);
     }
 
     /// Change the prefix limits of peer `addr` (RFC 4271 §6.7), as a reload
@@ -2558,6 +2559,7 @@ impl Rib {
         let addr = self.s.peer(id).info.addr;
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.damps = self.s.peer(id).damper.is_some();
+        self.note_few(id, update);
         let over = self.apply(id, update, &mut scratch);
         if let Some(limit) = over.or_else(|| self.s.say_counts(id)) {
             self.prefix_limit_exceeded(id, limit, &mut scratch, now, out);
@@ -4027,6 +4029,43 @@ impl Sessions {
             }
         }
         std::hint::black_box(seen);
+    }
+
+    /// The peer `id` is gone: [`Sessions::remove_route`], and what follows from it, some
+    /// destinations at a time. Whether the destination has routes yet.
+    ///
+    /// Time: O(k), k its routes.
+    fn leave(
+        &mut self,
+        id: PeerId,
+        (family, prefix): (AddressFamily, Prefix),
+        dest: &mut Destination,
+        leaving: &mut Leaving,
+        out: &mut impl Sink,
+    ) -> bool {
+        if leaving.untold.len() >= UNTOLD {
+            self.tell_all(leaving, out);
+        }
+        self.remove_route((family, prefix), dest, id, leaving, out)
+    }
+
+    /// [`Sessions::leave`], once more or for the first time, with the destination made ready for
+    /// the next peer that goes.
+    ///
+    /// Time: O(k log k), k its routes.
+    fn leave_ranked(
+        &mut self,
+        id: PeerId,
+        (family, prefix): (AddressFamily, Prefix),
+        dest: &mut Destination,
+        leaving: &mut Leaving,
+        out: &mut impl Sink,
+    ) -> bool {
+        let kept = self.leave(id, (family, prefix), dest, leaving, out);
+        if kept && !dest.ranked() {
+            self.decide().rank(&self.nexthops, dest);
+        }
+        kept
     }
 
     /// Remove `id`'s routes from `dest`, if it has any, and settle the

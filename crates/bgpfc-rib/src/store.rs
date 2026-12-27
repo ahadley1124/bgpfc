@@ -655,6 +655,13 @@ impl Destination {
         slots!(self, s => s.iter().position(|r| r.route().peer() == peer))
     }
 
+    /// How many routes `peer` sent.
+    ///
+    /// Time: O(k), k the routes to the destination.
+    pub(crate) fn routes_of(&self, peer: PeerId) -> usize {
+        slots!(self, s => s.iter().filter(|r| r.route().peer() == peer).count())
+    }
+
     /// The index of a stale route `peer` sent (RFC 4724 §4.2), whichever
     /// its identifier.
     ///
