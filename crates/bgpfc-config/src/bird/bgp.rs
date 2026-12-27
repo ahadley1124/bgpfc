@@ -77,7 +77,7 @@ pub(super) enum UseBfd {
     With(Box<BfdOptions>),
 }
 
-/// The switches that a protocol may set, which are off or on as in [`Switch::is_on`]
+/// The switches that a protocol may set, which are off or on as in [`Bgp::is_on`]
 /// without being named.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Switch {

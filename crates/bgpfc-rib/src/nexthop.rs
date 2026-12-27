@@ -232,7 +232,7 @@ pub enum KernelChange {
     Networks(Vec<OnLink>),
     /// All the interfaces that packets cannot go out of now.
     Faults(Vec<(u32, Fault)>),
-    /// Of the routers of our static routes that are watched ([`Way::Alive`](crate::Way::Alive)),
+    /// Of the routers of our static routes that are watched ([`Way::Alive`]),
     /// those that answer now. Not the kernel's to say, but it comes to the same.
     Alive(Vec<IpAddr>),
 }
@@ -518,7 +518,7 @@ pub enum Shift {
     /// It resolves through the same hop at another cost.
     Recosted,
     /// It resolves through the same hop as before, by a route that is more specific or less:
-    /// only for routes that cover the next hop does that matter ([`would_hide`]).
+    /// only for routes that cover the next hop does that matter.
     Rerouted,
 }
 
