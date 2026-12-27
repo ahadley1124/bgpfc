@@ -480,8 +480,8 @@ impl<K: Copy + Ord> Sorted<K> {
             // Before all others: the first block is under it from now on.
             let mut first = self.blocks.pop_first().map_or_else(Vec::new, |(_, b)| b);
             if first.len() == BLOCK {
-                self.blocks.insert(first[0], first);
-                first = Vec::new();
+                let full = std::mem::take(&mut first);
+                self.blocks.insert(full[0], full);
             }
             grow(&mut first, 1);
             first.insert(0, key);

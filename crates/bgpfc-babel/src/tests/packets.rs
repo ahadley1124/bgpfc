@@ -33,7 +33,7 @@ fn bad(body: &str) -> (Vec<Tlv>, (u8, usize)) {
 fn written(tlvs: &[Tlv]) -> Vec<u8> {
     let mut queue: VecDeque<Tlv> = tlvs.to_vec().into();
     let packet = write(&mut queue, 1452, FROM, 0x0102_0304).unwrap();
-    assert!(queue.is_empty());
+    assert_eq!(queue, []);
     packet
 }
 
