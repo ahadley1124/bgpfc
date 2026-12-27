@@ -14,8 +14,11 @@ description = "Load generator, benchmark harness and micro-benchmarks for bgpfcd
 bgpfc-log.workspace = true
 bgpfc-mrt.workspace = true
 bgpfc-prof.workspace = true
-bgpfc-rib.workspace = true
 bgpfc-wire.workspace = true
+
+# For the micro-benchmarks alone.
+[dev-dependencies]
+bgpfc-rib.workspace = true
 
 [[bin]]
 name = "bgp_loadgen"

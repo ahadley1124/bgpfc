@@ -22,9 +22,7 @@ fn all_interfaces() -> Result<Vec<Interface>, Failed> {
     let failed = |e: bgpfc_fib::FibError| format!("cannot read the interfaces: {e}");
     let mut watch = Watch::open().map_err(failed)?;
     let there = watch.next(Duration::from_secs(2)).map_err(failed)?;
-    Ok(there
-        .map(|i| i.all.into_values().collect())
-        .unwrap_or_default())
+    Ok(there.map_or_default(|i| i.all.into_values().collect()))
 }
 
 pub(super) fn interfaces(summary: bool, out: &mut dyn Out) -> Done {

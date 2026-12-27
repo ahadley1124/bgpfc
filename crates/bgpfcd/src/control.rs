@@ -1905,8 +1905,7 @@ fn send_limits(
     stats
         .iter()
         .find(|(i, _)| i.addr == addr)
-        .map(|(i, _)| i.add_path_send.clone())
-        .unwrap_or_default()
+        .map_or_default(|(i, _)| i.add_path_send.clone())
 }
 
 /// The `malformed` member of a neighbor (`docs/control.md`, "Malformed

@@ -1153,8 +1153,8 @@ impl Peer {
             local: local_addr,
             local_port,
             remote_port,
-            sent_open: conn.map(|c| c.sent_open.clone()).unwrap_or_default(),
-            received_open: conn.map(|c| c.received_open.clone()).unwrap_or_default(),
+            sent_open: conn.map_or_default(|c| c.sent_open.clone()),
+            received_open: conn.map_or_default(|c| c.received_open.clone()),
         };
         self.rib_send(RibMsg::PeerUp {
             peer: self.cfg.addr,
@@ -1492,8 +1492,7 @@ impl Peer {
         let families = self
             .refresh
             .lock()
-            .map(|mut f| std::mem::take(&mut *f))
-            .unwrap_or_default();
+            .map_or_default(|mut f| std::mem::take(&mut *f));
         if !families.is_empty() {
             self.request_routes(Some(&families), now);
         }
@@ -2172,7 +2171,7 @@ impl Peer {
 
     /// Send the RIB thread the UPDATEs that wait to go together.
     fn send_bundle(&mut self) {
-        let bundle = self.bundle.as_mut().map(std::mem::take).unwrap_or_default();
+        let bundle = self.bundle.as_mut().map_or_default(std::mem::take);
         match (bundle.len(), cores::count()) {
             (0, _) => {}
             (1, 1) => bundle.into_iter().for_each(|msg| self.rib_send_now(msg)),

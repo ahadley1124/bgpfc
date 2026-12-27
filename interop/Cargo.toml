@@ -7,16 +7,18 @@ publish = false
 description = "Interoperability tests against BIRD, FRR, GoBGP and StayRTR (dev-only, needs root)"
 
 # The PDU codec of the RTR stub cache (src/bin/rtr-stub.rs), and the messages
-# and the connection of the BGP stub speaker (src/bin/bgp-stub.rs). The packets
-# of RIP and the router advertisements that tests capture (tests/bird_rip.rs,
-# tests/bird_radv.rs).
+# and the connection of the BGP stub speaker (src/bin/bgp-stub.rs).
 [dependencies]
-bgpfc-radv.workspace = true
-bgpfc-rip.workspace = true
 bgpfc-rpki.workspace = true
 bgpfc-rtr.workspace = true
 bgpfc-sys.workspace = true
 bgpfc-wire.workspace = true
+
+# The router advertisements and the packets of RIP that tests capture
+# (tests/bird_radv.rs, tests/bird_rip.rs).
+[dev-dependencies]
+bgpfc-radv.workspace = true
+bgpfc-rip.workspace = true
 
 [lints]
 workspace = true

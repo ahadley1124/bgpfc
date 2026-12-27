@@ -83,7 +83,7 @@ impl Signing {
     }
 
     fn ring(&self) -> Ring {
-        self.ring.read().map(|r| r.clone()).unwrap_or_default()
+        self.ring.read().map_or_default(|r| r.clone())
     }
 
     /// What came of checking a path to `to` that `us` was sent, and with which keys.

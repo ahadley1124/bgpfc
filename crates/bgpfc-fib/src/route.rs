@@ -165,7 +165,7 @@ impl RouteMsg {
             protocol,
             gateway: one.map(|h| h.gateway).filter(|g| *g != Hop::NO_GATEWAY),
             oif: one.and_then(|h| h.oif),
-            encap: one.map(|h| h.encap).unwrap_or_default(),
+            encap: one.map_or_default(|h| h.encap),
             priority: Some(METRIC),
             kind: drops.map_or(RTN_UNICAST, |(kind, _)| *kind),
             flags: if one.is_some_and(|h| h.onlink) {

@@ -199,8 +199,7 @@ fn bench(o: &Opts) -> Result<bool, String> {
         timestamp: timestamp(),
         git_rev: git(&["rev-parse", "--short", "HEAD"]).unwrap_or_default(),
         dirty: git(&["status", "--porcelain", "--untracked-files=no"])
-            .map(|s| if s.is_empty() { "0" } else { "1" }.to_owned())
-            .unwrap_or_default(),
+            .map_or_default(|s| if s.is_empty() { "0" } else { "1" }.to_owned()),
         scenario: o.scenario.clone(),
         prefixes,
         seed: o.seed,
