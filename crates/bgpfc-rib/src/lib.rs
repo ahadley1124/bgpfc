@@ -2752,10 +2752,6 @@ impl Rib {
             let limits = [Counted::Kept, Counted::Accepted].map(|c| info.limit(c, family));
             let all = info.limit(Counted::Received, family);
             for (k, &prefix) in prefixes.iter().enumerate() {
-                if k % AT_ONCE == 0 {
-                    let next = &prefixes[k..prefixes.len().min(k + AT_ONCE)];
-                    look_at(&self.tables, &nexthops.pool, family, next);
-                }
                 let path = path_at(path_ids, k);
                 // RFC 4271 §6.3: "the prefix SHOULD be ignored", whatever policy says. There is
                 // no route to it from before that would have to go: none is ever kept.
@@ -5486,26 +5482,6 @@ struct Part<'a> {
     aspa: AspaState,
     /// What the peer's routes did, if they are damped.
     damper: Option<&'a damping::Damper>,
-}
-
-/// Destinations looked at together before an UPDATE changes them.
-const AT_ONCE: usize = 32;
-
-/// Have the best routes to `prefixes` at hand, as `Rib::glance` does. Where there is none to
-/// the first, as with all that the first neighbor to send a table has, there is mostly none to
-/// the others either, and nothing to wait for that a look would spare.
-///
-/// Time: O(n), n the prefixes.
-fn look_at(tables: &FamilyMap<Table>, pool: &AttrPool, family: AddressFamily, prefixes: &[Prefix]) {
-    if prefixes.len() > 1
-        && let Some(table) = tables.get(family)
-        && table.get(prefixes[0]).is_some()
-    {
-        table.glance(prefixes, |dest| {
-            let first = dest.iter().next();
-            first.map_or(0, |(r, _)| AttrSet::glance(pool.attrs(r)))
-        });
-    }
 }
 
 /// The validation state of a route for `prefix` from `origin`, if the first route there is
