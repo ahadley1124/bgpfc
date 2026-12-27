@@ -284,6 +284,8 @@ numbers. What differs:
 
 - The time of a route is when it last changed, as in BIRD, to 63 ms.
 - The networks of `show route` are in order, where BIRD has them as they lie in its table.
+- `show route noexport` has the routes that an export filter rejects as they are in the table, where BIRD
+  has them as the filter had made them until then.
 - `show symbols` has the names of the file, and not those that BIRD's language comes with.
 - `show route table all` has no line for the tables `NAME!aux` that BIRD keeps beside those with ROAs.
 - `show route export table` has what a neighbor is sent without `export table on` too.

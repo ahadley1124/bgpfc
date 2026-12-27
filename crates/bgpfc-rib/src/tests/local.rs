@@ -840,11 +840,61 @@ fn a_network_of_ours_is_nearer_than_an_igp_says() {
         let route = announce(&[&to], &attrs(&[], hop));
         outputs(|o| rib.update(i2.addr, &route, now(), o));
     }
-    let costs: Vec<u32> = (rib.next_hops().iter())
-        .filter(|n| n.routes > 0 && n.to.addr.to_string().ends_with(".9"))
-        .map(|n| n.resolution.cost())
-        .collect();
-    assert_eq!(costs, [0, 10]);
+    let costs = |rib: &Rib| -> Vec<u32> {
+        (rib.next_hops().iter())
+            .filter(|n| n.routes > 0 && n.to.addr.to_string().ends_with(".9"))
+            .map(|n| n.resolution.cost())
+            .collect()
+    };
+    assert_eq!(costs(&rib), [0, 10]);
+    // Policy may prefer what the IGP says (240 is that of a network of ours).
+    outputs(|o| rib.set_policies(Box::new(PrefersIgp), &[], now(), o));
+    outputs(|o| {
+        rib.learn(
+            4,
+            vec![(p("192.0.2.0/24"), Some(learned(&[(None, 2)], 11)))],
+            now(),
+            o,
+        );
+    });
+    assert_eq!(costs(&rib), [11, 10]);
+}
+
+/// As [`Direct`], with a higher preference for what an IGP has found.
+struct PrefersIgp;
+
+impl crate::Policies for PrefersIgp {
+    fn import(
+        &self,
+        _: &PeerInfo,
+        _: AddressFamily,
+        _: Prefix,
+        attrs: &AttrSet,
+        _: RovState,
+    ) -> crate::Imported {
+        let mut a = attrs.unpack();
+        a.extra.get_or_insert_default().preference = Some(260);
+        Verdict::Modified(a.into()).into()
+    }
+
+    fn export(
+        &self,
+        to: &PeerInfo,
+        family: AddressFamily,
+        prefix: Prefix,
+        attrs: &AttrSet,
+        rov: RovState,
+    ) -> Verdict {
+        Direct.export(to, family, prefix, attrs, rov)
+    }
+
+    fn direct(&self, prefix: Prefix, addr: IpAddr, name: &str, is_lit: bool) -> Option<u16> {
+        Direct.direct(prefix, addr, name, is_lit)
+    }
+
+    fn as_in_bird(&self) -> bool {
+        true
+    }
 }
 
 /// Several sources of ours may have a route to one destination: route selection has all.

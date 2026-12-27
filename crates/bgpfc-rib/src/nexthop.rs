@@ -826,8 +826,8 @@ impl Kernel {
     }
 
     /// The route `addr` matches: the longest prefix that covers it (RFC
-    /// 4271 §9.1.2.1 1)), and of that prefix's routes our own, or else that of a network we are
-    /// in, or else one that another protocol has found, or else the lowest metric, as the
+    /// 4271 §9.1.2.1 1)), and of that prefix's routes our own, or else one that another protocol
+    /// has found and that no other in the table goes before, or else the lowest metric, as the
     /// kernel chooses; with what it costs to go by it.
     ///
     /// Time: O(w log n), w the prefix lengths in use, at most 33 or 129.
@@ -849,23 +849,16 @@ impl Kernel {
             self.lookup_lit(addr)
         };
         let kernels = kernels.or_else(default);
-        // Another router tells of a network that it shares with us, but what is on it is
+        // Another router may tell of a network that it shares with us, but what is on it is
         // reached there.
         let is_ours = |via: &Via| matches!(via, Via::Unicast { gateway: None, .. });
-        let is_ours = kernels.as_ref().is_some_and(|(_, _, via)| is_ours(via));
-        if is_ours && is_neighbor {
+        if is_neighbor && (kernels.as_ref()).is_some_and(|(_, _, via)| is_ours(via)) {
             return kernels.map(|(p, _, via)| (p, 0, via));
         }
         let kernels = kernels.map(|(p, metric, via)| (p, (via, self.cost(metric, &via))));
-        let learned = self.learned.lookup(addr);
-        let others = if is_ours {
-            [kernels, learned]
-        } else {
-            [learned, kernels]
-        };
         let mut best: Option<(Prefix, (Via, u32))> = None;
-        let own = [&self.routers, &self.own].map(|w| w.lookup(addr));
-        for found in own.into_iter().chain(others).flatten() {
+        let own = [&self.routers, &self.own, &self.learned].map(|w| w.lookup(addr));
+        for found in own.into_iter().chain([kernels]).flatten() {
             if best.is_none_or(|(p, _)| p.prefix_len() < found.0.prefix_len()) {
                 best = Some(found);
             }
