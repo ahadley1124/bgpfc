@@ -19,13 +19,14 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bgpfc_config::ast::{Mrt as Block, MrtFile};
+use bgpfc_config::ast::{Dumps, Mrt as Block, MrtFile};
 use bgpfc_mrt::{Message, NewEntry, Peer, PeerIndex, Session, StateChange};
 use bgpfc_rib::AttrSet;
+use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::{AddressFamily, Afi, RouterId};
 
 use crate::messages::{PAGE, RibMsg, RibQuery, RibReply};
@@ -93,6 +94,10 @@ pub(crate) struct Log {
     /// Octets that wait.
     queued: AtomicUsize,
     dropped: AtomicU64,
+    /// The neighbors and the ranges of which not everything is.
+    only: RwLock<HashMap<Prefix, Dumps>>,
+    /// Whether records are to have no microseconds.
+    whole_seconds: AtomicBool,
     tx: Sender<Entry>,
 }
 
@@ -112,6 +117,8 @@ impl Log {
             on: AtomicBool::new(false),
             queued: AtomicUsize::new(0),
             dropped: AtomicU64::new(0),
+            only: RwLock::default(),
+            whole_seconds: AtomicBool::new(false),
             tx,
         };
         (Arc::new(log), rx)
@@ -123,13 +130,38 @@ impl Log {
         self.on.load(Ordering::Relaxed)
     }
 
+    /// What is wanted of `neighbor`.
+    ///
+    /// Time: O(1), and O(n) for one that is not among those there, n the ranges.
+    fn wants(&self, neighbor: IpAddr) -> Dumps {
+        const ALL: Dumps = Dumps {
+            states: true,
+            messages: true,
+        };
+        let Ok(only) = self.only.read() else {
+            return ALL;
+        };
+        if only.is_empty() {
+            return ALL;
+        }
+        let range = || only.iter().find(|(p, _)| p.covers(neighbor)).map(|o| o.1);
+        let its = only.get(&Prefix::host(neighbor)).or_else(range);
+        its.copied().unwrap_or(ALL)
+    }
+
     /// A message came over `session`.
     pub(crate) fn message(&self, session: &Session, m: &Message<'_>) {
+        if !self.wants(session.peer).messages {
+            return;
+        }
         self.put(|out| bgpfc_mrt::message(out, SystemTime::now(), session, m));
     }
 
     /// A session changed its state.
     pub(crate) fn state(&self, change: &StateChange) {
+        if !self.wants(change.session.peer).states {
+            return;
+        }
         self.put(|out| bgpfc_mrt::state_change(out, SystemTime::now(), change));
     }
 
@@ -139,6 +171,9 @@ impl Log {
         }
         let mut out = Vec::new();
         record(&mut out);
+        if self.whole_seconds.load(Ordering::Relaxed) {
+            bgpfc_mrt::without_microseconds(&mut out);
+        }
         let len = out.len();
         if self.queued.fetch_add(len, Ordering::Relaxed) + len > QUEUE_BYTES
             || self.tx.send(Entry::Record(out)).is_err()
@@ -196,6 +231,10 @@ impl Mrt {
 
     /// Follow a changed block, at once.
     pub(crate) fn configure(&self, config: &Block) {
+        (self.log.whole_seconds).store(config.whole_seconds, Ordering::Relaxed);
+        if let Ok(mut only) = self.log.only.write() {
+            *only = config.only.iter().copied().collect();
+        }
         let _ = self.log.tx.send(Entry::Configure(config.updates.clone()));
         self.log
             .on

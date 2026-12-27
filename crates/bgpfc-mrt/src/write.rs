@@ -12,7 +12,7 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::reader::Reader;
 use bgpfc_wire::types::{AddressFamily, Afi, PathId};
 
-use crate::{PeerIndex, Session, StateChange, bgp4mp, kind, table};
+use crate::{HEADER_LEN, PeerIndex, Session, StateChange, bgp4mp, kind, table};
 
 /// Something that does not fit the 16-bit field that counts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,6 +214,25 @@ pub struct Message<'a> {
     pub four_octet_as: bool,
     /// The families whose routes come with Path Identifiers (RFC 7911 §3).
     pub add_path: &'a [AddressFamily],
+}
+
+/// Make `record`, a whole one with microseconds ([`message`], [`state_change`]), one of the type
+/// that has seconds alone, `BGP4MP` (RFC 6396 §4.4), for programs that know no other. Any other
+/// record stays as it is.
+pub fn without_microseconds(record: &mut Vec<u8>) {
+    // The type is after the seconds, and the microseconds are the first of what is counted.
+    let head = record.first_chunk::<HEADER_LEN>().copied();
+    let Some([_, _, _, _, t0, t1, _, _, l0, l1, l2, l3]) = head else {
+        return;
+    };
+    let len = u32::from_be_bytes([l0, l1, l2, l3]).checked_sub(4);
+    let (Some(len), kind::BGP4MP_ET) = (len, u16::from_be_bytes([t0, t1])) else {
+        return;
+    };
+    record[4..6].copy_from_slice(&kind::BGP4MP.to_be_bytes());
+    record[8..HEADER_LEN].copy_from_slice(&len.to_be_bytes());
+    let end = record.len().min(HEADER_LEN + 4);
+    record.drain(HEADER_LEN..end);
 }
 
 /// Append a BGP message as a `BGP4MP_ET` record (RFC 6396 §3, §4.4.2,

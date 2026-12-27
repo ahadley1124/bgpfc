@@ -36,6 +36,8 @@ impl Lowerer {
         Some(Mrt {
             table: table.value,
             updates: updates.value,
+            only: Vec::new(),
+            whole_seconds: false,
         })
     }
 

@@ -5132,6 +5132,8 @@ mod tests {
             config: bgpfc_config::ast::Mrt {
                 table: file("/x/rib.%H", 3600),
                 updates: file("/x/up.%H", 900),
+                only: Vec::new(),
+                whole_seconds: false,
             },
             updates: Some(PathBuf::from("/x/up.12")),
             written: 7,

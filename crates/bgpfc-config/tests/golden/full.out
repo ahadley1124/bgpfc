@@ -134,6 +134,8 @@ Config {
     mrt: Mrt {
         table: None,
         updates: None,
+        only: [],
+        whole_seconds: false,
     },
     bmp_stations: [],
     netns: Some(

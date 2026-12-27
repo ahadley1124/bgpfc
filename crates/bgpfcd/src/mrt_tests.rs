@@ -115,7 +115,7 @@ fn updates(name: String) -> Block {
             name,
             period: 86_400,
         }),
-        table: None,
+        ..Block::default()
     }
 }
 
@@ -140,6 +140,36 @@ fn updates_are_written_and_appended_to() {
         assert_eq!(r.updates, Some(PathBuf::from(&path)));
         assert_eq!(log.queued.load(Ordering::Relaxed), 0);
     }
+}
+
+/// Of some neighbors only the messages are wanted, or only their states: by address, and by range.
+#[test]
+fn some_neighbors_tell_less() {
+    let dir = Dir::new("only");
+    let host: Prefix = "192.0.2.2/32".parse().unwrap();
+    let range: Prefix = "192.0.2.0/24".parse().unwrap();
+    let states = |states| Dumps {
+        states,
+        messages: !states,
+    };
+    let of = |name: &str, only: &[(Prefix, Dumps)]| {
+        let path = dir.file(name);
+        let (mrt, _rib) = start();
+        mrt.configure(&Block {
+            only: only.to_vec(),
+            ..updates(path.clone())
+        });
+        mrt.log().state(&change());
+        mrt.log().message(&session(), &MESSAGE);
+        mrt.stop();
+        count(&path)
+    };
+    let (yes, no) = (states(true), states(false));
+    assert_eq!(of("a", &[(host, yes)]), (0, 1));
+    assert_eq!(of("b", &[(range, no)]), (1, 0));
+    assert_eq!(of("c", &[(range, no), (host, yes)]), (0, 1));
+    let another = "198.51.100.0/24".parse().unwrap();
+    assert_eq!(of("d", &[(another, no)]), (1, 1));
 }
 
 /// A reload moves to another file at once, and turns the log off.

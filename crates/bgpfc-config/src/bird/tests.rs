@@ -471,6 +471,37 @@ fn clusters_of_clients() {
     assert_eq!(of([one, two, "rr client;"]), each);
 }
 
+/// `mrtdump`: what of whom goes to the one file.
+#[test]
+fn messages_in_a_file() {
+    let none = "ipv4 { import none; export none; };";
+    let of = |global: &str, own: &str| {
+        let text = format!(
+            "router id 192.0.2.1; {global}
+             protocol bgp {{ local as 65000; neighbor 192.0.2.2 as 65001; {own} {none} }}
+             protocol bgp {{ local as 65000; neighbor range 198.51.100.0/24 as 65001; {none} }}"
+        );
+        let mrt = parsed(&text).unwrap().mrt;
+        assert_eq!(mrt.whole_seconds, mrt.updates.is_some());
+        let only = mrt
+            .only
+            .iter()
+            .map(|(p, d)| (p.to_string(), d.states, d.messages));
+        (mrt.updates.map(|u| u.name), only.collect::<Vec<_>>())
+    };
+    let nothing = || (None, Vec::new());
+    assert_eq!(of("", "mrtdump all;"), nothing());
+    assert_eq!(of("mrtdump \"/x\";", ""), nothing());
+    let file = |name: &str| Some(name.to_owned());
+    let all = "mrtdump \"/x%d\"; mrtdump protocols all;";
+    assert_eq!(of(all, ""), (file("/x%%d"), Vec::new()));
+    let one = ("192.0.2.2/32".to_owned(), true, false);
+    assert_eq!(of(all, "mrtdump { states };"), (file("/x%%d"), vec![one]));
+    let range = ("198.51.100.0/24".to_owned(), false, false);
+    let own = of("mrtdump \"/x\";", "mrtdump { states, messages };");
+    assert_eq!(own, (file("/x"), vec![range]));
+}
+
 /// `free bind` is for the address that `strict bind` listens at, and for the one to connect from.
 #[test]
 fn addresses_that_need_not_be_there() {
