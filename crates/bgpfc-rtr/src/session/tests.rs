@@ -2151,7 +2151,9 @@ fn router_keys_are_kept_like_other_records() {
 #[test]
 fn a_router_key_twice_or_never_there_is_an_error() {
     let gone = RouterKey::new(V1, false, [3; 20], Asn(64_496), vec![0x30; 91]).unwrap();
+    let long = RouterKey::new(V1, true, [3; 20], Asn(64_496), vec![0x30; 1025]).unwrap();
     for (pdus, code) in [
+        (vec![Pdu::RouterKey(long)], ErrorCode::InternalError),
         (
             vec![router_key(), router_key()],
             ErrorCode::DuplicateAnnouncementReceived,
