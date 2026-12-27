@@ -2,38 +2,29 @@
 
 use std::ops::Range;
 
-use bgpfc_crypto::Hash;
+use bgpfc_crypto::{Hash, Mac};
 use bgpfc_filter::At;
 use bgpfc_filter::parse::Read;
 use bgpfc_rip::How;
 
 use super::read::Reader;
 
-/// How digests are made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Made {
-    /// With one of the functions there are.
-    With(How),
-    /// With one that is not there, of this name.
-    Unknown(&'static str),
-}
-
 /// The names of `algorithm`.
-const ALGORITHMS: [(&str, Made); 14] = [
-    ("keyed md5", Made::With(How::Keyed(Hash::Md5))),
-    ("keyed sha1", Made::With(How::Keyed(Hash::Sha1))),
-    ("keyed sha256", Made::With(How::Keyed(Hash::Sha256))),
-    ("keyed sha384", Made::With(How::Keyed(Hash::Sha384))),
-    ("keyed sha512", Made::With(How::Keyed(Hash::Sha512))),
-    ("hmac md5", Made::With(How::Hmac(Hash::Md5))),
-    ("hmac sha1", Made::With(How::Hmac(Hash::Sha1))),
-    ("hmac sha256", Made::With(How::Hmac(Hash::Sha256))),
-    ("hmac sha384", Made::With(How::Hmac(Hash::Sha384))),
-    ("hmac sha512", Made::With(How::Hmac(Hash::Sha512))),
-    ("blake2s128", Made::Unknown("blake2s128")),
-    ("blake2s256", Made::Unknown("blake2s256")),
-    ("blake2b256", Made::Unknown("blake2b256")),
-    ("blake2b512", Made::Unknown("blake2b512")),
+const ALGORITHMS: [(&str, How); 14] = [
+    ("keyed md5", How::Keyed(Hash::Md5)),
+    ("keyed sha1", How::Keyed(Hash::Sha1)),
+    ("keyed sha256", How::Keyed(Hash::Sha256)),
+    ("keyed sha384", How::Keyed(Hash::Sha384)),
+    ("keyed sha512", How::Keyed(Hash::Sha512)),
+    ("hmac md5", How::Hmac(Hash::Md5)),
+    ("hmac sha1", How::Hmac(Hash::Sha1)),
+    ("hmac sha256", How::Hmac(Hash::Sha256)),
+    ("hmac sha384", How::Hmac(Hash::Sha384)),
+    ("hmac sha512", How::Hmac(Hash::Sha512)),
+    ("blake2s128", How::Code(Mac::Blake2s128)),
+    ("blake2s256", How::Code(Mac::Blake2s256)),
+    ("blake2b256", How::Code(Mac::Blake2b256)),
+    ("blake2b512", How::Code(Mac::Blake2b512)),
 ];
 
 /// `password`.
@@ -43,7 +34,7 @@ pub(super) struct Password {
     pub(super) at: At,
     pub(super) secret: Vec<u8>,
     pub(super) id: u8,
-    pub(super) how: Option<Made>,
+    pub(super) how: Option<How>,
     /// `generate from` and `generate to`, in seconds since 1970.
     pub(super) signs: Range<u64>,
     /// `accept from` and `accept to`.
@@ -58,22 +49,14 @@ impl std::fmt::Debug for Password {
 
 impl Password {
     /// The same for RIP, whose digests are of keyed MD5 unless something else is said.
-    ///
-    /// # Errors
-    /// The algorithm that there is none of.
-    pub(super) fn for_rip(&self) -> Result<bgpfc_rip::Secret, &'static str> {
-        let how = match self.how {
-            None => How::Keyed(Hash::Md5),
-            Some(Made::With(how)) => how,
-            Some(Made::Unknown(name)) => return Err(name),
-        };
-        Ok(bgpfc_rip::Secret {
+    pub(super) fn for_rip(&self) -> bgpfc_rip::Secret {
+        bgpfc_rip::Secret {
             id: self.id,
-            how,
+            how: self.how.unwrap_or(How::Keyed(Hash::Md5)),
             octets: self.secret.clone(),
             signs: self.signs.clone(),
             accepted: self.accepted.clone(),
-        })
+        }
     }
 }
 
@@ -155,8 +138,29 @@ impl Reader<'_, '_> {
                 self.p.words.expect(";")?;
             }
         }
+        if let Some(How::Code(mac)) = p.how {
+            self.is_short_enough(mac, &p.secret)?;
+        }
         all.push(p);
         Ok(())
+    }
+
+    /// Refuse a secret that `mac` does not take whole.
+    pub(super) fn is_short_enough(&self, mac: Mac, secret: &[u8]) -> Read<()> {
+        let name = match mac {
+            Mac::Hmac(_) => return Ok(()),
+            Mac::Blake2s128 => "Blake2s-128",
+            Mac::Blake2s256 => "Blake2s-256",
+            Mac::Blake2b256 => "Blake2b-256",
+            Mac::Blake2b512 => "Blake2b-512",
+        };
+        let most = mac.longest_key().unwrap_or(usize::MAX);
+        if secret.len() <= most {
+            return Ok(());
+        }
+        let has = secret.len();
+        let text = format!("Key length ({has} B) exceeds maximum length of {most} B for {name}");
+        Err(self.p.wrong(text))
     }
 
     /// When a password signs and when what it has signed is accepted, if one of the options for

@@ -343,13 +343,7 @@ impl Lower<'_> {
             let text = "a demand circuit has split horizon with poisoned reverse always";
             self.warn(&i.at, text);
         }
-        let mut secrets = Vec::new();
-        for p in &i.passwords {
-            match p.for_rip() {
-                Ok(secret) => secrets.push(secret),
-                Err(what) => self.wrong(&i.at, format!("bgpfc has no `{what}` for RIP")),
-            }
-        }
+        let secrets = i.passwords.iter().map(Password::for_rip).collect();
         run.auth = match i.authentication {
             Authentication::None => Auth::None,
             Authentication::Plaintext => Auth::Password(secrets),
@@ -425,9 +419,9 @@ mod tests {
             ("password \"x\" { id 256; };", "range 0-255"),
             ("password \"x\" { from \"now\"; };", "date/time"),
             (
-                "authentication cryptographic; password \"0123456789abcdef\" \
+                "authentication cryptographic; password \"0123456789abcdef0123456789abcdef0\" \
                  { algorithm blake2s128; };",
-                "no `blake2s128`",
+                "exceeds maximum length of 32 B for Blake2s-128",
             ),
             ("mode multicast; address 10.0.0.1;", "no group"),
             ("nonsense;", "unexpected"),
@@ -435,6 +429,18 @@ mod tests {
             let e = port(options).expect_err(options);
             assert!(e.contains(why), "{options}: {e}");
         }
+    }
+
+    #[test]
+    fn passwords_with_blake2() {
+        let text = "authentication cryptographic; password \"x\" { algorithm blake2b512; };";
+        let bgpfc_rip::Auth::Digest(all) = port(text).unwrap().auth else {
+            panic!("{text}");
+        };
+        assert_eq!(
+            all[0].how,
+            bgpfc_rip::How::Code(bgpfc_crypto::Mac::Blake2b512)
+        );
     }
 
     #[test]

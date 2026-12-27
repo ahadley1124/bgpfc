@@ -47,22 +47,22 @@ struct Port {
     keys: Vec<Key>,
 }
 
-/// The algorithms, with what a wrong one is called.
-const ALGORITHMS: [(&str, Option<Mac>, &str); 14] = [
-    ("keyed md5", None, ""),
-    ("keyed sha1", None, ""),
-    ("keyed sha256", None, ""),
-    ("keyed sha384", None, ""),
-    ("keyed sha512", None, ""),
-    ("hmac md5", Some(Mac::Hmac(Hash::Md5)), ""),
-    ("hmac sha1", Some(Mac::Hmac(Hash::Sha1)), ""),
-    ("hmac sha256", Some(Mac::Hmac(Hash::Sha256)), ""),
-    ("hmac sha384", Some(Mac::Hmac(Hash::Sha384)), ""),
-    ("hmac sha512", Some(Mac::Hmac(Hash::Sha512)), ""),
-    ("blake2s128", Some(Mac::Blake2s128), "Blake2s-128"),
-    ("blake2s256", Some(Mac::Blake2s256), "Blake2s-256"),
-    ("blake2b256", Some(Mac::Blake2b256), "Blake2b-256"),
-    ("blake2b512", Some(Mac::Blake2b512), "Blake2b-512"),
+/// The algorithms; none for those that Babel does not take.
+const ALGORITHMS: [(&str, Option<Mac>); 14] = [
+    ("keyed md5", None),
+    ("keyed sha1", None),
+    ("keyed sha256", None),
+    ("keyed sha384", None),
+    ("keyed sha512", None),
+    ("hmac md5", Some(Mac::Hmac(Hash::Md5))),
+    ("hmac sha1", Some(Mac::Hmac(Hash::Sha1))),
+    ("hmac sha256", Some(Mac::Hmac(Hash::Sha256))),
+    ("hmac sha384", Some(Mac::Hmac(Hash::Sha384))),
+    ("hmac sha512", Some(Mac::Hmac(Hash::Sha512))),
+    ("blake2s128", Some(Mac::Blake2s128)),
+    ("blake2s256", Some(Mac::Blake2s256)),
+    ("blake2b256", Some(Mac::Blake2b256)),
+    ("blake2b512", Some(Mac::Blake2b512)),
 ];
 
 impl Reader<'_, '_> {
@@ -275,15 +275,14 @@ impl Reader<'_, '_> {
         let secret = self.secret()?;
         let (mut signs, mut accepted) = (EVER, EVER);
         // RFC 8967 §4.1: HMAC-SHA256 is what everybody has.
-        let mut algorithm = (Some(Mac::Hmac(Hash::Sha256)), "");
+        let mut algorithm = Some(Mac::Hmac(Hash::Sha256));
         if self.p.words.sign("{")? {
             while !self.p.words.sign("}")? {
                 if self.phrase("id")? {
                     // Packets of Babel do not say which key it is.
                     self.short(0, 255, "Password ID must be in range 0-255")?;
                 } else if self.phrase("algorithm")? {
-                    let known = ALGORITHMS.map(|(word, mac, name)| (word, (mac, name)));
-                    algorithm = match self.one_of(&known)? {
+                    algorithm = match self.one_of(&ALGORITHMS)? {
                         Some(algorithm) => algorithm,
                         None => return Err(self.p.words.unexpected("an algorithm")?),
                     };
@@ -293,17 +292,12 @@ impl Reader<'_, '_> {
                 self.p.words.expect(";")?;
             }
         }
-        let (Some(mac), name) = algorithm else {
+        let Some(mac) = algorithm else {
             return Err(self
                 .p
                 .wrong("Only HMAC and Blake2 algorithms are supported"));
         };
-        if let Some(most) = mac.longest_key().filter(|most| secret.len() > *most) {
-            return Err(self.p.wrong(format!(
-                "Key length ({} B) exceeds maximum length of {most} B for {name}",
-                secret.len()
-            )));
-        }
+        self.is_short_enough(mac, &secret)?;
         keys.push(Key {
             mac,
             secret,

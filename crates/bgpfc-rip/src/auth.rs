@@ -6,7 +6,7 @@
 use std::fmt;
 use std::ops::Range;
 
-use bgpfc_crypto::{Digest, Hash};
+use bgpfc_crypto::{Digest, Hash, Mac};
 
 use crate::packet::{AF_AUTH, ENTRY};
 
@@ -40,6 +40,11 @@ pub enum How {
     Keyed(Hash),
     /// HMAC (RFC 4822 §3.3).
     Hmac(Hash),
+    /// A code that takes the secret by itself, one of those of BLAKE2 (RFC 7693 §2.9).
+    ///
+    /// NOTE(interop): no RFC has them for RIP. As with BIRD, the secret comes after the packet as
+    /// well, as it does with [`How::Keyed`].
+    Code(Mac),
 }
 
 /// A password, and when it is to be used, in seconds since 1970.
@@ -109,6 +114,7 @@ impl How {
     pub const fn len(self) -> usize {
         match self {
             How::Keyed(h) | How::Hmac(h) => h.len(),
+            How::Code(m) => m.len(),
         }
     }
 
@@ -143,6 +149,7 @@ impl Secret {
                 self.hmac(h.digest(&[&self.octets]).as_bytes(), h, packet)
             }
             How::Hmac(h) => self.hmac(&self.octets, h, packet),
+            How::Code(m) => m.of(&self.octets, &[packet, &sized(&self.octets, m.len())]),
         }
     }
 
@@ -233,6 +240,7 @@ impl Auth {
             // the four octets before it. Whoever checks takes both.
             let digest = match secret.how {
                 How::Keyed(h) => h.len() + TAIL,
+                How::Code(m) => m.len() + TAIL,
                 How::Hmac(h) => h.len(),
             };
             entry.extend_from_slice(&[secret.id, u8::try_from(digest).unwrap_or(u8::MAX)]);

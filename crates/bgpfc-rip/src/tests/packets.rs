@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use bgpfc_crypto::Hash;
+use bgpfc_crypto::{Hash, Mac};
 use bgpfc_wire::reader::Reader;
 
 use super::{ip, net, usual};
@@ -116,7 +116,7 @@ fn a_password_is_the_first_entry() {
 const STEP: usize = if cfg!(miri) { 31 } else { 1 };
 
 /// Of [`digests_are_those_of_bird`].
-const DIGESTS: [(How, &str); 10] = [
+const DIGESTS: [(How, &str); 14] = [
     (
         How::Keyed(Hash::Md5),
         "01020000ffff0003002c011400000000000000000000000000000000000000000000000000000000 \
@@ -171,6 +171,27 @@ const DIGESTS: [(How, &str); 10] = [
          00000010ffff00014ab202046ea905febb966d65f0aab2c156bb33e3d718151137ed985e040159a0 \
          d9fa14e3e004ccc1c56d9d532a206efdf2898c340fd11ce3465c715a6a4e06d7",
     ),
+    (
+        How::Code(Mac::Blake2s128),
+        "01020000ffff0003002c011400000000000000000000000000000000000000000000000000000000 \
+         00000010ffff0001cf99c17d430d7cba7468da6832854349",
+    ),
+    (
+        How::Code(Mac::Blake2s256),
+        "01020000ffff0003002c012400000000000000000000000000000000000000000000000000000000 \
+         00000010ffff0001a10d31b8854e462e67bb833c5a18c14a720195f847c13a13f0cfb89d28822c73",
+    ),
+    (
+        How::Code(Mac::Blake2b256),
+        "01020000ffff0003002c012400000000000000000000000000000000000000000000000000000000 \
+         00000010ffff000159b3a20f4213b74732a0eb7489085e321ecc4debf6975bbd2fffa7552e3f6613",
+    ),
+    (
+        How::Code(Mac::Blake2b512),
+        "01020000ffff0003002c014400000000000000000000000000000000000000000000000000000000 \
+         00000010ffff0001670c1ae274c78e505f18fdc836e014d8c6c659dafd73934b1bb789a2b6f6db77 \
+         909f326840a50d3c033d805ee515b1769c06193dfbae618340983276de1a950f",
+    ),
 ];
 
 /// What BIRD 3.4.1 sent for each algorithm, with the password `secret` and the ID 1
@@ -196,6 +217,19 @@ fn digests_are_those_of_bird() {
             assert!(auth.verify(&packet[..len], 4, 1).is_err(), "{how:?} {len}");
         }
     }
+}
+
+/// The same with a password that is longer than the digest, whose place after the packet it is cut
+/// for.
+#[test]
+fn a_long_secret_of_blake2() {
+    let password = b"12345678901234567890123456789012";
+    let auth = Auth::Digest(vec![secret(How::Code(Mac::Blake2s128), password)]);
+    let bird = hex(
+        "01020000ffff0003002c011400000000000000000000000000000000000000000000000000000000 \
+         00000010ffff00014f3db2cbaac1252ac0b2b323840604fc",
+    );
+    assert_eq!(auth.verify(&bird, 4, 1).unwrap().len, 44);
 }
 
 /// RFC 4822 §3.3 (1) hashes a key that is longer than a digest; BIRD one that is longer than a
