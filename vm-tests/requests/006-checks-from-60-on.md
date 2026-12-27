@@ -17,9 +17,11 @@ Numbers 1 to 59 of request 005 stay as they are, on branch `checks`, with the re
   1. **Request 007**, the test of `main`, but for its long run. What failed in interop on number 86 need not be verified first
      any more: `matrix`, `birdc`, `rpki`, `graceful_restart`, `igp` and `blackhole` fail here as well, are understood, and are
      repaired in numbers 92 to 98 below. What is written down of them by now may stay as it is.
-  2. The checks that are run once, on number 98, `a37f6fc`: interop, with **BIRD 3.4.1 as `bird` and `birdc`** for `bird_rip`, `bird_radv` and
-     `bird_config`, then fuzz, rustdoc and the load test.
-  3. Miri of numbers 99, 100 and 102, then the long run of 007.
+  2. Then the long run of 007.
+  3. The checks that are run once, on number 98, `a37f6fc`: fuzz, rustdoc and the load test. Interop has run on the cloud machine
+     on that commit, with BIRD 2.14 and 3.4.1 and FRR 8.4.4, and passes but for two tests that fail under load and pass by themselves;
+     what needs IPv6 runs there in a virtual machine. So it is not wanted here any more, nor is the rest of what failed on number 86.
+     Miri of numbers 99, 100 and 102 is not wanted either: what had passed counts, as nothing in it changed.
 - **VM: no checks any more**, only code: request 008.
 - **Cloud machine:** the quick checks of numbers 90 to 104, and the repair of what fails.
 
