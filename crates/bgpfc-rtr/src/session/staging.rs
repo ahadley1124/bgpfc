@@ -113,6 +113,16 @@ const TOO_MANY: Rejected = Rejected {
     reason: "the data set would exceed the router's maximum of records",
 };
 
+/// The octets that a public key may have: a PDU has room for 64 KiB, and the bound on records is to
+/// be one on memory too. That of the algorithm that there is has 91 (RFC 8608 §3.1).
+const LONGEST_KEY: usize = 1024;
+
+/// What is longer than [`LONGEST_KEY`].
+const TOO_LONG: Rejected = Rejected {
+    code: ErrorCode::InternalError,
+    reason: "a public key longer than the router takes",
+};
+
 /// RFC 8210 §5.5: in a reply to a Reset Query "the withdraw/announce
 /// field in the payload PDUs MUST have the value 1 (announce)". No other
 /// code of §12 covers a withdrawal there, so it is Corrupt Data, "corrupt
@@ -171,6 +181,7 @@ impl Staging {
         let in_base = !full && base.is_some_and(|b| b.keys.contains(key));
         let present = self.keys.get(key).copied().unwrap_or(in_base);
         match (announce, present) {
+            (true, _) if key.spki.len() > LONGEST_KEY => return Err(TOO_LONG),
             (false, _) if full => return Err(WITHDRAWAL_IN_RESET),
             (true, true) => return Err(DUPLICATE),
             (false, false) => return Err(UNKNOWN),
