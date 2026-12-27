@@ -22,27 +22,21 @@ bird-refused.conf:18:12: bgpfc has no `graceful restart` for OSPF
 bird-refused.conf:19:7: bgpfc has no `vpn pe` for OSPF
     vpn pe;
         ^
-bird-refused.conf:21:5: bgpfc has no `external` for OSPF
-      external { 10.0.0.0/8; };
-      ^
-bird-refused.conf:22:5: bgpfc has no `translator` for OSPF
-      translator;
-      ^
-bird-refused.conf:23:21: bgpfc has no `type nonbroadcast` or `pointomultipoint` for OSPF
+bird-refused.conf:21:21: bgpfc has no `type nonbroadcast` or `pointomultipoint` for OSPF
       interface "a" { type nbma; bfd; ecmp weight 3; };
                       ^
-bird-refused.conf:23:49: bgpfc has no `ecmp weight` for OSPF
+bird-refused.conf:21:49: bgpfc has no `ecmp weight` for OSPF
       interface "a" { type nbma; bfd; ecmp weight 3; };
                                                   ^
-bird-refused.conf:24:5: `authentication` needs a `password`
+bird-refused.conf:22:5: `authentication` needs a `password`
       interface "b" { authentication cryptographic; };
       ^
-bird-refused.conf:25:5: bgpfc has one `password` for simple authentication
+bird-refused.conf:23:5: bgpfc has one `password` for simple authentication
       interface "c" { authentication simple; password "a"; password "b"; };
       ^
-bird-refused.conf:26:5: bgpfc has no `keyed sha1` for OSPF
+bird-refused.conf:24:5: bgpfc has no `keyed sha1` for OSPF
       interface "d" { authentication cryptographic; password "a" { algorithm keyed sha1; }; };
       ^
-bird-refused.conf:28:3: an area has one `area` here
+bird-refused.conf:26:3: an area has one `area` here
     area 1 { };
     ^

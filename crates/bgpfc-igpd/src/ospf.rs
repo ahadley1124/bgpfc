@@ -13,8 +13,8 @@ use bgpfc_ospf::config::BACKBONE;
 use bgpfc_ospf::engine::{ALL_DESIGNATED_V4, ALL_DESIGNATED_V6, ALL_ROUTERS_V4, ALL_ROUTERS_V6};
 use bgpfc_ospf::neighbor::State;
 use bgpfc_ospf::{
-    AreaConfig, AreaKind, End, Event, External, InterfaceConfig, Kind, Manner, Ospf, Output, Range,
-    Stub, Stubnet, Version,
+    AreaConfig, AreaKind, End, Event, External, ExternalRange, InterfaceConfig, Kind, Manner, Nssa,
+    Ospf, Output, Range, Stub, Stubnet, Version,
 };
 use bgpfc_policy::PrefixList;
 use bgpfc_sys::{RawOptions, RawSocket};
@@ -111,12 +111,24 @@ fn engine_config(o: &igp::Ospf, router: std::net::Ipv4Addr) -> bgpfc_ospf::Confi
             kind: match a.kind {
                 igp::AreaKind::Normal => AreaKind::Normal,
                 igp::AreaKind::Stub(s) => AreaKind::Stub(stub(s)),
-                igp::AreaKind::Nssa(s) => AreaKind::Nssa(stub(s)),
+                igp::AreaKind::Nssa(n) => AreaKind::Nssa(Nssa {
+                    stub: stub(n.stub),
+                    default: n.default.map(external),
+                    always_translates: n.always_translates,
+                    stability: n.stability,
+                }),
             },
             ranges: (a.ranges.iter())
                 .map(|(prefix, advertise)| Range {
                     prefix: *prefix,
                     advertise: *advertise,
+                })
+                .collect(),
+            externals: (a.externals.iter())
+                .map(|r| ExternalRange {
+                    prefix: r.prefix,
+                    advertise: r.advertise,
+                    tag: r.tag,
                 })
                 .collect(),
             stubnets: (a.stubnets.iter())

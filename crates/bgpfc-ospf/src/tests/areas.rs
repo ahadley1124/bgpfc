@@ -9,7 +9,11 @@ use bgpfc_wire::types::Afi;
 use super::net::{ALL, Link, Net, address, loopback, network};
 use super::{p, rid};
 use crate::config::BACKBONE;
-use crate::{AreaConfig, AreaKind, Config, External, Kind, Manner, PathKind, Range, Stub, Stubnet};
+use crate::neighbor::State;
+use crate::{
+    AreaConfig, AreaKind, Config, Event, External, ExternalRange, Kind, Manner, Nssa, PathKind,
+    Range, Stub, Stubnet,
+};
 
 const SECOND: Duration = Duration::from_secs(1);
 const ONE: Ipv4Addr = Ipv4Addr::new(0, 0, 0, 1);
@@ -48,6 +52,24 @@ fn of(kind: AreaKind) -> AreaConfig {
     AreaConfig {
         kind,
         ..AreaConfig::default()
+    }
+}
+
+fn nssa(summaries: bool) -> Nssa {
+    let default = External {
+        type_2: true,
+        metric: 5,
+        tag: 0,
+        forward: None,
+    };
+    Nssa {
+        stub: Stub {
+            summaries,
+            default_cost: 5,
+        },
+        default: Some(default),
+        always_translates: false,
+        stability: 0,
     }
 }
 
@@ -398,11 +420,7 @@ fn a_not_so_stubby_area_has_an_outside_of_its_own() {
     for (version, afi) in ALL {
         for summaries in [true, false] {
             let mut net = Net::new(version, afi);
-            let stub = Stub {
-                summaries,
-                default_cost: 5,
-            };
-            build(&mut net, &of(AreaKind::Nssa(stub)));
+            build(&mut net, &of(AreaKind::Nssa(nssa(summaries))));
             net.with(1, |o, now, out| {
                 o.set_external(outside(afi), Some(EXTERNAL), now);
                 o.settle(now, out);
@@ -448,17 +466,174 @@ fn a_not_so_stubby_area_has_an_outside_of_its_own() {
     }
 }
 
+/// RFC 3101 §3.2 step 3, with its own examples: the prefixes of a range go out as one, of type 2 and
+/// at one more than the highest metric if any is of type 2, and otherwise at the highest cost.
+#[test]
+fn external_routes_of_an_area_go_out_as_one() {
+    use PathKind::{External1, External2};
+    for (version, afi) in ALL {
+        let all = match afi {
+            Afi::Ipv4 => ["10.0.0.0/8", "10.1.0.0/24", "10.2.0.0/24", "10.3.0.0/24"],
+            _ => ["fc00::/8", "fc01::/32", "fc02::/32", "fc03::/32"],
+        };
+        let [whole, first, second, third] = all.map(p);
+        let range = |prefix, advertise| ExternalRange {
+            prefix,
+            advertise,
+            tag: 77,
+        };
+        let told = |type_2, metric| External {
+            type_2,
+            metric,
+            tag: 5,
+            forward: None,
+        };
+        for (ranges, last, expected) in [
+            // 1 is 15 from the translator, and 15 from there to 3 come on top.
+            (
+                vec![range(whole, true)],
+                told(true, 5),
+                Some((External2, 6)),
+            ),
+            (
+                vec![range(whole, true)],
+                told(false, 5),
+                Some((External1, 26)),
+            ),
+            (vec![range(whole, false)], told(true, 5), None),
+            // The most specific one counts.
+            (
+                vec![range(whole, true), range(third, false)],
+                told(true, 5),
+                Some((External1, 26)),
+            ),
+        ] {
+            let mut net = Net::new(version, afi);
+            let area = AreaConfig {
+                externals: ranges,
+                ..of(AreaKind::Nssa(nssa(true)))
+            };
+            build(&mut net, &area);
+            net.with(1, |o, now, out| {
+                o.set_external(first, Some(told(false, 10)), now);
+                o.set_external(second, Some(told(false, 11)), now);
+                o.set_external(third, Some(last), now);
+                o.settle(now, out);
+            });
+            net.run(20 * SECOND);
+            let found = net.told[&3].get(&whole).map(|p| {
+                assert_eq!((p.tag, p.router), (77, rid(4)));
+                let metric = if p.kind == External2 {
+                    p.external
+                } else {
+                    p.cost - 15
+                };
+                (p.kind, metric)
+            });
+            assert_eq!(found, expected, "{version:?}");
+            for one in [first, second, third] {
+                assert_eq!(route(&net, 3, one), None);
+            }
+            // The area knows each.
+            assert!(route(&net, 2, second).is_some());
+            net.with(1, |o, now, out| {
+                for prefix in [first, second, third] {
+                    o.set_external(prefix, None, now);
+                }
+                o.settle(now, out);
+            });
+            net.run(20 * SECOND);
+            assert_eq!(route(&net, 3, whole), None);
+        }
+    }
+}
+
+/// RFC 3101 §3.1: a border router may always translate, whoever else there is, and one that is
+/// not needed any more goes on for a while.
+#[test]
+fn who_translates_can_be_said_and_does_not_change_at_once() {
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        let kind = |always_translates| {
+            AreaKind::Nssa(Nssa {
+                always_translates,
+                stability: 40,
+                ..nssa(true)
+            })
+        };
+        build(&mut net, &of(kind(false)));
+        net.with(1, |o, now, out| {
+            o.set_external(outside(afi), Some(EXTERNAL), now);
+            o.settle(now, out);
+        });
+        let translate = |net: &Net| [2, 4].map(|r| net.routers[&r].translates(ONE));
+        net.run(60 * SECOND);
+        // Who is there alone for a moment is one, but no longer.
+        assert_eq!(translate(&net), [false, true], "{version:?}");
+        // The other one always does, so that this one has to do so no longer.
+        net.with(2, |o, now, out| {
+            let mut config = o.config().clone();
+            config.areas.insert(ONE, of(kind(true)));
+            o.reconfigure(config, now, out);
+        });
+        net.run(30 * SECOND);
+        assert_eq!(translate(&net), [true, true]);
+        assert_eq!(net.routers[&3].external.0.len(), 2);
+        net.run(30 * SECOND);
+        assert_eq!(translate(&net), [true, false]);
+        assert_eq!(net.told[&3][&outside(afi)].router, rid(2));
+        // It was no new start for anybody.
+        let lost = |(_, e): &(usize, Event)| {
+            matches!(
+                e,
+                Event::Neighbor {
+                    from: State::Full,
+                    ..
+                }
+            )
+        };
+        assert!(!net.events.iter().any(lost));
+    }
+}
+
+/// The default route of a not-so-stubby area that has the prefixes of others is one from outside
+/// if there is one at all, of the type and with the metric that the operator says.
+#[test]
+fn the_default_route_of_an_area_is_as_the_operator_says() {
+    for (version, afi) in ALL {
+        for (default, expected) in [
+            (None, None),
+            (Some((false, 7)), Some((PathKind::External1, 17, 0))),
+            (Some((true, 9)), Some((PathKind::External2, 10, 9))),
+        ] {
+            let mut net = Net::new(version, afi);
+            let default = default.map(|(type_2, metric)| External {
+                type_2,
+                metric,
+                tag: 0,
+                forward: None,
+            });
+            build(
+                &mut net,
+                &of(AreaKind::Nssa(Nssa {
+                    default,
+                    ..nssa(true)
+                })),
+            );
+            let path = net.told[&1].get(&everything(afi));
+            let found = path.map(|p| (p.kind, p.cost, p.external));
+            assert_eq!(found, expected, "{version:?}");
+        }
+    }
+}
+
 /// A border router that tells only the backbone of its own external routes, and one that has
 /// a not-so-stubby area alone.
 #[test]
 fn an_area_may_be_spared_external_routes_of_its_border_router() {
     for (version, afi) in ALL {
         let mut net = Net::new(version, afi);
-        let stub = Stub {
-            summaries: true,
-            default_cost: 5,
-        };
-        build(&mut net, &of(AreaKind::Nssa(stub)));
+        build(&mut net, &of(AreaKind::Nssa(nssa(true))));
         net.with(2, |o, now, out| {
             let config = o.config().clone();
             let quiet = Config {

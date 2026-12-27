@@ -355,6 +355,7 @@ Config {
                                         false,
                                     ),
                                 ],
+                                externals: [],
                                 stubnets: [
                                     Stubnet {
                                         prefix: 172.16.0.0/12,
@@ -505,20 +506,43 @@ Config {
                                 },
                                 id: 0.0.0.7,
                                 kind: Nssa(
-                                    Stub {
-                                        summaries: true,
-                                        default_cost: 7,
+                                    Nssa {
+                                        stub: Stub {
+                                            summaries: true,
+                                            default_cost: 7,
+                                        },
+                                        default: Some(
+                                            Metric {
+                                                metric: 8,
+                                                type_2: true,
+                                                tag: 0,
+                                            },
+                                        ),
+                                        always_translates: true,
+                                        stability: 9,
                                     },
                                 ),
                                 ranges: [],
+                                externals: [
+                                    ExternalRange {
+                                        prefix: 10.70.0.0/16,
+                                        advertise: true,
+                                        tag: 4,
+                                    },
+                                    ExternalRange {
+                                        prefix: 10.71.0.0/16,
+                                        advertise: false,
+                                        tag: 0,
+                                    },
+                                ],
                                 stubnets: [],
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 26,
+                                            line: 31,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 26, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 31, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -640,7 +664,7 @@ Config {
                     source: 2,
                     run: Ospf {
                         pos: Pos {
-                            line: 30,
+                            line: 35,
                             col: 1,
                         },
                         name: Some(
@@ -658,20 +682,21 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 31,
+                                    line: 36,
                                     col: 3,
                                 },
                                 id: 0.0.0.0,
                                 kind: Normal,
                                 ranges: [],
+                                externals: [],
                                 stubnets: [],
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 31,
+                                            line: 36,
                                             col: 12,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 31, col: 12 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 36, col: 12 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -750,7 +775,7 @@ Config {
                     source: 3,
                     run: Ospf {
                         pos: Pos {
-                            line: 33,
+                            line: 38,
                             col: 1,
                         },
                         name: Some(
@@ -768,20 +793,21 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 33,
+                                    line: 38,
                                     col: 64,
                                 },
                                 id: 0.0.0.0,
                                 kind: Normal,
                                 ranges: [],
+                                externals: [],
                                 stubnets: [],
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 33,
+                                            line: 38,
                                             col: 73,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 33, col: 73 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 38, col: 73 }",
                                         among: [
                                             Interface {
                                                 takes: true,
