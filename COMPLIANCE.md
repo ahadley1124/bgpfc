@@ -826,7 +826,7 @@ attribute with the routes it passes on.
 | 3.3 | AIGP_SESSION for each session: on for IBGP, off for EBGP by default | MUST / SHOULD | done (`aigp`) | bgpfcd/wiring.rs | config golden `aigp.conf` |
 | 3.3 | With it off the attribute is not sent, and one received is ignored and not passed along | MUST NOT / MUST | done | rib/export.rs `rewrite`, rib/lib.rs `admit` | rib/tests/aigp.rs `the_metric_grows_with_the_next_hop` |
 | 3.3 | That one was received there is logged, rate-limited | SHOULD | done (once a session) | bgpfcd/peer.rs | |
-| 3.4.1 | AIGP_ORIGINATE, off by default | MUST | done (`set aigp`) | policy/lib.rs `apply` | config golden `aigp.conf` |
+| 3.4.1 | AIGP_ORIGINATE, off by default | MUST | done (`set aigp`; in BIRD's language `aigp originate` for a neighbor) | policy/lib.rs `apply`, policy/bird.rs `originate_aigp` | config golden `aigp.conf`, config tests `neighbors_told_what_routes_cost`, interop bird_options `aigp_originate_does_the_same` |
 | 3.4.1 | Not added to a route whose path leads outside the domain | MUST NOT | operator's policy (`docs/config.md` says so) | | |
 | 3.4.1 | Not added to a route we do not become the next hop of | MUST NOT | done | rib/lib.rs `accumulate` | rib/tests/aigp.rs `the_metric_grows_with_the_next_hop` |
 | 3.4.1 | Origination for the routes of one IGP | SHOULD | done (`redistribute kernel` with `protocol`) | policy/lib.rs `apply` | interop/tests/igp.rs `the_nearest_exit_across_two_ases` |

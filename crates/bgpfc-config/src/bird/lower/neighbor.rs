@@ -848,6 +848,7 @@ impl Lower<'_> {
             let mut to = ChannelFilter::new(family, c.export.clone().unwrap_or(Through::None));
             to.within = c.export_in;
             to.before.local_pref = from.before.local_pref;
+            to.originates_aigp = c.bgp.is(Is::AigpOriginate);
             to.next_hop = NextHop {
                 own: c.bgp.next_hop_self.unwrap_or(For::None),
                 keep: c.bgp.next_hop_keep.unwrap_or(For::None),
@@ -882,16 +883,10 @@ impl Lower<'_> {
         for (what, at) in &c.bgp.not_here {
             self.wrong(at, format!("bgpfcd has no `{what}`"));
         }
-        let wrong = [
-            (
-                c.bgp.is(Is::AigpOriginate),
-                "bgpfcd has no `aigp originate`",
-            ),
-            (
-                c.bgp.is(Is::Secondary) && !b.is_on(Switch::RouteServerClient),
-                "bgpfcd has `secondary` for route server clients alone",
-            ),
-        ];
+        let wrong = [(
+            c.bgp.is(Is::Secondary) && !b.is_on(Switch::RouteServerClient),
+            "bgpfcd has `secondary` for route server clients alone",
+        )];
         for (is, text) in wrong {
             if is {
                 self.wrong(&c.at, text);

@@ -4873,8 +4873,10 @@ impl Sessions {
             }
             return;
         }
-        // One of our own starts here.
-        if received.marks().forward != Forward::NextHop {
+        // One of our own starts here, wherever it goes.
+        let from = &self.peer(best.peer);
+        let is_ours = LocalSource::of(from.info.addr).is_some();
+        if is_ours || received.marks().forward != Forward::NextHop {
             return;
         }
         let found = || {
@@ -4884,8 +4886,7 @@ impl Sessions {
                 self.nexthops.cost(old)
             }
         };
-        let from = self.peer(best.peer).neighbor;
-        let cost = from.compares.cost.unwrap_or_else(found);
+        let cost = from.neighbor.compares.cost.unwrap_or_else(found);
         // NOTE(interop): with BIRD, one that nobody can say is the greatest.
         let cost = match cost {
             nexthop::UNKNOWN_COST => u64::MAX,

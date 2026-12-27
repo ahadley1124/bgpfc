@@ -466,6 +466,7 @@ Config {
                             keep: None,
                             address: None,
                         },
+                        originates_aigp: false,
                     },
                 },
                 Igp {
@@ -556,6 +557,7 @@ Config {
                             keep: None,
                             address: None,
                         },
+                        originates_aigp: false,
                     },
                 },
             ],

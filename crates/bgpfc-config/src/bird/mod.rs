@@ -447,6 +447,8 @@ pub struct ChannelFilter {
     pub before: Before,
     /// What is done with the next hop on export.
     pub next_hop: NextHop,
+    /// `aigp originate`: on export, a route of another protocol has for its AIGP what it costs there.
+    pub originates_aigp: bool,
 }
 
 impl ChannelFilter {
@@ -459,6 +461,7 @@ impl ChannelFilter {
             within: None,
             before: Before::default(),
             next_hop: NextHop::default(),
+            originates_aigp: false,
         }
     }
 }

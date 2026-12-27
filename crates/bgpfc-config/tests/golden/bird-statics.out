@@ -493,6 +493,7 @@ Config {
                                 keep: None,
                                 address: None,
                             },
+                            originates_aigp: false,
                         },
                         ChannelFilter {
                             family: AddressFamily {
@@ -513,6 +514,7 @@ Config {
                                 keep: None,
                                 address: None,
                             },
+                            originates_aigp: false,
                         },
                     ],
                 },
@@ -538,6 +540,7 @@ Config {
                                 keep: None,
                                 address: None,
                             },
+                            originates_aigp: false,
                         },
                     ],
                 },
@@ -587,6 +590,7 @@ Config {
                                 keep: None,
                                 address: None,
                             },
+                            originates_aigp: false,
                         },
                     ],
                 },
@@ -667,6 +671,7 @@ Config {
                                 keep: None,
                                 address: None,
                             },
+                            originates_aigp: false,
                         },
                     ],
                 },
@@ -855,6 +860,7 @@ Config {
                         keep: None,
                         address: None,
                     },
+                    originates_aigp: false,
                 },
             ],
             directs: [

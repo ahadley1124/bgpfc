@@ -732,3 +732,106 @@ fn the_cost_of_a_neighbor_does_the_same() {
         assert_eq!(a, b, "{costs:?}");
     }
 }
+
+/// `aigp originate`: what routes of RIP, of OSPF and of interfaces cost goes out with them, but
+/// not that of any other, nor where the next hop is somebody else (RFC 7311 §3.4.1).
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn aigp_originate_does_the_same() {
+    let lab = Lab::new("boai", 141);
+    let us = lab.a_addr;
+    // One for the protocols, over a link of its own, and two that listen.
+    ip(&lab, &lab.a, "link add x0 type veth peer name x1");
+    ip(&lab, &lab.a, &format!("link set x1 netns {}", lab.b));
+    for (ns, dev, addr) in [(&lab.a, "x0", 1), (&lab.b, "x1", 2)] {
+        ip(&lab, ns, &format!("addr add 10.77.0.{addr}/24 dev {dev}"));
+        ip(&lab, ns, &format!("link set {dev} up"));
+    }
+    let start = |name: &str, conf: &str| {
+        let path = lab.dir.join(format!("{name}.conf"));
+        fs::write(&path, conf).unwrap();
+        let mut cmd = lab.exec(&lab.b, "bird");
+        cmd.arg("-f").arg("-c").arg(path);
+        cmd.arg("-s").arg(lab.dir.join(format!("{name}.ctl")));
+        Daemon::start(cmd, lab.dir.join(format!("{name}.log")))
+    };
+    let _igp = start(
+        "igp",
+        "router id 10.77.0.2;\nprotocol device { }\n\
+         protocol static r { ipv4; route 10.71.0.0/16 blackhole; route 10.72.0.0/16 blackhole; }\n\
+         protocol static o { ipv4; route 10.81.0.0/16 blackhole;\n\
+           route 10.82.0.0/16 blackhole { ospf_metric1 = 20; }; }\n\
+         protocol rip { ipv4 { import none; export where proto = \"r\"; };\n\
+           interface \"x1\" { update time 1; }; }\n\
+         protocol ospf v2 { ipv4 { import none; export where proto = \"o\"; };\n\
+           area 0 { interface \"x1\" { hello 1; dead 3; wait 2; type ptp; cost 13; };\n\
+             stubnet 10.91.0.0/16 { cost 5; }; }; }\n",
+    );
+    let listeners = [(12, 65_000), (13, 65_001)].map(|(h, asn)| (lab.add_b_addr(h), asn));
+    let _others = listeners.map(|(them, asn)| {
+        let conf = format!(
+            "router id {them};\nprotocol device {{ }}\n\
+             protocol bgp n {{ local {them} as {asn}; neighbor {us} as 65000; strict bind;\n\
+               connect delay time 1; connect retry time 1; error wait time 1, 2;\n\
+               ipv4 {{ import all; export none; aigp; }}; }}\n"
+        );
+        start(&them.to_string(), &conf)
+    });
+    let neighbors = listeners.map(|(them, asn)| {
+        format!(
+            "protocol bgp {{ local {us} as 65000; neighbor {them} as {asn};\n\
+             connect delay time 1; connect retry time 1;\n\
+             ipv4 {{ import all; export all; aigp originate; }}; }}\n"
+        )
+    });
+    let text = format!(
+        "router id {us};\nprotocol device {{ }}\nprotocol direct {{ ipv4; }}\n\
+         protocol static {{ ipv4; route 192.0.2.0/24 blackhole; }}\n\
+         protocol rip {{ ipv4 {{ export none; import filter {{\n\
+             if net = 10.72.0.0/16 then rip_metric = 6; accept; }}; }};\n\
+           interface \"x0\" {{ update time 1; }}; }}\n\
+         protocol ospf v2 {{ ipv4 {{ import all; export none; }};\n\
+           area 0 {{ interface \"x0\" {{ hello 1; dead 3; wait 2; type ptp; cost 11; }}; }}; }}\n{}",
+        neighbors.concat()
+    );
+    let [theirs, ours] = programs(&lab).map(|program| {
+        let r = Running::start(&lab, &program, &text);
+        let heard = |them: std::net::Ipv4Addr| {
+            let mut cmd = std::process::Command::new("birdc");
+            cmd.arg("-s").arg(lab.dir.join(format!("{them}.ctl")));
+            let out = cmd.args(["show", "route", "all"]).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let mut routes: Vec<String> = Vec::new();
+            for line in text
+                .lines()
+                .filter(|l| l.contains(" [n ") || l.contains("aigp"))
+            {
+                match routes.last_mut() {
+                    Some(last) if line.starts_with('\t') => *last += line,
+                    _ => routes.extend(line.split(' ').next().map(str::to_owned)),
+                }
+            }
+            routes.sort();
+            routes
+        };
+        // Those of OSPF come last.
+        let whole = || {
+            let all = listeners.iter().map(|l| heard(l.0).concat());
+            all.into_iter()
+                .all(|t| t.contains("10.91.0.0/16") && t.contains("10.72.0.0/16"))
+        };
+        assert!(wait_for(Duration::from_secs(60), whole), "{}", r.log());
+        std::thread::sleep(Duration::from_secs(2));
+        let said = listeners.map(|l| heard(l.0));
+        drop(r);
+        let gone = || listeners.iter().all(|l| heard(l.0).is_empty());
+        assert!(wait_for(Duration::from_secs(20), gone));
+        said
+    });
+    let has = |route: &str| ours[1].iter().any(|r| r == route);
+    assert!(
+        has("10.72.0.0/16\tbgp_aigp: 6") && has("192.0.2.0/24"),
+        "{ours:#?}"
+    );
+    assert_eq!(ours, theirs);
+}

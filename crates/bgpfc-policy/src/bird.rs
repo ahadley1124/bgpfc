@@ -26,6 +26,7 @@ use bgpfc_rib::{
     AspaSet, AspaState, AttrSet, Checks, Extra, ForKernel, Forward, LocalSource, OriginSaid,
     PathAttrs, PathDirection, RouteOrigin, RovState, ValidationSource, Verdict, VrpSet,
 };
+use bgpfc_wire::aigp::Aigp;
 use bgpfc_wire::as_path::{AsPath, PathRef};
 use bgpfc_wire::attribute::{Origin, flags};
 use bgpfc_wire::community::{Community, ExtendedCommunity, LargeCommunity};
@@ -1469,6 +1470,7 @@ pub(crate) fn run_next(
     if route.egress.is_some_and(|e| e.is_sent) {
         next_hop(c, &mut seen);
         local_pref(c, &mut seen);
+        originate_aigp(c, &mut seen);
     }
     Some(match seen.now {
         Now::Before(_) => Verdict::Accept,
@@ -1517,6 +1519,35 @@ fn local_pref(c: &ChannelFilter, seen: &mut Seen<'_>) {
         && LocalSource::of(seen.from.0).is_some()
     {
         seen.attrs().local_pref.get_or_insert(n);
+    }
+}
+
+/// `aigp originate` (RFC 7311 §3.4): a route of another protocol has for its AIGP what it costs
+/// there, after the filter. The RIB takes it away again where the next hop is not our own.
+///
+/// NOTE(interop): as with BIRD the networks of `direct` cost nothing, and there is no saying of
+/// static routes, those of the kernel, and external ones of OSPF of the second type, whose metric
+/// is of another kind.
+fn originate_aigp(c: &ChannelFilter, seen: &mut Seen<'_>) {
+    let has_one = match &seen.now {
+        Now::Before(a) => a.aigp().is_some(),
+        Now::Changed(a) => a.aigp.is_some(),
+    };
+    if !c.originates_aigp || has_one {
+        return;
+    }
+    let cost = match LocalSource::of(seen.from.0) {
+        Some(LocalSource::Redistributed) if is_direct(seen.extra()) => Some(0),
+        Some(LocalSource::Learned) => match seen.extra() {
+            Some(e) if is_babel(e) => seen.own_int(Known::BabelMetric),
+            Some(e) if igp_kind(e) == Some(RIP) => seen.own_int(Known::RipMetric),
+            _ if seen.own_int(Known::OspfMetric2).is_some() => None,
+            _ => seen.own_int(Known::OspfMetric1),
+        },
+        _ => None,
+    };
+    if let Some(cost) = cost {
+        seen.attrs().aigp = Some(Box::new(Aigp::new(cost.into())));
     }
 }
 
