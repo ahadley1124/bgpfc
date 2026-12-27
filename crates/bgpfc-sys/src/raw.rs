@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
-use crate::connect::{CS6_OCTET, RawAddr, poll_millis};
+use crate::connect::{RawAddr, poll_millis};
 use crate::ffi;
 use crate::tcp::set_int;
 
@@ -33,6 +33,8 @@ pub struct Packet<'a> {
     pub from: IpAddr,
     /// Where it went.
     pub to: IpAddr,
+    /// The TTL or hop limit that it came with.
+    pub ttl: Option<u8>,
     /// What follows the IP header.
     pub payload: &'a [u8],
 }
@@ -50,11 +52,16 @@ pub struct RawOptions<'a> {
     pub groups: &'a [IpAddr],
     /// For IPv6, where in a packet the kernel puts and checks the checksum.
     pub checksum_at: Option<u8>,
+    /// The TTL or hop limit of what is sent.
+    pub ttl: u8,
+    /// The octet with its DSCP (`IP_TOS`).
+    pub tos: u8,
+    /// Its priority within this host (`SO_PRIORITY`), as of a [`LinkUdp`](crate::LinkUdp).
+    pub priority: u32,
 }
 
 impl RawSocket {
-    /// Open one, whose packets go one hop with the DSCP of routing traffic (RFC 2328
-    /// §A.1, RFC 5340 §A.1), and are not heard by the sender itself.
+    /// Open one, whose packets are not heard by the sender itself.
     ///
     /// # Errors
     /// The `socket(2)` or `setsockopt(2)` failure: `EPERM` without `CAP_NET_RAW`.
@@ -66,24 +73,27 @@ impl RawSocket {
         set_octets(b, ffi::SOL_SOCKET, ffi::SO_BINDTODEVICE, name.as_bytes())?;
         set_receive_buffer(b, BUFFER)?;
         let number = c_int::try_from(index).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let (ttl, tos) = (c_int::from(o.ttl), c_int::from(o.tos));
         if o.v6 {
             let on = |name, value| set_int(b, ffi::IPPROTO_IPV6, name, value);
-            on(ffi::IPV6_TCLASS, CS6_OCTET)?;
+            on(ffi::IPV6_TCLASS, tos)?;
             on(ffi::IPV6_MULTICAST_IF, number)?;
-            on(ffi::IPV6_MULTICAST_HOPS, 1)?;
+            on(ffi::IPV6_MULTICAST_HOPS, ttl)?;
             on(ffi::IPV6_MULTICAST_LOOP, 0)?;
-            on(ffi::IPV6_UNICAST_HOPS, 1)?;
+            on(ffi::IPV6_UNICAST_HOPS, ttl)?;
+            on(ffi::IPV6_RECVHOPLIMIT, 1)?;
             on(ffi::IPV6_RECVPKTINFO, 1)?;
             on(ffi::IPV6_CHECKSUM, o.checksum_at.map_or(-1, c_int::from))?;
         } else {
             let on = |name, value| set_int(b, ffi::IPPROTO_IP, name, value);
             let to = to_interface(index);
             set_octets(b, ffi::IPPROTO_IP, ffi::IP_MULTICAST_IF, &to)?;
-            on(ffi::IP_TOS, CS6_OCTET)?;
-            on(ffi::IP_MULTICAST_TTL, 1)?;
+            on(ffi::IP_TOS, tos)?;
+            on(ffi::IP_MULTICAST_TTL, ttl)?;
             on(ffi::IP_MULTICAST_LOOP, 0)?;
-            on(ffi::IP_TTL, 1)?;
+            on(ffi::IP_TTL, ttl)?;
         }
+        set_priority(b, o.priority)?;
         let socket = RawSocket {
             fd,
             interface: index,
@@ -154,11 +164,12 @@ impl RawSocket {
         }
         let control: Vec<u8> = control.iter().flat_map(|w| w.to_ne_bytes()).collect();
         let control = control.get(..msg.msg_controllen).unwrap_or_default();
-        let (to, _) = crate::udp::parse_control(control);
+        let (to, ttl) = crate::udp::parse_control(control);
         let from = crate::udp::source(&from.octets).map(|a| a.ip());
         Ok(from.zip(to).map(|(from, to)| Packet {
             from,
             to,
+            ttl,
             payload: octets,
         }))
     }
@@ -187,6 +198,15 @@ pub(crate) fn set_receive_buffer(fd: BorrowedFd<'_>, octets: c_int) -> io::Resul
         set_int(fd, ffi::SOL_SOCKET, ffi::SO_RCVBUF, octets)?;
     }
     Ok(())
+}
+
+/// Have what goes out of `fd` have `priority` within this host. More than 6 takes
+/// `CAP_NET_ADMIN`, and becomes 6 without (`socket(7)`). This comes after the DS field, which
+/// sets it as well (`ip(7)`, `IP_TOS`).
+pub(crate) fn set_priority(fd: BorrowedFd<'_>, priority: u32) -> io::Result<()> {
+    let priority = c_int::try_from(priority).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let prefer = |priority| set_int(fd, ffi::SOL_SOCKET, ffi::SO_PRIORITY, priority);
+    prefer(priority).or_else(|_| prefer(priority.min(6)))
 }
 
 /// Send `payload` to `to` on the socket `fd`, from an address on an interface.
@@ -232,6 +252,7 @@ fn parse_ipv4(octets: &[u8]) -> Option<Packet<'_>> {
     Some(Packet {
         from: address(12).into(),
         to: address(16).into(),
+        ttl: Some(header[8]),
         payload: octets.get(words.max(5) * 4..)?,
     })
 }
@@ -344,6 +365,7 @@ mod tests {
         let got = parse_ipv4(&packet).unwrap();
         assert_eq!(got.from, IpAddr::from([192, 0, 2, 1]));
         assert_eq!(got.to, IpAddr::from([224, 0, 0, 5]));
+        assert_eq!(got.ttl, Some(1));
         // After the options, which are a word here.
         assert_eq!(got.payload, [2, 1, 0, 48]);
         assert_eq!(parse_ipv4(&packet[..19]), None);
@@ -382,6 +404,9 @@ mod tests {
             interface: ("lo", index),
             groups: &[[224, 0, 0, 5].into()],
             checksum_at: None,
+            ttl: 255,
+            tos: 0xc0,
+            priority: 7,
         };
         let s = RawSocket::open(&options).unwrap();
         let us: IpAddr = [127, 0, 0, 1].into();
@@ -390,6 +415,7 @@ mod tests {
         let mut buf = [0; 100];
         let got = s.receive(&mut buf).unwrap().unwrap();
         assert_eq!((got.from, got.to, got.payload), (us, us, &b"hello"[..]));
+        assert_eq!(got.ttl, Some(255));
         assert!(!s.wait(Duration::ZERO).unwrap());
     }
 }

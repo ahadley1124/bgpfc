@@ -55,6 +55,7 @@ fn interface(
         priority: 1,
         auth: Auth::None,
         mtu: 1500,
+        longest: 1500,
         ignore_mtu: true,
         source: if version == Version::V2 { v4 } else { v6 },
         addresses,

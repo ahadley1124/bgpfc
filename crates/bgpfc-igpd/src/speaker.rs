@@ -25,8 +25,8 @@ pub(crate) type Changed = BTreeSet<Prefix>;
 /// Whom a packet is from, and for.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Between {
-    /// Two addresses of IP.
-    Ip(IpAddr, IpAddr),
+    /// Two addresses of IP, and the TTL or hop limit that the packet came with.
+    Ip(IpAddr, IpAddr, Option<u8>),
     /// One, with a port of UDP.
     Udp {
         /// Who sent it.

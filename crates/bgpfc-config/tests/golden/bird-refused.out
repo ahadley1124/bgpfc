@@ -29,14 +29,11 @@ bird-refused.conf:22:5: bgpfc has no `translator` for OSPF
       translator;
       ^
 bird-refused.conf:23:21: bgpfc has no `type nonbroadcast` or `pointomultipoint` for OSPF
-      interface "a" { type nbma; bfd; ttl security; ecmp weight 3; };
+      interface "a" { type nbma; bfd; ecmp weight 3; };
                       ^
-bird-refused.conf:23:41: bgpfc has no `ttl security` for OSPF
-      interface "a" { type nbma; bfd; ttl security; ecmp weight 3; };
-                                          ^
-bird-refused.conf:23:63: bgpfc has no `ecmp weight` for OSPF
-      interface "a" { type nbma; bfd; ttl security; ecmp weight 3; };
-                                                                ^
+bird-refused.conf:23:49: bgpfc has no `ecmp weight` for OSPF
+      interface "a" { type nbma; bfd; ecmp weight 3; };
+                                                  ^
 bird-refused.conf:24:5: `authentication` needs a `password`
       interface "b" { authentication cryptographic; };
       ^

@@ -168,6 +168,7 @@ impl Net {
             priority: 1,
             auth: self.auth.clone(),
             mtu: 1500,
+            longest: 1500,
             ignore_mtu: false,
             source,
             addresses: vec![(addr, network(self.afi, l).prefix_len())],

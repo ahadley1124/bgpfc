@@ -173,7 +173,7 @@ has to be started again itself. `bfd` is that of bgpfcd, with what `protocol bfd
 interface. Its routes are in the first table
 of their kind with all others, go through the filters and to the kernel, and lead to the next hops of BGP, whose
 cost they are. Of the options these are refused: `virtual link`, `type nonbroadcast` and
-`pointomultipoint`, `external` ranges, `translator`, `default nssa`, `default cost2`, `ttl security`, `ptp netmask`, `ptp address`, `real broadcast`,
+`pointomultipoint`, `external` ranges, `translator`, `default nssa`, `default cost2`, `ptp netmask`, `ptp address`, `real broadcast`,
 `check link no`, `ecmp weight` other than 1, an `instance` for an interface, `keyed sha1`, times for a password,
 `rfc1583compat`, `vpn pe` and `graceful restart`. BIRD helps a neighbor that restarts by itself,
 which bgpfc-igpd does not.

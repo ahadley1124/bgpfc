@@ -430,13 +430,22 @@ Config {
                                         ignore_mtu: false,
                                         auth: None,
                                         bfd: false,
+                                        packets: Packets {
+                                            ttl: 255,
+                                            checks_ttl: true,
+                                            tos: 40,
+                                            priority: 5,
+                                            longest: Some(
+                                                1400,
+                                            ),
+                                        },
                                     },
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 18,
+                                            line: 19,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 18, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 19, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -463,12 +472,19 @@ Config {
                                         ignore_mtu: false,
                                         auth: None,
                                         bfd: false,
+                                        packets: Packets {
+                                            ttl: 1,
+                                            checks_ttl: false,
+                                            tos: 192,
+                                            priority: 7,
+                                            longest: None,
+                                        },
                                     },
                                 ],
                             },
                             Area {
                                 pos: Pos {
-                                    line: 20,
+                                    line: 21,
                                     col: 3,
                                 },
                                 id: 0.0.0.7,
@@ -483,10 +499,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 24,
+                                            line: 25,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 24, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 25, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -532,6 +548,13 @@ Config {
                                             ],
                                         ),
                                         bfd: false,
+                                        packets: Packets {
+                                            ttl: 1,
+                                            checks_ttl: false,
+                                            tos: 192,
+                                            priority: 7,
+                                            longest: None,
+                                        },
                                     },
                                 ],
                             },
@@ -595,7 +618,7 @@ Config {
                     source: 2,
                     run: Ospf {
                         pos: Pos {
-                            line: 28,
+                            line: 29,
                             col: 1,
                         },
                         name: Some(
@@ -613,7 +636,7 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 29,
+                                    line: 30,
                                     col: 3,
                                 },
                                 id: 0.0.0.0,
@@ -623,10 +646,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 29,
+                                            line: 30,
                                             col: 12,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 29, col: 12 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 30, col: 12 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -663,6 +686,13 @@ Config {
                                             ],
                                         ),
                                         bfd: false,
+                                        packets: Packets {
+                                            ttl: 1,
+                                            checks_ttl: false,
+                                            tos: 192,
+                                            priority: 7,
+                                            longest: None,
+                                        },
                                     },
                                 ],
                             },
@@ -692,7 +722,7 @@ Config {
                     source: 3,
                     run: Ospf {
                         pos: Pos {
-                            line: 31,
+                            line: 32,
                             col: 1,
                         },
                         name: Some(
@@ -710,7 +740,7 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 31,
+                                    line: 32,
                                     col: 64,
                                 },
                                 id: 0.0.0.0,
@@ -720,10 +750,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 31,
+                                            line: 32,
                                             col: 73,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 31, col: 73 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 32, col: 73 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -748,6 +778,13 @@ Config {
                                         ignore_mtu: false,
                                         auth: None,
                                         bfd: false,
+                                        packets: Packets {
+                                            ttl: 255,
+                                            checks_ttl: false,
+                                            tos: 252,
+                                            priority: 7,
+                                            longest: None,
+                                        },
                                     },
                                 ],
                             },

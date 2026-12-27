@@ -74,6 +74,7 @@ struct Port {
     priority: u8,
     kind: Option<igp::LinkKind>,
     stub: bool,
+    packets: igp::Packets,
     authentication: Authentication,
     keys: Vec<Password>,
 }
@@ -331,6 +332,7 @@ impl Reader<'_, '_> {
             priority: 1,
             kind: None,
             stub: false,
+            packets: igp::Packets::default(),
             authentication: Authentication::None,
             keys: Vec::new(),
         };
@@ -344,7 +346,10 @@ impl Reader<'_, '_> {
             if self.p.words.sign(";")? {
                 continue;
             }
-            if !self.port_option(o, &mut port)? && !self.rare_port_option(o, &mut port)? {
+            if !self.port_option(o, &mut port)?
+                && !self.packet_option(&mut port.packets)?
+                && !self.rare_port_option(o, &mut port)?
+            {
                 return Err(self.p.words.unexpected("an option of an interface")?);
             }
             self.p.words.expect(";")?;
@@ -448,6 +453,30 @@ impl Reader<'_, '_> {
         Ok(true)
     }
 
+    /// The options that say how packets come and go.
+    fn packet_option(&mut self, p: &mut igp::Packets) -> Read<bool> {
+        if self.phrase("tx length")? {
+            let n = self.ranged("TX length", 256, 65_535)?;
+            p.longest = Some(u16::try_from(n).unwrap_or(u16::MAX));
+        } else if self.phrase("tx class")? {
+            let n = self.ranged("TX class", 0, 255)?;
+            p.tos = u8::try_from(n & 0xfc).unwrap_or(0);
+        } else if self.phrase("tx dscp")? {
+            let n = self.ranged("TX DSCP", 0, 63)?;
+            p.tos = u8::try_from(n << 2).unwrap_or(0);
+        } else if self.phrase("tx priority")? {
+            p.priority = self.p.number()?;
+        } else if self.phrase("ttl security tx only")? {
+            (p.ttl, p.checks_ttl) = (255, false);
+        } else if self.phrase("ttl security")? {
+            let on = self.switch()?;
+            (p.ttl, p.checks_ttl) = (if on { 255 } else { 1 }, on);
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Those that make no difference to routes, or that there is nothing for here.
     fn rare_port_option(&mut self, o: &mut Ospf, port: &mut Port) -> Read<bool> {
         if self.phrase("poll")? {
@@ -460,15 +489,6 @@ impl Reader<'_, '_> {
             if self.one_of(&[("normal", ()), ("large", ())])?.is_none() {
                 self.p.number()?;
             }
-        } else if self.phrase("tx length")? {
-            self.ranged("TX length", 256, 65_535)?;
-            self.note("packets are as long as the interface takes them");
-        } else if self.phrase("tx class")?
-            || self.phrase("tx dscp")?
-            || self.phrase("tx priority")?
-        {
-            self.p.number()?;
-            self.note("packets of OSPF are marked as CS6");
         } else if self.phrase("check link")? {
             let at = self.p.words.last().clone();
             if !self.switch()? {
@@ -487,21 +507,13 @@ impl Reader<'_, '_> {
                 self.p.words.expect(";")?;
             }
             self.note("`neighbors` are for links of a type without broadcasts");
-        } else if self.phrase("ttl security tx only")? {
-            o.not_here
-                .push(("ttl security", self.p.words.last().clone()));
         } else if self.phrase("ecmp weight")? {
             if self.bounded(1, 256)? != 1 {
                 o.not_here
                     .push(("ecmp weight", self.p.words.last().clone()));
             }
         } else {
-            let switches = [
-                "ttl security",
-                "real broadcast",
-                "ptp netmask",
-                "ptp address",
-            ];
+            let switches = ["real broadcast", "ptp netmask", "ptp address"];
             let Some(what) = self.one_of(&switches.map(|s| (s, s)))? else {
                 return Ok(false);
             };
@@ -653,6 +665,7 @@ impl Lower<'_> {
             delay: short(i.delay),
             priority: i.priority,
             ignore_mtu: false,
+            packets: i.packets,
             auth,
         }
     }

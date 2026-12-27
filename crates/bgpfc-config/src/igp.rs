@@ -382,6 +382,37 @@ pub struct OspfInterface {
     pub auth: Auth,
     /// `bfd` of BIRD's language: bgpfcd has a session of BFD with each neighbor.
     pub bfd: bool,
+    /// How packets go and come.
+    pub packets: Packets,
+}
+
+/// How packets of OSPF go out of an interface and come in, by the options of BIRD's language.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Packets {
+    /// The TTL or hop limit that they go with: 255 with `ttl security`.
+    pub ttl: u8,
+    /// Whether one that comes with less than 255 is dropped: `ttl security`, but for `tx only`.
+    pub checks_ttl: bool,
+    /// `tx class` and `tx dscp`: the octet with the DSCP.
+    pub tos: u8,
+    /// `tx priority`: that within this host.
+    pub priority: u32,
+    /// `tx length`; that of the interface by default.
+    pub longest: Option<u16>,
+}
+
+impl Default for Packets {
+    fn default() -> Packets {
+        Packets {
+            // RFC 2328 §A.1: "its TTL set to 1".
+            ttl: 1,
+            checks_ttl: false,
+            // CS6 (RFC 2328 §A.1), and what the kernel has for control.
+            tos: 0xc0,
+            priority: 7,
+            longest: None,
+        }
+    }
 }
 
 /// What kind of link an interface is on.

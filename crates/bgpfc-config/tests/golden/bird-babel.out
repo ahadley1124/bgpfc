@@ -593,6 +593,13 @@ Config {
                                         ignore_mtu: false,
                                         auth: None,
                                         bfd: false,
+                                        packets: Packets {
+                                            ttl: 1,
+                                            checks_ttl: false,
+                                            tos: 192,
+                                            priority: 7,
+                                            longest: None,
+                                        },
                                     },
                                 ],
                             },
