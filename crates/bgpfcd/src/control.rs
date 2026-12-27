@@ -3903,12 +3903,20 @@ pub(crate) fn serve_http(addr: SocketAddr, ctx: Ctx) -> std::io::Result<()> {
                 active.fetch_add(1, Ordering::Relaxed);
                 let ctx = ctx.clone();
                 let active = Arc::clone(&active);
-                let _ = thread::Builder::new()
+                let place = Arc::clone(&active);
+                let made = thread::Builder::new()
                     .name("http-conn".to_owned())
                     .spawn(move || {
-                        http_connection(&stream, &ctx);
+                        // A bug that ends an answer is not to keep the place.
+                        let answer = || http_connection(&stream, &ctx);
+                        if catch_unwind(AssertUnwindSafe(answer)).is_err() {
+                            bgpfc_log::error!("bug: answering a request panicked");
+                        }
                         active.fetch_sub(1, Ordering::Relaxed);
                     });
+                if made.is_err() {
+                    place.fetch_sub(1, Ordering::Relaxed);
+                }
             }
         })?;
     Ok(())

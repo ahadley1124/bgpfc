@@ -189,9 +189,10 @@ fn percent_decode(s: &str) -> String {
     while i < bytes.len() {
         match bytes[i] {
             b'%' if i + 2 < bytes.len() => {
-                let hex = &s[i + 1..i + 3];
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
-                    out.push(b);
+                // Octets, as a character may begin or end anywhere among them.
+                let digit = |b: u8| u8::try_from(char::from(b).to_digit(16)?).ok();
+                if let (Some(high), Some(low)) = (digit(bytes[i + 1]), digit(bytes[i + 2])) {
+                    out.push(high << 4 | low);
                     i += 3;
                 } else {
                     out.push(b'%');
@@ -333,6 +334,11 @@ mod tests {
             parse_query("bad=%zz%4"),
             vec![("bad".to_owned(), "%zz%4".to_owned())]
         );
+        // Characters of several octets next to a percent sign, and signs that are no digits.
+        for odd in ["%a\u{e9}", "%\u{e9}", "%\u{20ac}", "%+1", "\u{e9}%a\u{e9}b"] {
+            let shown = odd.replace('+', " ");
+            assert_eq!(parse_query(odd), vec![(shown, String::new())], "{odd}");
+        }
     }
 
     #[test]
