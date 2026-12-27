@@ -432,7 +432,7 @@ fn ask_for_first(stream: &TcpStream, keys: &[AoKey]) -> io::Result<()> {
 ///
 /// # Errors
 /// The `getsockopt(2)` failure.
-#[allow(unsafe_code, reason = "FFI call with a borrowed struct")]
+#[expect(unsafe_code, reason = "FFI call with a borrowed struct")]
 pub fn ao_state(stream: &TcpStream) -> io::Result<Option<AoState>> {
     let mut info = ffi::tcp_ao_info_opt::default();
     let mut len = len_of::<ffi::tcp_ao_info_opt>();
@@ -496,7 +496,7 @@ fn len_of<T>() -> ffi::socklen_t {
 
 /// `setsockopt(fd, IPPROTO_TCP, name, value, sizeof(*value))`, for the
 /// `#[repr(C)]` struct that `name` takes.
-#[allow(unsafe_code, reason = "FFI call with a borrowed struct")]
+#[expect(unsafe_code, reason = "FFI call with a borrowed struct")]
 fn set_struct<T>(fd: BorrowedFd<'_>, name: c_int, value: &T) -> io::Result<()> {
     // SAFETY: `fd` is borrowed for the whole call, so it stays open;
     // `value` is borrowed for it too, and the length given is its size. The

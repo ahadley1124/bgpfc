@@ -72,7 +72,7 @@ pub fn is_root() -> bool {
 /// # Errors
 /// The failing call, or `PermissionDenied` if `setuid(0)` still succeeds
 /// afterwards.
-#[allow(unsafe_code, reason = "setgroups with a borrowed array")]
+#[expect(unsafe_code, reason = "setgroups with a borrowed array")]
 pub fn drop_to(id: Identity) -> io::Result<()> {
     let groups = [id.gid];
     // SAFETY: `groups` is a live array of one gid and the length is 1.

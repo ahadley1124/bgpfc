@@ -110,7 +110,7 @@ pub fn drop_capability(cap: Capability) -> io::Result<()> {
 ///
 /// # Errors
 /// The `prctl(2)` failure.
-#[allow(unsafe_code, reason = "prctl with an integer argument")]
+#[expect(unsafe_code, reason = "prctl with an integer argument")]
 pub fn keep_capabilities() -> io::Result<()> {
     let (on, unused): (std::ffi::c_ulong, std::ffi::c_ulong) = (1, 0);
     // SAFETY: PR_SET_KEEPCAPS takes one integer and no pointer; the C wrapper
@@ -132,7 +132,7 @@ pub fn keep_only(caps: &[Capability]) -> io::Result<()> {
 }
 
 /// Give the calling thread the sets that `change` makes of those it has.
-#[allow(unsafe_code, reason = "capget and capset with borrowed structs")]
+#[expect(unsafe_code, reason = "capget and capset with borrowed structs")]
 fn change_sets(change: impl FnOnce(Sets) -> Sets) -> io::Result<()> {
     let mut header = ffi::cap_user_header {
         version: ffi::LINUX_CAPABILITY_VERSION_3,

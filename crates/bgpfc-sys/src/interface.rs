@@ -11,7 +11,7 @@ use crate::ffi;
 ///
 /// # Errors
 /// `if_nametoindex(3)`'s: `ENODEV` if there is none.
-#[allow(unsafe_code, reason = "if_nametoindex with a C string")]
+#[expect(unsafe_code, reason = "if_nametoindex with a C string")]
 pub fn interface_index(name: &str) -> io::Result<u32> {
     let name = CString::new(name)?;
     // SAFETY: `name` is a C string that outlives the call.
@@ -25,7 +25,7 @@ pub fn interface_index(name: &str) -> io::Result<u32> {
 ///
 /// # Errors
 /// `if_indextoname(3)`'s: `ENXIO` if there is none.
-#[allow(unsafe_code, reason = "if_indextoname with a buffer")]
+#[expect(unsafe_code, reason = "if_indextoname with a buffer")]
 pub fn interface_name(index: u32) -> io::Result<String> {
     let mut name: [c_char; ffi::IFNAMSIZ] = [0; ffi::IFNAMSIZ];
     // SAFETY: the buffer has the IFNAMSIZ octets that the function may
@@ -46,7 +46,7 @@ pub fn interface_name(index: u32) -> io::Result<String> {
 ///
 /// # Errors
 /// The `socket(2)` failure.
-#[allow(unsafe_code, reason = "ioctl with a request on this frame")]
+#[expect(unsafe_code, reason = "ioctl with a request on this frame")]
 pub fn link_speed(name: &str) -> io::Result<Option<u32>> {
     let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
     let mut command = ffi::ethtool_cmd { octets: [0; 44] };

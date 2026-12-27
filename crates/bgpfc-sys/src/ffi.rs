@@ -5,7 +5,7 @@
 //! Everything here is private; the safe wrappers in the sibling modules
 //! are the crate's interface.
 
-#![allow(
+#![expect(
     non_camel_case_types,
     clippy::struct_field_names,
     reason = "C names, as in the headers they are cited from"
@@ -399,7 +399,7 @@ pub(crate) struct cap_user_data {
 /// A signal handler as `signal(2)` takes it (`<signal.h>`).
 pub(crate) type sighandler_t = extern "C" fn(c_int);
 
-#[allow(
+#[expect(
     unsafe_code,
     reason = "AGENTS.md §1.4: the one place OS entry points are declared"
 )]

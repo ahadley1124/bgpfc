@@ -43,7 +43,7 @@ use crate::ffi;
 /// A kernel older than 4.3 has no ambient set and refuses the option with
 /// `EINVAL`, which the hook takes as nothing to clear. Like any pre-exec
 /// hook, this makes std use `fork` and `execve` instead of `posix_spawn`.
-#[allow(unsafe_code, reason = "a pre-exec hook and the prctl call inside it")]
+#[expect(unsafe_code, reason = "a pre-exec hook and the prctl call inside it")]
 pub fn clear_ambient_capabilities(cmd: &mut Command) {
     let hook = || -> io::Result<()> {
         // SAFETY: `prctl` is variadic in `<sys/prctl.h>` and is passed the
@@ -112,7 +112,7 @@ const DEFAULT_NR_OPEN: c_int = 1 << 20;
 ///
 /// The caller's own descriptors keep their flags. Like any pre-exec hook,
 /// this makes std use `fork` and `execve` instead of `posix_spawn`.
-#[allow(unsafe_code, reason = "a pre-exec hook with the fcntl calls inside it")]
+#[expect(unsafe_code, reason = "a pre-exec hook with the fcntl calls inside it")]
 pub fn inherit_only_standard_streams(cmd: &mut Command) {
     // Here, in the parent, where it may do whatever it needs to.
     let open_max = ffi::sysconf(ffi::SC_OPEN_MAX);
@@ -270,7 +270,7 @@ mod tests {
     }
 
     /// `fd` without the flag that std opens everything with.
-    #[allow(unsafe_code, reason = "fcntl(2) on a descriptor of the test's own")]
+    #[expect(unsafe_code, reason = "fcntl(2) on a descriptor of the test's own")]
     fn inheritable(fd: OwnedFd) -> OwnedFd {
         // SAFETY: `fd` is owned, so it is open, and F_SETFD reads one `int`.
         let rc = unsafe { ffi::fcntl(fd.as_raw_fd(), ffi::F_SETFD, 0 as c_int) };

@@ -34,7 +34,7 @@ impl Signal {
 /// The write end of the self-pipe, for the handler. `-1` until installed.
 static PIPE_WRITER: AtomicI32 = AtomicI32::new(-1);
 
-#[allow(unsafe_code, reason = "a `write(2)` from a signal handler")]
+#[expect(unsafe_code, reason = "a `write(2)` from a signal handler")]
 extern "C" fn handler(signum: c_int) {
     let fd = PIPE_WRITER.load(Ordering::Relaxed);
     if fd < 0 {
@@ -61,7 +61,7 @@ impl Signals {
     ///
     /// # Errors
     /// The `pipe(2)` or `signal(2)` failure, or if already installed.
-    #[allow(unsafe_code, reason = "signal FFI")]
+    #[expect(unsafe_code, reason = "signal FFI")]
     pub fn install() -> io::Result<Signals> {
         if PIPE_WRITER.load(Ordering::Relaxed) >= 0 {
             return Err(io::Error::new(

@@ -21,11 +21,11 @@ const LLC: [u8; 3] = [0xfe, 0xfe, 0x03];
 const BUFFER: c_int = 4 << 20;
 
 /// [`ffi::AF_PACKET`] as an address has it.
-#[allow(clippy::cast_possible_truncation, reason = "17 fits")]
+#[expect(clippy::cast_possible_truncation, reason = "17 fits")]
 const FAMILY: u16 = ffi::AF_PACKET as u16;
 
 /// `sizeof(struct sockaddr_ll)`.
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     reason = "20 fits, as the layout test shows"
 )]
@@ -82,7 +82,7 @@ impl LinkSocket {
         }
     }
 
-    #[allow(unsafe_code, reason = "FFI call with a borrowed address")]
+    #[expect(unsafe_code, reason = "FFI call with a borrowed address")]
     fn bind(&self) -> io::Result<()> {
         let address = self.address([0; 6]);
         // SAFETY: the descriptor is open for the call, as it belongs to `self`.
@@ -105,7 +105,7 @@ impl LinkSocket {
     ///
     /// # Errors
     /// The `sendmsg(2)` failure.
-    #[allow(unsafe_code, reason = "FFI call with borrowed buffers")]
+    #[expect(unsafe_code, reason = "FFI call with borrowed buffers")]
     pub fn send(&self, to: [u8; 6], payload: &[u8]) -> io::Result<()> {
         // With `ETH_P_802_2` the kernel writes the length where others have a type.
         let mut address = self.address(to);
@@ -149,7 +149,7 @@ impl LinkSocket {
     ///
     /// # Errors
     /// The `recvmsg(2)` failure.
-    #[allow(unsafe_code, reason = "FFI call with borrowed buffers")]
+    #[expect(unsafe_code, reason = "FFI call with borrowed buffers")]
     pub fn receive<'a>(&self, buf: &'a mut [u8]) -> io::Result<Option<([u8; 6], &'a [u8])>> {
         let mut from = self.address([0; 6]);
         let mut iov = ffi::iovec {

@@ -664,8 +664,8 @@ cargo +nightly miri test -p bgpfc-wire -p bgpfc-sys -p bgpfc-fib \
 
 `scripts/check.sh` runs all seven. If a gate fails, fix the cause. Never
 `#[allow]` a lint, `#[ignore]` a test, or loosen a gate to get green without
-the maintainer's explicit agreement. If you must add an `#[allow]`, it needs a
-comment explaining why.
+the maintainer's explicit agreement. What is agreed to is an `#[expect]` with a
+`reason`, never an `#[allow]`: it is an error itself once it is no longer needed.
 
 `check-deps.sh` must fail if `cargo tree -e normal,build --workspace` (with
 `fuzz/` and `interop/` excluded) lists any package that is not a `bgpfc-*`
@@ -680,7 +680,7 @@ Until then, run whatever gates exist.
 
 ```toml
 [workspace.lints.rust]
-unsafe_code = "forbid"          # bgpfc-sys overrides to "deny" + per-block allow
+unsafe_code = "forbid"          # bgpfc-sys overrides to "deny" + per-block expect
 missing_docs = "warn"
 unreachable_pub = "warn"
 
@@ -689,6 +689,7 @@ all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 undocumented_unsafe_blocks = "deny"
 dbg_macro = "deny"
+allow_attributes = "warn"
 todo = "warn"
 ```
 

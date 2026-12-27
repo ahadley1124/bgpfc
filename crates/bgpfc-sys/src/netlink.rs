@@ -121,7 +121,7 @@ impl NetlinkSocket {
     }
 
     /// `socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, PROTOCOL)`.
-    #[allow(unsafe_code, reason = "a descriptor that is new and ours")]
+    #[expect(unsafe_code, reason = "a descriptor that is new and ours")]
     fn socket(protocol: c_int) -> io::Result<NetlinkSocket> {
         let raw = ffi::socket(ffi::AF_NETLINK, ffi::SOCK_RAW | ffi::SOCK_CLOEXEC, protocol);
         if raw < 0 {
@@ -136,7 +136,7 @@ impl NetlinkSocket {
     /// Bind with a port id the kernel assigns and no group: groups are
     /// joined afterwards by number, which `nl_groups`, a bit mask of the
     /// first 32, is not needed for.
-    #[allow(unsafe_code, reason = "FFI call with a borrowed address")]
+    #[expect(unsafe_code, reason = "FFI call with a borrowed address")]
     fn bind(&self) -> io::Result<()> {
         let addr = ffi::sockaddr_nl {
             nl_family: ffi::sa_family_t::try_from(ffi::AF_NETLINK).unwrap_or(16),
@@ -165,7 +165,7 @@ impl NetlinkSocket {
     ///
     /// # Errors
     /// The `sendto` failure, or a short send.
-    #[allow(unsafe_code, reason = "FFI call with a borrowed buffer")]
+    #[expect(unsafe_code, reason = "FFI call with a borrowed buffer")]
     pub fn send(&self, bytes: &[u8]) -> io::Result<()> {
         let kernel = ffi::sockaddr_nl {
             nl_family: ffi::sa_family_t::try_from(ffi::AF_NETLINK).unwrap_or(16),
@@ -207,7 +207,7 @@ impl NetlinkSocket {
     ///
     /// # Errors
     /// The `poll` failure.
-    #[allow(unsafe_code, reason = "FFI call with a borrowed pollfd")]
+    #[expect(unsafe_code, reason = "FFI call with a borrowed pollfd")]
     pub fn wait(&self, timeout: Option<Duration>) -> io::Result<bool> {
         let deadline = timeout.map(|t| Instant::now().checked_add(t));
         let mut pfd = ffi::pollfd {
@@ -243,7 +243,7 @@ impl NetlinkSocket {
     /// # Errors
     /// The `recv` failure: `ENOBUFS` on a subscribed socket that lost
     /// notifications.
-    #[allow(unsafe_code, reason = "FFI call with a borrowed buffer")]
+    #[expect(unsafe_code, reason = "FFI call with a borrowed buffer")]
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             // SAFETY: `buf` is a live, writable slice of the given length that

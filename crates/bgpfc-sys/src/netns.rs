@@ -124,7 +124,7 @@ impl NetNs {
     /// # Errors
     /// [`NetNsError::Open`] if the path cannot be opened;
     /// [`NetNsError::NotNetwork`] if it is not a network namespace.
-    #[allow(unsafe_code, reason = "ioctl(2) on a borrowed descriptor")]
+    #[expect(unsafe_code, reason = "ioctl(2) on a borrowed descriptor")]
     pub fn open(path: &Path) -> Result<NetNs, NetNsError> {
         // O_NONBLOCK: a FIFO at the path must not block the open; it
         // changes nothing for a namespace file.
@@ -178,7 +178,7 @@ impl NetNs {
     /// under a seccomp filter that refuses the call;
     /// [`NetNsError::NotEntered`] if the thread is not in the namespace
     /// afterwards.
-    #[allow(unsafe_code, reason = "setns(2) on a borrowed descriptor")]
+    #[expect(unsafe_code, reason = "setns(2) on a borrowed descriptor")]
     pub fn enter(&self) -> Result<(), NetNsError> {
         // SAFETY: the descriptor belongs to `self.file`, which stays open
         // for the call; the type is an integer constant. setns(2) touches

@@ -350,7 +350,7 @@ pub(crate) fn datagram_socket(family: c_int) -> io::Result<OwnedFd> {
     open(family, ffi::SOCK_DGRAM)
 }
 
-#[allow(unsafe_code, reason = "a descriptor that is new and ours")]
+#[expect(unsafe_code, reason = "a descriptor that is new and ours")]
 fn open(family: c_int, kind: c_int) -> io::Result<OwnedFd> {
     let raw = ffi::socket(family, kind | ffi::SOCK_CLOEXEC, 0);
     if raw < 0 {
@@ -362,7 +362,7 @@ fn open(family: c_int, kind: c_int) -> io::Result<OwnedFd> {
 }
 
 /// `bind(fd, addr)`.
-#[allow(unsafe_code, reason = "FFI call with a borrowed address")]
+#[expect(unsafe_code, reason = "FFI call with a borrowed address")]
 pub(crate) fn bind(fd: BorrowedFd<'_>, addr: &RawAddr) -> io::Result<()> {
     // SAFETY: `fd` is borrowed for the call, so it stays open; `addr` is
     // a fully initialised address of the length given, borrowed for the
@@ -377,7 +377,7 @@ pub(crate) fn bind(fd: BorrowedFd<'_>, addr: &RawAddr) -> io::Result<()> {
 /// Start connecting `fd` to `addr`: `false` if it connected at once,
 /// `true` if the connection is under way (`EINPROGRESS`, or `EINTR`,
 /// after which it goes on in the background: `connect(2)`).
-#[allow(unsafe_code, reason = "FFI call with a borrowed address")]
+#[expect(unsafe_code, reason = "FFI call with a borrowed address")]
 fn start_connect(fd: BorrowedFd<'_>, addr: &RawAddr) -> io::Result<bool> {
     // SAFETY: as in `bind`: an open descriptor and a borrowed, fully
     // initialised address of the length given.
@@ -394,7 +394,7 @@ fn start_connect(fd: BorrowedFd<'_>, addr: &RawAddr) -> io::Result<bool> {
 
 /// Wait until the connect under way on `fd` ends or `deadline` passes
 /// (`None`: no deadline), and say how it ended.
-#[allow(unsafe_code, reason = "FFI call with a borrowed pollfd")]
+#[expect(unsafe_code, reason = "FFI call with a borrowed pollfd")]
 fn wait_connected(fd: BorrowedFd<'_>, deadline: Option<Instant>) -> io::Result<()> {
     let mut pfd = ffi::pollfd {
         fd: fd.as_raw_fd(),
@@ -451,7 +451,7 @@ pub(crate) fn poll_millis(left: Duration) -> c_int {
 }
 
 /// Clear `O_NONBLOCK` on `fd` (`fcntl(2)`, `F_GETFL` and `F_SETFL`).
-#[allow(unsafe_code, reason = "FFI calls on a borrowed descriptor")]
+#[expect(unsafe_code, reason = "FFI calls on a borrowed descriptor")]
 fn set_blocking(fd: BorrowedFd<'_>) -> io::Result<()> {
     // SAFETY: `fd` stays open for the call; F_GETFL takes no argument.
     let flags = unsafe { ffi::fcntl(fd.as_raw_fd(), ffi::F_GETFL) };

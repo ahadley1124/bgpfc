@@ -54,6 +54,7 @@ all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 undocumented_unsafe_blocks = "deny"
 dbg_macro = "deny"
+allow_attributes = "warn"
 todo = "warn"
 
 [profile.release]

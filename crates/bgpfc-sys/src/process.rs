@@ -109,7 +109,7 @@ pub fn set_parent_death_signal(cmd: &mut Command, signal: ChildSignal) {
 
 /// [`set_parent_death_signal`] with the parent id as a parameter, so a test
 /// can stand in for a parent that died before the child checked.
-#[allow(unsafe_code, reason = "a pre-exec hook and the FFI calls inside it")]
+#[expect(unsafe_code, reason = "a pre-exec hook and the FFI calls inside it")]
 fn install_hook(cmd: &mut Command, signal: ChildSignal, parent: ffi::pid_t) {
     // Everything the hook needs is computed here, in the parent: the hook
     // itself must not allocate (signal-safety(7)).
@@ -241,7 +241,7 @@ fn single_process(pid: u32) -> io::Result<ffi::pid_t> {
 /// `InvalidInput` for a `pid` that does not name a single process, before
 /// any system call; otherwise the `waitid` failure, such as `ECHILD` when
 /// `pid` is not a child of this process or was already reaped.
-#[allow(unsafe_code, reason = "waitid(2) with a local siginfo_t")]
+#[expect(unsafe_code, reason = "waitid(2) with a local siginfo_t")]
 pub fn wait_for_exit(pid: u32) -> io::Result<()> {
     let target = single_process(pid)?;
     // `single_process` returned a positive `pid_t`, which fits `id_t`.
