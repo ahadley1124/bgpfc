@@ -15,7 +15,9 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
+bgpfc-babel = { path = "../crates/bgpfc-babel" }
 bgpfc-bfd = { path = "../crates/bgpfc-bfd" }
+bgpfc-crypto = { path = "../crates/bgpfc-crypto" }
 bgpfc-igp = { path = "../crates/bgpfc-igp" }
 bgpfc-isis = { path = "../crates/bgpfc-isis" }
 bgpfc-ospf = { path = "../crates/bgpfc-ospf" }
@@ -135,6 +137,13 @@ bench = false
 [[bin]]
 name = "rip"
 path = "fuzz_targets/rip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "babel"
+path = "fuzz_targets/babel.rs"
 test = false
 doc = false
 bench = false
