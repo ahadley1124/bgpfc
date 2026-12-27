@@ -15,13 +15,13 @@
 //!
 //! With one part there is neither hub nor gatherer, and the RIB thread is told everything itself.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bgpfc_config::Config;
 use bgpfc_rib::join::{Join, join_next_hops, keyed};
@@ -34,6 +34,7 @@ use crate::convergence::Tracker;
 use crate::coordinator::PeerTable;
 use crate::messages::{FibMsg, NewPolicies, PAGE, RibMsg, RibQuery, RibReply, RibSettings, Which};
 use crate::restart::RestartState;
+use crate::rib::Transitions;
 use crate::{RIB_QUEUE, bmp, planes, rib};
 
 /// How many parts the table has: decided at the start, and never changed.
@@ -452,11 +453,21 @@ const ABOUT_NOW: Duration = Duration::from_millis(100);
 
 /// Put together what `parts` parts say, for as long as there is one.
 fn gather(rx: &Receiver<Gather>, parts: usize, say: &mut impl FnMut(Said)) {
+    let mut kept = Transitions::default();
+    let say = &mut |kept: &mut Transitions, said: Said| {
+        if let Said::Report(Output::Revalidated(r)) = &said {
+            kept.record(r, SystemTime::now(), Instant::now());
+        }
+        say(said);
+    };
+    // What was taken from `rx` ahead of its turn.
+    let mut ahead: VecDeque<Gather> = VecDeque::new();
     let mut open: BTreeMap<u64, (usize, Vec<Said>)> = BTreeMap::new();
     let mut late: Vec<Said> = Vec::new();
     let mut due: Option<Instant> = None;
     loop {
         let msg = match due {
+            _ if !ahead.is_empty() => ahead.pop_front().ok_or(RecvTimeoutError::Timeout),
             None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
         };
@@ -467,12 +478,27 @@ fn gather(rx: &Receiver<Gather>, parts: usize, say: &mut impl FnMut(Said)) {
                 join_all(all, said);
                 if *heard == parts {
                     let (_, all) = open.remove(&seq).unwrap_or_default();
-                    all.into_iter().for_each(&mut *say);
+                    for said in all {
+                        say(&mut kept, said);
+                    }
                 }
             }
             Ok(Gather::Late(said)) => {
                 join_all(&mut late, said);
                 due.get_or_insert(Instant::now() + ABOUT_NOW);
+            }
+            // The changes of state are kept here, where those of all parts are one list. An
+            // answer has every change from before the question: once the parts have come to
+            // that, what they said of them is there.
+            Ok(Gather::Answers(RibQuery::Transitions, answers, reply)) if answers.is_empty() => {
+                let _ = reply.send(RibReply::Transitions(kept.report()));
+            }
+            Ok(Gather::Answers(RibQuery::Transitions, answers, reply)) => {
+                for part in answers {
+                    drop(part.recv());
+                }
+                ahead.extend(rx.try_iter());
+                ahead.push_back(Gather::Answers(RibQuery::Transitions, Vec::new(), reply));
             }
             Ok(Gather::Answers(query, answers, reply)) => {
                 let answers = answers.into_iter().filter_map(|a| a.recv().ok()).collect();
@@ -489,7 +515,9 @@ fn gather(rx: &Receiver<Gather>, parts: usize, say: &mut impl FnMut(Said)) {
         }
         if due.is_some_and(|at| at <= Instant::now()) {
             due = None;
-            std::mem::take(&mut late).into_iter().for_each(&mut *say);
+            for said in std::mem::take(&mut late) {
+                say(&mut kept, said);
+            }
         }
     }
 }
@@ -569,19 +597,12 @@ fn answer(query: &RibQuery, answers: Vec<RibReply>) -> Option<RibReply> {
             all.sort_by_key(|(_, d)| d.prefix);
             RibReply::Damped(all)
         }
-        RibQuery::Transitions => RibReply::Transitions(joined(lists!(Transitions), |all, b| {
-            all.unrecorded += b.unrecorded;
-            all.entries.extend(b.entries);
-            // The latest last, as each has them.
-            all.entries.sort_by_key(|e| e.when);
-            let left = all.entries.len().saturating_sub(all.capacity);
-            all.entries.drain(..left);
-        })?),
         RibQuery::Restart(_) => RibReply::Restart(joined(lists!(Restart), join_restarts)?),
-        // One part alone is asked, or the hub knows.
-        RibQuery::Page { .. } | RibQuery::Convergence | RibQuery::FlowRules => {
-            answers.into_iter().next()?
-        }
+        // One part alone is asked, or the hub or the gatherer knows.
+        RibQuery::Page { .. }
+        | RibQuery::Convergence
+        | RibQuery::FlowRules
+        | RibQuery::Transitions => answers.into_iter().next()?,
     })
 }
 
@@ -1182,6 +1203,64 @@ mod tests {
         let want = [asks(&[V4]), down(7, Some((3, 120))), asks(&[V4, V6])];
         assert_eq!(said, want.map(|s| format!("{s:?}")));
         assert_eq!(summed.recv().unwrap(), 12);
+    }
+
+    #[test]
+    fn the_changes_of_state_in_the_parts_are_kept_as_one_list() {
+        use bgpfc_rib::{Revalidation, RouteStatus, RovState, Transition};
+        let (tx, rx) = channel();
+        // Of the networks `nets`, as one part of the table has moved them.
+        let moved = |nets: &[&str]| {
+            let one = |n: &&str| Transition {
+                family: V4,
+                prefix: n.parse().unwrap(),
+                peer: IpAddr::from([192, 0, 2, 1]),
+                origin: bgpfc_rpki::RouteOrigin::None,
+                from: RovState::Valid,
+                to: RovState::Invalid,
+                route: RouteStatus::Candidate,
+            };
+            vec![Said::Report(Output::Revalidated(Revalidation {
+                transitions: nets.iter().map(one).collect(),
+                ..Revalidation::default()
+            }))]
+        };
+        // A part that has come to the question by now.
+        let answers = || {
+            [(); 2]
+                .map(|()| {
+                    let (tx, rx) = sync_channel(1);
+                    let kept = Transitions::default().report();
+                    tx.send(RibReply::Transitions(kept)).unwrap();
+                    rx
+                })
+                .into()
+        };
+        let (reply, got) = sync_channel(1);
+        tx.send(Gather::Counted(1, moved(&["10.2.0.0/16", "10.4.0.0/16"])))
+            .unwrap();
+        // One asks while the second part is not done with the change, and is told of all of it.
+        tx.send(Gather::Answers(RibQuery::Transitions, answers(), reply))
+            .unwrap();
+        tx.send(Gather::Counted(1, moved(&["10.1.0.0/16", "10.3.0.0/16"])))
+            .unwrap();
+        // A change after that, of a network that comes before them.
+        tx.send(Gather::Counted(2, moved(&["10.0.0.0/16"])))
+            .unwrap();
+        tx.send(Gather::Counted(2, vec![])).unwrap();
+        drop(tx);
+        gather(&rx, 2, &mut |_| ());
+        let Ok(RibReply::Transitions(all)) = got.recv() else {
+            panic!("no list");
+        };
+        let nets: Vec<_> = (all.entries.iter())
+            .map(|e| e.transition.prefix.to_string())
+            .collect();
+        assert_eq!(
+            nets[..4],
+            ["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16", "10.4.0.0/16"]
+        );
+        assert_eq!(nets.get(4).map(String::as_str), Some("10.0.0.0/16"));
     }
 
     #[test]

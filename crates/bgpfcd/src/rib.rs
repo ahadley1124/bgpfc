@@ -212,7 +212,13 @@ fn run(
         // RFC 4271 §9.2.1.1: release what is due. After a message too, so
         // that a busy channel cannot starve the deadlines.
         rib.flush(now, &mut feed.tee(&mut out));
-        pages.send((&mut rib, &mut planes), idle, now, (&mut feed, &mut out));
+        let kept = settings.part.is_none().then_some(&mut transitions);
+        pages.send(
+            (&mut rib, &mut planes),
+            idle,
+            now,
+            (&mut feed, &mut out, kept),
+        );
         feed.after(&mut rib);
         if let Some(bell) = bell.as_ref().filter(|_| rib.flows_changed()) {
             bell.ring();
@@ -324,7 +330,7 @@ impl Pages {
         (rib, planes): (&mut Rib, &mut Links),
         idle: bool,
         now: Instant,
-        (feed, out): (&mut Feed, &mut Deliver<'_>),
+        (feed, out, transitions): (&mut Feed, &mut Deliver<'_>, Option<&mut Transitions>),
     ) {
         for peer in out.with_room(rib) {
             rib.more(peer, now, &mut feed.tee(out));
@@ -333,7 +339,13 @@ impl Pages {
             rib.catch_up(peer, now, &mut feed.tee(out));
         }
         let changed: Vec<IpAddr> = out.with_change(rib).collect();
-        self.go_on((rib, planes, &changed), idle, now, &mut feed.tee(out));
+        // The report of a change of the validation source that takes several pages comes here.
+        let mut out = Recording {
+            transitions,
+            out: &mut feed.tee(out),
+            when: now,
+        };
+        self.go_on((rib, planes, &changed), idle, now, &mut out);
     }
 
     fn go_on(
@@ -519,7 +531,7 @@ fn handle(
         RibMsg::Resend { peer } => resend((rib, speaks), peer, now, out),
         RibMsg::Validation(change) => {
             let mut out = Recording {
-                transitions,
+                transitions: settings.part.is_none().then_some(transitions),
                 out,
                 when: now,
             };
@@ -2228,7 +2240,7 @@ impl Transitions {
     /// Keep what `r` lists, which happened at `at` (`when` on the
     /// monotonic clock), dropping the oldest beyond [`KEPT`], and count
     /// what it does not list.
-    fn record(&mut self, r: &Revalidation, at: SystemTime, when: Instant) {
+    pub(crate) fn record(&mut self, r: &Revalidation, at: SystemTime, when: Instant) {
         let listed = &r.transitions[r.transitions.len().saturating_sub(KEPT)..];
         let room = KEPT - listed.len();
         if self.kept.len() > room {
@@ -2245,7 +2257,7 @@ impl Transitions {
     }
 
     /// What is kept, oldest first, for the control plane.
-    fn report(&self) -> TransitionsReport {
+    pub(crate) fn report(&self) -> TransitionsReport {
         TransitionsReport {
             capacity: KEPT,
             unrecorded: self.unrecorded,
@@ -2257,7 +2269,8 @@ impl Transitions {
 /// Passes outputs on to `out`, keeping in `transitions` first what the
 /// report of a change of the validation source lists.
 struct Recording<'a, S> {
-    transitions: &'a mut Transitions,
+    /// `None` in a part of a table: where the reports of all are put together they are kept.
+    transitions: Option<&'a mut Transitions>,
     out: &'a mut S,
     /// When the change was taken from the channel.
     when: Instant,
@@ -2265,8 +2278,8 @@ struct Recording<'a, S> {
 
 impl<S: Sink> Sink for Recording<'_, S> {
     fn put(&mut self, output: Output) {
-        if let Output::Revalidated(r) = &output {
-            self.transitions.record(r, SystemTime::now(), self.when);
+        if let (Output::Revalidated(r), Some(kept)) = (&output, &mut self.transitions) {
+            kept.record(r, SystemTime::now(), self.when);
         }
         self.out.put(output);
     }
@@ -4322,6 +4335,50 @@ mod tests {
         assert!(fib_rx.try_recv().is_err());
         assert_eq!(describe_affected(&AffectedPrefixes::All), "all");
         assert_eq!(describe_affected(&AffectedPrefixes::from_vrps([gone])), "1");
+    }
+
+    #[test]
+    fn a_change_of_state_that_takes_several_pages_is_kept_too() {
+        let (tx, rx) = sync_channel(16);
+        let (fib_tx, _fib_rx) = sync_channel(16);
+        let mut rib = Rib::new(Asn(65_000));
+        rib.set_page(1);
+        spawn(
+            rib,
+            RibSettings::default(),
+            rx,
+            PeerTable::default(),
+            fib_tx,
+            Arc::default(),
+            Feed::new(Asn(65_000), RouterId::new(1).unwrap()),
+        );
+        let nets = ["198.51.100.0/24", "203.0.113.0/24"];
+        // Each is valid, and then neither is.
+        let of = |asn| RibMsg::Validation(all(&nets.map(|n| vrp(n, 24, asn))));
+        tx.send(up("192.0.2.1", 65_001, PeerKind::External))
+            .unwrap();
+        tx.send(of(65_001)).unwrap();
+        tx.send(routes("192.0.2.1", 65_001, &nets)).unwrap();
+        tx.send(of(64_496)).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (reply, answer) = sync_channel(1);
+            tx.send(RibMsg::Query(RibQuery::Transitions, reply))
+                .unwrap();
+            let Ok(RibReply::Transitions(kept)) = answer.recv() else {
+                panic!("no list");
+            };
+            let moved = |e: &crate::messages::Recorded| {
+                let t = &e.transition;
+                (t.prefix.to_string(), t.from, t.to)
+            };
+            let kept: Vec<_> = kept.entries.iter().map(moved).collect();
+            if kept == nets.map(|n| (n.to_owned(), RovState::Valid, RovState::Invalid)) {
+                return;
+            }
+            assert!(Instant::now() < until, "{kept:?}");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
