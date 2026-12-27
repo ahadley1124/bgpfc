@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bgpfc_policy::Engine;
 use bgpfc_rib::attrs::announced;
-use bgpfc_rib::{Hops, Output, PeerInfo, Rib, SessionOptions};
+use bgpfc_rib::{Hops, Network, Origination, Output, PeerInfo, Rib, SessionOptions};
 use bgpfc_rpki::{AffectedPrefixes, Aspa, AspaSet, ValidationChange, ValidationData, Vrp, VrpSet};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
@@ -41,11 +41,18 @@ const FILTERS: [&str; 10] = [
 /// The one neighbor in our AS, whose routes may have no path.
 const INTERNAL: u8 = 13;
 
-fn engine(filters: &[(usize, usize)], kernel: usize) -> Engine {
+/// The filters of the neighbors, of the kernel and of the static routes, and these: to the networks
+/// that others have routes to as well, with paths that braces give them.
+fn engine(filters: &[(usize, usize)], kernel: usize, own: usize) -> (Engine, Origination) {
     let mut text = format!(
         "router id 192.0.2.1; roa4 table r; aspa table a;
-         protocol kernel {{ ipv4 {{ export {}; }}; }}\n",
-        FILTERS[kernel]
+         protocol kernel {{ ipv4 {{ export {}; }}; }}
+         protocol static {{ ipv4 {{ import {}; }}; route 10.0.0.0/24 blackhole;
+           route 10.0.1.0/24 blackhole {{ bgp_path.prepend(4); }};
+           route 10.0.2.0/24 blackhole {{ bgp_path.prepend(4); bgp_path.prepend(3); }};
+           route 10.0.3.0/24 blackhole {{ bgp_path.prepend(1); bgp_path.prepend(5);
+             bgp_path.prepend(2); }}; }}\n",
+        FILTERS[kernel], FILTERS[own]
     );
     for (n, (import, export)) in (11u8..).zip(filters) {
         let one = format!(
@@ -58,7 +65,20 @@ fn engine(filters: &[(usize, usize)], kernel: usize) -> Engine {
         text.push_str(&one);
     }
     let config = bgpfc_config::parse_str("test", &text).unwrap_or_else(|e| panic!("{e}"));
-    Engine::new(&config).unwrap()
+    let network = |n: &bgpfc_config::ast::Network| {
+        let network = Network {
+            discard: true,
+            source: n.source,
+            ..Network::default()
+        };
+        (n.prefix, network)
+    };
+    let networks = &config.originate.as_ref().unwrap().networks;
+    let own = Origination {
+        networks: networks.iter().map(network).collect(),
+        ..Origination::default()
+    };
+    (Engine::new(&config).unwrap(), own)
 }
 
 fn peer(n: u8) -> PeerInfo {
@@ -172,14 +192,16 @@ struct Run {
 }
 
 impl Run {
-    fn new(filters: &[(usize, usize)], kernel: usize, data: ValidationData) -> Run {
+    fn new(filters: &[(usize, usize)], (kernel, own): (usize, usize), data: ValidationData) -> Run {
+        let (engine, networks) = engine(filters, kernel, own);
         let mut run = Run {
-            rib: Rib::with_policies(Asn(65_000), Box::new(engine(filters, kernel))),
+            rib: Rib::with_policies(Asn(65_000), Box::new(engine)),
             data: ValidationData::default(),
             view: View::new(),
             kernel: BTreeMap::new(),
         };
         run.validate(data);
+        run.with(|rib, out| rib.set_origination(networks, Instant::now(), out));
         for n in 11..14 {
             run.with(|rib, out| rib.peer_up(peer(n), Instant::now(), out));
         }
@@ -279,13 +301,13 @@ proptest! {
     #[test]
     fn new_data_counts_as_if_it_had_been_there(
         filters in prop::collection::vec((0..FILTERS.len(), 0..FILTERS.len()), 3),
-        kernel in 0..FILTERS.len(),
+        others in (0..FILTERS.len(), 0..FILTERS.len()),
         steps in prop::collection::vec(step(), 1..40),
     ) {
         let first = ValidationData { aspas: Some(Arc::default()), ..ValidationData::default() };
         let last = steps.iter().fold(first.clone(), |data, s| changed(&data, s));
-        let mut run = Run::new(&filters, kernel, first);
-        let mut model = Run::new(&filters, kernel, last);
+        let mut run = Run::new(&filters, others, first);
+        let mut model = Run::new(&filters, others, last);
         for s in &steps {
             run.step(s);
             if matches!(s, Step::Route(..) | Step::Gone(..)) {
@@ -293,13 +315,13 @@ proptest! {
             }
         }
         for n in 0..6 {
-            // Those that are held have no order.
+            // The best one, and the others, which have no order.
             let routes = |r: &Run| {
                 let all = r.rib.routes(V4, prefix(n));
-                let (held, used): (Vec<_>, Vec<_>) = all.into_iter().partition(|r| r.held.is_some());
-                let mut held: Vec<String> = held.iter().map(|r| format!("{r:?}")).collect();
-                held.sort_unstable();
-                (format!("{used:?}"), held)
+                let is_used = all.first().is_some_and(|r| r.held.is_none());
+                let mut all: Vec<String> = all.iter().map(|r| format!("{r:?}")).collect();
+                all[usize::from(is_used)..].sort_unstable();
+                (is_used, all)
             };
             prop_assert_eq!(routes(&run), routes(&model));
         }

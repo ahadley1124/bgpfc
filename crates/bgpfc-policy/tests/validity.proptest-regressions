@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 96e7205103ec297166cd0a7e770b1d84fbdf2cc735808f87ae15a06a70400898 # shrinks to filters = [(0, 0), (1, 0), (0, 0)], others = (0, 0), steps = [Route(13, 3, []), Route(12, 3, [3]), Route(11, 3, []), Route(12, 3, []), Aspas([(3, [4])])]
+cc 1c83d8932de2a62c9c32b2a0e96d70bd3d9e97a038f204d1b6f37153a01ed9be # shrinks to filters = [(0, 0), (4, 0), (4, 0)], others = (0, 1), steps = [Aspas([(1, [2])])]
