@@ -124,7 +124,6 @@ use bgpfc_log::{Field, Level};
 use bgpfc_rpki::{
     AffectedPrefixes, AspaSet, RouterKeys, ValidationChange, ValidationData, ValidationSink, VrpSet,
 };
-use bgpfc_wire::prefix::Prefix;
 
 use crate::framer::{Framer, Received};
 use crate::pdu::{Pdu, Version};
@@ -1023,7 +1022,7 @@ impl<S: ValidationSink> Worker<S> {
     /// the first commit replaces it with only the routes the two sets
     /// disagree on affected, and it expires at its time (§6).
     fn hold(&mut self, held: Held) {
-        self.counts = count(&held.data.vrps);
+        self.counts = held.data.vrps.counts();
         self.published = Some(held.data);
         self.held_expires = held.expires_at;
         self.source = held.source;
@@ -1614,7 +1613,7 @@ impl<S: ValidationSink> Worker<S> {
     }
 
     fn send_change(&mut self, change: Commit, now: Instant) {
-        self.counts = count(&change.data.vrps);
+        self.counts = change.data.vrps.counts();
         self.published = Some(change.data.clone());
         self.last_commit = Some(now);
         if let Err(e) = self.sink.publish(ValidationChange::from(change)) {
@@ -1721,15 +1720,6 @@ fn open(cache: &Cache, timeout: Duration, connector: Option<&Connector>) -> io::
         }
     }
     Err(last)
-}
-
-/// IPv4 and IPv6 VRPs in `vrps`.
-fn count(vrps: &VrpSet) -> (usize, usize) {
-    vrps.in_effect()
-        .fold((0, 0), |(v4, v6), vrp| match vrp.prefix() {
-            Prefix::V4 { .. } => (v4 + 1, v6),
-            Prefix::V6 { .. } | Prefix::Object(_) => (v4, v6 + 1),
-        })
 }
 
 fn field(key: &'static str, value: impl fmt::Display) -> (&'static str, String) {

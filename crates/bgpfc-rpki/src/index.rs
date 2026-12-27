@@ -22,6 +22,17 @@ pub(crate) trait Bits: Copy + Eq + Hash {
     /// Address size in bits.
     const WIDTH: u8;
 
+    /// The same with no more than the alignment of an AS number.
+    type Stored: Copy + Eq + std::fmt::Debug;
+
+    fn stored(self) -> Self::Stored;
+
+    /// The other way round.
+    fn of_stored(stored: Self::Stored) -> Self;
+
+    /// The first 64 bits of 128 and the last.
+    fn halves(self) -> [u64; 2];
+
     /// `self` with every bit after the first `len` cleared.
     fn masked(self, len: u8) -> Self;
 
@@ -31,6 +42,20 @@ pub(crate) trait Bits: Copy + Eq + Hash {
 
 impl Bits for u32 {
     const WIDTH: u8 = 32;
+
+    type Stored = u32;
+
+    fn stored(self) -> u32 {
+        self
+    }
+
+    fn of_stored(stored: u32) -> u32 {
+        stored
+    }
+
+    fn halves(self) -> [u64; 2] {
+        [0, self.into()]
+    }
 
     fn masked(self, len: u8) -> Self {
         // A shift by the whole width is the empty mask (length 0).
@@ -50,6 +75,21 @@ impl Bits for u32 {
 impl Bits for u128 {
     const WIDTH: u8 = 128;
 
+    type Stored = [u8; 16];
+
+    fn stored(self) -> [u8; 16] {
+        self.to_be_bytes()
+    }
+
+    fn of_stored(stored: [u8; 16]) -> u128 {
+        u128::from_be_bytes(stored)
+    }
+
+    fn halves(self) -> [u64; 2] {
+        // invariant: 64 bits each.
+        [self >> 64, self & u128::from(u64::MAX)].map(|h| u64::try_from(h).unwrap_or_default())
+    }
+
     fn masked(self, len: u8) -> Self {
         self & u128::MAX
             .checked_shl(u32::from(Self::WIDTH.saturating_sub(len)))
@@ -66,23 +106,23 @@ impl Bits for u128 {
 
 /// The prefix lengths, 0..=128, that have at least one entry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct LenMask([u64; 3]);
+pub(crate) struct LenMask([u64; 3]);
 
 impl LenMask {
-    fn set(&mut self, len: u8) {
+    pub(crate) fn set(&mut self, len: u8) {
         if let Some(word) = self.0.get_mut(usize::from(len / 64)) {
             *word |= 1 << (len % 64);
         }
     }
 
-    fn clear(&mut self, len: u8) {
+    pub(crate) fn clear(&mut self, len: u8) {
         if let Some(word) = self.0.get_mut(usize::from(len / 64)) {
             *word &= !(1 << (len % 64));
         }
     }
 
     /// The lengths present that are at most `max`, shortest first.
-    fn up_to(self, max: u8) -> Lengths {
+    pub(crate) fn up_to(self, max: u8) -> Lengths {
         let mut words = self.0;
         for (base, word) in (0u8..).step_by(64).zip(words.iter_mut()) {
             if max < base {
@@ -97,7 +137,7 @@ impl LenMask {
 }
 
 /// Iterator over the lengths of a [`LenMask`].
-struct Lengths {
+pub(crate) struct Lengths {
     words: [u64; 3],
     /// Index of the word being drained.
     next: u8,
@@ -144,11 +184,6 @@ impl<K: Bits, V> LenIndex<K, V> {
         self.by_len.get(usize::from(len))?.get(&key)
     }
 
-    /// The value stored for exactly `key/len`, mutably.
-    pub(crate) fn get_mut(&mut self, key: K, len: u8) -> Option<&mut V> {
-        self.by_len.get_mut(usize::from(len))?.get_mut(&key)
-    }
-
     /// The value for `key/len`, inserting the default if there is none.
     /// `None` only for a length past the address size.
     pub(crate) fn get_or_default(&mut self, key: K, len: u8) -> Option<&mut V>
@@ -158,16 +193,6 @@ impl<K: Bits, V> LenIndex<K, V> {
         let map = self.by_len.get_mut(usize::from(len))?;
         self.present.set(len);
         Some(map.entry(key).or_default())
-    }
-
-    /// Remove the value for `key/len`.
-    pub(crate) fn remove(&mut self, key: K, len: u8) -> Option<V> {
-        let map = self.by_len.get_mut(usize::from(len))?;
-        let value = map.remove(&key)?;
-        if map.is_empty() {
-            self.present.clear(len);
-        }
-        Some(value)
     }
 
     /// The values of every stored prefix that covers `key/len`, shortest
@@ -247,22 +272,17 @@ mod tests {
         assert_eq!(found, ["default", "10/8", "10.1/16"]);
         let found: Vec<&str> = index.covering(0x0b00_0000, 8).copied().collect();
         assert_eq!(found, ["default"]);
-        // Removing the last entry of a length stops it being probed.
-        assert_eq!(index.remove(0, 0), Some("default"));
-        assert_eq!(index.remove(0, 0), None);
-        assert_eq!(index.covering(0x0b00_0000, 8).count(), 0);
-        assert_eq!(index.remove(0x0a01_0000, 16), Some("10.1/16"));
-        assert_eq!(index.covering(0x0a02_0000, 16).count(), 2);
         // Lengths past the address size are refused, not a panic.
         assert!(index.get_or_default(0, 33).is_none());
         assert!(index.get(0, 200).is_none());
-        assert!(index.remove(0, 33).is_none());
         let mut entries: Vec<(u32, u8, &str)> = index.iter().map(|(k, l, v)| (k, l, *v)).collect();
         entries.sort_unstable();
         assert_eq!(
             entries,
             [
+                (0, 0, "default"),
                 (0x0a00_0000, 8, "10/8"),
+                (0x0a01_0000, 16, "10.1/16"),
                 (0x0a01_0200, 24, "10.1.2/24"),
                 (0x0a02_0000, 16, "10.2/16"),
             ]

@@ -12,29 +12,22 @@ use bgpfc_wire::prefix::Prefix;
 use bgpfc_wire::types::Asn;
 
 use crate::affected::PrefixSet;
-use crate::index::{Bits, LenIndex};
+use crate::index::Bits;
 use crate::origin::RouteOrigin;
 use crate::state::RovState;
+use crate::table::{Entry, Table};
 use crate::vrp::Vrp;
-
-/// What one VRP authorises for its prefix.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Auth {
-    max_len: u8,
-    asn: Asn,
-}
-
-/// The VRPs of one address family, grouped by prefix.
-type Family<K> = LenIndex<K, Vec<Auth>>;
 
 /// A set of VRPs, indexed for route origin validation.
 ///
-/// Per address family there is one hash map per VRP prefix length, from
-/// the network to the (maximum length, ASN) pairs of the VRPs with that
-/// prefix, and a bitmask of the prefix lengths in use.
+/// Per address family there is one hash table of the VRPs by their prefix, and
+/// a bitmask of the prefix lengths in use.
 /// [`VrpSet::validate`] probes only those lengths, up to the route's
 /// own, and never allocates: a few dozen hash lookups at most for a
 /// full-table VRP set.
+///
+/// A copy shares what is the same with the set it is of, so that a set with a
+/// few changes costs what the changes do.
 ///
 /// A VRP is stored once however often it is inserted: RFC 8210 §5.6
 /// wants "one and only one `IPvX` PDU for a unique {Prefix, Len, Max-Len,
@@ -43,9 +36,8 @@ type Family<K> = LenIndex<K, Vec<Auth>>;
 /// announcements and withdrawals of unknown VRPs.
 #[derive(Clone, Debug, Default)]
 pub struct VrpSet {
-    v4: Family<u32>,
-    v6: Family<u128>,
-    len: usize,
+    v4: Table<u32>,
+    v6: Table<u128>,
     /// [`VrpSet::disregard_max_len`].
     any_len: bool,
 }
@@ -60,7 +52,7 @@ impl VrpSet {
     /// Number of VRPs.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.len
+        self.v4.len() + self.v6.len()
     }
 
     /// Have every VRP match routes of any length that it covers, whatever its maximum length says:
@@ -85,63 +77,58 @@ impl VrpSet {
         v4.chain(v6)
     }
 
+    /// How many of [`VrpSet::in_effect`] are for IPv4 and for IPv6.
+    ///
+    /// Time: O(1), and O(n) if the maximum lengths are disregarded.
+    #[must_use]
+    pub fn counts(&self) -> (usize, usize) {
+        if !self.any_len {
+            return (self.v4.len(), self.v6.len());
+        }
+        (
+            counted(&self.v4, true).count(),
+            counted(&self.v6, true).count(),
+        )
+    }
+
     /// Whether there are no VRPs.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
     /// Add `vrp`. `false` if it was already present, and nothing changed.
     pub fn insert(&mut self, vrp: Vrp) -> bool {
-        let auth = Auth {
-            max_len: vrp.max_len(),
-            asn: vrp.asn(),
-        };
-        let added = match vrp.prefix() {
-            Prefix::V4 { addr, len } => insert_in(&mut self.v4, u32::from(addr), len, auth),
-            Prefix::V6 { addr, len } => insert_in(&mut self.v6, u128::from(addr), len, auth),
+        match vrp.prefix() {
+            Prefix::V4 { addr, len } => self.v4.insert(entry(u32::from(addr), len, vrp)),
+            Prefix::V6 { addr, len } => self.v6.insert(entry(u128::from(addr), len, vrp)),
             Prefix::Object(_) => false,
-        };
-        if added {
-            self.len += 1;
         }
-        added
     }
 
     /// Remove `vrp`. `false` if it was not present, and nothing changed.
     pub fn remove(&mut self, vrp: Vrp) -> bool {
-        let auth = Auth {
-            max_len: vrp.max_len(),
-            asn: vrp.asn(),
-        };
-        let removed = match vrp.prefix() {
-            Prefix::V4 { addr, len } => remove_in(&mut self.v4, u32::from(addr), len, auth),
-            Prefix::V6 { addr, len } => remove_in(&mut self.v6, u128::from(addr), len, auth),
+        match vrp.prefix() {
+            Prefix::V4 { addr, len } => self.v4.remove(&entry(u32::from(addr), len, vrp)),
+            Prefix::V6 { addr, len } => self.v6.remove(&entry(u128::from(addr), len, vrp)),
             Prefix::Object(_) => false,
-        };
-        if removed {
-            self.len -= 1;
         }
-        removed
     }
 
     /// Whether `vrp` is in the set.
     #[must_use]
     pub fn contains(&self, vrp: Vrp) -> bool {
-        let auth = Auth {
-            max_len: vrp.max_len(),
-            asn: vrp.asn(),
-        };
         match vrp.prefix() {
-            Prefix::V4 { addr, len } => auths(&self.v4, u32::from(addr), len).contains(&auth),
-            Prefix::V6 { addr, len } => auths(&self.v6, u128::from(addr), len).contains(&auth),
+            Prefix::V4 { addr, len } => self.v4.contains(&entry(u32::from(addr), len, vrp)),
+            Prefix::V6 { addr, len } => self.v6.contains(&entry(u128::from(addr), len, vrp)),
             Prefix::Object(_) => false,
         }
     }
 
     /// Every VRP, IPv4 first, otherwise in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = Vrp> + '_ {
-        family_vrps(&self.v4).chain(family_vrps(&self.v6))
+        let v6 = self.v6.iter().map(vrp_of);
+        self.v4.iter().map(vrp_of).chain(v6)
     }
 
     /// The VRPs that cover `prefix` (RFC 6811 §2), shortest prefix first: a
@@ -174,74 +161,39 @@ impl VrpSet {
     }
 }
 
-fn insert_in<K: Bits>(family: &mut Family<K>, key: K, len: u8, auth: Auth) -> bool {
-    // `None` only for a length past the address size, which `Prefix`
-    // rules out.
-    let Some(auths) = family.get_or_default(key, len) else {
-        return false;
-    };
-    if auths.contains(&auth) {
-        return false;
+fn entry<K: Bits>(key: K, len: u8, vrp: Vrp) -> Entry<K> {
+    Entry::new(key, len, vrp.max_len(), vrp.asn())
+}
+
+fn vrp_of<K: Bits>(e: &Entry<K>) -> Vrp {
+    Vrp::from_parts(e.key().prefix(e.len), e.max_len, e.asn)
+}
+
+/// `e` as it counts, `any` of the maximum lengths being the longest: `None` if another VRP with
+/// its prefix comes to the same and is before it.
+fn as_counted<K: Bits>(table: &Table<K>, e: &Entry<K>, any: bool) -> Option<Vrp> {
+    if !any {
+        return Some(vrp_of(e));
     }
-    auths.push(auth);
-    true
+    let first = table.of(e.key(), e.len).find(|o| o.asn == e.asn);
+    let longest = Vrp::from_parts(e.key().prefix(e.len), K::WIDTH, e.asn);
+    (first == Some(e)).then_some(longest)
 }
 
-fn remove_in<K: Bits>(family: &mut Family<K>, key: K, len: u8, auth: Auth) -> bool {
-    let Some(auths) = family.get_mut(key, len) else {
-        return false;
-    };
-    let Some(i) = auths.iter().position(|a| *a == auth) else {
-        return false;
-    };
-    auths.swap_remove(i);
-    if auths.is_empty() {
-        // An empty list would make the prefix look like it still Covers.
-        family.remove(key, len);
-    }
-    true
+fn counted<K: Bits>(table: &Table<K>, any: bool) -> impl Iterator<Item = Vrp> + '_ {
+    table.iter().filter_map(move |e| as_counted(table, e, any))
 }
 
-fn auths<K: Bits>(family: &Family<K>, key: K, len: u8) -> &[Auth] {
-    family.get(key, len).map_or(&[], Vec::as_slice)
-}
-
-fn family_vrps<K: Bits>(family: &Family<K>) -> impl Iterator<Item = Vrp> + '_ {
-    family.iter().flat_map(|(key, len, auths)| {
-        auths
-            .iter()
-            .map(move |a| Vrp::from_parts(key.prefix(len), a.max_len, a.asn))
-    })
-}
-
-/// The VRPs of `prefix` as they count, each once, `any` of its maximum lengths being the longest.
-fn as_counted(prefix: Prefix, auths: &[Auth], any: bool) -> impl Iterator<Item = Vrp> + '_ {
-    let longest = if prefix.addr().is_ipv4() { 32 } else { 128 };
-    let is_first =
-        move |(i, a): &(usize, &Auth)| !any || auths[..*i].iter().all(|b| b.asn != a.asn);
-    let all = auths.iter().enumerate().filter(is_first);
-    all.map(move |(_, a)| Vrp::from_parts(prefix, if any { longest } else { a.max_len }, a.asn))
-}
-
-fn counted<K: Bits>(family: &Family<K>, any: bool) -> impl Iterator<Item = Vrp> + '_ {
-    let all = family.iter();
-    all.flat_map(move |(key, len, auths)| as_counted(key.prefix(len), auths, any))
-}
-
-fn covering_in<K: Bits>(family: &Family<K>, key: K, len: u8, any: bool) -> Vec<Vrp> {
-    let mut covering = Vec::new();
-    for l in 0..=len {
-        let network = key.masked(l);
-        let its = as_counted(network.prefix(l), auths(family, network, l), any);
-        covering.extend(its);
-    }
-    covering
+fn covering_in<K: Bits>(table: &Table<K>, key: K, len: u8, any: bool) -> Vec<Vrp> {
+    let each = |l| table.of(key.masked(l), l);
+    let all = table.lengths(len).flat_map(each);
+    all.filter_map(|e| as_counted(table, e, any)).collect()
 }
 
 ///
 /// The maximum length of a VRP has to be `least` at least.
 fn validate_in<K: Bits>(
-    family: &Family<K>,
+    table: &Table<K>,
     key: K,
     (len, least): (u8, u8),
     origin: RouteOrigin,
@@ -259,17 +211,17 @@ fn validate_in<K: Bits>(
     // RFC 6811 §2: "Covered: ... the VRP prefix length is less than or
     // equal to the Route prefix length, and the VRP prefix address and the
     // Route prefix address are identical for all bits specified by the VRP
-    // prefix length"; that is what `covering` yields.
-    for auths in family.covering(key, len) {
-        covered = true;
-        // RFC 6811 §2: "Matched: ... Covered by that VRP, the Route prefix
-        // length is less than or equal to the VRP maximum length, and the
-        // Route Origin ASN is equal to the VRP ASN." One match is enough:
-        // "Valid: At least one VRP Matches the Route Prefix."
-        if let Some(origin) = origin
-            && auths.iter().any(|a| least <= a.max_len && a.asn == origin)
-        {
-            return RovState::Valid;
+    // prefix length"; that is what `lengths` and `of` yield.
+    for l in table.lengths(len) {
+        for vrp in table.of(key.masked(l), l) {
+            covered = true;
+            // RFC 6811 §2: "Matched: ... Covered by that VRP, the Route prefix
+            // length is less than or equal to the VRP maximum length, and the
+            // Route Origin ASN is equal to the VRP ASN." One match is enough:
+            // "Valid: At least one VRP Matches the Route Prefix."
+            if least <= vrp.max_len && Some(vrp.asn) == origin {
+                return RovState::Valid;
+            }
         }
     }
     if covered {
@@ -283,36 +235,20 @@ fn validate_in<K: Bits>(
 }
 
 /// Add to `out` the prefix of every VRP that is in one of `old` and `new`
-/// but not in the other. Compares all the VRPs of a prefix at once.
+/// but not in the other.
 pub(crate) fn changed_prefixes(old: &VrpSet, new: &VrpSet, out: &mut PrefixSet) {
-    changed_in(&old.v4, &new.v4, |key, len| {
-        out.insert(key.prefix(len));
-    });
-    changed_in(&old.v6, &new.v6, |key, len| {
-        out.insert(key.prefix(len));
-    });
-}
-
-fn changed_in<K: Bits>(old: &Family<K>, new: &Family<K>, mut changed: impl FnMut(K, u8)) {
-    for (key, len, before) in old.iter() {
-        let after = auths(new, key, len);
-        // Neither list holds an entry twice, so equal lengths and
-        // inclusion one way make them equal.
-        if before.len() != after.len() || !before.iter().all(|a| after.contains(a)) {
-            changed(key, len);
-        }
-    }
-    for (key, len, _) in new.iter() {
-        if old.get(key, len).is_none() {
-            changed(key, len);
-        }
-    }
+    let v4 = (old.v4.not_in(&new.v4)).chain(new.v4.not_in(&old.v4));
+    let v6 = (old.v6.not_in(&new.v6)).chain(new.v6.not_in(&old.v6));
+    out.extend(v4.map(|e| e.key().prefix(e.len)));
+    out.extend(v6.map(|e| e.key().prefix(e.len)));
 }
 
 impl PartialEq for VrpSet {
     /// Same VRPs, whatever order they were inserted in.
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len && self.iter().all(|vrp| other.contains(vrp))
+        self.len() == other.len()
+            && self.v4.not_in(&other.v4).next().is_none()
+            && self.v6.not_in(&other.v6).next().is_none()
     }
 }
 
