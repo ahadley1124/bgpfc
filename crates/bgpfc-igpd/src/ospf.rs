@@ -14,7 +14,7 @@ use bgpfc_ospf::engine::{ALL_DESIGNATED_V4, ALL_DESIGNATED_V6, ALL_ROUTERS_V4, A
 use bgpfc_ospf::neighbor::State;
 use bgpfc_ospf::{
     AreaConfig, AreaKind, End, Event, External, ExternalRange, InterfaceConfig, Kind, Manner, Nssa,
-    Ospf, Output, Range, Statics, Stub, Stubnet, Version,
+    Ospf, Output, Range, Restart, Statics, Stub, Stubnet, Version,
 };
 use bgpfc_policy::PrefixList;
 use bgpfc_sys::{RawOptions, RawSocket};
@@ -174,6 +174,10 @@ fn engine_config(o: &igp::Ospf, router: std::net::Ipv4Addr) -> bgpfc_ospf::Confi
         manner: if is_birds { Manner::Bird } else { Manner::Rfc },
         merge_externals: o.merge_externals,
         rfc1583: o.rfc1583,
+        restart: match o.restart {
+            igp::Restart::None => Restart::None,
+            igp::Restart::Helps => Restart::Helps,
+        },
     }
 }
 
@@ -648,6 +652,28 @@ impl Process {
                 designated = designated,
                 backup = backup
             ),
+            Event::Helping {
+                interface,
+                router,
+                period,
+            } => bgpfc_log::info!(
+                "ospf: neighbor restarts with our help",
+                ospf = ospf,
+                neighbor = router,
+                interface = name(*interface),
+                seconds = period
+            ),
+            Event::Helped {
+                interface,
+                router,
+                why,
+            } => bgpfc_log::info!(
+                "ospf: neighbor needs no more help",
+                ospf = ospf,
+                neighbor = router,
+                interface = name(*interface),
+                why = why
+            ),
             Event::Expired {
                 interface,
                 id,
@@ -863,7 +889,7 @@ impl Speaker for Process {
 
     fn has_neighbors(&self) -> bool {
         let mut all = self.engine.interfaces().flat_map(|i| i.neighbors.values());
-        all.any(|n| n.state == State::Full)
+        all.any(bgpfc_ospf::neighbor::Neighbor::is_adjacent)
     }
 
     fn watched(&self) -> Vec<(IpAddr, IpAddr, u32)> {

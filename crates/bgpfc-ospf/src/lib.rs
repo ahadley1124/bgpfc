@@ -20,6 +20,7 @@ mod db;
 pub mod engine;
 mod exchange;
 mod flood;
+mod helper;
 pub mod interface;
 pub mod lsa;
 pub mod neighbor;
@@ -35,7 +36,7 @@ use bgpfc_wire::reader::Truncated;
 
 pub use config::{
     AreaConfig, AreaKind, Config, End, External, ExternalRange, InterfaceConfig, Kind, Manner,
-    Nssa, Range, Statics, Stub, Stubnet,
+    Nssa, Range, Restart, Statics, Stub, Stubnet,
 };
 pub use engine::{At, Drop, Event, Ospf, Output};
 pub use spf::Distances;

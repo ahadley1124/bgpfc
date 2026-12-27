@@ -60,6 +60,15 @@ pub(crate) enum Told {
     Everything,
 }
 
+/// We say that a neighbor is there though it has yet to come back (RFC 3623 §3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Grace {
+    /// Until then.
+    pub(crate) until: Instant,
+    /// What it ends for then.
+    pub(crate) why: &'static str,
+}
+
 /// A neighbor.
 #[derive(Clone, Debug)]
 pub struct Neighbor {
@@ -108,6 +117,8 @@ pub struct Neighbor {
     pub(crate) resend_at: Option<Instant>,
     /// The last sequence number of its signed packets, by kind.
     pub(crate) signed: [Option<u64>; 6],
+    /// It starts again, and we help it.
+    pub(crate) grace: Option<Grace>,
 }
 
 impl Neighbor {
@@ -136,7 +147,15 @@ impl Neighbor {
             unacknowledged: BTreeMap::new(),
             resend_at: None,
             signed: [None; 6],
+            grace: None,
         }
+    }
+
+    /// Whether our LSAs say that it is adjacent: it is, or we help it to start again, and go on
+    /// saying so "regardless of the adjacency's current synchronization state" (RFC 3623 §3).
+    #[must_use]
+    pub const fn is_adjacent(&self) -> bool {
+        matches!(self.state, State::Full) || self.grace.is_some()
     }
 
     /// Forget the exchange: "the Link state retransmission list, Database summary
@@ -161,9 +180,15 @@ impl Neighbor {
 
     /// When something is to be done about it next.
     pub(crate) fn deadline(&self) -> Instant {
+        // One that is gone and helped is not dead again.
+        let first = match self.grace {
+            Some(grace) if self.state == State::Down => grace.until,
+            Some(grace) => grace.until.min(self.dead_at),
+            None => self.dead_at,
+        };
         [self.describe_at, self.ask_at, self.resend_at]
             .into_iter()
             .flatten()
-            .fold(self.dead_at, Instant::min)
+            .fold(first, Instant::min)
     }
 }

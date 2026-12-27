@@ -23,7 +23,6 @@ use crate::config::{AreaKind, BACKBONE, External, Kind, Manner};
 use crate::engine::{At, Ospf};
 use crate::interface::{Interface, InterfaceState};
 use crate::lsa::{FIRST_SEQUENCE, INFINITY, LAST_SEQUENCE, LsType, Lsa, LsaHeader, LsaKey};
-use crate::neighbor::State;
 
 /// `MinLSInterval` (§B), in seconds.
 const MIN_INTERVAL: u32 = 5;
@@ -168,7 +167,9 @@ impl Ospf {
         };
         let lsa = Lsa::build(version, header, &draft.body);
         let header = lsa.header(version);
-        self.install(draft.at, lsa, now);
+        if self.install(draft.at, lsa, now) {
+            self.disturb(draft.at, draft.key, None, now);
+        }
         self.flood(draft.at, draft.key, &header, None, now);
     }
 
@@ -243,7 +244,7 @@ impl Ospf {
     /// Whether the network of `i` leads to others: we are adjacent to its
     /// Designated Router, or are it and adjacent to somebody (§12.4.1.2).
     fn is_transit(&self, i: &Interface) -> bool {
-        let full = |n: &crate::neighbor::Neighbor| n.state == State::Full;
+        let full = crate::neighbor::Neighbor::is_adjacent;
         match i.state {
             InterfaceState::Designated => i.neighbors.values().any(full),
             InterfaceState::Backup | InterfaceState::Other => {
@@ -330,7 +331,7 @@ impl Ospf {
         let own = c.own_end(version);
         let transit = self.is_transit(i);
         if c.kind.is_of_pairs() {
-            let full = i.neighbors.values().filter(|n| n.state == State::Full);
+            let full = i.neighbors.values().filter(|n| n.is_adjacent());
             out.extend(full.map(|n| Link {
                 to: To::Router(n.router, n.interface),
                 own,
@@ -338,7 +339,7 @@ impl Ospf {
             }));
         } else if matches!(c.kind, Kind::Virtual { .. }) {
             // §12.4.1.3.
-            let full = i.neighbors.values().filter(|n| n.state == State::Full);
+            let full = i.neighbors.values().filter(|n| n.is_adjacent());
             out.extend(full.map(|n| Link {
                 to: To::Virtual(n.router, n.interface),
                 own,
@@ -403,9 +404,7 @@ impl Ospf {
         if i.state != InterfaceState::Designated || !self.is_transit(i) {
             return;
         }
-        let full: Vec<_> = (i.neighbors.values())
-            .filter(|n| n.state == State::Full)
-            .collect();
+        let full: Vec<_> = (i.neighbors.values()).filter(|n| n.is_adjacent()).collect();
         let mut routers = vec![self.config.router];
         routers.extend(full.iter().map(|n| n.router));
         // What each has on the link, ours with it.

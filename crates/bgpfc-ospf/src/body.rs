@@ -603,3 +603,64 @@ impl IntraPrefixBody {
         out
     }
 }
+
+/// The body of a grace-LSA (RFC 3623 §A, RFC 5187 §2.2): its router starts again, and asks its
+/// neighbors to go on as if it were there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraceBody {
+    /// For so many seconds since the LSA was made.
+    pub period: u32,
+    /// What for: 0 to 3.
+    pub reason: u8,
+    /// The address of the router on the link. Version 2.
+    pub address: Option<Ipv4Addr>,
+}
+
+impl GraceBody {
+    /// Read one.
+    ///
+    /// # Errors
+    /// It ends within a field, or has no period.
+    pub fn read(body: &[u8]) -> Result<GraceBody, Malformed> {
+        let mut r = Reader::new(body);
+        let (mut period, mut reason, mut address) = (None, 0, None);
+        while !r.is_empty() {
+            let (kind, len) = (r.u16()?, usize::from(r.u16()?));
+            let value = r.take(len)?;
+            // "The TLV is padded to four-octet alignment; padding is not included in the length
+            // field".
+            r.take(len.next_multiple_of(4) - len)?;
+            let four = || {
+                value
+                    .try_into()
+                    .map(u32::from_be_bytes)
+                    .map_err(|_| Malformed)
+            };
+            match kind {
+                1 => period = Some(four()?),
+                2 => reason = *value.first().ok_or(Malformed)?,
+                3 => address = Some(four()?.into()),
+                // "Unrecognized types are ignored."
+                _ => {}
+            }
+        }
+        Ok(GraceBody {
+            period: period.ok_or(Malformed)?,
+            reason,
+            address,
+        })
+    }
+
+    /// The octets.
+    #[must_use]
+    pub fn write(&self) -> Vec<u8> {
+        let mut out = vec![0, 1, 0, 4];
+        out.extend_from_slice(&self.period.to_be_bytes());
+        out.extend_from_slice(&[0, 2, 0, 1, self.reason, 0, 0, 0]);
+        if let Some(address) = self.address {
+            out.extend_from_slice(&[0, 3, 0, 4]);
+            out.extend_from_slice(&address.octets());
+        }
+        out
+    }
+}

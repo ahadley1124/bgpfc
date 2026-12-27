@@ -31,11 +31,23 @@ pub struct Config {
     pub stub_router: bool,
     /// Whose ways it goes.
     pub manner: Manner,
+    /// What we do if a router starts again.
+    pub restart: Restart,
     /// Whether the nearest of the routers that tell of a route from outside is always used, as in
     /// RFC 1583, whatever area it is in (RFC 2328 §16.4.1, §C.1).
     pub rfc1583: bool,
     /// Whether routes from outside that several routers tell of alike are used together.
     pub merge_externals: bool,
+}
+
+/// What there is of the graceful restart of RFC 3623.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Restart {
+    /// Nothing.
+    #[default]
+    None,
+    /// We help a neighbor that starts again (§B.2, `RestartHelperSupport`).
+    Helps,
 }
 
 /// Whose ways to go where there are several.

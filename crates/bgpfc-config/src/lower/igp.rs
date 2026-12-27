@@ -13,7 +13,7 @@ use super::{FILE_START, Lowerer, Named, Once};
 use crate::ast::FibMode;
 use crate::igp::{
     Algorithm, Area, AreaKind, Auth, Config, Fib, Key, LinkKind, Metric, Nssa, Ospf, OspfInterface,
-    Packets, Pair, Redistribute, Statics, Stub,
+    Packets, Pair, Redistribute, Restart, Statics, Stub,
 };
 use crate::parser::{Arg, Statement};
 
@@ -197,6 +197,7 @@ impl Lowerer {
             name: None,
             merge_externals: true,
             rfc1583: false,
+            restart: Restart::None,
             version,
             afi: if version == 2 { Afi::Ipv4 } else { Afi::Ipv6 },
             instance: 0,

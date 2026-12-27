@@ -15,8 +15,8 @@ use crate::config::BACKBONE;
 use crate::engine::{ALL_DESIGNATED_V4, ALL_DESIGNATED_V6, ALL_ROUTERS_V4, ALL_ROUTERS_V6};
 use crate::neighbor::State;
 use crate::{
-    AreaConfig, Config, End, Event, InterfaceConfig, Kind, Manner, Ospf, Output, Path, Statics,
-    Version,
+    AreaConfig, Config, End, Event, InterfaceConfig, Kind, Manner, Ospf, Output, Path, Restart,
+    Statics, Version,
 };
 
 /// When a packet arrives, a number that keeps those of one time in order, the
@@ -126,6 +126,7 @@ impl Net {
             stub_router: false,
             manner: Manner::Rfc,
             rfc1583: false,
+            restart: Restart::Helps,
             merge_externals: true,
         }
     }

@@ -16,7 +16,7 @@ bird-refused.conf:16:1: `bfd` needs a `protocol bfd`
 bird-refused.conf:17:3: filters cannot set `gw` with bgpfcd (the filter, line 17)
     ipv4 { export filter { gw = 10.0.0.1; accept; }; };
     ^
-bird-refused.conf:18:12: bgpfc has no `graceful restart` for OSPF
+bird-refused.conf:18:12: bgpfc has no `graceful restart yes` for OSPF
     graceful restart yes;
              ^
 bird-refused.conf:19:7: bgpfc has no `vpn pe` for OSPF

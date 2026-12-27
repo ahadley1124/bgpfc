@@ -20,7 +20,7 @@ use crate::db::{Db, Seconds};
 use crate::flood::MIN_ARRIVAL;
 use crate::interface::{Interface, InterfaceState, NOBODY, neighbor_identity};
 use crate::lsa::{LsType, LsaKey, MAX_AGE, Scope};
-use crate::neighbor::{Neighbor, State};
+use crate::neighbor::{Grace, Neighbor, State};
 use crate::origin::{Basis, Numbers};
 use crate::packet::{Body, Frame, Header, Hello, Options, encode};
 use crate::spf::Results;
@@ -95,6 +95,24 @@ pub enum Event {
         from: IpAddr,
         /// Why.
         why: Drop,
+    },
+    /// A neighbor starts again and asked for our help (RFC 3623 §3.1).
+    Helping {
+        /// On this interface.
+        interface: u32,
+        /// Its Router ID.
+        router: Ipv4Addr,
+        /// For so many seconds.
+        period: u32,
+    },
+    /// It has that no longer (§3.2).
+    Helped {
+        /// On this interface.
+        interface: u32,
+        /// Its Router ID.
+        router: Ipv4Addr,
+        /// What for.
+        why: &'static str,
     },
     /// A password is not to sign any more (RFC 2328 §D.3).
     Expired {
@@ -490,6 +508,7 @@ impl Ospf {
             stub_router: config.stub_router,
             manner: config.manner,
             merge_externals: config.merge_externals,
+            restart: config.restart,
             rfc1583: config.rfc1583,
             ..self.config.clone()
         };
@@ -581,12 +600,15 @@ impl Ospf {
         };
         let (hello, wait) = (due(i.hello_at), due(i.wait_until));
         let poll = due(i.poll_at);
-        let neighbors: Vec<(Ipv4Addr, Instant)> = (i.neighbors.values())
+        let neighbors: Vec<(Ipv4Addr, bool, Option<Grace>)> = (i.neighbors.values())
             .filter(|n| n.deadline() <= now)
-            .map(|n| (n.router, n.dead_at))
+            .map(|n| (n.router, n.state > State::Down && n.dead_at <= now, n.grace))
             .collect();
-        for (router, dead_at) in neighbors {
-            if dead_at <= now {
+        for (router, is_dead, grace) in neighbors {
+            if let Some(grace) = grace.filter(|g| g.until <= now) {
+                self.end_help(index, router, grace.why, now, out);
+            }
+            if is_dead {
                 self.set_state(index, router, State::Down, "dead timer expired", now, out);
             } else {
                 self.tick_neighbor(index, router, now, out);
@@ -936,6 +958,7 @@ impl Ospf {
         // Another address is another router, or the same one started again.
         let moved = i.neighbors.get(&router).is_some_and(|n| n.address != from);
         if moved {
+            self.end_help(index, router, "address changed", now, out);
             self.set_state(index, router, State::Down, "address changed", now, out);
         }
         let Some(i) = self.interfaces.get_mut(&index) else {
@@ -1031,7 +1054,9 @@ impl Ospf {
         let Some(i) = self.interfaces.get_mut(&index) else {
             return;
         };
-        if !i.config.kind.has_designated() || !i.elect(version, router) {
+        // RFC 3623 §3: "if X was the Designated Router on network segment S when the helping
+        // relationship began, Y maintains X as the Designated Router".
+        if !i.config.kind.has_designated() || i.is_helping() || !i.elect(version, router) {
             return;
         }
         let all: Vec<Ipv4Addr> = i.neighbors.keys().copied().collect();
@@ -1109,7 +1134,7 @@ impl Ospf {
             to: state,
             why,
         }));
-        if state == State::Down {
+        if state == State::Down && n.grace.is_none() {
             i.neighbors.remove(&router);
         }
         // One neighbor less may have been the last to miss them.

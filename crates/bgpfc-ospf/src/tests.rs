@@ -11,6 +11,8 @@ use bgpfc_wire::prefix::Prefix;
 #[cfg(not(miri))]
 mod areas;
 #[cfg(not(miri))]
+mod helped;
+#[cfg(not(miri))]
 mod net;
 mod packets;
 #[cfg(not(miri))]

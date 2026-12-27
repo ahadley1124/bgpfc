@@ -38,7 +38,9 @@ impl Ospf {
     pub(crate) fn is_way_through(&self, area: Ipv4Addr) -> bool {
         self.interfaces.values().any(|i| {
             matches!(i.config.kind, Kind::Virtual { transit, .. } if transit == area)
-                && i.neighbors.values().any(|n| n.state == State::Full)
+                && i.neighbors
+                    .values()
+                    .any(crate::neighbor::Neighbor::is_adjacent)
         })
     }
 

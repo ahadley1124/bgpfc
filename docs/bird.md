@@ -173,9 +173,10 @@ has to be started again itself. `bfd` is that of bgpfcd, with what `protocol bfd
 interface. Its routes are in the first table
 of their kind with all others, go through the filters and to the kernel, and lead to the next hops of BGP, whose
 cost they are. The options of the manual are there but for these, which are refused: an
-`instance` for an interface, `vpn pe`, `graceful restart`, and the algorithms
-`blake2s128`, `blake2s256`, `blake2b256` and `blake2b512`. BIRD helps a neighbor that restarts by
-itself, which bgpfc-igpd does not. Times are in UTC. Where BIRD does not do what an RFC asks for,
+`instance` for an interface, `vpn pe`, `graceful restart yes`, and the algorithms
+`blake2s128`, `blake2s256`, `blake2b256` and `blake2b512`. A neighbor that starts again is helped, as
+in BIRD, unless `graceful restart no` is there; BIRD 3.4.1 with `yes` does not tell its neighbors
+that it starts again, and they lose it all the same. Times are in UTC. Where BIRD does not do what an RFC asks for,
 bgpfc does:
 
 - a password whose time is over is logged, and the last one is used on (RFC 2328 §D.3), where BIRD

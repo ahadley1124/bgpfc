@@ -23,6 +23,8 @@ pub(crate) struct Entry {
     pub(crate) arrived: Seconds,
     /// It is on its way out: kept until every neighbor knows (§14).
     pub(crate) leaving: bool,
+    /// It says something else than the one before it, or there was none.
+    pub(crate) is_news: bool,
     /// When a neighbor got it from us first, or zero.
     pub(crate) told: Seconds,
 }
@@ -79,7 +81,8 @@ impl Db {
     pub(crate) fn install(&mut self, version: Version, lsa: Lsa, now: Seconds) -> bool {
         let header = lsa.header(version);
         let age = header.age.min(MAX_AGE);
-        let entry = Entry {
+        let mut entry = Entry {
+            is_news: false,
             born: now - u32::from(age),
             arrived: now,
             leaving: age == MAX_AGE,
@@ -92,6 +95,7 @@ impl Db {
                 || old.lsa.body() != entry.lsa.body()
         };
         let changed = self.0.get(&header.key).map_or(!entry.leaving, is_new);
+        entry.is_news = changed;
         self.0.insert(header.key, entry);
         changed
     }
