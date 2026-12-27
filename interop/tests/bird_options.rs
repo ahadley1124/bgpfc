@@ -428,3 +428,68 @@ fn rip_with_blake2_between_the_two() {
         );
     }
 }
+
+/// `learn all` of `protocol kernel`: the networks of the interfaces come as routes of the kernel's
+/// too, beside those of `direct`.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn learn_all_does_the_same() {
+    let lab = Lab::new("bole", 136);
+    let (a, them) = (lab.a_link(), lab.b_addr);
+    ip(&lab, &lab.a, &format!("addr add 10.66.0.1/32 dev {a}"));
+    ip(
+        &lab,
+        &lab.a,
+        &format!("addr add 10.67.0.1 peer 10.67.0.2/32 dev {a}"),
+    );
+    for (net, protocol) in [
+        ("default", "static"),
+        ("10.50.0.0/16", "unspec"),
+        ("10.51.0.0/16", "redirect"),
+        ("10.52.0.0/16", "kernel"),
+        ("10.53.0.0/16", "boot"),
+        ("10.54.0.0/16", "static metric 7"),
+    ] {
+        ip(
+            &lab,
+            &lab.a,
+            &format!("route add {net} via {them} proto {protocol}"),
+        );
+    }
+    let text = |learn: &str, more: &str| {
+        format!(
+            "router id {};\nprotocol device {{ }}\n\
+             protocol kernel {{ {learn}; ipv4 {{ export none; import filter {{\n\
+               if krt_source = 3 then bgp_med = krt_metric + 1;\n\
+               if krt_source = 2 && net.len = 24 then preference = 77; accept; }}; }}; }}\n{more}\n",
+            lab.a_addr
+        )
+    };
+    let direct = "protocol direct { ipv4 { import where net.len > 16; }; }\n\
+                  protocol direct lo { interface \"lo\"; ipv4 { preference 99; }; }";
+    let commands = [
+        "show route all",
+        "show route where source = RTS_DEVICE",
+        "show route where source = RTS_INHERIT && krt_source != 2",
+        "show route protocol kernel1",
+    ];
+    // What only the kernel knows, and BIRD's own numbers.
+    let is_ours = |l: &str| {
+        let only_there = ["krt_scope", "krt_prefsrc", "Internal route"];
+        !only_there.iter().any(|w| l.contains(w))
+    };
+    let whole = |route: &String| {
+        let lines = route.split('\t').filter(|l| is_ours(l));
+        lines.collect::<Vec<_>>().join("\t")
+    };
+    for (learn, more) in [("learn", direct), ("learn all", ""), ("learn all", direct)] {
+        let [theirs, ours] = programs(&lab).map(|program| {
+            let r = Running::start(&lab, &program, &text(learn, more));
+            // BIRD looks at the kernel's table once it has begun.
+            std::thread::sleep(Duration::from_secs(3));
+            let said = r.said(&commands);
+            said.iter().map(whole).collect::<Vec<_>>()
+        });
+        assert_eq!(ours, theirs, "{learn}; {more}");
+    }
+}

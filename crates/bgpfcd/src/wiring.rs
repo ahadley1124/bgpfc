@@ -660,7 +660,12 @@ pub(crate) fn origination(config: &bgpfc_config::Config) -> Origination {
         source: n.source,
     };
     // What filters know a route of the kernel's by.
-    let mark = (config.bird.is_some()).then(|| bgpfc_policy::number_of(Known::KrtSource));
+    let mark = |of| {
+        config
+            .bird
+            .as_ref()
+            .and_then(|_| bgpfc_policy::number_of(of))
+    };
     let sources = (config.redistribute.iter()).flat_map(|r| r.sources.iter().copied());
     let (mut networks, mut further) = (BTreeMap::new(), BTreeMap::new());
     for n in config.originate.iter().flat_map(|o| &o.networks) {
@@ -674,7 +679,8 @@ pub(crate) fn origination(config: &bgpfc_config::Config) -> Origination {
     }
     Origination {
         marks: OwnMarks {
-            protocol: mark.flatten(),
+            protocol: mark(Known::KrtSource),
+            metric: mark(Known::KrtMetric),
             sources: sources.collect(),
         },
         networks,

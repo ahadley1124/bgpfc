@@ -746,11 +746,13 @@ pub fn shown(
     extra.own.iter().filter_map(one).collect()
 }
 
-/// The `rtm_protocol` that `extra` of a route of the kernel's has.
+/// Whether `extra` of a route from the kernel's side is that of the network of an interface, of a
+/// `direct` protocol: any other has the `rtm_protocol` of the kernel's route.
 #[must_use]
-pub fn kernel_protocol(extra: Option<&Extra>) -> Option<u32> {
-    let v = extra?.get(number_of(Known::KrtSource)?)?;
-    v.first_chunk().map(|n| u32::from_be_bytes(*n))
+pub fn is_direct(extra: Option<&Extra>) -> bool {
+    let number = number_of(Known::KrtSource);
+    extra
+        .is_some_and(|e| e.source.is_some() && number.is_some_and(|number| e.get(number).is_none()))
 }
 
 impl Seen<'_> {
@@ -773,7 +775,6 @@ impl Seen<'_> {
     }
 
     fn source(&self) -> &'static str {
-        let krt = Known::KrtSource;
         match LocalSource::of(self.from.0) {
             None => "RTS_BGP",
             Some(LocalSource::Originated) => "RTS_STATIC",
@@ -788,11 +789,8 @@ impl Seen<'_> {
                     _ => "RTS_L3VPN",
                 }
             }
-            // The kernel's own, `RTPROT_KERNEL`, are those of interfaces.
-            Some(LocalSource::Redistributed) => match self.own(Attribute::Known(krt)) {
-                Value::Int(2) => "RTS_DEVICE",
-                _ => "RTS_INHERIT",
-            },
+            Some(LocalSource::Redistributed) if is_direct(self.extra()) => "RTS_DEVICE",
+            Some(LocalSource::Redistributed) => "RTS_INHERIT",
             Some(LocalSource::Learned) if self.extra().is_some_and(is_babel) => "RTS_BABEL",
             Some(LocalSource::Learned) => {
                 let kind = self.extra().and_then(igp_kind);
