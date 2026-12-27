@@ -1427,7 +1427,7 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | 9.4 | The election of the Designated Router and the Backup | MUST | done | ospf/interface.rs `elect` | routes.rs `a_network_of_several_has_a_designated_router` |
 | 9.5, 10.5 | Hellos, and what of them has to agree | MUST | done | ospf/engine.rs `hello` | refused.rs |
 | 10.1 to 10.4 | The states of a neighbor, and with whom to be adjacent | MUST | done | ospf/engine.rs, ospf/exchange.rs | sim |
-| 10.6 to 10.9 | Database Description and Link State Request packets | MUST | done | ospf/exchange.rs | sim, with one packet in 8 to 30 lost |
+| 10.6 to 10.9 | Database Description and Link State Request packets | MUST | done | ospf/exchange.rs | sim, with one packet in 8 to 30 lost; routes.rs `a_description_says_that_we_are_heard` |
 | 12.1.6 | Sequence numbers, and what follows the last | MUST | done | ospf/origin.rs `say` | seed `v2-our-own-lsa-from-before` |
 | 12.1.7 | The checksum | MUST | done | ospf/lsa.rs `checksum` | packets.rs `the_checksum_is_that_of_iso_8473` |
 | 12.4 | Which LSAs to originate and when; not within `MinLSInterval`; anew every half an hour | MUST | done | ospf/origin.rs | routes.rs, areas.rs |

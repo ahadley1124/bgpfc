@@ -85,6 +85,31 @@ fn links_of_two_do_without_what_is_not_needed() {
     }
 }
 
+/// §10.6: who describes its database to us has heard us, whether its last Hello said so or not.
+#[test]
+fn a_description_says_that_we_are_heard() {
+    for (version, afi) in ALL {
+        let mut net = Net::new(version, afi);
+        build(
+            &mut net,
+            2,
+            &[link(Kind::PointToPoint, &[(1, 10), (2, 20)])],
+        );
+        net.run(8 * SECOND);
+        for (r, n) in [(1, 2), (2, 1)] {
+            net.with(r, |o, now, out| {
+                o.set_state(1, rid(n), State::Init, "a test", now, out);
+            });
+        }
+        // Long before the next Hello.
+        net.with(2, |o, now, out| {
+            o.start_exchange(1, rid(1), "a test", now, out);
+        });
+        net.run(SECOND / 10);
+        assert_eq!(net.state(1, 1, 2), Some(State::Full), "{version:?}");
+    }
+}
+
 /// An address by itself is an address of the router's, whatever its interface costs.
 #[test]
 fn an_address_by_itself_costs_nothing_more() {
