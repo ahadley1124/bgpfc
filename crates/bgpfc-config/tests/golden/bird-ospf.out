@@ -438,14 +438,24 @@ Config {
                                             longest: Some(
                                                 1400,
                                             ),
+                                            broadcast: true,
+                                        },
+                                        pair: Pair {
+                                            netmask: Some(
+                                                true,
+                                            ),
+                                            address: Some(
+                                                false,
+                                            ),
+                                            no_link_lsa: false,
                                         },
                                     },
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 19,
+                                            line: 20,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 19, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 20, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -478,13 +488,19 @@ Config {
                                             tos: 192,
                                             priority: 7,
                                             longest: None,
+                                            broadcast: false,
+                                        },
+                                        pair: Pair {
+                                            netmask: None,
+                                            address: None,
+                                            no_link_lsa: false,
                                         },
                                     },
                                 ],
                             },
                             Area {
                                 pos: Pos {
-                                    line: 21,
+                                    line: 22,
                                     col: 3,
                                 },
                                 id: 0.0.0.7,
@@ -499,10 +515,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 25,
+                                            line: 26,
                                             col: 5,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 25, col: 5 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 26, col: 5 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -554,6 +570,12 @@ Config {
                                             tos: 192,
                                             priority: 7,
                                             longest: None,
+                                            broadcast: false,
+                                        },
+                                        pair: Pair {
+                                            netmask: None,
+                                            address: None,
+                                            no_link_lsa: false,
                                         },
                                     },
                                 ],
@@ -618,7 +640,7 @@ Config {
                     source: 2,
                     run: Ospf {
                         pos: Pos {
-                            line: 29,
+                            line: 30,
                             col: 1,
                         },
                         name: Some(
@@ -636,7 +658,7 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 30,
+                                    line: 31,
                                     col: 3,
                                 },
                                 id: 0.0.0.0,
@@ -646,10 +668,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 30,
+                                            line: 31,
                                             col: 12,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 30, col: 12 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 31, col: 12 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -692,6 +714,12 @@ Config {
                                             tos: 192,
                                             priority: 7,
                                             longest: None,
+                                            broadcast: false,
+                                        },
+                                        pair: Pair {
+                                            netmask: None,
+                                            address: None,
+                                            no_link_lsa: false,
                                         },
                                     },
                                 ],
@@ -722,7 +750,7 @@ Config {
                     source: 3,
                     run: Ospf {
                         pos: Pos {
-                            line: 32,
+                            line: 33,
                             col: 1,
                         },
                         name: Some(
@@ -740,7 +768,7 @@ Config {
                         areas: [
                             Area {
                                 pos: Pos {
-                                    line: 32,
+                                    line: 33,
                                     col: 64,
                                 },
                                 id: 0.0.0.0,
@@ -750,10 +778,10 @@ Config {
                                 interfaces: [
                                     OspfInterface {
                                         pos: Pos {
-                                            line: 32,
+                                            line: 33,
                                             col: 73,
                                         },
-                                        name: "At { file: \"bird-ospf.conf\", line: 32, col: 73 }",
+                                        name: "At { file: \"bird-ospf.conf\", line: 33, col: 73 }",
                                         among: [
                                             Interface {
                                                 takes: true,
@@ -766,7 +794,9 @@ Config {
                                         cost: Some(
                                             10,
                                         ),
-                                        kind: None,
+                                        kind: Some(
+                                            PointToPoint,
+                                        ),
                                         hello: 10,
                                         dead: 40,
                                         wait: Some(
@@ -784,6 +814,12 @@ Config {
                                             tos: 252,
                                             priority: 7,
                                             longest: None,
+                                            broadcast: false,
+                                        },
+                                        pair: Pair {
+                                            netmask: None,
+                                            address: None,
+                                            no_link_lsa: true,
                                         },
                                     },
                                 ],

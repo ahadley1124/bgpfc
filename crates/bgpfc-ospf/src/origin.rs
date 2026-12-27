@@ -326,10 +326,7 @@ impl Ospf {
         } else {
             c.cost
         };
-        let own = match (version, c.source) {
-            (Version::V2, IpAddr::V4(a)) => a.to_bits(),
-            _ => c.index,
-        };
+        let own = c.own_end(version);
         let transit = self.is_transit(i);
         if c.kind == Kind::PointToPoint {
             let full = i.neighbors.values().filter(|n| n.state == State::Full);
@@ -364,7 +361,7 @@ impl Ospf {
         let version = self.config.version;
         let c = &i.config;
         let options = self.options(c.area);
-        if version == Version::V3 {
+        if version == Version::V3 && !(c.no_link_lsa && c.kind == Kind::PointToPoint) {
             let prefixes = c.addresses.iter().filter_map(|(addr, len)| {
                 let prefix = Prefix::new(*addr, *len)?;
                 Some(PrefixInfo {

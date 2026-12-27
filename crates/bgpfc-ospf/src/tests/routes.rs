@@ -57,6 +57,34 @@ fn two_routers_on_a_link_of_two() {
     }
 }
 
+/// The number of an interface may stand for our end of a link in the place of our address, and a
+/// link may have no link-LSA, whose next hop is then where the Hellos come from (RFC 5340
+/// §4.4.3.8).
+#[test]
+fn links_of_two_do_without_what_is_not_needed() {
+    for (version, afi) in ALL {
+        if (version, afi) == (Version::V3, bgpfc_wire::types::Afi::Ipv4) {
+            // RFC 5838 §2.5: only the link-LSA has the address of IPv4.
+            continue;
+        }
+        let mut net = Net::new(version, afi);
+        net.change = |c| {
+            (c.end, c.mask, c.no_link_lsa) = (crate::End::Number, 0, true);
+        };
+        let links = [
+            link(Kind::PointToPoint, &[(1, 10), (2, 20)]),
+            link(Kind::PointToPoint, &[(1, 10), (2, 20)]),
+            link(Kind::PointToPoint, &[(2, 10), (3, 20)]),
+        ];
+        build(&mut net, 3, &links);
+        net.run(20 * SECOND);
+        net.check().unwrap();
+        let of_links = |(at, ..): &(crate::At, _, _)| matches!(at, crate::At::Link(_));
+        let all = net.routers[&1].database(net.now);
+        assert_eq!(all.filter(of_links).count(), 0);
+    }
+}
+
 /// An address by itself is an address of the router's, whatever its interface costs.
 #[test]
 fn an_address_by_itself_costs_nothing_more() {

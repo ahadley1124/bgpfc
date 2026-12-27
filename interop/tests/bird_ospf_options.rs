@@ -159,16 +159,39 @@ impl Place {
     }
 }
 
-/// What packets of OSPF say of how they are sent: the octet with the DSCP, the TTL, where to, the
-/// kind of packet, and the mask of a Hello; and whether one is longer than `most`.
-fn seen(packets: &[Vec<u8>], most: usize) -> BTreeSet<String> {
+/// What packets of OSPF say of how they are sent: the octet with the DSCP and the TTL; of a Hello
+/// where to, and its mask; and of the others where those go that are not for `neighbor`. None is
+/// longer than `most`.
+fn seen(packets: &[Vec<u8>], neighbor: [u8; 4], most: usize) -> BTreeSet<String> {
     let one = |p: &Vec<u8>| {
         assert!(p.len() <= most, "{} octets", p.len());
+        // Which updates are for one alone depends on who is first.
+        let to = Some(&p[16..20]).filter(|to| **to != neighbor);
         let mask = if p[21] == 1 { &p[44..48] } else { &[] };
-        format!("{:?}", (p[1], p[8], &p[16..20], p[21], mask))
+        format!("{:?}", (p[1], p[8], to, mask))
     };
     // The kernel sends the reports of IGMP as it likes.
     packets.iter().filter(|p| p[9] == 89).map(one).collect()
+}
+
+/// The last router-LSA of version 2 (RFC 2328 §A.4.2) that A made itself in `packets`: its flags
+/// and its links.
+fn links_of_a(packets: &[Vec<u8>]) -> Option<(u8, Vec<[u8; 12]>)> {
+    let updates = packets.iter().filter(|p| p[9] == 89 && p[21] == 4);
+    let mut last = None;
+    for p in updates {
+        let mut rest = &p[48..];
+        while let Some((_, after)) = rest.split_first_chunk::<20>() {
+            let len = usize::from(u16::from_be_bytes([rest[18], rest[19]]));
+            if rest[3] == 1 && rest[8..12] == [192, 0, 2, 1] {
+                let mut links = after[4..len - 20].as_chunks::<12>().0.to_vec();
+                links.sort_unstable();
+                last = Some((after[0], links));
+            }
+            rest = &rest[len..];
+        }
+    }
+    last
 }
 
 /// `said` with the links and networks of each router in an order of their own.
@@ -283,6 +306,24 @@ fn on_the_wire() {
             true,
             256,
         ),
+        (
+            "type ptp; real broadcast;",
+            "type ptp; real broadcast;",
+            true,
+            1500,
+        ),
+        (
+            "wait 2; real broadcast;",
+            "wait 2; real broadcast;",
+            true,
+            1500,
+        ),
+        (
+            "type ptp; ptp netmask no; ptp address no;",
+            "type ptp;",
+            true,
+            1500,
+        ),
     ] {
         let (_b, b_socket) = place.start(bird, (&place.lab.b, 2), &on("BA", theirs));
         let mut both = Vec::new();
@@ -295,7 +336,8 @@ fn on_the_wire() {
             let full = neighbors.iter().any(|l| l.contains("Full/"));
             let log = a.log_text();
             assert_eq!(full, is_full, "{ours} {program:?}\n{neighbors:?}\n{log}");
-            both.push(seen(&packets, most));
+            let seen = seen(&packets, place.lab.b_addr.octets(), most);
+            both.push((seen, links_of_a(&packets)));
             assert!(a.terminate(Duration::from_secs(20)), "it goes on");
             let gone = wait_for(Duration::from_secs(10), || {
                 let routes = birdc(&b_socket, "show ospf neighbors");
@@ -304,6 +346,46 @@ fn on_the_wire() {
             assert!(gone, "{ours}");
         }
         assert_eq!(both[0], both[1], "{ours}");
-        assert!(!both[0].is_empty());
+        assert!(!both[0].0.is_empty() && both[0].1.is_some() == is_full);
+    }
+}
+
+/// Links whose other end stands in the place of a network, or that have none at all.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn links_without_a_network() {
+    let place = Place::new("ol", 133);
+    let (ab, ba) = (place.lab.a_link(), place.lab.b_link());
+    for (ours, theirs, options, full) in [
+        ("10.1.0.1 peer 10.1.0.2", "10.1.0.2 peer 10.1.0.1", "", 1),
+        (
+            "10.1.0.1 peer 10.1.0.2",
+            "10.1.0.2 peer 10.1.0.1",
+            "type ptp; real broadcast; ptp netmask; ptp address no;",
+            1,
+        ),
+        ("10.9.9.1/32", "10.9.9.2/32", "", 0),
+        ("10.9.9.1/32", "10.9.9.2/32", "type ptp;", 1),
+        ("10.1.0.0/31", "10.1.0.1/31", "", 1),
+    ] {
+        for (ns, link, addr) in [(&place.lab.a, &ab, ours), (&place.lab.b, &ba, theirs)] {
+            let made = format!("ip addr flush dev {link} && ip addr add {addr} dev {link}");
+            assert_eq!(sh(&place.lab, ns, &made), "");
+        }
+        let on = |link| {
+            format!(
+                "protocol ospf v2 o {{ ipv4 {{ export none; }}; area 0 {{
+                   interface \"lo\" {{ stub; }};
+                   interface \"{link}\" {{ hello 1; {options} }}; }}; }}"
+            )
+        };
+        let found = place.compare(
+            ours,
+            &on("AB"),
+            [&on("BA"), "protocol ospf o { ipv4; area 0 { }; }"],
+            full,
+        );
+        let there = has(&found, "show route", "192.0.2.2/32");
+        assert_eq!(there, full == 1, "{ours}");
     }
 }

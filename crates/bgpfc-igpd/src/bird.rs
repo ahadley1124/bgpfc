@@ -385,7 +385,9 @@ impl Lines<'_> {
             .first()
             .and_then(|(a, len)| Prefix::new(*a, *len));
         let net = net.filter(|_| p.engine.config().version == Version::V2);
-        let net = net.map_or_else(|| "IID 0".to_owned(), |n| n.to_string());
+        let peer = p.peers.get(&c.index).map(|a| format!("peer {a}"));
+        let net = peer.or(net.map(|n| n.to_string()));
+        let net = net.unwrap_or_else(|| "IID 0".to_owned());
         let (kind, state) = match (c.kind, i.state) {
             (Kind::PointToPoint, _) => ("ptp", "PtP"),
             // NOTE(interop): as BIRD has it, though there is nobody to wait for.
@@ -398,7 +400,10 @@ impl Lines<'_> {
         };
         for text in [
             format!("Interface {} ({net})", c.name),
-            format!("\tType: {kind}"),
+            format!(
+                "\tType: {kind}{}",
+                if c.everybody.is_some() { " (real)" } else { "" }
+            ),
             format!("\tArea: {} ({})", c.area, c.area.to_bits()),
             format!("\tState: {state}"),
             format!("\tPriority: {}", c.priority),

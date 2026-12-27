@@ -384,6 +384,20 @@ pub struct OspfInterface {
     pub bfd: bool,
     /// How packets go and come.
     pub packets: Packets,
+    /// What there is to say of a link of two.
+    pub pair: Pair,
+}
+
+/// What BIRD's language has to say of a link of two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pair {
+    /// `ptp netmask`: whether Hellos have the length of the network's prefix; by default unless
+    /// the link has no network.
+    pub netmask: Option<bool>,
+    /// `ptp address`: whether our address stands for our end of it.
+    pub address: Option<bool>,
+    /// `link lsa suppression`: whether there is no link-LSA for it.
+    pub no_link_lsa: bool,
 }
 
 /// How packets of OSPF go out of an interface and come in, by the options of BIRD's language.
@@ -399,6 +413,8 @@ pub struct Packets {
     pub priority: u32,
     /// `tx length`; that of the interface by default.
     pub longest: Option<u16>,
+    /// `real broadcast`: to the broadcast address in the place of the groups.
+    pub broadcast: bool,
 }
 
 impl Default for Packets {
@@ -411,6 +427,7 @@ impl Default for Packets {
             tos: 0xc0,
             priority: 7,
             longest: None,
+            broadcast: false,
         }
     }
 }

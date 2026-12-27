@@ -599,6 +599,12 @@ Config {
                                             tos: 192,
                                             priority: 7,
                                             longest: None,
+                                            broadcast: false,
+                                        },
+                                        pair: Pair {
+                                            netmask: None,
+                                            address: None,
+                                            no_link_lsa: false,
                                         },
                                     },
                                 ],

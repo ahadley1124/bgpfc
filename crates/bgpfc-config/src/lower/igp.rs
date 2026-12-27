@@ -13,7 +13,7 @@ use super::{FILE_START, Lowerer, Named, Once};
 use crate::ast::FibMode;
 use crate::igp::{
     Algorithm, Area, AreaKind, Auth, Config, Fib, Key, LinkKind, Metric, Ospf, OspfInterface,
-    Packets, Redistribute, Stub,
+    Packets, Pair, Redistribute, Stub,
 };
 use crate::parser::{Arg, Statement};
 
@@ -426,6 +426,7 @@ impl Lowerer {
             ignore_mtu: false,
             bfd: false,
             packets: Packets::default(),
+            pair: Pair::default(),
             auth: Auth::None,
         };
         for t in s.block.iter().flatten() {

@@ -1431,6 +1431,7 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | 12.1.7 | The checksum | MUST | done | ospf/lsa.rs `checksum` | packets.rs `the_checksum_is_that_of_iso_8473` |
 | 12.4 | Which LSAs to originate and when; not within `MinLSInterval`; anew every half an hour | MUST | done | ospf/origin.rs | routes.rs, areas.rs |
 | 12.4.3 | Summary-LSAs, address ranges | MUST | done | ospf/spf.rs `summaries` | areas.rs `a_range_goes_out_as_one` |
+| 12.4.1.1 | A link of two in the router-LSA: our address on it, or the interface's number | MUST | done (the number with `ptp address no` of BIRD's language alone) | ospf/config.rs `own_end` | interop bird_ospf_options `links_without_a_network` |
 | 13, 13.1 to 13.7 | Flooding: what is newer, to whom, acknowledged and sent again | MUST | done | ospf/flood.rs | sim |
 | 13.4 | Self-originated LSAs that come back | MUST | done | ospf/origin.rs `answer_own` | routes.rs `a_router_that_starts_again_catches_up` |
 | 14, 14.1 | Aging, and flushing | MUST | done | ospf/flood.rs `sweep`, `expire`, `let_go`; engine.rs `stops_at` | routes.rs `an_lsa_is_told_anew_and_an_old_one_goes`, `a_router_that_stops_is_gone_at_once_whatever_it_said_before` |
@@ -1454,6 +1455,7 @@ its "must". `sim` stands for the simulated networks of `ospf/tests/`.
 | 5340 §4.2.1 | The Interface ID in Hellos; the options | MUST | done | ospf/engine.rs `say_hello` | packets.rs `a_hello_is_laid_out_as_in_the_figures` |
 | 5340 §4.2.2 | What of a packet has to be right | MUST / SHOULD | done | ospf/engine.rs `take`, sys/raw.rs | |
 | 5340 §4.4.3.8, §4.4.3.9 | Link-LSAs and intra-area-prefix-LSAs, NU and LA prefixes not copied | SHOULD (NOT) | done | ospf/origin.rs | sim |
+| 5340 §4.4.3.8 | A link of two may have no link-LSA | MAY | done (`link lsa suppression` of BIRD's language) | ospf/origin.rs `draft_network` | routes.rs `links_of_two_do_without_what_is_not_needed` |
 | 5340 §4.5 | Unknown LSAs are flooded as their U-bit and scope say | MUST | done | ospf/engine.rs `place` | seed `v3-unknown-types` |
 | 5340 §4.7 | Virtual links | | todo | | |
 | 5340 §4.8.1 | Routers without the R-bit or V6-bit are not gone through; NU prefixes ignored | MUST / SHOULD NOT | done | ospf/spf.rs | |

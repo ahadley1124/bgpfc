@@ -15,7 +15,7 @@ use crate::config::BACKBONE;
 use crate::engine::{ALL_DESIGNATED_V4, ALL_DESIGNATED_V6, ALL_ROUTERS_V4, ALL_ROUTERS_V6};
 use crate::neighbor::State;
 use crate::{
-    AreaConfig, Config, Event, InterfaceConfig, Kind, Manner, Ospf, Output, Path, Version,
+    AreaConfig, Config, End, Event, InterfaceConfig, Kind, Manner, Ospf, Output, Path, Version,
 };
 
 /// When a packet arrives, a number that keeps those of one time in order, the
@@ -40,6 +40,8 @@ pub(super) struct Net {
     /// By number, which is also the interface index of every router on it.
     pub(super) links: BTreeMap<usize, Link>,
     pub(super) auth: Auth,
+    /// What is another in the configuration of every interface.
+    pub(super) change: fn(&mut InterfaceConfig),
     pub(super) now: Instant,
     /// Packets on their way.
     queue: BinaryHeap<Reverse<Item>>,
@@ -97,6 +99,7 @@ impl Net {
             routers: BTreeMap::new(),
             links: BTreeMap::new(),
             auth: Auth::None,
+            change: |_| {},
             now: Instant::now(),
             queue: BinaryHeap::new(),
             count: 0,
@@ -154,7 +157,7 @@ impl Net {
             Version::V2 => addr,
             Version::V3 => link_local(router, l),
         };
-        InterfaceConfig {
+        let mut config = InterfaceConfig {
             index: u32::try_from(l).unwrap(),
             name: format!("link{l}"),
             area,
@@ -172,7 +175,13 @@ impl Net {
             ignore_mtu: false,
             source,
             addresses: vec![(addr, network(self.afi, l).prefix_len())],
-        }
+            mask: network(self.afi, l).prefix_len(),
+            end: End::Address,
+            everybody: None,
+            no_link_lsa: false,
+        };
+        (self.change)(&mut config);
+        config
     }
 
     /// Put in a link, or bring one up again.

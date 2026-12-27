@@ -75,6 +75,7 @@ struct Port {
     kind: Option<igp::LinkKind>,
     stub: bool,
     packets: igp::Packets,
+    pair: igp::Pair,
     authentication: Authentication,
     keys: Vec<Password>,
 }
@@ -333,6 +334,7 @@ impl Reader<'_, '_> {
             kind: None,
             stub: false,
             packets: igp::Packets::default(),
+            pair: igp::Pair::default(),
             authentication: Authentication::None,
             keys: Vec::new(),
         };
@@ -348,6 +350,7 @@ impl Reader<'_, '_> {
             }
             if !self.port_option(o, &mut port)?
                 && !self.packet_option(&mut port.packets)?
+                && !self.v2_option(o, &mut port)?
                 && !self.rare_port_option(o, &mut port)?
             {
                 return Err(self.p.words.unexpected("an option of an interface")?);
@@ -477,6 +480,26 @@ impl Reader<'_, '_> {
         Ok(true)
     }
 
+    /// Those of version 2 alone.
+    fn v2_option(&mut self, o: &Ospf, port: &mut Port) -> Read<bool> {
+        let what = if self.phrase("real broadcast")? {
+            port.packets.broadcast = self.switch()?;
+            "Real broadcast"
+        } else if self.phrase("ptp netmask")? {
+            port.pair.netmask = Some(self.switch()?);
+            "PtP netmask"
+        } else if self.phrase("ptp address")? {
+            port.pair.address = Some(self.switch()?);
+            "PtP address"
+        } else {
+            return Ok(false);
+        };
+        if o.is_v3 {
+            return Err(self.p.wrong(format!("{what} option requires OSPFv2")));
+        }
+        Ok(true)
+    }
+
     /// Those that make no difference to routes, or that there is nothing for here.
     fn rare_port_option(&mut self, o: &mut Ospf, port: &mut Port) -> Read<bool> {
         if self.phrase("poll")? {
@@ -498,7 +521,7 @@ impl Reader<'_, '_> {
             if !o.is_v3 {
                 return Err(self.p.wrong("Link LSA suppression option requires OSPFv3"));
             }
-            self.if_on(o, "link lsa suppression")?;
+            port.pair.no_link_lsa = self.switch()?;
         } else if self.phrase("neighbors")? {
             self.p.words.expect("{")?;
             while !self.p.words.sign("}")? {
@@ -513,11 +536,7 @@ impl Reader<'_, '_> {
                     .push(("ecmp weight", self.p.words.last().clone()));
             }
         } else {
-            let switches = ["real broadcast", "ptp netmask", "ptp address"];
-            let Some(what) = self.one_of(&switches.map(|s| (s, s)))? else {
-                return Ok(false);
-            };
-            self.if_on(o, what)?;
+            return Ok(false);
         }
         Ok(true)
     }
@@ -666,6 +685,7 @@ impl Lower<'_> {
             priority: i.priority,
             ignore_mtu: false,
             packets: i.packets,
+            pair: i.pair,
             auth,
         }
     }
