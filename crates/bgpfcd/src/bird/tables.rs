@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use bgpfc_birdc::attribute;
 use bgpfc_birdc::command::{Destination, ShowRoute, Stats, Tables};
 use bgpfc_birdc::reply::{Out, code};
 use bgpfc_config::Config;
@@ -227,7 +228,7 @@ const ASPAS: Look<Providers> = Look {
         if all.is_empty() {
             all.push("0".to_owned());
         }
-        Some(format!("\taspa_providers: {}", all.join(" ")))
+        Some(attribute::lines("aspa_providers", &all.join(" ")).join("\n"))
     },
     seen: |a| Net::Aspa(a.0),
 };

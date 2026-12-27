@@ -315,6 +315,12 @@ numbers. What differs:
 - A list of communities that a filter has left empty is not among the attributes of `show route all`,
   where BIRD has its name with nothing after it. Neither sends one.
 - The communities of a route are in order, where BIRD has them as they came and were added.
+- A string of the user's own with more than 500 characters is cut in `show route all`, where BIRD 3.4.1
+  has the value of another attribute in its place. Longer paths, and lists of clusters and of the
+  providers of an ASPA record, end with `...` in both, and lists of communities go on in the next line.
+- `eval` answers what BIRD 3.4.1 finds too long, and says nothing for.
+- A `bgp_cluster_list` or `bgp_originator_id` that a filter gives a route of our own is not kept: a
+  route reflector makes them (RFC 4456 §8).
 - `Internal route handling values` are BIRD's numbers for its routes, of which there are none here: they
   are 0.
 - `Route change stats` have `---` for what bgpfcd does not count: what was exported, and what a

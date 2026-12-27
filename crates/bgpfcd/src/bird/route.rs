@@ -8,6 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Instant;
 
+use bgpfc_birdc::attribute;
 use bgpfc_birdc::command::{Channel, Destination, Exports, Protocols, ShowRoute, Stats, Tables};
 use bgpfc_birdc::reply::code;
 use bgpfc_config::ast as config;
@@ -631,8 +632,10 @@ impl Shown<'_> {
     /// The attributes, in the order of their codes.
     fn attributes(&self, r: &RouteReport, out: &mut dyn Out) -> io::Result<()> {
         let a = &*r.attrs;
-        let mut say =
-            |name: &str, value: &str| out.line(code::ATTRIBUTE, &format!("\t{name}: {value}"));
+        let mut say = |name: &str, value: &str| {
+            let lines = attribute::lines(name, value);
+            (lines.iter()).try_for_each(|line| out.line(code::ATTRIBUTE, line))
+        };
         let to = a.next_hop_addr();
         let is_flow = matches!(net_of(r), Net::Flow(_));
         let found = self.recursive(r).filter(|_| !is_flow);

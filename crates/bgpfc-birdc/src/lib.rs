@@ -5,6 +5,7 @@
 //! client. None of this is BIRD's code: it follows its documentation and what it answers.
 #![forbid(unsafe_code)]
 
+pub mod attribute;
 pub mod command;
 pub mod reply;
 pub mod table;
