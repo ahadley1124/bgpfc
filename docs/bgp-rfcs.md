@@ -348,6 +348,11 @@ What BGP works with, listed so that what is not planned is written down too.
 | [5340](https://datatracker.ietf.org/doc/html/rfc5340) | OSPF for IPv6 | PS; updated by 6845, 6860, 7503, 8362, 9454 | `partial` | `ospf v3`; no virtual links, one interface to a link. |
 | [5838](https://datatracker.ietf.org/doc/html/rfc5838) | Support of Address Families in OSPFv3 | PS; updated by 6969, 7949, 8362, 9454 | `partial` | `family ipv4`; one MTU for both families. |
 | [7166](https://datatracker.ietf.org/doc/html/rfc7166) | Supporting Authentication Trailer for OSPFv3 | PS | `done` | `key`. |
+| [2453](https://datatracker.ietf.org/doc/html/rfc2453) | RIP Version 2 | Internet Standard; updated by 4822 | `done` | `protocol rip` of a file in BIRD's language ([`bird.md`](bird.md)). |
+| [1058](https://datatracker.ietf.org/doc/html/rfc1058) | Routing Information Protocol | Historic; updated by 1388, 1723 | `partial` | `version 1`: networks by their class and hosts alone, as BIRD. |
+| [2080](https://datatracker.ietf.org/doc/html/rfc2080) | RIPng for IPv6 | PS | `done` | `protocol rip ng`; queries of neighbors alone are answered. |
+| [2091](https://datatracker.ietf.org/doc/html/rfc2091) | Triggered Extensions to RIP to Support Demand Circuits | PS | `done` | `demand circuit`; farther routes are not kept, as in BIRD. |
+| [4822](https://datatracker.ietf.org/doc/html/rfc4822) | RIPv2 Cryptographic Authentication | PS | `done` | `authentication cryptographic`. |
 | [1195](https://datatracker.ietf.org/doc/html/rfc1195) | Use of OSI IS-IS for routing in TCP/IP and dual environments | PS; updated by 1349, 5302, 5304 | `partial` | The IGP daemon, [`igp.md`](igp.md): no OSI routing, no narrow metrics. |
 | [5305](https://datatracker.ietf.org/doc/html/rfc5305) | IS-IS Extensions for Traffic Engineering | PS; updated by 5307, 8918 | `done` | Wide metrics; what else is said of links is kept and passed on. |
 | [5308](https://datatracker.ietf.org/doc/html/rfc5308) | Routing IPv6 with IS-IS | PS; updated by 7775 | `done` | `family`. |

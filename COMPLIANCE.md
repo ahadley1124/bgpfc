@@ -19,7 +19,9 @@ One row per MUST / SHOULD / MAY in each in-scope RFC (AGENTS.md §6).
   `crates/bgpfc-rib/tests/`),
   `ospf/` is `crates/bgpfc-ospf/src/` (`routes.rs`, `areas.rs`, `refused.rs` and
   `packets.rs` are its tests), `isis/` is `crates/bgpfc-isis/src/` ("isis
-  routes.rs" and so on are its tests), `igp/` is `crates/bgpfc-igp/src/`, `policy/` is `crates/bgpfc-policy/src/` ("policy tests" are
+  routes.rs" and so on are its tests), `igp/` is `crates/bgpfc-igp/src/`, `rip/` is
+  `crates/bgpfc-rip/src/` (`routes.rs`, `demand.rs`, `refused.rs` and `packets.rs` are its
+  tests), `policy/` is `crates/bgpfc-policy/src/` ("policy tests" are
   `crates/bgpfc-policy/src/tests.rs`), `fib/` is `crates/bgpfc-fib/src/`,
   `sys/` is `crates/bgpfc-sys/src/`, `rpki/` is `crates/bgpfc-rpki/src/`
   ("rpki properties" are `crates/bgpfc-rpki/tests/properties.rs`), `rtr/`
@@ -1555,6 +1557,81 @@ stands for the simulated networks of `isis/tests/`.
 | 6232 §3 | Who gets one that does not say so adds itself and the sender | SHOULD | todo | | |
 | 6232 §3, 6233 §3 | An LSP that is alive does not say so, or is dropped | MUST | done | isis/flood.rs `check_purge` | isis refused.rs |
 | 6233 §3 | With authentication, a purge has no more than it may | MUST | done | isis/flood.rs `check_purge` | isis refused.rs |
+
+## RFC 2453 / 1058 — RIP
+
+`bgpfc-igpd` runs it for the `rip` protocols of a file in BIRD's language; the protocol is in
+`bgpfc-rip`, and shared with RIPng. The RFCs are older than the use of capitals: "MUST" stands for
+their "must", and `info` for what they describe. Wherever they leave a choice it is BIRD's. `net`
+stands for the simulated networks of `rip/tests/`.
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 2453 3.4.3 | Split horizon, with and without poisoned reverse, or neither, by interface | info | done | rip/send.rs `listed` | routes.rs `nobody_counts_to_infinity_with_split_horizon` |
+| 2453 3.4.4, 3.10.1 | Triggered updates with what changed, gathered, and with a time between them | MUST | done (5 seconds or half of the update time, as BIRD) | rip/engine.rs `tick`, `trigger` | routes.rs `triggered_updates_have_what_changed_and_wait_for_each_other` |
+| 2453 3.6 | The header, and entries of twenty octets, 25 at the most | MUST | done (`tx length` may allow more) | rip/packet.rs, rip/send.rs `page` | packets.rs, routes.rs `a_table_goes_out_in_packets_of_25` |
+| 2453 3.8 | An update every 30 seconds, not in step with others | MUST | done (a clock that load does not move, and a random start) | rip/engine.rs `start`, `tick` | net |
+| 2453 3.8 | A route times out after 180 seconds, and is told of as gone for 120 more | info | done | rip/learn.rs `sweep` | routes.rs `what_is_gone_is_told_for_the_garbage_time` |
+| 2453 3.9.1 | A request for everything is answered with it, with split horizon, to the address and port that it is from | info | done | rip/send.rs `answer` | packets.rs `a_query_for_some_routes_is_answered` |
+| 2453 3.9.1 | One for some routes with their metrics, without split horizon; none without entries | info | done (BIRD answers none) | rip/send.rs `answer` | the same |
+| 2453 3.9.2 | A response is not from another port, nor from off the link, nor our own | MUST | done | rip/engine.rs `take` | refused.rs `packets_from_anywhere_else_are_dropped` |
+| 2453 3.9.2 | An entry with a destination or a metric that is none is ignored alone, and logged | info | done (a metric of 0 is taken, as BIRD sends it if told to) | rip/learn.rs `metric_over` | refused.rs `entries_that_say_nothing_are_ignored_alone` |
+| 2453 3.9.2 | What a response does to a route | info | done (equally near neighbors are kept as well, for several next hops) | rip/learn.rs `update` | net |
+| 2453 3.9.2 | An equally near neighbor is gone to once a route is halfway to its end | info | n/a: it is kept beside the first | | |
+| 2453 3.10.2, 4.6 | A response has the version of the request | SHOULD | deviates: that of the interface, as BIRD | rip/send.rs | |
+| 2453 4.1 | A password in the first entry | info | done | rip/auth.rs | packets.rs `a_password_is_the_first_entry` |
+| 2453 4.2 | The route tag is kept | MUST | done (none for several next hops that differ in it) | rip/learn.rs `route` | |
+| 2453 4.3, 1058 3.2 | Towards version 1 no subnet or supernet that it could take for something else | MUST | done (networks by their class and hosts alone) | rip/send.rs `listed` | routes.rs `version_1_leaves_out_what_it_has_no_words_for` |
+| 1058 3.2 | The mask of an interface for subnets of the network that it is in | info | deviates: networks by their class and hosts, as BIRD | rip/send.rs `len_by_class` | |
+| 1058 3.4 | Version 0 is ignored, and entries with something where zeros have to be | MUST | done (`check zero no` takes these) | rip/packet.rs, rip/learn.rs `read` | refused.rs `version_1_has_no_masks` |
+| 2453 4.4 | A next hop that is not on the link stands for the sender | SHOULD | done | rip/learn.rs `reachable` | refused.rs `entries_that_say_nothing_are_ignored_alone` |
+| 2453 4.5, 5.1 | Multicast, broadcast, and which versions are sent and taken, by interface | SHOULD | done | config/bird/rip.rs | config/bird/rip.rs |
+
+## RFC 2080 — RIPng
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 2.1 | Port 521, and entries with a prefix, a tag, a length and a metric | MUST | done | rip/packet.rs | packets.rs `an_entry_of_ripng_is_as_in_the_figure` |
+| 2.1 | As many entries as the MTU has room for | info | done (`tx length`) | rip/send.rs `page` | net |
+| 2.1.1 | An entry with the next hop of those after it: a link-local address, or `::` for the sender | MUST | done | rip/send.rs `put`, rip/learn.rs `said` | packets.rs `next_hops_of_ripng_come_before_their_routes`, refused.rs `a_next_hop_of_ripng_is_for_those_after_it` |
+| 2.3 to 2.5 | As RFC 2453 §3.8 to §3.10 | | done | | net, in both |
+| 2.4.1 | A query from off the link is answered from a global address | info | deviates: neighbors alone are answered | rip/engine.rs `take` | |
+| 2.4.2 | A response is from a link-local address and from the port, and has the hop limit 255 | MUST | done (`ttl security no` does without the last) | rip/engine.rs `take` | refused.rs `packets_from_anywhere_else_are_dropped` |
+| 2.5.2 | No link-local prefix in an entry | MUST NOT | done | rip/engine.rs `tell` | |
+| 2.6 | Split horizon by interface | SHOULD | done | rip/send.rs `listed` | net |
+
+## RFC 2091 — Triggered RIP for demand circuits
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 3 | What was learned so does not time out | MUST NOT | done | rip/learn.rs `learn` | demand.rs `nothing_is_said_while_nothing_changes` |
+| 3.2 | All alternative routes are kept | SHOULD | deviates: those that are equally near alone, as BIRD | rip/learn.rs `update` | |
+| 3.3 | Split horizon with poisoned reverse | MUST | done, whatever is configured | rip/send.rs `listed` | |
+| 3.5 | A packet that is sent again is made from the table as it is | MUST | done (one on its way at a time) | rip/send.rs `send_again` | demand.rs `a_table_arrives_whole_over_a_bad_line` |
+| 4, 5.1 | Commands 9, 10 and 11 with an update header of version 1; others are discarded | MUST | done | rip/packet.rs | packets.rs `an_update_header_is_as_in_the_figure` |
+| 4.2 | An update with the Flush flag at the start and for a request, with routes or without, then the rest without | MUST | done (BIRD sends none without routes, and is asked for ever) | rip/send.rs `send_next` | demand.rs `a_request_is_answered_without_any_routes` |
+| 4.2 | None has routes at the start | SHOULD NOT | deviates: it has, as with BIRD | | |
+| 4.3 | Every update is acknowledged with its number and flag | MUST | done | rip/send.rs `acknowledge` | demand.rs |
+| 5.1 | A number for each new update | MUST | done (another one for one that is sent again, as BIRD, as it may have other routes) | rip/send.rs `send_again` | demand.rs `a_table_arrives_whole_over_a_bad_line` |
+| 5.3 | No next hop | MUST | done | rip/send.rs `listed` | |
+| 6.1 | The Flush flag has what was learned time out | info | done | rip/learn.rs `let_expire` | demand.rs `routes_of_before_a_restart_time_out` |
+| 6.2 | That a route is gone is not forgotten before every neighbor has heard it | MUST | done | rip/learn.rs `sweep` | demand.rs `a_loss_waits_for_a_line_that_is_dead` |
+| 6.3 | A limit to how often something is sent again | SHOULD | deviates: until the link goes, as BIRD | | |
+
+## RFC 4822 / 2082 — RIP cryptographic authentication
+
+| RFC § | Requirement (short) | Level | Status | Code | Test |
+|---|---|---|---|---|---|
+| 2 | Several security associations of an interface at once, each with its key ID, algorithm, key and times | MUST | done | rip/auth.rs `Secret` | routes.rs `keys_are_rolled_over_and_the_last_one_stays` |
+| 2.2 | Sequence numbers do not decrease, and those of each sender and key are kept | MUST NOT / SHOULD | done | rip/send.rs `number_anew`, rip/engine.rs `take` | refused.rs `a_packet_from_before_is_refused` |
+| 2.3.2 | What is not authentic is discarded and logged | MUST / SHOULD | done | rip/engine.rs `take` | packets.rs, routes.rs `signed_networks_work_and_strangers_are_kept_out` |
+| 2.3.2 | The first packet of a router that knows no number has 0, which is taken from one that nothing is known from | MUST / SHOULD | done | rip/send.rs `put_out`, rip/engine.rs `take` | packets.rs `digests_are_those_of_bird` |
+| 2.4 | Keyed MD5 | MUST | done (the length 20 is sent and 16 taken too, as BIRD) | rip/auth.rs | the same |
+| 2.5 | HMAC-SHA-1, and with SHA-256, SHA-384 and SHA-512 | MUST / SHOULD | done (what BIRD signs with a key longer than a digest is taken too) | rip/auth.rs | packets.rs `a_long_key_is_hashed` |
+| 5.1 | That a key expires is logged with its ID and the interface | MUST | done | rip/engine.rs `look_at_passwords` | routes.rs `keys_are_rolled_over_and_the_last_one_stays` |
+| 5.1 | The last key is used on once it has expired | SHOULD | done | rip/auth.rs `current` | the same |
+| 5.1 | Packets under the old and the new key while keys change | SHOULD | todo | | |
+| 5.1 | A knob to fail then | SHOULD | todo | | |
 
 ## RFC 9552 — BGP Link-State
 
