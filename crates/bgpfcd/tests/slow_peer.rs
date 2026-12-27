@@ -93,7 +93,8 @@ fn establish(listener: &TcpListener, n: u8, d: &Daemon) -> TcpStream {
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
     let open = OpenMessage::new(
         Asn(65_000 + u32::from(n)),
-        HoldTime::new(90).unwrap(),
+        // None: the tests send no KEEPALIVE, however long they take.
+        HoldTime::ZERO,
         RouterId::new(0xc000_0200 + u32::from(n)).unwrap(),
         vec![Capability::Multiprotocol(AddressFamily::IPV4_UNICAST)],
     );
