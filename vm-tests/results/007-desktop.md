@@ -7,7 +7,7 @@ running. Median of 5 runs (smallest to largest).
 **Not the request's table:** a public RouteViews dump of 2026-12-26 08:00, 43 IPv4 and 39 IPv6 sessions, 28,507,431 routes
 (1,158,859 + 293,543 nets), accept-all filters.
 
-**So far:** points 1 and 2. Point 3: the first try did not count (below), to be run again. Points 4 and 5: to come.
+**So far:** points 1, 2 and 3. Points 4 and 5: to come.
 
 ## 1. Load, memory and loss
 
@@ -93,14 +93,49 @@ Memory: `Rss` + `Swap` counts; the peak (`VmHWM`) stands beside it.
 `threads` 1, 2, 4, 8 and 12, after the load, the loss, the return (and, for 1 and 4, the loss of three): **0 differences** from BIRD
 2.20.1 in every run. No session was lost that the test did not reset, and every event came to its end.
 
-## 3. BIRD's file for both daemons: not yet
+## 3. BIRD's file for both daemons, filters and ROAs
 
-Both tries ended without a result: with the real filters and ROAs, BIRD (the reference) had not finished sending after the reload
-of the filters within the limit of 900 s, and the bench then throws the whole run away. It will be run again with the reload apart
-from the rest.
+1,052,752 ROAs. Median of 5 runs (smallest to largest), except where 1 run is said.
+
+| | bgpfcd, BIRD's file | BIRD 2.20.1 |
+|---|---|---|
+| load of everything | 33.91 s (32.74 to 34.31) | 590.63 s (586.60 to 596.96) |
+| largest session lost | 311 ms (308 to 317) | 16.32 s (15.75 to 16.37) |
+| it comes back | 2.74 s (2.60 to 2.80) | 36.27 s (35.77 to 38.64) |
+| memory, everything | 1649 MB (1643 to 1651) | 8320 MB (8318 to 8320) |
+| all filters reloaded | 14.40 s (13.93 to 14.47) | 1173.81 s (**1 run**) |
+| processor time of the reload | 160.3 s | 1173.7 s |
+
+The reload was measured apart from the other three, without a reference daemon, with a limit of 3600 s (bgpfcd) and 5400 s
+(BIRD): with the usual 900 s BIRD does not finish. For BIRD that is one run only.
+
+**One thing differs, in every check run: what `show route` answers.** 8 nets (5 when only they are loaded) have several hundred
+communities each. BIRD writes such a list over several lines. bgpfcd writes it as one line, longer than the 4096 bytes that
+`birdc` takes for a line of a reply (`client/client.c`), and `birdc` drops it: **the route is shown without its communities.** What
+bgpfcd sends its neighbors has them, and no difference from BIRD was found there. Seen with BIRD 2.20.1's `birdc`, with 8d15a50.
+The bench counts this as a failed check, so these runs gave bgpfcd no passing result, although the timed rounds themselves had
+no failure.
+
+### Lines of the logs at `warn` or above (point 3 only; 6 runs of each)
+
+| | kind | count |
+|---|---|---|
+| bgpfcd, load, loss, return | WARN `rib: peer thread gone` | 2978 |
+| bgpfcd, the same | ERROR `malformed update`, Malformed AS_PATH, treat-as-withdraw | 264 (44 in every run) |
+| bgpfcd, the same | WARN `running as root` | 6 |
+| bgpfcd, the same | WARN `connect failed` | 6 |
+| bgpfcd, load and reload | WARN `rib: peer thread gone` | 4926 |
+| BIRD, load, loss, return | WARN missing link-local address | 246 |
+| BIRD, the same | WARN slow I/O loop cycle | 6 |
+
+BIRD's log as configured here does not have the class in which it writes what a neighbor sent wrongly, so that no line of it is
+about the AS paths says nothing. The routes compare as equal. The counts of `peer thread gone` differ much from run to run
+(44 to 990 in the first set); why was not looked into.
+
+No session was lost that the test did not reset.
 
 ## Not here yet
 
-- Lines of the logs at `warn` or above: the bench did not keep the logs of these runs. A later run keeps them.
-- Commands answered differently by BIRD and bgpfcd: the bench's command test failed for BIRD itself on this table (its `count`
+- Lines of the logs at `warn` or above for points 1 and 2: the bench did not keep the logs of those runs.
+- Other commands answered differently: the bench's command test failed for BIRD itself on this table (its `count`
   did not hold the number asked for) and was left out.
