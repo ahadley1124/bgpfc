@@ -5,6 +5,10 @@ first. If it runs on `58cc544` already, go on with that: what came since makes n
 
     git fetch origin main && git checkout --detach 8d15a50
 
+**Not begun yet?** Then take `627945c` instead, the tip of `main` at 01:38 UTC: number 107 in it keeps the session of a
+neighbor that has read again when its routes have very long attributes, which point 4 is about. If it has begun, go on: with the
+routes of real tables both do the same.
+
 It has numbers 1 to 98 of requests 005 and 006, with the repairs that came of interop, the change for neighbors that read slowly (number 88) included. That came right
 after the rest, so there is this one request in place of the two that were announced.
 
