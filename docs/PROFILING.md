@@ -482,22 +482,32 @@ many whatever the size of the table is. The calls and allocations are those with
 
 | One | Instructions, 50,000 | 800,000 | Calls | Allocations |
 |---|---|---|---|---|
-| route to a new destination | 19,093 | 19,291 | 313 | 19 |
-| route again as it was | 9,012 | 8,735 | 139 | 6 |
-| route behind the best that changes | 11,108 | 11,091 | 187 | 6 |
-| best route that changes | 21,466 | 21,753 | 370 | 18 |
-| best route withdrawn | 19,089 | 19,448 | 329 | 21 |
-| other route withdrawn | 5,039 | 5,183 | 92 | 3 |
-| only route withdrawn | 9,842 | 9,837 | 167 | 7 |
-| look at the routes of a destination | 814 | 808 | 13 | 1 |
-| longest match | 287 | 281 | 3 | 0 |
-| VRP that changes, of one for every second destination | 115,441 | 78,911 | 769 | 83 |
-| neighbor without a route that goes | 2,748 | 2,765 | 52 | 1 |
-| route that a changed import policy marks otherwise | 10,077 | | 168 | 5 |
+| route to a new destination | 19,139 | 19,015 | 310 | 20 |
+| route again as it was | 8,196 | 8,442 | 138 | 7 |
+| route behind the best that changes | 11,127 | 10,806 | 187 | 7 |
+| best route that changes | 21,553 | 21,540 | 369 | 19 |
+| best route withdrawn | 18,126 | 18,101 | 317 | 20 |
+| other route withdrawn | 4,029 | 4,007 | 72 | 2 |
+| only route withdrawn | 9,251 | 9,823 | 159 | 6 |
+| look at the routes of a destination | 814 | 809 | 13 | 1 |
+| longest match | 287 | 282 | 3 | 0 |
+| VRP that changes, of one for every second destination | 116,353 | 79,496 | 764 | 83 |
+| counts of a neighbor | 2,167 | 2,167 | 43 | 5 |
+| neighbor without a route that goes | 2,892 | 2,908 | 53 | 1 |
+| route that a changed import policy marks | 9,083 | 8,925 | 156 | 4 |
+| route that it marks otherwise the next time | 10,076 | 9,896 | 166 | 5 |
 
 Each UPDATE has one prefix here, which is the dearest there is: its attributes are looked at for that
 one alone. The VRP comes in a new set, as from a cache, that shares with the one before what is the same;
 in a small table more of the hundred that change lie in one page of the RIB's, so that each costs more.
+
+What takes longer the more routes there are, since it is about many of them:
+
+- A neighbor with more routes than are remembered of it (`bgpfc-rib`, `few.rs`) that goes: one way through the table.
+- A changed import policy, `enforcement`, `aspa` or `maximum-paths`, and the first whole set of VRPs: every route is judged again. An import
+  policy and the VRPs go some destinations at a time, so that other messages are handled meanwhile; the other three go in one.
+- A changed best route is told to each group of neighbors that are alike once, and to each neighbor with a policy that asks who it is.
+- A change of the kernel's table looks at each next hop in use, and then only at the destinations of those that it concerns.
 
 ## Next-hop changes
 
