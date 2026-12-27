@@ -40,6 +40,39 @@ pub enum RefreshIgnored {
     /// An `EoRR` with no `BoRR` before it: "MAY ignore", and "MAY be
     /// logged" (RFC 7313 §4).
     NoBegin,
+    /// More than 20 `BoRR`s for a family within a minute: each has us look at every route there is.
+    TooOften,
+}
+
+/// How often a peer may begin a route refresh of a family within [`WHILE`]. One begins because we
+/// asked for it or the operator there did, so that this is far more than there ever are.
+pub(crate) const OFTEN: u32 = 20;
+/// See [`OFTEN`].
+pub(crate) const WHILE: Duration = Duration::from_secs(60);
+
+/// How often a peer has begun a route refresh of a family of late.
+#[derive(Debug)]
+pub(crate) struct Begun {
+    family: AddressFamily,
+    since: Instant,
+    times: u32,
+}
+
+/// Count one more of `family`; how many there are in the time that this one is in.
+fn one_more(begun: &mut Vec<Begun>, family: AddressFamily, now: Instant) -> u32 {
+    let Some(b) = begun.iter_mut().find(|b| b.family == family) else {
+        begun.push(Begun {
+            family,
+            since: now,
+            times: 1,
+        });
+        return 1;
+    };
+    if now.saturating_duration_since(b.since) >= WHILE {
+        (b.since, b.times) = (now, 0);
+    }
+    b.times = b.times.saturating_add(1);
+    b.times
 }
 
 impl std::fmt::Display for RefreshIgnored {
@@ -47,6 +80,7 @@ impl std::fmt::Display for RefreshIgnored {
         f.write_str(match self {
             RefreshIgnored::BeforeEndOfRib => "BoRR before the end-of-rib",
             RefreshIgnored::NoBegin => "EoRR without a BoRR",
+            RefreshIgnored::TooOften => "too many BoRRs within a minute",
         })
     }
 }
@@ -127,6 +161,19 @@ impl Rib {
             return 0;
         }
         let stale_time = enhanced.stale_time;
+        let times = one_more(&mut self.s.peer_mut(id).begun, family, now);
+        if times > OFTEN {
+            // Said once.
+            if times == OFTEN + 1 {
+                out.put(Output::RefreshIgnored {
+                    peer: addr,
+                    family,
+                    why: RefreshIgnored::TooOften,
+                });
+            }
+            return 0;
+        }
+        let state = self.s.peer(id);
         // "It MUST mark all the routes with the given AFI and SAFI from that
         // peer as stale." A peer with none has nothing to mark.
         let mut marked = 0;

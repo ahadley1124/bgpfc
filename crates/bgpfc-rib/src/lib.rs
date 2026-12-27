@@ -1101,6 +1101,8 @@ struct PeerState {
     /// those families it has not sent again are stale (RFC 7313 §4). Empty
     /// for a session without Enhanced Route Refresh.
     refreshing: Vec<refresh::Refreshing>,
+    /// How many the peer has begun of late.
+    begun: Vec<refresh::Begun>,
     /// For a peer that advertised Graceful Restart on a session with
     /// Enhanced Route Refresh: the families whose End-of-RIB has not come,
     /// for which a `BoRR` is ignored (RFC 7313 §4). Empty otherwise.
@@ -2113,6 +2115,7 @@ impl Rib {
             leaving: false,
             stale: None,
             refreshing: Vec::new(),
+            begun: Vec::new(),
             walks: Vec::new(),
             wanted,
             members,
