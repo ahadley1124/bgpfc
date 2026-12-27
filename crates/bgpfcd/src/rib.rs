@@ -2693,6 +2693,7 @@ fn restart_report(rib: &Rib, only: Option<IpAddr>, now: Instant) -> RestartRepor
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::sync::mpsc::sync_channel;
 
     use bgpfc_rib::RovState;
@@ -2804,7 +2805,7 @@ mod tests {
         tracker.before(&RibMsg::EndOfRib { peer, family: V4 }, now);
         tracker.go_on(true, true, now, Vec::new);
         assert_eq!(tracker.report(now).stage, Stage::Converged(Duration::ZERO));
-        assert!(matches!(rx.try_recv(), Ok(crate::CoordMsg::Converged(_))));
+        assert_matches!(rx.try_recv(), Ok(crate::CoordMsg::Converged(_)));
     }
 
     /// UPDATEs that are there together share a batch; whatever comes between
@@ -2826,7 +2827,7 @@ mod tests {
         assert!(inbox.update_waits(&rx));
         assert!(is_update(inbox.take(&rx)));
         assert!(!inbox.update_waits(&rx), "a query is next");
-        assert!(matches!(inbox.take(&rx), Some(RibMsg::Query(..))));
+        assert_matches!(inbox.take(&rx), Some(RibMsg::Query(..)));
         assert!(is_update(inbox.take(&rx)));
         assert!(!inbox.update_waits(&rx), "nothing is next");
         assert!(inbox.take(&rx).is_none());
@@ -2960,10 +2961,7 @@ mod tests {
                 PathAttribute::NextHop("192.0.2.254".parse().unwrap());
         }
         let out = handle(&mut rib, &mut settings, msg, now);
-        assert!(
-            matches!(&out[..], [Output::InvalidNextHop { peer: p, family: V4, .. }] if *p == peer),
-            "{out:?}"
-        );
+        assert_matches!(&out[..], [Output::InvalidNextHop { peer: p, family: V4, .. }] if *p == peer);
         assert!(rib.peer(peer).is_some());
         assert_eq!(rib.loc_rib(V4).count(), 0);
         let (fib_tx, fib_rx) = sync_channel(4);
@@ -2978,10 +2976,7 @@ mod tests {
             routes("192.0.2.1", 65_001, &["127.0.0.0/8"]),
             now,
         );
-        assert!(
-            matches!(&out[..], [Output::BogusPrefixes { routes: 1, .. }]),
-            "{out:?}"
-        );
+        assert_matches!(&out[..], [Output::BogusPrefixes { routes: 1, .. }]);
         deliver(out, &table, &fib_tx);
         assert!(fib_rx.try_recv().is_err());
         let prefixes: Vec<_> = (0..9)
@@ -3266,15 +3261,12 @@ mod tests {
             }]
         };
         deliver(hit(), &table, &fib_tx);
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(PeerInput::PrefixLimit(l)) if l == seven
-        ));
+        assert_matches!(rx.try_recv(), Ok(PeerInput::PrefixLimit(l)) if l == seven);
         // The queue full: the slot the peer thread checks after each input.
         h.tx.try_send(PeerInput::SoftReset).unwrap();
         deliver(hit(), &table, &fib_tx);
         assert_eq!(*h.prefix_limit.lock().unwrap(), Some(seven));
-        assert!(matches!(rx.try_recv(), Ok(PeerInput::SoftReset)));
+        assert_matches!(rx.try_recv(), Ok(PeerInput::SoftReset));
         assert!(rx.try_recv().is_err());
         // An unknown peer: nothing to tell.
         let other = vec![Output::PrefixLimitExceeded {
@@ -3389,10 +3381,10 @@ mod tests {
         deliver(hit, &table, &fib_tx);
         assert_eq!(notification(&mut conn), expected);
         // RFC 4271 §8.2.2: the FSM deletes the session's routes.
-        assert!(matches!(
+        assert_matches!(
             rib_rx.recv_timeout(Duration::from_secs(10)),
             Ok(RibMsg::PeerDown { .. })
-        ));
+        );
         // The same through the slot a full queue falls back to: a clear
         // starts the peer again, and the next input it handles finds it.
         h.tx.send(PeerInput::Reset {
@@ -3405,10 +3397,10 @@ mod tests {
         let (report, _) = sync_channel(1);
         h.tx.send(PeerInput::Report(report)).unwrap();
         assert_eq!(notification(&mut conn), expected);
-        assert!(matches!(
+        assert_matches!(
             rib_rx.recv_timeout(Duration::from_secs(10)),
             Ok(RibMsg::PeerDown { .. })
-        ));
+        );
         // Out of Established a stale request is ignored.
         h.tx.send(PeerInput::PrefixLimit(ends_at(V4, 1000)))
             .unwrap();
@@ -3503,14 +3495,14 @@ mod tests {
             }]
         };
         deliver(ask(vec![V4]), &table, &fib_tx);
-        assert!(matches!(rx.try_recv(), Ok(PeerInput::RequestRoutes(f)) if f == [V4]));
+        assert_matches!(rx.try_recv(), Ok(PeerInput::RequestRoutes(f)) if f == [V4]);
         // The queue full: the families wait in the slot, each once.
         h.tx.try_send(PeerInput::SoftReset).unwrap();
         let v6 = AddressFamily::IPV6_UNICAST;
         deliver(ask(vec![V4]), &table, &fib_tx);
         deliver(ask(vec![V4, v6]), &table, &fib_tx);
         assert_eq!(*h.refresh.lock().unwrap(), vec![V4, v6]);
-        assert!(matches!(rx.try_recv(), Ok(PeerInput::SoftReset)));
+        assert_matches!(rx.try_recv(), Ok(PeerInput::SoftReset));
         assert!(rx.try_recv().is_err());
         // An unknown peer: nothing to ask.
         let other = vec![Output::RequestRoutes {
@@ -3771,21 +3763,21 @@ mod tests {
             why: bgpfc_bmp::Down::RemoteClosed,
         };
         tx.send(down()).unwrap();
-        assert!(matches!(next(&rx, None), Ok(Some(RibMsg::PeerDown { .. }))));
+        assert_matches!(next(&rx, None), Ok(Some(RibMsg::PeerDown { .. })));
         // A deadline already passed: no wait.
-        assert!(matches!(next(&rx, Some(Instant::now())), Ok(None)));
+        assert_matches!(next(&rx, Some(Instant::now())), Ok(None));
         // A deadline ahead: the thread sleeps until it.
         let start = Instant::now();
         let deadline = start + Duration::from_millis(50);
-        assert!(matches!(next(&rx, Some(deadline)), Ok(None)));
+        assert_matches!(next(&rx, Some(deadline)), Ok(None));
         assert!(Instant::now() >= deadline);
         // A message wakes it before a later deadline.
         tx.send(down()).unwrap();
         let later = Some(Instant::now() + Duration::from_secs(60));
-        assert!(matches!(next(&rx, later), Ok(Some(_))));
+        assert_matches!(next(&rx, later), Ok(Some(_)));
         drop(tx);
-        assert!(matches!(next(&rx, None), Err(Closed)));
-        assert!(matches!(next(&rx, later), Err(Closed)));
+        assert_matches!(next(&rx, None), Err(Closed));
+        assert_matches!(next(&rx, later), Err(Closed));
     }
 
     fn vrp(prefix: &str, max_len: u8, asn: u32) -> bgpfc_rpki::Vrp {
@@ -4016,13 +4008,13 @@ mod tests {
             RibMsg::RefreshBegin { peer, family: V4 },
             now,
         );
-        assert!(matches!(
+        assert_matches!(
             out[..],
             [Output::RefreshIgnored {
                 why: bgpfc_rib::RefreshIgnored::BeforeEndOfRib,
                 ..
             }]
-        ));
+        );
         handle(
             &mut rib,
             &mut settings,
@@ -4220,17 +4212,11 @@ mod tests {
         selection_done(&rib, &mut out, &restart);
         assert!(!restart.restarting());
         let sent: Vec<FibMsg> = fib_rx.try_iter().collect();
-        assert!(
-            matches!(
-                &sent[..],
-                [
+        assert_matches!(&sent[..], [
                     FibMsg::ReconcileFamily(_, Some(bgpfc_wire::types::Afi::Ipv4)),
                     FibMsg::Reconcile(_, routes),
                     FibMsg::ReconcileEnd(_, _),
-                ] if routes.len() == 1
-            ),
-            "{sent:?}"
-        );
+                ] if routes.len() == 1);
         assert_eq!(rib.deferred(), vec![]);
     }
 
@@ -4250,34 +4236,28 @@ mod tests {
             fib_rx.try_iter().collect::<Vec<_>>()
         };
         let sent = switch(&rib);
-        assert!(
-            matches!(
-                &sent[..],
-                [
-                    FibMsg::SetMode(bgpfc_fib::Mode::Install),
-                    FibMsg::ReconcileFamily(_, None),
-                    FibMsg::Reconcile(_, _),
-                    FibMsg::ReconcileEnd(_, _),
-                ]
-            ),
-            "{sent:?}"
+        assert_matches!(
+            &sent[..],
+            [
+                FibMsg::SetMode(bgpfc_fib::Mode::Install),
+                FibMsg::ReconcileFamily(_, None),
+                FibMsg::Reconcile(_, _),
+                FibMsg::ReconcileEnd(_, _),
+            ]
         );
         rib.defer_selection(&bgpfc_rib::Deferral {
             waiting: vec![(ip("192.0.2.1"), vec![V4])],
             until: now + Duration::from_secs(120),
         });
         let sent = switch(&rib);
-        assert!(
-            matches!(
-                &sent[..],
-                [
-                    FibMsg::SetMode(_),
-                    FibMsg::ReconcileFamily(_, Some(bgpfc_wire::types::Afi::Ipv6)),
-                    FibMsg::Reconcile(_, _),
-                    FibMsg::ReconcileEnd(_, _),
-                ]
-            ),
-            "{sent:?}"
+        assert_matches!(
+            &sent[..],
+            [
+                FibMsg::SetMode(_),
+                FibMsg::ReconcileFamily(_, Some(bgpfc_wire::types::Afi::Ipv6)),
+                FibMsg::Reconcile(_, _),
+                FibMsg::ReconcileEnd(_, _),
+            ]
         );
     }
 
@@ -4609,7 +4589,7 @@ mod tests {
         );
         assert!(out.is_empty(), "{out:?}");
         let msgs: Vec<FibMsg> = fib_rx.try_iter().collect();
-        assert!(matches!(&msgs[..], [FibMsg::Verify]), "{msgs:?}");
+        assert_matches!(&msgs[..], [FibMsg::Verify]);
     }
 
     /// 192.0.2.0/24 connected on interface 2.
@@ -4703,10 +4683,7 @@ mod tests {
             ]
         );
         let out = handle(&mut rib, &mut settings, own(gone), now);
-        assert!(
-            matches!(&out[0], Output::NextHops(r) if r.unresolved == 1 && r.held == 1),
-            "{out:?}"
-        );
+        assert_matches!(&out[0], Output::NextHops(r) if r.unresolved == 1 && r.held == 1, "{out:?}");
         assert!(
             out.iter().any(|o| matches!(
                 o,
@@ -4717,10 +4694,7 @@ mod tests {
         assert_eq!(rib.peer_stats(ip("192.0.2.1")).unwrap().held, [(V4, 1)]);
         let back = KernelUpdate::Changes(vec![KernelChange::Route(connected)]);
         let out = handle(&mut rib, &mut settings, own(back), now);
-        assert!(
-            matches!(&out[0], Output::NextHops(r) if r.resolved == 1 && r.released == 1),
-            "{out:?}"
-        );
+        assert_matches!(&out[0], Output::NextHops(r) if r.resolved == 1 && r.released == 1, "{out:?}");
         assert!(
             out.iter().any(|o| matches!(
                 o,
@@ -4808,24 +4782,18 @@ mod tests {
         let (reply, _) = sync_channel(1);
         fib_mode(&rib, &fib, bgpfc_fib::Mode::Install, reply);
         let msgs: Vec<FibMsg> = fib_rx.try_iter().collect();
-        assert!(
-            matches!(&msgs[..], [
+        assert_matches!(&msgs[..], [
                 FibMsg::SetMode(bgpfc_fib::Mode::Install),
                 FibMsg::ReconcileFamily(_, None),
                 FibMsg::Reconcile(_, routes),
                 FibMsg::ReconcileEnd(_, _),
-            ] if *routes == want),
-            "{msgs:?}"
-        );
+            ] if *routes == want);
         let answer = answer(
             &rib,
             &Transitions::default(),
             &RibQuery::FibRoutes { after: None },
         );
-        assert!(
-            matches!(&answer, RibReply::FibRoutes(routes) if *routes == want),
-            "{answer:?}"
-        );
+        assert_matches!(&answer, RibReply::FibRoutes(routes) if *routes == want);
     }
 
     /// The FIB thread logs a line per input (`crate::fib`, "Logging"):
@@ -4990,7 +4958,7 @@ mod tests {
             })
             .collect();
         assert_eq!(reports.len(), 1, "{out:?}");
-        assert!(matches!(out[0], Output::Enforcement(_)), "{out:?}");
+        assert_matches!(out[0], Output::Enforcement(_), "{out:?}");
         assert_eq!(
             formatted(
                 bgpfc_log::Level::Info,
@@ -5000,19 +4968,13 @@ mod tests {
             "1970-01-01T00:00:00.000Z INFO  msg=\"rib: rpki enforcement changed\" \
              from=off to=drop-invalid routes=2 held=1 released=0 best_changed=1\n"
         );
-        assert!(
-            matches!(&out[1..], [Output::Fib(c)] if c.prefix.to_string() == "203.0.113.0/24"),
-            "{out:?}"
-        );
+        assert_matches!(&out[1..], [Output::Fib(c)] if c.prefix.to_string() == "203.0.113.0/24", "{out:?}");
         assert_eq!(rib.enforcement(), Enforcement::DropInvalid);
         // The same mode again: nothing to do, nothing logged.
         assert_eq!(send(&mut rib, Enforcement::DropInvalid), vec![]);
         // prefer-valid uses the invalid route again, last in rank.
         let out = send(&mut rib, Enforcement::PreferValid);
-        assert!(
-            matches!(&out[..], [Output::Enforcement(r), Output::Fib(_)] if r.released == 1),
-            "{out:?}"
-        );
+        assert_matches!(&out[..], [Output::Enforcement(r), Output::Fib(_)] if r.released == 1);
     }
 
     #[test]
@@ -5025,7 +4987,7 @@ mod tests {
         // same one again does nothing.
         let mode = || RibMsg::SetAspa(AspaMode::Monitor);
         let out = handle(&mut rib, &mut settings, mode(), now);
-        assert!(matches!(out[..], [Output::Aspa(_)]), "{out:?}");
+        assert_matches!(out[..], [Output::Aspa(_)]);
         assert_eq!(rib.aspa(), AspaMode::Monitor);
         assert_eq!(handle(&mut rib, &mut settings, mode(), now), vec![]);
         let report = AspaRejudged {

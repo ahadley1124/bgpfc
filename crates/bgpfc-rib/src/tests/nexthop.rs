@@ -5,6 +5,7 @@
 //! kernel's table decides again only the destinations of the next hops
 //! whose resolution it moved.
 
+use std::assert_matches;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -153,7 +154,7 @@ fn report(out: &[Output]) -> &NextHopsChanged {
         })
         .collect();
     assert_eq!(reports.len(), 1, "{out:?}");
-    assert!(matches!(out[0], Output::NextHops(_)), "{out:?}");
+    assert_matches!(out[0], Output::NextHops(_), "{out:?}");
     reports[0]
 }
 

@@ -1,5 +1,6 @@
 //! Routes of our own (RFC 4271 §9.4, §9.2.1.2; RFC 8481 §4).
 
+use std::assert_matches;
 use std::collections::BTreeMap;
 
 use bgpfc_rpki::Enforcement;
@@ -1004,7 +1005,7 @@ fn routes_of_an_igp_are_used_and_lead_to_next_hops() {
     let first = learned(&[(Some("10.0.0.7"), 2)], 20);
     let out = outputs(|o| rib.learn(4, one("192.0.2.0/24", Some(first)), now(), o));
     let hop = fib(&out)[0].next_hop.clone().unwrap();
-    assert!(matches!(&hop, crate::Hops::One(h) if h.gateway == ip("10.0.0.7")));
+    assert_matches!(&hop, crate::Hops::One(h) if h.gateway == ip("10.0.0.7"));
 
     // Another way as good: the kernel shares among them.
     let both = learned(&[(Some("10.0.0.7"), 2), (Some("10.0.0.8"), 2)], 20);
@@ -1020,7 +1021,7 @@ fn routes_of_an_igp_are_used_and_lead_to_next_hops() {
     // One on a link of ours, as the kernel has it.
     let link = learned(&[(None, 3)], 10);
     let out = outputs(|o| rib.learn(4, one("192.0.3.0/24", Some(link)), now(), o));
-    assert!(matches!(&fib(&out)[0].next_hop, Some(crate::Hops::One(h)) if h.is_link()));
+    assert_matches!(&fib(&out)[0].next_hop, Some(crate::Hops::One(h)) if h.is_link());
 
     // A next hop is found through it, at its cost, which decides: the nearer one is used.
     let far = learned(&[(Some("10.0.0.9"), 2)], 30);

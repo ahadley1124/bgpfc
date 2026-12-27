@@ -5,6 +5,7 @@
 //! route again.
 
 use bgpfc_rpki::Enforcement::{self, DropInvalid, Off, PreferValid};
+use std::assert_matches;
 
 use super::*;
 
@@ -57,7 +58,7 @@ fn rejudged(out: &[Output]) -> &Rejudged {
         })
         .collect();
     assert_eq!(reports.len(), 1, "{out:?}");
-    assert!(matches!(out[0], Output::Enforcement(_)), "{out:?}");
+    assert_matches!(out[0], Output::Enforcement(_), "{out:?}");
     reports[0]
 }
 

@@ -135,6 +135,7 @@ impl Shrink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     #[test]
     fn looks_for_holes_once_it_is_calm() {
@@ -153,10 +154,7 @@ mod tests {
             assert!(!s.is_calm(at(i)), "{i}");
         }
         let looked: Vec<u64> = (20_000..60_000).filter(|i| s.is_calm(at(*i))).collect();
-        assert!(
-            matches!(looked[..], [once] if (22_000..26_000).contains(&once)),
-            "{looked:?}"
-        );
+        assert_matches!(looked[..], [once] if (22_000..26_000).contains(&once));
         // The next time is a minute later at the earliest, and nothing is looked for if
         // nothing has happened.
         (s.since, s.last) = (0, Some(at(23_000)));

@@ -4004,6 +4004,7 @@ mod tests {
     use super::*;
     use bgpfc_fib::Hop;
     use bgpfc_rib::RovState;
+    use std::assert_matches;
 
     fn words(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
@@ -7380,8 +7381,8 @@ mod tests {
             get("/v1/rpki/aspa?asn=64496"),
             Ok(Command::ShowAspa(Asn(64_496)))
         );
-        assert!(matches!(get("/v1/rpki/aspa"), Err((400, _))));
-        assert!(matches!(get("/v1/rpki/aspa?asn=x"), Err((400, _))));
+        assert_matches!(get("/v1/rpki/aspa"), Err((400, _)));
+        assert_matches!(get("/v1/rpki/aspa?asn=x"), Err((400, _)));
     }
 
     /// A verified path shows its verdict after the peer, and what held it.

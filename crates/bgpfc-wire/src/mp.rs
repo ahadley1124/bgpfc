@@ -510,6 +510,7 @@ impl std::error::Error for MpError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn p(s: &str) -> Prefix {
         s.parse().unwrap()
@@ -727,20 +728,20 @@ mod tests {
         );
         assert_eq!(e.family(), Some(AddressFamily::IPV4_UNICAST));
         // IPv6 NLRI never has a four-octet next hop.
-        assert!(matches!(
+        assert_matches!(
             MpReach::decode(&[0, 2, 1, 4, 1, 2, 3, 4, 0], false),
             Err(MpError::BadNextHopLength { .. })
-        ));
+        );
         // Next hop longer than the attribute.
-        assert!(matches!(
+        assert_matches!(
             MpReach::decode(&[0, 1, 1, 16, 1, 2, 3], true),
             Err(MpError::BadNextHopLength { .. })
-        ));
+        );
         // Reserved octet missing.
-        assert!(matches!(
+        assert_matches!(
             MpReach::decode(&[0, 1, 1, 4, 1, 2, 3, 4], false),
             Err(MpError::BadNextHopLength { .. })
-        ));
+        );
         // RFC 7606 §5.3: NLRI length over the family's size.
         assert_eq!(
             MpReach::decode(&[0, 1, 1, 4, 1, 2, 3, 4, 0, 33, 1, 2, 3, 4, 5], false),
@@ -772,9 +773,9 @@ mod tests {
             MpUnreach::decode(&[0, 2, 1, 24, 0x20]),
             Err(MpError::Nlri(NlriError::Truncated))
         );
-        assert!(matches!(
+        assert_matches!(
             MpUnreach::decode(&[0, 2, 2]),
             Err(MpError::UnsupportedFamily(_))
-        ));
+        );
     }
 }

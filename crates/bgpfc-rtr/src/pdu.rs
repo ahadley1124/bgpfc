@@ -1122,6 +1122,7 @@ fn decode_error_report(body: &mut Body<'_>, version: Version, field: u16) -> Res
 #[cfg(test)]
 mod tests {
     use bgpfc_rpki::AspaError;
+    use std::assert_matches;
 
     use super::*;
 
@@ -1468,7 +1469,7 @@ mod tests {
             })
         );
         rk[0] = 1;
-        assert!(matches!(Pdu::decode(&rk), Ok(Pdu::RouterKey(_))));
+        assert_matches!(Pdu::decode(&rk), Ok(Pdu::RouterKey(_)));
     }
 
     #[test]
@@ -1690,19 +1691,13 @@ mod tests {
             let mut b = vec![
                 1, 4, 0, 0, 0, 0, 0, 20, flags, 8, 8, 0, 10, 0, 0, 0, 0, 0, 0, 1,
             ];
-            assert!(
-                matches!(Pdu::decode(&b), Ok(Pdu::Prefix { announce: a, .. }) if a == announce),
-                "flags {flags:#x}"
-            );
+            assert_matches!(Pdu::decode(&b), Ok(Pdu::Prefix { announce: a, .. }) if a == announce, "flags {flags:#x}");
             b[1] = 9;
             b.resize(32, 0);
             b[2] = flags;
             b[3] = 0;
             b[7] = 32;
-            assert!(
-                matches!(Pdu::decode(&b), Ok(Pdu::RouterKey(k)) if k.announce() == announce),
-                "flags {flags:#x}"
-            );
+            assert_matches!(Pdu::decode(&b), Ok(Pdu::RouterKey(k)) if k.announce() == announce, "flags {flags:#x}");
         }
     }
 
@@ -1978,10 +1973,7 @@ mod tests {
             for end in 0..bytes.len() {
                 let e = Pdu::decode(&bytes[..end]).unwrap_err();
                 assert_eq!(e.code(), ErrorCode::CorruptData, "{bytes:?} cut at {end}");
-                assert!(
-                    matches!(e, RtrError::Truncated { .. } | RtrError::TooShort { .. }),
-                    "{e:?}"
-                );
+                assert_matches!(e, RtrError::Truncated { .. } | RtrError::TooShort { .. });
             }
         }
     }

@@ -745,6 +745,7 @@ fn malformed() -> DecodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
 
     fn one(bytes: &[u8]) -> Vec<Capability> {
         vec![Capability::decode(&mut Reader::new(bytes)).unwrap()]
@@ -784,7 +785,7 @@ mod tests {
         assert_eq!(filter_abilities(&[ours], v4), (true, false));
         // Cut short: kept as it is and good for nothing.
         let cut = read(&[3, 6, 0, 1, 0, 1, 2, 64]);
-        assert!(matches!(cut, Capability::Unknown { code: 3, .. }));
+        assert_matches!(cut, Capability::Unknown { code: 3, .. });
     }
 
     #[test]
@@ -1280,13 +1281,13 @@ mod tests {
             code: 200,
             value: vec![0; 256],
         };
-        assert!(matches!(
+        assert_matches!(
             big.encode(&mut Vec::new()),
             Err(EncodeError::TooLong {
                 what: "capability value",
                 ..
             })
-        ));
+        );
     }
 
     #[test]

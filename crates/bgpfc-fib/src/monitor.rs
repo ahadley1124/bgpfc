@@ -339,6 +339,7 @@ fn apply(d: &mut Dumps, e: &Event) -> Result<(), Unclear> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::net::IpAddr;
 
     use super::*;
@@ -401,15 +402,9 @@ mod tests {
             mirror: Mirror::new(Of::main(RTPROT_BGP)),
             ..Dumps::new(Of::main(RTPROT_BGP))
         };
-        assert!(matches!(
-            d.take(&part[0], 3, Of::main(RTPROT_BGP)),
-            Ok(false)
-        ));
+        assert_matches!(d.take(&part[0], 3, Of::main(RTPROT_BGP)), Ok(false));
         d.afi = Some(Afi::Ipv6);
-        assert!(matches!(
-            d.take(&part[0], 3, Of::main(RTPROT_BGP)),
-            Ok(false)
-        ));
+        assert_matches!(d.take(&part[0], 3, Of::main(RTPROT_BGP)), Ok(false));
         assert_eq!(d.mirror.len(), 1);
     }
 
@@ -430,30 +425,24 @@ mod tests {
         let mut d = Dumps::new(Of::main(RTPROT_BGP));
         let ok = done(0);
         let ok = netlink::parse(&ok).unwrap();
-        assert!(matches!(d.take(&ok[0], 3, Of::main(RTPROT_BGP)), Ok(true)));
+        assert_matches!(d.take(&ok[0], 3, Of::main(RTPROT_BGP)), Ok(true));
         assert!(d.started);
         let failed = done(-12);
         let failed = netlink::parse(&failed).unwrap();
-        assert!(matches!(
+        assert_matches!(
             d.take(&failed[0], 3, Of::main(RTPROT_BGP)),
             Err(FibError::Kernel(12))
-        ));
+        );
         // Another dump's end is not this one's.
         let other = done(0);
         let other = netlink::parse(&other).unwrap();
-        assert!(matches!(
-            d.take(&other[0], 4, Of::main(RTPROT_BGP)),
-            Ok(false)
-        ));
+        assert_matches!(d.take(&other[0], 4, Of::main(RTPROT_BGP)), Ok(false));
         // ENOBUFS before the dump: notifications lost, the dump goes on.
         let mut nobufs = (-ENOBUFS).to_ne_bytes().to_vec();
         nobufs.extend_from_slice(&[0; 16]);
         let nobufs = netlink::encode(netlink::NLMSG_ERROR, 0, 3, &nobufs);
         let nobufs = netlink::parse(&nobufs).unwrap();
-        assert!(matches!(
-            d.take(&nobufs[0], 3, Of::main(RTPROT_BGP)),
-            Ok(false)
-        ));
+        assert_matches!(d.take(&nobufs[0], 3, Of::main(RTPROT_BGP)), Ok(false));
         assert!(d.lost);
     }
 
@@ -561,6 +550,7 @@ mod tests {
 /// ```
 #[cfg(test)]
 mod root_tests {
+    use std::assert_matches;
     use std::net::IpAddr;
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
@@ -767,10 +757,7 @@ mod root_tests {
             fib.set_all(many_routes(), &mut out);
             assert!(out.iter().all(|a| a.result.is_ok()));
             let lost = monitor.next_events().unwrap_err();
-            assert!(
-                matches!(&lost, FibError::Io(e) if e.raw_os_error() == Some(ENOBUFS)),
-                "{lost:?}"
-            );
+            assert_matches!(&lost, FibError::Io(e) if e.raw_os_error() == Some(ENOBUFS));
             // Our routes are not in it; the rest is as before.
             let after = monitor.snapshot().unwrap();
             assert_eq!(after, before);
@@ -898,10 +885,7 @@ mod root_tests {
                 .unwrap()
             };
             let refused = set(&mut fib, hop(3), None);
-            assert!(
-                matches!(refused.result, Err(FibError::Occupied)),
-                "{refused:?}"
-            );
+            assert_matches!(refused.result, Err(FibError::Occupied), "{refused:?}");
             assert!(fib.installed().is_empty());
             let listed = routes_to("192.0.2.40/30");
             assert!(

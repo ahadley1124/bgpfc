@@ -194,6 +194,7 @@ fn short(have: usize) -> DecodeError {
 mod tests {
     use super::*;
     use crate::error::ErrorCode;
+    use std::assert_matches;
 
     fn hdr(len: u16, kind: u8) -> Vec<u8> {
         let mut v = MARKER.to_vec();
@@ -302,13 +303,13 @@ mod tests {
             MessageType::Keepalive
         );
         let too_long = vec![0; usize::from(u16::MAX) - HEADER_LEN + 1];
-        assert!(matches!(
+        assert_matches!(
             frame(MessageType::Update, &too_long),
             Err(EncodeError::TooLong {
                 what: "message",
                 ..
             })
-        ));
+        );
         assert!(frame(MessageType::Update, &too_long[1..]).is_ok());
     }
 

@@ -219,6 +219,7 @@ impl std::error::Error for LoadError {}
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::cell::Cell;
 
     use super::*;
@@ -374,7 +375,7 @@ neighbor 192.0.2.3 { remote-as 65002; import ANY; export ANY; }
     fn parse_file_with_checks_what_it_reads() {
         let missing = Path::new("/nonexistent/bgpfc.conf");
         let err = parse_file_with(missing, &no_check).unwrap_err();
-        assert!(matches!(err, LoadError::Io(..)), "{err}");
+        assert_matches!(err, LoadError::Io(..), "{err}");
         let dir = std::env::temp_dir().join(format!("bgpfc-config-lib-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.conf");

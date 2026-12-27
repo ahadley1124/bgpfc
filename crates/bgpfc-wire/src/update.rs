@@ -1639,6 +1639,7 @@ mod tests {
     use crate::error::ErrorCode;
     use crate::mp::NextHop;
     use crate::types::{Afi, Safi};
+    use std::assert_matches;
 
     fn p(s: &str) -> Prefix {
         s.parse().unwrap()
@@ -1896,7 +1897,7 @@ mod tests {
         assert_eq!(d.treated_as_withdraw, None);
         assert_eq!(d.discarded.len(), 1);
         assert_eq!(d.discarded[0].code, code::ATOMIC_AGGREGATE);
-        assert!(matches!(d.discarded[0].reason, DiscardReason::Malformed(_)));
+        assert_matches!(d.discarded[0].reason, DiscardReason::Malformed(_));
         assert_eq!(d.message.attribute(code::ATOMIC_AGGREGATE), None);
     }
 
@@ -3447,13 +3448,13 @@ mod tests {
             withdrawn: vec![p("10.0.0.0/8"); 40_000],
             ..UpdateMessage::default()
         };
-        assert!(matches!(
+        assert_matches!(
             m.encode(&ENC4),
             Err(EncodeError::TooLong {
                 what: "withdrawn routes",
                 ..
             })
-        ));
+        );
         let m = UpdateMessage {
             attributes: vec![PathAttribute::Unknown {
                 flags: 0xc0,
@@ -3462,13 +3463,13 @@ mod tests {
             }],
             ..UpdateMessage::default()
         };
-        assert!(matches!(
+        assert_matches!(
             m.encode(&ENC4),
             Err(EncodeError::TooLong {
                 what: "path attributes",
                 ..
             })
-        ));
+        );
     }
 
     /// RFC 7311 §3.2: a malformed metric, or one with the Transitive bit, is

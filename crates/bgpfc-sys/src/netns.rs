@@ -278,6 +278,7 @@ mod tests {
 #[cfg(all(test, not(miri)))]
 mod proc_tests {
     use super::*;
+    use std::assert_matches;
 
     /// A path to the namespace the thread is in opens, with the identity
     /// the thread reads for its own.
@@ -301,13 +302,10 @@ mod proc_tests {
             "/",
         ] {
             let err = NetNs::open(Path::new(path)).unwrap_err();
-            assert!(matches!(err, NetNsError::NotNetwork), "{path}: {err:?}");
+            assert_matches!(err, NetNsError::NotNetwork, "{path}: {err:?}");
         }
         let err = NetNs::open(Path::new("/nonexistent/netns")).unwrap_err();
-        assert!(
-            matches!(&err, NetNsError::Open(e) if e.kind() == io::ErrorKind::NotFound),
-            "{err:?}"
-        );
+        assert_matches!(&err, NetNsError::Open(e) if e.kind() == io::ErrorKind::NotFound);
     }
 
     #[test]
@@ -327,10 +325,7 @@ mod proc_tests {
         })
         .join()
         .unwrap();
-        assert!(
-            matches!(&err, NetNsError::Join(e) if e.raw_os_error() == Some(ffi::EPERM)),
-            "{err:?}"
-        );
+        assert_matches!(&err, NetNsError::Join(e) if e.raw_os_error() == Some(ffi::EPERM));
         assert!(err.to_string().contains("CAP_SYS_ADMIN"), "{err}");
     }
 }

@@ -256,6 +256,7 @@ pub fn load_file(path: &Path, peer: Option<u16>) -> Result<PeerRoutes, MrtError>
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::net::Ipv6Addr;
 
     use bgpfc_mrt::kind::TABLE_DUMP_V2;
@@ -426,7 +427,7 @@ mod tests {
                 link_local: None
             }
         );
-        assert!(matches!(load(&dump()[..], 7), Err(MrtError::NoSuchPeer(7))));
+        assert_matches!(load(&dump()[..], 7), Err(MrtError::NoSuchPeer(7)));
     }
 
     #[test]
@@ -459,32 +460,32 @@ mod tests {
     fn refuses_malformed_dumps() {
         let data = dump();
         // Cut inside a record.
-        assert!(matches!(
+        assert_matches!(
             load(&data[..data.len() - 3], 0),
             Err(MrtError::Truncated(_))
-        ));
+        );
         // Cut inside a header.
-        assert!(matches!(
+        assert_matches!(
             load(&data[..5], 0),
             Err(MrtError::Truncated("record header"))
-        ));
+        );
         // A RIB record before the peer table.
         let late = rib(RIB_IPV4_UNICAST, 0, &[8, 44], &[]);
-        assert!(matches!(load(&late[..], 0), Err(MrtError::NoPeerIndex)));
+        assert_matches!(load(&late[..], 0), Err(MrtError::NoPeerIndex));
         // A prefix longer than the family allows.
         let bad = [
             peer_index(),
             rib(RIB_IPV4_UNICAST, 0, &[33, 1, 2, 3, 4, 5], &[]),
         ]
         .concat();
-        assert!(matches!(load(&bad[..], 0), Err(MrtError::Invalid(_))));
+        assert_matches!(load(&bad[..], 0), Err(MrtError::Invalid(_)));
         // An entry whose attributes run past the record.
         let mut short = entry(0, &[0x40, 1, 1, 0]);
         short[7] = 200;
         let bad = [peer_index(), rib(RIB_IPV4_UNICAST, 0, &[8, 44], &[short])].concat();
-        assert!(matches!(load(&bad[..], 0), Err(MrtError::Truncated(_))));
+        assert_matches!(load(&bad[..], 0), Err(MrtError::Truncated(_)));
         // An empty file has no peer table.
-        assert!(matches!(load(&[][..], 0), Err(MrtError::NoPeerIndex)));
+        assert_matches!(load(&[][..], 0), Err(MrtError::NoPeerIndex));
     }
 
     #[test]

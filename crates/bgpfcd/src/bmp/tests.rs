@@ -1,4 +1,5 @@
 use super::*;
+use std::assert_matches;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, TcpListener};
@@ -374,7 +375,7 @@ fn a_station_that_is_too_slow_loses_its_session() {
         assert!(Instant::now() < until);
         thread::sleep(Duration::from_micros(100));
     }
-    assert!(matches!(served.join().unwrap(), End::Overrun));
+    assert_matches!(served.join().unwrap(), End::Overrun);
     assert_eq!(report.lock().unwrap().overruns, 1);
     drop(taken);
 }

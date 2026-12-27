@@ -1061,6 +1061,7 @@ impl<T: Default> FamilyMap<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::net::Ipv4Addr;
 
     use bgpfc_wire::as_path::AsPath;
@@ -1146,7 +1147,7 @@ mod tests {
         assert!(d.is_empty());
         assert!(d.best().is_none());
         d.push(kept(1), 0);
-        assert!(matches!(d, Destination::One(_)));
+        assert_matches!(d, Destination::One(_));
         d.push(kept(2), 0);
         d.push(kept(3), 0);
         assert_eq!(peers(&d), vec![1, 2, 3]);
@@ -1161,11 +1162,11 @@ mod tests {
         assert_eq!(d.remove(0).peer(), PeerId(3));
         assert_eq!(d.len(), 2);
         d.remove(0);
-        assert!(matches!(d, Destination::One(_)), "back inline");
+        assert_matches!(d, Destination::One(_), "back inline");
         d.remove(0);
         assert!(d.is_empty());
         d.push(kept(4), 0);
-        assert!(matches!(d, Destination::One(_)));
+        assert_matches!(d, Destination::One(_));
     }
 
     #[test]
@@ -1226,13 +1227,13 @@ mod tests {
         // so a peer may have several routes here.
         let mut d = Destination::default();
         d.push(kept(1), 0);
-        assert!(matches!(d, Destination::One(_)));
+        assert_matches!(d, Destination::One(_));
         d.push(kept(2), 0);
-        assert!(matches!(d, Destination::Many { .. }));
+        assert_matches!(d, Destination::Many { .. });
         // Peer 2 sends a second path, with identifier 7.
         assert_eq!(d.position(PeerId(2), 7), None);
         d.push(kept(2), 7);
-        assert!(matches!(d, Destination::Paths(_)));
+        assert_matches!(d, Destination::Paths(_));
         assert_eq!(ids(&d), vec![(1, 0), (2, 0), (2, 7)]);
         assert_eq!(d.position(PeerId(2), 0), Some(1));
         assert_eq!(d.position(PeerId(2), 7), Some(2));
@@ -1260,26 +1261,26 @@ mod tests {
         // to its plain form, with whatever is left.
         assert_eq!(d.remove(0).peer(), PeerId(2));
         assert_eq!(d.remove(1).peer(), PeerId(3));
-        assert!(matches!(d, Destination::Paths(_)), "(3, 4) is still here");
+        assert_matches!(d, Destination::Paths(_), "(3, 4) is still here");
         assert_eq!(d.remove(1).peer(), PeerId(3));
         assert_eq!(ids(&d), vec![(1, 0), (2, 0)]);
-        assert!(matches!(d, Destination::Many { .. }));
+        assert_matches!(d, Destination::Many { .. });
         d.remove(0);
-        assert!(matches!(d, Destination::One(_)));
+        assert_matches!(d, Destination::One(_));
     }
 
     #[test]
     fn a_first_route_with_an_identifier_is_a_destination_of_paths() {
         let mut d = Destination::default();
         d.push(kept(1), 3);
-        assert!(matches!(&d, Destination::Paths(v) if v.len() == 1));
+        assert_matches!(&d, Destination::Paths(v) if v.len() == 1);
         assert_eq!(d.position(PeerId(1), 3), Some(0));
         assert_eq!(d.position(PeerId(1), 0), None);
         assert_eq!(d.remove(0).peer(), PeerId(1));
         assert!(d.is_empty());
         // Identifier zero from an ADD-PATH peer is a plain route.
         d.push(kept(1), 0);
-        assert!(matches!(d, Destination::One(_)));
+        assert_matches!(d, Destination::One(_));
         assert_eq!(d.position(PeerId(1), 0), Some(0));
     }
 

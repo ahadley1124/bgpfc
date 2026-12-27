@@ -349,6 +349,7 @@ impl std::error::Error for ShutdownCommunicationError {}
 mod tests {
     use super::*;
     use crate::error::{HeaderSubcode, OpenSubcode};
+    use std::assert_matches;
 
     fn round_trip(m: &NotificationMessage, wire: &[u8]) {
         assert_eq!(m.encode(false).unwrap(), wire, "{m}");
@@ -483,13 +484,13 @@ mod tests {
         assert_eq!(m.shutdown_communication(), None);
         // Too long.
         let long = "x".repeat(256);
-        assert!(matches!(
+        assert_matches!(
             NotificationMessage::shutdown(CeaseSubcode::AdministrativeShutdown, &long),
             Err(EncodeError::TooLong {
                 what: "shutdown communication",
                 ..
             })
-        ));
+        );
         assert!(
             NotificationMessage::shutdown(CeaseSubcode::AdministrativeShutdown, &long[1..]).is_ok()
         );
@@ -513,7 +514,7 @@ mod tests {
             }))
         );
         let m = NotificationMessage::decode(&[6, 4, 1, b'a', b'b']).unwrap();
-        assert!(matches!(m.shutdown_communication(), Some(Err(_))));
+        assert_matches!(m.shutdown_communication(), Some(Err(_)));
     }
 
     #[test]
@@ -582,7 +583,7 @@ mod tests {
         }
         // A malformed one inside is as malformed as outside.
         let m = NotificationMessage::decode(&[6, 9, 6, 2, 3, b'a']).unwrap();
-        assert!(matches!(m.shutdown_communication(), Some(Err(_))));
+        assert_matches!(m.shutdown_communication(), Some(Err(_)));
         // Another reason inside carries none.
         let inner = NotificationMessage::cease(CeaseSubcode::PeerDeconfigured);
         assert_eq!(
@@ -599,13 +600,13 @@ mod tests {
             subcode: 1,
             data: vec![0; 4096 - 21 + 1],
         };
-        assert!(matches!(
+        assert_matches!(
             big.encode(false),
             Err(EncodeError::TooLong {
                 what: "notification",
                 ..
             })
-        ));
+        );
         assert!(big.encode(true).is_ok());
         let fits = NotificationMessage {
             data: vec![0; 4096 - 21],

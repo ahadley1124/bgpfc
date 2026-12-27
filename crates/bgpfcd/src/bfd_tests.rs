@@ -1,3 +1,4 @@
+use std::assert_matches;
 use std::num::NonZeroU32;
 
 use bgpfc_bfd::{Flags, Packet};
@@ -228,7 +229,7 @@ fn a_socket_that_cannot_be_opened_is_reported_and_tried_again() {
     });
     let due = Instant::now() + Duration::from_secs(5);
     let out = s.table.expire(due);
-    assert!(matches!(out[..], [Output::Send(..), ..]));
+    assert_matches!(out[..], [Output::Send(..), ..]);
     s.act(out);
     let report = s.report(ip(THEIRS), due).unwrap();
     assert!(report.error.is_some(), "{report:?}");

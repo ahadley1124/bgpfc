@@ -3,6 +3,7 @@
 //! re-runs import policy and the decision process for the routes whose
 //! state changed (RFC 6811 §4).
 
+use std::assert_matches;
 use std::sync::Mutex;
 
 use bgpfc_rpki::{AffectedPrefixes, PrefixSet, ValidationChange, Vrp, VrpSet};
@@ -432,7 +433,7 @@ fn only_the_affected_routes_are_validated_again_in_place() {
             RouteStatus::Best
         ))
     );
-    assert!(matches!(out[..], [Output::Revalidated(_)]), "{out:?}");
+    assert_matches!(out[..], [Output::Revalidated(_)]);
     assert_eq!(
         held(&rib, V4, "198.51.100.0/24"),
         vec![(e1.addr, RovState::Invalid)]
@@ -627,7 +628,7 @@ fn a_route_import_policy_rejected_is_kept_and_taken_once_its_state_allows() {
             RouteStatus::Best
         ))
     );
-    assert!(matches!(out[0], Output::Revalidated(_)));
+    assert_matches!(out[0], Output::Revalidated(_));
     assert_eq!(
         fib(&out),
         vec![FibChange {
@@ -912,7 +913,7 @@ fn a_change_that_moves_every_route_is_one_report() {
     // Every one of them may come from AS 64496 only.
     let set = vrps(&[("10.0.0.0/8", 24, 64_496)]);
     let out = outputs(|o| rib.validation_changed(all(set), now(), o));
-    assert!(matches!(out[0], Output::Revalidated(_)));
+    assert_matches!(out[0], Output::Revalidated(_));
     assert!(
         out[1..]
             .iter()

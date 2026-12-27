@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::ast::{Also, NextHopCheck};
+use std::assert_matches;
 
 fn parsed(text: &str) -> Result<Config, String> {
     crate::parse_str("t.conf", text).map_err(|e| e.to_string())
@@ -300,12 +301,12 @@ fn tables_of_one_kind_are_a_configuration_each() {
         [(vec![], vec![v4]), (vec![v4], vec![]), (vec![], vec![])]
     );
     assert_eq!(import(one, 1), Through::All);
-    assert!(matches!(import(one, 0), Through::Filter(_)));
+    assert_matches!(import(one, 0), Through::Filter(_));
     assert_eq!(all(two), ["a", "b", "c"]);
     // That of the table itself is before the one that came to it.
     assert_eq!(networks(two), ["10.2.0.0/16", "10.1.0.0/16"]);
     assert_eq!(two.fib.mode, crate::ast::FibMode::DryRun);
-    assert!(matches!(import(two, 0), Through::Filter(_)));
+    assert_matches!(import(two, 0), Through::Filter(_));
     // Every protocol has the same place in each, by which commands find its name.
     let sources = |c: &Config| -> Vec<Option<u16>> {
         let own = c.originate.iter().flat_map(|o| &o.networks);

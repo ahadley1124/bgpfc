@@ -348,6 +348,7 @@ fn check(signing: &Signing, us: Asn, jobs: &Receiver<Vec<SignedRoute>>, rib: &Sy
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
     use std::sync::mpsc::sync_channel;
 
     use bgpfc_rpki::{RouterKey, ValidationData};
@@ -569,6 +570,6 @@ mod tests {
         assert_eq!(follow(&mut rib, &[2]), Verdict::NotValid);
         // One that was checked with keys that have changed since is checked once more.
         checker.taken(&rib, peer, &update);
-        assert!(matches!(rib_rx.recv(), Ok(RibMsg::Checked(_))));
+        assert_matches!(rib_rx.recv(), Ok(RibMsg::Checked(_)));
     }
 }

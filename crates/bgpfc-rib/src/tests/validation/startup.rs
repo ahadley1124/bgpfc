@@ -8,6 +8,7 @@
 
 use bgpfc_rpki::Enforcement::{self, DropInvalid};
 use bgpfc_rpki::Startup::{self, Accept, Hold};
+use std::assert_matches;
 
 use super::enforcement::{counted, kept, send, sent, two_peers};
 use super::*;
@@ -33,7 +34,7 @@ fn changed(out: &[Output]) -> &StartupChange {
         })
         .collect();
     assert_eq!(reports.len(), 1, "{out:?}");
-    assert!(matches!(out[0], Output::Startup(_)), "{out:?}");
+    assert_matches!(out[0], Output::Startup(_), "{out:?}");
     reports[0]
 }
 
