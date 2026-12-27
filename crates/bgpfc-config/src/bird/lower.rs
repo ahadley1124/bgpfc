@@ -7,7 +7,7 @@ pub(super) mod labels;
 mod neighbor;
 mod planes;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -525,9 +525,10 @@ impl<'f> Lower<'f> {
 
     /// Those of `static`, and those that `direct` and `learn` take from the kernel.
     fn own_routes(&mut self) {
-        // With the pipes that they came through: of those with one preference, BIRD keeps the
-        // route that it had first.
-        let mut networks: Vec<(usize, Network)> = Vec::new();
+        // With the pipes that they came through and their preference before those: of routes
+        // that are level BIRD keeps the one that it had first.
+        let mut networks: Vec<((usize, u32), Network)> = Vec::new();
+        let mut known: HashSet<(Prefix, Option<u16>)> = HashSet::new();
         let mut channels: Vec<ChannelFilter> = Vec::new();
         let mut pos = Pos { line: 1, col: 1 };
         for p in self.protocols() {
@@ -587,8 +588,7 @@ impl<'f> Lower<'f> {
                     self.bird.objects.push((family, key, network));
                     continue;
                 }
-                let same = networks.iter().filter(|(_, n)| n.prefix == network.prefix);
-                if same.clone().any(|(_, n)| n.source == network.source) {
+                if !known.insert((network.prefix, network.source)) {
                     let text = format!("bgpfcd has one route to {} a protocol", network.prefix);
                     self.wrong(&r.at, text);
                     continue;
@@ -597,7 +597,8 @@ impl<'f> Lower<'f> {
                     self.check(&r.at, Some(&Through::Filter(Arc::clone(f))), false);
                     settings.push(only_for(&r.net, &p.name, own_statements(f)));
                 }
-                networks.push((c.pipes, network));
+                let own = c.preference.unwrap_or(preference(&p.kind));
+                networks.push(((c.pipes, own), network));
             }
             let Some(family) = family(&c.name) else {
                 self.wrong(&c.at, "bgpfcd has no static routes of this kind");
@@ -619,8 +620,7 @@ impl<'f> Lower<'f> {
         }
         self.one_interface_a_router(&networks, pos);
         let policy = self.filtering("static", channels);
-        networks.sort_by_key(|(first, _)| *first);
-        let networks = networks.into_iter().map(|(_, n)| n).collect();
+        let networks = in_order(networks);
         self.config.originate = Some(Originate {
             pos,
             policy: Some(policy),
@@ -630,7 +630,7 @@ impl<'f> Lower<'f> {
     }
 
     /// A router that two routes have on different interfaces is one for next hops.
-    fn one_interface_a_router(&mut self, networks: &[(usize, Network)], pos: Pos) {
+    fn one_interface_a_router(&mut self, networks: &[((usize, u32), Network)], pos: Pos) {
         let mut on: HashMap<IpAddr, &str> = HashMap::new();
         let ways = networks.iter().filter_map(|(_, n)| n.way.as_ref());
         for (router, interface) in ways.flat_map(Way::placed) {
@@ -1266,6 +1266,27 @@ impl<'f> Lower<'f> {
             });
         }
     }
+}
+
+/// `networks`, each with the pipes that it comes through and its preference before those, as BIRD
+/// has them when it starts: with fewer pipes first. A pipe tells of all routes to a destination
+/// at once, first of the one that is best where they are from.
+///
+/// Time: O(n log n), n of them.
+fn in_order(networks: Vec<((usize, u32), Network)>) -> Vec<Network> {
+    let mut best: HashMap<(usize, Prefix), (u32, Option<u16>)> = HashMap::new();
+    for ((pipes, own), n) in networks.iter().filter(|((pipes, _), _)| *pipes > 0) {
+        let first = best.entry((*pipes, n.prefix)).or_insert((*own, n.source));
+        if *own > first.0 {
+            *first = (*own, n.source);
+        }
+    }
+    let mut networks = networks;
+    networks.sort_by_key(|((pipes, _), n)| {
+        let first = best.get(&(*pipes, n.prefix));
+        (*pipes, first.is_some_and(|b| b.1 != n.source))
+    });
+    networks.into_iter().map(|(_, n)| n).collect()
 }
 
 /// Have the routes of the protocol `name` go through `import`, with the preference `own`, those
