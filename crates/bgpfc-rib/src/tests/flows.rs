@@ -184,6 +184,22 @@ fn a_controller_within_the_as_may_filter_anything() {
     }
 }
 
+/// It would have anybody's traffic filtered.
+#[test]
+fn an_external_neighbor_without_a_path_is_no_controller() {
+    let mut stranger = flow_peer(1, 65_001);
+    stranger.options.any_first_as = true;
+    let mut rib = up(&[&stranger]);
+    let empty = attrs(&[], "10.0.0.1");
+    let unicast = announce(&["192.0.2.0/24"], &empty);
+    outputs(|o| rib.update(stranger.addr, &unicast, now(), o));
+    let update = rules(&empty, &["192.0.2.0/24", "0.0.0.0/0"]);
+    outputs(|o| rib.update(stranger.addr, &update, now(), o));
+    for rule in ["192.0.2.0/24", "0.0.0.0/0"] {
+        assert_eq!(held(&rib, rule, &stranger), Some(Held::Flow), "{rule}");
+    }
+}
+
 /// Takes rules for 192.0.2.0/24 alone.
 struct ByDestination;
 

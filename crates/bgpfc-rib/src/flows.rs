@@ -228,10 +228,13 @@ impl Flows {
         let Some(cover) = destination.and_then(|p| self.covers.get(&p)) else {
             return false;
         };
-        // Rule b.2.
+        // Rule b.2, which is for rules "originated within the local domain" (RFC 9117 §4.1). An
+        // external neighbor whose own AS is not there breaks RFC 8955 §6: "the AS_PATH attribute
+        // of a route received via the External Border Gateway Protocol (eBGP) contains the
+        // neighboring AS in the left-most position".
         let (originator, asn) = owner(attrs, from);
         if asn.is_none() {
-            return true;
+            return from.kind != PeerKind::External;
         }
         // Rule b.1, and RFC 9117 §4.2 for the AS: of a neighbor within our AS
         // the originator says as much.
