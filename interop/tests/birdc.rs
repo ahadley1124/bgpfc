@@ -38,6 +38,23 @@ fn shape(lines: &[String]) -> Vec<String> {
     lines.iter().map(key).collect()
 }
 
+/// The lines of a route with the names that version 3 has for them, and none of those that only
+/// it has. The last of them has numbers of BIRD's own.
+fn attributes(route: &[String]) -> Vec<String> {
+    let new = [
+        "preference: ",
+        "from: ",
+        "source: ",
+        "Internal route handling values: ",
+    ];
+    let is_old = |l: &&String| !l.starts_with("Type: ") && !new.iter().any(|n| l.starts_with(n));
+    let named = |l: &String| {
+        l.replace("BGP.as_path: ", "bgp_path: ")
+            .replace("BGP.", "bgp_")
+    };
+    route.iter().filter(is_old).map(named).collect()
+}
+
 /// The session, line for line but for what the two can do and count.
 fn same_session(both: [&Path; 2]) {
     let session = both.map(|s| {
@@ -153,10 +170,10 @@ fn birdc_is_answered_as_by_bird() {
     );
     let ours = route(&socket, "192.0.2.0/24", "65001", &lab.b_addr.to_string());
     assert!(
-        ours[1].starts_with("NET unicast [peer TIME") && ours.len() == 8,
+        ours[1].starts_with("NET unicast [peer TIME") && ours.len() == 11,
         "{ours:?}"
     );
-    assert_eq!(theirs, ours);
+    assert_eq!(attributes(&theirs), attributes(&ours));
     same_session(both);
     same_answers(both);
     // `bgpfcctl` knows them over its own socket.
