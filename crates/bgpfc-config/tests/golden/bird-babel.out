@@ -609,6 +609,11 @@ Config {
                                             no_link_lsa: false,
                                         },
                                         needs_link: true,
+                                        statics: Statics {
+                                            neighbors: [],
+                                            poll: 20,
+                                            strict: false,
+                                        },
                                         weight: 1,
                                     },
                                 ],

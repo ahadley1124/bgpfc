@@ -18,7 +18,7 @@ use crate::body::{
     ExternalBody, IntraPrefixBody, LinkBody, NOT_UNICAST, PROPAGATE, RouterBody, RouterFlags, To,
     read_asbr, read_network, read_summary,
 };
-use crate::config::{BACKBONE, ExternalRange, Kind};
+use crate::config::{BACKBONE, ExternalRange};
 use crate::db::{Db, Seconds};
 use crate::engine::{Event, Ospf, Output};
 use crate::interface::Interface;
@@ -352,7 +352,7 @@ impl Ospf {
         let is_ours = |i: &&Interface| i.config.own_end(version) == own;
         match (from, to) {
             (Vertex::Router(root), Vertex::Router(to)) if root == self.config.router => here()
-                .filter(|i| i.config.kind == Kind::PointToPoint)
+                .filter(|i| i.config.kind.is_of_pairs())
                 .filter(is_ours)
                 .filter_map(|i| {
                     let gateway = Some(self.address_on(i, to, None, now)?);

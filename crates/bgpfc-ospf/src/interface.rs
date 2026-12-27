@@ -70,6 +70,8 @@ pub struct Interface {
     /// When its keys were looked at, in seconds since 1970.
     pub(crate) looked_at: Option<u64>,
     pub(crate) wait_until: Option<Instant>,
+    /// When to send Hellos to those that are silent, on a link that cannot reach all at once.
+    pub(crate) poll_at: Option<Instant>,
     /// What is to be flooded out of it, when the input at hand is dealt with.
     pub(crate) flood: BTreeSet<LsaKey>,
     /// When to go on with it, where it was too much for once.
@@ -94,12 +96,12 @@ impl Interface {
     pub(crate) fn new(config: InterfaceConfig, now: Instant) -> Interface {
         let state = match config.kind {
             _ if !config.has_link => InterfaceState::Loopback,
-            Kind::PointToPoint => InterfaceState::PointToPoint,
+            Kind::PointToPoint | Kind::PointToMultipoint => InterfaceState::PointToPoint,
             // §9.3, InterfaceUp: "if the router is not eligible to become
             // Designated Router the interface state transitions to DR Other".
-            Kind::Broadcast if config.priority == 0 => InterfaceState::Other,
-            Kind::Broadcast => InterfaceState::Waiting,
-            Kind::Passive | Kind::Loopback => InterfaceState::Passive,
+            _ if !config.speaks() => InterfaceState::Passive,
+            _ if config.priority == 0 => InterfaceState::Other,
+            _ => InterfaceState::Waiting,
         };
         let wait = std::time::Duration::from_secs(config.wait.into());
         Interface {
@@ -110,6 +112,7 @@ impl Interface {
             db: Db::default(),
             hello_at: config.speaks().then_some(now),
             looked_at: None,
+            poll_at: (config.speaks() && config.kind == Kind::NonBroadcast).then_some(now),
             wait_until: (state == InterfaceState::Waiting).then(|| now + wait),
             flood: BTreeSet::new(),
             flood_at: None,
@@ -200,9 +203,40 @@ impl Interface {
         before != (self.state, self.designated, self.backup)
     }
 
+    /// Who gets a Hello that goes out every [`InterfaceConfig::hello`], where each packet goes to
+    /// one neighbor (§9.5.1); and with `silent` those that nothing is heard of.
+    pub(crate) fn greeted(&self, version: Version, silent: bool) -> Vec<IpAddr> {
+        let c = &self.config;
+        let heard = |a: IpAddr| self.neighbors.values().any(|n| n.address == a);
+        let known = c.statics.neighbors.iter();
+        if c.kind == Kind::PointToMultipoint {
+            let unheard = known.map(|(a, _)| *a).filter(|a| !heard(*a));
+            let all = self.neighbors.values().map(|n| n.address);
+            return all.chain(unheard).filter(|a| *a != c.source).collect();
+        }
+        if silent {
+            // "If the router is eligible to become Designated Router, it must periodically send
+            // Hello Packets to all neighbors that are also eligible. In addition, if the router is
+            // itself the Designated Router or Backup [...] to all other neighbors."
+            let known = known.filter(|(_, eligible)| self.leads() || c.priority > 0 && *eligible);
+            let known = known.map(|(a, _)| *a);
+            return known.filter(|a| *a != c.source && !heard(*a)).collect();
+        }
+        let is_greeted = |n: &&Neighbor| {
+            let id = neighbor_identity(version, n);
+            self.leads()
+                || c.priority > 0 && n.priority > 0
+                || [self.designated, self.backup].contains(&id)
+        };
+        let all = self.neighbors.values().filter(is_greeted);
+        all.map(|n| n.address).collect()
+    }
+
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        [self.hello_at, self.wait_until, self.ack_at, self.flood_at]
+        let hellos = [self.hello_at, self.poll_at];
+        [self.wait_until, self.ack_at, self.flood_at]
             .into_iter()
+            .chain(hellos)
             .flatten()
             .chain(self.neighbors.values().map(Neighbor::deadline))
             .min()

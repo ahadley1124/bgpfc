@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-use crate::config::{Config, Kind};
+use crate::config::Config;
 use crate::engine::{At, Ospf, Output};
 use crate::exchange::takes_opaque;
 use crate::interface::{Interface, InterfaceState, neighbor_identity};
@@ -291,7 +291,7 @@ impl Ospf {
                 // Steps 3 and 4: those that lead the link see to it.
                 let led = i.neighbors.get(&router).is_some_and(|n| {
                     let id = neighbor_identity(version, n);
-                    i.config.kind == Kind::Broadcast && (id == i.designated || id == i.backup)
+                    i.config.kind.has_designated() && (id == i.designated || id == i.backup)
                 });
                 if led || i.state == InterfaceState::Backup {
                     continue;
@@ -331,13 +331,15 @@ impl Ospf {
                     lsas.push(lsa);
                 }
             }
-            let to = self.group(i, i.leads());
+            let all = self.everybody(i);
             if let Some(i) = self.interfaces.get_mut(&index) {
                 let rest = i.flood.iter().nth(done).copied();
                 i.flood = rest.map_or_else(Default::default, |key| i.flood.split_off(&key));
                 i.flood_at = (!i.flood.is_empty()).then(|| now + PAUSE);
             }
-            self.send_lsas(index, to, lsas, now, out);
+            for to in all {
+                self.send_lsas(index, to, lsas.iter().cloned(), now, out);
+            }
         }
     }
 
@@ -431,9 +433,11 @@ impl Ospf {
             i.ack_at = None;
             let acks = std::mem::take(&mut i.acks);
             let i = &self.interfaces[&index];
-            let to = self.group(i, i.leads());
-            for part in acks.chunks((self.room(i) / HEADER).max(1)) {
-                self.send(index, to, &Body::Ack(part.to_vec()), now, out);
+            let (all, room) = (self.everybody(i), (self.room(i) / HEADER).max(1));
+            for to in all {
+                for part in acks.chunks(room) {
+                    self.send(index, to, &Body::Ack(part.to_vec()), now, out);
+                }
             }
         }
     }

@@ -184,12 +184,47 @@ impl AreaKind {
 pub enum Kind {
     /// One with several routers, who choose a Designated Router.
     Broadcast,
+    /// One with several, as [`Kind::Broadcast`], that carries no packets to all.
+    NonBroadcast,
     /// One with two.
     PointToPoint,
+    /// One that stands for a link of two with each router on it, and carries no packets to all.
+    PointToMultipoint,
     /// One without routers, whose prefixes are told all the same.
     Passive,
     /// None: the addresses are the router's own.
     Loopback,
+}
+
+impl Kind {
+    /// Whether there is a Designated Router.
+    #[must_use]
+    pub const fn has_designated(self) -> bool {
+        matches!(self, Kind::Broadcast | Kind::NonBroadcast)
+    }
+
+    /// Whether each packet goes to one neighbor (§8.1).
+    #[must_use]
+    pub const fn is_unicast(self) -> bool {
+        matches!(self, Kind::NonBroadcast | Kind::PointToMultipoint)
+    }
+
+    /// Whether it is told of as a link to each neighbor.
+    #[must_use]
+    pub const fn is_of_pairs(self) -> bool {
+        matches!(self, Kind::PointToPoint | Kind::PointToMultipoint)
+    }
+}
+
+/// Who is on a link that carries no packets to all (§C.5, §C.6).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Statics {
+    /// The addresses of the others, and whether each may become Designated Router.
+    pub neighbors: Vec<(IpAddr, bool)>,
+    /// `PollInterval`: seconds between Hellos to one that is silent, on a [`Kind::NonBroadcast`].
+    pub poll: u32,
+    /// Whether there is nobody else.
+    pub strict: bool,
 }
 
 /// What stands for our end of a link of two in the router-LSA of version 2.
@@ -255,6 +290,8 @@ pub struct InterfaceConfig {
     pub everybody: Option<IpAddr>,
     /// Whether a link of two has no link-LSA (RFC 5340 §4.4.3.8, `LinkLSASuppression`).
     pub no_link_lsa: bool,
+    /// Who is there, on a link of a kind that cannot say so by itself.
+    pub statics: Statics,
 }
 
 impl InterfaceConfig {
@@ -279,7 +316,7 @@ impl InterfaceConfig {
     /// Whether packets are sent and taken on it.
     #[must_use]
     pub const fn speaks(&self) -> bool {
-        self.has_link && matches!(self.kind, Kind::Broadcast | Kind::PointToPoint)
+        self.has_link && !matches!(self.kind, Kind::Passive | Kind::Loopback)
     }
 
     /// Whether sessions on it can go on when it becomes `new`.
@@ -297,6 +334,7 @@ impl InterfaceConfig {
             end: new.end,
             everybody: new.everybody,
             no_link_lsa: new.no_link_lsa,
+            statics: new.statics.clone(),
             ..self.clone()
         };
         same == *new && (self.addresses.first() == new.addresses.first() || self.source.is_ipv6())
