@@ -1377,6 +1377,8 @@ struct Sessions {
     /// until due and is then ignored, and those of a peer that went down
     /// are removed with it.
     deadlines: BinaryHeap<Reverse<Deadline>>,
+    /// Whether the routes of any peer are damped: without one no input asks each of them.
+    damps: bool,
     /// Pending sweeps of a peer's pacing for a family, earliest first,
     /// one live entry each likewise.
     sweeps: BinaryHeap<Reverse<(Tick, PeerId, AddressFamily)>>,
@@ -1923,6 +1925,7 @@ impl Rib {
                 crossings: crossing::Crossings::default(),
                 telling: igp::Telling::new(),
                 deadlines: BinaryHeap::new(),
+                damps: false,
                 sweeps: BinaryHeap::new(),
                 restart_timers: BinaryHeap::new(),
                 deferral: FamilyMap::default(),
@@ -3916,6 +3919,7 @@ impl Sessions {
             id
         };
         self.path_senders += usize::from(state.info.by_destination());
+        self.damps |= state.damper.is_some();
         self.peers[id.index()] = Some(state);
         self.regroup();
     }
@@ -3929,6 +3933,7 @@ impl Sessions {
         if let Some(mut state) = self.peers[id.index()].take() {
             self.release_session(&mut state, id);
         }
+        self.damps = self.peers.iter().flatten().any(|p| p.damper.is_some());
         self.regroup();
         self.cancel_peer_timers(id);
     }
