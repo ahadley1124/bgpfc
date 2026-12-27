@@ -211,3 +211,5 @@ note: the tests that failed on the VM in the once-only interop run on number 86,
     test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.10s
     
     error: test failed, to rerun pass `-p interop --test bird_rip`
+9c57a0e quick PASS 77s  
+2f410cf quick PASS 79s  
