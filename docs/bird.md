@@ -167,6 +167,8 @@ nobody acts on differ: the order of the capabilities in an OPEN, and the Partial
 §4.3) of an attribute that came with it and that a filter changed, which BIRD clears and which §5
 says "MUST NOT be set back to 0". On communities that a filter adds to a route that had none both
 set it.
+A link-local address goes with an IPv6 next hop only where RFC 2545 §3 has it, on the link that the
+next hop and the neighbor are both on; BIRD sends it to every internal neighbor, but its own to none.
 A route of our own goes to an `rs client` with our AS in its path, as RFC 4271 §5.1.2 has it, where
 BIRD sends an empty path, which many routers refuse from a neighbor of another AS.
 
