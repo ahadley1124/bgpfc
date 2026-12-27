@@ -14,10 +14,11 @@
 //! `CAP_SYS_ADMIN` all the same.
 
 use std::fs;
-use std::net::TcpListener;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod port;
 
 /// A directory of its own for one test, under the system's temporary
 /// directory.
@@ -338,10 +339,7 @@ fn a_missing_routinator_stops_the_start() {
     let binary = dir.join("routinator");
     let config = dir.join("bgpfcd.conf");
     // A free high port, so that no privilege is needed to listen.
-    let port = TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .unwrap()
-        .port();
+    let port = port::free();
     fs::write(
         &config,
         format!(
@@ -477,10 +475,7 @@ fn a_user_namespace_weakens_the_owner_check() {
     }
     let dir = scratch_for_nobody("weaker-userns");
     let config = dir.join("bgpfcd.conf");
-    let port = TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .unwrap()
-        .port();
+    let port = port::free();
     fs::write(
         &config,
         format!(

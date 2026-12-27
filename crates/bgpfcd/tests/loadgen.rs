@@ -18,7 +18,6 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
@@ -30,26 +29,13 @@ use bgpfc_control::proto::{Request, Response};
 use bgpfc_prof::report::{get, get_u64};
 use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
 
+mod port;
+
 const PREFIXES: usize = 10_000;
 
 /// Prefixes, twenty to an attribute set and so about to an UPDATE: enough
 /// UPDATEs to fill the RIB's queue (1024) and a peer's (256).
 const TWO_PEER_PREFIXES: usize = 100_000;
-
-/// A port that nothing listens on, and that no other test of this program has. Not one that the
-/// kernel picks: those are what it gives to connections too (`ip_local_port_range`), and one of
-/// another program may have it by the time the daemon is there.
-fn free_port() -> u16 {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    // invariant: less than 10000.
-    let first = u16::try_from(std::process::id() % 10_000).unwrap();
-    loop {
-        let port = 20_000 + (first + NEXT.fetch_add(1, Ordering::Relaxed)) % 10_000;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
 
 fn ask(socket: &Path, command: &str) -> Vec<String> {
     let mut s = UnixStream::connect(socket).unwrap();
@@ -159,7 +145,7 @@ fn a_synthetic_table_fills_the_rib_exactly() {
     let dir = std::env::temp_dir().join(format!("bgpfcd-loadgen-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let port = free_port();
+    let port = port::free();
     let (mut daemon, rx) = start_daemon(&dir, port, "");
     let loadgen = thread::spawn(move || {
         let mut out = Vec::new();
@@ -235,7 +221,7 @@ fn a_table_reaches_a_second_peer_and_no_session_resets() {
     let dir = std::env::temp_dir().join(format!("bgpfcd-two-peers-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let port = free_port();
+    let port = port::free();
     let listener = TcpListener::bind("127.0.0.2:0").unwrap();
     let second = format!(
         "neighbor 127.0.0.2 {{ remote-as 65001; port {}; connect-retry-time 1; \

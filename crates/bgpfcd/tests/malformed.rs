@@ -19,6 +19,8 @@ use bgpfc_wire::keepalive::KEEPALIVE;
 use bgpfc_wire::open::OpenMessage;
 use bgpfc_wire::types::{AddressFamily, Asn, HoldTime, RouterId};
 
+mod port;
+
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The daemon, killed when the test ends.
@@ -35,9 +37,7 @@ impl Daemon {
             std::env::temp_dir().join(format!("bgpfcd-malformed-{}-{port}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let free = TcpListener::bind("127.0.0.6:0").unwrap();
-        let listen = free.local_addr().unwrap().port();
-        drop(free);
+        let listen = port::free();
         fs::write(
             dir.join("bgpfcd.conf"),
             format!(
