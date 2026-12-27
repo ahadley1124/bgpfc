@@ -44,6 +44,7 @@ pub mod signed;
 pub mod source;
 pub mod startup;
 pub mod state;
+mod table;
 pub mod vrp;
 
 use std::fmt;

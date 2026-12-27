@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bgpfc_rib::{Output, PeerInfo, Rib, Sink};
-use bgpfc_rpki::{AffectedPrefixes, ValidationChange, Vrp, VrpSet};
+use bgpfc_rpki::{AffectedPrefixes, ValidationChange, ValidationSource, Vrp, VrpSet};
 use bgpfc_wire::as_path::AsPath;
 use bgpfc_wire::attribute::{Origin, PathAttribute};
 use bgpfc_wire::community::Community;
@@ -174,21 +174,13 @@ fn main() {
         .map(|k| withdrawal(prefix(routes + 100 + k)))
         .collect();
     let of: Vec<Prefix> = some(routes, 5).into_iter().map(prefix).collect();
-    let (mut set, mut changes) = (VrpSet::new(), Vec::new());
-    for p in of.iter().take(100) {
-        let vrp = Vrp::new(*p, 24, Asn(64_999)).unwrap();
-        set.insert(vrp);
-        changes.push(ValidationChange {
-            source: Arc::new(set.clone()),
-            affected: AffectedPrefixes::from_vrps([vrp]),
-            aspa: false,
-            keys: false,
-        });
-    }
+    // One for every second destination, that its routes agree with but for the AS.
+    let vrp = |n: u32| Vrp::new(prefix(n), 24, Asn(64_999)).unwrap();
+    let mut vrps: Arc<VrpSet> = Arc::new((0..routes).step_by(2).map(vrp).collect());
     // The first of them has every route validated.
     rib.validation_changed(
         ValidationChange {
-            source: Arc::new(VrpSet::new()),
+            source: Arc::clone(&vrps) as Arc<dyn ValidationSource>,
             affected: AffectedPrefixes::All,
             aspa: false,
             keys: false,
@@ -220,8 +212,19 @@ fn main() {
         black_box(rib.longest_match(V4, *p));
     }
     next("one VRP changes", 100);
-    for c in changes {
-        rib.validation_changed(c, now, &mut Nowhere);
+    for k in 0..100 {
+        // As the RTR client does it: the set from before is in use until this one is.
+        let vrp = vrp(k * 2 * PER_PATH + 1);
+        let mut new = VrpSet::clone(&vrps);
+        new.insert(vrp);
+        vrps = Arc::new(new);
+        let change = ValidationChange {
+            source: Arc::clone(&vrps) as Arc<dyn ValidationSource>,
+            affected: AffectedPrefixes::from_vrps([vrp]),
+            aspa: false,
+            keys: false,
+        };
+        rib.validation_changed(change, now, &mut Nowhere);
     }
     next("counts of a neighbor", TIMES);
     for _ in 0..TIMES {
