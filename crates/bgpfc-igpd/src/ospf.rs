@@ -13,7 +13,7 @@ use bgpfc_ospf::config::BACKBONE;
 use bgpfc_ospf::engine::{ALL_DESIGNATED_V4, ALL_DESIGNATED_V6, ALL_ROUTERS_V4, ALL_ROUTERS_V6};
 use bgpfc_ospf::neighbor::State;
 use bgpfc_ospf::{
-    AreaConfig, AreaKind, Event, External, InterfaceConfig, Kind, Manner, Ospf, Output, Range,
+    AreaConfig, AreaKind, End, Event, External, InterfaceConfig, Kind, Manner, Ospf, Output, Range,
     Stub, Stubnet, Version,
 };
 use bgpfc_policy::PrefixList;
@@ -78,6 +78,8 @@ pub(crate) struct Process {
     drops: Drops,
     /// The interfaces whose neighbors BFD is to watch.
     with_bfd: BTreeSet<u32>,
+    /// The other ends of links that have no network.
+    pub(crate) peers: BTreeMap<u32, IpAddr>,
 }
 
 /// How a process is called: `v2`, `v3`, or `v3-ipv4`, with its instance if that is not
@@ -179,6 +181,7 @@ impl Process {
             taken: Taken::new(&config.redistribute, lists),
             told: BTreeMap::new(),
             with_bfd: BTreeSet::new(),
+            peers: BTreeMap::new(),
             config,
             ports: BTreeMap::new(),
             tx,
@@ -284,6 +287,31 @@ impl Process {
         self.interface_among(&i.name, first.map_or(unknown, |(a, _)| *a))
     }
 
+    /// What kind of link BIRD takes that of `i` for in version 2, by the first address of ours
+    /// there, whatever the file says; `None` if that decides, or in our own language.
+    fn likes_bird_v2(
+        &self,
+        c: &igp::OspfInterface,
+        i: &Interface,
+        first: Option<(IpAddr, u8)>,
+    ) -> Option<LinkKind> {
+        let (address, len) = first.filter(|_| self.config.name.is_some())?;
+        if self.config.version != 2 {
+            return None;
+        }
+        let kind = match (c.kind, len) {
+            (Some(LinkKind::Passive), _) => LinkKind::Passive,
+            // Its other end has an address of its own.
+            _ if peer_of(i, address).is_some() => LinkKind::PointToPoint,
+            (Some(LinkKind::PointToPoint), _) | (None, 31) => LinkKind::PointToPoint,
+            (_, 32) => LinkKind::Passive,
+            (Some(kind), _) => kind,
+            _ if i.point_to_point => LinkKind::PointToPoint,
+            _ => LinkKind::Broadcast,
+        };
+        Some(kind)
+    }
+
     /// What the engine is told of the kernel's interface `i`, if it is one of ours and
     /// can be used, and how packets go there.
     fn interface_config(&self, i: &Interface) -> Option<(InterfaceConfig, igp::Packets)> {
@@ -293,11 +321,14 @@ impl Process {
             Afi::Ipv4 => a.is_ipv4(),
             _ => a.is_ipv6() && !link_local(a) && !a.is_loopback(),
         };
-        let addresses: Vec<(IpAddr, u8)> = (i.addresses.iter())
+        let mut addresses: Vec<(IpAddr, u8)> = (i.addresses.iter())
             .filter(|(a, _)| ours(a) && !a.is_loopback())
             .copied()
             .collect();
-        let kind = match c.kind {
+        let first = addresses.first().copied();
+        let likes = self.likes_bird_v2(c, i, first);
+        let peer = likes.and(first).and_then(|(a, _)| peer_of(i, a));
+        let kind = match likes.or(c.kind) {
             _ if i.loopback => Kind::Loopback,
             Some(LinkKind::Passive) => Kind::Passive,
             Some(LinkKind::PointToPoint) => Kind::PointToPoint,
@@ -306,7 +337,7 @@ impl Process {
         };
         let speaks = matches!(kind, Kind::Broadcast | Kind::PointToPoint);
         let source = match self.config.version {
-            2 => addresses.first().map(|(a, _)| *a),
+            2 => first.map(|(a, _)| a),
             _ => i.addresses.iter().map(|(a, _)| *a).find(link_local),
         };
         // Without an address to send from there is nothing to say either.
@@ -314,6 +345,15 @@ impl Process {
         let quiet = !speaks && self.config.name.is_none();
         let source = source.or(quiet.then_some(IpAddr::V6(Ipv6Addr::UNSPECIFIED)))?;
         let mtu = u16::try_from(i.mtu).unwrap_or(u16::MAX);
+        // A link without a network, whose other end no Hello could say anything of.
+        let no_net = likes.is_some() && (peer.is_some() || first.is_some_and(|(_, len)| len == 32));
+        let has_mask = kind != Kind::PointToPoint || c.pair.netmask.unwrap_or(!no_net);
+        let len = first.filter(|_| has_mask).map_or(0, |(_, len)| len);
+        if likes.is_some() {
+            // NOTE(interop): that is not told of, as in BIRD.
+            addresses.retain(|(a, _)| peer_of(i, *a).is_none());
+        }
+        let everybody = first.filter(|_| c.packets.broadcast);
         let config = InterfaceConfig {
             index: i.index,
             name: i.name.clone(),
@@ -336,6 +376,13 @@ impl Process {
             ignore_mtu: c.ignore_mtu,
             source,
             addresses,
+            mask: len,
+            end: match c.pair.address {
+                Some(false) => End::Number,
+                _ => End::Address,
+            },
+            everybody: everybody.and_then(|(a, len)| peer.or(speaker::broadcast(a, len))),
+            no_link_lsa: c.pair.no_link_lsa,
         };
         Some((config, c.packets))
     }
@@ -568,6 +615,9 @@ impl Speaker for Process {
         self.with_bfd = (all.all.values().filter(with_bfd))
             .map(|i| i.index)
             .collect();
+        self.peers = (all.all.values())
+            .filter_map(|i| Some((i.index, peer_of(i, wanted.get(&i.index)?.0.source)?)))
+            .collect();
         let up: Vec<u32> = self.engine.interfaces().map(|i| i.config.index).collect();
         for index in up {
             if !wanted.contains_key(&index) || all.lost.contains(&index) {
@@ -699,6 +749,14 @@ impl Speaker for Process {
             .neighbor_lost(interface, neighbor, now, &mut out);
         self.carry_out(out, changed);
     }
+}
+
+/// The other end of the link of `i`, where that stands in the place of the network that our
+/// address `ours` is in.
+fn peer_of(i: &Interface, ours: IpAddr) -> Option<IpAddr> {
+    let is_host = |n: &Prefix| *n == Prefix::host(n.addr());
+    let its = i.peers.iter().filter(|(a, _)| *a == ours);
+    its.map(|(_, n)| n).find(|n| is_host(n)).map(Prefix::addr)
 }
 
 fn external(m: igp::Metric) -> External {

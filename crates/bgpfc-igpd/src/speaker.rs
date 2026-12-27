@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -321,6 +321,16 @@ impl Drops {
         };
         self.0.insert(key, (now, 0));
         Some(again)
+    }
+}
+
+/// The address that everybody on the network of `a` takes packets to.
+pub(crate) fn broadcast(a: IpAddr, len: u8) -> Option<IpAddr> {
+    match a {
+        IpAddr::V4(a) if len < 31 => {
+            Some(Ipv4Addr::from_bits(a.to_bits() | u32::MAX >> len).into())
+        }
+        _ => None,
     }
 }
 

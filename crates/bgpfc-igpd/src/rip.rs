@@ -83,16 +83,6 @@ fn engine_config(c: &igp::Rip) -> bgpfc_rip::Config {
     }
 }
 
-/// The address that everybody on the network of `a` takes packets to.
-fn broadcast(a: IpAddr, len: u8) -> Option<IpAddr> {
-    match a {
-        IpAddr::V4(a) if len < 31 => {
-            Some(Ipv4Addr::from_bits(a.to_bits() | u32::MAX >> len).into())
-        }
-        _ => None,
-    }
-}
-
 impl Process {
     pub(crate) fn new(config: igp::Rip, id: usize, tx: SyncSender<Msg>, now: Instant) -> Process {
         // Routers that start together are not to stay in step.
@@ -166,7 +156,7 @@ impl Process {
         });
         let to = c.address.or_else(|| match mode {
             RipMode::Multicast => Some(kind.group()),
-            RipMode::Broadcast => broadcast(source, len),
+            RipMode::Broadcast => crate::speaker::broadcast(source, len),
         });
         let Some(to) = to else {
             bgpfc_log::error!(

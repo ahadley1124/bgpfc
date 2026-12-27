@@ -556,6 +556,9 @@ impl Ospf {
     /// Where the packets for all routers on `interface` go, or for those that lead
     /// it.
     pub(crate) fn group(&self, interface: &Interface, all: bool) -> IpAddr {
+        if let Some(everybody) = interface.config.everybody {
+            return everybody;
+        }
         // §8.1: a link of two has one group.
         let all = all || interface.config.kind == Kind::PointToPoint;
         match (self.config.version, all) {
@@ -627,12 +630,7 @@ impl Ospf {
         let c = &i.config;
         let heard = i.neighbors.values().filter(|n| n.state >= State::Init);
         let hello = Hello {
-            mask: match c.kind {
-                Kind::Broadcast => c.network().map_or(0, |n| n.prefix_len()),
-                // §A.3.2: of no meaning where there is no network of several, but
-                // for the length of our own address.
-                _ => c.addresses.first().map_or(0, |(_, len)| *len),
-            },
+            mask: c.mask,
             interface: index,
             interval: c.hello,
             options: Options::default(),

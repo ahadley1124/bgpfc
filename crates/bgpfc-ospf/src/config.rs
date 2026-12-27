@@ -141,6 +141,16 @@ pub enum Kind {
     Loopback,
 }
 
+/// What stands for our end of a link of two in the router-LSA of version 2.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum End {
+    /// Our address on it, as §12.4.1.1 has it for a link with addresses.
+    #[default]
+    Address,
+    /// The number of the interface, as for one without.
+    Number,
+}
+
 /// An interface that is up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InterfaceConfig {
@@ -179,8 +189,18 @@ pub struct InterfaceConfig {
     /// in version 3.
     pub source: IpAddr,
     /// Our addresses of the family routed for, but link-local ones, with their
-    /// prefix lengths. In version 2 the first is the source.
+    /// prefix lengths. In version 2 the first is the source, unless it has the other end of the
+    /// link in the place of a network, and is not told of.
     pub addresses: Vec<(IpAddr, u8)>,
+    /// How long the prefix of the network is said to be in the Hellos of version 2. On a link of
+    /// two nobody looks at it (§10.5).
+    pub mask: u8,
+    /// Version 2.
+    pub end: End,
+    /// Where packets for all routers go in the place of the groups.
+    pub everybody: Option<IpAddr>,
+    /// Whether a link of two has no link-LSA (RFC 5340 §4.4.3.8, `LinkLSASuppression`).
+    pub no_link_lsa: bool,
 }
 
 impl InterfaceConfig {
@@ -188,6 +208,18 @@ impl InterfaceConfig {
     pub(crate) fn network(&self) -> Option<Prefix> {
         let (addr, len) = self.addresses.first()?;
         Prefix::new(*addr, *len)
+    }
+
+    /// What stands for our end of the link in a router-LSA of `version`.
+    pub(crate) fn own_end(&self, version: Version) -> u32 {
+        match (version, self.source) {
+            (Version::V2, IpAddr::V4(a))
+                if self.end == End::Address || self.kind != Kind::PointToPoint =>
+            {
+                a.to_bits()
+            }
+            _ => self.index,
+        }
     }
 
     /// Whether packets are sent and taken on it.
@@ -207,6 +239,10 @@ impl InterfaceConfig {
             auth: new.auth.clone(),
             name: new.name.clone(),
             addresses: new.addresses.clone(),
+            mask: new.mask,
+            end: new.end,
+            everybody: new.everybody,
+            no_link_lsa: new.no_link_lsa,
             ..self.clone()
         };
         same == *new && (self.addresses.first() == new.addresses.first() || self.source.is_ipv6())

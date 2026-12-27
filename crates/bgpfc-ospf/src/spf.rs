@@ -338,10 +338,7 @@ impl Ospf {
     ) -> Vec<Hop> {
         let here = || self.interfaces.values().filter(|i| i.config.area == area);
         let version = self.config.version;
-        let is_ours = |i: &&Interface| match (version, i.config.source) {
-            (Version::V2, IpAddr::V4(a)) => a.to_bits() == own,
-            _ => i.config.index == own,
-        };
+        let is_ours = |i: &&Interface| i.config.own_end(version) == own;
         match (from, to) {
             (Vertex::Router(root), Vertex::Router(to)) if root == self.config.router => here()
                 .filter(|i| i.config.kind == Kind::PointToPoint)

@@ -92,6 +92,8 @@ impl RawSocket {
             on(ffi::IP_MULTICAST_TTL, ttl)?;
             on(ffi::IP_MULTICAST_LOOP, 0)?;
             on(ffi::IP_TTL, ttl)?;
+            // To the broadcast address, for those that ask for it.
+            set_int(b, ffi::SOL_SOCKET, ffi::SO_BROADCAST, 1)?;
         }
         set_priority(b, o.priority)?;
         let socket = RawSocket {
