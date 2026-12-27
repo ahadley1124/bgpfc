@@ -637,6 +637,7 @@ fn way(way: &ast::Way) -> Way {
             let labels = Stack::new(&labels).unwrap_or_default();
             Way::Labeled(Box::new(self::way(way)), labels)
         }
+        ast::Way::Lit(way) => Way::Lit(Box::new(self::way(way))),
         ast::Way::Several(all) => {
             Way::Several(all.iter().map(|(w, n)| (self::way(w), *n)).collect())
         }

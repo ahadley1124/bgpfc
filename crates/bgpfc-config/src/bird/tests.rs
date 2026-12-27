@@ -461,17 +461,48 @@ fn neighbors_in_a_range_have_the_name_and_a_number() {
     assert_eq!(&*bird.protocol("dynbgp1").unwrap().name, "bgp1");
 }
 
+/// `check link` of `static` is about each next hop, and off where the file does not say it.
+#[test]
+fn routes_that_take_a_carrier() {
+    use crate::ast::Way;
+    let of = |options: &str| {
+        let text = format!(
+            "router id 192.0.2.1; protocol static {{ {options} ipv4;
+               route 192.0.2.0/24 via 192.0.2.7 via \"eth0\"; route 198.51.100.0/24 via \"eth0\";
+               route 203.0.113.0/24 recursive 192.0.2.7; }}
+             protocol direct {{ ipv4; {options} }}"
+        );
+        let c = parsed(&text).unwrap();
+        let all = c.originate.unwrap().networks.into_iter();
+        let ways: Vec<Way> = all.map(|n| n.way.unwrap()).collect();
+        (ways, c.bird.unwrap().directs[0].check_link)
+    };
+    let gateway = || Way::Gateway("192.0.2.7".parse().unwrap());
+    let link = || Way::Link("eth0".to_owned());
+    let recursive = Way::Recursive("192.0.2.7".parse().unwrap());
+    let plain = [
+        Way::Several(vec![(gateway(), 1), (link(), 1)]),
+        link(),
+        recursive.clone(),
+    ];
+    assert_eq!(of(""), (plain.to_vec(), false));
+    assert_eq!(of("check link no;"), (plain.to_vec(), false));
+    let lit = |way| Way::Lit(Box::new(way));
+    let lit = [
+        Way::Several(vec![(lit(gateway()), 1), (lit(link()), 1)]),
+        lit(link()),
+        recursive,
+    ];
+    assert_eq!(of("check link;"), (lit.to_vec(), true));
+}
+
 /// Whatever would make a difference and does not is said.
 #[test]
 fn nothing_is_passed_over_without_a_word() {
     let of = |text: &str| parsed(&format!("router id 192.0.2.1; ipv4 table one; {text}"));
     let route = "ipv4; route 192.0.2.0/24 blackhole;";
-    for wrong in [
-        format!("protocol static {{ check link; {route} }}"),
-        "protocol direct { ipv4; check link on; }".to_owned(),
-    ] {
-        assert!(of(&wrong).unwrap_err().contains("no `check link`"));
-    }
+    let wrong = of("protocol direct { ipv4; host on; }").unwrap_err();
+    assert!(wrong.contains("no `host`"), "{wrong}");
     let c = of(&format!(
         "protocol static {{ check link no; igp table one; {route} }}"
     ))

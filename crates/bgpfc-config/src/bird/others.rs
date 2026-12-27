@@ -55,8 +55,7 @@ pub(super) struct Hop {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Static {
     pub(super) routes: Vec<Route>,
-    /// What it asks for that bgpfcd does not do.
-    pub(super) not_here: Vec<(&'static str, At)>,
+    pub(super) check_link: bool,
 }
 
 /// `learn` of `kernel`.
@@ -85,6 +84,7 @@ pub(super) struct Kernel {
 #[derive(Clone, Debug, Default)]
 pub(super) struct Direct {
     pub(super) interfaces: Vec<Interface>,
+    pub(super) check_link: bool,
     /// Options that there is nothing for here: their words and where.
     pub(super) not_here: Vec<(&'static str, At)>,
 }
@@ -186,10 +186,7 @@ impl Reader<'_, '_> {
         if self.phrase("route")? {
             s.routes.push(self.route()?);
         } else if self.phrase("check link")? {
-            let at = self.p.words.last().clone();
-            if self.switch()? {
-                s.not_here.push(("check link", at));
-            }
+            s.check_link = self.switch()?;
         } else if self.phrase("igp table")? {
             self.igp_table()?;
         } else if !self.mpls_channel(channels)? && !self.channel(channels)? {
@@ -425,10 +422,7 @@ impl Reader<'_, '_> {
         if self.phrase("interface")? {
             d.interfaces.extend(self.interfaces()?);
         } else if self.phrase("check link")? {
-            let at = self.p.words.last().clone();
-            if self.switch()? {
-                d.not_here.push(("check link", at));
-            }
+            d.check_link = self.switch()?;
         } else if self.phrase("host")? {
             let at = self.p.words.last().clone();
             if self.switch()? {

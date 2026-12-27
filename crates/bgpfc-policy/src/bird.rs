@@ -1758,10 +1758,18 @@ impl Kernel {
     }
 
     /// Which `direct` protocol takes the network `prefix` that the interface `name` has the
-    /// address `addr` in.
-    pub(crate) fn direct(&self, prefix: Prefix, addr: IpAddr, name: &str) -> Option<u16> {
+    /// address `addr` in, and a carrier if `is_lit`.
+    pub(crate) fn direct(
+        &self,
+        prefix: Prefix,
+        addr: IpAddr,
+        name: &str,
+        is_lit: bool,
+    ) -> Option<u16> {
         let has = |d: &&Direct| {
-            d.families.contains(&prefix.family()) && Interface::is_among(&d.interfaces, name, addr)
+            (is_lit || !d.check_link)
+                && d.families.contains(&prefix.family())
+                && Interface::is_among(&d.interfaces, name, addr)
         };
         self.directs.iter().find(has).map(|d| d.source)
     }

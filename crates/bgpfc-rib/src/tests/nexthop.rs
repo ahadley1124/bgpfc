@@ -63,6 +63,7 @@ fn blackhole(prefix: &str) -> KernelRoute {
 /// A whole table, with interfaces 2 (`eth0`) and 3 (`eth1`).
 pub(super) fn table(routes: &[KernelRoute]) -> KernelUpdate {
     KernelUpdate::Table {
+        faults: Vec::new(),
         networks: networks(routes),
         link_locals: Vec::new(),
         addresses: Vec::new(),

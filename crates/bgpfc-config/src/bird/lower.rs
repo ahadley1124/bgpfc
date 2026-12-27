@@ -555,9 +555,6 @@ impl<'f> Lower<'f> {
                 continue;
             }
             pos = (self.pos)(&p.at);
-            for (what, at) in &s.not_here {
-                self.wrong(at, format!("bgpfcd has no `{what}` for `static`"));
-            }
             let mut settings: Vec<Statement> = Vec::new();
             if let Some(m) = labels::giving(p).filter(|m| m.name != c.name) {
                 settings.push(labels::label_by(m.labels.policy));
@@ -568,7 +565,7 @@ impl<'f> Lower<'f> {
                     self.wrong(&r.at, text);
                     break;
                 }
-                let Some(mut network) = self.network(r) else {
+                let Some(mut network) = self.network(r, s.check_link) else {
                     continue;
                 };
                 network.source = self.place(p);
@@ -706,7 +703,7 @@ impl<'f> Lower<'f> {
         None
     }
 
-    fn network(&mut self, r: &Route) -> Option<Network> {
+    fn network(&mut self, r: &Route, check_link: bool) -> Option<Network> {
         let prefix = match (&r.net, labels::object(&r.net)) {
             (Net::Ip(prefix), _) => *prefix,
             // It is named beside it.
@@ -728,7 +725,10 @@ impl<'f> Lower<'f> {
             To::Via(hops) => {
                 let mut ways: Vec<(Way, u16)> = Vec::new();
                 for hop in hops {
-                    let way = self.hop(&r.at, hop)?;
+                    let mut way = self.hop(&r.at, hop)?;
+                    if check_link {
+                        way = Way::Lit(Box::new(way));
+                    }
                     ways.push((way, u16::try_from(hop.weight).unwrap_or(1)));
                 }
                 if ways.len() > 1 {
@@ -790,6 +790,7 @@ impl<'f> Lower<'f> {
                             source,
                             families: p.channels.iter().filter_map(of).collect(),
                             interfaces: d.interfaces.clone(),
+                            check_link: d.check_link,
                         });
                     }
                     true

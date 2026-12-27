@@ -804,6 +804,7 @@ fn nexthops(c: &mut Criterion, routes: u32) {
     outputs(|o| {
         rib.kernel(
             KernelUpdate::Table {
+                faults: Vec::new(),
                 networks: Vec::new(),
                 link_locals: Vec::new(),
                 addresses: Vec::new(),

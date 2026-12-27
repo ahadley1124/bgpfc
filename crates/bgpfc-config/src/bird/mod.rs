@@ -277,6 +277,8 @@ pub struct Direct {
     pub families: Vec<AddressFamily>,
     /// Of which interfaces; none is all of them.
     pub interfaces: Vec<Interface>,
+    /// `check link`: only while they have a carrier.
+    pub check_link: bool,
 }
 
 /// A protocol that `bgpfc-igpd` runs.
