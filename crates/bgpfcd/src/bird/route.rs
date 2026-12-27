@@ -205,6 +205,14 @@ fn statics_of(config: &bgpfc_config::Config) -> impl Iterator<Item = (Net, &conf
     networks.map(|n| (Net::Ip(n.prefix), n)).chain(others)
 }
 
+/// What of `config` is for the table `name`. The planes there are may be in another order than
+/// those of the file, which has changed since they began.
+fn config_of<'a>(config: &'a config::Config, name: &str) -> &'a config::Config {
+    let planes = config.bird.iter().flat_map(|b| &b.planes);
+    let mut its = planes.filter(|(table, _)| **table == *name);
+    its.next().map_or(config, |(_, c)| c)
+}
+
 /// The routes to a table of a file in BIRD's language whose next hops are looked for in a table.
 #[derive(Default)]
 struct Recursive {
@@ -970,9 +978,7 @@ impl Session<'_> {
                 shown.ways = ways_of(control::rib_next_hops(&ctx).get()?);
                 plane = listed.plane;
             }
-            let further = plane.checked_sub(1);
-            let its = further.and_then(|n| own?.planes.get(n)).map(|p| &p.1);
-            shown.recursive = Recursive::of(its.unwrap_or(&v.config), &listed.name);
+            shown.recursive = Recursive::of(config_of(&v.config, &listed.name), &listed.name);
             let of = (listed.holds, exports, of_channel, early.take());
             let mut c = self.one_table((&v, &ctx), &shown, &mut head, of, out)?;
             if exports.is_some() && r.stats != Stats::No {
@@ -1653,5 +1659,39 @@ impl Table<'_, '_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A route that was looked for in a table is told from others by the configuration of its own
+    /// table, wherever that stands in the file.
+    #[test]
+    fn a_table_goes_by_its_name_and_not_by_its_place() {
+        let of = |tables: [&str; 2]| {
+            let its = tables.map(|t| {
+                format!(
+                    "ipv4 table {t}; protocol static s{t} {{ igp table master4; ipv4 {{ table {t}; }};
+                     route 10.0.0.0/8 recursive 192.0.2.{}; }}",
+                    t.len()
+                )
+            });
+            let text = format!(
+                "router id 192.0.2.254; ipv4 table master4; {}",
+                its.concat()
+            );
+            bgpfc_config::parse_str("t.conf", &text).unwrap_or_else(|e| panic!("{e}"))
+        };
+        for tables in [["a", "bcd"], ["bcd", "a"]] {
+            let config = of(tables);
+            for (table, last) in [("a", 1), ("bcd", 3)] {
+                let its = config_of(&config, table);
+                let ways: Vec<_> = statics_of(its).map(|(_, n)| n.way.clone()).collect();
+                let to = IpAddr::from([192, 0, 2, last]);
+                assert_eq!(ways, [Some(config::Way::Recursive(to))]);
+            }
+        }
     }
 }
