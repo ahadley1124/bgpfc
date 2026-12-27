@@ -1467,22 +1467,23 @@ impl NextHops {
     /// Time: O(1), and as [`Kernel::lookup`] the first time.
     pub(crate) fn holds(&mut self, to: Target, prefix: Prefix, info: &PeerInfo) -> Option<Held> {
         let s = self.slot(to);
+        // Not a copy, which is some size.
         let Tracked {
             resolution,
             is_near,
             ..
-        } = *self.get_mut(s);
-        if resolution == Resolution::Kernel {
+        } = self.get_mut(s);
+        if matches!(resolution, Resolution::Kernel) {
             return None;
         }
         if !resolution.is_resolved() {
             return Some(Held::NextHop);
         }
-        let on_link = is_near || to.addr.to_canonical() == info.addr.to_canonical();
         if info.options.on_link_next_hops {
+            let on_link = *is_near || to.addr.to_canonical() == info.addr.to_canonical();
             return (!on_link).then_some(Held::OffLink);
         }
-        would_hide(prefix, to, &resolution).then_some(Held::NextHop)
+        would_hide(prefix, to, resolution).then_some(Held::NextHop)
     }
 
     /// [`NextHops::holds`] for a route with `attrs`: one that needs no way to its next hop is
@@ -2128,10 +2129,15 @@ impl NextHops {
     ///
     /// Time: O(1).
     pub(crate) fn cost_of(&self, attrs: &AttrSet) -> u32 {
-        let to = attrs.target();
+        // Asked of every candidate: without costs nothing is looked up for it.
         if !attrs.forward().is_loose() {
-            return self.cost(to);
+            return if self.has_costs() {
+                self.cost(attrs.target())
+            } else {
+                0
+            };
         }
+        let to = attrs.target();
         match self.tracked(to) {
             Some(t) => t.resolution.loose_cost(),
             None => self.resolve(to).loose_cost(),
