@@ -69,6 +69,33 @@ struct Opened {
     of: igp::Packets,
 }
 
+/// What tells the interfaces of OSPF from each other: the kernel's number, the instance, and in
+/// version 2 our address, where there may be several.
+type Key = (u32, u8, Option<IpAddr>);
+
+/// Where the numbers of the second interface on one of the kernel's start, and of the others.
+const SHIFT: u32 = 24;
+
+/// What the configuration has for an interface.
+struct Said<'a> {
+    key: Key,
+    area: &'a igp::Area,
+    c: &'a igp::OspfInterface,
+    /// The one address of ours that it is about, if not all.
+    address: Option<(IpAddr, u8)>,
+}
+
+/// An interface that is to be there.
+struct Wanted {
+    config: InterfaceConfig,
+    packets: igp::Packets,
+    /// The other end of the link, where that has no network.
+    peer: Option<IpAddr>,
+    weight: u16,
+    with_bfd: bool,
+    needs_link: bool,
+}
+
 /// A process.
 pub(crate) struct Process {
     /// How it is called in what is shown and logged.
@@ -91,6 +118,9 @@ pub(crate) struct Process {
     pub(crate) peers: BTreeMap<u32, IpAddr>,
     /// How much of the traffic goes out of each interface where several ways are alike.
     pub(crate) weights: BTreeMap<u32, u16>,
+    /// The numbers of the interfaces, and which of the kernel's each is on.
+    numbers: BTreeMap<Key, u32>,
+    physical: BTreeMap<u32, u32>,
 }
 
 /// How a process is called: `v2`, `v3`, or `v3-ipv4`, with its instance if that is not
@@ -167,7 +197,6 @@ fn engine_config(o: &igp::Ospf, router: std::net::Ipv4Addr) -> bgpfc_ospf::Confi
         },
         afi: o.afi,
         router,
-        instance: o.instance,
         areas,
         max_paths: o.max_paths.into(),
         stub_router: o.stub_router,
@@ -213,6 +242,8 @@ impl Process {
             with_bfd: BTreeSet::new(),
             peers: BTreeMap::new(),
             weights: BTreeMap::new(),
+            numbers: BTreeMap::new(),
+            physical: BTreeMap::new(),
             config,
             ports: BTreeMap::new(),
             far: BTreeMap::new(),
@@ -252,16 +283,97 @@ impl Process {
         speaker::matching(all, |(_, i)| &i.name, name)
     }
 
-    /// The same in BIRD's language: the first that is about it, by its name or the address
-    /// `addr`.
-    fn interface_among(
-        &self,
-        name: &str,
-        addr: IpAddr,
-    ) -> Option<(&igp::Area, &igp::OspfInterface)> {
-        let all = self.config.areas.iter();
-        let mut all = all.flat_map(|a| a.interfaces.iter().map(move |i| (a, i)));
-        all.find(|(_, i)| bgpfc_config::bird::Interface::is_among(&i.among, name, addr))
+    /// The interfaces of OSPF that the kernel's `i` stands for.
+    // NOTE(interop): in version 2 BIRD has one for every network that `i` is on; and in both for
+    // every instance that the file has something for, the first that is about it.
+    fn said_of<'a>(&'a self, i: &Interface) -> Vec<Said<'a>> {
+        let unknown = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+        if self.config.name.is_none() {
+            let found = self.interface_for(&i.name);
+            return found
+                .map(|(area, c)| Said {
+                    key: (i.index, self.config.instance, None),
+                    area,
+                    c,
+                    address: None,
+                })
+                .into_iter()
+                .collect();
+        }
+        let addresses: Vec<Option<(IpAddr, u8)>> = if self.config.version == 2 {
+            networks(i).map(Some).collect()
+        } else {
+            vec![None]
+        };
+        let mut found: Vec<Said<'a>> = Vec::new();
+        for address in addresses {
+            let by = address.or(i.addresses.first().copied());
+            let by = by.map_or(unknown, |(a, _)| a);
+            for (area, c) in
+                (self.config.areas.iter()).flat_map(|a| a.interfaces.iter().map(move |c| (a, c)))
+            {
+                let instance = c.instance.unwrap_or(self.config.instance);
+                let key = (i.index, instance, address.map(|(a, _)| a));
+                if bgpfc_config::bird::Interface::is_among(&c.among, &i.name, by)
+                    && found.iter().all(|s| s.key != key)
+                {
+                    found.push(Said {
+                        key,
+                        area,
+                        c,
+                        address,
+                    });
+                }
+            }
+        }
+        found
+    }
+
+    /// The number of the kernel for the interface `index` of the engine.
+    fn physical(&self, index: u32) -> u32 {
+        self.physical.get(&index).copied().unwrap_or(index)
+    }
+
+    /// Give each of `keys` a number: that of the kernel to the first of an interface.
+    fn number(&mut self, keys: &BTreeSet<Key>) {
+        self.numbers.retain(|key, _| keys.contains(key));
+        let mut taken: BTreeSet<u32> = self.numbers.values().copied().collect();
+        for key in keys {
+            if self.numbers.contains_key(key) {
+                continue;
+            }
+            let mut all = (0..VIRTUAL >> SHIFT).map(|n| key.0 | (n << SHIFT));
+            let number = all.find(|n| !taken.contains(n)).unwrap_or(key.0);
+            taken.insert(number);
+            self.numbers.insert(*key, number);
+        }
+        self.physical = self.numbers.iter().map(|(k, n)| (*n, k.0)).collect();
+    }
+
+    /// Whether what `from` sent is for another interface of ours on the same one of the kernel's,
+    /// by the network that it is in.
+    fn is_for_another(&self, index: u32, from: IpAddr) -> bool {
+        // There are seldom any, and this is asked for every packet.
+        let port = self.physical(index);
+        let on_it = (0..VIRTUAL >> SHIFT).map(|n| port | (n << SHIFT));
+        let on_it = on_it.filter(|n| self.physical.get(n) == Some(&port));
+        if on_it.count() < 2 {
+            return false;
+        }
+        let all = || self.engine.interfaces().map(|i| &i.config);
+        let Some(own) = all().find(|c| c.index == index) else {
+            return false;
+        };
+        let covers = |c: &InterfaceConfig| {
+            let peer = self.peers.get(&c.index).is_some_and(|p| *p == from);
+            let nets = c.addresses.iter();
+            let mut nets = nets.filter_map(|(a, len)| Prefix::new(*a, *len));
+            peer || nets.any(|p| p.covers(from))
+        };
+        let is_sibling = |c: &&InterfaceConfig| {
+            self.physical(c.index) == self.physical(index) && c.instance == own.instance
+        };
+        from.is_ipv4() && !covers(own) && all().filter(is_sibling).any(covers)
     }
 
     /// `t` as the engine takes it. Others may go to the next hop themselves if that is on a
@@ -272,12 +384,14 @@ impl Process {
             if matches!(gateway, IpAddr::V6(a) if a.is_unicast_link_local()) {
                 return None;
             }
-            let mut on = self.engine.interfaces().map(|i| &i.config);
-            let i = on.find(|c| c.index == *interface)?;
-            let mut nets = i.addresses.iter();
             let covers =
                 |(a, len): &(IpAddr, u8)| Prefix::new(*a, *len).is_some_and(|p| p.covers(gateway));
-            (self.config.version == 3 || nets.any(covers)).then_some(gateway)
+            let mut on = self.engine.interfaces().map(|i| &i.config);
+            let is_on = |c: &InterfaceConfig| {
+                self.physical(c.index) == *interface
+                    && (self.config.version == 3 || c.addresses.iter().any(covers))
+            };
+            on.any(is_on).then_some(gateway)
         };
         External {
             type_2: t.type_2,
@@ -309,16 +423,6 @@ impl Process {
         Some(path)
     }
 
-    /// What the configuration has for the kernel's interface `i`, and in which area.
-    fn said_of(&self, i: &Interface) -> Option<(&igp::Area, &igp::OspfInterface)> {
-        if self.config.name.is_none() {
-            return self.interface_for(&i.name);
-        }
-        let first = i.addresses.first();
-        let unknown = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-        self.interface_among(&i.name, first.map_or(unknown, |(a, _)| *a))
-    }
-
     /// What kind of link BIRD takes that of `i` for in version 2, by the first address of ours
     /// there, whatever the file says; `None` if that decides, or in our own language.
     fn likes_bird_v2(
@@ -345,10 +449,10 @@ impl Process {
         Some(kind)
     }
 
-    /// What the engine is told of the kernel's interface `i`, if it is one of ours and
+    /// What the engine is told of the kernel's interface `i`, or of what `said` has of it, if it
     /// can be used, and how packets go there.
-    fn interface_config(&self, i: &Interface) -> Option<(InterfaceConfig, igp::Packets)> {
-        let (area, c) = self.said_of(i)?;
+    fn interface_config(&self, i: &Interface, said: &Said<'_>) -> Option<Wanted> {
+        let (area, c) = (said.area, said.c);
         let link_local = |a: &IpAddr| matches!(a, IpAddr::V6(a) if a.is_unicast_link_local());
         let ours = |a: &IpAddr| match self.config.afi {
             Afi::Ipv4 => a.is_ipv4(),
@@ -356,6 +460,7 @@ impl Process {
         };
         let mut addresses: Vec<(IpAddr, u8)> = (i.addresses.iter())
             .filter(|(a, _)| ours(a) && !a.is_loopback())
+            .filter(|a| said.address.is_none_or(|only| only == **a))
             .copied()
             .collect();
         let first = addresses.first().copied();
@@ -391,8 +496,9 @@ impl Process {
         }
         let everybody = first.filter(|_| c.packets.broadcast);
         let config = InterfaceConfig {
-            index: i.index,
+            index: self.numbers.get(&said.key).copied()?,
             name: i.name.clone(),
+            instance: said.key.1,
             area: area.id,
             kind,
             has_link: i.link == Link::There || !c.needs_link,
@@ -426,7 +532,14 @@ impl Process {
                 strict: c.statics.strict,
             },
         };
-        Some((config, c.packets))
+        Some(Wanted {
+            config,
+            packets: c.packets,
+            peer,
+            weight: c.weight,
+            with_bfd: c.bfd,
+            needs_link: c.needs_link,
+        })
     }
 
     /// Open the socket of an interface, unless there is one; whether there is now.
@@ -455,7 +568,7 @@ impl Process {
         let options = RawOptions {
             protocol: PROTOCOL,
             v6,
-            interface: Some((&c.name, c.index)),
+            interface: Some((&c.name, self.physical(c.index))),
             groups: &groups,
             checksum_at: with.sums.then_some(CHECKSUM_AT),
             ttl: with.ttl,
@@ -484,6 +597,7 @@ impl Process {
             .map(|(n, (transit, (router, c)))| InterfaceConfig {
                 index: VIRTUAL + n,
                 name: format!("vlink{n}"),
+                instance: c.instance.unwrap_or(self.config.instance),
                 area: BACKBONE,
                 kind: Kind::Virtual {
                     transit,
@@ -742,6 +856,9 @@ impl Speaker for Process {
             self.note_drop(interface, from, &"wrong ttl");
             return;
         }
+        if self.is_for_another(interface, from) {
+            return;
+        }
         let mut out = Vec::new();
         (self.engine).receive(interface, (from, to), payload, now, &mut out);
         self.carry_out(out, changed);
@@ -750,47 +867,54 @@ impl Speaker for Process {
     fn apply(&mut self, all: &Interfaces, now: Instant, changed: &mut Changed) {
         let mut out = Vec::new();
         let is_there = |i: &&Interface| i.up || self.config.name.is_some() && i.link != Link::Off;
-        let wanted: BTreeMap<u32, (InterfaceConfig, igp::Packets)> = (all.all.values())
-            .filter(is_there)
-            .filter_map(|i| Some((i.index, self.interface_config(i)?)))
-            .chain(
-                self.virtual_links()
-                    .map(|c| (c.index, (c, igp::Packets::default()))),
-            )
-            .collect();
+        let there: Vec<&Interface> = all.all.values().filter(is_there).collect();
+        let keys = there.iter().flat_map(|i| self.said_of(i)).map(|s| s.key);
+        self.number(&keys.collect());
+        let mut wanted: BTreeMap<u32, Wanted> = BTreeMap::new();
+        for i in there {
+            let found = self.said_of(i);
+            let found = found.iter().filter_map(|s| self.interface_config(i, s));
+            wanted.extend(found.map(|w| (w.config.index, w)));
+        }
+        let virtual_links = self.virtual_links().map(|config| Wanted {
+            config,
+            packets: igp::Packets::default(),
+            peer: None,
+            weight: 1,
+            with_bfd: false,
+            needs_link: true,
+        });
+        wanted.extend(virtual_links.map(|w| (w.config.index, w)));
         self.open_far();
-        let with_bfd = |i: &&Interface| self.said_of(i).is_some_and(|(_, c)| c.bfd);
-        self.with_bfd = (all.all.values().filter(with_bfd))
-            .map(|i| i.index)
+        self.with_bfd = (wanted.iter())
+            .filter(|(_, w)| w.with_bfd)
+            .map(|(n, _)| *n)
             .collect();
-        self.peers = (all.all.values())
-            .filter_map(|i| Some((i.index, peer_of(i, wanted.get(&i.index)?.0.source)?)))
+        self.peers = (wanted.iter())
+            .filter_map(|(n, w)| Some((*n, w.peer?)))
             .collect();
-        let weight = |i: &Interface| Some((i.index, self.said_of(i)?.1.weight));
-        let weights = all.all.values().filter_map(weight).collect();
+        let weights = wanted.iter().map(|(n, w)| (*n, w.weight)).collect();
         if weights != self.weights {
             self.weights = weights;
             changed.extend(self.prefixes());
         }
         let up: Vec<u32> = self.engine.interfaces().map(|i| i.config.index).collect();
         for index in up {
-            // One that does without a carrier has lost nothing with it.
-            let config = all.all.get(&index).and_then(|i| self.said_of(i));
-            let needs_link = config.is_none_or(|(_, c)| c.needs_link);
-            let new = wanted.get(&index).map(|(c, _)| c);
-            // Nor is one gone whose link alone is, which the engine sees to.
-            let is_lost = needs_link && all.lost.contains(&index);
-            if new.is_none_or(|c| is_lost && c.has_link) {
+            // One that does without a carrier has lost nothing with it, nor is one gone whose link
+            // alone is, which the engine sees to.
+            let is_lost = all.lost.contains(&self.physical(index));
+            let new = wanted.get(&index);
+            if new.is_none_or(|w| is_lost && w.needs_link && w.config.has_link) {
                 self.engine.interface_down(index, now, &mut out);
             }
         }
         self.ports.retain(|index, _| wanted.contains_key(index));
-        for (index, (config, packets)) in wanted {
-            if config.speaks() && !self.open(&config, packets) {
+        for (index, w) in wanted {
+            if w.config.speaks() && !self.open(&w.config, w.packets) {
                 self.engine.interface_down(index, now, &mut out);
                 continue;
             }
-            self.engine.interface_up(config, now, &mut out);
+            self.engine.interface_up(w.config, now, &mut out);
         }
         // Some may be on a network that OSPF speaks on now, or no longer.
         let told: Vec<_> = (self.told.iter())
@@ -869,7 +993,8 @@ impl Speaker for Process {
     }
 
     fn path(&self, prefix: &Prefix) -> Option<bgpfc_control::igp::Path> {
-        under::path(&self.path_to(prefix)?, &self.weights)
+        let weight = |n| self.weights.get(&n).copied().unwrap_or(1);
+        under::path(&self.path_to(prefix)?, |n| (self.physical(n), weight(n)))
     }
 
     fn tell(&mut self, prefix: Prefix, told: Option<Told>, now: Instant, _: &mut Changed) {
@@ -895,7 +1020,7 @@ impl Speaker for Process {
     fn watched(&self) -> Vec<(IpAddr, IpAddr, u32)> {
         let with = (self.engine.interfaces()).filter(|i| self.with_bfd.contains(&i.config.index));
         let one = |i: &bgpfc_ospf::interface::Interface| {
-            let (source, index) = (i.config.source, i.config.index);
+            let (source, index) = (i.config.source, self.physical(i.config.index));
             let all = i.neighbors.values();
             all.map(move |n| (source, n.address, index))
                 .collect::<Vec<_>>()
@@ -905,10 +1030,28 @@ impl Speaker for Process {
 
     fn lost(&mut self, interface: u32, neighbor: IpAddr, now: Instant, changed: &mut Changed) {
         let mut out = Vec::new();
-        self.engine
-            .neighbor_lost(interface, neighbor, now, &mut out);
+        let all = self.engine.interfaces().map(|i| i.config.index);
+        let its: Vec<u32> = all.filter(|n| self.physical(*n) == interface).collect();
+        for index in its {
+            self.engine.neighbor_lost(index, neighbor, now, &mut out);
+        }
         self.carry_out(out, changed);
     }
+}
+
+/// Our addresses of IPv4 on `i` that are each in a network of their own: further ones in a network
+/// ("secondary" to the kernel) have no part in OSPF, as in BIRD.
+fn networks(i: &Interface) -> impl Iterator<Item = (IpAddr, u8)> {
+    let v4 = |(a, _): &&(IpAddr, u8)| a.is_ipv4() && !a.is_loopback();
+    let all: Vec<(IpAddr, u8)> = i.addresses.iter().filter(v4).copied().collect();
+    let net = |(a, len): (IpAddr, u8)| Prefix::new(a, len);
+    let is_first = {
+        let all = all.clone();
+        move |n: usize| all[..n].iter().all(|b| net(*b) != net(all[n]))
+    };
+    (all.into_iter().enumerate())
+        .filter(move |(n, _)| is_first(*n))
+        .map(|(_, a)| a)
 }
 
 /// The other end of the link of `i`, where that stands in the place of the network that our

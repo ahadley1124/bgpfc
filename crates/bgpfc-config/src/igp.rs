@@ -432,6 +432,8 @@ pub struct OspfInterface {
     pub name: String,
     /// Patterns in place of a name, in BIRD's language.
     pub among: Vec<Interface>,
+    /// `instance` after its name in BIRD's language; that of the process by default.
+    pub instance: Option<u8>,
     /// `cost`.
     pub cost: Option<u16>,
     /// `type`; by default as the kernel has it.

@@ -433,6 +433,7 @@ impl Lowerer {
             pos: s.pos,
             name: name.value.clone(),
             among: Vec::new(),
+            instance: None,
             cost: None,
             kind: None,
             hello: 10,

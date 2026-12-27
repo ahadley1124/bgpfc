@@ -760,3 +760,60 @@ fn a_neighbor_that_starts_again() {
         assert!(gone, "{options}");
     }
 }
+
+/// Several interfaces of OSPF on one of the kernel's: one for each network that it is on, and one
+/// for each instance (RFC 6549), in one area or in two.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn several_on_one_interface() {
+    let place = Place::new("oi", 139);
+    let lab = &place.lab;
+    for (ns, link, n) in [(&lab.a, lab.a_link(), 1), (&lab.b, lab.b_link(), 2)] {
+        // The last one is in the network of another.
+        let made = format!(
+            "ip addr add 10.4.0.{n}/24 dev {link} && ip addr add 10.4.0.10{n}/24 dev {link}"
+        );
+        assert_eq!(sh(lab, ns, &made), "");
+    }
+    let on = |areas: &str, link: &str| {
+        let areas = areas.replace("LINK", &format!("interface \"{link}\""));
+        format!("protocol ospf v2 o {{ ipv4 {{ export none; }}; {areas} }}")
+    };
+    let lo = "interface \"lo\" { stub; };";
+    let two = "{ hello 1; type ptp; }";
+    for (areas, theirs, full) in [
+        (format!("area 0 {{ {lo} LINK {two}; }};"), None, 2),
+        (
+            format!(
+                "area 0 {{ {lo} LINK 10.99.139.0/24 {{ hello 1; wait 2; }}; }};
+                 area 1 {{ LINK 10.4.0.0/24 {two}; }};"
+            ),
+            None,
+            2,
+        ),
+        (
+            format!(
+                "area 0 {{ {lo} LINK 10.4.0.0/24 instance 5 {two}; }};
+                 area 1 {{ LINK 10.4.0.0/24 instance 7 {{ hello 1; type ptp; cost 3; }}; }};"
+            ),
+            None,
+            2,
+        ),
+        // The other side has one of the instances alone.
+        (
+            format!(
+                "instance id 5; area 0 {{ {lo} LINK 10.4.0.0/24 {two}; LINK instance 7 {two}; }};"
+            ),
+            Some(format!(
+                "area 0 {{ {lo} LINK 10.4.0.0/24 instance 5 {two}; }};"
+            )),
+            1,
+        ),
+    ] {
+        let theirs = theirs.unwrap_or_else(|| areas.clone());
+        let b = on(&theirs, "BA");
+        let c = "protocol ospf o { ipv4; area 0 { }; }";
+        let found = place.compare(&areas, &on(&areas, "AB"), [&b, c], full);
+        assert!(has(&found, "show route", "192.0.2.2/32"), "{areas}");
+    }
+}

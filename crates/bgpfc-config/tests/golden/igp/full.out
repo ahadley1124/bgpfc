@@ -123,6 +123,7 @@ Config {
                             },
                             name: "lo",
                             among: [],
+                            instance: None,
                             cost: None,
                             kind: None,
                             hello: 10,
@@ -162,6 +163,7 @@ Config {
                             },
                             name: "eth0",
                             among: [],
+                            instance: None,
                             cost: Some(
                                 10,
                             ),
@@ -205,6 +207,7 @@ Config {
                             },
                             name: "vlan*",
                             among: [],
+                            instance: None,
                             cost: None,
                             kind: Some(
                                 PointToPoint,
@@ -286,6 +289,7 @@ Config {
                             },
                             name: "eth1",
                             among: [],
+                            instance: None,
                             cost: None,
                             kind: Some(
                                 Passive,
@@ -357,6 +361,7 @@ Config {
                             },
                             name: "eth2",
                             among: [],
+                            instance: None,
                             cost: None,
                             kind: Some(
                                 Broadcast,
@@ -432,6 +437,7 @@ Config {
                             },
                             name: "eth0",
                             among: [],
+                            instance: None,
                             cost: None,
                             kind: None,
                             hello: 10,
@@ -505,6 +511,7 @@ Config {
                             },
                             name: "eth0",
                             among: [],
+                            instance: None,
                             cost: None,
                             kind: None,
                             hello: 10,

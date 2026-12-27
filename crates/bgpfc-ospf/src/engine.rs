@@ -699,7 +699,7 @@ impl Ospf {
                 kind: body.kind(),
                 router: self.config.router,
                 area: interface.config.area,
-                instance: self.config.instance,
+                instance: interface.config.instance,
             },
             body,
         );
@@ -824,11 +824,12 @@ impl Ospf {
         };
         let frame = Frame::read(version, octets).map_err(|_| Drop::Malformed)?;
         let header = frame.header;
-        // RFC 5340 §4.2.2: one of another instance is not for us.
-        if header.instance != self.config.instance {
+        // RFC 5340 §4.2.2, RFC 6549 §3: one of another instance is not for us, but over a virtual
+        // link, which has its own.
+        let (area, instance) = (i.config.area, i.config.instance);
+        if header.instance != instance && header.area == area {
             return Ok(());
         }
-        let area = i.config.area;
         if header.router == self.config.router {
             // Our own, heard back, or a router with our number.
             return if from == i.config.source {
@@ -839,10 +840,11 @@ impl Ospf {
         }
         if header.area != i.config.area {
             // §8.2: "the packet has been sent over a virtual link" if it is one of the backbone.
-            let its = self.virtual_link(area, header.router);
+            let its = self.virtual_link(area, header.router, header.instance);
             let its = its.filter(|_| header.area == BACKBONE);
             return match its {
                 Some(index) => self.take(index, (from, to), octets, now, out),
+                None if header.instance != instance => Ok(()),
                 None => Err(Drop::Area),
             };
         }
@@ -861,6 +863,17 @@ impl Ospf {
         let signed = (i.config.auth.verify(&frame, from, wall)).map_err(Drop::Auth)?;
         if version == Version::V2 && signed.is_none() && !frame.is_intact() {
             return Err(Drop::Checksum);
+        }
+        // Somebody else with an address of the network speaks for the router already: BIRD does so
+        // from every address that it has on a link.
+        if i.config.kind == Kind::PointToPoint
+            && let Some(network) = i.config.network()
+            && let Some(n) = i.neighbors.get(&header.router)
+            && n.address != from
+            && network.covers(n.address)
+            && !network.covers(from)
+        {
+            return Ok(());
         }
         let kind = usize::from(header.kind.min(5));
         if let (Some(number), Some(n)) = (signed, i.neighbors.get_mut(&header.router)) {

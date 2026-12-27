@@ -60,13 +60,20 @@ impl Ospf {
     }
 
     /// The virtual link that a packet of `router`, which came in from `area`, belongs to (§8.2).
-    pub(crate) fn virtual_link(&self, area: Ipv4Addr, router: Ipv4Addr) -> Option<u32> {
+    pub(crate) fn virtual_link(
+        &self,
+        area: Ipv4Addr,
+        router: Ipv4Addr,
+        instance: u8,
+    ) -> Option<u32> {
         let its = Kind::Virtual {
             transit: area,
             router,
         };
         let mut all = self.interfaces.iter();
-        let found = all.find(|(_, i)| i.config.kind == its && i.config.has_link);
+        let found = all.find(|(_, i)| {
+            i.config.kind == its && i.config.has_link && i.config.instance == instance
+        });
         found.map(|(index, _)| *index)
     }
 

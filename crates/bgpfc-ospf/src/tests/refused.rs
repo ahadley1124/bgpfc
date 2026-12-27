@@ -79,10 +79,62 @@ fn what_is_not_for_us_is_dropped() {
         assert_eq!(net.events, [(1, expected)]);
         assert_eq!(net.state(1, 1, 2), None);
     }
+    // One of another instance is for somebody else, and nothing to speak of (RFC 6549 §3).
+    net.events.clear();
+    let other = hello(|_, x| x.instance = 3);
+    assert_eq!(other[14..16], [3, 0]);
+    for (packet, is_there) in [(other, false), (good, true)] {
+        net.with(1, |o, now, out| {
+            o.receive(1, (from, [224, 0, 0, 5].into()), &packet, now, out);
+        });
+        assert_eq!(net.state(1, 1, 2).is_some(), is_there);
+        let is_drop = |(_, e): &(usize, Event)| matches!(e, Event::Dropped { .. });
+        assert!(!net.events.iter().any(is_drop));
+    }
+}
+
+/// A router that says the same from another address of its, which is in no network of ours, as BIRD
+/// does from each on a link of two, is where it was.
+#[test]
+fn a_router_that_speaks_from_two_addresses_is_one() {
+    let (version, afi) = ALL[0];
+    let mut net = Net::new(version, afi);
+    for r in 1..=2 {
+        net.add_router(r, &plain());
+    }
+    let link = Link {
+        kind: Kind::PointToPoint,
+        area: BACKBONE,
+        ends: vec![(1, 10), (2, 10)],
+        up: true,
+    };
+    net.connect(1, link);
+    net.run(std::time::Duration::from_secs(20));
+    let hello = Hello {
+        mask: 0,
+        interface: 0,
+        interval: 10,
+        options: Options::EXTERNAL,
+        priority: 1,
+        dead: 40,
+        designated: [0; 4].into(),
+        backup: [0; 4].into(),
+        heard: vec![],
+    };
+    let header = Header {
+        version,
+        kind: 1,
+        router: rid(2),
+        area: BACKBONE,
+        instance: 0,
+    };
+    let mut packet = encode(header, &Body::Hello(hello));
+    let from: IpAddr = [192, 0, 2, 7].into();
+    crate::auth::Auth::None.sign(version, &mut packet, (from, 0), 1);
     net.with(1, |o, now, out| {
-        o.receive(1, (from, [224, 0, 0, 5].into()), &good, now, out);
+        o.receive(1, (from, [224, 0, 0, 5].into()), &packet, now, out);
     });
-    assert!(net.state(1, 1, 2).is_some());
+    assert_eq!(net.state(1, 1, 2), Some(crate::neighbor::State::Full));
 }
 
 proptest! {
@@ -108,7 +160,7 @@ proptest! {
             Version::V3 => super::link_local(2, 1),
         };
         for (kind, rest) in packets {
-            let instance = net.routers[&1].config().instance;
+            let instance = net.routers[&1].interfaces().next().unwrap().config.instance;
             let header = Header { version, kind, router: rid(2), area: BACKBONE, instance };
             let mut packet = encode(header, &Body::Ack(vec![]));
             packet[1] = kind;

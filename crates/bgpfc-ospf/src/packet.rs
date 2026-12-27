@@ -61,7 +61,7 @@ pub struct Header {
     pub router: Ipv4Addr,
     /// The area that the link is in.
     pub area: Ipv4Addr,
-    /// The Instance ID of version 3.
+    /// The Instance ID, which in version 2 is of RFC 6549.
     pub instance: u8,
 }
 
@@ -184,7 +184,8 @@ impl<'a> Frame<'a> {
         let area = r.array::<4>()?.into();
         let checksum = r.u16()?;
         let (instance, auth) = match version {
-            Version::V2 => (0, (r.u16()?, r.array()?)),
+            // RFC 6549 §2: what was the first octet of the type of authentication.
+            Version::V2 => (r.u8()?, (r.u8()?.into(), r.array()?)),
             Version::V3 => (r.u16()?.to_be_bytes()[0], (0, [0; 8])),
         };
         if number != version.number() || len < Header::size(version) || len > octets.len() {
@@ -429,9 +430,7 @@ pub fn encode(header: Header, body: &Body) -> Vec<u8> {
     out[2..4].copy_from_slice(&len.to_be_bytes());
     out[4..8].copy_from_slice(&header.router.octets());
     out[8..12].copy_from_slice(&header.area.octets());
-    if version == Version::V3 {
-        out[14] = header.instance;
-    }
+    out[14] = header.instance;
     out
 }
 
