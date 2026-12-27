@@ -19,7 +19,7 @@ usage: bgpfcd -c FILE [--check] [--log-level LEVEL] [--fib dry-run|install]
                           namespace file PATH, at startup (CAP_SYS_ADMIN);
                           with --check, only open it
   --route-times           override route-times: keep when each route last
-                          changed, also for a file in BIRD's language
+                          changed, as with a file in BIRD's language
   --user USER             when started as root: drop to this user after
                           opening the listeners and the netlink socket
   --group GROUP           the group to drop to (default: USER's primary group)

@@ -208,6 +208,8 @@ fn one(
     // Next hops are looked for in BIRD's own tables, in which the kernel's are with `learn`.
     l.config.resolve_via_default = false;
     l.config.threads = file.threads;
+    // As `show route` of BIRD has them.
+    l.config.route_times = true;
     if whole.protocols.is_empty() {
         let text = "No protocol is specified in the config file";
         (l.errors).push(ConfigError::new(Pos { line: 1, col: 1 }, text));
