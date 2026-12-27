@@ -447,7 +447,9 @@ scripts/build.sh
 
 The binaries are written to `target/release/`: `bgpfcd`, `bgpfcctl` and `bgpfc-igpd`. The script
 is `cargo build --release`, and links `bgpfcctl` with the C library in it, for commands to start
-faster.
+faster. With `--pgo` it builds `bgpfcd` for the work it was seen doing with two tables
+([`docs/PROFILING.md`](docs/PROFILING.md), "Profile-guided builds"): that takes twice as long, and
+`rustup component add llvm-tools`.
 
 For time and memory measurements, `cargo build --profile profiling --features
 profiling` adds counters, latency histograms and a counting allocator, plus a
