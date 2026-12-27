@@ -19,7 +19,7 @@ use super::others::{Bfd, Bmp, Direct, Kernel, Mrt, Pipe, Rpki, Static};
 use super::radv::Radv;
 use super::rip::Rip;
 use super::{Interface, TimeFormat, Times};
-use crate::ast::MOST_THREADS;
+use crate::ast::{Dumps, MOST_THREADS};
 
 /// What is said to be so more than once, and what of it counts, is as in the file: the last.
 #[derive(Clone, Debug, Default)]
@@ -40,7 +40,7 @@ pub(super) struct File {
     /// `mrtdump "file"`, and `mrtdump protocols`.
     pub(super) mrtdump: Option<(At, Arc<str>)>,
     /// Those of the protocols whose messages are to be dumped by default.
-    pub(super) mrtdump_all: bool,
+    pub(super) mrtdump_all: Dumps,
     /// `threads`, of the file or of a group of them: the most that one says.
     pub(super) threads: Option<std::num::NonZeroU16>,
     /// The tables, by name, with their kind.
@@ -102,7 +102,7 @@ pub(super) struct Protocol {
     pub(super) router_id: Option<u32>,
     pub(super) vrf: Option<Arc<str>>,
     /// `mrtdump`, if it is said.
-    pub(super) mrtdump: Option<bool>,
+    pub(super) mrtdump: Option<Dumps>,
     pub(super) channels: Vec<Channel>,
     pub(super) kind: Kind,
 }
@@ -449,7 +449,7 @@ impl<'p, 'a> Reader<'p, 'a> {
             ("log", Self::log),
             ("timeformat", Self::time_format),
             ("mrtdump protocols", |r| {
-                r.file.mrtdump_all = r.mask(&["states", "messages"])?;
+                r.file.mrtdump_all = r.dumps()?;
                 r.p.words.expect(";")
             }),
             ("mrtdump", |r| {
@@ -513,6 +513,29 @@ impl<'p, 'a> Reader<'p, 'a> {
             }
             if self.p.words.sign("}")? {
                 return Ok(true);
+            }
+            self.p.words.expect(",")?;
+        }
+    }
+
+    /// After `mrtdump`: which of the two it is about.
+    fn dumps(&mut self) -> Read<Dumps> {
+        if let Some(on) = self.one_of(&[("all", true), ("off", false)])? {
+            return Ok(Dumps {
+                states: on,
+                messages: on,
+            });
+        }
+        let mut found = Dumps::default();
+        self.p.words.expect("{")?;
+        loop {
+            match self.one_of(&[("states", true), ("messages", false)])? {
+                Some(true) => found.states = true,
+                Some(false) => found.messages = true,
+                None => return Err(self.p.words.unexpected("STATES or MESSAGES")?),
+            }
+            if self.p.words.sign("}")? {
+                return Ok(found);
             }
             self.p.words.expect(",")?;
         }
@@ -967,7 +990,7 @@ impl<'p, 'a> Reader<'p, 'a> {
         } else if self.phrase("debug")? {
             self.file.debug |= self.mask(&Self::DEBUG)?;
         } else if self.phrase("mrtdump")? {
-            of.mrtdump = Some(self.mask(&["states", "messages"])?);
+            of.mrtdump = Some(self.dumps()?);
         } else if self.phrase("router id")? {
             of.router_id = Some(self.id()?);
         } else if self.phrase("hostname")? {

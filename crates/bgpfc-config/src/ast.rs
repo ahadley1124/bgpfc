@@ -632,6 +632,20 @@ pub struct Mrt {
     /// `updates`: the messages received and the changes of state, as they
     /// come.
     pub updates: Option<MrtFile>,
+    /// The neighbors, or the ranges of them, of which not everything goes there: `mrtdump` in
+    /// BIRD's language.
+    pub only: Vec<(Prefix, Dumps)>,
+    /// Their records have seconds and no microseconds, as BIRD's.
+    pub whole_seconds: bool,
+}
+
+/// What of a neighbor goes into the files of updates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Dumps {
+    /// The changes of its state.
+    pub states: bool,
+    /// The messages it sends.
+    pub messages: bool,
 }
 
 /// A file of the `mrt` block, one for each period of time.

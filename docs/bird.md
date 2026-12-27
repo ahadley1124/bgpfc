@@ -52,6 +52,7 @@ what the file asks for that makes no difference here, such as `scan time`.
 | `protocol static` with `roa4`, `roa6` or `aspa` | yes: its ROAs and ASPAs count beside those of a cache |
 | `protocol bfd` | `interface` and `multihop` options for the sessions that other protocols ask for, and sessions of its own with each `neighbor` |
 | `protocol mrt`, `protocol bmp` | yes |
+| `mrtdump`, `mrtdump protocols` | yes, also for a protocol: the messages of its neighbor, its states, or both. The records say nothing of the interface |
 | `protocol ospf` | both versions: see below |
 | `protocol rip`, `rip ng` | yes: see below |
 | `protocol radv` | yes: see below |
@@ -285,7 +286,7 @@ numbers. What differs:
 - `show symbols` has the names of the file, and not those that BIRD's language comes with.
 - `show route table all` has no line for the tables `NAME!aux` that BIRD keeps beside those with ROAs.
 - `show route export table` has what a neighbor is sent without `export table on` too.
-- `mrtdump` is refused: `mrt` in a file of bgpfcd's own has every UPDATE written.
+- `mrtdump` as a command is refused; the statement of the file is not.
 - A route has a new time in `show route` when something of it changed. BIRD
   3.4.1 gives it one as well the first time that the neighbor sends it again as it was, and never
   after that; BIRD 2.20.1 does not.

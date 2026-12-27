@@ -620,7 +620,7 @@ tests are in `tests.rs`, and "interop mrt" is `interop/tests/mrt.rs`, where
 | RFC § | Requirement (short) | Level | Status | Code | Test |
 |---|---|---|---|---|---|
 | 6396 2 | Every record has the common header: time in seconds, type, subtype, length without the header | info | done | mrt/write.rs, mrt/read.rs `Records` | mrt tests `a_peer_index_is_laid_out_as_in_the_figures` |
-| 6396 3 | Extended timestamp: microseconds after the header, counted in the length | info | done (`BGP4MP_ET` only) | mrt/write.rs | mrt tests `messages_and_state_changes_are_laid_out_as_in_the_figures` |
+| 6396 3 | Extended timestamp: microseconds after the header, counted in the length | info | done (`BGP4MP_ET` only; `mrtdump` of a file in BIRD's language writes `BGP4MP`, without) | mrt/write.rs, `without_microseconds` | mrt tests `messages_and_state_changes_are_laid_out_as_in_the_figures`, interop bird_options `mrtdump_has_the_same` |
 | 6396 4.2 | `TABLE_DUMP` with wrapped sequence numbers, status 1 and 2-byte AS numbers; `TABLE_DUMP_V2` where those do not do | SHOULD / MUST | n/a (only `TABLE_DUMP_V2` is written) | | |
 | 6396 4.2 | A decoder may support `TABLE_DUMP` | MAY | n/a (not read) | | |
 | 6396 4.3.1 | The RIB records follow the `PEER_INDEX_TABLE` immediately | MUST | done | bgpfcd/mrt.rs `Dumper::records` | bgpfcd mrt tests `a_table_has_every_route_of_every_page`, interop mrt `bgpdump_reads_what_was_received` |

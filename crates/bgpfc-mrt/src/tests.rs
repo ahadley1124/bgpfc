@@ -211,6 +211,13 @@ fn messages_and_state_changes_are_laid_out_as_in_the_figures() {
     expected.extend(&keepalive);
     assert_eq!(out, expected);
 
+    // The same for those who know no microseconds, once or twice.
+    for _ in 0..2 {
+        without_microseconds(&mut out);
+        let head = [0x68, 0, 0, 0, 0, 16, 0, 4, 0, 0, 0, 39];
+        assert_eq!((&out[..12], &out[12..]), (&head[..], &expected[16..]));
+    }
+
     // Ours does not fit two octets: AS_TRANS (RFC 6793).
     out.clear();
     message(&mut out, at(T, 1), &session(), &m(false));

@@ -20,6 +20,7 @@ use bgpfc_wire::types::Asn;
 pub use read::{MrtError, RawRecord, Record, Records, Rib, RibEntry, next_hop_of, parse_record};
 pub use write::{
     EntryTooLong, Message, NewEntry, attributes, message, peer_index, ribs, state_change,
+    without_microseconds,
 };
 
 /// Length of the common header (RFC 6396 §2): timestamp, type, subtype,

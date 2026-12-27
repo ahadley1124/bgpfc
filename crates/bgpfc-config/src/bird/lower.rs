@@ -28,7 +28,7 @@ use super::{
     BfdNeighbor, ChannelFilter, Direct, Filtering, Igp, Settings, ShownChannel, ShownPipe,
 };
 use crate::ast::{
-    BmpStation, BmpView, Config, FibMode, IgpCost, MrtFile, Multipath, Network, Originate,
+    BmpStation, BmpView, Config, Dumps, FibMode, IgpCost, MrtFile, Multipath, Network, Originate,
     Redistribute, RpkiCache, RpkiMode, Way,
 };
 use crate::error::{ConfigError, Pos};
@@ -372,15 +372,6 @@ impl<'f> Lower<'f> {
         self.bird.restart_wait = Duration::from_secs(wait.into());
         self.bird.times = self.file.times.clone();
         self.bird.restricted = first.is_some_and(|s| s.1);
-        if let Some((at, _)) = &file.mrtdump {
-            let used = file.mrtdump_all || self.protocols().any(|p| p.mrtdump == Some(true));
-            if used {
-                self.wrong(
-                    at,
-                    "bgpfcd has no `mrtdump`: `updates` of `mrt` in its own language is the same",
-                );
-            }
-        }
         for p in self.protocols() {
             if p.router_id.is_some_and(|id| file.router_id != Some(id)) {
                 self.wrong(&p.at, "bgpfcd has one router ID for all protocols");
@@ -1128,7 +1119,39 @@ impl<'f> Lower<'f> {
         self.config.rpki = rpki;
     }
 
+    /// `mrtdump`: one file, to which everything is added.
+    fn mrtdump(&mut self) {
+        let Some((_, name)) = &self.file.mrtdump else {
+            return;
+        };
+        let everything = Dumps {
+            states: true,
+            messages: true,
+        };
+        let mut is_used = false;
+        for p in self.protocols() {
+            let Kind::Bgp(b) = &p.kind else { continue };
+            let dumps = p.mrtdump.unwrap_or(self.file.mrtdump_all);
+            is_used |= dumps != Dumps::default();
+            let who = b.range.or(b.neighbor.map(Prefix::host));
+            if let Some(who) = who.filter(|_| dumps != everything) {
+                self.config.mrt.only.push((who, dumps));
+            }
+        }
+        if is_used {
+            self.config.mrt.updates = Some(MrtFile {
+                // BIRD's names stand as they are.
+                name: name.replace('%', "%%"),
+                period: 86_400,
+            });
+            self.config.mrt.whole_seconds = true;
+        } else {
+            self.config.mrt.only.clear();
+        }
+    }
+
     fn stations_and_dumps(&mut self) {
+        self.mrtdump();
         for p in self.protocols().filter(|p| !p.disabled) {
             match &p.kind {
                 Kind::Bmp(b) => {

@@ -111,6 +111,8 @@ Config {
                 period: 900,
             },
         ),
+        only: [],
+        whole_seconds: false,
     },
     bmp_stations: [],
     netns: None,

@@ -608,3 +608,62 @@ fn clients_of_several_clusters_hear_the_same() {
     assert!(format!("{ours:?}").contains("1.1.1.1 2.2.2.2"), "{ours:#?}");
     assert_eq!(ours, theirs);
 }
+
+/// The records in an MRT file of the type `BGP4MP` (RFC 6396 §2, §4.4), each with whether it is a
+/// change, and what it is about: the message, or the state left and the one entered.
+fn records(file: &std::path::Path) -> Vec<(bool, Vec<u8>)> {
+    let octets = fs::read(file).unwrap_or_default();
+    let mut rest = &octets[..];
+    let mut found = Vec::new();
+    while let Some((head, more)) = rest.split_first_chunk::<12>() {
+        assert_eq!(head[4..6], [0, 16]);
+        let subtype = u16::from_be_bytes([head[6], head[7]]);
+        let len = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
+        let (record, next) = more.split_at(usize::try_from(len).unwrap());
+        // Two ASes, of two octets in BGP4MP_MESSAGE, an interface, a family and two addresses.
+        let about = if subtype == 1 { 16 } else { 20 };
+        found.push((subtype == 5, record[about..].to_vec()));
+        rest = next;
+    }
+    found
+}
+
+/// `mrtdump`: the messages of a neighbor, its states, or both.
+#[test]
+#[ignore = "needs root, bird and iproute2"]
+fn mrtdump_has_the_same() {
+    let lab = Lab::new("bomr", 139);
+    let (us, them) = (lab.a_addr, lab.b_addr);
+    let file = lab.dir.join("all.mrt");
+    for (global, own) in [
+        ("all", ""),
+        ("off", "mrtdump { messages };"),
+        ("all", "mrtdump { states };"),
+        ("{ states, messages }", "mrtdump off;"),
+    ] {
+        let text = format!(
+            "router id {us};\nmrtdump \"{}\";\nmrtdump protocols {global};\n\
+             protocol device {{ }}\n\
+             protocol bgp n {{ local {us} as 65000; neighbor {them} as 65001; {own}\n\
+               passive; ipv4 {{ import all; export none; }}; }}\n",
+            file.display()
+        );
+        let [theirs, ours] = programs(&lab).map(|program| {
+            let _ = fs::remove_file(&file);
+            let r = Running::start(&lab, &program, &text);
+            let _other = other_side(&lab, &us.to_string(), "connect delay time 1;");
+            let has = || r.ask("show route").contains("192.0.2.0/24");
+            assert!(wait_for(Duration::from_secs(20), has), "{}", r.log());
+            // The End-of-RIB, and what is written once a second.
+            std::thread::sleep(Duration::from_secs(2));
+            drop(r);
+            let (states, mut messages): (Vec<_>, Vec<_>) =
+                records(&file).into_iter().partition(|r| r.0);
+            messages.dedup();
+            let is_up = states.iter().any(|s| s.1 == [0, 5, 0, 6]);
+            assert_eq!(is_up, !states.is_empty(), "{states:?}");
+            (messages, is_up)
+        });
+        assert_eq!(ours, theirs, "{global}; {own}");
+    }
+}
