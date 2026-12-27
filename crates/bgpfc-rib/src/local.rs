@@ -42,6 +42,7 @@ use crate::aggregate::Aggregation;
 use crate::attr_set::AttrSet;
 use crate::attrs::{Forward, Marks, OriginSaid, PathAttrs, UnknownAttribute, sort_unique};
 use crate::extra::Extra;
+use crate::flows::FlowValidation;
 use crate::multipath::Weighted;
 use crate::nexthop::{Hop, KernelChange, KernelUpdate, LINK, OnLink, Via};
 use crate::pacing::Jitter;
@@ -1168,7 +1169,11 @@ impl Rib {
             restart: None,
             enhanced_refresh: None,
             reflector: None,
-            options: SessionOptions::default(),
+            options: SessionOptions {
+                // The operator's own rules, or what other protocols and tables hand on.
+                flow_validation: FlowValidation::Off,
+                ..SessionOptions::default()
+            },
         }
     }
 }
