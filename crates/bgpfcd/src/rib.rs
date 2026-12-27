@@ -230,7 +230,7 @@ fn run(
                 start.after(&rib, fib, now);
             }
         }
-        out.said(number);
+        out.said(number, rib.is_importing());
         fib.look();
         shrink.go_on(&rib, now);
         #[cfg(feature = "profiling")]
@@ -1469,10 +1469,11 @@ impl<'a> Deliver<'a> {
         }
     }
 
-    /// The input with `number`, if it has one, is handled, or there was none.
-    fn said(&mut self, number: Option<u64>) {
+    /// The input with `number`, if it has one, is handled, or there was none. The RIB `goes_on`
+    /// to judge routes again, or does not ([`Rib::is_importing`]).
+    fn said(&mut self, number: Option<u64>, goes_on: bool) {
         if let Some(part) = &self.part {
-            part.say(number, std::mem::take(&mut self.said));
+            part.say(number, std::mem::take(&mut self.said), goes_on);
         }
     }
 

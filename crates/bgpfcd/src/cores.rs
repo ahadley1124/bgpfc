@@ -15,7 +15,7 @@
 //!
 //! With one part there is neither hub nor gatherer, and the RIB thread is told everything itself.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
@@ -294,12 +294,17 @@ impl Part {
         matches!(messages, [one] if mark_of(one).is_some())
     }
 
-    /// Say what became of the message with the number `seq`, or what came by itself.
-    pub(crate) fn say(&self, seq: Option<u64>, said: Vec<Said>) {
+    /// Say what became of the message with the number `seq`, or what came by itself, and whether
+    /// this part `goes_on` through its routes to judge them again.
+    pub(crate) fn say(&self, seq: Option<u64>, said: Vec<Said>, goes_on: bool) {
+        let from = From {
+            part: self.shard.index,
+            goes_on,
+        };
         let gather = match seq {
-            Some(seq) => Gather::Counted(seq, said),
+            Some(seq) => Gather::Counted(from, seq, said),
             None if said.is_empty() => return,
-            None => Gather::Late(said),
+            None => Gather::Late(from, said),
         };
         // It is there as long as bgpfcd is.
         let _ = self.gatherer.send(gather);
@@ -334,6 +339,14 @@ pub(crate) enum Said {
 }
 
 impl Said {
+    /// Whether it is said at the end of a way through all routes.
+    fn ends_walk(&self) -> bool {
+        matches!(
+            self,
+            Said::Report(Output::Reimported(_) | Output::Revalidated(_))
+        )
+    }
+
     /// Add `other` if it is of the same thing, else give it back.
     fn join(&mut self, other: Said) -> Option<Said> {
         match (self, other) {
@@ -441,12 +454,20 @@ fn join_all(all: &mut Vec<Said>, more: Vec<Said>) {
     }
 }
 
+/// The part of the table that says something, and whether it is on its way through its routes
+/// still, to judge them again.
+#[derive(Clone, Copy, Debug)]
+struct From {
+    part: usize,
+    goes_on: bool,
+}
+
 /// What the gatherer is told.
 enum Gather {
     /// What one part says of the message with this number.
-    Counted(u64, Vec<Said>),
+    Counted(From, u64, Vec<Said>),
     /// What one says without being asked: the others will as well, about now.
-    Late(Vec<Said>),
+    Late(From, Vec<Said>),
     /// The answers of all to a question, for who asked it.
     Answers(RibQuery, Vec<Receiver<RibReply>>, SyncSender<RibReply>),
     /// Numbers that belong together.
@@ -455,6 +476,52 @@ enum Gather {
 
 /// How long the others are waited for that have something to say of a thing.
 const ABOUT_NOW: Duration = Duration::from_millis(100);
+
+/// What the parts say at the end of their ways through all routes, one long after another:
+/// together it is what became of a reload, so it is kept until the last is there.
+#[derive(Default)]
+struct Walks {
+    /// The parts that are on their way.
+    on: BTreeSet<usize>,
+    said: Vec<Said>,
+    /// The last message there was when something was kept: a part that has not come to it may
+    /// have a way before it.
+    after: u64,
+}
+
+impl Walks {
+    /// A part says whether it goes on.
+    fn hear(&mut self, from: From) {
+        if from.goes_on {
+            self.on.insert(from.part);
+        } else {
+            self.on.remove(&from.part);
+        }
+    }
+
+    /// Keep of `said` what others may add to, and give the rest back. `last` is the number of
+    /// the last message that a part has come to.
+    fn keep(&mut self, said: Vec<Said>, last: u64) -> Vec<Said> {
+        if self.on.is_empty() && self.said.is_empty() {
+            return said;
+        }
+        let (kept, rest): (Vec<_>, Vec<_>) = said.into_iter().partition(Said::ends_walk);
+        if !kept.is_empty() {
+            self.after = last;
+        }
+        join_all(&mut self.said, kept);
+        rest
+    }
+
+    /// What was kept, once no part is on its way or, with `first` the first message that not all
+    /// have come to, may be soon.
+    fn done(&mut self, first: Option<u64>) -> Vec<Said> {
+        if self.on.is_empty() && first.is_none_or(|n| n > self.after) {
+            return std::mem::take(&mut self.said);
+        }
+        Vec::new()
+    }
+}
 
 /// Put together what `parts` parts say, for as long as there is one.
 fn gather(rx: &Receiver<Gather>, parts: usize, say: &mut impl FnMut(Said)) {
@@ -470,6 +537,9 @@ fn gather(rx: &Receiver<Gather>, parts: usize, say: &mut impl FnMut(Said)) {
     let mut open: BTreeMap<u64, (usize, Vec<Said>)> = BTreeMap::new();
     let mut late: Vec<Said> = Vec::new();
     let mut due: Option<Instant> = None;
+    let mut walks = Walks::default();
+    // The last message that a part has come to.
+    let mut last = 0;
     loop {
         let msg = match due {
             _ if !ahead.is_empty() => ahead.pop_front().ok_or(RecvTimeoutError::Timeout),
@@ -477,20 +547,33 @@ fn gather(rx: &Receiver<Gather>, parts: usize, say: &mut impl FnMut(Said)) {
             Some(at) => rx.recv_timeout(at.saturating_duration_since(Instant::now())),
         };
         match msg {
-            Ok(Gather::Counted(seq, said)) => {
+            Ok(Gather::Counted(from, seq, said)) => {
+                last = last.max(seq);
+                // One that was on its way says what became of that; what others do by now they
+                // may have said without a way.
+                let said = if walks.on.contains(&from.part) {
+                    walks.keep(said, last)
+                } else {
+                    said
+                };
+                walks.hear(from);
                 let (heard, all) = open.entry(seq).or_default();
                 *heard += 1;
                 join_all(all, said);
                 if *heard == parts {
                     let (_, all) = open.remove(&seq).unwrap_or_default();
-                    for said in all {
+                    for said in walks.keep(all, last) {
                         say(&mut kept, said);
                     }
                 }
             }
-            Ok(Gather::Late(said)) => {
-                join_all(&mut late, said);
-                due.get_or_insert(Instant::now() + ABOUT_NOW);
+            Ok(Gather::Late(from, said)) => {
+                let said = walks.keep(said, last);
+                walks.hear(from);
+                if !said.is_empty() {
+                    join_all(&mut late, said);
+                    due.get_or_insert(Instant::now() + ABOUT_NOW);
+                }
             }
             // The changes of state are kept here, where those of all parts are one list. An
             // answer has every change from before the question: once the parts have come to
@@ -517,6 +600,9 @@ fn gather(rx: &Receiver<Gather>, parts: usize, say: &mut impl FnMut(Said)) {
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+        for said in walks.done(open.keys().next().copied()) {
+            say(&mut kept, said);
         }
         if due.is_some_and(|at| at <= Instant::now()) {
             due = None;
@@ -1062,6 +1148,11 @@ mod tests {
 
     const V4: AddressFamily = AddressFamily::IPV4_UNICAST;
     const V6: AddressFamily = AddressFamily::IPV6_UNICAST;
+    /// Of a part that is not on its way through its routes.
+    const DONE: From = From {
+        part: 0,
+        goes_on: false,
+    };
 
     fn update(u: &UpdateMessage) -> Vec<u8> {
         let to = EncodeContext {
@@ -1185,14 +1276,15 @@ mod tests {
         };
         // Two messages, of which one part has done with the second before another has with the
         // first.
-        tx.send(Gather::Counted(1, vec![down(3, Some((1, 120)))]))
+        tx.send(Gather::Counted(DONE, 1, vec![down(3, Some((1, 120)))]))
             .unwrap();
-        tx.send(Gather::Counted(2, vec![asks(&[V4])])).unwrap();
-        tx.send(Gather::Counted(2, vec![])).unwrap();
-        tx.send(Gather::Counted(1, vec![down(4, Some((2, 120)))]))
+        tx.send(Gather::Counted(DONE, 2, vec![asks(&[V4])]))
             .unwrap();
-        tx.send(Gather::Late(vec![asks(&[V4])])).unwrap();
-        tx.send(Gather::Late(vec![asks(&[V4, V6])])).unwrap();
+        tx.send(Gather::Counted(DONE, 2, vec![])).unwrap();
+        tx.send(Gather::Counted(DONE, 1, vec![down(4, Some((2, 120)))]))
+            .unwrap();
+        tx.send(Gather::Late(DONE, vec![asks(&[V4])])).unwrap();
+        tx.send(Gather::Late(DONE, vec![asks(&[V4, V6])])).unwrap();
         let (sum, summed) = sync_channel(1);
         let numbers = [5, 7].map(|n| {
             let (tx, rx) = sync_channel(1);
@@ -1210,6 +1302,49 @@ mod tests {
         let want = [asks(&[V4]), down(7, Some((3, 120))), asks(&[V4, V6])];
         assert_eq!(said, want.map(|s| format!("{s:?}")));
         assert_eq!(summed.recv().unwrap(), 12);
+    }
+
+    #[test]
+    fn what_becomes_of_a_reload_is_one_report_however_long_each_part_takes() {
+        let (tx, rx) = channel();
+        let imported = |routes| {
+            vec![Said::Report(Output::Reimported(bgpfc_rib::Reimport {
+                routes,
+                ..bgpfc_rib::Reimport::default()
+            }))]
+        };
+        let part = |part, goes_on| From { part, goes_on };
+        let on = |n, seq, said| tx.send(Gather::Counted(part(n, true), seq, said)).unwrap();
+        let through = |n, seq, said| tx.send(Gather::Counted(part(n, false), seq, said)).unwrap();
+        let late = |n, said| tx.send(Gather::Late(part(n, false), said)).unwrap();
+        // One has no routes, one is through before the third has come to the message, and one
+        // comes to two more messages on its way.
+        through(0, 1, imported(0));
+        on(1, 1, vec![]);
+        late(1, imported(5));
+        on(2, 1, vec![]);
+        for seq in 2..=3 {
+            through(0, seq, vec![]);
+            through(1, seq, vec![]);
+        }
+        on(2, 2, vec![]);
+        through(2, 3, imported(7));
+        // The next one, which no part takes long for.
+        (0..3).for_each(|n| through(n, 4, imported(1)));
+        // And one that some come to later than others have done with it.
+        on(0, 5, vec![]);
+        on(1, 5, vec![]);
+        late(0, imported(1));
+        late(1, imported(1));
+        through(2, 5, imported(2));
+        drop(tx);
+        let mut said = Vec::new();
+        gather(&rx, 3, &mut |s| said.push(s));
+        let routes = said.iter().map(|s| match s {
+            Said::Report(Output::Reimported(r)) => r.routes,
+            _ => usize::MAX,
+        });
+        assert_eq!(routes.collect::<Vec<_>>(), [12, 3, 4]);
     }
 
     #[test]
@@ -1244,17 +1379,25 @@ mod tests {
                 .into()
         };
         let (reply, got) = sync_channel(1);
-        tx.send(Gather::Counted(1, moved(&["10.2.0.0/16", "10.4.0.0/16"])))
-            .unwrap();
+        tx.send(Gather::Counted(
+            DONE,
+            1,
+            moved(&["10.2.0.0/16", "10.4.0.0/16"]),
+        ))
+        .unwrap();
         // One asks while the second part is not done with the change, and is told of all of it.
         tx.send(Gather::Answers(RibQuery::Transitions, answers(), reply))
             .unwrap();
-        tx.send(Gather::Counted(1, moved(&["10.1.0.0/16", "10.3.0.0/16"])))
-            .unwrap();
+        tx.send(Gather::Counted(
+            DONE,
+            1,
+            moved(&["10.1.0.0/16", "10.3.0.0/16"]),
+        ))
+        .unwrap();
         // A change after that, of a network that comes before them.
-        tx.send(Gather::Counted(2, moved(&["10.0.0.0/16"])))
+        tx.send(Gather::Counted(DONE, 2, moved(&["10.0.0.0/16"])))
             .unwrap();
-        tx.send(Gather::Counted(2, vec![])).unwrap();
+        tx.send(Gather::Counted(DONE, 2, vec![])).unwrap();
         drop(tx);
         gather(&rx, 2, &mut |_| ());
         let Ok(RibReply::Transitions(all)) = got.recv() else {
