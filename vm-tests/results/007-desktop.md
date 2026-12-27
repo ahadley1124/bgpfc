@@ -7,7 +7,7 @@ running. Median of 5 runs (smallest to largest).
 **Not the request's table:** a public RouteViews dump of 2026-12-26 08:00, 43 IPv4 and 39 IPv6 sessions, 28,507,431 routes
 (1,158,859 + 293,543 nets), accept-all filters.
 
-**So far:** points 1 to 4. Point 5: to come.
+**All five points are here.**
 
 ## 1. Load, memory and loss
 
@@ -163,6 +163,29 @@ left out, send hold time left out (8 minutes). One run of each case. Times are t
   the starting value.
 - Log at `warn` or above: 11 x WARN `configuration` and 1 x WARN `running as root` in each run; in the second also 1 x ERROR
   `send hold timer expired` and 1 x WARN `sending notification`.
+
+## 5. The long run
+
+**On `edd55c1`, not `8d15a50`** (asked for by the user of this desktop), `threads` left out, the public table above, accept-all,
+graceful restart off. 09:46 to 16:08, of it six hours of cycles: **92 cycles**, each about 4 minutes: the largest session (in
+every other cycle the three largest) lost and back, the queries, a reload that changes a community on every route.
+
+- **Sessions lost that the test did not reset:** none. Every event came to its end.
+- **Memory** (bgpfcd, by the minute): 1577 MB after half an hour, 1589 MB after five and a half hours in the same state;
+  between 1.58 and 1.63 GB at most samples, largest 1753 MB. No growth.
+- **Times**, median of the first and of the second half of the run: loss 0.63 s and 0.63 s, return 1.67 s and 1.69 s.
+- **Processor time** stood still between the cycles.
+- **Routes against BIRD**, taken before the run: after cycle 30, every compared state had 0 differences. Before that, and at the
+  end, this desktop's bench copy reported differences that are its own doing:
+  - cycles 1 to 29: with accept-all filters one reference table had been written without the community that the run adds. It was
+    replaced during the run by BIRD's table with it.
+  - at the end: what the two receivers held did not differ from BIRD's. bgpfcd's table as listed differed for 4139 nets, in
+    communities only. These have long lists, which `edd55c1` writes over several lines (the fix for point 3), and the adapter
+    here read only the first. With the adapter mended, a few such nets compare as equal (tried on `aa6c49b`); the end state itself
+    was not taken again.
+- **Queries:** the answer to the count of routes did not hold the number asked for, in every cycle; BIRD's did not either.
+- **Log at `warn` or above** (the whole run): WARN `configuration` 15792 (at each reload), WARN `rib: peer thread gone` 468,
+  ERROR `malformed update` (Malformed AS_PATH) 225, WARN `connect failed` 184, WARN `write failed` 1, WARN `running as root` 1.
 
 ## Not here yet
 
